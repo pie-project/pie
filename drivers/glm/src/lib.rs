@@ -522,15 +522,14 @@ async fn generate(
         let pipe = Pipeline::new();
         // Drafting where it pays: greedy (or sampled under
         // `speculative_sampled`, by temperature alone), with nothing a
-        // draft cannot carry (penalties, a grammar, logprobs, pictures).
+        // draft cannot carry (penalties, a grammar, logprobs).
         let sampled_at = (s.temperature > 0.0).then_some((s.temperature, s.seed));
         let draft = (req.sampling.speculative
             && (sampled_at.is_none() || (req.sampling.speculative_sampled && s.untruncated()))
             && !s.penalized()
             && matcher.is_none()
             && s.logprobs.is_none()
-            && s.prompt_logprobs.is_none()
-            && prompt.images.is_empty())
+            && s.prompt_logprobs.is_none())
         .then(|| step::drafter(&pipe))
         .flatten();
         let mut generation = match draft {
@@ -550,7 +549,7 @@ async fn generate(
                     pipe,
                     step::Prompt {
                         tokens: &prompt.tokens,
-                        images: &prompt.images,
+                        images: &[],
                         ends: &prompt.ends,
                     },
                     s,

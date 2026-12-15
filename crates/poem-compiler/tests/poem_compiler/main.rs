@@ -59,6 +59,7 @@ mod every_deployment_packs_into_chunks;
 mod every_deployment_resolves_its_request_classes;
 mod every_deployment_ships_whole;
 mod every_fused_trace_keeps_its_order;
+mod every_glm_and_minimax_entry_states_its_chat_template;
 mod every_model_is_spoken_through_a_format_the_runtime_ships;
 mod every_models_lib_helper_anchors_to_its_cover;
 mod every_older_deployment_is_served_from_the_checkpoint_it_stores;

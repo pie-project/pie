@@ -42,8 +42,14 @@ MEAN = [0.48145466, 0.4578275, 0.40821073]
 STD = [0.26862954, 0.26130258, 0.27577711]
 
 def image(c):
-    """A still as the tower reads it: Qwen's smart resize to whole merged
-    patches, between 16 and 8000 tokens."""
+    """A still as the older package reads it: Qwen's smart resize to whole
+    merged patches, between 16 and 8000 tokens.
+
+    The release's processor frames otherwise: each side up to whole merged
+    patches, the still scaled to fit, its aspect kept, and the rest padded
+    black. Until a resize states that, no `markers` are stated here
+    (<|begin_of_image|>, <|image|>, <|end_of_image|>), so the host reads no
+    still, and the glm driver refuses them."""
     per_token = c.vision_patch * c.vision_patch * c.vision_merge * c.vision_merge
     return media.image(
         patch = c.vision_patch,
@@ -751,4 +757,6 @@ def glm5_next(c):
         parts = parts,
         media = media,
         precisions = precisions,
+        driver = "glm",
+        driver_args = {"format": "glm53", "vision": True},
     )
