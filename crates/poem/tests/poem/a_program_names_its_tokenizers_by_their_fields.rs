@@ -176,6 +176,7 @@ s = struct(
     a = tokenizer.char_bpe(vocab = 10, split = " ", unk_id = 0),
     b = tokenizer.sentencepiece_bpe(vocab = 32000, prepend = "first", unk_id = 0),
     c = tokenizer.wordpiece(vocab = 9, unk_id = 1, prefix = "@@", lowercase = True),
+    d = tokenizer.sentencepiece_bpe(vocab = 32000, unk_id = 0),
 )
 MODEL = model(s, forward)
 "#
@@ -192,7 +193,16 @@ MODEL = model(s, forward)
         t["b"].0.kind,
         Kind::SentencePieceBpe {
             replacement: "\u{2581}".to_string(),
-            prepend: Prepend::First,
+            prepend: Some(Prepend::First),
+            unk_id: 0,
+        }
+    );
+    // Unstated, the release's file says.
+    assert_eq!(
+        t["d"].0.kind,
+        Kind::SentencePieceBpe {
+            replacement: "\u{2581}".to_string(),
+            prepend: None,
             unk_id: 0,
         }
     );

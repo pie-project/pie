@@ -89,7 +89,10 @@ pub enum Kind {
     SentencePieceBpe {
         #[serde(default = "metaspace")]
         replacement: String,
-        prepend: Prepend,
+        /// Where a marker goes in front of the text: `None` takes the
+        /// file's, `Some` must equal it.
+        #[serde(default)]
+        prepend: Option<Prepend>,
         unk_id: u32,
     },
 }
@@ -536,12 +539,14 @@ impl Kind {
             ) => {
                 same("the replaced text", &" ", &normalizer_from.as_str())?;
                 same("replacement", replacement, normalizer_to)?;
-                let file_prepend = match dummy_prefix {
-                    DummyPrefix::None => Prepend::None,
-                    DummyPrefix::EverySegment => Prepend::Always,
-                    DummyPrefix::FirstSegment => Prepend::First,
-                };
-                same("prepend", prepend, &file_prepend)?;
+                if let Some(prepend) = prepend {
+                    let file_prepend = match dummy_prefix {
+                        DummyPrefix::None => Prepend::None,
+                        DummyPrefix::EverySegment => Prepend::Always,
+                        DummyPrefix::FirstSegment => Prepend::First,
+                    };
+                    same("prepend", prepend, &file_prepend)?;
+                }
                 same("unk_id", &Some(*unk_id), unk_token_id)
             }
             (kind, pipeline) => bail!(
