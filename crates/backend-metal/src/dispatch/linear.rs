@@ -1535,7 +1535,6 @@ impl Run<'_> {
             } => {
                 const OP: &str = "linear.indexed_matmul";
                 let table = self.bank_table(*bank);
-                self.count_bank(table, self.tensor(*routes)?)?;
                 if let Some(scratch) = self.routed_rooms()? {
                     let sorted = self.chain_select(*x, *bank, *routes, *y)?;
                     if linear::moe::matmul_select_batched(
@@ -1555,7 +1554,7 @@ impl Run<'_> {
                         // The batched pass ran over the routed rooms, which
                         // the precast room overlaps.
                         self.knock_table();
-                        return Ok(());
+                        return self.count_bank(table, self.tensor(*routes)?);
                     }
                     debug_assert!(
                         !sorted.input && !sorted.output,
@@ -1563,6 +1562,7 @@ impl Run<'_> {
                     );
                     self.chain_clear();
                 }
+                // The select counts its routes for the use record itself.
                 linear::moe::matmul_select_bias(
                     self.ctx(),
                     self.tensor(*x)?,
@@ -1571,6 +1571,7 @@ impl Run<'_> {
                     self.tensor(*bias)?,
                     self.tensor(*routes)?,
                     self.tensor(*y)?,
+                    table.and_then(|table| table.hits),
                 )
             }
             Linear::IndexedMatmul {
@@ -1591,7 +1592,6 @@ impl Run<'_> {
                     return Ok(());
                 }
                 let table = self.bank_table(*bank);
-                self.count_bank(table, self.tensor(*routes)?)?;
                 if let Some(scratch) = self.routed_rooms()? {
                     let sorted = self.chain_select(*x, *bank, *routes, *y)?;
                     if linear::moe::matmul_select_batched(
@@ -1611,7 +1611,7 @@ impl Run<'_> {
                         // The batched pass ran over the routed rooms, which
                         // the precast room overlaps.
                         self.knock_table();
-                        return Ok(());
+                        return self.count_bank(table, self.tensor(*routes)?);
                     }
                     debug_assert!(
                         !sorted.input && !sorted.output,
@@ -1619,6 +1619,7 @@ impl Run<'_> {
                     );
                     self.chain_clear();
                 }
+                // The select counts its routes for the use record itself.
                 linear::moe::matmul_select_quant(
                     self.ctx(),
                     self.tensor(*x)?,
@@ -1626,6 +1627,7 @@ impl Run<'_> {
                     table,
                     self.tensor(*routes)?,
                     self.tensor(*y)?,
+                    table.and_then(|table| table.hits),
                 )
             }
             // The forms no builder makes.

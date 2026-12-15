@@ -516,6 +516,8 @@ METAL_FUNC void qmv_codec_impl(
     const device ExpertPlaneAt* bias_at,
     int pieces,
     int piece_rows,
+    device atomic_uint* hits,
+    uint hits_n,
     uint3 tid,
     uint simd_gid,
     uint simd_lid) {
@@ -555,6 +557,13 @@ METAL_FUNC void qmv_codec_impl(
         }
       }
       return;
+    }
+    // The weight cache's use record (`moe_count_routes`'s count, where
+    // `hits_n` names its experts): each route once, by its first tile's
+    // first thread.
+    if (hits_n != 0 && tid.y == 0 && simd_gid == 0 && simd_lid == 0 &&
+        uint(expert_ids[sel]) < hits_n) {
+      atomic_fetch_add_explicit(&hits[expert_ids[sel]], 1u, memory_order_relaxed);
     }
     // Each expert's planes where the bank lays them, or where the weight
     // cache's tables put the piece of this simdgroup's rows (a piece holds
@@ -636,14 +645,16 @@ METAL_FUNC void qmv_codec_impl(
       const device ExpertPlaneAt* bias_at   [[buffer(15)]],                    \
       const constant int& pieces     [[buffer(16)]],                           \
       const constant int& piece_rows [[buffer(17)]],                           \
+      device atomic_uint* hits       [[buffer(18)]],                           \
+      const constant uint& hits_n    [[buffer(19)]],                           \
       uint3 tid       [[threadgroup_position_in_grid]],                        \
       uint simd_gid   [[simdgroup_index_in_threadgroup]],                      \
       uint simd_lid   [[thread_index_in_simdgroup]]) {                         \
     qmv_codec_impl<T, Codec<T>, BIASED, ROUTED, PPT>(                              \
         w, scales, biases, x, y, bias, expert_ids, in_vec_size, out_vec_size,  \
         x_slot_stride, x_row_stride, slots_per_row, codes_at, scales_at,       \
-        biases_at, bias_at, ROUTED ? pieces : 0, ROUTED ? piece_rows : 0, tid,  \
-        simd_gid, simd_lid);                                                   \
+        biases_at, bias_at, ROUTED ? pieces : 0, ROUTED ? piece_rows : 0,      \
+        hits, ROUTED ? hits_n : 0u, tid, simd_gid, simd_lid);                  \
   }
 
 qmv_codec_kernel(qmv_tail, false, false, 2)
@@ -665,7 +676,8 @@ qmv_codec_kernel(qmv_routed_p2, false, true, 2)
       const constant int&, const constant int&, const constant int&,          \
       const device ExpertPlaneAt*, const device ExpertPlaneAt*,               \
       const device ExpertPlaneAt*, const device ExpertPlaneAt*,               \
-      const constant int&, const constant int&, uint3, uint, uint);
+      const constant int&, const constant int&, device atomic_uint*,          \
+      const constant uint&, uint3, uint, uint);
 
 instantiate_qmv_codec(affine_qmv_tail, qmv_tail, AffineU4, bfloat16, bfloat, 64, 4)
 instantiate_qmv_codec(affine_qmv_tail_bias, qmv_tail_bias, AffineU4, bfloat16, bfloat, 64, 4)
