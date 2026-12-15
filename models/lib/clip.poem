@@ -202,13 +202,8 @@ def read_hf(b, s):
     v = s.vision
     b.read(v.class_embed, "vision_model.embeddings.class_embedding")
     b.read(v.pos_embed, "vision_model.embeddings.position_embedding.weight")
-    # While probed, both: the checkpoint holds one.
-    probing = not b.reads_weights
     misspelled = has("vision_model.pre_layrnorm.weight")
-    if probing or misspelled:
-        read_ln(b, v.pre_ln, "vision_model.pre_layrnorm")
-    if probing or not misspelled:
-        read_ln(b, v.pre_ln, "vision_model.pre_layernorm")
+    read_ln(b, v.pre_ln, "vision_model." + ("pre_layrnorm" if misspelled else "pre_layernorm"))
     read_encoder_layers(b, v.layers, "vision_model")
     read_ln(b, v.post_ln, "vision_model.post_layernorm")
     b.read(v.visual_proj, "visual_projection.weight")

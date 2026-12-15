@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::equivalence::vision_encoders::Stored;
 use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, knobs, models};
-use poem::star::{Knobs, Program, Source, same_lanes};
+use poem::star::{Fit, Knobs, Program, Source, same_lanes};
 
 mod chronos;
 mod clip;
@@ -57,6 +57,16 @@ pub fn every_deployment(
             let (a, b) = (Scratch::new(package), Scratch::new(package));
             let release = fixture(id, a.path(), Stored::F32);
             let repack = fixture(id, b.path(), Stored::Bf16);
+            // A server given no entry's name asks each whether it fits.
+            let program =
+                Program::open(&Source::dir(models()), entry).unwrap_or_else(|e| panic!("{e:#}"));
+            for stored in [&release, &repack] {
+                let fits = program.fits(stored);
+                assert!(
+                    matches!(fits, Fit::Likely),
+                    "`{entry}` over its release: {fits:?}"
+                );
+            }
             (a, release, b, repack)
         });
         let alike = gate(&d.name, entry, Some(release), None).unwrap_or_else(|e| panic!("{e}"));
@@ -141,7 +151,7 @@ pub struct Negatives<'a> {
 /// The family's minimum negatives (PHASE3-PLAYBOOK §8) on `n`'s size:
 /// another size's program; a checkpoint missing a weight, or storing one at
 /// other extents; activations quantized otherwise than the deployment; a
-/// checkpoint stored otherwise than the deployment serves; and the refusal
+/// checkpoint stored otherwise than a quantized deployment serves; and the refusal
 /// the older package states, carried over.
 pub fn negatives(n: &Negatives) {
     let why = gate(n.bf16, n.other, None, None).unwrap_err();
@@ -198,8 +208,11 @@ pub fn negatives(n: &Negatives) {
     assert!(why.contains(n.entry), "bf16 served as quantized: {why}");
     let dir = Scratch::new("release");
     let release = (n.fixture)(dir.path(), Stored::F32, &mut |_| {});
-    let why = gate_as_stored(n.bf16, n.entry, &release, None).unwrap_err();
-    assert!(why.contains(n.entry), "f32 served as bf16: {why}");
+    // A release's f32 weights are read over to bf16 at load, so served as
+    // stored it is the bf16 deployment, and no quantized one.
+    gate_as_stored(n.bf16, n.entry, &release, None).unwrap_or_else(|e| panic!("{e}"));
+    let why = gate_as_stored(n.quantized, n.entry, &release, None).unwrap_err();
+    assert!(why.contains(n.entry), "f32 served as quantized: {why}");
 
     if let Some((stated, edited, because)) = n.refused {
         let text = std::fs::read_to_string(models().join(n.entry)).expect("the entry is read");
