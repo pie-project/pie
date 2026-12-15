@@ -30,9 +30,10 @@ fn every_qwen_text_and_deepseek4_entry_states_its_driver() {
                 "deepseek".to_string(),
                 json!({"think_cue": "open", "tools": "none"}),
             )),
-            // No chat model; logits; a chat protocol no driver writes yet.
+            // No chat model; logits.
             "deepseek_v4_base" => None,
-            e if e.starts_with("qwen3_reranker_") || e.starts_with("qwen4_") => None,
+            e if e.starts_with("qwen3_reranker_") => None,
+            e if e.starts_with("qwen4_") => Some(("qwen4".to_string(), json!({}))),
             e if e.starts_with("qwen3_embed") => Some(("embed".to_string(), json!({}))),
             e if e.starts_with("qwen3_coder_") => chatml(&coder),
             e if e.starts_with("qwen25_") || e.starts_with("qwen3_") => chatml(&qwen3),

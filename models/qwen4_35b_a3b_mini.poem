@@ -53,8 +53,8 @@ QWEN4_35B_A3B_MINI = struct(
     vision_norm_eps = 1e-6,
     tokenizer = QWEN4_TOKENIZER,
     # Its turns are its own (the release's `encoding_qwen4.py`), not Qwen
-    # 3.8's ChatML: no driver writes them yet.
-    driver = None,
+    # 3.8's ChatML.
+    driver = "qwen4",
 )
 
 MODEL = qwen4(QWEN4_35B_A3B_MINI)
