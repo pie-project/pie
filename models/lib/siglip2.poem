@@ -39,11 +39,15 @@ GEMMA_TOKENIZER = tokenizer.sentencepiece_bpe(
     # Its post-processor ends a text with `<eos>` and begins it with nothing.
     roles = {"eos": "<eos>"},
 )
-# SigLIP's tokenizer: a SentencePiece unigram, a prefix space always.
+# SigLIP's tokenizer: a SentencePiece unigram, a prefix space always, a
+# character no piece spells falling back to its bytes. Its normalizer
+# (lowercase, punctuation dropped, whitespace collapsed and stripped, the
+# precompiled charsmap) is the release's, read from its tokenizer.json.
 SIGLIP_TOKENIZER = tokenizer.unigram(
     vocab = 32000,
     prepend_always = True,
     unk_id = 2,
+    byte_fallback = True,
     specials = {
         "<pad>": 0,
         "</s>": 1,
