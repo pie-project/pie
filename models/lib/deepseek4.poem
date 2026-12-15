@@ -30,8 +30,8 @@
 # Read from DeepSeek's release (`embed.weight`, per-expert `w1`/`w2`/`w3`,
 # MXFP4 codes beside `.scale` exponents), MLX's stacked conversion, or an
 # artifact a draft head is overlaid onto (`pie model import --aux`, its
-# planes under `aux.`); the base from transformers' deepseek-v3 names or
-# GGUF's.
+# planes under `aux.`); the base from transformers' deepseek-v3 names. A GGUF
+# is refused by name.
 
 load("./attn.poem", "merge_lse", "sink")
 load("./checkpoints.poem", "read_expr", "read_tensor")
@@ -1522,6 +1522,14 @@ def release(b, s):
         head_reads(hd, mtp.hc_head, "mtp.0.")
         hd.read(mtp.norm.w, "mtp.0.norm.weight")
 
+def unsupported_gguf():
+    """llama.cpp's GGUF of V4 or V4.1: recognized, to be refused by name."""
+    return checkpoint(
+        "gguf",
+        recognizes = lambda ckpt: text_attribute("general.architecture") in ["deepseek4", "deepseek41"],
+        extra = lambda b, s: fail("DeepSeek-V4's GGUF format is not supported; import it from the safetensors release"),
+    )
+
 def flash_checkpoints(b, s):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
@@ -1532,6 +1540,7 @@ def flash_checkpoints(b, s):
             extra = own_with_aux,
         ),
         checkpoint("mlx", recognizes = lambda ckpt: has("model.hc_head.base"), extra = flash_mlx),
+        unsupported_gguf(),
     ]
 
 # V4.1-Flash.
@@ -1642,9 +1651,10 @@ def v41_checkpoints(b, s):
             recognizes = lambda ckpt: has("aux.mtp.0.main_proj.weight") and not has("embed.weight"),
             extra = lambda b, s: read_v41(b, s, False, onto = True),
         ),
+        unsupported_gguf(),
     ]
 
-# The small V4 base: transformers' deepseek-v3 names, or GGUF's.
+# The small V4 base: transformers' deepseek-v3 names.
 
 def stacked(w, names):
     """The bank `w` as its experts' planes `names`, each a row of it."""
@@ -1682,37 +1692,6 @@ def huggingface(b, s):
             names = [n("mlp.experts.{}.{}.weight".format(e, half)) for e in range(num_experts)]
             rd.expr(leg, names, stacked(leg, names))
 
-def gguf(b, s):
-    rd = reader(b)
-    rd.read(s.embed, "token_embd.weight")
-    rd.read(s.final_norm.w, "output_norm.weight")
-    for l, w in enumerate(s.layers):
-        n = lambda tail: "blk.{}.{}".format(l, tail)
-        at = w.attn
-        rd.read(w.attn_mix.scale, n("hc_attn_scale.weight"))
-        rd.read(w.attn_mix.base, n("hc_attn_base.weight"))
-        rd.read(w.mlp_mix.scale, n("hc_mlp_scale.weight"))
-        rd.read(w.mlp_mix.base, n("hc_mlp_base.weight"))
-        rd.read(at.q_down, n("attn_q_a.weight"))
-        rd.read(at.q_norm.w, n("attn_q_a_norm.weight"))
-        rd.read(at.q_up, n("attn_q_b.weight"))
-        rd.read(at.kv_down, n("attn_kv_a_mqa.weight"))
-        rd.read(at.kv_norm.w, n("attn_kv_a_norm.weight"))
-        rd.read(at.o_down, n("attn_o_a.weight"))
-        rd.read(at.o_up, n("attn_o_b.weight"))
-        rd.read(at.sink, n("attn_sinks"))
-        f = w.mlp
-        if not hasattr(f, "router"):
-            rd.read(f.gate, n("ffn_gate.weight"))
-            rd.read(f.up, n("ffn_up.weight"))
-            rd.read(f.down, n("ffn_down.weight"))
-            continue
-        rd.read(f.router, n("ffn_gate_inp.weight"))
-        rd.read(f.bias, n("exp_probs_b.bias"))
-        rd.read(f.gate, n("ffn_gate_exps.weight"))
-        rd.read(f.up, n("ffn_up_exps.weight"))
-        rd.read(f.down, n("ffn_down_exps.weight"))
-
 def base_checkpoints(b, s):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
@@ -1721,5 +1700,5 @@ def base_checkpoints(b, s):
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.q_a_proj.weight"),
             extra = huggingface,
         ),
-        checkpoint("gguf", recognizes = lambda ckpt: has("token_embd.weight"), extra = gguf),
+        unsupported_gguf(),
     ]
