@@ -735,7 +735,9 @@ def checkpoints_of(c):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda checkpoint: has_prefix("dit."),
+            # The modulation its double-stream blocks share: any pipeline
+            # holds tensors under `dit.`.
+            recognizes = lambda checkpoint: has("dit.double_stream_modulation_img.linear.weight"),
             extra = via(read),
         ),
     ]
