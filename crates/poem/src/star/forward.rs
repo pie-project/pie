@@ -484,6 +484,11 @@ fn value_methods(builder: &mut MethodsBuilder) {
         unary_method(this, "cos", ew::cos)
     }
 
+    /// Elementwise `atan(x)`.
+    fn atan(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
+        unary_method(this, "atan", ew::atan)
+    }
+
     /// Elementwise `1 / sqrt(x)`.
     fn rsqrt(this: &ValueHandle) -> anyhow::Result<ValueHandle> {
         unary_method(this, "rsqrt", ew::rsqrt)

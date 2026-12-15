@@ -103,6 +103,11 @@ pub fn emit_slang_for(
             ),
         ));
     }
+    // No Slang kernel computes an arctangent yet: refused by name, not
+    // read as some other op.
+    if region.ops.iter().any(|op| matches!(op, Op::Unary(Unary::Atan, _))) {
+        return Err(refuse(OP, "no Slang kernel computes atan".to_string()));
+    }
     let (canonical, stem, specs) = region.hoist_spec_scalars();
     let region = &canonical;
     let types = region
@@ -471,6 +476,7 @@ fn emit_op_slang(
             Unary::Abs => format!("abs(v{a})"),
             Unary::Sign => format!("((v{a} > 0.0) ? 1.0 : ((v{a} < 0.0) ? -1.0 : 0.0))"),
             Unary::Not => format!("(!v{a})"),
+            Unary::Atan => unreachable!("refused before emission"),
         },
         Op::Binary(b, a, c) => match b {
             Binary::Add => format!("(v{a} + v{c})"),

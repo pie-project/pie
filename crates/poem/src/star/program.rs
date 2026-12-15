@@ -48,8 +48,8 @@ pub(crate) struct ModelGen<V> {
     pub(crate) checkpoints: V,
     /// The kv dtype the model prefers where its deployment states none.
     pub(crate) kv: V,
-    /// The model's parts: each part's name and the field of its state it
-    /// is, which a deployment may serve without.
+    /// The model's parts: each part's name and the field (or fields) of
+    /// its state it is, which a deployment may serve without.
     pub(crate) parts: V,
     /// Each part's media, by the part's name.
     pub(crate) media: V,
@@ -122,8 +122,10 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// A program's model: declared state `state`, the `forward(s, inputs)` it
     /// runs over it, and `checkpoints(b, s)`, how a checkpoint is read onto
     /// it; `parts`, each part's name and the field of its state it is
-    /// (`{"vision": "tower"}`), which a deployment may serve without, its
-    /// weights read by `read_*(..., part = "vision")`; `media`, each part's
+    /// (`{"vision": "tower"}`), a path to one below a field
+    /// (`{"vision": "vlm.tower"}`), or the fields, cut and probed together
+    /// (`{"audio": ["codec_dec", "codec_q"]}`), which a deployment may serve
+    /// without, its weights read by `read_*(..., part = "vision")`; `media`, each part's
     /// media by the part's name (`{"vision": media.image(...)}`). A
     /// program's entry binds one as `MODEL`.
     fn model<'v>(
@@ -224,6 +226,9 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] field: String,
         #[starlark(require = named, default = UnpackList::default())] without: UnpackList<String>,
     ) -> anyhow::Result<PartField> {
+        if field.split('.').any(str::is_empty) {
+            anyhow::bail!("`part({field:?}, ...)`: {field:?} is no path of the state's fields");
+        }
         let stray = without
             .items
             .iter()
@@ -232,7 +237,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             anyhow::bail!("`part({field:?}, without = ...)`: {path:?} is no path below the field");
         }
         Ok(PartField {
-            field,
+            fields: vec![field],
             without: without.items,
         })
     }
@@ -266,6 +271,24 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             named.push((part.to_string(), value));
         }
         Ok(alloc_by_part(heap, named))
+    }
+
+    /// A value that is `value` where the part `part` is not served and
+    /// `None` where it is: what a model holds only without that part (a
+    /// layer's adapter, say, that its audio part does without). Anywhere
+    /// in the state; decided where the parts are cut.
+    fn unless_part<'v>(
+        #[starlark(require = pos)] part: String,
+        #[starlark(require = pos)] value: Value<'v>,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<Value<'v>> {
+        if unless_part_of(value).is_some() {
+            anyhow::bail!("`unless_part({part:?}, ...)`: its value is no `unless_part`");
+        }
+        Ok(heap.alloc(UnlessPart {
+            part: heap.alloc(part),
+            value,
+        }))
     }
 }
 
@@ -320,19 +343,162 @@ pub(crate) fn alloc_by_part<'v>(heap: Heap<'v>, members: Vec<(String, Value<'v>)
     heap.alloc(ByPart { members })
 }
 
-/// A part's place in the state: its field, and the paths below the field
-/// that are `None` where it is served.
+/// A value the state holds only where the part `part` is not served
+/// (`unless_part("audio", ...)`): `None` where it is.
+#[derive(Debug, Clone, ProvidesStaticType, Trace, NoSerialize, Allocative, Coerce)]
+#[repr(C)]
+pub(crate) struct UnlessPartGen<V> {
+    /// The part's name: a string.
+    pub(crate) part: V,
+    pub(crate) value: V,
+}
+
+impl<V: fmt::Display> fmt::Display for UnlessPartGen<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unless_part({}, {})", self.part, self.value)
+    }
+}
+
+impl<'v> Freeze for UnlessPartGen<Value<'v>> {
+    type Frozen = UnlessPartGen<FrozenValue>;
+    fn freeze(self, freezer: &Freezer) -> FreezeResult<Self::Frozen> {
+        Ok(UnlessPartGen {
+            part: self.part.freeze(freezer)?,
+            value: self.value.freeze(freezer)?,
+        })
+    }
+}
+
+starlark_complex_value!(pub(crate) UnlessPart);
+
+#[starlark_value(type = "unless_part")]
+impl<'v, V: ValueLike<'v>> StarlarkValue<'v> for UnlessPartGen<V> where Self: ProvidesStaticType<'v> {}
+
+/// The part `v` is held without, and its value, if `v` is an `unless_part`.
+pub(crate) fn unless_part_of<'v>(v: Value<'v>) -> Option<(String, Value<'v>)> {
+    let u = UnlessPart::from_value(v)?;
+    Some((u.part.unpack_str().unwrap_or_default().to_string(), u.value))
+}
+
+/// The parts the `unless_part`s below `value` name.
+fn unless_parts(value: Value<'_>, out: &mut BTreeSet<String>) {
+    if let Some((part, v)) = unless_part_of(value) {
+        out.insert(part);
+        unless_parts(v, out);
+    } else if let Some(m) = crate::star::module::Module::from_value(value) {
+        unless_parts(m.state, out);
+    } else if let Some(members) = by_part_members(value) {
+        members.into_iter().for_each(|(_, v)| unless_parts(v, out));
+    } else if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
+        s.iter().for_each(|(_, v)| unless_parts(v, out));
+    } else if let Some(l) = ListRef::from_value(value) {
+        l.iter().for_each(|v| unless_parts(v, out));
+    }
+}
+
+/// `value` with each `unless_part` below it decided: its value where
+/// `served` does not name its part, `None` where it does; with no `served`
+/// (the reads probed, every part's names noted), its value.
+fn unless_decided<'v>(
+    value: Value<'v>,
+    served: Option<&BTreeSet<String>>,
+    heap: Heap<'v>,
+) -> Value<'v> {
+    let mut found = BTreeSet::new();
+    unless_parts(value, &mut found);
+    if found.is_empty() {
+        return value;
+    }
+    decide(value, served, heap)
+}
+
+fn decide<'v>(value: Value<'v>, served: Option<&BTreeSet<String>>, heap: Heap<'v>) -> Value<'v> {
+    if let Some((part, v)) = unless_part_of(value) {
+        return if served.is_some_and(|s| s.contains(&part)) {
+            Value::new_none()
+        } else {
+            decide(v, served, heap)
+        };
+    }
+    if let Some(m) = crate::star::module::Module::from_value(value) {
+        return heap.alloc(crate::star::module::Module {
+            state: decide(m.state, served, heap),
+            forward: m.forward,
+            spec: m.spec,
+            primary: m.primary,
+        });
+    }
+    if let Some(members) = by_part_members(value) {
+        let members = members
+            .into_iter()
+            .map(|(part, v)| (part, decide(v, served, heap)))
+            .collect();
+        return alloc_by_part(heap, members);
+    }
+    if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
+        let fields: Vec<(String, Value<'v>)> = s
+            .iter()
+            .map(|(k, v)| (k.as_str().to_string(), decide(v, served, heap)))
+            .collect();
+        return heap.alloc(starlark::values::structs::AllocStruct(fields));
+    }
+    if let Some(l) = ListRef::from_value(value) {
+        let items: Vec<Value<'v>> = l.iter().map(|v| decide(v, served, heap)).collect();
+        return heap.alloc(items);
+    }
+    value
+}
+
+/// A part's place in the state: its fields (one, but for a part whose
+/// weights hang under several, cut and probed together), and the paths
+/// below its one field that are `None` where it is served.
 #[derive(Debug, Clone, PartialEq, Eq, ProvidesStaticType, NoSerialize, Allocative)]
 pub(crate) struct PartField {
-    pub(crate) field: String,
+    pub(crate) fields: Vec<String>,
     pub(crate) without: Vec<String>,
+}
+
+impl PartField {
+    /// Whether `field` is one of the part's.
+    fn is(&self, field: &str) -> bool {
+        self.fields.iter().any(|f| f == field)
+    }
+
+    /// A field of the part and one of `other`'s that overlap, the one the
+    /// other or below it (`vlm` and `vlm.tower`), if any.
+    fn overlapping<'a>(&'a self, other: &'a PartField) -> Option<(&'a str, &'a str)> {
+        self.fields.iter().find_map(|f| {
+            other
+                .fields
+                .iter()
+                .find(|g| within(f, g) || within(g, f))
+                .map(|g| (f.as_str(), g.as_str()))
+        })
+    }
+}
+
+/// Whether the path `inner` (`vlm.tower`) is `outer` (`vlm`) or below it.
+fn within(inner: &str, outer: &str) -> bool {
+    inner == outer
+        || inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// The steps of the path `field` (`vlm.tower`): the field of the state and
+/// each below it.
+fn steps(field: &str) -> Vec<&str> {
+    field.split('.').collect()
 }
 
 starlark_simple_value!(PartField);
 
 impl fmt::Display for PartField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "part({:?}, without = {:?})", self.field, self.without)
+        match self.fields.as_slice() {
+            [field] => write!(f, "part({field:?}, without = {:?})", self.without),
+            fields => write!(f, "{fields:?}"),
+        }
     }
 }
 
@@ -364,17 +530,50 @@ impl Declared {
             let Some(name) = name.unpack_str() else {
                 anyhow::bail!("`model(..., parts = ...)`: a part's name is a string, not {name}");
             };
-            let field = match (value.unpack_str(), value.downcast_ref::<PartField>()) {
-                (Some(field), _) => PartField {
-                    field: field.to_string(),
+            // A list of fields' names: a part whose weights hang under
+            // several fields of the state, cut and probed together.
+            let listed = ListRef::from_value(value).map(|l| {
+                l.iter()
+                    .map(|v| v.unpack_str().map(str::to_string))
+                    .collect::<Option<Vec<String>>>()
+            });
+            let field = match (value.unpack_str(), value.downcast_ref::<PartField>(), listed) {
+                (Some(field), _, _) => PartField {
+                    fields: vec![field.to_string()],
                     without: Vec::new(),
                 },
-                (None, Some(part)) => part.clone(),
-                (None, None) => anyhow::bail!(
-                    "`model(..., parts = ...)`: the part `{name}` is a field's name or a \
-                     `part(...)`, not {value}"
+                (None, Some(part), _) => part.clone(),
+                (None, None, Some(Some(fields))) => {
+                    let twice = fields
+                        .iter()
+                        .enumerate()
+                        .find(|(at, f)| fields[..*at].contains(f));
+                    if fields.len() < 2 || twice.is_some() {
+                        anyhow::bail!(
+                            "`model(..., parts = ...)`: the part `{name}` lists two fields or \
+                             more, each once, not {value}"
+                        );
+                    }
+                    PartField {
+                        fields,
+                        without: Vec::new(),
+                    }
+                }
+                (None, None, _) => anyhow::bail!(
+                    "`model(..., parts = ...)`: the part `{name}` is a field's name, a list of \
+                     fields' names or a `part(...)`, not {value}"
                 ),
             };
+            if let Some(stray) = field
+                .fields
+                .iter()
+                .find(|f| f.split('.').any(str::is_empty))
+            {
+                anyhow::bail!(
+                    "`model(..., parts = ...)`: the part `{name}` is {stray:?}, no path of the \
+                     state's fields"
+                );
+            }
             declared.parts.insert(name.to_string(), field);
         }
         let not_groups = || {
@@ -416,12 +615,24 @@ impl Declared {
             for (b, pb) in &declared.parts {
                 let together =
                     declared.group_of(a).is_some() && declared.group_of(a) == declared.group_of(b);
-                if a < b && pa.field == pb.field && !together {
-                    anyhow::bail!(
+                let shared = pa.overlapping(pb);
+                match (a < b, shared, together) {
+                    (true, Some((fa, fb)), false) if fa == fb => anyhow::bail!(
                         "`model(..., parts = ...)`: the parts `{a}` and `{b}` are both the field \
-                         `{}`; parts share a field only in one `exclusive` group, never served \
-                         together",
-                        pa.field
+                         `{fa}`; parts share a field only in one `exclusive` group, never \
+                         served together"
+                    ),
+                    (true, Some((fa, fb)), false) => anyhow::bail!(
+                        "`model(..., parts = ...)`: the part `{a}` is `{fa}` and `{b}` is `{fb}`, \
+                         the one within the other; parts overlap only in one `exclusive` group, \
+                         never served together"
+                    ),
+                    _ => {}
+                }
+                if a < b && shared.is_some() && (pa.fields.len() > 1 || pb.fields.len() > 1) {
+                    anyhow::bail!(
+                        "`model(..., parts = ...)`: the parts `{a}` and `{b}` share a field, and \
+                         one of them is several: parts that share a field are each that field"
                     );
                 }
             }
@@ -444,7 +655,7 @@ impl Declared {
             let declared: BTreeSet<&str> = self
                 .parts
                 .iter()
-                .filter(|(_, place)| place.field == field)
+                .filter(|(_, place)| place.is(field))
                 .map(|(part, _)| part.as_str())
                 .collect();
             if stated != declared {
@@ -457,7 +668,7 @@ impl Declared {
             if let Some((part, _)) = self
                 .parts
                 .iter()
-                .find(|(_, place)| place.field == field && !place.without.is_empty())
+                .find(|(_, place)| place.is(field) && !place.without.is_empty())
             {
                 anyhow::bail!(
                     "`model(...)`: the part `{part}` is `{field}` without some of it, and \
@@ -568,7 +779,6 @@ impl Program {
         // deployment states not known yet: a trace reads it again with them.
         let (modules, order, model) = evaluate(source, &key, &Knobs::default())?;
         let (tokenizers, read) = stated_of(&key, &model, None)?;
-        let fields = state_fields_of(&model);
         let mut parts = PartReads::new();
         let declared = declared_parts(&model);
         let state = model
@@ -578,17 +788,18 @@ impl Program {
             .state
             .to_value();
         for (part, place) in &declared.parts {
-            let field = &place.field;
-            if !fields.contains(field) {
-                anyhow::bail!(
-                    "`{key}`: the part `{part}` is the field `{field}`, which the model's state \
-                     has not; a part is the field of the state its weights hang under"
-                );
+            for field in &place.fields {
+                if below(state, &steps(field)).is_none() {
+                    anyhow::bail!(
+                        "`{key}`: the part `{part}` is the field `{field}`, which the model's \
+                         state has not; a part is the field of the state its weights hang under"
+                    );
+                }
             }
+            // `without` is stated of a `part(field, ...)`: one field.
+            let field = &place.fields[0];
             for path in &place.without {
-                let at: Vec<&str> = std::iter::once(field.as_str())
-                    .chain(path.split('.'))
-                    .collect();
+                let at: Vec<&str> = steps(field).into_iter().chain(path.split('.')).collect();
                 if below(state, &at).is_none() {
                     anyhow::bail!(
                         "`{key}`: the part `{part}` is `{field}` without `{path}`, which is no \
@@ -599,10 +810,23 @@ impl Program {
             let names = read.get(part).cloned().unwrap_or_default();
             parts.insert(part.clone(), names);
         }
+        let mut unless = BTreeSet::new();
+        unless_parts(state, &mut unless);
+        if let Some(stray) = unless.iter().find(|p| !declared.parts.contains_key(*p)) {
+            anyhow::bail!(
+                "`{key}`: an `unless_part` names the part `{stray}`, which the model declares \
+                 not; its `parts` name each part a value is held without"
+            );
+        }
         let weightless = declared
             .parts
             .iter()
-            .filter(|(_, place)| below(state, &[place.field.as_str()]).is_some_and(weightless))
+            .filter(|(_, place)| {
+                place
+                    .fields
+                    .iter()
+                    .all(|f| below(state, &steps(f)).is_some_and(weightless))
+            })
             .map(|(part, _)| part.clone())
             .collect();
         let mut declared_leaves = Vec::new();
@@ -733,6 +957,7 @@ impl Program {
             let heap = module.heap();
             let model = heap.access_owned_frozen_value(&model);
             let (state, forward) = parts_of(model);
+            let state = unless_decided(state, Some(&served), heap);
             let state = without(picked(state, &served, heap)?, &dead, heap)?;
             let root = heap.alloc(crate::star::module::Module {
                 state,
@@ -821,6 +1046,7 @@ impl Program {
             let heap = module.heap();
             let model = heap.access_owned_frozen_value(&model);
             let (state, forward) = parts_of(model);
+            let state = unless_decided(state, Some(&served), heap);
             let state = picked(state, &served, heap)
                 .and_then(|state| without(state, &dead, heap))
                 .map_err(|e| illegible(format!("{e:#}")))?;
@@ -854,6 +1080,7 @@ impl Program {
                 for t in &stated {
                     formats::Read::Push(t.clone()).onto(&mut built)?;
                 }
+                formats::yields_kept(&reads).map_err(&illegible)?;
                 for read in reads {
                     read.onto(&mut built)?;
                 }
@@ -864,6 +1091,7 @@ impl Program {
                 None => illegible(format!("{e}")),
             };
             formats::READS.with(|r| r.borrow_mut().clear());
+            formats::YIELDED.with(|y| y.borrow_mut().clear());
             formats::missed();
             let b = heap.alloc(formats::ReadsHandle);
             let listed = eval
@@ -903,6 +1131,7 @@ impl Program {
                         },
                         move || {
                             formats::READS.with(|r| r.borrow_mut().clear());
+                            formats::YIELDED.with(|y| y.borrow_mut().clear());
                             formats::missed();
                             let b = heap.alloc(formats::ReadsHandle);
                             eval.borrow_mut()
@@ -989,9 +1218,16 @@ impl Program {
             );
         }
         let mut held = BTreeMap::new();
-        for (name, (w, names)) in leaves {
+        for (name, (w, names, yields)) in leaves {
             // A weight stating its dtype holds it, whatever is stored.
             if !self.unstated.contains(&name) {
+                continue;
+            }
+            // A read laying its planes out anew holds the dtype it yields.
+            if let Some(dtype) = yields {
+                if names.iter().any(|n| src.get(n).is_some()) {
+                    held.insert(name, crate::Precision::of(dtype));
+                }
                 continue;
             }
             let mut first: Option<(String, Dtype)> = None;
@@ -1046,10 +1282,11 @@ impl Program {
             if missing.is_empty() {
                 // Two parts of one `by_part` field each held: the reads name
                 // one, by what the checkpoint holds.
-                let field = &self.declared.parts[part].field;
+                let place = &self.declared.parts[part];
+                let field = &place.fields[0];
                 let other = live
                     .iter()
-                    .find(|p| p.as_str() != part && self.declared.parts[*p].field == *field);
+                    .find(|p| p.as_str() != part && self.declared.parts[*p].is(field));
                 if let (true, Some(other)) = (self.by_part.contains(field), other) {
                     anyhow::bail!(
                         "`{}`: the checkpoint holds both `{other}` and `{part}`, parts of the \
@@ -1229,20 +1466,36 @@ impl Program {
     fn dead(&self, knobs: &Knobs) -> anyhow::Result<Vec<Vec<String>>> {
         let served = self.served(knobs)?;
         let mut paths = Vec::new();
-        let fields: BTreeSet<&String> = self.declared.parts.values().map(|p| &p.field).collect();
+        let fields: BTreeSet<&String> = self
+            .declared
+            .parts
+            .values()
+            .flat_map(|p| &p.fields)
+            .collect();
         for field in fields {
             let owner = self
                 .declared
                 .parts
                 .iter()
-                .find(|(part, place)| place.field == *field && served.contains(*part));
+                .find(|(part, place)| place.is(field) && served.contains(*part));
+            // A field within one a served part is, or holding one, is that
+            // part's to keep: the parts of one `exclusive` group may overlap.
+            let kept = || {
+                self.declared.parts.iter().any(|(part, place)| {
+                    served.contains(part)
+                        && place.fields.iter().any(|f| within(f, field) || within(field, f))
+                })
+            };
+            let path = || steps(field).into_iter().map(str::to_string);
             match owner {
-                None => paths.push(vec![field.clone()]),
-                Some((_, place)) => paths.extend(place.without.iter().map(|path| {
-                    std::iter::once(field.clone())
-                        .chain(path.split('.').map(str::to_string))
-                        .collect()
-                })),
+                None if kept() => {}
+                None => paths.push(path().collect()),
+                Some((_, place)) => paths.extend(
+                    place
+                        .without
+                        .iter()
+                        .map(|below| path().chain(below.split('.').map(str::to_string)).collect()),
+                ),
             }
         }
         Ok(paths)
@@ -1472,6 +1725,7 @@ fn stated_of(
         let heap = module.heap();
         let model = heap.access_owned_frozen_value(model);
         let (state, forward) = parts_of(model);
+        let state = unless_decided(state, None, heap);
         let checkpoints = checkpoints_of(model);
         let root = heap.alloc(crate::star::module::Module {
             state,
@@ -1602,23 +1856,14 @@ fn declared_media(model: &OwnedFrozenValue) -> BTreeMap<String, Media> {
         .collect()
 }
 
-/// The names of the fields of `model`'s state, when it is a struct.
-fn state_fields_of(model: &OwnedFrozenValue) -> Vec<String> {
-    let frozen = model
-        .value()
-        .downcast_ref::<FrozenModel>()
-        .expect("a program's `MODEL` is a model");
-    starlark::values::structs::FrozenStructRef::from_value(frozen.state)
-        .map(|s| s.iter().map(|(k, _)| k.as_str().to_string()).collect())
-        .unwrap_or_default()
-}
-
 /// The value below `value` at `path`: a field of a struct, or of a
-/// module's state, at each step.
+/// module's state, at each step; through an `unless_part`, the value it
+/// holds where its part is cut.
 fn below<'v>(value: Value<'v>, path: &[&str]) -> Option<Value<'v>> {
     let Some((first, rest)) = path.split_first() else {
         return Some(value);
     };
+    let value = unless_part_of(value).map_or(value, |(_, v)| v);
     let value = crate::star::module::Module::from_value(value).map_or(value, |m| m.state);
     let s = starlark::values::structs::StructRef::from_value(value)?;
     let (_, child) = s.iter().find(|(k, _)| k.as_str() == *first)?;
@@ -1637,6 +1882,9 @@ fn weightless(value: Value<'_>) -> bool {
     if let Some(members) = by_part_members(value) {
         return members.into_iter().all(|(_, v)| weightless(v));
     }
+    if let Some((_, v)) = unless_part_of(value) {
+        return weightless(v);
+    }
     if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
         return s.iter().all(|(_, v)| weightless(v));
     }
@@ -1646,7 +1894,8 @@ fn weightless(value: Value<'_>) -> bool {
     false
 }
 
-/// Each leaf weight declared below `value` (at `path`), by its path.
+/// Each leaf weight declared below `value` (at `path`), by the name its
+/// weight is materialized at.
 fn leaves<'v>(
     value: Value<'v>,
     path: &str,
@@ -1660,12 +1909,32 @@ fn leaves<'v>(
         }
     };
     if let Some(leaf) = value.downcast_ref::<crate::star::module::DeferredLeaf>() {
-        out.push((path.to_string(), leaf));
+        // A biased leaf's weight is its `.w`, as it is materialized.
+        let name = if leaf.bias.is_some() {
+            at("w")
+        } else {
+            path.to_string()
+        };
+        out.push((name, leaf));
     } else if let Some(m) = crate::star::module::Module::from_value(value) {
-        leaves(m.state, path, out);
+        // A wrapper's primary field (a LoRA's `base`) is named as the
+        // wrapper is, as it is materialized.
+        match (
+            m.primary.unpack_str(),
+            starlark::values::structs::StructRef::from_value(m.state),
+        ) {
+            (Some(primary), Some(s)) => s.iter().for_each(|(k, v)| {
+                let k = k.as_str();
+                let field = if k == primary { path.to_string() } else { at(k) };
+                leaves(v, &field, out);
+            }),
+            _ => leaves(m.state, path, out),
+        }
     } else if let Some(members) = by_part_members(value) {
         // Each part's value under the one name.
         members.into_iter().for_each(|(_, v)| leaves(v, path, out));
+    } else if let Some((_, v)) = unless_part_of(value) {
+        leaves(v, path, out);
     } else if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
         s.iter().for_each(|(k, v)| leaves(v, &at(k.as_str()), out));
     } else if let Some(l) = ListRef::from_value(value) {
@@ -1889,11 +2158,16 @@ fn checkpoints_of(model: Value<'_>) -> Value<'_> {
 /// Whether `new` (a program's trace) serves every lane `old` (the older
 /// deployment's) does: for each pick of a value for every switch they
 /// declare, the two pinned to it hash alike ([`poem_ir::lane::lane_hash`]).
-/// The number of lanes compared, or the first lane that differs and how.
+/// A switch whose arms one step reads together (a decoder's cross-attention
+/// reading the memory stream beside its own tokens) is no lane's: pinned to
+/// one value it would cut what the other arm feeds, so it is left unpinned,
+/// and the two must leave the same switches so. The number of lanes
+/// compared, or the first lane that differs and how.
 ///
 /// # Errors
 ///
-/// The two declare other switches, or a lane differs.
+/// The two declare other switches, read other switches' arms together, or
+/// a lane differs.
 pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
     use poem_ir::lane::{lane_hash, pinned};
     let switches = |t: &Recorded| -> Vec<(String, Vec<String>)> {
@@ -1913,8 +2187,31 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
             switches(new)
         ));
     }
+    // The switches each reads arms of together: those a pin to one of their
+    // values alone leaves a kept node reading a value it cuts.
+    let joint = |t: &Recorded| -> Vec<&str> {
+        declared
+            .iter()
+            .filter(|(name, values)| {
+                values
+                    .iter()
+                    .any(|v| pinned(t, &[(name.as_str(), v.as_str())]).is_err())
+            })
+            .map(|(name, _)| name.as_str())
+            .collect()
+    };
+    let together = joint(old);
+    if together != joint(new) {
+        return Err(format!(
+            "the older deployment reads the arms of {together:?} together, the program of {:?}",
+            joint(new)
+        ));
+    }
     let mut picks: Vec<Vec<(&str, &str)>> = vec![Vec::new()];
-    for (name, values) in &declared {
+    for (name, values) in declared
+        .iter()
+        .filter(|(n, _)| !together.contains(&n.as_str()))
+    {
         picks = picks
             .into_iter()
             .flat_map(|pick| {

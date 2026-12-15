@@ -61,18 +61,22 @@ pub fn knobs(d: &Deployment) -> Result<Knobs, String> {
 
 /// `knobs` stating each weight's activations' quantization by its group, as
 /// a program is given it, where the older deployment stated it weight by
-/// weight: every weight of a group alike, and none outside a group.
+/// weight: every weight of a group quantizing its activations alike, none
+/// outside a group, and a member reading them as they are only where its
+/// dtype forms no acted pair with its group's quantization (a bf16
+/// projection, or NVFP4 under e4m3 activations, beside FP8 ones).
 pub fn acts_by_group(knobs: &mut Knobs, groups: &BTreeMap<String, String>) -> Result<(), String> {
-    let mut by_group: BTreeMap<String, (String, Option<poem_ir::ActQuant>)> = BTreeMap::new();
+    let mut by_group: BTreeMap<String, (String, poem_ir::ActQuant)> = BTreeMap::new();
+    let mut plain: Vec<(String, poem::Dtype)> = Vec::new();
     for (name, precision) in &mut knobs.precisions {
-        let act = precision.act.take();
-        let Some(group) = groups.get(name) else {
-            if let Some(act) = act {
-                return Err(format!(
-                    "`{name}` quantizes its activations ({act:?}), and is in no group"
-                ));
-            }
+        let Some(act) = precision.act.take() else {
+            plain.push((name.clone(), precision.dtype));
             continue;
+        };
+        let Some(group) = groups.get(name) else {
+            return Err(format!(
+                "`{name}` quantizes its activations ({act:?}), and is in no group"
+            ));
         };
         match by_group.get(group) {
             Some((first, was)) if *was != act => {
@@ -87,9 +91,25 @@ pub fn acts_by_group(knobs: &mut Knobs, groups: &BTreeMap<String, String>) -> Re
             }
         }
     }
+    for (name, dtype) in plain {
+        let Some((first, act)) = groups.get(&name).and_then(|g| by_group.get(g)) else {
+            continue;
+        };
+        let paired = poem::Precision {
+            dtype,
+            act: Some(*act),
+        };
+        if poem::Precision::ACTED.contains(&paired) {
+            return Err(format!(
+                "the group `{}` quantizes `{first}`'s activations as {act:?} and reads \
+                 `{name}`'s ({dtype:?}) as they are",
+                groups[&name]
+            ));
+        }
+    }
     knobs.act = by_group
         .into_iter()
-        .filter_map(|(group, (_, act))| act.map(|act| (group, act)))
+        .map(|(group, (_, act))| (group, act))
         .collect();
     Ok(())
 }
@@ -272,6 +292,9 @@ fn gated(
     // a scale) fails here.
     let held = checkpoint::file::zt::describe(src)
         .map_err(|e| format!("the checkpoint is not described: {e}"))?;
+    // Its stated tables (a route's one-hots) mounted as a load mounts them.
+    let (held, is) = checkpoint::plan::constant::mounted(&held, &is)
+        .map_err(|e| format!("`{entry}` does not mount its constants: {e}"))?;
     checkpoint::plan::build::build(&held, &is, checkpoint::plan::StorageTarget::default())
         .map_err(|e| format!("`{entry}` does not plan its load of the checkpoint: {e:#}"))?;
     Ok(Alike {

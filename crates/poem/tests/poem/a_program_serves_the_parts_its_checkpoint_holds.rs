@@ -218,4 +218,35 @@ fn a_part_s_media_goes_where_the_part_is_cut() {
     let stray = with_media.replace("media = {\"vision\"", "media = {\"audio\"");
     let why = format!("{:#}", program(&stray).unwrap_err());
     assert!(why.contains("\"audio\" is no part `parts` names"), "{why}");
+
+    // A still stretched to one fixed frame, whatever its size.
+    let fixed = with_media.replace(
+        "resize.smart(factor = 32, min_pixels = 65536, max_pixels = 16777216)",
+        "resize.fixed(height = 1024, width = 1024)",
+    );
+    let p = program(&fixed).unwrap_or_else(|e| panic!("{e:#}"));
+    let served = p.media(&serving(&["vision"]));
+    let Some(poem::star::Media::Image(i)) = served.get("vision") else {
+        panic!("{served:?}");
+    };
+    assert_eq!(i.resize.frame(500, 333).unwrap(), (1024, 1024));
+    assert!(i.resize.frame(0, 333).is_err());
+    let empty = with_media.replace(
+        "resize.smart(factor = 32, min_pixels = 65536, max_pixels = 16777216)",
+        "resize.fixed(height = 0, width = 1024)",
+    );
+    let why = format!("{:#}", program(&empty).unwrap_err());
+    assert!(why.contains("`resize.fixed`"), "{why}");
+
+    // A still fit within its longest side, each side a multiple of a step.
+    let fit = with_media.replace(
+        "resize.smart(factor = 32, min_pixels = 65536, max_pixels = 16777216)",
+        "resize.fit(longest = 1024, step = 16)",
+    );
+    let p = program(&fit).unwrap_or_else(|e| panic!("{e:#}"));
+    let served = p.media(&serving(&["vision"]));
+    let Some(poem::star::Media::Image(i)) = served.get("vision") else {
+        panic!("{served:?}");
+    };
+    assert_eq!(i.resize.frame(300, 2000).unwrap(), (160, 1024));
 }

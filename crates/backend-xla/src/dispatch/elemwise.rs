@@ -266,6 +266,11 @@ impl Run<'_> {
                     poem_ir::UnaryOp::Tanh => f.tanh(xf),
                     poem_ir::UnaryOp::Erf => f.erf(xf)?,
                     poem_ir::UnaryOp::Floor => f.floor(xf),
+                    // No StableHLO lowering computes an arctangent yet:
+                    // refused by name.
+                    poem_ir::UnaryOp::Atan => {
+                        return Err(crate::lower::stablehlo::Error::Unsupported { op: op.name() });
+                    }
                     poem_ir::UnaryOp::Neg => f.neg(xf),
                     poem_ir::UnaryOp::Abs => f.abs(xf),
                     poem_ir::UnaryOp::Sign => f.sign(xf),

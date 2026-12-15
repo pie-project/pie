@@ -484,24 +484,139 @@ fn tensor<R>(
 /// (`true`) a bank's experts share.
 pub(crate) type PartReads = std::collections::BTreeMap<String, Vec<(String, bool)>>;
 
-/// The tensors each weight reads, by the weight's name: the weight, and the
-/// names, in the order read.
-pub(crate) type LeafReads = std::collections::BTreeMap<String, (Weight, Vec<String>)>;
+/// The tensors each weight reads, by the weight's name: the weight, the
+/// names, in the order read, and the dtype its reader states its read
+/// yields, where it states one.
+pub(crate) type LeafReads =
+    std::collections::BTreeMap<String, (Weight, Vec<String>, Option<crate::Dtype>)>;
 
 /// Notes, where the weights' reads are surveyed, that `w` reads `names`.
 pub(crate) fn note_leaf(w: &Weight, names: impl IntoIterator<Item = String>) {
+    note_leaf_yielding(w, names, None);
+}
+
+/// [`note_leaf`], the read stating the dtype it yields, `yields`, where it
+/// lays the stored planes out anew (factors gathered a row each).
+pub(crate) fn note_leaf_yielding(
+    w: &Weight,
+    names: impl IntoIterator<Item = String>,
+    yields: Option<crate::Dtype>,
+) {
     LEAVES.with(|l| {
         if let Some(leaves) = l.borrow_mut().as_mut() {
-            let (_, read) = leaves
+            let (_, read, stated) = leaves
                 .entry(w.name.clone())
-                .or_insert_with(|| (w.clone(), Vec::new()));
+                .or_insert_with(|| (w.clone(), Vec::new(), None));
             for name in names {
                 if !read.contains(&name) {
                     read.push(name);
                 }
             }
+            if yields.is_some() {
+                *stated = yields;
+            }
         }
     });
+}
+
+/// Whether the tensors `pushed` a read lands are `w`'s planes at its dtype:
+/// its codes at their encoding, and, for FP8 codes, their f32 factors at
+/// the extents its scaling counts. None where no plane layout of `w`'s dtype
+/// is checked.
+fn holds_planes(w: &Weight, pushed: &[&TensorContract]) -> Option<bool> {
+    use crate::Dtype;
+    let codes = pushed.iter().find(|t| t.name == w.name)?;
+    let scales = pushed
+        .iter()
+        .find(|t| t.name == crate::scales_name(&w.name));
+    Some(match w.dtype {
+        d if crate::compute_dtype(d) == Some(d) => {
+            codes.encoding == crate::import::encoding(d) && scales.is_none()
+        }
+        Dtype::E4m3tile128 | Dtype::E4m3g128 => {
+            let pairing = crate::import::scaling(w);
+            let counted = crate::import::divided(
+                &crate::import::extents(w),
+                pairing.channel_axis,
+                pairing.group_size,
+                &w.name,
+            );
+            codes.encoding == Encoding::Raw(checkpoint::types::DType::E4m3)
+                && scales.is_some_and(|s| {
+                    s.encoding == Encoding::Raw(checkpoint::types::DType::F32)
+                        && s.shape.as_deref() == Some(&counted[..])
+                })
+        }
+        Dtype::Mxfp4
+        | Dtype::U4g64
+        | Dtype::U8g64
+        | Dtype::U4g32
+        | Dtype::U2g32
+        | Dtype::U2g64
+        | Dtype::U2g128 => codes.encoding == crate::import::encoding(w.dtype),
+        _ => return None,
+    })
+}
+
+/// Whether the reads `reads` land, for each weight a reader stated its read
+/// yields the dtype of (`b.reads_leaf(w, names, yields = ...)`), the planes
+/// that dtype holds: a statement the read does not keep is refused, both
+/// dtypes named.
+pub(crate) fn yields_kept(reads: &[Read]) -> Result<(), String> {
+    let stated = YIELDED.with(|y| std::mem::take(&mut *y.borrow_mut()));
+    let pushed: Vec<&TensorContract> = reads
+        .iter()
+        .flat_map(|r| match r {
+            Read::Push(t) => std::slice::from_ref(t),
+            Read::Extend(ts) => ts.as_slice(),
+            _ => &[],
+        })
+        .collect();
+    for w in stated {
+        match holds_planes(&w, &pushed) {
+            Some(true) => {}
+            None if !pushed.iter().any(|t| t.name == w.name) => {
+                return Err(format!(
+                    "`{}`: its reader states its read yields {:?}, and the read pushes no `{}`",
+                    w.name, w.dtype, w.name
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "`{}`: its reader states its read yields {:?}, whose planes no read is \
+                     checked against",
+                    w.name, w.dtype
+                ));
+            }
+            Some(false) => {
+                use crate::Dtype;
+                let held = [
+                    Dtype::Bf16,
+                    Dtype::F32,
+                    Dtype::E4m3g128,
+                    Dtype::E4m3tile128,
+                    Dtype::Mxfp4,
+                    Dtype::U4g64,
+                ]
+                .into_iter()
+                .filter(|d| *d != w.dtype)
+                .find(|d| {
+                    let mut at = w.clone();
+                    at.dtype = *d;
+                    holds_planes(&at, &pushed) == Some(true)
+                });
+                return Err(format!(
+                    "`{}`: its reader states its read yields {:?}, and the read lands {}",
+                    w.name,
+                    w.dtype,
+                    held.map_or("planes of no dtype it is checked against".to_string(), |d| {
+                        format!("{d:?}")
+                    }),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Read {
@@ -536,6 +651,9 @@ thread_local! {
     pub(crate) static SOURCE: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
     /// The tensor a format asked for and the checkpoint does not hold.
     static MISSED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The weights whose readers stated, while a checkpoint is read, the
+    /// dtype their read yields, each at it: checked against what it lands.
+    pub(crate) static YIELDED: RefCell<Vec<Weight>> = const { RefCell::new(Vec::new()) };
     /// The weights the compiler joins for the deployment being read.
     pub(crate) static JOINS: RefCell<Vec<crate::Join>> = const { RefCell::new(Vec::new()) };
     /// The weights the compiler lays out tiled for the deployment being read.
@@ -712,20 +830,43 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     /// Note that the weight `w` reads the checkpoint's tensors `names` (a
     /// name, or lists of them): read only while the reads are probed, where
     /// the dtypes the checkpoint stores its weights at are surveyed.
+    ///
+    /// A read laying the stored planes out anew (block factors gathered a
+    /// row each) states the dtype it yields, `yields`: served as stored, `w`
+    /// is held at it, not at what its stored tensors spell. Stated while a
+    /// checkpoint is read too, where `w` is held at `yields`, the planes the
+    /// read lands are checked to be that dtype's.
     fn reads_leaf<'v>(
         #[starlark(this)] _this: &ReadsHandle,
         #[starlark(require = pos)] w: Value<'v>,
         #[starlark(require = pos)] names: Value<'v>,
+        #[starlark(require = named, default = NoneOr::None)] yields: NoneOr<Value<'v>>,
     ) -> anyhow::Result<NoneType> {
-        if PROBING.with(|p| p.borrow().is_none()) {
+        let yields = match yields.into_option() {
+            Some(v) => Some(
+                v.downcast_ref::<DtypeValue>()
+                    .map(|d| d.0)
+                    .ok_or_else(|| anyhow::anyhow!("`yields` is a dtype, not {}", v.get_type()))?,
+            ),
+            None => None,
+        };
+        let probing = PROBING.with(|p| p.borrow().is_some());
+        if !probing && yields.is_none() {
             anyhow::bail!("`reads_leaf` notes a weight's tensors while the reads are probed");
         }
         if w.is_none() {
             return Ok(NoneType);
         }
+        let w = weight(w)?;
+        if !probing {
+            if yields == Some(w.dtype) {
+                YIELDED.with(|y| y.borrow_mut().push(w));
+            }
+            return Ok(NoneType);
+        }
         let mut read = Vec::new();
         flat_names(names, &mut read)?;
-        note_leaf(&weight(w)?, read);
+        note_leaf_yielding(&w, read, yields);
         Ok(NoneType)
     }
 

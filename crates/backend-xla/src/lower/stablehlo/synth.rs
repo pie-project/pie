@@ -164,6 +164,9 @@ pub fn emit_region(
                     Unary::Abs => f.abs(x),
                     Unary::Sign => f.sign(x),
                     Unary::Not => f.not(x),
+                    // No StableHLO lowering computes an arctangent yet:
+                    // refused by name.
+                    Unary::Atan => return Err(refuse(OP, "no StableHLO lowering computes atan")),
                 }
             }
             Op::Binary(b, a, c) => {

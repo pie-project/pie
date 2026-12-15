@@ -35,6 +35,15 @@ impl<'v> StarlarkValue<'v> for DtypeValue {
             .downcast_ref::<DtypeValue>()
             .is_some_and(|other| other.0 == self.0))
     }
+
+    /// Hashed, so a dict may key on dtypes (`state(by_kv = ...)`).
+    fn write_hash(
+        &self,
+        hasher: &mut starlark::collections::StarlarkHasher,
+    ) -> starlark::Result<()> {
+        std::hash::Hash::hash(&self.0, hasher);
+        Ok(())
+    }
 }
 
 /// The name a dtype is spelled by.

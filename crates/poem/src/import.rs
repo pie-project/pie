@@ -3297,8 +3297,10 @@ fn agreed(src: &ztensor::Source, name: &str, expr: &Expr) -> Result<Encoding, Er
 /// by its leg `name`: an artifact's encoding; MLX's affine codes at their
 /// width and grouping; e4m3 codes by the scales beside them (block factors
 /// or ModelOpt's one scale, 128-square tiles; one a row, per-channel; e8m0
-/// exponents, MXFP8); ModelOpt's NVFP4 pairs beside their tensor scale; and
-/// a plain tensor at its own dtype.
+/// exponents, MXFP8); ModelOpt's NVFP4 pairs beside their tensor scale;
+/// MXFP4 codes beside their e8m0 exponents (mlx_lm's words, Transformers'
+/// `_blocks` bytes, a release's `.weight` pairs); and a plain tensor at its
+/// own dtype.
 pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Result<Dtype, Error> {
     let illegible = |detail: String| Error::Illegible {
         name: w.name.clone(),
@@ -3318,13 +3320,57 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
     let has = |n: &str| src.get(n).is_some();
     let beside = |leaf: &str| stem.map(|s| format!("{s}.{leaf}"));
     match raw {
+        // mlx_lm's MXFP4: u32 words beside u8 e8m0 `.scales` and no
+        // `.biases`, which affine codes would hold.
+        DType::U32
+            if stem.is_some_and(|s| {
+                !has(&format!("{s}.biases"))
+                    && matches!(
+                        stored_encoding(src, &crate::scales_name(s)),
+                        Ok(Encoding::Raw(DType::U8))
+                    )
+            }) =>
+        {
+            Ok(Dtype::Mxfp4)
+        }
+        // Transformers' MXFP4: `{stem}_blocks` bytes beside u8 e8m0
+        // `{stem}_scales`.
+        DType::U8
+            if name.strip_suffix("_blocks").is_some_and(|s| {
+                matches!(
+                    stored_encoding(src, &format!("{s}_scales")),
+                    Ok(Encoding::Raw(DType::U8))
+                )
+            }) =>
+        {
+            Ok(Dtype::Mxfp4)
+        }
+        // MXFP4 as a release stores it a leg at a time (MiMo-V2): e2m1 pairs
+        // beside u8 e8m0 `.weight_scale` exponents, where NVFP4's are e4m3
+        // beside a `.weight_scale_2`.
+        DType::U8
+            if beside("weight_scale").is_some_and(|n| {
+                matches!(stored_encoding(src, &n), Ok(Encoding::Raw(DType::U8)))
+            }) && beside("weight_scale_2").is_none_or(|n| !has(&n)) =>
+        {
+            Ok(Dtype::Mxfp4)
+        }
         DType::U32 if stored_mlx_codes(src, name)? => {
             let columns = w.shape.last().copied().unwrap_or(0);
             let columns = i64::try_from(columns).expect("an extent inside i64");
             mlx_stored(src, w, name, columns)
         }
         DType::E4m3 => {
-            if has(&format!("{name}_scale_inv")) {
+            let inv = format!("{name}_scale_inv");
+            if has(&inv) {
+                // MXFP8 releases (MiniMax-M3's) name their e8m0 exponents
+                // `_scale_inv` too; block FP8's factors are f32 or bf16.
+                if matches!(
+                    stored_encoding(src, &inv)?,
+                    Encoding::Raw(DType::U8 | DType::E8m0)
+                ) {
+                    return Ok(Dtype::Mxfp8);
+                }
                 return Ok(Dtype::E4m3tile128);
             }
             let scale = beside("weight_scale").filter(|n| has(n));
@@ -3354,6 +3400,15 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
             )))
         }
         DType::U8 if beside("weight_scale_2").is_some_and(|n| has(&n)) => Ok(Dtype::Nvfp4),
+        // compressed-tensors' NVFP4: e2m1 pairs (`.weight_packed`) beside a
+        // `.weight_global_scale`.
+        DType::U8
+            if name
+                .strip_suffix(".weight_packed")
+                .is_some_and(|stem| has(&format!("{stem}.weight_global_scale"))) =>
+        {
+            Ok(Dtype::Nvfp4)
+        }
         other => Ok(other),
     }
 }
@@ -3847,6 +3902,50 @@ mod tests {
         a_gather_over_k_quants_computes_over_their_decoded_values();
         an_expert_rank_loads_its_slots_of_a_bank();
         a_tensor_rank_loads_its_block_of_a_bank_cut_by_its_experts();
+        mxfp4_codes_are_told_as_mxfp4_however_they_are_spelled();
+    }
+
+    /// MXFP4 codes beside u8 e8m0 exponents are told as MXFP4 in each
+    /// spelling a checkpoint stores them in (mlx_lm's u32 words beside
+    /// `.scales`, Transformers' `_blocks` beside `_scales`, a release's
+    /// `.weight` bytes beside `.weight_scale`), where affine words beside
+    /// bf16 `.scales` and `.biases` keep their width and grouping and NVFP4
+    /// pairs beside e4m3 scales and a tensor scale stay NVFP4.
+    fn mxfp4_codes_are_told_as_mxfp4_however_they_are_spelled() {
+        const R: u64 = 8;
+        const C: u64 = 64;
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let path = dir.path().join("model.zt");
+        let mut planes: Vec<(&str, Vec<u64>, ztensor::Leaf, u64)> = Vec::new();
+        let mut add = |name, shape, leaf, width| planes.push((name, shape, leaf, width));
+        add("mlx.weight", vec![R, C / 8], ztensor::Leaf::U32, 4);
+        add("mlx.scales", vec![R, C / 32], ztensor::Leaf::U8, 1);
+        add("affine.weight", vec![R, C / 8], ztensor::Leaf::U32, 4);
+        add("affine.scales", vec![R, C / 64], ztensor::Leaf::BF16, 2);
+        add("affine.biases", vec![R, C / 64], ztensor::Leaf::BF16, 2);
+        add("hf_blocks", vec![R, C / 32, 16], ztensor::Leaf::U8, 1);
+        add("hf_scales", vec![R, C / 32], ztensor::Leaf::U8, 1);
+        add("leg.weight", vec![R, C / 2], ztensor::Leaf::U8, 1);
+        add("leg.weight_scale", vec![R, C / 32], ztensor::Leaf::U8, 1);
+        add("nv.weight", vec![R, C / 2], ztensor::Leaf::U8, 1);
+        add("nv.weight_scale", vec![R, C / 16], ztensor::Leaf::E4M3, 1);
+        add("nv.weight_scale_2", vec![], ztensor::Leaf::F32, 4);
+        // A container is written in its names' order.
+        planes.sort_by(|a, b| a.0.cmp(b.0));
+        let mut writer = ztensor::Writer::create(&path).expect("the container opens");
+        for (name, shape, leaf, width) in planes {
+            let bytes = vec![0u8; (shape.iter().product::<u64>() * width) as usize];
+            writer.add(name, shape, leaf, &bytes).expect("a plane lands");
+        }
+        writer.finish().expect("the container closes");
+        let src = ztensor::Source::open(&path).expect("it reads back");
+        let w = Weight::sym("w", [R, C], Dtype::Bf16);
+        let told = |name: &str| stored_dtype(&src, &w, name).expect("a dtype is told");
+        assert_eq!(told("mlx.weight"), Dtype::Mxfp4);
+        assert_eq!(told("hf_blocks"), Dtype::Mxfp4);
+        assert_eq!(told("leg.weight"), Dtype::Mxfp4);
+        assert_eq!(told("affine.weight"), Dtype::U4g64);
+        assert_eq!(told("nv.weight"), Dtype::Nvfp4);
     }
 
     /// A bank of four experts cut along its experts over two tensor ranks:

@@ -1294,6 +1294,15 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "elemwise",
+        name: "atan",
+        params: &["x"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            result(heap, dsl("elemwise.atan", || ops::elemwise::atan(&x))?)
+        },
+    },
+    Op {
+        module: "elemwise",
         name: "rsqrt",
         params: &["x"],
         call: |a, heap| {

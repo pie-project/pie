@@ -335,6 +335,7 @@ fn unary_op_name(op: UnaryOp) -> &'static str {
         UnaryOp::Silu => "Silu",
         UnaryOp::Gelu { tanh: true } => "GeluTanh",
         UnaryOp::Gelu { tanh: false } => "GeluErf",
+        UnaryOp::Atan => "Atan",
     }
 }
 
@@ -612,6 +613,8 @@ fn supports_xla_floor(op: &LeafOp) -> bool {
         )
     };
     match op {
+        // The arctangent is served by CUDA, ROCm and the CPU alone.
+        LeafOp::Unary { op: "Atan", .. } => false,
         LeafOp::Unary { dst_dt, .. } | LeafOp::Fill { dst_dt } => fdt(*dst_dt),
         LeafOp::Binary { z_dt, bcast, .. } => {
             idt(*z_dt) && !matches!(bcast, BroadcastKind::Weight1DRepeat | BroadcastKind::Other)
@@ -640,6 +643,8 @@ fn supports_xla_floor(op: &LeafOp) -> bool {
 fn supports_metal_floor(op: &LeafOp) -> bool {
     let fdt = |dt: Dt| matches!(dt.0, Dtype::Bf16 | Dtype::F32 | Dtype::F16);
     match op {
+        // The arctangent is served by CUDA, ROCm and the CPU alone.
+        LeafOp::Unary { op: "Atan", .. } => false,
         LeafOp::Unary { src_dt, dst_dt, .. } => src_dt == dst_dt && fdt(*src_dt),
         LeafOp::Binary {
             x_dt, y_dt, z_dt, ..
@@ -720,6 +725,8 @@ fn supports_metal_floor(op: &LeafOp) -> bool {
 fn supports_gpu_current_floor(op: &LeafOp) -> bool {
     let gdt = |dt: Dt| matches!(dt.0, Dtype::Bf16 | Dtype::F32);
     match op {
+        // The arctangent is served by CUDA, ROCm and the CPU alone.
+        LeafOp::Unary { op: "Atan", .. } => false,
         LeafOp::Unary { src_dt, dst_dt, .. } => src_dt == dst_dt && gdt(*src_dt),
         LeafOp::Binary {
             x_dt, y_dt, z_dt, ..
