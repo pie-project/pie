@@ -37,6 +37,7 @@ fn container_every_case() {
     reject_size_mismatch();
     reject_unknown_leaf();
     attributes_are_given_one_way_or_the_other();
+    a_plane_states_the_format_and_role_it_holds();
     an_object_takes_one_payload();
     only_an_external_blob_takes_a_digest();
 }
@@ -470,4 +471,60 @@ fn only_an_external_blob_takes_a_digest() {
         "got: {err}"
     );
     w.abandon();
+}
+
+fn a_plane_states_the_format_and_role_it_holds() {
+    use ztensor::format::plane_of::{PlaneOf, Role, KEY};
+    let path = tmp("plane-of.zt");
+    let codes = PlaneOf {
+        format: "fp8b128".into(),
+        role: Role::Codes,
+    };
+    let scales = PlaneOf {
+        format: "u4g64tiled".into(),
+        role: Role::Scales,
+    };
+    let mut w = Writer::create(&path).unwrap();
+    w.object("a", |o| {
+        o.shape([4u64])
+            .attributes(codes.with(None))
+            .term(Leaf::U8)
+            .bytes(&[0u8; 4])
+    })
+    .unwrap();
+    // Beside what the object states already (a tiled plane's band).
+    w.object("b", |o| {
+        o.shape([4u64])
+            .attributes(scales.with(Some(cbor::map([("band", 16u64)]))))
+            .term(Leaf::U8)
+            .bytes(&[0u8; 4])
+    })
+    .unwrap();
+    w.object("c", |o| o.shape([4u64]).term(Leaf::U8).bytes(&[0u8; 4]))
+        .unwrap();
+    w.finish().unwrap();
+
+    let src = Source::open(&path).unwrap();
+    let read = |name: &str| PlaneOf::of(src.tensor(name).unwrap().attributes()).unwrap();
+    assert_eq!(read("a"), Some(codes));
+    assert_eq!(read("b"), Some(scales));
+    let b = src.tensor("b").unwrap().attributes().unwrap().clone();
+    assert_eq!(b.get("band").and_then(cbor::Value::as_u64), Some(16));
+    // An older artifact's plane states nothing of it.
+    assert_eq!(read("c"), None);
+
+    // Ill-formed, refused.
+    for ill in [
+        cbor::map([(
+            KEY,
+            cbor::map([("format", "fp8b128"), ("role", "exponents")]),
+        )]),
+        cbor::map([(KEY, cbor::map([("role", "codes")]))]),
+        cbor::map([(KEY, cbor::map([("format", ""), ("role", "codes")]))]),
+    ] {
+        assert!(PlaneOf::of(Some(&ill)).is_err(), "{ill:?}");
+    }
+    for role in Role::ALL {
+        assert_eq!(Role::of(role.word()), Some(role));
+    }
 }
