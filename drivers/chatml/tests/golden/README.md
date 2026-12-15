@@ -58,3 +58,14 @@ release's own.
 
     pip install jinja2
     python3 harness/releases.py
+
+`nanbeige/` is the same for Nanbeige 4.3, at a pinned commit and over its own
+tokenizer, with rows of its own past the 28: a later system message (its
+template refuses one, and so does the driver), the trimming it does of an
+assistant's turn alone, results out of order, reasoning inside the text. Its
+template prints a call turn's null text as the word `None`; the driver writes
+none, the one row where the two differ. The
+shared tool records it, from the repo's root:
+
+    RELEASE_DIR=DIR uv run --with jinja2 --with tokenizers tests/drivers/release_goldens.py drivers/chatml/tests/golden/nanbeige
+    RELEASE_DIR=DIR cargo test -p chatml --target x86_64-unknown-linux-gnu -- --include-ignored nanbeige
