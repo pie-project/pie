@@ -694,7 +694,7 @@ impl ResidencyPlanner {
             self.returns.want_nothing();
             return;
         };
-        let rs_short = !rs_need.is_zero() && !self.port.rs_stats().0.covers(rs_need);
+        let rs_short = !rs_need.is_zero() && !self.port.rs_fits(self.port.rs_stats().0, rs_need);
         // What it lacks, as the pass's step reads it (kv, then state slots,
         // then runs): said with its wait if that runs long.
         self.with_inner(|inner| {

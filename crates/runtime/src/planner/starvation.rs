@@ -510,8 +510,8 @@ impl ResidencyPlanner {
             // A head the pools already cover is served next, so a kill would
             // free nothing it lacks. One short of state alone is not covered
             // by the pages it has.
-            let servable =
-                (inner.accum.len() as u32) >= head.kv_need() && rs_free.covers(head.rs_need());
+            let servable = (inner.accum.len() as u32) >= head.kv_need()
+                && self.port.rs_fits(rs_free, head.rs_need());
             if servable || !inner.evicting.is_empty() {
                 return None;
             }
@@ -531,7 +531,7 @@ impl ResidencyPlanner {
             }
             // A shared pool routes a state shortfall as kv pages to park: an
             // ask whose pages stand free lacked the state, and says so.
-            let state = (cause == StarveCause::NoRsSlots || !rs_free.covers(demand.rs))
+            let state = (cause == StarveCause::NoRsSlots || !self.port.rs_fits(rs_free, demand.rs))
                 .then_some((demand.rs, rs_free, rs_total));
             *outcome = Some(Err(PlannerError::Starved {
                 need: demand.kv_pages,

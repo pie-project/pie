@@ -14,7 +14,7 @@ use super::proc::Residency;
 use super::rank::Rank;
 use super::reclaim::Reclaim;
 use super::victim::{Victim, VictimSet};
-use super::wait::{EntryKey, WaitKind};
+use super::wait::{EntryKey, WaitKind, Waiter};
 use super::{ProcessId, ResidencyPlanner};
 
 /// Plan ends that wait for room something in flight gives back: chosen
@@ -346,6 +346,12 @@ impl ResidencyPlanner {
         let Some(victims) = self.victim_set() else {
             return;
         };
+        let snapshot = self.with_inner(|inner| {
+            inner
+                .queue
+                .get(&victims.head)
+                .is_some_and(Waiter::is_snapshot)
+        });
         let (swap_free, _) = self.swap_stats();
         let deficit = self.bytes_of(victims.deficit);
         // A new ask leaves one set's state room on the host: a set at rest
@@ -386,7 +392,11 @@ impl ResidencyPlanner {
                 );
                 self.swap_bound.store(true, Ordering::Release);
                 self.note_short(victims.head, deficit, if host_short { deficit } else { 0 });
-                self.check_starvation(StarveCause::NoSwapRoom);
+                if snapshot {
+                    self.refuse_snapshot(victims.head);
+                } else {
+                    self.check_starvation(StarveCause::NoSwapRoom);
+                }
                 return;
             }
             // Kv the head lacks waits on the supply only while some is on
@@ -706,6 +716,14 @@ impl ResidencyPlanner {
                 }
             });
             self.record_host_swap_exhaustion();
+        }
+        if snapshot {
+            if picks.is_empty() {
+                self.refuse_snapshot(victims.head);
+            } else {
+                self.commit_evictions(victims.head, picks, quiet);
+            }
+            return;
         }
         if picks.is_empty() && parking_down {
             self.plan_ended(
@@ -1157,7 +1175,7 @@ impl ResidencyPlanner {
         let (free, _) = self.port.device_stats();
         let (rs_free, rs_total) = self.port.rs_stats();
         let rs_growth = self.rs_growth();
-        let (mut victims, spare) = self.with_inner(|inner| {
+        let (mut victims, spare, state_pages) = self.with_inner(|inner| {
             let (head, waiter) = inner.unmet_head()?;
             // What the device still has free and an eviction in flight
             // returns is supply, not deficit, as `supply_stalled` counts it.
@@ -1177,16 +1195,17 @@ impl ResidencyPlanner {
                 .kv_need()
                 .saturating_sub(inner.accum.len() as u32)
                 .saturating_sub(expected.pages.saturating_add(free));
+            let need = waiter.rs_need();
+            let ask = need.add(inner.seating_reserve(waiter.pid, rs_growth, need, rs_total));
+            let chunks = self.port.rs_short_chunks(ask.sub(expected.rs));
+            let state_pages = self.port.chunks_as_pages(chunks);
             let deficit = Reclaim {
                 pages: missing
                     .saturating_sub(expected.pages.saturating_add(free))
                     .saturating_add(room),
-                rs: waiter
-                    .rs_need()
-                    .add(inner.seating_reserve(waiter.pid, rs_growth, waiter.rs_need(), rs_total))
-                    .sub(rs_free.add(expected.rs)),
+                rs: ask.sub(rs_free.add(expected.rs)),
             };
-            if deficit == Reclaim::default() {
+            if deficit == Reclaim::default() && state_pages == 0 {
                 return None;
             }
             // With nothing in flight, a process waiting in the queue runs
@@ -1230,6 +1249,8 @@ impl ResidencyPlanner {
                     // any other. Left out, such processes hold chunks with
                     // no candidate to move them.
                     **pid != waiter.pid
+                        && !proc.snapshot
+                        && (!waiter.is_snapshot() || proc.holder && proc.idle)
                         && Some(**pid) != capped_owner
                         // One rule: any resident process not in a fire in
                         // flight is a candidate for the victim order (rank
@@ -1305,18 +1326,18 @@ impl ResidencyPlanner {
                     members,
                 },
                 spare,
+                state_pages,
             ))
         })?;
         // State the head lacks on a shared pool is kv to move: the chunks it
         // frees open for the state's shapes. Without this the planner moves
         // nothing for it and it waits on the shortfall instead.
-        let as_pages = self.port.rs_as_pages(victims.deficit.rs);
+        let as_pages = self.port.rs_as_pages(victims.deficit.rs).max(state_pages);
         if as_pages > 0 {
             victims.rs_short = victims.deficit.rs;
-            victims.rs_pages = victims
-                .rs_pages
-                .saturating_add(as_pages.saturating_sub(spare));
-            victims.deficit.pages = victims.deficit.pages.saturating_add(victims.rs_pages);
+            let missing = as_pages.saturating_sub(spare);
+            victims.rs_pages = victims.rs_pages.saturating_add(missing);
+            victims.deficit.pages = victims.deficit.pages.saturating_add(missing);
             victims.deficit.rs = RsUnits::default();
             if victims.deficit == Reclaim::default() {
                 return None;
@@ -1333,8 +1354,8 @@ impl ResidencyPlanner {
     ) -> bool {
         let (wake, spawned) = self.with_inner(|inner| {
             let (mut wake, mut spawned) = (Vec::new(), Vec::new());
-            let (head_rank, head_pid) = match inner.unmet_head() {
-                Some((key, waiter)) if key == head_key => (key.0, waiter.pid),
+            let (head_rank, head_pid, snapshot) = match inner.unmet_head() {
+                Some((key, waiter)) if key == head_key => (key.0, waiter.pid, waiter.is_snapshot()),
                 _ => return (wake, spawned),
             };
             let quiet = inner.nothing_in_flight();
@@ -1361,6 +1382,7 @@ impl ResidencyPlanner {
                 // the victim set chose it (the one rule there).
                 let yields = proc.idle || proc.held || proc.bind_waiting || quiet || !proc.firing();
                 if proc.state != Residency::Resident
+                    || (snapshot && !(proc.holder && proc.idle))
                     || inner.bind_served(pid)
                     || inner.evicted_for_by(head_pid, pid)
                     || inner.unfired_protects(pid)
