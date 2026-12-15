@@ -487,4 +487,5 @@ def hunyuan4(c):
         checkpoints = checkpoints,
         parts = {"mtp": "mtp"} if drafts else {},
         precisions = precisions,
+        driver = "hunyuan",
     )

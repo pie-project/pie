@@ -297,4 +297,13 @@ def infix(c):
     def precisions(target):
         return {"router": compute(target) if target == dtype.u4g64 else target}
 
-    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
+    chats = s.tokenizer != None
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+        # A base model, with no chat template of its own.
+        driver = "turns" if chats else None,
+        driver_args = {"stop": "<｜end▁of▁sentence｜>"} if chats else None,
+    )
