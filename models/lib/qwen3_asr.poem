@@ -16,6 +16,7 @@ load("./checkpoints.poem", "read_expr")
 load("./codec.poem", "mapped")
 load("./elemwise.poem", "add_bias", "residual_add")
 load("./nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # The release's added tokens a driver frames a clip and a transcript with.
 SPECIALS = {
@@ -28,7 +29,16 @@ SPECIALS = {
     "<asr_text>": 151704,
 }
 
-TOKENIZER = tokenizer.byte_bpe(vocab = 151705, nfc = True, specials = SPECIALS)
+# Qwen's byte-level BPE: the release ships it as `vocab.json` and
+# `merges.txt` (151643 merged pieces) and names its added tokens, these
+# among them, in `tokenizer_config.json`; the pair states no pipeline, so
+# the split is stated here.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151705,
+    nfc = True,
+    split = QWEN2_SPLIT_REGEX,
+    specials = SPECIALS,
+)
 
 def strided_conv(c_out, c_in):
     s = struct(
@@ -277,7 +287,7 @@ def qwen3_asr(c):
         return s.text(reading("text"))
 
     def checkpoints(b, s):
-        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+        b.read_tokenizer(s.tokenizer, ["tokenizer.json", "vocab.json+merges.txt"])
         return [
             checkpoint(
                 "hf",

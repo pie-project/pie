@@ -109,5 +109,72 @@ fn the_release_s_audio_markers_are_pinned() {
     assert_eq!(spec.vocab, 151_705);
     assert_eq!(spec.specials["<|audio_pad|>"], 151_676);
     assert_eq!(spec.specials["<asr_text>"], 151_704);
-    assert_eq!(paths, &["tokenizer.json".to_string()]);
+    assert_eq!(
+        paths,
+        &[
+            "tokenizer.json".to_string(),
+            "vocab.json+merges.txt".to_string()
+        ]
+    );
+}
+
+/// Texts and the ids Transformers' `Qwen2Tokenizer` (4.46.3,
+/// `from_pretrained` over the release's `vocab.json`, `merges.txt` and
+/// `tokenizer_config.json`, `add_special_tokens = False`) spells them at;
+/// both sizes ship the same three files.
+const QWEN3_ASR_IDS: &[(&str, &[u32])] = &[
+    (
+        "Hello, world! How's it going?",
+        &[9707, 11, 1879, 0, 2585, 594, 432, 2087, 30],
+    ),
+    (
+        "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|><|audio_pad|>\
+         <|audio_pad|><|audio_end|><|im_end|>\n<|im_start|>assistant\n",
+        &[
+            151644, 8948, 198, 151645, 198, 151644, 872, 198, 151669, 151676, 151676, 151670,
+            151645, 198, 151644, 77091, 198,
+        ],
+    ),
+    (
+        "language English<asr_text>The quick brown fox.",
+        &[11528, 6364, 151704, 785, 3974, 13876, 38835, 13],
+    ),
+    (
+        "数字 12345 and café  spaces\tand\nlines  ",
+        &[
+            82587, 220, 16, 17, 18, 19, 20, 323, 51950, 220, 12621, 52477, 198, 7969, 256,
+        ],
+    ),
+    (
+        "emoji 🌍 ok<|endoftext|>",
+        &[37523, 11162, 234, 235, 5394, 151643],
+    ),
+];
+
+#[test]
+#[ignore = "reads the releases' tokenizers from the end-to-end suite's sources"]
+fn the_release_s_pair_spells_as_its_reference() {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    let sources = std::path::PathBuf::from(home).join(".cache/pie-e2e/sources");
+    for (release, entry) in [
+        ("Qwen--Qwen3-ASR-0.6B", "qwen3_asr_0p6b.poem"),
+        ("Qwen--Qwen3-ASR-1.7B", "qwen3_asr_1p7b.poem"),
+    ] {
+        let program = poem::star::Program::open(
+            &poem::star::Source::dir(crate::equivalence::models()),
+            entry,
+        )
+        .unwrap();
+        let (spec, _) = &program.tokenizers()["tokenizer"];
+        let dir = sources.join(release);
+        let tok = tokenizer::Tokenizer::from_spec_pair(
+            spec,
+            &dir.join("vocab.json"),
+            &dir.join("merges.txt"),
+        )
+        .unwrap_or_else(|e| panic!("{release}: {e:#}"));
+        for (text, ids) in QWEN3_ASR_IDS {
+            assert_eq!(tok.encode(text), *ids, "{release}: {text:?}");
+        }
+    }
 }
