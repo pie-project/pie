@@ -4,11 +4,17 @@
 //! the miniature reads the release's FP8 and mlx's codes, gated and served as
 //! stored; GLM-5.3-Flash serves its tower and its draft head where its
 //! checkpoint holds them.
+//!
+//! The older package frames a still by Qwen's resize, which stretches it;
+//! the program pads it as the release's processor does. Deployments that see
+//! are gated with that one divergence taken out ([`older_stills`]), and
+//! [`a_still_is_read_as_the_release_reads_it`] holds it to the release.
 
+use crate::equivalence::altered::altered_models;
 use crate::equivalence::glm5_next::{
     FLASH_MINI, Glm5Next, Glm5NextLayout, glm5_next_checkpoint, glm5_next_checkpoint_with,
 };
-use crate::equivalence::{Scratch, added_tokens, gate, gate_as_stored, gate_with};
+use crate::equivalence::{Scratch, added_tokens, gate, gate_as_stored, gate_with, within};
 
 const FLASH: &str = "glm53_flash.poem";
 const MINI: &str = "glm53_flash_mini.poem";
@@ -21,8 +27,94 @@ fn program(entry: &str) -> poem::star::Program {
     .unwrap()
 }
 
+/// A models directory whose GLM-5.3-Flash frames a still as the older
+/// package does.
+fn older_stills() -> Scratch {
+    const LIB: &str = "lib/glm5_next.poem";
+    altered_models(
+        &[FLASH, MINI, LIB],
+        &[
+            (
+                LIB,
+                "resize = resize.pad(\n            canvas = resize.ceil(",
+                "resize = resize.smart(",
+            ),
+            (
+                LIB,
+                "max_pixels = 8000 * block * block),\n            enlarge_below = least,\n            \
+                 place = \"start\",\n            fill = [0, 0, 0],\n            round = \"down\",\n            \
+                 filter = \"bicubic\",\n        ),",
+                "max_pixels = 8000 * block * block),",
+            ),
+        ],
+    )
+}
+
+#[test]
+fn a_still_is_read_as_the_release_reads_it() {
+    use poem::star::{Filter, Media, Pad, Place, Resize, Round};
+    let media = program(FLASH).media(&poem::star::Knobs::default());
+    let Some(Media::Image(image)) = media.get("vision") else {
+        panic!("GLM-5.3-Flash reads stills: {media:?}");
+    };
+    // `processor_config.json`: 14-pixel patches merged 2 x 2, 16 to 8000
+    // tokens of them.
+    assert_eq!((image.patch, image.block), (14, 2));
+    let least = 16 * 28 * 28;
+    let canvas = Resize::Ceil {
+        factor: 28,
+        min_pixels: least,
+        max_pixels: 8000 * 28 * 28,
+    };
+    let pad = Pad {
+        enlarge_below: Some(least),
+        place: Place::Start,
+        fill: [0; 3],
+        round: Round::Down,
+        filter: Filter::Bicubic,
+    };
+    assert_eq!(
+        image.resize,
+        Resize::Pad {
+            canvas: Box::new(canvas),
+            pad
+        }
+    );
+    // The `<|image|>` tokens its processor writes, between
+    // `<|begin_of_image|>` and `<|end_of_image|>`.
+    for (h, w, tokens) in [
+        (56, 56, 16),
+        (112, 112, 16),
+        (224, 224, 64),
+        (336, 448, 192),
+        (480, 640, 414),
+        (512, 512, 361),
+        (720, 1280, 1196),
+        (1080, 1920, 2691),
+        (3000, 4000, 7931),
+    ] {
+        assert_eq!(image.tokens(h, w).unwrap(), tokens, "{h} x {w}");
+    }
+    let markers = image.markers.as_ref().expect("its stills are marked");
+    assert_eq!(
+        [&markers.prefix, &markers.placeholder, &markers.suffix],
+        ["<|begin_of_image|>", "<|image|>", "<|end_of_image|>"]
+    );
+    // The divergence is one: gated as committed, a deployment that sees is
+    // set apart by its frame.
+    let ids = added_tokens("glm5_added_tokens");
+    let seeing = "glm53-flash-vision-u8g64-u2g64-kv-bf16";
+    let why = gate(seeing, FLASH, None, Some(&ids)).unwrap_err();
+    assert!(why.contains("frames"), "{why}");
+}
+
 #[test]
 fn every_older_deployment_is_served_by_its_size_s_program() {
+    let older = older_stills();
+    within(older.path(), every_older_deployment_gated);
+}
+
+fn every_older_deployment_gated() {
     // The tower's markers, as the release's tokenizer spells them.
     let ids = added_tokens("glm5_added_tokens");
     let mut weighed = 0;
@@ -124,8 +216,11 @@ fn glm53_flash_reads_its_fp8_release_its_tower_and_draft_head_too() {
     let ids = added_tokens("glm5_added_tokens");
     for kv in ["bf16", "e4m3"] {
         let deployment = format!("glm53-flash-e4m3tile128a8-e4m3tile128a8-kv-{kv}");
-        let alike =
-            gate(&deployment, FLASH, Some(&src), Some(&ids)).unwrap_or_else(|e| panic!("{e}"));
+        let older = older_stills();
+        let alike = within(older.path(), || {
+            gate(&deployment, FLASH, Some(&src), Some(&ids))
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
         assert!(alike.contract, "{deployment}: {alike:?}");
     }
     // The older package reads the draft head as mlx's codes whatever its
@@ -153,6 +248,11 @@ fn glm53_flash_reads_its_fp8_release_its_tower_and_draft_head_too() {
 
 #[test]
 fn a_part_served_otherwise_than_the_deployment_is_caught() {
+    let older = older_stills();
+    within(older.path(), a_part_served_otherwise_is_caught);
+}
+
+fn a_part_served_otherwise_is_caught() {
     let ids = added_tokens("glm5_added_tokens");
     for (deployment, part) in [
         ("glm53-flash-u8g64-u2g64-kv-bf16", "vision"),
