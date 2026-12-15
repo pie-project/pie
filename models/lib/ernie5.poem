@@ -251,10 +251,30 @@ def situ_mlp(hidden, inter, beta, cap):
 
     return module(s, forward)
 
+def split_route(x, routers, bias, gain, experts, top_k, scaling):
+    """ERNIE 5.5's pick, `(routes, weights)`: an expert's score is the sum of
+    its sigmoids under each of `routers`; the `top_k` are picked by score
+    plus `bias`, their scores renormalized, then each times its expert's
+    learned `gain` (`scaling`, where it is None)."""
+    score = None
+    for router in routers:
+        one = ops.linear.matmul_f32(x, router).sigmoid()
+        score = one if score == None else score + one
+    # The pick alone: a softmax keeps the order of what it reads.
+    routes, _ = ops.linear.moe_route(score + bias, experts, top_k, routing.softmax())
+    at = routes.cast(dtype.f32)
+    picked = score.gather_cols(at)
+    weights = picked / picked.sum_row()
+    if gain == None:
+        return routes, weights * fill_like(weights, scaling)
+    return routes, weights * (fill_like(score, 0.0) + gain).gather_cols(at)
+
 def latent_moe(c, top_k):
     s = struct(
         router = linear(c.hidden, c.experts, group = "dense"),
+        router_1 = linear(c.hidden, c.experts, group = "dense") if c.split_routing else None,
         bias = weight([c.experts], dtype.f32),
+        gain = weight([c.experts], dtype.f32) if c.learned_scaling else None,
         fc1_latent = linear(c.hidden, c.moe_latent, group = "proj"),
         latent_norm = rmsnorm(c.moe_latent, eps = c.norm_eps),
         fc2_latent = linear(c.moe_latent, c.hidden, group = "proj"),
@@ -265,13 +285,17 @@ def latent_moe(c, top_k):
     )
 
     def forward(s, x):
-        routes, scores = ops.linear.moe_route(
-            ops.linear.matmul_f32(x, s.router),
-            c.experts,
-            top_k,
-            routing.sigmoid(renormalize = True, scaling = c.scaling),
-            bias = s.bias,
-        )
+        if c.split_routing or c.learned_scaling:
+            routers = [s.router, s.router_1] if c.split_routing else [s.router]
+            routes, scores = split_route(x, routers, s.bias, s.gain, c.experts, top_k, c.scaling)
+        else:
+            routes, scores = ops.linear.moe_route(
+                ops.linear.matmul_f32(x, s.router),
+                c.experts,
+                top_k,
+                routing.sigmoid(renormalize = True, scaling = c.scaling),
+                bias = s.bias,
+            )
         z = s.fc1_latent(x)
         g = ops.linear.indexed_matmul(z, s.gate, routes, top_k)
         u = ops.linear.indexed_matmul(z, s.up, routes, top_k)
@@ -419,6 +443,10 @@ def read_hf(b, s, c):
             read_weight(b, f.down, n("mlp.down_proj.weight"), quantized = "widen")
             continue
         read_tensor(b, f.router, n("block_sparse_moe.gate.weight"))
+        if c.split_routing:
+            read_tensor(b, f.router_1, n("block_sparse_moe.gate.weight_1"))
+        if c.learned_scaling:
+            read_tensor(b, f.gain, n("block_sparse_moe.gate.routed_scaling_factor_param"))
         read_tensor(b, f.bias, n("block_sparse_moe.e_score_correction_bias"))
         read_weight(b, f.fc1_latent, n("block_sparse_moe.fc1_latent_proj.weight"), quantized = "widen")
         read_tensor(b, f.latent_norm.w, n("block_sparse_moe.latent_norm.weight"))

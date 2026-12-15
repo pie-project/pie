@@ -192,6 +192,8 @@ pub fn ernie5_checkpoint(
         }
         let m = |leaf: &str| n(&format!("block_sparse_moe.{leaf}"));
         put(m("gate.weight"), vec![c.experts, h], "BF16");
+        put(m("gate.weight_1"), vec![c.experts, h], "BF16");
+        put(m("gate.routed_scaling_factor_param"), vec![c.experts], "F32");
         put(m("e_score_correction_bias"), vec![c.experts], "F32");
         put(m("fc1_latent_proj.weight"), vec![c.moe_latent, h], "BF16");
         put(m("latent_norm.weight"), vec![c.moe_latent], "BF16");

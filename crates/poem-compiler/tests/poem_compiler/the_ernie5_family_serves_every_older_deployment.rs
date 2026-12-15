@@ -45,8 +45,16 @@ fn target(weights: &[poem::Dtype]) -> poem::Dtype {
 /// line of an entry stating it and that line with it taken out:
 ///
 /// - `multimax`: the learned multimax over the logits
-///   (`model.lm_head.multimax_ranges`, `multimax_ts`).
-const FIDELITY: [(&str, &str); 1] = [("multimax = True", "multimax = False")];
+///   (`model.lm_head.multimax_ranges`, `multimax_ts`);
+/// - `split_routing`: the second router each expert is scored by
+///   (`gate.weight_1`);
+/// - `learned_scaling`: each expert's own scale on its routed weight
+///   (`gate.routed_scaling_factor_param`), not one for all.
+const FIDELITY: [(&str, &str); 3] = [
+    ("multimax = True", "multimax = False"),
+    ("split_routing = True", "split_routing = False"),
+    ("learned_scaling = True", "learned_scaling = False"),
+];
 
 /// A models directory whose ERNIE entries state none of [`FIDELITY`] but
 /// `kept`: what the older package serves.
@@ -113,7 +121,7 @@ fn the_entries_read_what_the_older_package_drops() {
             .iter()
             .filter_map(|t| t["name"].as_str().map(str::to_string))
             .collect();
-        for drop in ["multimax_ranges", "multimax_ts"] {
+        for drop in ["multimax_ranges", "multimax_ts", ".router_1", ".gain"] {
             assert!(
                 names.iter().any(|n| n.contains(drop)),
                 "{deployment}: no {drop} in {names:?}"
