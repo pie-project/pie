@@ -31,6 +31,35 @@ fn fold_one_plan(ids: &[crate::store::rs::RsWorkingSetId]) -> rs::RsPlan {
     rs::RsPlan::Groups(groups)
 }
 
+/// The rows each lane reads out, its own counted from 0: those the pass's
+/// `readout` states over all its rows (`stated`), or every row where it
+/// states none. `rows` is each lane's count.
+fn lane_readouts(stated: Option<&[u32]>, rows: &[u32]) -> Result<Vec<Vec<u32>>, String> {
+    let Some(stated) = stated else {
+        return Ok(rows.iter().map(|&rows| (0..rows).collect()).collect());
+    };
+    let mut start = 0u32;
+    let mut out = Vec::with_capacity(rows.len());
+    for &rows in rows {
+        let end = start.saturating_add(rows);
+        out.push(
+            stated
+                .iter()
+                .filter(|&&row| (start..end).contains(&row))
+                .map(|&row| row - start)
+                .collect(),
+        );
+        start = end;
+    }
+    match stated.iter().find(|&&row| row >= start) {
+        Some(row) => Err(format!(
+            "pipeline: this pass reads out row {row}, and its {} lane(s) hold {start} row(s)",
+            rows.len()
+        )),
+        None => Ok(out),
+    }
+}
+
 /// A float pass: no kv; a lane reading a recurrent state folds one slot of it a fire.
 pub(crate) async fn fire_float_lane<C: FireContext>(
     ctx: &mut C,
@@ -47,6 +76,7 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
     let (
         float,
         embed_ids,
+        stated_readout,
         lanes,
         kv_reps,
         rs_reps,
@@ -97,6 +127,14 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
                     port_words(eta_ir::registry::Port::EmbedIndptr),
                 )
             }),
+            pass.instance
+                .program
+                .bound
+                .container
+                .ports
+                .iter()
+                .any(|binding| binding.port == eta_ir::registry::Port::Readout)
+                .then(|| port_words(eta_ir::registry::Port::Readout)),
             pass.lanes.clone(),
             pass.kv_lanes.clone(),
             pass.rs_ws.clone(),
@@ -176,15 +214,35 @@ pub(crate) async fn fire_float_lane<C: FireContext>(
             .collect(),
     };
 
+    let stated_readout = match stated_readout {
+        Some(None) => {
+            return Ok(Err(
+                "pipeline: this pass's lanes read no kv and its `readout` binds a channel with \
+                 no host-known value; the rows such a pass reads out are a seeded channel's"
+                    .to_string(),
+            ));
+        }
+        Some(stated) => stated,
+        None => None,
+    };
+    let lane_rows: Vec<u32> = lane_tokens
+        .iter()
+        .map(|tokens| u32::try_from(tokens.len()).unwrap_or(u32::MAX))
+        .collect();
+    let readouts = match lane_readouts(stated_readout.as_deref(), &lane_rows) {
+        Ok(readouts) => readouts,
+        Err(error) => return Ok(Err(error)),
+    };
+
     let mut req = crate::engine::FireRequest {
         boundary_program: true,
         lanes: lane_tokens
             .into_iter()
-            .map(|tokens| {
-                let rows = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+            .zip(readouts)
+            .map(|(tokens, readout)| {
                 ::engine::Lane {
                     tokens,
-                    readout: ::engine::Readout::Rows((0..rows).collect()),
+                    readout: ::engine::Readout::Rows(readout),
                     kv_less: true,
                     ..::engine::Lane::default()
                 }
@@ -411,7 +469,7 @@ fn fold_one(
 
 #[cfg(test)]
 mod tests {
-    use super::{fold_one, fold_one_plan, rs};
+    use super::{fold_one, fold_one_plan, lane_readouts, rs};
     use crate::store::rs::{RsGeometry, RsStore};
 
     fn geom() -> RsGeometry {
@@ -425,6 +483,26 @@ mod tests {
         let mut out = rs::prepare_many(store, ids, &fold_one_plan(ids), None).unwrap();
         rs::settle(store, out.txn.take());
         out
+    }
+
+    #[test]
+    fn a_pass_of_no_kv_reads_out_the_rows_it_states() {
+        // Three texts of 2, 3 and 1 rows, each read at its last.
+        assert_eq!(
+            lane_readouts(Some(&[1, 4, 5]), &[2, 3, 1]),
+            Ok(vec![vec![1], vec![2], vec![0]])
+        );
+        assert_eq!(
+            lane_readouts(Some(&[0, 1, 4]), &[2, 3]),
+            Ok(vec![vec![0, 1], vec![2]])
+        );
+        // None stated: every row.
+        assert_eq!(lane_readouts(None, &[2, 1]), Ok(vec![vec![0, 1], vec![0]]));
+        let why = lane_readouts(Some(&[1, 5]), &[2, 3]).unwrap_err();
+        assert!(
+            why.contains("row 5") && why.contains("hold 5 row(s)"),
+            "{why}"
+        );
     }
 
     #[test]
