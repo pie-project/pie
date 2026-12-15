@@ -13,6 +13,7 @@ mod each_tokenizer_source_spells_as_its_release_s_reference;
 mod equivalence;
 mod every_gemma_entry_states_its_chat_template;
 mod every_gpt_group_entry_states_its_chat_template;
+mod every_kimi_k3_entry_states_its_driver;
 mod flux_2_dims;
 mod hunyuan_image_3_dims;
 mod ltx_2_dims;
