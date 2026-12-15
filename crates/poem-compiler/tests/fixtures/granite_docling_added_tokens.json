@@ -1,0 +1,13 @@
+{
+ "source": "ibm-granite/granite-docling-v2-2b tokenizer.json, the added tokens its markers and ends are",
+ "added": {
+  "<|pad|>": 100256,
+  "<|end_of_text|>": 100257,
+  "<|start_of_role|>": 100264,
+  "<|end_of_role|>": 100265,
+  "<fake_token_around_image>": 100328,
+  "<global-img>": 100333,
+  "<image>": 100337,
+  "<end_of_utterance>": 101279
+ }
+}

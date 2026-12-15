@@ -1,0 +1,10 @@
+{
+ "source": "PaliGemma tokenizer (pi0 backbone; gated, ids per PaliGemma config image_token_index and Gemma ends), the added tokens its markers are",
+ "added": {
+  "<pad>": 0,
+  "<eos>": 1,
+  "<bos>": 2,
+  "<unk>": 3,
+  "<image>": 257152
+ }
+}

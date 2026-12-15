@@ -1252,6 +1252,21 @@ impl Shell {
             )
         });
         let states_mrope = declared_width(&boot.trace, poem_ir::RuntimeInput::MropePositions) > 0;
+
+        // No stage of this backend fills a fire's image marks: a trace that
+        // reads them is refused here, at load, not read as zeros.
+        if boot.trace.values.iter().any(|decl| {
+            matches!(
+                decl.def,
+                poem_ir::Def::Input(poem_ir::RuntimeInput::ImageMarks)
+            )
+        }) {
+            return Err(Fault::Unbound {
+                what: "each token row's image mark (`inputs.image_marks()`): this backend \
+                       does not stage image marks"
+                    .to_string(),
+            });
+        }
         let gathers_readout = boot.trace.values.iter().any(|decl| {
             matches!(
                 &decl.def,

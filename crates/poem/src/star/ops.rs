@@ -2510,6 +2510,15 @@ pub(crate) static INPUTS: &[Op] = &[
     },
     Op {
         module: "inputs",
+        name: "image_marks",
+        params: &["inputs"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            result(heap, dsl("inputs.image_marks", || inputs.image_marks())?)
+        },
+    },
+    Op {
+        module: "inputs",
         name: "patch_positions",
         params: &["inputs"],
         call: |a, heap| {

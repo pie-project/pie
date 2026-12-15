@@ -1,0 +1,11 @@
+{
+ "source": "baidu/Unlimited-OCR and baidu/Unlimited-SVG tokenizer.json, the added tokens their markers are (the two spell them alike)",
+ "added": {
+  "<｜begin▁of▁sentence｜>": 0,
+  "<｜end▁of▁sentence｜>": 1,
+  "<｜▁pad▁｜>": 2,
+  "<image>": 128815,
+  "<|User|>": 128825,
+  "<|Assistant|>": 128826
+ }
+}

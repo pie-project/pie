@@ -405,6 +405,9 @@ pub(crate) fn rows_of_lanes(
                     media.token_positions =
                         media.token_positions[3 * from as usize..3 * to as usize].to_vec();
                 }
+                if !media.marks.is_empty() && media.marks.len() >= to as usize {
+                    media.marks = media.marks[from as usize..to as usize].to_vec();
+                }
                 kept_media.push(media);
             } else if media.lane == 0
                 && !media.token_positions.is_empty()

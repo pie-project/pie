@@ -1353,6 +1353,11 @@ pub struct StepMedia {
     /// Each span's `(t, rows, cols)` patch grid.
     pub grids: Vec<i32>,
     pub token_positions: Vec<i32>,
+    /// Each token row of the lane, its image mark (`inputs.image_marks()`):
+    /// 1 where a row of blocks ends, 2 where a still ends, 0 elsewhere.
+    /// Empty where no span of the lane marks a row: every row 0.
+    #[serde(default)]
+    pub marks: Vec<i32>,
 }
 
 impl StepMedia {
@@ -1405,6 +1410,14 @@ impl StepMedia {
                  token rows; it is empty (scalar `(p, p, p)`) or three per row",
                 self.lane,
                 self.token_positions.len()
+            )));
+        }
+        if !self.marks.is_empty() && self.marks.len() != lane_rows as usize {
+            return Err(Error::Invalid(format!(
+                "lane {}'s image marks are {} entries for {lane_rows} token rows; they \
+                 are empty (no row marked) or one per row",
+                self.lane,
+                self.marks.len()
             )));
         }
         Ok(())

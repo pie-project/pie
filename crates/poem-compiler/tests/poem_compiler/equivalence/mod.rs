@@ -47,6 +47,8 @@ pub mod dots3_note;
 pub mod encoders;
 pub mod ergo;
 pub mod ernie5;
+pub mod family;
+pub mod florence2;
 pub mod gigachat4;
 pub mod glm4;
 pub mod glm5;
@@ -54,6 +56,7 @@ pub mod glm5_next;
 pub mod gpt2;
 pub mod gpt_neox;
 pub mod gpt_oss;
+pub mod granite_docling;
 pub mod haru;
 pub mod hunyuan4;
 pub mod infix;
@@ -65,14 +68,21 @@ pub mod mimo2;
 pub mod minicpm5;
 pub mod minimax_m2;
 pub mod minimax_m3;
+pub mod moondream2;
 pub mod moonshine;
 pub mod muse;
 pub mod nanbeige4;
 pub mod nemotron_h;
 pub mod owl2;
+pub mod paddleocr_vl;
+pub mod pi0;
 pub mod quant;
 pub mod qwen;
+pub mod qwen25_vl;
 pub mod qwen3_asr;
+pub mod qwen3_vl;
+pub mod smolvla;
+pub mod unlimited_ocr;
 pub mod vision_encoders;
 pub mod wav2vec2;
 pub mod whisper;
@@ -301,7 +311,7 @@ pub fn gate_with(
 
 /// Where the gate's program takes each weight's precision from.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Precisions {
+pub enum Precisions {
     /// The older deployment's, weight by weight.
     Older,
     /// What the checkpoint stores ([`Program::stored_precisions`]).
@@ -359,11 +369,27 @@ fn gated(
     precisions: Precisions,
     knob: impl FnOnce(&mut Knobs),
 ) -> Result<Alike, String> {
+    let program = Program::open(&Source::dir(root()), entry)
+        .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
+    gate_program(
+        deployment, entry, &program, checkpoint, ids, precisions, knob,
+    )
+}
+
+/// [`gate`] of a program opened already (one edited in memory, say), named
+/// `entry` in what it reports, its precisions taken as `precisions` says.
+pub fn gate_program(
+    deployment: &str,
+    entry: &str,
+    program: &Program,
+    checkpoint: Option<&ztensor::Source>,
+    ids: Option<&Ids>,
+    precisions: Precisions,
+    knob: impl FnOnce(&mut Knobs),
+) -> Result<Alike, String> {
     let d = poem_compiler::catalog::repository()
         .deployment(deployment)
         .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
-    let program = Program::open(&Source::dir(root()), entry)
-        .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
     let mut knobs = knobs(d)?;
     // A deployment naming no drafter drafts by itself, where it can: the
     // program's part `self`.
@@ -395,7 +421,7 @@ fn gated(
         }
     }
     knob(&mut knobs);
-    let media = media_difference(d, &program, &knobs, ids)
+    let media = media_difference(d, program, &knobs, ids)
         .map_err(|how| format!("`{entry}` reads media otherwise than `{deployment}`: {how}"))?;
     let platform = Platform::Cuda;
     let old = d
@@ -550,7 +576,12 @@ fn media_difference(
             let ids = ids.ok_or_else(|| {
                 format!("`{part}`'s markers: the gate is given no ids of the release's tokenizer")
             })?;
-            for marker in [&was.prefix, &was.placeholder, &was.suffix] {
+            // A still framed by no prefix or suffix states the marker empty:
+            // no marker, no id to pin.
+            for marker in [&was.prefix, &was.placeholder, &was.suffix]
+                .into_iter()
+                .filter(|m| !m.is_empty())
+            {
                 let held: Vec<u32> = program
                     .tokenizers()
                     .values()

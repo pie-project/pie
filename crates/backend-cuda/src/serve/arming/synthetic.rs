@@ -383,6 +383,7 @@ impl Shell {
                     routes: &shot.routes,
                     positions: &shot.positions,
                     token_positions: &[],
+                    marks: &[],
                     grids: &shot.grids,
                 })
             })
