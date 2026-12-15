@@ -34,6 +34,8 @@ TOKENIZER = tokenizer.sentencepiece_bpe(
         "<tool_call>": 166105,
         "</tool_call>": 166106,
     },
+    # What the release opens every encoding with.
+    roles = {"bos": "<|im_start|>"},
 )
 
 # Grouped-query attention whose keys and values are a pass's own: `kv[p]`.

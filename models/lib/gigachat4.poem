@@ -49,6 +49,8 @@ TOKENIZER = tokenizer.byte_bpe(
         "<think>": 128014,
         "</think>": 128015,
     },
+    # What the release opens every encoding with.
+    roles = {"bos": "<s>"},
 )
 
 # Submodules: GatedNorm, GDN mixer, DSA indexer, gated MLA mixer, clamped

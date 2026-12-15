@@ -71,6 +71,9 @@ SPECIALS = dict(
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 201216,
     specials = SPECIALS,
+    # What the release opens every encoding with: its post-processor's mask
+    # token, not the `<|ERNIE_BEGIN|>` its config names.
+    roles = {"bos": "<|ERNIE_MASK|>"},
 )
 
 def hc_gate(c):

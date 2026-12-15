@@ -20,7 +20,8 @@ load("./reads.poem", "flattened")
 # CLIP's tokenizer: byte-level BPE over lowercased, NFC-normalized text, its
 # whitespace collapsed, each word's last piece ending in `</w>`; its split
 # CLIP's own (its specials first, each match kept, the gaps dropped). The
-# release ships it as `vocab.json` and `merges.txt`.
+# release ships it as `vocab.json` and `merges.txt`, and adds `!`, what it
+# pads with: matched whole, never the word's last piece `!</w>`.
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 49408,
     split = r"<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+",
@@ -28,7 +29,9 @@ TOKENIZER = tokenizer.byte_bpe(
     collapse_whitespace = True,
     lowercase = True,
     end_of_word = "</w>",
-    specials = {"<|startoftext|>": 49406, "<|endoftext|>": 49407},
+    specials = {"!": 0, "<|startoftext|>": 49406, "<|endoftext|>": 49407},
+    # What the release wraps every encoding in.
+    roles = {"bos": "<|startoftext|>", "eos": "<|endoftext|>"},
 )
 
 def quick_gelu(x):

@@ -67,6 +67,8 @@ TOKENIZER = tokenizer.byte_bpe(
     vocab = 130560,
     split = SPLIT,
     specials = SPECIALS,
+    # What the release opens every encoding with.
+    roles = {"bos": "<s>"},
 )
 
 def gated_attention(c):
