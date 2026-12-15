@@ -20,6 +20,7 @@ pub mod fish_drama3;
 pub mod kokoro;
 pub mod omnivoice;
 pub mod voxcpm2;
+pub mod zonos3;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
