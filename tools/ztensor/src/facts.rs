@@ -181,7 +181,7 @@ mod tests {
         assert!(
             facts
                 .switches
-                .contains(&"reading = text|denoise|vae.decode|vae.encode".to_string()),
+                .contains(&"reading = text|denoise|vae.decode|vae.encode|schedule".to_string()),
             "{:?}",
             facts.switches
         );
