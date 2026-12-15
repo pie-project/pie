@@ -246,6 +246,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "inkling"
+version = "0.1.0"
+dependencies = [
+ "grammar",
+ "inferlet",
+ "inferlet-wire",
+ "serde_json",
+ "tokenizer",
+]
+
+[[package]]
 name = "inst"
 version = "0.1.0"
 dependencies = [
