@@ -284,9 +284,9 @@ impl fmt::Display for Fault {
             ),
             Self::Spill { entry, need, have } => write!(
                 f,
-                "`{entry}` spills {need} bytes a thread to local memory, which the device \
-                 reserves for every thread it holds at once, and its reservation could not \
-                 grow past {have} bytes a thread"
+                "local memory exhausted: `{entry}` spills {need} bytes a thread to it, which \
+                 the device reserves for every thread it holds at once, and its reservation \
+                 could not grow past {have} bytes a thread"
             ),
             Self::Overcarved {
                 value,

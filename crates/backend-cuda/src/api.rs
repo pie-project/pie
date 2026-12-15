@@ -318,7 +318,7 @@ fn fault(fault: Fault) -> Error {
         Fault::Residency(_) | Fault::Card(_) => Error::Impossible(fault.to_string()),
         // The device's room for the spill, which frees as other work does.
         Fault::Spill { need, have, .. } => Error::Exhausted {
-            resource: "bytes of local memory a thread spills to",
+            resource: "local memory (bytes a thread)",
             wanted: need,
             available: have,
         },
