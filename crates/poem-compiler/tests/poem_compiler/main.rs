@@ -106,6 +106,7 @@ mod the_t5_family_serves_every_older_deployment;
 mod the_third_row_axis_carves_its_own_arena;
 mod the_wan_2_import_reads_the_ti2v_snapshot;
 mod the_wan_2_rows_bake;
+mod the_whisper_family_serves_every_older_deployment;
 mod the_xlm_roberta_family_serves_every_older_deployment;
 mod the_z_image_import_reads_the_diffusers_pipeline;
 mod the_z_image_rows_bake;
