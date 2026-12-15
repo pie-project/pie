@@ -425,7 +425,7 @@ fn gguf_deployments() -> Vec<(String, &'static str, Gemma4)> {
         .collect();
     poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == "gemma4")
+        .filter(|d| d.package().is_some_and(|p| p.name() == "gemma4"))
         .filter_map(|d| {
             let (entry, c) = sizes[d.model.id.as_str()];
             let plain = d.deploy.weights.len() == 1
