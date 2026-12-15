@@ -212,4 +212,10 @@ def lfm2_moe(c, layers = None, experts = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed))
 
-    return model(s, forward, checkpoints = lambda b, s: checkpoints(b, s, c))
+    return model(
+        s,
+        forward,
+        checkpoints = lambda b, s: checkpoints(b, s, c),
+        driver = "lfm",
+        driver_args = {"format": getattr(c, "chat", "lfm25")},
+    )

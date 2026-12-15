@@ -51,3 +51,16 @@ fn every_nemotron_entry_states_its_chat_template() {
         states(entry, "nemotron", &golden("nemotron", release));
     }
 }
+
+#[test]
+fn every_lfm_entry_states_its_chat_template() {
+    for (entry, release) in [
+        ("lfm2_moe_8b_a1b", "lfm2_8b"),
+        ("lfm2_moe_24b_a2b", "lfm2p5_24b"),
+        ("lfm2_moe_24b_a2b_mini", "lfm2p5_24b"),
+        ("lfm3_1p7b", "lfm3_1p7b"),
+        ("lfm3_1p7b_mini", "lfm3_1p7b"),
+    ] {
+        states(entry, "lfm", &golden("lfm", release));
+    }
+}
