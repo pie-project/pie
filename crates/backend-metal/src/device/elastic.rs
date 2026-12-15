@@ -1344,10 +1344,12 @@ pub fn heaps_made() -> u64 {
 }
 
 /// The bytes from which [`Elastic::zero`] clears on several threads.
+#[cfg(target_vendor = "apple")]
 const ZERO_SPLIT: u64 = 32 * 1024 * 1024;
 
 /// Zero each `(address, length)` span, the spans shared out over the host's
 /// threads in contiguous runs of about equal bytes.
+#[cfg(target_vendor = "apple")]
 fn clear_spans(spans: &[(usize, usize)]) {
     let total: usize = spans.iter().map(|&(_, len)| len).sum();
     let threads = std::thread::available_parallelism()

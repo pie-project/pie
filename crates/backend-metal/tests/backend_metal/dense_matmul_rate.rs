@@ -94,7 +94,6 @@ fn dense_matmul_rate() {
                     )
                     .expect("matmul");
                 }
-                drop(sink);
                 best = best.min(frame.commit_timed().expect("commit") / f64::from(reps));
             }
             let got = handles

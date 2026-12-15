@@ -176,10 +176,15 @@ pub fn snapshots(trace: &Trace) -> u32 {
             )
         )
     });
-    let windowed = trace
-        .caches
-        .iter()
-        .any(|row| matches!(row, poem_ir::CacheRow::Kv { window: Some(_), .. }));
+    let windowed = trace.caches.iter().any(|row| {
+        matches!(
+            row,
+            poem_ir::CacheRow::Kv {
+                window: Some(_),
+                ..
+            }
+        )
+    });
     if lands && (any || windowed) {
         crate::kernels_metal::ssm::RS_SNAPSHOTS
     } else {

@@ -66,7 +66,7 @@ moe.tile_rows = [
         let routes: Vec<u8> = (0..tokens)
             .flat_map(|token| (0..top_k).flat_map(move |slot| route(token, slot).to_le_bytes()))
             .collect();
-        let sorted = moe::sorted_rows(pairs, experts, &tuning);
+        let sorted = moe::sorted_rows(pairs, experts, tuning);
         let output_bytes = u64::from(pairs) * u64::from(n) * 2;
         let planes = [
             upload(&bank),
@@ -105,7 +105,7 @@ moe.tile_rows = [
                 sums: at(10, 1, 1, Dtype::F32),
             },
             y,
-            &tuning,
+            tuning,
         )
         .expect("the routed matmul fires");
         assert!(batched, "these routes are wide enough to batch");
