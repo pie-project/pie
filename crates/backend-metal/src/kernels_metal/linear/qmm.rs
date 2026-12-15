@@ -1,10 +1,11 @@
 //! A projection over a quantized bank (`linear.matmul`, `linear.matmul`):
 //! the profile's `kernel.qmm` ladder picks a kernel for the shape, each rung
 //! running if it finds its scratch. The matrix kernels are this module's
-//! (`mpp`, `staged`, `sg`, `tiled`, one per `linear/qmm_*.metal` unit); the
+//! (`mpp`, `nax`, `staged`, `sg`, `tiled`, one per `linear/qmm_*.metal` unit); the
 //! vector ones are [`super::qmv`]'s.
 
 pub mod mpp;
+pub mod nax;
 pub mod sg;
 pub mod staged;
 pub mod tiled;
@@ -211,7 +212,7 @@ fn act_x_wt_over(
         if rows == 0 {
             return Ok(());
         }
-        return qmv::ptq1_0::fire(ctx, op, act, w, y, rows, stride, contraction);
+        return qmv::ptq1_0::fire(ctx, tuning, op, act, w, y, rows, stride, contraction);
     }
     let Some(biases) = w.biases else {
         return Err(refuse(
@@ -318,6 +319,12 @@ fn route(
                 capacity_rows,
                 (k, n, ld),
             )?,
+            Qmm::Nax => nax::fire(
+                ctx,
+                (act, w, biases, y),
+                (rows, columns, contraction),
+                (m, n, k, ld),
+            )?,
             Qmm::Staged => {
                 staged::TILE.unsigned_abs() <= capacity_rows
                     && staged::fire(ctx, op, (act, w, biases, y), scratch, (m, n, k, cols, ld))
@@ -348,6 +355,7 @@ fn route(
                 qmv::fire(
                     ctx,
                     op,
+                    tuning.cores(),
                     (act, w, biases, y),
                     (rows_max, packs, crossover_tg),
                     (m, n, k, cols, ld, group, bits),

@@ -5,8 +5,7 @@
 #
 #   packages/python/inferlet/language/build.sh [OUT]
 #
-#   OUT               defaults to $PIE_HOME/languages/python.wasm
-#                     (~/.pie/languages/python.wasm), where `pie` looks.
+#   OUT               defaults to target/languages/python.wasm in the repo root.
 #   COMPONENTIZE_PY   the componentize-py to run, as given (default: the one
 #                     on PATH if it is 0.25.x, else 0.25.x through `uv tool
 #                     run`). componentize-py 0.25 is required: the world is
@@ -17,7 +16,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../../../.." && pwd)"
-out="${1:-${PIE_HOME:-$HOME/.pie}/languages/python.wasm}"
+out="${1:-$root/target/languages/python.wasm}"
 held=">=0.25,<0.26"
 
 if [ -n "${COMPONENTIZE_PY:-}" ]; then

@@ -25,8 +25,54 @@ fn masked_arms(trace: &Trace) -> usize {
         .count()
 }
 
+/// Masked arms the CUDA kernel refuses: its relative-bias arm is causal and
+/// reads no custom mask (`kernels_cuda::attn`).
+fn unmaskable_arms(trace: &Trace) -> usize {
+    trace
+        .nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.op,
+                Operation::Attn(Attn::Paged {
+                    mask: Some(_),
+                    rel: Some(_),
+                    ..
+                })
+            )
+        })
+        .count()
+}
+
+/// The masked axis is model text, not a family list: since #1755 any
+/// decoder states `attend(.., mask = True)`, and the CUDA kernels apply a
+/// lane's mask on every causal or wide paged arm, windowed or sunk, that
+/// carries no selection and no relative bias. What stays fixed is the
+/// families that must keep declaring it, the ones a kernel gap keeps from
+/// it, and that no row asks for a mask on an arm the kernel refuses one on.
+/// Over the catalog's sample, and [`MASKLESS_RIG`]'s row, which it names.
 #[test]
 fn the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot() {
+    let rig = poem_compiler::catalog::deployment(MASKLESS_RIG);
+    let mut names = std::collections::BTreeSet::new();
+    the_masked_axis_over(
+        poem_compiler::catalog::sample()
+            .chain(rig)
+            .filter(|row| names.insert(row.name.clone())),
+    );
+}
+
+/// [`the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot`]
+/// over every row and split the catalog builds, not a sample of them.
+#[test]
+#[ignore = "every row: the nightly sweep"]
+fn the_masked_axis_every_row() {
+    the_masked_axis_over(poem_compiler::catalog::every());
+}
+
+const MASKLESS_RIG: &str = "glm5-a12b-bf16-kv-bf16";
+
+fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) {
     const DECLARE: [&str; 22] = [
         "gemma4-",
         "diffusiongemma-",
@@ -52,29 +98,42 @@ fn the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot() {
         "qwen38-",
     ];
     const GAPPED: [&str; 3] = ["dsv4-", "glm5-", "kimik3-"];
-    const MASKLESS_RIG: &str = "glm5-a12b-bf16-kv-bf16";
 
-    let mut declaring: Vec<(String, usize)> = Vec::new();
-    let mut maskless: Vec<String> = Vec::new();
-    for row in poem_compiler::catalog::deployments().chain(poem_compiler::catalog::splits()) {
-        let deployment = row.name.as_str();
-        let trace = row.trace(Platform::Cuda);
-        for node in &trace.nodes {
-            if let Operation::Attn(Attn::Paged { mask, rel, .. }) = &node.op {
-                assert!(
-                    mask.is_none() || rel.is_none(),
-                    "{deployment} declares `attn.masked` on a relative-bias arm CUDA refuses"
-                );
+    let rows: Vec<_> = rows.collect();
+    let swept =
+        poem_compiler::catalog::sweep_over(rows.iter().copied(), Platform::Cuda, |row, trace| {
+            (
+                row.name.clone(),
+                masked_arms(&trace),
+                unmaskable_arms(&trace) > 0,
+            )
+        });
+    if swept.len() < rows.len() {
+        for row in &rows {
+            if !swept.iter().any(|(name, ..)| *name == row.name) {
+                drop(row.trace(Platform::Cuda));
             }
         }
-        let arms = masked_arms(&trace);
+    }
+    let mut declaring: Vec<(String, usize)> = Vec::new();
+    let mut maskless: Vec<String> = Vec::new();
+    let mut unmaskable: Vec<String> = Vec::new();
+    for (deployment, arms, refused) in swept {
+        if refused {
+            unmaskable.push(deployment.clone());
+        }
         if arms > 0 {
-            declaring.push((deployment.to_string(), arms));
+            declaring.push((deployment, arms));
         } else {
-            maskless.push(deployment.to_string());
+            maskless.push(deployment);
         }
     }
 
+    assert!(
+        unmaskable.is_empty(),
+        "these rows declare `attn.masked` on a relative-bias arm, which the \
+         CUDA kernel refuses at the first masked fire: {unmaskable:?}"
+    );
     assert!(
         !declaring.is_empty(),
         "no deployment declares `attn.masked` at all, and then the axis has no \

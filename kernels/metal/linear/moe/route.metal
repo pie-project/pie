@@ -39,9 +39,7 @@ template <typename T, typename W, bool SCALED>
   threadgroup float part_s[kRouterMaxSimdgroups];
   threadgroup float all_max;
   threadgroup float all_sum;
-  threadgroup uint part_i[kRouterMaxSimdgroups];
   threadgroup float chosen[kRouterMaxTopK];
-  threadgroup uint winner_of_round;
 
   if (softmax_over_all != 0u) {
     const float m0 = simd_max(v);
@@ -65,32 +63,35 @@ template <typename T, typename W, bool SCALED>
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
+  // The rounds run in the first simdgroup alone, over the scores staged in
+  // threadgroup memory: lane `l` walks experts `l`, `l + 32`, ..., so a
+  // round is a few loads and two simdgroup reductions, with no threadgroup
+  // barrier (three a round across the threadgroup: Qwen4's 256-expert, top-8
+  // router profiled 9.2 us a launch so, 7.6 this way). A round's winner is the
+  // lowest-numbered expert of the highest score, as across simdgroups.
+  threadgroup float staged[kRouterMaxSimdgroups * 32];
+  const uint lanes = n_simd * 32u;
+  if (lid < lanes) staged[lid] = v;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (simd_gid != 0) return;
   for (uint r = 0; r < k; ++r) {
-    const float m = simd_max(v);
-    const uint w = simd_min(v == m ? lid : 0xFFFFFFFFu);
-    if (simd_lid == 0) {
-      part_v[simd_gid] = m;
-      part_i[simd_gid] = w;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (lid == 0) {
-      float best = NEG_INF;
-      uint best_i = 0xFFFFFFFFu;
-      for (uint sg = 0; sg < n_simd; ++sg) {
-        if (part_v[sg] > best) {
-          best = part_v[sg];
-          best_i = part_i[sg];
-        }
+    float best = NEG_INF;
+    uint best_i = 0xFFFFFFFFu;
+    for (uint e = simd_lid; e < lanes; e += 32u) {
+      const float s = staged[e];
+      if (s > best || best_i == 0xFFFFFFFFu) {
+        best = s;
+        best_i = e;
       }
-      expert_ids[r] = int(best_i);
-      chosen[r] = best;
-      winner_of_round = best_i;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (lid == winner_of_round) v = NEG_INF;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float m = simd_max(best);
+    const uint w = simd_min(best == m ? best_i : 0xFFFFFFFFu);
+    if (simd_lid == 0) {
+      expert_ids[r] = int(w);
+      chosen[r] = m;
+    }
+    if (w < lanes && (w & 31u) == simd_lid) staged[w] = NEG_INF;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   if (lid == 0) {
@@ -690,6 +691,32 @@ constant constexpr uint kMaxExperts = 1024;
 
 
 
+// `route_gather` eight inputs a lane, for a width of whole eights: a 16-byte load and store
+// a lane rather than one bfloat (the plain pass ran at a third of the bandwidth).
+[[kernel]] void route_gather8(
+    const device bfloat* x     [[buffer(0)]],
+    device bfloat* out         [[buffer(1)]],
+    const device int* perm     [[buffer(2)]],
+
+    const constant uint& n                 [[buffer(3)]],
+    const constant uint& n_experts         [[buffer(4)]],
+    const constant uint& experts_per_token [[buffer(5)]],
+    const constant uint& tile_rows         [[buffer(6)]],
+    const constant uint& padded            [[buffer(7)]],
+    const constant uint& width             [[buffer(8)]],
+    const constant uint& x_pitch           [[buffer(9)]],
+    uint2 gid                  [[thread_position_in_grid]]) {
+    if (gid.x >= width / 8u || gid.y >= padded) return;
+    const int sel = perm[gid.y];
+    if (sel < 0) return;
+    const uint k = experts_per_token < 1u ? 1u : experts_per_token;
+    const uint pitch = x_pitch != 0u ? x_pitch : width;
+    const device uint4* src =
+        reinterpret_cast<const device uint4*>(x + ulong(uint(sel) / k) * pitch);
+    device uint4* dst = reinterpret_cast<device uint4*>(out + ulong(gid.y) * width);
+    dst[gid.x] = src[gid.x];
+}
+
 // `route_gather` that also lands each copied row's 64-wide group sums where the MPP routed
 // matmul reads them (`qmm_mpp_input_sums`' layout over `tile_rows`-row tiles), so the stack
 // is read once rather than again by a sums pass. A threadgroup takes one stack row; eight
@@ -749,6 +776,24 @@ constant constexpr uint kMaxExperts = 1024;
         return;
     }
     out[uint(gid.y) * pitch + gid.x] = sorted[uint(at) * width + gid.x];
+}
+
+// `route_scatter` eight outputs a lane, for a width (and pitch) of whole eights.
+[[kernel]] void route_scatter8(
+    const device bfloat* sorted [[buffer(0)]],
+    device bfloat* out         [[buffer(1)]],
+    const device int* inv      [[buffer(2)]],
+
+    const constant uint& rows      [[buffer(3)]],
+    const constant uint& width     [[buffer(4)]],
+    const constant uint& out_pitch [[buffer(5)]],
+    uint2 gid                  [[thread_position_in_grid]]) {
+    if (gid.x >= width / 8u || gid.y >= rows) return;
+    const int at = inv[gid.y];
+    const uint pitch = out_pitch != 0u ? out_pitch : width;
+    device uint4* dst = reinterpret_cast<device uint4*>(out + ulong(gid.y) * pitch);
+    dst[gid.x] = at < 0 ? uint4(0)
+                        : reinterpret_cast<const device uint4*>(sorted + ulong(at) * width)[gid.x];
 }
 
 [[kernel]] void expert_combine(

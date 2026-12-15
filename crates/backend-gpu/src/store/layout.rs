@@ -406,7 +406,12 @@ impl Layout {
         }
         ChunkFacts {
             span_backed_on_demand: false,
-            // Reserve the widest activation rung. The rest of the last segment holds state.
+            // The span lies at the pool's end, backed from the load on and
+            // laid once: a fire's carve, its slots within it, takes at most the
+            // widest rung's chunks (`Span::widen`), and the seats lie below
+            // them (`Layout::seats_within`). The rest of the last segment is
+            // state's: stating the whole segment left a pool of one segment
+            // (the tab's) no state room at all.
             act_span_chunks: act_chunks.last().map(|&(_, chunks)| chunks),
             chunk_bytes: self.chunk_bytes,
             total_chunks: self.total_chunks,
@@ -446,6 +451,7 @@ impl Layout {
                 .collect(),
             rs_compact: false,
             rs_scratch_per_fire: false,
+            snapshots_per_lane: false,
             ring_grows: false,
             eager_rungs: Vec::new(),
             held_bytes: 0,

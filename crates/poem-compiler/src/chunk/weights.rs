@@ -109,9 +109,25 @@ struct Plane {
 /// the widest column tile the on-device Metal routed arms read from one
 /// expert's rows at once (`kernels_metal::linear::moe::BankTable::ROWS`).
 /// A piece of an expert whose layer holds a packed plane spans
-/// [`piece_rows`] rows; a bf16 layer's planes are read a row at a time and
-/// cut at `ceil(N / k)`.
+/// [`piece_rows`] rows.
 pub const PIECE_ROW_GRAIN: u64 = 128;
+
+/// The output rows a piece of a cut bf16 expert holds a multiple of: the
+/// column tile the Metal dense routed GEMM reads from one expert's rows at
+/// once (`dense_gemm_t_routed`'s 32 columns), which reads every row of a
+/// tile through the address of its first row's piece.
+pub const DENSE_PIECE_ROW_GRAIN: u64 = 32;
+
+/// The rows a piece of an expert layer holds a multiple of: [`PIECE_ROW_GRAIN`]
+/// where the layer holds a packed plane, else [`DENSE_PIECE_ROW_GRAIN`].
+#[must_use]
+pub fn piece_grain(packed: bool) -> u64 {
+    if packed {
+        PIECE_ROW_GRAIN
+    } else {
+        DENSE_PIECE_ROW_GRAIN
+    }
+}
 
 /// The output rows piece `j` of `k` pieces holds of a plane of `rows`
 /// rows, from `j * piece_rows(..)` on: `ceil(rows / k)`, rounded up to
@@ -325,11 +341,7 @@ pub(super) fn census(trace: &Trace, max_tokens: u32, tma: bool) -> Vec<Group> {
         } else {
             (shape.iter().map(|p| p.bytes).sum(), 1)
         };
-        let grain = if qs.iter().any(|q| packed(trace.params[*q].dtype)) {
-            PIECE_ROW_GRAIN
-        } else {
-            1
-        };
+        let grain = piece_grain(qs.iter().any(|q| packed(trace.params[*q].dtype)));
         // Each EP rank holds `slots` local expert slots along axis 0 (matching
         // `param.shape[0]`), not the unsharded global `experts` count: weight
         // slot counts and per-expert table strides must match the local bank.

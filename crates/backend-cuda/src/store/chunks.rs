@@ -1128,6 +1128,7 @@ impl Chunks {
             act_replay: Vec::new(),
             rs_compact: false,
             rs_scratch_per_fire: false,
+            snapshots_per_lane: false,
             // Its fires compose a lane's table from the ring pages its rows
             // reach (`serve::ring::compose`).
             ring_grows: true,

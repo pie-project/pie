@@ -115,8 +115,8 @@ pub struct Tuned {
     pub seconds: f64,
 }
 
-/// The check models among the artifacts stamped for `backend`: those
-/// `req.check` names, or the smallest.
+/// The check models stamped for `backend`: explicit `.zt` paths or directories
+/// in `req.check`, or matching artifacts under `req.artifacts`.
 fn pick_models(
     backend: &str,
     req: &TuneRequest<'_>,
@@ -128,27 +128,50 @@ fn pick_models(
     if req.check.is_empty() {
         if found.is_empty() && req.check_estimate {
             return Err(format!(
-                "a check of the estimate needs a model stamped for {backend}, and none under {} \
-                 is; make one with the import `pie serve` runs, `pie model import <its source, \
-                 e.g. Qwen/Qwen3-0.6B>`",
-                req.artifacts.display()
+                "a check of the estimate needs a `.zt` model stamped for {backend}; pass one with \
+                 `pie-tune --check-estimate <path/to/model.zt>` (pack one first with \
+                 `ztensor import <checkpoint_dir> -o model.zt`)"
             ));
         }
         return Ok(found.into_iter().take(1).collect());
     }
     let mut picked = Vec::new();
     for name in req.check {
+        let candidate = Path::new(name);
+        if candidate.is_file() {
+            let stamp = checkpoint::file::serve::stamp_of(candidate)
+                .ok()
+                .flatten()
+                .ok_or_else(|| format!("`{name}` carries no `.zt` serving stamp"))?;
+            if stamp.backend != backend {
+                return Err(format!(
+                    "`{name}` is stamped for `{}`, not `{backend}`; repack with `ztensor import <source> --platform {backend} -o <out.zt>`",
+                    stamp.backend
+                ));
+            }
+            picked.push((candidate.to_path_buf(), stamp.deployment));
+            continue;
+        }
+        if candidate.is_dir() {
+            let in_dir = artifacts(candidate, backend);
+            if let Some(first) = in_dir.into_iter().next() {
+                picked.push(first);
+                continue;
+            }
+            return Err(format!(
+                "no `.zt` artifact stamped for `{backend}` found under `{name}`"
+            ));
+        }
         let hit = found
             .iter()
             .find(|(path, d)| {
-                d == name || d.contains(name.as_str()) || path.to_string_lossy().contains(name.as_str())
+                d == name
+                    || d.contains(name.as_str())
+                    || path.to_string_lossy().contains(name.as_str())
             })
             .ok_or_else(|| {
-                let have: Vec<&str> = found.iter().map(|(_, d)| d.as_str()).collect();
                 format!(
-                    "no stamped artifact for this backend matches `{name}` (servable here: {have:?}); \
-                     `pie model list` marks the rest unstamped, which an import from this \
-                     pie restamps: `pie model import <source>`"
+                    "no `.zt` artifact stamped for `{backend}` found at `{name}`; pass an explicit `.zt` file path (packed with `ztensor import`)"
                 )
             })?;
         picked.push(hit.clone());
@@ -156,28 +179,34 @@ fn pick_models(
     Ok(picked)
 }
 
-/// The `.zt` artifacts under `store` stamped for `backend`, as (path,
-/// deployment), smallest file first.
+/// The `.zt` artifacts under `store` (flat or one directory deep) stamped for
+/// `backend`, as `(path, deployment)`, smallest file first.
 fn artifacts(store: &Path, backend: &str) -> Vec<(std::path::PathBuf, String)> {
     let mut out: Vec<(u64, std::path::PathBuf, String)> = Vec::new();
-    let Ok(dirs) = std::fs::read_dir(store) else {
+    let Ok(entries) = std::fs::read_dir(store) else {
         return Vec::new();
     };
-    for dir in dirs.flatten() {
-        let Ok(files) = std::fs::read_dir(dir.path()) else {
-            continue;
+    let mut push_file = |path: std::path::PathBuf| {
+        if path.extension().is_none_or(|e| e != "zt") {
+            return;
+        }
+        let Some(stamp) = checkpoint::file::serve::stamp_of(&path).ok().flatten() else {
+            return;
         };
-        for file in files.flatten() {
-            let path = file.path();
-            if path.extension().is_none_or(|e| e != "zt") {
-                continue;
-            }
-            let Some(stamp) = checkpoint::file::serve::stamp_of(&path).ok().flatten() else {
-                continue;
-            };
-            if stamp.backend == backend {
-                let bytes = file.metadata().map_or(u64::MAX, |m| m.len());
-                out.push((bytes, path, stamp.deployment));
+        if stamp.backend == backend {
+            let bytes = std::fs::metadata(&path).map_or(u64::MAX, |m| m.len());
+            out.push((bytes, path, stamp.deployment));
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            push_file(path);
+        } else if path.is_dir()
+            && let Ok(files) = std::fs::read_dir(&path)
+        {
+            for file in files.flatten() {
+                push_file(file.path());
             }
         }
     }
@@ -185,7 +214,7 @@ fn artifacts(store: &Path, backend: &str) -> Vec<(std::path::PathBuf, String)> {
     out.into_iter().map(|(_, p, d)| (p, d)).collect()
 }
 
-/// `pie tune --rates`: the backend's rates step, refused by name where the
+/// `pie-tune --rates`: the backend's rates step, refused by name where the
 /// engine has none.
 pub fn rates(
     backend: &Backend,
@@ -194,7 +223,7 @@ pub fn rates(
 ) -> Result<engine::rates::Rated, String> {
     let step = backend.rates.ok_or_else(|| {
         format!(
-            "`pie tune --rates` measures a device's [rates] by its engine's rates step, and \
+            "`pie-tune --rates` measures a device's [rates] by its engine's rates step, and \
              engine-{} has none",
             backend.name
         )
@@ -202,7 +231,7 @@ pub fn rates(
     step(req, say)
 }
 
-/// `pie tune --check-estimate`: the check of the estimate
+/// `pie-tune --check-estimate`: the check of the estimate
 /// (`engine::load::check`) on each check model through the backend's
 /// bench, refused by name where the engine offers none. Every model is
 /// checked before any failure is returned.
@@ -213,7 +242,7 @@ pub fn check_estimate(
 ) -> Result<Vec<engine::load::check::Checked>, String> {
     let bench_of = backend.bench.ok_or_else(|| {
         format!(
-            "`pie tune --check-estimate` times fires through its engine's check bench \
+            "`pie-tune --check-estimate` times fires through its engine's check bench \
              (engine::load::check::Bench), and engine-{} offers none",
             backend.name
         )
@@ -489,7 +518,7 @@ pub fn export(
                 [only] => {
                     tracing::info!(
                         device = only.as_str(),
-                        "pie tune export: the {} engine was not probed ({why}); the device is the \
+                        "pie-tune export: the {} engine was not probed ({why}); the device is the \
                          one the home's stored measurements are filed under",
                         backend.name
                     );
@@ -753,7 +782,7 @@ pub fn backends() -> Vec<Backend> {
         probe: || backend_cuda::chip::probe(0),
         resolve: backend_cuda::chip::resolve,
         tune: Some(tune_cuda),
-        rates: Some(|req, say| backend_cuda::tune::rates(Some(req.profiles), say)),
+        rates: Some(|req, say| backend_cuda::tune::rates(Some(req.profiles), Some(req.cache), say)),
         bench: Some(bench_cuda),
     });
     #[cfg(feature = "vulkan")]
@@ -912,12 +941,9 @@ pub fn teacher_forced_logits(
             measure,
             dump_logits,
         );
-        Err("`pie-dev logits` requires building `pie-dev` with `--features cuda` or `--features rocm`".into())
+        Err("`pie-doctor logits` requires building `pie-doctor` with `--features cuda` or `--features rocm`".into())
     }
 }
-
-#[cfg(test)]
-mod cover_tests {}
 
 #[cfg(test)]
 mod committed_tests {
@@ -946,124 +972,4 @@ mod committed_tests {
             }
         }
     }
-}
-
-/// What the deployment `name` needs of this Mac's GPU to hold one sequence
-/// of `context` tokens, where the operator states no budget: the rule a boot
-/// admits by, run before any weight is read. Beside it, this Mac's physical
-/// memory.
-#[cfg(all(feature = "metal", target_vendor = "apple"))]
-pub fn metal_need(
-    name: &str,
-    context: u32,
-) -> anyhow::Result<(backend_metal::store::accounting::Need, u64)> {
-    use anyhow::anyhow;
-    let trace = runtime::engine::load::trace(name, poem_ir::Platform::Metal)?;
-    let device = backend_metal::Context::bind().map_err(|why| anyhow!("this Mac's GPU: {why}"))?;
-    let caches = device
-        .hold_resident(std::iter::empty(), true)
-        .map_err(|why| anyhow!("this Mac's GPU: {why}"))?;
-    let need = backend_metal::store::accounting::Need::of(
-        &trace,
-        context,
-        device.working_set(),
-        device.allocated(),
-        caches,
-    )
-    .map_err(|why| anyhow!("`{name}` at {context} tokens: {why}"))?;
-    Ok((need, backend_metal::Context::physical_memory()))
-}
-
-#[cfg(feature = "backend-cuda")]
-#[must_use]
-pub fn serving_sequence(trace: &poem_ir::Trace) -> Option<Vec<String>> {
-    let at: std::collections::BTreeMap<&str, usize> = trace
-        .params
-        .iter()
-        .enumerate()
-        .map(|(at, param)| (param.name.as_str(), at))
-        .collect();
-    let mut pairings = backend_cuda::experts::Attachments::new();
-    for (codes, param) in trace.params.iter().enumerate() {
-        let mut companions = Vec::new();
-        if let Some(&scales) = at.get(poem::scales_name(&param.name).as_str()) {
-            companions.push(scales);
-        }
-        if let Some(&biases) = at.get(poem::biases_name(&param.name).as_str()) {
-            companions.push(biases);
-        }
-        if !companions.is_empty() {
-            pairings.insert(codes, companions);
-        }
-    }
-    let order = backend_cuda::experts::serving_order(trace, &pairings).ok()?;
-    Some(
-        order
-            .into_iter()
-            .filter_map(|param| trace.params.get(param))
-            .map(|param| param.name.clone())
-            .collect(),
-    )
-}
-
-#[cfg(not(feature = "backend-cuda"))]
-#[must_use]
-pub fn serving_sequence(_trace: &poem_ir::Trace) -> Option<Vec<String>> {
-    None
-}
-
-#[must_use]
-pub fn this_box() -> Option<poem_ir::Platform> {
-    #[cfg(feature = "backend-cuda")]
-    {
-        return Some(poem_ir::Platform::Cuda);
-    }
-    #[cfg(all(
-        not(feature = "backend-cuda"),
-        feature = "metal",
-        target_vendor = "apple"
-    ))]
-    {
-        return Some(poem_ir::Platform::Metal);
-    }
-    #[cfg(all(
-        not(feature = "backend-cuda"),
-        not(all(feature = "metal", target_vendor = "apple")),
-        feature = "vulkan"
-    ))]
-    {
-        return Some(poem_ir::Platform::Vulkan);
-    }
-    #[cfg(all(
-        not(feature = "backend-cuda"),
-        not(all(feature = "metal", target_vendor = "apple")),
-        not(feature = "vulkan"),
-        feature = "wgpu"
-    ))]
-    {
-        return Some(poem_ir::Platform::Wgpu);
-    }
-    #[cfg(all(
-        not(feature = "backend-cuda"),
-        not(all(feature = "metal", target_vendor = "apple")),
-        not(feature = "vulkan"),
-        not(feature = "wgpu"),
-        feature = "xla"
-    ))]
-    {
-        return Some(poem_ir::Platform::Xla);
-    }
-    #[cfg(all(
-        not(feature = "backend-cuda"),
-        not(all(feature = "metal", target_vendor = "apple")),
-        not(feature = "vulkan"),
-        not(feature = "wgpu"),
-        not(feature = "xla"),
-        feature = "cerebras"
-    ))]
-    {
-        return Some(poem_ir::Platform::Cerebras);
-    }
-    #[allow(unreachable_code)]
-    None
 }

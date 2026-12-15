@@ -195,7 +195,7 @@ impl<B: Serve> engine::load::check::Loaded for Loaded<B> {
         self.shell.weighed().cloned().ok_or_else(|| {
             format!(
                 "device {} has no complete [rates] in its profile, so nothing weighs its rungs; \
-                 `pie tune <backend> --rates` measures them",
+                 `pie-tune <backend> --rates` measures them",
                 crate::backend::Context::name(&self.shell.device)
             )
         })

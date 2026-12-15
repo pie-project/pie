@@ -278,7 +278,7 @@ impl<B: GpuApi> Weights<B> {
                 Fault::Residency(format!(
                     "`{name}` ({}) has its host copy read from the checkpoint as it lies, \
                      and {} does not hold it so: {why}. Import the model to a `.zt` artifact \
-                     (`pie model import`), which lays it as the trace reads it",
+                     (`ztensor import`), which lays it as the trace reads it",
                     kind(at),
                     path.display()
                 ))

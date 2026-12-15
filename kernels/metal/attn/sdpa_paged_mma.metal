@@ -415,8 +415,10 @@ METAL_FUNC void sdpa_wide_land(threadgroup bfloat* dst, const thread uint4* w, c
 // the queries against a 16-key block staged in threadgroup memory, the
 // slices' partial scores are summed through the same memory before the online
 // softmax, and each simdgroup accumulates its own slice of the output, in
-// f32.
-template <typename T, int D, bool WITH_LSE>
+// f32. With `REL` (Inkling's), each kept score takes its row's relative
+// bias at the key's distance below `rel_extent` and then the row's log scale,
+// as `sdpa_paged_decode_body`'s `REL` does.
+template <typename T, int D, bool WITH_LSE, bool REL = false>
 inline void sdpa_paged_mma_wide_body(
     const device T* queries,
     const device T* k_pages,
@@ -441,7 +443,11 @@ inline void sdpa_paged_mma_wide_body(
     uint3 tid,
     uint3 tpg,
     uint simd_gid,
-    uint simd_lid) {
+    uint simd_lid,
+    const device float* rel_bias = nullptr,
+    const int rel_extent = 0,
+    const float log_floor = 0.0f,
+    const float log_alpha = 0.0f) {
   // The pool's planes as the layout places them, in elements.
   k_pages = pie_kv_plane(k_pages, kvl.k_offset);
   v_pages = pie_kv_plane(v_pages, kvl.v_offset);
@@ -507,6 +513,17 @@ inline void sdpa_paged_mma_wide_body(
   const int mask_word = live ? int((attention_mask_enabled[my_row] & 3u)) : 0;
   const bool masked  = mask_word != 0;
   const bool wide    = mask_word == 2;
+
+  float rel_tau = 1.0f;
+  const device float* rel_row = rel_bias;
+  if constexpr (REL) {
+    const float ratio = float(q_pos + 1) / log_floor;
+    if (log_alpha != 0.0f && log_floor > 0.0f && ratio > 1.0f) {
+      rel_tau = 1.0f + log_alpha * metal::precise::log(ratio);
+    }
+    rel_row = rel_bias +
+              (size_t(live ? my_row : 0) * size_t(n_q_heads) + size_t(q_head)) * size_t(rel_extent);
+  }
 
   simdgroup_matrix<float, 8, 8> Of[SF];
   _Pragma("clang loop unroll(full)")
@@ -627,7 +644,14 @@ inline void sdpa_paged_mma_wide_body(
                                      uint(kp));
             }
           }
-          if (!keep) sv[c * 2 + j] = NEG_INF;
+          if (!keep) {
+            sv[c * 2 + j] = NEG_INF;
+          } else if (REL) {
+            const int dist = q_pos - (base + kk);
+            float x = sv[c * 2 + j];
+            if (dist >= 0 && dist < rel_extent) x += rel_row[dist];
+            sv[c * 2 + j] = x * rel_tau;
+          }
           lmax = max(lmax, sv[c * 2 + j]);
         }
       }
@@ -784,3 +808,44 @@ template <typename T, int D>
 instantiate_sdpa_paged_mma_wide(bfloat16, bfloat, 128)
 instantiate_sdpa_paged_mma_wide(bfloat16, bfloat, 256)
 instantiate_sdpa_paged_mma_wide(bfloat16, bfloat, 512)
+
+// `sdpa_paged_mma_wide` with Inkling's relative bias and log scale; without
+// `LSE` the log-sum-exp is not landed and `lse` is not read.
+template <typename T, int D, bool LSE>
+[[kernel]] [[max_total_threads_per_threadgroup(D / 128 * 128)]] void sdpa_paged_mma_wide_rel(
+    sdpa_paged_mma_wide_args(T),
+    device float* lse                          [[buffer(18)]],
+    const constant ulong& k_page_stride        [[buffer(19)]],
+    const constant ulong& v_page_stride        [[buffer(20)]],
+    const constant ulong& k_offset             [[buffer(21)]],
+    const constant ulong& v_offset             [[buffer(22)]],
+    const device float* rel_bias               [[buffer(23)]],
+    const constant int& rel_extent             [[buffer(24)]],
+    const constant float& log_floor            [[buffer(25)]],
+    const constant float& log_alpha            [[buffer(26)]],
+    uint3 tid       [[threadgroup_position_in_grid]],
+    uint3 tpg       [[threadgroups_per_grid]],
+    uint simd_gid   [[simdgroup_index_in_threadgroup]],
+    uint simd_lid   [[thread_index_in_simdgroup]]) {
+  threadgroup bfloat kv[sdpa_wide_stage<D>()];
+  (void)sinks;
+  sdpa_paged_mma_wide_body<T, D, LSE, true>(
+      queries, k_pages, v_pages, out, gqa_factor, position_ids, req_of_token,
+      kv_page_indices, kv_page_indptr, page_size, PIE_KV_LAYOUT_ARGS, n_kv_heads, scale,
+      attention_mask, attention_mask_stride, attention_mask_enabled, window,
+      n_rows, lse, kv, tid, tpg, simd_gid, simd_lid, rel_bias, rel_extent, log_floor,
+      log_alpha);
+}
+
+#define instantiate_sdpa_paged_mma_wide_rel_as(host, lse, name, itype, d)    \
+  template [[host_name(host #name "_d_" #d)]]                                \
+  [[kernel]] void sdpa_paged_mma_wide_rel<itype, d, lse>(                    \
+      sdpa_paged_mma_wide_types(itype), device float*, PIE_KV_LAYOUT_TYPES   \
+      const device float*, const constant int&, const constant float&,       \
+      const constant float&, uint3, uint3, uint, uint);
+#define instantiate_sdpa_paged_mma_wide_rel(name, itype, d)                   \
+  instantiate_sdpa_paged_mma_wide_rel_as("sdpa_paged_mma_wide_rel_", true, name, itype, d) \
+  instantiate_sdpa_paged_mma_wide_rel_as("sdpa_paged_mma_wide_rel_nolse_", false, name, itype, d)
+
+instantiate_sdpa_paged_mma_wide_rel(bfloat16, bfloat, 128)
+instantiate_sdpa_paged_mma_wide_rel(bfloat16, bfloat, 256)

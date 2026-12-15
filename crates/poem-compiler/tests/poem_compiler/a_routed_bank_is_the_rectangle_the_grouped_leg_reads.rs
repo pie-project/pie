@@ -19,26 +19,23 @@ fn declared(trace: &Trace, v: ValueId) -> Option<Vec<u64>> {
 
 #[test]
 fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads() {
-    a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(
-        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
-    );
+    a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(poem_compiler::catalog::sample());
 }
 
-/// [`a_routed_bank_is_the_rectangle_the_grouped_leg_reads`] over every split the catalog builds, not a sample of them.
+/// [`a_routed_bank_is_the_rectangle_the_grouped_leg_reads`] over every row and split the catalog builds, not a sample of them.
 #[test]
-#[ignore = "every split: the nightly sweep"]
-fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads_every_split() {
-    a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(poem_compiler::catalog::splits());
+#[ignore = "every row: the nightly sweep"]
+fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads_every_row() {
+    a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(poem_compiler::catalog::every());
 }
 
 fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(
     rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
 ) {
-    let mut faults = Vec::new();
-    let mut checked = 0usize;
-
-    for row in rows {
-        let trace = row.trace(Platform::Cuda);
+    let rows: Vec<_> = rows.collect();
+    let swept = crate::common::sweep_each(&rows, Platform::Cuda, |row, trace| {
+        let mut faults = Vec::new();
+        let mut checked = 0usize;
         for node in &trace.nodes {
             let Operation::Linear(Linear::IndexedMatmul {
                 x,
@@ -92,7 +89,10 @@ fn a_routed_bank_is_the_rectangle_the_grouped_leg_reads_over(
                 )),
             }
         }
-    }
+        (faults, checked)
+    });
+    let checked: usize = swept.iter().map(|(_, checked)| checked).sum();
+    let faults: Vec<String> = swept.into_iter().flat_map(|(faults, _)| faults).collect();
 
     assert!(
         checked > 0,

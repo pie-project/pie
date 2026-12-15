@@ -73,6 +73,8 @@ SPECS = [
         norm_eps = 1e-6,
         bonsai_block = 1024,
         schema = [
+            # The release's own ternary blocks first: a PTQ1_0 GGUF lands as stored.
+            schema(weights = dtype.ptq1_0, kv = dtype.bf16),
             schema(weights = dtype.bf16, kv = dtype.bf16),
             schema(weights = dtype.u2g128, kv = dtype.bf16),
         ],
@@ -415,22 +417,26 @@ def checkpoints(m):
             reads.read_expr(sign, constant(sign.name, signs[w_sign], sign.shape, sign.dtype))
 
     def mlx(reads, m):
+        # The pack is the vendor runtime's GGUF load saved whole: its plus-one
+        # norms carry the GGUF's stored `1 + w`, not the HF `w`, so they take
+        # the same `-1` the GGUF reader gives them (the GDN norm is plain).
+        minus_one = lambda e: e.bias(-1.0)
         t = lambda leaf: "language_model.model." + leaf
         reads.read(m.embed, t("embed_tokens.weight"))
-        reads.read(m.final_norm.w, t("norm.weight"))
+        reads.read_over(m.final_norm.w, t("norm.weight"), minus_one)
         reads.read(m.head, "language_model.lm_head.weight")
         for l, w in enumerate(m.layers):
             n = lambda leaf: t("layers.{}.{}".format(l, leaf))
-            reads.read(w.mixer_norm.w, n("input_layernorm.weight"))
-            reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+            reads.read_over(w.mixer_norm.w, n("input_layernorm.weight"), minus_one)
+            reads.read_over(w.mlp_norm.w, n("post_attention_layernorm.weight"), minus_one)
             if w.attn != None:
                 a = w.attn
                 reads.read(a.qg_proj, n("self_attn.q_proj.weight"))
                 reads.read(a.k_proj, n("self_attn.k_proj.weight"))
                 reads.read(a.v_proj, n("self_attn.v_proj.weight"))
                 reads.read(a.o_proj, n("self_attn.o_proj.weight"))
-                reads.read(a.q_norm.w, n("self_attn.q_norm.weight"))
-                reads.read(a.k_norm.w, n("self_attn.k_norm.weight"))
+                reads.read_over(a.q_norm.w, n("self_attn.q_norm.weight"), minus_one)
+                reads.read_over(a.k_norm.w, n("self_attn.k_norm.weight"), minus_one)
             else:
                 g = w.gdn
                 reads.read(g.in_qkv, n("linear_attn.in_proj_qkv.weight"))

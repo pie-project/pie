@@ -5692,7 +5692,7 @@ fn resolve_cuda_source_text(rel_path: &str, allow_overlays: bool) -> Result<Stri
         });
     }
     Err(Fault::Unsupported(format!(
-        "CUDA kernel source `{rel_path}` not found in built-in catalog or $PIE_HOME/kernels/"
+        "CUDA kernel source `{rel_path}` not found in built-in catalog or configured kernels_dir"
     )))
 }
 

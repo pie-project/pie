@@ -688,7 +688,7 @@ impl Elastic {
     ///
     /// # Errors
     ///
-    /// As [`make_chunk`].
+    /// As [`place_chunk`].
     pub fn back_whole_top(&mut self) -> Result<()> {
         let (from, end) = (self.top_from, self.virtual_bytes);
         for slot in 0..self.top.len() {
@@ -936,7 +936,7 @@ impl Elastic {
     ///
     /// The sparse buffer itself is private, because it is a page table and a
     /// page table has no contents. The memory is in the placement heaps, and
-    /// `make_chunk` makes those `Shared` for exactly this reason -- what lets
+    /// `place_chunk` makes those `Shared` for exactly this reason -- what lets
     /// the host stage into a KV page without a second copy.
     ///
     /// The address is only valid while the span stays mapped. A shrink past
@@ -1082,11 +1082,23 @@ impl Elastic {
     /// addressable, not host owned -- between frames the host owns them
     /// outright, during one it does not.
     pub unsafe fn zero(&self, offset: u64, bytes: u64) -> Result<()> {
+        if bytes < ZERO_SPLIT {
+            return self.walk_spans(offset, bytes, |span, _, take| {
+                // SAFETY: `host_span` returned `take` writable bytes there.
+                unsafe { std::ptr::write_bytes(span.as_ptr(), 0, usize_of(take)) };
+                Ok(())
+            });
+        }
+        // A pool's growth maps gigabytes at once, more than one core clears
+        // at the rate the memory takes them: the spans are cleared on as many
+        // threads as the host has, each a contiguous run of them.
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         self.walk_spans(offset, bytes, |span, _, take| {
-            // SAFETY: `host_span` returned `take` writable bytes there.
-            unsafe { std::ptr::write_bytes(span.as_ptr(), 0, usize_of(take)) };
+            spans.push((span.as_ptr() as usize, usize_of(take)));
             Ok(())
-        })
+        })?;
+        clear_spans(&spans);
+        Ok(())
     }
 
     /// Test builds (`test-slot-fill`): `bytes` from `offset` set to 0xFF (NaN in
@@ -1319,7 +1331,7 @@ impl std::fmt::Debug for Elastic {
 }
 
 thread_local! {
-    /// Heaps [`make_chunk`] made on this thread: what a test reads to see
+    /// Heaps [`place_chunk`] made on this thread: what a test reads to see
     /// that a walk of the backed top made none (per thread, so tests beside
     /// it count their own).
     static HEAPS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1331,13 +1343,42 @@ pub fn heaps_made() -> u64 {
     HEAPS_MADE.with(std::cell::Cell::get)
 }
 
-/// Make a placement heap of `bytes` named in the residency set.
-#[cfg(target_vendor = "apple")]
-fn make_chunk(sparse: &Sparse, bytes: u64) -> Result<Chunk> {
-    let mut chunk = place_chunk(sparse, bytes)?;
-    chunk.reside(sparse, true);
-    sparse.residency().commit();
-    Ok(chunk)
+/// The bytes from which [`Elastic::zero`] clears on several threads.
+const ZERO_SPLIT: u64 = 32 * 1024 * 1024;
+
+/// Zero each `(address, length)` span, the spans shared out over the host's
+/// threads in contiguous runs of about equal bytes.
+fn clear_spans(spans: &[(usize, usize)]) {
+    let total: usize = spans.iter().map(|&(_, len)| len).sum();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(spans.len())
+        .max(1);
+    let share = total.div_ceil(threads);
+    let mut runs: Vec<&[(usize, usize)]> = Vec::with_capacity(threads);
+    let (mut from, mut held) = (0, 0);
+    for (at, &(_, len)) in spans.iter().enumerate() {
+        held += len;
+        if held >= share {
+            runs.push(&spans[from..=at]);
+            (from, held) = (at + 1, 0);
+        }
+    }
+    if from < spans.len() {
+        runs.push(&spans[from..]);
+    }
+    std::thread::scope(|scope| {
+        for run in runs {
+            scope.spawn(move || {
+                for &(at, len) in run {
+                    // SAFETY: each span is `len` writable host bytes of a
+                    // mapped chunk ([`Elastic::host_span`]), no two alike,
+                    // and the caller of `zero` holds them from the GPU.
+                    unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
+                }
+            });
+        }
+    });
 }
 
 /// Make a placement heap of `bytes` and a buffer aliasing all of it, not yet
@@ -1477,6 +1518,7 @@ fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<(u64, u64)>> {
     // A refcount bump so the sparse buffer can be handed to the mapping
     // queue while `buffer.chunks` is borrowed mutably.
     let target_buffer = buffer.buffer.clone();
+    let mut resided = false;
     while buffer.committed < target {
         if buffer
             .chunks
@@ -1485,9 +1527,19 @@ fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<(u64, u64)>> {
         {
             let offset = buffer.chunks.len() as u64 * CHUNK;
             let size = CHUNK.min(buffer.virtual_bytes - offset);
-            match make_chunk(&sparse, size) {
-                Ok(chunk) => buffer.chunks.push(chunk),
+            // Named in the residency set now, the set committed once after
+            // the loop: a growth of gigabytes makes hundreds of heaps, and a
+            // commit each cost a third of the growth.
+            match place_chunk(&sparse, size) {
+                Ok(mut chunk) => {
+                    chunk.reside(&sparse, true);
+                    resided = true;
+                    buffer.chunks.push(chunk);
+                }
                 Err(error) => {
+                    if resided {
+                        sparse.residency().commit();
+                    }
                     // Un-charge only what has not been mapped. The tiles that
                     // did land are real and still owed for.
                     let mut state = state.lock().expect("state lock poisoned");
@@ -1516,6 +1568,9 @@ fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<(u64, u64)>> {
         let mut state = state.lock().expect("state lock poisoned");
         state.budget.committed += grow;
         state.budget.high_water = state.budget.high_water.max(state.budget.committed);
+    }
+    if resided {
+        sparse.residency().commit();
     }
     Ok(Some((from, buffer.committed)))
 }

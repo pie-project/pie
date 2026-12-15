@@ -44,6 +44,17 @@ pub fn decode_mlx_affine_codes(bytes: &[u8], bits: u32) -> Vec<f64> {
             values
         }
         8 => bytes.iter().map(|byte| f64::from(*byte)).collect(),
-        other => unreachable!("an MLX affine code is 2, 4 or 8 bits, not {other}"),
+        // Six-bit codes run as one little-endian bit stream, four codes to
+        // three bytes.
+        6 => bytes
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|b| {
+                let word = u32::from(b[0]) | u32::from(b[1]) << 8 | u32::from(b[2]) << 16;
+                [0, 6, 12, 18].map(|shift| f64::from((word >> shift) & 0x3F))
+            })
+            .collect(),
+        other => unreachable!("an MLX affine code is 2, 4, 6 or 8 bits, not {other}"),
     }
 }

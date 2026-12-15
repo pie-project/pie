@@ -151,8 +151,21 @@ fn a_dense_trace_dispatches_nothing() {
 /// combine, and the rank's trace checks.
 #[test]
 fn every_moe_row_dispatches_every_layer() {
+    every_moe_row_dispatches_every_layer_over(poem_compiler::catalog::deployment_sample());
+}
+
+/// [`every_moe_row_dispatches_every_layer`] over every deployment, not a sample of them.
+#[test]
+#[ignore = "every row: the nightly sweep"]
+fn every_moe_row_dispatches_every_layer_every_row() {
+    every_moe_row_dispatches_every_layer_over(poem_compiler::catalog::deployments());
+}
+
+fn every_moe_row_dispatches_every_layer_over(
+    rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+) {
     let mut moe = 0;
-    for row in poem_compiler::catalog::deployments() {
+    for row in rows {
         let Ok(whole) = row.try_trace(Platform::Cuda) else {
             continue;
         };

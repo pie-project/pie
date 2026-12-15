@@ -226,8 +226,8 @@ pub fn carried(path: &Path) -> Result<Arc<poem::star::Package>> {
             "{path:?} was imported with the package `{}`, which this build's catalog does not \
              hold{}",
             stamp.package,
-            match crate::catalog::installed() {
-                Some(models) => format!(" (it reads {models:?} and what it embeds)"),
+            match crate::catalog::overlay_path() {
+                Some(models) => format!(" (it reads {models:?} over what it embeds)"),
                 None => String::new(),
             }
         )
@@ -259,7 +259,7 @@ fn packaged_inner(
             ?artifact,
             package = stamp.package,
             "the package differs from the one the artifact was imported with; it serves if its \
-             layout is the same, and `pie model import` writes the artifact again if not"
+             layout is the same, and `ztensor import` writes the artifact again if not"
         );
     }
     let (model, base) = package.manifest().parse(&stamp.deployment).ok_or_else(|| {
@@ -312,7 +312,8 @@ pub fn identify(checkpoint: &Path, platform: Platform) -> Result<String> {
     }
     let source = open_source(checkpoint)?;
     let metadata = checkpoint_metadata(checkpoint)?;
-    first_fit(&metadata, platform, catalog().fits(&source, platform)).map_err(|misses| {
+    let cat = catalog();
+    first_fit(&metadata, platform, cat.fits(&source, platform)).map_err(|misses| {
         anyhow!(
             "{checkpoint:?} matches no deployment this build ships:\n  {}",
             misses.join("\n  ")
@@ -371,7 +372,7 @@ pub fn verify_artifact(artifact: &Path, platform: Platform) -> Result<String> {
                     .ok()
                     .flatten()
                     .and_then(|stamp| {
-                        let pkg = catalog().package(&stamp.package)?;
+                        let pkg = crate::catalog::package(&stamp.package)?;
                         Some(
                             !stamp.package_digest.is_empty()
                                 && stamp.package_digest != pkg.digest(),
@@ -381,7 +382,7 @@ pub fn verify_artifact(artifact: &Path, platform: Platform) -> Result<String> {
                 if stale_digest || poem::import::is_older_layout_plane(&source, missing) {
                     return anyhow!(
                         "this package was imported with an older layout; re-import with \
-                         `pie model import --force {name}` ({artifact:?} misses `{missing}`)"
+                         `ztensor import --force -d {name}` ({artifact:?} misses `{missing}`)"
                     );
                 }
             }
@@ -411,7 +412,13 @@ pub fn conversion_contract(
     platform: Platform,
 ) -> Option<(String, ModelContract)> {
     let target = convert_target();
-    for deployment in catalog().candidates_of(source, platform) {
+    let cat = catalog();
+    // A deployment that lands the checkpoint's own codes is preferred; one
+    // that re-quantizes some plane of it, or widens its codes to a float
+    // plane, is taken only when none does (a quantized release at a grouping
+    // no deployment ships as stored), the one re-coding the fewest first.
+    let mut requantizing = None;
+    for deployment in cat.candidates_of(source, platform) {
         let contract = match deployment.contract(source, platform) {
             Ok(contract) => contract,
             Err(why) => {
@@ -422,15 +429,22 @@ pub fn conversion_contract(
                 continue;
             }
         };
-        if let Some(plane) = poem_compiler::catalog::requantizes(&contract) {
+        let requantized = requantized_planes(&contract) + widened_planes(source, &contract);
+        if requantized > 0 {
+            if requantizing
+                .as_ref()
+                .is_some_and(|(fewest, _, _)| *fewest <= requantized)
+            {
+                continue;
+            }
             tracing::debug!(
                 deployment = %deployment.name,
-                "identify: reads it only by re-quantizing `{plane}`; not by identification"
+                "identify: reads it only by re-coding {requantized} quantized plane(s); kept as a fallback"
             );
-            continue;
         }
         match checkpoint::plan::compile(metadata, &contract, target.clone()) {
-            Ok(_) => return Some((deployment.name, contract)),
+            Ok(_) if requantized == 0 => return Some((deployment.name, contract)),
+            Ok(_) => requantizing = Some((requantized, deployment.name, contract)),
             Err(why) => {
                 tracing::debug!(
                     deployment = %deployment.name,
@@ -439,7 +453,77 @@ pub fn conversion_contract(
             }
         }
     }
-    None
+    requantizing.map(|(_, name, contract)| (name, contract))
+}
+
+/// How many of `contract`'s float planes decode MLX affine codes the
+/// checkpoint stores: a bf16 deployment reads a 4-bit release only by
+/// widening it, where a 4-bit one lands its codes.
+fn widened_planes(source: &ztensor::Source, contract: &ModelContract) -> usize {
+    use checkpoint::types::Encoding;
+    use std::collections::{HashMap, HashSet};
+    let by_name: HashMap<&str, &checkpoint::contract::TensorContract> = contract
+        .tensors
+        .iter()
+        .map(|t| (t.name.as_str(), t))
+        .collect();
+    let codes = |name: &str| {
+        name.strip_suffix(".weight").is_some_and(|stem| {
+            source.get(&format!("{stem}.scales")).is_some()
+                && source.get(&format!("{stem}.biases")).is_some()
+        })
+    };
+    // Whether `t` reads MLX codes, directly or through the planes it reads.
+    let reads_codes = |t: &checkpoint::contract::TensorContract| {
+        let mut seen = HashSet::new();
+        let mut stack = vec![t];
+        while let Some(t) = stack.pop() {
+            if !seen.insert(t.name.as_str()) {
+                continue;
+            }
+            if t.expr.sources().iter().any(|name| codes(name)) {
+                return true;
+            }
+            stack.extend(
+                t.expr
+                    .outputs()
+                    .iter()
+                    .filter_map(|name| by_name.get(name).copied()),
+            );
+        }
+        false
+    };
+    contract
+        .tensors
+        .iter()
+        .filter(|t| matches!(t.visibility, checkpoint::contract::Visibility::Public))
+        .filter(|t| matches!(t.encoding, Encoding::Raw(_)))
+        .filter(|t| reads_codes(t))
+        .count()
+}
+
+/// How many of `contract`'s published planes are quantized from codes the
+/// checkpoint stores quantized otherwise: the fallback re-quantizing the
+/// fewest stays closest to the release.
+fn requantized_planes(contract: &ModelContract) -> usize {
+    use checkpoint::types::Encoding;
+    contract
+        .tensors
+        .iter()
+        .filter(|stored| {
+            stored.name.strip_suffix(".stored").is_some_and(|name| {
+                matches!(stored.encoding, Encoding::Quant(_))
+                    && contract
+                        .tensors
+                        .iter()
+                        .any(|t| t.name == name && matches!(t.encoding, Encoding::Quant(_)))
+            })
+        })
+        .count()
+        + usize::from(
+            poem_compiler::catalog::requantizes(contract).is_some()
+                && !contract.tensors.iter().any(|t| t.name.ends_with(".stored")),
+        )
 }
 
 fn convert_target() -> checkpoint::plan::StorageTarget {
@@ -652,7 +736,8 @@ mod tests {
             why.contains("gemma4-vision"),
             "the refusal names what was asked for: {why}"
         );
-        let ships = catalog()
+        let cat = catalog();
+        let ships = cat
             .deployments()
             .next()
             .expect("a catalog of at least one row");
@@ -669,7 +754,8 @@ mod tests {
         let source = ztensor::Source::open(&path).expect("open the checkpoint");
         let metadata = checkpoint_metadata(&path).expect("read the checkpoint");
 
-        let row = catalog().deployments().next().expect("a one-rank row");
+        let cat = catalog();
+        let row = cat.deployments().next().expect("a one-rank row");
         let why = conversion_contract_named(&source, &metadata, Platform::Cuda, &row.name)
             .expect_err("no row reads a checkpoint of one stranger")
             .to_string();

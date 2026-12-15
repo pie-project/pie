@@ -20,6 +20,8 @@ use engine::wire::{PageKind, ShardEvent, UnpinMode};
 use eta_ir::registry::GeometryClass;
 
 type RecordPieces = Vec<(ShapeId, Vec<u32>)>;
+type ChunkReclaim = (bool, u64, PageKind, u32);
+type ChunkRunCost = (u64, u64, usize);
 
 #[derive(Debug, Clone)]
 struct OpenChunk {
@@ -90,7 +92,7 @@ impl OpenChunk {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct TierPool {
     domain: Option<MemoryDomain>,
     total_chunks: u32,
@@ -127,6 +129,37 @@ impl TierPool {
         self.open.insert(chunk, open);
         Some(slot)
     }
+    fn alloc_pieces(
+        &mut self,
+        shapes: &HashMap<ShapeId, ShapeMeta>,
+        pieces: &[(ShapeId, Vec<u32>)],
+    ) -> Option<RecordPieces> {
+        let mut dst = Vec::with_capacity(pieces.len());
+        for (shape, src_slots) in pieces {
+            let spc = shapes[shape].slots_per_chunk;
+            dst.push((*shape, Vec::with_capacity(src_slots.len())));
+            let (_, slots) = dst.last_mut().unwrap();
+            for _ in src_slots {
+                let Some(slot) = self.alloc_slot(*shape, spc) else {
+                    self.free_pieces(shapes, dst);
+                    return None;
+                };
+                slots.push(slot);
+            }
+        }
+        Some(dst)
+    }
+
+    fn free_pieces(&mut self, shapes: &HashMap<ShapeId, ShapeMeta>, pieces: RecordPieces) {
+        for (shape, slots) in pieces {
+            if let Some(meta) = shapes.get(&shape) {
+                for slot in slots {
+                    self.free_slot(meta.slots_per_chunk, slot);
+                }
+            }
+        }
+    }
+
     fn free_slot(&mut self, slots_per_chunk: u32, slot_ref: u32) {
         let chunk = slot_ref / slots_per_chunk.max(1);
         if let Some(open) = self.open.get_mut(&chunk) {
@@ -566,32 +599,36 @@ impl VmPool {
         prev
     }
 
+    fn eviction_pages(
+        &self,
+        mode: UnpinMode,
+    ) -> impl Iterator<Item = (u64, PageKind, u32, u32, ShapeMeta)> + '_ {
+        let lru = match mode {
+            UnpinMode::Droppable => &self.droppable_lru,
+            UnpinMode::Preserve => &self.preserve_lru,
+        };
+        lru.iter().filter_map(move |&(tick, kind, id)| {
+            let PageState::UnpinnedResident {
+                device_slot,
+                mode: cur_mode,
+                tick: cur_tick,
+            } = self.page_get(kind, id)?
+            else {
+                return None;
+            };
+            let shape = self.shape_for_kind(kind).ok()?;
+            (cur_mode == mode && cur_tick == tick).then_some((tick, kind, id, device_slot, shape))
+        })
+    }
+
     fn next_eviction_page(
         &self,
         mode: UnpinMode,
         prefer_shape: Option<ShapeId>,
         min_phys: Option<u32>,
     ) -> Option<(u64, PageKind, u32, u32, ShapeMeta)> {
-        let lru = match mode {
-            UnpinMode::Droppable => &self.droppable_lru,
-            UnpinMode::Preserve => &self.preserve_lru,
-        };
         let mut fallback = None;
-        for &(tick, kind, id) in lru {
-            let Ok(shape) = self.shape_for_kind(kind) else {
-                continue;
-            };
-            let Some(PageState::UnpinnedResident {
-                device_slot,
-                mode: cur_mode,
-                tick: cur_tick,
-            }) = self.page_get(kind, id)
-            else {
-                continue;
-            };
-            if cur_mode != mode || cur_tick != tick {
-                continue;
-            }
+        for (tick, kind, id, device_slot, shape) in self.eviction_pages(mode) {
             if let Some(floor) = min_phys {
                 if self
                     .table
@@ -986,6 +1023,16 @@ impl VmPool {
             self.lent.remove(logical);
             self.free_logical.insert(*logical);
         }
+        self.update_ring_residency(engine)?;
+        tracing::debug!(
+            taken = taken.len(),
+            lent = self.lent.len(),
+            "shard pool: took lent chunks back from the engine's weight caches"
+        );
+        Ok(!taken.is_empty())
+    }
+
+    fn update_ring_residency(&mut self, engine: &mut dyn DeviceDriver) -> Result<()> {
         let mut residency = self.weight_residency.clone().unwrap_or_default();
         let staging = self.ring_staging();
         residency
@@ -994,12 +1041,7 @@ impl VmPool {
         residency.staging.extend(staging);
         engine.set_weight_residency(&residency)?;
         self.weight_residency = Some(residency);
-        tracing::debug!(
-            taken = taken.len(),
-            lent = self.lent.len(),
-            "shard pool: took lent chunks back from the engine's weight caches"
-        );
-        Ok(!taken.is_empty())
+        Ok(())
     }
 
     /// The bytes lent to the engine's weight caches, cut to at most `cap`
@@ -1020,14 +1062,7 @@ impl VmPool {
         self.lent.clear();
         self.free_logical.extend(freed);
         self.lend_to_rings(engine, Some(u32::try_from(cap / chunk).unwrap_or(u32::MAX)))?;
-        let mut residency = self.weight_residency.clone().unwrap_or_default();
-        let staging = self.ring_staging();
-        residency
-            .staging
-            .retain(|(id, _)| !staging.iter().any(|(ring, _)| ring == id));
-        residency.staging.extend(staging);
-        engine.set_weight_residency(&residency)?;
-        self.weight_residency = Some(residency);
+        self.update_ring_residency(engine)?;
         Ok(lent(self))
     }
 
@@ -1118,6 +1153,7 @@ impl VmPool {
             act_replay: self.facts.act_replay.clone(),
             rs_compact: self.facts.rs_compact,
             rs_scratch_per_fire: self.facts.rs_scratch_per_fire,
+            snapshots_per_lane: self.facts.snapshots_per_lane,
             ring_grows: self.facts.ring_grows,
             eager_rungs: self.facts.eager_rungs.clone(),
             held_bytes: 0,
@@ -1258,20 +1294,61 @@ impl VmPool {
     #[must_use]
     pub fn target_kv_capacity_pages(&self) -> u32 {
         self.kv_shape.map_or(0, |kv| {
-            let chunks = self
-                .kv_chunks_capacity()
-                .saturating_sub(self.non_kv_slack_chunks() + self.non_kv_headroom_chunks());
+            // One walk of the open chunks for both tallies: the target is
+            // asked after every batch a shard applies, and a pool's open
+            // chunks run to tens of thousands.
+            let (guest, slack) = self.open_chunk_tallies(kv.id);
+            let capacity = self
+                .safe_state_chunks_capacity()
+                .saturating_sub(guest.max(self.guest_reserve_chunks()));
+            let chunks = capacity.saturating_sub(slack + self.headroom_of(capacity));
             u32::try_from(u64::from(chunks).saturating_mul(u64::from(kv.slots_per_chunk)))
                 .unwrap_or(u32::MAX)
         })
     }
 
+    /// [`Self::guest_chunks_used`], and the slack, in one walk of the open
+    /// chunks (`kv` the kv shape): the slack is
+    /// whole chunks' worth of free slots inside the chunks the state shapes
+    /// beside kv (records, rs and window buffers) hold open: room only that
+    /// shape can use. The runtime charges those shapes as if packed, so a
+    /// target that left this slack in would state kv room no slot backs, and
+    /// a fire granted against it would find no device slot.
+    fn open_chunk_tallies(&self, kv: ShapeId) -> (u32, u32) {
+        let mut guest = 0u32;
+        // (shape, free slots, slots a chunk): a pool holds a handful of
+        // shapes beside kv.
+        let mut free: Vec<(ShapeId, u64, u32)> = Vec::new();
+        for chunk in self.open_chunks.values() {
+            if chunk.shape == kv {
+                continue;
+            }
+            if !self.is_state_shape(chunk.shape) {
+                guest += 1;
+                continue;
+            }
+            let at = match free.iter().position(|(shape, _, _)| *shape == chunk.shape) {
+                Some(at) => at,
+                None => {
+                    free.push((chunk.shape, 0, chunk.slots_per_chunk.max(1)));
+                    free.len() - 1
+                }
+            };
+            free[at].1 += chunk.free_indices.len() as u64;
+        }
+        let slack = free
+            .iter()
+            .map(|&(_, slots, spc)| u32::try_from(slots / u64::from(spc)).unwrap_or(u32::MAX))
+            .sum();
+        (guest, slack)
+    }
+
     /// Chunks the kv target keeps back for slack the non-kv state shapes may
-    /// open later: kv granted against room that slack then takes has no
-    /// slot when its fire lands. Only on a pool that holds such shapes;
-    /// 4 chunks at most, and a pool keeps back one chunk in 64 of its kv
-    /// chunks at most.
-    fn non_kv_headroom_chunks(&self) -> u32 {
+    /// open later, given the kv chunks' capacity: kv granted against room
+    /// that slack then takes has no slot when its fire lands. Only on a pool
+    /// that holds such shapes; 4 chunks at most, and a pool keeps back one
+    /// chunk in 64 of its kv chunks at most.
+    fn headroom_of(&self, kv_capacity: u32) -> u32 {
         const HEADROOM: u32 = 4;
         let holds_non_kv = self.rs_buf_shape.is_some()
             || self.win_buf_shape.is_some()
@@ -1281,29 +1358,7 @@ impl VmPool {
         }
         // A small pool keeps back a share, not the whole headroom: one chunk
         // in 64 at most.
-        HEADROOM.min(self.kv_chunks_capacity() / 64)
-    }
-
-    /// Whole chunks' worth of free slots inside the chunks the state shapes
-    /// beside kv (records, rs and window buffers) hold open: room only that
-    /// shape can use. The runtime charges those shapes as if packed, so a
-    /// target that left this slack in would state kv room no slot backs, and
-    /// a fire granted against it would find no device slot.
-    fn non_kv_slack_chunks(&self) -> u32 {
-        let kv = self.kv_shape.map(|s| s.id);
-        let mut free: HashMap<ShapeId, (u64, u32)> = HashMap::new();
-        for chunk in self.open_chunks.values() {
-            if Some(chunk.shape) == kv || !self.is_state_shape(chunk.shape) {
-                continue;
-            }
-            let entry = free
-                .entry(chunk.shape)
-                .or_insert((0, chunk.slots_per_chunk.max(1)));
-            entry.0 += chunk.free_indices.len() as u64;
-        }
-        free.values()
-            .map(|&(slots, spc)| u32::try_from(slots / u64::from(spc)).unwrap_or(u32::MAX))
-            .sum()
+        HEADROOM.min(kv_capacity / 64)
     }
 
     #[must_use]
@@ -1359,6 +1414,98 @@ impl VmPool {
         engine.commit_segments(next)?;
         self.committed_segments = next;
         Ok(true)
+    }
+
+    /// Commits, in one growth, the segments a batch's new records and kv
+    /// pages lack of committed room: `records` records new to the pool and
+    /// `kv_pages` kv pages. Taken a slot at a time, the pool grows a segment
+    /// a call, and a segment's growth costs its residency commit and its
+    /// heaps' first touch once a call; a batch of records grows the
+    /// segments it needs together. What is committed is what the batch
+    /// takes, within the budget the pool would grow to anyway
+    /// ([`Self::try_commit_more_segments`]).
+    pub fn grow_ahead(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        records: u32,
+        kv_pages: u32,
+    ) -> Result<()> {
+        if !self.initialized
+            || !self.supports_pool
+            || self.facts.segments.growth == Growth::Fixed
+            || (records == 0 && kv_pages == 0)
+        {
+            return Ok(());
+        }
+        let max_segs = self
+            .state_phys_limit()
+            .div_ceil(self.segment_chunks)
+            .min(self.max_segments);
+        if self.committed_segments >= max_segs {
+            return Ok(());
+        }
+        // Each tally stops once it covers what the batch takes: a batch
+        // that fits, as most do, pays a few chunks' look, not a walk of a
+        // pool of thousands (it runs on every batch that allocates).
+        let limit = self.committed_phys_limit();
+        let below = |l: u32| self.table.physical(l).is_some_and(|p| p < limit);
+        let open_free = |shape: ShapeMeta, wanted: u64| -> u64 {
+            let mut free = 0u64;
+            if let Some(set) = self.non_full_chunks.get(&shape.id) {
+                for chunk in set
+                    .iter()
+                    .filter(|&&l| below(l))
+                    .filter_map(|l| self.open_chunks.get(l))
+                    .filter(|c| c.pinned_run.is_none())
+                {
+                    free += chunk.free_indices.len() as u64;
+                    if free >= wanted {
+                        break;
+                    }
+                }
+            }
+            free
+        };
+        let mut chunks = 0u64;
+        let mut want = |shape: ShapeMeta, slots: u64| {
+            let lacking = slots.saturating_sub(open_free(shape, slots));
+            chunks += lacking.div_ceil(u64::from(shape.slots_per_chunk.max(1)));
+        };
+        if records > 0 {
+            for meta in &self.record_shapes {
+                want(
+                    *meta,
+                    u64::from(self.pieces_of(*meta, Some(1))) * u64::from(records),
+                );
+            }
+        }
+        if kv_pages > 0
+            && let Some(kv) = self.kv_shape
+        {
+            want(kv, u64::from(kv_pages));
+        }
+        if chunks == 0 {
+            return Ok(());
+        }
+        let free = self
+            .free_logical
+            .iter()
+            .filter(|&&l| below(l))
+            .take(usize::try_from(chunks).unwrap_or(usize::MAX))
+            .count() as u64;
+        let short = chunks.saturating_sub(free);
+        if short == 0 {
+            return Ok(());
+        }
+        let segments = u32::try_from(short.div_ceil(u64::from(self.segment_chunks.max(1))))
+            .unwrap_or(u32::MAX);
+        let target = self
+            .committed_segments
+            .saturating_add(segments)
+            .min(max_segs);
+        engine.commit_segments(target)?;
+        self.committed_segments = target;
+        Ok(())
     }
 
     fn remove_open_chunk(&mut self, logical: u32) {
@@ -1942,50 +2089,13 @@ impl VmPool {
         Ok(true)
     }
 
-    fn alloc_record_tier_pieces(
-        &mut self,
-        domain: MemoryDomain,
-        pieces: &[(ShapeId, Vec<u32>)],
-    ) -> Result<Option<RecordPieces>> {
-        let mut dst_pieces = Vec::with_capacity(pieces.len());
-        let mut ok = true;
-        for (shape_id, src_slots) in pieces {
-            let meta = *self
-                .shapes_by_id
-                .get(shape_id)
-                .ok_or_else(|| Error::Invalid(format!("unknown record shape {shape_id}")))?;
-            let mut tier_slots = Vec::with_capacity(src_slots.len());
-            for _ in src_slots {
-                if let Some(s) = self
-                    .tier_mut(domain)
-                    .and_then(|t| t.alloc_slot(meta.id, meta.slots_per_chunk))
-                {
-                    tier_slots.push(s);
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            dst_pieces.push((*shape_id, tier_slots));
-            if !ok {
-                break;
-            }
-        }
-        if !ok {
-            self.free_record_tier_pieces(domain, dst_pieces);
-            return Ok(None);
-        }
-        Ok(Some(dst_pieces))
-    }
-
     fn free_record_tier_pieces(&mut self, domain: MemoryDomain, pieces: RecordPieces) {
-        for (sid, slots) in pieces {
-            if let Some(&meta) = self.shapes_by_id.get(&sid) {
-                for s in slots {
-                    self.free_tier_slot(domain, meta.slots_per_chunk, s);
-                }
-            }
-        }
+        let tier = match domain {
+            MemoryDomain::HostPinned => &mut self.host_tier,
+            MemoryDomain::LocalDisk => &mut self.disk_tier,
+            _ => return,
+        };
+        tier.free_pieces(&self.shapes_by_id, pieces);
     }
 
     fn swap_out_record(&mut self, engine: &mut dyn DeviceDriver, id: u32) -> Result<bool> {
@@ -2000,16 +2110,11 @@ impl VmPool {
         if !self.supports_tiers {
             return Ok(false);
         }
-        let mut chosen = None;
-        for domain in [MemoryDomain::HostPinned, MemoryDomain::LocalDisk] {
-            if self.tier_mut(domain).is_some_and(|t| t.available())
-                && let Some(dst) = self.alloc_record_tier_pieces(domain, &pieces)?
-            {
-                chosen = Some((domain, dst));
-                break;
-            }
-        }
-        let Some((domain, dst_pieces)) = chosen else {
+        let tiers = [&mut self.host_tier, &mut self.disk_tier];
+        let Some((domain, dst_pieces)) = tiers.into_iter().find_map(|tier| {
+            let domain = tier.domain?;
+            Some((domain, tier.alloc_pieces(&self.shapes_by_id, &pieces)?))
+        }) else {
             return Ok(false);
         };
         if let Err(err) = self.copy_piece_lists(
@@ -3541,44 +3646,113 @@ impl VmPool {
         Ok(ScratchPlace::Chunks { run, pieces })
     }
 
-    /// Takes back the lent chunks of the `run`-chunk window, within one
-    /// segment below the committed limit, that holds the fewest of them and
-    /// no chunk state holds. Answers whether such a window came free.
-    fn give_back_lent_run(&mut self, engine: &mut dyn DeviceDriver, run: u32) -> Result<bool> {
-        if self.lent.is_empty() || run == 0 {
-            return Ok(false);
-        }
-        let limit = self.committed_phys_limit();
-        let mut best: Option<(usize, u32)> = None;
-        let mut p = 0u32;
-        while p + run <= limit {
-            let seg = p / self.segment_chunks;
-            if seg != (p + run - 1) / self.segment_chunks {
-                p = (seg + 1) * self.segment_chunks;
+    fn find_chunk_run(
+        &self,
+        run: u32,
+        limit: u32,
+        blockers: &HashMap<u32, Vec<ChunkReclaim>>,
+    ) -> Option<(u32, BTreeSet<ChunkReclaim>, ChunkRunCost)> {
+        let mut best = None;
+        for start in 0..=limit.checked_sub(run)? {
+            if start % self.segment_chunks > self.segment_chunks - run {
                 continue;
             }
-            let mut lent = 0usize;
-            let usable = (p..p + run).all(|phys| match self.table.logical(phys) {
-                Some(l) if self.free_logical.contains(&l) => true,
-                Some(l) if self.lent.contains_key(&l) => {
-                    lent += 1;
-                    true
+            let mut loans = 0;
+            let mut actions = BTreeSet::<ChunkReclaim>::new();
+            let usable = (start..start + run).all(|phys| {
+                let logical = self.table.logical(phys).unwrap();
+                let lent = self.lent.contains_key(&logical);
+                loans += usize::from(lent);
+                if lent || self.free_logical.contains(&logical) {
+                    return true;
                 }
-                _ => false,
+                let Some((chunk, entries)) =
+                    self.open_chunks.get(&logical).zip(blockers.get(&logical))
+                else {
+                    return false;
+                };
+                if chunk.pinned_run.is_some()
+                    || chunk.free_indices.len() + entries.len() != chunk.slots_per_chunk as usize
+                {
+                    return false;
+                }
+                actions.extend(entries);
+                true
             });
-            if usable && lent > 0 && best.is_none_or(|(n, _)| lent < n) {
-                best = Some((lent, p));
+            let Some((swap, drop)) = usable.then(|| self.chunk_reclaim_cost(&actions)).flatten()
+            else {
+                continue;
+            };
+            let cost = (swap, drop, loans);
+            if best.as_ref().is_none_or(|(_, _, old)| cost < *old) {
+                best = Some((start, actions, cost));
+                if cost == (0, 0, 0) {
+                    break;
+                }
             }
-            p += 1;
         }
-        let Some((_, start)) = best else {
-            return Ok(false);
-        };
-        let taken: Vec<u32> = (start..start + run)
-            .filter_map(|phys| self.table.logical(phys))
-            .filter(|l| self.lent.contains_key(l))
-            .collect();
-        self.return_lent(engine, &taken)
+        best
+    }
+
+    fn chunk_reclaim_cost(&self, actions: &BTreeSet<ChunkReclaim>) -> Option<(u64, u64)> {
+        let (mut swap, mut drop) = (0, 0);
+        let mut tiers = None;
+        for &(droppable, _, kind, id) in actions {
+            let page;
+            let pieces = if kind == PageKind::Record {
+                let RecordState::UnpinnedResident { pieces, .. } = &self.records[&id] else {
+                    return None;
+                };
+                pieces.as_slice()
+            } else {
+                page = [(self.shape_for_kind(kind).ok()?.id, vec![0])];
+                &page
+            };
+            let bytes: u64 = pieces
+                .iter()
+                .map(|(shape, slots)| self.shapes_by_id[shape].slot_bytes * slots.len() as u64)
+                .sum();
+            if droppable {
+                drop += bytes;
+            } else {
+                if !self.supports_tiers {
+                    return None;
+                }
+                let tiers =
+                    tiers.get_or_insert_with(|| [self.host_tier.clone(), self.disk_tier.clone()]);
+                tiers
+                    .iter_mut()
+                    .find_map(|tier| tier.alloc_pieces(&self.shapes_by_id, pieces))?;
+                swap += bytes;
+            }
+        }
+        Some((swap, drop))
+    }
+
+    fn chunk_reclaim_actions(&self) -> HashMap<u32, Vec<ChunkReclaim>> {
+        let mut blockers: HashMap<u32, Vec<_>> = HashMap::new();
+        for mode in [UnpinMode::Droppable, UnpinMode::Preserve] {
+            let drop = mode == UnpinMode::Droppable;
+            for (tick, kind, id, slot, shape) in self.eviction_pages(mode) {
+                blockers
+                    .entry(slot / shape.slots_per_chunk)
+                    .or_default()
+                    .push((drop, tick, kind, id));
+            }
+        }
+        for (&id, state) in &self.records {
+            let RecordState::UnpinnedResident { pieces, mode, tick } = state else {
+                continue;
+            };
+            let action = (*mode == UnpinMode::Droppable, *tick, PageKind::Record, id);
+            for (shape, slots) in pieces {
+                let spc = self.shapes_by_id[shape].slots_per_chunk;
+                for slot in slots {
+                    blockers.entry(slot / spc).or_default().push(action);
+                }
+            }
+        }
+        blockers
     }
 
     fn alloc_contiguous_chunk_run(
@@ -3588,60 +3762,75 @@ impl VmPool {
         run: u32,
         events: &mut Vec<ShardEvent>,
     ) -> Result<u32> {
-        for _ in 0..4 {
-            let limit = self.committed_phys_limit();
-            let (mut found, mut p) = (None, 0u32);
-            while p + run <= limit {
-                let seg_a = p / self.segment_chunks;
-                if seg_a != (p + run - 1) / self.segment_chunks {
-                    p = (seg_a + 1) * self.segment_chunks;
-                    continue;
-                }
-                if (p..p + run).all(|phys| {
-                    self.table
-                        .logical(phys)
-                        .is_some_and(|l| self.free_logical.contains(&l))
-                }) {
-                    found = Some(p);
-                    break;
-                }
-                p += 1;
-            }
-            if let Some(start_phys) = found {
-                let first_logical = self.table.logical(start_phys).unwrap();
-                for off in 0..run {
-                    let logical = self.table.logical(start_phys + off).unwrap();
-                    self.free_logical.remove(&logical);
-                    let mut chunk = OpenChunk::new(meta.id, meta.slots_per_chunk);
-                    chunk.free_indices.clear();
-                    chunk.pinned_run = Some((first_logical, run));
-                    self.open_chunks.insert(logical, chunk);
-                }
-                return Ok(first_logical);
-            }
-            if self.try_commit_more_segments(engine)? {
-                continue;
-            }
-            // A run wants its chunks side by side: take back the lent chunks
-            // of one window whose every other chunk is free.
-            if self.give_back_lent_run(engine, run)? {
-                continue;
-            }
-            if !self.reclaim_until(
-                engine,
-                Some(meta.id),
-                self.committed_phys_limit(),
-                true,
-                events,
-            )? {
-                break;
-            }
-        }
-        Err(Error::Exhausted {
+        let exhausted = |this: &Self| Error::Exhausted {
             resource: "chunks",
             wanted: u64::from(run),
-            available: 0,
-        })
+            available: this
+                .free_logical
+                .iter()
+                .filter(|&&logical| {
+                    this.table
+                        .physical(logical)
+                        .is_some_and(|p| p < this.committed_phys_limit())
+                })
+                .count() as u64,
+        };
+        if run == 0 || run > self.segment_chunks {
+            return Err(exhausted(self));
+        }
+        let (start_phys, actions, _) = loop {
+            let limit = self.committed_phys_limit();
+            let window = self.find_chunk_run(run, limit, &HashMap::new());
+            if matches!(window, Some((_, _, (0, 0, 0))))
+                || !self.try_commit_more_segments(engine)?
+            {
+                break window
+                    .or_else(|| self.find_chunk_run(run, limit, &self.chunk_reclaim_actions()))
+                    .ok_or_else(|| exhausted(self))?;
+            }
+        };
+        // Settle preserved data before discarding any page or returning a loan.
+        for (droppable, tick, kind, id) in actions {
+            if droppable {
+                if kind == PageKind::Record {
+                    self.drop_existing_record(id);
+                } else {
+                    self.free_pages(kind, &[id])?;
+                }
+                Self::push_evicted(events, kind, id);
+                continue;
+            }
+            let swapped = if kind == PageKind::Record {
+                self.swap_out_record(engine, id)?
+            } else {
+                let Some(PageState::UnpinnedResident { device_slot, .. }) = self.page_get(kind, id)
+                else {
+                    unreachable!("planned an unpinned resident page");
+                };
+                let shape = self.shape_for_kind(kind)?;
+                self.swap_out_page(engine, kind, id, device_slot, shape, tick)?
+            };
+            if !swapped {
+                return Err(exhausted(self));
+            }
+        }
+        let taken: Vec<_> = (start_phys..start_phys + run)
+            .filter_map(|phys| self.table.logical(phys))
+            .filter(|logical| self.lent.contains_key(logical))
+            .collect();
+        if !taken.is_empty() {
+            self.return_lent(engine, &taken)?;
+        }
+        let first_logical = self.table.logical(start_phys).unwrap();
+        for off in 0..run {
+            let logical = self.table.logical(start_phys + off).unwrap();
+            self.free_logical.remove(&logical);
+            let mut chunk = OpenChunk::new(meta.id, meta.slots_per_chunk);
+            chunk.free_indices.clear();
+            chunk.pinned_run = Some((first_logical, run));
+            self.open_chunks.insert(logical, chunk);
+        }
+        Ok(first_logical)
     }
 
     fn free_scratch_place(&mut self, place: ScratchPlace) {
@@ -3657,14 +3846,7 @@ impl VmPool {
             }
             ScratchPlace::Chunks { run, pieces } => {
                 for first in pieces {
-                    if let Some(start_phys) = self.table.physical(first) {
-                        for off in 0..run {
-                            if let Some(logical) = self.table.logical(start_phys + off) {
-                                self.remove_open_chunk(logical);
-                                self.free_logical.insert(logical);
-                            }
-                        }
-                    }
+                    self.free_chunk_run(first, run);
                 }
             }
         }
@@ -3715,7 +3897,7 @@ impl VmPool {
             self.release_untracked_channel_slots(slots);
         }
         if let Some((first, run)) = self.guest_channel_runs.remove(&id) {
-            self.free_channel_chunk_run(first, run);
+            self.free_chunk_run(first, run);
         }
         // Remove any persistent shared adapter entries backed by `id` from the
         // live table immediately: free slots now if `refs == 0`, otherwise move
@@ -3744,10 +3926,10 @@ impl VmPool {
     pub fn release_untracked_channel(&mut self, alloc: ChannelAlloc) {
         self.release_untracked_channel_slots(alloc.slots);
         if let Some((first, run)) = alloc.chunks {
-            self.free_channel_chunk_run(first, run);
+            self.free_chunk_run(first, run);
         }
     }
-    fn free_channel_chunk_run(&mut self, first: u32, run: u32) {
+    fn free_chunk_run(&mut self, first: u32, run: u32) {
         if let Some(start_phys) = self.table.physical(first) {
             for off in 0..run {
                 if let Some(logical) = self.table.logical(start_phys + off) {
@@ -3797,6 +3979,7 @@ impl VmPool {
             fetched
         };
 
+        let mut loans = self.lent.clone();
         let mut owned = OwnedGuestInstance::default();
         let res = (|| -> Result<()> {
             if binding.instance_slots.is_empty()
@@ -3920,6 +4103,15 @@ impl VmPool {
         })();
         if let Err(err) = res {
             self.free_owned_guest_instance(owned);
+            loans.retain(|logical, _| self.free_logical.contains(logical));
+            if !loans.is_empty() {
+                self.lent.extend(&loans);
+                self.update_ring_residency(engine).inspect_err(|_| {
+                    self.lent.retain(|logical, _| !loans.contains_key(logical));
+                })?;
+                self.free_logical
+                    .retain(|logical| !loans.contains_key(logical));
+            }
             return Err(err);
         }
         Ok(Some(OwnedGuestInstanceGuard { owned }))
@@ -4463,6 +4655,243 @@ mod tests {
             pieces: vec![run],
         });
         assert_eq!(target(pool.capacity_event_if_changed()), Some(first));
+    }
+
+    #[test]
+    fn guest_run_reclaims_until_three_chunks_are_adjacent() {
+        let (mut pool, mut eng) = init_pool(8, 0, 0, false);
+        let mut events = Vec::new();
+        let pages = [1, 2, 3, 4, 5, 6];
+        pool.alloc_pages(&mut eng, PageKind::Kv, &pages, &mut events)
+            .unwrap();
+        pool.unpin_pages(
+            &mut eng,
+            PageKind::Kv,
+            &pages,
+            UnpinMode::Droppable,
+            &mut events,
+        )
+        .unwrap();
+        pool.budget_chunks = 6;
+
+        // Chunks 4 and 5 are free below the limit. Only chunk 3 needs clearing.
+        let meta = pool.instance_shape.unwrap();
+        let first = pool
+            .alloc_contiguous_chunk_run(&mut eng, meta, 3, &mut events)
+            .unwrap();
+        assert_eq!(pool.table.physical(first), Some(3));
+        assert!(matches!(
+            events.as_slice(),
+            [ShardEvent::EvictedDroppable { kind: PageKind::Kv, pages }] if pages == &[5, 6]
+        ));
+        assert!(matches!(
+            pool.alloc_contiguous_chunk_run(&mut eng, meta, 3, &mut events),
+            Err(Error::Exhausted {
+                resource: "chunks",
+                wanted: 3,
+                available: 0,
+            })
+        ));
+    }
+
+    #[test]
+    fn refused_guest_runs_keep_droppable_pages() {
+        for (budget, droppable) in [(6, &[1, 2, 3, 4][..]), (5, &[9, 10][..])] {
+            let (mut pool, mut eng) = init_pool(6, 0, 0, false);
+            pool.segment_chunks = 2;
+            pool.committed_segments = 3;
+            let mut events = Vec::new();
+            let pages: Vec<_> = (1..=10).collect();
+            pool.alloc_pages(&mut eng, PageKind::Kv, &pages, &mut events)
+                .unwrap();
+            pool.free_pages(PageKind::Kv, &[7, 8]).unwrap();
+            pool.unpin_pages(
+                &mut eng,
+                PageKind::Kv,
+                droppable,
+                UnpinMode::Droppable,
+                &mut events,
+            )
+            .unwrap();
+            pool.budget_chunks = budget;
+            let meta = pool.instance_shape.unwrap();
+
+            for _ in 0..2 {
+                assert!(matches!(
+                    pool.alloc_contiguous_chunk_run(&mut eng, meta, 2, &mut events),
+                    Err(Error::Exhausted {
+                        resource: "chunks",
+                        ..
+                    })
+                ));
+                assert!(events.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn failed_multi_piece_bind_restores_weight_loans() {
+        let (mut pool, mut eng) = lending_pool();
+        pool.instance_shape = pool.kv_shape;
+        pool.boot_weights(&mut eng).unwrap();
+        pool.budget_chunks = 4;
+        let loans = pool.lent.clone();
+        let staging = eng.residencies[0].staging.clone();
+        let binding = InstanceBinding::default();
+        pool.program_facts_cache
+            .insert(binding.program, engine::ProgramFacts::default());
+        pool.guest_state_cache.insert(
+            (binding.program, binding.extents, binding.geometry),
+            engine::GuestState {
+                scratch: 4 * pool.facts.chunk_bytes,
+                run: 2,
+                ..Default::default()
+            },
+        );
+
+        for _ in 0..2 {
+            let mut events = Vec::new();
+            assert!(matches!(
+                pool.prepare_instance(&mut eng, &mut binding.clone(), &mut events),
+                Err(Error::Exhausted {
+                    resource: "chunks",
+                    ..
+                })
+            ));
+            assert_eq!(pool.lent, loans);
+            assert!(loans.keys().all(|loan| !pool.free_logical.contains(loan)));
+            assert_eq!(eng.residencies.last().unwrap().staging, staging);
+            assert!(pool.open_chunks.is_empty());
+            assert!(events.is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_bind_keeps_the_loan_chunk_owned_by_a_shared_adapter() {
+        let (sample, _) = lending_pool();
+        let (mut pool, mut eng) = lending_pool_with(4, sample.facts.weights.clone());
+        pool.adapter_shape = pool.kv_shape;
+        pool.instance_shape = pool.kv_shape;
+        pool.boot_weights(&mut eng).unwrap();
+        let mut binding = InstanceBinding {
+            channels: vec![ChannelId(42)],
+            ..Default::default()
+        };
+        pool.program_facts_cache.insert(
+            binding.program,
+            engine::ProgramFacts {
+                adapter: Footprint {
+                    bytes: 512,
+                    slots: 1,
+                    contiguous: true,
+                },
+                adapter_channels: vec![0],
+                ..Default::default()
+            },
+        );
+        pool.guest_state_cache.insert(
+            (binding.program, binding.extents, binding.geometry),
+            engine::GuestState {
+                scratch: 4 * pool.facts.chunk_bytes,
+                run: 2,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(
+            pool.prepare_instance(&mut eng, &mut binding, &mut Vec::new()),
+            Err(Error::Exhausted {
+                resource: "chunks",
+                ..
+            })
+        ));
+        let adapter = &pool.shared_adapters[&(binding.channels, 1)];
+        let logical = adapter.slots[0] / 2;
+        assert!(pool.open_chunks.contains_key(&logical));
+        assert!(!pool.lent.contains_key(&logical));
+        assert!(
+            eng.residencies
+                .last()
+                .unwrap()
+                .staging
+                .iter()
+                .all(|(_, slots)| { slots.iter().all(|slot| slot / 2 != logical) })
+        );
+    }
+
+    #[test]
+    fn a_run_chooses_the_window_with_the_smaller_swap() {
+        for host_chunks in [1, 2] {
+            let (mut pool, mut eng) = init_pool(6, host_chunks, 0, true);
+            pool.segment_chunks = 2;
+            pool.committed_segments = 3;
+            let record = &mut pool.record_shapes[0];
+            record.slots_per_chunk = 1;
+            record.slot_bytes = pool.facts.chunk_bytes;
+            pool.shapes_by_id.insert(record.id, *record);
+            let mut events = Vec::new();
+            pool.alloc_pages(&mut eng, PageKind::Kv, &[1, 2], &mut events)
+                .unwrap();
+            pool.alloc_record(&mut eng, 1, &mut events).unwrap();
+            pool.unpin_records(&mut eng, &[1], UnpinMode::Preserve, &mut events)
+                .unwrap();
+            pool.alloc_pages(&mut eng, PageKind::Kv, &[3, 4], &mut events)
+                .unwrap();
+            pool.unpin_pages(
+                &mut eng,
+                PageKind::Kv,
+                &[3, 4],
+                UnpinMode::Preserve,
+                &mut events,
+            )
+            .unwrap();
+
+            let meta = pool.instance_shape.unwrap();
+            let first = pool
+                .alloc_contiguous_chunk_run(&mut eng, meta, 2, &mut events)
+                .unwrap();
+            assert_eq!(pool.table.physical(first), Some(4));
+            assert!(matches!(
+                pool.records.get(&1),
+                Some(RecordState::UnpinnedResident { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn guest_run_reclaims_only_until_a_lent_chunk_completes_the_window() {
+        let (mut pool, mut eng) = init_pool(6, 0, 0, false);
+        pool.segment_chunks = 2;
+        pool.committed_segments = 3;
+        pool.max_segments = 3;
+        let mut events = Vec::new();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[1, 2, 3, 4], &mut events)
+            .unwrap();
+        for logical in [3, 4] {
+            assert!(pool.free_logical.remove(&logical));
+            pool.lent.insert(logical, ShapeId(10));
+        }
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[5, 6], &mut events)
+            .unwrap();
+        pool.unpin_pages(
+            &mut eng,
+            PageKind::Kv,
+            &[3, 4, 5],
+            UnpinMode::Droppable,
+            &mut events,
+        )
+        .unwrap();
+
+        // Evicting pages 3 and 4 frees chunk 2 beside lent chunk 3.
+        // Chunk 4's loan and chunk 5's droppable page can stay.
+        let meta = pool.instance_shape.unwrap();
+        let first = pool
+            .alloc_contiguous_chunk_run(&mut eng, meta, 2, &mut events)
+            .unwrap();
+        assert_eq!(pool.table.physical(first), Some(2));
+        assert!(!pool.lent.contains_key(&3));
+        assert!(pool.lent.contains_key(&4));
+        assert!(pool.page_get(PageKind::Kv, 5).is_some());
     }
 
     /// A live page short only of what the pressure governor trimmed comes

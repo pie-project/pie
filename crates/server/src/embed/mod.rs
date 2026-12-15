@@ -2,7 +2,7 @@
 //! and Browser (`wasm32`) SDKs (Rev 7 §3.2 — replaces `runtime-sys` and
 //! `worker::embedded`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use serde::Deserialize;
@@ -44,6 +44,9 @@ pub struct Settings {
     /// at load, each rate served by the estimate, named in the log.
     pub measure: bool,
     pub verbose: bool,
+    /// Optional derived-cache directory override (essential on sandboxed hosts
+    /// such as Android where OS cache detection has no `$HOME`).
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -59,6 +62,7 @@ impl Default for Settings {
             frame_dispatch_depth: 2,
             measure: true,
             verbose: false,
+            cache_dir: None,
         }
     }
 }
@@ -74,9 +78,9 @@ impl Settings {
         parsed.map_err(|e| anyhow!("parse the settings: {e}"))
     }
 
-    /// The worker config that serves `artifact` from `home`: this build's
-    /// engine with these budgets, and a sandbox with no network or files.
-    pub fn config(&self, artifact: &Path, home: &Path) -> Result<Config> {
+    /// The worker config that serves `artifact`: this build's engine with
+    /// these budgets, and a sandbox with no network or files.
+    pub fn config(&self, artifact: &Path) -> Result<Config> {
         let kind = native_kind();
         let mut document = toml::Table::new();
         let mut model = toml::Table::new();
@@ -99,7 +103,9 @@ impl Settings {
         document.insert("engine".into(), engine.into());
         let mut config = Config::parse(&document.to_string())?;
 
-        config.engine.options = self.engine_options(kind, home);
+        config.runtime.cache_dir = self.cache_dir.clone();
+        let cache_dir = config.effective_cache_dir();
+        config.engine.options = self.engine_options(kind, &cache_dir);
         config.engine.max_context = Some(self.max_context);
         config.engine.measure = self.measure;
         config.engine.memory.budget_device = self.budget_device;
@@ -117,20 +123,20 @@ impl Settings {
         sandbox.warm_memory = ByteSize::default();
         sandbox.warm_slots = 0;
         sandbox.allow_fs = false;
-        sandbox.scratch_dir = home.join("scratch");
+        sandbox.scratch_dir = cache_dir.join("scratch");
         sandbox.allow_network = false;
         sandbox.network_allowed_hosts.clear();
         config.validate()?;
         Ok(config)
     }
 
-    fn engine_options(&self, kind: EngineKind, home: &Path) -> toml::Table {
+    fn engine_options(&self, kind: EngineKind, cache_dir: &Path) -> toml::Table {
         let mut options = toml::Table::new();
         let mut set = |key: &str, value: toml::Value| {
             options.insert(key.into(), value);
         };
         if kind == EngineKind::Vulkan {
-            let cache = home.join("vulkan-pipelines.bin");
+            let cache = cache_dir.join("vulkan-pipelines.bin");
             set(
                 "pipeline_cache",
                 cache.to_string_lossy().into_owned().into(),
@@ -179,7 +185,7 @@ mod tests {
     #[test]
     fn the_default_settings_lay_a_valid_config() {
         let config = Settings::default()
-            .config(Path::new("model.zt"), Path::new("home"))
+            .config(Path::new("model.zt"))
             .expect("the default settings validate");
         assert_eq!(config.runtime.frame_size, u32::from(Runahead::STEPS_MAX));
     }

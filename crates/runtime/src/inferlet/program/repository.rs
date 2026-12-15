@@ -1,7 +1,10 @@
 //! Where programs are kept: their bytes once each, by hash, and the names
 //! each namespace installed them under.
 //!
-//! On disk, under the programs directory:
+//! By default (`[runtime] inferlets_dir` unset, [`Repository::in_memory`]),
+//! programs and dynamic uploads live purely in memory with zero disk I/O.
+//! When an explicit directory is configured ([`Repository::new`]), programs
+//! are persisted on disk under:
 //!
 //! ```text
 //! blobs/<hash>.<wasm|py|js>          the bytes, the extension their kind
@@ -11,16 +14,11 @@
 //!
 //! An install's file holds when it was made, and a name runs its latest
 //! install. Nothing is ever overwritten: other bytes are another blob, and
-//! installing a build again only makes it the latest. The disk is read as
-//! it stands, so what another process (`pie inferlet install`, `remove`,
-//! `prune`) did is seen at once. A host with no files (the browser) keeps
-//! the same in memory.
+//! installing a build again only makes it the latest.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-#[cfg(not(target_arch = "wasm32"))]
-use anyhow::anyhow;
 use anyhow::{Result, bail};
 
 use super::identity::{Identity, Namespace, Program, ProgramHash, ProgramRef};
@@ -39,7 +37,7 @@ struct Install {
     at: u64,
 }
 
-/// A program as `pie inferlet list` shows it.
+/// A program entry in the repository.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listed {
     pub namespace: Namespace,
@@ -59,27 +57,64 @@ pub struct Reclaimed {
     pub bytes: u64,
 }
 
+#[derive(Default)]
+struct Memory {
+    installs: BTreeMap<Namespace, BTreeMap<String, Vec<Install>>>,
+    blobs: HashMap<ProgramHash, (Vec<u8>, Option<Language>)>,
+}
+
+enum Storage {
+    Memory(Memory),
+    #[cfg(not(target_arch = "wasm32"))]
+    Disk(PathBuf),
+}
+
 pub struct Repository {
-    root: PathBuf,
+    storage: Storage,
     /// The binary's own programs, by name: the system's, under whatever it
     /// installs of the same name.
     builtins: BTreeMap<String, (ProgramHash, &'static [u8])>,
-    #[cfg(target_arch = "wasm32")]
-    memory: memory::Memory,
 }
 
 impl Repository {
-    pub fn new(root: PathBuf) -> Self {
+    #[must_use]
+    pub fn in_memory() -> Self {
         Self {
-            root,
+            storage: Storage::Memory(Memory::default()),
             builtins: BTreeMap::new(),
-            #[cfg(target_arch = "wasm32")]
-            memory: memory::Memory::default(),
         }
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    #[must_use]
+    pub fn new(root: PathBuf) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let storage = Storage::Disk(root);
+        #[cfg(target_arch = "wasm32")]
+        let storage = {
+            let _ = root;
+            Storage::Memory(Memory::default())
+        };
+        Self {
+            storage,
+            builtins: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn from_dir(root: Option<PathBuf>) -> Self {
+        match root {
+            Some(dir) => Self::new(dir),
+            None => Self::in_memory(),
+        }
+    }
+
+    #[must_use]
+    pub fn root(&self) -> Option<&Path> {
+        match &self.storage {
+            Storage::Memory(_) => None,
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(root) => Some(root.as_path()),
+        }
     }
 
     pub fn add_builtin(&mut self, name: &str, component: &'static [u8]) {
@@ -125,7 +160,7 @@ impl Repository {
         let after = self
             .builds(&namespace, &program.name)
             .last()
-            .map_or(0, |latest| latest.at + 1);
+            .map_or(0, |latest| latest.at.saturating_add(1));
         self.store_blob(&program.hash, identity.language, bytes)
             .await?;
         self.store_install(&namespace, program, now().max(after))
@@ -302,6 +337,169 @@ impl Repository {
         reclaimed.installs = installs;
         Ok(reclaimed)
     }
+
+    fn builds(&self, namespace: &Namespace, name: &str) -> Vec<Install> {
+        match &self.storage {
+            Storage::Memory(mem) => mem.builds(namespace, name),
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(root) => disk::builds(root, namespace, name),
+        }
+    }
+
+    fn installs(&self) -> Vec<(Namespace, String, Vec<Install>)> {
+        match &self.storage {
+            Storage::Memory(mem) => mem.installs(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(root) => disk::installs(root),
+        }
+    }
+
+    async fn store_blob(
+        &mut self,
+        hash: &ProgramHash,
+        language: Option<Language>,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        if self.builtins.values().any(|(h, _)| h == hash) {
+            return Ok(());
+        }
+        match &mut self.storage {
+            Storage::Memory(mem) => {
+                mem.blobs.insert(hash.clone(), (bytes, language));
+                Ok(())
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(root) => disk::store_blob(root, hash, language, bytes).await,
+        }
+    }
+
+    async fn store_install(
+        &mut self,
+        namespace: &Namespace,
+        program: &Program,
+        at: u64,
+    ) -> Result<()> {
+        match &mut self.storage {
+            Storage::Memory(mem) => {
+                mem.store_install(namespace, program, at);
+                Ok(())
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(root) => disk::store_install(root, namespace, program, at).await,
+        }
+    }
+
+    fn remove_install(&mut self, namespace: &Namespace, program: &Program) -> Result<()> {
+        match &mut self.storage {
+            Storage::Memory(mem) => {
+                mem.remove_install(namespace, program);
+                Ok(())
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(root) => disk::remove_install(root, namespace, program),
+        }
+    }
+
+    fn blob_facts(&self, hash: &ProgramHash) -> Option<(Option<Language>, u64)> {
+        if let Some((_, bytes)) = self.builtins.values().find(|(h, _)| h == hash) {
+            return Some((None, bytes.len() as u64));
+        }
+        match &self.storage {
+            Storage::Memory(mem) => {
+                let (bytes, language) = mem.blobs.get(hash)?;
+                Some((*language, bytes.len() as u64))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(root) => disk::blob_facts(root, hash),
+        }
+    }
+
+    async fn read_blob(&self, hash: &ProgramHash) -> Result<(Vec<u8>, Option<Language>)> {
+        match &self.storage {
+            Storage::Memory(mem) => match mem.blobs.get(hash) {
+                Some(blob) => Ok(blob.clone()),
+                None => bail!("no blob {hash}"),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(root) => disk::read_blob(root, hash).await,
+        }
+    }
+
+    fn collect_blobs(&mut self, named: &HashSet<ProgramHash>) -> Result<Reclaimed> {
+        match &mut self.storage {
+            Storage::Memory(mem) => Ok(mem.collect_blobs(named)),
+            #[cfg(not(target_arch = "wasm32"))]
+            Storage::Disk(root) => disk::collect_blobs(root, named),
+        }
+    }
+}
+
+impl Memory {
+    fn builds(&self, namespace: &Namespace, name: &str) -> Vec<Install> {
+        let mut builds = self
+            .installs
+            .get(namespace)
+            .and_then(|names| names.get(name))
+            .cloned()
+            .unwrap_or_default();
+        sort(&mut builds);
+        builds
+    }
+
+    fn installs(&self) -> Vec<(Namespace, String, Vec<Install>)> {
+        let mut out = Vec::new();
+        for (namespace, names) in &self.installs {
+            for name in names.keys() {
+                out.push((
+                    namespace.clone(),
+                    name.clone(),
+                    self.builds(namespace, name),
+                ));
+            }
+        }
+        out
+    }
+
+    fn store_install(&mut self, namespace: &Namespace, program: &Program, at: u64) {
+        let builds = self
+            .installs
+            .entry(namespace.clone())
+            .or_default()
+            .entry(program.name.clone())
+            .or_default();
+        builds.retain(|install| install.hash != program.hash);
+        builds.push(Install {
+            hash: program.hash.clone(),
+            at,
+        });
+    }
+
+    fn remove_install(&mut self, namespace: &Namespace, program: &Program) {
+        if let Some(names) = self.installs.get_mut(namespace) {
+            if let Some(builds) = names.get_mut(&program.name) {
+                builds.retain(|install| install.hash != program.hash);
+                if builds.is_empty() {
+                    names.remove(&program.name);
+                }
+            }
+            if names.is_empty() {
+                self.installs.remove(namespace);
+            }
+        }
+    }
+
+    fn collect_blobs(&mut self, named: &HashSet<ProgramHash>) -> Reclaimed {
+        let mut reclaimed = Reclaimed::default();
+        self.blobs.retain(|hash, (bytes, _)| {
+            let keep = named.contains(hash);
+            if !keep {
+                reclaimed.blobs += 1;
+                reclaimed.bytes += bytes.len() as u64;
+            }
+            keep
+        });
+        reclaimed
+    }
 }
 
 fn not_installed(reference: &ProgramRef) -> String {
@@ -330,183 +528,69 @@ fn now() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
-#[cfg(target_arch = "wasm32")]
-mod memory {
-    use std::collections::{BTreeMap, HashMap};
+#[cfg(not(target_arch = "wasm32"))]
+mod disk {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
 
-    use super::{Install, Language, Namespace, ProgramHash};
+    use anyhow::{Result, anyhow};
 
-    #[derive(Default)]
-    pub(super) struct Memory {
-        pub installs: BTreeMap<Namespace, BTreeMap<String, Vec<Install>>>,
-        pub blobs: HashMap<ProgramHash, (Vec<u8>, Option<Language>)>,
-    }
-}
+    use super::{BLOB_GRACE, Install, Language, Namespace, Program, ProgramHash, Reclaimed, sort};
 
-#[cfg(target_arch = "wasm32")]
-impl Repository {
-    fn builds(&self, namespace: &Namespace, name: &str) -> Vec<Install> {
-        let mut builds = self
-            .memory
-            .installs
-            .get(namespace)
-            .and_then(|names| names.get(name))
-            .cloned()
-            .unwrap_or_default();
-        sort(&mut builds);
-        builds
-    }
+    const BLOB_EXTENSIONS: [&str; 3] = ["wasm", "py", "js"];
 
-    fn installs(&self) -> Vec<(Namespace, String, Vec<Install>)> {
-        let mut out = Vec::new();
-        for (namespace, names) in &self.memory.installs {
-            for name in names.keys() {
-                out.push((
-                    namespace.clone(),
-                    name.clone(),
-                    self.builds(namespace, name),
-                ));
-            }
-        }
-        out
-    }
-
-    async fn store_blob(
-        &mut self,
-        hash: &ProgramHash,
-        language: Option<Language>,
-        bytes: Vec<u8>,
-    ) -> Result<()> {
-        self.memory.blobs.insert(hash.clone(), (bytes, language));
-        Ok(())
-    }
-
-    async fn store_install(
-        &mut self,
-        namespace: &Namespace,
-        program: &Program,
-        at: u64,
-    ) -> Result<()> {
-        let builds = self
-            .memory
-            .installs
-            .entry(namespace.clone())
-            .or_default()
-            .entry(program.name.clone())
-            .or_default();
-        builds.retain(|install| install.hash != program.hash);
-        builds.push(Install {
-            hash: program.hash.clone(),
-            at,
-        });
-        Ok(())
-    }
-
-    fn remove_install(&mut self, namespace: &Namespace, program: &Program) -> Result<()> {
-        if let Some(names) = self.memory.installs.get_mut(namespace) {
-            if let Some(builds) = names.get_mut(&program.name) {
-                builds.retain(|install| install.hash != program.hash);
-                if builds.is_empty() {
-                    names.remove(&program.name);
-                }
-            }
-            if names.is_empty() {
-                self.memory.installs.remove(namespace);
-            }
-        }
-        Ok(())
-    }
-
-    fn blob_facts(&self, hash: &ProgramHash) -> Option<(Option<Language>, u64)> {
-        let (bytes, language) = self.memory.blobs.get(hash)?;
-        Some((*language, bytes.len() as u64))
-    }
-
-    async fn read_blob(&self, hash: &ProgramHash) -> Result<(Vec<u8>, Option<Language>)> {
-        match self.memory.blobs.get(hash) {
-            Some(blob) => Ok(blob.clone()),
-            None => bail!("no blob {hash}"),
+    fn tenant_dir(tenant: &str) -> String {
+        let plain = !tenant.is_empty()
+            && !tenant.starts_with('.')
+            && tenant.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+            });
+        if plain {
+            tenant.to_string()
+        } else {
+            let hex: String = tenant.bytes().map(|b| format!("{b:02x}")).collect();
+            format!("~{hex}")
         }
     }
 
-    fn collect_blobs(&mut self, named: &HashSet<ProgramHash>) -> Result<Reclaimed> {
-        let mut reclaimed = Reclaimed::default();
-        self.memory.blobs.retain(|hash, (bytes, _)| {
-            let keep = named.contains(hash);
-            if !keep {
-                reclaimed.blobs += 1;
-                reclaimed.bytes += bytes.len() as u64;
-            }
-            keep
-        });
-        Ok(reclaimed)
-    }
-}
-
-/// The extensions a blob can carry: a component, or a script.
-#[cfg(not(target_arch = "wasm32"))]
-const BLOB_EXTENSIONS: [&str; 3] = ["wasm", "py", "js"];
-
-/// A tenant's directory name: the tenant itself when it is a plain
-/// lowercase word, else `~` and its bytes in hex. No tenant names a path,
-/// and none shares another's directory where case does not count.
-#[cfg(not(target_arch = "wasm32"))]
-fn tenant_dir(tenant: &str) -> String {
-    let plain = !tenant.is_empty()
-        && !tenant.starts_with('.')
-        && tenant.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
-        });
-    if plain {
-        tenant.to_string()
-    } else {
-        let hex: String = tenant.bytes().map(|b| format!("{b:02x}")).collect();
-        format!("~{hex}")
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn tenant_of_dir(dir: &str) -> Option<String> {
-    let Some(hex) = dir.strip_prefix('~') else {
-        return Some(dir.to_string());
-    };
-    let bytes = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
-        .collect::<Option<Vec<u8>>>()?;
-    String::from_utf8(bytes).ok()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Repository {
-    fn blob_dir(&self) -> PathBuf {
-        self.root.join("blobs")
+    fn tenant_of_dir(dir: &str) -> Option<String> {
+        let Some(hex) = dir.strip_prefix('~') else {
+            return Some(dir.to_string());
+        };
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+            .collect::<Option<Vec<u8>>>()?;
+        String::from_utf8(bytes).ok()
     }
 
-    fn namespace_dir(&self, namespace: &Namespace) -> PathBuf {
+    fn blob_dir(root: &Path) -> PathBuf {
+        root.join("blobs")
+    }
+
+    fn namespace_dir(root: &Path, namespace: &Namespace) -> PathBuf {
         match namespace {
-            Namespace::System => self.root.join("system"),
-            Namespace::Tenant(tenant) => self.root.join("tenants").join(tenant_dir(tenant)),
+            Namespace::System => root.join("system"),
+            Namespace::Tenant(tenant) => root.join("tenants").join(tenant_dir(tenant)),
         }
     }
 
-    fn install_path(&self, namespace: &Namespace, program: &Program) -> PathBuf {
-        self.namespace_dir(namespace)
+    pub(super) fn install_path(root: &Path, namespace: &Namespace, program: &Program) -> PathBuf {
+        namespace_dir(root, namespace)
             .join(&program.name)
             .join(program.hash.as_str())
     }
 
-    fn blob_path(&self, hash: &ProgramHash) -> Option<(PathBuf, Option<Language>)> {
+    fn blob_path(root: &Path, hash: &ProgramHash) -> Option<(PathBuf, Option<Language>)> {
         BLOB_EXTENSIONS.iter().find_map(|extension| {
-            let path = self.blob_dir().join(format!("{hash}.{extension}"));
+            let path = blob_dir(root).join(format!("{hash}.{extension}"));
             path.is_file()
                 .then(|| (path, Language::from_extension(extension)))
         })
     }
 
-    /// A name's installs in a namespace, read from its directory.
-    fn builds(&self, namespace: &Namespace, name: &str) -> Vec<Install> {
-        let mut builds: Vec<Install> = read_dir(&self.namespace_dir(namespace).join(name))
+    pub(super) fn builds(root: &Path, namespace: &Namespace, name: &str) -> Vec<Install> {
+        let mut builds: Vec<Install> = read_dir(&namespace_dir(root, namespace).join(name))
             .filter_map(|path| {
                 let hash = file_name(&path).and_then(ProgramHash::parse)?;
                 let at = std::fs::read_to_string(&path).ok()?.trim().parse().ok()?;
@@ -517,9 +601,9 @@ impl Repository {
         builds
     }
 
-    fn installs(&self) -> Vec<(Namespace, String, Vec<Install>)> {
+    pub(super) fn installs(root: &Path) -> Vec<(Namespace, String, Vec<Install>)> {
         let mut namespaces = vec![Namespace::System];
-        for dir in read_dir(&self.root.join("tenants")) {
+        for dir in read_dir(&root.join("tenants")) {
             if let Some(tenant) = file_name(&dir).and_then(tenant_of_dir) {
                 namespaces.push(Namespace::Tenant(tenant));
             }
@@ -527,12 +611,12 @@ impl Repository {
         namespaces.sort();
         let mut out = Vec::new();
         for namespace in namespaces {
-            let mut names: Vec<String> = read_dir(&self.namespace_dir(&namespace))
+            let mut names: Vec<String> = read_dir(&namespace_dir(root, &namespace))
                 .filter_map(|dir| file_name(&dir).map(str::to_string))
                 .collect();
             names.sort();
             for name in names {
-                let builds = self.builds(&namespace, &name);
+                let builds = builds(root, &namespace, &name);
                 if !builds.is_empty() {
                     out.push((namespace.clone(), name, builds));
                 }
@@ -541,23 +625,21 @@ impl Repository {
         out
     }
 
-    /// Write the blob unless it is here; if it is, make it young again, so
-    /// a removal elsewhere does not reclaim it before its install lands.
-    async fn store_blob(
-        &mut self,
+    pub(super) async fn store_blob(
+        root: &Path,
         hash: &ProgramHash,
         language: Option<Language>,
         bytes: Vec<u8>,
     ) -> Result<()> {
-        if let Some((path, _)) = self.blob_path(hash) {
+        if let Some((path, _)) = blob_path(root, hash) {
             return std::fs::File::options()
                 .write(true)
                 .open(&path)
                 .and_then(|file| file.set_modified(std::time::SystemTime::now()))
                 .map_err(|e| anyhow!("touching {}: {e}", path.display()));
         }
-        let dir = self.blob_dir();
-        let extension = super::language::artifact_extension(language);
+        let dir = blob_dir(root);
+        let extension = super::super::language::artifact_extension(language);
         let path = dir.join(format!("{hash}.{extension}"));
         let partial = dir.join(format!(".{hash}.{}.partial", std::process::id()));
         tokio::fs::create_dir_all(&dir)
@@ -571,13 +653,13 @@ impl Repository {
             .map_err(|e| anyhow!("writing {}: {e}", path.display()))
     }
 
-    async fn store_install(
-        &mut self,
+    pub(super) async fn store_install(
+        root: &Path,
         namespace: &Namespace,
         program: &Program,
         at: u64,
     ) -> Result<()> {
-        let path = self.install_path(namespace, program);
+        let path = install_path(root, namespace, program);
         let dir = path
             .parent()
             .expect("an install sits in its name's directory");
@@ -589,8 +671,12 @@ impl Repository {
             .map_err(|e| anyhow!("writing {}: {e}", path.display()))
     }
 
-    fn remove_install(&mut self, namespace: &Namespace, program: &Program) -> Result<()> {
-        let path = self.install_path(namespace, program);
+    pub(super) fn remove_install(
+        root: &Path,
+        namespace: &Namespace,
+        program: &Program,
+    ) -> Result<()> {
+        let path = install_path(root, namespace, program);
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -602,26 +688,27 @@ impl Repository {
         Ok(())
     }
 
-    fn blob_facts(&self, hash: &ProgramHash) -> Option<(Option<Language>, u64)> {
-        let (path, language) = self.blob_path(hash)?;
+    pub(super) fn blob_facts(root: &Path, hash: &ProgramHash) -> Option<(Option<Language>, u64)> {
+        let (path, language) = blob_path(root, hash)?;
         Some((language, std::fs::metadata(path).map_or(0, |m| m.len())))
     }
 
-    async fn read_blob(&self, hash: &ProgramHash) -> Result<(Vec<u8>, Option<Language>)> {
-        let (path, language) = self
-            .blob_path(hash)
-            .ok_or_else(|| anyhow!("no blob {hash} under {}", self.root.display()))?;
+    pub(super) async fn read_blob(
+        root: &Path,
+        hash: &ProgramHash,
+    ) -> Result<(Vec<u8>, Option<Language>)> {
+        let (path, language) = blob_path(root, hash)
+            .ok_or_else(|| anyhow!("no blob {hash} under {}", root.display()))?;
         let bytes = tokio::fs::read(&path)
             .await
             .map_err(|e| anyhow!("reading {}: {e}", path.display()))?;
         Ok((bytes, language))
     }
 
-    /// Delete the blobs `named` leaves out, past their grace.
-    fn collect_blobs(&mut self, named: &HashSet<ProgramHash>) -> Result<Reclaimed> {
+    pub(super) fn collect_blobs(root: &Path, named: &HashSet<ProgramHash>) -> Result<Reclaimed> {
         let mut reclaimed = Reclaimed::default();
         let now = std::time::SystemTime::now();
-        for blob in read_dir(&self.blob_dir()) {
+        for blob in read_dir(&blob_dir(root)) {
             let Some(hash) = file_name(&blob)
                 .and_then(|f| f.split_once('.'))
                 .and_then(|(hash, _)| ProgramHash::parse(hash))
@@ -648,21 +735,20 @@ impl Repository {
         }
         Ok(reclaimed)
     }
+
+    pub(super) fn read_dir(dir: &Path) -> impl Iterator<Item = PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+    }
+
+    fn file_name(path: &Path) -> Option<&str> {
+        path.file_name().and_then(|n| n.to_str())
+    }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn read_dir(dir: &Path) -> impl Iterator<Item = PathBuf> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn file_name(path: &Path) -> Option<&str> {
-    path.file_name().and_then(|n| n.to_str())
-}
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::super::identity::identify;
@@ -692,7 +778,7 @@ mod tests {
     /// Age every blob past its grace, as if the installs were long ago.
     fn age_blobs(root: &Path) {
         let then = std::time::SystemTime::now() - 2 * BLOB_GRACE;
-        for blob in read_dir(&root.join("blobs")) {
+        for blob in disk::read_dir(&root.join("blobs")) {
             std::fs::File::options()
                 .write(true)
                 .open(&blob)
@@ -710,6 +796,28 @@ mod tests {
         a_builtin_is_the_systems_under_what_the_operator_installs().await;
         a_running_host_sees_what_another_process_did().await;
         removing_and_pruning_reclaim_the_blobs_nothing_names().await;
+        an_in_memory_repository_serves_builtins_and_uploads_without_disk().await;
+    }
+
+    async fn an_in_memory_repository_serves_builtins_and_uploads_without_disk() {
+        let mut repo = Repository::in_memory();
+        assert!(repo.root().is_none());
+        repo.add_builtin("compat", b"\0asm-builtin");
+        let builtin = repo.resolve(Some("t"), &reference("compat")).unwrap();
+        assert_eq!(repo.fetch(&builtin.hash).await.unwrap().0, b"\0asm-builtin");
+
+        let uploaded = install(&mut repo, tenant("t"), "pico.wasm", b"\0asm-uploaded").await;
+        assert_eq!(
+            repo.resolve(Some("t"), &reference("pico")).unwrap(),
+            uploaded
+        );
+        assert_eq!(
+            repo.fetch(&uploaded.hash).await.unwrap(),
+            (b"\0asm-uploaded".to_vec(), None)
+        );
+        let removed = repo.remove(&tenant("t"), &reference("pico")).unwrap();
+        assert_eq!(removed.blobs, 1);
+        assert!(repo.resolve(Some("t"), &reference("pico")).is_err());
     }
 
     async fn a_rebuild_is_another_program_and_the_name_runs_the_latest() {
@@ -719,18 +827,15 @@ mod tests {
         let b = install(&mut repo, tenant("t"), "pico.wasm", b"\0asm-b").await;
         assert_ne!(a.hash, b.hash);
         assert_eq!(repo.resolve(Some("t"), &reference("pico")).unwrap(), b);
-        // Each build stays launchable by its hash, a short one or all of it.
         assert_eq!(
             repo.resolve(Some("t"), &reference(&a.to_string())).unwrap(),
             a
         );
         assert_eq!(repo.resolve(Some("t"), &reference(&b.pinned())).unwrap(), b);
-        // Installing a build again makes it the one the name runs.
         install(&mut repo, tenant("t"), "pico.wasm", b"\0asm-a").await;
         assert_eq!(repo.resolve(Some("t"), &reference("pico")).unwrap(), a);
-        // A new install is the latest even when the clock says otherwise.
         let ahead = (now() + 3_600_000_000_000).to_string();
-        std::fs::write(repo.install_path(&tenant("t"), &a), ahead).unwrap();
+        std::fs::write(disk::install_path(dir.path(), &tenant("t"), &a), ahead).unwrap();
         install(&mut repo, tenant("t"), "pico.wasm", b"\0asm-b").await;
         assert_eq!(repo.resolve(Some("t"), &reference("pico")).unwrap(), b);
         let err = repo
@@ -750,7 +855,6 @@ mod tests {
             alice
         );
         assert_eq!(repo.resolve(Some("bob"), &reference("pico")).unwrap(), bob);
-        // Knowing another tenant's hash does not run its program.
         assert!(
             repo.resolve(Some("bob"), &reference(&alice.pinned()))
                 .is_err()
@@ -759,7 +863,6 @@ mod tests {
         for who in [Some("alice"), Some("bob"), None] {
             assert_eq!(repo.resolve(who, &reference("tool")).unwrap(), shared);
         }
-        // A tenant's own install of a system name is its own to run.
         let own = install(&mut repo, tenant("bob"), "tool.py", b"bob's tool").await;
         assert_eq!(repo.resolve(Some("bob"), &reference("tool")).unwrap(), own);
         assert_eq!(
@@ -771,8 +874,6 @@ mod tests {
             repo.resolve(Some("alice"), &reference("tool")).unwrap(),
             shared
         );
-        // A tenant whose name is no plain word still gets a directory of
-        // its own, and one differing only in case is another tenant.
         let odd = install(&mut repo, tenant("org/a b"), "pico.py", b"odd").await;
         let upper = install(&mut repo, tenant("Alice"), "pico.py", b"Alice").await;
         let reloaded = Repository::new(dir.path().to_path_buf());
@@ -788,7 +889,7 @@ mod tests {
         let a = install(&mut repo, tenant("alice"), "pico.wasm", b"\0asm").await;
         let b = install(&mut repo, tenant("bob"), "other_name.wasm", b"\0asm").await;
         assert_eq!(a.hash, b.hash);
-        assert_eq!(read_dir(&dir.path().join("blobs")).count(), 1);
+        assert_eq!(disk::read_dir(&dir.path().join("blobs")).count(), 1);
         let identity = identify("pico.py", b"\0asm").unwrap();
         let err = repo
             .add(tenant("carol"), &identity, b"\0asm".to_vec())
@@ -823,8 +924,6 @@ mod tests {
             "a built-in touches no disk"
         );
 
-        // The operator's install of the name runs in its place, and its
-        // removal brings the built-in back.
         let operator = install(&mut repo, Namespace::System, "compat.wasm", b"\0asm-op").await;
         assert_eq!(
             repo.resolve(Some("t"), &reference("compat")).unwrap(),
@@ -851,7 +950,6 @@ mod tests {
         let host = Repository::new(dir.path().to_path_buf());
         assert!(host.resolve(None, &reference("late")).is_err());
 
-        // `pie inferlet install`, from another process.
         let mut cli = Repository::new(dir.path().to_path_buf());
         let program = install(&mut cli, Namespace::System, "late.py", b"late").await;
         assert_eq!(host.resolve(None, &reference("late")).unwrap(), program);
@@ -860,7 +958,6 @@ mod tests {
             (b"late".to_vec(), Some(Language::Python))
         );
 
-        // `pie inferlet remove`, from another process.
         cli.remove(&Namespace::System, &reference("late")).unwrap();
         assert!(host.resolve(None, &reference("late")).is_err());
     }
@@ -873,7 +970,6 @@ mod tests {
         let kept = install(&mut repo, tenant("u"), "pico.wasm", b"\0asm-old").await;
         age_blobs(dir.path());
 
-        // The old build is gone from `t`, but `u` still names its blob.
         let pruned = repo.prune().unwrap();
         assert_eq!(pruned.installs, vec![(tenant("t"), old.clone())]);
         assert_eq!(pruned.blobs, 0);
@@ -888,14 +984,12 @@ mod tests {
         );
         assert_eq!(repo.resolve(Some("t"), &reference("pico")).unwrap(), new);
 
-        // A blob written moments ago is spared: its install may be on the
-        // way. So is an old one an install has just reused.
         install(&mut repo, tenant("t"), "fresh.wasm", b"\0asm-fresh").await;
         repo.remove(&tenant("t"), &reference("fresh")).unwrap();
-        assert_eq!(read_dir(&dir.path().join("blobs")).count(), 2);
+        assert_eq!(disk::read_dir(&dir.path().join("blobs")).count(), 2);
         age_blobs(dir.path());
         install(&mut repo, tenant("v"), "again.wasm", b"\0asm-fresh").await;
         repo.remove(&tenant("v"), &reference("again")).unwrap();
-        assert_eq!(read_dir(&dir.path().join("blobs")).count(), 2);
+        assert_eq!(disk::read_dir(&dir.path().join("blobs")).count(), 2);
     }
 }

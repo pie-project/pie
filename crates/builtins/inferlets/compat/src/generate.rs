@@ -28,10 +28,9 @@ use std::ops::ControlFlow;
 use inferlet::eta::prelude::*;
 use inferlet::grammar::Matcher;
 use inferlet::mask::unpack_mask;
-use inferlet::media;
 use inferlet::sampler::{self, Knobs, Slots};
 
-use crate::prompt::Prompt;
+use crate::prompt::{Prompt, attach_images};
 
 /// Sampling parameters. The defaults are the OpenAI defaults: temperature 1,
 /// no truncation, no penalties.
@@ -437,7 +436,6 @@ pub async fn generate(
     sampling.validate()?;
     let images = &prompt.images;
     let ends = &prompt.ends;
-    let prompt = &prompt.tokens[..];
     if max_tokens == 0 {
         return Ok(Generated::default());
     }
@@ -452,8 +450,7 @@ pub async fn generate(
         && guide.is_none()
         && sampling.logprobs.is_none()
         && sampling.prompt_logprobs.is_none()
-        && !prompt.is_empty()
-        && images.is_empty()
+        && !prompt.tokens.is_empty()
         // Beside other requests the run-ahead decode below batches with
         // theirs; drafting would cost all of them.
         && pipe.speculation_advised()
@@ -463,21 +460,16 @@ pub async fn generate(
     {
         let sampled = sampled.then_some((sampling.temperature, sampling.seed));
         let sampled =
-            crate::speculative::generate(
-                pipe,
-                prompt,
-                ends,
-                max_tokens,
-                draft,
-                sampled,
-                &mut |t| on_token(t, None),
-            )
+            crate::speculative::generate(pipe, prompt, max_tokens, draft, sampled, &mut |t| {
+                on_token(t, None)
+            })
             .await?;
         return Ok(Generated {
             sampled,
             prompt_logprobs: Vec::new(),
         });
     }
+    let prompt = &prompt.tokens[..];
     let vocab = model::output_vocab_size();
     let n = prompt.len() as u32;
 
@@ -544,15 +536,11 @@ pub async fn generate(
     let fwd = ForwardPass::new();
     fwd.release_on_drop();
     fwd.embed(&toks, &embed_indptr)?;
-    if !images.is_empty() {
-        let spans: Vec<media::Span> = images.iter().map(media::Span::Image).collect();
-        fwd.media(0, &spans)?;
-    }
+    attach_images(&fwd, images)?;
     fwd.state(&[&ws], StateGeometry::folding())?;
     fwd.epilogue(move || {
-        let carried_on = carried_on.map(|(tok_in, hist)| {
-            (tok_in.traced(), hist.map(|(c, p)| (c.traced(), p.traced())))
-        });
+        let carried_on = carried_on
+            .map(|(tok_in, hist)| (tok_in.traced(), hist.map(|(c, p)| (c.traced(), p.traced()))));
         sampler::prefill_with(
             vocab,
             &knobs.read(),

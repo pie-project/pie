@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the language support a pie installation needs for script inferlets:
 # one language component per language, each its own release asset laid
-# out like $PIE_HOME so it extracts straight into it.
+# out under `languages/` so `install.sh` extracts straight into `<prefix>/share/pie`.
 #
 #   pie-language-python.tar.gz          languages/python.wasm
 #   pie-language-javascript.tar.gz      languages/javascript.wasm

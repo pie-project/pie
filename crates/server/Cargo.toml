@@ -31,7 +31,6 @@ net = [
     "dep:transport",
     "transport/tcp",
     "dep:backend-cpu",
-    "dep:poem-compiler",
     "tokio/full",
 ]
 cuda = ["backend-cuda", "backend-cuda/cuda", "dep:media", "media/nvenc"]
@@ -66,11 +65,12 @@ fabric = { path = "../fabric" }
 engine = { path = "../engine" }
 shard = { path = "../shard" }
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
+profile = { package = "pie-profile", path = "../profile" }
 transport = { path = "../transport", optional = true }
 ids = { path = "../ids" }
 state = { path = "../state" }
 backend-cpu = { path = "../backend-cpu", optional = true }
-poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", optional = true }
+poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
 anyhow = "1.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging", "std"], optional = true }
 rustls-pki-types = { version = "1", optional = true }
@@ -99,16 +99,12 @@ ztensor = { workspace = true }
 tokenizer = { path = "../tokenizer" }
 
 client = { package = "pie-client", path = "../client", default-features = false }
+libc = { version = "0.2", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 builtins = { path = "../builtins" }
+dirs = "7.0"
 tokio = { version = "1.53", features = ["rt-multi-thread", "time"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = { version = "0.2", optional = true }
-
-[target.'cfg(not(unix))'.dependencies]
-libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 pool = { path = "../pool" }

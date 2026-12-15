@@ -2264,12 +2264,23 @@ mod tests {
         let fabric = MockUcFabric::new();
         let budget = Arc::new(DeviceBudgetRegistry::default());
         let roundtrip = |a: &TbRdmaChannel, b: &TbRdmaChannel, tag: u32, p: &[u8]| {
-            std::thread::scope(|s| {
-                let h = s.spawn(|| a.send_payload(tag, p).unwrap());
-                assert_eq!(b.recv_payload(tag).unwrap(), p);
-                h.join().unwrap();
-            });
+            a.send_payload(tag, p).unwrap();
+            assert_eq!(b.recv_payload(tag).unwrap(), p);
         };
+        fn wait_for_control_frames(sender: &TbRdmaChannel, receiver: &TbRdmaChannel) {
+            // A fresh credit on the same TCP stream is handled after earlier frames.
+            let credits = receiver.st.lock().unwrap().rx_freed;
+            assert!(sender.st.lock().unwrap().tx_peer_credits < credits);
+            receiver.send_ctrl(&CtrlFrame::Credit { credits }).unwrap();
+            let (st, _) = sender
+                .cv
+                .wait_timeout_while(sender.st.lock().unwrap(), Duration::from_secs(5), |st| {
+                    st.tx_peer_credits < credits && st.fatal.is_none()
+                })
+                .unwrap();
+            TbRdmaChannel::check_fatal(&st).unwrap();
+            assert_eq!(st.tx_peer_credits, credits, "credit update timed out");
+        }
         // 1. A NACK naming a seq the sender never posted (0, the next seq, or far
         //    beyond) is a no-op even with abort_on_loss: nothing resent or aborted.
         let strict = TbRdmaOptions {
@@ -2281,11 +2292,7 @@ mod tests {
         for seq in [0u64, 2, 3, 1 << 40, u64::MAX] {
             b.send_ctrl(&CtrlFrame::LossNack { seq }).unwrap();
         }
-        std::thread::sleep(Duration::from_millis(30));
-        assert!(
-            a.st.lock().unwrap().fatal.is_none(),
-            "unsent-seq NACK failed the sender"
-        );
+        wait_for_control_frames(&a, &b);
         roundtrip(&a, &b, 2, b"still-up");
 
         // 2. A stale NACK for a seq already consumed whose credit has not reached
@@ -2302,11 +2309,11 @@ mod tests {
         for seq in [0u64, 1, 2, 1 << 40, u64::MAX] {
             d.send_ctrl(&CtrlFrame::LossNack { seq }).unwrap();
         }
-        std::thread::sleep(Duration::from_millis(30));
-        assert!(c.st.lock().unwrap().fatal.is_none());
+        wait_for_control_frames(&c, &d);
         assert!(d.st.lock().unwrap().fatal.is_none());
         roundtrip(&c, &d, 2, b"after-stale-nack");
         roundtrip(&d, &c, 3, b"reverse-too");
+        wait_for_control_frames(&d, &c);
     }
 
     /// Same as the TCP case: rank 2 of a 3-rank TbRdma full mesh aborts its
