@@ -64,3 +64,16 @@ fn every_lfm_entry_states_its_chat_template() {
         states(entry, "lfm", &golden("lfm", release));
     }
 }
+
+#[test]
+fn every_mimo_entry_states_its_chat_template() {
+    for (entry, release) in [
+        ("mimo2_flash", "mimo_v26_flash_rl"),
+        ("mimo2_flash_l6", "mimo_v26_flash_rl"),
+        ("mimo2_flash_mini", "mimo_v26_flash_rl"),
+        ("mimo2_pro", "mimo_v26_pro_rl"),
+        ("mimo2_pro_mini", "mimo_v26_pro_rl"),
+    ] {
+        states(entry, "mimo", &golden("mimo", release));
+    }
+}
