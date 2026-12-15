@@ -89,6 +89,11 @@ fn lesser_budget(stated: Option<u64>, own: Option<u64>) -> Option<u64> {
 }
 
 impl<D: DeviceDriver> ShardCore<D> {
+    #[cfg(test)]
+    pub(crate) fn test_pool(&mut self) -> (&mut crate::vm_pool::VmPool, &mut D) {
+        (&mut self.vm_pool, &mut self.driver)
+    }
+
     pub fn new(driver: D) -> Self {
         Self {
             driver,
@@ -258,7 +263,8 @@ impl<D: DeviceDriver> ShardCore<D> {
         write: Option<Vec<Vec<Vec<u8>>>>,
     ) -> Result<Vec<Vec<Vec<u8>>>> {
         self.run_vm(|vm, driver, events| {
-            let (units, pinned) = vm.pin_units(driver, &share.slots, events)?;
+            let widths = write.iter().flatten().map(Vec::len);
+            let (units, pinned) = vm.pin_units(driver, &share.slots, widths, events)?;
             let moved = (|| -> Result<Vec<Vec<Vec<u8>>>> {
                 let slots: Vec<_> = units.iter().flatten().copied().collect();
                 match write {
