@@ -1,0 +1,170 @@
+# TRANSITION ONLY: the Cohere Transcribe family sits under `lib/` (the shared helpers' place) while `../cohere_transcribe.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/cohere_transcribe.poem`.
+#
+# Cohere Transcribe (`CohereLabs/cohere-transcribe-03-2026`) as a program:
+# `cohere_transcribe(c)` is the model a size's entry binds. A FastConformer
+# audio encoder (8x depthwise-separable 2D subsampling, Macaron FFN,
+# multi-head self-attention, a GLU depthwise k=9 convolution with
+# BatchNorm, every projection biased) and a pre-LN Transformer seq2seq
+# decoder with cross-attention over the encoder's rows (the stream
+# `memory`). Three readings: `audio.conv` over a clip's log-mel,
+# `audio.encode` and `decode`.
+#
+# The encoder's and decoder's projections are the group `proj`; the
+# subsampler's and the encoder's own projections, the token table and the
+# head `dense`, which an import to a quantized target keeps at the compute
+# dtype.
+
+load("./attn.poem", "attend")
+load(
+    "./conformer.poem",
+    "conformer_encoder",
+    "read_biased",
+    "read_conformer_layer",
+    "read_conv",
+    "subsampler",
+)
+load("./elemwise.poem", "add_bias", "residual_add")
+load("./nn.poem", "layernorm")
+
+NAMES = ["conv0", "conv2", "conv3", "conv5", "conv6"]
+
+def decoder_layer(c):
+    dim = c.dec_dim
+    hd = dim // c.dec_heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        ln1 = layernorm(dim, eps = c.eps),
+        self_q = linear(dim, dim, bias = True, group = "proj"),
+        self_k = linear(dim, dim, bias = True, group = "proj"),
+        self_v = linear(dim, dim, bias = True, group = "proj"),
+        self_o = linear(dim, dim, bias = True, group = "proj"),
+        kv = state([tokens, 2, c.dec_heads, hd]),
+        ln2 = layernorm(dim, eps = c.eps),
+        cross_q = linear(dim, dim, bias = True, group = "proj"),
+        cross_k = linear(dim, dim, bias = True, group = "proj"),
+        cross_v = linear(dim, dim, bias = True, group = "proj"),
+        cross_o = linear(dim, dim, bias = True, group = "proj"),
+        ln3 = layernorm(dim, eps = c.eps),
+        ff1 = linear(dim, c.dec_ffn, bias = True, group = "proj"),
+        ff2 = linear(c.dec_ffn, dim, bias = True, group = "proj"),
+    )
+
+    def forward(s, y, dec_arm, mem, dec_g, mem_g):
+        n1 = s.ln1(y)
+        pages = dec_arm.kv(s.kv)
+        ops.attn.kv_append(s.self_k(n1), s.self_v(n1), pages, dec_arm.write_page(s.kv), dec_arm.write_offset(s.kv))
+        so = attend(s.self_q(n1), dec_arm, s.kv, c.dec_heads, c.dec_heads, hd, sm_scale, mask = True)
+        y = residual_add(s.self_o(so), y)
+
+        n2 = s.ln2(y)
+        cq = s.cross_q(n2)
+        ck = s.cross_k(mem)
+        cv = s.cross_v(mem)
+        co = ops.attn.ragged(
+            ops.gather.pack_rows(cq, dec_g.perm),
+            ops.gather.pack_rows(ck, mem_g.perm),
+            ops.gather.pack_rows(cv, mem_g.perm),
+            dec_g.csr,
+            mem_g.csr,
+            hd,
+            sm_scale,
+            group_block_diagonal(),
+        )
+        y = residual_add(s.cross_o(ops.gather.unpack_rows(co, dec_g.perm)), y)
+
+        f = s.ff1(s.ln3(y))
+        return residual_add(s.ff2(f.cast(dtype.f32).max(fill_like(f, 0.0)).cast(f.dtype)), y)
+
+    return module(s, forward)
+
+def decoder(c):
+    dim = c.dec_dim
+    s = struct(
+        tok_embed = embed(c.vocab, dim, group = "dense"),
+        pos_embed = weight([c.max_pos, dim]),
+        emb_norm = layernorm(dim, eps = c.eps),
+        layers = [decoder_layer(c) for _ in range(c.dec_layers)],
+        final_norm = layernorm(dim, eps = c.eps),
+        head = linear(dim, c.vocab, bias = True, group = "dense"),
+    )
+
+    def forward(s, arm):
+        is_mem = fact.switch("stream", "memory")
+        mem_arm, dec_arm = arm.on(is_mem), arm.on(~is_mem)
+        mem = mem_arm.input("memory", dtype.bf16, "row", dim)
+        mem_g = struct(perm = mem_arm.row_permutation(), csr = mem_arm.group_indptr())
+        dec_g = struct(perm = dec_arm.row_permutation(), csr = dec_arm.group_indptr())
+
+        y = s.tok_embed(dec_arm.tokens())
+        pos = ops.gather.embed(dec_arm.positions(), s.pos_embed, c.max_pos)
+        y = s.emb_norm(residual_add(y, pos))
+        for layer in s.layers:
+            y = layer(y, dec_arm, mem, dec_g, mem_g)
+        x = ops.gather.rows(s.final_norm(y), dec_arm.readout_rows())
+        output("logits", add_bias(s.head.bias, ops.linear.lm_head(x, s.head.w)))
+
+    return module(s, forward)
+
+def read_hf(b, s):
+    """NeMo's names, as the release stores them."""
+    for f, at in zip(NAMES, [0, 2, 3, 5, 6]):
+        read_conv(b, getattr(s.conv, f), "encoder.pre_encode.conv.{}".format(at))
+    read_biased(b, s.conv.out, "encoder.pre_encode.out")
+    for l, layer in enumerate(s.encoder.layers):
+        p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
+        read_conformer_layer(b, layer, p, ["linear_q", "linear_k", "linear_v", "linear_out"], "conv.batch_norm", biased = True)
+    read_biased(b, s.encoder.proj, "encoder_decoder_proj")
+    d = s.decoder
+    b.read(d.tok_embed, "transf_decoder._embedding.token_embedding.weight")
+    b.read(d.pos_embed, "transf_decoder._embedding.position_embedding.pos_enc")
+    read_biased(b, d.emb_norm, "transf_decoder._embedding.layer_norm")
+    for l, layer in enumerate(d.layers):
+        p = lambda leaf: "transf_decoder._decoder.layers.{}.{}".format(l, leaf)
+        for w, stem in [
+            (layer.ln1, "layer_norm_1"),
+            (layer.self_q, "first_sub_layer.query_net"),
+            (layer.self_k, "first_sub_layer.key_net"),
+            (layer.self_v, "first_sub_layer.value_net"),
+            (layer.self_o, "first_sub_layer.out_projection"),
+            (layer.ln2, "layer_norm_2"),
+            (layer.cross_q, "second_sub_layer.query_net"),
+            (layer.cross_k, "second_sub_layer.key_net"),
+            (layer.cross_v, "second_sub_layer.value_net"),
+            (layer.cross_o, "second_sub_layer.out_projection"),
+            (layer.ln3, "layer_norm_3"),
+            (layer.ff1, "third_sub_layer.dense_in"),
+            (layer.ff2, "third_sub_layer.dense_out"),
+        ]:
+            read_biased(b, w, p(stem))
+    read_biased(b, d.final_norm, "transf_decoder._decoder.final_layer_norm")
+    read_biased(b, d.head, "log_softmax.mlp.layer0")
+
+def checkpoints(b, s):
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("encoder_decoder_proj.weight") and has("transf_decoder._embedding.token_embedding.weight"),
+            extra = read_hf,
+        ),
+    ]
+
+def cohere_transcribe(c):
+    """The Cohere Transcribe model of dimensions `c`."""
+    s = struct(
+        conv = subsampler(c, names = NAMES),
+        encoder = conformer_encoder(c, c.dec_dim, biased = True),
+        decoder = decoder(c),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["audio.conv", "audio.encode", "decode"])
+        switch("stream", ["tokens", "memory"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.conv(reading("audio.conv"))
+        s.encoder(reading("audio.encode"))
+        s.decoder(reading("decode"))
+
+    def precisions(target):
+        return {"dense": compute(target)}
+
+    return model(s, forward, checkpoints = checkpoints, precisions = precisions)

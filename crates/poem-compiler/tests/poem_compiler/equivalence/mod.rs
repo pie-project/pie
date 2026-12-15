@@ -23,6 +23,7 @@ use serde_json::Value;
 
 pub mod altered;
 pub mod audio;
+pub mod conformer;
 pub mod deepseek4;
 pub mod encoders;
 pub mod moonshine;
