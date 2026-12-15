@@ -442,7 +442,7 @@ impl Module {
                 });
             }
             #[cfg(not(feature = "rocm"))]
-            if let Err(fault) = reserve_spill(entry_name, function) {
+            if let Err(fault) = function_spill(entry_name, function) {
                 // SAFETY: as above, no function of it is in flight.
                 unsafe { dr::cuModuleUnload(module) };
                 return Err(fault);
@@ -550,7 +550,7 @@ impl Drop for Module {
 /// module the device cannot reserve for is refused by name (ROCm refuses a
 /// region that asks for scratch at all: `late_memory`).
 #[cfg(all(feature = "device", not(feature = "rocm")))]
-fn reserve_spill(entry: &str, function: crate::device::dr::CUfunction) -> Result<()> {
+fn function_spill(entry: &str, function: crate::device::dr::CUfunction) -> Result<()> {
     use crate::device::dr;
 
     let mut need: core::ffi::c_int = 0;
@@ -569,20 +569,33 @@ fn reserve_spill(entry: &str, function: crate::device::dr::CUfunction) -> Result
             code: code as i32,
         });
     }
-    let mut have: usize = 0;
-    // SAFETY: a live out-parameter, read of the context current here.
-    let code = unsafe { dr::cuCtxGetLimit(&raw mut have, dr::CUlimit::CU_LIMIT_STACK_SIZE) };
-    if code != dr::CUresult::CUDA_SUCCESS {
-        return Err(Fault::Device {
-            call: "cuCtxGetLimit",
-            code: code as i32,
-        });
+    reserve_spill(entry, u64::try_from(need).unwrap_or(0))
+}
+
+/// The context current here reserves `need` bytes of local memory a thread
+/// (`entry` names who asks), grown where it reserved less, refused by name
+/// where the device has no room.
+#[cfg(not(feature = "rocm"))]
+pub(crate) fn reserve_spill(entry: &str, need: u64) -> Result<()> {
+    #[cfg(not(feature = "device"))]
+    {
+        let _ = (entry, need);
+        Ok(())
     }
-    spill(
-        entry,
-        u64::try_from(need).unwrap_or(0),
-        have as u64,
-        |bytes| {
+    #[cfg(feature = "device")]
+    {
+        use crate::device::dr;
+
+        let mut have: usize = 0;
+        // SAFETY: a live out-parameter, read of the context current here.
+        let code = unsafe { dr::cuCtxGetLimit(&raw mut have, dr::CUlimit::CU_LIMIT_STACK_SIZE) };
+        if code != dr::CUresult::CUDA_SUCCESS {
+            return Err(Fault::Device {
+                call: "cuCtxGetLimit",
+                code: code as i32,
+            });
+        }
+        spill(entry, need, have as u64, |bytes| {
             let Ok(bytes) = usize::try_from(bytes) else {
                 return false;
             };
@@ -590,8 +603,8 @@ fn reserve_spill(entry: &str, function: crate::device::dr::CUfunction) -> Result
             // driver waits for its work before it lays the new one.
             let code = unsafe { dr::cuCtxSetLimit(dr::CUlimit::CU_LIMIT_STACK_SIZE, bytes) };
             code == dr::CUresult::CUDA_SUCCESS
-        },
-    )
+        })
+    }
 }
 
 /// A module whose threads spill `need` bytes each, against a reservation
@@ -1564,6 +1577,33 @@ fn fnv1a64_with(bytes: &[u8], tails: &[&[u8]]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A load's reservation (`[engine] spill_per_thread`) is laid on the
+    /// context, and a smaller ask after it keeps it.
+    #[cfg(all(feature = "device", not(feature = "rocm")))]
+    #[test]
+    fn a_reserved_spill_is_the_contexts_stack_limit() {
+        use crate::device::dr;
+
+        if !crate::device::present() {
+            eprintln!("no device: skipping");
+            return;
+        }
+        let _device = crate::device::Context::bind(0, None).expect("a device context");
+        let limit = || {
+            let mut have: usize = 0;
+            // SAFETY: a live out-parameter, read of the context bound above.
+            let code =
+                unsafe { dr::cuCtxGetLimit(&raw mut have, dr::CUlimit::CU_LIMIT_STACK_SIZE) };
+            assert_eq!(code, dr::CUresult::CUDA_SUCCESS);
+            have as u64
+        };
+        reserve_spill("the test", crate::serve::SPILL_PER_THREAD).expect("reserved");
+        assert!(limit() >= crate::serve::SPILL_PER_THREAD, "{}", limit());
+        let reserved = limit();
+        reserve_spill("the test", 64).expect("within it");
+        assert_eq!(limit(), reserved, "a smaller ask keeps the reservation");
+    }
 
     fn a_spill_past_the_reservation_grows_it_or_is_refused_by_name() {
         // Within the reservation: loads, and nothing is grown.
