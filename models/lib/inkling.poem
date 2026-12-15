@@ -335,4 +335,11 @@ def inkling(c):
             return {"proj": held, "router": held, "table": held, "head": held}
         return {}
 
-    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+        driver = "inkling",
+        driver_args = {"format": "inkling"},
+    )
