@@ -326,3 +326,47 @@ fn a_patch_rectangle_is_carved_at_the_compositions_own_patch_rows() {
         "a token-only carve sizes a tower's input at nothing and does not fault",
     );
 }
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn a_narrow_text_fire_fits_its_image_patches() {
+    use super::a_refused_lane_is_refused_alone::contract_for;
+    use super::a_scattered_pool_serves_the_same_logits::fixture_from;
+    use backend_metal::{DeviceBoot, Metal, Top};
+    use engine::Engine;
+    use engine::load::{Budgets, Checkpoint, ContextFrom, LoadRequest, Residency};
+    let _device = crate::device_alone();
+    let name = "qwen3-vl-mini-vision-bf16-kv-bf16";
+    let deployment = poem_compiler::catalog::deployment(name).expect("the vision miniature");
+    let fixture = fixture_from(deployment.trace(Platform::Metal), name);
+    let boot = DeviceBoot {
+        top: Some(Top::EveryRung),
+        measure: engine::rates::Measuring::Skip,
+        ..DeviceBoot::default()
+    };
+    let mut residency = Residency::default();
+    residency.device.budget = Some(512 << 20);
+    let served = [(4096, None), (512, None), (512, Some(1024))].map(|(max_tokens, max_patches)| {
+        let loaded = Metal::new(boot.clone(), contract_for)
+            .load(LoadRequest {
+                trace: fixture.trace.clone(),
+                checkpoint: Checkpoint::Path(fixture.container.clone()),
+                budgets: Budgets {
+                    max_tokens,
+                    max_patches,
+                    max_lanes: 1,
+                    max_context: 1 << 20,
+                    context_from: ContextFrom::Declared,
+                    ..Budgets::default()
+                },
+                residency: residency.clone(),
+                ordinal: 0,
+                frames_in_flight: 1,
+                steps: Default::default(),
+            })
+            .expect("the miniature fits with a shorter context");
+        let limits = loaded.caps.limits;
+        (limits.max_tokens, limits.max_patch_rows)
+    });
+    assert_eq!(served, [(512, 2048), (512, 2048), (512, 1024)]);
+}
