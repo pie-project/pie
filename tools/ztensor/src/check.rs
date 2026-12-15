@@ -299,7 +299,9 @@ fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
             }
             Err(several @ Unidentified::Several { .. }) => {
                 return Checked {
-                    reason: Some(several.to_string()),
+                    reason: Some(
+                        several.naming_each(|entry| crate::import::naming(dir, entry, platform)),
+                    ),
                     ..ready
                 };
             }

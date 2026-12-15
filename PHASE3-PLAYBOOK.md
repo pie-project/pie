@@ -56,7 +56,7 @@ This document is meant to be handed to one agent per family. The agent needs thi
 | `def model(c, deploy)` branching on `deploy.drafter`, `deploy.parts` | one graph: every part declared; structure depending on a drafter branches on `s.<field> != None` |
 | `roles(deploy, "proj").proj` to pick dtypes | leaves state no dtype; group labels (§5) |
 | `deploy.layers`/`deploy.experts` (miniatures) | entry argument `layers=` / `experts=` |
-| `checkpoints(m)` with `map=[(src, dst)]`, `states={…}` | `checkpoints(b, s)` returning `[checkpoint(name, recognizes=, extra=)]`; readers call `read_weight`/`read_bank`/`read_tensor`/`read_fused`/`read_expr` from `lib/checkpoints.poem`; no `states=` (config values are not checked, REDESIGN §4) |
+| `checkpoints(m)` with `map=[(src, dst)]`, `states={…}` | `checkpoints(b, s)` returning `[checkpoint(name, recognizes=, extra=)]`; readers call `read_weight`/`read_bank`/`read_tensor`/`read_fused`/`read_expr` from `lib/checkpoints.poem`; `states={"path.in.config": number}` only for what no tensor shape shows and tells an entry from its twin (a rope theta) |
 | `frame` / media callbacks | declarative `media.image(patch, block, mrope, resize=, mean, std, row_end, end)` keyed by part |
 
 Keep param names (state paths) **identical** to the old package. Lanes, canonical graphs and

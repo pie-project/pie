@@ -170,3 +170,16 @@ fn a_tower_or_mtp_head_asked_of_a_gguf_is_refused() {
         );
     }
 }
+
+#[test]
+fn a_gguf_of_another_architecture_is_not_the_family_s() {
+    let program = program("qwen35_tiny.poem");
+    let seed = ["token_embd.weight".to_string()];
+    for (name, own) in [("qwen35", true), ("qwen3", false), ("llama", false)] {
+        let scratch = Scratch::new(&format!("qwen3-gguf-{name}"));
+        let (path, _) = sparse_by(&scratch.0, "tiny", &[arch(name)], &seed, |_| Ok(()));
+        let src = ztensor_compat::index(&path).unwrap();
+        let foreign = matches!(program.fits(&src), poem::star::Fit::Foreign);
+        assert_eq!(foreign, !own, "{name}");
+    }
+}
