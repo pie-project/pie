@@ -1503,8 +1503,12 @@ impl VmPool {
             .committed_segments
             .saturating_add(segments)
             .min(max_segs);
-        engine.commit_segments(target)?;
-        self.committed_segments = target;
+        match engine.commit_segments(target) {
+            Ok(()) => self.committed_segments = target,
+            // The batch can still make room when its frees run.
+            Err(Error::Exhausted { .. }) => {}
+            Err(err) => return Err(err),
+        }
         Ok(())
     }
 
@@ -1751,11 +1755,17 @@ impl VmPool {
         if let Some(slot) = self.try_alloc_slot_below(meta, limit) {
             return Ok(slot);
         }
-        if self.try_commit_more_segments(engine)?
-            && let Some(slot) = self.try_alloc_slot_below(meta, self.committed_phys_limit())
-        {
-            return Ok(slot);
-        }
+        let refusal = match self.try_commit_more_segments(engine) {
+            Ok(true) => {
+                if let Some(slot) = self.try_alloc_slot_below(meta, self.committed_phys_limit()) {
+                    return Ok(slot);
+                }
+                None
+            }
+            Ok(false) => None,
+            Err(err @ Error::Exhausted { .. }) => Some(err),
+            Err(err) => return Err(err),
+        };
         if self.reclaim_until(
             engine,
             Some(meta.id),
@@ -1783,8 +1793,10 @@ impl VmPool {
         let hard = self.hard_budget_chunks();
         if hard > trimmed {
             self.budget_chunks = hard;
+            // A higher limit can expose slots in segments already backed.
             let mut slot = self.try_alloc_slot_below(meta, self.committed_phys_limit());
             while slot.is_none()
+                && refusal.is_none()
                 && self
                     .try_commit_more_segments(engine)
                     .inspect_err(|_| self.budget_chunks = trimmed)?
@@ -1798,11 +1810,11 @@ impl VmPool {
             }
         }
         self.log_exhausted(meta);
-        Err(Error::Exhausted {
+        Err(refusal.unwrap_or(Error::Exhausted {
             resource: "kv_pages",
             wanted: 1,
             available: 0,
-        })
+        }))
     }
 
     /// Says, now and then, how the pool stood when a slot could not be had.
@@ -4490,7 +4502,7 @@ fn logical_snapshot(snap: &engine::fire::RsSnapshot) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use engine::chunk::{
         ChunkFacts, Growth, SegmentFacts, SlotKind, SlotRole, SlotShape, WeightKind, WeightShape,
@@ -4507,9 +4519,11 @@ mod tests {
         }
     }
 
-    struct MockPoolEngine {
+    pub(crate) mod refusal_tests;
+
+    pub(crate) struct MockPoolEngine {
         table: ChunkTable,
-        fail_commit: bool,
+        refused_bytes: Option<u64>,
         fail_copy: bool,
         fail_kv_copy: bool,
         kv_copies: Vec<KvCopy>,
@@ -4521,7 +4535,7 @@ mod tests {
         fn new(n: u32) -> Self {
             Self {
                 table: ChunkTable::identity(n),
-                fail_commit: false,
+                refused_bytes: None,
                 fail_copy: false,
                 fail_kv_copy: false,
                 kv_copies: Vec::new(),
@@ -4546,8 +4560,12 @@ mod tests {
             Ok(self.table.clone())
         }
         fn commit_segments(&mut self, _: u32) -> Result<()> {
-            if self.fail_commit {
-                return Err(Error::Device("injected segment commit refusal".into()));
+            if let Some(bytes) = self.refused_bytes {
+                return Err(Error::Exhausted {
+                    resource: "device memory",
+                    wanted: bytes,
+                    available: 0,
+                });
             }
             Ok(())
         }
@@ -4909,24 +4927,22 @@ mod tests {
     /// pressure trimmed 355 chunks to 260 and failed every lane of a frame).
     #[test]
     fn a_live_page_short_of_a_yield_trim_is_seated_and_stated_as_debt() {
-        let (mut pool, mut eng) = init_pool(6, 0, 0, false);
+        let (mut pool, mut eng, _) = refusal_tests::elastic_pool();
         pool.budget_chunks = 3;
-        pool.segment_chunks = 3;
-        pool.max_segments = 2;
-        pool.facts.segments.growth = Growth::Bottom;
         let mut ev = Vec::new();
-        pool.alloc_pages(&mut eng, PageKind::Kv, &[1, 2, 3, 4], &mut ev)
+        let kind = PageKind::Kv;
+        pool.alloc_pages(&mut eng, kind, &[1, 2, 3, 5], &mut ev)
             .unwrap();
-        eng.fail_commit = true;
+        pool.unpin_pages(&mut eng, kind, &[5], UnpinMode::Preserve, &mut ev)
+            .unwrap();
+        pool.alloc_pages(&mut eng, kind, &[4], &mut ev).unwrap();
         assert!(matches!(
-            pool.alloc_pages(&mut eng, PageKind::Kv, &[5], &mut ev),
-            Err(Error::Device(_))
+            pool.pin_units(&mut eng, &[(kind, vec![5])], &mut ev),
+            Err(Error::Exhausted { resource: "device memory", wanted, available: 0 })
+                if Some(wanted) == eng.refused_bytes
         ));
-        assert_eq!(
-            pool.budget_chunks, 3,
-            "the trimmed target stands after refusal"
-        );
-        eng.fail_commit = false;
+        assert_eq!(pool.budget_chunks, 3);
+        eng.refused_bytes = None;
         ev.clear();
         pool.alloc_pages(&mut eng, PageKind::Kv, &[5], &mut ev)
             .unwrap();
@@ -5476,14 +5492,14 @@ mod tests {
             pinned: None,
             role,
         };
-        let facts = ChunkFacts {
+        let mut facts = ChunkFacts {
             chunk_bytes: 1024,
             total_chunks: 10,
-            segment_chunks: 10,
+            segment_chunks: 5,
             segments: SegmentFacts {
                 committed: 1,
-                max: 1,
-                growth: Growth::Fixed,
+                max: 2,
+                growth: Growth::Bottom,
             },
             reserved: vec![ReservedRun {
                 what: Reserved::Null,
@@ -5515,6 +5531,15 @@ mod tests {
         };
         let mut eng = MockPoolEngine::new(10);
         let mut pool = VmPool::new();
+        facts.weights[0].seated = Some(10);
+        eng.refused_bytes = Some(5 * facts.chunk_bytes);
+        pool.init(&facts, dev_domain(), None);
+        let err = pool.boot_weights(&mut eng).unwrap_err();
+        assert!(matches!(err, Error::Exhausted { .. }));
+        assert!(eng.residencies.is_empty());
+
+        facts.weights[0].seated = None;
+        eng.refused_bytes = None;
         pool.init(&facts, dev_domain(), None);
         pool.boot_weights(&mut eng).unwrap();
         assert_eq!(eng.residencies.len(), 1);
