@@ -256,7 +256,8 @@ def checkpoints(m):
         if has("emb_ln.weight"):
             reads.read(m.word_embed, "embeddings.word_embeddings.weight")
             tt_key = "embeddings.token_type_embeddings.weight"
-            reads.read_expr(m.tok_type_bias, src(tt_key).slice(0, 0, 1).transmute([c.hidden], stored(tt_key)))
+            tt_src = src(tt_key) if shape(tt_key)[0] == 1 else src(tt_key).slice(0, 0, 1)
+            reads.read_expr(m.tok_type_bias, tt_src.transmute([c.hidden], stored(tt_key)))
             reads.read(m.emb_norm.w, "emb_ln.weight")
             reads.read(m.emb_norm.bias, "emb_ln.bias")
             for l, w in enumerate(m.layers):
@@ -273,7 +274,8 @@ def checkpoints(m):
         elif has("new.embeddings.word_embeddings.weight"):
             reads.read(m.word_embed, "new.embeddings.word_embeddings.weight")
             tt_key = "new.embeddings.token_type_embeddings.weight"
-            reads.read_expr(m.tok_type_bias, src(tt_key).slice(0, 0, 1).transmute([c.hidden], stored(tt_key)))
+            tt_src = src(tt_key) if shape(tt_key)[0] == 1 else src(tt_key).slice(0, 0, 1)
+            reads.read_expr(m.tok_type_bias, tt_src.transmute([c.hidden], stored(tt_key)))
             reads.read(m.emb_norm.w, "new.embeddings.LayerNorm.weight")
             reads.read(m.emb_norm.bias, "new.embeddings.LayerNorm.bias")
             for l, w in enumerate(m.layers):
@@ -294,7 +296,8 @@ def checkpoints(m):
             pos_key = "embeddings.position_embeddings.weight"
             reads.read_expr(m.pos_embed, src(pos_key).slice(0, c.pos_offset, c.max_pos - c.pos_offset))
             tt_key = "embeddings.token_type_embeddings.weight"
-            reads.read_expr(m.tok_type_bias, src(tt_key).slice(0, 0, 1).transmute([c.hidden], stored(tt_key)))
+            tt_src = src(tt_key) if shape(tt_key)[0] == 1 else src(tt_key).slice(0, 0, 1)
+            reads.read_expr(m.tok_type_bias, tt_src.transmute([c.hidden], stored(tt_key)))
             reads.read(m.emb_norm.w, "embeddings.LayerNorm.weight")
             reads.read(m.emb_norm.bias, "embeddings.LayerNorm.bias")
             for l, w in enumerate(m.layers):
