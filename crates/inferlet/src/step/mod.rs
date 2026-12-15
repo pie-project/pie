@@ -46,7 +46,7 @@ pub use dflash::{
 };
 
 use crate::eta::prelude::*;
-use crate::mask::unpack_mask;
+use crate::mask::{fit_mask, mask_words};
 use crate::media;
 use crate::sampler::{self, Knobs, Slots};
 
@@ -197,6 +197,12 @@ impl KnobChannels {
             logprobs: self.logprobs,
         }
     }
+}
+
+/// The channel a fire's mask rides in: its packed words, as the guide makes
+/// them, a thirty-second of a flag a token.
+fn mask_channel(vocab: u32) -> Channel {
+    Channel::new([mask_words(vocab as usize) as u32], dtype::u32)
 }
 
 /// A step's channels as the standard sampler's stage bodies take them.
@@ -531,7 +537,7 @@ pub async fn prefill(
             Channel::from(present.clone()),
         )
     });
-    let mask_ch = guided.then(|| Channel::new([vocab], dtype::bool));
+    let mask_ch = guided.then(|| mask_channel(vocab));
     let g0_ch = Channel::new([1], dtype::i32);
     let lp_ch = logprob_channels(sampling.logprobs, 1);
     let knobs = KnobChannels::new(&sampling);
@@ -557,7 +563,7 @@ pub async fn prefill(
         );
     });
     if let (Some(m), Some(mask)) = (mask_ch, mask) {
-        m.put(unpack_mask(mask, vocab));
+        m.put(fit_mask(mask, vocab));
     }
     // Checkpoints only where messages end: each costs a state slot.
     fwd.checkpoints(ends)?;
@@ -644,7 +650,7 @@ fn build_decode(run: &mut Run) -> Result<()> {
             (Channel::from(counts0), Channel::from(present.clone()))
         })
     });
-    let mask = run.guided.then(|| Channel::new([vocab], dtype::bool));
+    let mask = run.guided.then(|| mask_channel(vocab));
 
     let fwd = ForwardPass::new();
     fwd.release_on_drop();
@@ -703,7 +709,7 @@ pub fn fire(run: &mut Run, mask: Option<&[u32]>) -> Result<()> {
         let (Some(channel), Some(mask)) = (decode.mask, mask) else {
             return Err("a guided run's every fire carries its mask".into());
         };
-        channel.put(unpack_mask(mask, run.vocab));
+        channel.put(fit_mask(mask, run.vocab));
         decode
             .fwd
             .submit(&run.pipe)
