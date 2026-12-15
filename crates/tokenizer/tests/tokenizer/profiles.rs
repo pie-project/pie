@@ -61,6 +61,7 @@ fn profiles_every_case() {
     deepseek_multi_regex_profile_is_exact();
     gpt2_standalone_byte_level_and_legacy_model_type_are_exact();
     byte_fallback_over_a_complete_byte_level_vocabulary_is_exact();
+    an_interval_a_plus_follows_repeats_as_oniguruma_reads_it();
     a_lone_replace_normalizer_without_a_pre_tokenizer_is_exact();
     a_normalized_marker_token_matches_what_the_normalizer_writes();
     falcon_punctuation_digits_byte_level_profile_is_exact();
@@ -171,6 +172,22 @@ fn byte_fallback_over_a_complete_byte_level_vocabulary_is_exact() {
         why.contains("byte_fallback") && why.contains("0x61"),
         "{why}"
     );
+}
+
+fn an_interval_a_plus_follows_repeats_as_oniguruma_reads_it() {
+    let tokenizer = byte_level_json(
+        serde_json::Value::Null,
+        &[
+            r"\p{Nd}+",
+            r"\A\p{Nd}{1,2}(?=\p{Nd}{3}+\z)",
+            r"\A\p{Nd}{3}|\G\p{Nd}{3}",
+        ],
+        false,
+        MergeFormat::Tuple,
+        false,
+    );
+    let texts = ["1234567890", "a1234567 12345", "123456", "1 22 333 4444"];
+    assert_exact(&tokenizer, &texts);
 }
 
 fn gpt2_standalone_byte_level_and_legacy_model_type_are_exact() {

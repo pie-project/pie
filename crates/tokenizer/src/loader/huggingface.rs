@@ -861,7 +861,7 @@ fn compile_byte_level_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
                     let pattern =
                         regex_pattern(node).context("Split must contain a Regex pattern")?;
                     splitters.push(Splitter {
-                        regex: fancy_regex::Regex::new(pattern)
+                        regex: fancy_regex::Regex::new(&super::oniguruma::as_fancy(pattern))
                             .with_context(|| format!("compiling Split regex: {pattern}"))?,
                         keep_gaps,
                     });
