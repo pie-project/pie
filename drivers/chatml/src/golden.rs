@@ -54,12 +54,21 @@ fn template(variant: &str) -> Template {
     Template::new(encode, specials, Variant::of_args(&args).unwrap()).unwrap()
 }
 
+/// Where the host split a newline from the text it shares a token with.
+const HOST_SPLIT: &[&str] = &[
+    "interleaved/tools_empty_system",
+    "interleaved/tool_round_no_text",
+    "next/tools_empty_system",
+    "next/tool_round_no_text",
+];
+
 #[test]
 #[ignore = "needs QWEN35_TOKENIZER: Qwen3.5's tokenizer.json"]
-fn a_prompt_is_the_tokens_the_hosts_template_wrote_in_every_variant() {
+fn a_prompt_is_the_text_the_hosts_template_wrote_in_every_variant() {
     let scenarios = golden("render.scenario.json");
     let expected = golden("render.expected.json");
     assert_eq!(expected.len(), 4 * scenarios.len());
+    let mut split = Vec::new();
     for want in &expected {
         let (variant, name) = (
             want["variant"].as_str().unwrap(),
@@ -71,10 +80,20 @@ fn a_prompt_is_the_tokens_the_hosts_template_wrote_in_every_variant() {
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
             .unwrap_or_else(|e| panic!("{variant}/{name}: {e:?}"));
         let prompt = prompt::build(&req, &t).unwrap();
-        let want_tokens: Vec<u32> = serde_json::from_value(want["tokens"].clone()).unwrap();
+        // The host encoded a turn in pieces; a release encodes its text whole.
+        let host: Vec<u32> = serde_json::from_value(want["tokens"].clone()).unwrap();
+        let text = want["text"].as_str().unwrap();
+        assert_eq!(
+            tokenizer().decode(&host, tokenizer::Specials::Keep),
+            text,
+            "{variant}/{name}"
+        );
+        if host != encode(text) {
+            split.push(format!("{variant}/{name}"));
+        }
         assert_eq!(
             prompt.tokens,
-            want_tokens,
+            encode(text),
             "{variant}/{name}:\n got {:?}\nwant {:?}",
             tokenizer().decode(&prompt.tokens, tokenizer::Specials::Keep),
             want["text"]
@@ -96,6 +115,7 @@ fn a_prompt_is_the_tokens_the_hosts_template_wrote_in_every_variant() {
             "{variant}/{name}: stops"
         );
     }
+    assert_eq!(split, HOST_SPLIT);
 }
 
 #[test]
@@ -173,11 +193,11 @@ const DIFFERS: &[(&str, &[&str])] = &[
 
 /// Each release's template over the scenarios, and over those only a release
 /// answers for (`release.scenario.json`): its text (`release.expected.json`,
-/// recorded by `harness/releases.py`) is the text of the driver's prompt with
+/// recorded by `harness/releases.py`) encoded whole is the driver's prompt with
 /// the knobs the release's programs state, except exactly where `DIFFERS` says.
 #[test]
 #[ignore = "needs QWEN35_TOKENIZER: Qwen3.5's tokenizer.json"]
-fn a_prompt_is_the_text_each_releases_template_writes_but_where_known() {
+fn a_prompt_is_the_tokens_of_each_releases_template_but_where_known() {
     let mut scenarios = golden("render.scenario.json");
     scenarios.extend(golden("release.scenario.json"));
     let specials = Specials::find(|literal| tokenizer().token_to_id(literal)).unwrap();
@@ -202,7 +222,8 @@ fn a_prompt_is_the_text_each_releases_template_writes_but_where_known() {
             let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
                 .unwrap_or_else(|e| panic!("{release}/{name}: {e:?}"));
             let prompt = prompt::build(&req, &t).unwrap();
-            if tokenizer().decode(&prompt.tokens, tokenizer::Specials::Keep) != text {
+            // The template's text is encoded whole, as the release encodes it.
+            if prompt.tokens != encode(text) {
                 found.push(name);
             }
         }

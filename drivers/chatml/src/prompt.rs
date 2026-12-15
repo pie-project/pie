@@ -73,16 +73,18 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
             match m.role {
                 Role::System => tokens.extend(t.system(&m.content)),
                 Role::User => {
-                    let turn = t.user(&m.content);
-                    let text_at = text_at(t, &turn, &m.content);
-                    tokens.extend(&turn[..text_at]);
+                    let mut pictures = Vec::new();
                     for bytes in &m.images {
                         let image =
                             media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
-                        tokens.extend(image.tokens());
+                        pictures.extend(image.tokens());
                         images.push(image);
                     }
-                    tokens.extend(&turn[text_at..]);
+                    tokens.extend(if pictures.is_empty() {
+                        t.user(&m.content)
+                    } else {
+                        t.user_with(&pictures, &m.content)
+                    });
                 }
                 Role::Assistant => {
                     let calls: Vec<(String, String)> = m
@@ -120,25 +122,6 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
         ends,
         thinking,
     })
-}
-
-/// Where `text` begins in its rendered `turn`, so pictures sit inside the
-/// turn ahead of it; the turn's start if it cannot be found.
-fn text_at(t: &Template, turn: &[u32], text: &str) -> usize {
-    let find = |turn: &[u32], body: &[u32]| {
-        (!body.is_empty())
-            .then(|| turn.windows(body.len()).position(|w| w == body))
-            .flatten()
-    };
-    if let Some(at) = find(turn, &t.encode(text)) {
-        return at;
-    }
-    // An empty text: the turn ends with the closing a probe turn has after its text.
-    let probe = t.encode("x");
-    let probed = t.user("x");
-    find(&probed, &probe)
-        .map(|at| turn.len().saturating_sub(probed.len() - at - probe.len()))
-        .unwrap_or(0)
 }
 
 /// An assistant turn's text with the reasoning it carried in front, inside
