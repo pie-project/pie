@@ -641,7 +641,7 @@ impl Inner {
     pub(super) fn queued_quantum(&self) -> u32 {
         self.queue
             .values()
-            .filter(|waiter| waiter.is_unmet())
+            .filter(|waiter| waiter.is_unmet() && !waiter.is_snapshot())
             .filter(|waiter| {
                 matches!(&waiter.kind, WaitKind::Allocation { demand, .. } if demand.kv_pages == 1)
             })
