@@ -567,7 +567,12 @@ mod tests {
             .err()
             .expect("a logit_bias is refused");
         assert_eq!(refused.status, 400);
-        assert!(refused.body.to_string().contains("logit_bias is not supported"));
+        assert!(
+            refused
+                .body
+                .to_string()
+                .contains("logit_bias is not supported")
+        );
         for bias in [json!(null), json!({})] {
             assert!(parse(json!({"messages": messages, "logit_bias": bias})).is_ok());
         }
