@@ -8,6 +8,7 @@
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/nn.poem", "conv3d", "layernorm")
 load("//lib/norm.poem", "l2_normalize")
+load("//lib/pool.poem", "pooled")
 
 TEMPLATE = template("raw", stop = ["<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|startoftext|>", "<|endoftext|>"]])
@@ -174,7 +175,7 @@ def clip_text_encoder(c, n_layers, proj, dense_dt, kv_dt):
         )
         for layer in s.layers:
             y = layer(y, arm, plan)
-        x = ops.gather.rows(s.final_ln(y), arm.readout_rows())
+        x = pooled(s.final_ln(y), arm, "last")
         out = l2_normalize(s.text_proj(x))
         output("embeddings", out)
         return out
@@ -250,7 +251,7 @@ def clip_vision_encoder(c, n_layers, proj, dense_dt):
         y = s.pre_ln(y)
         for layer in s.layers:
             y = layer(y, g)
-        x = ops.gather.rows(s.post_ln(y), arm.readout_rows())
+        x = pooled(s.post_ln(y), arm, "cls")
         out = l2_normalize(s.visual_proj(x))
         output("embeddings", out)
         return out

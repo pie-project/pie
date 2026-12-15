@@ -9,6 +9,7 @@ load("//lib/elemwise.poem", "residual_add")
 load("//lib/mlp.poem", "gelu_tanh")
 load("//lib/nn.poem", "layernorm")
 load("//lib/norm.poem", "l2_normalize")
+load("//lib/pool.poem", "pooled")
 load("//lib/reads.poem", "flattened")
 
 TEMPLATE = template("raw", stop = ["</s>"])
@@ -211,7 +212,8 @@ def vision_encoder(c, n_layers, proj, dense_dt):
         for layer in s.layers:
             y = layer(y, None, segs)
         h = s.head(s.post_ln(y), segs)
-        out = ops.gather.rows(h, arm.readout_rows())
+        # (the head gives every row of an image its one vector)
+        out = pooled(h, arm, "cls")
         output("embeddings", l2_normalize(out))
         return out
 
@@ -238,7 +240,7 @@ def text_encoder(c, n_layers, proj, dense_dt):
         )
         for layer in s.layers:
             y = layer(y, perm, segs)
-        x = ops.gather.rows(s.final_ln(y), arm.readout_rows())
+        x = pooled(s.final_ln(y), arm, "last")
         out = l2_normalize(s.head(x))
         output("embeddings", out)
         return out

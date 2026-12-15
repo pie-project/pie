@@ -22,6 +22,7 @@ load("./elemwise.poem", "residual_add")
 load("./mlp.poem", "gelu_tanh")
 load("./nn.poem", "layernorm")
 load("./norm.poem", "l2_normalize")
+load("./pool.poem", "pooled")
 load("./reads.poem", "flattened")
 
 # SigLIP 2's tokenizer, Gemma's: SentencePiece BPE over pieces split at
@@ -144,7 +145,8 @@ def vision_encoder(c, n_layers):
         for layer in s.layers:
             y = layer(y, None, segs)
         h = s.head(s.post_ln(y), segs)
-        out = ops.gather.rows(h, arm.readout_rows())
+        # (the head gives every row of an image its one vector)
+        out = pooled(h, arm, "cls")
         output("embeddings", l2_normalize(out))
         return out
 
@@ -171,7 +173,7 @@ def text_encoder(c, n_layers):
         )
         for layer in s.layers:
             y = layer(y, perm, segs)
-        x = ops.gather.rows(s.final_ln(y), arm.readout_rows())
+        x = pooled(s.final_ln(y), arm, "last")
         out = l2_normalize(s.head(x))
         output("embeddings", out)
         return out
