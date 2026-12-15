@@ -116,6 +116,30 @@ fn transformers_mxfp4_bytes_are_told_as_mxfp4() {
     assert_eq!(stored["layers.0.attn.q.w"].dtype, poem::Dtype::Bf16);
 }
 
+/// Transformers' release interleaves each expert's gate and up rows in one
+/// plane, which a reader takes apart only under the compiler's join of the
+/// two legs: unread plainly, by the older package as by the program, and
+/// read alike by both through the gate, each under its own trace's joins.
+#[test]
+fn an_interleaved_gate_and_up_release_is_read_by_both_under_their_joins() {
+    const MINI: &str = "gptoss-20b-mini-bf16-mxfp4-kv-bf16";
+    let dir = Scratch::new("gpt-oss-joined");
+    let src = gpt_oss_checkpoint(dir.path(), &SIZES[1].2, GptOssLayout::Hf);
+    let d = poem_compiler::catalog::deployment(MINI).unwrap();
+    let why = d
+        .package
+        .import(&d.model.id, &d.deploy, &src, poem::Platform::Cuda)
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("gate_up_proj_blocks"), "{why}");
+    let alike = gate(MINI, "gpt_oss_20b_mini.poem", Some(&src), None)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(alike.contract, "{alike:?}");
+    let alike = gate_as_stored(MINI, "gpt_oss_20b_mini.poem", &src, None)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(alike.contract, "{alike:?}");
+}
+
 #[test]
 fn gpt_oss_declares_its_groups_and_its_drafter() {
     let twenty = program("gpt_oss_20b.poem");
