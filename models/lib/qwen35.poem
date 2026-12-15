@@ -520,8 +520,11 @@ def dflash_selector(hidden, vocab, readout):
         succ = weight([vocab, readout.rank]),
     )
 
-    def forward(s, dlogits, inputs, read, block_draft, proposals_from):
+    def forward(s, dlogits, inputs, read, block_draft, proposals_from, pad_token):
         unary, cand = ops.sampling.top_k(dlogits, readout.top_k)
+        # Beside a tower the placeholder stands for a still's rows: never a draft.
+        if pad_token != None:
+            unary = cand.cast(dtype.f32).eq(pad_token).select(float("-inf"), unary)
         hb = read.on(block_draft)
         hp = s.hidden_projection(hb) if s.hidden_projection != None else None
         toks = ops.gather.rows(inputs.tokens(), inputs.readout_rows()).on(block_draft)
@@ -847,7 +850,7 @@ def qwen35(c, layers = None):
     def forward(s, inputs):
         vision = getattr(s, "tower", None) != None
         dr = getattr(s, "dflash", None)
-        if dr != None and vision:
+        if dr != None and vision and not getattr(dr.config, "with_vision", False):
             fail("a block drafter drafts over text alone: serve `dflash` without `vision`")
         if vision and getattr(s, "mtp", None) != None and not getattr(c, "vision_with_mtp", True):
             fail("this size's MTP head drafts over text alone: serve `mtp` without `vision`")
@@ -883,7 +886,8 @@ def qwen35(c, layers = None):
             block_drafter(logits, rows = d.block, mask_token = d.mask_token, proposals_from = d.proposals_from)
             dlogits = logits.on(block_draft)
             output("mtp.logits", dlogits)
-            picks = dr.selector(dlogits, inputs, x, block_draft, d.proposals_from) if dr.selector != None else ops.sampling.argmax([dlogits])
+            pad_token = c.vision.pad_token if vision else None
+            picks = dr.selector(dlogits, inputs, x, block_draft, d.proposals_from, pad_token) if dr.selector != None else ops.sampling.argmax([dlogits])
             output("mtp.drafts", picks)
         elif getattr(s, "mtp", None) != None:
             s.mtp(inputs, x, logits, s.embed, head)

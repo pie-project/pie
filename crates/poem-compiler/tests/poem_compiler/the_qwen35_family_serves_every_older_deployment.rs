@@ -54,9 +54,9 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
             targeted += 1;
         }
     }
-    // The older package's 99 deployments, gated both ways but for the
+    // The older package's 100 deployments, gated both ways but for the
     // mixes a release stores (served as stored, not by a target).
-    assert_eq!((weighed, targeted), (99, 91));
+    assert_eq!((weighed, targeted), (100, 92));
 }
 
 #[test]

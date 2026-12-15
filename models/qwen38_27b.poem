@@ -21,11 +21,12 @@ D27B = struct(
     norm_eps = 1e-6,
     tied = False,
     inter = 17408,
-    vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
+    vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304, pad_token = 248056),
     dflash = [
         struct(
             name = "dflash2",
             config = struct(
+                with_vision = True,
                 taps = [5, 19, 33, 47, 61],
                 windows = [2048, 2048, 2048, 2048, 2048],
                 q_heads = 32,
