@@ -482,6 +482,7 @@ pub async fn generate(
     if sampling.prompt_logprobs.is_some() && !images.is_empty() {
         return Err("prompt logprobs score a text prompt; this one carries pictures".into());
     }
+    inferlet::step::prompt_fits(prompt.tokens.len())?;
     let sampled = sampling.temperature > 0.0;
     let pipe = Pipeline::new();
     if sampling.speculative

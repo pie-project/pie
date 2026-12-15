@@ -412,6 +412,32 @@ pub struct Run {
     pub prompt_logprobs: Vec<Logprob>,
 }
 
+/// Whether a prompt of `tokens` fits in one sequence. The host refuses the
+/// rows that would grow a sequence past what it holds, but it takes a long
+/// prompt in pieces and refuses only the piece that crosses: those before it
+/// run on the device for nothing, with every other request behind them. Every
+/// prefill here asks this first. The tokens generated after the prompt are not
+/// counted: they run as far as the sequence goes.
+///
+/// # Errors
+///
+/// It does not fit. The gateway answers it as a 400 for the context length,
+/// as it does the host's refusal, by the words the two share.
+pub fn prompt_fits(tokens: usize) -> Result<()> {
+    fits(tokens, model::max_sequence_tokens())
+}
+
+/// [`prompt_fits`] a sequence of `most` tokens, 0 where no engine bounds one.
+fn fits(tokens: usize, most: u32) -> Result<()> {
+    if most == 0 || tokens <= most as usize {
+        return Ok(());
+    }
+    Err(format!(
+        "the prompt is {tokens} tokens, past the {most} tokens one sequence holds on this \
+         engine; raise `[engine] max_context` or send fewer tokens"
+    ))
+}
+
 /// Prefill `prompt` on `pipe` in one pass with its pictures and sample its
 /// token, for a generation of at most `max_tokens` (at least one). Under a guide,
 /// `mask` (a packed bitmask, as `grammar::Matcher::mask` gives it) is the
@@ -419,6 +445,11 @@ pub struct Run {
 ///
 /// Each request is a process of its own: a system prompt is reused across
 /// requests only within the tenant.
+///
+/// # Errors
+///
+/// The prompt is longer than one sequence holds ([`prompt_fits`]): refused
+/// before any of it is submitted.
 pub async fn prefill(
     pipe: Pipeline,
     prompt: Prompt<'_>,
@@ -433,6 +464,7 @@ pub async fn prefill(
     if prompt.is_empty() {
         return Err("a prefill needs at least one token".into());
     }
+    prompt_fits(prompt.len())?;
     if sampling.prompt_logprobs.is_some() && !images.is_empty() {
         return Err("prompt logprobs score a text prompt; this one carries pictures".into());
     }
@@ -739,6 +771,15 @@ pub fn stop(run: &mut Run) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prompt_fits_up_to_what_a_sequence_holds() {
+        assert!(fits(262_144, 262_144).is_ok());
+        assert!(fits(usize::MAX, 0).is_ok());
+        let why = fits(262_145, 262_144).unwrap_err();
+        // What the gateway knows the refusal by (`ingress::compat::OVERFLOW`).
+        assert!(why.contains("one sequence holds on this engine"), "{why}");
+    }
 
     #[test]
     fn a_scored_row_reads_its_own_slice_of_the_flat_alternatives() {
