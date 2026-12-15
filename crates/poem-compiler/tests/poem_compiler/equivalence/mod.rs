@@ -38,15 +38,22 @@ pub mod gigachat4;
 pub mod glm4;
 pub mod glm5;
 pub mod glm5_next;
+pub mod gpt2;
+pub mod gpt_neox;
+pub mod gpt_oss;
 pub mod haru;
 pub mod hunyuan4;
 pub mod infix;
 pub mod inkling;
+pub mod lfm2_moe;
+pub mod lfm3;
+pub mod mimo2;
 pub mod minicpm5;
 pub mod minimax_m2;
 pub mod minimax_m3;
 pub mod muse;
 pub mod nanbeige4;
+pub mod nemotron_h;
 pub mod owl2;
 pub mod quant;
 pub mod qwen;
@@ -54,6 +61,8 @@ pub mod qwen;
 /// What the gate found alike: whether it read a checkpoint's contract, and the parts whose media it compared.
 #[derive(Debug)]
 pub struct Alike {
+    /// The lanes compared, one per pick of a value for every switch.
+    pub lanes: usize,
     pub contract: bool,
     pub media: Vec<String>,
 }
@@ -377,7 +386,8 @@ fn gated(
     let new = program
         .trace(&d.name, platform, &knobs)
         .map_err(|e| format!("`{entry}` does not trace: {e:#}"))?;
-    same_lanes(&old, &new).map_err(|e| format!("`{entry}` against `{deployment}`: {e}"))?;
+    let lanes =
+        same_lanes(&old, &new).map_err(|e| format!("`{entry}` against `{deployment}`: {e}"))?;
     if let Some(how) = poem_ir::canon::difference(&old, &new) {
         return Err(format!(
             "`{entry}` against `{deployment}`: the lanes hash alike, the graphs do not: {how}"
@@ -385,25 +395,55 @@ fn gated(
     }
     let Some(src) = checkpoint else {
         return Ok(Alike {
+            lanes,
             contract: false,
             media,
         });
+    };
+    // Each imported as it stands. A side a plain import cannot read (a
+    // reader taking one plane apart into a join's legs reads only under that
+    // join) is imported again with the joins the compiler makes of its own
+    // trace, as a load imports it. Tiling and cuts lay the planes out
+    // otherwise, and the contract read is not theirs to change; nor are the
+    // joins where a side reads without them, so no gate a plain import
+    // passes or fails turns on them (and a join's materialized legs cost a
+    // full-size fixture its weight in memory).
+    let joined = |lowering: poem::Lowering| poem::Lowering {
+        joins: lowering.joins,
+        ..Default::default()
     };
     let was = d
         .package()
         .unwrap()
         .import(&d.model.id, &d.deploy, src, platform)
+        .or_else(|_| {
+            d.package().unwrap().import_lowered(
+                &d.model.id,
+                &d.deploy,
+                src,
+                platform,
+                &joined(d.lowering(platform)),
+            )
+        })
         .map_err(|e| format!("`{deployment}` does not import the checkpoint: {e}"))?;
     let is = program
         .import(src, platform, &knobs)
+        .or_else(|_| {
+            let lowering = joined(poem_compiler::catalog::lowering_of(&new, d.deploy.tp));
+            program.import_lowered(src, platform, &knobs, &lowering)
+        })
         .map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))?;
     if let Some(how) = contract_difference(&was, &is) {
         return Err(format!(
             "`{entry}` reads the checkpoint otherwise than `{deployment}`: {how}"
         ));
     }
+    // The older contract is done with; a full-size fixture's plan is
+    // as large again.
+    drop(was);
     planned(src, &is).map_err(|e| format!("`{entry}` {e}"))?;
     Ok(Alike {
+        lanes,
         contract: true,
         media,
     })

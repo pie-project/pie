@@ -12,7 +12,10 @@ releases.json itself:
                          names ({"off": {"reasoning_effort": "none"}}). A
                          release without a template states `encoder`, its
                          Python file and the function that writes the text
-                         ({"file": "encoding_x.py", "function": "encode"})
+                         ({"file": "encoding_x.py", "function": "encode"}). A
+                         release whose template reads a switch of its own
+                         beside the usual names states it in `efforts`
+                         ({"low": {"low_effort": true}})
   render.scenario.json   [{name, time?, body}], each an OpenAI chat request,
                          and, with `releases`, the only releases it is for
 
@@ -139,10 +142,11 @@ def messages(body):
     return out
 
 
-def options(body, asks=None):
+def options(body, asks=None, efforts=None):
     """What the body says of thinking, under the names the releases' templates
     read, as the drivers read it: an effort asks for thinking, `none` for none.
-    `asks` are the release's own names for it, where it has any."""
+    `asks` are the release's own names for it, where it has any, in place of
+    the usual ones; `efforts` its own switches, beside them."""
     effort = body.get("reasoning_effort")
     thinks = None if effort is None else effort != "none"
     thinks = (body.get("chat_template_kwargs") or {}).get("enable_thinking", thinks)
@@ -157,6 +161,7 @@ def options(body, asks=None):
         out["thinking_mode"] = "enabled" if thinks else "disabled"
     if effort not in (None, "none"):
         out["reasoning_effort"] = effort
+        out |= (efforts or {}).get(effort, {})
     return out
 
 
@@ -186,7 +191,7 @@ def main():
                     messages=messages(body),
                     tools=body.get("tools"),
                     add_generation_prompt=True,
-                    **options(body, release.get("asks")),
+                    **options(body, release.get("asks"), release.get("efforts")),
                 )
                 row["tokens"] = tokenizer.encode(row["text"], add_special_tokens=False).ids
             except jinja2.TemplateError as e:

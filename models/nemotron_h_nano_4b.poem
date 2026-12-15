@@ -1,0 +1,24 @@
+# Nemotron-3 Nano 4B: Mamba-2 mixers, NoPE attention and dense relu2 MLPs.
+
+load("./lib/nemotron_h.poem", "nemotron_h")
+
+SIZE = struct(
+    layers = 42,
+    vocab = 131072,
+    pattern = "M-M-M-MM-M-M*-M-M*-M-M-M*-M-M-MM*-MMM-M-M-",
+    hidden = 3136,
+    heads = 40,
+    kv_heads = 8,
+    head_dim = 128,
+    mamba_heads = 96,
+    mamba_head_dim = 80,
+    groups = 8,
+    state_dim = 128,
+    conv_kernel = 4,
+    experts = 0,
+    top_k = 0,
+    inter = 12544,
+    eps = 1e-5,
+)
+
+MODEL = nemotron_h(SIZE)

@@ -1,0 +1,18 @@
+# Pythia 70M (EleutherAI/pythia-70m).
+
+load("./lib/gpt_neox.poem", "gpt_neox")
+
+SIZE = struct(
+    layers = 6,
+    vocab = 50304,
+    hidden = 512,
+    heads = 8,
+    head_dim = 64,
+    rotary_dim = 16,
+    inter = 2048,
+    max_position = 2048,
+    theta = 10000.0,
+    eps = 1e-5,
+)
+
+MODEL = gpt_neox(SIZE)
