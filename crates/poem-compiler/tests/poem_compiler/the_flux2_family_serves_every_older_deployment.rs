@@ -37,6 +37,6 @@ fn each_minimum_fault_is_caught() {
             "flux2-klein-4b-bf16-kv-bf16",
         )),
         release: flux2_release,
-        weight: "dit.single_transformer_blocks.0.attn.to_out.weight",
+        weight: "dit.transformer_blocks.0.attn.to_q.weight",
     });
 }

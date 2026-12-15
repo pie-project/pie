@@ -1206,9 +1206,18 @@ pub fn flux2_release(deployment: &str) -> Tensors {
         ("dit.reference_shift", ""),
         ("dit.x_embed", "dit.x_embedder.weight"),
         ("dit.context_embed", "dit.context_embedder.weight"),
-        ("dit.mod_img", "dit.double_stream_modulation_img.linear.weight"),
-        ("dit.mod_txt", "dit.double_stream_modulation_txt.linear.weight"),
-        ("dit.mod_single", "dit.single_stream_modulation.linear.weight"),
+        (
+            "dit.mod_img",
+            "dit.double_stream_modulation_img.linear.weight",
+        ),
+        (
+            "dit.mod_txt",
+            "dit.double_stream_modulation_txt.linear.weight",
+        ),
+        (
+            "dit.mod_single",
+            "dit.single_stream_modulation.linear.weight",
+        ),
         ("dit.norm_out", "dit.norm_out.linear.weight"),
         ("dit.proj_out", "dit.proj_out.weight"),
         ("vae.bn_mean", "vae.bn.running_mean"),
@@ -1278,14 +1287,26 @@ pub fn flux2_release(deployment: &str) -> Tensors {
         "vae.post_quant_conv".to_string(),
         "vae.post_quant_conv".to_string(),
     )];
-    stems.extend(vae_kl_nested());
+    // Its decoder and encoder are modules of their own.
+    stems.extend(vae_kl_nested().into_iter().map(|(a, b)| {
+        let a = [
+            ("vae.dec_in", "vae.decoder.conv_in"),
+            ("vae.dec_norm", "vae.decoder.norm_out"),
+            ("vae.dec_", "vae.decoder."),
+            ("vae.decoder.out", "vae.decoder.conv_out"),
+            ("vae.enc_in", "vae.encoder.conv_in"),
+            ("vae.enc_norm", "vae.encoder.norm_out"),
+            ("vae.enc_", "vae.encoder."),
+            ("vae.encoder.out", "vae.encoder.conv_out"),
+        ]
+        .iter()
+        .fold(a, |a, (from, to)| a.replacen(from, to, 1));
+        (a, b)
+    }));
     let exact_b = borrowed(&exact);
     let stems_b = borrowed(&stems);
     let plain = by_names(&exact_b, &stems_b);
-    let taps = params
-        .keys()
-        .filter(|p| p.starts_with("te.proj."))
-        .count() as u64;
+    let taps = params.keys().filter(|p| p.starts_with("te.proj.")).count() as u64;
     release(
         &params,
         kernels(
