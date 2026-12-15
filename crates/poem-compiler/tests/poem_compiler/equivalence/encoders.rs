@@ -353,3 +353,49 @@ pub fn modern_embedder_checkpoint_with(
     }
     t.written(dir, edit)
 }
+
+/// A protein encoder's dimensions (ESM-2's, ESM-C's).
+#[derive(Clone, Copy, Debug)]
+pub struct Protein {
+    pub vocab: u64,
+    pub hidden: u64,
+    pub layers: u64,
+    pub inter: u64,
+}
+
+/// Transformers' `EsmForMaskedLM` of dimensions `c` stored at `dtype`, as
+/// ESM-2's releases spell it (its learned positions and contact head beside,
+/// unread).
+pub fn esm2_checkpoint(dir: &Path, c: &Protein, dtype: Stored) -> ztensor::Source {
+    esm2_checkpoint_with(dir, c, dtype, |_| {})
+}
+
+/// [`esm2_checkpoint`], its tensors edited by `edit` before it is written.
+pub fn esm2_checkpoint_with(
+    dir: &Path,
+    c: &Protein,
+    dtype: Stored,
+    edit: impl FnOnce(&mut Vec<Held>),
+) -> ztensor::Source {
+    let h = c.hidden;
+    let mut t = Tensors::new(dtype);
+    t.put("esm.embeddings.word_embeddings.weight", &[c.vocab, h]);
+    t.put("esm.embeddings.position_embeddings.weight", &[1026, h]);
+    for l in 0..c.layers {
+        let n = |leaf: &str| format!("esm.encoder.layer.{l}.{leaf}");
+        t.norm(&n("attention.LayerNorm"), h, true);
+        for x in ["query", "key", "value"] {
+            t.linear(&n(&format!("attention.self.{x}")), h, h, true);
+        }
+        t.linear(&n("attention.output.dense"), h, h, true);
+        t.norm(&n("LayerNorm"), h, true);
+        t.linear(&n("intermediate.dense"), c.inter, h, true);
+        t.linear(&n("output.dense"), h, c.inter, true);
+    }
+    t.norm("esm.encoder.emb_layer_norm_after", h, true);
+    t.linear("esm.contact_head.regression", 1, c.layers * 20, true);
+    t.linear("lm_head.dense", h, h, true);
+    t.norm("lm_head.layer_norm", h, true);
+    t.put("lm_head.bias", &[c.vocab]);
+    t.written(dir, edit)
+}

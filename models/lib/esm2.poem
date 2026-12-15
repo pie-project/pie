@@ -1,0 +1,148 @@
+# TRANSITION ONLY: the ESM-2 family sits under `lib/` (the shared helpers' place) while `../esm2.poem` still serves the specs; once they move, that file goes and this one becomes `models/esm2.poem`.
+#
+# ESM-2 protein language models as a program: `esm2(c)` is the model a size's
+# entry binds, `c` its dimensions. A pre-LayerNorm bidirectional encoder with
+# NeoX rotary positions, ragged unmasked attention over each lane's rows, an
+# exact-GELU FFN and a final LayerNorm, under its masked-LM head (`dense ->
+# GELU -> LayerNorm -> tied decoder + bias`). It emits the head's `"logits"`
+# and the final hidden `"embeddings"` at the rows read out.
+#
+# Its weights state no dtype: the deployment's precisions hold them. The group
+# `proj` is every projection of the encoder; `table` the token table and
+# `head` the masked-LM head's dense, at the compute dtype whatever an
+# import's target.
+
+load("./checkpoints.poem", "read_tensor", "read_weight")
+load("./elemwise.poem", "add_bias", "residual_add")
+load("./nn.poem", "layernorm")
+
+# ESM's residue vocabulary, as its `vocab.txt` lists it: its markers, one
+# token a residue, split on whitespace as its tokenizer splits.
+TOKENIZER = tokenizer.char_bpe(
+    vocab = 33,
+    split = r"[^\s]+",
+    unk_id = 3,
+    specials = {"<cls>": 0, "<pad>": 1, "<eos>": 2, "<unk>": 3, "<null_1>": 31, "<mask>": 32},
+    # The tokens its release's post-processor wraps a text in.
+    roles = {"bos": "<cls>", "eos": "<eos>"},
+)
+
+def bidirectional_attention(c):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        k = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        v = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        o = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+    )
+
+    def forward(s, x, g, positions):
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        pq = ops.gather.pack_rows(q, g.perm)
+        pk = ops.gather.pack_rows(k, g.perm)
+        pv = ops.gather.pack_rows(v, g.perm)
+        if hd in (64, 128, 256):
+            a = ops.attn.ragged(pq, pk, pv, g.csr, g.csr, hd, sm_scale, unmasked())
+        else:
+            a = ops.attn.dense(pq, pk, pv, g.csr, hd, sm_scale)
+        return s.o(ops.gather.unpack_rows(a, g.perm))
+
+    return module(s, forward)
+
+def encoder_layer(c):
+    s = struct(
+        attn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        attn = bidirectional_attention(c),
+        ffn_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        fc1 = linear(c.hidden, c.inter, bias = True, group = "proj"),
+        fc2 = linear(c.inter, c.hidden, bias = True, group = "proj"),
+    )
+
+    def forward(s, y, g, positions):
+        y = residual_add(s.attn(s.attn_norm(y), g, positions), y)
+        h = s.fc2(ops.elemwise.gelu(s.fc1(s.ffn_norm(y)), False))
+        return residual_add(h, y)
+
+    return module(s, forward)
+
+def mlm_head(c):
+    s = struct(
+        dense = linear(c.hidden, c.hidden, bias = True, group = "head"),
+        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        bias = weight([c.vocab]),
+    )
+
+    def forward(s, x, word_embed):
+        h = s.norm(ops.elemwise.gelu(s.dense(x), False))
+        return add_bias(s.bias, ops.linear.lm_head(h, word_embed))
+
+    return module(s, forward)
+
+def read_norm(b, ln, stem):
+    read_tensor(b, ln.w, stem + ".weight")
+    read_tensor(b, ln.bias, stem + ".bias")
+
+def read_linear(b, proj, stem):
+    read_weight(b, proj.w, stem + ".weight")
+    read_tensor(b, proj.bias, stem + ".bias")
+
+def read_hf(b, s):
+    """Transformers' `EsmForMaskedLM` (`esm.`, its head `lm_head.`)."""
+    read_weight(b, s.word_embed, "esm.embeddings.word_embeddings.weight")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "esm.encoder.layer.{}.{}".format(l, leaf)
+        read_norm(b, w.attn_norm, n("attention.LayerNorm"))
+        read_linear(b, w.attn.q, n("attention.self.query"))
+        read_linear(b, w.attn.k, n("attention.self.key"))
+        read_linear(b, w.attn.v, n("attention.self.value"))
+        read_linear(b, w.attn.o, n("attention.output.dense"))
+        read_norm(b, w.ffn_norm, n("LayerNorm"))
+        read_linear(b, w.fc1, n("intermediate.dense"))
+        read_linear(b, w.fc2, n("output.dense"))
+    read_norm(b, s.final_norm, "esm.encoder.emb_layer_norm_after")
+    read_linear(b, s.lm_head.dense, "lm_head.dense")
+    read_norm(b, s.lm_head.norm, "lm_head.layer_norm")
+    read_tensor(b, s.lm_head.bias, "lm_head.bias")
+
+def checkpoints(b, s):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json", "vocab.txt"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: (
+                has("esm.embeddings.word_embeddings.weight") and
+                has("esm.encoder.layer.0.attention.self.query.weight") and
+                has("lm_head.dense.weight")
+            ),
+            extra = read_hf,
+        ),
+    ]
+
+def esm2(c, layers = None):
+    """The ESM-2 model of dimensions `c`, `layers` deep (`c.layers` if none)."""
+    layers = layers or c.layers
+    s = struct(
+        word_embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [encoder_layer(c) for _ in range(layers)],
+        final_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        lm_head = mlm_head(c),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        g = struct(perm = inputs.row_permutation(), csr = inputs.lane_indptr())
+        y = s.word_embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, g, positions)
+        y = s.final_norm(y)
+        x = ops.gather.rows(y, inputs.readout_rows())
+        output("logits", s.lm_head(x, s.word_embed))
+        output("embeddings", x)
+
+    def precisions(target):
+        return {"table": compute(target), "head": compute(target)}
+
+    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
