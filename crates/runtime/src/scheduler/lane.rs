@@ -2230,7 +2230,10 @@ impl Lane {
                             Err(::engine::Error::unsupported(engine.kind(), "chunk_table"))
                         }
                         PoolOp::Rebind(_) => Ok(()),
-                        PoolOp::FlushVm => {
+                        PoolOp::FlushVm | PoolOp::ReadMemory => {
+                            if matches!(op, PoolOp::ReadMemory) {
+                                engine.drain_events();
+                            }
                             crate::store::vm::flush_pending_ops(engine_idx, engine.as_mut())
                                 .map(|_| ())
                         }

@@ -340,6 +340,7 @@ impl Inner {
             Waiter {
                 pid,
                 kind,
+                stall_read: Arc::default(),
                 since: crate::rt::Instant::now(),
                 lacked: "behind the head",
                 wanted: ([u64::MAX; 3], [0; 2]),
