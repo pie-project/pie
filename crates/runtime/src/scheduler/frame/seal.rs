@@ -347,7 +347,6 @@ impl FramePolicy {
                 members: members.iter().copied().collect(),
                 widest: sealed_widest,
                 prompts,
-                tokens: wave_tokens.iter().sum(),
             });
             self.lanes.retain(|_, lane| {
                 lane.awaited || (lane.parked && !lane.own_submit) || !lane.frames.is_empty()
@@ -485,8 +484,6 @@ impl FramePolicy {
                     stats.record_bubble_us(idle);
                 }
                 self.dispatched_prompts = frame.prompts;
-                self.dispatched_tokens = frame.tokens;
-                self.dispatched_steps = frame.waves.iter().filter(|wave| !wave.is_empty()).count();
                 return FramePlan::Dispatch(frame.waves);
             }
             if self.boundary_open() {
