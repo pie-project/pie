@@ -50,6 +50,8 @@ fn frame_every_case() {
     joiners_waiting_on_a_claimant_s_prefix_hold_no_frame();
     prompts_arriving_together_wait_for_each_other_on_an_idle_device();
     a_lone_arrival_and_a_busy_device_hold_for_no_one();
+    no_pass_measured_holds_for_no_one();
+    an_arrival_older_than_a_pass_is_waited_for_no_longer();
 }
 
 /// More processes than execution permits arrive together (lanes would
@@ -1317,13 +1319,29 @@ fn consumed_release_leaves_no_phantom_hold_for_bystander() {
     );
 }
 
+/// A policy under the arrival hold that has measured a prompt pass of
+/// `span`: a prompt frame posted `span` ago that just landed.
+fn holding_after_a_pass_of(span: Duration) -> FramePolicy {
+    let mut policy = FramePolicy::new(1, 64, 4096, None).with_arrival_hold(true);
+    let prompt = pid();
+    policy.on_fire_enqueued(stamp(prompt, 0, 0, 1), Some(prompt), 1, 30, 1);
+    let queued: QueuedFireIds = [1].into_iter().collect();
+    assert_eq!(fires(&plan(&mut policy, &queued, Instant::now())), vec![1]);
+    policy.on_frame_posted([prompt], Instant::now() - span);
+    policy.on_frame_retired([prompt]);
+    policy.on_lane_leave(prompt, Some(prompt), true);
+    policy
+}
+
 /// Processes started together, with the device idle and no concurrency
 /// limit (so no execution gate says they came): the first one's prompt
 /// waits for the others' rather than going alone and holding theirs behind
 /// it, and once all are in they seal in one frame. An arrival that never
-/// fires holds the frame no longer than the hold.
+/// fires holds the frame only while the frames ready have waited, summed,
+/// less than a prompt pass each arrival would wait out.
 fn prompts_arriving_together_wait_for_each_other_on_an_idle_device() {
-    let mut policy = FramePolicy::new(1, 64, 4096, None).with_arrival_hold(true);
+    let span = Duration::from_millis(40);
+    let mut policy = holding_after_a_pass_of(span);
     let (a, b, c) = (pid(), pid(), pid());
     for owner in [a, b, c] {
         policy.on_process_arrived(owner);
@@ -1342,17 +1360,65 @@ fn prompts_arriving_together_wait_for_each_other_on_an_idle_device() {
     sealed.sort_unstable();
     assert_eq!(sealed, vec![10, 11, 12], "all three prefill in one frame");
 
-    let mut policy = FramePolicy::new(1, 64, 4096, None).with_arrival_hold(true);
-    let (d, never) = (pid(), pid());
-    policy.on_process_arrived(d);
-    policy.on_process_arrived(never);
+    let mut policy = holding_after_a_pass_of(span);
+    let (d, e, never) = (pid(), pid(), pid());
+    for owner in [d, e, never] {
+        policy.on_process_arrived(owner);
+    }
     policy.on_fire_enqueued(stamp(d, 0, 0, 1), Some(d), 20, 30, 1);
-    let queued: QueuedFireIds = [20].into_iter().collect();
-    let late = Instant::now() + Duration::from_micros(ARRIVAL_HOLD_US + 1);
+    policy.on_fire_enqueued(stamp(e, 0, 0, 1), Some(e), 21, 30, 1);
+    let queued: QueuedFireIds = [20, 21].into_iter().collect();
+    let ready = Instant::now();
+    let FramePlan::Hold(_) = plan(&mut policy, &queued, ready) else {
+        panic!("two ready prompts wait for a third arrival");
+    };
+    // Two frames ready, one arrival: the hold pays until they have waited
+    // half a pass each.
+    let short = ready + span / 2 - Duration::from_millis(2);
+    assert!(
+        matches!(plan(&mut policy, &queued, short), FramePlan::Hold(_)),
+        "short of half a pass each, the two still wait"
+    );
+    let mut sealed = fires(&plan(&mut policy, &queued, ready + span / 2));
+    sealed.sort_unstable();
     assert_eq!(
-        fires(&plan(&mut policy, &queued, late)),
-        vec![20],
-        "an arrival that never fires holds no longer than the hold"
+        sealed,
+        vec![20, 21],
+        "past half a pass each, their waits outweigh the pass the arrival saves"
+    );
+}
+
+/// With no prompt pass measured, nothing weighs a hold: an arrival is not
+/// waited for.
+fn no_pass_measured_holds_for_no_one() {
+    let mut policy = FramePolicy::new(1, 64, 4096, None).with_arrival_hold(true);
+    let (first, second) = (pid(), pid());
+    policy.on_process_arrived(first);
+    policy.on_process_arrived(second);
+    policy.on_fire_enqueued(stamp(first, 0, 0, 1), Some(first), 60, 30, 1);
+    let queued: QueuedFireIds = [60].into_iter().collect();
+    assert_eq!(fires(&plan(&mut policy, &queued, Instant::now())), vec![60]);
+}
+
+/// An arrival older than a pass is waited for no longer: had the frame
+/// gone when it arrived, the pass it would wait out would be over.
+fn an_arrival_older_than_a_pass_is_waited_for_no_longer() {
+    let span = Duration::from_millis(40);
+    let mut policy = holding_after_a_pass_of(span);
+    let (first, slow) = (pid(), pid());
+    policy.on_process_arrived(slow);
+    policy.on_process_arrived(first);
+    policy.on_fire_enqueued(stamp(first, 0, 0, 1), Some(first), 70, 30, 1);
+    let queued: QueuedFireIds = [70].into_iter().collect();
+    let now = Instant::now();
+    assert!(matches!(
+        plan(&mut policy, &queued, now),
+        FramePlan::Hold(_)
+    ));
+    assert_eq!(
+        fires(&plan(&mut policy, &queued, now + span)),
+        vec![70],
+        "a pass after it arrived, the slow arrival holds nothing"
     );
 }
 
@@ -1360,14 +1426,14 @@ fn prompts_arriving_together_wait_for_each_other_on_an_idle_device() {
 /// prompt arriving beside a running decode (the device is busy), and an
 /// engine without it never holds.
 fn a_lone_arrival_and_a_busy_device_hold_for_no_one() {
-    let mut policy = FramePolicy::new(1, 64, 4096, None).with_arrival_hold(true);
+    let mut policy = holding_after_a_pass_of(Duration::from_millis(40));
     let alone = pid();
     policy.on_process_arrived(alone);
     policy.on_fire_enqueued(stamp(alone, 0, 0, 1), Some(alone), 30, 30, 1);
     let queued: QueuedFireIds = [30].into_iter().collect();
     assert_eq!(fires(&plan(&mut policy, &queued, Instant::now())), vec![30]);
 
-    let mut policy = FramePolicy::new(1, 64, 4096, None).with_arrival_hold(true);
+    let mut policy = holding_after_a_pass_of(Duration::from_millis(40));
     let (first, second) = (pid(), pid());
     policy.on_process_arrived(first);
     policy.on_process_arrived(second);

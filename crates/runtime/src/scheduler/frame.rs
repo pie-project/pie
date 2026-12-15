@@ -60,9 +60,6 @@ const STRICT_WATCHDOG_US: u64 = 1_000_000;
 
 const GATHER_POLL_US: u64 = 500;
 const JOIN_HOLD_US: u64 = 2_000;
-/// How long past its admission a process that has not fired yet holds a
-/// frame with the device idle ([`FramePolicy::with_arrival_hold`]).
-const ARRIVAL_HOLD_US: u64 = 4_000;
 
 struct ArrivedFire {
     slot: u32,
@@ -271,9 +268,15 @@ pub(crate) struct FramePolicy {
     /// ([`Self::with_arrival_hold`]).
     arrival_hold: bool,
     /// Processes admitted to execute that have not fired yet, as of their
-    /// admission: each holds a frame with the device idle for
-    /// [`ARRIVAL_HOLD_US`] at most, until its first fire.
+    /// admission: each holds a frame with the device idle until its first
+    /// fire, while the hold pays ([`Self::arrivals_until`]).
     arriving: BTreeMap<ProcessId, Instant>,
+    /// When the frame carrying the prompts last posted went to the engine.
+    prompt_posted: Option<Instant>,
+    /// How long the last prompt frame took from its post to its landing:
+    /// what a prompt arriving just behind one waits out
+    /// ([`Self::arrivals_until`]). `None` until one landed.
+    prompt_span: Option<Duration>,
     gather_seq: u64,
     quiesce_mark: Option<u64>,
     /// The lanes with a fire in a posted frame, exactly
@@ -341,10 +344,11 @@ impl FramePolicy {
     }
 
     /// A frame with the device idle waits for processes just admitted that
-    /// have not fired yet, each for [`ARRIVAL_HOLD_US`] past its admission at
-    /// most ([`::engine::Capabilities::hold_for_arrivals`]): on an engine
-    /// whose frames run long, lanes arriving together start in one frame
-    /// rather than the later ones waiting out the first one's.
+    /// have not fired yet, as long as the wait costs the frames ready less
+    /// than a prompt pass costs the arrivals ([`Self::arrivals_until`],
+    /// [`::engine::Capabilities::hold_for_arrivals`]): on an engine whose
+    /// frames run long, lanes arriving together start in one frame rather
+    /// than the later ones waiting out the first one's.
     pub fn with_arrival_hold(mut self, hold: bool) -> Self {
         self.arrival_hold = hold;
         self
@@ -454,6 +458,9 @@ impl FramePolicy {
     /// output until it retires ([`Self::on_frame_retired`]).
     pub fn on_frame_posted(&mut self, lanes: impl IntoIterator<Item = ProcessId>, now: Instant) {
         let prompts = std::mem::take(&mut self.dispatched_prompts);
+        if !prompts.is_empty() {
+            self.prompt_posted = Some(now);
+        }
         for lane in lanes {
             self.in_flight_lanes.insert(lane);
             self.in_flight_since.entry(lane).or_insert(now);
@@ -499,6 +506,8 @@ impl FramePolicy {
             join_hold: None,
             arrival_hold: false,
             arriving: BTreeMap::new(),
+            prompt_posted: None,
+            prompt_span: None,
             gather_seq: 0,
             quiesce_mark: None,
             in_flight_lanes: BTreeSet::new(),
@@ -719,7 +728,11 @@ impl FramePolicy {
         for lane in lanes {
             self.in_flight_lanes.remove(&lane);
             self.in_flight_since.remove(&lane);
-            self.prompts_executing.remove(&lane);
+            if self.prompts_executing.remove(&lane)
+                && let Some(posted) = self.prompt_posted.take()
+            {
+                self.prompt_span = Some(now.saturating_duration_since(posted));
+            }
             if let Some(state) = self.lanes.get_mut(&lane) {
                 state.retired_at = Some(now);
             }
@@ -783,7 +796,7 @@ impl FramePolicy {
 
     /// A process just started, its instance and its first fire still to
     /// come: under the arrival hold a frame with the device idle waits for
-    /// it ([`ARRIVAL_HOLD_US`] at most), so requests arriving together
+    /// it while that pays ([`Self::arrivals_until`]), so requests arriving together
     /// prefill in one fire rather than the later ones waiting out the
     /// first one's (one frame of prompts goes at a time). The execution
     /// gate's grant says the same where a concurrency limit is set
@@ -812,13 +825,37 @@ impl FramePolicy {
     }
 
     /// Until when a frame with the device idle waits for the processes
-    /// admitted in the last [`ARRIVAL_HOLD_US`] that have not fired yet;
-    /// `None` where none is.
+    /// that arrived and have not fired yet; `None` where it goes now.
+    ///
+    /// Sealed without them, each arrival waits out a prompt pass behind the
+    /// frame (one frame of prompts goes at a time): the last one measured,
+    /// [`Self::prompt_span`]. Held, each frame ready waits. The frame waits
+    /// while the waits it has cost the frames ready, summed, are short of
+    /// what it saves the arrivals, a pass each. An arrival older than a
+    /// pass gains nothing from it: had the frame gone when it arrived, that
+    /// pass would be over. With no pass measured, nothing is weighed and
+    /// nothing waits.
     fn arrivals_until(&mut self, now: Instant) -> Option<Instant> {
-        let hold = Duration::from_micros(ARRIVAL_HOLD_US);
+        let span = self.prompt_span?;
         self.arriving
-            .retain(|_, at| now.saturating_duration_since(*at) < hold);
-        self.arriving.values().max().map(|&at| at + hold)
+            .retain(|_, at| now.saturating_duration_since(*at) < span);
+        let ready: Vec<Instant> = self
+            .lanes
+            .values()
+            .filter_map(|lane| lane.frames.front())
+            .filter(|frame| frame.is_complete())
+            .filter_map(|frame| frame.complete_at)
+            .collect();
+        if self.arriving.is_empty() || ready.is_empty() {
+            return None;
+        }
+        let waited: Duration = ready
+            .iter()
+            .map(|&at| now.saturating_duration_since(at))
+            .sum();
+        let saved = span.saturating_mul(u32::try_from(self.arriving.len()).unwrap_or(u32::MAX));
+        let left = saved.checked_sub(waited).filter(|left| !left.is_zero())?;
+        Some(now + left / u32::try_from(ready.len()).unwrap_or(u32::MAX))
     }
 
     pub fn has_pending_binds(&self) -> bool {
