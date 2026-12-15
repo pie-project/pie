@@ -291,16 +291,29 @@ impl Encode for Sink<'_> {
     }
 
     #[cfg(target_vendor = "apple")]
-    fn wait_host_fill(&self) -> Result<crate::device::ctx::HostRelease, Error> {
+    fn host_fill_ticket(&self) -> Result<crate::device::ctx::HostRelease, Error> {
         if self.dry {
             return Err(Error::Unsupported {
-                op: "collective.wait_host_fill in a dry frame",
+                op: "collective.host_fill_ticket in a dry frame",
             });
         }
-        self.frame
-            .wait_host_fill(self.device)
+        self.device
+            .host_fill_ticket()
             .map_err(|fault| Error::Backend {
-                op: "collective.wait_host_fill",
+                op: "collective.host_fill_ticket",
+                detail: fault.to_string(),
+            })
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn await_host_fills(&self) -> Result<(), Error> {
+        if self.dry {
+            return Ok(());
+        }
+        self.frame
+            .await_host_fills(self.device)
+            .map_err(|fault| Error::Backend {
+                op: "collective.await_host_fills",
                 detail: fault.to_string(),
             })
     }

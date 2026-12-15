@@ -1494,6 +1494,11 @@ impl Run<'_> {
                         self.tensor(*y)?,
                     );
                 }
+                // Its kernels read the weight cache's slots through plain
+                // pointers: a ring fill held for them lands first.
+                if self.expert_table(*bank).is_some() {
+                    self.ctx().await_host_fills()?;
+                }
                 // A prefill's routes, sorted and batched a tile of rows an
                 // expert; a decode's few, a routed row at a time.
                 if let Some(scratch) = self.routed_rooms()?
@@ -1984,15 +1989,20 @@ impl Run<'_> {
         )?;
         // The fill's slots are written on the host once the GPU reaches the
         // fence, after the buffer holding their reads may be committed (the
-        // next fill's, or the frame's head flush): their reads wait at the
-        // head of the buffer after the await, on an event the fill's
-        // landing signals once its writes are done. A slot's host writes
-        // reach the GPU's reads past that wait, not past the spin alone: a
-        // ring slot refilled since an earlier layer read it was otherwise
-        // seen with its old bytes. Only the reads behind this fill wait; an
-        // unrelated later fill keeps overlapping.
+        // next fill's, or the frame's head flush): a ring slot refilled
+        // since an earlier layer read it could be read with its old bytes,
+        // a line that read left in a GPU cache answering in place of the
+        // host's. A routed select's qmv reads the slots through a
+        // system-coherent pointer, as `host_take` reads the host's bytes,
+        // and waits on nothing but the await; every other reader of them
+        // (the batched and register paths, a table's gather) is held first
+        // behind the fill's ticket, which its landing releases once the
+        // writes are done (`Encode::await_host_fills`).
         self.ctx().commit_ahead()?;
-        let release = self.ctx().wait_host_fill()?;
+        let release = self.ctx().host_fill_ticket()?;
+        if matches!(held, crate::run::Held::Rows { .. }) {
+            self.ctx().await_host_fills()?;
+        }
         self.hold_fill(crate::run::PendingFill {
             release: Some(release),
             ..fill

@@ -795,19 +795,40 @@ pub fn band_routes(ctx: &Ctx<'_>, routes: Tensor, start: u32, local: u32) -> Res
     )
 }
 
-fn routed_point(op: &'static str, bank: Bank, biased: bool) -> Result<&'static str, Error> {
+fn routed_point(
+    op: &'static str,
+    bank: Bank,
+    biased: bool,
+    slots: bool,
+) -> Result<&'static str, Error> {
+    // Over the weight cache's slots, the variant reading them through a
+    // system-coherent pointer (`qmv.metal`'s `SlotRead`).
     match (bank.affine(), bank.group, bank.bits) {
+        (true, 64, 8) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_64_b_8"),
         (true, 64, 8) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_8"),
+        (true, 64, 8) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_64_b_8"),
         (true, 64, 8) => Ok("affine_qmv_routed_bfloat16_gs_64_b_8"),
+        (true, 64, 4) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_64_b_4"),
         (true, 64, 4) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_4"),
+        (true, 64, 4) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_64_b_4"),
         (true, 64, 4) => Ok("affine_qmv_routed_bfloat16_gs_64_b_4"),
+        (true, 64, 2) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_64_b_2"),
         (true, 64, 2) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_2"),
+        (true, 64, 2) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_64_b_2"),
         (true, 64, 2) => Ok("affine_qmv_routed_bfloat16_gs_64_b_2"),
+        (true, 32, 2) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_32_b_2"),
         (true, 32, 2) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_32_b_2"),
+        (true, 32, 2) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_32_b_2"),
         (true, 32, 2) => Ok("affine_qmv_routed_bfloat16_gs_32_b_2"),
+        (true, 128, 2) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_128_b_2"),
         (true, 128, 2) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_128_b_2"),
+        (true, 128, 2) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_128_b_2"),
         (true, 128, 2) => Ok("affine_qmv_routed_bfloat16_gs_128_b_2"),
+        (false, MXFP4_BLOCK, 4) if biased && slots => {
+            Ok("mxfp4_qmv_routed_bias_slots_bfloat16_gs_32_b_4")
+        }
         (false, MXFP4_BLOCK, 4) if biased => Ok("mxfp4_qmv_routed_bias_bfloat16_gs_32_b_4"),
+        (false, MXFP4_BLOCK, 4) if slots => Ok("mxfp4_qmv_routed_slots_bfloat16_gs_32_b_4"),
         (false, MXFP4_BLOCK, 4) => Ok("mxfp4_qmv_routed_bfloat16_gs_32_b_4"),
         (affine, group, bits) => Err(refuse(
             op,
@@ -893,7 +914,7 @@ pub fn matmul_select_bias(
 ) -> Result<(), Error> {
     const OP: &str = "linear.indexed_matmul";
     dtype_dispatch!(OP, x.dtype, { Bf16 => () });
-    let entry = routed_point(OP, bank, true)?;
+    let entry = routed_point(OP, bank, true, experts.is_some())?;
     debug_assert_eq!(
         bias.dtype, x.dtype,
         "the expert bias rides the activation's dtype"
@@ -940,7 +961,7 @@ pub fn matmul_select_quant(
 ) -> Result<(), Error> {
     const OP: &str = "linear.indexed_matmul";
     dtype_dispatch!(OP, x.dtype, { Bf16 => () });
-    let entry = routed_point(OP, bank, false)?;
+    let entry = routed_point(OP, bank, false, experts.is_some())?;
     let fan = selected(OP, x, routes, y)?;
     routed_bank(OP, x, bank)?;
     let (counts, hits) = hits_args(OP, hits)?;
@@ -1251,6 +1272,11 @@ pub fn matmul_select_batched(
         scratch.x.rows >= padded && scratch.y.rows >= padded,
         "`{op}`'s sorted stack is `sorted_rows` deep"
     );
+    // Its kernels read the weight cache's slots through plain pointers: a
+    // ring fill held for them lands first.
+    if experts_at.is_some() {
+        ctx.await_host_fills()?;
+    }
 
     let gather_fan = if fan.x_slot_stride == 0 { fan.top_k } else { 1 };
     let sort = [

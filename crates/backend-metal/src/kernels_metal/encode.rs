@@ -128,13 +128,21 @@ pub trait Encode {
         })
     }
 
-    /// Holds the GPU here until the host releases it: the work encoded
-    /// after this reads what the host writes before the release. Only a
-    /// live encode can.
-    fn wait_host_fill(&self) -> Result<crate::device::ctx::HostRelease, Error> {
+    /// A ticket for a held fill's host writes: released once they are done
+    /// ([`crate::device::ctx::HostRelease::release`]). Nothing waits on it
+    /// until [`Encode::await_host_fills`]. Only a live encode can.
+    fn host_fill_ticket(&self) -> Result<crate::device::ctx::HostRelease, Error> {
         Err(Error::Unsupported {
-            op: "collective.wait_host_fill",
+            op: "collective.host_fill_ticket",
         })
+    }
+
+    /// Holds the work encoded after this until every ticket issued so far
+    /// is released: a kernel reading weight cache slots through plain
+    /// pointers sees the host's writes past it. Nothing to wait on where no
+    /// ticket is outstanding.
+    fn await_host_fills(&self) -> Result<(), Error> {
+        Ok(())
     }
 
     /// Commits work encoded so far and waits for GPU completion so unified-memory

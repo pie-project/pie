@@ -1434,6 +1434,11 @@ impl<'c> Run<'c> {
         )?;
         let gate_up_table = self.bank_table(bank);
         self.count_bank(gate_up_table, rt)?;
+        // The register kernels read the weight cache's slots through plain
+        // pointers: a ring fill held for them lands first.
+        if gate_up_table.is_some() {
+            self.ctx().await_host_fills()?;
+        }
         moe::register_glu(
             self.ctx(),
             gate_up,
@@ -1702,6 +1707,9 @@ impl<'c> Run<'c> {
         })?;
         let table = self.bank_table(bank);
         self.count_bank(table, self.tensor(routes)?)?;
+        if table.is_some() {
+            self.ctx().await_host_fills()?;
+        }
         crate::kernels_metal::linear::moe::register_down(
             self.ctx(),
             self.planes(bank)?,
