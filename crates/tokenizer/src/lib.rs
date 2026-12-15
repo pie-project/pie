@@ -126,7 +126,6 @@ pub(crate) enum Pipeline {
         scores: crate::unigram::UnigramScores,
         replacement: String,
         prepend_always: bool,
-        eos_id: Option<u32>,
         /// The normalizer's steps, run before the pre-tokenizer.
         normalizers: Vec<normalize::Step>,
         /// How the normalized text is cut into the pieces each walked alone.
@@ -287,6 +286,9 @@ impl Tokenizer {
         }
     }
 
+    /// `text`'s ids and no other: a special token its release's
+    /// post-processor wraps a text in (T5's `</s>`, BERT's `[CLS]` and
+    /// `[SEP]`) is the caller's to add, by the roles the model states.
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut ids = Vec::with_capacity(text.len() / 3 + 1);
         self.encode_into(text, &mut ids);
@@ -295,12 +297,10 @@ impl Tokenizer {
 
     pub fn encode_into(&self, text: &str, ids: &mut Vec<u32>) {
         if text.is_empty() {
-            self.append_template_tail(ids);
             return;
         }
         let Some(matcher) = &self.added_token_matcher else {
             self.encode_text(text, true, ids);
-            self.append_template_tail(ids);
             return;
         };
 
@@ -324,16 +324,6 @@ impl Tokenizer {
         }
         if last_end < text.len() {
             self.encode_text(&text[last_end..], last_end == 0, ids);
-        }
-        self.append_template_tail(ids);
-    }
-
-    fn append_template_tail(&self, ids: &mut Vec<u32>) {
-        if let Pipeline::Unigram {
-            eos_id: Some(id), ..
-        } = &self.pipeline
-        {
-            ids.push(*id);
         }
     }
 

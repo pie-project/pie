@@ -68,8 +68,9 @@ fn profiles_every_case() {
     bert_wordpiece_profile_is_exact();
     gemma_byte_fallback_profile_is_exact();
     grammar_bytes_are_decoder_aware_and_exclude_specials();
-    a_unigram_walks_and_wraps_exactly_as_hugging_face_does();
+    a_unigram_walks_exactly_as_hugging_face_does();
     a_unigram_survives_being_baked_and_read_back();
+    a_unigram_appends_nothing_its_release_s_template_does();
     a_bpe_tokenizer_writes_no_score_plane();
 }
 
@@ -413,7 +414,7 @@ fn grammar_bytes_are_decoder_aware_and_exclude_specials() {
     assert_eq!(gemma.decoded_token_bytes(6 + 0xE5), Some(&[0xE5][..]));
 }
 
-fn a_unigram_walks_and_wraps_exactly_as_hugging_face_does() {
+fn a_unigram_walks_exactly_as_hugging_face_does() {
     let json = unigram_json();
     let bytes = serde_json::to_vec(&json).unwrap();
     let pie = std::str::from_utf8(&bytes)
@@ -425,7 +426,7 @@ fn a_unigram_walks_and_wraps_exactly_as_hugging_face_does() {
 
     for text in ["ab", "a red", "red", "a  b", "", "aQb", "abab", "d"] {
         let ids = pie.encode(text);
-        let hf_ids = hf.encode(text, true).unwrap().get_ids().to_vec();
+        let hf_ids = hf.encode(text, false).unwrap().get_ids().to_vec();
         assert_eq!(ids, hf_ids, "encoding {text:?}");
         assert_eq!(
             pie.decode(&ids, Specials::Skip),
@@ -463,7 +464,7 @@ fn a_unigram_falls_back_to_bytes_and_fuses_its_unknowns_as_hugging_face_does() {
     let pie: Tokenizer = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
     let hf = HfTokenizer::from_bytes(&bytes).unwrap();
     for text in texts {
-        let hf_ids = hf.encode(text, true).unwrap().get_ids().to_vec();
+        let hf_ids = hf.encode(text, false).unwrap().get_ids().to_vec();
         assert_eq!(pie.encode(text), hf_ids, "encoding {text:?}");
     }
     // A run of unknowns fused into one `unk` without it.
@@ -476,7 +477,7 @@ fn a_unigram_falls_back_to_bytes_and_fuses_its_unknowns_as_hugging_face_does() {
     let pie: Tokenizer = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
     let hf = HfTokenizer::from_bytes(&bytes).unwrap();
     for text in texts {
-        let hf_ids = hf.encode(text, true).unwrap().get_ids().to_vec();
+        let hf_ids = hf.encode(text, false).unwrap().get_ids().to_vec();
         assert_eq!(pie.encode(text), hf_ids, "encoding {text:?}");
         assert_eq!(
             pie.decode(&hf_ids, Specials::Skip),
@@ -531,7 +532,7 @@ fn a_unigram_normalizes_and_splits_as_hugging_face_does() {
         let pie: Tokenizer = std::str::from_utf8(&bytes).unwrap().parse().unwrap();
         let hf = HfTokenizer::from_bytes(&bytes).unwrap();
         for text in texts {
-            let hf_ids = hf.encode(text, true).unwrap().get_ids().to_vec();
+            let hf_ids = hf.encode(text, false).unwrap().get_ids().to_vec();
             assert_eq!(
                 pie.encode(text),
                 hf_ids,
@@ -576,6 +577,22 @@ fn a_unigram_survives_being_baked_and_read_back() {
     }
 }
 
+fn a_unigram_appends_nothing_its_release_s_template_does() {
+    // The fixture's post-processor is T5's `[sequence, </s>]`: the `</s>` is
+    // the caller's to add, as the model's `eos` role, never the tokenizer's.
+    let json = unigram_json().to_string();
+    let hf = HfTokenizer::from_bytes(json.as_bytes()).unwrap();
+    let pie: Tokenizer = json.parse().unwrap();
+    let back = Tokenizer::from_canonical(&pie.to_canonical().unwrap()).unwrap();
+    assert_eq!(pie.encode(""), Vec::<u32>::new());
+    for text in ["ab", "a red", "<s>a"] {
+        let mut ids = pie.encode(text);
+        assert_eq!(back.encode(text), ids, "baked, encoding {text:?}");
+        ids.push(pie.token_to_id("</s>").unwrap());
+        assert_eq!(ids, hf.encode(text, true).unwrap().get_ids(), "{text:?}");
+    }
+}
+
 fn a_bpe_tokenizer_writes_no_score_plane() {
     let bytes = serde_json::to_vec(&gemma_json()).unwrap();
     let pie = std::str::from_utf8(&bytes)
@@ -614,16 +631,9 @@ fn released_tokenizer_jsons_encode_as_hugging_face_does() {
         let baked = Tokenizer::from_canonical(&pie.to_canonical().unwrap()).unwrap();
         let hf = HfTokenizer::from_file(path).unwrap();
         for text in &texts {
-            // The ids with the one special a `[sequence, special]` template
-            // appends, which the tokenizer appends too; a template wrapping
-            // the sequence is the prompt's to write, not the tokenizer's.
-            let bare = hf.encode(text.as_str(), false).unwrap().get_ids().to_vec();
-            let wrapped = hf.encode(text.as_str(), true).unwrap().get_ids().to_vec();
-            let hf_ids = if wrapped.len() == bare.len() + 1 && wrapped.starts_with(&bare) {
-                wrapped
-            } else {
-                bare
-            };
+            // The text's ids alone: a post-processor's wrap is the prompt's to
+            // write, not the tokenizer's.
+            let hf_ids = hf.encode(text.as_str(), false).unwrap().get_ids().to_vec();
             assert_eq!(pie.encode(text), hf_ids, "{path}: encoding {text:?}");
             assert_eq!(
                 baked.encode(text),
