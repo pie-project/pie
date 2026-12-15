@@ -541,9 +541,9 @@ impl Model {
             let mut ids = Vec::with_capacity(size);
             let mut bytes = Vec::with_capacity(size);
             for id in 0..size as u32 {
-                if let Some(tok_bytes) = self.tokenizer.id_to_token(id) {
+                if let Some(tok_bytes) = self.tokenizer.id_to_text(id) {
                     ids.push(id);
-                    bytes.push(tok_bytes);
+                    bytes.push(tok_bytes.into_owned());
                 }
             }
             (ids, bytes)
@@ -553,7 +553,12 @@ impl Model {
     pub fn token_bytes(&self, tokens: &[u32]) -> Vec<Vec<u8>> {
         tokens
             .iter()
-            .map(|id| self.tokenizer.id_to_token(*id).unwrap_or_default())
+            .map(|id| {
+                self.tokenizer
+                    .id_to_text(*id)
+                    .unwrap_or_default()
+                    .into_owned()
+            })
             .collect()
     }
 

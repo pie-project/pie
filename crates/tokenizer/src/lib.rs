@@ -793,11 +793,26 @@ impl Tokenizer {
         self.bpe.id_to_bytes(id).map(|s| s.to_vec())
     }
 
+    /// The bytes `id` stands for in a text: a SentencePiece piece's space
+    /// marker a space and its `<0xNN>` that byte, where
+    /// [`Self::id_to_token`] gives the piece as stored. A special token
+    /// stands for its literal.
+    pub fn id_to_text(&self, id: u32) -> Option<Cow<'_, [u8]>> {
+        let raw = self.piece_bytes(id)?;
+        let special = self.special_token_ids.binary_search(&id).is_ok();
+        Some(match &self.pipeline {
+            Pipeline::Unigram { .. } | Pipeline::ByteFallbackReplace { .. } if !special => {
+                Cow::Owned(self.pipeline.grammar_token_bytes(Arc::from(raw)).to_vec())
+            }
+            _ => Cow::Borrowed(raw),
+        })
+    }
+
+    /// The tokens whose text ([`Self::id_to_text`]) begins with `prefix`.
     pub fn ids_with_prefix(&self, prefix: &[u8]) -> Vec<u32> {
         (0..self.bpe.vocab_size() as u32)
             .filter(|id| {
-                self.bpe
-                    .id_to_bytes(*id)
+                self.id_to_text(*id)
                     .is_some_and(|bytes| bytes.starts_with(prefix))
             })
             .collect()
