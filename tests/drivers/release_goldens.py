@@ -3,12 +3,16 @@
 
     uv run --with jinja2 --with tokenizers tests/drivers/release_goldens.py drivers/turns
 
-Reads, under DRIVER/tests/golden:
+Reads, under DRIVER/tests/golden, or the directory named where that holds a
+releases.json itself:
   releases.json          [{name, repo, revision, driver_args, asks?}], each a
                          public repo at a pinned commit whose template is the
                          release's; `asks` is what its template is handed for
                          "off", "on" or an effort where that is not the usual
-                         names ({"off": {"reasoning_effort": "none"}})
+                         names ({"off": {"reasoning_effort": "none"}}). A
+                         release without a template states `encoder`, its
+                         Python file and the function that writes the text
+                         ({"file": "encoding_x.py", "function": "encode"})
   render.scenario.json   [{name, time?, body}], each an OpenAI chat request,
                          and, with `releases`, the only releases it is for
 
@@ -21,12 +25,15 @@ tokenizer.json's sha256 is written to the goldens.
 """
 
 import datetime
+import functools
 import hashlib
 import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
+import tempfile
 import urllib.request
 
 import jinja2
@@ -80,6 +87,43 @@ def template(release, time):
     return env.from_string(source)
 
 
+# What runs a release's encoder: its file's path and function are argued, the
+# function's arguments read as JSON and its text, or its refusal, written so.
+ENCODER = """
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("encoder", sys.argv[1])
+module = sys.modules["encoder"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+try:
+    out = {"text": getattr(module, sys.argv[2])(**json.load(sys.stdin))}
+except (TypeError, ValueError) as e:
+    out = {"refused": str(e)}
+json.dump(out, sys.stdout)
+"""
+
+
+def encoded(release, **arguments):
+    """The text the release's own encoder writes. It is downloaded code: it
+    runs isolated, in an empty directory of its own, with no environment."""
+    encoder = release["encoder"]
+    source = fetch(release, encoder["file"]).read_bytes()
+    with tempfile.TemporaryDirectory() as code, tempfile.TemporaryDirectory() as cwd:
+        file = pathlib.Path(code) / "encoder.py"
+        file.write_bytes(source)
+        ran = subprocess.run(
+            [sys.executable, "-I", "-c", ENCODER, str(file), encoder["function"]],
+            input=json.dumps(arguments).encode(),
+            stdout=subprocess.PIPE,
+            cwd=cwd,
+            env={},
+            check=True,
+        )
+    out = json.loads(ran.stdout)
+    if "refused" in out:
+        raise jinja2.TemplateError(out["refused"])
+    return out["text"]
+
+
 def messages(body):
     """The body's messages as transformers is handed them: a call's
     arguments an object, not its JSON text, and a picture an `image` part."""
@@ -117,7 +161,9 @@ def options(body, asks=None):
 
 
 def main():
-    golden = pathlib.Path(sys.argv[1]) / "tests" / "golden"
+    golden = pathlib.Path(sys.argv[1])
+    if not (golden / "releases.json").exists():
+        golden = golden / "tests" / "golden"
     releases = json.loads((golden / "releases.json").read_text())
     scenarios = json.loads((golden / "render.scenario.json").read_text())
     rows = []
@@ -131,7 +177,12 @@ def main():
             body = scenario["body"]
             row = {"release": release["name"], "name": scenario["name"], "tokenizer_sha256": sha}
             try:
-                row["text"] = template(release, scenario.get("time", 0)).render(
+                render = (
+                    functools.partial(encoded, release)
+                    if "encoder" in release
+                    else template(release, scenario.get("time", 0)).render
+                )
+                row["text"] = render(
                     messages=messages(body),
                     tools=body.get("tools"),
                     add_generation_prompt=True,

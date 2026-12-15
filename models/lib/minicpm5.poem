@@ -201,4 +201,11 @@ def minicpm5(c):
     def precisions(target):
         return {"router": compute(target) if target == dtype.u4g64 else target}
 
-    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+        driver = "invoke",
+        driver_args = {"format": "minicpm"},
+    )
