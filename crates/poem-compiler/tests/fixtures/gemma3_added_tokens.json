@@ -1,0 +1,14 @@
+{
+ "source": "google/gemma-3-4b-it tokenizer.json, its special added_tokens",
+ "added": {
+  "<pad>": 0,
+  "<eos>": 1,
+  "<bos>": 2,
+  "<unk>": 3,
+  "<start_of_turn>": 105,
+  "<end_of_turn>": 106,
+  "<start_of_image>": 255999,
+  "<end_of_image>": 256000,
+  "<image_soft_token>": 262144
+ }
+}
