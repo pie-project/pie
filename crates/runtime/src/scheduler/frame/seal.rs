@@ -486,6 +486,7 @@ impl FramePolicy {
                 }
                 self.dispatched_prompts = frame.prompts;
                 self.dispatched_tokens = frame.tokens;
+                self.dispatched_steps = frame.waves.iter().filter(|wave| !wave.is_empty()).count();
                 return FramePlan::Dispatch(frame.waves);
             }
             if self.boundary_open() {

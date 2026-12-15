@@ -55,6 +55,7 @@ fn frame_every_case() {
     a_pass_costing_its_tokens_alone_holds_for_no_one();
     an_arrival_older_than_a_pass_is_waited_for_no_longer();
     prompts_arriving_while_the_device_is_busy_join_the_frame_that_stages_when_it_frees();
+    a_prompt_frame_of_two_steps_measures_no_prompt_pass();
 }
 
 /// More processes than execution permits arrive together (lanes would
@@ -1602,5 +1603,46 @@ fn prompts_arriving_while_the_device_is_busy_join_the_frame_that_stages_when_it_
         sealed,
         vec![11, 12],
         "without the hold a's pass seals at once, b's prompt held behind a's"
+    );
+}
+
+/// A prompt frame whose decodes ride its steps (a lane's pass kept open
+/// behind its prompt, sealed with the prompts that joined it) lands after
+/// its decode steps too: it is no measure of what a prompt pass costs. Read
+/// as one, a frame of fewer tokens costing more would leave no line to
+/// read a pass's cost off, and arrivals would be held for no one.
+fn a_prompt_frame_of_two_steps_measures_no_prompt_pass() {
+    let mut policy = FramePolicy::new(2, 64, 4096, None).with_arrival_hold(true);
+    for (fire_id, tokens, span) in [(1, 30, 40), (2, 60, 50)] {
+        let prompt = pid();
+        policy.on_fire_enqueued(stamp(prompt, 0, 0, 1), Some(prompt), fire_id, tokens, 1);
+        let queued: QueuedFireIds = [fire_id].into_iter().collect();
+        assert_eq!(fires(&plan(&mut policy, &queued, Instant::now())), vec![fire_id]);
+        policy.on_frame_posted([prompt], Instant::now() - Duration::from_millis(span));
+        policy.on_frame_retired([prompt]);
+        policy.on_lane_leave(prompt, Some(prompt), true);
+    }
+    // A prompt of 31 tokens beside a lane decoding two steps, 200 ms.
+    let (prompt, decoding) = (pid(), pid());
+    policy.on_fire_enqueued(stamp(prompt, 0, 0, 1), Some(prompt), 3, 31, 1);
+    policy.on_fire_enqueued(stamp(decoding, 0, 0, 2), Some(decoding), 4, 1, 1);
+    policy.on_fire_enqueued(stamp(decoding, 0, 1, 2), Some(decoding), 5, 1, 1);
+    let queued: QueuedFireIds = [3, 4, 5].into_iter().collect();
+    let mut sealed = fires(&plan(&mut policy, &queued, Instant::now()));
+    sealed.sort_unstable();
+    assert_eq!(sealed, vec![3, 4, 5]);
+    policy.on_frame_posted([prompt, decoding], Instant::now() - Duration::from_millis(200));
+    policy.on_frame_retired([prompt, decoding]);
+    policy.on_lane_leave(prompt, Some(prompt), true);
+    policy.on_lane_leave(decoding, Some(decoding), true);
+
+    let (a, b) = (pid(), pid());
+    policy.on_process_arrived(a);
+    policy.on_process_arrived(b);
+    policy.on_fire_enqueued(stamp(a, 0, 0, 1), Some(a), 10, 30, 1);
+    let queued: QueuedFireIds = [10].into_iter().collect();
+    assert!(
+        matches!(plan(&mut policy, &queued, Instant::now()), FramePlan::Hold(_)),
+        "the passes measured still read: a's prompt waits for b's"
     );
 }

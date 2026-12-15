@@ -287,6 +287,10 @@ pub(crate) struct FramePolicy {
     /// The tokens of the frame last handed out to post
     /// ([`FramePlan::Dispatch`]).
     dispatched_tokens: usize,
+    /// The steps of the frame last handed out to post: a prompt frame of
+    /// more than one runs passes past its prompt's, and is no measure of
+    /// what a prompt pass costs ([`Self::passes`]).
+    dispatched_steps: usize,
     /// When the prompt frame last posted went to the engine, and its tokens.
     prompt_posted: Option<(Instant, usize)>,
     /// The last prompt frame that landed, and the last before it that
@@ -475,8 +479,11 @@ impl FramePolicy {
     pub fn on_frame_posted(&mut self, lanes: impl IntoIterator<Item = ProcessId>, now: Instant) {
         let prompts = std::mem::take(&mut self.dispatched_prompts);
         let tokens = std::mem::take(&mut self.dispatched_tokens);
+        let steps = std::mem::take(&mut self.dispatched_steps);
         if !prompts.is_empty() {
-            self.prompt_posted = Some((now, tokens));
+            // Only a frame of one step measures a prompt pass: one of more
+            // lands after the decode steps beside it too.
+            self.prompt_posted = (steps == 1).then_some((now, tokens));
         }
         for lane in lanes {
             self.in_flight_lanes.insert(lane);
@@ -524,6 +531,7 @@ impl FramePolicy {
             arrival_hold: false,
             arriving: BTreeMap::new(),
             dispatched_tokens: 0,
+            dispatched_steps: 0,
             prompt_posted: None,
             passes: [None, None],
             gather_seq: 0,
