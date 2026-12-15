@@ -59,7 +59,7 @@ impl ToolSyntax {
 
 /// Where the ChatML releases differ, as a deployment's `driver_args` state
 /// it: `{ preserve_thinking, tools, reasoning_effort, think_cue, thinks,
-/// default_system, default_tools_system }`.
+/// default_system, default_tools_system, trims }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// Every past assistant turn is replayed with its reasoning (Qwen 3.6's
@@ -82,6 +82,9 @@ pub struct Variant {
     /// Qwen3-Coder the second).
     pub default_system: Option<String>,
     pub default_tools_system: Option<String>,
+    /// A message is written without its outer spaces; otherwise as it came
+    /// (Qwen 2.5, Qwen 3 and its 2507 Instructs, Qwen3-Coder).
+    pub trims: bool,
 }
 
 impl Default for Variant {
@@ -95,6 +98,7 @@ impl Default for Variant {
             thinks: true,
             default_system: None,
             default_tools_system: None,
+            trims: true,
         }
     }
 }
@@ -136,6 +140,7 @@ impl Variant {
                 "reasoning_effort" => variant.reasoning_effort = flag(key, value)?,
                 "think_cue" => variant.think_cue = flag(key, value)?,
                 "thinks" => variant.thinks = flag(key, value)?,
+                "trims" => variant.trims = flag(key, value)?,
                 "default_system" => variant.default_system = Some(text(key, value)?),
                 "default_tools_system" => {
                     variant.default_tools_system = Some(text(key, value)?);
@@ -143,8 +148,8 @@ impl Variant {
                 other => {
                     return Err(format!(
                         "the ChatML driver reads `preserve_thinking`, `tools`, \
-                         `reasoning_effort`, `think_cue`, `thinks`, `default_system` and \
-                         `default_tools_system` from `driver_args`, not `{other}`"
+                         `reasoning_effort`, `think_cue`, `thinks`, `default_system`, \
+                         `default_tools_system` and `trims` from `driver_args`, not `{other}`"
                     ));
                 }
             }
@@ -294,8 +299,13 @@ impl Template {
         (self.encode)(text)
     }
 
+    /// A message's text, without its outer spaces where the variant trims.
+    fn outer<'a>(&self, msg: &'a str) -> &'a str {
+        if self.variant.trims { msg.trim() } else { msg }
+    }
+
     fn turn(&self, prefix: &[u32], msg: &str) -> Vec<u32> {
-        self.verbatim(prefix, msg.trim())
+        self.verbatim(prefix, self.outer(msg))
     }
 
     fn verbatim(&self, prefix: &[u32], msg: &str) -> Vec<u32> {
@@ -346,7 +356,7 @@ impl Template {
     /// The system turn without tools. Qwen3.8 writes no turn for an empty
     /// system message; the templates before it write the empty turn.
     fn plain_system(&self, msg: Option<&str>, effort: Option<Effort>) -> Vec<u32> {
-        let content = msg.map(str::trim);
+        let content = msg.map(|msg| self.outer(msg));
         let skip_empty = self.variant.reasoning_effort;
         match (self.instruction(effort), content) {
             (Some(i), Some(c)) if !c.is_empty() => {
@@ -381,7 +391,7 @@ impl Template {
                 text.push_str("\n\n");
             }
             text.push_str(&block);
-            if let Some(content) = system.map(str::trim).filter(|c| !c.is_empty()) {
+            if let Some(content) = system.map(|msg| self.outer(msg)).filter(|c| !c.is_empty()) {
                 text.push_str("\n\n");
                 text.push_str(content);
             }
@@ -437,9 +447,15 @@ impl Template {
     ) -> Vec<u32> {
         let blocks = self.think.is_some();
         let (reasoning, answer) = if blocks {
-            split_reasoning(msg)
+            split_reasoning(msg, self.variant.trims)
         } else {
-            ("", msg.trim())
+            ("", self.outer(msg))
+        };
+        // Qwen3-Coder's trims the text ahead of a call, whatever it keeps of others.
+        let answer = if self.variant.tools == ToolSyntax::Coder && !calls.is_empty() {
+            answer.trim()
+        } else {
+            answer
         };
         let v = &self.variant;
         let keep = blocks
@@ -463,17 +479,26 @@ impl Template {
 }
 
 /// An assistant turn's reasoning and answer, split where its thinking block
-/// closes.
-fn split_reasoning(msg: &str) -> (&str, &str) {
+/// closes: each without its outer spaces, or (`trims` false) without the
+/// newlines between it and the block's marks alone.
+fn split_reasoning(msg: &str, trims: bool) -> (&str, &str) {
     match msg.rfind(THINK_CLOSE) {
         Some(at) => {
             let head = &msg[..at];
             let reasoning = head
                 .rfind(THINK_OPEN)
                 .map_or(head, |open| &head[open + THINK_OPEN.len()..]);
-            (reasoning.trim(), msg[at + THINK_CLOSE.len()..].trim())
+            let answer = &msg[at + THINK_CLOSE.len()..];
+            if trims {
+                (reasoning.trim(), answer.trim())
+            } else {
+                (
+                    reasoning.trim_matches('\n'),
+                    answer.trim_start_matches('\n'),
+                )
+            }
         }
-        None => ("", msg.trim()),
+        None => ("", if trims { msg.trim() } else { msg }),
     }
 }
 
@@ -879,10 +904,15 @@ mod tests {
     #[test]
     fn reasoning_splits_where_the_block_closes() {
         assert_eq!(
-            split_reasoning("<think>\nhm\n</think>\n\nfour"),
+            split_reasoning("<think>\nhm\n</think>\n\nfour", true),
             ("hm", "four")
         );
-        assert_eq!(split_reasoning(" four "), ("", "four"));
+        assert_eq!(split_reasoning(" four ", true), ("", "four"));
+        assert_eq!(
+            split_reasoning("<think>\n hm \n</think>\n\n four ", false),
+            (" hm ", " four ")
+        );
+        assert_eq!(split_reasoning(" four ", false), ("", " four "));
     }
 
     #[test]
@@ -1039,6 +1069,32 @@ mod tests {
             xml_call_text("f", r#"{"a":true,"b":null,"c":{"d":true}}"#, coder_value),
             "<tool_call>\n<function=f>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\nNone\n</parameter>\n<parameter=c>\n{\"d\": true}\n</parameter>\n</function>\n</tool_call>"
         );
+    }
+
+    #[test]
+    fn a_messages_outer_spaces_are_kept_where_the_template_keeps_them() {
+        let held = find(&[&QWEN25[..], &[THINK_OPEN, THINK_CLOSE]].concat()).unwrap();
+        let t = |tools: &str, trims: bool| {
+            stated(held, serde_json::json!({"tools": tools, "trims": trims})).unwrap()
+        };
+        let call = [("f".to_string(), "{}".to_string())];
+        for (trims, text) in [(true, "hi"), (false, " hi\n")] {
+            let t = t("json", trims);
+            let turn = |role: &str| format!("<|im_start|>{role}\n{text}<|im_end|>\n");
+            assert_eq!(spelled(&t.open(Some(" hi\n"), &[], None)), turn("system"));
+            assert_eq!(spelled(&t.system(" hi\n")), turn("system"));
+            assert_eq!(spelled(&t.user(" hi\n")), turn("user"));
+            assert_eq!(
+                spelled(&t.assistant_calls(" hi\n", &[], false)),
+                turn("assistant")
+            );
+        }
+        let coder = spelled(&t("coder", false).assistant_calls(" hi\n", &call, false));
+        assert!(coder.contains("\nhi\n\n<tool_call>"), "{coder}");
+        let why = stated(held, serde_json::json!({"trims": "no"}))
+            .err()
+            .unwrap();
+        assert!(why.contains("driver_args.trims"), "{why}");
     }
 
     #[test]
