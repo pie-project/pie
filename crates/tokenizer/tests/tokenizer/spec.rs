@@ -381,6 +381,31 @@ fn a_gguf_encodes_and_decodes_as_its_tokenizer_json_does() {
     assert_eq!(ids.len(), 4, "{ids:?}");
 }
 
+/// LiquidAI/LFM2-8B-A1B's `tokenizer.json` writes its decoder so.
+#[test]
+fn a_byte_level_decoder_alone_in_a_sequence_is_that_decoder() {
+    let vocabulary = Vocabulary::new();
+    let spec = vocabulary.spec();
+    let plain = vocabulary.json();
+    let alone = read(&spec, &plain).unwrap();
+    let mut wrapped = plain.clone();
+    wrapped["decoder"] = json!({"type": "Sequence", "decoders": [plain["decoder"]]});
+    let in_sequence = read(&spec, &wrapped).unwrap();
+    for text in TEXTS {
+        let ids = alone.encode(text);
+        assert_eq!(in_sequence.encode(text), ids, "{text:?}");
+        assert_eq!(
+            in_sequence.decode(&ids, Specials::Keep),
+            alone.decode(&ids, Specials::Keep),
+            "{text:?}"
+        );
+    }
+
+    wrapped["decoder"] =
+        json!({"type": "Sequence", "decoders": [plain["decoder"], {"type": "Fuse"}]});
+    assert!(read(&spec, &wrapped).is_err());
+}
+
 #[test]
 fn a_gguf_of_another_tokenizer_model_is_refused() {
     let vocabulary = Vocabulary::new();
