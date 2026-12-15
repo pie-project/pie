@@ -19,8 +19,9 @@ load("./nn.poem", "attention", "moe", "rmsnorm", "swiglu")
 
 # A SentencePiece BPE of `vocab` ids (Llama's, Mistral's): spaces as `▁`,
 # one more before every segment (`prepend` "always") or the first alone
-# ("first"), bytes it cannot spell as `<0xNN>` pieces; `<s>` before a text.
-def sentencepiece(vocab, prepend, specials = {}):
+# ("first"), as the release's file states it where unstated, bytes it cannot
+# spell as `<0xNN>` pieces; `<s>` before a text.
+def sentencepiece(vocab, prepend = None, specials = {}):
     return tokenizer.sentencepiece_bpe(
         vocab = vocab,
         prepend = prepend,
@@ -32,8 +33,7 @@ def sentencepiece(vocab, prepend, specials = {}):
 # Llama 1's and Llama 2's: 32000 ids.
 LLAMA_TOKENIZER = sentencepiece(32000, "always")
 
-# Mistral 7B v0.1's: 32000 ids. (Mixtral 8x7B's base release states Llama's,
-# its Instruct release this one.)
+# Mistral 7B v0.1's: 32000 ids.
 MISTRAL_V1_TOKENIZER = sentencepiece(32000, "first")
 
 # Mistral 7B v0.3's: 32768 ids, its instruction markers among them.
