@@ -10,6 +10,10 @@ use crate::equivalence::Held;
 pub struct Sam2 {
     pub dims: [u64; 4],
     pub blocks: [u64; 4],
+    /// Stage 0's attention window, the side of `pos_embed_window`.
+    pub window: u64,
+    /// The side of the position embedding's background, `pos_embed`.
+    pub background: u64,
     pub fpn: u64,
     pub dec: u64,
     pub dec_layers: u64,
@@ -45,6 +49,13 @@ pub fn sam2_checkpoint_with(
         c.dims[0],
         3,
         7,
+    );
+    let d0 = c.dims[0];
+    let (bkg, win) = (c.background, c.window);
+    t.put("vision_encoder.backbone.pos_embed", &[1, d0, bkg, bkg]);
+    t.put(
+        "vision_encoder.backbone.pos_embed_window",
+        &[1, d0, win, win],
     );
     let (mut flat, mut prev) = (0, c.dims[0]);
     for (stage, &dim) in c.dims.iter().enumerate() {

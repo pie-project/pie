@@ -3,10 +3,12 @@
 use super::{Negatives, Passed, every_deployment, negatives};
 use crate::equivalence::vision_encoders::sam2::{Sam2, sam2_checkpoint, sam2_checkpoint_with};
 
-const fn hiera(dims: [u64; 4], blocks: [u64; 4]) -> Sam2 {
+const fn hiera(dims: [u64; 4], blocks: [u64; 4], background: u64) -> Sam2 {
     Sam2 {
         dims,
         blocks,
+        window: 8,
+        background,
         fpn: 256,
         dec: 256,
         dec_layers: 2,
@@ -26,29 +28,31 @@ const SIZES: [(&str, &str, Sam2); 5] = [
     (
         "sam2.1-hiera-large",
         "sam2p1_hiera_large.poem",
-        hiera([144, 288, 576, 1152], [2, 6, 36, 4]),
+        hiera([144, 288, 576, 1152], [2, 6, 36, 4], 7),
     ),
     (
         "sam2.1-hiera-base-plus",
         "sam2p1_hiera_base_plus.poem",
-        hiera([112, 224, 448, 896], [2, 3, 16, 3]),
+        hiera([112, 224, 448, 896], [2, 3, 16, 3], 14),
     ),
     (
         "sam2.1-hiera-small",
         "sam2p1_hiera_small.poem",
-        hiera([96, 192, 384, 768], [1, 2, 11, 2]),
+        hiera([96, 192, 384, 768], [1, 2, 11, 2], 7),
     ),
     (
         "sam2.1-hiera-tiny",
         "sam2p1_hiera_tiny.poem",
-        hiera([96, 192, 384, 768], [1, 2, 7, 2]),
+        hiera([96, 192, 384, 768], [1, 2, 7, 2], 7),
     ),
     (
         "sam2-mini",
         "sam2_mini.poem",
         Sam2 {
-            dims: [64, 128, 128, 256],
+            dims: [64, 128, 192, 256],
             blocks: [1, 1, 2, 1],
+            window: 8,
+            background: 7,
             fpn: 128,
             dec: 128,
             dec_layers: 1,

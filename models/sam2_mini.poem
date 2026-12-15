@@ -4,9 +4,11 @@ load("./lib/sam2.poem", "sam2")
 
 SIZE = struct(
     layers = 5,
-    dims = [64, 128, 128, 256],
+    dims = [64, 128, 192, 256],
     heads = [1, 2, 2, 4],
     blocks = [1, 1, 2, 1],
+    window = [8, 4, 6, 4],
+    globals = [],
     image_size = 128,
     fpn_dim = 128,
     dec_dim = 128,

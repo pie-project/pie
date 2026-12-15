@@ -17,3 +17,4 @@ mod esm_2_mini_embeds_as_transformers;
 mod experts_cut_by_their_experts_answer_what_one_rank_answers;
 mod flux_2_minis_denoise_answers_diffusers;
 mod inkling_2_mini_answers_transformers;
+mod sam2_hiera_answers_transformers;

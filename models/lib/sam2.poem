@@ -224,12 +224,59 @@ def memory_attention(c):
 
     return module(s, forward)
 
-def hiera_block(in_dim, out_dim, heads, eps):
+def _gcd(a, b):
+    for _ in range(64):
+        if b == 0:
+            break
+        a, b = b, a % b
+    return a
+
+def window_share(side, window):
+    """The share of its rows a `side x side` frame's tiling into `window`
+    windows pads to, `[num, den]`: a window of 0 is the whole frame."""
+    if window == 0:
+        return [1, 1]
+    padded = (side + window - 1) // window * window
+    num, den = padded * padded, side * side
+    g = _gcd(num, den)
+    return [num // g, den // g]
+
+def hiera_plan(c):
+    """Each Hiera block's plan, stage by stage, as `Sam2HieraDetModel` builds
+    it: its stage, its input side, the window it attends within (the
+    previous stage's for a stage's first block, 0 for a global one) and
+    whether it pools its queries 2 x 2 (the first block of stages 1-3)."""
+    side = c.image_size // 4
+    flat = 0
+    plan = []
+    for si in range(4):
+        for bi in range(c.blocks[si]):
+            first = si > 0 and bi == 0
+            window = c.window[si - 1] if first else c.window[si]
+            if flat in c.globals:
+                window = 0
+            plan.append(struct(stage = si, side = side, window = window, pool = first))
+            if first:
+                side = side // 2
+            flat += 1
+    return plan
+
+def hiera_block(in_dim, out_dim, heads, eps, plan):
+    """A Hiera block: attention within the `plan.window` windows of its
+    LayerNormed input, the frame padded with zeros at its bottom and right
+    to whole windows (their rows keys and values too) and cropped after;
+    a pooling block max-pools its queries 2 x 2 within each window, and its
+    shortcut, the projection of the normed input, likewise."""
     hd = out_dim // heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     down = in_dim != out_dim
     in_group = "proj" if (in_dim % 64 == 0 and out_dim % 64 == 0) else "dense"
     out_group = "proj" if (out_dim % 64 == 0) else "dense"
+    w = plan.window
+    if plan.pool and (plan.side % 2 != 0 or w % 2 != 0 or not down):
+        fail("a pooling Hiera block halves an even side and window, and widens: side {}, window {}, {} -> {}".format(plan.side, w, in_dim, out_dim))
+    share = window_share(plan.side, w)
+    pooled = window_share(plan.side // 2, w // 2) if plan.pool else share
     s = struct(
         ln1 = layernorm(in_dim, eps = eps),
         proj = linear(in_dim, out_dim, bias = True, group = in_group) if down else None,
@@ -240,16 +287,20 @@ def hiera_block(in_dim, out_dim, heads, eps):
         fc2 = linear(4 * out_dim, out_dim, bias = True, group = out_group),
     )
 
-    def forward(s, x, grid, segs):
+    def forward(s, x, grid):
         n = s.ln1(x)
-        if s.proj != None:
-            shortcut, next_grid = ops.conv.avg_down(s.proj(x), grid, [1, 2, 2], 4)
-            n, _ = ops.conv.avg_down(n, grid, [1, 2, 2], 4)
-            grid = next_grid
+        shortcut = s.proj(n) if s.proj != None else x
+        nw, kv_ptr = ops.conv.windows(n, grid, [w, w], share)
+        q, k, v = ops.gather.split_qkv(s.qkv(nw), out_dim, out_dim)
+        if plan.pool:
+            shortcut, out_grid = ops.conv.max_down(shortcut, grid, [1, 2, 2])
+            q, _ = ops.conv.max_down(ops.conv.unwindows(q, grid, [w, w], share), grid, [1, 2, 2])
+            q, q_ptr = ops.conv.windows(q, out_grid, [w // 2, w // 2], pooled)
+            o = ops.attn.ragged(q, k, v, q_ptr, kv_ptr, hd, sm_scale, unmasked())
+            o = ops.conv.unwindows(o, out_grid, [w // 2, w // 2], pooled)
+            grid = out_grid
         else:
-            shortcut = x
-        q, k, v = ops.gather.split_qkv(s.qkv(n), out_dim, out_dim)
-        o = ops.attn.dense(q, k, v, segs, hd, sm_scale)
+            o = ops.conv.unwindows(ops.attn.dense(q, k, v, kv_ptr, hd, sm_scale), grid, [w, w], share)
         y = residual_add(s.attn_proj(o), shortcut)
         y = residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.ln2(y)), False)), y)
         return (y, grid)
@@ -259,18 +310,20 @@ def hiera_block(in_dim, out_dim, heads, eps):
 def vision_backbone(c):
     shape_patch = conv([7, 7], [4, 4], [3, 3])
     shape1 = conv([1, 1], [1, 1], [0, 0])
-    stages = []
-    prev_dim = c.dims[0]
-    for si in range(4):
-        stage_blocks = []
-        for bi in range(c.blocks[si]):
-            in_d = prev_dim if bi == 0 else c.dims[si]
-            stage_blocks.append(hiera_block(in_d, c.dims[si], c.heads[si], c.eps))
-            prev_dim = c.dims[si]
-        stages.append(stage_blocks)
+    side = c.image_size // 4
+    plan = hiera_plan(c)
+    blocks, prev = [], c.dims[0]
+    for p in plan:
+        blocks.append(hiera_block(prev, c.dims[p.stage], c.heads[p.stage], c.eps, p))
+        prev = c.dims[p.stage]
+    stages = [[blk for blk, p in zip(blocks, plan) if p.stage == si] for si in range(4)]
 
     s = struct(
         patch_embed = conv3d(3, c.dims[0], 49, dtype.bf16, bias = dtype.f32),
+        # the background resized to the stage-0 grid plus the window's
+        # embedding tiled over it, [C, side, side] flat (`read_hf`), a
+        # column a 1 is multiplied through: its rows place anywhere
+        pos_embed = linear(1, c.dims[0] * side * side, group = "dense"),
         stages = stages,
         neck_convs = [conv3d(c.dims[3 - i], c.fpn_dim, 1, dtype.bf16, bias = dtype.f32) for i in range(4)],
         conv_s0 = conv3d(c.fpn_dim, c.dec_dim // 8, 1, dtype.bf16, bias = dtype.f32),
@@ -279,13 +332,22 @@ def vision_backbone(c):
 
     def forward(s, arm):
         grid = arm.grid()
-        segs = arm.group_indptr()
         x = arm.input("pixels", dtype.bf16, "voxel", 3)
         x, grid = s.patch_embed(x, grid, shape_patch)
+
+        # The position embedding: the whole table as one row a clip (its
+        # pixels unshuffled to one row), shuffled back onto its grid.
+        one, _ = ops.gather.split_cols(x, 1)
+        clip, clip_grid = ops.conv.pixel_unshuffle(one, grid, [1, side, side])
+        first, _ = ops.gather.split_cols(clip, 1)
+        table = s.pos_embed(fill_like(first, 1.0))
+        pos, _ = ops.conv.pixel_shuffle(table, clip_grid, [1, side, side])
+        x = residual_add(pos, x)
+
         feats, grids = [], []
         for stage in s.stages:
             for blk in stage:
-                x, grid = blk(x, grid, segs)
+                x, grid = blk(x, grid)
             feats.append(x)
             grids.append(grid)
 
@@ -412,12 +474,31 @@ def read_tw_attn(b, a, stem):
     read_b(b, a.v, stem + ".v_proj")
     read_b(b, a.o, stem + ".o_proj")
 
+def read_pos_embed(b, table, stem, dim, side, window):
+    """Hiera's position embedding at a `side x side` stage-0 grid: its
+    background (`pos_embed`) resized bicubically to it, plus its window's
+    (`pos_embed_window`, `window x window`) tiled over it, `[C, side, side]`
+    flat. The tiling is a per-block bias: the grid read as `[C, side /
+    window, window, side / window, window]`, the window's `[C, 1, window, 1,
+    window]` addends each block one cell of every window."""
+    win = stem + "pos_embed_window"
+    n = side // window
+    f32 = raw(dtype.f32)
+    resized, tiled, summed = [table.name + "." + part for part in ["background", "window", "sum"]]
+    b.push(tensor(resized, src(stem + "pos_embed").resize_bicubic([side, side]), f32, internal = True))
+    b.push(tensor(tiled, src(win).transmute([dim, 1, window, 1, window], stored(win)), stored(win), internal = True))
+    b.push(tensor(summed, out(resized).transmute([dim, n, window, n, window], f32).bias_by(out(tiled)), f32, internal = True))
+    flat = out(summed).transmute([dim * side * side, 1], f32)
+    want = encoding(table.dtype)
+    b.push(tensor(table.name, flat if table.dtype == dtype.f32 else flat.cast(want), want, shape = table.shape))
+
 def read_hf(b, s, c):
     """Hugging Face's `Sam2VideoModel`: `vision_encoder`, `mask_decoder`,
     `prompt_encoder`, `memory_attention`, `memory_encoder`,
     `object_pointer_proj`."""
     v = s.vision
     read_conv(b, v.patch_embed, "vision_encoder.backbone.patch_embed.projection")
+    read_pos_embed(b, v.pos_embed, "vision_encoder.backbone.", c.dims[0], c.image_size // 4, c.window[0])
     flat_idx = 0
     for stage in v.stages:
         for blk in stage:
