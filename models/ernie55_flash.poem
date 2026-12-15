@@ -1,0 +1,53 @@
+# ERNIE-5.5 Flash (baidu/ERNIE-5.5-Flash-Preview): 43 layers, gated MLA at
+# layers 7, 14, 21, 28, 35 and 42, compressed-pool VHA elsewhere; one dense
+# layer, then 512 latent routed experts, ten a token, beside a shared one.
+
+load("./lib/ernie5.poem", "ernie5")
+
+ERNIE55_FLASH = struct(
+    layers = 43,
+    vocab = 201216,
+    hidden = 4096,
+    mla_layers = [7, 14, 21, 28, 35, 42],
+    heads = 64,
+    head_dim = 512,
+    q_lora = 1024,
+    kv_latent = 512,
+    o_groups = 8,
+    o_lora = 1024,
+    rope_dim = 64,
+    theta = 8000000.0,
+    compress_theta = 160000.0,
+    window = 128,
+    pool_ratio = 128,
+    vha_rank = 16,
+    mla_heads = 64,
+    mla_q_lora = 1024,
+    mla_kv_lora = 512,
+    mla_qk_nope = 192,
+    mla_qk_rope = 64,
+    mla_v_dim = 256,
+    index_heads = 64,
+    index_head_dim = 128,
+    index_top_k = 2048,
+    streams = 4,
+    gate_eps = 1e-6,
+    alpha = 2.0,
+    sinkhorn = 20,
+    dense_layers = 1,
+    dense_inter = 14336,
+    experts = 512,
+    top_k = 10,
+    moe_latent = 2048,
+    moe_inter = 2048,
+    shared_inter = 2048,
+    scaling = 3.0,
+    split_routing = True,
+    learned_scaling = True,
+    situ_beta = 4.0,
+    situ_cap = 25.0,
+    norm_eps = 1e-6,
+    multimax = True,
+)
+
+MODEL = ernie5(ERNIE55_FLASH)

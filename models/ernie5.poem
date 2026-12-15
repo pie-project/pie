@@ -424,6 +424,12 @@ def checkpoints(m):
         reads.read(m.embed, "model.embed_tokens.weight")
         reads.read(m.final_norm.w, "model.norm.weight")
         reads.read(m.head, "lm_head.weight")
+        # The streams' collapse before the final norm.
+        hc = m.hc_out
+        reads.read(hc.base, "model.mhc_contract.hc_head_base")
+        hf = "model.mhc_contract.hc_head_fn"
+        reads.read_expr(hc.dynamic, src(hf).permute([hc.dynamic.shape[1], hc.dynamic.shape[0]], [1, 0], stored(hf)))
+        reads.read(hc.scale, "model.mhc_contract.hc_head_scale")
         for l, w in enumerate(m.layers):
             n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
             read_hc(reads, w.attn_hc, n("self_attention_hyper_connection"))

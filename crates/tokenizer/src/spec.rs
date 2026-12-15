@@ -438,8 +438,10 @@ impl Kind {
                 found.len()
             );
             for (step, (want, found)) in want.iter().zip(&found).enumerate() {
+                // A `tokenizer.json`'s step is compiled as its file's dialect
+                // reads it; a spec may state it as the file does.
                 ensure!(
-                    want == found,
+                    want == found || crate::loader::oniguruma::as_fancy(want) == *found,
                     "the spec's split step {step} is {want:?} and the tokenizer file's {found:?}"
                 );
             }

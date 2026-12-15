@@ -79,6 +79,9 @@ struct Descriptor {
     version: String,
     pipeline: PipelineDescriptor,
     added_tokens: Vec<AddedTokenDescriptor>,
+    /// The added tokens matched after the normalizer, by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    normalized_tokens: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -221,6 +224,7 @@ impl Tokenizer {
             version: VERSION.to_string(),
             pipeline: describe_pipeline(&self.pipeline),
             added_tokens: self.added_token_descriptors(),
+            normalized_tokens: self.matched_after_normalizer(),
         };
         let descriptor = serde_json::to_vec(&descriptor).context("encoding the descriptor")?;
 
@@ -438,7 +442,8 @@ impl Tokenizer {
                 rstrip: token.rstrip,
             })
             .collect();
-        Tokenizer::new(bpe, pipeline, added_tokens)
+        Tokenizer::new(bpe, pipeline, added_tokens)?
+            .match_after_normalizer(&descriptor.normalized_tokens)
     }
 }
 

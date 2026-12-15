@@ -367,6 +367,26 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
         | Pipeline::RawChar => {}
     }
 
+    // A token stated `normalized` is matched in what the normalizer makes of
+    // the text, which tells where it may make the token's own characters: a
+    // `Replace` of spaces by a marker, over tokens that are runs of markers.
+    // Elsewhere the match is the same either way.
+    let after_normalizer: Vec<u32> = match &profile.pipeline {
+        Pipeline::ByteFallbackReplace {
+            normalizer_to,
+            dummy_prefix: DummyPrefix::None,
+            ..
+        } if hf.normalizer.as_ref().is_some_and(|n| !n.is_null()) => {
+            let normalized = || hf.added_tokens.iter().filter(|token| token.normalized);
+            if normalized().any(|token| token.content.contains(normalizer_to.as_str())) {
+                normalized().map(|token| token.id).collect()
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
+
     let mut hf_added_tokens = hf.added_tokens;
     hf_added_tokens.sort_by_key(|token| token.id);
     let mut added_tokens = Vec::with_capacity(hf_added_tokens.len());
@@ -423,7 +443,7 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
         });
     }
 
-    Tokenizer::new(bpe, profile.pipeline, added_tokens)
+    Tokenizer::new(bpe, profile.pipeline, added_tokens)?.match_after_normalizer(&after_normalizer)
 }
 
 fn validate_model_basics(model: &HfModel) -> Result<()> {
@@ -730,23 +750,26 @@ fn compile_metaspace_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
 
 fn compile_byte_level_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
     // Byte fallback spells a piece the vocabulary lacks as its bytes' tokens.
-    // A byte-level vocabulary holding every byte's symbol lacks no piece, so
-    // there fallback never fires and the flag changes nothing; elsewhere it
-    // would, and is refused.
+    // A byte-level vocabulary holding the symbol of every byte UTF-8 uses
+    // (never 0xC0, 0xC1 or 0xF5 and up) lacks no piece of any text, so there
+    // fallback never fires and the flag changes nothing; elsewhere it would,
+    // and is refused.
     if hf.model.byte_fallback {
         let missing: Vec<String> = (0..=255u8)
             .filter(|&byte| {
-                !hf.model
-                    .vocab
-                    .contains_key(&crate::bpe::byte_level_symbol(byte).to_string())
+                !matches!(byte, 0xC0 | 0xC1 | 0xF5..)
+                    && !hf
+                        .model
+                        .vocab
+                        .contains_key(&crate::bpe::byte_level_symbol(byte).to_string())
             })
             .map(|byte| format!("0x{byte:02X}"))
             .collect();
         ensure!(
             missing.is_empty(),
             "byte-level profile enables byte_fallback, served only where the \
-             vocabulary holds every byte's byte-level symbol (fallback then never \
-             fires); it lacks {} of them: {}",
+             vocabulary holds the byte-level symbol of every byte UTF-8 uses \
+             (fallback then never fires); it lacks {} of them: {}",
             missing.len(),
             missing.join(", ")
         );
@@ -838,7 +861,7 @@ fn compile_byte_level_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
                     let pattern =
                         regex_pattern(node).context("Split must contain a Regex pattern")?;
                     splitters.push(Splitter {
-                        regex: fancy_regex::Regex::new(pattern)
+                        regex: fancy_regex::Regex::new(&super::oniguruma::as_fancy(pattern))
                             .with_context(|| format!("compiling Split regex: {pattern}"))?,
                         keep_gaps,
                     });

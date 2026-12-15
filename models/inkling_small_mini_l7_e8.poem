@@ -1,0 +1,34 @@
+# Inkling-Small as a miniature: its first seven layers and eight of its
+# routed experts, at the release's widths, read from a prefix of the whole
+# checkpoint.
+
+load("./lib/inkling.poem", "inkling")
+
+INKLING_SMALL_MINI = struct(
+    layers = 7,
+    experts = 8,
+    hidden = 4096,
+    heads = 32,
+    local_kv_heads = 8,
+    global_kv_heads = 8,
+    dense_inter = 16384,
+    moe_inter = 2048,
+    mup = 16.0,
+    vocab = 200058,
+    embed_vocab = 201024,
+    head_dim = 128,
+    d_rel = 16,
+    window = 512,
+    global_extent = 1024,
+    conv_width = 4,
+    global_every = 6,
+    dense_layers = 2,
+    top_k = 6,
+    sink = 2,
+    route_scale = 8.0,
+    norm_eps = 1e-6,
+    log_floor = 128000,
+    log_alpha = 0.1,
+)
+
+MODEL = inkling(INKLING_SMALL_MINI)

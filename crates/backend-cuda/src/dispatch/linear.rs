@@ -714,6 +714,24 @@ impl Run<'_> {
                     &mut self.tensor(*y),
                 )
             }
+            Linear::MixHeads {
+                act,
+                w,
+                heads,
+                n,
+                d,
+                w_transposed,
+                y,
+            } => crate::kernels_cuda::attn::mla::mix_heads(
+                self.ctx(),
+                self.tensor(*act),
+                self.tensor(*w),
+                *heads,
+                *n,
+                *d,
+                *w_transposed,
+                &mut self.tensor(*y),
+            ),
             Linear::MoeRoute {
                 logits,
                 bias: Some(bias),
