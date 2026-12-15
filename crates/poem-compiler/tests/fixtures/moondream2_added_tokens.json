@@ -1,6 +1,6 @@
 {
- "source": "vikhyatk/moondream2 tokenizer.json, the added token its end is",
+ "source": "moondream/starmie-v1 tokenizer.json, which vikhyatk/moondream2's moondream.py loads: the added token its end is",
  "added": {
-  "<|endoftext|>": 50256
+  "<|endoftext|>": 0
  }
 }

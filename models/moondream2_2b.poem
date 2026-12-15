@@ -1,4 +1,10 @@
 # Moondream 2 (`vikhyatk/moondream2`), its vision tower a part a deployment may serve without.
+#
+# The weights are the 2025-06-21 release's (the repository's `main`). They
+# speak another repository's tokenizer: fetch `tokenizer.json` from
+# https://huggingface.co/moondream/starmie-v1 and set it beside the weights as
+# `starmie-v1.json`. The `tokenizer.json` beside the weights already is an
+# earlier release's and is not read.
 
 load("./lib/moondream2.poem", "moondream2")
 

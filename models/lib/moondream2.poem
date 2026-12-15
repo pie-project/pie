@@ -16,14 +16,28 @@ load("./nn.poem", "layernorm")
 load("./peft.poem", "residual_lora")
 load("./reads.poem", "flattened")
 
-# GPT-2's tokenizer as Moondream 2 ships it: byte-level BPE, its end pinned
-# where the release spells it. The releases through 2025-04-14 speak it. The
-# 2025-06-21 release (the repository's `main`) speaks
-# `moondream/starmie-v1`, its end at 0, though it still carries this file.
+# The tokenizer the release's code loads, `moondream/starmie-v1`: byte-level
+# BPE, its split left unchecked. Its end is 0, and the tokens the release
+# frames a prompt with are 1 to 6: the text's opening, the question's, the
+# answer's and the reasoning's, then a coordinate and a size. The release's own
+# `tokenizer.json` is an earlier release's (50,295 ids, the end at 50256),
+# which these ids refuse.
 TOKENIZER = tokenizer.byte_bpe(
-    vocab = 50295,
-    specials = {"<|endoftext|>": 50256},
+    vocab = 51200,
+    specials = {
+        "<|endoftext|>": 0,
+        "<|md_reserved_0|>": 1,
+        "<|md_reserved_1|>": 2,
+        "<|md_reserved_2|>": 3,
+        "<|md_reserved_3|>": 4,
+        "<|md_reserved_4|>": 5,
+        "<|md_reserved_5|>": 6,
+    },
 )
+
+# Where the weights' directory holds it: never `tokenizer.json`, the name of
+# the one the weights do not speak.
+TOKENIZER_FILE = "starmie-v1.json"
 
 MEAN = [0.5, 0.5, 0.5]
 STD = [0.5, 0.5, 0.5]
@@ -179,7 +193,7 @@ def read_hf(b, s):
     read_tower(b, s.tower)
 
 def checkpoints(b, s):
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    b.read_tokenizer(s.tokenizer, [TOKENIZER_FILE])
     return [
         checkpoint(
             "hf",

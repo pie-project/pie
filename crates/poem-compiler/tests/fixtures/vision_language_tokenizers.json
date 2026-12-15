@@ -172,18 +172,24 @@
   }
  },
  {
-  "source": "vikhyatk/moondream2 at 2025-04-14, tokenizer.json",
+  "source": "moondream/starmie-v1 tokenizer.json, which vikhyatk/moondream2's moondream.py loads",
   "entries": [
    "moondream2_2b.poem"
   ],
-  "vocab": 50295,
+  "vocab": 51200,
   "kind": "byte_bpe",
   "nfc": false,
   "prefer_whole_token": false,
   "roles": {},
   "media": [],
   "pinned": {
-   "<|endoftext|>": 50256
+   "<|endoftext|>": 0,
+   "<|md_reserved_0|>": 1,
+   "<|md_reserved_1|>": 2,
+   "<|md_reserved_2|>": 3,
+   "<|md_reserved_3|>": 4,
+   "<|md_reserved_4|>": 5,
+   "<|md_reserved_5|>": 6
   }
  },
  {
