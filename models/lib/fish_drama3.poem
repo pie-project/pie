@@ -33,6 +33,8 @@ TOKENIZER = tokenizer.byte_bpe(
         "<|audio_end|>": 248071,
         "<|audio_pad|>": 248076,
         "<|pad|>": 248077,
+        "<|semantic:0|>": 248099,
+        "<|semantic:4095|>": 252194,
     },
 )
 
