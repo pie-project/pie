@@ -1,11 +1,13 @@
 # The FastConformer pieces NeMo's speech models share (Parakeet, Nemotron
 # ASR, Cohere Transcribe): an 8x depthwise-separable 2D subsampler over the
-# log-mel, Macaron FFN conformer layers with a GLU depthwise convolution, and
-# the LSTM cell of a transducer's prediction network.
+# log-mel, Macaron FFN conformer layers (relative-position attention and a
+# GLU depthwise convolution), and the LSTM cell of a transducer's prediction
+# network.
 #
 # Each conformer projection is in the group `proj`; the subsampler's output
-# projection, the encoder's own projection and a prediction network's
-# weights are in `dense`, which a family keeps at the compute dtype.
+# projection, each layer's projection of the relative positions, the
+# encoder's own projection and a prediction network's weights are in `dense`,
+# which a family keeps at the compute dtype.
 
 load("./checkpoints.poem", "read_expr")
 load("./elemwise.poem", "residual_add")
@@ -98,7 +100,7 @@ def conformer_conv(dim, kernel, eps, biased, norm, causal):
 
     return module(s, forward)
 
-def conformer_layer(c, biased = False, norm = "batch", causal = False):
+def conformer_layer(c, biased = False, norm = "batch", causal = False, context = None):
     dim = c.enc_dim
     n_heads = c.enc_heads
     hd = dim // n_heads
@@ -110,37 +112,35 @@ def conformer_layer(c, biased = False, norm = "batch", causal = False):
         k = linear(dim, dim, bias = biased or None, group = "proj"),
         v = linear(dim, dim, bias = biased or None, group = "proj"),
         out = linear(dim, dim, bias = biased or None, group = "proj"),
+        rel_k = linear(dim, dim, group = "dense"),
+        bias_u = weight([n_heads, hd], dtype.f32),
+        bias_v = weight([n_heads, hd], dtype.f32),
         conv = conformer_conv(dim, c.conv_kernel, c.eps, biased, norm, causal),
         ff2 = conformer_ffn(dim, c.enc_ffn, c.eps, biased),
         norm_out = layernorm(dim, eps = c.eps),
     )
 
-    def split_heads(x):
-        out = []
-        for _ in range(n_heads - 1):
-            head, x = ops.gather.split_cols(x, hd)
-            out.append(head)
-        out.append(x)
-        return out
+    chunk, left_chunks = context or (None, None)
 
     def forward(s, y, grid):
         y = residual_add(ops.elemwise.scale(0.5, s.ff1(y)), y)
         n = s.norm_attn(y)
-        q, k, v = split_heads(s.q(n)), split_heads(s.k(n)), split_heads(s.v(n))
-        outs = [ops.attn.voxel_over(q[h], k[h], v[h], grid, segment(frames = 1), sm_scale) for h in range(n_heads)]
-        y = residual_add(s.out(ops.gather.concat_cols(outs)), y)
+        o = ops.attn.rel_pos(s.q(n), s.k(n), s.v(n), grid, s.rel_k, s.bias_u, s.bias_v, sm_scale, chunk = chunk, left_chunks = left_chunks)
+        y = residual_add(s.out(o), y)
         y = residual_add(s.conv(y, grid), y)
         y = residual_add(ops.elemwise.scale(0.5, s.ff2(y)), y)
         return s.norm_out(y)
 
     return module(s, forward)
 
-def conformer_encoder(c, out_dim, biased = False, norm = "batch", causal = False, then = None):
-    """The conformer layers over a clip's subsampled rows, then (where
+def conformer_encoder(c, out_dim, biased = False, norm = "batch", causal = False, context = None, then = None):
+    """The conformer layers over a clip's subsampled rows, each row reading
+    the whole clip or, at `context` `(chunk, left_chunks)`, its chunk of
+    `chunk` rows and the `left_chunks` chunks before it; then (where
     `then`, a field's name and a module of `enc_dim` rows, is given) through
     that module, then projected to `out_dim`."""
     fields = dict(
-        layers = [conformer_layer(c, biased, norm, causal) for _ in range(c.enc_layers)],
+        layers = [conformer_layer(c, biased, norm, causal, context) for _ in range(c.enc_layers)],
         proj = linear(c.enc_dim, out_dim, bias = True, group = "dense"),
     )
     if then != None:
@@ -253,10 +253,14 @@ def read_zero_bias(b, bias):
     want = encoding(bias.dtype)
     b.push(tensor(bias.name, fill(0.0, bias.shape, raw(want.raw)), want, shape = bias.shape))
 
+# How a checkpoint names a conformer layer's attention: its q, k, v and out
+# projections, the projection of the relative positions and the two biases.
+ATTN_HF = ["q_proj", "k_proj", "v_proj", "o_proj", "relative_k_proj", "bias_u", "bias_v"]
+ATTN_NEMO = ["linear_q", "linear_k", "linear_v", "linear_out", "linear_pos", "pos_bias_u", "pos_bias_v"]
+
 def read_conformer_layer(b, layer, p, attn, conv_norm, biased = False):
-    """One conformer layer under `p(leaf)`: attention projections named
-    `attn` (`{}` the q, k, v, out letter or word) and its convolution's norm
-    under `conv_norm`."""
+    """One conformer layer under `p(leaf)`: its attention named as `attn`
+    (`ATTN_HF`, `ATTN_NEMO`) and its convolution's norm under `conv_norm`."""
     proj = (lambda w, stem: read_biased(b, w, stem)) if biased else (lambda w, stem: b.read(w, stem + ".weight"))
     read_biased(b, layer.ff1.norm, p("norm_feed_forward1"))
     proj(layer.ff1.linear1, p("feed_forward1.linear1"))
@@ -264,6 +268,9 @@ def read_conformer_layer(b, layer, p, attn, conv_norm, biased = False):
     read_biased(b, layer.norm_attn, p("norm_self_att"))
     for w, name in [(layer.q, attn[0]), (layer.k, attn[1]), (layer.v, attn[2]), (layer.out, attn[3])]:
         proj(w, p("self_attn." + name))
+    b.read(layer.rel_k, p("self_attn." + attn[4] + ".weight"))
+    b.read(layer.bias_u, p("self_attn." + attn[5]))
+    b.read(layer.bias_v, p("self_attn." + attn[6]))
     read_biased(b, layer.conv.norm, p("norm_conv"))
     read_pointwise(b, layer.conv.pw1, p("conv.pointwise_conv1"), biased = biased)
     read_conv(b, layer.conv.dw, p("conv.depthwise_conv"), biased = biased)

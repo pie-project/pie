@@ -1,21 +1,22 @@
 //! The FastConformer families' closures (Parakeet, Nemotron ASR, Cohere
-//! Transcribe): every older deployment of each package is served by the
-//! program of its size, gated weight by weight, imported to its one dtype
-//! and as stored, over a checkpoint of its size (Parakeet's in both the
-//! layouts it reads); and a program that differs is caught.
+//! Transcribe): every older deployment of each package differs from the
+//! program of its size by the relative-position attention its release states
+//! and the package lacks, and the program serves a checkpoint of its size
+//! (Parakeet's in both the layouts it reads) at that deployment's precisions;
+//! and a program or a checkpoint that differs is caught.
 
+use crate::equivalence::Scratch;
 use crate::equivalence::audio::{
-    Divergence, Fixture, edit_tensor, edited_against_itself, edited_lanes, gate_family,
-    gate_family_diverging,
+    Divergence, Fixture, edit_tensor, edited_against_itself, gate_family_diverging, serves_alone,
 };
 use crate::equivalence::conformer::{
     Conformer, Layout, conformer_checkpoint, conformer_checkpoint_with,
 };
-use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target};
 
 const PARAKEET: Conformer = Conformer {
     vocab: 8193,
     enc_dim: 1024,
+    heads: 8,
     enc_ffn: 4096,
     enc_layers: 24,
     conv_ch: 256,
@@ -31,6 +32,7 @@ const PARAKEET: Conformer = Conformer {
 const PARAKEET_MINI: Conformer = Conformer {
     vocab: 4096,
     enc_dim: 256,
+    heads: 4,
     enc_ffn: 512,
     enc_layers: 2,
     conv_ch: 64,
@@ -60,6 +62,7 @@ const NEMOTRON_MINI: Conformer = Conformer {
 const COHERE: Conformer = Conformer {
     vocab: 16384,
     enc_dim: 1280,
+    heads: 8,
     enc_ffn: 5120,
     enc_layers: 48,
     conv_ch: 256,
@@ -75,6 +78,7 @@ const COHERE: Conformer = Conformer {
 const COHERE_MINI: Conformer = Conformer {
     vocab: 4096,
     enc_dim: 256,
+    heads: 4,
     enc_ffn: 512,
     enc_layers: 2,
     conv_ch: 64,
@@ -88,6 +92,29 @@ const COHERE_MINI: Conformer = Conformer {
     prompt_ffn: 0,
 };
 
+/// Why no conformer program is its older package's: the package's attention
+/// reads no positions, where each release states a relative-position one
+/// (`bias_u`, `bias_v` and a projection of the sinusoids, read by neither).
+/// What the two differ by is those weights alone: with them zero the rows
+/// are the older deployment's, and with them drawn transformers' (backend-cpu's
+/// `conformer_encoders_answer_transformers`).
+const POSITIONS: &str = "the older package lacks the release's relative-position attention";
+
+/// Each of `moved`'s older deployments differing from its program by its
+/// attention, the program served alone over its checkpoint; how many.
+fn diverges_by_positions(package: &str, moved: &[(&str, &str, Fixture)]) -> usize {
+    let diverging: Vec<Divergence> = (moved.iter())
+        .map(|(model, _, _)| Divergence {
+            model,
+            why: POSITIONS,
+            shows: "rel_k",
+        })
+        .collect();
+    let (weighed, targeted, stored, diverged) = gate_family_diverging(package, moved, &diverging);
+    assert_eq!((weighed, targeted, stored), (0, 0, 0));
+    diverged
+}
+
 #[test]
 fn every_older_parakeet_deployment_is_served_by_its_size_s_program() {
     let moved: [(&str, &str, Fixture); 2] = [
@@ -98,7 +125,7 @@ fn every_older_parakeet_deployment_is_served_by_its_size_s_program() {
             conformer_checkpoint(dir, &PARAKEET_MINI, Layout::ParakeetHf)
         }),
     ];
-    assert_eq!(gate_family("parakeet", &moved), (3, 3, 2));
+    assert_eq!(diverges_by_positions("parakeet", &moved), 3);
     // mlx-community's repack, read in its own layout.
     let moved: [(&str, &str, Fixture); 2] = [
         ("parakeet-tdt-0.6b-v3", "parakeet_tdt_0p6b_v3.poem", |dir| {
@@ -108,7 +135,7 @@ fn every_older_parakeet_deployment_is_served_by_its_size_s_program() {
             conformer_checkpoint(dir, &PARAKEET_MINI, Layout::ParakeetMlx)
         }),
     ];
-    assert_eq!(gate_family("parakeet", &moved), (3, 3, 2));
+    assert_eq!(diverges_by_positions("parakeet", &moved), 3);
 }
 
 #[test]
@@ -121,26 +148,8 @@ fn every_older_nemotron_asr_deployment_is_served_by_its_size_s_program() {
             conformer_checkpoint(dir, &NEMOTRON_MINI, Layout::Nemotron)
         }),
     ];
-    // The older package reads no language prompt; the release projects each
-    // encoder row through `prompt_projector` (Transformers'
-    // `Nemotron3_5AsrPromptProjector`), and the program does.
-    let why = "the older package lacks the release's prompt projector";
-    let diverging = [
-        Divergence {
-            model: "nemotron35-asr-0.6b",
-            why,
-            shows: "prompt",
-        },
-        Divergence {
-            model: "nemotron35-asr-mini",
-            why,
-            shows: "prompt",
-        },
-    ];
-    assert_eq!(
-        gate_family_diverging("nemotron_asr", &moved, &diverging),
-        (0, 0, 0, 3)
-    );
+    // It lacks the release's language prompt (`prompt_projector`) besides.
+    assert_eq!(diverges_by_positions("nemotron_asr", &moved), 3);
 }
 
 #[test]
@@ -157,11 +166,13 @@ fn every_older_cohere_transcribe_deployment_is_served_by_its_size_s_program() {
             |dir| conformer_checkpoint(dir, &COHERE_MINI, Layout::Cohere),
         ),
     ];
-    assert_eq!(gate_family("cohere_transcribe", &moved), (3, 3, 2));
+    assert_eq!(diverges_by_positions("cohere_transcribe", &moved), 3);
 }
 
 #[test]
 fn a_size_with_a_wrong_width_is_caught_naming_the_leaf() {
+    // Each program diverges from its older package, so an edit of it is
+    // caught against the program itself.
     for (deployment, entry, from, to) in [
         (
             "parakeet-mini-bf16-kv-bf16",
@@ -175,84 +186,86 @@ fn a_size_with_a_wrong_width_is_caught_naming_the_leaf() {
             "dec_ffn = 512",
             "dec_ffn = 256",
         ),
-    ] {
-        let why = edited_lanes(deployment, entry, from, to).unwrap_err();
-        assert!(
-            why.contains("differs") || why.contains("linear"),
-            "{entry}: {why}"
-        );
-    }
-    // Nemotron's program diverges from its older package (the prompt
-    // projector), so an edit of it is caught against the program itself.
-    for (from, to) in [
-        ("dec_dim = 256", "dec_dim = 128"),
-        ("prompt_ffn = 128", "prompt_ffn = 64"),
-    ] {
-        let why = edited_against_itself(
+        (
             "nemotron35-asr-mini-bf16-kv-bf16",
             "nemotron35_asr_mini.poem",
-            from,
-            to,
-        )
-        .unwrap_err();
+            "dec_dim = 256",
+            "dec_dim = 128",
+        ),
+        (
+            "nemotron35-asr-mini-bf16-kv-bf16",
+            "nemotron35_asr_mini.poem",
+            "prompt_ffn = 128",
+            "prompt_ffn = 64",
+        ),
+        (
+            "nemotron35-asr-mini-bf16-kv-bf16",
+            "nemotron35_asr_mini.poem",
+            "left_chunks = 14",
+            "left_chunks = 15",
+        ),
+    ] {
+        edited_against_itself(deployment, entry, from, from)
+            .unwrap_or_else(|e| panic!("{entry} is not itself: {e}"));
+        let why = edited_against_itself(deployment, entry, from, to).unwrap_err();
         assert!(
-            why.contains("differs") || why.contains("linear"),
-            "{from}: {why}"
+            why.contains("differ") || why.contains("linear"),
+            "{entry}, {to}: {why}"
         );
     }
 }
 
 #[test]
 fn a_checkpoint_of_another_width_is_caught_naming_the_tensor() {
-    let dir = Scratch::new("parakeet-wrong");
-    let name = "encoder.layers.1.feed_forward2.linear1.weight";
-    let src = conformer_checkpoint_with(dir.path(), &PARAKEET_MINI, Layout::ParakeetHf, |t| {
-        edit_tensor(t, name, |t| t.1 = vec![256, 256]);
-    });
-    let why = gate(
-        "parakeet-mini-bf16-kv-bf16",
-        "parakeet_mini.poem",
-        Some(&src),
-        None,
-    )
-    .unwrap_err();
-    assert!(why.contains(name), "{why}");
+    for name in [
+        "encoder.layers.1.feed_forward2.linear1.weight",
+        "encoder.layers.1.self_attn.relative_k_proj.weight",
+    ] {
+        let dir = Scratch::new("parakeet-wrong");
+        let src = conformer_checkpoint_with(dir.path(), &PARAKEET_MINI, Layout::ParakeetHf, |t| {
+            edit_tensor(t, name, |t| t.1 = vec![256, 128]);
+        });
+        let why = serves_alone(
+            "parakeet-mini-bf16-kv-bf16",
+            "parakeet_mini.poem",
+            &src,
+            false,
+        )
+        .unwrap_err();
+        assert!(why.contains(name), "{why}");
+    }
 }
 
 #[test]
-fn a_bf16_release_served_as_a_quantized_deployment_is_caught() {
+fn a_bf16_release_imports_to_a_quantized_target() {
     let dir = Scratch::new("parakeet-stored-u8");
     let src = conformer_checkpoint(dir.path(), &PARAKEET, Layout::ParakeetHf);
-    let why = gate_as_stored(
+    serves_alone(
         "parakeet-tdt-0.6b-v3-u8g64-kv-bf16",
         "parakeet_tdt_0p6b_v3.poem",
         &src,
-        None,
-    )
-    .unwrap_err();
-    assert!(why.contains("parakeet_tdt_0p6b_v3.poem"), "{why}");
-    // Imported to it as a target, it serves as the deployment does.
-    gate_by_target(
-        "parakeet-tdt-0.6b-v3-u8g64-kv-bf16",
-        "parakeet_tdt_0p6b_v3.poem",
-        Some(&src),
-        None,
+        true,
     )
     .unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
 fn a_checkpoint_missing_a_weight_is_refused() {
-    let dir = Scratch::new("cohere-missing");
-    let src = conformer_checkpoint_with(dir.path(), &COHERE_MINI, Layout::Cohere, |t| {
-        t.retain(|t| t.0 != "encoder.layers.0.conv.batch_norm.running_var");
-    });
-    let why = gate(
-        "cohere-transcribe-mini-bf16-kv-bf16",
-        "cohere_transcribe_mini.poem",
-        Some(&src),
-        None,
-    )
-    .unwrap_err();
-    assert!(why.contains("running_var"), "{why}");
+    for name in [
+        "encoder.layers.0.conv.batch_norm.running_var",
+        "encoder.layers.0.self_attn.pos_bias_u",
+    ] {
+        let dir = Scratch::new("cohere-missing");
+        let src = conformer_checkpoint_with(dir.path(), &COHERE_MINI, Layout::Cohere, |t| {
+            t.retain(|t| t.0 != name);
+        });
+        let why = serves_alone(
+            "cohere-transcribe-mini-bf16-kv-bf16",
+            "cohere_transcribe_mini.poem",
+            &src,
+            false,
+        )
+        .unwrap_err();
+        assert!(why.contains(name), "{why}");
+    }
 }

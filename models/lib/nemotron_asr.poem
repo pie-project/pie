@@ -2,8 +2,9 @@
 #
 # Nemotron-3.5 ASR Streaming (`nvidia/nemotron-3.5-asr-streaming-0.6b`) as a
 # program: `nemotron_asr(c)` is the model a size's entry binds. A streaming
-# FastConformer encoder (8x depthwise-separable 2D subsampling, a causal k=9
-# depthwise convolution with a LayerNorm), a 2-layer LSTM RNNT prediction
+# FastConformer encoder (8x depthwise-separable 2D subsampling,
+# relative-position attention by chunks of rows over a window of chunks
+# before, a causal k=9 depthwise convolution with a LayerNorm), a 2-layer LSTM RNNT prediction
 # network and an additive ReLU joint head. Between the conformer layers and
 # the encoder's projection, the language prompt: Transformers' prompt
 # projector over each row joined with the one-hot of the prompt
@@ -18,6 +19,7 @@
 
 load(
     "./conformer.poem",
+    "ATTN_HF",
     "conformer_encoder",
     "read_biased",
     "read_conformer_layer",
@@ -73,7 +75,7 @@ def read_hf(b, s, c):
     read_biased(b, s.conv.out, "encoder.subsampling.linear")
     for l, layer in enumerate(s.encoder.layers):
         p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
-        read_conformer_layer(b, layer, p, ["q_proj", "k_proj", "v_proj", "o_proj"], "conv.norm")
+        read_conformer_layer(b, layer, p, ATTN_HF, "conv.norm")
     read_prompt(b, s.encoder.prompt, c)
     read_biased(b, s.encoder.proj, "encoder_projector")
     b.read(s.decoder.embed, "decoder.embedding.weight")
@@ -91,7 +93,7 @@ def nemotron_asr(c):
     spelled = getattr(c, "tokenizer_vocab", None)
     s = struct(
         conv = subsampler(c, names = NAMES),
-        encoder = conformer_encoder(c, c.dec_dim, norm = "layer", causal = True, then = ("prompt", prompt_projector(c))),
+        encoder = conformer_encoder(c, c.dec_dim, norm = "layer", causal = True, context = (c.chunk, c.left_chunks), then = ("prompt", prompt_projector(c))),
         decoder = transducer_decoder(c, c.vocab),
         tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS) if spelled != None else None,
     )

@@ -11,6 +11,7 @@ use super::{Held, sparse_safetensors};
 pub struct Conformer {
     pub vocab: u64,
     pub enc_dim: u64,
+    pub heads: u64,
     pub enc_ffn: u64,
     pub enc_layers: u64,
     pub conv_ch: u64,
@@ -100,6 +101,10 @@ pub fn conformer_checkpoint_with(
         Layout::ParakeetHf | Layout::Nemotron => ["q_proj", "k_proj", "v_proj", "o_proj"],
         Layout::ParakeetMlx | Layout::Cohere => ["linear_q", "linear_k", "linear_v", "linear_out"],
     };
+    let (pos, biases) = match layout {
+        Layout::ParakeetHf | Layout::Nemotron => ("relative_k_proj", ["bias_u", "bias_v"]),
+        Layout::ParakeetMlx | Layout::Cohere => ("linear_pos", ["pos_bias_u", "pos_bias_v"]),
+    };
     for l in 0..c.enc_layers {
         let p = |leaf: &str| format!("encoder.layers.{l}.{leaf}");
         let proj = |put: &mut dyn FnMut(String, Vec<u64>), stem: String, o: u64, i: u64| {
@@ -124,6 +129,10 @@ pub fn conformer_checkpoint_with(
         }
         for a in attn {
             proj(&mut put, p(&format!("self_attn.{a}")), d, d);
+        }
+        put(p(&format!("self_attn.{pos}.weight")), vec![d, d]);
+        for bias in biases {
+            put(p(&format!("self_attn.{bias}")), vec![c.heads, d / c.heads]);
         }
         put(p("conv.pointwise_conv1.weight"), vec![2 * d, d, 1]);
         put(p("conv.depthwise_conv.weight"), vec![d, 1, 9]);

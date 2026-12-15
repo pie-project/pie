@@ -161,6 +161,18 @@ pub fn gate_family_diverging(
     (weighed, targeted, stored, diverged)
 }
 
+/// [`served_alone`], the deployment by its name.
+pub fn serves_alone(
+    deployment: &str,
+    entry: &str,
+    src: &ztensor::Source,
+    targeted: bool,
+) -> Result<(), String> {
+    let d = poem_compiler::catalog::deployment(deployment)
+        .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
+    served_alone(d, entry, src, targeted)
+}
+
 /// The program `entry` alone, at the deployment `d`'s knobs (or imported
 /// to its one dtype, `targeted`): it traces, imports the checkpoint `src`,
 /// and plans its load.

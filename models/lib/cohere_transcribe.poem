@@ -3,7 +3,7 @@
 # Cohere Transcribe (`CohereLabs/cohere-transcribe-03-2026`) as a program:
 # `cohere_transcribe(c)` is the model a size's entry binds. A FastConformer
 # audio encoder (8x depthwise-separable 2D subsampling, Macaron FFN,
-# multi-head self-attention, a GLU depthwise k=9 convolution with
+# relative-position self-attention, a GLU depthwise k=9 convolution with
 # BatchNorm, every projection biased) and a pre-LN Transformer seq2seq
 # decoder with cross-attention over the encoder's rows (the stream
 # `memory`). Three readings: `audio.conv` over a clip's log-mel,
@@ -17,6 +17,7 @@
 load("./attn.poem", "attend")
 load(
     "./conformer.poem",
+    "ATTN_NEMO",
     "conformer_encoder",
     "read_biased",
     "read_conformer_layer",
@@ -134,7 +135,7 @@ def read_hf(b, s):
     read_biased(b, s.conv.out, "encoder.pre_encode.out")
     for l, layer in enumerate(s.encoder.layers):
         p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
-        read_conformer_layer(b, layer, p, ["linear_q", "linear_k", "linear_v", "linear_out"], "conv.batch_norm", biased = True)
+        read_conformer_layer(b, layer, p, ATTN_NEMO, "conv.batch_norm", biased = True)
     read_biased(b, s.encoder.proj, "encoder_decoder_proj")
     d = s.decoder
     b.read(d.tok_embed, "transf_decoder._embedding.token_embedding.weight")

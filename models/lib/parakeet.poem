@@ -3,7 +3,7 @@
 # Parakeet TDT (`nvidia/parakeet-tdt-0.6b-v3`, `mlx-community/parakeet-tdt-0.6b-v3`)
 # as a program: `parakeet(c)` is the model a size's entry binds. A
 # FastConformer encoder (8x depthwise-separable 2D subsampling, Macaron FFN,
-# multi-head attention, a bidirectional k=9 GLU depthwise convolution with
+# relative-position attention, a bidirectional k=9 GLU depthwise convolution with
 # BatchNorm), a 2-layer LSTM TDT prediction network and an additive ReLU
 # joint head scoring the vocabulary and the duration classes. Three
 # readings: `audio.conv` over a clip's log-mel, `audio.encode` and `decode`.
@@ -14,6 +14,8 @@
 
 load(
     "./conformer.poem",
+    "ATTN_HF",
+    "ATTN_NEMO",
     "conformer_encoder",
     "read_biased",
     "read_conformer_layer",
@@ -40,7 +42,7 @@ def read_hf(b, s):
     read_biased(b, s.conv.out, "encoder.subsampling.linear")
     for l, layer in enumerate(s.encoder.layers):
         p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
-        read_conformer_layer(b, layer, p, ["q_proj", "k_proj", "v_proj", "o_proj"], "conv.norm")
+        read_conformer_layer(b, layer, p, ATTN_HF, "conv.norm")
     read_biased(b, s.encoder.proj, "encoder_projector")
     b.read(s.decoder.embed, "decoder.embedding.weight")
     for i, cell in enumerate(s.decoder.cells):
@@ -66,7 +68,7 @@ def read_mlx(b, s, c):
     read_biased(b, s.conv.out, "encoder.pre_encode.out")
     for l, layer in enumerate(s.encoder.layers):
         p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
-        read_conformer_layer(b, layer, p, ["linear_q", "linear_k", "linear_v", "linear_out"], "conv.batch_norm")
+        read_conformer_layer(b, layer, p, ATTN_NEMO, "conv.batch_norm")
     read_biased(b, s.encoder.proj, "joint.enc")
     b.read(s.decoder.embed, "decoder.prediction.embed.weight")
     for i, cell in enumerate(s.decoder.cells):
