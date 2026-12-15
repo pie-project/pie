@@ -128,6 +128,13 @@ fn sampling(req: &ChatRequest) -> step::Sampling {
 enum Guide {
     Matcher(Matcher),
     Trigger(Trigger),
+    /// A grammar that holds only once the thinking block the cue opened
+    /// closes (on `close`): a forced call is the answer after the
+    /// reasoning, not the reasoning itself.
+    Held {
+        close: u32,
+        then: Box<Guide>,
+    },
 }
 
 impl Guide {
@@ -136,24 +143,36 @@ impl Guide {
         match self {
             Self::Matcher(m) => m.mask(),
             Self::Trigger(t) => trigger::mask(t),
+            Self::Held { .. } => Vec::new(),
         }
     }
 
-    fn accept(&mut self, token: u32) -> Result<(), String> {
+    /// The guide after `token`: a held grammar holds from past the token
+    /// that closes the block on.
+    fn accept(self, token: u32) -> Result<Self, String> {
         match self {
-            Self::Matcher(m) => m
-                .accept_tokens(&[token])
-                .map_err(|e| format!("token {token} rejected: {e:?}")),
-            Self::Trigger(t) => trigger::accept(t, token),
+            Self::Held { close, then } => Ok(if token == close {
+                *then
+            } else {
+                Self::Held { close, then }
+            }),
+            Self::Matcher(m) => {
+                m.accept_tokens(&[token])
+                    .map_err(|e| format!("advance grammar: token {token} rejected: {e:?}"))?;
+                Ok(Self::Matcher(m))
+            }
+            Self::Trigger(mut t) => {
+                trigger::accept(&mut t, token).map_err(|e| format!("advance grammar: {e}"))?;
+                Ok(Self::Trigger(t))
+            }
         }
-        .map_err(|e| format!("advance grammar: {e}"))
     }
 
     /// The grammar ended the turn (a trigger's never does).
     fn is_terminated(&self) -> bool {
         match self {
             Self::Matcher(m) => m.is_terminated(),
-            Self::Trigger(_) => false,
+            Self::Trigger(_) | Self::Held { .. } => false,
         }
     }
 }
@@ -333,8 +352,17 @@ async fn generate(
     prompt.tokens.extend_from_slice(continued);
     let mut generated = continued.len();
     let stops = t.specials.stops();
-    let mut matcher = guide(&req, stops, t.variant.xml_tools)?;
     let thinking = prompt::thinks(&req);
+    let mut matcher = guide(&req, stops, t.variant.xml_tools)?;
+    // A forced call under a cue that opened a thinking block: the model
+    // reasons first, and the call is held to its grammar once the block
+    // closes (as vLLM holds a guided answer past the reasoning).
+    if req.forces_tool_call() && t.cue_opens(thinking) {
+        matcher = matcher.map(|then| Guide::Held {
+            close: t.specials.think_close,
+            then: Box::new(then),
+        });
+    }
     let callable = !req.callable_tools().is_empty();
     let mut demux = Demux::new(
         Text::model,
@@ -468,8 +496,8 @@ async fn generate(
             };
             for (id, lp) in batch {
                 sampled += 1;
-                if let Some(m) = matcher.as_mut() {
-                    m.accept(id)?;
+                if let Some(m) = matcher.take() {
+                    matcher = Some(m.accept(id)?);
                 }
                 // One token's turn: named, counted, ended on a stop, classified.
                 relay.borrow_mut().note(id);

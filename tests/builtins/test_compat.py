@@ -238,6 +238,29 @@ def test_forced_tool_call(http: Http):
     assert "<tool_call>" not in (choice["message"]["content"] or ""), choice
 
 
+def test_forced_tool_call_while_thinking(http: Http):
+    # The model reasons first; the call is held to its grammar once the
+    # thinking block closes, and comes back parsed, not as reasoning.
+    status, _, text = chat(
+        http,
+        messages=[{"role": "user", "content": "What is the weather in Paris right now?"}],
+        tools=[WEATHER_TOOL],
+        tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        max_tokens=2048,
+        chat_template_kwargs={"enable_thinking": True},
+    )
+    assert status == 200, text
+    choice = json.loads(text)["choices"][0]
+    message = choice["message"]
+    assert message.get("reasoning_content"), choice
+    assert "<tool_call>" not in message["reasoning_content"], choice
+    assert choice["finish_reason"] == "tool_calls", choice
+    calls = message["tool_calls"]
+    assert calls and calls[0]["function"]["name"] == "get_weather", choice
+    assert "city" in json.loads(calls[0]["function"]["arguments"]), calls
+    assert "<tool_call>" not in (message["content"] or ""), choice
+
+
 def test_named_tool_call_streaming(http: Http):
     status, _, resp = chat(
         http,
@@ -1241,6 +1264,7 @@ TESTS = [
     test_reasoning_content,
     test_stop_sequence,
     test_forced_tool_call,
+    test_forced_tool_call_while_thinking,
     test_named_tool_call_streaming,
     test_tool_result_round_trip,
     test_json_schema,
