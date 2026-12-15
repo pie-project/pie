@@ -20,6 +20,8 @@ use poem::star::{Knobs, Program, Source, same_lanes};
 use poem_compiler::catalog::Deployment;
 use serde_json::Value;
 
+pub mod encoders;
+
 /// What the gate found alike: the lanes it compared, whether it read a
 /// checkpoint's contract, and the parts whose media it compared.
 #[derive(Debug)]

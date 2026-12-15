@@ -1,0 +1,129 @@
+//! Fixture checkpoints of the encoder and encoder-decoder families (BERT,
+//! ModernBERT, XLM-RoBERTa, the modern embedders, T5, BART, ESM-2, ESM-C):
+//! each tensor its release's name and extent, its values zero, written as
+//! [`super::sparse_safetensors`] writes them.
+
+use std::path::Path;
+
+use super::{Held, sparse_safetensors};
+
+/// The dtype a fixture stores its tensors at: `"F32"` as most encoder
+/// releases ship, or `"BF16"`.
+pub type Stored = &'static str;
+
+/// The tensors of a fixture, collected in order: each its name, shape and
+/// dtype.
+struct Tensors(Vec<Held>, Stored);
+
+impl Tensors {
+    fn new(dtype: Stored) -> Tensors {
+        Tensors(Vec::new(), dtype)
+    }
+
+    fn put(&mut self, name: impl Into<String>, shape: &[u64]) {
+        self.0.push((name.into(), shape.to_vec(), self.1));
+    }
+
+    /// A linear's `.weight` `[out, in]` and, with `bias`, its `.bias`.
+    fn linear(&mut self, stem: &str, out: u64, inp: u64, bias: bool) {
+        self.put(format!("{stem}.weight"), &[out, inp]);
+        if bias {
+            self.put(format!("{stem}.bias"), &[out]);
+        }
+    }
+
+    /// A LayerNorm's `.weight` and, with `bias`, its `.bias`.
+    fn norm(&mut self, stem: &str, dim: u64, bias: bool) {
+        self.put(format!("{stem}.weight"), &[dim]);
+        if bias {
+            self.put(format!("{stem}.bias"), &[dim]);
+        }
+    }
+
+    fn written(self, dir: &Path, edit: impl FnOnce(&mut Vec<Held>)) -> ztensor::Source {
+        let mut tensors = self.0;
+        edit(&mut tensors);
+        sparse_safetensors(&dir.join("model.safetensors"), tensors)
+    }
+}
+
+/// A BERT or MPNet embedder's dimensions, as its spec and its entry state
+/// them.
+#[derive(Clone, Copy, Debug)]
+pub struct Bert {
+    pub vocab: u64,
+    pub hidden: u64,
+    pub layers: u64,
+    pub heads: u64,
+    pub inter: u64,
+    pub max_pos: u64,
+    /// MPNet's relative buckets, where it is one: its attention spelled
+    /// `attention.attn.{q,k,v,o}` and no token types.
+    pub rel_buckets: Option<u64>,
+}
+
+/// A Transformers BERT or MPNet checkpoint of dimensions `c`, stored at
+/// `dtype`, bare or, with `prefixed`, under its model's prefix (`bert.`,
+/// `mpnet.`), as a release spells it (its pooler beside, unread).
+pub fn bert_checkpoint(dir: &Path, c: &Bert, dtype: Stored, prefixed: bool) -> ztensor::Source {
+    bert_checkpoint_with(dir, c, dtype, prefixed, |_| {})
+}
+
+/// [`bert_checkpoint`], its tensors edited by `edit` before it is written.
+pub fn bert_checkpoint_with(
+    dir: &Path,
+    c: &Bert,
+    dtype: Stored,
+    prefixed: bool,
+    edit: impl FnOnce(&mut Vec<Held>),
+) -> ztensor::Source {
+    let mpnet = c.rel_buckets.is_some();
+    let p = match (prefixed, mpnet) {
+        (false, _) => "",
+        (true, false) => "bert.",
+        (true, true) => "mpnet.",
+    };
+    let h = c.hidden;
+    let mut t = Tensors::new(dtype);
+    t.put(
+        format!("{p}embeddings.word_embeddings.weight"),
+        &[c.vocab, h],
+    );
+    t.put(
+        format!("{p}embeddings.position_embeddings.weight"),
+        &[c.max_pos, h],
+    );
+    if !mpnet {
+        t.put(
+            format!("{p}embeddings.token_type_embeddings.weight"),
+            &[2, h],
+        );
+    }
+    t.norm(&format!("{p}embeddings.LayerNorm"), h, true);
+    if let Some(buckets) = c.rel_buckets {
+        t.put(
+            format!("{p}encoder.relative_attention_bias.weight"),
+            &[buckets, c.heads],
+        );
+    }
+    for l in 0..c.layers {
+        let n = |leaf: &str| format!("{p}encoder.layer.{l}.{leaf}");
+        if mpnet {
+            for x in ["q", "k", "v", "o"] {
+                t.linear(&n(&format!("attention.attn.{x}")), h, h, true);
+            }
+            t.norm(&n("attention.LayerNorm"), h, true);
+        } else {
+            for x in ["query", "key", "value"] {
+                t.linear(&n(&format!("attention.self.{x}")), h, h, true);
+            }
+            t.linear(&n("attention.output.dense"), h, h, true);
+            t.norm(&n("attention.output.LayerNorm"), h, true);
+        }
+        t.linear(&n("intermediate.dense"), c.inter, h, true);
+        t.linear(&n("output.dense"), h, c.inter, true);
+        t.norm(&n("output.LayerNorm"), h, true);
+    }
+    t.linear(&format!("{p}pooler.dense"), h, h, true);
+    t.written(dir, edit)
+}
