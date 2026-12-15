@@ -229,6 +229,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "inst"
+version = "0.1.0"
+dependencies = [
+ "grammar",
+ "inferlet",
+ "inferlet-wire",
+ "serde_json",
+ "tokenizer",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
