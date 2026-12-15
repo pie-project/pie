@@ -919,19 +919,6 @@ impl RsStore {
         self.available()
     }
 
-    /// What stands free past any device budget the shard states: the
-    /// pools' own free ids ([`Self::free`] is this under the budget).
-    pub fn unbudgeted_free(&self) -> RsUnits {
-        let wbuf = self.wpages.unbudgeted_available() as u32;
-        RsUnits {
-            wbuf,
-            ..RsUnits::of(
-                self.slots.unbudgeted_available() as u32,
-                self.pages.unbudgeted_available() as u32 + wbuf,
-            )
-        }
-    }
-
     /// What is asked for now and, of that, what checkpoints do not merely
     /// keep: as far as the highest number out, so that holding it cuts
     /// nothing off, and a waiter's on top.

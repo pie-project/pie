@@ -1114,20 +1114,6 @@ pub trait PoolPort: Send + Sync + 'static {
     fn held_back(&self) -> u32 {
         0
     }
-    /// Whether the device budget the shard states (a flexible memory
-    /// mode's `target_capacity_pages`) is what refuses `kv_pages` kv pages
-    /// and `rs` state units: the stores under the budget have less, the
-    /// pool past it has them. Room only the budget's rise gives, as
-    /// [`Self::held_back`]'s is. `false` where no budget is stated.
-    fn budget_holds_back(&self, _kv_pages: u32, _rs: RsUnits) -> bool {
-        false
-    }
-    /// The chunks the device budget the shard states leaves empty for
-    /// state to open: its chunks past every chunk opened now. `None` where
-    /// no budget is stated (the pool's own free chunks are the room).
-    fn budget_free_chunks(&self) -> Option<u32> {
-        None
-    }
     /// The device pool's count of room given back (a chunk opened for
     /// state, [`crate::store::slots::SlotPool::room_gives`]): moved since
     /// a read, room has come free since.
@@ -1226,10 +1212,6 @@ pub struct RegistryPool {
     /// A shared pool's segment walker: what waiters are short reaches its
     /// demand, so it commits segments ahead of them.
     shared: Option<crate::store::shared::SharedGrow>,
-    /// The engine's device budget, where the shard states one (a flexible
-    /// memory mode): read from the kv store's pool at first use, or given
-    /// at boot ([`Self::with_vm_tracker`]).
-    vm: std::sync::OnceLock<Option<std::sync::Arc<crate::store::vm::VmTracker>>>,
 }
 
 /// How long a count of reclaimable idle pages stands: counting walks every
@@ -1329,36 +1311,7 @@ impl RegistryPool {
             vm_swap_pages: 0,
             reclaimable: parking_lot::Mutex::new(None),
             shared: None,
-            vm: std::sync::OnceLock::new(),
         }
-    }
-
-    /// The engine's device budget (`None`: no budget is stated).
-    pub fn with_vm_tracker(
-        self,
-        tracker: Option<std::sync::Arc<crate::store::vm::VmTracker>>,
-    ) -> Self {
-        let _ = self.vm.set(tracker);
-        self
-    }
-
-    /// The tracker of the budget the shard states, where one is attached
-    /// to the kv store's pool.
-    fn vm_tracker(&self) -> Option<&std::sync::Arc<crate::store::vm::VmTracker>> {
-        self.vm
-            .get_or_init(|| {
-                let stores = crate::store::registry::try_get(self.model, self.engine)?;
-                crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-tracker", |kv| {
-                    kv.page_pool().vm_tracker().cloned()
-                })
-            })
-            .as_ref()
-    }
-
-    /// The budget's stated kv pages: 0 where none is stated.
-    fn budget_pages(&self) -> u32 {
-        self.vm_tracker()
-            .map_or(0, |tracker| tracker.target_capacity_pages())
     }
 
     pub fn with_vm_swap_pages(mut self, vm_swap_pages: u32) -> Self {
@@ -1872,12 +1825,9 @@ impl PoolPort for RegistryPool {
     }
 
     fn room_changes(&self) -> u64 {
-        // The budget the shard states bounds what the stores hand out as
-        // the pool's own counts do: moved, every read of the room moved.
-        let budget = u64::from(self.budget_pages()).rotate_left(40);
         let shared = crate::store::registry::try_get(self.model, self.engine)
             .and_then(|stores| stores.shared);
-        budget.wrapping_add(match shared {
+        match shared {
             Some(shared) => {
                 let shared = shared.lock().unwrap();
                 shared
@@ -1888,34 +1838,7 @@ impl PoolPort for RegistryPool {
             None => self
                 .room_gives()
                 .wrapping_add(u64::from(self.device_stats().0) << 32),
-        })
-    }
-
-    fn budget_free_chunks(&self) -> Option<u32> {
-        let target = self.budget_pages();
-        if target == 0 {
-            return None;
         }
-        let shared = crate::store::registry::try_get(self.model, self.engine)?.shared?;
-        let free = shared.lock().unwrap().vm_combined_free_chunks(target);
-        Some(free)
-    }
-
-    fn budget_holds_back(&self, kv_pages: u32, rs: RsUnits) -> bool {
-        if kv_pages == 0 && rs.is_zero() {
-            return false;
-        }
-        if self.budget_pages() == 0 {
-            return false;
-        }
-        let kv = kv_pages > 0
-            && self.with_kv_tagged("planner-budget", |kv| {
-                let pool = kv.page_pool();
-                (pool.available() as u64) < u64::from(kv_pages)
-                    && pool.unbudgeted_available() as u64 >= u64::from(kv_pages)
-            });
-        kv || (!rs.is_zero()
-            && self.with_rs(|store| !store.free().covers(rs) && store.unbudgeted_free().covers(rs)))
     }
 
     fn chunk_occupants(&self, pids: &[ProcessId]) -> ChunkMap {

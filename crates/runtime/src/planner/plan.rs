@@ -537,8 +537,7 @@ impl ResidencyPlanner {
         // the target's rise, an outside event, plans again
         // ([`Self::target_raised`]). No bug, and no stall.
         let held_back = self.port.held_back();
-        let budget = held_back == 0 && self.head_waits_on_budget();
-        if held_back > 0 || budget {
+        if held_back > 0 {
             self.with_inner(|inner| {
                 let Some((key, pid, kind)) = inner
                     .unmet_head()
@@ -550,23 +549,13 @@ impl ResidencyPlanner {
                     && inner.stall_dumped.is_none_or(|(at, _, _)| at != key)
                 {
                     inner.stall_dumped = Some((key, 0, crate::rt::Instant::now()));
-                    if budget {
-                        tracing::info!(
-                            ?key,
-                            %pid,
-                            kind,
-                            "planner: the queue's head waits on the device budget (room it holds \
-                             back past what the pool has free)"
-                        );
-                    } else {
-                        tracing::info!(
-                            ?key,
-                            %pid,
-                            kind,
-                            held_back,
-                            "planner: the queue's head waits on the governor's target (room it holds back)"
-                        );
-                    }
+                    tracing::info!(
+                        ?key,
+                        %pid,
+                        kind,
+                        held_back,
+                        "planner: the queue's head waits on the governor's target (room it holds back)"
+                    );
                 }
             });
             return;
@@ -860,35 +849,6 @@ impl ResidencyPlanner {
             tracing::debug!("target raised: a commit can come");
             self.poke();
         }
-    }
-
-    /// The device budget the shard states moved (a flexible memory mode's
-    /// pressure tick): what the stores hand out moved with it, which no
-    /// pool event tells. Waiters plan again on it, or a head short under
-    /// the old budget is never planned on the new one.
-    pub fn budget_moved(self: &Arc<Self>) {
-        if self.returns.waiters.load(Ordering::Acquire) != 0 {
-            tracing::debug!("budget moved: the stores' room moved with it");
-            self.poke();
-        }
-    }
-
-    /// Whether the queue's head is short of what the device budget alone
-    /// holds back ([`super::pool::PoolPort::budget_holds_back`]): the pool
-    /// has its kv pages and state, the stores under the budget do not.
-    /// Its wait is on the budget's rise ([`Self::budget_moved`]), an outside
-    /// event as the governor's target is, never a planner bug.
-    pub(super) fn head_waits_on_budget(&self) -> bool {
-        let Some((kv, rs)) = self.with_inner(|inner| {
-            let (_, waiter) = inner.unmet_head()?;
-            Some((
-                waiter.kv_need().saturating_sub(inner.accum.len() as u32),
-                waiter.rs_need(),
-            ))
-        }) else {
-            return false;
-        };
-        self.port.budget_holds_back(kv, rs)
     }
 
     /// The segment walk made no grow it promised: the plan this wakes goes
