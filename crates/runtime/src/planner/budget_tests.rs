@@ -321,6 +321,33 @@ async fn a_resting_holder_moves_out_and_the_waiting_allocation_is_served() {
     });
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancelled_allocation_leaves_its_process_resident() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let tracker = Arc::new(VmTracker::new(64));
+    let model = budgeted_model(&tracker, None);
+    let (_, planner, _holder, _fire) = firing_under_the_budget(&tracker, model);
+    let (older, _older_residency) = process(&planner);
+    let (pid, _residency) = process(&planner);
+    let waiting = ask(&planner, pid, one_record());
+    let key = planner.with_inner(|inner| inner.unmet_head().unwrap().0);
+    let error = PlannerError::Impossible { need: 2, total: 1 };
+    let ahead = ask(&planner, older, one_record());
+    assert_eq!(
+        planner.with_inner(|inner| inner.unmet_head().unwrap().1.pid),
+        older
+    );
+    assert!(!planner.end_process(pid, error, Some(key)));
+    drop(ahead);
+    drop(waiting);
+    assert!(!planner.end_process(pid, error, Some(key)));
+    tracker.on_capacity(stated(7));
+    assert!(matches!(
+        planner.acquire(pid, pid, one_record()).await,
+        Ok(Acquired::Granted(_))
+    ));
+}
+
 /// A budget of five chunks, four held by a process's kv while its fire is
 /// in flight: a head asking a record (two chunks) waits on that fire, not
 /// failed (something is in flight).
