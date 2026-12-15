@@ -185,8 +185,66 @@ impl Run<'_> {
                     Err(crate::kernels_cuda::Error::Unsupported { op: "attn.voxel" })
                 }
             }
-            Attn::RelPos { .. } => {
-                Err(crate::kernels_cuda::Error::Unsupported { op: "attn.rel_pos" })
+            Attn::RelPos {
+                q,
+                k,
+                v,
+                grid,
+                rel_k,
+                bias_u,
+                bias_v,
+                heads,
+                sm_scale,
+                base,
+                chunks,
+                o,
+            } => {
+                const OP: &str = "attn.rel_pos";
+                #[cfg(feature = "device")]
+                {
+                    let q_t = self.tensor(*q);
+                    let g_t = self.tensor(*grid);
+                    let (chunk, left) = chunks.map_or((0, 0), |c| (c.size, c.left));
+                    if q_t.rows > 0
+                        && g_t.rows > 0
+                        && self.try_attn_primitive(
+                            OP,
+                            vec![
+                                Some(*q),
+                                Some(*k),
+                                Some(*v),
+                                Some(*grid),
+                                Some(*rel_k),
+                                Some(*bias_u),
+                                Some(*bias_v),
+                            ],
+                            vec![Some(*o)],
+                            vec![
+                                poem_ir::BoundAttr::U32(*heads),
+                                poem_ir::BoundAttr::F32(*sm_scale),
+                                poem_ir::BoundAttr::F32(*base),
+                                poem_ir::BoundAttr::U32(chunk),
+                                poem_ir::BoundAttr::U32(left),
+                                poem_ir::BoundAttr::U32(q_t.rows),
+                                poem_ir::BoundAttr::U32(g_t.rows),
+                            ],
+                            crate::plugins::PrimitiveMeta {
+                                grid_bases: [self.grid_base(*grid, *q), 0],
+                                unwindowed: true,
+                                live_rows: q_t.rows,
+                                ..Default::default()
+                            },
+                        )?
+                    {
+                        return Ok(());
+                    }
+                }
+                // (only the CUDA pack's `cuda/attn/rel_pos.cu` runs it: ROCm ships none, and no
+                // other attention stands in for it)
+                let _ = (
+                    q, k, v, grid, rel_k, bias_u, bias_v, heads, sm_scale, base, chunks, o,
+                );
+                Err(crate::kernels_cuda::Error::Unsupported { op: OP })
             }
             Attn::Plan {
                 kv_indptr,
