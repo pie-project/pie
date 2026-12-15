@@ -104,6 +104,10 @@ pub struct ImportArgs {
     /// Explicitly preserve source files (default).
     #[arg(long, conflicts_with_all = ["delete_source", "consume_source"])]
     pub keep_source: bool,
+
+    /// Exit when standard input closes, so an import never outlives the program that started it.
+    #[arg(long)]
+    pub parent_stdin: bool,
 }
 
 #[derive(Args, Debug)]
@@ -390,7 +394,18 @@ fn resolve_platform_choice(
     }
 }
 
+fn exit_when_stdin_closes(who: &'static str) {
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        eprintln!("{who}: standard input closed; stopping");
+        std::process::exit(1);
+    });
+}
+
 fn execute(cli: Cli) -> Result<ExitCode> {
+    if matches!(&cli.command, Command::Import(args) if args.parent_stdin) {
+        exit_when_stdin_closes("import");
+    }
     apply_catalog_overlay(cli.models_dir.as_deref(), cli.config.as_deref())?;
 
     let answer = match cli.command {
