@@ -1483,10 +1483,10 @@ impl Program {
             }
         }
         for (part, missing) in partial {
-            let field = &self.declared.parts[part].field;
+            let fields = &self.declared.parts[part].fields;
             if !live
                 .iter()
-                .any(|p| p != part && self.declared.parts[p].field == *field)
+                .any(|p| p != part && self.declared.parts[p].fields == *fields)
             {
                 anyhow::bail!(
                     "`{}`: the checkpoint holds some of the part `{part}`'s weights and misses \
@@ -1498,10 +1498,14 @@ impl Program {
         Ok(live)
     }
 
-    /// The field of the state the part `part` is, where the model declares it.
+    /// The fields of the state the part `part` is (each a path, dotted),
+    /// none where the model declares no such part.
     #[must_use]
-    pub fn field_of(&self, part: &str) -> Option<&str> {
-        self.declared.parts.get(part).map(|p| p.field.as_str())
+    pub fn fields_of(&self, part: &str) -> &[String] {
+        self.declared
+            .parts
+            .get(part)
+            .map_or(&[], |p| p.fields.as_slice())
     }
 
     /// What an artifact's planes state the model's weights are stored at,

@@ -151,9 +151,11 @@ impl Deployment {
         let entry = program.entry().to_string();
         let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
         let held = |part: &str| {
-            program
-                .field_of(part)
-                .is_some_and(|field| formats.keys().any(|o| o.starts_with(&format!("{field}."))))
+            program.fields_of(part).iter().any(|field| {
+                formats
+                    .keys()
+                    .any(|o| o == field || o.starts_with(&format!("{field}.")))
+            })
         };
         let weightless = program.weightless().clone();
         let drafters: Vec<String> = program.exclusive().iter().flatten().cloned().collect();
