@@ -127,6 +127,7 @@ mod the_ltx_2_rows_bake;
 mod the_ltx_2_vae_bakes;
 mod the_mimo2_family_serves_every_older_deployment;
 mod the_minicpm5_family_serves_every_older_deployment;
+mod the_minimax_h3_family_serves_every_older_deployment;
 mod the_minimax_h3_import_reads_the_fl2va_index;
 mod the_minimax_h3_rows_bake;
 mod the_minimax_m2_family_serves_every_older_deployment;

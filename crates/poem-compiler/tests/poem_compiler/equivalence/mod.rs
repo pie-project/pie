@@ -50,6 +50,7 @@ pub mod lfm2_moe;
 pub mod lfm3;
 pub mod mimo2;
 pub mod minicpm5;
+pub mod minimax_h3;
 pub mod minimax_m2;
 pub mod minimax_m3;
 pub mod muse;
