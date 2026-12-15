@@ -5,7 +5,7 @@
 //! kept.
 
 use inferlet::pieces::Pieces;
-use inferlet_wire::{ChatRequest, Message, Role, Thinking};
+use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
 use serde_json::{Map, Value};
 
 pub const THINK_OPEN: &str = "<think>";
@@ -24,13 +24,24 @@ const NO_THOUGHT: &str = "<think></think>";
 const TOOLS_HEAD: &str = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
 const TOOLS_TAIL: &str = "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
 
+/// The switch a release's template has to ask for less reasoning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffortSwitch {
+    /// `low_effort` (Super).
+    Low,
+    /// `medium_effort` (Ultra).
+    Medium,
+}
+
 /// Where the releases differ, as a model's `driver_args` state it:
-/// `{ tight_reasoning }`.
+/// `{ tight_reasoning, effort_switch }`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Variant {
     /// A past turn's reasoning closes on its last word and the answer follows
     /// at once (Ultra); else `</think>` has a line of its own (Super, Nano).
     pub tight_reasoning: bool,
+    /// `None` for a release with no switch (Nano), which ignores an effort.
+    pub effort_switch: Option<EffortSwitch>,
 }
 
 impl Variant {
@@ -55,10 +66,21 @@ impl Variant {
                         format!("`driver_args.tight_reasoning` is a boolean, not {value}")
                     })?;
                 }
+                "effort_switch" => {
+                    variant.effort_switch = Some(match value.as_str() {
+                        Some("low") => EffortSwitch::Low,
+                        Some("medium") => EffortSwitch::Medium,
+                        _ => {
+                            return Err(format!(
+                                "`driver_args.effort_switch` is \"low\" or \"medium\", not {value}"
+                            ));
+                        }
+                    });
+                }
                 other => {
                     return Err(format!(
-                        "the Nemotron driver reads `tight_reasoning` from `driver_args`, not \
-                         `{other}`"
+                        "the Nemotron driver reads `tight_reasoning` and `effort_switch` from \
+                         `driver_args`, not `{other}`"
                     ));
                 }
             }
@@ -69,6 +91,18 @@ impl Variant {
     /// The cue leaves a thinking block open.
     pub fn cue_opens(&self, req: &ChatRequest) -> bool {
         req.thinking != Thinking::Disabled
+    }
+
+    /// What the last user's message ends on: the switch, where the effort
+    /// asked for is the switch's or below. More, or none, is the default.
+    fn effort(&self, req: &ChatRequest) -> &'static str {
+        match (self.effort_switch, req.effort) {
+            (Some(EffortSwitch::Low), Some(Effort::Low)) => "\n\n{reasoning effort: low}",
+            (Some(EffortSwitch::Medium), Some(Effort::Low | Effort::Medium)) => {
+                "\n\n{reasoning effort: efficient}"
+            }
+            _ => "",
+        }
     }
 
     /// The conversation and the cue.
@@ -105,7 +139,11 @@ impl Variant {
                         "system\n"
                     };
                     p.control(TURN).control(role);
-                    p.data(&m.content).control(TURN_END).close();
+                    p.data(&m.content);
+                    if last_user == Some(at) {
+                        p.control(self.effort(req));
+                    }
+                    p.control(TURN_END).close();
                 }
                 Role::Tool => {
                     // Results in a row are one user turn.
@@ -405,7 +443,13 @@ mod tests {
     fn a_variant_is_read_from_driver_args_and_refused_by_name() {
         assert!(!Variant::of_args(&Value::Null).unwrap().tight_reasoning);
         let ultra = Variant::of_args(&json!({"tight_reasoning": true})).unwrap();
-        assert!(ultra.tight_reasoning);
+        assert!(ultra.tight_reasoning && ultra.effort_switch.is_none());
+        let switch = |of: &str| Variant::of_args(&json!({ "effort_switch": of }));
+        assert_eq!(
+            switch("low").unwrap().effort_switch,
+            Some(EffortSwitch::Low)
+        );
+        assert!(switch("high").unwrap_err().contains("effort_switch"));
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
         assert!(refused(json!({"tight_reasoning": 1})).contains("tight_reasoning"));
         assert!(refused(json!({"tight": true})).contains("`tight`"));

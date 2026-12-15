@@ -23,8 +23,9 @@ SIZE = struct(
     shared_inter = 10240,
     scaling = 5.0,
     eps = 1e-5,
-    # Its template closes a past turn's reasoning on the last word.
-    chat = {"tight_reasoning": True},
+    # Its template closes a past turn's reasoning on the last word, and has
+    # one switch for less of it, `medium_effort`.
+    chat = {"tight_reasoning": True, "effort_switch": "medium"},
 )
 
 MODEL = nemotron_h(SIZE)

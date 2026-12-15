@@ -5,9 +5,9 @@ driver is held to the release and not to what pie served before it.
 
 | release | repo | `driver_args` |
 |---|---|---|
-| `nemotron3_super` | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16` | `{}` |
-| `nemotron3_super_nvfp4` | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4` | `{}` |
-| `nemotron3_ultra` | `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16` | `{"tight_reasoning": true}` |
+| `nemotron3_super` | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16` | `{"effort_switch": "low"}` |
+| `nemotron3_super_nvfp4` | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4` | `{"effort_switch": "low"}` |
+| `nemotron3_ultra` | `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16` | `{"tight_reasoning": true, "effort_switch": "medium"}` |
 | `nemotron3_nano` | `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16` | `{}` |
 | `nemotron3_nano_nvfp4` | `nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4` | `{}` |
 | `nemotron3_nano_4b` | `nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16` | `{}` |
@@ -37,9 +37,11 @@ tests alone.
 
 ## What the driver picks
 
-- **A request's effort is not written.** Super reads a `low_effort` switch and
-  Ultra a `medium_effort` one, names no API has; an effort asks for thinking
-  and no more.
+- A request's effort sets the switch its release has: on Super, `low` sets
+  `low_effort`; on Ultra, `medium`, and `low` as the nearest, set
+  `medium_effort`. Any other, or none, is the template's default. **The Nanos
+  have no switch, and ignore an effort.** `releases.json` states each switch
+  under `efforts`, for the recorder.
 - A call's values are bare text: the driver reads each by its tool's schema,
   `True`, `False` and `None` among them, since the template writes past calls
   so; what the schema does not name is JSON where it parses, else a string.

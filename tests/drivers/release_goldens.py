@@ -5,7 +5,9 @@
 
 Reads, under DRIVER/tests/golden:
   releases.json          [{name, repo, revision, driver_args}], each a public
-                         repo at a pinned commit whose template is the release's
+                         repo at a pinned commit whose template is the release's,
+                         and, with `efforts`, the variables of its own that its
+                         template reads for an effort: {"low": {"low_effort": true}}
   render.scenario.json   [{name, time?, body}], each an OpenAI chat request,
                          and, with `releases`, the only releases it is for
 
@@ -87,7 +89,7 @@ def messages(body):
     return out
 
 
-def options(body):
+def options(release, body):
     """What the body says of thinking, under the names the releases' templates
     read, as the drivers read it: an effort asks for thinking, `none` for none."""
     effort = body.get("reasoning_effort")
@@ -99,6 +101,7 @@ def options(body):
         out["thinking_mode"] = "enabled" if thinks else "disabled"
     if effort not in (None, "none"):
         out["reasoning_effort"] = effort
+        out |= release.get("efforts", {}).get(effort, {})
     return out
 
 
@@ -121,7 +124,7 @@ def main():
                     messages=messages(body),
                     tools=body.get("tools"),
                     add_generation_prompt=True,
-                    **options(body),
+                    **options(release, body),
                 )
                 row["tokens"] = tokenizer.encode(row["text"], add_special_tokens=False).ids
             except jinja2.TemplateError as e:
