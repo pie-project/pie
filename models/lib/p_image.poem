@@ -666,4 +666,6 @@ def p_image(c):
         checkpoints = checkpoints,
         latent = latent_space(channels = c.latent_ch, spatial_compression = c.spatial_compression, temporal_compression = 1, first_frames = 1),
         driver = "latent",
+        # Its encoder reads the prompt verbatim, in no turn.
+        driver_args = {"prompt": "{}"},
     )

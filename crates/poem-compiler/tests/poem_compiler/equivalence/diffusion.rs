@@ -1196,6 +1196,155 @@ pub fn flux3_release(deployment: &str) -> Tensors {
     )
 }
 
+/// A FLUX.2 diffusers pipeline (`dit.`, a Qwen3 or Mistral text encoder under
+/// `te.model.`, its batch-normed AutoencoderKL under `vae.`) of the deployment
+/// `deployment`'s widths: the single blocks' attention and feed-forward
+/// outputs one tensor, as the text encoder's projections into the context
+/// are, its taps side by side.
+pub fn flux2_release(deployment: &str) -> Tensors {
+    let params = params_of(deployment);
+    let mut exact: Vec<(String, String)> = [
+        ("dit.reference_shift", ""),
+        ("dit.x_embed", "dit.x_embedder.weight"),
+        ("dit.context_embed", "dit.context_embedder.weight"),
+        (
+            "dit.mod_img",
+            "dit.double_stream_modulation_img.linear.weight",
+        ),
+        (
+            "dit.mod_txt",
+            "dit.double_stream_modulation_txt.linear.weight",
+        ),
+        (
+            "dit.mod_single",
+            "dit.single_stream_modulation.linear.weight",
+        ),
+        ("dit.norm_out", "dit.norm_out.linear.weight"),
+        ("dit.proj_out", "dit.proj_out.weight"),
+        ("vae.bn_mean", "vae.bn.running_mean"),
+        ("vae.bn_scale", "vae.bn.running_var"),
+        ("vae.bn_rscale", "vae.bn.running_var"),
+        ("vae.bn_zero", ""),
+    ]
+    .iter()
+    .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+    .collect();
+    exact.extend(QWEN3_TE.iter().map(|(a, b)| {
+        let bare = b.replacen("te.model.language_model.", "te.model.", 1);
+        ((*a).to_string(), bare)
+    }));
+    for (field, name) in [("t_embed", "timestep"), ("g_embed", "guidance")] {
+        for l in ["linear_1", "linear_2"] {
+            exact.push((
+                format!("dit.{field}.{l}"),
+                format!("dit.time_guidance_embed.{name}_embedder.{l}.weight"),
+            ));
+        }
+    }
+    for (side, names, ff) in [
+        (
+            "img",
+            ["to_q", "to_k", "to_v", "norm_q", "norm_k", "to_out.0"],
+            "ff",
+        ),
+        (
+            "txt",
+            [
+                "add_q_proj",
+                "add_k_proj",
+                "add_v_proj",
+                "norm_added_q",
+                "norm_added_k",
+                "to_add_out",
+            ],
+            "ff_context",
+        ),
+    ] {
+        let (a, b) = (
+            format!("dit.double.{{}}.{side}"),
+            "dit.transformer_blocks.{}",
+        );
+        for (leg, name) in ["q", "k", "v", "q_norm.w", "k_norm.w", "out"]
+            .iter()
+            .zip(names)
+        {
+            exact.push((format!("{a}.attn.{leg}"), format!("{b}.attn.{name}.weight")));
+        }
+        for l in ["linear_in", "linear_out"] {
+            exact.push((format!("{a}.ff.{l}"), format!("{b}.{ff}.{l}.weight")));
+        }
+    }
+    for (leg, name) in [
+        ("in_proj", "to_qkv_mlp_proj"),
+        ("q_norm.w", "norm_q"),
+        ("k_norm.w", "norm_k"),
+    ] {
+        exact.push((
+            format!("dit.single.{{}}.{leg}"),
+            format!("dit.single_transformer_blocks.{{}}.attn.{name}.weight"),
+        ));
+    }
+    let mut stems = vec![(
+        "vae.post_quant_conv".to_string(),
+        "vae.post_quant_conv".to_string(),
+    )];
+    // Its decoder and encoder are modules of their own.
+    stems.extend(vae_kl_nested().into_iter().map(|(a, b)| {
+        let a = [
+            ("vae.dec_in", "vae.decoder.conv_in"),
+            ("vae.dec_norm", "vae.decoder.norm_out"),
+            ("vae.dec_", "vae.decoder."),
+            ("vae.decoder.out", "vae.decoder.conv_out"),
+            ("vae.enc_in", "vae.encoder.conv_in"),
+            ("vae.enc_norm", "vae.encoder.norm_out"),
+            ("vae.enc_", "vae.encoder."),
+            ("vae.encoder.out", "vae.encoder.conv_out"),
+        ]
+        .iter()
+        .fold(a, |a, (from, to)| a.replacen(from, to, 1));
+        (a, b)
+    }));
+    let exact_b = borrowed(&exact);
+    let stems_b = borrowed(&stems);
+    let plain = by_names(&exact_b, &stems_b);
+    let taps = params.keys().filter(|p| p.starts_with("te.proj.")).count() as u64;
+    release(
+        &params,
+        kernels(
+            |p, path, at| {
+                if path.starts_with("te.proj.") {
+                    return vec![(
+                        "dit.context_embedder.weight".to_string(),
+                        vec![at[0], taps * at[1]],
+                    )];
+                }
+                let halves = path
+                    .strip_suffix(".out_attn")
+                    .or(path.strip_suffix(".out_mlp"));
+                if let Some(block) = halves {
+                    let wide = |half: &str| shape(p, &format!("{block}.{half}"))[1];
+                    let stored = block.replacen("dit.single.", "dit.single_transformer_blocks.", 1);
+                    return vec![(
+                        format!("{stored}.attn.to_out.weight"),
+                        vec![at[0], wide("out_attn") + wide("out_mlp")],
+                    )];
+                }
+                match path {
+                    "vae.quant_conv.w" => vec![(
+                        "vae.quant_conv.weight".to_string(),
+                        [&[2 * at[0]][..], &at[1..]].concat(),
+                    )],
+                    "vae.quant_conv.bias" => {
+                        vec![("vae.quant_conv.bias".to_string(), vec![2 * at[0]])]
+                    }
+                    _ => plain(p, path, at),
+                }
+            },
+            2,
+        ),
+    )
+}
+
 /// An SD3.5 diffusers pipeline (`dit.`, CLIP-L under `te.`, CLIP-G under
 /// `te2.`, T5 under `text_encoder_3.`, `vae.`) of the deployment
 /// `deployment`'s widths.

@@ -226,7 +226,6 @@ def text_encoder(c, banks, kv):
     s = struct(
         embed = embed(c.te_vocab, c.te_hidden, banks),
         layers = [te_layer(c, banks, kv) for _ in range(c.te_layers)],
-        norm = rmsnorm(c.te_hidden, eps = c.te_eps),
     )
 
     def forward(s, arm):
@@ -235,9 +234,10 @@ def text_encoder(c, banks, kv):
         y = s.embed(arm.tokens())
         for layer in s.layers:
             y = layer(y, arm, plan, positions)
-        h = s.norm(y)
-        output("hidden", h)
-        return h
+        # Before the encoder's final norm: the rows the denoiser was trained on
+        # (diffusers' `QwenImage21Pipeline` takes its norm out for the call).
+        output("hidden", y)
+        return y
 
     return module(s, forward)
 
@@ -441,7 +441,6 @@ def checkpoints(m):
             reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
             reads.read(w.mlp.up, n("mlp.up_proj.weight"))
             reads.read(w.mlp.down, n("mlp.down_proj.weight"))
-        reads.read(te.norm.w, prefix + "norm.weight")
 
     def read_dit(reads, d, p):
         reads.read(d.img_in, p + "img_in.weight")
