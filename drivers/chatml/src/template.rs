@@ -26,8 +26,9 @@ const EFFORT_XHIGH: &str = "Reasoning effort is set to xhigh. Please think caref
 const EFFORT_LOW: &str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
 
 /// Where the ChatML releases differ, as a deployment's `driver_args` state
-/// it: `{ preserve_thinking, xml_tools, reasoning_effort, think_cue, thinks }`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// it: `{ preserve_thinking, xml_tools, reasoning_effort, think_cue, thinks,
+/// default_system, default_tools_system }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// Every past assistant turn is replayed with its reasoning (Qwen 3.6's
     /// 27B and 35B-A3B, Qwen3.8), not only the current tool loop's.
@@ -47,6 +48,11 @@ pub struct Variant {
     /// Qwen3-Coder, whose templates never write them), none is cued, replayed
     /// or read, and one spelled in a message is its text.
     pub thinks: bool,
+    /// The system text of a request that has no system message, and of one
+    /// that also offers tools; `None` writes no text (Qwen 2.5 states both,
+    /// Qwen3-Coder the second).
+    pub default_system: Option<String>,
+    pub default_tools_system: Option<String>,
 }
 
 impl Default for Variant {
@@ -58,6 +64,8 @@ impl Default for Variant {
             reasoning_effort: false,
             think_cue: true,
             thinks: true,
+            default_system: None,
+            default_tools_system: None,
         }
     }
 }
@@ -67,6 +75,14 @@ fn flag(key: &str, value: &Value) -> Result<bool, String> {
     value
         .as_bool()
         .ok_or_else(|| format!("`driver_args.{key}` is a boolean, not {value}"))
+}
+
+/// `driver_args.{key}`, a string.
+fn text(key: &str, value: &Value) -> Result<String, String> {
+    value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("`driver_args.{key}` is a string, not {value}"))
 }
 
 impl Variant {
@@ -91,11 +107,15 @@ impl Variant {
                 "reasoning_effort" => variant.reasoning_effort = flag(key, value)?,
                 "think_cue" => variant.think_cue = flag(key, value)?,
                 "thinks" => variant.thinks = flag(key, value)?,
+                "default_system" => variant.default_system = Some(text(key, value)?),
+                "default_tools_system" => {
+                    variant.default_tools_system = Some(text(key, value)?);
+                }
                 other => {
                     return Err(format!(
                         "the ChatML driver reads `preserve_thinking`, `xml_tools`, \
-                         `reasoning_effort`, `think_cue` and `thinks` from `driver_args`, not \
-                         `{other}`"
+                         `reasoning_effort`, `think_cue`, `thinks`, `default_system` and \
+                         `default_tools_system` from `driver_args`, not `{other}`"
                     ));
                 }
             }
@@ -313,8 +333,14 @@ impl Template {
     /// thinking request's reasoning effort (`effort`, `None` for a request
     /// that does not think), as the variant combines them. XML tools go
     /// ahead of the system message, behind the instruction; Hermes tools
-    /// after it.
+    /// after it. A request without a system message has the variant's.
     pub fn open(&self, system: Option<&str>, tools: &[String], effort: Option<Effort>) -> Vec<u32> {
+        let default = if tools.is_empty() {
+            &self.variant.default_system
+        } else {
+            &self.variant.default_tools_system
+        };
+        let system = system.or(default.as_deref());
         if tools.is_empty() {
             return self.plain_system(system, effort);
         }
@@ -381,7 +407,7 @@ impl Template {
         } else {
             ("", msg.trim())
         };
-        let v = self.variant;
+        let v = &self.variant;
         let keep =
             blocks && (v.preserve_thinking || (current && (v.xml_tools || !reasoning.is_empty())));
         let mut body = if keep {
@@ -737,6 +763,44 @@ mod tests {
             args[key] = true.into();
             let why = stated(coder, args).err().unwrap();
             assert!(why.contains(key), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_request_without_a_system_message_has_the_variants() {
+        let tools = [r#"{"type":"function","function":{"name":"f"}}"#.to_string()];
+        let held = find(&[&QWEN25[..], &[THINK_OPEN, THINK_CLOSE]].concat()).unwrap();
+        let none = stated(held, serde_json::json!({"xml_tools": false})).unwrap();
+        let both = stated(
+            held,
+            serde_json::json!({"xml_tools": false, "default_system": "A.",
+                               "default_tools_system": "B."}),
+        )
+        .unwrap();
+        assert!(none.open(None, &[], None).is_empty());
+        assert_eq!(
+            spelled(&both.open(None, &[], None)),
+            "<|im_start|>system\nA.<|im_end|>\n"
+        );
+        assert!(spelled(&none.open(None, &tools, None)).starts_with("<|im_start|>system\n# Tools"));
+        assert!(
+            spelled(&both.open(None, &tools, None))
+                .starts_with("<|im_start|>system\nB.\n\n# Tools")
+        );
+        // A message of the request's own stands, an empty one too.
+        for own in ["Mine.", ""] {
+            for tools in [&[][..], &tools] {
+                assert_eq!(
+                    both.open(Some(own), tools, None),
+                    none.open(Some(own), tools, None)
+                );
+            }
+        }
+        for key in ["default_system", "default_tools_system"] {
+            let mut args = serde_json::json!({});
+            args[key] = true.into();
+            let why = stated(held, args).err().unwrap();
+            assert!(why.contains(key) && why.contains("a string"), "{why}");
         }
     }
 
