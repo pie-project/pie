@@ -596,4 +596,9 @@ def krea2(c):
         checkpoints = checkpoints,
         latent = latent_space(channels = c.latent_ch, spatial_compression = 8, temporal_compression = 1, first_frames = 1),
         driver = "latent",
+        # diffusers' `Krea2Pipeline`: the rows before the prompt are cut.
+        driver_args = {
+            "prompt": "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+            "drop": 34,
+        },
     )
