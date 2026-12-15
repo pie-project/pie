@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use lru::LruCache;
@@ -97,15 +97,24 @@ impl CompiledGrammar {
     }
 }
 
-// `Instant::now` panics on wasm32, so the deadline is never armed there.
-pub(crate) fn started_now() -> Option<Instant> {
+/// The CPU time this thread has used, which a compilation is limited by: a
+/// host whose CPUs are taken makes one slow, not costly. Wall time where
+/// the platform has no such clock, and none on wasm32, whose `Instant::now`
+/// panics: no deadline is armed there.
+pub(crate) fn thread_time() -> Option<Duration> {
     #[cfg(target_arch = "wasm32")]
     {
         None
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(unix)]
     {
-        Some(Instant::now())
+        let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+        Some(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+    }
+    #[cfg(not(any(unix, target_arch = "wasm32")))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        Some(START.get_or_init(std::time::Instant::now).elapsed())
     }
 }
 
@@ -115,7 +124,7 @@ impl CompiledGrammar {
             grammar,
             tokenizer_info,
             &GrammarLimits::default(),
-            started_now(),
+            thread_time(),
         )
         .expect("grammar exceeds default compilation limits")
     }
@@ -124,7 +133,7 @@ impl CompiledGrammar {
         grammar: &Grammar,
         tokenizer_info: &Arc<Tokenizer>,
         limits: &GrammarLimits,
-        started: Option<Instant>,
+        started: Option<Duration>,
     ) -> Result<Self> {
         let deadline = started.and_then(|started| started.checked_add(limits.max_compile_duration));
         check_deadline(deadline)?;
@@ -249,15 +258,8 @@ fn bitmask_cache_capacity(vocab_size: usize) -> NonZeroUsize {
     NonZeroUsize::new(entries).unwrap()
 }
 
-#[cfg_attr(
-    target_arch = "wasm32",
-    allow(
-        clippy::disallowed_methods,
-        reason = "the deadline is never armed on wasm32 (`started_now`), so the clock is never read there"
-    )
-)]
-fn check_deadline(deadline: Option<Instant>) -> Result<()> {
-    if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+fn check_deadline(deadline: Option<Duration>) -> Result<()> {
+    if deadline.is_some() && thread_time() > deadline {
         bail!("grammar compilation deadline exceeded");
     }
     Ok(())
@@ -501,7 +503,7 @@ fn precompute_token_masks(
     state_actions: &[StateAction],
     state_action_offsets: &[u32],
     runtime_rules: &[bool],
-    deadline: Option<Instant>,
+    deadline: Option<Duration>,
 ) -> Result<HashMap<(u32, u32), Arc<AdaptiveTokenMask>>> {
     let mut masks = HashMap::new();
     let vocab_size = tokenizer_info.vocab_size();
@@ -578,6 +580,20 @@ fn precompute_token_masks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_compilation_waiting_for_a_cpu_uses_none_of_its_time() {
+        let before = thread_time().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let waited = thread_time().unwrap();
+        assert!(waited - before < Duration::from_millis(100));
+        let mut sum = 0u64;
+        while thread_time().unwrap() < waited + Duration::from_millis(5) {
+            sum = std::hint::black_box(sum + 1);
+        }
+        assert!(sum > 0, "work counts");
+    }
 
     /// Every string of one to three of these, longest first, so no token is
     /// next to its prefixes but by the sort.
