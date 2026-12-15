@@ -282,33 +282,46 @@ fn gated(
             media,
         });
     };
-    // Each imported with the joins the compiler makes of its trace, as a load
-    // imports it: a reader taking one plane apart into a join's legs reads
-    // only under that join. Tiling and cuts lay the planes out otherwise, and
-    // the contract read is not theirs to change.
+    // Each imported as it stands. A side a plain import cannot read (a
+    // reader taking one plane apart into a join's legs reads only under that
+    // join) is imported again with the joins the compiler makes of its own
+    // trace, as a load imports it. Tiling and cuts lay the planes out
+    // otherwise, and the contract read is not theirs to change; nor are the
+    // joins where a side reads without them, so no gate a plain import
+    // passes or fails turns on them (and a join's materialized legs cost a
+    // full-size fixture its weight in memory).
     let joined = |lowering: poem::Lowering| poem::Lowering {
         joins: lowering.joins,
         ..Default::default()
     };
     let was = d
         .package
-        .import_lowered(
-            &d.model.id,
-            &d.deploy,
-            src,
-            platform,
-            &joined(d.lowering(platform)),
-        )
+        .import(&d.model.id, &d.deploy, src, platform)
+        .or_else(|_| {
+            d.package.import_lowered(
+                &d.model.id,
+                &d.deploy,
+                src,
+                platform,
+                &joined(d.lowering(platform)),
+            )
+        })
         .map_err(|e| format!("`{deployment}` does not import the checkpoint: {e}"))?;
-    let lowering = joined(poem_compiler::catalog::lowering_of(&new, d.deploy.tp));
     let is = program
-        .import_lowered(src, platform, &knobs, &lowering)
+        .import(src, platform, &knobs)
+        .or_else(|_| {
+            let lowering = joined(poem_compiler::catalog::lowering_of(&new, d.deploy.tp));
+            program.import_lowered(src, platform, &knobs, &lowering)
+        })
         .map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))?;
     if let Some(how) = contract_difference(&was, &is) {
         return Err(format!(
             "`{entry}` reads the checkpoint otherwise than `{deployment}`: {how}"
         ));
     }
+    // The older contract is done with; a full-size fixture's plan is
+    // as large again.
+    drop(was);
     // Its reads typed over the checkpoint, as a load's or an import's plan
     // types them: a plane read at extents its bytes do not hold (an unpack,
     // a scale) fails here.
