@@ -1908,6 +1908,41 @@ impl Run<'_> {
                 let rows = ids.rows;
                 self.put(y, rows, out)
             }
+            // a row's taps, each of the table's rows by its weight, summed
+            Gather::Embed {
+                ids,
+                weights: Some(weights),
+                table,
+                scales: None,
+                vocab,
+                concat: false,
+                y,
+            } => {
+                let (ids, w) = (self.ints(ids)?, self.floats(weights)?);
+                let table = self.floats(table)?;
+                if w.v.len() != ids.v.len() || table.rows < vocab as usize {
+                    return Err(format!(
+                        "{} weights over {} taps of a {}-row table of {vocab}",
+                        w.v.len(),
+                        ids.v.len(),
+                        table.rows
+                    ));
+                }
+                let mut out = vec![0.0f32; ids.rows * table.width];
+                for (row, taps) in out.chunks_mut(table.width.max(1)).enumerate() {
+                    for tap in row * ids.width..(row + 1) * ids.width {
+                        let id = usize::try_from(ids.v[tap])
+                            .ok()
+                            .filter(|&id| id < vocab as usize)
+                            .ok_or_else(|| format!("tap {} past the {vocab} rows", ids.v[tap]))?;
+                        for (o, v) in taps.iter_mut().zip(table.row(id)) {
+                            *o += w.v[tap] * v;
+                        }
+                    }
+                }
+                let rows = ids.rows;
+                self.put(y, rows, out)
+            }
             Gather::Rows { x, rows, y } => {
                 let (xs, picks) = (self.floats(x)?, self.ints(rows)?);
                 let mut out = Vec::with_capacity(picks.rows * xs.width);

@@ -21,5 +21,6 @@ mod experts_cut_by_their_experts_answer_what_one_rank_answers;
 mod flux_2_minis_denoise_answers_diffusers;
 mod inkling_2_mini_answers_transformers;
 mod sam2_hiera_answers_transformers;
+mod sam2_resizes_its_position_table_as_torch_does;
 mod schedule;
 mod wan_2_2_a14b_hands_each_step_to_diffusers_expert;

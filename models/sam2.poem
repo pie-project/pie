@@ -26,6 +26,7 @@ SPECS = [
         window = [8, 4, 16, 8],
         globals = [23, 33, 43],
         image_size = 1024,
+        pos_side = 7,
         fpn_dim = 256,
         dec_dim = 256,
         dec_heads = 8,
@@ -59,6 +60,7 @@ SPECS = [
         window = [8, 4, 14, 7],
         globals = [12, 16, 20],
         image_size = 1024,
+        pos_side = 14,
         fpn_dim = 256,
         dec_dim = 256,
         dec_heads = 8,
@@ -92,6 +94,7 @@ SPECS = [
         window = [8, 4, 14, 7],
         globals = [7, 10, 13],
         image_size = 1024,
+        pos_side = 7,
         fpn_dim = 256,
         dec_dim = 256,
         dec_heads = 8,
@@ -125,6 +128,7 @@ SPECS = [
         window = [8, 4, 14, 7],
         globals = [5, 7, 9],
         image_size = 1024,
+        pos_side = 7,
         fpn_dim = 256,
         dec_dim = 256,
         dec_heads = 8,
@@ -159,6 +163,7 @@ SPECS = [
         window = [8, 4, 6, 4],
         globals = [],
         image_size = 128,
+        pos_side = 7,
         fpn_dim = 128,
         dec_dim = 128,
         dec_heads = 4,
@@ -466,6 +471,58 @@ def hiera_block(in_dim, out_dim, heads, eps, plan, proj_dt, dense_dt):
 
     return module(s, forward)
 
+def cubic_tap(x):
+    """The weight torch's bicubic gives a sample `x` away (Keys' cubic, A =
+    -0.75)."""
+    d = x.abs()
+    near = ((d * 1.25 - 2.25) * d) * d + 1.0
+    far = ((d * -0.75 + 3.75) * d - 6.0) * d + 3.0
+    return d.le(1.0).select(near, far)
+
+def cells_of(x, grid, side):
+    """Each voxel row's `(row, column)` in its `side x side` frame, f32. The
+    indices are laid a clip at a time and spread by its grid; each is under
+    256, which bf16 holds whole."""
+    if side > 256:
+        fail("bf16 does not hold every index of a side of {}".format(side))
+    first, _ = ops.gather.split_cols(x, 1)
+    clip, clip_grid = ops.conv.pixel_unshuffle(first, grid, [1, side, side])
+    along = ops.elemwise.iota(clip, side).cast(dtype.bf16)
+    rows, rows_grid = ops.conv.pixel_shuffle(along, clip_grid, [1, side, 1])
+    rows, _ = ops.conv.upsample_nearest(rows, rows_grid, [1, 1, side], False)
+    cols, cols_grid = ops.conv.pixel_shuffle(along, clip_grid, [1, 1, side])
+    cols, _ = ops.conv.upsample_nearest(cols, cols_grid, [1, side, 1], False)
+    return (rows.cast(dtype.f32), cols.cast(dtype.f32))
+
+def position_embedding(background, windowed, x, grid, side, window, held):
+    """Hiera's position embedding of each row of a `side x side` frame: the
+    `background`, a `held x held` grid of rows, resized to the frame as
+    `F.interpolate(mode = "bicubic")` resizes it, plus `windowed`'s row at
+    the cell's place in its `window x window` window."""
+    row, col = cells_of(x, grid, side)
+
+    # The 16 nearest samples of the background, an index past its border the
+    # border's.
+    taps = ops.elemwise.iota(row, 16)
+    down = (taps * 0.25).floor()
+    across = taps - down * 4.0
+
+    def tapped(at, tap):
+        real = (at + 0.5) * (float(held) / float(side)) - 0.5
+        low = real.floor()
+        offset = tap - 1.0
+        return ((offset + low).max(0.0).min(float(held - 1)), cubic_tap(offset - (real - low)))
+
+    ih, wh = tapped(row, down)
+    iw, ww = tapped(col, across)
+    ids = (ih * float(held) + iw).cast(dtype.i32)
+    resized = ops.gather.embed_weighted(ids, wh * ww, background, held * held)
+
+    within = lambda at: at - ((at + 0.5) * (1.0 / window)).floor() * float(window)
+    cell = (within(row) * float(window) + within(col)).cast(dtype.i32)
+    tiled = ops.gather.embed(cell, windowed, window * window)
+    return resized.cast(dtype.f32) + tiled.cast(dtype.f32)
+
 def vision_backbone(c, proj_dt, dense_dt):
     shape_patch = conv([7, 7], [4, 4], [3, 3])
     shape1 = conv([1, 1], [1, 1], [0, 0])
@@ -479,10 +536,10 @@ def vision_backbone(c, proj_dt, dense_dt):
 
     s = struct(
         patch_embed = conv3d(3, c.dims[0], 49, dtype.bf16, bias = dtype.f32),
-        # the background resized to the stage-0 grid plus the window's
-        # embedding tiled over it, [C, side, side] flat (`read_hf`), a
-        # column a 1 is multiplied through: its rows place anywhere
-        pos_embed = linear(1, c.dims[0] * side * side, dense_dt),
+        # the release's two tables, a row a cell: the background, and the
+        # window's
+        pos_embed = weight([c.pos_side * c.pos_side, c.dims[0]], dense_dt),
+        pos_window = weight([c.window[0] * c.window[0], c.dims[0]], dense_dt),
         stages = stages,
         neck_convs = [conv3d(c.dims[3 - i], c.fpn_dim, 1, dtype.bf16, bias = dtype.f32) for i in range(4)],
         conv_s0 = conv3d(c.fpn_dim, c.dec_dim // 8, 1, dtype.bf16, bias = dtype.f32),
@@ -494,14 +551,8 @@ def vision_backbone(c, proj_dt, dense_dt):
         x = arm.input("pixels", dtype.bf16, "voxel", 3)
         x, grid = s.patch_embed(x, grid, shape_patch)
 
-        # The position embedding: the whole table as one row a clip (its
-        # pixels unshuffled to one row), shuffled back onto its grid.
-        one, _ = ops.gather.split_cols(x, 1)
-        clip, clip_grid = ops.conv.pixel_unshuffle(one, grid, [1, side, side])
-        first, _ = ops.gather.split_cols(clip, 1)
-        table = s.pos_embed(fill_like(first, 1.0))
-        pos, _ = ops.conv.pixel_shuffle(table, clip_grid, [1, side, side])
-        x = residual_add(pos, x)
+        pos = position_embedding(s.pos_embed, s.pos_window, x, grid, side, c.window[0], c.pos_side)
+        x = (x.cast(dtype.f32) + pos).cast(x.dtype)
 
         feats, grids = [], []
         for stage in s.stages:
@@ -627,23 +678,10 @@ def model(c, deploy):
 
     return module(s, forward)
 
-def read_pos_embed(reads, table, stem, dim, side, window):
-    """Hiera's position embedding at a `side x side` stage-0 grid: its
-    background (`pos_embed`) resized bicubically to it, plus its window's
-    (`pos_embed_window`, `window x window`) tiled over it, `[C, side, side]`
-    flat. The tiling is a per-block bias: the grid read as `[C, side /
-    window, window, side / window, window]`, the window's `[C, 1, window, 1,
-    window]` addends each block one cell of every window."""
-    win = stem + "pos_embed_window"
-    n = side // window
-    f32 = raw(dtype.f32)
-    resized, tiled, summed = [table.name + "." + part for part in ["background", "window", "sum"]]
-    reads.push(tensor(resized, src(stem + "pos_embed").resize_bicubic([side, side]), f32, internal = True))
-    reads.push(tensor(tiled, src(win).transmute([dim, 1, window, 1, window], stored(win)), stored(win), internal = True))
-    reads.push(tensor(summed, out(resized).transmute([dim, n, window, n, window], f32).bias_by(out(tiled)), f32, internal = True))
-    flat = out(summed).transmute([dim * side * side, 1], f32)
-    want = encoding(table.dtype)
-    reads.push(tensor(table.name, flat if table.dtype == dtype.f32 else flat.cast(want), want, shape = table.shape))
+def read_cells(reads, table, name):
+    """The `[1, C, h, w]` position table `name`, a row a cell."""
+    cells, dim = table.shape
+    reads.read_expr(table, src(name).transmute([dim, cells], stored(name)).permute([dim, cells], [1, 0], stored(name)))
 
 # Checkpoints: Hugging Face Sam2VideoModel (`vision_encoder.*`,
 # `mask_decoder.*`, `prompt_encoder.*`, `memory_attention.*`,
@@ -699,7 +737,8 @@ def checkpoints(m):
     def read(reads, m):
         v = m.vision
         read_conv(reads, v.patch_embed, "vision_encoder.backbone.patch_embed.projection")
-        read_pos_embed(reads, v.pos_embed, "vision_encoder.backbone.", c.dims[0], c.image_size // 4, c.window[0])
+        read_cells(reads, v.pos_embed, "vision_encoder.backbone.pos_embed")
+        read_cells(reads, v.pos_window, "vision_encoder.backbone.pos_embed_window")
         flat_idx = 0
         for stage in v.stages:
             for blk in stage:

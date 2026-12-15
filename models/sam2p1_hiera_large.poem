@@ -10,6 +10,7 @@ SIZE = struct(
     window = [8, 4, 16, 8],
     globals = [23, 33, 43],
     image_size = 1024,
+    pos_side = 7,
     fpn_dim = 256,
     dec_dim = 256,
     dec_heads = 8,
