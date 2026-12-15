@@ -8,8 +8,9 @@
 # RMSNorm; read from Hugging Face or mlx_vlm safetensors. A deployment
 # quantizes the activations of the groups `proj` (the trunk's projections)
 # and `experts` (the routed banks) by its `act` knob, and imports its
-# weights to the dtype its `weights` knob states, the table, the head, the
-# router and the tower at the compute dtype.
+# weights to the dtype its `weights` knob states, the router and the tower
+# at the compute dtype, the table and the head there too unless the target is
+# the 4-bit codes.
 
 load("./attn.poem", "attend")
 load("./checkpoints.poem", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight")
@@ -355,12 +356,15 @@ def qwen3_vl(c, layers = None, experts = None):
         output("logits", ops.linear.lm_head(x, s.embed if s.head == None else s.head))
 
     # Imported to `target`, as the older package lays the family out: the
-    # trunk's projections and the experts at the target; the table, the
-    # head, the router and the tower at the compute dtype.
+    # trunk's projections and the experts at the target; the router and the
+    # tower at the compute dtype. The table and the head take the 4-bit
+    # codes, as mlx_lm stores (and reads) them: widened to bf16 they would be
+    # the largest read of a decode step. A block FP8 release keeps them bf16.
     def precisions(target):
-        held = {"table": compute(target), "tower": compute(target)}
+        table = target if target == dtype.u4g64 else compute(target)
+        held = {"table": table, "tower": compute(target)}
         if not c.tied:
-            held["head"] = compute(target)
+            held["head"] = table
         if c.routed:
             held["router"] = compute(target)
         return held
