@@ -148,7 +148,9 @@ pub enum ThinkCue {
     Open,
     /// `<think>` for a request that thinks, `</think>` for one that does not
     /// and on every past turn (DeepSeek-V3.1 and later). `default` is for a
-    /// request that says neither.
+    /// request that says neither. V3.2's and V4's prompts are checked on plain
+    /// turns only; V4.1's are known to differ from its release's, whose
+    /// system marker and reasoning-effort line this driver does not write.
     Switch { default: bool },
 }
 
