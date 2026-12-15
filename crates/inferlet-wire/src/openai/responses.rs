@@ -319,7 +319,8 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
             ));
         }
     };
-    (req.thinking, req.effort) = super::reasoning_effort(
+    super::reasoning_effort(
+        &mut req,
         body.reasoning.as_ref().and_then(|r| r.get("effort")),
         "reasoning.effort",
     )?;

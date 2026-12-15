@@ -14,7 +14,8 @@ use crate::envelope::Envelope;
 use crate::error::ApiError;
 use crate::reply::{Finished, Logprob, Token};
 use crate::request::{
-    Effort, LogprobsMode, MAX_TOP_LOGPROBS, ResponseFormat, StructuralTag, Structure, Thinking,
+    ChatRequest, Effort, LogprobsMode, MAX_TOP_LOGPROBS, ResponseFormat, StructuralTag, Structure,
+    Thinking,
 };
 
 pub mod chat;
@@ -123,35 +124,41 @@ pub(crate) fn vllm_prompt_logprobs(prompt: &[(Token, Option<Logprob>)], top: usi
     Value::Array(rows.collect())
 }
 
-/// What a stated reasoning effort asks: OpenAI's values, the same in both of
-/// its APIs (`none` switches thinking off; `max` is the highest, as `xhigh`),
-/// and any other is refused. `param` is where the request states it.
+/// Reads a stated reasoning effort into `req`: OpenAI's values, the same in
+/// both of its APIs (`none` switches thinking off; `max` is the highest, as
+/// `xhigh`), and any other is refused. `param` is where the request states it.
 fn reasoning_effort(
+    req: &mut ChatRequest,
     stated: Option<&Value>,
     param: &str,
-) -> Result<(Thinking, Option<Effort>), ApiError> {
-    let effort = match stated {
-        None | Some(Value::Null) => return Ok((Thinking::ModelDefault, None)),
-        Some(Value::String(effort)) => match effort.as_str() {
-            "none" => return Ok((Thinking::Disabled, None)),
-            "minimal" | "low" => Some(Effort::Low),
-            "medium" => Some(Effort::Medium),
-            "high" => Some(Effort::High),
-            "xhigh" | "max" => Some(Effort::Xhigh),
-            _ => None,
-        },
-        Some(_) => None,
+) -> Result<(), ApiError> {
+    let Some(stated) = stated.filter(|stated| !stated.is_null()) else {
+        return Ok(());
     };
-    match (effort, stated) {
-        (None, Some(stated)) => Err(invalid(
-            format!(
-                "`{param}` is `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, \
-                 not {stated}"
-            ),
-            Some(param),
-        )),
-        (effort, _) => Ok((Thinking::Enabled, effort)),
-    }
+    let effort = match stated.as_str() {
+        Some("none") => None,
+        Some("minimal" | "low") => Some(Effort::Low),
+        Some("medium") => Some(Effort::Medium),
+        Some("high") => Some(Effort::High),
+        Some("xhigh" | "max") => Some(Effort::Xhigh),
+        _ => {
+            return Err(invalid(
+                format!(
+                    "`{param}` is `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, \
+                     not {stated}"
+                ),
+                Some(param),
+            ));
+        }
+    };
+    req.effort_none = effort.is_none();
+    req.thinking = if req.effort_none {
+        Thinking::Disabled
+    } else {
+        Thinking::Enabled
+    };
+    req.effort = effort;
+    Ok(())
 }
 
 fn logprobs_mode(mode: Option<String>) -> Result<LogprobsMode, ApiError> {

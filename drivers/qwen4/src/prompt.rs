@@ -26,6 +26,13 @@ pub fn thinks(req: &ChatRequest) -> bool {
 /// nothing, and a refusal where the two conflict or Qwen 4 has no such
 /// effort.
 fn effort(req: &ChatRequest) -> Result<&'static str, String> {
+    if thinks(req) && req.effort_none {
+        return Err(
+            "thinking is asked for, and the reasoning effort is `none`: Qwen 4 takes one or the \
+             other"
+                .into(),
+        );
+    }
     match (thinks(req), req.effort) {
         (false, None) => Ok("off"),
         (false, Some(_)) => Err(

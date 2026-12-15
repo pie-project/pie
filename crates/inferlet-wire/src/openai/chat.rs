@@ -325,13 +325,14 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
     req.stop_token_ids = body.stop_token_ids.unwrap_or_default();
     req.include_stop_str_in_output = body.include_stop_str_in_output;
     let kwargs = body.chat_template_kwargs.as_ref();
-    (req.thinking, req.effort) = match &body.reasoning_effort {
-        Some(stated) => super::reasoning_effort(Some(stated), "reasoning_effort")?,
+    match &body.reasoning_effort {
+        Some(stated) => super::reasoning_effort(&mut req, Some(stated), "reasoning_effort")?,
         None => super::reasoning_effort(
+            &mut req,
             kwargs.and_then(|k| k.get("reasoning_effort")),
             "chat_template_kwargs.reasoning_effort",
         )?,
-    };
+    }
     if let Some(enable) = kwargs
         .and_then(|k| k.get("enable_thinking"))
         .and_then(Value::as_bool)

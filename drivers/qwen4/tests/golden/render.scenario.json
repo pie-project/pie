@@ -2251,5 +2251,21 @@
     "preserve_thinking": null
    }
   }
+ },
+ {
+  "name": "effort_none_thinking_on",
+  "body": {
+   "model": "qwen4",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "none",
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   }
+  }
  }
 ]
