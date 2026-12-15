@@ -14,6 +14,11 @@ TOKENIZER = tokenizer(
     markers = [["</s>", "<pad>", "<unk>"]],
     pinned = {"<pad>": 0, "</s>": 1, "<unk>": 2},
 )
+# UMT5's vocabulary puts `<s>` at 2, its `<unk>` at 3.
+UMT5_TOKENIZER = tokenizer(
+    markers = [["</s>", "<pad>", "<unk>"]],
+    pinned = {"<pad>": 0, "</s>": 1, "<unk>": 3},
+)
 
 SPECS = [
     spec(
@@ -111,7 +116,7 @@ SPECS = [
     spec(
         "umt5-xxl",
         template = TEMPLATE,
-        tokenizer = TOKENIZER,
+        tokenizer = UMT5_TOKENIZER,
         arch = "t5",
         layers = 24,
         vocab = 256384,
