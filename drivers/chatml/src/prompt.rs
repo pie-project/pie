@@ -114,7 +114,12 @@ pub fn build_with<P>(
                         .map(|c| (c.name.clone(), c.arguments.clone()))
                         .collect();
                     let current = last_query.is_some_and(|q| at > q);
-                    tokens.extend(t.assistant_calls(&assistant_body(m, t), &calls, current));
+                    tokens.extend(t.assistant_calls(
+                        &assistant_body(m, t),
+                        &calls,
+                        current,
+                        req.preserve_thinking,
+                    ));
                 }
                 Role::Tool => {
                     // The template writes consecutive results in one turn.

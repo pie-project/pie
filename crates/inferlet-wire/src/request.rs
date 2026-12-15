@@ -216,6 +216,11 @@ pub struct ChatRequest {
     pub thinking: Thinking,
     /// None where the request states none: the model's own default.
     pub effort: Option<Effort>,
+    /// Whether the history's reasoning is replayed to the model
+    /// (`chat_template_kwargs.preserve_thinking`); None where the request
+    /// does not say: the template's own default. For a driver whose release
+    /// template reads it.
+    pub preserve_thinking: Option<bool>,
     pub stream: bool,
     pub return_token_ids: bool,
     /// Which of a request's choices this is, 0 for the first: it keeps the
@@ -288,6 +293,7 @@ impl ChatRequest {
             include_stop_str_in_output: false,
             thinking: Thinking::ModelDefault,
             effort: None,
+            preserve_thinking: None,
             stream: false,
             return_token_ids: false,
             choice: 0,

@@ -457,7 +457,9 @@ impl Template {
     }
 
     /// An assistant turn and its calls. Its reasoning is replayed where the
-    /// variant preserves thinking, or for a turn after the last user query
+    /// variant preserves thinking and the request does not say otherwise
+    /// (`preserve`: the templates that preserve it are those that read
+    /// `preserve_thinking`), or for a turn after the last user query
     /// (`current`, the current tool loop): always there in the XML
     /// templates, and in Hermes only when the turn has reasoning to replay. A
     /// template that knows no thinking is replayed the text alone.
@@ -466,6 +468,7 @@ impl Template {
         msg: &str,
         calls: &[(String, String)],
         current: bool,
+        preserve: Option<bool>,
     ) -> Vec<u32> {
         let blocks = self.think.is_some();
         let trims = self.variant.trims || self.variant.tools == ToolSyntax::HermesXml;
@@ -481,8 +484,16 @@ impl Template {
             answer
         };
         let v = &self.variant;
+        let preserves = v.preserve_thinking && preserve != Some(false);
+        // The Hermes XML template told not to preserve a turn's reasoning
+        // keeps its marks, with nothing between them.
+        let emptied =
+            v.preserve_thinking && !preserves && !current && v.tools == ToolSyntax::HermesXml;
+        let reasoning = if emptied { "" } else { reasoning };
         let keep = blocks
-            && (v.preserve_thinking || (current && (v.tools.xml_calls() || !reasoning.is_empty())));
+            && (preserves
+                || emptied
+                || (current && (v.tools.xml_calls() || !reasoning.is_empty())));
         let mut body = if keep {
             format!("{THINK_OPEN}\n{reasoning}\n{THINK_CLOSE}\n\n{answer}")
         } else {
@@ -1000,7 +1011,7 @@ mod tests {
             }
             let past = "<think>\none\n</think>\n\nthree";
             assert_eq!(
-                spelled(&t.assistant_calls(past, &[], true)),
+                spelled(&t.assistant_calls(past, &[], true, None)),
                 format!("<|im_start|>assistant\n{past}<|im_end|>\n")
             );
         }
@@ -1110,11 +1121,11 @@ mod tests {
             assert_eq!(spelled(&t.system(" hi\n")), turn("system"));
             assert_eq!(spelled(&t.user(" hi\n")), turn("user"));
             assert_eq!(
-                spelled(&t.assistant_calls(" hi\n", &[], false)),
+                spelled(&t.assistant_calls(" hi\n", &[], false, None)),
                 turn("assistant")
             );
         }
-        let coder = spelled(&t("coder", false).assistant_calls(" hi\n", &call, false));
+        let coder = spelled(&t("coder", false).assistant_calls(" hi\n", &call, false, None));
         assert!(coder.contains("\nhi\n\n<tool_call>"), "{coder}");
         let why = stated(held, serde_json::json!({"trims": "no"}))
             .err()

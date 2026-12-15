@@ -14,7 +14,9 @@
 //! `prompt_logprobs` (an integer, unstreamed, text prompts),
 //! `reasoning_effort` (`none` switches thinking off; `minimal`/`low`,
 //! `medium`, `high` and `xhigh`/`max` state the effort a template writes) and
-//! `chat_template_kwargs.enable_thinking`, and an assistant message's
+//! `chat_template_kwargs.enable_thinking`,
+//! `chat_template_kwargs.preserve_thinking` (read where the model's release
+//! template reads it), and an assistant message's
 //! `reasoning_content` replayed.
 //!
 //! Refused with 400: content parts other than text and images, a reasoning
@@ -340,6 +342,9 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
             Thinking::Disabled
         };
     }
+    req.preserve_thinking = kwargs
+        .and_then(|k| k.get("preserve_thinking"))
+        .and_then(Value::as_bool);
     req.options.n = n;
     req.options.include_usage = body.stream_options.is_some_and(|o| o.include_usage);
     req.options.tokens_as_ids = body.return_tokens_as_token_ids;
