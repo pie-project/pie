@@ -52,6 +52,12 @@ TOKENIZER = tokenizer.byte_bpe(
     specials = SPECIALS,
 )
 
+# The chatml driver's knobs, as Qwen 2.5's chat template has it: Hermes JSON
+# calls and no thinking. Known to differ: the template opens on a system turn
+# of its own where a request has none, and the driver asks the tokenizer for
+# `<think>`, which Qwen 2.5's lacks.
+CHAT = {"preserve_thinking": False, "xml_tools": False, "reasoning_effort": False, "think_cue": False}
+
 # DeepSeek-R1-Distill-Qwen's: Qwen 2.5's merges, its added tokens DeepSeek's
 # turn markers and Qwen's own past them.
 R1_DISTILL_TOKENIZER = tokenizer.byte_bpe(
@@ -186,4 +192,11 @@ def qwen25(c, layers = None, yarn = None):
             held["head"] = compute(target)
         return held
 
-    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+        driver = getattr(c, "driver", "chatml"),
+        driver_args = getattr(c, "driver_args", CHAT),
+    )
