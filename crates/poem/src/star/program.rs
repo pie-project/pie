@@ -1580,8 +1580,12 @@ impl Program {
     /// reading `src` reads it. A weight reading
     /// none of the tensors `src` holds is left out; one whose legs are
     /// stored at two dtypes is refused, and one stating its own dtype, which
-    /// it holds whatever is stored, is left out. What [`Knobs::precisions`] states
-    /// for a deployment serving the checkpoint as it is stored.
+    /// it holds whatever is stored, is left out. A weight stored f32 or f16
+    /// is left out too: the kernels compute at one float dtype, so a
+    /// release's wide tensors are read over to it at load, as a stated
+    /// weight's are, rather than served at their own width beside it. What
+    /// [`Knobs::precisions`] states for a deployment serving the checkpoint
+    /// as it is stored.
     pub fn stored_precisions(
         &self,
         src: &ztensor::Source,
@@ -1609,6 +1613,11 @@ impl Program {
                 }
                 continue;
             }
+            // A weight stored at a plain float wider than the compute dtype
+            // (a release's f32 or f16 tensors) is left out, and so held at
+            // the compute dtype, read over at load as a stated weight's is:
+            // the kernels compute at one float dtype, and a plan mixing a
+            // wide plane into them reads its bytes at theirs.
             let mut first: Option<(String, Dtype)> = None;
             for leg in names.iter().filter(|n| src.get(n).is_some()) {
                 let dtype = crate::import::stored_dtype(src, &w, leg)
@@ -1623,7 +1632,9 @@ impl Program {
                     Some(_) => {}
                 }
             }
-            if let Some((_, dtype)) = first {
+            if let Some((_, dtype)) = first
+                && !matches!(dtype, Dtype::F32 | Dtype::F16)
+            {
                 held.insert(name, crate::Precision::of(dtype));
             }
         }
