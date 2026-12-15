@@ -4,7 +4,7 @@
 # components, built apart from the host workspace as `examples/` are.
 [workspace]
 resolver = "2"
-members = ["chatml", "deepseek", "embed", "latent"]
+members = ["chatml", "deepseek", "embed", "latent", "qwen4"]
 
 [profile.release]
 lto = true
