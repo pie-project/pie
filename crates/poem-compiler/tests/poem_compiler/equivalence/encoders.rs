@@ -433,3 +433,69 @@ pub fn esm_c_checkpoint_with(
     t.linear("sequence_head.3", c.vocab, h, true);
     t.written(dir, edit)
 }
+
+/// A T5 encoder-decoder's dimensions.
+#[derive(Clone, Copy, Debug)]
+pub struct T5 {
+    pub vocab: u64,
+    pub d_model: u64,
+    pub heads: u64,
+    pub d_ff: u64,
+    pub layers: u64,
+    /// UMT5's: each layer its own relative bias, not layer 0's shared.
+    pub per_layer_bias: bool,
+    /// Whether its head is its own (`lm_head.weight`), not the shared table.
+    pub untied: bool,
+}
+
+/// Transformers' `T5ForConditionalGeneration` of dimensions `c` stored at
+/// `dtype`, as Flan-T5's and UMT5's releases spell it.
+pub fn t5_checkpoint(dir: &Path, c: &T5, dtype: Stored) -> ztensor::Source {
+    t5_checkpoint_with(dir, c, dtype, |_| {})
+}
+
+/// [`t5_checkpoint`], its tensors edited by `edit` before it is written.
+pub fn t5_checkpoint_with(
+    dir: &Path,
+    c: &T5,
+    dtype: Stored,
+    edit: impl FnOnce(&mut Vec<Held>),
+) -> ztensor::Source {
+    let (d, inner) = (c.d_model, c.heads * 64);
+    let mut t = Tensors::new(dtype);
+    t.put("shared.weight", &[c.vocab, d]);
+    if c.untied {
+        t.put("lm_head.weight", &[c.vocab, d]);
+    }
+    for side in ["encoder", "decoder"] {
+        for l in 0..c.layers {
+            let n = |sub: u64, leaf: &str| format!("{side}.block.{l}.layer.{sub}.{leaf}");
+            t.norm(&n(0, "layer_norm"), d, false);
+            for x in ["q", "k", "v"] {
+                t.linear(&n(0, &format!("SelfAttention.{x}")), inner, d, false);
+            }
+            t.linear(&n(0, "SelfAttention.o"), d, inner, false);
+            if l == 0 || c.per_layer_bias {
+                t.put(
+                    n(0, "SelfAttention.relative_attention_bias.weight"),
+                    &[32, c.heads],
+                );
+            }
+            let mut ffn = 1;
+            if side == "decoder" {
+                t.norm(&n(1, "layer_norm"), d, false);
+                for x in ["q", "k", "v"] {
+                    t.linear(&n(1, &format!("EncDecAttention.{x}")), inner, d, false);
+                }
+                t.linear(&n(1, "EncDecAttention.o"), d, inner, false);
+                ffn = 2;
+            }
+            t.norm(&n(ffn, "layer_norm"), d, false);
+            t.linear(&n(ffn, "DenseReluDense.wi_0"), c.d_ff, d, false);
+            t.linear(&n(ffn, "DenseReluDense.wi_1"), c.d_ff, d, false);
+            t.linear(&n(ffn, "DenseReluDense.wo"), d, c.d_ff, false);
+        }
+        t.norm(&format!("{side}.final_layer_norm"), d, false);
+    }
+    t.written(dir, edit)
+}
