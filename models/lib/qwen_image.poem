@@ -408,4 +408,5 @@ def qwen_image(c):
         forward,
         checkpoints = checkpoints,
         latent = latent_space(channels = 64, spatial_compression = 16, temporal_compression = 1, first_frames = 1),
+        driver = "latent",
     )

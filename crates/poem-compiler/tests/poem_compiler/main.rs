@@ -4,6 +4,7 @@ mod a_score_output_states_its_heads_and_keys;
 mod a_size_drafts_by_the_variant_its_checkpoint_holds;
 mod common;
 mod each_encoder_reads_its_release_s_tokenizer;
+mod each_program_the_latent_driver_serves_gives_it_what_it_reads;
 mod each_qwen_and_deepseek4_size_states_its_release_s_tokenizer;
 mod each_size_reads_its_release_s_tokenizer;
 mod each_tokenizer_source_spells_as_its_release_s_reference;

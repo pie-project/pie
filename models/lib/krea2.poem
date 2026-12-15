@@ -595,4 +595,5 @@ def krea2(c):
         forward,
         checkpoints = checkpoints,
         latent = latent_space(channels = c.latent_ch, spatial_compression = 8, temporal_compression = 1, first_frames = 1),
+        driver = "latent",
     )

@@ -732,4 +732,6 @@ def z_image(c, tap = ""):
         # The pad tokens' one-column tables compute: no target's groups span them.
         precisions = lambda target: {"pad": compute(target)},
         latent = latent_space(channels = c.channels, spatial_compression = c.spatial_compression, temporal_compression = 1, first_frames = 1),
+        # A denoiser with no text encoder beside it is no picture from a prompt.
+        driver = "latent" if s.te != None else None,
     )

@@ -813,4 +813,6 @@ def wan2(c):
         forward,
         checkpoints = checkpoints,
         latent = latent_space(channels = c.channels, spatial_compression = c.spatial_compression, temporal_compression = 4, first_frames = 1),
+        # A denoiser with no text encoder beside it is no clip from a prompt.
+        driver = "latent" if s.te != None else None,
     )

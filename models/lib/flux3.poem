@@ -613,6 +613,8 @@ def flux3(c):
         b.read_tokenizer(s.tokenizer, ["text_encoder/tokenizer.json"])
         return checkpoints_of(c)
 
+    # No `driver`: [klein] is a flow map, its denoiser reading the timestep each
+    # step lands on (`target_timestep`), and the latent driver binds none.
     return model(
         s,
         forward,
