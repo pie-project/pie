@@ -23,9 +23,9 @@ use inferlet::step;
 use inferlet::trigger::{self, Trigger};
 use inferlet_wire::{
     ApiError, ChatProtocol, ChatRequest, ChatStream, Envelope, Finish, Finished, Frame, Host,
-    Logprob, LogprobsMode, ResponseFormat, Token, emit_error, emit_json, parse_chat, sse_content,
-    sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs, sse_prompt_tokens, sse_reasoning,
-    sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
+    Logprob, LogprobsMode, ResponseFormat, Token, ToolChoice, emit_error, emit_json, parse_chat,
+    sse_content, sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs, sse_prompt_tokens,
+    sse_reasoning, sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
 };
 
 use crate::demux::{Demux, Event, Text};
@@ -126,7 +126,15 @@ fn sampling(req: &ChatRequest) -> step::Sampling {
 /// that holds only after a trigger (a structural tag), free stretches and
 /// all, so it goes a fire at a time throughout.
 enum Guide {
-    Matcher(Matcher),
+    /// A grammar over the whole answer. It ends at a stop token, which its
+    /// mask allows once the grammar could end: a grammar that could end may
+    /// also go on (`1`, of an integer, to `12`), and which is the model's
+    /// choice.
+    Matcher {
+        matcher: Matcher,
+        stops: [u32; 2],
+        ended: bool,
+    },
     Trigger(Trigger),
     /// A grammar that holds only once the thinking block the cue opened
     /// closes (on `close`): a forced call is the answer after the
@@ -138,10 +146,18 @@ enum Guide {
 }
 
 impl Guide {
+    fn whole(matcher: Matcher, stops: [u32; 2]) -> Self {
+        Self::Matcher {
+            matcher,
+            stops,
+            ended: false,
+        }
+    }
+
     /// The tokens allowed next as a packed bitmask, empty for any.
     fn mask(&self) -> Vec<u32> {
         match self {
-            Self::Matcher(m) => m.mask(),
+            Self::Matcher { matcher, .. } => matcher.mask(),
             Self::Trigger(t) => trigger::mask(t),
             Self::Held { .. } => Vec::new(),
         }
@@ -156,10 +172,15 @@ impl Guide {
             } else {
                 Self::Held { close, then }
             }),
-            Self::Matcher(m) => {
-                m.accept_tokens(&[token])
+            Self::Matcher { matcher, stops, .. } => {
+                matcher
+                    .accept_tokens(&[token])
                     .map_err(|e| format!("advance grammar: token {token} rejected: {e:?}"))?;
-                Ok(Self::Matcher(m))
+                Ok(Self::Matcher {
+                    matcher,
+                    stops,
+                    ended: stops.contains(&token),
+                })
             }
             Self::Trigger(mut t) => {
                 trigger::accept(&mut t, token).map_err(|e| format!("advance grammar: {e}"))?;
@@ -168,10 +189,11 @@ impl Guide {
         }
     }
 
-    /// The grammar ended the turn (a trigger's never does).
+    /// The grammar ended the turn, a stop token accepted: nothing may follow
+    /// it, whatever the request does with stops (a trigger's never does).
     fn is_terminated(&self) -> bool {
         match self {
-            Self::Matcher(m) => m.is_terminated(),
+            Self::Matcher { ended, .. } => *ended,
             Self::Trigger(_) | Self::Held { .. } => false,
         }
     }
@@ -191,10 +213,12 @@ fn guide(req: &ChatRequest, stops: [u32; 2], xml: bool) -> Result<Option<Guide>,
         if callable.is_empty() {
             return Err("tool_choice names a tool that is not in `tools`".into());
         }
-        let source = tool_call_grammar(&callable, xml)
+        // A tool named is called once; `required` may call several times.
+        let one = matches!(req.tool_choice, ToolChoice::Named(_));
+        let source = tool_call_grammar(&callable, xml, one)
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
         let grammar = Grammar::from_ebnf(&source).map_err(|e| format!("tool grammar: {e:?}"))?;
-        return Ok(Some(Guide::Matcher(Matcher::new(&grammar, &stops))));
+        return Ok(Some(Guide::whole(Matcher::new(&grammar, &stops), stops)));
     }
     let grammar = match &req.response_format {
         ResponseFormat::Text => return Ok(None),
@@ -220,7 +244,7 @@ fn guide(req: &ChatRequest, stops: [u32; 2], xml: bool) -> Result<Option<Guide>,
         ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
             .map_err(|e| format!("response_format schema: {e:?}"))?,
     };
-    Ok(Some(Guide::Matcher(Matcher::new(&grammar, &stops))))
+    Ok(Some(Guide::whole(Matcher::new(&grammar, &stops), stops)))
 }
 
 /// A choice's generation: plain fires, or a block drafter's rounds.

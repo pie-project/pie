@@ -425,7 +425,7 @@ ws ::= [ \t\n\r]{0,20}
 
 /// The grammar a forced call is held to: calls in the variant's syntax to
 /// the tools named.
-pub fn tool_call_grammar(tools: &[String], xml: bool) -> Option<String> {
+pub fn tool_call_grammar(tools: &[String], xml: bool, one: bool) -> Option<String> {
     let mut names: Vec<String> = Vec::new();
     for tool in tools {
         if let Ok(parsed) = serde_json::from_str::<Value>(tool) {
@@ -443,9 +443,10 @@ pub fn tool_call_grammar(tools: &[String], xml: bool) -> Option<String> {
         return None;
     }
     let alternatives = names.join(" | ");
+    let more = if one { "" } else { r#" ("\n" tool-call)*"# };
     if !xml {
         return Some(format!(
-            r#"root ::= tool-call ("\n" tool-call)*
+            r#"root ::= tool-call{more}
 tool-call ::= "<tool_call>\n" tool-json "\n</tool_call>"
 tool-json ::= "{{"  "\"name\": \"" tool-name "\", \"arguments\": " json-object "}}"
 tool-name ::= {alternatives}
@@ -453,7 +454,7 @@ tool-name ::= {alternatives}
         ));
     }
     Some(format!(
-        r#"root ::= tool-call ("\n" tool-call)*
+        r#"root ::= tool-call{more}
 tool-call ::= "<tool_call>\n<function=" tool-name ">\n" parameter* "</function>\n</tool_call>"
 parameter ::= "<parameter=" parameter-name ">\n" parameter-value "\n</parameter>\n"
 parameter-name ::= [A-Za-z0-9_.-]+
@@ -609,5 +610,18 @@ mod tests {
             ("hm", "four")
         );
         assert_eq!(split_reasoning(" four "), ("", "four"));
+    }
+
+    #[test]
+    fn a_tool_named_is_called_once() {
+        let tools = [r#"{"type":"function","function":{"name":"f"}}"#.to_string()];
+        for xml in [false, true] {
+            let root = |one| {
+                let g = tool_call_grammar(&tools, xml, one).unwrap();
+                g.lines().next().unwrap().to_string()
+            };
+            assert_eq!(root(false), r#"root ::= tool-call ("\n" tool-call)*"#);
+            assert_eq!(root(true), "root ::= tool-call");
+        }
     }
 }
