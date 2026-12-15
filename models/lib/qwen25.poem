@@ -161,6 +161,9 @@ def checkpoints(b, s, c):
                 and has("model.layers.0.self_attn.q_proj.bias")
                 and not has("model.layers.0.self_attn.q_norm.weight")
                 and not has("model.layers.0.mlp.experts.0.down_proj.weight")
+                # GLM-4.5's projections are biased too, its later layers routed.
+                and not has("model.layers.1.mlp.gate.weight")
+                and not has("model.layers.3.mlp.gate.weight")
             ),
             states = turns_at(c.theta),
             extra = read_hf,

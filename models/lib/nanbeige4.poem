@@ -12,6 +12,7 @@ load("./attn.poem", "attend")
 load("./checkpoints.poem", "read_weight")
 load("./elemwise.poem", "residual_add")
 load("./nn.poem", "rmsnorm", "swiglu")
+load("./qwen3.poem", "turns_at")
 
 # Nanbeige 4.3's tokenizer: SentencePiece-style BPE (byte fallback, a
 # leading space marker on the first segment), its 166100 pieces then 7
@@ -93,12 +94,20 @@ def read_hf(b, s):
         read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
         read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
 
-def checkpoints(b, s):
+def checkpoints(b, s, c):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.q_proj.weight") and not has("model.layers.0.self_attn.q_norm.weight"),
+            recognizes = lambda ckpt: (
+                has("model.embed_tokens.weight")
+                and has("model.layers.0.self_attn.q_proj.weight")
+                and not has("model.layers.0.self_attn.q_proj.bias")
+                and not has("model.layers.0.self_attn.q_norm.weight")
+                and not has("model.layers.1.mlp.gate.weight")
+            ),
+            # A Llama stores the same names: its configuration tells it.
+            states = turns_at(c.theta),
             extra = read_hf,
         ),
     ]
@@ -142,7 +151,7 @@ def nanbeige4(c, layers = None):
     return model(
         s,
         forward,
-        checkpoints = checkpoints,
+        checkpoints = lambda b, s: checkpoints(b, s, c),
         driver = "chatml",
         driver_args = CHAT,
     )

@@ -1525,7 +1525,9 @@ def release(b, s):
 def flash_checkpoints(b, s):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
-        checkpoint("hf", recognizes = lambda ckpt: has("embed.weight"), extra = release),
+        # Its hyper-connections, whose head V4.1 drops: ESM-C's table is
+        # `embed.weight` too.
+        checkpoint("hf", recognizes = lambda ckpt: has("layers.0.hc_attn_base") and has("hc_head_base"), extra = release),
         checkpoint(
             "hf",
             recognizes = lambda ckpt: has("aux.e_proj.weight") and not has("embed.weight") and not has("model.embed_tokens.weight"),
@@ -1630,7 +1632,9 @@ def read_v41(b, s, mlx, onto = False):
 def v41_checkpoints(b, s):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
-        checkpoint("hf", recognizes = lambda ckpt: has("embed.weight"), extra = lambda b, s: read_v41(b, s, False)),
+        # Its hyper-connections, without V4's head of them: ESM-C's table is
+        # `embed.weight` too.
+        checkpoint("hf", recognizes = lambda ckpt: has("layers.0.hc_attn_base") and not has("hc_head_base"), extra = lambda b, s: read_v41(b, s, False)),
         checkpoint(
             "mlx",
             recognizes = lambda ckpt: has("model.layers.0.ffn.switch_mlp.gate_proj.weight"),
@@ -1721,5 +1725,6 @@ def base_checkpoints(b, s):
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.q_a_proj.weight"),
             extra = huggingface,
         ),
-        checkpoint("gguf", recognizes = lambda ckpt: has("token_embd.weight"), extra = gguf),
+        # Its hyper-connections: every GGUF holds the table.
+        checkpoint("gguf", recognizes = lambda ckpt: has("blk.0.hc_attn_base.weight"), extra = gguf),
     ]

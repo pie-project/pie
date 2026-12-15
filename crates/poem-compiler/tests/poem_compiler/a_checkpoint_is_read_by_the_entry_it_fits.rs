@@ -10,6 +10,9 @@ use poem_compiler::catalog::{Deployment, entries};
 use poem_compiler::identify::{Unidentified, identify_entry};
 use poem_ir::Platform;
 
+use crate::equivalence::deepseek3::{Deepseek3Layout, V32_MINI, deepseek3_checkpoint};
+use crate::equivalence::glm5::{GLM53_MINI, Glm5Layout, glm5_checkpoint};
+use crate::equivalence::nanbeige4::{nanbeige4_checkpoint, nanbeige43_3b};
 use crate::equivalence::qwen::{Qwen, QwenLayout, qwen_checkpoint};
 use crate::equivalence::{
     Layout, Qwen35, Scratch, added_tokens, models, qwen35_checkpoint, qwen35_checkpoint_with,
@@ -503,7 +506,136 @@ const RELEASES: &[(&str, &[&str])] = &[
             "dit.blocks.0.attn.qkv.weight",
         ],
     ),
+    (
+        "esm_c",
+        &[
+            "embed.weight",
+            "transformer.blocks.0.attn.layernorm_qkv.1.weight",
+            "transformer.blocks.0.ffn.0.weight",
+            "transformer.norm.weight",
+            "sequence_head.3.weight",
+        ],
+    ),
+    (
+        "deepseek4",
+        &[
+            "embed.weight",
+            "hc_head_base",
+            "layers.0.attn.wq_a.weight",
+            "layers.0.hc_attn_base",
+        ],
+    ),
+    (
+        "deepseek4",
+        &[
+            "token_embd.weight",
+            "output_norm.weight",
+            "blk.0.attn_q_a.weight",
+            "blk.0.hc_attn_base.weight",
+        ],
+    ),
+    // A Llama's GGUF, which no entry reads.
+    (
+        "",
+        &[
+            "token_embd.weight",
+            "output_norm.weight",
+            "blk.0.attn_norm.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.ffn_gate.weight",
+        ],
+    ),
+    // GLM-4.5-Air's, whose last layer is the 46th.
+    (
+        "glm4",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.q_proj.bias",
+            "model.layers.1.mlp.gate.weight",
+            "model.layers.1.mlp.gate.e_score_correction_bias",
+            "model.layers.45.mlp.gate.e_score_correction_bias",
+        ],
+    ),
+    (
+        "minicpm5",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.1.mlp.gate.weight",
+            "model.layers.1.mlp.gate.e_score_correction_bias",
+        ],
+    ),
 ];
+
+/// Releases of families that store the same names, told apart by what their
+/// configuration states alone: a checkpoint at an entry's own extents, and
+/// the rope theta of the release it is not.
+#[test]
+fn a_release_stored_alike_is_refused_by_the_theta_its_configuration_states() {
+    use ztensor::format::cbor::Value;
+    let dir = Scratch::new("stored-alike");
+    let sub = |name: &str| {
+        let sub = dir.path().join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        sub
+    };
+    let map = |key: &str, value| Value::Map(vec![(Value::Text(key.into()), value)]);
+    let glm5 = || glm5_checkpoint(&sub("glm5"), &GLM53_MINI, Glm5Layout::Bf16);
+    let deepseek = || deepseek3_checkpoint(&sub("v32"), &V32_MINI, Deepseek3Layout::Bf16);
+    let nanbeige = || nanbeige4_checkpoint(&sub("nanbeige"), &nanbeige43_3b(4), |_| {});
+    let mut wrong = Vec::new();
+    for (entry, src, own, others) in [
+        // GLM-5's own, at GLM-5.3's extents; DeepSeek-V3.2's.
+        (
+            "glm53_mini.poem",
+            &glm5 as &dyn Fn() -> ztensor::Source,
+            8_000_000,
+            [1_000_000, 10_000],
+        ),
+        // GLM-5's and GLM-5.3's.
+        (
+            "deepseek_v3p2_mini.poem",
+            &deepseek,
+            10_000,
+            [1_000_000, 8_000_000],
+        ),
+        // Llama 2's and Llama 3's.
+        (
+            "nanbeige43_3b_mini.poem",
+            &nanbeige,
+            120_000_000,
+            [10_000, 500_000],
+        ),
+    ] {
+        let read = |config: Option<Value>| {
+            let src = match config {
+                Some(config) => src().with_attribute("config", config),
+                None => src(),
+            };
+            crate::equivalence::served(entry, &src)
+                .unwrap_or_else(|e| panic!("{entry}: {}", e.0))
+                .contract(&src, Platform::Cuda)
+                .map(|_| ())
+                .map_err(|why| why.to_string())
+        };
+        assert_eq!(read(None), Ok(()), "{entry}: none stated");
+        for (theta, reads) in [(own, true), (others[0], false), (others[1], false)] {
+            let theta_of = || map("rope_theta", Value::Uint(theta));
+            for config in [theta_of(), map("rope_parameters", theta_of())] {
+                match read(Some(config)) {
+                    Ok(()) if !reads => wrong.push(format!("{entry} reads theta {theta}")),
+                    Err(why) if reads => wrong.push(format!("{entry}: {why}")),
+                    Err(why) if !why.contains("rope_theta") => {
+                        wrong.push(format!("{entry}: {why}"))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
 
 #[test]
 fn a_format_recognizes_its_own_family_s_release_and_no_other_s() {
@@ -537,7 +669,7 @@ fn a_format_recognizes_its_own_family_s_release_and_no_other_s() {
                 wrong.push(format!("{family}'s is recognized by `{}`", program.entry()));
             }
         }
-        if !read {
+        if !read && !family.is_empty() {
             wrong.push(format!("{family}'s is recognized by no entry of its own"));
         }
     }

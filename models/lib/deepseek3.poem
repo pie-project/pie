@@ -19,6 +19,7 @@ load("./codec.poem", "bank", "dequantized", "kept", "land")
 load("./elemwise.poem", "residual_add")
 load("./nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("./peft.poem", "residual_lora")
+load("./qwen3.poem", "turns_at")
 
 # DeepSeek's specials: its sentence and pad markers at 0-2, then 800 ids
 # after its 128000 merges' vocabulary, the first `placeholders` of them held
@@ -289,6 +290,8 @@ def deepseek3(c, layers = None, experts = None):
         return [checkpoint(
             "hf",
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
+            # GLM-5 stores the same names: its configuration tells it.
+            states = turns_at(c.theta),
             extra = read,
         )]
 
