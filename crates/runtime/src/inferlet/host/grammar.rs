@@ -106,9 +106,7 @@ fn matcher_of(compiled: Arc<CompiledGrammar>, stop_tokens: Vec<u32>) -> Result<M
 /// and whose guest is not there yet: its template's seal where the model has
 /// one, and none where it does not (a program's).
 ///
-/// TRANSITIONAL: the grammar host's one read of the template. Once the
-/// packages go, no such matcher would have stops (Phase 4: the guest that
-/// binds it states them, or the client's message does).
+/// The grammar host's one read of the template.
 fn sealed_by(template: Option<&dyn chat_template::Instruct>) -> Vec<u32> {
     template.map(|t| t.seal()).unwrap_or_default()
 }

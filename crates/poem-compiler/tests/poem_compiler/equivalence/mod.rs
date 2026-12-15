@@ -107,14 +107,7 @@ pub struct Alike {
 
 /// The repository's models directory: where the catalog reads its packages,
 /// and where a program's entry and the files it loads sit.
-pub fn models() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")
-}
-
-/// The program `entry` (a path under [`models`]).
-pub fn program(entry: &str) -> Program {
-    Program::open(&Source::dir(models()), entry).unwrap_or_else(|e| panic!("`{entry}`: {e:#}"))
-}
+pub use crate::programs::{models, program};
 
 /// `entry` served from `src` as it is stored, where no older deployment is
 /// left to set it against.

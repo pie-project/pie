@@ -60,8 +60,7 @@ def image(c):
         ),
         mean = MEAN,
         std = STD,
-        # TRANSITIONAL: the tokens today's host splices a still between and
-        # fills it with; Phase 4 deletes them.
+        # The tokens the host splices a still between and fills it with.
         markers = ["<|begin_of_image|>", "<|image|>", "<|end_of_image|>"],
     )
 

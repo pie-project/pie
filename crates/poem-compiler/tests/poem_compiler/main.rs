@@ -80,6 +80,7 @@ mod hunyuan_image_3_dims;
 mod legs_join_into_what_a_package_once_packed;
 mod ltx_2_dims;
 mod minimax_h3_dims;
+mod programs;
 mod qwen3_next_reads_its_fused_recurrences;
 mod sparse_gguf;
 mod the_block_drafters_state_their_facts;

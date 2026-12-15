@@ -1014,7 +1014,7 @@ impl Program {
             }
         }
         let media = declared_media(&model);
-        // TRANSITIONAL: a still's markers, which today's host splices, are
+        // A still's markers, which the host splices, are
         // each one token of the model's tokenizer, pinned at its id.
         for (part, Media::Image(image)) in &media {
             let Some(m) = &image.markers else { continue };

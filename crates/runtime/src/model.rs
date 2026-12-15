@@ -290,7 +290,7 @@ pub(crate) fn template_of(model: &poem::star::Model) -> Option<chat_template::Sp
 
 /// Whether `deployment` states the template the host's chat, tools and
 /// reasoning interfaces speak: a program's does not, a driver assembling its
-/// turns. TRANSITIONAL: goes with the builtin chat path (Phase 5/6).
+/// turns.
 pub fn templated(deployment: &crate::catalog::Deployment) -> Result<()> {
     if deployment.model.template.is_none() {
         anyhow::bail!(
@@ -501,7 +501,6 @@ impl Model {
     /// The model's template, as the host's chat, tools and reasoning
     /// interfaces speak it. A program states none: a driver assembles its
     /// turns, and a model a program serves is refused here.
-    /// TRANSITIONAL: goes with the builtin chat path (Phase 5/6).
     pub fn templated(&self) -> Result<&dyn Instruct> {
         templated(&self.deployment)?;
         self.instruct().ok_or_else(|| {
