@@ -494,8 +494,8 @@ impl ResidencyPlanner {
             // A head the pools already cover is served next, so a kill would
             // free nothing it lacks. One short of state alone is not covered
             // by the pages it has.
-            let servable =
-                (inner.accum.len() as u32) >= head.kv_need() && rs_free.covers(head.rs_need());
+            let servable = (inner.accum.len() as u32) >= head.kv_need()
+                && self.port.rs_fits(rs_free, head.rs_need());
             if servable || !inner.evicting.is_empty() {
                 return None;
             }

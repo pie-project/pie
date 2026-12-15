@@ -62,14 +62,14 @@ fn one_slot() -> Demand {
 
 #[tokio::test(flavor = "current_thread")]
 async fn allocation_waits_for_room_for_both_state_buffers() {
-    use crate::store::{registry, shared, slots::RoomSignal, vm};
+    use super::proc::{PendingBind, Residency};
+    use super::wait::WaitKind;
+    use crate::store::{registry, shared, vm};
 
     let _schedule = crate::policy::schedule::TEST_LOCK.write().await;
-    let shared = Arc::new(std::sync::Mutex::new(
-        shared::SharedPool::new(&shared::tests::windowed::hybrid_facts(), 256).unwrap(),
-    ));
+    let shared = shared::SharedPool::new(&shared::tests::windowed::hybrid_facts(), 256).unwrap();
     let engines = [registry::EngineStores {
-        shared: Some(shared),
+        shared: Some(Arc::new(std::sync::Mutex::new(shared))),
         ..Default::default()
     }];
     let model = registry::register_model_with_chunks(16, &engines);
@@ -82,33 +82,42 @@ async fn allocation_waits_for_room_for_both_state_buffers() {
         target_capacity_pages: chunks * pages,
         ..Default::default()
     };
-    tracker.on_capacity(budget(1));
-    vm::register_tracker(0, tracker.clone());
-    // If an allocation rolls back, raise the limit so a buggy pass still returns.
-    port.set_room_signal(RoomSignal(Arc::new(move |_| {
-        tracker.on_capacity(budget(2))
-    })));
-
-    let planner = Arc::new(ResidencyPlanner::new(port));
+    tracker.on_capacity(budget(2));
+    let held = port.reserve_device_up_to(1);
+    let planner = Arc::new(ResidencyPlanner::new(port.clone()));
     let pid = ProcessId::new_v4();
     planner.register(pid);
     planner.note_admitted(pid);
     let need = Demand {
         kv_pages: 0,
         rs: RsUnits {
-            slots: 0,
-            pages: 2,
             wbuf: 1,
+            ..RsUnits::of(0, 2)
         },
     };
-    let mut request = std::pin::pin!(planner.acquire(pid, pid, need));
-    let waited = request.as_mut().now_or_never().is_none();
-    let reclaim_pages = planner.victim_set().map(|victims| victims.rs_pages);
-    let wakes_on_release = planner.wants_met_now();
-    vm::unregister_tracker(0);
-    assert!(waited, "the planner reserved with only one chunk");
-    assert_eq!(reclaim_pages, Some(pages));
-    assert!(wakes_on_release);
+    let _fire = planner.fire_in_flight(pid);
+    let mut request = Box::pin(planner.acquire(pid, pid, need));
+    assert!(request.as_mut().now_or_never().is_none());
+    assert_eq!(planner.victim_set().unwrap().rs_pages, pages);
+    assert!(planner.wants_met_now());
+    port.release_device(held);
+    assert!(matches!(
+        request.as_mut().now_or_never(),
+        Some(Ok(super::Acquired::Granted(_)))
+    ));
+    tracker.on_capacity(budget(1));
+    planner.with_inner(|inner| {
+        let proc = inner.procs.get_mut(&pid).unwrap();
+        proc.state = Residency::Evicted;
+        proc.bind_room = Some(PendingBind {
+            run: 1,
+            pieces: 1,
+            singles: 0,
+            pages,
+        });
+        inner.enqueue(pid, WaitKind::Restore { demand: need });
+    });
+    assert_eq!(planner.victim_set().unwrap().deficit.pages, 2 * pages);
 }
 
 /// A fork whose copy the pool can never hold beside what its process holds

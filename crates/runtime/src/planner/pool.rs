@@ -1411,14 +1411,8 @@ impl PoolPort for RegistryPool {
         if need.is_zero() {
             return 0;
         }
-        let Some(shared) = crate::store::registry::try_get(self.model, self.engine)
-            .and_then(|stores| stores.shared)
-        else {
-            return 0;
-        };
-        let target = crate::store::vm::tracker(self.engine)
-            .map_or(0, |tracker| tracker.target_capacity_pages());
-        shared.lock().unwrap().state_short_chunks(need, target)
+        crate::store::registry::try_get(self.model, self.engine)
+            .map_or(0, |stores| stores.rs.lock().unwrap().short_chunks(need))
     }
 
     fn rs_host_stats(&self) -> (RsUnits, RsUnits) {

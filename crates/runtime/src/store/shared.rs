@@ -1442,15 +1442,6 @@ impl SharedPool {
         takes
     }
 
-    /// How many more chunks the whole state request needs under both limits.
-    pub fn state_short_chunks(&self, rs: crate::store::rs::RsUnits, target_kv_pages: u32) -> u32 {
-        let target = (target_kv_pages > 0).then(|| self.vm_combined_free_chunks(target_kv_pages));
-        let free = self.pool.free_chunks().min(target.unwrap_or(u32::MAX));
-        let takes = self.state_takes(rs);
-        let needed = self.pool.chunks_for(&takes).expect("pool state shapes");
-        u32::try_from(needed.saturating_sub(u64::from(free))).unwrap_or(u32::MAX)
-    }
-
     /// The kv list slots whose chunks, let go whole, hold `rs` of the state
     /// shapes: the rs list's slots (`pages`), the window buffer's (`wbuf`)
     /// and whole records (`slots`). Any

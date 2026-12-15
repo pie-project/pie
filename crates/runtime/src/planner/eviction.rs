@@ -1315,10 +1315,9 @@ impl ResidencyPlanner {
         let as_pages = self.port.rs_as_pages(victims.deficit.rs).max(state_pages);
         if as_pages > 0 {
             victims.rs_short = victims.deficit.rs;
-            victims.rs_pages = victims
-                .rs_pages
-                .saturating_add(as_pages.saturating_sub(spare));
-            victims.deficit.pages = victims.deficit.pages.saturating_add(victims.rs_pages);
+            let missing = as_pages.saturating_sub(spare);
+            victims.rs_pages = victims.rs_pages.saturating_add(missing);
+            victims.deficit.pages = victims.deficit.pages.saturating_add(missing);
             victims.deficit.rs = RsUnits::default();
             if victims.deficit == Reclaim::default() {
                 return None;
