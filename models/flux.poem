@@ -12,7 +12,7 @@ load("//lib/norm.poem", "layernorm_no_scale")
 TEMPLATE = template("raw", stop = ["</s>"])
 TOKENIZER = tokenizer(
     markers = [["</s>", "<pad>", "<unk>"]],
-    pinned = {"<pad>": 0, "</s>": 1, "<unk>": 3},
+    pinned = {"<pad>": 0, "</s>": 1, "<unk>": 2},
     roles = {"eos": "</s>"},
 )
 
