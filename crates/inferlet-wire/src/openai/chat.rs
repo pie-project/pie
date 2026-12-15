@@ -28,6 +28,7 @@ use super::{
     PendingIds, chat_logprob, choices, invalid, no_logit_bias, stop_reason, stop_sequences,
     usage_of,
 };
+use crate::chat::Pictures;
 use crate::error::ApiError;
 use crate::frame::Frame;
 use crate::reply::{Finish, Finished, Host, Logprob, Token};
@@ -150,7 +151,7 @@ fn push_content(
 
 /// The normalized request: its choices, usage chunk and token labels in
 /// [`ChatRequest::options`].
-pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
+pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiError> {
     let body: Body =
         serde_json::from_value(body).map_err(|e| invalid(format!("request body: {e}"), None))?;
     if body.messages.is_empty() {
@@ -186,8 +187,8 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
         };
         let mut message = Message::new(role);
         push_content(&mut message, m.content, &param)?;
-        if !message.images.is_empty() && role != Role::User {
-            return Err(invalid("only user messages may carry images", Some(&param)));
+        if let (false, Some(why)) = (message.images.is_empty(), pictures.refuse(role)) {
+            return Err(invalid(why, Some(&param)));
         }
         if role == Role::Assistant {
             message.reasoning = m.reasoning_content.or(m.reasoning).unwrap_or_default();
@@ -604,7 +605,7 @@ mod tests {
             ]},
             {"role": "assistant", "content": null},
             {"role": "user", "content": "Go"},
-        ]}))
+        ]}), Pictures::User)
         .expect("the parts parse");
         let text = |s: &str| Part::Text(s.into());
         let [system, user, assistant, bare] = &req.messages[..] else {
@@ -625,8 +626,11 @@ mod tests {
     #[test]
     fn a_logit_bias_is_refused_by_name() {
         let messages = json!([{"role": "user", "content": "Hi"}]);
-        let refused = parse(json!({"messages": messages, "logit_bias": {"50256": -100}}))
-            .expect_err("a logit_bias is refused");
+        let refused = parse(
+            json!({"messages": messages, "logit_bias": {"50256": -100}}),
+            Pictures::User,
+        )
+        .expect_err("a logit_bias is refused");
         assert_eq!(refused.status, 400);
         assert!(
             refused
@@ -635,7 +639,13 @@ mod tests {
                 .contains("logit_bias is not supported")
         );
         for bias in [json!(null), json!({})] {
-            assert!(parse(json!({"messages": messages, "logit_bias": bias})).is_ok());
+            assert!(
+                parse(
+                    json!({"messages": messages, "logit_bias": bias}),
+                    Pictures::User
+                )
+                .is_ok()
+            );
         }
     }
 }
