@@ -1,7 +1,9 @@
 //! poem-compiler's integration tests, one binary: each module was a test file.
 
 mod a_score_output_states_its_heads_and_keys;
+mod a_size_drafts_by_the_variant_its_checkpoint_holds;
 mod common;
+mod each_size_reads_its_release_s_tokenizer;
 mod equivalence;
 mod flux_2_dims;
 mod hunyuan_image_3_dims;
@@ -54,6 +56,7 @@ mod every_out_seam_holds_one_row_per_readout;
 mod every_retired_op_is_served_on_every_backend;
 mod every_row_is_a_deployment_its_model_checks;
 mod legs_join_into_what_a_package_once_packed;
+mod qwen3_next_reads_its_fused_recurrences;
 mod the_block_drafters_state_their_facts;
 mod the_bonsai_forward_wires_the_hadamard_rotation;
 mod the_bonsai_rht_signs_ingest_is_value_exact;
@@ -72,6 +75,7 @@ mod the_ltx_2_vae_bakes;
 mod the_minimax_h3_import_reads_the_fl2va_index;
 mod the_minimax_h3_rows_bake;
 mod the_muse_spark_rows_bake;
+mod the_qwen35_family_serves_every_older_deployment;
 mod the_qwen4_text_reads_the_full_two_bit_flash;
 mod the_qwen_3_gguf_reads_gdn_heads_in_block_order;
 mod the_second_row_axis_costs_the_first_nothing;

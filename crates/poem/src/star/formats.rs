@@ -526,6 +526,10 @@ impl Read {
 }
 
 thread_local! {
+    /// The parts an import serves, while it runs: what `b.variant` answers
+    /// by once each `by_part` field is its served part's value.
+    pub(crate) static SERVED: RefCell<Option<std::collections::BTreeSet<String>>> =
+        const { RefCell::new(None) };
     /// The reads the format reading a checkpoint states.
     pub(crate) static READS: RefCell<Vec<Read>> = const { RefCell::new(Vec::new()) };
     /// The checkpoint a format is recognizing or reading.
@@ -679,6 +683,32 @@ fn reads_methods(builder: &mut MethodsBuilder) {
         })
     }
 
+    /// The value of the part `part` of the field `field`, a `by_part`
+    /// field's: while the reads are probed, the part's own value (each
+    /// reader naming the part its checkpoint holds, by `has`); while a
+    /// checkpoint is read, `field` itself where `part` is served, else
+    /// `None`.
+    fn variant<'v>(
+        #[starlark(this)] _this: &ReadsHandle,
+        #[starlark(require = pos)] field: Value<'v>,
+        #[starlark(require = pos)] part: &str,
+    ) -> anyhow::Result<Value<'v>> {
+        if let Some(members) = crate::star::program::by_part_members(field) {
+            return members
+                .into_iter()
+                .find(|(p, _)| p == part)
+                .map(|(_, v)| v)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("`b.variant(field, {part:?})`: the field is no part `{part}`'s")
+                });
+        }
+        let served = SERVED.with(|s| s.borrow().as_ref().map(|s| s.contains(part)));
+        Ok(match served {
+            Some(false) => Value::new_none(),
+            _ => field,
+        })
+    }
+
     /// Note that the weight `w` reads the checkpoint's tensors `names` (a
     /// name, or lists of them): read only while the reads are probed, where
     /// the dtypes the checkpoint stores its weights at are surveyed.
@@ -700,7 +730,8 @@ fn reads_methods(builder: &mut MethodsBuilder) {
     }
 
     /// Read a program's tokenizer `field` from the first of `paths` the
-    /// checkpoint holds.
+    /// checkpoint holds: each a path relative to its directory, or
+    /// `"gguf:tokenizer.ggml"` for the tables in a GGUF checkpoint's metadata.
     fn read_tokenizer<'v>(
         #[starlark(this)] _this: &ReadsHandle,
         #[starlark(require = pos)] field: Value<'v>,

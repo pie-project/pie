@@ -26,6 +26,23 @@ impl ApiError {
         )
     }
 
+    /// A server-side failure in OpenAI's error shape: a 503 where the
+    /// engine's guest-state pool had no room for the request's state just
+    /// now (engine `Error::Exhausted` on `chunks`: memory pressure, worth a
+    /// retry), else a 500.
+    pub fn openai_server(message: impl Into<String>) -> Self {
+        let message = message.into();
+        let (status, kind) = if message.contains("chunks exhausted:") {
+            (503, "overloaded_error")
+        } else {
+            (500, "server_error")
+        };
+        Self::new(
+            status,
+            json!({"error": {"message": message, "type": kind, "param": null, "code": null}}),
+        )
+    }
+
     /// A 400 in Anthropic's error shape.
     pub fn anthropic(message: impl Into<String>) -> Self {
         Self::new(
@@ -49,6 +66,14 @@ impl From<ApiError> for String {
     }
 }
 
+/// Whether `text` is already an [`emit_error`] string, which a driver
+/// passes through rather than wrapping as a server error.
+#[must_use]
+pub fn is_emitted(text: &str) -> bool {
+    serde_json::from_str::<Value>(text)
+        .is_ok_and(|v| v.get("status").and_then(Value::as_u64).is_some() && v.get("body").is_some())
+}
+
 /// The string a program fails with for `error`.
 pub fn emit_error(error: ApiError) -> String {
     json!({"status": error.status, "body": error.body}).to_string()
@@ -57,6 +82,16 @@ pub fn emit_error(error: ApiError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_state_pool_is_a_503_and_anything_else_a_500() {
+        let busy = ApiError::openai_server("pipeline: chunks exhausted: wanted 2, 0 available");
+        assert_eq!(busy.status, 503);
+        assert_eq!(
+            ApiError::openai_server("pipeline: forward failed").status,
+            500
+        );
+    }
 
     #[test]
     fn an_api_error_is_its_status_and_body() {

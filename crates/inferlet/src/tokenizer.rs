@@ -37,6 +37,14 @@ fn encoded_id(literal: &str) -> Option<u32> {
     }
 }
 
+/// The id of the token the model gives `role` (`"pad"`, `"bos"`...), refused
+/// by role when the model gives that role none: the model states its roles,
+/// and a guest never guesses one from a literal.
+pub fn role(role: &str) -> Result<u32, String> {
+    crate::model::role(role)
+        .ok_or_else(|| format!("this model's tokenizer gives no token the role `{role}`"))
+}
+
 /// The id of the special token that spells `literal`, if the model's
 /// tokenizer has one.
 #[must_use]

@@ -228,6 +228,7 @@ fn a_pair_taken_again_at_the_same_refs_is_laid_again() {
                 &[None],
                 &[engine::ChannelId(1)],
                 backend_cuda::program::Slots {
+                    instance_chunks: None,
                     instance: slots.0,
                     rings: slots.1,
                     scratch,
@@ -387,6 +388,7 @@ fn a_guests_state_reads_zero_when_its_slots_change_owner() {
                 &[None],
                 &[engine::ChannelId(1)],
                 backend_cuda::program::Slots {
+                    instance_chunks: None,
                     instance: slots.0.clone(),
                     rings: slots.1.clone(),
                     scratch: scratch.clone(),
@@ -437,6 +439,7 @@ fn a_guests_state_reads_zero_when_its_slots_change_owner() {
         .rebind_program(
             b,
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance: b_slots.0,
                 rings: b_slots.1,
                 scratch: fresh.clone(),
@@ -511,6 +514,7 @@ fn a_parked_instance_s_shed_room_is_another_s_and_its_unpark_claims_again() {
             &[None],
             &[engine::ChannelId(1)],
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance: slots.0.clone(),
                 rings: slots.1.clone(),
                 scratch: scratch.clone(),
@@ -546,6 +550,7 @@ fn a_parked_instance_s_shed_room_is_another_s_and_its_unpark_claims_again() {
         .rebind_program(
             a,
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance: a_slots.0,
                 rings: a_slots.1,
                 scratch: fresh,
@@ -623,6 +628,7 @@ fn an_evacuation_moves_a_kept_park_s_claim_and_tables() {
             &[None],
             &[engine::ChannelId(1)],
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance,
                 rings,
                 scratch: scratch.clone(),
@@ -718,6 +724,7 @@ fn an_evacuation_moves_a_kept_park_s_claim_and_tables() {
         .rebind_program(
             a,
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance: a_slots.0,
                 rings: a_slots.1,
                 scratch: fresh,
@@ -793,6 +800,7 @@ fn a_pair_whose_members_are_all_parked_is_laid_again_where_a_move_left_it() {
             &[None],
             &[engine::ChannelId(1)],
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance: slots.0,
                 rings: slots.1,
                 scratch: scratch.clone(),
@@ -872,6 +880,7 @@ fn a_pair_whose_members_are_all_parked_is_laid_again_where_a_move_left_it() {
         .rebind_program(
             a,
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance: a_slots.0,
                 rings: a_slots.1,
                 scratch: a_scratch,
@@ -969,6 +978,7 @@ fn an_evacuation_refused_late_moves_nothing() {
             &[None],
             &[engine::ChannelId(1)],
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance,
                 rings,
                 scratch: scratch.clone(),

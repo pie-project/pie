@@ -168,6 +168,7 @@ fn bind(shell: &mut Shell) -> engine::InstanceId {
             &vec![None; count],
             &ids,
             backend_cuda::program::Slots {
+                instance_chunks: None,
                 instance: slots.0,
                 rings: slots.1,
                 scratch,

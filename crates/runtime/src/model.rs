@@ -1,4 +1,5 @@
 pub mod reload;
+pub mod tokenizers;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -115,6 +116,16 @@ pub fn register(
         None => Tokenizer::from_file(&tokenizer_path)?,
     };
     let identity = identity_of(&deployment, metadata, &tokenizer_path)?;
+    let roles = tokenizer::contract::roles(
+        deployment
+            .model
+            .tokenizer
+            .roles
+            .iter()
+            .map(|(role, token)| (role, token)),
+        &tokenizer,
+    )
+    .map_err(|fault| anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}"))?;
     let tokenizer = Arc::new(tokenizer);
     let instruct = if absent_tokenizer && allows_absent_tokenizer(&deployment, &tokenizer_path) {
         let mut raw = template_of(&deployment.model);
@@ -154,6 +165,7 @@ pub fn register(
         rs_caps: rs,
         eta_caps: eta,
         tokenizer,
+        roles,
         vocab: OnceLock::new(),
         vocab_size: deployment.model.vocab,
         num_layers: deployment.deploy.layers.unwrap_or(deployment.model.layers),
@@ -316,6 +328,8 @@ pub struct Model {
     rs_caps: RsCaps,
     eta_caps: EtaCaps,
     tokenizer: Arc<Tokenizer>,
+    /// Each role the model gives a token, as its id (`tokenizer.role`).
+    roles: std::collections::BTreeMap<String, u32>,
     vocab: OnceLock<(Vec<u32>, Vec<Vec<u8>>)>,
     vocab_size: u32,
     num_layers: u32,
@@ -506,6 +520,11 @@ impl Model {
 
     pub fn special_tokens(&self) -> impl Iterator<Item = (u32, &[u8])> {
         self.tokenizer.special_tokens()
+    }
+
+    /// The id of the token the model gives `role`, if it gives one.
+    pub fn role(&self, role: &str) -> Option<u32> {
+        self.roles.get(role).copied()
     }
 
     pub fn facts(&self) -> &poem_ir::Facts {

@@ -230,6 +230,7 @@ fn a_device_resolved_beam_answers_what_the_host_path_answers() {
     let instance = rig
         .engine
         .bind(&engine::program::InstanceBinding {
+            instance_chunks: None,
             program,
             channels,
             seeds: Vec::new(),
@@ -449,6 +450,7 @@ fn device_fed_tokens_reach_the_next_fire() {
                 "one contiguous run: {got:?}"
             );
             engine::program::RingSlots {
+                chunks: None,
                 channel: r.channel,
                 slots: got,
             }
@@ -462,6 +464,7 @@ fn device_fed_tokens_reach_the_next_fire() {
     let instance = engine::Programs::bind(
         &mut rig.engine,
         &engine::program::InstanceBinding {
+            instance_chunks: None,
             program,
             channels,
             seeds: vec![engine::channel::ChannelSeed {

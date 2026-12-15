@@ -72,6 +72,7 @@ MODEL = model(s, forward, checkpoints = checkpoints)
                 ("<|im_start|>".to_string(), 151644),
                 ("<|im_end|>".to_string(), 151645),
             ]),
+            roles: BTreeMap::new(),
         }
     );
 }
@@ -204,6 +205,21 @@ fn a_read_names_a_field_once_and_some_path() {
     assert!(why.contains("at least one path"), "{why}");
     let why = refused(&entry("    b.read_tokenizer(1, [\"t.json\"])"));
     assert!(why.contains("is a tokenizer of the state"), "{why}");
+    let why = refused(&entry(
+        "    b.read_tokenizer(s.tok, [\"tokenizer.json\", \"gguf:tokenizer\"])",
+    ));
+    assert!(why.contains("other than \"gguf:tokenizer.ggml\""), "{why}");
+    let why = refused(&entry("    b.read_tokenizer(s.tok, [\"../t.json\"])"));
+    assert!(why.contains("inside the checkpoint's directory"), "{why}");
+}
+
+#[test]
+fn a_gguf_checkpoint_names_its_own_metadata_as_a_candidate() {
+    let p = opened(&format!(
+        "{FORWARD}\ndef checkpoints(b, s):\n    b.read_tokenizer(s.tok, [\"tokenizer.json\", \"gguf:tokenizer.ggml\"])\n\nMODEL = model(struct(tok = tokenizer.byte_bpe(vocab = 2, split = \"x\")), forward, checkpoints = checkpoints)\n"
+    ));
+    let (_, paths) = &p.tokenizers()["tok"];
+    assert_eq!(paths, &["tokenizer.json", tokenizer::GGUF_METADATA]);
 }
 
 #[test]

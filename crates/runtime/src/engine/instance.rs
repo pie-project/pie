@@ -43,6 +43,7 @@ impl InstanceBindingPlan {
             engine_id,
             pacing_wait_id,
             binding: InstanceBinding {
+                instance_chunks: None,
                 program,
                 channels,
                 seeds,

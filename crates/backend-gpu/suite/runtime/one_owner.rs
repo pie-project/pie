@@ -221,6 +221,7 @@ fn one_program_driving_eight_lanes_settles_every_step() {
                     },
                     device_resolved: Default::default(),
                     instance_slots: Vec::new(),
+                    instance_chunks: None,
                     ring_slots: Vec::new(),
                     adapter_slots: Vec::new(),
                     scratch: engine::ScratchPlace::None,

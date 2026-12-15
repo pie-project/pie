@@ -498,6 +498,19 @@ pub struct Dflash {
     pub kv_heads: u64,
     pub head_dim: u64,
     pub inter: u64,
+    /// DFlash2's dynamic convolution over each block's sublayers: its taps
+    /// and its group's width.
+    pub conv: Option<(u64, u64)>,
+    /// Its readout: DFlash2's candidate selector or DSpark's Markov head,
+    /// and its rank.
+    pub readout: Option<(Readout, u64)>,
+}
+
+/// A block drafter's readout past its plain argmax.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readout {
+    Selector,
+    Markov,
 }
 
 /// How a checkpoint spells a Qwen 3.5 model's tensors.
@@ -520,6 +533,15 @@ pub enum Layout {
     /// `.input_scale`), each attention and recurrence projection FP8 (e4m3
     /// under one `.weight_scale`), the rest bf16.
     ModelOpt,
+    /// Qwen3-Next's release: `model.`, each GDN's q, k, v and z fused head
+    /// by head (`in_proj_qkvz`) and its beta and alpha (`in_proj_ba`),
+    /// experts expert by expert, no tower.
+    Next,
+    /// Qwen3-Next's FP8 release: [`Layout::Next`], each attention and
+    /// recurrence projection, expert and the shared expert e4m3 beside f32
+    /// `.weight_scale_inv` factors a 128-square block; `in_proj_ba`, the
+    /// router and the shared expert's gate bf16.
+    NextFp8,
 }
 
 /// A tensor of a fixture checkpoint: its name, shape and dtype.
@@ -549,8 +571,11 @@ pub fn qwen35_checkpoint_with(
 ) -> ztensor::Source {
     let mlx = matches!(layout, Layout::Mlx | Layout::MlxU4);
     let modelopt = layout == Layout::ModelOpt;
+    let next = matches!(layout, Layout::Next | Layout::NextFp8);
     let p = if mlx {
         "language_model.model."
+    } else if next {
+        "model."
     } else {
         "model.language_model."
     };
@@ -592,13 +617,24 @@ pub fn qwen35_checkpoint_with(
             put(n("self_attn.q_norm.weight"), vec![c.head_dim]);
             put(n("self_attn.k_norm.weight"), vec![c.head_dim]);
         } else {
-            put(n("linear_attn.in_proj_qkv.weight"), vec![qkv, c.hidden]);
-            put(
-                n("linear_attn.in_proj_z.weight"),
-                vec![c.v_heads * c.v_dim, c.hidden],
-            );
-            put(n("linear_attn.in_proj_b.weight"), vec![c.v_heads, c.hidden]);
-            put(n("linear_attn.in_proj_a.weight"), vec![c.v_heads, c.hidden]);
+            if next {
+                put(
+                    n("linear_attn.in_proj_qkvz.weight"),
+                    vec![qkv + c.v_heads * c.v_dim, c.hidden],
+                );
+                put(
+                    n("linear_attn.in_proj_ba.weight"),
+                    vec![2 * c.v_heads, c.hidden],
+                );
+            } else {
+                put(n("linear_attn.in_proj_qkv.weight"), vec![qkv, c.hidden]);
+                put(
+                    n("linear_attn.in_proj_z.weight"),
+                    vec![c.v_heads * c.v_dim, c.hidden],
+                );
+                put(n("linear_attn.in_proj_b.weight"), vec![c.v_heads, c.hidden]);
+                put(n("linear_attn.in_proj_a.weight"), vec![c.v_heads, c.hidden]);
+            }
             let conv = if mlx {
                 vec![qkv, c.conv_kernel, 1]
             } else {
@@ -626,7 +662,7 @@ pub fn qwen35_checkpoint_with(
                     put(e("gate_proj"), vec![experts, c.inter, c.hidden]);
                     put(e("up_proj"), vec![experts, c.inter, c.hidden]);
                     put(e("down_proj"), vec![experts, c.hidden, c.inter]);
-                } else if modelopt {
+                } else if modelopt || next {
                     // Expert by expert, as ModelOpt exports them.
                     for i in 0..experts {
                         let e = |leg: &str| n(&format!("mlp.experts.{i}.{leg}.weight"));
@@ -760,6 +796,34 @@ pub fn qwen35_checkpoint_with(
             put(n("mlp.gate_proj.weight"), vec![d.inter, h]);
             put(n("mlp.up_proj.weight"), vec![d.inter, h]);
             put(n("mlp.down_proj.weight"), vec![h, d.inter]);
+            if let Some((taps, group)) = d.conv {
+                for which in ["attention_conv", "mlp_conv"] {
+                    put(n(&format!("{which}.base_kernel")), vec![2 * taps, h]);
+                    put(
+                        n(&format!("{which}.kernel_projection.weight")),
+                        vec![2 * taps * (h / group), h],
+                    );
+                }
+            }
+        }
+        match d.readout {
+            None => {}
+            Some((Readout::Selector, rank)) => {
+                let p = |leaf: &str| format!("aux.candidate_selector.{leaf}");
+                put(p("hidden_projection.weight"), vec![rank, h]);
+                put(p("predecessor_codebook"), vec![c.vocab, rank]);
+                put(p("successor_codebook"), vec![c.vocab, rank]);
+            }
+            Some((Readout::Markov, rank)) => {
+                put(
+                    "aux.markov_head.markov_w1.weight".to_string(),
+                    vec![c.vocab, rank],
+                );
+                put(
+                    "aux.markov_head.markov_w2.weight".to_string(),
+                    vec![c.vocab, rank],
+                );
+            }
         }
     }
     tensors.extend(f32s.into_iter().map(|(n, s)| (n, s, "F32")));
@@ -768,6 +832,9 @@ pub fn qwen35_checkpoint_with(
     }
     if layout == Layout::MlxU4 {
         tensors = mlx_quantized(tensors);
+    }
+    if layout == Layout::NextFp8 {
+        tensors = block_fp8(tensors);
     }
     edit(&mut tensors);
     sparse_safetensors(&dir.join("model.safetensors"), tensors)
@@ -813,6 +880,34 @@ fn mlx_quantized(tensors: Vec<Held>) -> Vec<Held> {
 /// e4m3 a 16, scalar `.weight_scale_2` and `.input_scale`); each attention
 /// and recurrence projection FP8 (e4m3 under a scalar `.weight_scale`, and
 /// `.input_scale`); the rest as they were.
+/// The release's block FP8, as Qwen's FP8 releases store it: each
+/// projection e4m3 beside an f32 `.weight_scale_inv` factor a 128-square
+/// block.
+fn block_fp8(tensors: Vec<Held>) -> Vec<Held> {
+    const FP8: [&str; 9] = [
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",
+        "linear_attn.in_proj_qkvz.weight",
+        "linear_attn.out_proj.weight",
+        ".gate_proj.weight",
+        ".up_proj.weight",
+        ".down_proj.weight",
+    ];
+    let mut out = Vec::new();
+    for (name, shape, dtype) in tensors {
+        if name.starts_with("model.layers.") && FP8.iter().any(|t| name.ends_with(t)) {
+            let blocks = vec![shape[0].div_ceil(128), shape[1].div_ceil(128)];
+            out.push((format!("{name}_scale_inv"), blocks, "F32"));
+            out.push((name, shape, "F8_E4M3"));
+        } else {
+            out.push((name, shape, dtype));
+        }
+    }
+    out
+}
+
 fn modelopt_quantized(tensors: Vec<Held>) -> Vec<Held> {
     const NVFP4: [&str; 4] = [
         ".gate_proj.weight",

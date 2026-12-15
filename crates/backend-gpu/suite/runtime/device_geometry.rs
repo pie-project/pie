@@ -510,6 +510,7 @@ fn answers_the_host_path(frames: u8) {
             geometry: GeometryClass::DeviceGeometry,
             device_resolved: Default::default(),
             instance_slots: Vec::new(),
+            instance_chunks: None,
             ring_slots: Vec::new(),
             adapter_slots: Vec::new(),
             extents: engine::program::BindExtents {

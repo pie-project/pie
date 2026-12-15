@@ -1221,6 +1221,7 @@ mod tests {
                 spatial
                     .programs
                     .bind(&InstanceBinding {
+                        instance_chunks: None,
                         program,
                         channels: vec![channel],
                         seeds: Vec::new(),

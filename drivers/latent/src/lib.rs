@@ -10,7 +10,7 @@
 
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
-use inferlet_wire::{ApiError, Envelope, emit_error, images};
+use inferlet_wire::{ApiError, Envelope, emit_error, images, is_emitted};
 
 fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
     model::lane_of(&[("reading", reading), ("stream", stream)])
@@ -105,9 +105,12 @@ fn encode(
 async fn main(input: String) -> Result<String> {
     let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
     let req = images::parse(&envelope.body).map_err(emit_error)?;
-    let (pngs, trace) = generate(&req)
-        .await
-        .map_err(|e| emit_error(ApiError::new(500, serde_json::json!({"error": {"message": e, "type": "server_error", "param": null, "code": null}}))))?;
+    let (pngs, trace) = generate(&req).await.map_err(|e| {
+        if is_emitted(&e) {
+            return e;
+        }
+        emit_error(ApiError::openai_server(e))
+    })?;
     let trace = trace
         .map(|t| serde_json::to_value(t).map_err(|e| e.to_string()))
         .transpose()?;
@@ -133,7 +136,7 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
         None => return Err("`steps` is required for this model".into()),
         Some(steps) => steps,
     };
-    let sched = FlowMatchEuler::from_schedule(&fact, steps, None)?;
+    let sched = FlowMatchEuler::of_model(steps, n).await?;
     let mut ts = sched.timesteps();
     ts.push(0.0);
 
@@ -190,7 +193,7 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
         k.put(&zero);
         t.put(at(&ts.read(), &zero));
     };
-    let denoise = |first: bool| -> Result<ForwardPass> {
+    let denoise = |reading: &str, first: bool| -> Result<ForwardPass> {
         let pass = ForwardPass::new();
         // each picture its group: a context lane and a latents lane
         for (g, ((ctx, len), x)) in conds.iter().zip(&xs).enumerate() {
@@ -199,7 +202,7 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
                 .enumerate()
             {
                 let at = 2 * g as u32 + s as u32;
-                on(&pass, at, "denoise", stream)?;
+                on(&pass, at, reading, stream)?;
                 pass.group(at, g as u32)?;
                 for decl in &lane.inputs {
                     let ch = match decl.name.as_str() {
@@ -218,6 +221,15 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
                 }
             }
         }
+        // A size wider than one fire carries is the request's to fix: a 400
+        // naming both figures, before the pass is sent.
+        let rows = pass.rows()?;
+        images::rows_fit(
+            rows.total,
+            rows.widest_lane.unwrap_or(0),
+            model::max_pass_rows(),
+            model::max_sequence_tokens(),
+        )?;
         if first {
             pass.prologue(prologue.clone());
         }
@@ -242,13 +254,21 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
         });
         Ok(pass)
     };
-    let head = denoise(true)?;
-    let rest = denoise(false)?;
+    // A pass for each expert's reading (the schedule's `expert` row; one
+    // `denoise` where it states none) and position, built once.
+    let mut passes: Vec<((String, bool), ForwardPass)> = Vec::new();
     for step in 0..num_steps {
-        let pass = if step == 0 { &head } else { &rest };
-        pass.submit(&pipe)?;
+        let key = (sched.reading(step), step == 0);
+        let i = match passes.iter().position(|(k, _)| *k == key) {
+            Some(i) => i,
+            None => {
+                passes.push((key.clone(), denoise(&key.0, key.1)?));
+                passes.len() - 1
+            }
+        };
+        passes[i].1.submit(&pipe)?;
         if let Some(trace) = &mut trace {
-            trace.passes.push("denoise".into());
+            trace.passes.push(key.0);
         }
     }
 

@@ -276,7 +276,7 @@ fn each_stream_of_the_denoise_reading_classifies_into_its_own_class() {
     assert_eq!(
         readings(KLEIN),
         Some(
-            ["text", "denoise", "vae.decode", "vae.encode"]
+            ["text", "denoise", "vae.decode", "vae.encode", "schedule"]
                 .map(String::from)
                 .to_vec()
         )

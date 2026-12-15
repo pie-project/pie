@@ -650,6 +650,7 @@ fn a_park_and_unpark_moves_through_the_host_and_rebinds_the_new_refs() {
         id: instance,
         instance: now[..3].to_vec(),
         rings: vec![::engine::RingSlots {
+            chunks: None,
             channel: 1,
             slots: now[3..].to_vec(),
         }],

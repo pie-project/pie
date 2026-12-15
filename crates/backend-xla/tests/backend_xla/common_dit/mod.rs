@@ -700,6 +700,7 @@ impl Rig {
     pub fn bind(&mut self, program: ProgramId, channels: Vec<ChannelId>, rows: u32) -> InstanceId {
         self.engine
             .bind(&InstanceBinding {
+                instance_chunks: None,
                 program,
                 channels,
                 seeds: Vec::new(),

@@ -82,7 +82,8 @@ pub mod model {
         switches().into_iter().find(|decl| decl.name == name)
     }
     pub use crate::pie::inferlet::tokenizer::{
-        Token, decode, encode, special_tokens, split_regex, token_bytes, tokens_with_prefix, vocabs,
+        Token, decode, encode, role, special_tokens, split_regex, token_bytes, tokens_with_prefix,
+        vocabs,
     };
 }
 

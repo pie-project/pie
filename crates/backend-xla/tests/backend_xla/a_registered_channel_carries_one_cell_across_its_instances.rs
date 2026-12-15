@@ -65,6 +65,7 @@ fn bind(rig: &mut Rig, program: ProgramId, seeded: bool) -> InstanceId {
     engine::Programs::bind(
         &mut rig.engine,
         &InstanceBinding {
+            instance_chunks: None,
             program,
             channels: vec![COUNTER, out],
             seeds: if seeded {
@@ -220,6 +221,7 @@ fn a_guest_fault_fails_its_own_lanes_alone() {
         engine::Programs::bind(
             &mut rig.engine,
             &InstanceBinding {
+                instance_chunks: None,
                 program,
                 channels: vec![input, out],
                 seeds: if seeded {

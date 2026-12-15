@@ -151,6 +151,7 @@ impl Guest {
             .iter()
             .filter(|ring| !registered(ring.channel))
             .map(|ring| RingSlots {
+                chunks: None,
                 channel: ring.channel,
                 slots: self.channel.take(&ring.footprint),
             })
@@ -244,6 +245,7 @@ pub fn alone_slots(
 ) -> backend_cuda::program::Slots {
     let held = plane.held(program).expect("the program's items");
     backend_cuda::program::Slots {
+        instance_chunks: None,
         instance: Vec::new(),
         rings: held
             .ring_bytes
@@ -251,6 +253,7 @@ pub fn alone_slots(
             .enumerate()
             .filter(|(_, bytes)| bytes.is_some())
             .map(|(channel, _)| RingSlots {
+                chunks: None,
                 channel: channel as u32,
                 slots: Vec::new(),
             })

@@ -64,12 +64,13 @@ def layernorm(dim = None, dtype = None, eps = 1e-5, bias = True):
 
     return module(s, forward)
 
-def swiglu(hidden, inter, dtype = None, bias = False, turn_in = None, turn_out = None):
-    """SwiGLU feed-forward block (`s.gate`, `s.up`, `s.down`)."""
+def swiglu(hidden, inter, dtype = None, bias = False, turn_in = None, turn_out = None, group = None):
+    """SwiGLU feed-forward block (`s.gate`, `s.up`, `s.down`), its
+    projections declared in `group` where one is named."""
     s = struct(
-        gate = linear(hidden, inter, dtype, bias = bias, turn = turn_in),
-        up = linear(hidden, inter, dtype, bias = bias, turn = turn_in),
-        down = linear(inter, hidden, dtype, bias = bias, turn = turn_out),
+        gate = linear(hidden, inter, dtype, bias = bias, turn = turn_in, group = group),
+        up = linear(hidden, inter, dtype, bias = bias, turn = turn_in, group = group),
+        down = linear(inter, hidden, dtype, bias = bias, turn = turn_out, group = group),
     )
 
     def forward(s, x):

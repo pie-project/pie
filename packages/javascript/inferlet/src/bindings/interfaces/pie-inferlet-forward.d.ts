@@ -112,6 +112,17 @@ export interface MediaSpanAudio {
  *   a beam leaves the set folded past its prompt. A guest that wants the
  *   prompt state back forks the set before the search.
  */
+/**
+* The rows one fire of a pass binds, as `program` and the engine count
+* them: `total` against `model.max-pass-rows()`, `widest-lane` (the
+* most rows any one lane binds) against `model.max-sequence-tokens()`,
+* a lane's seat. `widest-lane` is none for a pass that embeds tokens:
+* its lanes' spans are the guest's own `indptr`.
+*/
+export interface PassRows {
+  total: number,
+  widestLane?: number,
+}
 export interface StateGeometry {
   positions?: Channel,
   slots?: Channel,
@@ -216,4 +227,14 @@ export class ForwardPass {
   * out and rejects any stage this interface does not admit.
   */
   program(containerBytes: Data, channels: Array<Channel>): void;
+  /**
+  * The rows one fire of this pass binds (`pass-rows`): the tokens
+  * bound to `embed` for a pass that embeds, else each lane's row
+  * inputs' rows, or its clips' patches padded to its voxel input's
+  * rows. A guest holds them to the deployment's limits before
+  * `program` and refuses a request too large for them by the
+  * figures. Refused while a lane's switches or inputs leave its rows
+  * unstated.
+  */
+  rows(): PassRows;
 }

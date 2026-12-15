@@ -114,6 +114,7 @@ fn bind_fold(model: &mut Model) -> InstanceId {
     engine::Programs::bind(
         &mut model.engine,
         &InstanceBinding {
+            instance_chunks: None,
             program,
             channels,
             seeds: Vec::new(),

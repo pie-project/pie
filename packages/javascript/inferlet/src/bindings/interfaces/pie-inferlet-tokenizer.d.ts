@@ -41,6 +41,12 @@ export function splitRegex(): string;
  * Returns the special tokens recognized by the model
  */
 export function specialTokens(): Array<Token>;
+/**
+ * The id of the token the model gives `name` (HF's pad, bos, eos...): an
+ * open set of roles the model states and the host gives no meaning to.
+ * None when the model gives that role no token.
+ */
+export function role(name: string): number | undefined;
 export type Error = import('./pie-inferlet-types.js').Error;
 /**
  * One entry of a token table: the id the model uses and the raw bytes it

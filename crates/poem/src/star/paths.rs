@@ -288,6 +288,14 @@ fn walk<'v>(
             primary: m.primary,
         });
     }
+    if let Some(members) = crate::star::program::by_part_members(v) {
+        // Each part's value, named alike: one field, whichever is served.
+        let members = members
+            .into_iter()
+            .map(|(part, x)| (part, walk(heap, x, path, visit, states)))
+            .collect();
+        return crate::star::program::alloc_by_part(heap, members);
+    }
     if let Some(s) = v.downcast_ref::<StateValue>() {
         let mut named = s.0.clone();
         let canonical = states.entry(origin(v)).or_insert_with(|| path.to_string());

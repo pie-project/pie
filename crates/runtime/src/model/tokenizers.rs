@@ -1,0 +1,472 @@
+//! A program's tokenizers at boot: each field of its state that holds a
+//! [`TokenizerSpec`], read from the first candidate its `checkpoints(b, s)`
+//! names (`b.read_tokenizer(s.tok, [...])`) that the checkpoint holds.
+//!
+//! A candidate is a file relative to the checkpoint's directory (the
+//! directory itself, or the one a single checkpoint file sits in), or
+//! [`tokenizer::GGUF_METADATA`]: the `tokenizer.ggml.*` tables of the
+//! checkpoint's own GGUF file.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, anyhow, bail};
+use tokenizer::{Candidate, Source, Tokenizer, TokenizerSpec};
+
+/// Every tokenizer `program` states, by its field's name, read against the
+/// checkpoint at `weights` (a directory or one checkpoint file).
+pub fn read_all(
+    program: &poem::star::Program,
+    weights: &Path,
+) -> Result<BTreeMap<String, Arc<Tokenizer>>> {
+    program
+        .tokenizers()
+        .iter()
+        .map(|(field, (spec, candidates))| {
+            let tokenizer = read(spec, candidates, weights)
+                .with_context(|| format!("the tokenizer `s.{field}`"))?;
+            Ok((field.clone(), Arc::new(tokenizer)))
+        })
+        .collect()
+}
+
+/// The tokenizer `spec` states, read from the first of `candidates` the
+/// checkpoint at `weights` holds.
+pub fn read(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Result<Tokenizer> {
+    if candidates.is_empty() {
+        bail!(
+            "the model's `checkpoints(b, s)` names no candidate to read it from \
+             (`b.read_tokenizer(s.tok, [...])`)"
+        );
+    }
+    let dir = if weights.is_dir() {
+        weights
+    } else {
+        weights.parent().unwrap_or(Path::new("."))
+    };
+    for text in candidates {
+        match Candidate::parse(text)? {
+            Candidate::File(relative) => {
+                let path = dir.join(relative);
+                if path.is_file() {
+                    return Tokenizer::from_spec_file(spec, &path);
+                }
+            }
+            Candidate::GgufMetadata => {
+                let Some(gguf) = gguf_of(weights)? else {
+                    continue;
+                };
+                let tables = checkpoint::file::zt::parse_tokenizer_tables(&gguf)
+                    .map_err(|why| anyhow!("reading {}: {why}", gguf.display()))?;
+                if tables.is_empty() {
+                    continue;
+                }
+                return Tokenizer::from_spec(
+                    spec,
+                    Source::Gguf(tokenizer::loader::gguf::Tables {
+                        model: &tables.model,
+                        pre: tables.pre.as_deref(),
+                        tokens: &tables.tokens,
+                        token_types: &tables.token_types,
+                        merges: &tables.merges,
+                    }),
+                )
+                .with_context(|| format!("reading {}'s tokenizer.ggml tables", gguf.display()));
+            }
+        }
+    }
+    bail!(
+        "the checkpoint at {} holds none of the tokenizer candidates {candidates:?}",
+        weights.display()
+    )
+}
+
+/// The GGUF file whose metadata `weights` carries: `weights` itself when it
+/// is one, else the first (by name) `.gguf` of the directory, where a split
+/// GGUF's first shard keeps the metadata.
+fn gguf_of(weights: &Path) -> Result<Option<PathBuf>> {
+    if weights.is_file() {
+        return Ok(is_gguf(weights)?.then(|| weights.to_path_buf()));
+    }
+    if !weights.is_dir() {
+        return Ok(None);
+    }
+    let mut ggufs = Vec::new();
+    for entry in
+        std::fs::read_dir(weights).with_context(|| format!("listing {}", weights.display()))?
+    {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            && path.is_file()
+            && is_gguf(&path)?
+        {
+            ggufs.push(path);
+        }
+    }
+    ggufs.sort();
+    Ok(ggufs.into_iter().next())
+}
+
+fn is_gguf(path: &Path) -> Result<bool> {
+    let mut magic = [0u8; 4];
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    Ok(file.read_exact(&mut magic).is_ok() && &magic == b"GGUF")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokenizer::{Kind, Specials};
+
+    const SPLIT: &str = r"\p{L}+|\p{N}|\s+|[^\s\p{L}\p{N}]+";
+
+    fn mapped(byte: u8) -> String {
+        // GPT-2's byte-to-character alphabet.
+        let direct = |b: u8| matches!(b, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF);
+        if direct(byte) {
+            return char::from(byte).to_string();
+        }
+        let shifted = (0..byte).filter(|b| !direct(*b)).count() as u32;
+        char::from_u32(256 + shifted).unwrap().to_string()
+    }
+
+    /// A byte-level vocabulary: 256 bytes, `ab`, `abc`, then `<|end|>`.
+    fn tokens() -> (Vec<String>, Vec<String>) {
+        let mut tokens: Vec<String> = (0u8..=255).map(mapped).collect();
+        tokens.extend(["ab".into(), "abc".into()]);
+        (tokens, vec!["a b".into(), "ab c".into()])
+    }
+
+    fn spec() -> TokenizerSpec {
+        TokenizerSpec {
+            kind: Kind::ByteBpe {
+                split: Some(SPLIT.into()),
+                prefer_whole_token: false,
+                nfc: false,
+                collapse_whitespace: false,
+                lowercase: false,
+                end_of_word: None,
+            },
+            vocab: 259,
+            specials: BTreeMap::from([("<|end|>".to_string(), 258)]),
+            roles: BTreeMap::new(),
+        }
+    }
+
+    fn tokenizer_json() -> Vec<u8> {
+        let (tokens, merges) = tokens();
+        let vocab: serde_json::Map<String, serde_json::Value> = tokens
+            .iter()
+            .enumerate()
+            .map(|(id, t)| (t.clone(), serde_json::json!(id)))
+            .collect();
+        serde_json::to_vec(&serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{"id": 258, "content": "<|end|>", "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false, "special": true}],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": SPLIT}, "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false}
+            ]},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false},
+            "model": {"type": "BPE", "dropout": null, "unk_token": null,
+                "continuing_subword_prefix": "", "end_of_word_suffix": "", "fuse_unk": false,
+                "byte_fallback": false, "vocab": vocab, "merges": merges}
+        }))
+        .unwrap()
+    }
+
+    /// A GGUF v3 with no tensors and the vocabulary as its tokenizer tables
+    /// (`model` its `tokenizer.ggml.model`), or with none when `model` is
+    /// `None`.
+    fn gguf(model: Option<&str>) -> Vec<u8> {
+        fn string(out: &mut Vec<u8>, s: &str) {
+            out.extend((s.len() as u64).to_le_bytes());
+            out.extend(s.as_bytes());
+        }
+        fn kv_strings(out: &mut Vec<u8>, key: &str, items: &[String]) {
+            string(out, key);
+            out.extend(9u32.to_le_bytes());
+            out.extend(8u32.to_le_bytes());
+            out.extend((items.len() as u64).to_le_bytes());
+            for item in items {
+                string(out, item);
+            }
+        }
+        let (mut tokens, merges) = tokens();
+        tokens.extend(["<|end|>".into(), "[PAD259]".into()]);
+        let mut types = vec![1i32; 258];
+        types.extend([3, 5]);
+
+        let mut kvs = Vec::new();
+        let mut count = 1u64;
+        string(&mut kvs, "general.architecture");
+        kvs.extend(8u32.to_le_bytes());
+        string(&mut kvs, "test");
+        if let Some(model) = model {
+            count += 5;
+            string(&mut kvs, "tokenizer.ggml.model");
+            kvs.extend(8u32.to_le_bytes());
+            string(&mut kvs, model);
+            string(&mut kvs, "tokenizer.ggml.pre");
+            kvs.extend(8u32.to_le_bytes());
+            string(&mut kvs, "whatever-it-names");
+            kv_strings(&mut kvs, "tokenizer.ggml.tokens", &tokens);
+            kv_strings(&mut kvs, "tokenizer.ggml.merges", &merges);
+            string(&mut kvs, "tokenizer.ggml.token_type");
+            kvs.extend(9u32.to_le_bytes());
+            kvs.extend(5u32.to_le_bytes());
+            kvs.extend((types.len() as u64).to_le_bytes());
+            for t in &types {
+                kvs.extend(t.to_le_bytes());
+            }
+        }
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(0u64.to_le_bytes());
+        out.extend(count.to_le_bytes());
+        out.extend(kvs);
+        out.resize(out.len().div_ceil(32) * 32, 0);
+        out
+    }
+
+    fn candidates(list: &[&str]) -> Vec<String> {
+        list.iter().map(|c| c.to_string()).collect()
+    }
+
+    #[test]
+    fn a_gguf_checkpoint_reads_its_tokenizer_from_its_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("model-q4.gguf");
+        std::fs::write(&file, gguf(Some("gpt2"))).unwrap();
+        let want = ["tokenizer.json", tokenizer::GGUF_METADATA];
+
+        // The file itself, or the directory holding it.
+        for weights in [file.as_path(), dir.path()] {
+            let t = read(&spec(), &candidates(&want), weights).unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(t.encode("abc ab<|end|>"), vec![257, 32, 256, 258]);
+            assert_eq!(t.decode(&[257, 258], Specials::Skip), "abc");
+        }
+
+        // A tokenizer.json beside it is read first when named first, and
+        // reads alike.
+        std::fs::write(dir.path().join("tokenizer.json"), tokenizer_json()).unwrap();
+        let json = read(&spec(), &candidates(&want), &file).unwrap();
+        let gguf = read(&spec(), &candidates(&want[1..]), &file).unwrap();
+        for text in ["abc ab<|end|>", "cab  ba 12!", ""] {
+            assert_eq!(json.encode(text), gguf.encode(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_candidate_the_checkpoint_does_not_hold_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = dir.path().join("model.safetensors");
+        std::fs::write(&st, b"not a gguf").unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), tokenizer_json()).unwrap();
+        // Not a GGUF: the metadata candidate is passed over.
+        let order = candidates(&[tokenizer::GGUF_METADATA, "tokenizer.json"]);
+        read(&spec(), &order, &st).unwrap();
+        // A GGUF without tokenizer tables is passed over as well.
+        let bare = dir.path().join("bare.gguf");
+        std::fs::write(&bare, gguf(None)).unwrap();
+        read(&spec(), &order, &bare).unwrap();
+
+        let why = format!(
+            "{:#}",
+            read(&spec(), &candidates(&[tokenizer::GGUF_METADATA]), &bare)
+                .err()
+                .expect("refused")
+        );
+        assert!(
+            why.contains("holds none of the tokenizer candidates"),
+            "{why}"
+        );
+        let why = format!("{:#}", read(&spec(), &[], &bare).err().expect("refused"));
+        assert!(why.contains("names no candidate"), "{why}");
+    }
+
+    #[test]
+    fn a_gguf_of_another_tokenizer_model_is_refused_not_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("m.gguf");
+        std::fs::write(&file, gguf(Some("llama"))).unwrap();
+        let why = format!(
+            "{:#}",
+            read(&spec(), &candidates(&[tokenizer::GGUF_METADATA]), &file)
+                .err()
+                .expect("refused")
+        );
+        assert!(why.contains("byte-level BPE (`gpt2`)"), "{why}");
+    }
+
+    /// A released GGUF and the tokenizer.json of the same model: every text
+    /// encodes to the same ids through both sources. `PIE_GGUF_TOKENIZER_CHECK`
+    /// names `<file.gguf>:<tokenizer.json>`.
+    #[test]
+    #[ignore = "reads a released GGUF named by PIE_GGUF_TOKENIZER_CHECK"]
+    fn a_released_gguf_encodes_as_its_tokenizer_json() {
+        let named = std::env::var("PIE_GGUF_TOKENIZER_CHECK").expect("set the variable");
+        let (gguf, json) = named.split_once(':').expect("<file.gguf>:<tokenizer.json>");
+        let json_bytes = std::fs::read(json).unwrap();
+        let from_json = tokenizer::loader::huggingface::from_slice(&json_bytes).unwrap();
+        let specials: BTreeMap<String, u32> = from_json
+            .special_tokens()
+            .map(|(id, bytes)| (String::from_utf8(bytes.to_vec()).unwrap(), id))
+            .collect();
+        // The spec the model file would state: the file's split, and NFC
+        // where the file normalizes.
+        let spec_of = |nfc| TokenizerSpec {
+            kind: Kind::ByteBpe {
+                split: from_json.split_regex().map(str::to_string),
+                prefer_whole_token: false,
+                nfc,
+                collapse_whitespace: false,
+                lowercase: false,
+                end_of_word: None,
+            },
+            vocab: from_json.vocab_size() as u32,
+            specials: specials.clone(),
+            roles: BTreeMap::new(),
+        };
+        let (spec, from_json) = [true, false]
+            .into_iter()
+            .find_map(|nfc| {
+                let spec = spec_of(nfc);
+                Tokenizer::from_spec(&spec, Source::HfJson(&json_bytes))
+                    .ok()
+                    .map(|t| (spec, t))
+            })
+            .expect("the tokenizer.json is byte-level BPE with one split");
+        let from_gguf = read(
+            &spec,
+            &candidates(&[tokenizer::GGUF_METADATA]),
+            Path::new(gguf),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(from_gguf.vocab_size(), from_json.vocab_size());
+
+        let texts = released_texts();
+        let (mut ids, mut differ) = (0usize, Vec::new());
+        for text in &texts {
+            let (a, b) = (from_json.encode(text), from_gguf.encode(text));
+            ids += a.len();
+            if a != b {
+                differ.push(text.clone());
+            }
+            assert_eq!(
+                from_gguf.decode(&b, Specials::Keep),
+                from_json.decode(&a, Specials::Keep)
+            );
+        }
+        let skip_differs = (0..from_json.vocab_size() as u32)
+            .filter(|id| {
+                from_json.decode(&[*id], Specials::Skip) != from_gguf.decode(&[*id], Specials::Skip)
+            })
+            .collect::<Vec<_>>();
+        eprintln!(
+            "{} texts, {ids} ids, {} differ; ids decoded apart with specials skipped: {:?}",
+            texts.len(),
+            differ.len(),
+            skip_differs
+                .iter()
+                .map(
+                    |id| String::from_utf8_lossy(&from_json.id_to_token(*id).unwrap_or_default())
+                        .into_owned()
+                )
+                .collect::<Vec<_>>()
+        );
+        assert!(differ.is_empty(), "{differ:?}");
+    }
+
+    /// The Qwen 3.5 program's tokenizer, read through boot's resolution from
+    /// each directory `PIE_QWEN35_TOKENIZERS` names (`:`-separated), each
+    /// holding a released tokenizer.json: the official one spells the spec's
+    /// 248070 ids, a repack may append added tokens past them.
+    #[test]
+    #[ignore = "reads released tokenizer.json files named by PIE_QWEN35_TOKENIZERS"]
+    fn qwen35_reads_its_released_tokenizers_and_their_repacks() {
+        let dirs = std::env::var("PIE_QWEN35_TOKENIZERS").expect("set the variable");
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let program =
+            poem::star::Program::open(&poem::star::Source::dir(models), "qwen35_d0p8b.poem")
+                .unwrap_or_else(|e| panic!("{e:#}"));
+        let (spec, _) = &program.tokenizers()["tokenizer"];
+        assert_eq!(spec.vocab, 248070);
+        let mut read_ones = Vec::new();
+        for dir in dirs.split(':') {
+            let all = read_all(&program, Path::new(dir)).unwrap_or_else(|e| panic!("{dir}: {e:#}"));
+            let t = Arc::clone(&all["tokenizer"]);
+            eprintln!("{dir}: {} ids", t.vocab_size());
+            read_ones.push(t);
+        }
+        let texts = released_texts();
+        for t in &read_ones[1..] {
+            for text in &texts {
+                assert_eq!(t.encode(text), read_ones[0].encode(text), "{text:?}");
+            }
+        }
+    }
+
+    /// A few hundred texts: prose in many scripts, code, whitespace runs,
+    /// numbers, chat markup, and their combinations.
+    fn released_texts() -> Vec<String> {
+        let seeds = [
+            "Hello, world!",
+            "The quick brown fox jumps over the lazy dog.",
+            "It's what they'd've done; we're sure you'll see I'm right.",
+            "día café naïve résumé über façade Ångström",
+            "e\u{301}cole n\u{303}andu A\u{30a} (decomposed accents)",
+            "日本語のテキストを分割します。東京は大きい。",
+            "中文测试：今天天气很好，我们去公园散步吧。",
+            "한국어 문장을 토큰화합니다. 안녕하세요!",
+            "مرحبا بالعالم، كيف حالك اليوم؟",
+            "שלום עולם, מה שלומך?",
+            "Привет, мир! Как дела? Ёжик в тумане.",
+            "Γειά σου Κόσμε· αβγδε ΑΒΓΔΕ",
+            "नमस्ते दुनिया, आप कैसे हैं?",
+            "สวัสดีชาวโลก ภาษาไทยไม่มีช่องว่าง",
+            "Tiếng Việt có dấu: Xin chào thế giới",
+            "emoji 🌍🎵👨\u{200D}👩\u{200D}👧\u{200D}👦 🇯🇵 ✨ ❤️",
+            "fn main() {\n    let x: Vec<u32> = (0..10).map(|i| i * i).collect();\n    println!(\"{x:?}\");\n}",
+            "def f(a, b=2, *args, **kw):\n\treturn {'a': a, \"b\": [b, *args]}\n",
+            "#include <stdio.h>\nint main(void){printf(\"%d\\n\", 42);return 0;}",
+            "SELECT id, name FROM users WHERE age >= 18 ORDER BY name DESC;",
+            "<div class=\"x\">&nbsp;<a href='/p?q=1&r=2'>link</a></div>",
+            "{\"name\": \"test\", \"values\": [1, 2, 3], \"nested\": {\"k\": null}}",
+            "3.14159265358979323846 1e-10 2.5e+03 -0.001 +42 0xDEADBEEF 1,000,000",
+            "2024-12-14T15:50:00Z 192.168.0.1 user@example.com https://example.com/a_b",
+            "    four spaces\n\n\n\ttab\t\ttabs   \r\n  trailing   ",
+            "a\u{00A0}b\u{2003}c\u{3000}d\u{200B}e",
+            "\n\n\n",
+            "          ",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "!!!???...---___===+++",
+            "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n",
+            "<|endoftext|>text after end<|endoftext|>",
+            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+            "<|fim_prefix|>def add(a, b):\n<|fim_suffix|>\n<|fim_middle|>    return a + b",
+            "<|vision_start|><|image_pad|><|vision_end|>describe",
+            "<|im_start <|im_end| |im_start|> partial markers",
+            "MiXeD CaSe WoRdS and ALLCAPS and lowercase",
+            "don't DON'T Don'T 'quoted' \"double\"",
+        ];
+        let mut texts: Vec<String> = seeds.iter().map(|s| s.to_string()).collect();
+        for (i, a) in seeds.iter().enumerate() {
+            for b in seeds.iter().skip(i + 1).step_by(5) {
+                texts.push(format!("{a} {b}"));
+                texts.push(format!("{a}\n\n{b}"));
+            }
+            texts.push(a.repeat(3));
+            texts.push(format!("  {a}  "));
+        }
+        texts
+    }
+}

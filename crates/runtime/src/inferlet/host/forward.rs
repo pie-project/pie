@@ -116,6 +116,60 @@ pub(crate) fn input_rows(inputs: &[InputBinding]) -> Result<Option<u32>, String>
     Ok(rows.map(|(rows, _)| rows))
 }
 
+/// One float lane's rows and clips, as `program` counts them against
+/// `model.max-pass-rows()`: its row inputs' rows, else one a patch of each
+/// clip padded to its voxel input's stated `rows`.
+fn float_lane_rows(
+    model: &crate::model::Model,
+    at: usize,
+    lane: &crate::pipeline::instance::LaneBinding,
+    decl: &crate::model::Lane,
+) -> Result<(u32, Vec<[u32; 3]>), String> {
+    let clips: Vec<[u32; 3]> = lane
+        .inputs
+        .iter()
+        .filter_map(|binding| binding.clip)
+        .collect();
+    // One row per patch of each clip, padded to its input's `rows`.
+    let tokens = |[pt, ph, pw]: [u32; 3]| {
+        clips
+            .iter()
+            .map(|[t, h, w]| (t / pt.max(1)) * (h / ph.max(1)) * (w / pw.max(1)))
+            .fold(0u32, u32::saturating_add)
+    };
+    let stated = lane
+        .inputs
+        .iter()
+        .filter(|binding| binding.clip.is_some())
+        .find_map(|binding| model.inputs()[binding.id as usize].rows);
+    let padded = |tokens: u32| match stated {
+        None => Some(tokens),
+        Some(poem_ir::RowCount::Exact(n)) => (tokens <= n).then_some(n),
+        Some(poem_ir::RowCount::Multiple(n)) => tokens.checked_next_multiple_of(n),
+    };
+    let rows = match input_rows(&lane.inputs) {
+        Ok(Some(rows)) => rows,
+        Ok(None) if !clips.is_empty() => match decl.patch.map(tokens).map(padded) {
+            None => 1,
+            Some(Some(rows)) => rows,
+            Some(None) => {
+                return Err(format!(
+                    "lane {at}'s clips hold more patches than its voxel \
+                         input's {stated:?} rows"
+                ));
+            }
+        },
+        Ok(None) => {
+            return Err(format!(
+                "lane {at} embeds no tokens and binds no row input; nothing \
+                 states its row count"
+            ));
+        }
+        Err(error) => return Err(format!("lane {at}: {error}")),
+    };
+    Ok((rows, clips))
+}
+
 fn input_names(model: &crate::model::Model) -> String {
     if model.inputs().is_empty() {
         return "it reads none".to_string();
@@ -903,6 +957,62 @@ impl ProcessCtx {
         Ok(attach_lane_media(pass, lane, attached))
     }
 
+    /// `forward-pass.rows`: what `core_program` counts against
+    /// `model.max-pass-rows()`, before a program is attached.
+    fn core_rows(
+        &mut self,
+        this: Resource<ForwardPass>,
+    ) -> Anyhow<Result<pie::inferlet::forward::PassRows, String>> {
+        let embed = self
+            .ctx()
+            .table
+            .get(&this)?
+            .bindings
+            .embed
+            .map(|e| e.tokens);
+        let embed_ids = match embed {
+            Some(rep) => {
+                let resource: Resource<Channel> = Resource::new_borrow(rep);
+                let cell = self.ctx().table.get(&resource)?.cell.clone();
+                let ids = cell.lock().unwrap().numel();
+                Some(ids)
+            }
+            None => None,
+        };
+        let pass = self.ctx().table.get(&this)?;
+        let model = crate::model::model();
+        let count = match &pass.bindings.state {
+            Some(state) => state.lanes.len(),
+            None => pass.bindings.lanes.len().max(1),
+        };
+        let mut lanes = pass.bindings.lanes.clone();
+        lanes.resize_with(count.max(lanes.len()), Default::default);
+        let (mut total, mut widest) = (0u64, 0u32);
+        for (at, lane) in lanes.iter().enumerate() {
+            let decl = match model.lane(&lane.switches) {
+                Ok(decl) => decl,
+                Err(error) => return Ok(Err(format!("lane {at}: {error}"))),
+            };
+            if decl.embeds || decl.reads_kv {
+                return Ok(Ok(pie::inferlet::forward::PassRows {
+                    total: u32::try_from(embed_ids.unwrap_or(0)).unwrap_or(u32::MAX),
+                    widest_lane: None,
+                }));
+            }
+            match float_lane_rows(&model, at, lane, &decl) {
+                Ok((rows, _)) => {
+                    total += u64::from(rows);
+                    widest = widest.max(rows);
+                }
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        Ok(Ok(pie::inferlet::forward::PassRows {
+            total: u32::try_from(total).unwrap_or(u32::MAX),
+            widest_lane: Some(widest),
+        }))
+    }
+
     async fn core_program(
         &mut self,
         this: Resource<ForwardPass>,
@@ -1087,51 +1197,10 @@ impl ProcessCtx {
             } else {
                 let mut floats = Vec::with_capacity(count);
                 for (at, lane) in lanes.iter().enumerate() {
-                    let clips: Vec<[u32; 3]> = lane
-                        .inputs
-                        .iter()
-                        .filter_map(|binding| binding.clip)
-                        .collect();
-                    // One row per patch of each clip, padded to its input's `rows`.
-                    let tokens = |[pt, ph, pw]: [u32; 3]| {
-                        clips
-                            .iter()
-                            .map(|[t, h, w]| (t / pt.max(1)) * (h / ph.max(1)) * (w / pw.max(1)))
-                            .fold(0u32, u32::saturating_add)
-                    };
-                    let stated = lane
-                        .inputs
-                        .iter()
-                        .filter(|binding| binding.clip.is_some())
-                        .find_map(|binding| model.inputs()[binding.id as usize].rows);
-                    let padded = |tokens: u32| match stated {
-                        None => Some(tokens),
-                        Some(poem_ir::RowCount::Exact(n)) => (tokens <= n).then_some(n),
-                        Some(poem_ir::RowCount::Multiple(n)) => tokens.checked_next_multiple_of(n),
-                    };
-                    let rows = match input_rows(&lane.inputs) {
-                        Ok(Some(rows)) => rows,
-                        Ok(None) if !clips.is_empty() => {
-                            match decls[at].patch.map(tokens).map(padded) {
-                                None => 1,
-                                Some(Some(rows)) => rows,
-                                Some(None) => {
-                                    return Ok(Err(format!(
-                                        "lane {at}'s clips hold more patches than its voxel \
-                                         input's {stated:?} rows"
-                                    )));
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            return Ok(Err(format!(
-                                "lane {at} embeds no tokens and binds no row input; nothing \
-                                 states its row count"
-                            )));
-                        }
-                        Err(error) => return Ok(Err(format!("lane {at}: {error}"))),
-                    };
-                    floats.push(FloatLane { rows, clips });
+                    match float_lane_rows(&model, at, lane, &decls[at]) {
+                        Ok((rows, clips)) => floats.push(FloatLane { rows, clips }),
+                        Err(error) => return Ok(Err(error)),
+                    }
                 }
                 let total: u64 = floats.iter().map(|lane| u64::from(lane.rows)).sum();
                 if total > max_rows as u64 {
@@ -1830,6 +1899,13 @@ impl pie::inferlet::forward::HostForwardPass for ProcessCtx {
 
     async fn drop(&mut self, this: Resource<ForwardPass>) -> Anyhow<()> {
         self.core_drop(this).await
+    }
+
+    async fn rows(
+        &mut self,
+        this: Resource<ForwardPass>,
+    ) -> Anyhow<Result<pie::inferlet::forward::PassRows, String>> {
+        self.core_rows(this)
     }
 
     async fn switch(

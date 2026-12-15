@@ -366,6 +366,7 @@ fn an_instance_in_pool_slots_fires_through_moves() {
             id: bound.instance,
             instance: fresh[0].clone(),
             rings: vec![RingSlots {
+                chunks: None,
                 channel: binding.ring_slots[0].channel,
                 slots: fresh[1].clone(),
             }],

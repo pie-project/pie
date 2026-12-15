@@ -27,6 +27,11 @@ pub struct TokenizerSpec {
     /// Tokens that must exist at exactly this id.
     #[serde(default)]
     pub specials: BTreeMap<String, u32>,
+    /// Roles the model gives single tokens (`"pad"` → `"<|endoftext|>"`):
+    /// an open set the host gives no meaning to, resolved to ids at load
+    /// ([`crate::contract::roles`]) and answered to a guest by name.
+    #[serde(default)]
+    pub roles: BTreeMap<String, String>,
 }
 
 /// The pipeline family and the parameters it needs.
@@ -117,6 +122,48 @@ pub enum Source<'a> {
     },
     /// The tokenizer tables of a GGUF file.
     Gguf(gguf::Tables<'a>),
+}
+
+/// The candidate that names a GGUF checkpoint's own tokenizer tables: the
+/// `tokenizer.ggml.*` metadata keys of the checkpoint file, not a file beside
+/// it.
+pub const GGUF_METADATA: &str = "gguf:tokenizer.ggml";
+
+/// One of the places `b.read_tokenizer(s.tok, [candidates])` names, tried in
+/// order: the first that exists is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Candidate<'a> {
+    /// A file, relative to the checkpoint's directory (`tokenizer.json`,
+    /// `tiktoken.model`, `tokenizer_2/tokenizer.json`).
+    File(&'a str),
+    /// The checkpoint's GGUF metadata ([`GGUF_METADATA`]). It exists when
+    /// the checkpoint is a GGUF that carries `tokenizer.ggml.tokens`.
+    GgufMetadata,
+}
+
+impl<'a> Candidate<'a> {
+    /// The candidate `text` spells. A `gguf:` prefix names GGUF metadata and
+    /// takes exactly [`GGUF_METADATA`]; anything else is a relative path.
+    pub fn parse(text: &'a str) -> Result<Self> {
+        if text == GGUF_METADATA {
+            return Ok(Self::GgufMetadata);
+        }
+        ensure!(
+            !text.starts_with("gguf:"),
+            "the tokenizer candidate {text:?} names GGUF metadata other than \
+             {GGUF_METADATA:?}, the only GGUF tables a tokenizer is read from"
+        );
+        ensure!(!text.is_empty(), "a tokenizer candidate names no file");
+        let path = Path::new(text);
+        ensure!(
+            path.is_relative()
+                && !path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "the tokenizer candidate {text:?} is not a path inside the checkpoint's directory"
+        );
+        Ok(Self::File(text))
+    }
 }
 
 impl Kind {
@@ -310,13 +357,30 @@ impl Kind {
 
 impl TokenizerSpec {
     /// The vocabulary count and every pinned special.
+    ///
+    /// A source may spell more ids than the spec states, but only as added
+    /// tokens past them (a repack that appends tokens the model never
+    /// names): each id from the spec's count on must be an added token. They
+    /// are read as the source spells them and hold no role the spec states.
     pub fn verify(&self, tokenizer: &Tokenizer) -> Result<()> {
         let found = tokenizer.vocab_size();
+        let stated = self.vocab as usize;
         ensure!(
-            found == self.vocab as usize,
-            "the spec states a {}-token vocabulary and the tokenizer spells {found}",
-            self.vocab
+            found >= stated,
+            "the spec states a {stated}-token vocabulary and the tokenizer spells {found}"
         );
+        if found > stated {
+            let added: std::collections::HashSet<u32> =
+                tokenizer.added_tokens.iter().map(|t| t.id).collect();
+            if let Some(id) = (self.vocab..found as u32).find(|id| !added.contains(id)) {
+                bail!(
+                    "the spec states a {stated}-token vocabulary and the tokenizer spells \
+                     {found}; past the spec's ids only added tokens may follow, and id {id} \
+                     ({:?}) is of the base vocabulary",
+                    String::from_utf8_lossy(&tokenizer.id_to_token(id).unwrap_or_default())
+                );
+            }
+        }
         for (token, &want) in &self.specials {
             match tokenizer.token_to_id(token) {
                 Some(id) if id == want => {}
@@ -398,6 +462,7 @@ mod tests {
             },
             vocab: 300,
             specials: BTreeMap::from([("<|end|>".to_string(), 299)]),
+            roles: BTreeMap::from([("pad".to_string(), "<|end|>".to_string())]),
         };
         let json = serde_json::to_string(&spec).unwrap();
         assert_eq!(serde_json::from_str::<TokenizerSpec>(&json).unwrap(), spec);

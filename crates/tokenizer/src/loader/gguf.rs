@@ -31,8 +31,23 @@ pub fn from_tables(tables: &Tables) -> Result<Tokenizer> {
     )
 }
 
-/// The tables read with the pipeline `spec` states.
+/// The `tokenizer.ggml.model` this reads: byte-level BPE, whatever
+/// pre-tokenizer `tokenizer.ggml.pre` names.
+const BYTE_LEVEL_BPE: &str = "gpt2";
+
+/// The tables read with the pipeline `spec` states. Only the vocabulary,
+/// merges and token types come from the GGUF; the split and normalization
+/// are the spec's, which also pins the specials, and `tokenizer.ggml.pre`
+/// selects nothing.
 pub(crate) fn from_spec(spec: &TokenizerSpec, tables: &Tables) -> Result<Tokenizer> {
+    ensure!(
+        tables.model == BYTE_LEVEL_BPE,
+        "this GGUF's tokenizer.ggml.model is `{}`; GGUF metadata is read only \
+         as byte-level BPE (`{BYTE_LEVEL_BPE}`); a SentencePiece, unigram or \
+         WordPiece vocabulary is read from a tokenizer.json beside the \
+         checkpoint instead",
+        tables.model
+    );
     let pipeline = spec.kind.byte_level_pipeline("GGUF")?;
     read(tables, pipeline)
 }
@@ -49,19 +64,17 @@ fn read(tables: &Tables, pipeline: Pipeline) -> Result<Tokenizer> {
         tables.token_types.len(),
         tables.tokens.len()
     );
-    ensure!(
-        tables.model == "gpt2",
-        "unsupported tokenizer.ggml.model `{}`; this reads byte-level BPE \
-         (`gpt2`) and refuses the rest rather than compiling a SentencePiece \
-         vocabulary into a byte-level pipeline",
-        tables.model
-    );
 
     let mut vocab = HashMap::with_capacity(tables.tokens.len());
     let mut added = Vec::new();
     let mut trailing_unused = 0usize;
     for (id, (token, kind)) in tables.tokens.iter().zip(tables.token_types).enumerate() {
         let id = u32::try_from(id).expect("a vocabulary that size cannot be indexed");
+        ensure!(
+            trailing_unused == 0 || *kind == UNUSED,
+            "token {id} ({token:?}) follows an unused token; only the padding \
+             at the end of tokenizer.ggml.tokens may be unused"
+        );
         match *kind {
             NORMAL => {
                 ensure!(

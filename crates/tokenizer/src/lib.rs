@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 use bpe::BpeTable;
-pub use spec::{Kind, Prepend, Source, TokenizerSpec};
+pub use spec::{Candidate, GGUF_METADATA, Kind, Prepend, Source, TokenizerSpec};
 
 #[derive(Debug, Clone)]
 pub struct AddedToken {

@@ -1,0 +1,26 @@
+# Qwen 3.5 3B: text only, over Qwen 3's tokenizer.
+
+load("./lib/qwen35.poem", "qwen35", "QWEN3_TOKENIZER")
+
+D3B = struct(
+    layers = 24,
+    vocab = 151936,
+    hidden = 2048,
+    attn_every = 4,
+    q_heads = 16,
+    kv_heads = 2,
+    head_dim = 256,
+    rotary_dim = 64,
+    theta = 10000000.0,
+    k_heads = 16,
+    v_heads = 32,
+    k_dim = 128,
+    v_dim = 128,
+    conv_kernel = 4,
+    norm_eps = 1e-6,
+    tied = True,
+    inter = 8192,
+    tokenizer = QWEN3_TOKENIZER,
+)
+
+MODEL = qwen35(D3B)

@@ -209,6 +209,7 @@ enum RecordState {
 #[derive(Debug, Default)]
 struct OwnedGuestInstance {
     instance_slots: Vec<u32>,
+    instance_chunks: Option<(u32, u32)>,
     ring_slots: Vec<RingSlots>,
     adapter_slots: Vec<u32>,
     shared_adapter_key: Option<(Vec<ChannelId>, u32)>,
@@ -3983,12 +3984,23 @@ impl VmPool {
         let mut owned = OwnedGuestInstance::default();
         let res = (|| -> Result<()> {
             if binding.instance_slots.is_empty()
+                && binding.instance_chunks.is_none()
                 && pfacts.instance.slots > 0
                 && let Some(meta) = self.instance_shape
             {
-                let slots = self.alloc_footprint(engine, meta, pfacts.instance, events)?;
-                binding.instance_slots = slots.clone();
-                owned.instance_slots = slots;
+                // Tables larger than a chunk (an epilogue holding a whole
+                // decoded picture) take a run of adjacent chunks, as a ring
+                // that outgrows one does.
+                if pfacts.instance.contiguous && pfacts.instance.slots > meta.slots_per_chunk {
+                    let run = pfacts.instance.slots.div_ceil(meta.slots_per_chunk.max(1));
+                    let first = self.alloc_contiguous_chunk_run(engine, meta, run, events)?;
+                    binding.instance_chunks = Some((first, run));
+                    owned.instance_chunks = Some((first, run));
+                } else {
+                    let slots = self.alloc_footprint(engine, meta, pfacts.instance, events)?;
+                    binding.instance_slots = slots.clone();
+                    owned.instance_slots = slots;
+                }
             }
             if binding.ring_slots.is_empty()
                 && !pfacts.rings.is_empty()
@@ -4005,11 +4017,26 @@ impl VmPool {
                     {
                         continue;
                     }
+                    // A ring larger than a chunk takes a run of adjacent
+                    // chunks, as a device channel's does (`prepare_channel`).
+                    if ring.footprint.contiguous && ring.footprint.slots > meta.slots_per_chunk {
+                        let run = ring.footprint.slots.div_ceil(meta.slots_per_chunk.max(1));
+                        let first = self.alloc_contiguous_chunk_run(engine, meta, run, events)?;
+                        let rs = RingSlots {
+                            channel: ring.channel,
+                            slots: Vec::new(),
+                            chunks: Some((first, run)),
+                        };
+                        binding.ring_slots.push(rs.clone());
+                        owned.ring_slots.push(rs);
+                        continue;
+                    }
                     let slots = self.alloc_footprint(engine, meta, ring.footprint, events)?;
                     if !slots.is_empty() {
                         let rs = RingSlots {
                             channel: ring.channel,
                             slots,
+                            chunks: None,
                         };
                         binding.ring_slots.push(rs.clone());
                         owned.ring_slots.push(rs);
@@ -4139,11 +4166,17 @@ impl VmPool {
             for s in owned.instance_slots {
                 self.free_device_slot(m, s);
             }
+            if let Some((first, run)) = owned.instance_chunks {
+                self.free_channel_chunk_run(first, run);
+            }
         }
         if let Some(m) = self.channel_shape {
             for rs in owned.ring_slots {
                 for s in rs.slots {
                     self.free_device_slot(m, s);
+                }
+                if let Some((first, run)) = rs.chunks {
+                    self.free_channel_chunk_run(first, run);
                 }
             }
         }

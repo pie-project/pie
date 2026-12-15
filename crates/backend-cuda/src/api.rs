@@ -1286,6 +1286,7 @@ impl Programs for Cuda {
                     .rebind_program(
                         id,
                         crate::program::Slots {
+                            instance_chunks: None,
                             instance,
                             rings,
                             scratch,
@@ -1402,6 +1403,7 @@ impl Programs for Cuda {
                 &binding.channels,
                 crate::program::Slots {
                     instance: binding.instance_slots.clone(),
+                    instance_chunks: binding.instance_chunks,
                     rings: binding.ring_slots.clone(),
                     scratch: binding.scratch.clone(),
                     pair: binding.pair.clone(),

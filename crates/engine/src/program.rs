@@ -78,6 +78,11 @@ pub struct InstanceBinding {
     /// facts state none: the engine then places the tables itself.
     #[serde(default)]
     pub instance_slots: Vec<u32>,
+    /// An instance whose tables outgrow a chunk lies in `run` adjacent
+    /// chunks from logical chunk `first` instead of `instance_slots`, as a
+    /// ring that does ([`RingSlots::chunks`]).
+    #[serde(default)]
+    pub instance_chunks: Option<(u32, u32)>,
     /// The `Channel` slots of each ring this instance holds itself, one
     /// entry per [`ProgramFacts::rings`] entry the binding does not cover
     /// with a registered channel in `channels`.
@@ -488,6 +493,11 @@ pub struct RingSlots {
     /// The program's channel index ([`RingFacts::channel`]).
     pub channel: u32,
     pub slots: Vec<u32>,
+    /// A ring larger than a chunk lies in `run` adjacent chunks from
+    /// logical chunk `first` instead of `slots`, as a channel's does
+    /// (`ChannelRegistration::chunks`).
+    #[serde(default)]
+    pub chunks: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
