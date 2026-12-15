@@ -63,9 +63,10 @@ async fn main(input: String) -> Result<String, String> {
     };
     let relay = RefCell::new(Relay::new(continuable, continues.as_ref(), short_id));
     // The deployment's variant of the template: its config, never the model.
-    let template = Variant::of_args(&envelope.driver_args)
+    let mut template = Variant::of_args(&envelope.driver_args)
         .and_then(|variant| Template::new(inferlet::model::encode, Specials::of_model()?, variant))
         .map_err(|e| emit_error(ApiError::openai_server(e)))?;
+    template.bos = inferlet::model::role("bos");
     let continued = continues.map(|c| c.tokens).unwrap_or_default();
 
     let outcomes = join_all((0..n).map(|index| {

@@ -39,7 +39,6 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
         tokens.extend_from_slice(ids);
         ends.push(tokens.len() as u32);
     } else if let Some(raw) = &req.raw_prompt {
-        // ChatML has no prefix ahead of a raw prompt.
         tokens.extend(t.raw(raw));
         ends.push(tokens.len() as u32);
     } else {
@@ -188,5 +187,28 @@ mod tests {
         let mut tokens = asked();
         tokens.prompt_tokens = Some(vec![1, 2]);
         assert!(!thinking(&tokens), "nor a prompt of tokens");
+    }
+
+    #[test]
+    fn a_raw_prompt_opens_on_a_stated_bos_once() {
+        let specials = Specials {
+            im_start: 1000,
+            im_end: 1001,
+            endoftext: 1002,
+            think: Some((1003, 1004)),
+        };
+        let encode = |text: &str| text.bytes().map(u32::from).collect();
+        let mut t = Template::new(encode, specials, Variant::default()).unwrap();
+        let mut req = ChatRequest::new(Vec::new());
+        req.raw_prompt = Some("ab".into());
+        assert_eq!(build(&req, &t).unwrap().tokens, [97, 98]);
+        t.bos = Some(7);
+        assert_eq!(build(&req, &t).unwrap().tokens, [7, 97, 98]);
+        t.bos = Some(97);
+        assert_eq!(build(&req, &t).unwrap().tokens, [97, 98]);
+        // A prompt of tokens is the client's own.
+        req.prompt_tokens = Some(vec![5]);
+        t.bos = Some(7);
+        assert_eq!(build(&req, &t).unwrap().tokens, [5]);
     }
 }
