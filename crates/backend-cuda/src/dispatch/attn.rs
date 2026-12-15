@@ -185,6 +185,9 @@ impl Run<'_> {
                     Err(crate::kernels_cuda::Error::Unsupported { op: "attn.voxel" })
                 }
             }
+            Attn::RelPos { .. } => {
+                Err(crate::kernels_cuda::Error::Unsupported { op: "attn.rel_pos" })
+            }
             Attn::Plan {
                 kv_indptr,
                 kv_indices: _,

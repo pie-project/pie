@@ -13,7 +13,7 @@ pub mod linear;
 pub mod sampling;
 pub mod ssm;
 
-pub use attn::{Attn, Blocks, IndexScore, RaggedMask, Relative};
+pub use attn::{Attn, Blocks, Chunks, IndexScore, RaggedMask, Relative};
 pub use collective::{Collective, CommId};
 pub use conv::{Conv, GridRule, TimePad, VoxelSegment};
 pub use elemwise::{

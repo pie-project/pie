@@ -787,6 +787,102 @@ pub fn voxel_over(
     o
 }
 
+/// Transformer-XL relative-position attention within each clip of `grid`
+/// (`attn.rel_pos`), every head at once: `q`, `k` and `v` are bf16
+/// `[voxels, H·d]`, `bias_u` and `bias_v` f32 `[H, d]` (their rows give
+/// `H`), `rel_k` the bf16 `[H·d, H·d]` (out, in) projection of the relative
+/// positions. A row's position is its raster offset in its clip; the
+/// sinusoids (`base`, 10000 when `None`) and the relative shift are the
+/// op's own. With `chunk`, a row reads its own `chunk` positions and the
+/// `left_chunks` chunks before them; without, its whole clip.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn rel_pos(
+    q: &Value,
+    k: &Value,
+    v: &Value,
+    grid: &Value,
+    rel_k: &Weight,
+    bias_u: &Weight,
+    bias_v: &Weight,
+    sm_scale: f32,
+    chunk: Option<u32>,
+    left_chunks: Option<u32>,
+    base: Option<f32>,
+) -> Value {
+    expect_voxels("`attn::rel_pos`'s query", q);
+    expect_grid("`attn::rel_pos`'s grid", grid);
+    assert!(
+        q.ty() == k.ty() && q.ty() == v.ty(),
+        "`attn::rel_pos` reads q, k and v at one type; got {:?}, {:?}, {:?}",
+        q.ty(),
+        k.ty(),
+        v.ty()
+    );
+    assert_eq!(q.dtype(), Dtype::Bf16, "`attn::rel_pos` reads bf16 rows");
+    let width = q.width();
+    assert!(
+        bias_u.shape.len() == 2 && bias_u.shape == bias_v.shape,
+        "`attn::rel_pos`'s biases are both `[heads, head_dim]`, not {:?} and {:?}",
+        bias_u.shape,
+        bias_v.shape
+    );
+    assert!(
+        bias_u.dtype == Dtype::F32 && bias_v.dtype == Dtype::F32,
+        "`attn::rel_pos`'s biases are f32, not {:?} and {:?}",
+        bias_u.dtype,
+        bias_v.dtype
+    );
+    let (heads, head_dim) = (bias_u.shape[0], bias_u.shape[1]);
+    assert!(
+        heads > 0 && head_dim > 0 && heads * head_dim == width,
+        "`attn::rel_pos`'s rows are {width} wide, not its biases' {heads} heads of {head_dim}"
+    );
+    assert!(
+        width.is_multiple_of(2),
+        "`attn::rel_pos`'s sinusoids pair sin and cos: {width} columns is odd"
+    );
+    assert!(
+        rel_k.shape == [width, width] && rel_k.dtype == Dtype::Bf16,
+        "`attn::rel_pos`'s position projection is bf16 `[{width}, {width}]`, not {:?} {:?}",
+        rel_k.dtype,
+        rel_k.shape
+    );
+    let chunks = match (chunk, left_chunks) {
+        (None, None) => None,
+        (Some(size), Some(left)) if size > 0 => Some(poem_ir::Chunks { size, left }),
+        _ => panic!(
+            "`attn::rel_pos` reads by chunks with a chunk of positions and the chunks left \
+             of it, both or neither; got {chunk:?} and {left_chunks:?}"
+        ),
+    };
+    let base = base.unwrap_or(10_000.0);
+    assert!(
+        base > 1.0,
+        "`attn::rel_pos`'s sinusoid base is above 1, not {base}"
+    );
+    let r = q.rec();
+    let o = r.fresh(q.ty().clone());
+    r.push(
+        Attn::RelPos {
+            q: q.id(),
+            k: k.id(),
+            v: v.id(),
+            grid: grid.id(),
+            rel_k: r.weight(rel_k),
+            bias_u: r.weight(bias_u),
+            bias_v: r.weight(bias_v),
+            heads: heads as u32,
+            sm_scale,
+            base,
+            chunks,
+            o: o.id(),
+        },
+        &[q, k, v, grid],
+    );
+    o
+}
+
 /// This layer's [`score_capture`] of `q` over `kv`, added into the row the
 /// layers before it filled. The recorder reads the last one out when the
 /// trace is done (`attn.scores` and `attn.scores.pages`), so a trace has one
