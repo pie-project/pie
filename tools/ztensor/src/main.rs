@@ -82,8 +82,36 @@ pub struct ImportArgs {
     pub aux: Option<String>,
 
     /// Explicit deployment name (`--deployment '?'` lists all deployments).
-    #[arg(long, short = 'd', value_name = "NAME")]
+    #[arg(long, short = 'd', value_name = "NAME", conflicts_with = "spec")]
     pub deployment: Option<String>,
+
+    /// A model's program, by its entry (`qwen35_d0p8b`, or a `.poem` path),
+    /// imported to the target `--weights` states.
+    #[arg(long, value_name = "ENTRY", requires = "weights")]
+    pub spec: Option<String>,
+
+    /// The precision `--spec`'s target holds its weights at (`bf16`, `u4g64`,
+    /// `e4m3tile128a8`, ...), each group as the model lays it out.
+    #[arg(long, value_name = "PRECISION", requires = "spec")]
+    pub weights: Option<String>,
+
+    /// The dtype `--spec`'s target keeps its kv cache at (default bf16).
+    #[arg(long, value_name = "DTYPE", requires = "spec")]
+    pub kv: Option<String>,
+
+    /// The parts `--spec`'s target serves (`vision`), comma-separated.
+    #[arg(
+        long,
+        value_name = "PART,...",
+        value_delimiter = ',',
+        requires = "spec"
+    )]
+    pub parts: Vec<String>,
+
+    /// The drafter `--spec`'s target drafts by (`mtp`, `dflash`, ...); none
+    /// named, it drafts by itself where it can.
+    #[arg(long, value_name = "DRAFTER", requires = "spec")]
+    pub drafter: Option<String>,
 
     /// Plan and report peak disk without writing an artifact.
     #[arg(long)]
@@ -401,6 +429,13 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                 source: args.source,
                 aux: args.aux,
                 deployment: args.deployment,
+                spec: args.spec.map(|entry| import::SpecTarget {
+                    entry,
+                    weights: args.weights.unwrap_or_default(),
+                    kv: args.kv,
+                    parts: args.parts,
+                    drafter: args.drafter,
+                }),
                 out: args.out,
                 dry_run: args.dry_run,
                 force: args.force,
