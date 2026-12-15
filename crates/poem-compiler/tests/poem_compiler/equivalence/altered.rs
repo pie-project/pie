@@ -52,6 +52,35 @@ pub fn altered_gate(
     Ok(lanes)
 }
 
+/// How `entry`'s graph under `deployment`'s knobs, the weights of `group`
+/// held at `dtype`, differs where the group's activations are quantized to
+/// `act`: `None` where no product of the group takes them so.
+pub fn acts_set_apart(
+    deployment: &str,
+    entry: &str,
+    group: &str,
+    dtype: poem::Dtype,
+    act: poem_ir::ActQuant,
+) -> Result<Option<String>, String> {
+    let d = poem_compiler::catalog::deployment(deployment)
+        .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
+    let program = Program::open(&Source::dir(root()), entry)
+        .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
+    let mut knobs = knobs(d)?;
+    acts_by_group(&mut knobs, program.groups())?;
+    for (name, _) in program.groups().iter().filter(|(_, g)| *g == group) {
+        (knobs.precisions).insert(name.clone(), poem::Precision::of(dtype));
+    }
+    let traced = |knobs: &poem::star::Knobs| {
+        program
+            .trace(&d.name, Platform::Cuda, knobs)
+            .map_err(|e| format!("`{entry}` does not trace: {e:#}"))
+    };
+    let plain = traced(&knobs)?;
+    knobs.act.insert(group.to_string(), act);
+    Ok(poem_ir::canon::difference(&plain, &traced(&knobs)?))
+}
+
 /// A models directory for [`super::within`]: a copy of `lib/` beside the
 /// entries `entries`, each `(entry, was, is)` of `edits` replacing `was`
 /// with `is` in its entry's text. An edit whose `was` its entry does not

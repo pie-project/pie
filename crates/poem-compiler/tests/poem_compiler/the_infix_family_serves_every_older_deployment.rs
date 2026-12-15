@@ -6,9 +6,9 @@
 
 use poem_ir::ActQuant;
 
-use crate::equivalence::altered::altered_gate;
+use crate::equivalence::altered::{acts_set_apart, altered_gate};
 use crate::equivalence::infix::{infix_checkpoint, infix_v1, infix_v1_mini};
-use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with};
+use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target};
 
 const ENTRY: &str = "infix_v1.poem";
 const MINI: &str = "infix_v1_mini.poem";
@@ -58,13 +58,19 @@ fn a_width_other_than_the_release_s_is_caught() {
     assert!(why.contains(MINI), "{why}");
 }
 
+/// A group's activations are quantized for the members they form a product
+/// with only. The family's older deployments hold none (bf16 and 4-bit
+/// codes), so there NVFP4 activations change nothing; over NVFP4 experts
+/// they do.
 #[test]
-fn activations_quantized_otherwise_than_the_deployment_are_caught() {
-    let why = gate_with("infix-v1-mini-u4g64-kv-bf16", MINI, None, None, |knobs| {
-        knobs.act.insert("experts".to_string(), ActQuant::Nvfp4);
-    })
-    .unwrap_err();
-    assert!(why.contains(MINI), "{why}");
+fn the_experts_activations_are_quantized_where_a_product_takes_them_so() {
+    let apart = |dtype| {
+        let deployment = "infix-v1-mini-u4g64-kv-bf16";
+        acts_set_apart(deployment, MINI, "experts", dtype, ActQuant::Nvfp4)
+            .unwrap_or_else(|e| panic!("{e}"))
+    };
+    assert_eq!(apart(poem::Dtype::U4g64), None);
+    assert!(apart(poem::Dtype::Nvfp4).is_some());
 }
 
 #[test]
