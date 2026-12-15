@@ -136,6 +136,14 @@ enum Guide {
         ended: bool,
     },
     Trigger(Trigger),
+    /// A grammar that holds only once the thinking block the cue opened
+    /// closes (on `close`, then `closed`): what is asked for is the answer
+    /// after the reasoning, not the reasoning itself.
+    Held {
+        close: u32,
+        closed: bool,
+        then: Box<Guide>,
+    },
 }
 
 impl Guide {
@@ -152,6 +160,10 @@ impl Guide {
         match self {
             Self::Matcher { matcher, .. } => matcher.mask(),
             Self::Trigger(t) => trigger::mask(t),
+            Self::Held {
+                closed: true, then, ..
+            } => then.mask(),
+            Self::Held { .. } => Vec::new(),
         }
     }
 
@@ -166,6 +178,13 @@ impl Guide {
                 .map(|()| *ended = stops.contains(&token))
                 .map_err(|e| format!("token {token} rejected: {e:?}")),
             Self::Trigger(t) => trigger::accept(t, token),
+            Self::Held {
+                closed: true, then, ..
+            } => return then.accept(token),
+            Self::Held { close, closed, .. } => {
+                *closed = token == *close;
+                Ok(())
+            }
         }
         .map_err(|e| format!("advance grammar: {e}"))
     }
@@ -176,6 +195,7 @@ impl Guide {
         match self {
             Self::Matcher { ended, .. } => *ended,
             Self::Trigger(_) => false,
+            Self::Held { closed, then, .. } => *closed && then.is_terminated(),
         }
     }
 }
@@ -353,6 +373,25 @@ async fn generate(
         .and_then(|()| guide(&req, &stops, t.calls_tools()))
         .map_err(|e| emit_error(protocol.invalid(e)))?;
     let mut prompt = prompt::build(&req, t)?;
+    // A grammar that holds from the first token (a forced call, a JSON
+    // response_format) past a cue that opened a thinking block: the model
+    // reasons first, and the answer is held once the block closes. A
+    // structural tag waits for its own triggers.
+    let whole = req.forces_tool_call()
+        || matches!(
+            req.response_format,
+            ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
+        );
+    if whole
+        && prompt.thinking
+        && let Some((_, close)) = t.think
+    {
+        matcher = matcher.map(|then| Guide::Held {
+            close,
+            closed: false,
+            then: Box::new(then),
+        });
+    }
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {
         stream: streaming.then(|| ChatStream::new(protocol, &req, host)),
