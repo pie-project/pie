@@ -435,6 +435,14 @@ pub trait Engine: Send {
     /// of the steps before it with the lanes in
     /// [`FrameTicket::refused`]. The runtime fails those lanes' fires alone
     /// and submits what is left again.
+    ///
+    /// An asynchronous engine ([`Completion::asynchronous`]) with no room
+    /// for a step past the frame's first, short of waiting on the device
+    /// for a step in flight to land, may stop the frame there: a ticket of
+    /// the steps before it, refusing none. The caller lands what landed
+    /// meanwhile and submits the rest again; waited inside the submit, the
+    /// landing it waited on would reach its guest only once the submit
+    /// returned.
     fn submit(&mut self, frame: &FrameSubmission) -> Result<FrameTicket>;
 
     /// Submits a frame stamped with its scheduled pipeline `wave_slot` (`0` for `P = 1`).

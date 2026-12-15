@@ -1861,6 +1861,162 @@ fn a_lane_refused_past_the_first_step_stops_the_frame_there_inside_the_submit() 
     a_lane_refused_past_the_first_step_stops_the_frame_there(false);
 }
 
+/// The engine's shared books: the steps in flight, oldest first; its sink;
+/// and each step it told landed, with whether the watched fire had settled
+/// by then.
+#[derive(Default)]
+struct Flights {
+    sink: Option<::engine::CompletionSink>,
+    flying: std::collections::VecDeque<::engine::StepDone>,
+    told: Vec<(::engine::StepDone, bool)>,
+}
+
+/// An asynchronous engine with `room` steps in flight, as Metal's arms: a
+/// step past a frame's first that finds no room ends the frame there
+/// (`engine::Engine::submit`); a first step that finds none waits out the
+/// oldest step in flight, which lands then, told to the sink as a device's
+/// completion tells it.
+struct RoomEngine {
+    room: usize,
+    next: u64,
+    flights: Arc<std::sync::Mutex<Flights>>,
+    watch: crate::engine::WorkItemCompletion,
+}
+
+impl RoomEngine {
+    fn land_oldest(flights: &std::sync::Mutex<Flights>, watch: &crate::engine::WorkItemCompletion) {
+        let (sink, done) = {
+            let mut flights = flights.lock().unwrap();
+            let Some(done) = flights.flying.pop_front() else {
+                return;
+            };
+            let settled = watch.is_settled();
+            flights.told.push((done, settled));
+            (flights.sink.clone().expect("a sink"), done)
+        };
+        sink(done, ::engine::StepOutcome::committed());
+    }
+}
+
+impl ::engine::Engine for RoomEngine {
+    fn committed_covers(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn measured_at_load(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn skips_measuring(&self) -> bool {
+        false
+    }
+
+    fn kind(&self) -> &'static str {
+        "room"
+    }
+
+    fn load(&mut self, _request: engine::LoadRequest) -> engine::Result<engine::Loaded> {
+        Err(engine::Error::Load("no model".into()))
+    }
+
+    fn submit(&mut self, frame: &engine::FrameSubmission) -> engine::Result<engine::FrameTicket> {
+        let id = ::engine::FrameId(self.next);
+        self.next += 1;
+        let mut fired = Vec::new();
+        for step in 0..frame.steps.len() {
+            if self.flights.lock().unwrap().flying.len() >= self.room {
+                if step > 0 {
+                    break;
+                }
+                Self::land_oldest(&self.flights, &self.watch);
+            }
+            self.flights
+                .lock()
+                .unwrap()
+                .flying
+                .push_back(::engine::StepDone {
+                    frame: id,
+                    step: step as u32,
+                });
+            fired.push(Default::default());
+        }
+        Ok(engine::FrameTicket {
+            id,
+            steps: fired,
+            ..Default::default()
+        })
+    }
+
+    fn settle_frame(&mut self, _ticket: &mut ::engine::FrameTicket) -> ::engine::Result<()> {
+        Ok(())
+    }
+
+    fn completion(&mut self) -> Option<&mut dyn ::engine::Completion> {
+        Some(self)
+    }
+}
+
+impl ::engine::Completion for RoomEngine {
+    fn on_complete(&mut self, sink: ::engine::CompletionSink) {
+        self.flights.lock().unwrap().sink = Some(sink);
+    }
+
+    fn asynchronous(&self) -> bool {
+        true
+    }
+}
+
+/// Two frames of two steps on an engine with room for two: the second
+/// frame's first step waits out the first frame's first step, and its
+/// second finds no room. That first step's fire settles before the step
+/// after it lands, rather than with it: a guest has each step's token as
+/// its step lands, not a step later.
+#[test]
+fn a_step_settles_its_fires_before_the_next_step_lands() {
+    let (first, first_fires) = frame_of(&[&[(100, false)], &[(100, false)]]);
+    let (second, second_fires) = frame_of(&[&[(100, false)], &[(100, false)]]);
+    let flights = Arc::new(std::sync::Mutex::new(Flights::default()));
+    let mut lane = Lane::spawn(
+        0,
+        Some(crate::engine::backend::wrap_test_engine(RoomEngine {
+            room: 2,
+            next: 0,
+            flights: Arc::clone(&flights),
+            watch: first_fires[0][0].clone(),
+        })),
+        Arc::new(SchedulerStats::default()),
+    );
+    let first = within("the first launch is answered", lane.fire(first, false))
+        .expect("the first launch is answered");
+    let second = within("the second launch is answered", lane.fire(second, false))
+        .expect("the second launch is answered");
+    // The device lands the second frame's steps.
+    while !flights.lock().unwrap().flying.is_empty() {
+        RoomEngine::land_oldest(&flights, &first_fires[0][0]);
+    }
+    for (what, frame) in [("the first frame", first), ("the second frame", second)] {
+        let Ok(frame) = frame else {
+            panic!("{what} is taken");
+        };
+        let landed = within(what, frame);
+        assert!(landed.is_ok(), "{what} lands: {landed:?}");
+    }
+    for fire in first_fires.iter().chain(&second_fires).flatten() {
+        let settled = within("a fire settles", fire.clone());
+        assert!(settled.is_ok(), "every fire commits: {settled:?}");
+    }
+    let told = flights.lock().unwrap().told.clone();
+    let second_step = told
+        .iter()
+        .find(|(done, _)| done.frame == ::engine::FrameId(0) && done.step == 1)
+        .expect("the first frame's second step landed");
+    assert!(
+        second_step.1,
+        "the first step's fire settled before the second step landed: {told:?}"
+    );
+    let _ = lane.shutdown();
+}
+
 /// A launch split into two engine frames whose second lands before its
 /// first is refused by name: every fire of the launch fails, none on
 /// another frame's tokens.

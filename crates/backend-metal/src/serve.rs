@@ -3344,6 +3344,18 @@ impl Shell {
         self.inflight.len()
     }
 
+    /// Whether a step stages now without waiting on the device: an arm is
+    /// free, or the oldest step in flight has landed and its harvest frees
+    /// one.
+    #[must_use]
+    pub fn stages_without_waiting(&self) -> bool {
+        self.inflight.len() < self.arms.depth()
+            || self
+                .inflight
+                .front()
+                .is_some_and(|flight| flight.pending.landed())
+    }
+
     #[must_use]
     pub fn weights_warm(&self) -> bool {
         self.weights.warm()
