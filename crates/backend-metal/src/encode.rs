@@ -284,6 +284,11 @@ impl Encode for Sink<'_> {
                 op: "collective.commit_ahead in a dry frame",
             });
         }
+        // A frame committed ahead has no head left to flush. A walk that
+        // commits ahead (a held fill) commits the reads of a fill only once
+        // the fill has landed; a head flush past it would commit them
+        // before.
+        self.flush_in.set(0);
         self.frame.commit_ahead().map_err(|fault| Error::Backend {
             op: "collective.commit_ahead",
             detail: fault.to_string(),

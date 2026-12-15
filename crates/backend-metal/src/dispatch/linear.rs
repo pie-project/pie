@@ -1914,6 +1914,13 @@ impl Run<'_> {
         if bytes == 0 || self.seat_once(routes) {
             return Ok(());
         }
+        // This fill commits what is encoded so far, the reads of every
+        // earlier held fill's slots among it: each of those fills lands
+        // first. A slot's host writes reach the GPU's reads only in a
+        // command buffer committed after them; committed before, its reads
+        // (a ring slot refilled since an earlier layer read it) could see
+        // the slot's old bytes.
+        self.drain_fills(true)?;
         let device = self
             .host_staging_device()
             .ok_or_else(|| fault("no shared staging".to_string()))?;
