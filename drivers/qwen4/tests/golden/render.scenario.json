@@ -1988,5 +1988,16 @@
     }
    ]
   }
- }
+ },
+{"name": "picture_first", "body": {"model": "m", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}, {"type": "text", "text": "What is this?"}]}]}},
+{"name": "picture_after_text", "body": {"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}]}]}},
+{"name": "picture_alone", "body": {"model": "m", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}]}]}},
+{"name": "two_texts", "body": {"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "text", "text": "Be brief."}]}]}},
+{"name": "pictures_between_texts", "body": {"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "Here is one: "}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}, {"type": "text", "text": " and another: "}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}, {"type": "text", "text": " Compare them."}]}]}},
+{"name": "two_pictures_then_two_texts", "body": {"model": "m", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}, {"type": "text", "text": "Compare"}, {"type": "text", "text": " them."}]}]}},
+{"name": "outer_spaces", "body": {"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "  Look:\n"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}, {"type": "text", "text": "\n well?  "}]}]}},
+{"name": "spaces_beside_outer_pictures", "body": {"model": "m", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}, {"type": "text", "text": "  which?  "}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}]}]}},
+{"name": "an_earlier_picture", "body": {"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}]}, {"role": "assistant", "content": "A cat."}, {"role": "user", "content": [{"type": "text", "text": "And this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}]}]}},
+{"name": "split_system_and_answer", "body": {"model": "m", "messages": [{"role": "system", "content": [{"type": "text", "text": "You are ter"}, {"type": "text", "text": "se."}]}, {"role": "user", "content": [{"type": "text", "text": "What is this an"}, {"type": "text", "text": "swer?"}]}, {"role": "assistant", "content": [{"type": "text", "text": "  "}, {"type": "text", "text": " It is fo"}, {"type": "text", "text": "ur. "}, {"type": "text", "text": "\n"}]}, {"role": "user", "content": "Go"}]}},
+{"name": "split_tool_result", "body": {"model": "m", "messages": [{"role": "user", "content": "Weather?"}, {"role": "assistant", "content": null, "tool_calls": [{"id": "a", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}]}, {"role": "tool", "tool_call_id": "a", "content": [{"type": "text", "text": "sun"}, {"type": "text", "text": "ny"}]}], "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}}]}}
 ]

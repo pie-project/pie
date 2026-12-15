@@ -1,16 +1,16 @@
 //! A request rendered to tokens: the opening turn, the conversation, then
-//! the generation cue. A user turn's pictures go just ahead of its text,
-//! each as the span its handle spells.
+//! the generation cue. A user turn's pictures stand where the client
+//! put them among its texts, each as the span its handle spells.
 
 use inferlet::media;
-use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
+use inferlet_wire::{ChatRequest, Effort, Message, Part, Role, Thinking};
 
 use crate::template::{self, Piece};
 
-pub struct Prompt {
+pub struct Prompt<P = media::Image> {
     pub tokens: Vec<u32>,
     /// Each picture, in the order its span sits in `tokens`.
-    pub images: Vec<media::Image>,
+    pub images: Vec<P>,
     /// Where each message ends: the prefill's checkpoints.
     pub ends: Vec<u32>,
 }
@@ -42,6 +42,26 @@ fn effort(req: &ChatRequest) -> Result<&'static str, String> {
 }
 
 pub fn build(req: &ChatRequest, encode: fn(&str) -> Vec<u32>) -> Result<Prompt, String> {
+    build_with(req, encode, |bytes| {
+        let image = media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
+        Ok((image.tokens(), image))
+    })
+}
+
+/// A message's texts, in order.
+fn texts(m: &Message) -> impl Iterator<Item = &str> {
+    m.parts.iter().filter_map(|part| match part {
+        Part::Text(text) => Some(text.as_str()),
+        Part::Image(_) => None,
+    })
+}
+
+/// The prompt, each picture read by `see`: its span's tokens and its handle.
+pub fn build_with<P>(
+    req: &ChatRequest,
+    encode: fn(&str) -> Vec<u32>,
+    see: impl Fn(&[u8]) -> Result<(Vec<u32>, P), String>,
+) -> Result<Prompt<P>, String> {
     let mut out = Prompt {
         tokens: Vec::new(),
         images: Vec::new(),
@@ -58,17 +78,21 @@ pub fn build(req: &ChatRequest, encode: fn(&str) -> Vec<u32>) -> Result<Prompt, 
         out.end();
         for m in in_call_order(&req.messages) {
             match m.role {
-                Role::System => out.push(&template::system(&m.content), encode),
+                Role::System => out.push(&template::system(texts(m)), encode),
                 Role::User => {
-                    let [head, text, end] = template::user(&m.content);
+                    let [head, end] = template::user();
                     out.push(&[head], encode);
-                    for bytes in &m.images {
-                        let image =
-                            media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
-                        out.tokens.extend(image.tokens());
-                        out.images.push(image);
+                    for part in &m.parts {
+                        match part {
+                            Part::Text(text) => out.push(&[template::text(text)], encode),
+                            Part::Image(i) => {
+                                let (span, image) = see(&m.images[*i])?;
+                                out.tokens.extend(span);
+                                out.images.push(image);
+                            }
+                        }
                     }
-                    out.push(&[text, end], encode);
+                    out.push(&[end], encode);
                 }
                 Role::Assistant => {
                     let calls: Vec<(&str, &str)> = m
@@ -76,10 +100,10 @@ pub fn build(req: &ChatRequest, encode: fn(&str) -> Vec<u32>) -> Result<Prompt, 
                         .iter()
                         .map(|c| (c.name.as_str(), c.arguments.as_str()))
                         .collect();
-                    let turn = template::assistant(&m.reasoning, &m.content, &calls)?;
+                    let turn = template::assistant(&m.reasoning, texts(m), &calls)?;
                     out.push(&turn, encode);
                 }
-                Role::Tool => out.push(&template::result(&m.content), encode),
+                Role::Tool => out.push(&template::result(texts(m)), encode),
             }
             out.end();
         }
@@ -92,7 +116,7 @@ pub fn build(req: &ChatRequest, encode: fn(&str) -> Vec<u32>) -> Result<Prompt, 
     Ok(out)
 }
 
-impl Prompt {
+impl<P> Prompt<P> {
     fn push(&mut self, pieces: &[Piece], encode: fn(&str) -> Vec<u32>) {
         for piece in pieces {
             self.tokens.extend(piece.encode(encode));

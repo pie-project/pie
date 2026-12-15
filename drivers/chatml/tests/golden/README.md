@@ -60,6 +60,9 @@ state). `src/golden.rs` holds the driver to it, and lists where the two are
 known to differ. It compares the tokens of the text over Qwen3.5's tokenizer,
 not each release's own.
 
+`picture.*.json` is the same for user turns that mix texts and pictures, over
+the releases that read pictures.
+
     pip install jinja2
     python3 harness/releases.py
 

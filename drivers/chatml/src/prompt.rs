@@ -1,17 +1,17 @@
 //! A request rendered to tokens: the opening system turn (the system
 //! message and the tools), the conversation, then the generation cue. A
-//! user turn's pictures go just ahead of its text, each as the span its
-//! handle spells.
+//! user turn's pictures stand where the client put them among its texts, each
+//! as the span its handle spells.
 
 use inferlet::media;
-use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
+use inferlet_wire::{ChatRequest, Effort, Message, Part, Role, Thinking};
 
 use crate::template::{THINK_CLOSE, THINK_OPEN, Template, ToolSyntax};
 
-pub struct Prompt {
+pub struct Prompt<P = media::Image> {
     pub tokens: Vec<u32>,
     /// Each picture, in the order its span sits in `tokens`.
-    pub images: Vec<media::Image>,
+    pub images: Vec<P>,
     /// Where each message ends: the prefill's checkpoints.
     pub ends: Vec<u32>,
     /// It ends inside a thinking block the cue opened.
@@ -31,6 +31,18 @@ fn effort(req: &ChatRequest) -> Option<Effort> {
 }
 
 pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
+    build_with(req, t, |bytes| {
+        let image = media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
+        Ok((image.tokens(), image))
+    })
+}
+
+/// The prompt, each picture read by `see`: its span's tokens and its handle.
+pub fn build_with<P>(
+    req: &ChatRequest,
+    t: &Template,
+    see: impl Fn(&[u8]) -> Result<(Vec<u32>, P), String>,
+) -> Result<Prompt<P>, String> {
     let mut tokens = Vec::new();
     let mut images = Vec::new();
     let mut ends = Vec::new();
@@ -77,18 +89,23 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
             match m.role {
                 Role::System => tokens.extend(t.system(&m.content)),
                 Role::User => {
-                    let mut pictures = Vec::new();
-                    for bytes in &m.images {
-                        let image =
-                            media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
-                        pictures.extend(image.tokens());
-                        images.push(image);
+                    // The template's text and the client's up to a picture are
+                    // encoded as one.
+                    tokens.push(t.specials.im_start);
+                    let mut text = String::from("user\n");
+                    for run in runs(m, t.variant.trims) {
+                        match run {
+                            Run::Text(said) => text.push_str(&said),
+                            Run::Picture(bytes) => {
+                                let (span, image) = see(bytes)?;
+                                tokens.extend(t.encode(&std::mem::take(&mut text)));
+                                tokens.extend(span);
+                                images.push(image);
+                            }
+                        }
                     }
-                    tokens.extend(if pictures.is_empty() {
-                        t.user(&m.content)
-                    } else {
-                        t.user_with(&pictures, &m.content)
-                    });
+                    tokens.extend(t.encode(&text));
+                    tokens.extend(&t.turn_suffix);
                 }
                 Role::Assistant => {
                     let calls: Vec<(String, String)> = m
@@ -126,6 +143,35 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
         ends,
         thinking,
     })
+}
+
+/// What a user turn holds, in order: a picture's bytes, or the text between
+/// two of them, joined as the template joins it.
+enum Run<'a> {
+    Text(String),
+    Picture(&'a [u8]),
+}
+
+/// The runs of `m`, without the outer spaces of the whole where the template
+/// trims a message: those beside a picture stay.
+fn runs(m: &Message, trims: bool) -> Vec<Run<'_>> {
+    let mut runs: Vec<Run> = Vec::new();
+    for part in &m.parts {
+        match (part, runs.last_mut()) {
+            (Part::Text(text), Some(Run::Text(run))) => run.push_str(text),
+            (Part::Text(text), _) => runs.push(Run::Text(text.clone())),
+            (Part::Image(i), _) => runs.push(Run::Picture(&m.images[*i])),
+        }
+    }
+    if trims {
+        if let Some(Run::Text(first)) = runs.first_mut() {
+            *first = first.trim_start().to_string();
+        }
+        if let Some(Run::Text(last)) = runs.last_mut() {
+            last.truncate(last.trim_end().len());
+        }
+    }
+    runs
 }
 
 /// An assistant turn's text with the reasoning it carried in front, inside
