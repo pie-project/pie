@@ -70,16 +70,15 @@ fn image_of(block: &Value, what: &str) -> Result<Vec<u8>, ApiError> {
     }
 }
 
-/// Text blocks (or a bare string) joined.
-fn text_of(value: &Value, what: &str) -> Result<String, ApiError> {
+/// Appends text blocks (or a bare string) to `message`.
+fn push_texts(message: &mut Message, value: &Value, what: &str) -> Result<(), ApiError> {
     match value {
-        Value::String(s) => Ok(s.clone()),
+        Value::String(s) => message.push_text(s.as_str()),
         Value::Array(blocks) => {
-            let mut text = String::new();
             for block in blocks {
                 match block.get("type").and_then(Value::as_str) {
                     Some("text") => {
-                        text.push_str(block.get("text").and_then(Value::as_str).unwrap_or(""))
+                        message.push_text(block.get("text").and_then(Value::as_str).unwrap_or(""))
                     }
                     Some(other) => {
                         return Err(invalid(format!(
@@ -89,13 +88,15 @@ fn text_of(value: &Value, what: &str) -> Result<String, ApiError> {
                     None => return Err(invalid(format!("{what}: block has no `type`"))),
                 }
             }
-            Ok(text)
         }
-        Value::Null => Ok(String::new()),
-        _ => Err(invalid(format!(
-            "{what}: must be a string or an array of blocks"
-        ))),
+        Value::Null => {}
+        _ => {
+            return Err(invalid(format!(
+                "{what}: must be a string or an array of blocks"
+            )));
+        }
     }
+    Ok(())
 }
 
 pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
@@ -113,9 +114,10 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
 
     let mut messages = Vec::new();
     if let Some(system) = &body.system {
-        let text = text_of(system, "system")?;
-        if !text.is_empty() {
-            messages.push(Message::text(Role::System, text));
+        let mut message = Message::new(Role::System);
+        push_texts(&mut message, system, "system")?;
+        if !message.content.is_empty() {
+            messages.push(message);
         }
     }
 
@@ -126,26 +128,24 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
             "user" => match &m.content {
                 Value::String(s) => messages.push(Message::text(Role::User, s.clone())),
                 Value::Array(blocks) => {
-                    let mut text = String::new();
-                    let mut images = Vec::new();
+                    let mut message = Message::new(Role::User);
                     for block in blocks {
                         match block.get("type").and_then(Value::as_str) {
                             Some("text") => {
-                                text.push_str(
+                                message.push_text(
                                     block.get("text").and_then(Value::as_str).unwrap_or(""),
                                 );
                             }
-                            Some("image") => images.push(image_of(block, &what)?),
+                            Some("image") => message.push_image(image_of(block, &what)?),
                             Some("tool_result") => {
                                 let id = block
                                     .get("tool_use_id")
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
-                                let content = match block.get("content") {
-                                    Some(v) => text_of(v, &format!("{what}.tool_result"))?,
-                                    None => String::new(),
-                                };
-                                let mut result = Message::text(Role::Tool, content);
+                                let mut result = Message::new(Role::Tool);
+                                if let Some(v) = block.get("content") {
+                                    push_texts(&mut result, v, &format!("{what}.tool_result"))?;
+                                }
                                 result.tool_name = call_names
                                     .iter()
                                     .find(|(call_id, _)| call_id == id)
@@ -164,9 +164,7 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
                             None => return Err(invalid(format!("{what}: block has no `type`"))),
                         }
                     }
-                    if !text.is_empty() || !images.is_empty() {
-                        let mut message = Message::text(Role::User, text);
-                        message.images = images;
+                    if !message.content.is_empty() || !message.images.is_empty() {
                         messages.push(message);
                     }
                 }
@@ -177,13 +175,13 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
                 }
             },
             "assistant" => {
-                let mut message = Message::text(Role::Assistant, String::new());
+                let mut message = Message::new(Role::Assistant);
                 match &m.content {
-                    Value::String(s) => message.content = s.clone(),
+                    Value::String(s) => message.push_text(s.as_str()),
                     Value::Array(blocks) => {
                         for block in blocks {
                             match block.get("type").and_then(Value::as_str) {
-                                Some("text") => message.content.push_str(
+                                Some("text") => message.push_text(
                                     block.get("text").and_then(Value::as_str).unwrap_or(""),
                                 ),
                                 Some("tool_use") => {
@@ -497,6 +495,7 @@ pub(crate) fn body(host: &Host, outcome: &Finished) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::Part;
 
     fn turn(content: Value) -> Result<ChatRequest, ApiError> {
         parse(json!({"max_tokens": 8, "messages": [{"role": "user", "content": content}]}))
@@ -512,6 +511,10 @@ mod tests {
         let user = req.messages.last().expect("a user turn");
         assert_eq!(user.content, "What is this?");
         assert_eq!(user.images, vec![b"hello".to_vec()]);
+        assert_eq!(
+            user.parts,
+            [Part::Image(0), Part::Text("What is this?".into())]
+        );
 
         let alone = turn(json!([
             {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}},
