@@ -1,7 +1,7 @@
 # GLM-5-A12B: 46 MLA layers, three dense, then 128 routed experts; every
 # layer ranks its keys, its indexers' head weights reading the query latent.
 
-load("./lib/glm5.poem", "glm5", "GLM4_TOKENIZER")
+load("./lib/glm5.poem", "glm5")
 
 SIZE = struct(
     layers = 46,
@@ -32,7 +32,10 @@ SIZE = struct(
     router_bias = False,
     norm_weights = True,
     norm_eps = 1e-5,
-    tokenizer = GLM4_TOKENIZER,
+    # Not stated: the release's file could not be read (its repository answers
+    # 401), and neither GLM-4.5's nor GLM-5's holds the ChatML markers the
+    # older deployments stop at.
+    tokenizer = None,
 )
 
 MODEL = glm5(SIZE)
