@@ -64,6 +64,7 @@ mod a_masked_beam_beside_plain_decodes_answers_as_each_alone;
 mod a_missing_or_misshapen_input_feed_is_refused_by_name;
 mod a_mixed_fires_last_rows_are_each_lanes_own;
 #[cfg(feature = "cuda")]
+mod a_module_that_spills_past_the_device_is_refused_by_name;
 mod a_no_kernels_floor_matches_cpu_oracle_gate_b;
 mod a_nucleus_cut_agrees_with_the_host_interpreter;
 mod a_padded_row_writes_nothing;
@@ -107,6 +108,7 @@ mod a_windowed_row_reads_what_the_full_row_reads;
 mod an_adapted_lane_beside_a_plain_one_answers_as_alone;
 mod an_adapter_is_not_a_lanes_scratch;
 mod an_epilogue_agrees_with_the_host_interpreter;
+mod an_epilogue_past_a_regions_lanes_is_split_and_answers_the_same;
 mod an_exported_kv_stays_mapped;
 #[cfg(feature = "cuda")]
 mod an_mxfp4_w4a8_tma_select_matches_its_reference;
