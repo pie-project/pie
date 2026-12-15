@@ -13,7 +13,7 @@ use crate::plan::geometry::{
 };
 use crate::plan::{
     BufferDecl, CheckpointFileDecl, DestExtent, GatherSpec, LoadPlan, QuantAttachment,
-    SourceExtent, SourceTensorDecl, StorageInstr, StorageTarget, TileMapKind, TileSpec,
+    SourceExtent, SourceTensorDecl, StorageInstr, StorageTarget, SumSpec, TileMapKind, TileSpec,
     TransformSpec,
 };
 use crate::types::{
@@ -287,6 +287,20 @@ impl Builder<'_> {
                 };
                 let value =
                     self.transform_with(payload, &decl, TileMapKind::Unary, Vec::new(), spec)?;
+                (value, decl)
+            }
+            Expr::Sum { src, axes } => {
+                let operand = self.resolver.infer(src, &contract.name)?;
+                let (payload, _) = self.operand_bytes(src, &decl)?;
+                let spec = TransformSpec {
+                    sum: Some(Box::new(SumSpec {
+                        shape: operand.shape,
+                        axes: axes.clone(),
+                    })),
+                    ..TransformSpec::default()
+                };
+                let value =
+                    self.transform_with(payload, &decl, TileMapKind::Sum, Vec::new(), spec)?;
                 (value, decl)
             }
             Expr::Cast { src, to, chunks } => {

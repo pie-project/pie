@@ -422,6 +422,15 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         Ok(ExprValue(this.0.clone().unary(op)))
     }
 
+    /// The values summed over `axes` (each kept at extent 1), accumulated
+    /// and held in f32.
+    fn sum(
+        this: &ExprValue,
+        #[starlark(require = pos)] axes: UnpackList<u32>,
+    ) -> anyhow::Result<ExprValue> {
+        Ok(ExprValue(this.0.clone().sum(axes.items)))
+    }
+
     /// This rank's share along `axis`.
     fn shard(this: &ExprValue, #[starlark(require = pos)] axis: u32) -> anyhow::Result<ExprValue> {
         Ok(ExprValue(this.0.clone().shard(self::axis(axis)?)))

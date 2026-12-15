@@ -115,6 +115,7 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                     | TileMapKind::Bias
                     | TileMapKind::Unary
                     | TileMapKind::Gather
+                    | TileMapKind::Sum
             ) || (*kind == TileMapKind::Encode
                 && matches!(
                     transform.to,
@@ -159,6 +160,15 @@ pub(super) fn validate_target_support(program: &mut LoadPlan) -> Result<usize> {
                      `ztensor import` on the source checkpoint — the encode runs there, \
                      once, and the artifact it writes holds the codes this load wants.",
                     transform.from, transform.to
+                )));
+            }
+            if *kind == TileMapKind::Sum {
+                return Err(Error::Unsupported(format!(
+                    "this load would sum a weight over axes {:?} on the way in, and this \
+                     target's loader runs no Sum. Run `ztensor import` on the source \
+                     checkpoint — the sum runs there, and the artifact it writes holds \
+                     the values this load reads.",
+                    transform.sum.as_ref().map(|s| &s.axes)
                 )));
             }
             if *kind == TileMapKind::Unary {

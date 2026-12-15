@@ -249,6 +249,10 @@ fn infer(expr: &Expr, scope: &mut Scope<'_>) -> Result<TensorType, Error> {
             let ty = infer(src, scope)?;
             infer_unary(ty, *op)
         }
+        Expr::Sum { src, axes } => {
+            let ty = infer(src, scope)?;
+            infer_sum(ty, axes)
+        }
         Expr::Bias { src, by } => {
             let ty = infer(src, scope)?;
             match by {
@@ -1080,6 +1084,48 @@ fn infer_unary(ty: TensorType, op: UnaryOp) -> Result<TensorType, Error> {
         )));
     }
     Ok(ty)
+}
+
+/// The operand summed over `axes`: each kept at extent 1, the sum f32.
+fn infer_sum(ty: TensorType, axes: &[u32]) -> Result<TensorType, Error> {
+    let dtype = match ty.encoding {
+        Encoding::Raw(dtype) => dtype,
+        Encoding::Quant(_) => {
+            return Err(Error::Contract(format!(
+                "Sum of a quantized tensor ({:?}) is not supported; a code word \
+                 means nothing to add until its scales are named",
+                ty.encoding
+            )));
+        }
+    };
+    if !matches!(dtype, DType::F32 | DType::F16 | DType::Bf16) {
+        return Err(Error::Contract(format!(
+            "Sum requires F32, F16 or BF16 elements, got {dtype:?}"
+        )));
+    }
+    if axes.is_empty() {
+        return Err(Error::Contract(
+            "Sum names no axis; a sum over none denotes its operand".to_string(),
+        ));
+    }
+    let mut shape = ty.shape;
+    let rank = shape.len();
+    for (i, &axis) in axes.iter().enumerate() {
+        let at = axis as usize;
+        if at >= rank {
+            return Err(Error::Contract(format!(
+                "Sum over axis {axis} of a rank-{rank} tensor {shape:?}; its axes are \
+                 0..{rank}"
+            )));
+        }
+        if axes[..i].contains(&axis) {
+            return Err(Error::Contract(format!(
+                "Sum names axis {axis} twice in {axes:?}"
+            )));
+        }
+        shape[at] = 1;
+    }
+    Ok(TensorType::raw(shape, DType::F32))
 }
 
 fn infer_bias(ty: TensorType, by_bits: u32) -> Result<TensorType, Error> {
