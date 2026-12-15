@@ -19,7 +19,8 @@ template: `encoding_k3.py` writes a conversation as segments, and
   the tokens it is encoded to, or the words the encoder refuses it in.
 
 `src/golden.rs` checks both. The text needs nothing on hand; the tokens, and
-a forced call spelled in them, need the releases' `tiktoken.model`:
+a forced call spelled in them, need the releases' `tiktoken.model`
+and `tokenizer_config.json`:
 
     RELEASE_DIR=DIR cargo test -p kimi --target x86_64-unknown-linux-gnu -- --include-ignored
 
