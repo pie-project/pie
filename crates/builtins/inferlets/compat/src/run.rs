@@ -222,11 +222,18 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
     if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
         demux.verbatim();
     }
-    // A forced call under a cue that opened a thinking block: the model
-    // reasons first, and the call is held to its grammar once the block
-    // closes (as vLLM holds a guided answer past the reasoning).
+    // A grammar that holds from the first token (a forced call, a JSON
+    // response_format) under a cue that opened a thinking block: the model
+    // reasons first, and the answer is held to the grammar once the block
+    // closes (as vLLM holds a guided answer past the reasoning). A
+    // structural tag waits for its own triggers.
     let reasoning = Rc::new(Cell::new(demux.in_reasoning()));
-    if req.forces_tool_call() && reasoning.get() {
+    let whole = req.forces_tool_call()
+        || matches!(
+            req.response_format,
+            ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
+        );
+    if whole && reasoning.get() {
         guide = guide.map(|then| {
             Box::new(Held {
                 reasoning: reasoning.clone(),

@@ -334,6 +334,46 @@ def test_json_schema(http: Http):
     assert isinstance(parsed["city"], str) and isinstance(parsed["population"], int), parsed
 
 
+def test_json_schema_while_thinking(http: Http):
+    # The model reasons first; the answer is held to the schema once the
+    # thinking block closes, and parses against it. The question names no
+    # format (asked for JSON, a small model reasons past any budget about how
+    # to write it), and it is sampled as the release recommends for thinking:
+    # greedy, a small model's reasoning loops. Even sampled, a seed now and
+    # then reasons past the budget, schema or none, so a few seeds are tried:
+    # every answer that ends parses, and one must end.
+    schema = {
+        "type": "object",
+        "properties": {"capital": {"type": "string"}},
+        "required": ["capital"],
+        "additionalProperties": False,
+    }
+    finished = []
+    for seed in (2, 1, 3):
+        status, _, text = chat(
+            http,
+            messages=[{"role": "user", "content": "What is the capital of France?"}],
+            response_format={"type": "json_schema", "json_schema": {"name": "capital", "schema": schema}},
+            max_tokens=4096,
+            temperature=0.6,
+            top_p=0.95,
+            seed=seed,
+            chat_template_kwargs={"enable_thinking": True},
+        )
+        assert status == 200, text
+        choice = json.loads(text)["choices"][0]
+        message = choice["message"]
+        assert message.get("reasoning_content"), choice
+        if choice["finish_reason"] != "stop":
+            assert choice["finish_reason"] == "length" and not message["content"], choice
+            continue
+        value = json.loads(message["content"])
+        assert set(value) == {"capital"} and isinstance(value["capital"], str), value
+        finished.append(value)
+        break
+    assert finished, "every seed reasoned past the budget"
+
+
 def test_json_object(http: Http):
     status, _, text = chat(
         http,
@@ -1268,6 +1308,7 @@ TESTS = [
     test_named_tool_call_streaming,
     test_tool_result_round_trip,
     test_json_schema,
+    test_json_schema_while_thinking,
     test_json_object,
     test_structural_tag,
     test_bad_requests,
