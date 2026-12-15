@@ -1831,6 +1831,21 @@ pub fn target(entry: &str, deploy: Deploy) -> Result<&'static Deployment, Refuse
         .or_insert(d))
 }
 
+/// The programs' targets `names` spell ([`deployment`]): a sweep's rows past
+/// its formats, as a split, a part or a drafter. A target its program
+/// refuses is left out, its reason printed; a name that spells none panics.
+pub fn rows<'a>(names: &'a [&'a str]) -> impl Iterator<Item = &'static Deployment> + use<'a> {
+    names.iter().filter_map(|name| {
+        let (stem, deploy) = name
+            .split_once('-')
+            .and_then(|(stem, rest)| Some((stem, spelled_deploy(stem, rest)?)))
+            .unwrap_or_else(|| panic!("`{name}` spells no target of a program"));
+        spelled_target(name, stem, deploy)
+            .inspect_err(|why| eprintln!("no target `{name}`: {}", why.0))
+            .ok()
+    })
+}
+
 pub fn deployments() -> impl Iterator<Item = &'static Deployment> {
     repository().deployments()
 }

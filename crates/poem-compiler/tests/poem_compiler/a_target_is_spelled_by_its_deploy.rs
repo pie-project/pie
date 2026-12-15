@@ -107,3 +107,27 @@ fn every_program_is_an_entry_a_sweep_reaches() {
         assert!(std::ptr::eq(found, d), "{}", d.name);
     }
 }
+
+#[test]
+fn a_sweep_s_named_rows_are_the_targets_they_spell() {
+    let names = [
+        "qwen35_d9b-u4g64-kv-bf16-tp2",
+        "qwen35_d9b-vision-u4g64-kv-bf16",
+        "qwen35_d9b-mtp-u4g64-kv-bf16",
+        "qwen35_d9b-dflash-u4g64-kv-bf16",
+    ];
+    let rows: Vec<&Deployment> = catalog::rows(&names).collect();
+    let found: Vec<&str> = rows.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(found, names);
+    assert_eq!(rows[0].deploy.tp, 2);
+    assert_eq!(rows[1].deploy.parts, ["vision"]);
+    assert_eq!(rows[3].deploy.drafter.as_deref(), Some("dflash"));
+    // A row its program refuses is left out: it cuts no model to its depth.
+    assert_eq!(catalog::rows(&["qwen35_d9b-bf16-kv-bf16-l32"]).count(), 0);
+}
+
+#[test]
+#[should_panic(expected = "spells no target")]
+fn a_sweep_s_row_that_spells_no_target_is_a_mistake() {
+    let _ = catalog::rows(&["qwen35_d9b-dflash3-u4g64-kv-bf16"]).count();
+}

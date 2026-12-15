@@ -98,14 +98,23 @@ mod tests {
         (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
     ];
 
+    /// A part and each kind of drafter, on one program. No split: this backend
+    /// has one device, and refuses the collectives a split names.
+    const ROWS: &[&str] = &[
+        "qwen35_d9b-vision-u4g64-kv-bf16",
+        "qwen35_d9b-mtp-u4g64-kv-bf16",
+        "qwen35_d9b-dflash-u4g64-kv-bf16",
+    ];
+
     /// Every cover symbol this backend's catalog forms on a catalog deployment is
     /// one its dispatch fires.
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
         let mut refused = std::collections::BTreeSet::new();
         let catalog = super::catalog();
-        for row in
-            poem_compiler::catalog::deployments().chain(poem_compiler::catalog::targets(TARGETS))
+        for row in poem_compiler::catalog::deployments()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS))
         {
             let Ok(trace) = row.try_trace(poem_ir::Platform::Metal) else {
                 continue;

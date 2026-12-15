@@ -11,6 +11,14 @@ const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
     (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
 ];
 
+/// A split, a part and each kind of drafter, on one program.
+const ROWS: &[&str] = &[
+    "qwen35_d9b-u4g64-kv-bf16-tp2",
+    "qwen35_d9b-vision-u4g64-kv-bf16",
+    "qwen35_d9b-mtp-u4g64-kv-bf16",
+    "qwen35_d9b-dflash-u4g64-kv-bf16",
+];
+
 fn forced() -> DeviceProfile {
     DeviceProfile {
         fat_region_us: 0.0,
@@ -58,7 +66,9 @@ fn admits(trace: &Trace, compiled: &CompiledModel, at: usize, profile: &DevicePr
 #[test]
 fn every_row_bakes_on_every_platform() {
     every_row_bakes_on_every_platform_over(
-        poem_compiler::catalog::sample().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::sample()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 
@@ -67,7 +77,9 @@ fn every_row_bakes_on_every_platform() {
 #[ignore = "every row: the nightly sweep"]
 fn every_row_bakes_on_every_platform_every_row() {
     every_row_bakes_on_every_platform_over(
-        poem_compiler::catalog::every().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::every()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 

@@ -169,6 +169,15 @@ mod tests {
         (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
     ];
 
+    /// A split, a part and each kind of drafter, on one program.
+    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
+    const ROWS: &[&str] = &[
+        "qwen35_d9b-u4g64-kv-bf16-tp2",
+        "qwen35_d9b-vision-u4g64-kv-bf16",
+        "qwen35_d9b-mtp-u4g64-kv-bf16",
+        "qwen35_d9b-dflash-u4g64-kv-bf16",
+    ];
+
     /// Every table this backend keys by op name names an op, and every fusion
     /// rule's cover symbol is handled by custom cover dispatch: an entry under
     /// a name no op carries is never read, and an unhandled cover symbol falls
@@ -216,7 +225,8 @@ mod tests {
     fn every_site_a_retired_rule_fused_folds_into_a_region() {
         every_site_a_retired_rule_fused_folds_into_a_region_over(
             poem_compiler::catalog::deployment_sample()
-                .chain(poem_compiler::catalog::targets(TARGETS)),
+                .chain(poem_compiler::catalog::targets(TARGETS))
+                .chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 
@@ -226,7 +236,9 @@ mod tests {
     #[ignore = "every row: the nightly sweep"]
     fn every_site_a_retired_rule_fused_folds_into_a_region_every_row() {
         every_site_a_retired_rule_fused_folds_into_a_region_over(
-            poem_compiler::catalog::deployments().chain(poem_compiler::catalog::targets(TARGETS)),
+            poem_compiler::catalog::deployments()
+                .chain(poem_compiler::catalog::targets(TARGETS))
+                .chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 
@@ -361,7 +373,9 @@ mod tests {
     #[test]
     fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes() {
         every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
-            poem_compiler::catalog::sample().chain(poem_compiler::catalog::targets(TARGETS)),
+            poem_compiler::catalog::sample()
+                .chain(poem_compiler::catalog::targets(TARGETS))
+                .chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 
@@ -371,7 +385,9 @@ mod tests {
     #[ignore = "every row: the nightly sweep"]
     fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes_every_row() {
         every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
-            poem_compiler::catalog::every().chain(poem_compiler::catalog::targets(TARGETS)),
+            poem_compiler::catalog::every()
+                .chain(poem_compiler::catalog::targets(TARGETS))
+                .chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 
@@ -460,7 +476,9 @@ mod tests {
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
         every_fused_op_its_rules_form_is_one_dispatch_fires_over(
-            poem_compiler::catalog::sample().chain(poem_compiler::catalog::targets(TARGETS)),
+            poem_compiler::catalog::sample()
+                .chain(poem_compiler::catalog::targets(TARGETS))
+                .chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 
@@ -470,7 +488,9 @@ mod tests {
     #[ignore = "every row: the nightly sweep"]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires_every_row() {
         every_fused_op_its_rules_form_is_one_dispatch_fires_over(
-            poem_compiler::catalog::every().chain(poem_compiler::catalog::targets(TARGETS)),
+            poem_compiler::catalog::every()
+                .chain(poem_compiler::catalog::targets(TARGETS))
+                .chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 
@@ -688,8 +708,9 @@ mod tests {
         let mut uncovered = Vec::new();
         let mut total_sites = 0usize;
         let mut seen_models = std::collections::BTreeSet::new();
-        for row in
-            poem_compiler::catalog::deployments().chain(poem_compiler::catalog::targets(TARGETS))
+        for row in poem_compiler::catalog::deployments()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS))
         {
             if !seen_models.insert(row.model.id.clone()) {
                 continue;
@@ -764,7 +785,8 @@ mod tests {
     fn no_region_of_a_catalog_deployment_lands_over_its_inputs() {
         no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
             poem_compiler::catalog::deployment_sample()
-                .chain(poem_compiler::catalog::targets(TARGETS)),
+                .chain(poem_compiler::catalog::targets(TARGETS))
+                .chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 
@@ -774,7 +796,9 @@ mod tests {
     #[ignore = "every row: the nightly sweep"]
     fn no_region_of_a_catalog_deployment_lands_over_its_inputs_every_row() {
         no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
-            poem_compiler::catalog::deployments().chain(poem_compiler::catalog::targets(TARGETS)),
+            poem_compiler::catalog::deployments()
+                .chain(poem_compiler::catalog::targets(TARGETS))
+                .chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 

@@ -20,6 +20,14 @@ const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
     (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
 ];
 
+/// A split, a part and each kind of drafter, on one program.
+const ROWS: &[&str] = &[
+    "qwen35_d9b-u4g64-kv-bf16-tp2",
+    "qwen35_d9b-vision-u4g64-kv-bf16",
+    "qwen35_d9b-mtp-u4g64-kv-bf16",
+    "qwen35_d9b-dflash-u4g64-kv-bf16",
+];
+
 const WIDTH: u64 = 64;
 
 /// A backend that serves every region the row core schedules: what row
@@ -412,7 +420,9 @@ fn no_region_lands_an_output_over_its_input() {
 #[test]
 fn every_folded_catalog_trace_checks() {
     every_folded_catalog_trace_checks_over(
-        poem_compiler::catalog::deployment_sample().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::deployment_sample()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 
@@ -421,7 +431,9 @@ fn every_folded_catalog_trace_checks() {
 #[ignore = "every row: the nightly sweep"]
 fn every_folded_catalog_trace_checks_every_row() {
     every_folded_catalog_trace_checks_over(
-        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::deployments()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 
@@ -453,7 +465,9 @@ fn every_folded_catalog_trace_checks_over(
 #[test]
 fn every_catalog_chain_has_a_body() {
     every_catalog_chain_has_a_body_over(
-        poem_compiler::catalog::deployment_sample().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::deployment_sample()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 
@@ -462,7 +476,9 @@ fn every_catalog_chain_has_a_body() {
 #[ignore = "every row: the nightly sweep"]
 fn every_catalog_chain_has_a_body_every_row() {
     every_catalog_chain_has_a_body_over(
-        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::deployments()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 

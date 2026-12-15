@@ -6,6 +6,14 @@ const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
     (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
 ];
 
+/// A split, a part and each kind of drafter, on one program.
+const ROWS: &[&str] = &[
+    "qwen35_d9b-u4g64-kv-bf16-tp2",
+    "qwen35_d9b-vision-u4g64-kv-bf16",
+    "qwen35_d9b-mtp-u4g64-kv-bf16",
+    "qwen35_d9b-dflash-u4g64-kv-bf16",
+];
+
 /// The engine reads the `out` seam by readout index: a lane's rows in the
 /// readback are `readout_first..readout_first + readout_count`, counted over
 /// the fire's readouts, not its tokens. A tokens-shaped `out` therefore hands
@@ -17,7 +25,9 @@ const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
 #[test]
 fn every_out_seam_holds_one_row_per_readout() {
     every_out_seam_holds_one_row_per_readout_over(
-        poem_compiler::catalog::sample().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::sample()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 
@@ -26,7 +36,9 @@ fn every_out_seam_holds_one_row_per_readout() {
 #[ignore = "every row: the nightly sweep"]
 fn every_out_seam_holds_one_row_per_readout_every_row() {
     every_out_seam_holds_one_row_per_readout_over(
-        poem_compiler::catalog::every().chain(poem_compiler::catalog::targets(TARGETS)),
+        poem_compiler::catalog::every()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 
