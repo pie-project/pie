@@ -349,8 +349,9 @@ async fn generate(
     // Ahead of the stream's first frame: a grammar that cannot be built is
     // the request's mistake, a 400 in its protocol's shape.
     let stops = t.specials.stops();
-    let mut matcher =
-        guide(&req, stops, t.calls_tools()).map_err(|e| emit_error(protocol.invalid(e)))?;
+    let mut matcher = prompt::tools_written(&req, t)
+        .and_then(|()| guide(&req, stops, t.calls_tools()))
+        .map_err(|e| emit_error(protocol.invalid(e)))?;
     let mut prompt = prompt::build(&req, t)?;
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {

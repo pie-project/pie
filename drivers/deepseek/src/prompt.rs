@@ -6,7 +6,7 @@
 use inferlet::media;
 use inferlet_wire::{ChatRequest, Message, Role, Thinking};
 
-use crate::template::{THINK_CLOSE, THINK_OPEN, Template, ThinkCue};
+use crate::template::{THINK_CLOSE, THINK_OPEN, Template, ThinkCue, ToolSyntax};
 
 pub struct Prompt {
     pub tokens: Vec<u32>,
@@ -25,6 +25,22 @@ fn asked(req: &ChatRequest) -> Option<bool> {
         Thinking::Enabled => Some(true),
         Thinking::Disabled => Some(false),
     }
+}
+
+/// Refuses tools, and a conversation holding calls or their results, for a
+/// model whose release writes them in a syntax this driver does not.
+pub fn tools_written(req: &ChatRequest, t: &Template) -> Result<(), String> {
+    let holds = |m: &Message| m.role == Role::Tool || !m.tool_calls.is_empty();
+    if t.variant.tools == ToolSyntax::None
+        && (!req.tools.is_empty() || req.messages.iter().any(holds))
+    {
+        return Err(
+            "this model's tools are not supported: its release writes tool calls in a syntax \
+             the DeepSeek driver does not"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {

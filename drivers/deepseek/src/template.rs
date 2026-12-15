@@ -146,11 +146,24 @@ pub enum ThinkCue {
     Switch { default: bool },
 }
 
+/// The syntax a release describes and calls tools in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolSyntax {
+    /// V3's and R1's: `function<｜tool▁sep｜>NAME` and the arguments in a
+    /// JSON fence.
+    #[default]
+    V3,
+    /// One this driver does not write (V3.1's `NAME<｜tool▁sep｜>ARGS`, the
+    /// DSML of V3.2 and later): tools are refused, not written wrong.
+    None,
+}
+
 /// Where the DeepSeek releases differ, as a model's `driver_args` state it:
-/// `{ think_cue, think_default }`.
+/// `{ think_cue, think_default, tools }`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Variant {
     pub think_cue: ThinkCue,
+    pub tools: ToolSyntax,
 }
 
 impl Variant {
@@ -170,6 +183,7 @@ impl Variant {
             }
         };
         let (mut cue, mut default) = ("none", None);
+        let mut tools = ToolSyntax::default();
         for (key, value) in args {
             match key.as_str() {
                 "think_cue" => {
@@ -182,9 +196,20 @@ impl Variant {
                         format!("`driver_args.think_default` is a boolean, not {value}")
                     })?);
                 }
+                "tools" => {
+                    tools = match value.as_str() {
+                        Some("v3") => ToolSyntax::V3,
+                        Some("none") => ToolSyntax::None,
+                        _ => {
+                            return Err(format!(
+                                "`driver_args.tools` is \"v3\" or \"none\", not {value}"
+                            ));
+                        }
+                    };
+                }
                 other => {
                     return Err(format!(
-                        "the DeepSeek driver reads `think_cue` and `think_default` from \
+                        "the DeepSeek driver reads `think_cue`, `think_default` and `tools` from \
                          `driver_args`, not `{other}`"
                     ));
                 }
@@ -212,7 +237,7 @@ impl Variant {
                 ));
             }
         };
-        Ok(Self { think_cue })
+        Ok(Self { think_cue, tools })
     }
 }
 
@@ -327,9 +352,10 @@ impl Template {
         self.assistant(&body)
     }
 
-    /// Whether the model calls tools: its tokenizer holds the tool tokens.
+    /// Whether the model calls tools: in the syntax this driver writes, and
+    /// its tokenizer holds the tool tokens.
     pub fn calls_tools(&self) -> bool {
-        self.specials.tools.is_some()
+        self.variant.tools == ToolSyntax::V3 && self.specials.tools.is_some()
     }
 
     /// Tool results, each in its own block; nothing where the model calls
@@ -617,6 +643,8 @@ mod tests {
                 "a boolean",
             ),
             (json!({"xml_tools": true}), "xml_tools"),
+            (json!({"tools": "dsml"}), "dsml"),
+            (json!({"tools": false}), "\"none\""),
             (json!([]), "a table"),
         ] {
             let why = of(args.clone()).unwrap_err();
@@ -627,7 +655,11 @@ mod tests {
     #[test]
     fn a_cue_that_writes_think_tokens_needs_them() {
         for think_cue in [ThinkCue::Open, ThinkCue::Switch { default: true }] {
-            let why = Template::new(bytes, find(&V3).unwrap(), Variant { think_cue })
+            let variant = Variant {
+                think_cue,
+                ..Variant::default()
+            };
+            let why = Template::new(bytes, find(&V3).unwrap(), variant)
                 .err()
                 .unwrap();
             assert!(why.contains(THINK_OPEN), "{why}");
@@ -637,7 +669,11 @@ mod tests {
     #[test]
     fn a_tools_result_is_answered_past_no_cue_where_the_cue_opens_a_block() {
         let cue = |think_cue, answered| {
-            let t = Template::new(bytes, specials(true), Variant { think_cue }).unwrap();
+            let variant = Variant {
+                think_cue,
+                ..Variant::default()
+            };
+            let t = Template::new(bytes, specials(true), variant).unwrap();
             t.cue(None, answered)
         };
         let (assistant, open) = (1002, 1005);

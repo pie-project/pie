@@ -177,6 +177,49 @@ const LITERALS: [&str; 7] = [
     "</think>",
 ];
 
+/// A template over byte tokens and the first `held` of [`LITERALS`].
+fn spelled(held: usize, args: &Value) -> Template {
+    let specials = Specials::find(|literal| {
+        LITERALS[..held]
+            .iter()
+            .position(|l| *l == literal)
+            .map(|at| 256 + at as u32)
+    })
+    .unwrap();
+    let encode = |text: &str| text.bytes().map(u32::from).collect();
+    Template::new(encode, specials, Variant::of_args(args).unwrap()).unwrap()
+}
+
+fn request(body: &Value) -> inferlet_wire::ChatRequest {
+    let envelope = Envelope::parse(&body.to_string()).unwrap();
+    parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap()
+}
+
+#[test]
+fn tools_in_a_syntax_it_does_not_write_are_refused() {
+    let hi = json!({"role": "user", "content": "hi"});
+    let tool = json!({"type": "function", "function": {"name": "f", "parameters": {}}});
+    let call = json!({"role": "assistant", "content": null, "tool_calls": [
+        {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]});
+    let result = json!({"role": "tool", "tool_call_id": "c", "content": "1"});
+    let (v3, none) = (
+        spelled(7, &json!({})),
+        spelled(7, &json!({"tools": "none"})),
+    );
+    for body in [
+        json!({"messages": [hi], "tools": [tool]}),
+        json!({"messages": [hi], "tools": [tool], "tool_choice": "none"}),
+        json!({"messages": [hi, call, result, hi]}),
+    ] {
+        let req = request(&body);
+        assert!(prompt::tools_written(&req, &v3).is_ok(), "{body}");
+        let why = prompt::tools_written(&req, &none).unwrap_err();
+        assert!(why.contains("not supported"), "{why}");
+    }
+    let plain = request(&json!({"messages": [hi]}));
+    assert!(prompt::tools_written(&plain, &none).is_ok());
+}
+
 #[test]
 fn a_prompt_ends_as_its_releases_template_ends_it() {
     let mut inside = 0;
@@ -187,18 +230,8 @@ fn a_prompt_ends_as_its_releases_template_ends_it() {
         } else {
             5
         };
-        let specials = Specials::find(|literal| {
-            LITERALS[..held]
-                .iter()
-                .position(|l| *l == literal)
-                .map(|at| 256 + at as u32)
-        })
-        .unwrap();
-        let variant = Variant::of_args(&case["driver_args"]).unwrap();
-        let encode = |text: &str| text.bytes().map(u32::from).collect();
-        let t = Template::new(encode, specials, variant).unwrap();
-        let envelope = Envelope::parse(&case["body"].to_string()).unwrap();
-        let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap();
+        let t = spelled(held, &case["driver_args"]);
+        let req = request(&case["body"]);
         let prompt = prompt::build(&req, &t).unwrap();
         let spelled: Vec<u8> = prompt
             .tokens
