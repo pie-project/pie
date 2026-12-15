@@ -121,6 +121,11 @@ impl Variant {
         if pictured && !self.vision && !self.reminds() {
             return Err("this model takes no pictures".into());
         }
+        if self.vision
+            && (req.messages.iter()).any(|m| m.role != Role::User && !m.images.is_empty())
+        {
+            return Err("this model takes pictures in user messages only".into());
+        }
         // What GLM-4.5 puts between parts, later releases having nothing.
         let line = if self.format == Format::Glm45 {
             "\n"
@@ -582,6 +587,10 @@ mod tests {
             tokens[at - 1..at + 3],
             [u32::from(b'?'), 901, 902, u32::from(b' ')]
         );
+        let mut elsewhere = req.clone();
+        elsewhere.messages[0].role = Role::Tool;
+        let refused = sees.write(&elsewhere, &[vec![vec![901]]]).unwrap_err();
+        assert!(refused.contains("user messages only"), "{refused}");
         let refused = variant("glm47").write(&req, &[]).unwrap_err();
         assert!(refused.contains("no pictures"), "{refused}");
     }
