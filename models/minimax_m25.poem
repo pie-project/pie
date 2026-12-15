@@ -1,6 +1,6 @@
 # MiniMax-M2.5 (MiniMaxAI/MiniMax-M2.5): 62 layers of 256 routed experts.
 
-load("./lib/minimax_m2.poem", "minimax_m2")
+load("./lib/minimax_m2.poem", "CHAT_M25", "minimax_m2")
 
 SIZE = struct(
     layers = 62,
@@ -15,6 +15,7 @@ SIZE = struct(
     inter = 1536,
     theta = 5000000.0,
     eps = 1e-6,
+    chat = CHAT_M25,
 )
 
 MODEL = minimax_m2(SIZE)

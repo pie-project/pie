@@ -313,7 +313,9 @@ def read(b, s):
 def glm5(c, layers = None, experts = None):
     """The GLM-5 model of dimensions `c`, `layers` deep and `experts` routed
     experts wide (`c`'s if none: a miniature reads its checkpoint's first
-    layers and experts)."""
+    layers and experts); `c.chat` the glm driver's knobs, its release's chat
+    template's, or none for a release whose template was not read."""
+    chat = getattr(c, "chat", None)
     layers = layers or c.layers
     experts = experts or c.experts
     # Whether layer `l` runs an indexer of its own.
@@ -362,4 +364,6 @@ def glm5(c, layers = None, experts = None):
         forward,
         checkpoints = checkpoints,
         parts = {"mtp": "mtp"} if drafts else {},
+        driver = "glm" if chat != None else None,
+        driver_args = chat,
     )

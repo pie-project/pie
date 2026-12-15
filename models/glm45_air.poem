@@ -21,6 +21,7 @@ SIZE = struct(
     scaling = 1.0,
     theta = 1000000.0,
     norm_eps = 1e-5,
+    chat = {"format": "glm45"},
 )
 
 MODEL = glm4(SIZE)

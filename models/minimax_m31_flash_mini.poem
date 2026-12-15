@@ -1,7 +1,7 @@
 # MiniMax-M3.1-Flash as a miniature: its first six layers and eight of its
 # routed experts, at the release's widths.
 
-load("./lib/minimax_m3.poem", "minimax_m3")
+load("./lib/minimax_m3.poem", "CHAT_M31", "minimax_m3")
 
 SIZE = struct(
     layers = 60,
@@ -29,6 +29,7 @@ SIZE = struct(
     # all 1), its first three dense ones too.
     index_from = 0,
     norm_eps = 1e-6,
+    chat = CHAT_M31,
 )
 
 MODEL = minimax_m3(SIZE, layers = 6, experts = 8)
