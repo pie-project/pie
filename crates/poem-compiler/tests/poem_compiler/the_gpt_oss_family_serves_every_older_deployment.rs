@@ -8,7 +8,9 @@
 use poem::star::{Program, Source};
 use poem_ir::ActQuant;
 
-use crate::equivalence::gpt_oss::{GptOss, GptOssLayout, gpt_oss_checkpoint, gpt_oss_checkpoint_with};
+use crate::equivalence::gpt_oss::{
+    GptOss, GptOssLayout, gpt_oss_checkpoint, gpt_oss_checkpoint_with,
+};
 use crate::equivalence::gpt2::{program_edited, traced_difference};
 use crate::equivalence::{Scratch, gate, gate_as_stored, gate_with};
 
@@ -18,7 +20,11 @@ const DFLASH: (u64, u64, u64) = (5, 8, 7680);
 const SIZES: [(&str, &str, GptOss); 4] = [
     ("gptoss-20b", "gpt_oss_20b.poem", size(24, 32)),
     ("gptoss-20b-mini", "gpt_oss_20b_mini.poem", size(5, 16)),
-    ("gptoss-120b-mini-e64", "gpt_oss_120b_mini_e64.poem", size(36, 64)),
+    (
+        "gptoss-120b-mini-e64",
+        "gpt_oss_120b_mini_e64.poem",
+        size(36, 64),
+    ),
     ("gptoss-120b", "gpt_oss_120b.poem", size(36, 128)),
 ];
 
@@ -109,7 +115,9 @@ fn the_bf16_dflash_head_beside_a_4_bit_trunk_is_served_as_stored_at_bf16() {
 fn transformers_mxfp4_bytes_are_told_as_mxfp4() {
     let dir = Scratch::new("gpt-oss-hf-stored");
     let src = gpt_oss_checkpoint(dir.path(), &SIZES[1].2, GptOssLayout::Hf);
-    let stored = program("gpt_oss_20b_mini.poem").stored_precisions(&src).unwrap();
+    let stored = program("gpt_oss_20b_mini.poem")
+        .stored_precisions(&src)
+        .unwrap();
     for bank in ["layers.0.mlp.gate", "layers.0.mlp.up", "layers.4.mlp.down"] {
         assert_eq!(stored[bank].dtype, poem::Dtype::Mxfp4, "{bank}");
     }
@@ -132,11 +140,11 @@ fn an_interleaved_gate_and_up_release_is_read_by_both_under_their_joins() {
         .unwrap_err()
         .to_string();
     assert!(why.contains("gate_up_proj_blocks"), "{why}");
-    let alike = gate(MINI, "gpt_oss_20b_mini.poem", Some(&src), None)
-        .unwrap_or_else(|e| panic!("{e}"));
+    let alike =
+        gate(MINI, "gpt_oss_20b_mini.poem", Some(&src), None).unwrap_or_else(|e| panic!("{e}"));
     assert!(alike.contract, "{alike:?}");
-    let alike = gate_as_stored(MINI, "gpt_oss_20b_mini.poem", &src, None)
-        .unwrap_or_else(|e| panic!("{e}"));
+    let alike =
+        gate_as_stored(MINI, "gpt_oss_20b_mini.poem", &src, None).unwrap_or_else(|e| panic!("{e}"));
     assert!(alike.contract, "{alike:?}");
 }
 
@@ -158,7 +166,12 @@ fn gpt_oss_declares_its_groups_and_its_drafter() {
 fn a_gpt_oss_checkpoint_without_the_head_serves_without_it() {
     let dir = Scratch::new("gpt-oss-parts");
     let src = gpt_oss_checkpoint(dir.path(), &SIZES[0].2, GptOssLayout::Mlx(64));
-    assert!(program("gpt_oss_20b.poem").live_parts(&src).unwrap().is_empty());
+    assert!(
+        program("gpt_oss_20b.poem")
+            .live_parts(&src)
+            .unwrap()
+            .is_empty()
+    );
     // Half a head is refused.
     let dims = GptOss {
         dflash: Some(DFLASH),
@@ -179,8 +192,8 @@ fn a_gpt_oss_entry_stating_a_wrong_width_is_caught() {
     assert!(traced_difference("gptoss-20b-mini-bf16-mxfp4-kv-bf16", &program).is_some());
     // Fifteen of its experts, not sixteen.
     let program = program_edited("gpt_oss_20b_mini.poem", "experts = 16", "experts = 15");
-    let how = traced_difference("gptoss-20b-mini-bf16-mxfp4-kv-bf16", &program)
-        .expect("the graphs part");
+    let how =
+        traced_difference("gptoss-20b-mini-bf16-mxfp4-kv-bf16", &program).expect("the graphs part");
     assert!(!how.is_empty());
 }
 

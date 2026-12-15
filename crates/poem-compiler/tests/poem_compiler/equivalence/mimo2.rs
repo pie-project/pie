@@ -42,7 +42,8 @@ pub fn mimo2_checkpoint_with(
     let h = c.hidden;
     let blocks = |n: u64| n.div_ceil(128);
     let mut tensors: Vec<Held> = Vec::new();
-    let mut put = |name: String, shape: Vec<u64>, dtype: &'static str| tensors.push((name, shape, dtype));
+    let mut put =
+        |name: String, shape: Vec<u64>, dtype: &'static str| tensors.push((name, shape, dtype));
     put("model.embed_tokens.weight".into(), vec![VOCAB, h], "BF16");
     put("lm_head.weight".into(), vec![VOCAB, h], "BF16");
     put("model.norm.weight".into(), vec![h], "BF16");
@@ -51,9 +52,17 @@ pub fn mimo2_checkpoint_with(
         put(n("input_layernorm.weight"), vec![h], "BF16");
         put(n("post_attention_layernorm.weight"), vec![h], "BF16");
         let full = c.full.contains(&l);
-        let kv = if full { c.full_kv_heads } else { c.window_kv_heads };
+        let kv = if full {
+            c.full_kv_heads
+        } else {
+            c.window_kv_heads
+        };
         let chunk = (c.q_heads / c.shards) * QK + (kv / c.shards) * (QK + V);
-        put(n("self_attn.qkv_proj.weight"), vec![c.shards * chunk, h], "F8_E4M3");
+        put(
+            n("self_attn.qkv_proj.weight"),
+            vec![c.shards * chunk, h],
+            "F8_E4M3",
+        );
         put(
             n("self_attn.qkv_proj.weight_scale_inv"),
             vec![c.shards * blocks(chunk), blocks(h)],
@@ -79,7 +88,11 @@ pub fn mimo2_checkpoint_with(
             continue;
         }
         put(n("mlp.gate.weight"), vec![c.experts, h], "BF16");
-        put(n("mlp.gate.e_score_correction_bias"), vec![c.experts], "F32");
+        put(
+            n("mlp.gate.e_score_correction_bias"),
+            vec![c.experts],
+            "F32",
+        );
         for e in 0..c.experts {
             for (leg, rows, cols) in [
                 ("gate_proj", INTER, h),

@@ -123,11 +123,17 @@ fn mimo2_activations_quantized_otherwise_than_its_deployment_are_caught() {
     )
     .unwrap_err();
     assert!(why.contains(MINI), "{why}");
-    let why = gate_with("mimo26-flash-mini-bf16-mxfp4-kv-bf16", MINI, None, None, |knobs| {
-        knobs
-            .act
-            .insert("experts".to_string(), ActQuant::E4m3 { gran: 32 });
-    })
+    let why = gate_with(
+        "mimo26-flash-mini-bf16-mxfp4-kv-bf16",
+        MINI,
+        None,
+        None,
+        |knobs| {
+            knobs
+                .act
+                .insert("experts".to_string(), ActQuant::E4m3 { gran: 32 });
+        },
+    )
     .unwrap_err();
     assert!(why.contains(MINI), "{why}");
 }
@@ -139,7 +145,13 @@ fn a_mimo2_checkpoint_missing_an_expert_is_refused() {
     let src = mimo2_checkpoint_with(dir.path(), &dims, |tensors| {
         tensors.retain(|t| !t.0.starts_with("model.layers.3.mlp.experts.5.up_proj."));
     });
-    let why = gate("mimo26-flash-mini-bf16-mxfp4-kv-bf16", MINI, Some(&src), None).unwrap_err();
+    let why = gate(
+        "mimo26-flash-mini-bf16-mxfp4-kv-bf16",
+        MINI,
+        Some(&src),
+        None,
+    )
+    .unwrap_err();
     assert!(why.contains("experts.5.up_proj"), "{why}");
 }
 
@@ -148,7 +160,10 @@ fn a_mimo2_quantized_plane_stored_at_other_extents_is_caught() {
     let (_, dims) = sizes("mimo26-flash-mini").unwrap();
     for (name, shape) in [
         // An expert's exponents a 16, not a 32.
-        ("model.layers.2.mlp.experts.3.down_proj.weight_scale", vec![4096, 128]),
+        (
+            "model.layers.2.mlp.experts.3.down_proj.weight_scale",
+            vec![4096, 128],
+        ),
         // The dense MLP's block factors a block short.
         ("model.layers.0.mlp.up_proj.weight_scale_inv", vec![127, 32]),
     ] {
@@ -175,7 +190,6 @@ fn the_fp8_release_served_as_a_bf16_trunk_deployment_is_caught() {
     let (_, dims) = sizes("mimo26-flash-mini").unwrap();
     let dir = Scratch::new("mimo2-stored-otherwise");
     let src = mimo2_checkpoint(dir.path(), &dims);
-    let why = gate_as_stored("mimo26-flash-mini-bf16-mxfp4-kv-bf16", MINI, &src, None)
-        .unwrap_err();
+    let why = gate_as_stored("mimo26-flash-mini-bf16-mxfp4-kv-bf16", MINI, &src, None).unwrap_err();
     assert!(why.contains(MINI), "{why}");
 }

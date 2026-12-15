@@ -117,8 +117,15 @@ fn an_lfm2_moe_entry_stating_a_wrong_width_is_caught() {
 /// pairs with no member and reads its activations as they are.
 #[test]
 fn lfm2_moe_activations_pair_with_none_of_its_dtypes() {
-    for deployment in ["lfm25-24b-a2b-mini-bf16-kv-bf16", "lfm25-24b-a2b-u4g64-kv-bf16"] {
-        let entry = if deployment.contains("mini") { MINI } else { "lfm2_moe_24b_a2b.poem" };
+    for deployment in [
+        "lfm25-24b-a2b-mini-bf16-kv-bf16",
+        "lfm25-24b-a2b-u4g64-kv-bf16",
+    ] {
+        let entry = if deployment.contains("mini") {
+            MINI
+        } else {
+            "lfm2_moe_24b_a2b.poem"
+        };
         let alike = gate_with(deployment, entry, None, None, |knobs| {
             knobs
                 .act
@@ -148,10 +155,7 @@ fn an_lfm2_moe_quantized_plane_stored_at_other_extents_is_caught() {
         ),
         // A projection's codes a row short of their scales (half as wide
         // would be 2-bit codes, a legible import).
-        (
-            "model.layers.2.self_attn.q_proj.weight",
-            vec![2047, 256],
-        ),
+        ("model.layers.2.self_attn.q_proj.weight", vec![2047, 256]),
     ] {
         let dir = Scratch::new("lfm2-moe-misshapen");
         let src = lfm2_moe_checkpoint_with(dir.path(), &a2b(40), Lfm2MoeLayout::MlxU4, |tensors| {

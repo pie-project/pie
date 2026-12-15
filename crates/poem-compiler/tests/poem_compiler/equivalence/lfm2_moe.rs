@@ -60,7 +60,11 @@ pub fn lfm2_moe_checkpoint_with(
             out.push((name, shape, "BF16"));
         }
     };
-    matrix(&mut tensors, "model.embed_tokens.weight".into(), vec![c.vocab, h]);
+    matrix(
+        &mut tensors,
+        "model.embed_tokens.weight".into(),
+        vec![c.vocab, h],
+    );
     tensors.push(("model.embedding_norm.weight".into(), vec![h], "BF16"));
     for l in 0..c.layers {
         let n = |leaf: &str| format!("model.layers.{l}.{leaf}");
@@ -91,9 +95,21 @@ pub fn lfm2_moe_checkpoint_with(
                 ["w1", "w3", "w2"]
             };
             let i = c.dense_inter;
-            matrix(&mut tensors, n(&format!("feed_forward.{}.weight", legs[0])), vec![i, h]);
-            matrix(&mut tensors, n(&format!("feed_forward.{}.weight", legs[1])), vec![i, h]);
-            matrix(&mut tensors, n(&format!("feed_forward.{}.weight", legs[2])), vec![h, i]);
+            matrix(
+                &mut tensors,
+                n(&format!("feed_forward.{}.weight", legs[0])),
+                vec![i, h],
+            );
+            matrix(
+                &mut tensors,
+                n(&format!("feed_forward.{}.weight", legs[1])),
+                vec![i, h],
+            );
+            matrix(
+                &mut tensors,
+                n(&format!("feed_forward.{}.weight", legs[2])),
+                vec![h, i],
+            );
             continue;
         }
         let (e, i) = (c.experts, c.moe_inter);

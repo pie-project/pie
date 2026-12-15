@@ -52,7 +52,11 @@ pub fn lfm3_checkpoint_with(
     edit: impl FnOnce(&mut Vec<Held>),
 ) -> ztensor::Source {
     let mlx = layout == Lfm3Layout::MlxU4;
-    let p = if mlx { "language_model.model." } else { "model." };
+    let p = if mlx {
+        "language_model.model."
+    } else {
+        "model."
+    };
     let h = HIDDEN;
     let mut tensors: Vec<Held> = Vec::new();
     let matrix = |out: &mut Vec<Held>, name: String, rows: u64, cols: u64| {
@@ -69,7 +73,12 @@ pub fn lfm3_checkpoint_with(
     tensors.push((format!("{p}embedding_norm.weight"), vec![h], "BF16"));
     for l in 0..c.layers {
         let n = |leaf: &str| format!("{p}layers.{l}.{leaf}");
-        for norm in ["operator_norm", "post_operator_norm", "ffn_norm", "post_ffn_norm"] {
+        for norm in [
+            "operator_norm",
+            "post_operator_norm",
+            "ffn_norm",
+            "post_ffn_norm",
+        ] {
             tensors.push((n(&format!("{norm}.weight")), vec![h], "BF16"));
         }
         matrix(&mut tensors, n("feed_forward.w1.weight"), INTER, h);
@@ -77,15 +86,39 @@ pub fn lfm3_checkpoint_with(
         matrix(&mut tensors, n("feed_forward.w2.weight"), h, INTER);
         if is_conv(l) {
             matrix(&mut tensors, n("conv.in_proj.weight"), 3 * h, h);
-            let conv = if mlx { vec![h, CONV, 1] } else { vec![h, 1, CONV] };
+            let conv = if mlx {
+                vec![h, CONV, 1]
+            } else {
+                vec![h, 1, CONV]
+            };
             tensors.push((n("conv.conv.weight"), conv, "BF16"));
             matrix(&mut tensors, n("conv.out_proj.weight"), h, h);
         } else {
-            matrix(&mut tensors, n("self_attn.q_proj.weight"), Q_HEADS * HEAD_DIM, h);
-            matrix(&mut tensors, n("self_attn.k_proj.weight"), KV_HEADS * HEAD_DIM, h);
-            matrix(&mut tensors, n("self_attn.v_proj.weight"), KV_HEADS * HEAD_DIM, h);
+            matrix(
+                &mut tensors,
+                n("self_attn.q_proj.weight"),
+                Q_HEADS * HEAD_DIM,
+                h,
+            );
+            matrix(
+                &mut tensors,
+                n("self_attn.k_proj.weight"),
+                KV_HEADS * HEAD_DIM,
+                h,
+            );
+            matrix(
+                &mut tensors,
+                n("self_attn.v_proj.weight"),
+                KV_HEADS * HEAD_DIM,
+                h,
+            );
             matrix(&mut tensors, n("self_attn.gate_proj.weight"), Q_HEADS, h);
-            matrix(&mut tensors, n("self_attn.o_proj.weight"), h, Q_HEADS * HEAD_DIM);
+            matrix(
+                &mut tensors,
+                n("self_attn.o_proj.weight"),
+                h,
+                Q_HEADS * HEAD_DIM,
+            );
             tensors.push((n("self_attn.q_norm.weight"), vec![HEAD_DIM], "BF16"));
             tensors.push((n("self_attn.k_norm.weight"), vec![HEAD_DIM], "BF16"));
         }

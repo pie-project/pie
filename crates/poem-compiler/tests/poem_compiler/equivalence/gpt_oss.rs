@@ -53,21 +53,33 @@ pub fn gpt_oss_checkpoint_with(
     let (h, e) = (HIDDEN, c.experts);
     let mut tensors: Vec<Held> = Vec::new();
     // A matrix of the trunk: bf16, or mlx_lm's affine codes.
-    let matrix = |out: &mut Vec<Held>, stem: String, rows: u64, cols: u64, bits: u64, group: u64| {
-        match layout {
-            GptOssLayout::Hf => out.push((format!("{stem}.weight"), vec![rows, cols], "BF16")),
-            GptOssLayout::Mlx(_) => {
-                out.push((format!("{stem}.weight"), vec![rows, cols * bits / 32], "U32"));
-                out.push((format!("{stem}.scales"), vec![rows, cols / group], "BF16"));
-                out.push((format!("{stem}.biases"), vec![rows, cols / group], "BF16"));
+    let matrix =
+        |out: &mut Vec<Held>, stem: String, rows: u64, cols: u64, bits: u64, group: u64| {
+            match layout {
+                GptOssLayout::Hf => out.push((format!("{stem}.weight"), vec![rows, cols], "BF16")),
+                GptOssLayout::Mlx(_) => {
+                    out.push((
+                        format!("{stem}.weight"),
+                        vec![rows, cols * bits / 32],
+                        "U32",
+                    ));
+                    out.push((format!("{stem}.scales"), vec![rows, cols / group], "BF16"));
+                    out.push((format!("{stem}.biases"), vec![rows, cols / group], "BF16"));
+                }
             }
-        }
-    };
+        };
     let group = match layout {
         GptOssLayout::Hf => 0,
         GptOssLayout::Mlx(g) => g,
     };
-    matrix(&mut tensors, "model.embed_tokens".into(), VOCAB, h, 4, group);
+    matrix(
+        &mut tensors,
+        "model.embed_tokens".into(),
+        VOCAB,
+        h,
+        4,
+        group,
+    );
     matrix(&mut tensors, "lm_head".into(), VOCAB, h, 4, group);
     tensors.push(("model.norm.weight".into(), vec![h], "BF16"));
     let (q_w, kv_w) = (Q_HEADS * HEAD_DIM, KV_HEADS * HEAD_DIM);
@@ -81,7 +93,14 @@ pub fn gpt_oss_checkpoint_with(
             ("v_proj", kv_w, h),
             ("o_proj", h, q_w),
         ] {
-            matrix(&mut tensors, ck(&format!("self_attn.{proj}")), rows, cols, 4, group);
+            matrix(
+                &mut tensors,
+                ck(&format!("self_attn.{proj}")),
+                rows,
+                cols,
+                4,
+                group,
+            );
             tensors.push((ck(&format!("self_attn.{proj}.bias")), vec![rows], "BF16"));
         }
         tensors.push((ck("self_attn.sinks"), vec![Q_HEADS], "BF16"));
@@ -90,7 +109,11 @@ pub fn gpt_oss_checkpoint_with(
         match layout {
             GptOssLayout::Hf => {
                 let x = |what: &str| ck(&format!("mlp.experts.{what}"));
-                tensors.push((x("gate_up_proj_blocks"), vec![e, 2 * INTER, h / 32, 16], "U8"));
+                tensors.push((
+                    x("gate_up_proj_blocks"),
+                    vec![e, 2 * INTER, h / 32, 16],
+                    "U8",
+                ));
                 tensors.push((x("gate_up_proj_scales"), vec![e, 2 * INTER, h / 32], "U8"));
                 tensors.push((x("gate_up_proj_bias"), vec![e, 2 * INTER], "BF16"));
                 tensors.push((x("down_proj_blocks"), vec![e, h, INTER / 32, 16], "U8"));

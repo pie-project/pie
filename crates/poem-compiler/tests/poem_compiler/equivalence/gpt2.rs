@@ -75,12 +75,19 @@ pub fn gpt2_checkpoint_with(
 pub fn program_edited(entry: &str, from: &str, to: &str) -> poem::star::Program {
     let root = super::models();
     let text = std::fs::read_to_string(root.join(entry)).expect("the entry is read");
-    assert_eq!(text.matches(from).count(), 1, "`{entry}` states `{from}` once");
+    assert_eq!(
+        text.matches(from).count(),
+        1,
+        "`{entry}` states `{from}` once"
+    );
     let mut files = vec![(entry.to_string(), text.replacen(from, to, 1))];
     for lib in std::fs::read_dir(root.join("lib")).expect("the library is listed") {
         let path = lib.expect("a library file").path();
         let name = format!("lib/{}", path.file_name().unwrap().to_string_lossy());
-        files.push((name, std::fs::read_to_string(&path).expect("a library file is read")));
+        files.push((
+            name,
+            std::fs::read_to_string(&path).expect("a library file is read"),
+        ));
     }
     let source = poem::star::Source::files(files).expect("the files are held");
     poem::star::Program::open(&source, entry).unwrap_or_else(|e| panic!("{e:#}"))

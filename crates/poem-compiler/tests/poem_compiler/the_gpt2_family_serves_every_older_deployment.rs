@@ -12,7 +12,11 @@ use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_wit
 /// Each size's model id, the entry serving it, and its dimensions.
 const SIZES: [(&str, &str, Gpt2); 5] = [
     ("gpt2", "gpt2_small.poem", size(12, 50257, 768, 3072)),
-    ("gpt2-medium", "gpt2_medium.poem", size(24, 50257, 1024, 4096)),
+    (
+        "gpt2-medium",
+        "gpt2_medium.poem",
+        size(24, 50257, 1024, 4096),
+    ),
     ("gpt2-large", "gpt2_large.poem", size(36, 50257, 1280, 5120)),
     ("gpt2-xl", "gpt2_xl.poem", size(48, 50257, 1600, 6400)),
     ("gpt2-mini", "gpt2_mini.poem", size(2, 4096, 256, 1024)),
@@ -118,12 +122,17 @@ fn a_gpt2_deployment_served_another_size_s_program_is_caught() {
 #[test]
 fn a_gpt2_program_holding_its_table_otherwise_is_caught() {
     // The table 4-bit where the deployment holds it bf16.
-    let why = gate_with("gpt2-bf16-kv-bf16", "gpt2_small.poem", None, None, |knobs| {
-        knobs.precisions.insert(
-            "wte".to_string(),
-            poem::Precision::of(poem::Dtype::U4g64),
-        );
-    })
+    let why = gate_with(
+        "gpt2-bf16-kv-bf16",
+        "gpt2_small.poem",
+        None,
+        None,
+        |knobs| {
+            knobs
+                .precisions
+                .insert("wte".to_string(), poem::Precision::of(poem::Dtype::U4g64));
+        },
+    )
     .unwrap_err();
     assert!(why.contains("gpt2_small.poem"), "{why}");
 }

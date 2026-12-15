@@ -11,14 +11,46 @@ use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_wit
 
 /// Each size's model id, the entry serving it, and its dimensions.
 const SIZES: [(&str, &str, GptNeox); 8] = [
-    ("pythia-70m", "gpt_neox_pythia_70m.poem", size(6, 50304, 512, 2048)),
-    ("pythia-410m", "gpt_neox_pythia_410m.poem", size(24, 50304, 1024, 4096)),
-    ("pythia-1b", "gpt_neox_pythia_1b.poem", size(16, 50304, 2048, 8192)),
-    ("pythia-2.8b", "gpt_neox_pythia_2p8b.poem", size(32, 50304, 2560, 10240)),
-    ("pythia-6.9b", "gpt_neox_pythia_6p9b.poem", size(32, 50304, 4096, 16384)),
-    ("pythia-12b", "gpt_neox_pythia_12b.poem", size(36, 50304, 5120, 20480)),
-    ("gpt-neox-20b", "gpt_neox_20b.poem", size(44, 50432, 6144, 24576)),
-    ("gpt-neox-mini", "gpt_neox_mini.poem", size(2, 4096, 256, 1024)),
+    (
+        "pythia-70m",
+        "gpt_neox_pythia_70m.poem",
+        size(6, 50304, 512, 2048),
+    ),
+    (
+        "pythia-410m",
+        "gpt_neox_pythia_410m.poem",
+        size(24, 50304, 1024, 4096),
+    ),
+    (
+        "pythia-1b",
+        "gpt_neox_pythia_1b.poem",
+        size(16, 50304, 2048, 8192),
+    ),
+    (
+        "pythia-2.8b",
+        "gpt_neox_pythia_2p8b.poem",
+        size(32, 50304, 2560, 10240),
+    ),
+    (
+        "pythia-6.9b",
+        "gpt_neox_pythia_6p9b.poem",
+        size(32, 50304, 4096, 16384),
+    ),
+    (
+        "pythia-12b",
+        "gpt_neox_pythia_12b.poem",
+        size(36, 50304, 5120, 20480),
+    ),
+    (
+        "gpt-neox-20b",
+        "gpt_neox_20b.poem",
+        size(44, 50432, 6144, 24576),
+    ),
+    (
+        "gpt-neox-mini",
+        "gpt_neox_mini.poem",
+        size(2, 4096, 256, 1024),
+    ),
 ];
 
 const fn size(layers: u64, vocab: u64, hidden: u64, inter: u64) -> GptNeox {
@@ -92,12 +124,19 @@ fn gpt_neox_declares_its_projections_table_and_head_groups() {
 #[test]
 fn a_gpt_neox_entry_stating_a_wrong_width_is_caught() {
     // Its rotation over 32 of each head's 64 widths, not 16.
-    let program = program_edited("gpt_neox_pythia_70m.poem", "rotary_dim = 16", "rotary_dim = 32");
+    let program = program_edited(
+        "gpt_neox_pythia_70m.poem",
+        "rotary_dim = 16",
+        "rotary_dim = 32",
+    );
     assert!(traced_difference("pythia-70m-bf16-kv-bf16", &program).is_some());
     // Its MLP one row short.
     let program = program_edited("gpt_neox_pythia_70m.poem", "inter = 2048", "inter = 2047");
     let how = traced_difference("pythia-70m-bf16-kv-bf16", &program).expect("the graphs part");
-    assert!(how.contains("dense_h_to_4h") || how.contains("2047"), "{how}");
+    assert!(
+        how.contains("dense_h_to_4h") || how.contains("2047"),
+        "{how}"
+    );
 }
 
 #[test]

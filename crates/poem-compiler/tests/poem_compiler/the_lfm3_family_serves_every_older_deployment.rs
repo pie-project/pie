@@ -68,7 +68,11 @@ fn lfm3_declares_its_projections_and_table_groups() {
     ] {
         assert_eq!(groups[proj], "proj", "{proj}");
     }
-    for ungrouped in ["layers.0.conv.conv", "final_norm.w", "layers.2.attn.q_norm.w"] {
+    for ungrouped in [
+        "layers.0.conv.conv",
+        "final_norm.w",
+        "layers.2.attn.q_norm.w",
+    ] {
         assert!(!groups.contains_key(ungrouped), "{ungrouped}: {groups:?}");
     }
     assert!(program.parts().next().is_none());
@@ -115,8 +119,13 @@ fn an_lfm3_checkpoint_missing_a_layer_s_weight_is_refused() {
     let src = lfm3_checkpoint_with(dir.path(), &RELEASE, Lfm3Layout::Hf, |tensors| {
         tensors.retain(|t| t.0 != "model.layers.2.self_attn.gate_proj.weight");
     });
-    let why = gate("lfm3-1.7b-mini-bf16-kv-bf16", "lfm3_1p7b_mini.poem", Some(&src), None)
-        .unwrap_err();
+    let why = gate(
+        "lfm3-1.7b-mini-bf16-kv-bf16",
+        "lfm3_1p7b_mini.poem",
+        Some(&src),
+        None,
+    )
+    .unwrap_err();
     assert!(why.contains("gate_proj"), "{why}");
 }
 
@@ -147,7 +156,9 @@ fn an_lfm3_quantized_plane_stored_at_other_extents_is_caught() {
         )
         .expect_err(name);
         assert!(
-            why.contains("does not import") || why.contains("does not plan") || why.contains("tells no precisions"),
+            why.contains("does not import")
+                || why.contains("does not plan")
+                || why.contains("tells no precisions"),
             "{name}: {why}"
         );
     }
