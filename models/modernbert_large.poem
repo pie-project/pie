@@ -1,0 +1,21 @@
+# ModernBERT large (`answerdotai/ModernBERT-large`): 28 layers at 1024 wide,
+# its rows mean-pooled, its masked-LM head a part.
+
+load("./lib/modernbert.poem", "modernbert")
+
+LARGE = struct(
+    layers = 28,
+    vocab = 50368,
+    hidden = 1024,
+    heads = 16,
+    head_dim = 64,
+    inter = 2624,
+    global_every = 3,
+    local_window = 128,
+    global_theta = 160000.0,
+    local_theta = 10000.0,
+    eps = 1e-5,
+    pooling = "mean",
+)
+
+MODEL = modernbert(LARGE)

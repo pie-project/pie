@@ -127,3 +127,61 @@ pub fn bert_checkpoint_with(
     t.linear(&format!("{p}pooler.dense"), h, h, true);
     t.written(dir, edit)
 }
+
+/// A ModernBERT encoder's dimensions.
+#[derive(Clone, Copy, Debug)]
+pub struct ModernBert {
+    pub vocab: u64,
+    pub hidden: u64,
+    pub layers: u64,
+    pub inter: u64,
+}
+
+/// A ModernBERT checkpoint of dimensions `c` stored at `dtype`: with `mlm`,
+/// `ModernBertForMaskedLM`'s (`model.`, its head beside, as the release
+/// ships), else a bare `ModernBertModel`'s.
+pub fn modernbert_checkpoint(
+    dir: &Path,
+    c: &ModernBert,
+    dtype: Stored,
+    mlm: bool,
+) -> ztensor::Source {
+    modernbert_checkpoint_with(dir, c, dtype, mlm, |_| {})
+}
+
+/// [`modernbert_checkpoint`], its tensors edited by `edit` before it is
+/// written.
+pub fn modernbert_checkpoint_with(
+    dir: &Path,
+    c: &ModernBert,
+    dtype: Stored,
+    mlm: bool,
+    edit: impl FnOnce(&mut Vec<Held>),
+) -> ztensor::Source {
+    let p = if mlm { "model." } else { "" };
+    let h = c.hidden;
+    let mut t = Tensors::new(dtype);
+    t.put(
+        format!("{p}embeddings.tok_embeddings.weight"),
+        &[c.vocab, h],
+    );
+    t.norm(&format!("{p}embeddings.norm"), h, false);
+    for l in 0..c.layers {
+        let n = |leaf: &str| format!("{p}layers.{l}.{leaf}");
+        if l > 0 {
+            t.norm(&n("attn_norm"), h, false);
+        }
+        t.linear(&n("attn.Wqkv"), 3 * h, h, false);
+        t.linear(&n("attn.Wo"), h, h, false);
+        t.norm(&n("mlp_norm"), h, false);
+        t.linear(&n("mlp.Wi"), 2 * c.inter, h, false);
+        t.linear(&n("mlp.Wo"), h, c.inter, false);
+    }
+    t.norm(&format!("{p}final_norm"), h, false);
+    if mlm {
+        t.linear("head.dense", h, h, false);
+        t.norm("head.norm", h, false);
+        t.put("decoder.bias", &[c.vocab]);
+    }
+    t.written(dir, edit)
+}

@@ -1,0 +1,21 @@
+# ModernBERT base (`answerdotai/ModernBERT-base`): 22 layers at 768 wide, its
+# rows mean-pooled, its masked-LM head a part.
+
+load("./lib/modernbert.poem", "modernbert")
+
+BASE = struct(
+    layers = 22,
+    vocab = 50368,
+    hidden = 768,
+    heads = 12,
+    head_dim = 64,
+    inter = 1152,
+    global_every = 3,
+    local_window = 128,
+    global_theta = 160000.0,
+    local_theta = 10000.0,
+    eps = 1e-5,
+    pooling = "mean",
+)
+
+MODEL = modernbert(BASE)
