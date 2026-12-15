@@ -736,7 +736,9 @@ def glm5_next(c):
             ),
             checkpoint(
                 "mlx",
-                recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and not released(),
+                # Its streams' mix is its own: every multimodal release under
+                # `model.language_model.` holds the table.
+                recognizes = lambda ckpt: has("model.language_model.layers.0.hc_attn_base") and not released(),
                 extra = lambda b, s: read(b, s, c, reader(False)),
             ),
         ]

@@ -278,7 +278,9 @@ def minimax_m3(c, layers = None, experts = None):
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
         return [checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight"),
+            # Its first routed layer's router: every mlx conversion of a
+            # multimodal release holds the table under this name.
+            recognizes = lambda ckpt: has("language_model.model.layers.{}.block_sparse_moe.gate.weight".format(c.dense_layers)),
             extra = read,
         )]
 

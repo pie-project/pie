@@ -921,6 +921,11 @@ def read_gguf(b, s, c):
             b.read(f.up, n("ffn_up.weight"))
             b.read(f.down, n("ffn_down.weight"))
 
+def recurs(trunk):
+    """Whether the first layer under `trunk` is the family's gated delta net,
+    its q, k and v fused apart from its z: many families hold the table."""
+    return has(trunk + "layers.0.linear_attn.norm.weight") and not has(NEXT_QKVZ)
+
 def checkpoints(b, s, c, variants = []):
     """The formats a checkpoint of the family is read in; `variants` the
     block drafters of which it may hold one."""
@@ -929,17 +934,17 @@ def checkpoints(b, s, c, variants = []):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and not has(NEXT_QKVZ),
+            recognizes = lambda ckpt: recurs("model.language_model."),
             extra = lambda b, s: read_safetensors(b, s, "model.language_model.", "lm_head.weight", False, tower = "model.visual.", variants = variants, eagle = eagle),
         ),
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("model.embed_tokens.weight") and not has(NEXT_QKVZ),
+            recognizes = lambda ckpt: recurs("model."),
             extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight", False, variants = variants, eagle = eagle),
         ),
         checkpoint(
             "mlx",
-            recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and not has(NEXT_QKVZ),
+            recognizes = lambda ckpt: recurs("language_model.model."),
             extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", True, tower = "vision_tower.", variants = variants, eagle = eagle),
         ),
         checkpoint(
