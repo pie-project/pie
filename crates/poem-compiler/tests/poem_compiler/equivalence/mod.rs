@@ -27,6 +27,7 @@ pub mod conformer;
 pub mod deepseek4;
 pub mod encoders;
 pub mod moonshine;
+pub mod qwen3_asr;
 pub mod qwen;
 pub mod whisper;
 

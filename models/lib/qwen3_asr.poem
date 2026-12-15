@@ -1,0 +1,294 @@
+# TRANSITION ONLY: the Qwen3-ASR family sits under `lib/` (the shared helpers' place) while `../qwen3_asr.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/qwen3_asr.poem`.
+#
+# Qwen3-ASR (`Qwen/Qwen3-ASR-{0.6B,1.7B}`) as a program: `qwen3_asr(c)` is
+# the model a size's entry binds. A Whisper-style audio encoder (three
+# strided convolutions over the log-mel, pre-norm layers attending within
+# windows) in front of a dense Qwen3 thinker that reads the encoder's rows in
+# place of its audio tokens' embeddings (the stream `audio`). Three readings:
+# `audio.conv`, `audio.encode` and `text`. The log-mel and the encoder's
+# chunking are the driver's.
+#
+# The thinker's projections are the group `proj`, its table `table` and its
+# head `head`; the audio tower's `tower`, which always computes.
+
+load("./attn.poem", "attend")
+load("./checkpoints.poem", "read_expr")
+load("./codec.poem", "mapped")
+load("./elemwise.poem", "add_bias", "residual_add")
+load("./nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
+
+# The release's added tokens a driver frames a clip and a transcript with.
+SPECIALS = {
+    "<|endoftext|>": 151643,
+    "<|im_start|>": 151644,
+    "<|im_end|>": 151645,
+    "<|audio_start|>": 151669,
+    "<|audio_end|>": 151670,
+    "<|audio_pad|>": 151676,
+    "<asr_text>": 151704,
+}
+
+TOKENIZER = tokenizer.byte_bpe(vocab = 151705, nfc = True, specials = SPECIALS)
+
+def strided_conv(c_out, c_in):
+    s = struct(
+        w = weight([c_out, c_in * 9]),
+        bias = weight([c_out], dtype.f32),
+    )
+
+    def forward(s, x, grid):
+        return ops.conv.conv3d(x, grid, s.w, s.bias, conv([3, 3], [2, 2], [1, 1]), None)
+
+    return module(s, forward)
+
+def tower_layer(c):
+    w = c.audio_width
+    n_heads = c.audio_heads
+    hd = w // n_heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        attn_norm = layernorm(w, eps = c.audio_eps),
+        q = linear(w, w, bias = True, group = "tower"),
+        k = linear(w, w, bias = True, group = "tower"),
+        v = linear(w, w, bias = True, group = "tower"),
+        out = [linear(hd, w, group = "tower") for _ in range(n_heads)],
+        out_bias = weight([w]),
+        mlp_norm = layernorm(w, eps = c.audio_eps),
+        fc1 = linear(w, c.audio_inter, bias = True, group = "tower"),
+        fc2 = linear(c.audio_inter, w, bias = True, group = "tower"),
+    )
+
+    def split_heads(x):
+        out = []
+        for _ in range(n_heads - 1):
+            head, x = ops.gather.split_cols(x, hd)
+            out.append(head)
+        out.append(x)
+        return out
+
+    def forward(s, y, grid):
+        n = s.attn_norm(y)
+        q = split_heads(s.q(n))
+        k = split_heads(s.k(n))
+        v = split_heads(s.v(n))
+        o = None
+        for h in range(n_heads):
+            each = ops.attn.voxel_over(q[h], k[h], v[h], grid, segment(frames = 1), sm_scale)
+            part = s.out[h](each)
+            o = part if o == None else residual_add(part, o)
+        y = ops.elemwise.add(add_bias(s.out_bias, o), y)
+        n = s.mlp_norm(y)
+        f = s.fc2(ops.elemwise.gelu(s.fc1(n), False))
+        return ops.elemwise.add(f, y)
+
+    return module(s, forward)
+
+def audio_convolver(c):
+    """A clip of log-mel chunks, the bands down each and time across, through
+    the three strided convolutions; then each time step's bands, projected,
+    as one row."""
+    s = struct(
+        conv1 = strided_conv(c.audio_channels, 1),
+        conv2 = strided_conv(c.audio_channels, c.audio_channels),
+        conv3 = strided_conv(c.audio_channels, c.audio_channels),
+        conv_out = linear(c.audio_channels * c.audio_bands, c.audio_width, group = "tower"),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        x = arm.input("mel", dtype.bf16, "voxel", 1)
+        for conv_layer in [s.conv1, s.conv2, s.conv3]:
+            x, grid = conv_layer(x, grid)
+            x = ops.elemwise.gelu(x, False)
+        x, grid = ops.conv.pixel_unshuffle(x, grid, [1, c.audio_bands, 1])
+        y = s.conv_out(x)
+        output("features", y, grid = grid)
+        return y
+
+    return module(s, forward)
+
+def audio_encoder(c):
+    """Windows of time steps, one a frame of the clip, through the encoder."""
+    w = c.audio_width
+    s = struct(
+        layers = [tower_layer(c) for _ in range(c.audio_layers)],
+        norm_out = layernorm(w, eps = c.audio_eps),
+        proj1 = linear(w, w, bias = True, group = "tower"),
+        proj2 = linear(w, c.audio_out, bias = True, group = "tower"),
+    )
+
+    def forward(s, arm):
+        grid = arm.grid()
+        y = arm.input("rows", dtype.bf16, "voxel", w)
+        for layer in s.layers:
+            y = layer(y, grid)
+        y = s.norm_out(y)
+        y = s.proj2(ops.elemwise.gelu(s.proj1(y), False))
+        output("hidden", y, grid = grid)
+        return y
+
+    return module(s, forward)
+
+def audio_tower(c):
+    s = struct(
+        conv = audio_convolver(c),
+        encoder = audio_encoder(c),
+    )
+
+    def forward(s, conv_arm, encode_arm):
+        s.conv(conv_arm)
+        s.encoder(encode_arm)
+
+    return module(s, forward)
+
+def thinker_layer(c):
+    hidden, hd, inter = c.hidden, c.head_dim, c.inter
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        attn_norm = rmsnorm(hidden, eps = c.eps),
+        q = linear(hidden, c.q_heads * hd, group = "proj"),
+        k = linear(hidden, c.kv_heads * hd, group = "proj"),
+        v = linear(hidden, c.kv_heads * hd, group = "proj"),
+        o = linear(c.q_heads * hd, hidden, group = "proj"),
+        q_norm = rmsnorm_head(hd, eps = c.eps),
+        k_norm = rmsnorm_head(hd, eps = c.eps),
+        mlp_norm = rmsnorm(hidden, eps = c.eps),
+        mlp = swiglu(hidden, inter, group = "proj"),
+        kv = state([tokens, 2, c.kv_heads, hd]),
+    )
+
+    def forward(s, y, arm, positions):
+        x = s.attn_norm(y)
+        q = s.q_norm(s.q(x))
+        k = s.k_norm(s.k(x))
+        v = s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, arm.kv(s.kv), arm.write_page(s.kv), arm.write_offset(s.kv))
+        o = attend(q, arm, s.kv, c.q_heads, c.kv_heads, hd, sm_scale)
+        y = residual_add(s.o(o), y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def thinker(c):
+    """The dense Qwen3 the transcript is written by: pre-norm attention with
+    q and k normed per head, a SwiGLU MLP, the final norm and its head."""
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [thinker_layer(c) for _ in range(c.layers)],
+        norm = rmsnorm(c.hidden, eps = c.eps),
+        head = linear(c.hidden, c.vocab, group = "head"),
+    )
+
+    def forward(s, arm):
+        positions = arm.positions()
+        audio = fact.switch("stream", "audio")
+        y = s.embed(arm.tokens())
+        y = merge([arm.on(audio).input("audio", dtype.bf16, "row", c.audio_out), y.on(~audio)])
+        for layer in s.layers:
+            y = layer(y, arm, positions)
+        x = s.norm(y)
+        x = ops.gather.rows(x, arm.readout_rows())
+        logits = ops.linear.lm_head(x, s.head)
+        output("logits", logits)
+        return logits
+
+    return module(s, forward)
+
+TOWER = "thinker.audio_tower."
+
+ENCODER_ROWS = [
+    ("ln_post.weight", "norm_out.w"),
+    ("ln_post.bias", "norm_out.bias"),
+    ("proj1.weight", "proj1.w"),
+    ("proj1.bias", "proj1.bias"),
+    ("proj2.weight", "proj2.w"),
+    ("proj2.bias", "proj2.bias"),
+    ("layers.{l}.self_attn_layer_norm.weight", "layers.{l}.attn_norm.w"),
+    ("layers.{l}.self_attn_layer_norm.bias", "layers.{l}.attn_norm.bias"),
+    ("layers.{l}.self_attn.q_proj.weight", "layers.{l}.q.w"),
+    ("layers.{l}.self_attn.q_proj.bias", "layers.{l}.q.bias"),
+    ("layers.{l}.self_attn.k_proj.weight", "layers.{l}.k.w"),
+    ("layers.{l}.self_attn.k_proj.bias", "layers.{l}.k.bias"),
+    ("layers.{l}.self_attn.v_proj.weight", "layers.{l}.v.w"),
+    ("layers.{l}.self_attn.v_proj.bias", "layers.{l}.v.bias"),
+    ("layers.{l}.self_attn.out_proj.bias", "layers.{l}.out_bias"),
+    ("layers.{l}.final_layer_norm.weight", "layers.{l}.mlp_norm.w"),
+    ("layers.{l}.final_layer_norm.bias", "layers.{l}.mlp_norm.bias"),
+    ("layers.{l}.fc1.weight", "layers.{l}.fc1.w"),
+    ("layers.{l}.fc1.bias", "layers.{l}.fc1.bias"),
+    ("layers.{l}.fc2.weight", "layers.{l}.fc2.w"),
+    ("layers.{l}.fc2.bias", "layers.{l}.fc2.bias"),
+]
+
+THINKER_ROWS = [
+    ("model.embed_tokens.weight", "embed"),
+    ("model.norm.weight", "norm.w"),
+    ("lm_head.weight", "head"),
+    ("model.layers.{l}.input_layernorm.weight", "layers.{l}.attn_norm.w"),
+    ("model.layers.{l}.self_attn.q_proj.weight", "layers.{l}.q"),
+    ("model.layers.{l}.self_attn.k_proj.weight", "layers.{l}.k"),
+    ("model.layers.{l}.self_attn.v_proj.weight", "layers.{l}.v"),
+    ("model.layers.{l}.self_attn.o_proj.weight", "layers.{l}.o"),
+    ("model.layers.{l}.self_attn.q_norm.weight", "layers.{l}.q_norm.w"),
+    ("model.layers.{l}.self_attn.k_norm.weight", "layers.{l}.k_norm.w"),
+    ("model.layers.{l}.post_attention_layernorm.weight", "layers.{l}.mlp_norm.w"),
+    ("model.layers.{l}.mlp.gate_proj.weight", "layers.{l}.mlp.gate"),
+    ("model.layers.{l}.mlp.up_proj.weight", "layers.{l}.mlp.up"),
+    ("model.layers.{l}.mlp.down_proj.weight", "layers.{l}.mlp.down"),
+]
+
+def under(prefix, rows):
+    return [(prefix + names, path) for names, path in rows]
+
+def read_hf(b, s, c):
+    """Transformers' state dict: the encoder under `thinker.audio_tower.`,
+    the language model under `thinker.model.`, its head at
+    `thinker.lm_head`."""
+    a = s.audio
+    for i, conv_mod in enumerate([a.conv.conv1, a.conv.conv2, a.conv.conv3]):
+        stem = TOWER + "conv2d{}".format(i + 1)
+        name = stem + ".weight"
+        read_expr(b, conv_mod.w, name, lambda: src(name).transmute(conv_mod.w.shape, stored(name)))
+        b.read(conv_mod.bias, stem + ".bias")
+    b.read(a.conv.conv_out, TOWER + "conv_out.weight")
+    mapped(b, a.encoder, under(TOWER, ENCODER_ROWS))
+    hd = c.audio_width // c.audio_heads
+    for l, w in enumerate(a.encoder.layers):
+        out = TOWER + "layers.{}.self_attn.out_proj.weight".format(l)
+        for h, part in enumerate(w.out):
+            read_expr(b, part, out, lambda: src(out).slice(1, h * hd, hd))
+    mapped(b, s.text, under("thinker.", THINKER_ROWS))
+
+def qwen3_asr(c):
+    """The Qwen3-ASR model of dimensions `c`."""
+    s = struct(
+        audio = audio_tower(c),
+        text = thinker(c),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["text", "audio.conv", "audio.encode"])
+        switch("stream", ["text", "audio"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.audio.conv(reading("audio.conv"))
+        s.audio.encoder(reading("audio.encode"))
+        return s.text(reading("text"))
+
+    def checkpoints(b, s):
+        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+        return [
+            checkpoint(
+                "hf",
+                recognizes = lambda ckpt: has(TOWER + "conv_out.weight"),
+                extra = lambda b, s: read_hf(b, s, c),
+            ),
+        ]
+
+    # Imported to `target`, as the older package lays it out: the audio
+    # tower always computes.
+    def precisions(target):
+        return {"tower": compute(target)}
+
+    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
