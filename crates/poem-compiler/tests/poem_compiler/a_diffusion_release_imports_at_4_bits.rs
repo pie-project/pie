@@ -110,7 +110,7 @@ fn a_diffusion_release_imports_at_4_bits() {
         if let Err(why) = loads(old, &src) {
             refused.push(format!("{u4} {why}"));
         }
-        let new = imported(entry, old.deploy.weights[0].clone(), &[], None);
+        let new = imported(entry, old.deploy.weights[0], &[], None);
         if let Err(why) = new
             .map_err(|e| e.to_string())
             .and_then(|d| loads(&d, &src).map(drop))
