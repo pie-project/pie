@@ -46,6 +46,7 @@ pub mod haru;
 pub mod hunyuan4;
 pub mod infix;
 pub mod inkling;
+pub mod kimi_k3;
 pub mod lfm2_moe;
 pub mod lfm3;
 pub mod mimo2;

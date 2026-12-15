@@ -602,6 +602,7 @@ pub enum Ggml {
     F32,
     Bf16,
     Q8_0,
+    Mxfp4,
 }
 
 impl Ggml {
@@ -610,6 +611,7 @@ impl Ggml {
             Ggml::F32 => 0,
             Ggml::Q8_0 => 8,
             Ggml::Bf16 => 30,
+            Ggml::Mxfp4 => 39,
         }
     }
 
@@ -618,6 +620,8 @@ impl Ggml {
             Ggml::F32 => 4 * n,
             Ggml::Bf16 => 2 * n,
             Ggml::Q8_0 => n / 32 * 34,
+            // a block of 32: its e8m0 exponent, then 16 bytes of e2m1 pairs
+            Ggml::Mxfp4 => n / 32 * 17,
         }
     }
 }
@@ -717,7 +721,7 @@ pub fn gemma4_gguf(
     ztensor_compat::index(&path).expect("a fixture GGUF opens")
 }
 
-enum GgufKv {
+pub enum GgufKv {
     U32(u32),
     Str(&'static str),
 }
@@ -725,7 +729,7 @@ enum GgufKv {
 /// A GGUF (version 3, aligned 32) stating `kvs` and holding `tensors`,
 /// each its logical shape (outermost first; ggml lists dims innermost
 /// first), sized and zero.
-fn write_gguf(path: &Path, kvs: &[(&str, GgufKv)], tensors: &[(String, Vec<u64>, Ggml)]) {
+pub fn write_gguf(path: &Path, kvs: &[(&str, GgufKv)], tensors: &[(String, Vec<u64>, Ggml)]) {
     fn s(out: &mut Vec<u8>, x: &str) {
         out.extend_from_slice(&(x.len() as u64).to_le_bytes());
         out.extend_from_slice(x.as_bytes());
