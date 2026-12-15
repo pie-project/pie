@@ -63,3 +63,25 @@ GEMMA3_TOKENIZER = tokenizer.sentencepiece_bpe(
     },
     roles = {"pad": "<pad>"},
 )
+
+# T5's (FLUX.1's and SD 3.5's T5-v1.1-XXL encoder): a SentencePiece Unigram,
+# spaces as `▁` and one prepended to the text, its 32000 pieces then the 100
+# `<extra_id_N>` sentinels, which its embedding's 32128 rows pad past.
+T5_TOKENIZER = tokenizer.unigram(
+    vocab = 32100,
+    prepend_always = True,
+    unk_id = 2,
+    specials = {"<pad>": 0, "</s>": 1, "<unk>": 2},
+    roles = {"pad": "<pad>"},
+)
+
+# UMT5's (Wan 2's UMT5-XXL encoder): T5's form over 256300 pieces (the last
+# 300 its sentinels), `<s>` at 2 and `<unk>` at 3; its embedding's 256384
+# rows pad past them.
+UMT5_TOKENIZER = tokenizer.unigram(
+    vocab = 256300,
+    prepend_always = True,
+    unk_id = 3,
+    specials = {"<pad>": 0, "</s>": 1, "<s>": 2, "<unk>": 3},
+    roles = {"pad": "<pad>"},
+)

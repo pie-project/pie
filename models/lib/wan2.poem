@@ -18,6 +18,7 @@ load("./nn.poem", "layernorm", "rmsnorm", conv_3d = "conv3d")
 load("./norm.poem", "layernorm_no_scale", "standardize")
 load("./schedules.poem", "shifted_flow_sigmas")
 load("./staged.poem", "via")
+load("./text_tokenizers.poem", "UMT5_TOKENIZER")
 
 def embedder(in_dim, dim, act = "silu"):
     """Two-layer timestep (`silu`, returning `(emb, hidden)`) or caption (`gelu`) embedder."""
@@ -768,6 +769,7 @@ def wan2(c):
         dit = denoiser(c),
         te = text_encoder() if c.whole else None,
         vae = vae(c, dtype.bf16) if c.whole else None,
+        tokenizer = UMT5_TOKENIZER if c.whole else None,
     )
 
     def forward(s, inputs):
@@ -783,9 +785,14 @@ def wan2(c):
         if s.vae != None:
             s.vae(reading("vae.decode"), reading("vae.encode"))
 
+    def checkpoints(b, s):
+        if s.tokenizer != None:
+            b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
+        return checkpoints_of(c)
+
     return model(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints_of(c),
+        checkpoints = checkpoints,
         latent = latent_space(channels = c.channels, spatial_compression = c.spatial_compression, temporal_compression = 4, first_frames = 1),
     )

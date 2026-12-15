@@ -16,6 +16,7 @@ load("./nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head")
 load("./norm.poem", "layernorm_no_scale")
 load("./schedules.poem", "pinned_flow_sigmas")
 load("./staged.poem", "via")
+load("./text_tokenizers.poem", "T5_TOKENIZER")
 
 def embedder(in_dim, dim):
     """Two-layer SiLU embedder for timestep, pooled CLIP vector, or guidance."""
@@ -681,6 +682,8 @@ def flux(c):
         te = t5_encoder(c),
         clip = clip_encoder(c, dtype.bf16),
         vae = vae(c),
+        # A miniature's T5 embeds too few rows to spell the release's pieces.
+        tokenizer_2 = T5_TOKENIZER if c.t5_vocab >= 32100 else None,
     )
 
     def forward(s, inputs):
@@ -694,9 +697,16 @@ def flux(c):
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
+    def checkpoints(b, s):
+        # T5's, the `text` reading's; CLIP's (`tokenizer/`) ships no
+        # tokenizer.json.
+        if s.tokenizer_2 != None:
+            b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/tokenizer.json"])
+        return checkpoints_of(c)
+
     return model(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints_of(c),
+        checkpoints = checkpoints,
         latent = latent_space(channels = c.latent_ch, spatial_compression = 8, temporal_compression = 1, first_frames = 1),
     )
