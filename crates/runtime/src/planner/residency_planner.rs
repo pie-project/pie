@@ -538,9 +538,7 @@ impl ResidencyPlanner {
     /// room plans nothing again. Records the room it reads.
     fn quiet_unplanned(&self) -> bool {
         let room = [
-            // Its changes, not only its gives: a budget the shard states
-            // moves what the stores hand out with no give of the pool's.
-            self.port.room_changes(),
+            self.port.room_gives(),
             u64::from(self.port.free_chunks()),
             u64::from(self.port.device_stats().0),
             u64::from(self.raw_swap_free()),

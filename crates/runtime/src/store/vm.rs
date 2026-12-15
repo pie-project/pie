@@ -33,9 +33,9 @@ pub type VmEvictionHandler = Arc<dyn Fn(PageKind, &[u32]) + Send + Sync>;
 pub type VmDebtHandler = Arc<dyn Fn(u32, CapacityUpdate) + Send + Sync>;
 
 /// Callback invoked whenever the shard's stated `target_capacity_pages`
-/// moves: what the stores hand out moved with it, and a head waiting on
-/// the budget is planned on the new one.
-pub type VmCapacityHandler = Arc<dyn Fn(CapacityUpdate) + Send + Sync>;
+/// moves: the room the shared pool leaves under it moved with it
+/// ([`crate::store::slots::SlotPool::budget_moved`]).
+pub type VmCapacityListener = Arc<dyn Fn(CapacityUpdate) + Send + Sync>;
 
 /// Compact dense bitset for logical KV page IDs (`O(1)` lookup/insert/remove,
 /// zero per-element hashing or allocation).
@@ -102,7 +102,7 @@ struct VmState {
     last_applied_budget: Option<(Option<u64>, f32)>,
     eviction_handler: Option<VmEvictionHandler>,
     debt_handler: Option<VmDebtHandler>,
-    capacity_handler: Option<VmCapacityHandler>,
+    capacity_listeners: Vec<VmCapacityListener>,
     alloc_ops: u64,
     unpin_ops: u64,
     pin_ops: u64,
@@ -297,10 +297,10 @@ impl VmTracker {
         self.state.lock().unwrap().debt_handler = Some(handler);
     }
 
-    /// Registers a handler notified each time the stated target moves
-    /// (the planner: a head short under the budget is planned again).
-    pub fn set_capacity_handler(&self, handler: VmCapacityHandler) {
-        self.state.lock().unwrap().capacity_handler = Some(handler);
+    /// Adds a listener told each time the stated target moves (a shared
+    /// pool bound by it: its room moved, [`crate::store::slots::SlotPool::budget_moved`]).
+    pub fn add_capacity_listener(&self, listener: VmCapacityListener) {
+        self.state.lock().unwrap().capacity_listeners.push(listener);
     }
 
     /// The kv pages the shard last stated it can hand out (`0`: none stated).
@@ -623,12 +623,12 @@ impl VmTracker {
                 cb(debt, update);
             }
         }
-        // The target moved: what the stores hand out moved with it, and
-        // no pool event of the runtime's tells that.
+        // The target moved: the room the pools bound by it leave moved
+        // with it, and no take or give of theirs tells that.
         if before != update.target_capacity_pages {
-            let handler = self.state.lock().unwrap().capacity_handler.clone();
-            if let Some(cb) = handler {
-                cb(update);
+            let listeners = self.state.lock().unwrap().capacity_listeners.clone();
+            for listener in listeners {
+                listener(update);
             }
         }
     }
