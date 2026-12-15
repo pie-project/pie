@@ -39,11 +39,12 @@ fn each_size_states_what_its_release_s_tokenizer_does() {
             assert_eq!(Value::from(adds), release["adds"], "{at}: added tokens");
             match &spec.kind {
                 Kind::ByteBpe { split, .. } => {
-                    assert_eq!(split.as_deref(), release["split"].as_str(), "{at}: split");
+                    let split = split.as_ref().and_then(tokenizer::Split::one);
+                    assert_eq!(split, release["split"].as_str(), "{at}: split");
                 }
                 Kind::SentencePieceBpe { prepend, .. } => {
                     assert_eq!(release["prepend"], "never", "{at}");
-                    assert_eq!(*prepend, Prepend::None, "{at}: prepend");
+                    assert_eq!(*prepend, Some(Prepend::None), "{at}: prepend");
                 }
                 other => panic!("{at}: {other:?}"),
             }
