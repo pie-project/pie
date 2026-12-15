@@ -22,9 +22,10 @@ load("./nn.poem", "moe", "rmsnorm", "swiglu")
 load("./peft.poem", "lora")
 
 # MiMo's byte-level BPE over NFC text (Qwen 2's vocabulary): 151643
-# merges' tokens and 26 added tokens after them.
+# merges' tokens and 32 added tokens after them, V2.6's audio and video
+# markers last.
 TOKENIZER = tokenizer.byte_bpe(
-    vocab = 151669,
+    vocab = 151675,
     nfc = True,
     specials = {
         "<|endoftext|>": 151643,

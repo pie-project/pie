@@ -65,6 +65,7 @@ mod the_flux_2_import_reads_the_klein_snapshot;
 mod the_flux_2_rows_bake;
 mod the_flux_2_vae_bakes;
 mod the_gpt2_family_serves_every_older_deployment;
+mod the_gpt_group_states_its_releases_tokenizers;
 mod the_gpt_neox_family_serves_every_older_deployment;
 mod the_gpt_oss_family_serves_every_older_deployment;
 mod the_gpt_oss_mlx_checkpoint_is_identified;
