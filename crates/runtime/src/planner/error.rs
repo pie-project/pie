@@ -5,7 +5,7 @@ pub enum StarveCause {
     NoSwapRoom,
     NoEligibleVictim,
     NoRsSlots,
-    /// The victim alone holds what the pool holds, and nothing of it runs.
+    /// No room can be freed for the stalled request.
     SoleHolder,
 }
 
@@ -20,10 +20,7 @@ impl StarveCause {
                  than the head, which FCFS anti-thrash forbids evicting"
             }
             StarveCause::SoleHolder => {
-                "this process alone holds what the pool holds and nothing of it is running \
-                 to free any: its parked ask cannot be placed beside what it holds, and a \
-                 restart would replay the same asks into the same wall — run fewer lanes at \
-                 once or raise [engine.memory] budget_device"
+                "the planner could not free enough memory to serve this request"
             }
             StarveCause::NoRsSlots => {
                 "every RS folded slot is held and no admitted process is still \

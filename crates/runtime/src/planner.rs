@@ -27,6 +27,8 @@ mod wait;
 #[cfg(test)]
 mod budget_tests;
 #[cfg(test)]
+mod lone_waiter_tests;
+#[cfg(test)]
 mod pressure_tests;
 #[cfg(test)]
 mod seat_tests;

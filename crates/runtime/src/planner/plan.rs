@@ -847,7 +847,9 @@ impl ResidencyPlanner {
             again
         });
         if forced_here {
-            self.end_stall(pid, kv_missing);
+            if !self.force_moves.load(Ordering::Acquire) {
+                self.end_stall(pid, kv_missing);
+            }
             return;
         }
         self.with_inner(|inner| {
@@ -863,18 +865,10 @@ impl ResidencyPlanner {
         }
     }
 
-    /// The head is unserved with nothing in flight, and the pass forced on
-    /// this same room found no step either. Where its own process alone
-    /// holds the room (no other process holds any, no idle cache is left)
-    /// and holds some of it, no event but its own end gives that room
-    /// back: a wait on it has no bound. What the planner may let go itself
-    /// goes first, idle cache and checkpoints (the policy's answer,
-    /// [`Self::reclaim_idle_once`]), and that is progress: its room plans
-    /// again. With none left the head's process fails by name
-    /// ([`super::PlannerError::Starved`], [`super::StarveCause::SoleHolder`]:
-    /// its client reads it). Room held outside every process (a store's
-    /// own, a reader's) comes back as its holder lets it go, an event: the
-    /// head waits on that, said as a stall.
+    /// After the forced pass finds no step, reclaim idle room and wait for
+    /// any room already on its way back. A normal allocation then ends by
+    /// name. Binds and restores can need runs of chunks, and rises need
+    /// room for a rung. Those waits keep the sole-holder check.
     fn end_stall(self: &Arc<Self>, pid: ProcessId, kv_missing: u32) {
         let short = IdleShort {
             kv_pages: kv_missing.max(self.port.chunks_as_pages(1)).max(1),
@@ -885,12 +879,19 @@ impl ResidencyPlanner {
         let holds = super::holdings::held_page_count(pid, model, engine) > 0
             || !super::holdings::held_rs_units(pid, model, engine).is_zero()
             || self.port.holds_device_room(pid);
-        if !holds || !self.alone_on_device(pid) {
+        let allocation = self.with_inner(|inner| {
+            inner.unmet_head().is_some_and(|(_, head)| {
+                head.pid == pid && matches!(head.kind, WaitKind::Allocation { rise: false, .. })
+            })
+        });
+        if !allocation && (!holds || !self.alone_on_device(pid)) {
             return;
         }
-        if self.reclaim_idle_once(short) != IdleOutcome::Nothing {
-            self.poke();
-            return;
+        match self.reclaim_idle_once(short) {
+            IdleOutcome::Freed => return self.poke(),
+            // On its way back: its landing plans again.
+            IdleOutcome::Returning => return,
+            IdleOutcome::Nothing => {}
         }
         let (free, total) = self.port.device_stats();
         let (rs_free, rs_total) = self.port.rs_stats();
