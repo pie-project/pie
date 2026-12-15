@@ -29,6 +29,7 @@ pub mod encoders;
 pub mod moonshine;
 pub mod qwen3_asr;
 pub mod qwen;
+pub mod wav2vec2;
 pub mod whisper;
 
 /// What the gate found alike: the lanes it compared, whether it read a
