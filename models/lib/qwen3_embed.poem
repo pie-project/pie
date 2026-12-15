@@ -18,10 +18,22 @@ load("./elemwise.poem", "residual_add")
 load("./nn.poem", "attention", "rmsnorm", "swiglu")
 load("./peft.poem", "residual_lora")
 load("./pool.poem", "pooled", "pooled_embedding")
-load("./qwen3.poem", "TOKENIZER")
+load("./qwen3.poem", "SPECIALS", "TOKENIZER")
 load("./rope.poem", _yarn = "yarn")
+load("./tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 NATIVE = 32768
+
+# The embedders' tokenizer: Qwen 3's, its end of text the token the release's
+# post-processor appends to every input (the token last-token pooling reads).
+# The rerankers' release appends none, so they keep Qwen 3's.
+EMBED_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151669,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = SPECIALS,
+    roles = {"eos": "<|endoftext|>"},
+)
 
 def decoder_layer(c):
     s = struct(
@@ -105,7 +117,7 @@ def qwen3_embed(c, layers = None, yarn = None):
         head = linear(c.hidden, c.vocab, group = "head") if (c.reranker and not c.tied) else None,
         layers = [decoder_layer(c) for _ in range(layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
+        tokenizer = getattr(c, "tokenizer", None) or (TOKENIZER if c.reranker else EMBED_TOKENIZER),
     )
 
     def forward(s, inputs):

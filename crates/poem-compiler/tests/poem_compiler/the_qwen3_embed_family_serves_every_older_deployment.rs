@@ -52,6 +52,25 @@ fn every_older_qwen3_embed_deployment_is_served_by_its_size_s_program() {
     assert_eq!(closure("qwen3_embed", &MOVED), (26, 26));
 }
 
+/// An embedder states `<|endoftext|>` as its end of text, the token its
+/// release's post-processor appends for last-token pooling; a reranker's
+/// release appends none, and its program states no role.
+#[test]
+fn an_embedder_states_the_end_of_text_its_release_appends() {
+    for (id, entry) in MOVED {
+        let program = poem::star::Program::open(
+            &poem::star::Source::dir(crate::equivalence::models()),
+            entry,
+        )
+        .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+        let (spec, _) = &program.tokenizers()["tokenizer"];
+        let eos = spec.roles.get("eos").map(String::as_str);
+        let want = (!id.contains("reranker")).then_some("<|endoftext|>");
+        assert_eq!(eos, want, "{id}");
+        assert_eq!(spec.specials.get("<|endoftext|>"), Some(&151_643), "{id}");
+    }
+}
+
 #[test]
 fn each_layout_reads_into_the_older_contracts() {
     let cases: [(&str, &Qwen, QwenLayout, &[&str]); 3] = [
