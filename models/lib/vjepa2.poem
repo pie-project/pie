@@ -1,0 +1,186 @@
+# TRANSITION ONLY: the V-JEPA 2 family sits under `lib/` while
+# `../vjepa2.poem` still serves its specs; once they move, that file goes and
+# this one becomes `models/vjepa2.poem`.
+#
+# V-JEPA 2 as a program: `vjepa2(c)` is the model a size's entry binds
+# (`MODEL = vjepa2(SIZE)`), `c` its dimensions. A self-supervised video
+# world model: a 3D tubelet patch embedding, a 3D factorized axial-RoPE
+# pre-LN ViT encoder, and a narrow masked-latent predictor with learned mask
+# tokens, read from Hugging Face `VJEPA2Model` safetensors.
+#
+# Its weights state no dtype: the deployment's precisions hold them. The
+# blocks' projections are the group `proj`; the patch embedding and the
+# predictor's in and out projections are `dense`, held at the compute dtype
+# whatever the import's target. The driver hands it video voxels; it states
+# no media.
+
+load("./elemwise.poem", "residual_add")
+load("./nn.poem", "layernorm")
+load("./reads.poem", "flattened")
+
+def vit_block(dim, head_dim, inter, rope_dims, rotary_dim, theta, eps):
+    """Pre-LN ViT block with 3D factorized RoPE and exact GELU MLP."""
+    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
+    thetas = [theta] * 4
+    s = struct(
+        norm1 = layernorm(dim, eps = eps),
+        q = linear(dim, dim, bias = True, group = "proj"),
+        k = linear(dim, dim, bias = True, group = "proj"),
+        v = linear(dim, dim, bias = True, group = "proj"),
+        proj = linear(dim, dim, bias = True, group = "proj"),
+        norm2 = layernorm(dim, eps = eps),
+        fc1 = linear(dim, inter, bias = True, group = "proj"),
+        fc2 = linear(inter, dim, bias = True, group = "proj"),
+    )
+
+    def forward(s, y, positions, g):
+        n = s.norm1(y)
+        q = ops.elemwise.rope_axes(s.q(n), positions, rope_dims, thetas, "neox", rotary_dim, head_dim)
+        k = ops.elemwise.rope_axes(s.k(n), positions, rope_dims, thetas, "neox", rotary_dim, head_dim)
+        v = s.v(n)
+        pq = ops.gather.pack_rows(q, g.perm)
+        pk = ops.gather.pack_rows(k, g.perm)
+        pv = ops.gather.pack_rows(v, g.perm)
+        if head_dim in (64, 128, 256):
+            o = ops.attn.ragged(pq, pk, pv, g.csr, g.csr, head_dim, sm_scale, group_block_diagonal())
+        else:
+            o = ops.attn.dense(pq, pk, pv, g.csr, head_dim, sm_scale)
+        y = residual_add(s.proj(ops.gather.unpack_rows(o, g.perm)), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
+
+    return module(s, forward)
+
+def video_encoder(c, n_layers):
+    """3D tubelet patch embedder and 3D-RoPE ViT video encoder."""
+    patch = [c.tubelet_size, c.patch_size, c.patch_size]
+    patch_w = c.in_chans * c.tubelet_size * c.patch_size * c.patch_size
+    s = struct(
+        patch_embed = linear(patch_w, c.hidden, bias = True, group = "dense"),
+        layers = [
+            vit_block(c.hidden, c.head_dim, c.inter, c.rope_dims, c.rotary_dim, c.rope_theta, c.eps)
+            for _ in range(n_layers)
+        ],
+        norm = layernorm(c.hidden, eps = c.eps),
+    )
+
+    def forward(s, arm):
+        grid, tgrid = arm.grid(), arm.token_grid(patch)
+        positions, _ = ops.gather.split_cols(ops.conv.cells(tgrid, arm.positions(), 2), 3)
+        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+        video = arm.input("video", dtype.bf16, "voxel", c.in_chans)
+        y = s.patch_embed(ops.conv.patchify(video, grid, patch, tgrid))
+        for blk in s.layers:
+            y = blk(y, positions, g)
+        output("hidden", s.norm(y))
+
+    return module(s, forward)
+
+def latent_predictor(c, n_layers):
+    """Narrow masked-latent ViT predictor mapping context + mask tokens to target latents."""
+    s = struct(
+        mask_tokens = weight([c.pred_mask_tokens, c.pred_hidden]),
+        in_proj = linear(c.hidden, c.pred_hidden, bias = True, group = "dense"),
+        layers = [
+            vit_block(
+                c.pred_hidden,
+                c.pred_head_dim,
+                c.pred_inter,
+                c.pred_rope_dims,
+                c.pred_rotary_dim,
+                c.rope_theta,
+                c.eps,
+            )
+            for _ in range(n_layers)
+        ],
+        norm = layernorm(c.pred_hidden, eps = c.eps),
+        out_proj = linear(c.pred_hidden, c.hidden, bias = True, group = "dense"),
+    )
+
+    def forward(s, arm):
+        positions = arm.input("positions", dtype.f32, "row", 3)
+        is_mask = arm.input("is_mask", dtype.f32, "row", 1)
+        ctx = s.in_proj(arm.input("context", dtype.bf16, "row", c.hidden))
+        msk = ops.gather.embed(arm.tokens(), s.mask_tokens, c.pred_mask_tokens)
+        y = is_mask.select(msk.cast(dtype.f32), ctx.cast(dtype.f32)).cast(dtype.bf16)
+        g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
+        for blk in s.layers:
+            y = blk(y, positions, g)
+        out = ops.gather.rows(s.out_proj(s.norm(y)), arm.readout_rows())
+        output("predicted", out)
+
+    return module(s, forward)
+
+def read_ln(b, ln, stem):
+    b.read(ln.w, stem + ".weight")
+    b.read(ln.bias, stem + ".bias")
+
+def read_b(b, proj, stem):
+    b.read(proj.w, stem + ".weight")
+    b.read(proj.bias, stem + ".bias")
+
+def read_block(b, blk, stem):
+    read_ln(b, blk.norm1, stem + ".norm1")
+    read_b(b, blk.q, stem + ".attention.query")
+    read_b(b, blk.k, stem + ".attention.key")
+    read_b(b, blk.v, stem + ".attention.value")
+    read_b(b, blk.proj, stem + ".attention.proj")
+    read_ln(b, blk.norm2, stem + ".norm2")
+    read_b(b, blk.fc1, stem + ".mlp.fc1")
+    read_b(b, blk.fc2, stem + ".mlp.fc2")
+
+def read_hf(b, s, c):
+    """Transformers' `VJEPA2Model`: `encoder.` and `predictor.`."""
+    enc = s.encoder
+    pw = "encoder.embeddings.patch_embeddings.proj.weight"
+    patch_w = c.in_chans * c.tubelet_size * c.patch_size * c.patch_size
+    b.read_expr(
+        enc.patch_embed.w,
+        # Patchify lays a patch out channel-major, as the conv stores it.
+        src(pw).transmute([c.hidden, patch_w], stored(pw)),
+    )
+    b.read(enc.patch_embed.bias, "encoder.embeddings.patch_embeddings.proj.bias")
+    for l, blk in enumerate(enc.layers):
+        read_block(b, blk, "encoder.layer.{}".format(l))
+    read_ln(b, enc.norm, "encoder.layernorm")
+    pred = s.predictor
+    b.read_expr(
+        pred.mask_tokens,
+        flattened("predictor.embeddings.mask_tokens", [c.pred_mask_tokens, c.pred_hidden]),
+    )
+    read_b(b, pred.in_proj, "predictor.embeddings.predictor_embeddings")
+    for l, blk in enumerate(pred.layers):
+        read_block(b, blk, "predictor.layer.{}".format(l))
+    read_ln(b, pred.norm, "predictor.layernorm")
+    read_b(b, pred.out_proj, "predictor.proj")
+
+def vjepa2(c, layers = None):
+    """The V-JEPA 2 of dimensions `c`: its encoder `layers` deep and its
+    predictor at most so (their own depths if none)."""
+    s = struct(
+        encoder = video_encoder(c, layers or c.layers),
+        predictor = latent_predictor(c, min(layers, c.pred_layers) if layers else c.pred_layers),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["encode", "predict"])
+        s.encoder(inputs.on(fact.switch("reading", "encode")))
+        s.predictor(inputs.on(fact.switch("reading", "predict")))
+
+    def precisions(target):
+        return {"dense": compute(target)}
+
+    return model(
+        s,
+        forward,
+        checkpoints = lambda b, s: [
+            checkpoint(
+                "hf",
+                recognizes = lambda ckpt: (
+                    has("encoder.embeddings.patch_embeddings.proj.weight")
+                    and has("predictor.embeddings.mask_tokens")
+                ),
+                extra = lambda b, s: read_hf(b, s, c),
+            ),
+        ],
+        precisions = precisions,
+    )

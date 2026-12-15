@@ -1,0 +1,19 @@
+# dino2-mini: a miniature of the family at test widths.
+
+load("./lib/dino2.poem", "dino2")
+
+SIZE = struct(
+    layers = 2,
+    hidden = 256,
+    heads = 4,
+    head_dim = 64,
+    inter = 512,
+    patch = 14,
+    image_size = 112,
+    grid_side = 8,
+    num_register_tokens = 4,
+    use_swiglu = False,
+    eps = 1e-6,
+)
+
+MODEL = dino2(SIZE)

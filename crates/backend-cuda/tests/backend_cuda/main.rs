@@ -63,6 +63,7 @@ mod a_k4_consensus_and_overlay_fallback_gate;
 mod a_lane_reads_no_slot_its_set_has_not_written;
 mod a_lane_sampler_draws_what_the_interpreter_draws;
 mod a_masked_beam_beside_plain_decodes_answers_as_each_alone;
+mod a_max_pool_keeps_each_blocks_largest;
 mod a_missing_or_misshapen_input_feed_is_refused_by_name;
 mod a_mixed_fires_last_rows_are_each_lanes_own;
 #[cfg(feature = "cuda")]
@@ -107,6 +108,7 @@ mod a_verify_lands_what_the_point_rule_reads;
 mod a_vm_pin_unpin_cuda;
 mod a_weight_wider_than_the_compute_dtype_is_refused_by_name;
 mod a_wide_class_attends_every_key_without_a_mask;
+mod a_windowed_attention_pools_its_queries;
 mod a_windowed_row_reads_what_the_full_row_reads;
 mod an_adapted_lane_beside_a_plain_one_answers_as_alone;
 mod an_adapter_is_not_a_lanes_scratch;

@@ -798,6 +798,9 @@ pub(crate) fn repack_spec(
     {
         return transposed_spec(ty, layout, to, rows, cols);
     }
+    if let RepackLayout::Bicubic { from } = layout {
+        return bicubic_spec(ty, from, to);
+    }
     let to_rank: usize = match layout {
         RepackLayout::MarlinMxfp4Weight | RepackLayout::MarlinMxfp4Scale => 3,
         RepackLayout::TiledAffineU4Weight | RepackLayout::TiledAffineFactor => 2,
@@ -805,7 +808,8 @@ pub(crate) fn repack_spec(
         | RepackLayout::AwqU4Zeros
         | RepackLayout::GptqU4Codes
         | RepackLayout::GptqU4Zeros
-        | RepackLayout::Transposed => {
+        | RepackLayout::Transposed
+        | RepackLayout::Bicubic { .. } => {
             return Err(Error::Contract(format!(
                 "{layout:?} Repack operand must be [rows, cols], got {:?}",
                 ty.shape
@@ -860,7 +864,10 @@ pub(crate) fn repack_spec(
         | RepackLayout::AwqU4Zeros
         | RepackLayout::GptqU4Codes
         | RepackLayout::GptqU4Zeros
-        | RepackLayout::Transposed => unreachable!("a transposing layout returned above"),
+        | RepackLayout::Transposed
+        | RepackLayout::Bicubic { .. } => {
+            unreachable!("a transposing or resizing layout returned above")
+        }
     };
     debug_assert_eq!(ty.rank(), want_rank);
     if to.rank() != to_rank {
@@ -984,6 +991,39 @@ fn transposed_spec(
         target_rows: dim_u32(cols, "Repack target rows")?,
         source_cols: dim_u32(cols, "Repack source columns")?,
         target_cols: dim_u32(rows, "Repack target columns")?,
+    })
+}
+
+/// A bicubic resize: `[batch, rows, cols]` planes of `from` (f32, bf16 or
+/// f16) landed as `[batch, to_rows, to_cols]` f32, no axis empty.
+fn bicubic_spec(ty: &TensorType, from: DType, to: &TensorType) -> Result<RepackSpec, Error> {
+    let floats = matches!(from, DType::F32 | DType::Bf16 | DType::F16);
+    if !floats
+        || ty.rank() != 3
+        || to.rank() != 3
+        || ty.encoding != Encoding::Raw(from)
+        || to.encoding != Encoding::Raw(DType::F32)
+    {
+        return Err(Error::Contract(format!(
+            "a Bicubic Repack resizes [batch, rows, cols] planes of {from:?} (f32, bf16 or f16) \
+             to f32, and reads {:?} of {:?} as {:?} of {:?}",
+            ty.shape, ty.encoding, to.shape, to.encoding
+        )));
+    }
+    if to.shape[0] != ty.shape[0] || ty.shape.iter().chain(&to.shape).any(|&n| n <= 0) {
+        return Err(Error::Contract(format!(
+            "a Bicubic Repack keeps its batch and resizes no axis from or to nothing: {:?} \
+             as {:?}",
+            ty.shape, to.shape
+        )));
+    }
+    Ok(RepackSpec {
+        layout: RepackLayout::Bicubic { from },
+        batch: dim_u32(ty.shape[0], "Repack batch")?,
+        source_rows: dim_u32(ty.shape[1], "Repack source rows")?,
+        target_rows: dim_u32(to.shape[1], "Repack target rows")?,
+        source_cols: dim_u32(ty.shape[2], "Repack source columns")?,
+        target_cols: dim_u32(to.shape[2], "Repack target columns")?,
     })
 }
 

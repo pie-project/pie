@@ -382,6 +382,57 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         Ok(ExprValue(this.0.clone().scale_per_block(expr_of(by)?)))
     }
 
+    /// The values plus `by`, a declared tensor (`out(name)`) of addends of
+    /// the values' rank, each adding to an equal block of every axis, some
+    /// block wider than an element (`scale_by`'s twin): a table tiled over
+    /// the values is the values read with its period as an axis of its own.
+    fn bias_by<'v>(
+        this: &ExprValue,
+        #[starlark(require = pos)] by: Value<'v>,
+    ) -> anyhow::Result<ExprValue> {
+        Ok(ExprValue(this.0.clone().bias_per_block(expr_of(by)?)))
+    }
+
+    /// The values of a `[.., h, w]` tensor, its last two axes resized to
+    /// `size` (`[h', w']`) as torch's `F.interpolate(mode="bicubic",
+    /// align_corners=False)` resizes them (`checkpoint::bicubic`): f32
+    /// `[b, h', w']`, the leading axes one (`b` their product). `shape` and
+    /// `encoding` are the tensor's own: by default, a `src(name)`'s as the
+    /// checkpoint stores it. A resize is a load step of its own: a read
+    /// states it as a tensor (`tensor(name, ..)`) and reads that (`out`).
+    fn resize_bicubic(
+        this: &ExprValue,
+        #[starlark(require = pos)] size: UnpackList<i64>,
+        #[starlark(require = named, default = NoneOr::None)] shape: NoneOr<UnpackList<i64>>,
+        #[starlark(require = named, default = NoneOr::None)] encoding: NoneOr<&EncodingValue>,
+    ) -> anyhow::Result<ExprValue> {
+        let stored = |what: &str| match &this.0 {
+            Expr::Src(name) => tensor(name, Clone::clone),
+            other => anyhow::bail!(
+                "a resize of {} states the {what} it reads (`{what} = ..`)",
+                other.node_name()
+            ),
+        };
+        let shape = match shape {
+            NoneOr::Other(shape) => shape.items,
+            NoneOr::None => (stored("shape")?.0.into_iter())
+                .map(i64::try_from)
+                .collect::<Result<_, _>>()?,
+        };
+        let encoding = match encoding {
+            NoneOr::Other(encoding) => encoding.0.clone(),
+            NoneOr::None => stored("encoding")?.1.map_err(|why| {
+                anyhow::anyhow!("a resize reads a tensor stored in terms no reader names ({why})")
+            })?,
+        };
+        Ok(ExprValue(resized_bicubic(
+            this.0.clone(),
+            &shape,
+            &encoding,
+            &size.items,
+        )?))
+    }
+
     /// The values plus `by`.
     fn bias(
         this: &ExprValue,
@@ -427,6 +478,42 @@ fn expr_methods(builder: &mut MethodsBuilder) {
     fn shard(this: &ExprValue, #[starlark(require = pos)] axis: u32) -> anyhow::Result<ExprValue> {
         Ok(ExprValue(this.0.clone().shard(self::axis(axis)?)))
     }
+}
+
+/// `expr`, a `shape` tensor of `encoding`, its last two axes resized to
+/// `size` by [`checkpoint::bicubic`]: read as f32, its leading axes one
+/// batch, `[batch, h', w']` (the repack outermost, the step a plan runs).
+pub(crate) fn resized_bicubic(
+    expr: Expr,
+    shape: &[i64],
+    encoding: &Encoding,
+    size: &[i64],
+) -> anyhow::Result<Expr> {
+    use checkpoint::types::{DType, RepackLayout};
+    let ([.., h, w], [to_h, to_w]) = (shape, size) else {
+        anyhow::bail!(
+            "a bicubic resize reads [.., h, w] into [h', w'], not {shape:?} into {size:?}"
+        );
+    };
+    anyhow::ensure!(
+        shape.iter().chain(size).all(|&n| n > 0),
+        "a bicubic resize of {shape:?} to {size:?} has an empty axis"
+    );
+    let from = match encoding {
+        Encoding::Raw(dtype @ (DType::F32 | DType::Bf16 | DType::F16)) => *dtype,
+        other => anyhow::bail!("a bicubic resize reads f32, bf16 or f16 values, not {other:?}"),
+    };
+    let batch: i64 = shape[..shape.len() - 2].iter().product();
+    let planes = vec![batch, *h, *w];
+    let expr = if shape == planes {
+        expr
+    } else {
+        expr.transmute(TensorType::new(planes, encoding.clone()))
+    };
+    Ok(expr.repack(
+        RepackLayout::Bicubic { from },
+        TensorType::new(vec![batch, *to_h, *to_w], Encoding::Raw(DType::F32)),
+    ))
 }
 
 /// What a format may read of a checkpoint without reading its bytes: its

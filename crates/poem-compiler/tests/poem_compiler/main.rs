@@ -59,6 +59,7 @@ mod every_deepseek3_entry_states_its_chat_template;
 mod every_deployment_packs_into_chunks;
 mod every_deployment_resolves_its_request_classes;
 mod every_deployment_ships_whole;
+mod every_encoder_family_serves_its_older_deployments;
 mod every_fused_trace_keeps_its_order;
 mod every_glm_and_minimax_entry_states_its_chat_template;
 mod every_misc_llm_entry_states_its_driver;

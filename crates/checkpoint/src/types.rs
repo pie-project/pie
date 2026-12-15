@@ -187,6 +187,13 @@ pub enum RepackLayout {
     GptqU4Zeros,
     /// `[rows, cols]` landed as `[cols, rows]`, element by element.
     Transposed,
+    /// `[batch, rows, cols]` planes of `from` (f32, bf16 or f16) resized
+    /// to `[batch, target_rows, target_cols]` f32 as torch's
+    /// `F.interpolate(mode="bicubic", align_corners=False)` resizes them
+    /// ([`crate::bicubic`]), the values read at f32.
+    Bicubic {
+        from: DType,
+    },
 }
 
 impl RepackLayout {
@@ -201,7 +208,8 @@ impl RepackLayout {
             Self::MarlinMxfp4Weight
             | Self::MarlinMxfp4Scale
             | Self::TiledAffineU4Weight
-            | Self::TiledAffineFactor => None,
+            | Self::TiledAffineFactor
+            | Self::Bicubic { .. } => None,
         }
     }
 }

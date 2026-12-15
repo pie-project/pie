@@ -1,3 +1,4 @@
+pub mod bicubic;
 pub mod blobs;
 pub mod codec;
 pub mod consume;

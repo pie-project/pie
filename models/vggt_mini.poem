@@ -1,0 +1,34 @@
+# vggt-mini: a miniature of the family at test widths.
+
+load("./lib/vggt.poem", "vggt")
+
+SIZE = struct(
+    layers = 2,
+    embed_dim = 256,
+    heads = 4,
+    head_dim = 64,
+    patch_layers = 2,
+    agg_layers = 2,
+    cam_layers = 2,
+    cam_heads = 4,
+    cam_head_dim = 128,
+    img_size = 112,
+    patch_size = 14,
+    grid_side = 8,
+    dpt_dims = [64, 128, 256, 256],
+    dpt_feat = 64,
+    dpt_mid1 = 32,
+    dpt_mid2 = 16,
+    track_feat = 64,
+    track_dim = 128,
+    track_heads = 4,
+    track_layers = 2,
+    track_in = 132,
+    track_corr_in = 192,
+    track_flow_out = 66,
+    track_virtual = 16,
+    rope_theta = 100.0,
+    eps = 1e-6,
+)
+
+MODEL = vggt(SIZE)
