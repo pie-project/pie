@@ -343,6 +343,11 @@ async fn generate(
     continued: &[u32],
 ) -> Result<Finished, String> {
     let streaming = protocol.streams(&req);
+    // Ahead of the stream's first frame: a grammar that cannot be built is
+    // the request's mistake, a 400 in its protocol's shape.
+    let stops = t.specials.stops();
+    let mut matcher =
+        guide(&req, stops, t.calls_tools()).map_err(|e| emit_error(protocol.invalid(e)))?;
     let mut prompt = prompt::build(&req, t)?;
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {
@@ -356,8 +361,6 @@ async fn generate(
     // A turn continued here goes on after what the client was sent.
     prompt.tokens.extend_from_slice(continued);
     let mut generated = continued.len();
-    let stops = t.specials.stops();
-    let mut matcher = guide(&req, stops, t.calls_tools())?;
     let callable = !req.callable_tools().is_empty();
     let mut demux = Demux::new(
         Text::model,
