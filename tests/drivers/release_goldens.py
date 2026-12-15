@@ -4,8 +4,11 @@
     uv run --with jinja2 --with tokenizers tests/drivers/release_goldens.py drivers/turns
 
 Reads, under DRIVER/tests/golden:
-  releases.json          [{name, repo, revision, driver_args}], each a public
-                         repo at a pinned commit whose template is the release's
+  releases.json          [{name, repo, revision, driver_args, asks?}], each a
+                         public repo at a pinned commit whose template is the
+                         release's; `asks` is what its template is handed for
+                         "off", "on" or an effort where that is not the usual
+                         names ({"off": {"reasoning_effort": "none"}})
   render.scenario.json   [{name, time?, body}], each an OpenAI chat request,
                          and, with `releases`, the only releases it is for
 
@@ -87,12 +90,18 @@ def messages(body):
     return out
 
 
-def options(body):
+def options(body, asks=None):
     """What the body says of thinking, under the names the releases' templates
-    read, as the drivers read it: an effort asks for thinking, `none` for none."""
+    read, as the drivers read it: an effort asks for thinking, `none` for none.
+    `asks` are the release's own names for it, where it has any."""
     effort = body.get("reasoning_effort")
     thinks = None if effort is None else effort != "none"
     thinks = (body.get("chat_template_kwargs") or {}).get("enable_thinking", thinks)
+    asked = {False: "off", True: "on", None: None}[thinks]
+    if thinks and effort is not None:
+        asked = effort
+    if asked in (asks or {}):
+        return asks[asked]
     out = {}
     if thinks is not None:
         out["enable_thinking"] = thinks
@@ -121,7 +130,7 @@ def main():
                     messages=messages(body),
                     tools=body.get("tools"),
                     add_generation_prompt=True,
-                    **options(body),
+                    **options(body, release.get("asks")),
                 )
                 row["tokens"] = tokenizer.encode(row["text"], add_special_tokens=False).ids
             except jinja2.TemplateError as e:

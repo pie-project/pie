@@ -60,6 +60,7 @@ mod every_fused_trace_keeps_its_order;
 mod every_glm_and_minimax_entry_states_its_chat_template;
 mod every_model_is_spoken_through_a_format_the_runtime_ships;
 mod every_models_lib_helper_anchors_to_its_cover;
+mod every_misc_llm_entry_states_its_driver;
 mod every_out_seam_holds_one_row_per_readout;
 mod every_qwen35_entry_is_served_as_pinned;
 mod every_qwen35_entry_states_its_chat_template;
