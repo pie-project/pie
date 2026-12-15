@@ -205,7 +205,7 @@ pub fn template_faults(catalog: &Catalog) -> Vec<Refused> {
     catalog
         .models()
         .filter_map(|(package, model)| {
-            crate::model::template_of(model).check().err().map(|why| {
+            crate::model::template_of(model)?.check().err().map(|why| {
                 Refused(format!(
                     "`{}` in the package `{}`: {why}",
                     model.id,

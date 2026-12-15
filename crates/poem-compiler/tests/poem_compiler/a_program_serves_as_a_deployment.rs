@@ -63,7 +63,10 @@ fn a_program_serves_its_checkpoint_as_its_older_deployment_does() {
     // Its vocabulary the logits' width, past the ids its tokenizer spells.
     assert_eq!(served.model.vocab, older.model.vocab);
     assert_eq!(served.model.vocab, 248_320);
-    assert_eq!(served.model.template.format, "raw");
+    assert!(
+        served.model.template.is_none(),
+        "a driver assembles a program's turns"
+    );
     assert!(served.try_generative().unwrap().is_none());
     assert!(served.image().unwrap().is_none());
 

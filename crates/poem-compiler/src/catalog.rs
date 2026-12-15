@@ -440,10 +440,7 @@ impl Deployment {
                 .collect(),
             taps: false,
             // A program states no template: a driver assembles its turns.
-            template: poem::star::Template {
-                format: "raw".to_string(),
-                ..poem::star::Template::default()
-            },
+            template: None,
             tokenizer: poem::star::Tokenizer {
                 markers: Vec::new(),
                 pinned,

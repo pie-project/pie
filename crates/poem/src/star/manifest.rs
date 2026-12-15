@@ -102,7 +102,9 @@ pub struct Model {
     /// Whether a deployment may tap it: end its forward at a named
     /// intermediate and read that out instead (`-tap.{key}`).
     pub taps: bool,
-    pub template: Template,
+    /// The template the host's chat, tools and reasoning interfaces speak
+    /// it by; none where a driver assembles its turns (a program's).
+    pub template: Option<Template>,
     pub tokenizer: Tokenizer,
     /// The architecture its media front-ends are chosen by.
     pub arch: String,
@@ -611,7 +613,7 @@ pub(crate) fn manifest(builder: &mut GlobalsBuilder) {
             parts: parts.items,
             drafters: drafters.items,
             taps,
-            template: template.clone(),
+            template: Some(template.clone()),
             tokenizer: tokenizer.clone(),
             arch,
             layers,

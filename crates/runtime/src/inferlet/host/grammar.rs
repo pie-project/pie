@@ -90,25 +90,28 @@ impl std::fmt::Debug for Matcher {
     }
 }
 
-fn matcher_of(compiled: Arc<CompiledGrammar>) -> Matcher {
-    let stop_tokens = crate::model::model().instruct().seal();
-    Matcher {
+/// A matcher of `compiled`, ending at the stop tokens the model's template
+/// seals a turn by: refused for a model stating none (a program's, whose
+/// driver assembles its turns).
+fn matcher_of(compiled: Arc<CompiledGrammar>) -> Result<Matcher> {
+    let stop_tokens = crate::model::model().templated()?.seal();
+    Ok(Matcher {
         inner: GrammarMatcher::with_compiled(compiled, stop_tokens, MAX_ROLLBACK_TOKENS),
-    }
+    })
 }
 
 /// A matcher at the start of what a client wrote.
 pub(crate) fn compile_matcher(source: &client::GrammarSource) -> Result<Matcher> {
     use client::GrammarSource;
     let compiler = grammar_compiler();
-    Ok(matcher_of(match source {
+    matcher_of(match source {
         GrammarSource::JsonSchema(schema) => {
             compiler.compile_json_schema(schema, &JsonSchemaOptions::default())?
         }
         GrammarSource::Regex(pattern) => compiler.compile_regex(pattern)?,
         GrammarSource::Ebnf(ebnf) => compiler.compile_ebnf(ebnf, "root")?,
         GrammarSource::Json => compiler.compile_builtin_json()?,
-    }))
+    })
 }
 
 impl Matcher {
@@ -127,7 +130,7 @@ impl Matcher {
 impl pie::inferlet::grammar::HostMatcher for ProcessCtx {
     async fn new(&mut self, grammar: Resource<Grammar>) -> Result<Resource<Matcher>> {
         let compiled = self.ctx().table.get(&grammar)?.compiled.clone();
-        Ok(self.ctx().table.push(matcher_of(compiled))?)
+        Ok(self.ctx().table.push(matcher_of(compiled)?)?)
     }
 
     async fn accept_tokens(

@@ -1605,8 +1605,14 @@ fn pinned_sibling(
                 pinned: pins.clone(),
             };
             contract.verify(&tokenizer).ok()?;
-            if other.model.template.reasoning_effort
-                && !first.model.template.reasoning_effort
+            let effort = |d: &runtime::catalog::Deployment| {
+                d.model
+                    .template
+                    .as_ref()
+                    .is_some_and(|t| t.reasoning_effort)
+            };
+            if effort(&other)
+                && !effort(&first)
                 && shipped
                     .as_deref()
                     .is_some_and(|t| !t.contains("reasoning_effort"))

@@ -204,6 +204,62 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     };
     assert!(why.0.contains("`qwen35_tiny.poem`"), "{}", why.0);
 
+    // It registers with no template: a driver assembles its turns, and the
+    // host's chat, tools and grammars refuse it by name.
+    runtime::catalog::serve_program(&spec, &weights, None, None).unwrap_or_else(|e| panic!("{e}"));
+    runtime::model::register(
+        "tiny_lm".to_string(),
+        "tiny_lm",
+        poem_ir::Facts::default(),
+        Vec::new(),
+        poem_ir::LaneClasses::default(),
+        16,
+        runtime::model::RsCaps {
+            state_size: 0,
+            buffer_page_size: 16,
+            window_state: false,
+        },
+        runtime::model::EtaCaps {
+            draft_block: 0,
+            draft_mask_token: 0,
+            draft_proposals_from: 0,
+            has_attn_page_mask: false,
+            pages_per_lane: false,
+            hold_for_arrivals: false,
+            has_lora: false,
+            adapter_attachments: false,
+            rs_snapshots: 0,
+            budget: eta_ir::validate::Budget {
+                room_bytes: 1 << 20,
+                submit: None,
+            },
+        },
+        home.path().to_path_buf(),
+        // A tokenizer it carries: the host would build a template over it,
+        // where the model stated one.
+        &runtime::model::ModelMetadata {
+            tokenizer: Some(
+                tokenizer::Tokenizer::from_vocab(
+                    &(0..64).map(|i| format!("t{i}")).collect::<Vec<_>>(),
+                )
+                .to_canonical()
+                .unwrap()
+                .objects()
+                .into_iter()
+                .map(|(name, bytes)| (name.to_string(), bytes.to_vec()))
+                .collect(),
+            ),
+            config: Vec::new(),
+        },
+    )
+    .unwrap_or_else(|e| panic!("a program's deployment registers: {e:#}"));
+    let model = runtime::model::model();
+    assert!(model.instruct().is_none());
+    let Err(why) = model.templated() else {
+        panic!("a program's model states no template the host speaks");
+    };
+    assert!(format!("{why}").contains("serve it with a driver"), "{why}");
+
     // A spec naming no entry is refused.
     let Err(why) = runtime::catalog::serve_program("no_such_model", &weights, None, None) else {
         panic!("a spec naming no entry is refused");
