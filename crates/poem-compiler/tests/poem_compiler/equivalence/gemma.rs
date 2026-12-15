@@ -591,6 +591,7 @@ pub fn gate_as_stored_with(
         Some(checkpoint),
         ids,
         super::Precisions::Stored,
+        false,
         knob,
     )
 }
