@@ -517,6 +517,212 @@ fn worker_every_case() {
     a_control_brought_forward_leaves_a_cut_pass_s_pieces_in_order();
     a_held_fire_holds_its_pipeline_s_later_ones();
     a_pass_that_only_reorders_lets_the_worker_park();
+    a_long_prompt_s_pieces_wait_where_the_end_of_its_process_drops_them();
+    only_a_lone_prompt_s_piece_holds_the_next_frame();
+}
+
+/// What a scheduler holds with its engine taking frames and landing none:
+/// no reply is read, so a frame posted stays in flight.
+struct Unlanding {
+    lane: Lane,
+    policy: CohortScheduler,
+    pending: PendingQueue,
+    in_flight: VecDeque<PendingLaunchBatch>,
+    controls: InFlightControls,
+    terminated: HashSet<ProcessId>,
+    instances: HashMap<::engine::InstanceId, TrackedInstance>,
+    next: u64,
+}
+
+impl Unlanding {
+    const LIMITS: SchedulerLimits = SchedulerLimits {
+        max_forward_requests: 256,
+        max_forward_tokens: 77_936,
+        max_page_refs: 8_388_608,
+        max_context: 0,
+        prefill_rows: 0,
+        prefill_lanes: 0,
+        max_readouts: 0,
+        readout_store: 0,
+        max_replayed_rows: 0,
+        max_images: 0,
+        max_patch_rows: 0,
+        max_clips: 0,
+        max_voxel_rows: 0,
+        shapes: None,
+    };
+
+    fn new() -> Self {
+        Self {
+            lane: Lane::spawn(0, None, Arc::new(SchedulerStats::default())),
+            policy: CohortScheduler::new(1, 2, 256, 77_936),
+            pending: PendingQueue::default(),
+            in_flight: VecDeque::new(),
+            controls: InFlightControls::default(),
+            terminated: HashSet::new(),
+            instances: HashMap::from([(
+                ::engine::InstanceId(1),
+                TrackedInstance {
+                    program_id: ::engine::ProgramId(1),
+                    pacing_wait_id: 0,
+                    wait_slots: Arc::new(crate::engine::BoundWaitSlots::new(0)),
+                    in_flight: 0,
+                    next_target_epoch: 1,
+                },
+            )]),
+            next: 1,
+        }
+    }
+
+    fn item(&mut self, item: SchedulerItem) {
+        BatchScheduler::enqueue_item(
+            &mut self.pending,
+            &mut self.terminated,
+            &mut self.controls,
+            &self.instances,
+            Self::LIMITS,
+            16,
+            &mut false,
+            &mut self.policy,
+            item,
+        );
+    }
+
+    /// A pass of `pid`'s cut into `widths`, its fires enqueued as a submit
+    /// lays them, `alone` or beside other processes: their frames, and what
+    /// says more comes behind.
+    fn prompt(
+        &mut self,
+        pid: ProcessId,
+        widths: &[u32],
+        alone: bool,
+    ) -> Vec<crate::engine::WorkItemCompletion> {
+        let mut at = 0;
+        let cuts: Vec<Vec<Option<(u32, u32)>>> = widths
+            .iter()
+            .map(|width| {
+                let from = at;
+                at += width;
+                vec![Some((from, at))]
+            })
+            .collect();
+        let stamp = FrameStamp {
+            lane: pid,
+            seq: 0,
+            slot: 0,
+            fires: 1,
+        };
+        let per = crate::pipeline::fire::steps_a_frame(&cuts, alone, 2);
+        let mut seq = 0;
+        let frames = crate::pipeline::fire::piece_frames(Some(stamp), cuts.len(), per, || {
+            seq += 1;
+            seq
+        });
+        let mut completions = Vec::new();
+        for (piece, (&width, frame)) in widths.iter().zip(frames).enumerate() {
+            let fire = self.next;
+            self.next += 1;
+            let mut request = refused_request(fire);
+            request.request = crate::engine::FireRequest::one(crate::engine::fire::lane_of(
+                1,
+                vec![7; width as usize],
+                0,
+                vec![1],
+            ));
+            request.request.more_behind = crate::pipeline::fire::more_behind(&cuts, piece, alone);
+            request.process_id = Some(pid);
+            request.pipeline_id = Some(pid);
+            request.frame = frame;
+            completions.push(request.completion.clone());
+            self.item(SchedulerItem::Launch { pending: *request });
+        }
+        completions
+    }
+
+    /// The fires of each frame the engine has been handed, after a dispatch.
+    fn dispatched(&mut self) -> Vec<usize> {
+        let stats = Arc::new(SchedulerStats::default());
+        BatchScheduler::dispatch_frame_work(
+            &mut ScanCache::default(),
+            &mut SlotBuffer::new(),
+            &mut self.policy,
+            &self.lane,
+            &mut LaneReplies::default(),
+            &mut self.instances,
+            &mut self.pending,
+            &mut self.in_flight,
+            &self.controls,
+            16,
+            Self::LIMITS,
+            &stats,
+            false,
+        );
+        self.in_flight
+            .iter()
+            .map(|batch| batch.requests.len())
+            .collect()
+    }
+}
+
+/// A long prompt's client goes while its first piece runs: the pieces behind
+/// it never reach the engine. Handed over as it was queued, all of it ran for
+/// no one, with every other request behind it.
+fn a_long_prompt_s_pieces_wait_where_the_end_of_its_process_drops_them() {
+    let mut run = Unlanding::new();
+    let pid = ProcessId::from_u128(7);
+    let pieces = run.prompt(pid, &[4_096, 4_096, 4_096, 106], true);
+    assert_eq!(run.dispatched(), [1], "one piece, and nothing behind it");
+    run.item(SchedulerItem::PipelineLeave(
+        pid,
+        None,
+        LeaveKind::Terminate,
+        None,
+    ));
+    let settled: Vec<bool> = pieces.iter().map(WorkItemCompletion::is_settled).collect();
+    assert_eq!(settled, [false, true, true, true], "the rest is dropped");
+    run.in_flight.clear();
+    assert_eq!(run.dispatched(), [0usize; 0], "and goes to no engine");
+}
+
+/// What is not a lone prompt's piece with more behind it goes out as it did: two
+/// frames ahead, two fires to a frame.
+fn only_a_lone_prompt_s_piece_holds_the_next_frame() {
+    let pid = ProcessId::from_u128(8);
+    for (what, widths, alone, frames) in [
+        (
+            "pieces beside a few lanes",
+            &[1_024; 6][..],
+            false,
+            &[2, 2][..],
+        ),
+        ("pieces beside 600 lanes", &[4_800; 6], false, &[2, 2]),
+        (
+            "a lone prompt cut under its width",
+            &[1_024; 6],
+            true,
+            &[2, 2],
+        ),
+        ("a prompt in one piece", &[4_096], true, &[1]),
+        ("a piece, then the prompt's last", &[4_096, 500], true, &[1]),
+    ] {
+        let mut run = Unlanding::new();
+        run.prompt(pid, widths, alone);
+        assert_eq!(run.dispatched(), frames, "{what}");
+    }
+    // Behind a prompt's one piece, or its last, its decode runs ahead.
+    let mut run = Unlanding::new();
+    run.prompt(pid, &[4_096], true);
+    let mut decode = refused_request(90);
+    decode.process_id = Some(pid);
+    decode.pipeline_id = Some(pid);
+    decode.frame = Some(FrameStamp {
+        lane: pid,
+        seq: 1,
+        slot: 0,
+        fires: 1,
+    });
+    run.item(SchedulerItem::Launch { pending: *decode });
+    assert_eq!(run.dispatched(), [1, 1], "a decode behind its prompt");
 }
 
 /// A browser's single thread lands the batch a close waits on only after

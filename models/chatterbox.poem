@@ -7,7 +7,7 @@
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add", "sinusoid")
 load("//lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "swiglu")
-load("//lib/schedules.poem", "cosine_times")
+load("//lib/audio_schedules.poem", "cosine_times")
 
 TEMPLATE = template("raw", stop = ["[STOP]"])
 TOKENIZER = tokenizer(markers = [["[START]", "[STOP]"]])

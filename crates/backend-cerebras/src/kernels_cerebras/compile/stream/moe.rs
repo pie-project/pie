@@ -681,8 +681,7 @@ mod tests {
     #[test]
     fn the_routers_region_picks_and_weighs_as_the_route() {
         // (the trace states only the values' dtypes)
-        let trace = poem_compiler::catalog::repository()
-            .parse("qwen3-0.6b-bf16-kv-bf16-l1")
+        let trace = poem_compiler::catalog::parse("qwen3-0.6b-bf16-kv-bf16-l1")
             .expect("a catalog model")
             .trace(poem_ir::Platform::Cerebras);
         let l = vec![0.3, -1.2, 2.5, 0.3, 1.1, 0.3, -0.4, 0.9];

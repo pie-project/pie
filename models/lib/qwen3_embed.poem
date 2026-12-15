@@ -1,0 +1,162 @@
+# TRANSITION ONLY: the Qwen 3 Embedding & Reranker family sits under `lib/` (the shared helpers' place) while `../qwen3_embed.poem` still serves its specs; once the serving switch lands, that file goes and this one becomes `models/qwen3_embed.poem`.
+#
+# Qwen 3 Embedding & Reranker as a program: `qwen3_embed(c)` is the model a
+# size's entry binds, `c` its dimensions. A causal Qwen 3 dense trunk (per-head
+# q and k RMS norms, full RoPE, a SwiGLU MLP). An embedder (`c.reranker`
+# False) emits each lane's L2-normalized pooled hidden state as
+# `"embeddings"`, one row a lane; a reranker projects each lane's pooled state
+# through its head as `"logits"`, one row a lane (the row Qwen3-Reranker's
+# yes/no score reads). The pooling is `c.pooling`, as the release's
+# sentence-transformers `1_Pooling/config.json` states it, taken in the graph.
+# Its weights state no dtype: the deployment's precisions hold them. A
+# deployment quantizes the activations of the group `proj` by its `act` knob,
+# and imports its weights to the dtype its `weights` knob states, the table
+# and the head at the compute dtype.
+
+load("./checkpoints.poem", "read_weight")
+load("./elemwise.poem", "residual_add")
+load("./nn.poem", "attention", "rmsnorm", "swiglu")
+load("./peft.poem", "residual_lora")
+load("./pool.poem", "pooled", "pooled_embedding")
+load("./qwen25.poem", QWEN25_SPECIALS = "SPECIALS")
+load("./qwen3.poem", "SPECIALS", "TOKENIZER")
+load("./rope.poem", _yarn = "yarn")
+load("./tokenizers.poem", "QWEN2_SPLIT_REGEX")
+
+NATIVE = 32768
+
+# The embedders' tokenizer: Qwen 3's, its end of text the token the release's
+# post-processor appends to every input (the token last-token pooling reads).
+# The rerankers' release appends none, so they keep Qwen 3's.
+EMBED_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151669,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = SPECIALS,
+    roles = {"eos": "<|endoftext|>"},
+)
+
+# The 4B and 8B embedders': the same over Qwen 2.5's 22 added tokens, the rows
+# their tables hold.
+EMBED_TOKENIZER_151665 = tokenizer.byte_bpe(
+    vocab = 151665,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = QWEN25_SPECIALS,
+    roles = {"eos": "<|endoftext|>"},
+)
+
+def decoder_layer(c):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        attn = attention(
+            c.hidden,
+            c.q_heads,
+            c.kv_heads,
+            c.head_dim,
+            None,
+            state([tokens, 2, c.kv_heads, c.head_dim]),
+            c.theta,
+            eps = c.norm_eps,
+            qk_norm = "head",
+            group = "proj",
+        ),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = swiglu(c.hidden, c.inter, group = "proj"),
+        lora = residual_lora(c.hidden),
+    )
+
+    def forward(s, y, inputs, positions, scaling):
+        x = s.attn_norm(y)
+        o = s.attn(x, inputs, positions, scaling = scaling)
+        y = residual_add(s.lora(x, o), y)
+        x = s.mlp_norm(y)
+        return residual_add(s.mlp(x), y)
+
+    return module(s, forward)
+
+# How a checkpoint is read: Qwen3-Embedding releases drop the `model.` prefix
+# (`embed_tokens.weight`, `layers.{l}.*`, `norm.weight`), Qwen3-Reranker
+# releases keep it (and `lm_head.weight` where the head is untied).
+
+def read_hf(b, s, p):
+    read_weight(b, s.embed, p + "embed_tokens.weight")
+    read_weight(b, s.final_norm.w, p + "norm.weight")
+    if s.head != None:
+        read_weight(b, s.head, "lm_head.weight")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "{}layers.{}.{}".format(p, l, leaf)
+        read_weight(b, w.attn_norm.w, n("input_layernorm.weight"))
+        read_weight(b, w.attn.q, n("self_attn.q_proj.weight"))
+        read_weight(b, w.attn.k, n("self_attn.k_proj.weight"))
+        read_weight(b, w.attn.v, n("self_attn.v_proj.weight"))
+        read_weight(b, w.attn.o, n("self_attn.o_proj.weight"))
+        read_weight(b, w.attn.q_norm.w, n("self_attn.q_norm.weight"))
+        read_weight(b, w.attn.k_norm.w, n("self_attn.k_norm.weight"))
+        read_weight(b, w.mlp_norm.w, n("post_attention_layernorm.weight"))
+        read_weight(b, w.mlp.gate, n("mlp.gate_proj.weight"))
+        read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
+        read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
+
+def checkpoints(b, s):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("embed_tokens.weight") and has("layers.0.self_attn.q_norm.weight"),
+            extra = lambda b, s: read_hf(b, s, ""),
+        ),
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: (
+                has("model.embed_tokens.weight")
+                and has("model.layers.0.self_attn.q_norm.weight")
+                and not has("model.layers.0.mlp.experts.0.down_proj.weight")
+            ),
+            extra = lambda b, s: read_hf(b, s, "model."),
+        ),
+    ]
+
+def qwen3_embed(c, layers = None, yarn = None):
+    """The Qwen 3 embedder or reranker of dimensions `c`, `layers` deep
+    (`c.layers` if none), its context stretched `yarn` times where a factor
+    is given."""
+    layers = layers or c.layers
+    rope_cfg = _yarn(struct(yarn = yarn), NATIVE)
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "head") if (c.reranker and not c.tied) else None,
+        layers = [decoder_layer(c) for _ in range(layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        tokenizer = getattr(c, "tokenizer", None) or (TOKENIZER if c.reranker else EMBED_TOKENIZER),
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        scaling = rope_scaling(rope_cfg)
+        for layer in s.layers:
+            y = layer(y, inputs, positions, scaling)
+        y = s.final_norm(y)
+        if c.reranker:
+            # Qwen3-Reranker scores a pair by its last token's logits, whose
+            # "yes" and "no" entries the score is `softmax([no, yes])[1]` of.
+            x = pooled(y, inputs, c.pooling)
+            output("logits", ops.linear.lm_head(x, s.embed if s.head == None else s.head))
+        else:
+            output("embeddings", pooled_embedding(y, inputs, c.pooling))
+
+    def precisions(target):
+        held = {"table": compute(target)}
+        if s.head != None:
+            held["head"] = compute(target)
+        return held
+
+    # A reranker reads out logits, which no driver serves yet.
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+        driver = None if c.reranker else "embed",
+    )

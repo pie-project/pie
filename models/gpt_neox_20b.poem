@@ -1,0 +1,18 @@
+# GPT-NeoX-20B (EleutherAI/gpt-neox-20b).
+
+load("./lib/gpt_neox.poem", "gpt_neox")
+
+SIZE = struct(
+    layers = 44,
+    vocab = 50432,
+    hidden = 6144,
+    heads = 64,
+    head_dim = 96,
+    rotary_dim = 24,
+    inter = 24576,
+    max_position = 2048,
+    theta = 10000.0,
+    eps = 1e-5,
+)
+
+MODEL = gpt_neox(SIZE)

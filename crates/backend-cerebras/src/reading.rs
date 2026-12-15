@@ -516,8 +516,7 @@ impl Reading {
 
     /// The reading's trace: the catalog model the program was compiled from.
     pub fn trace(&self) -> R<Trace> {
-        Ok(poem_compiler::catalog::repository()
-            .parse(&self.model)
+        Ok(poem_compiler::catalog::parse(&self.model)
             .ok_or_else(|| format!("no catalog model {}", self.model))?
             .trace(poem_ir::Platform::Cerebras))
     }
@@ -1889,8 +1888,7 @@ pub struct Denoise {
 impl Denoise {
     /// `steps` steps of the schedule the poem states for `model` over `image_rows` rows.
     pub fn of(model: &str, steps: u32, image_rows: Option<u32>) -> R<Denoise> {
-        let facts = poem_compiler::catalog::repository()
-            .parse(model)
+        let facts = poem_compiler::catalog::parse(model)
             .ok_or_else(|| format!("no catalog model {model}"))?
             .try_generative()
             .map_err(|e| format!("{model}: {e:?}"))?

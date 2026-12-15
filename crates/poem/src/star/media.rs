@@ -11,6 +11,7 @@ use starlark::environment::GlobalsBuilder;
 use starlark::starlark_simple_value;
 use starlark::values::float::UnpackFloat;
 use starlark::values::list::UnpackList;
+use starlark::values::none::NoneOr;
 use starlark::values::{NoSerialize, StarlarkValue};
 use starlark_derive::{starlark_module, starlark_value};
 
@@ -37,6 +38,20 @@ pub struct Image {
     pub std: Vec<f64>,
     pub row_end: u32,
     pub end: u32,
+    /// TRANSITIONAL: the tokens today's host splices a still's run between
+    /// and fills it with (`prefix`, `placeholder`, `suffix`), each a special
+    /// of the model's tokenizer. Phase 4 deletes it: media.wit hands a
+    /// driver the patches and the driver assembles the still's tokens.
+    pub markers: Option<Markers>,
+}
+
+/// TRANSITIONAL ([`Image::markers`]): the tokens a still's run is spliced
+/// between and filled with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Markers {
+    pub prefix: String,
+    pub placeholder: String,
+    pub suffix: String,
 }
 
 impl Image {
@@ -238,6 +253,9 @@ fn media_namespace(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] std: UnpackList<UnpackFloat>,
         #[starlark(require = named, default = 0)] row_end: u32,
         #[starlark(require = named, default = 0)] end: u32,
+        // TRANSITIONAL: read only by today's host splice; Phase 4 deletes it
+        // (media.wit, a driver assembling a still's tokens).
+        #[starlark(require = named, default = NoneOr::None)] markers: NoneOr<UnpackList<String>>,
     ) -> anyhow::Result<MediaValue> {
         if patch == 0 || block == 0 {
             anyhow::bail!("`media.image`: `patch` and `block` are counts above zero");
@@ -245,6 +263,24 @@ fn media_namespace(builder: &mut GlobalsBuilder) {
         if mean.items.len() != std.items.len() || mean.items.is_empty() {
             anyhow::bail!("`media.image`: `mean` and `std` give each channel one value");
         }
+        let markers = match markers.into_option() {
+            None => None,
+            Some(list) => {
+                let [prefix, placeholder, suffix]: [String; 3] =
+                    list.items.try_into().map_err(|items: Vec<String>| {
+                        anyhow::anyhow!(
+                            "`media.image`: `markers` is (prefix, placeholder, suffix), not {} \
+                             strings",
+                            items.len()
+                        )
+                    })?;
+                Some(Markers {
+                    prefix,
+                    placeholder,
+                    suffix,
+                })
+            }
+        };
         Ok(MediaValue(Media::Image(Image {
             patch,
             block,
@@ -254,6 +290,7 @@ fn media_namespace(builder: &mut GlobalsBuilder) {
             std: std.items.into_iter().map(|x| x.0).collect(),
             row_end,
             end,
+            markers,
         })))
     }
 }
@@ -463,6 +500,7 @@ mod tests {
             std: vec![0.5],
             row_end,
             end,
+            markers: None,
         };
         // 512 x 512 frames as itself: 16 x 16 blocks of 32 pixels.
         assert_eq!(image(0, 0).blocks(512, 512).unwrap(), (16, 16));

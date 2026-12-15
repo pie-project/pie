@@ -43,6 +43,34 @@ impl Drop for Scratch {
     }
 }
 
+/// The covers' parent links again from their spans, after a `retain`
+/// renumbered them: what is left of a laminar forest is laminar, and each
+/// cover is the child of the smallest cover that strictly holds it.
+fn relink(covers: &mut [poem_ir::Cover]) {
+    let spans: Vec<std::ops::Range<u32>> = covers.iter().map(|c| c.span.clone()).collect();
+    for cover in covers.iter_mut() {
+        cover.children.clear();
+    }
+    for (child, span) in spans.iter().enumerate() {
+        let parent = spans
+            .iter()
+            .enumerate()
+            .filter(|&(_, outer)| {
+                outer.start <= span.start && span.end <= outer.end && outer != span
+            })
+            .min_by_key(|&(_, outer)| outer.end - outer.start)
+            .map(|(at, _)| at);
+        if let Some(parent) = parent {
+            covers[parent]
+                .children
+                .push(poem_ir::CoverId(u32::try_from(child).expect("a cover id")));
+        }
+    }
+    for cover in covers.iter_mut() {
+        cover.children.sort_by_key(|id| spans[id.0 as usize].start);
+    }
+}
+
 fn fnv(name: &str) -> u64 {
     name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -295,9 +323,7 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
         let is_first_norm = c.span.start <= 2;
         !drop_it && !is_first_norm
     });
-    for c in &mut clean_trace.covers {
-        c.children.clear();
-    }
+    relink(&mut clean_trace.covers);
     let (chained_trace, regions_map) = poem_compiler::fuse::cover::annotate_chains(
         clean_trace,
         &backend_cuda::synth::serves_region,

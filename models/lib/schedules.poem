@@ -1,78 +1,96 @@
-# Sampling schedules as lanes a model computes: a `schedule` reading binds
-# one row (`steps`, and a schedule's own coefficients) and reads out one
-# row of `width` columns, the schedule's `steps + 1` times (or sigmas) and 0
-# past them. The host never knows a schedule: the guest fires the lane and
-# reads the row back. f32 throughout, as the references' f32 runs compute.
+# Flow-matching sampling schedules a model computes in its `schedule` reading:
+# the lane binds one row, `steps` (the step count `n`) and `latent_cells`
+# (the latent's cell count), and reads out two rows, each `width` wide:
+# `sigmas`, whose first `n` columns are the schedule and whose columns from
+# `n` on are 0 (the terminal sigma), and `timesteps`, each sigma as the
+# denoiser reads its time (`sigma · train_steps`). A schedule of up to
+# `width - 1` steps reads whole from them. A model of two denoisers splitting
+# the schedule reads out a third, `expert`: column `i` holds `k`, step `i`
+# fires `denoise` where `k` is 0 and `denoise_{k+1}` otherwise.
+# The host never knows a schedule: a model states the arithmetic here.
 
-PI = 3.141592653589793
-
-def sway(t, coef):
-    """Sway sampling (F5-TTS, VoxCPM): `t + coef * (cos(pi/2 t) - 1 + t)`."""
-    return t + coef * ((t * (PI / 2.0)).cos() - 1.0 + t)
-
-def times_out(name, i, n, t):
-    """`t` in columns `0..=n`, 0 past them, read out as `name`."""
-    output(name, i.le(n).select(t, 0.0 * i))
-
-# F5-TTS's Empirically Pruned Step Sampling (`get_epss_timesteps`): at these
-# step counts the times are these marks of 1/32, else `linspace(0, 1, n + 1)`.
-EPSS = [
-    (5, [0, 2, 4, 8, 16, 32]),
-    (6, [0, 2, 4, 6, 8, 16, 32]),
-    (7, [0, 2, 4, 6, 8, 16, 24, 32]),
-    (10, [0, 2, 4, 6, 8, 12, 16, 20, 24, 28, 32]),
-    (12, [0, 2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32]),
-    (16, [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32]),
-]
-
-def epss_sway_times(arm, width):
-    """F5-TTS's sampling times (`CFM.sample`, `use_epss = True`) as one row
-    of `width`: `steps` the step count `n`, `sway` the sway coefficient
-    (F5's inference default -1; 0 for none). Column `i` holds the pruned
-    time at an EPSS step count, else `i / n`, swayed; 0 from `i = n + 1` on.
-    """
+def _inputs(arm, width):
+    """The lane's `steps` and `latent_cells` rows and each column's index
+    `i` of a `width` row."""
     n = arm.input("steps", dtype.f32, "row", 1)
-    coef = arm.input("sway", dtype.f32, "row", 1)
-    i = iota_like(n, width)
-    t = i / n
-    for k, marks in EPSS:
-        pruned = 0.0 * i
-        for j, m in enumerate(marks):
-            pruned = i.eq(float(j)).select(float(m) / 32.0, pruned)
-        t = n.eq(float(k)).select(pruned, t)
-    times_out("t", i, n, sway(t, coef))
+    cells = arm.input("latent_cells", dtype.f32, "row", 1)
+    return n, cells, iota_like(n, width)
 
-def falling_sway_times(arm, width):
-    """VoxCPM's CFM times (`UnifiedCFM.forward`) as one row of `width`:
-    `linspace(1, 0, n + 1)` swayed by `sway` (VoxCPM's default 1); 0 from
-    `i = n + 1` on."""
-    n = arm.input("steps", dtype.f32, "row", 1)
-    coef = arm.input("sway", dtype.f32, "row", 1)
-    i = iota_like(n, width)
-    times_out("t", i, n, sway((i / n) * -1.0 + 1.0, coef))
+def _columns(arm, width):
+    """The lane's `steps` row and each column's index `i` of a `width` row."""
+    n, _, i = _inputs(arm, width)
+    return n, i
 
-def cosine_times(arm, width):
-    """A cosine CFM's times (CosyVoice / S3Gen `t_scheduler = "cosine"`) as
-    one row of `width`: `1 - cos(pi/2 * i / n)`; 0 from `i = n + 1` on."""
-    n = arm.input("steps", dtype.f32, "row", 1)
-    i = iota_like(n, width)
-    times_out("t", i, n, ((i / n) * (PI / 2.0)).cos() * -1.0 + 1.0)
+def _schedule(n, i, sigma, train_steps):
+    """Outputs `sigma` over the first `n` columns, 0 past them, and each as
+    its timestep."""
+    sigmas = i.lt(n).select(sigma, 0.0 * i)
+    output("sigmas", sigmas)
+    output("timesteps", sigmas * float(max(train_steps, 1)))
+    return sigmas
 
-def exponential_sigmas(arm, width, sigma_min, sigma_max):
-    """k-diffusion's exponential sigmas (diffusers'
-    `CosineDPMSolverMultistepScheduler`, `sigma_schedule = "exponential"`,
-    `final_sigmas_type = "zero"`) as rows of `width`: `sigmas`, column `i`
-    of `n` steps `exp(log(sigma_max) - i / (n - 1) * (log(sigma_max) -
-    log(sigma_min)))` and 0 from `i = n` on; `timesteps`, the noise the model
-    is conditioned on, `atan(sigma) * 2 / pi`, 0 from `i = n` on.
-    """
-    n = arm.input("steps", dtype.f32, "row", 1)
-    i = iota_like(n, width)
-    hi = (0.0 * n + sigma_max).log()
-    span = hi - (0.0 * n + sigma_min).log()
-    # One step: `linspace(lo, hi, 1)` is `[lo]`, sigma_min.
-    ramp = n.gt(1.0).select(i / (n - 1.0).max(1.0), 1.0)
-    sigma = (hi - ramp * span).exp()
-    live = i.lt(n)
-    output("sigmas", live.select(sigma, 0.0 * i))
-    output("timesteps", live.select(sigma.atan() * (2.0 / PI), 0.0 * i))
+def shifted_flow_sigmas(arm, width, shift, train_steps):
+    """`shift · t / (1 + (shift - 1) · t)` on `t_i = 1 - i/n`
+    (`linspace(1, 1/n, n)`), whatever the latent's size: a static shift, `t`
+    itself where `shift` is 1."""
+    n, i = _columns(arm, width)
+    t = (i / n) * -1.0 + 1.0
+    sigma = t if shift == 1.0 else (t * shift) / (t * (shift - 1.0) + 1.0)
+    return _schedule(n, i, sigma, train_steps)
+
+def resolution_shifted_flow_sigmas(arm, width, cells_per_token, seq, shifts, train_steps, terminal = None):
+    """diffusers' resolution-dependent shift (`use_dynamic_shifting`,
+    exponential): `e^mu / (e^mu + 1/t - 1)` on `t_i = 1 - i/n`, where `mu`
+    is the line from `shifts[0]` at `seq[0]` tokens to `shifts[1]` at
+    `seq[1]`, read at the latent's token count
+    (`latent_cells / cells_per_token`; `calculate_shift`). Where `terminal`
+    is given, the shifted sigmas are then stretched so the last is
+    `terminal` (`shift_terminal`:
+    `1 - (1 - sigma) · (1 - terminal) / (1 - sigma_last)`)."""
+    n, cells, i = _inputs(arm, width)
+    tokens = cells * (1.0 / float(cells_per_token))
+    slope = (shifts[1] - shifts[0]) / float(seq[1] - seq[0])
+    mu = tokens * slope + (shifts[0] - slope * float(seq[0]))
+    shift = mu.exp()
+    shifted = lambda t: shift / (shift + t.recip() - 1.0)
+    t = (i / n) * -1.0 + 1.0
+    sigma = shifted(t)
+    if terminal != None:
+        # the last step's `t` is `1/n`
+        last = shifted(n.recip())
+        scale = (last * -1.0 + 1.0) * (1.0 / (1.0 - terminal))
+        sigma = ((sigma * -1.0 + 1.0) / scale) * -1.0 + 1.0
+    return _schedule(n, i, sigma, train_steps)
+
+def pinned_flow_sigmas(arm, width, pinned, train_steps):
+    """The `pinned` sigmas resampled to `n` steps, each column `i` read at
+    `i · (len(pinned) - 1) / (max(n, 2) - 1)` between its two nearest pinned
+    values, linearly: `pinned` itself where `n` is its length."""
+    if len(pinned) < 2:
+        fail("a pinned schedule resamples two sigmas at least, not {}".format(len(pinned)))
+    n, i = _columns(arm, width)
+    last = float(len(pinned) - 1)
+    at = i * last / (n.max(2.0) - 1.0)
+    lo = at.floor()
+    frac = at - lo
+    hi = (lo + 1.0).min(last)
+    zero = 0.0 * i
+    low, high = zero, zero
+    for k, p in enumerate(pinned):
+        low = lo.eq(float(k)).select(zero + p, low)
+        high = hi.eq(float(k)).select(zero + p, high)
+    sigma = low * (frac * -1.0 + 1.0) + high * frac
+    _schedule(n, i, sigma, train_steps)
+
+def experts_by_boundary(sigmas, boundary, train_steps):
+    """The `expert` row of a model whose two denoisers split the schedule
+    (Wan 2.2 A14B's): column `i` holds 0 where step `i`'s timestep is at or
+    past `boundary · train_steps` (diffusers' `t >= boundary_timestep`: the
+    high-noise expert, reading `denoise`) and 1 below it (the low-noise one,
+    `denoise_2`). diffusers' timesteps are whole numbers, so `sigma ·
+    train_steps` is held to the half below the boundary: a step landing on
+    it is the high-noise expert's, however it rounds."""
+    steps = float(max(train_steps, 1))
+    t = sigmas * steps
+    zero = 0.0 * sigmas
+    output("expert", t.lt(boundary * steps - 0.5).select(zero + 1.0, zero))

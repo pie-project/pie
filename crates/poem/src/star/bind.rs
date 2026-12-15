@@ -830,6 +830,25 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
         )
     }
 
+    /// The rope scaling a deployment stretches this rope by (`-yarn{f}`): YaRN
+    /// by its factor over the model's `native` context, as config.json states
+    /// `{"rope_type": "yarn", "factor": f, "original_max_position_embeddings":
+    /// native}`; None where it stretches nothing. A rope passed this is one
+    /// the model states may be stretched.
+    fn stretched(
+        #[starlark(require = pos)] native: u32,
+    ) -> anyhow::Result<starlark::values::none::NoneOr<Whole>> {
+        let Some(factor) = crate::star::layout::STRETCH.with(std::cell::Cell::get) else {
+            return Ok(starlark::values::none::NoneOr::None);
+        };
+        crate::star::layout::STRETCHED.with(|s| s.set(true));
+        let scaling = crate::rope::RopeScaling::of(&Stretch { factor, native }, None)?
+            .ok_or_else(|| anyhow::anyhow!("a YaRN stretch states a scaling"))?;
+        Ok(starlark::values::none::NoneOr::Other(Whole(Held::Scaling(
+            scaling,
+        ))))
+    }
+
     /// The voxels an attention reads: the whole clip, or runs of `frames`.
     fn segment(
         #[starlark(require = named, default = starlark::values::none::NoneOr::None)]
@@ -843,6 +862,34 @@ pub(crate) fn wholes(builder: &mut starlark::environment::GlobalsBuilder) {
 }
 
 /// A rope scaling's dict, read by key.
+/// A YaRN stretch, read as its config.json dict reads.
+struct Stretch {
+    factor: u32,
+    native: u32,
+}
+
+impl crate::rope::Entries for Stretch {
+    fn number(&self, key: &str) -> anyhow::Result<Option<f64>> {
+        Ok(match key {
+            "factor" => Some(f64::from(self.factor)),
+            "original_max_position_embeddings" => Some(f64::from(self.native)),
+            _ => None,
+        })
+    }
+
+    fn numbers(&self, _key: &str) -> anyhow::Result<Option<Vec<f64>>> {
+        Ok(None)
+    }
+
+    fn text(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok((key == "rope_type").then(|| "yarn".to_string()))
+    }
+
+    fn flag(&self, _key: &str) -> anyhow::Result<Option<bool>> {
+        Ok(None)
+    }
+}
+
 struct Scalings<'a, 'v>(&'a starlark::values::dict::DictRef<'v>);
 
 impl<'v> Scalings<'_, 'v> {

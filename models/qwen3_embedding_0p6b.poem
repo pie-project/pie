@@ -1,0 +1,20 @@
+# Qwen3-Embedding-0.6B (`Qwen/Qwen3-Embedding-0.6B`): last-token pooled.
+
+load("./lib/qwen3_embed.poem", "qwen3_embed")
+
+QWEN3_EMBEDDING_0P6B = struct(
+    layers = 28,
+    vocab = 151669,
+    hidden = 1024,
+    q_heads = 16,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 3072,
+    tied = True,
+    reranker = False,
+    pooling = "last",
+    theta = 1000000.0,
+    norm_eps = 1e-6,
+)
+
+MODEL = qwen3_embed(QWEN3_EMBEDDING_0P6B)

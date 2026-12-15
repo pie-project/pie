@@ -13,7 +13,7 @@
 //! `min_p`, `n`, `logprobs`/`top_logprobs`/`logprobs_mode`, vLLM's
 //! `prompt_logprobs` (an integer, unstreamed, text prompts),
 //! `reasoning_effort` (`none` switches thinking off; `low`, `medium` and
-//! `high`/`xhigh` set the effort a template states) and
+//! `high`/`xhigh` state the effort a template writes) and
 //! `chat_template_kwargs.enable_thinking`, and an assistant message's
 //! `reasoning_content` replayed.
 //!
@@ -100,18 +100,21 @@ struct WireFunction {
     arguments: Option<Value>,
 }
 
-/// The text of `content`, and the pictures its `image_url` parts carry.
-fn content_parts(content: Option<Value>, param: &str) -> Result<(String, Vec<Vec<u8>>), ApiError> {
+/// Appends `content` to `message`: its texts, and the pictures its
+/// `image_url` parts carry.
+fn push_content(
+    message: &mut Message,
+    content: Option<Value>,
+    param: &str,
+) -> Result<(), ApiError> {
     match content {
-        None | Some(Value::Null) => Ok((String::new(), Vec::new())),
-        Some(Value::String(s)) => Ok((s, Vec::new())),
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => message.push_text(s),
         Some(Value::Array(parts)) => {
-            let mut text = String::new();
-            let mut images = Vec::new();
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
                     Some("text") => {
-                        text.push_str(part.get("text").and_then(Value::as_str).unwrap_or(""));
+                        message.push_text(part.get("text").and_then(Value::as_str).unwrap_or(""));
                     }
                     Some("image_url") => {
                         let url = part
@@ -119,7 +122,7 @@ fn content_parts(content: Option<Value>, param: &str) -> Result<(String, Vec<Vec
                             .and_then(|u| u.get("url").or(Some(u)))
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        images.push(
+                        message.push_image(
                             crate::image::data_url(url).map_err(|e| invalid(e, Some(param)))?,
                         );
                     }
@@ -134,13 +137,15 @@ fn content_parts(content: Option<Value>, param: &str) -> Result<(String, Vec<Vec
                     None => return Err(invalid("content part has no `type`", Some(param))),
                 }
             }
-            Ok((text, images))
         }
-        Some(_) => Err(invalid(
-            "`content` must be a string or an array of parts",
-            Some(param),
-        )),
+        Some(_) => {
+            return Err(invalid(
+                "`content` must be a string or an array of parts",
+                Some(param),
+            ));
+        }
     }
+    Ok(())
 }
 
 /// The normalized request: its choices, usage chunk and token labels in
@@ -179,12 +184,11 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
                 return Err(invalid(format!("unknown role `{other}`"), Some(&param)));
             }
         };
-        let (content, images) = content_parts(m.content, &param)?;
-        if !images.is_empty() && role != Role::User {
+        let mut message = Message::new(role);
+        push_content(&mut message, m.content, &param)?;
+        if !message.images.is_empty() && role != Role::User {
             return Err(invalid("only user messages may carry images", Some(&param)));
         }
-        let mut message = Message::text(role, content);
-        message.images = images;
         if role == Role::Assistant {
             message.reasoning = m.reasoning_content.or(m.reasoning).unwrap_or_default();
         }
@@ -213,6 +217,7 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
                     .map(|(_, name)| name.clone())
             });
             message.tool_name = name;
+            message.tool_call_id = m.tool_call_id;
         }
         messages.push(message);
     }
@@ -328,9 +333,11 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
         None => Thinking::ModelDefault,
     };
     req.effort = match effort {
-        Some("low" | "minimal") => Effort::Low,
-        Some("medium") => Effort::Medium,
-        _ => Effort::Xhigh,
+        None | Some("none") => None,
+        Some("low" | "minimal") => Some(Effort::Low),
+        Some("medium") => Some(Effort::Medium),
+        Some("high") => Some(Effort::High),
+        Some(_) => Some(Effort::Xhigh),
     };
     if let Some(enable) = kwargs
         .and_then(|k| k.get("enable_thinking"))
@@ -585,6 +592,35 @@ pub(crate) fn body(req: &ChatRequest, host: &Host, outcomes: &[Finished]) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::Part;
+
+    #[test]
+    fn a_message_keeps_its_parts_in_the_order_sent() {
+        let picture = |data: &str| json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{data}")}});
+        let req = parse(json!({"messages": [
+            {"role": "system", "content": [{"type": "text", "text": "Be"}, {"type": "text", "text": " brief."}]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "One "}, picture("aGVsbG8="), {"type": "text", "text": "two"}, picture("aGk="),
+            ]},
+            {"role": "assistant", "content": null},
+            {"role": "user", "content": "Go"},
+        ]}))
+        .expect("the parts parse");
+        let text = |s: &str| Part::Text(s.into());
+        let [system, user, assistant, bare] = &req.messages[..] else {
+            panic!("four messages");
+        };
+        assert_eq!(system.parts, [text("Be"), text(" brief.")]);
+        assert_eq!(system.content, "Be brief.");
+        assert_eq!(
+            user.parts,
+            [text("One "), Part::Image(0), text("two"), Part::Image(1)]
+        );
+        assert_eq!(user.content, "One two");
+        assert_eq!(user.images, [b"hello".to_vec(), b"hi".to_vec()]);
+        assert_eq!(assistant.parts, []);
+        assert_eq!(bare.parts, [text("Go")]);
+    }
 
     #[test]
     fn a_logit_bias_is_refused_by_name() {

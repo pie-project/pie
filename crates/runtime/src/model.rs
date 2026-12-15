@@ -20,9 +20,13 @@ pub struct ModelMetadata {
     pub config: Vec<u8>,
 }
 
-/// The deployment `model_id` names: of the package an artifact's stamp
-/// names, or of this build's catalog for a raw checkpoint.
+/// The deployment `model_id` names: the program served, where it is that;
+/// of the package an artifact's stamp names; or of this build's catalog for
+/// a raw checkpoint.
 pub fn deployment_of(model_id: &str, artifact: &Path) -> Result<crate::catalog::Deployment> {
+    if let Some(served) = crate::catalog::served_program().filter(|d| d.name == model_id) {
+        return Ok(served);
+    }
     if checkpoint::file::serve::stamp_of(artifact)?.is_none() {
         return crate::catalog::catalog().parse(model_id).ok_or_else(|| {
             anyhow!("the engine loaded {model_id:?}, which names no deployment this build serves")
@@ -76,8 +80,11 @@ pub(crate) fn allows_absent_tokenizer(
     deployment.model.vocab <= 2048
         || (deployment.markers().is_empty()
             && deployment.model.tokenizer.pinned.is_empty()
-            && deployment.model.template.format == "raw"
-            && deployment.model.template.stop.is_empty())
+            && deployment
+                .model
+                .template
+                .as_ref()
+                .is_none_or(|t| t.format == "raw" && t.stop.is_empty()))
         || checkpoint::file::serve::stamp_of(tokenizer_path)
             .ok()
             .flatten()
@@ -127,12 +134,19 @@ pub fn register(
     )
     .map_err(|fault| anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}"))?;
     let tokenizer = Arc::new(tokenizer);
-    let instruct = if absent_tokenizer && allows_absent_tokenizer(&deployment, &tokenizer_path) {
-        let mut raw = template_of(&deployment.model);
+    // A model a program serves states no template, a driver assembling its
+    // turns: the host builds none.
+    let instruct = if let Some(mut raw) = template_of(&deployment.model)
+        && absent_tokenizer
+        && allows_absent_tokenizer(&deployment, &tokenizer_path)
+    {
         raw.format = "raw".into();
         raw.stop = vec!["</s>".into()];
-        chat_template::build(&raw, tokenizer.clone())
-            .map_err(|why| anyhow!("`{model_id}` states a template this runtime refuses: {why}"))?
+        Some(
+            chat_template::build(&raw, tokenizer.clone()).map_err(|why| {
+                anyhow!("`{model_id}` states a template this runtime refuses: {why}")
+            })?,
+        )
     } else {
         let contract = tokenizer::contract::Contract {
             markers: deployment.markers(),
@@ -141,8 +155,13 @@ pub fn register(
         contract
             .verify(&tokenizer)
             .map_err(|fault| anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}"))?;
-        chat_template::build(&template_of(&deployment.model), tokenizer.clone())
-            .map_err(|why| anyhow!("`{model_id}` states a template this runtime refuses: {why}"))?
+        template_of(&deployment.model)
+            .map(|spec| {
+                chat_template::build(&spec, tokenizer.clone()).map_err(|why| {
+                    anyhow!("`{model_id}` states a template this runtime refuses: {why}")
+                })
+            })
+            .transpose()?
     };
     let generative = deployment.try_generative().map_err(|why| {
         anyhow!("`{model_id}` states generative facts this runtime refuses: {why}")
@@ -150,12 +169,9 @@ pub fn register(
 
     let model = Arc::new(Model {
         name,
-        image: deployment
-            .package
-            .image(&deployment.model.id, &deployment.deploy)
-            .map_err(|why| {
-                anyhow!("`{model_id}` states a still front end this runtime refuses: {why:#}")
-            })?,
+        image: deployment.image().map_err(|why| {
+            anyhow!("`{model_id}` states a still front end this runtime refuses: {why:#}")
+        })?,
         deployment: deployment.clone(),
         instruct,
         facts,
@@ -252,9 +268,11 @@ fn identity_of(
 }
 
 /// The template a model's package states, as the template crate reads it.
-pub(crate) fn template_of(model: &poem::star::Model) -> chat_template::Spec {
-    let t = &model.template;
-    chat_template::Spec {
+/// The template `model` states, as the host builds it; none where a driver
+/// assembles its turns (a program's).
+pub(crate) fn template_of(model: &poem::star::Model) -> Option<chat_template::Spec> {
+    let t = model.template.as_ref()?;
+    Some(chat_template::Spec {
         format: t.format.clone(),
         thinking: t.thinking,
         preserve_thinking: t.preserve_thinking,
@@ -267,7 +285,20 @@ pub(crate) fn template_of(model: &poem::star::Model) -> chat_template::Spec {
         stop: t.stop.clone(),
         bos: t.bos.clone(),
         eos: t.eos.clone(),
+    })
+}
+
+/// Whether `deployment` states the template the host's chat, tools and
+/// reasoning interfaces speak: a program's does not, a driver assembling its
+/// turns. TRANSITIONAL: goes with the builtin chat path (Phase 5/6).
+pub fn templated(deployment: &crate::catalog::Deployment) -> Result<()> {
+    if deployment.model.template.is_none() {
+        anyhow::bail!(
+            "`{}` states no template (a program serves it); serve it with a driver",
+            deployment.model.id
+        );
     }
+    Ok(())
 }
 
 pub fn model() -> Arc<Model> {
@@ -320,7 +351,8 @@ pub struct Model {
     name: String,
     deployment: crate::catalog::Deployment,
     image: Option<poem::star::ImageSpec>,
-    instruct: Arc<dyn Instruct>,
+    /// Its template as the host builds it; none where it states none.
+    instruct: Option<Arc<dyn Instruct>>,
     facts: poem_ir::Facts,
     inputs: Vec<poem_ir::InputDecl>,
     classes: poem_ir::LaneClasses,
@@ -459,11 +491,26 @@ impl Model {
     /// The size a `h` × `w` still is framed to before the tower reads it.
     pub fn frame(&self, h: u32, w: u32, budget: &str) -> Result<(u32, u32)> {
         let d = &self.deployment;
-        d.package.frame(&d.model.id, &d.deploy, h, w, budget)
+        Ok(d.frame(h, w, budget)?)
     }
 
-    pub fn instruct(&self) -> &dyn Instruct {
-        &*self.instruct
+    /// Its template as the host builds it, where it states one.
+    pub fn instruct(&self) -> Option<&dyn Instruct> {
+        self.instruct.as_deref()
+    }
+
+    /// The model's template, as the host's chat, tools and reasoning
+    /// interfaces speak it. A program states none: a driver assembles its
+    /// turns, and a model a program serves is refused here.
+    /// TRANSITIONAL: goes with the builtin chat path (Phase 5/6).
+    pub fn templated(&self) -> Result<&dyn Instruct> {
+        templated(&self.deployment)?;
+        self.instruct().ok_or_else(|| {
+            anyhow!(
+                "`{}` states no template the host builds",
+                self.deployment.model.id
+            )
+        })
     }
 
     pub fn tokenizer(&self) -> &Arc<Tokenizer> {

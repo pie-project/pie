@@ -607,9 +607,9 @@ fn the_generative_facts_state_the_readings_the_schedule_and_the_latent_space() {
             .map(|s| s.values.clone())
             .unwrap_or_default();
         let want: Vec<&str> = if deployment == TURBO {
-            vec!["text", "denoise", "vae.decode", "vae.encode"]
+            vec!["text", "denoise", "vae.decode", "vae.encode", "schedule"]
         } else {
-            vec!["denoise"]
+            vec!["denoise", "schedule"]
         };
         assert_eq!(names, want, "{deployment}");
         let latent = facts.latent.expect("a denoiser states its latent space");

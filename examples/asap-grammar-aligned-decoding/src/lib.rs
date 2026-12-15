@@ -233,7 +233,10 @@ async fn main(input: Input) -> Result<Output> {
 
     for round in 0..input.rounds {
         let root_alpha_before = trie.alpha[0];
-        let constraint = Matcher::new(&Grammar::from_json_schema(&input.schema)?);
+        let constraint = Matcher::new(
+            &Grammar::from_json_schema(&input.schema)?,
+            &chat::stop_tokens(),
+        );
 
         // A fresh state per round: ASAp resamples the whole string, and a
         // WorkingSet permanently claims the first pipeline it fires on, so all

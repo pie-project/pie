@@ -1,0 +1,110 @@
+//! The ESM-C family's closure: every older deployment of the `esm_c` package
+//! is served by the program of its size, gated weight by weight (`gate`) and
+//! imported to its one dtype (`gate_by_target`) over a fixture of its
+//! release (f32, as each ships), and served as stored (`gate_as_stored`, its
+//! bf16 deployments) over the release re-saved at bf16 and over the
+//! release's own f32, whose wide tensors a load reads over.
+
+use crate::equivalence::encoders::{Protein, esm_c_checkpoint, esm_c_checkpoint_with};
+use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target};
+
+const ESMC_600M: Protein = Protein {
+    vocab: 64,
+    hidden: 1152,
+    layers: 36,
+    inter: 3072,
+};
+
+const ESMC_300M: Protein = Protein {
+    vocab: 64,
+    hidden: 960,
+    layers: 30,
+    inter: 2560,
+};
+
+const MINI: Protein = Protein {
+    vocab: 64,
+    hidden: 256,
+    layers: 2,
+    inter: 512,
+};
+
+const SIZES: [(&str, &str, Protein); 3] = [
+    ("esmc-600m", "esmc_600m.poem", ESMC_600M),
+    ("esmc-300m", "esmc_300m.poem", ESMC_300M),
+    ("esm-c-mini", "esm_c_mini.poem", MINI),
+];
+
+#[test]
+fn every_older_deployment_is_served_by_its_size_s_program() {
+    let (mut weighed, mut targeted, mut stored) = (0, 0, 0);
+    for (id, entry, c) in SIZES {
+        let dir = Scratch::new("esm-c");
+        let src = esm_c_checkpoint(dir.path(), &c, "F32");
+        let bf16_dir = Scratch::new("esm-c-bf16");
+        let bf16 = esm_c_checkpoint(bf16_dir.path(), &c, "BF16");
+        let mut served = 0;
+        for d in poem_compiler::catalog::repository()
+            .deployments()
+            .filter(|d| d.origin_name() == "esm_c" && d.model.id == id)
+        {
+            let alike = gate(&d.name, entry, Some(&src), None).unwrap_or_else(|e| panic!("{e}"));
+            assert!(alike.contract && alike.media.is_empty(), "{alike:?}");
+            weighed += 1;
+            if d.deploy.weights.len() == 1 {
+                gate_by_target(&d.name, entry, Some(&src), None).unwrap_or_else(|e| panic!("{e}"));
+                targeted += 1;
+            }
+            if d.deploy
+                .weights
+                .iter()
+                .all(|w| w.dtype == poem::Dtype::Bf16)
+            {
+                gate_as_stored(&d.name, entry, &bf16, None).unwrap_or_else(|e| panic!("{e}"));
+                // The release's own f32, served as stored, is this bf16
+                // deployment too: a weight stored wider than the deployment
+                // computes is read over to it at load, as a weight stating
+                // its own dtype is.
+                gate_as_stored(&d.name, entry, &src, None).unwrap_or_else(|e| panic!("{e}"));
+                stored += 1;
+            }
+            served += 1;
+        }
+        assert!(served > 0, "`{id}`: the catalog serves no deployment of it");
+    }
+    let all = poem_compiler::catalog::repository()
+        .deployments()
+        .filter(|d| d.origin_name() == "esm_c")
+        .count();
+    assert_eq!(weighed, all);
+    assert_eq!((weighed, targeted, stored), (5, 5, 3));
+}
+
+#[test]
+fn a_program_of_another_width_is_caught() {
+    let why = gate("esmc-600m-bf16-kv-bf16", "esmc_300m.poem", None, None).unwrap_err();
+    assert!(why.contains("differs"), "{why}");
+}
+
+#[test]
+fn a_checkpoint_one_width_off_is_caught_by_its_tensor() {
+    let dir = Scratch::new("esm-c-wide");
+    let name = "transformer.blocks.7.ffn.1.weight";
+    let src = esm_c_checkpoint_with(dir.path(), &ESMC_300M, "F32", |tensors| {
+        let t = tensors.iter_mut().find(|t| t.0 == name).unwrap();
+        t.1 = vec![5122, 960];
+    });
+    let why = gate("esmc-300m-bf16-kv-bf16", "esmc_300m.poem", Some(&src), None).unwrap_err();
+    // The contract catches it at the leaf the tensor feeds.
+    assert!(
+        why.contains("'layers.7.ffn.gate_up'") && why.contains("declares shape"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_bf16_checkpoint_served_as_stored_by_an_8_bit_deployment_is_caught() {
+    let dir = Scratch::new("esm-c-stored-otherwise");
+    let src = esm_c_checkpoint(dir.path(), &ESMC_300M, "BF16");
+    gate_as_stored("esmc-300m-u8g64-kv-bf16", "esmc_300m.poem", &src, None).unwrap_err();
+}

@@ -1,0 +1,340 @@
+# TRANSITION ONLY: the Dots3 NOTE family sits under `lib/` (the shared helpers' place) while `../dots3_note.poem` still serves its specs; once they move, that file goes and this one becomes `models/dots3_note.poem`.
+#
+# Dots3 NOTE as a program (the text half of the released model):
+# `dots3_note(c)` is the model a size's entry binds (`MODEL =
+# dots3_note(SIZE)`), `c` its dimensions. Latent attention (MLA) with
+# interleaved rope and a sigmoid gate a head, full layers (`c.full`, ranked
+# by a lightning indexer) between windowed sliding ones (`c.sliding`), a
+# leading dense SwiGLU MLP, then sigmoid-routed SwiGLU experts beside a
+# shared one. Its weights state no dtype: the deployment's precisions hold
+# them; its latent rows and index keys are kept at the deployment's kv
+# dtype. A deployment imports its weights to the dtype its `weights` knob
+# states, the router (the group `router`) kept at the compute dtype. A
+# miniature reads the first layers and experts of the whole model's
+# checkpoint.
+
+load("./attn.poem", "attend_mla", "index_rope")
+load("./checkpoints.poem", "read_expr", "read_weight")
+load("./elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
+load("./nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
+load("./peft.poem", "residual_lora")
+load("./tokenizers.poem", "QWEN2_SPLIT_REGEX")
+
+# Dots3 NOTE's tokenizer: Qwen 2's byte-level BPE (NFC, its split), its
+# 151643 merges' vocabulary then 85 added tokens, each pinned where the
+# release spells it.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151728,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = {
+        "<|endoftext|>": 151643,
+        "<|im_start|>": 151644,
+        "<|im_end|>": 151645,
+        "<|userprompt|>": 151646,
+        "<|endofuserprompt|>": 151647,
+        "<|response|>": 151648,
+        "<|endofresponse|>": 151649,
+        "<|system|>": 151650,
+        "<|endofsystem|>": 151651,
+        "<|observation|>": 151652,
+        "<|endofobservation|>": 151653,
+        "<|execution|>": 151654,
+        "<|endofexecution|>": 151655,
+        "<|reject-unknown|>": 151656,
+        "<|sec-cot|>": 151657,
+        "<|sec-end-cot|>": 151658,
+        "<|im_end>": 151659,
+        "<|imgpad|>": 151660,
+        "<|img|>": 151661,
+        "<|endofimg|>": 151662,
+        "<|systemprompt|>": 151663,
+        "<|endofsystemprompt|>": 151664,
+        "<|user|>": 151665,
+        "<|endofuser|>": 151666,
+        "<|assistant|>": 151667,
+        "<|endofassistant|>": 151668,
+        "<|box_start|>": 151669,
+        "<|box_end|>": 151670,
+        "<|ref_start|>": 151671,
+        "<|ref_end|>": 151672,
+        "[SEP]": 151673,
+        "<|pic|>": 151674,
+        "<|text|>": 151675,
+        "<|pictotext|>": 151676,
+        "<|slice|>": 151677,
+        "<|endofslice|>": 151678,
+        "<|imgrowend|>": 151679,
+        "<|video_pad|>": 151680,
+        "<|polygon_start|>": 151681,
+        "<|polygon_end|>": 151682,
+        "<|task:image en-captioning|>": 151683,
+        "<|task:image zh-captioning|>": 151684,
+        "<|task:object detection|>": 151685,
+        "<|task:ocr|>": 151686,
+        "<|task:image en-dense-captioning|>": 151687,
+        "<|task:image zh-dense-captioning|>": 151688,
+        "<|task:image en-concept|>": 151689,
+        "<|task:image zh-concept|>": 151690,
+        "<|task:image grounding|>": 151691,
+        "<|task:image orientation|>": 151692,
+        "<|task:ocr with format latex|>": 151693,
+        "<|task:ocr with format json|>": 151694,
+        "<|task:ocr of molecule with format molgrapher|>": 151695,
+        "<|task:ocr of staff with format ekern|>": 151696,
+        "<|task:ocr of chart with format matplotlib|>": 151697,
+        "<|task:ocr of chart with format mermaid|>": 151698,
+        "<|task:ocr-detection and recognition|>": 151699,
+        "<|task:doc layout with format json|>": 151700,
+        "<|task:image captioning|>": 151701,
+        "<|task:table captioning|>": 151702,
+        "<|task:ocr with format image captioning|>": 151703,
+        "<|task:ocr with nodes,lines and circle|>": 151704,
+        "<|task:ocr with format html|>": 151705,
+        "<|task:video captioning|>": 151706,
+        "<|url|>": 151707,
+        "<|endofurl|>": 151708,
+        "<|pdfmeta|>": 151709,
+        "<|endofpdfmeta|>": 151710,
+        "<|alttext|>": 151711,
+        "<|discarddensecaption|>": 151712,
+        "<|endofalttext|>": 151713,
+        "<|to_think|>": 151714,
+        "<|audio_gen_start|>": 151715,
+        "<|audio_gen_end|>": 151716,
+        "<|audio_gen_pad|>": 151717,
+        "<|audio_comp_start|>": 151718,
+        "<|audio_comp_end|>": 151719,
+        "<|audio_comp_pad|>": 151720,
+        "<think>": 151721,
+        "</think>": 151722,
+        "<no_think>": 151723,
+        "<dots_function_call>": 151724,
+        "</dots_function_call>": 151725,
+        "<dots_function_response>": 151726,
+        "</dots_function_response>": 151727,
+    },
+)
+
+def indexer(c, a):
+    """Lightning indexer picking the `index_top_k` keys each full-layer query reads."""
+    index_width = c.index_heads * c.index_head_dim
+    rope_dim = a.qk_rope_head_dim
+    s = struct(
+        q_proj = linear(a.q_lora_rank, index_width, group = "proj"),
+        k_proj = linear(c.hidden, c.index_head_dim, group = "proj"),
+        weights_proj = linear(c.hidden, c.index_heads, group = "proj"),
+        k_norm = layernorm(c.index_head_dim, eps = c.index_norm_eps),
+        keys = state([tokens, c.index_head_dim]),
+    )
+
+    def forward(s, x, q_a, inputs):
+        keys = inputs.kv(s.keys)
+        positions = inputs.positions()
+        write_page = inputs.write_page(s.keys)
+        write_offset = inputs.write_offset(s.keys)
+        k = index_rope(s.k_norm(s.k_proj(x)), positions, 1, c.index_head_dim, rope_dim, a.theta)
+        ops.attn.index_kv_append(k, keys, write_page, write_offset)
+        q = index_rope(s.q_proj(q_a), positions, c.index_heads, c.index_head_dim, rope_dim, a.theta)
+        scores = s.weights_proj(x)
+        return ops.attn.index_topk(q, scores, keys, c.index_heads, c.index_head_dim, c.index_top_k, 1)
+
+    return module(s, forward)
+
+def attention(c, a, window = None, ix = None):
+    """Latent attention at the dims `a`, its latent rows the state `kv`. The
+    q and kv latents' norms carry the checkpoint's `sqrt(hidden / rank)`
+    rescale; each head's output is gated by a sigmoid of the layer input."""
+    qk_head_dim = a.qk_nope_head_dim + a.qk_rope_head_dim
+    v_width = a.heads * a.v_head_dim
+    sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
+    rope_dim = a.qk_rope_head_dim
+    s = struct(
+        q_a_proj = linear(c.hidden, a.q_lora_rank, group = "proj"),
+        q_a_norm = rmsnorm(a.q_lora_rank, eps = c.norm_eps),
+        q_b_proj = linear(a.q_lora_rank, a.heads * qk_head_dim, group = "proj"),
+        kv_a_proj = linear(c.hidden, a.kv_lora_rank + rope_dim, group = "proj"),
+        kv_a_norm = rmsnorm(a.kv_lora_rank, eps = c.norm_eps),
+        k_pe_norm = rmsnorm(rope_dim, eps = c.norm_eps),
+        kv_b_proj = linear(a.kv_lora_rank, a.heads * (a.qk_nope_head_dim + a.v_head_dim), group = "proj"),
+        gate = linear(c.hidden, a.heads, group = "proj"),
+        o_proj = linear(v_width, c.hidden, group = "proj"),
+        kv = state([tokens, [a.kv_lora_rank, rope_dim]]),
+        indexer = ix,
+    )
+
+    def forward(s, x, inputs):
+        pages = inputs.kv(s.kv)
+        positions = inputs.positions()
+        write_page = inputs.write_page(s.kv)
+        write_offset = inputs.write_offset(s.kv)
+
+        q_a = s.q_a_norm(s.q_a_proj(x))
+        q_b = s.q_b_proj(q_a)
+        kv_a = s.kv_a_proj(x)
+
+        selection = s.indexer(x, q_a, inputs) if s.indexer != None else None
+
+        kv_c_raw, k_pe = ops.gather.split_cols(kv_a, a.kv_lora_rank)
+        kv_c = s.kv_a_norm(kv_c_raw)
+        k_pe = ops.elemwise.rope(s.k_pe_norm(k_pe), positions, rope_dim, a.theta, rotary.last(rope_dim, interleaved = True))
+        ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
+
+        q_nope, q_pe = ops.attn.mla_split_q_b(q_b, a.heads, a.qk_nope_head_dim, rope_dim)
+        q_pe = ops.elemwise.rope(q_pe, positions, rope_dim, a.theta, rotary.last(rope_dim, interleaved = True))
+        q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
+
+        # A selection's lanes read the keys it picked; the rest their window.
+        scored = attend_mla(
+            q, q_pe, inputs, s.kv, a.heads, a.kv_lora_rank, sm_scale,
+            window = window, selection = selection,
+        )
+
+        o = ops.attn.mla_absorb_out(scored, s.kv_b_proj, a.heads, a.kv_lora_rank, a.qk_nope_head_dim, a.v_head_dim)
+        o = gate_sigmoid_mul_heads(o, s.gate(x), a.v_head_dim, 1.0)
+        return s.o_proj(o)
+
+    return module(s, forward)
+
+def decoder_layer(l, c):
+    """Pre-norm MLA decoder layer: indexed full attention or windowed sliding
+    attention, LoRA-adapted, followed by a dense or routed SwiGLU MLP."""
+    if l in c.full_layers:
+        attn = attention(c, c.full, ix = indexer(c, c.full))
+    else:
+        attn = attention(c, c.sliding, window = c.window)
+    mlp = (
+        swiglu(c.hidden, c.dense_inter, group = "proj")
+        if l < c.dense_layers
+        else moe(
+            c.hidden,
+            c.moe_inter,
+            c.experts,
+            c.top_k,
+            None,
+            score = routing.sigmoid(renormalize = True, scaling = c.scaling),
+            bias = True,
+            shared = swiglu(c.hidden, c.shared_inter, group = "shared"),
+            group = "experts",
+            router_group = "router",
+        )
+    )
+    s = struct(
+        attn = attn,
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = mlp,
+        lora = residual_lora(c.hidden),
+    )
+
+    def forward(s, y, inputs):
+        x = s.attn_norm(y)
+        o = s.lora(x, s.attn(x, inputs))
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+# How a Dots3 NOTE checkpoint is laid out: Transformers' names, each
+# expert's projections a tensor of their own. The q and kv latents' rescale
+# (`apply_mla_qkv_lora_rescale`) is folded into their norms.
+
+def read_attention(b, a, c, cfg, at):
+    q_a_scale = sqrt(c.hidden / cfg.q_lora_rank)
+    kv_a_scale = sqrt(c.hidden / cfg.kv_lora_rank)
+    q_a_norm = at("self_attn.q_a_layernorm.weight")
+    kv_a_norm = at("self_attn.kv_a_layernorm.weight")
+    read_weight(b, a.q_a_proj, at("self_attn.q_a_proj.weight"))
+    read_expr(b, a.q_a_norm.w, q_a_norm, lambda: src(q_a_norm).scale(q_a_scale))
+    read_weight(b, a.q_b_proj, at("self_attn.q_b_proj.weight"))
+    read_weight(b, a.kv_a_proj, at("self_attn.kv_a_proj_with_mqa.weight"))
+    read_expr(b, a.kv_a_norm.w, kv_a_norm, lambda: src(kv_a_norm).scale(kv_a_scale))
+    read_weight(b, a.k_pe_norm.w, at("self_attn.k_rope_only_layernorm.weight"))
+    read_weight(b, a.kv_b_proj, at("self_attn.kv_b_proj.weight"))
+    read_weight(b, a.gate, at("self_attn.g_proj.weight"))
+    read_weight(b, a.o_proj, at("self_attn.o_proj.weight"))
+    ix = a.indexer
+    if ix == None:
+        return
+    read_weight(b, ix.q_proj, at("self_attn.indexer.wq_b.weight"))
+    read_weight(b, ix.k_proj, at("self_attn.indexer.wk.weight"))
+    read_weight(b, ix.weights_proj, at("self_attn.indexer.weights_proj.weight"))
+    read_weight(b, ix.k_norm.w, at("self_attn.indexer.k_norm.weight"))
+    read_weight(b, ix.k_norm.bias, at("self_attn.indexer.k_norm.bias"))
+
+def read_bank(b, w, leaf, proj):
+    """The routed bank `w` from each expert's `proj`, stacked."""
+    names = [leaf(e, proj) for e in range(w.shape[0])]
+
+    def stacked():
+        held = stored(names[0])
+        return concat(0, [src(n).transmute([1] + w.shape[1:], held) for n in names])
+
+    read_expr(b, w, names, stacked)
+
+def read_hf(b, s, c):
+    read_weight(b, s.embed, "model.embed_tokens.weight")
+    read_weight(b, s.final_norm.w, "model.norm.weight")
+    read_weight(b, s.head, "lm_head.weight")
+    for l, layer in enumerate(s.layers):
+        at = lambda tail: "model.layers.{}.{}".format(l, tail)
+        cfg = c.full if l in c.full_layers else c.sliding
+        read_weight(b, layer.attn_norm.w, at("input_layernorm.weight"))
+        read_weight(b, layer.mlp_norm.w, at("post_attention_layernorm.weight"))
+        read_attention(b, layer.attn, c, cfg, at)
+        f = layer.mlp
+        if not hasattr(f, "router"):
+            read_weight(b, f.gate, at("mlp.gate_proj.weight"))
+            read_weight(b, f.up, at("mlp.up_proj.weight"))
+            read_weight(b, f.down, at("mlp.down_proj.weight"))
+            continue
+        read_weight(b, f.router, at("mlp.gate.weight"))
+        read_weight(b, f.bias, at("mlp.gate.e_score_correction_bias"))
+        leaf = lambda e, proj: at("mlp.experts.{}.{}.weight".format(e, proj))
+        for w, proj in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
+            read_bank(b, w, leaf, proj)
+        read_weight(b, f.shared.gate, at("mlp.shared_experts.gate_proj.weight"))
+        read_weight(b, f.shared.up, at("mlp.shared_experts.up_proj.weight"))
+        read_weight(b, f.shared.down, at("mlp.shared_experts.down_proj.weight"))
+
+def dots3_note(c):
+    """The Dots3 NOTE text model of dimensions `c`."""
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(l, c) for l in range(c.layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        y = s.embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    def checkpoints(b, s):
+        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+        return [
+            checkpoint(
+                "hf",
+                # Its latent attention's rope-only key norm is its own.
+                recognizes = lambda ckpt: has("model.layers.0.self_attn.k_rope_only_layernorm.weight"),
+                extra = lambda b, s: read_hf(b, s, c),
+            ),
+        ]
+
+    # Imported to `target`, as the older package lays the family out: the
+    # router at the compute dtype.
+    def precisions(target):
+        return {"router": compute(target)}
+
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+        driver = "invoke",
+        driver_args = {"format": "dots"},
+    )

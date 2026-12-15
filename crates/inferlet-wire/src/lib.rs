@@ -7,6 +7,7 @@
 //!   [`ChatRequest`] and the [`ChatProtocol`] it came in on; a request that
 //!   does not read is an [`ApiError`] in that API's shape.
 //! - [`images`]: OpenAI's `/v1/images/generations`, read and answered.
+//! - [`embeddings`]: OpenAI's `/v1/embeddings`, read and answered.
 //! - [`ChatStream`] and the `sse_*` functions: a streamed reply's
 //!   [`Frame`]s, fed what the generation produced. [`emit_json`]: an
 //!   unstreamed reply's body. [`emit_error`]: what a driver fails with.
@@ -20,6 +21,7 @@
 
 mod anthropic;
 mod chat;
+pub mod embeddings;
 pub mod envelope;
 pub mod error;
 pub mod frame;
@@ -40,6 +42,6 @@ pub use error::{ApiError, emit_error, is_emitted};
 pub use frame::Frame;
 pub use reply::{Finish, Finished, Host, Logprob, Token, call_id};
 pub use request::{
-    ChatRequest, Effort, LogprobsMode, MAX_TOP_LOGPROBS, Message, Options, ResponseFormat, Role,
-    Sampling, StructuralTag, Structure, Thinking, ToolCall, ToolChoice,
+    ChatRequest, Effort, LogprobsMode, MAX_TOP_LOGPROBS, Message, Options, Part, ResponseFormat,
+    Role, Sampling, StructuralTag, Structure, Thinking, ToolCall, ToolChoice,
 };

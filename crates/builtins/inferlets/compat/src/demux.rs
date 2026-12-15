@@ -95,6 +95,11 @@ impl Demux {
         }
     }
 
+    /// Whether the next token is inside a thinking block.
+    pub fn in_reasoning(&self) -> bool {
+        self.in_reasoning
+    }
+
     pub fn verbatim(&mut self) {
         self.verbatim = true;
     }

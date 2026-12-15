@@ -74,8 +74,14 @@ export interface EventDone {
  */
 export type ReasoningEffort = "xhigh" | "medium" | "low";
 
+/**
+* Classifies generated tokens.
+*/
 export class Decoder {
   constructor()
+  /**
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+  */
   feed(tokens: Uint32Array): Event;
   reset(): void;
 }

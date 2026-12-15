@@ -410,6 +410,13 @@ const fn build_char_to_byte() -> [Option<u8>; 324] {
 }
 
 static CHAR_TO_BYTE: [Option<u8>; 324] = build_char_to_byte();
+static BYTE_TO_UNICODE: [char; 256] = build_byte_to_unicode();
+
+/// The symbol a byte-level vocabulary spells `byte` as (GPT-2's
+/// `bytes_to_unicode`).
+pub(crate) fn byte_level_symbol(byte: u8) -> char {
+    BYTE_TO_UNICODE[byte as usize]
+}
 
 fn byte_level_token_to_bytes(token: &str) -> Vec<u8> {
     let mut decoded = Vec::with_capacity(token.len());

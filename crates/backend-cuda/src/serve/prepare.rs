@@ -2104,7 +2104,7 @@ impl Shell {
                 r.saturating_add(row.rows)
             })
             .sum();
-        let rs_scan_until = self.device.ctx().tuning().ssm_gdn_scan_until();
+        let rs_scan_until = super::gdn_scan_until(self.device.ctx().tuning());
         let rs_body = match self.arm_rs {
             armed if arming && armed.buffers() => armed,
             _ if rs_extends
@@ -2750,11 +2750,7 @@ impl Shell {
         // serial scan; wider replays lay the widest bucket's run.
         let rs_rows_ext = match rs_body {
             record::RsBody::Folds => 0,
-            record::RsBody::ReplaysShort => self
-                .device
-                .ctx()
-                .tuning()
-                .ssm_gdn_scan_until()
+            record::RsBody::ReplaysShort => super::gdn_scan_until(self.device.ctx().tuning())
                 .min(crate::store::rs::Buffers::rows_ext(self.budget.max_tokens)),
             record::RsBody::Buffers | record::RsBody::Splits | record::RsBody::Replays => {
                 crate::store::rs::Buffers::rows_ext(self.budget.max_tokens)
@@ -3120,7 +3116,7 @@ mod tests {
                 assert!(is_stated_eager_group([a, b], &grouped), "c{a}+c{b}");
             }
         }
-        let text = compiled("qwen35-d0.8b-bf16-kv-bf16");
+        let text = compiled("qwen35_d0p8b-bf16-kv-bf16");
         assert!(text.is_empty(), "a text model joins no classes: {text:?}");
         assert!(!is_stated_eager_group([0, 1], &text));
     }

@@ -26,6 +26,8 @@ export function draftDepth(): number;
 export function switches(): Array<SwitchDecl>;
 /**
  * The lane of these `(name, value)` switches; unset ones take defaults.
+ *
+ * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
  */
 export function lane(switches: Array<[string, string]>): LaneDecl;
 export function latent(): LatentSpace | undefined;

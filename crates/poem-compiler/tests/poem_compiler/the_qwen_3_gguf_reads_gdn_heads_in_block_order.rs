@@ -1,9 +1,27 @@
 //! A GGUF's GDN layers read into the order the scan pairs heads by: beta
 //! and alpha each from its own tensor, joined into `in_ba` beta first, and a
-//! qwen35 GGUF's tiled v-heads are gathered back into block order.
+//! qwen35 GGUF's tiled v-heads are gathered back into block order. No GGUF
+//! spelling of a tower or an MTP head is settled: serving one is refused.
 
-use crate::sparse_gguf::{Kv, Scratch, reads};
+use crate::equivalence::program;
+use crate::sparse_gguf::{Kv, Scratch, sparse_by};
 use poem::Dtype;
+
+/// What the program `entry` reads at bf16 of a GGUF stating `kvs`, `seed`
+/// among the names it holds.
+fn reads(dir: &Scratch, entry: &str, kvs: &[(&str, Kv)], seed: &[String]) -> Vec<String> {
+    let program = program(entry);
+    let knobs = poem::star::Knobs {
+        compute: Some(Dtype::Bf16),
+        parts: Some(Default::default()),
+        ..poem::star::Knobs::default()
+    };
+    let tag = entry.trim_end_matches(".poem");
+    sparse_by(&dir.0, tag, kvs, seed, |src| {
+        program.import(src, poem::Platform::Metal, &knobs)
+    })
+    .1
+}
 
 fn arch(name: &str) -> (&'static str, Kv) {
     ("general.architecture", Kv::Str(name.into()))
@@ -16,18 +34,18 @@ fn read_of<'a>(log: &'a [String], weight: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no read of `{weight}`"))
 }
 
-// qwen35-tiny: 8 v-heads over 4 k-heads, two each. Block position `p` draws
+// qwen35_tiny: 8 v-heads over 4 k-heads, two each. Block position `p` draws
 // tiled head `(p % 2) * 4 + p / 2`.
 const BLOCK_ORDER: &str = "indices: [0, 4, 1, 5, 2, 6, 3, 7]";
 
 #[test]
 fn in_ba_concatenates_beta_first() {
     let scratch = Scratch::new("qwen3-in-ba");
-    let log = reads(&scratch.0, "qwen35-tiny", Dtype::Bf16, &[arch("qwen35")]);
+    let log = reads(&scratch, "qwen35_tiny.poem", &[arch("qwen35")], &[]);
     assert!(read_of(&log, "layers.0.gdn.in_b").contains("blk.0.ssm_beta.weight"));
     assert!(read_of(&log, "layers.0.gdn.in_a").contains("blk.0.ssm_alpha.weight"));
     let trace = poem_compiler::catalog::trace_of(
-        "qwen35-tiny",
+        "qwen35_tiny",
         Dtype::Bf16,
         Dtype::Bf16,
         poem::Platform::Metal,
@@ -47,7 +65,7 @@ fn in_ba_concatenates_beta_first() {
 #[test]
 fn a_qwen35_gguf_gathers_its_tiled_heads_into_block_order() {
     let scratch = Scratch::new("qwen3-tiled");
-    let tiled = reads(&scratch.0, "qwen35-tiny", Dtype::Bf16, &[arch("qwen35")]);
+    let tiled = reads(&scratch, "qwen35_tiny.poem", &[arch("qwen35")], &[]);
     let read = read_of(&tiled, "layers.0.gdn.dt_bias");
     assert!(
         read.contains(BLOCK_ORDER),
@@ -63,13 +81,13 @@ fn a_qwen35_gguf_gathers_its_tiled_heads_into_block_order() {
 fn a_v_grouped_gguf_keeps_its_folded_out_proj() {
     let scratch = Scratch::new("qwen3-v-grouped");
     let grouped = reads(
-        &scratch.0,
-        "qwen35-tiny",
-        Dtype::Bf16,
+        &scratch,
+        "qwen35_tiny.poem",
         &[
             arch("qwen35"),
             ("prism.hadamard.gdn_v_grouped", Kv::Bool(true)),
         ],
+        &[],
     );
     assert!(read_of(&grouped, "layers.0.gdn.dt_bias").contains(BLOCK_ORDER));
     assert!(
@@ -81,7 +99,74 @@ fn a_v_grouped_gguf_keeps_its_folded_out_proj() {
 #[test]
 fn a_block_stored_gguf_is_read_as_stored() {
     let scratch = Scratch::new("qwen3-block");
-    let plain = reads(&scratch.0, "qwen35-tiny", Dtype::Bf16, &[arch("qwen3next")]);
+    let plain = reads(&scratch, "qwen35_tiny.poem", &[arch("qwen3next")], &[]);
     assert!(!read_of(&plain, "layers.0.gdn.dt_bias").contains("Gather"));
     assert!(!read_of(&plain, "layers.0.gdn.out_proj").contains("Gather"));
+}
+
+#[test]
+fn a_gguf_s_fused_projections_are_taken_apart() {
+    let seed: Vec<String> = (0..3)
+        .flat_map(|l| {
+            ["ssm_in.weight", "ssm_beta_alpha.weight", "ssm_a"].map(|t| format!("blk.{l}.{t}"))
+        })
+        .collect();
+    for name in ["qwen35", "qwen3next"] {
+        let scratch = Scratch::new(&format!("qwen3-fused-{name}"));
+        let log = reads(&scratch, "qwen35_tiny.poem", &[arch(name)], &seed);
+        for (weight, from) in [
+            ("in_qkv", "ssm_in.weight"),
+            ("in_z", "ssm_in.weight"),
+            ("in_b", "ssm_beta_alpha.weight"),
+            ("in_a", "ssm_beta_alpha.weight"),
+        ] {
+            let read = read_of(&log, &format!("layers.0.gdn.{weight}"));
+            assert!(read.contains(&format!("blk.0.{from}")), "{name}: {read}");
+        }
+    }
+}
+
+#[test]
+fn a_routed_gguf_is_read_whole() {
+    for (name, entry) in [
+        ("qwen35moe", "qwen35_122b_a10b_mini.poem"),
+        ("qwen3next", "qwen3_next_80b_a3b_mini.poem"),
+    ] {
+        let scratch = Scratch::new(&format!("qwen3-routed-{name}"));
+        let log = reads(&scratch, entry, &[arch(name)], &[]);
+        assert!(
+            log.iter().any(|r| r.contains("blk.0.ffn_up_exps.weight")),
+            "{entry} reads its banked experts"
+        );
+    }
+}
+
+#[test]
+fn a_tower_or_mtp_head_asked_of_a_gguf_is_refused() {
+    let scratch = Scratch::new("gguf-parts");
+    let program = program("qwen35_d0p8b.poem");
+    let knobs = poem::star::Knobs {
+        compute: Some(Dtype::Bf16),
+        parts: Some(Default::default()),
+        ..poem::star::Knobs::default()
+    };
+    let (path, _) = sparse_by(&scratch.0, "d0p8b", &[arch("qwen35")], &[], |src| {
+        program.import(src, poem::Platform::Metal, &knobs)
+    });
+    let src = ztensor_compat::index(&path).unwrap();
+    let live = program.live_parts(&src).unwrap();
+    assert!(
+        !live.contains("vision") && !live.contains("mtp"),
+        "{live:?}"
+    );
+    for part in ["vision", "mtp"] {
+        let asked = [part.to_string()];
+        let why = program
+            .serving_parts(&src, Some(&asked), None)
+            .expect_err("a part a GGUF holds none of is refused");
+        assert!(
+            format!("{why}").contains("holds none of its weights"),
+            "{part}: {why}"
+        );
+    }
 }

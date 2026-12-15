@@ -277,8 +277,10 @@ pub(crate) fn prompt_tokens(props: &Props) -> Option<Vec<u32>> {
     }
     let raw = props.get(props::RAW_PROMPT)?.as_str()?;
     let model = crate::model::model();
+    // A model stating no template (a program's) prefixes what its driver
+    // does, not the host: no tokens are told.
     Some(props::raw_prompt_tokens(
-        model.instruct().prefix(),
+        model.instruct()?.prefix(),
         model.tokenize(raw),
     ))
 }

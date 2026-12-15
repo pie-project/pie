@@ -51,12 +51,17 @@ pub(crate) struct StateAction {
     pub(crate) rule_refs: Vec<(u16, u16)>,
 }
 
-#[derive(Clone)]
 pub(crate) struct AdaptiveTokenMask {
     pub(crate) accepted_mask: Vec<u32>,
-    pub(crate) uncertain_tokens: Vec<u32>,
+    /// Some token's place is not told by this rule's own states: a mask
+    /// walks the vocabulary for it.
+    pub(crate) undecided: bool,
 }
 
+/// A rule's masks, one for each state of its DFA.
+type RuleMasks = Vec<Arc<AdaptiveTokenMask>>;
+
+#[cfg(test)]
 enum TokenClass {
     Accepted,
     Rejected,
@@ -71,13 +76,18 @@ pub struct CompiledGrammar {
     pub(crate) state_action_offsets: Vec<u32>,
     pub(crate) has_self_ref_chains: bool,
     pub(crate) is_single_dfa: bool,
-    pub(crate) token_masks: HashMap<(u32, u32), AdaptiveTokenMask>,
+    pub(crate) token_masks: HashMap<(u32, u32), Arc<AdaptiveTokenMask>>,
     bitmask_cache: Mutex<LruCache<Vec<u64>, Vec<u32>>>,
 }
 
 impl CompiledGrammar {
     pub fn grammar(&self) -> &Grammar {
         &self.grammar
+    }
+
+    /// The tokens a matcher's mask covers: its tokenizer's vocabulary.
+    pub fn vocab_size(&self) -> usize {
+        self.tokenizer.vocab_size()
     }
 
     #[inline(always)]
@@ -341,6 +351,9 @@ fn find_runtime_rules(grammar: &Grammar, rule_dfas: &[Automaton<DfaTable>]) -> V
     runtime_rules
 }
 
+/// What `token_bytes` is from `start_state`, read on its own: what
+/// [`classify_tokens`] says of it among its neighbours.
+#[cfg(test)]
 fn classify_token(
     dfa: &Automaton<DfaTable>,
     start_state: StateId,
@@ -381,6 +394,77 @@ fn classify_token(
     TokenClass::Accepted
 }
 
+/// How many leading bytes each of the sorted tokens shares with the one
+/// before it (none for the first).
+fn shared_prefixes(tokenizer_info: &Tokenizer) -> Vec<u32> {
+    let mut before: &[u8] = &[];
+    tokenizer_info
+        .sorted_token_ids()
+        .iter()
+        .map(|&token| {
+            let bytes = sorted_bytes(tokenizer_info, token);
+            let shared = before.iter().zip(bytes).take_while(|(a, b)| a == b).count();
+            before = bytes;
+            shared as u32
+        })
+        .collect()
+}
+
+fn sorted_bytes(tokenizer_info: &Tokenizer, token: u32) -> &[u8] {
+    tokenizer_info
+        .decoded_token_bytes(token)
+        .expect("sorted token IDs have decoded bytes")
+}
+
+/// Sorts the vocabulary by what each token is from `start_state`: wholly
+/// inside the rule (a bit of the mask), maybe past the rule's end or a rule
+/// it refers to (whether there is any), or neither.
+///
+/// The tokens are walked in sorted order, so a token starts where it leaves
+/// the one before it, and the byte no edge takes settles every token that
+/// shares the prefix up to it.
+fn classify_tokens(
+    dfa: &Automaton<DfaTable>,
+    start_state: StateId,
+    tokenizer_info: &Tokenizer,
+    shared: &[u32],
+    state_actions: &[StateAction],
+) -> AdaptiveTokenMask {
+    let ends = |state: StateId| dfa.ends.get(state.0 as usize).copied().unwrap_or(false);
+    let sorted = tokenizer_info.sorted_token_ids();
+    let mut accepted = vec![0u32; tokenizer_info.vocab_size().div_ceil(32)];
+    let mut undecided = false;
+    // The state after each byte of the token being read, and whether the
+    // rule could have ended by then.
+    let mut path = vec![(start_state, ends(start_state))];
+
+    let mut i = 0;
+    'tokens: while i < sorted.len() {
+        let bytes = sorted_bytes(tokenizer_info, sorted[i]);
+        path.truncate(shared[i] as usize + 1);
+        for (at, &byte) in bytes.iter().enumerate().skip(path.len() - 1) {
+            let (state, ended) = path[at];
+            if let Some(next) = dfa.fsm.next_state(state, byte) {
+                path.push((next, ended || ends(next)));
+                continue;
+            }
+            let alike = shared[i + 1..]
+                .iter()
+                .take_while(|&&shared| shared as usize > at)
+                .count();
+            undecided |= ended || state_actions[state.0 as usize].flags.has_rule_ref();
+            i += 1 + alike;
+            continue 'tokens;
+        }
+        bitmask::set_bit(&mut accepted, sorted[i] as usize);
+        i += 1;
+    }
+    AdaptiveTokenMask {
+        accepted_mask: accepted,
+        undecided,
+    }
+}
+
 fn hash_dfa(dfa: &Automaton<DfaTable>) -> u64 {
     let mut hasher = FxHasher::default();
     dfa.start.0.hash(&mut hasher);
@@ -418,12 +502,13 @@ fn precompute_token_masks(
     state_action_offsets: &[u32],
     runtime_rules: &[bool],
     deadline: Option<Instant>,
-) -> Result<HashMap<(u32, u32), AdaptiveTokenMask>> {
+) -> Result<HashMap<(u32, u32), Arc<AdaptiveTokenMask>>> {
     let mut masks = HashMap::new();
     let vocab_size = tokenizer_info.vocab_size();
     let bitmask_words = vocab_size.div_ceil(32);
+    let shared = shared_prefixes(tokenizer_info);
 
-    let mut dfa_cache: HashMap<u64, Vec<(usize, Vec<AdaptiveTokenMask>)>> = HashMap::new();
+    let mut dfa_cache: HashMap<u64, Vec<(usize, RuleMasks)>> = HashMap::new();
 
     for (rule_idx, dfa) in rule_dfas.iter().enumerate() {
         check_deadline(deadline)?;
@@ -450,10 +535,10 @@ fn precompute_token_masks(
 
             let edges = dfa.fsm.edges(dfa_state);
             if edges.is_empty() && !dfa.ends.get(state_idx).copied().unwrap_or(false) {
-                rule_masks.push(AdaptiveTokenMask {
+                rule_masks.push(Arc::new(AdaptiveTokenMask {
                     accepted_mask: vec![0u32; bitmask_words],
-                    uncertain_tokens: Vec::new(),
-                });
+                    undecided: false,
+                }));
                 continue;
             }
 
@@ -462,50 +547,20 @@ fn precompute_token_masks(
             let state_has_rule_ref = flags.has_rule_ref();
             let only_rule_ref = !flags.has_char_edges() && state_has_rule_ref;
 
-            let mut accepted = vec![0u32; bitmask_words];
-            let mut uncertain = Vec::new();
-
-            let sorted = tokenizer_info.sorted_token_ids();
-            let trie_end = tokenizer_info.trie_subtree_end();
-            let mut i = 0;
-
-            while i < sorted.len() {
-                let token_id = sorted[i];
-                let bytes = tokenizer_info
-                    .decoded_token_bytes(token_id)
-                    .expect("sorted token IDs have decoded bytes");
-
-                if only_rule_ref {
-                    uncertain.push(token_id);
-                    i += 1;
-                    continue;
+            rule_masks.push(Arc::new(if only_rule_ref {
+                AdaptiveTokenMask {
+                    accepted_mask: vec![0u32; bitmask_words],
+                    undecided: !tokenizer_info.sorted_token_ids().is_empty(),
                 }
-
-                match classify_token(dfa, dfa_state, bytes, offset, state_actions) {
-                    TokenClass::Accepted => {
-                        bitmask::set_bit(&mut accepted, token_id as usize);
-                        i += 1;
-                    }
-                    TokenClass::Rejected => {
-                        if dfa.fsm.next_state(dfa_state, bytes[0]).is_none()
-                            && !flags.has_rule_ref()
-                        {
-                            i = trie_end[i];
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    TokenClass::Uncertain => {
-                        uncertain.push(token_id);
-                        i += 1;
-                    }
-                }
-            }
-
-            rule_masks.push(AdaptiveTokenMask {
-                accepted_mask: accepted,
-                uncertain_tokens: uncertain,
-            });
+            } else {
+                classify_tokens(
+                    dfa,
+                    dfa_state,
+                    tokenizer_info,
+                    &shared,
+                    &state_actions[offset..],
+                )
+            }));
         }
 
         for (state_idx, mask) in rule_masks.iter().enumerate() {
@@ -518,4 +573,77 @@ fn precompute_token_masks(
     }
 
     Ok(masks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every string of one to three of these, longest first, so no token is
+    /// next to its prefixes but by the sort.
+    fn vocabulary() -> Arc<Tokenizer> {
+        let letters = ["{", "}", "\"", ":", ",", " ", "\n", "a", "b", "1", "-", "é"];
+        let one: Vec<String> = letters.iter().map(ToString::to_string).collect();
+        let longer = |of: &[String]| -> Vec<String> {
+            of.iter()
+                .flat_map(|head| letters.iter().map(move |tail| format!("{head}{tail}")))
+                .collect()
+        };
+        let two = longer(&one);
+        let vocab: Vec<String> = [longer(&two), two, one].concat();
+        Arc::new(Tokenizer::from_vocab(&vocab))
+    }
+
+    #[test]
+    fn the_vocabulary_walked_whole_is_sorted_as_its_tokens_read_one_by_one() {
+        let json = r#"root ::= value
+value ::= "{" ws (pair (ws "," ws pair)* ws)? "}" | string | "-"? [0-9]+
+pair ::= string ws ":" ws value
+string ::= "\"" [^"\n]* "\""
+ws ::= [ \n]{0,3}"#;
+        let tokenizer = vocabulary();
+        let (mut states, mut undecided) = (0, 0);
+        for ebnf in [
+            json,
+            r#"root ::= "a"* "b""#,
+            r#"root ::= "ab" | sub "1"
+sub ::= "a" | "aa" sub"#,
+            r#"root ::= ([^{] | "{" [^a])* "{a""#,
+        ] {
+            let grammar = Grammar::from_ebnf(ebnf, "root").unwrap();
+            let compiled = CompiledGrammar::new(&grammar, &tokenizer);
+            for (&(rule, state), mask) in &compiled.token_masks {
+                let dfa = &compiled.rule_dfas[rule as usize];
+                let offset = compiled.state_action_offsets[rule as usize] as usize;
+                let flags = compiled.state_actions[offset + state as usize].flags;
+                let mut want = vec![0u32; mask.accepted_mask.len()];
+                let mut some = false;
+                for &token in tokenizer.sorted_token_ids() {
+                    let bytes = tokenizer.decoded_token_bytes(token).unwrap();
+                    if flags.has_rule_ref() && !flags.has_char_edges() {
+                        some = true;
+                        continue;
+                    }
+                    let state = StateId(state);
+                    match classify_token(dfa, state, bytes, offset, &compiled.state_actions) {
+                        TokenClass::Accepted => bitmask::set_bit(&mut want, token as usize),
+                        TokenClass::Uncertain => some = true,
+                        TokenClass::Rejected => {}
+                    }
+                }
+                assert_eq!(
+                    mask.accepted_mask, want,
+                    "{ebnf}: rule {rule} state {state}"
+                );
+                assert_eq!(mask.undecided, some, "{ebnf}: rule {rule} state {state}");
+                states += 1;
+                undecided += usize::from(some);
+            }
+        }
+        // Both kinds of state were read.
+        assert!(
+            undecided > 10 && states - undecided > 2,
+            "{undecided} of {states}"
+        );
+    }
 }

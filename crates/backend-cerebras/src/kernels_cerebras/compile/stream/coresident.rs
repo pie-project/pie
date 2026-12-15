@@ -385,8 +385,7 @@ mod tests {
             }
         }
         let tmp = Gone(dir.clone());
-        let mini = poem_compiler::catalog::repository()
-            .parse("flux2-mini-bf16-kv-bf16")
+        let mini = poem_compiler::catalog::parse("flux2-mini-bf16-kv-bf16")
             .expect("flux2-mini parses")
             .trace(poem_ir::Platform::Cerebras);
         let o = crate::kernels_cerebras::compile::stream::Options {
@@ -400,8 +399,7 @@ mod tests {
         let (w0, _) =
             crate::kernels_cerebras::compile::stream::compile_reading(&mini, &o, &dir.join("text"))
                 .unwrap();
-        let q = poem_compiler::catalog::repository()
-            .parse("qwen3-0.6b-bf16-kv-bf16-l1")
+        let q = poem_compiler::catalog::parse("qwen3-0.6b-bf16-kv-bf16-l1")
             .expect("qwen3 parses")
             .trace(poem_ir::Platform::Cerebras);
         crate::kernels_cerebras::compile::stream::compile_decode(

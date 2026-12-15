@@ -431,7 +431,10 @@ async fn main(input: Input) -> Result<Output> {
         m.resize(words as usize, fill);
         m
     };
-    let constraint = Matcher::new(&Grammar::from_json_schema(&input.schema)?);
+    let constraint = Matcher::new(
+        &Grammar::from_json_schema(&input.schema)?,
+        &chat::stop_tokens(),
+    );
 
     let mut committed = chat::system_user(
         "Generate only the requested JSON value, with no markdown or explanation.",

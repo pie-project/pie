@@ -157,14 +157,14 @@ pub struct Fixture {
 
 /// The model's fixture, cut to `layers` where stated.
 pub fn fixture(model: &str, layers: Option<u32>) -> Fixture {
-    let package = poem_compiler::catalog::package_of(model).expect("the model is listed");
-    fixture_in(package, model, layers, "")
+    fixture_in(None, model, layers, "")
 }
 
-/// [`fixture`] traced out of `package`, its checkpoint file named apart by
-/// `variant`.
+/// [`fixture`] traced out of `package` (else the model as the catalog
+/// holds it: a package's, or a program's by its entry stem), its checkpoint
+/// file named apart by `variant`.
 pub fn fixture_in(
-    package: &poem::star::Package,
+    package: Option<&poem::star::Package>,
     model: &str,
     layers: Option<u32>,
     variant: &str,
@@ -182,14 +182,19 @@ pub fn fixture_in(
 /// imported into one (`checkpoint::testkit::artifact::import`) for this
 /// platform.
 pub fn fixture_deployed(
-    package: &poem::star::Package,
+    package: Option<&poem::star::Package>,
     model: &str,
     deploy: &poem::star::Deploy,
     variant: &str,
 ) -> Fixture {
-    let trace = package
-        .trace(model, deploy, model, backend::PLATFORM)
-        .unwrap_or_else(|why| panic!("`{model}` traces: {why:#}"));
+    let trace = match package {
+        Some(package) => package
+            .trace(model, deploy, model, backend::PLATFORM)
+            .map_err(|why| format!("{why:#}")),
+        None => poem_compiler::catalog::traced(model, deploy, model, backend::PLATFORM)
+            .map_err(|why| why.0),
+    }
+    .unwrap_or_else(|why| panic!("`{model}` traces: {why}"));
     // The written checkpoints are the same bits every time (written from the
     // trace alone), so every run shares one directory: a copy per process or per
     // test would be gigabytes each. `$PIE_VK_FIXTURES` (`$PIE_WGPU_FIXTURES`) names
@@ -571,7 +576,7 @@ fn a_dense_miniature_serves_two_lanes() {
 
 #[test]
 fn a_hybrid_miniature_serves_two_lanes() {
-    seats("qwen35-tiny", None);
+    seats("qwen35_tiny", None);
 }
 
 #[test]
@@ -588,7 +593,7 @@ fn a_windowed_miniature_serves_two_lanes() {
 fn every_fire_is_served_from_what_the_load_built() {
     use engine::fire::{FoldLen, Lineage, RsVerb};
     let tokens: Vec<u32> = (0..CONTEXT).map(|at| (at * 37 + 11) % 256).collect();
-    for model in ["qwen3-micro-text", "qwen35-tiny", "gemma4-e4b-mini-l1"] {
+    for model in ["qwen3-micro-text", "qwen35_tiny", "gemma4-e4b-mini-l1"] {
         let fixture = fixture(model, None);
         let Some(mut shell) = load(&fixture, CONTEXT) else {
             return;
@@ -1189,7 +1194,7 @@ fn a_scattered_dense_pool_serves_the_same_logits() {
 
 #[test]
 fn a_scattered_hybrid_pool_serves_the_same_logits() {
-    scattered("qwen35-tiny");
+    scattered("qwen35_tiny");
 }
 
 #[test]
@@ -1202,12 +1207,12 @@ fn a_scattered_windowed_pool_serves_the_same_logits() {
 /// record in one slot, its pieces scattered and evacuated as above.
 #[test]
 fn a_record_in_pieces_serves_the_same_logits() {
-    let whole = scattered("qwen35-tiny");
+    let whole = scattered("qwen35_tiny");
     let chunk = std::env::var(backend::CHUNK)
         .map_or(64 << 10, |bytes| bytes.parse().expect("the chunk is bytes"));
-    let pieces = scattered_at("qwen35-tiny", Some(chunk));
+    let pieces = scattered_at("qwen35_tiny", Some(chunk));
     same(
-        "qwen35-tiny: a record in pieces against one whole",
+        "qwen35_tiny: a record in pieces against one whole",
         &pieces,
         &whole,
     );
@@ -1363,12 +1368,7 @@ fn a_windowed_layer_answers_what_one_dense_fire_does() {
 /// its windows taken out, fed the same rows in the same fires (all inside
 /// its window).
 fn same_cut_check(model: &str, layers: Option<u32>, page: u32, budget: Option<u64>, steps: usize) {
-    let windowed = fixture_in(
-        poem_compiler::catalog::package_of(model).expect("the model is listed"),
-        model,
-        layers,
-        "",
-    );
+    let windowed = fixture_in(None, model, layers, "");
     let window = poem_exec::store::kv::declared_window(&windowed.trace).unwrap_or(0);
     let prompt = windowed_prompt();
     assert!(
@@ -1432,7 +1432,7 @@ fn narrowed(model: &str, layers: Option<u32>, rule: &str, variant: &str) -> Fixt
         .collect();
     let narrowed = poem::star::Package::new(package.name(), &refs)
         .unwrap_or_else(|why| panic!("the narrowed package loads: {why:#}"));
-    fixture_in(&narrowed, model, layers, variant)
+    fixture_in(Some(&narrowed), model, layers, variant)
 }
 
 /// Slot refs of one shape `id` the runtime would hand out: slot `k` of
@@ -1663,7 +1663,7 @@ fn a_tier_round_trip_is_bit_exact_for_every_parked_shape() {
     use backend_gpu::backend::Buffer as _;
     use engine::chunk::{SlotCopy, SlotShape};
     use engine::transfer::MemoryDomain;
-    let fixture = fixture("qwen35-tiny", None);
+    let fixture = fixture("qwen35_tiny", None);
     let Some(mut shell) = load_with(
         &fixture,
         PAGE,
@@ -1834,7 +1834,7 @@ const POISON_SEATS: usize = 8;
 /// seats and on seats another lane held.
 #[test]
 fn a_hybrid_miniature_over_a_poisoned_pool_answers_finite() {
-    const MODEL: &str = "qwen35-tiny";
+    const MODEL: &str = "qwen35_tiny";
     let fixture = fixture(MODEL, None);
     let Some(mut shell) = load_lanes(&fixture, PAGE, CONTEXT, POISON_SEATS as u32, 256) else {
         return;

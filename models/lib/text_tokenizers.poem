@@ -1,0 +1,170 @@
+# The tokenizers of the diffusion families' text encoders, and of Muse's and
+# HunyuanImage 3's language models, as their releases ship them (`tokenizer.json`): each the vocabulary it spells, the added
+# tokens a driver frames a prompt with pinned at their ids, and the
+# normalization its file must state. CLIP's pipelines ship `vocab.json` and
+# `merges.txt` in its place. The roles `bos` and `eos` are stated where the
+# release's own tokenizer wraps a text with them, and only there: Qwen's
+# wraps with neither.
+
+load("./tokenizers.poem", "QWEN2_SPLIT_REGEX")
+
+# Qwen 3's and Qwen3-VL's (Z-Image's, FLUX.3's, Qwen-Image's, Krea-2's and
+# P-Image's encoders): byte-level BPE, its 151643 merges' vocabulary then
+# 26 added tokens.
+QWEN3_TEXT_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151669,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = {
+        "<|endoftext|>": 151643,
+        "<|im_start|>": 151644,
+        "<|im_end|>": 151645,
+        "<|vision_start|>": 151652,
+        "<|vision_end|>": 151653,
+        "<|image_pad|>": 151655,
+    },
+    roles = {"pad": "<|endoftext|>"},
+)
+
+# Llama 3's split: Qwen 2's, but digits taken three at a time.
+LLAMA3_SPLIT_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+# Llama 3's (HunyuanVideo's LLaVA-Llama-3 8B encoder): byte-level BPE, its
+# 128000 merges' vocabulary, Llama 3's 256 reserved tokens, then LLaVA's
+# `<unk>`, `<image>` and `<pad>`. A word the vocabulary holds whole is its
+# token, merges or not (`ignore_merges`).
+LLAMA3_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 128259,
+    split = LLAMA3_SPLIT_REGEX,
+    prefer_whole_token = True,
+    specials = {
+        "<|begin_of_text|>": 128000,
+        "<|end_of_text|>": 128001,
+        "<|start_header_id|>": 128006,
+        "<|end_header_id|>": 128007,
+        "<|eot_id|>": 128009,
+        "<pad>": 128258,
+    },
+    roles = {"bos": "<|begin_of_text|>", "pad": "<pad>"},
+)
+
+# Gemma 4's (LTX-2.5's encoder): SentencePiece-style BPE, spaces as `▁`,
+# bytes it cannot spell as `<0xNN>` pieces, its 262144 pieces holding every
+# added token. A prompt is its text alone, in no turn.
+# UNCONFIRMED: read from google/gemma-4-12B-it's tokenizer.json. LTX-2.5's own
+# (Lightricks/LTX-2.5-Diffusers, tokenizer/tokenizer.json) is gated and was
+# not read. Whether `bos` is a role depends on that file's post_processor:
+# Gemma 4 12B-it's, whose chat template LTX-2.5 ships, adds none, where the
+# base Gemma 4 12B's puts `<bos>` first.
+GEMMA4_TEXT_TOKENIZER = tokenizer.sentencepiece_bpe(
+    vocab = 262144,
+    prepend = "none",
+    unk_id = 3,
+    specials = {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3},
+    roles = {"pad": "<pad>"},
+)
+
+# T5's (FLUX.1's and SD 3.5's T5-v1.1-XXL encoder): a SentencePiece Unigram,
+# spaces as `▁` and one prepended to the text, its 32000 pieces then the 100
+# `<extra_id_N>` sentinels, which its embedding's 32128 rows pad past.
+T5_TOKENIZER = tokenizer.unigram(
+    vocab = 32100,
+    prepend_always = True,
+    unk_id = 2,
+    specials = {"<pad>": 0, "</s>": 1, "<unk>": 2},
+    roles = {"eos": "</s>", "pad": "<pad>"},
+)
+
+# UMT5's (Wan 2's UMT5-XXL encoder): T5's form over 256300 pieces (the last
+# 300 its sentinels), `<s>` at 2 and `<unk>` at 3; its embedding's 256384
+# rows pad past them.
+UMT5_TOKENIZER = tokenizer.unigram(
+    vocab = 256300,
+    prepend_always = True,
+    unk_id = 3,
+    specials = {"<pad>": 0, "</s>": 1, "<s>": 2, "<unk>": 3},
+    roles = {"eos": "</s>", "pad": "<pad>"},
+)
+
+# CLIP's split: its two markers, English contractions, runs of letters, one
+# digit, runs of anything else but spaces.
+CLIP_SPLIT_REGEX = r"<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+"
+
+def clip_tokenizer(pad):
+    """CLIP's, padded with `pad`: byte-level BPE over lowercased text, a
+    word's last piece spelled with `</w>`."""
+    return tokenizer.byte_bpe(
+        vocab = 49408,
+        split = CLIP_SPLIT_REGEX,
+        nfc = True,
+        collapse_whitespace = True,
+        lowercase = True,
+        end_of_word = "</w>",
+        specials = {"<|startoftext|>": 49406, "<|endoftext|>": 49407},
+        roles = {"bos": "<|startoftext|>", "eos": "<|endoftext|>", "pad": pad},
+    )
+
+# CLIP-L's, and OpenCLIP bigG's (SDXL's and SD 3.5's second encoder): the
+# same files, padded with `!`.
+CLIP_L_TOKENIZER = clip_tokenizer("<|endoftext|>")
+CLIP_G_TOKENIZER = clip_tokenizer("!")
+
+# Muse's split: letters apart by case, each with its contraction, digits
+# three at a time, a slash kept with the punctuation before it.
+MUSE_SPLIT_REGEX = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+def muse_tokenizer(vocab, roles):
+    """Muse's, of `vocab` ids: byte-level BPE over 200000 pieces, a word the
+    vocabulary holds whole its token, then the added tokens, of which a
+    release ships its own count."""
+    return tokenizer.byte_bpe(
+        vocab = vocab,
+        split = MUSE_SPLIT_REGEX,
+        prefer_whole_token = True,
+        specials = {
+            "<|begin_of_text|>": 200000,
+            "<|end_of_text|>": 200001,
+            "<|eom|>": 200007,
+            "<|eot|>": 200008,
+            "<|finetune_right_pad|>": 200018,
+            "<|start|>": 200022,
+            "<|message|>": 200023,
+        },
+        roles = roles,
+    )
+
+# Glimmer's puts `<|begin_of_text|>` first; Spark Open's file adds nothing.
+# UNCONFIRMED for Meta's own Spark Open releases, which are gated: Spark
+# Open's is read from AMD's Quark MXFP4 release, which this family serves.
+MUSE_GLIMMER_TOKENIZER = muse_tokenizer(202048, {"bos": "<|begin_of_text|>", "pad": "<|finetune_right_pad|>"})
+MUSE_SPARK_TOKENIZER = muse_tokenizer(201818, {"pad": "<|finetune_right_pad|>"})
+
+# HunyuanImage 3's: byte-level BPE over 127957 pieces, split as Qwen 2's, a
+# word the vocabulary holds whole its token, then 2126 added tokens (the
+# Instruct release's adds 25 more past them). It wraps a text with nothing.
+HUNYUAN_IMAGE_3_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 130083,
+    split = QWEN2_SPLIT_REGEX,
+    prefer_whole_token = True,
+    specials = {
+        "<|endoftext|>": 127957,
+        "<|startoftext|>": 127958,
+        "<boi>": 128000,
+        "<eoi>": 128001,
+        "<img>": 128006,
+        "<pad>": 128009,
+        "<cfg>": 128010,
+        "<timestep>": 128017,
+        "<recaption>": 128018,
+        "</recaption>": 128019,
+        "<think>": 128023,
+        "</think>": 128024,
+        "<answer>": 128025,
+        "</answer>": 128026,
+        "<img_size_1024>": 128037,
+        "<img_ratio_0>": 128044,
+        "<joint_img_sep>": 128077,
+        "<guidance>": 130082,
+    },
+    roles = {"pad": "<pad>"},
+)

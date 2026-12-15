@@ -47,18 +47,31 @@ pub fn build_without_engine(
     runtime_config(user, builtins, model)
 }
 
+/// Every driver this build embeds. The browser embeds none.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn drivers() -> Vec<runtime::bootstrap::BuiltinProgram> {
+    builtins::drivers().iter().map(program_of).collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn drivers() -> Vec<runtime::bootstrap::BuiltinProgram> {
+    Vec::new()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn program_of(builtin: &builtins::Builtin) -> runtime::bootstrap::BuiltinProgram {
+    runtime::bootstrap::BuiltinProgram {
+        name: builtin.name,
+        component: builtin.component,
+        source: builtin.source,
+    }
+}
+
 /// Every built-in inferlet, as `pie serve` registers them. The browser
 /// registers none, so a wasm32 build carries none.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn builtins() -> Vec<runtime::bootstrap::BuiltinProgram> {
-    builtins::all()
-        .iter()
-        .map(|b| runtime::bootstrap::BuiltinProgram {
-            name: b.name,
-            component: b.component,
-            source: b.source,
-        })
-        .collect()
+    builtins::all().iter().map(program_of).collect()
 }
 
 fn runtime_config(
@@ -74,6 +87,14 @@ fn runtime_config(
     // The browser runs no policy.
     #[cfg(target_arch = "wasm32")]
     let policy = None;
+
+    // The API routes run the served model's driver, where a program states it.
+    let served = runtime::catalog::served_program();
+    let builtin_programs = runtime::inferlet::driver::route(
+        builtin_programs,
+        &drivers(),
+        served.as_ref().and_then(|d| Some(&*d.program()?.program)),
+    )?;
 
     let cache_dir = user.effective_cache_dir();
     #[cfg(not(target_arch = "wasm32"))]

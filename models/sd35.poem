@@ -9,11 +9,13 @@ load("//lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "s
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head")
 load("//lib/norm.poem", "layernorm_no_scale")
+load("//lib/schedules.poem", "pinned_flow_sigmas")
 
 TEMPLATE = template("raw", stop = ["</s>"])
 TOKENIZER = tokenizer(
     markers = [["</s>", "<pad>", "<unk>"]],
     pinned = {"<pad>": 0, "</s>": 1, "<unk>": 2},
+    roles = {"eos": "</s>"},
 )
 
 SPECS = [
@@ -650,9 +652,11 @@ def model(c, deploy):
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "text_2", "text_3", "denoise", "vae.decode", "vae.encode"])
+        switch("reading", ["text", "text_2", "text_3", "denoise", "vae.decode", "vae.encode", "schedule"])
         switch("stream", ["context", "latents"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # Ahead of the towers, as FLUX.2's: the sigmas its fact pins, resampled to the steps asked.
+        pinned_flow_sigmas(reading("schedule"), 64, pinned(c), 1000)
         s.te1(reading("text"))
         s.te2(reading("text_2"))
         s.te3(reading("text_3"))
@@ -663,13 +667,17 @@ def model(c, deploy):
 
 # Domain metadata: 16-ch latent space and shifted rectified-flow schedule.
 
-def generative(m):
-    c = m.spec
+def pinned(c):
+    """The `c.steps` sigmas of the flow at shift `c.shift`."""
     n = max(c.steps, 1)
-    pinned = []
+    sigmas = []
     for i in range(n):
         sigma = 1.0 - float(i) / float(n)
-        pinned.append(f32(c.shift * sigma / (1.0 + (c.shift - 1.0) * sigma)))
+        sigmas.append(f32(c.shift * sigma / (1.0 + (c.shift - 1.0) * sigma)))
+    return sigmas
+
+def generative(m):
+    c = m.spec
     return generation(
         latent = latent_space(
             channels = c.latent_ch,
@@ -681,7 +689,7 @@ def generative(m):
             "flow",
             shift = f32(c.shift),
             train_steps = 1000,
-            pinned_sigmas = pinned,
+            pinned_sigmas = pinned(c),
         ),
     )
 

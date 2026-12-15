@@ -10,7 +10,6 @@ fn cut_every_case() {
     every_lane_of_a_pass_rides_its_last_fire();
     a_lane_only_in_the_last_piece_is_not_written_before_it();
     a_pass_with_media_is_cut_before_its_first_span();
-    a_pass_with_media_keys_the_rows_before_it();
     a_multi_image_pass_cuts_at_span_boundaries_and_preserves_mrope();
     admission_refuses_indivisible_spans_and_media_limits_by_name();
     the_rest_of_a_pass_is_cut_again_wider();
@@ -120,6 +119,7 @@ fn only_the_last_cut_runs_the_program() {
 
 fn a_pass_with_media_is_cut_before_its_first_span() {
     let mut req = prefill_lane(5, 100, 16);
+    assert_eq!(keyed_rows(&req), 100);
     req.media.push(::engine::fire::StepMedia {
         lane: 0,
         rows: vec![10],
@@ -127,14 +127,23 @@ fn a_pass_with_media_is_cut_before_its_first_span() {
         token_positions: (0..300).collect(),
         ..Default::default()
     });
+    assert_eq!(keyed_rows(&req), 60, "up to its first media row");
+    let wide_cuts = host_cuts(&req, true, 128, 16, &[], 0);
+    assert_eq!(wide_cuts, [(0, 59), (59, 100)]);
+    let wide_tail = rows_of_lanes(&req, &[Some(wide_cuts[1])], true, 16);
+    assert!(
+        !wide_tail.media.is_empty(),
+        "the last piece carries the image"
+    );
     let cuts = host_cuts(&req, true, 32, 16, &[], 0);
     assert_eq!(
         cuts,
         [(0, 27), (27, 59), (59, 91), (91, 100)],
         "cuts before the first span on a page boundary, keeps the span whole, and cuts trailing text"
     );
-    let first = rows_of_lanes(&req, &[Some((0, 27))], false, 16);
+    let first = rows_of_lanes(&req, &[Some(wide_cuts[0])], false, 16);
     assert!(first.media.is_empty(), "the text before it carries none");
+    assert_eq!(keyed_rows(&first), 59);
     let media_piece = rows_of_lanes(&req, &[Some((59, 91))], false, 16);
     assert_eq!(media_piece.media.len(), 1);
     assert_eq!(media_piece.media[0].routes[..2], [1, 2]);
@@ -155,6 +164,9 @@ fn a_pass_with_media_is_cut_before_its_first_span() {
         "trailing text carries lagged scalar M-RoPE positions"
     );
     assert_eq!(tail.lanes[0].positions[0], 3 * 91);
+
+    req.lanes[0].positions = (0..100).collect();
+    assert_eq!(keyed_rows(&req), 0, "rows rotated off their slots");
 }
 
 fn synthetic_media_span(
@@ -432,27 +444,6 @@ fn admission_refuses_indivisible_spans_and_media_limits_by_name() {
         err.contains("2048") && err.contains("1024") && err.contains("can never fit"),
         "{err}"
     );
-}
-
-fn a_pass_with_media_keys_the_rows_before_it() {
-    let mut req = prefill_lane(5, 100, 16);
-    assert_eq!(keyed_rows(&req), 100);
-    req.media.push(::engine::fire::StepMedia {
-        lane: 0,
-        rows: vec![10],
-        routes: (60..70).collect(),
-        ..Default::default()
-    });
-    assert_eq!(keyed_rows(&req), 60, "up to its first media row");
-    let cuts = host_cuts(&req, true, 128, 16, &[], 0);
-    assert_eq!(cuts, [(0, 59), (59, 100)]);
-    let first = rows_of_lanes(&req, &[Some(cuts[0])], false, 16);
-    assert!(first.media.is_empty(), "it logs its rows and seals");
-    assert_eq!(keyed_rows(&first), 59);
-    let tail = rows_of_lanes(&req, &[Some(cuts[1])], true, 16);
-    assert!(!tail.media.is_empty(), "it cuts the log");
-    req.lanes[0].positions = (0..100).collect();
-    assert_eq!(keyed_rows(&req), 0, "rows rotated off their slots");
 }
 
 /// The pieces a pass is cut into end together: its last fire holds

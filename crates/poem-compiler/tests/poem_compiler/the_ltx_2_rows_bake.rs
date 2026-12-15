@@ -317,9 +317,9 @@ fn the_generative_facts_state_the_readings_the_latent_and_the_schedule() {
             .map(|s| s.values.clone())
             .unwrap_or_default();
         let want = if is_flagship(deployment) {
-            vec!["text", "denoise", "vae.decode"]
+            vec!["text", "denoise", "vae.decode", "schedule"]
         } else {
-            vec!["denoise"]
+            vec!["denoise", "schedule"]
         };
         assert_eq!(
             names, want,

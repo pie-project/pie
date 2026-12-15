@@ -1,6 +1,6 @@
 import * as pie from "../../packages/javascript/server-web/dist/pie.mjs";
 
-export const DEFAULT_MODEL = "models/qwen--qwen3-5-0-8b.qwen35-d0-8b-u4g64-kv-bf16.wgpu.zt";
+export const DEFAULT_MODEL = "models/qwen--qwen3-5-0-8b.qwen35_d0p8b.wgpu.zt";
 export const SHORT = "The capital of France is";
 
 export function page() {

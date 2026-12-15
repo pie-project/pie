@@ -11,7 +11,7 @@ load("./checkpoints.poem", "read_expr", "read_tensor")
 load("./elemwise.poem", "residual_add", _snake = "snake")
 load("./mlp.poem", "gating", "glu")
 load("./nn.poem", "conv3d", "layernorm")
-load("./schedules.poem", "exponential_sigmas")
+load("./audio_schedules.poem", "exponential_sigmas")
 
 # Submodules: SnakeBeta activation, Oobleck residual unit, Oobleck stereo VAE
 # encoder & decoder (Voxel), Fourier timing conditioners, and DiT transformer

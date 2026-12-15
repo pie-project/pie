@@ -1,8 +1,9 @@
 # Qwen 3.8 Max's miniature, reading the release's first layers and experts.
 
-load("./lib/qwen35.poem", "qwen35", "QWEN38_TOKENIZER")
+load("./lib/qwen35.poem", "qwen35", "CHAT_INTERLEAVED", "QWEN38_TOKENIZER")
 
 MAX_MINI = struct(
+    chat = CHAT_INTERLEAVED,
     layers = 5,
     vocab = 248320,
     hidden = 8192,

@@ -4,9 +4,9 @@
 //! handle spells.
 
 use inferlet::media;
-use inferlet_wire::{ChatRequest, Message, Role, Thinking};
+use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
 
-use crate::template::{THINK_CLOSE, THINK_OPEN, Template};
+use crate::template::{THINK_CLOSE, THINK_OPEN, Template, ToolSyntax};
 
 pub struct Prompt {
     pub tokens: Vec<u32>,
@@ -14,27 +14,41 @@ pub struct Prompt {
     pub images: Vec<media::Image>,
     /// Where each message ends: the prefill's checkpoints.
     pub ends: Vec<u32>,
+    /// It ends inside a thinking block the cue opened.
+    pub thinking: bool,
 }
 
-/// Whether `req` asks for a thinking answer: its cue opens the block, and
-/// the demux starts inside it.
+/// Whether `req` asks for a thinking answer. Whether its prompt ends inside
+/// the block is [`Prompt::thinking`].
 pub fn thinks(req: &ChatRequest) -> bool {
     req.thinking != Thinking::Disabled
+}
+
+/// The reasoning effort the system turn states, `xhigh` where the request
+/// states none: none for a request the model answers without thinking.
+fn effort(req: &ChatRequest) -> Option<Effort> {
+    thinks(req).then(|| req.effort.unwrap_or(Effort::Xhigh))
 }
 
 pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
     let mut tokens = Vec::new();
     let mut images = Vec::new();
     let mut ends = Vec::new();
+    let mut thinking = false;
     if let Some(ids) = &req.prompt_tokens {
         tokens.extend_from_slice(ids);
         ends.push(tokens.len() as u32);
     } else if let Some(raw) = &req.raw_prompt {
         // ChatML has no prefix ahead of a raw prompt.
-        tokens.extend(t.encode(raw));
+        tokens.extend(t.raw(raw));
         ends.push(tokens.len() as u32);
     } else {
         let messages = &req.messages;
+        if t.variant.tools == ToolSyntax::HermesXml
+            && messages.iter().skip(1).any(|m| m.role == Role::System)
+        {
+            return Err("this model takes a system message only as the first".into());
+        }
         // The template opens on one system turn: the first system message
         // and the tools (described even under `tool_choice: none`, because
         // the conversation may replay calls to them).
@@ -46,7 +60,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
             .first()
             .filter(|_| lead > 0)
             .map(|m| m.content.clone());
-        tokens.extend(t.open(system.as_deref(), &req.tools));
+        tokens.extend(t.open(system.as_deref(), &req.tools, effort(req)));
         if !tokens.is_empty() {
             ends.push(tokens.len() as u32);
         }
@@ -82,7 +96,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
                         .map(|c| (c.name.clone(), c.arguments.clone()))
                         .collect();
                     let current = last_query.is_some_and(|q| at > q);
-                    tokens.extend(t.assistant_calls(&assistant_body(m), &calls, current));
+                    tokens.extend(t.assistant_calls(&assistant_body(m, t), &calls, current));
                 }
                 Role::Tool => {
                     // The template writes consecutive results in one turn.
@@ -99,6 +113,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
             at += 1;
         }
         tokens.extend(t.cue(thinks(req)));
+        thinking = t.cue_opens(thinks(req));
     }
     // The prefill needs at least one token.
     if tokens.is_empty() {
@@ -108,6 +123,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
         tokens,
         images,
         ends,
+        thinking,
     })
 }
 
@@ -131,9 +147,10 @@ fn text_at(t: &Template, turn: &[u32], text: &str) -> usize {
 }
 
 /// An assistant turn's text with the reasoning it carried in front, inside
-/// the thinking block the template splits it back out of.
-fn assistant_body(m: &Message) -> String {
-    if m.reasoning.trim().is_empty() {
+/// the thinking block the template splits it back out of; the text alone
+/// where the template knows no block.
+fn assistant_body(m: &Message, t: &Template) -> String {
+    if t.think.is_none() || m.reasoning.trim().is_empty() {
         m.content.clone()
     } else {
         format!(
@@ -141,5 +158,35 @@ fn assistant_body(m: &Message) -> String {
             m.reasoning.trim(),
             m.content
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::template::{Specials, Variant};
+
+    #[test]
+    fn a_raw_prompt_ends_inside_no_thinking_block() {
+        let t = Template::new(
+            |text| text.bytes().map(u32::from).collect(),
+            Specials {
+                im_start: 1000,
+                im_end: 1001,
+                endoftext: 1002,
+                think: Some((1003, 1004)),
+            },
+            Variant::default(),
+        )
+        .unwrap();
+        let asked = || ChatRequest::new(vec![Message::text(Role::User, "hi")]);
+        let thinking = |req: &ChatRequest| build(req, &t).unwrap().thinking;
+        assert!(thinking(&asked()), "the cue opens the block");
+        let mut raw = asked();
+        raw.raw_prompt = Some("1 + 1 =".into());
+        assert!(!thinking(&raw), "no cue follows a raw prompt");
+        let mut tokens = asked();
+        tokens.prompt_tokens = Some(vec![1, 2]);
+        assert!(!thinking(&tokens), "nor a prompt of tokens");
     }
 }

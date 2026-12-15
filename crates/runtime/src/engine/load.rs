@@ -14,6 +14,9 @@ pub use poem_ir::{Platform, Trace};
 use crate::catalog::{Deployment, catalog};
 
 pub fn deployment(name: &str) -> Result<Deployment> {
+    if let Some(served) = crate::catalog::served_program().filter(|d| d.name == name) {
+        return Ok(served);
+    }
     catalog()
         .parse(name)
         .ok_or_else(|| anyhow!("{}", no_such_deployment(name)))
@@ -156,7 +159,7 @@ pub fn expected_layers(checkpoint: &Path, deployment_name: &str) -> Option<u32> 
 pub fn compose(base: &str, overrides: &Overrides, platform: Platform) -> Result<String> {
     let base = deployment(base)?;
     let deploy = composed(&base.name, base.deploy.clone(), overrides)?;
-    let composed = Deployment::of(base.package.clone(), &base.model, deploy);
+    let composed = base.with(deploy);
     composed
         .check(platform)
         .map_err(|why| anyhow!("`{}` does not serve on {platform:?}: {why}", composed.name))?;
@@ -221,13 +224,28 @@ pub fn carried(path: &Path) -> Result<Arc<poem::star::Package>> {
             "{path:?} names no model package; import the checkpoint again with this build"
         ));
     }
+    if let Some(stem) = stamp.package.strip_suffix(".poem") {
+        return Err(anyhow!(
+            "{path:?} was imported to a target of the model entry `{}`: serve it by that \
+             entry, as stored (`[model] spec = \"{stem}\"`)",
+            stamp.package
+        ));
+    }
     let package = crate::catalog::package(&stamp.package).ok_or_else(|| {
         anyhow!(
             "{path:?} was imported with the package `{}`, which this build's catalog does not \
-             hold{}",
+             hold{}{}",
             stamp.package,
             match crate::catalog::overlay_path() {
                 Some(models) => format!(" (it reads {models:?} over what it embeds)"),
+                None => String::new(),
+            },
+            match crate::catalog::entry_replacing(&stamp.deployment) {
+                Some(entry) => format!(
+                    ": `{}` is served by the model entry `{entry}` now; import the checkpoint \
+                     again with `--spec {entry} --weights <PRECISION>`",
+                    stamp.deployment
+                ),
                 None => String::new(),
             }
         )
@@ -293,7 +311,7 @@ fn packaged_inner(
 /// catalog or else through the artifact's package: what a config picks by.
 #[must_use]
 pub fn deploy_of(artifact: &Path, name: &str) -> Option<poem::star::Deploy> {
-    if let Some(deployment) = catalog().parse(name) {
+    if let Ok(deployment) = deployment(name) {
         return Some(deployment.deploy);
     }
     let package = carried(artifact).ok()?;
@@ -618,6 +636,17 @@ pub fn contract_for(
     // an artifact whose package the catalog lacks: refused here, naming the
     // models directory the catalog reads; one it holds is read by that
     // package alone, no other loaded
+    // The program served reads the checkpoint it was made over.
+    if let Some(served) = crate::catalog::served_program().filter(|d| d.name == trace.name) {
+        let source = checkpoint::file::snapshot::open(checkpoint)
+            .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
+        return served.contract(&source, trace.platform).map_err(|error| {
+            format!(
+                "the import contract for {:?} does not fit {checkpoint:?}: {error}",
+                trace.name
+            )
+        });
+    }
     if let Ok(Some(stamp)) = stamp_of(checkpoint) {
         let package = carried(checkpoint).map_err(|error| format!("{error:#}"))?;
         let source = checkpoint::file::snapshot::open(checkpoint)
@@ -688,7 +717,34 @@ fn request_inner(
     frames_in_flight: u8,
     lower: bool,
 ) -> Result<LoadRequest> {
-    let trace = if stamp_of(checkpoint)?.is_some() {
+    let trace = if let Some(served) = crate::catalog::served_program() {
+        // A program serves its checkpoint as stored, on one rank: of a
+        // config, its kv alone.
+        let deploy = composed(&served.name, served.deploy.clone(), overrides)?;
+        if deploy.tp != 1 || deploy.ep != 1 {
+            return Err(anyhow!(
+                "`{}` serves a checkpoint on one rank; {} tensor and {} expert ranks band \
+                 their shares out of an artifact",
+                served.name,
+                deploy.tp,
+                deploy.ep
+            ));
+        }
+        let served = served.with(deploy);
+        crate::catalog::serve(served.clone());
+        tracing::info!(
+            deployment = served.name,
+            entry = served.origin_name(),
+            ?checkpoint,
+            "serving its program"
+        );
+        if lower {
+            served.try_trace(platform)
+        } else {
+            served.recorded(platform)
+        }
+        .map_err(|why| anyhow!("`{}` does not serve on {platform:?}: {why}", served.name))?
+    } else if stamp_of(checkpoint)?.is_some() {
         let (mut name, _, mut trace) = packaged_inner(checkpoint, overrides, platform, lower)?;
         // A YaRN the checkpoint's config.json states and its package does
         // not turn on its own is served as the deployment's stretch, where
@@ -728,8 +784,7 @@ fn request_inner(
             self::trace(&name, platform)?
         } else {
             let dep = deployment(&name)?;
-            dep.package
-                .trace(&dep.model.id, &dep.deploy, &dep.name, platform)
+            dep.recorded(platform)
                 .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why}"))?
         }
     };

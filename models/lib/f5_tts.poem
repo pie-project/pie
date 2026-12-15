@@ -13,7 +13,7 @@ load("./checkpoints.poem", "read_tensor")
 load("./elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./nn.poem", "conv3d", "layernorm")
 load("./norm.poem", "layernorm_no_scale")
-load("./schedules.poem", "epss_sway_times")
+load("./audio_schedules.poem", "epss_sway_times")
 
 # F5-TTS's tokenizer, its `vocab.txt` read by character (`list_str_to_idx`):
 # each character of the text the line it is on, a space the first line, a

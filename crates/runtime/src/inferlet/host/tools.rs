@@ -19,7 +19,7 @@ impl std::fmt::Debug for Decoder {
 
 impl pie::inferlet::tools::Host for ProcessCtx {
     async fn answers(&mut self, results: Vec<(String, String)>) -> Result<Vec<u32>> {
-        Ok(crate::model::model().instruct().answers(&results))
+        Ok(crate::model::model().templated()?.answers(&results))
     }
 
     async fn assistant_calls(
@@ -33,7 +33,7 @@ impl pie::inferlet::tools::Host for ProcessCtx {
             .map(|call| (call.name, call.arguments_json))
             .collect();
         Ok(crate::model::model()
-            .instruct()
+            .templated()?
             .assistant_calls(&message, &calls, current))
     }
 
@@ -41,7 +41,7 @@ impl pie::inferlet::tools::Host for ProcessCtx {
         &mut self,
         tools: Vec<String>,
     ) -> Result<Option<Resource<crate::inferlet::host::grammar::Grammar>>> {
-        let Some(tg) = crate::model::model().instruct().tool_call_grammar(&tools) else {
+        let Some(tg) = crate::model::model().templated()?.tool_call_grammar(&tools) else {
             return Ok(None);
         };
         let compiled =
@@ -53,7 +53,7 @@ impl pie::inferlet::tools::Host for ProcessCtx {
 
 impl pie::inferlet::tools::HostDecoder for ProcessCtx {
     async fn new(&mut self) -> Result<Resource<Decoder>> {
-        let inner = crate::model::model().instruct().tool_decoder();
+        let inner = crate::model::model().templated()?.tool_decoder();
         let decoder = Decoder {
             inner,
             pending: VecDeque::new(),

@@ -1,0 +1,143 @@
+# TRANSITION ONLY: the GPT-2 family sits under `lib/` (the shared helpers' place) while `../gpt2.poem` still serves its specs; once the serving switch lands, that file goes and this one becomes `models/gpt2.poem`.
+#
+# The GPT-2 family as a program: `gpt2(c)` is the model a size's entry binds
+# (`MODEL = gpt2(SIZE)`), `c` its dimensions. Pre-LayerNorm causal multi-head
+# attention with learned absolute position embeddings (`wpe`), a tanh-GELU
+# MLP, a final LayerNorm, and the head tied to the token embedding (`wte`).
+# Its projections (the group `proj`) and its table (`table`) state no dtype:
+# the deployment's precisions hold them, or its `weights` knob as
+# `precisions(target)` lays them out. Its norms, biases and position table
+# compute in the deployment's compute dtype; its kv rows are kept at the
+# deployment's kv dtype. Read from Hugging Face safetensors, whose Conv1D
+# projections are stored `[in, out]`, under bare (`h.{l}.*`) or
+# `transformer.` names.
+
+load("./attn.poem", "attend")
+load("./checkpoints.poem", "read_expr", "read_tensor")
+load("./elemwise.poem", "residual_add")
+load("./mlp.poem", "gelu_tanh")
+load("./nn.poem", "layernorm")
+
+# GPT-2's byte-level BPE: 50256 merges' tokens, then `<|endoftext|>`.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 50257,
+    specials = {"<|endoftext|>": 50256},
+)
+
+def gpt2_attention(c):
+    sm_scale = f32(1.0 / f32(sqrt(c.head_dim)))
+    s = struct(
+        c_attn = linear(c.hidden, 3 * c.hidden, bias = True, group = "proj"),
+        c_proj = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        kv = state([tokens, 2, c.heads, c.head_dim]),
+    )
+
+    def forward(s, x, inputs):
+        q, k, v = ops.gather.split_qkv(s.c_attn(x), c.hidden, c.hidden)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, inputs, s.kv, c.heads, c.heads, c.head_dim, sm_scale, mask = True)
+        return s.c_proj(o)
+
+    return module(s, forward)
+
+def gpt2_mlp(c):
+    s = struct(
+        c_fc = linear(c.hidden, c.inter, bias = True, group = "proj"),
+        c_proj = linear(c.inter, c.hidden, bias = True, group = "proj"),
+    )
+
+    def forward(s, x):
+        return s.c_proj(gelu_tanh(s.c_fc(x)))
+
+    return module(s, forward)
+
+def decoder_layer(c):
+    s = struct(
+        ln_1 = layernorm(c.hidden, eps = c.eps),
+        attn = gpt2_attention(c),
+        ln_2 = layernorm(c.hidden, eps = c.eps),
+        mlp = gpt2_mlp(c),
+    )
+
+    def forward(s, y, inputs):
+        y = residual_add(s.attn(s.ln_1(y), inputs), y)
+        return residual_add(s.mlp(s.ln_2(y)), y)
+
+    return module(s, forward)
+
+def read_ln(b, ln, stem):
+    read_tensor(b, ln.w, stem + ".weight")
+    read_tensor(b, ln.bias, stem + ".bias")
+
+def read_conv1d(b, proj, stem):
+    """A Conv1D projection, stored `[in, out]`, read turned to `[out, in]`."""
+    name = stem + ".weight"
+    in_d, out_d = proj.w.shape[1], proj.w.shape[0]
+    read_expr(b, proj.w, name, lambda: src(name).permute([in_d, out_d], [1, 0], stored(name)))
+    read_tensor(b, proj.bias, stem + ".bias")
+
+def read_hf(b, s, pfx):
+    read_tensor(b, s.wte, pfx + "wte.weight")
+    read_tensor(b, s.wpe, pfx + "wpe.weight")
+    read_ln(b, s.ln_f, pfx + "ln_f")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "{}h.{}.{}".format(pfx, l, leaf)
+        read_ln(b, w.ln_1, n("ln_1"))
+        read_conv1d(b, w.attn.c_attn, n("attn.c_attn"))
+        read_conv1d(b, w.attn.c_proj, n("attn.c_proj"))
+        read_ln(b, w.ln_2, n("ln_2"))
+        read_conv1d(b, w.mlp.c_fc, n("mlp.c_fc"))
+        read_conv1d(b, w.mlp.c_proj, n("mlp.c_proj"))
+
+def checkpoints(b, s):
+    """Hugging Face's safetensors, bare or under `transformer.`."""
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("wte.weight") and has("wpe.weight") and has("h.0.attn.c_attn.weight"),
+            extra = lambda b, s: read_hf(b, s, ""),
+        ),
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: (
+                has("transformer.wte.weight") and has("transformer.wpe.weight") and
+                has("transformer.h.0.attn.c_attn.weight") and not has("wte.weight")
+            ),
+            extra = lambda b, s: read_hf(b, s, "transformer."),
+        ),
+    ]
+
+def gpt2(c, layers = None):
+    """The GPT-2 model of dimensions `c`, `layers` deep (`c.layers` if none)."""
+    layers = layers or c.layers
+    s = struct(
+        wte = embed(c.vocab, c.hidden, group = "table"),
+        wpe = weight([c.max_position, c.hidden]),
+        layers = [decoder_layer(c) for _ in range(layers)],
+        ln_f = layernorm(c.hidden, eps = c.eps),
+        tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = residual_add(ops.gather.embed(positions, s.wpe, c.max_position), s.wte(inputs.tokens()))
+        for layer in s.layers:
+            y = layer(y, inputs)
+        x = ops.gather.rows(s.ln_f(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.wte))
+
+    # Imported to `target`, as the older package lays GPT-2 out: its table
+    # stays at the compute dtype.
+    def precisions(target):
+        return {"table": compute(target)}
+
+    # A base model: no chat template, completions alone.
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+        driver = "turns",
+        driver_args = {"stop": "<|endoftext|>"},
+    )

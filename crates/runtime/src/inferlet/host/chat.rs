@@ -19,23 +19,23 @@ impl std::fmt::Debug for Decoder {
 
 impl pie::inferlet::chat::Host for ProcessCtx {
     async fn prefix(&mut self) -> Result<Vec<u32>> {
-        Ok(crate::model::model().instruct().prefix())
+        Ok(crate::model::model().templated()?.prefix())
     }
 
     async fn system(&mut self, message: String) -> Result<Vec<u32>> {
-        Ok(crate::model::model().instruct().system(&message))
+        Ok(crate::model::model().templated()?.system(&message))
     }
 
     async fn user(&mut self, message: String) -> Result<Vec<u32>> {
-        Ok(crate::model::model().instruct().user(&message))
+        Ok(crate::model::model().templated()?.user(&message))
     }
 
     async fn first_user(&mut self, message: String) -> Result<Vec<u32>> {
-        Ok(crate::model::model().instruct().first_user(&message))
+        Ok(crate::model::model().templated()?.first_user(&message))
     }
 
     async fn assistant(&mut self, message: String) -> Result<Vec<u32>> {
-        Ok(crate::model::model().instruct().assistant(&message))
+        Ok(crate::model::model().templated()?.assistant(&message))
     }
 
     async fn open(
@@ -51,30 +51,30 @@ impl pie::inferlet::chat::Host for ProcessCtx {
             E::Low => chat_template::Effort::Low,
         });
         Ok(crate::model::model()
-            .instruct()
+            .templated()?
             .open(system.as_deref(), &tools, effort))
     }
 
     async fn cue(&mut self) -> Result<Vec<u32>> {
-        Ok(crate::model::model().instruct().cue())
+        Ok(crate::model::model().templated()?.cue())
     }
 
     async fn cue_without_thinking(&mut self) -> Result<Vec<u32>> {
-        Ok(crate::model::model().instruct().cue_without_thinking())
+        Ok(crate::model::model().templated()?.cue_without_thinking())
     }
 
     async fn seal(&mut self) -> Result<Vec<u32>> {
-        Ok(crate::model::model().instruct().seal())
+        Ok(crate::model::model().templated()?.seal())
     }
 
     async fn stop_tokens(&mut self) -> Result<Vec<u32>> {
-        Ok(crate::model::model().instruct().seal())
+        Ok(crate::model::model().templated()?.seal())
     }
 }
 
 impl pie::inferlet::chat::HostDecoder for ProcessCtx {
     async fn new(&mut self) -> Result<Resource<Decoder>> {
-        let inner = crate::model::model().instruct().chat_decoder();
+        let inner = crate::model::model().templated()?.chat_decoder();
         let decoder = Decoder {
             inner,
             pending: VecDeque::new(),

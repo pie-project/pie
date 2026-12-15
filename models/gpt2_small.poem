@@ -1,0 +1,16 @@
+# GPT-2 (openai-community/gpt2), 124M.
+
+load("./lib/gpt2.poem", "gpt2")
+
+SIZE = struct(
+    layers = 12,
+    vocab = 50257,
+    hidden = 768,
+    heads = 12,
+    head_dim = 64,
+    inter = 3072,
+    max_position = 1024,
+    eps = 1e-5,
+)
+
+MODEL = gpt2(SIZE)

@@ -7,7 +7,7 @@
 load("//lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("//lib/nn.poem", "conv3d", "layernorm")
 load("//lib/norm.poem", "layernorm_no_scale")
-load("//lib/schedules.poem", "epss_sway_times")
+load("//lib/audio_schedules.poem", "epss_sway_times")
 
 TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])

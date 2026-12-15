@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use tokenizer::loader::gguf::Tables;
-use tokenizer::{Candidate, Kind, Prepend, Source, Specials, Tokenizer, TokenizerSpec};
+use tokenizer::{Candidate, Kind, Prepend, Source, Specials, Split, Tokenizer, TokenizerSpec};
 
 use crate::common::{MergeFormat, TEXTS, byte_level_json, gemma_json, mapped, unigram_json};
 
@@ -10,7 +10,7 @@ const SPLIT: &str = r"\p{N}{1,3}| ?\p{L}+|\s+";
 
 fn byte_bpe(split: Option<&str>) -> Kind {
     Kind::ByteBpe {
-        split: split.map(str::to_string),
+        split: split.map(Into::into),
         prefer_whole_token: false,
         nfc: false,
         collapse_whitespace: false,
@@ -59,6 +59,54 @@ fn a_tokenizer_json_reads_as_the_spec_states_it() {
     assert_eq!(tokenizer.encode("1234"), vec![257, u32::from(b'4')]);
     // `None` takes the file's own split.
     read(&spec(byte_bpe(None), 261, &[]), &byte_level()).unwrap();
+}
+
+/// A file splitting in two steps reads where the spec states both, in its
+/// order; a spec stating one of them, or both in the other order, is
+/// refused.
+#[test]
+fn a_split_in_steps_is_checked_step_by_step() {
+    const DIGITS: &str = r"\p{N}{1,3}";
+    const WORDS: &str = r" ?\p{L}+|\s+|\p{N}+";
+    let file = byte_level_json(
+        Value::Null,
+        &[DIGITS, WORDS],
+        false,
+        MergeFormat::Tuple,
+        false,
+    );
+    let steps = |steps: &[&str]| Kind::ByteBpe {
+        split: Some(Split::from(
+            steps.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )),
+        prefer_whole_token: false,
+        nfc: false,
+        collapse_whitespace: false,
+        lowercase: false,
+        end_of_word: None,
+    };
+    read(&spec(steps(&[DIGITS, WORDS]), 261, &[]), &file).unwrap();
+    let why = refusal(read(&spec(byte_bpe(Some(DIGITS)), 261, &[]), &file));
+    assert!(why.contains("1 steps and the tokenizer file in 2"), "{why}");
+    let why = refusal(read(&spec(steps(&[WORDS, DIGITS]), 261, &[]), &file));
+    assert!(why.contains("split step 0"), "{why}");
+    // One regex stated as a list of one is that regex.
+    assert_eq!(Split::from(vec![SPLIT.to_string()]), Split::from(SPLIT));
+}
+
+/// One regex serializes as the plain string it always did; steps as a list.
+#[test]
+fn a_split_serializes_as_a_string_or_a_list() {
+    assert_eq!(
+        serde_json::to_value(Split::from(SPLIT)).unwrap(),
+        json!(SPLIT)
+    );
+    let steps = Split::from(vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(serde_json::to_value(&steps).unwrap(), json!(["a", "b"]));
+    assert_eq!(
+        serde_json::from_value::<Split>(json!(["a", "b"])).unwrap(),
+        steps
+    );
 }
 
 #[test]
@@ -114,11 +162,14 @@ fn a_sentencepiece_bpe_reads_as_the_spec_states_it() {
         split_cjk: false,
     };
     read(
-        &spec(kind(Prepend::None), 263, &[("<special>", 262)]),
+        &spec(kind(Some(Prepend::None)), 263, &[("<special>", 262)]),
         &gemma_json(),
     )
     .unwrap();
-    let err = refusal(read(&spec(kind(Prepend::Always), 263, &[]), &gemma_json()));
+    let err = refusal(read(
+        &spec(kind(Some(Prepend::Always)), 263, &[]),
+        &gemma_json(),
+    ));
     assert!(err.contains("prepend"), "{err}");
 }
 
@@ -194,7 +245,7 @@ fn cjk_sentencepiece() -> Value {
 fn a_sentencepiece_bpe_splits_its_cjk_pieces_as_the_spec_states() {
     let kind = |split_cjk| Kind::SentencePieceBpe {
         replacement: "\u{2581}".into(),
-        prepend: Prepend::None,
+        prepend: Some(Prepend::None),
         unk_id: 0,
         split_cjk,
     };
@@ -234,11 +285,111 @@ fn a_spec_shifts_the_sources_ids_by_its_offset() {
 }
 
 #[test]
+fn a_shifted_tokenizer_still_matches_its_normalized_tokens_after_the_normalizer() {
+    let mut json = gemma_json();
+    json["added_tokens"].as_array_mut().unwrap().push(
+        json!({"id": 263, "content": "▁▁", "single_word": false, "lstrip": false,
+               "rstrip": false, "normalized": true, "special": false}),
+    );
+    let of = |offset, vocab, specials: &[(&str, u32)]| TokenizerSpec {
+        offset,
+        ..spec(
+            Kind::SentencePieceBpe {
+                replacement: "\u{2581}".into(),
+                prepend: Some(Prepend::None),
+                unk_id: 0,
+                split_cjk: false,
+            },
+            vocab,
+            specials,
+        )
+    };
+    let plain = read(&of(0, 264, &[]), &json).unwrap();
+    let shifted = read(&of(1, 265, &[("<filler>", 0)]), &json).unwrap();
+    // A typed space beside a literal marker is the token only once the
+    // normalizer has written the space as a marker.
+    for text in ["a  b", "a ▁b", "a▁▁b"] {
+        let ids = plain.encode(text);
+        assert!(ids.contains(&263), "{text:?}: {ids:?}");
+        let up: Vec<u32> = ids.iter().map(|id| id + 1).collect();
+        assert_eq!(shifted.encode(text), up, "{text:?}");
+    }
+}
+
+#[test]
+fn an_unstated_prepend_is_the_file_s() {
+    let marker = "\u{2581}";
+    // Llama's decoder, which drops the marker in front.
+    let prefixed = || {
+        let mut json = gemma_json();
+        json["decoder"]["decoders"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "Strip", "content": " ", "start": 1, "stop": 0}));
+        json
+    };
+    // `always` as a normalizer states it, and either as a Metaspace does.
+    let mut normalized = prefixed();
+    normalized["normalizer"] = json!({"type": "Sequence", "normalizers": [
+        {"type": "Prepend", "prepend": marker},
+        {"type": "Replace", "pattern": {"String": " "}, "content": marker},
+    ]});
+    normalized["pre_tokenizer"] = Value::Null;
+    let metaspace = |scheme: &str| {
+        let mut json = prefixed();
+        json["normalizer"] = Value::Null;
+        json["pre_tokenizer"] = json!({"type": "Metaspace", "replacement": marker,
+            "prepend_scheme": scheme, "split": false});
+        json
+    };
+    let kind = |prepend| Kind::SentencePieceBpe {
+        replacement: marker.into(),
+        prepend,
+        unk_id: 0,
+        split_cjk: false,
+    };
+    let files = [
+        (gemma_json(), Prepend::None),
+        (normalized, Prepend::Always),
+        (metaspace("always"), Prepend::Always),
+        (metaspace("first"), Prepend::First),
+    ];
+    // Text after a special token is where `always` and `first` part.
+    let after_special = "a b<special>a b";
+    let mut spelled = Vec::new();
+    for (json, states) in &files {
+        let pie = read(&spec(kind(None), 263, &[]), json).unwrap();
+        let baked = Tokenizer::from_canonical(&pie.to_canonical().unwrap()).unwrap();
+        let hf = tokenizers::Tokenizer::from_bytes(json.to_string()).unwrap();
+        for text in ["a b", "ab a", "b<special>", after_special] {
+            let ids = hf.encode(text, false).unwrap().get_ids().to_vec();
+            assert_eq!(pie.encode(text), ids, "{states:?}: {text:?}");
+            assert_eq!(baked.encode(text), ids, "baked, {states:?}: {text:?}");
+        }
+        spelled.push(pie.encode(after_special));
+        // Stated, it is held to the file's.
+        for prepend in [Prepend::None, Prepend::Always, Prepend::First] {
+            let stated = read(&spec(kind(Some(prepend)), 263, &[]), json);
+            if prepend == *states {
+                stated.unwrap();
+            } else {
+                let err = refusal(stated);
+                assert!(err.contains("the spec states prepend"), "{err}");
+            }
+        }
+    }
+    assert_eq!(spelled[1], spelled[2]);
+    assert_ne!(spelled[2], spelled[3], "`always` and `first` read alike");
+    assert_ne!(spelled[0], spelled[3]);
+}
+
+#[test]
 fn a_unigram_reads_as_the_spec_states_it() {
     let kind = |unk_id| Kind::Unigram {
         replacement: "\u{2581}".into(),
         prepend_always: true,
         unk_id,
+        byte_fallback: false,
     };
     read(&spec(kind(3), 12, &[("</s>", 1)]), &unigram_json()).unwrap();
     let err = refusal(read(&spec(kind(2), 12, &[]), &unigram_json()));
@@ -495,6 +646,31 @@ fn a_gguf_encodes_and_decodes_as_its_tokenizer_json_does() {
     assert_eq!(ids.len(), 4, "{ids:?}");
 }
 
+/// LiquidAI/LFM2-8B-A1B's `tokenizer.json` writes its decoder so.
+#[test]
+fn a_byte_level_decoder_alone_in_a_sequence_is_that_decoder() {
+    let vocabulary = Vocabulary::new();
+    let spec = vocabulary.spec();
+    let plain = vocabulary.json();
+    let alone = read(&spec, &plain).unwrap();
+    let mut wrapped = plain.clone();
+    wrapped["decoder"] = json!({"type": "Sequence", "decoders": [plain["decoder"]]});
+    let in_sequence = read(&spec, &wrapped).unwrap();
+    for text in TEXTS {
+        let ids = alone.encode(text);
+        assert_eq!(in_sequence.encode(text), ids, "{text:?}");
+        assert_eq!(
+            in_sequence.decode(&ids, Specials::Keep),
+            alone.decode(&ids, Specials::Keep),
+            "{text:?}"
+        );
+    }
+
+    wrapped["decoder"] =
+        json!({"type": "Sequence", "decoders": [plain["decoder"], {"type": "Fuse"}]});
+    assert!(read(&spec, &wrapped).is_err());
+}
+
 #[test]
 fn a_gguf_of_another_tokenizer_model_is_refused() {
     let vocabulary = Vocabulary::new();
@@ -652,7 +828,7 @@ const LIST: &str = "<cls>\n<pad>\n<eos>\n<unk>\nL\nA\nG\nV\nX\n<mask>\n";
 fn list_spec(split: Option<&str>) -> TokenizerSpec {
     spec(
         Kind::CharBpe {
-            split: split.map(str::to_string),
+            split: split.map(Into::into),
             unk_id: Some(3),
             space_as: None,
         },

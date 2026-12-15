@@ -1,0 +1,17 @@
+[package]
+name = "mimo"
+version = "0.1.0"
+edition = "2024"
+description = "The MiMo driver: MiMo-V2.6 chat, its <think> reasoning and one-line XML calls, over OpenAI, Anthropic and Gemini."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+inferlet = { path = "../../crates/inferlet" }
+inferlet-wire = { path = "../../crates/inferlet-wire" }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+
+[dev-dependencies]
+grammar = { path = "../../crates/grammar" }
+tokenizer = { path = "../../crates/tokenizer" }

@@ -13,6 +13,8 @@
   const params = new URLSearchParams(location.search);
   const model = params.get("model") ?? "models/tiny.wgpu.zt";
   const config = { budget_device: "1GiB", measure: params.get("measure") !== "false" };
+  // `spec`: the model entry serving an artifact a program's target was imported to.
+  if (params.get("spec")) config.spec = params.get("spec");
 
   try {
     // What `import "@pie-project/language-python"` does.

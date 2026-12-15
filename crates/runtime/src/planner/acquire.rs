@@ -23,6 +23,16 @@ enum Collect {
     Wait,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct SnapshotRequest(Arc<ResidencyPlanner>, ProcessId);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for SnapshotRequest {
+    fn drop(&mut self) {
+        self.0.unregister(self.1);
+    }
+}
+
 struct WaitRegistration<'a> {
     planner: &'a Arc<ResidencyPlanner>,
     key: EntryKey,
@@ -77,7 +87,7 @@ impl ResidencyPlanner {
                 let reserve =
                     self.lock_inner()
                         .seating_reserve(pid, self.rs_growth(), demand.rs, rs_total);
-                if !rs_free.covers(demand.rs.add(reserve)) {
+                if !self.port.rs_fits(rs_free, demand.rs.add(reserve)) {
                     return None;
                 }
             }
@@ -167,7 +177,9 @@ impl ResidencyPlanner {
                 return Err(error);
             }
         }
-        let acquired = self.acquire_inner(pid, quorum_id, demand, false).await;
+        let acquired = self
+            .acquire_inner(pid, Some(quorum_id), demand, false)
+            .await;
         if matches!(acquired, Ok(Acquired::Granted(_))) {
             self.note_peak(pid, demand);
         }
@@ -192,17 +204,64 @@ impl ResidencyPlanner {
             kv_pages: pages,
             rs: crate::store::rs::RsUnits::default(),
         };
-        self.acquire_inner(pid, quorum_id, demand, true).await
+        self.acquire_inner(pid, Some(quorum_id), demand, true).await
+    }
+
+    /// A saved load takes its grant after queued draws and can move only idle holders.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn acquire_snapshot(
+        self: &Arc<Self>,
+        pid: ProcessId,
+        demand: Demand,
+    ) -> Option<(AllocationGrant, SnapshotRequest)> {
+        self.with_inner(|inner| {
+            let mut proc = super::proc::Proc::new(u64::MAX);
+            proc.key = i64::MIN;
+            proc.snapshot = true;
+            inner.procs.insert(pid, proc);
+        });
+        let request = SnapshotRequest(self.clone(), pid);
+        match self.acquire_inner(pid, None, demand, false).await {
+            Ok(Acquired::Granted(grant)) => Some((grant, request)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn refuse_snapshot(&self, key: EntryKey) -> bool {
+        let notify = self.with_inner(|inner| {
+            let (head, _) = inner.unmet_head()?;
+            if head != key || !inner.evicting.is_empty() || !inner.parked_moving.is_empty() {
+                return None;
+            }
+            let WaitKind::Allocation {
+                snapshot: true,
+                yielded,
+                notify,
+                ..
+            } = &mut inner.queue.get_mut(&head)?.kind
+            else {
+                return None;
+            };
+            *yielded = true;
+            Some(notify.clone())
+        });
+        if let Some(notify) = notify {
+            notify.notify_waiters();
+            true
+        } else {
+            false
+        }
     }
 
     async fn acquire_inner(
         self: &Arc<Self>,
         pid: ProcessId,
-        quorum_id: ProcessId,
+        quorum_id: Option<ProcessId>,
         demand: Demand,
         rise: bool,
     ) -> Result<Acquired, PlannerError> {
-        if let Some(grant) = self.grant_now(pid, demand) {
+        let snapshot = quorum_id.is_none();
+        if !snapshot && let Some(grant) = self.grant_now(pid, demand) {
             return Ok(Acquired::Granted(grant));
         }
         let (_, kv_total) = self.port.device_stats();
@@ -210,6 +269,7 @@ impl ResidencyPlanner {
         // never finishes, and is refused by name at its first ask, the
         // bound named (the declared context: a process states no end).
         if !rise
+            && !snapshot
             && let Some(end) = self.port.context_pages()
             && end > self.device_pages_most()
             && let Some(room) = self.port.room()
@@ -262,7 +322,8 @@ impl ResidencyPlanner {
                     proc.state == Residency::Resident && !inner.killing.contains(&pid)
                 })
             });
-            if !rs_free.covers(demand.rs) && resident && !self.port.grow_rs(demand.rs) {
+            if !snapshot && !rs_free.covers(demand.rs) && resident && !self.port.grow_rs(demand.rs)
+            {
                 // What this frees may be what an older waiter parked on.
                 let short = super::pool::IdleShort {
                     kv_pages: self.port.rs_as_pages(demand.rs.sub(rs_free)),
@@ -314,6 +375,7 @@ impl ResidencyPlanner {
                     outcome: None,
                     yielded: false,
                     rise,
+                    snapshot,
                 },
             );
             Parked::Entry(key, notify)
@@ -326,7 +388,9 @@ impl ResidencyPlanner {
                 // Queued for room: its owner is parked here until served.
                 let _parked = crate::inferlet::process::parks_here();
                 tracing::debug!("park key={:?} pid={} kv={:?}", key, pid, demand.kv_pages);
-                crate::scheduler::worker::notify_lane_close(quorum_id, Some(pid));
+                if let Some(quorum) = quorum_id {
+                    crate::scheduler::worker::notify_lane_close(quorum, Some(pid));
+                }
                 let mut registration = WaitRegistration {
                     planner: self,
                     key,
@@ -441,7 +505,10 @@ impl ResidencyPlanner {
                 return Collect::Ready(Err(PlannerError::Cancelled));
             };
             let WaitKind::Allocation {
-                outcome, yielded, ..
+                outcome,
+                yielded,
+                snapshot,
+                ..
             } = &mut waiter.kind
             else {
                 unreachable!("allocation keys never collide with restore entries");
@@ -454,12 +521,19 @@ impl ResidencyPlanner {
                         && let Some(proc) = inner.procs.get_mut(&pid)
                     {
                         proc.seated = true;
+                        if proc.snapshot {
+                            proc.state = Residency::Restoring;
+                        }
                     }
                     Collect::Ready(outcome)
                 }
                 None if *yielded => {
                     let pid = waiter.pid;
+                    let snapshot = *snapshot;
                     inner.queue.remove(&key);
+                    if snapshot {
+                        return Collect::Yield;
+                    }
                     // A resident waiter yielded only its cache: it quotes
                     // again, with no residency to wait for.
                     match inner.procs.get(&pid) {

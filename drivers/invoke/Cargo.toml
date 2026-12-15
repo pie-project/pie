@@ -1,0 +1,17 @@
+[package]
+name = "invoke"
+version = "0.1.0"
+edition = "2024"
+description = "The invoke driver: dots3, ERNIE 5.5, GigaChat 4 and MiniCPM5 chat, whose calls are named elements of named parameters, over OpenAI, Anthropic and Gemini."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+inferlet = { path = "../../crates/inferlet" }
+inferlet-wire = { path = "../../crates/inferlet-wire" }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+
+[dev-dependencies]
+grammar = { path = "../../crates/grammar" }
+tokenizer = { path = "../../crates/tokenizer" }

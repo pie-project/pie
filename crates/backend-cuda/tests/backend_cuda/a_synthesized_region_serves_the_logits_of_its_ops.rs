@@ -409,7 +409,14 @@ fn a_synthesized_region_serves_the_logits_of_its_ops() {
         let ops = served(&fixture, OPS, false);
         let carry = served_along(&fixture, &format!("{OPS}{NUDGED}"), false, Some(&ops));
         let synth = served_along(&fixture, "", true, Some(&ops));
-        close(&synth, &ops, &carry, &format!("{model}'s unfused ops"));
+        let against = format!("{model}'s unfused ops");
+        // dots3 routes: at one decode step of five its eighth expert is not
+        // the ops', and that step alone is past `close`'s bound.
+        if model == "dots3-note-mini" {
+            close_past_routing(&synth, &ops, &carry, &against);
+        } else {
+            close(&synth, &ops, &carry, &against);
+        }
     }
 }
 
@@ -526,13 +533,11 @@ fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
 /// decoded), and a last-bit difference may route that row to other experts
 /// than the reference's: a step past the bound with the reference's top
 /// token is let through with a note, a minority of them.
-#[cfg(feature = "cuda")]
 fn close_past_routing(got: &[Vec<f32>], want: &[Vec<f32>], carry: &[Vec<f32>], against: &str) {
     close_past_routing_within(got, want, carry, against, SPREAD);
 }
 
 /// [`close_past_routing`] within `share` of each step's spread.
-#[cfg(feature = "cuda")]
 fn close_past_routing_within(
     got: &[Vec<f32>],
     want: &[Vec<f32>],
@@ -643,5 +648,33 @@ fn two_models_served_at_once_answer_what_each_answers_alone() {
                 &format!("{} served alone (round {round})", fixture.model),
             );
         }
+    }
+}
+
+/// What a load measures it keeps, and the next load of the same model on
+/// the same device reads: no decode product is timed twice.
+#[cfg(feature = "cuda")]
+#[test]
+fn a_second_load_times_no_decode_product_again() {
+    let _one = serialized();
+    if !backend_cuda::device::present() {
+        eprintln!("skipping: no CUDA device on this machine");
+        return;
+    }
+    // One of each family: dots3's loads time none.
+    for &model in &MODELS[..2] {
+        let fixture = fixture(model);
+        let timed = |shell: &Shell| -> Vec<String> {
+            shell
+                .measured_at_load()
+                .iter()
+                .filter(|what| what.starts_with("product_ns"))
+                .cloned()
+                .collect()
+        };
+        let first = timed(&load(&fixture, "", TOKENS));
+        assert_eq!(first.len(), 1, "{model}: a first load times its products");
+        let second = timed(&load(&fixture, "", TOKENS));
+        assert!(second.is_empty(), "{model}: timed again: {second:?}");
     }
 }

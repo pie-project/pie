@@ -171,6 +171,25 @@ fn of_zt_file(source: &str, path: &Path) -> Checked {
         Ok(p) => p,
         Err(e) => return unsupported(checked, &format!("{e:#}")),
     };
+    // One of an entry this build embeds is served by it, as stored.
+    if let Some(entry) = stamp.package.strip_suffix(".poem")
+        && runtime::catalog::entries().contains(&entry)
+    {
+        return match entry_serves(entry, path, platform) {
+            Ok(served) => {
+                let quant = quant_of(&served);
+                Checked {
+                    verdict: Verdict::Ready,
+                    package: Some(stamp.package),
+                    backend: Some(stamp.backend),
+                    deployment: Some(served.name),
+                    quant,
+                    ..checked
+                }
+            }
+            Err(e) => unsupported(checked, &format!("{e:#}")),
+        };
+    }
     if let Err(e) = runtime::engine::load::verify_artifact(path, platform) {
         return unsupported(checked, &format!("{e:#}"));
     }
@@ -185,6 +204,29 @@ fn of_zt_file(source: &str, path: &Path) -> Checked {
         .map(str::to_string);
     checked.deployment = Some(stamp.deployment);
     checked
+}
+
+/// The entry `entry` serving the artifact at `path` imported to a target of
+/// it, every plane it reads held.
+fn entry_serves(
+    entry: &str,
+    path: &Path,
+    platform: Platform,
+) -> Result<runtime::catalog::Deployment> {
+    let served = runtime::catalog::serve_program(entry, path, None, Some(platform))
+        .map_err(|why| anyhow::anyhow!("{}", why.0))?;
+    runtime::catalog::clear_program();
+    let source = runtime::engine::load::open_source(path)?;
+    served
+        .contract(&source, platform)
+        .map_err(|why| anyhow::anyhow!("{why}"))?;
+    Ok(served)
+}
+
+/// The precision an entry's deployment is packed at: the last it states.
+fn quant_of(served: &runtime::catalog::Deployment) -> Option<String> {
+    let last = served.deploy.weights.iter().last()?;
+    Some(poem::star::precision_word(*last))
 }
 
 fn of_folder(source: &str, dir: &Path, platform: Platform) -> Checked {
@@ -226,8 +268,8 @@ fn unsupported(mut checked: Checked, reason: &str) -> Checked {
     checked
 }
 
-fn model(source: &str, dir: &Path, platform: Platform) -> Checked {
-    let checked = blank(source, Kind::Model);
+fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
+    let checked = blank(source_name, Kind::Model);
     let config: serde_json::Value = match std::fs::read(dir.join("config.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -235,10 +277,36 @@ fn model(source: &str, dir: &Path, platform: Platform) -> Checked {
         Some(config) => config,
         None => return unsupported(checked, "it states no `config.json`"),
     };
-    let matched = runtime::engine::load::open_source(dir).and_then(|source| {
-        let metadata = runtime::engine::load::checkpoint_metadata(dir)?;
-        Ok(matched(&source, &metadata, platform))
-    });
+    let opened = runtime::engine::load::open_source(dir)
+        .and_then(|source| Ok((source, runtime::engine::load::checkpoint_metadata(dir)?)));
+    // A model entry reads it as it is stored, or several alike: one is then
+    // the import's to name (`--spec`).
+    if let Ok((source, metadata)) = &opened {
+        use runtime::catalog::Unidentified;
+        let ready = Checked {
+            verdict: Verdict::Ready,
+            backend: Some(format!("{platform:?}").to_lowercase()),
+            ..blank(source_name, Kind::Model)
+        };
+        match runtime::catalog::identify_entry(dir, source, metadata, platform) {
+            Ok(served) => {
+                return Checked {
+                    package: Some(served.origin_name().to_string()),
+                    deployment: Some(served.name.clone()),
+                    quant: quant_of(&served),
+                    ..ready
+                };
+            }
+            Err(several @ Unidentified::Several { .. }) => {
+                return Checked {
+                    reason: Some(several.to_string()),
+                    ..ready
+                };
+            }
+            Err(Unidentified::None { .. }) => {}
+        }
+    }
+    let matched = opened.map(|(source, metadata)| matched(&source, &metadata, platform));
     let (deployment, verdict) = match matched {
         Ok(Ok(matched)) => matched,
         Ok(Err(Some(deployment))) => {
@@ -256,7 +324,7 @@ fn model(source: &str, dir: &Path, platform: Platform) -> Checked {
     let catalog = runtime::catalog::catalog();
     let package = catalog
         .parse(&deployment)
-        .map(|d| d.package.name().to_string());
+        .map(|d| d.origin_name().to_string());
     let quant = deployment
         .split("-kv-")
         .next()

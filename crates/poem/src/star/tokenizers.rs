@@ -18,11 +18,13 @@ use starlark::any::ProvidesStaticType;
 use starlark::environment::{Globals, GlobalsBuilder, Methods, MethodsBuilder, MethodsStatic};
 use starlark::eval::{Arguments, Evaluator};
 use starlark::starlark_simple_value;
+use starlark::values::UnpackValue;
 use starlark::values::dict::UnpackDictEntries;
+use starlark::values::list_or_tuple::UnpackListOrTuple;
 use starlark::values::none::NoneOr;
 use starlark::values::{FrozenValue, NoSerialize, StarlarkValue, Value, ValueLike};
 use starlark_derive::{starlark_module, starlark_value};
-use tokenizer::{Kind, Prepend, TokenizerSpec};
+use tokenizer::{Kind, Prepend, Split, TokenizerSpec};
 
 /// A tokenizer a model states: what `tokenizer.byte_bpe(...)` and its
 /// siblings return.
@@ -114,17 +116,41 @@ fn shifted(spec: SpecValue, offset: u32) -> SpecValue {
 
 const METASPACE: &str = "\u{2581}";
 
+/// A split as a model states it: one regex, or a list of them applied in
+/// turn.
+fn split_of(split: NoneOr<Value<'_>>) -> anyhow::Result<Option<Split>> {
+    let Some(split) = split.into_option() else {
+        return Ok(None);
+    };
+    if let Some(one) = split.unpack_str() {
+        return Ok(Some(Split::One(one.to_string())));
+    }
+    let steps = UnpackListOrTuple::<String>::unpack_value(split)
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "a split is a regex or a list of them, not {}",
+                split.get_type()
+            )
+        })?;
+    anyhow::ensure!(!steps.items.is_empty(), "a split states at least one regex");
+    Ok(Some(Split::from(steps.items)))
+}
+
 #[starlark_module]
 fn kinds(builder: &mut MethodsBuilder) {
     /// Byte-level BPE (GPT-2, tiktoken, CLIP's with `lowercase`,
-    /// `collapse_whitespace`, `nfc` and `end_of_word = "</w>"`).
+    /// `collapse_whitespace`, `nfc` and `end_of_word = "</w>"`). `split` is
+    /// one regex, or a list of them applied in turn as a file's sequence of
+    /// splits does.
     /// `offset` (here, `char_bpe` and `sentencepiece_bpe`): how much higher
     /// the model's ids are than the source's, each id below it a special
     /// `specials` states.
     fn byte_bpe<'v>(
         #[starlark(this)] _this: Value<'v>,
         #[starlark(require = named)] vocab: u32,
-        #[starlark(require = named, default = NoneOr::None)] split: NoneOr<String>,
+        #[starlark(require = named, default = NoneOr::None)] split: NoneOr<Value<'v>>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
@@ -142,7 +168,7 @@ fn kinds(builder: &mut MethodsBuilder) {
                 specials,
                 roles,
                 Kind::ByteBpe {
-                    split: split.into_option(),
+                    split: split_of(split)?,
                     prefer_whole_token,
                     nfc,
                     collapse_whitespace,
@@ -159,7 +185,7 @@ fn kinds(builder: &mut MethodsBuilder) {
     fn char_bpe<'v>(
         #[starlark(this)] _this: Value<'v>,
         #[starlark(require = named)] vocab: u32,
-        #[starlark(require = named, default = NoneOr::None)] split: NoneOr<String>,
+        #[starlark(require = named, default = NoneOr::None)] split: NoneOr<Value<'v>>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
         #[starlark(require = named, default = UnpackDictEntries::default())]
@@ -174,7 +200,7 @@ fn kinds(builder: &mut MethodsBuilder) {
                 specials,
                 roles,
                 Kind::CharBpe {
-                    split: split.into_option(),
+                    split: split_of(split)?,
                     unk_id: unk_id.into_option(),
                     space_as: space_as.into_option(),
                 },
@@ -194,6 +220,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named, default = UnpackDictEntries::default())]
         roles: UnpackDictEntries<String, String>,
         #[starlark(require = named, default = METASPACE.to_owned())] replacement: String,
+        #[starlark(require = named, default = false)] byte_fallback: bool,
     ) -> anyhow::Result<SpecValue> {
         Ok(spec(
             vocab,
@@ -203,6 +230,7 @@ fn kinds(builder: &mut MethodsBuilder) {
                 replacement,
                 prepend_always,
                 unk_id,
+                byte_fallback,
             },
         ))
     }
@@ -233,12 +261,13 @@ fn kinds(builder: &mut MethodsBuilder) {
 
     /// SentencePiece-style BPE: spaces as a marker, bytes it cannot spell as
     /// `<0xNN>` pieces. `prepend` is `"none"`, `"always"` or `"first"`;
+    /// unstated, the release's `tokenizer.json` states it.
     /// `split_cjk`, whether a piece of two CJK characters or more encodes as
     /// its characters' pieces.
     fn sentencepiece_bpe<'v>(
         #[starlark(this)] _this: Value<'v>,
         #[starlark(require = named)] vocab: u32,
-        #[starlark(require = named)] prepend: String,
+        #[starlark(require = named, default = NoneOr::None)] prepend: NoneOr<String>,
         #[starlark(require = named)] unk_id: u32,
         #[starlark(require = named, default = UnpackDictEntries::default())]
         specials: UnpackDictEntries<String, u32>,
@@ -248,11 +277,12 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named, default = false)] split_cjk: bool,
         #[starlark(require = named, default = 0)] offset: u32,
     ) -> anyhow::Result<SpecValue> {
-        let prepend = match prepend.as_str() {
-            "none" => Prepend::None,
-            "always" => Prepend::Always,
-            "first" => Prepend::First,
-            other => anyhow::bail!(
+        let prepend = match prepend.into_option().as_deref() {
+            None => None,
+            Some("none") => Some(Prepend::None),
+            Some("always") => Some(Prepend::Always),
+            Some("first") => Some(Prepend::First),
+            Some(other) => anyhow::bail!(
                 "`tokenizer.sentencepiece_bpe(prepend = {other:?})`: `prepend` is \"none\", \
                  \"always\" or \"first\""
             ),

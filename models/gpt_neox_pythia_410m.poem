@@ -1,0 +1,18 @@
+# Pythia 410M (EleutherAI/pythia-410m).
+
+load("./lib/gpt_neox.poem", "gpt_neox")
+
+SIZE = struct(
+    layers = 24,
+    vocab = 50304,
+    hidden = 1024,
+    heads = 16,
+    head_dim = 64,
+    rotary_dim = 16,
+    inter = 4096,
+    max_position = 2048,
+    theta = 10000.0,
+    eps = 1e-5,
+)
+
+MODEL = gpt_neox(SIZE)

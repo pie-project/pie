@@ -3,7 +3,7 @@
 //! runtime's count lags: the device-folding fires of one set are pipelined
 //! (the next submitted before the previous settles), each stating the
 //! `folded` the runtime held at submit, before the device fold it carries
-//! landed. qwen35-tiny (recurrent layers); the fold count rides a device-geometry program's `fold` port.
+//! landed. qwen35_tiny (recurrent layers); the fold count rides a device-geometry program's `fold` port.
 //! Skipped without a PJRT plugin.
 
 use engine::Engine;
@@ -253,7 +253,7 @@ fn a_device_fold_replays_what_a_host_fold_replays() {
     if crate::common_dit::device().is_none() {
         return;
     }
-    let mut model = Model::load_with("qwen35-tiny", None, 256, 7, None);
+    let mut model = Model::load_with("qwen35_tiny", None, 256, 7, None);
     let mut refs = Refs::of(&model);
     let (rs_shape, rs_tokens) = rs_list(&refs);
     let instance = bind_fold(&mut model);

@@ -204,7 +204,7 @@ fn pattern_methods(builder: &mut MethodsBuilder) {
                 with_active(|p| p.weight_at(name.to_owned(), dims, prec))?
             }
         };
-        Ok(WeightValue(w))
+        Ok(WeightValue::new(w))
     }
 
     fn cache(

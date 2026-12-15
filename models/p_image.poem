@@ -8,6 +8,7 @@ load("//lib/elemwise.poem", "add_bias", "clamp", "copy", "gated_residual_add", "
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "rmsnorm_no_scale", "standardize")
+load("//lib/schedules.poem", "pinned_flow_sigmas")
 
 TEMPLATE = template("raw", stop = ["<|im_end|>", "<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
@@ -592,10 +593,12 @@ def model(c, deploy):
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "denoise", "vae.decode", "vae.encode"])
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
         switch("stream", ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # Ahead of the towers, as FLUX.2's: the sigmas its fact pins, resampled to the steps asked.
+        pinned_flow_sigmas(reading("schedule"), 64, c.pinned_sigmas, 1)
         dec_arm = reading("vae.decode")
         s.te(reading("text"))
         dec_tokens = s.vae(dec_arm)

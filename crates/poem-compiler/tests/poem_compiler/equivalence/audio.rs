@@ -82,7 +82,8 @@ pub fn traced_otherwise(deployment: &str, entry: &str, from: &str, to: &str) -> 
     let knobs = super::knobs(d).expect("its knobs");
     let platform = poem::Platform::Cuda;
     let old = d
-        .package
+        .package()
+        .expect("an older package serves it")
         .trace(&d.model.id, &d.deploy, &d.name, platform)
         .expect("the older deployment traces");
     let new = match program.trace(&d.name, platform, &knobs) {
@@ -105,7 +106,7 @@ pub fn served_every(package: &str, moved: &[(&str, &str)]) -> (usize, usize) {
     let (mut weighed, mut targeted) = (0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == package)
+        .filter(|d| d.package().is_some_and(|p| p.name() == package))
     {
         let id = d.model.id.as_str();
         let entry = moved

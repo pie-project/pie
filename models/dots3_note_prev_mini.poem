@@ -1,0 +1,46 @@
+# Dots3 NOTE as a miniature: its layers 0-5 at full width with
+# sixteen routed experts (two full layers, the dense one first, three
+# sliding ones, then a full one). Its checkpoint is its own, its routers as
+# wide as its experts.
+
+load("./lib/dots3_note.poem", "dots3_note")
+
+DOTS3_NOTE_MINI = struct(
+    layers = 6,
+    full_layers = [0, 1, 5],
+    experts = 16,
+    vocab = 152064,
+    hidden = 5120,
+    dense_layers = 1,
+    full = struct(
+        heads = 128,
+        q_lora_rank = 1024,
+        kv_lora_rank = 512,
+        qk_nope_head_dim = 128,
+        qk_rope_head_dim = 64,
+        v_head_dim = 128,
+        theta = 80000000.0,
+    ),
+    sliding = struct(
+        heads = 64,
+        q_lora_rank = 1024,
+        kv_lora_rank = 1024,
+        qk_nope_head_dim = 192,
+        qk_rope_head_dim = 64,
+        v_head_dim = 128,
+        theta = 50000.0,
+    ),
+    window = 513,
+    index_heads = 64,
+    index_head_dim = 128,
+    index_top_k = 2048,
+    index_norm_eps = 1e-6,
+    dense_inter = 13824,
+    top_k = 8,
+    moe_inter = 1536,
+    shared_inter = 1536,
+    scaling = 1.0,
+    norm_eps = 1e-5,
+)
+
+MODEL = dots3_note(DOTS3_NOTE_MINI)

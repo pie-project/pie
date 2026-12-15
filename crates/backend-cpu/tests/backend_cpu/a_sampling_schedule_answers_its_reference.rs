@@ -1,5 +1,5 @@
 //! The sampling schedules a diffusion model computes as a lane
-//! (`models/lib/schedules.poem`) answer their references' formulas: F5-TTS's
+//! (`models/lib/audio_schedules.poem`) answer their references' formulas: F5-TTS's
 //! EPSS and sway times, VoxCPM's falling swayed times, S3Gen's cosine times
 //! and the exponential sigmas (and their `atan` timesteps) of diffusers'
 //! `CosineDPMSolverMultistepScheduler`; 0 past the schedule.
@@ -17,7 +17,7 @@ fn width(name: &str) -> usize {
 }
 
 const PROGRAM: &str = r#"
-load("lib/schedules.poem", "cosine_times", "epss_sway_times", "exponential_sigmas", "falling_sway_times")
+load("lib/audio_schedules.poem", "cosine_times", "epss_sway_times", "exponential_sigmas", "falling_sway_times")
 
 SPECS = [
     spec("epss", template = template("raw"), tokenizer = tokenizer(), which = "epss"),
@@ -46,8 +46,8 @@ fn package() -> Package {
         &[
             ("schedules.poem", PROGRAM),
             (
-                "lib/schedules.poem",
-                include_str!("../../../../models/lib/schedules.poem"),
+                "lib/audio_schedules.poem",
+                include_str!("../../../../models/lib/audio_schedules.poem"),
             ),
         ],
     )

@@ -20,31 +20,70 @@ pub struct ToolCall {
     pub arguments: String,
 }
 
+/// One part of a message's content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    /// A picture: its index in [`Message::images`].
+    Image(usize),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub role: Role,
+    /// The content as the client sent it: its texts and pictures, in order.
+    /// `content` and `images` say the same without the order between them;
+    /// [`Message::push_text`] and [`Message::push_image`] keep all three.
+    pub parts: Vec<Part>,
+    /// The texts of `parts`, joined.
     pub content: String,
     /// The reasoning an assistant turn carried (`reasoning_content`), which a
     /// template that replays reasoning writes back inside its thinking block.
     pub reasoning: String,
-    /// Encoded pictures (PNG, JPEG, ...) a user turn carries ahead of its text.
+    /// The encoded pictures (PNG, JPEG, ...) of a user turn's `parts`.
     pub images: Vec<Vec<u8>>,
     /// Tool calls an assistant turn made (empty for every other role).
     pub tool_calls: Vec<ToolCall>,
     /// For a [`Role::Tool`] message: the name of the tool that answered.
     pub tool_name: Option<String>,
+    /// For a [`Role::Tool`] message: the id of the call it answers, as the
+    /// client sent it. None where it sent none, or the API has none (Gemini).
+    pub tool_call_id: Option<String>,
 }
 
 impl Message {
-    pub fn text(role: Role, content: impl Into<String>) -> Self {
+    /// A message with no content yet.
+    pub fn new(role: Role) -> Self {
         Self {
             role,
-            content: content.into(),
+            parts: Vec::new(),
+            content: String::new(),
             reasoning: String::new(),
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_name: None,
+            tool_call_id: None,
         }
+    }
+
+    /// A message of one text.
+    pub fn text(role: Role, content: impl Into<String>) -> Self {
+        let mut message = Self::new(role);
+        message.push_text(content);
+        message
+    }
+
+    /// Appends a text part.
+    pub fn push_text(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        self.content.push_str(&text);
+        self.parts.push(Part::Text(text));
+    }
+
+    /// Appends an encoded picture.
+    pub fn push_image(&mut self, bytes: Vec<u8>) {
+        self.parts.push(Part::Image(self.images.len()));
+        self.images.push(bytes);
     }
 }
 
@@ -125,11 +164,10 @@ impl StructuralTag {
 
 /// How hard a thinking request asks the model to think; a template that
 /// states an instruction for it writes that into the system turn.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effort {
-    /// The template's default.
-    #[default]
     Xhigh,
+    High,
     Medium,
     Low,
 }
@@ -174,7 +212,8 @@ pub struct ChatRequest {
     pub stop_token_ids: Vec<u32>,
     pub include_stop_str_in_output: bool,
     pub thinking: Thinking,
-    pub effort: Effort,
+    /// None where the request states none: the model's own default.
+    pub effort: Option<Effort>,
     pub stream: bool,
     pub return_token_ids: bool,
     /// Which of a request's choices this is, 0 for the first: it keeps the
@@ -246,7 +285,7 @@ impl ChatRequest {
             stop_token_ids: Vec::new(),
             include_stop_str_in_output: false,
             thinking: Thinking::ModelDefault,
-            effort: Effort::Xhigh,
+            effort: None,
             stream: false,
             return_token_ids: false,
             choice: 0,

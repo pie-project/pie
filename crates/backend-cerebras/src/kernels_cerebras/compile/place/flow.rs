@@ -1094,8 +1094,7 @@ mod tests {
             taps: Vec::new(),
             anneal: Default::default(),
         };
-        let t = poem_compiler::catalog::repository()
-            .parse("flux2-klein-4b-bf16-kv-bf16")
+        let t = poem_compiler::catalog::parse("flux2-klein-4b-bf16-kv-bf16")
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
         let rows = [("context".to_string(), 512), ("latents".to_string(), 4096)];

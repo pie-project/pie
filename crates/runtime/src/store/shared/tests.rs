@@ -281,7 +281,7 @@ fn walk_segments(
 
 /// A model whose state is fixed records, its unfolded rows in an rs list
 /// (CONTRACT-BC 18), the shapes' last.
-fn fixed_facts() -> ChunkFacts {
+pub(crate) fn fixed_facts() -> ChunkFacts {
     let mut facts = facts();
     facts.shapes.push(Facts {
         role: SlotRole::RsBuffer,
@@ -436,7 +436,7 @@ fn beam_lanes_leave_their_rows_unfolded_in_rs_list_slots() {
 mod programs;
 mod span;
 mod tiers;
-mod windowed;
+pub(crate) mod windowed;
 
 /// What a grow waiter is short of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

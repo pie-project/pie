@@ -2,12 +2,12 @@
 //! every other sequence's recurrent state as it was: a hybrid sequence that
 //! decodes, sits out a fire of two other sequences padded to four lanes,
 //! then decodes again answers bit for bit what it answers with no fire
-//! between. qwen35-tiny (gated-delta layers). Skipped without a PJRT plugin.
+//! between. qwen35_tiny (gated-delta layers). Skipped without a PJRT plugin.
 
 use crate::common_llm::{Model, Refs, Seq, tokens};
 
 fn served(between: bool) -> Vec<f32> {
-    let mut model = Model::load_with("qwen35-tiny", None, 256, 7, None);
+    let mut model = Model::load_with("qwen35_tiny", None, 256, 7, None);
     let mut refs = Refs::of(&model);
     let vocab = model.vocab;
     let mut a = Seq::new(0);

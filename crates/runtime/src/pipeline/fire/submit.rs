@@ -1497,6 +1497,9 @@ pub async fn submit_pass_stamped<C: FireContext>(
         // The pieces in frames of their own, in the order they are cut, so
         // the pieces of concurrent prompts seal together.
         let frame_size = crate::scheduler::configured_frame_size().max(1);
+        // A lone prompt's piece has a frame to itself.
+        let mut alone = crate::inferlet::process::live_count() <= 1;
+        let mut per_frame = steps_a_frame(&cuts, alone, frame_size);
         // A cut pass behind fires of its own frame would run its leading
         // pieces (unframed) between them and its last piece (framed with
         // them): no order runs both before it. The frame goes with the fires
@@ -1518,9 +1521,11 @@ pub async fn submit_pass_stamped<C: FireContext>(
         };
         let mut frames = {
             let pipeline = ctx.resources().get(&this)?;
-            piece_frames(frame, cuts.len(), frame_size, || pipeline.next_frame_seq())
+            piece_frames(frame, cuts.len(), per_frame, || pipeline.next_frame_seq())
         };
         let framed = matches!(frame, Some(stamp) if stamp.fires == 1);
+        // Where the frames as they are laid out now began.
+        let mut frames_from = 0;
         let mut submitted: Vec<crate::engine::completion::WorkItemCompletion> = Vec::new();
         // The working sets a piece of this pass has moved the cursor of.
         let mut advanced = vec![false; groups.len()];
@@ -1566,7 +1571,10 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     }
                 }
                 let cap = crate::store::shared::fire_cap(engine);
-                if cap > cut_at && (!framed || at % frame_size == 0) {
+                // A new frame opens here: the pieces before it filled theirs.
+                let opens =
+                    !framed || at == frames_from || (at - frames_from).is_multiple_of(per_frame);
+                if cap > cut_at && opens {
                     cut_at = cap;
                     let start = cuts[at - 1][0].map_or(0, |(_, to)| to);
                     let rest = host_cuts_from_with_media(
@@ -1592,8 +1600,11 @@ pub async fn submit_pass_stamped<C: FireContext>(
                         frame
                     };
                     let pipeline = ctx.resources().get(&this)?;
+                    frames_from = at;
+                    alone = crate::inferlet::process::live_count() <= 1;
+                    per_frame = steps_a_frame(&cuts[at..], alone, frame_size);
                     frames.truncate(at);
-                    frames.extend(piece_frames(stamp, cuts.len() - at, frame_size, || {
+                    frames.extend(piece_frames(stamp, cuts.len() - at, per_frame, || {
                         pipeline.next_frame_seq()
                     }));
                 }
@@ -1646,6 +1657,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
             req.carried = counted.carried;
             req.replayed = piece_replayed(&full, piece, &frozen, folds_each && at > 0);
             req.scratch_compact = piece_compact;
+            req.more_behind = more_behind(&cuts, at, alone);
             req.replay_rungs = fire_rungs(&stores, !rs_ws_ids.is_empty());
             // A piece's request keeps only the lanes with rows in it,
             // renumbered; `groups` holds the pass's lane indices. What reads
@@ -1868,7 +1880,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                     // A lane's own page list holds its slots apart from the
                     // set's: the set's rows there are no one token's.
                     _ if paged_reserve.is_some() => LogRows::Unknown,
-                    (Some(_), _)
+                    (_, _)
                         if !req.media.is_empty()
                             || (carries_media && slots.end > held + u64::from(keyed_after_map)) =>
                     {
@@ -2070,6 +2082,39 @@ pub async fn submit_pass_stamped<C: FireContext>(
         crate::probe_fire_record!(submit_probe.total_us, submit_clock.elapsed());
         crate::probe_fire_count!(submit_probe.submits);
         Ok(Ok(()))
+    }
+}
+
+/// The rows `piece` takes of its pass, over its lanes.
+pub(super) fn piece_width(piece: &[Option<(u32, u32)>]) -> u32 {
+    piece
+        .iter()
+        .flatten()
+        .map(|&(from, to)| to - from)
+        .fold(0, u32::saturating_add)
+}
+
+/// Whether piece `at` of a pass, of the one process live where `alone`, is a
+/// lone prompt's full piece ([`LONE_PIECE_ROWS`]) with more of it behind.
+///
+/// Such a piece goes in a frame of its own with nothing dispatched behind it
+/// ([`steps_a_frame`], [`crate::engine::FireRequest::more_behind`]), so each
+/// waits for the one before it to land. On one device that is the turnaround
+/// between two frames; over shards it is a round trip of their link a piece,
+/// which over a slow link is a large part of a short one.
+pub(crate) fn more_behind(cuts: &[Vec<Option<(u32, u32)>>], at: usize, alone: bool) -> bool {
+    alone && at + 1 < cuts.len() && piece_width(&cuts[at]) >= LONE_PIECE_ROWS
+}
+
+/// How many of a pass's pieces go to a frame of `k` steps: one where any has
+/// [`more_behind`] it. A process that ends has what the scheduler still
+/// queues dropped, never what the engine was handed, so a lone prompt's
+/// pieces are handed over one at a time. Any other pass fills its frames.
+pub(crate) fn steps_a_frame(cuts: &[Vec<Option<(u32, u32)>>], alone: bool, k: usize) -> usize {
+    if (0..cuts.len()).any(|at| more_behind(cuts, at, alone)) {
+        1
+    } else {
+        k
     }
 }
 

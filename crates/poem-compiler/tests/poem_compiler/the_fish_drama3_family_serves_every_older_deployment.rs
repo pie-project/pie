@@ -27,7 +27,9 @@ fn the_two_dtype_recipes_are_unservable_by_a_target() {
     // release stores it, and no one target lays it out.
     let mixed: Vec<String> = poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == "fish_drama3" && d.deploy.weights.len() == 2)
+        .filter(|d| {
+            d.package().is_some_and(|p| p.name() == "fish_drama3") && d.deploy.weights.len() == 2
+        })
         .map(|d| d.name.clone())
         .collect();
     assert_eq!(mixed.len(), 2, "{mixed:?}");

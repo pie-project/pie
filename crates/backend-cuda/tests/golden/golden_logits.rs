@@ -71,7 +71,7 @@ const MODELS: &[&str] = &[
     // Sliding windows beside global layers, a shared kv tail.
     "gemma4-e4b-mini-l6",
     // Gated delta net state beside full attention.
-    "qwen35-tiny",
+    "qwen35_tiny",
     // Mamba state beside attention, routed experts.
     "nemotron3-nano-mini",
     // Compressed pools and hash-routed layers.
@@ -311,8 +311,6 @@ fn trace_of(model: &str) -> Trace {
     if let Some(deployment) = poem_compiler::catalog::deployment(model) {
         return deployment.trace(Platform::Cuda);
     }
-    let package = poem_compiler::catalog::package_of(model)
-        .unwrap_or_else(|| panic!("no package holds `{model}`"));
     let mut deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
     // `PIE_GOLDEN_DRAFTER`: the model with a drafter head of that name (a
     // drafter's rows may be read through a window of their own).
@@ -321,9 +319,9 @@ fn trace_of(model: &str) -> Trace {
     }
     let mut first = None;
     for _ in 0..3 {
-        match package.trace(model, &deploy, model, Platform::Cuda) {
+        match poem_compiler::catalog::traced(model, &deploy, model, Platform::Cuda) {
             Ok(trace) => return trace,
-            Err(why) => first.get_or_insert(format!("{why:#}")),
+            Err(why) => first.get_or_insert(why.0),
         };
         deploy.weights.push(Dtype::Bf16.into());
     }
@@ -1824,7 +1822,7 @@ fn a_tier_round_trip_is_bit_exact_for_every_parked_shape() {
     let cache = cache_dir();
     let mut roles = std::collections::BTreeSet::new();
     let mut unaligned = false;
-    for model in ["qwen35-tiny", "gemma4-e4b-mini-l6"] {
+    for model in ["qwen35_tiny", "gemma4-e4b-mini-l6"] {
         for (held, bytes) in tier_round_trip(model, &cache) {
             roles.insert(held);
             unaligned |= bytes % 4096 != 0;
@@ -2063,7 +2061,7 @@ fn rs_page(shell: &mut Shell) -> u32 {
 /// lane may buffer unfolded, gated delta net state by default, another
 /// (`nemotron3-nano-mini`'s Mamba-2) by `PIE_GOLDEN_BUFFERED`.
 fn buffered_model() -> String {
-    std::env::var("PIE_GOLDEN_BUFFERED").unwrap_or_else(|_| "qwen35-tiny".to_string())
+    std::env::var("PIE_GOLDEN_BUFFERED").unwrap_or_else(|_| "qwen35_tiny".to_string())
 }
 
 /// A prefill folded as it lands, then decodes that buffer their rows past
@@ -3870,7 +3868,7 @@ fn golden_eager_resume() {
     }
     let cache = cache_dir();
     let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["qwen35-tiny".to_string()], |_| models());
+        .map_or_else(|_| vec!["qwen35_tiny".to_string()], |_| models());
     let tops = |steps: &[(u64, u32)]| steps.iter().map(|step| step.1).collect::<Vec<u32>>();
     for model in models {
         let fixture = fixture(&model, &cache);
@@ -3996,7 +3994,7 @@ fn bf16_apart(a: &[u8], b: &[u8]) -> f64 {
 /// (Qwen4, Qwen3.8-Flash-Next) commits as it runs, the partial state holds
 /// that conv's row as the whole window left it, and so stands nearer the
 /// whole fold than the kept one. `PIE_GOLDEN_PARTIAL` names the model
-/// (`qwen38-flash-next-micro` by default; `qwen35-tiny` for GDN alone).
+/// (`qwen38-flash-next-micro` by default; `qwen35_tiny` for GDN alone).
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_partial_fold_keeps_its_rows() {

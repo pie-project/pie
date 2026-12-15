@@ -7,7 +7,7 @@
 load("//lib/elemwise.poem", "residual_add", _snake = "snake")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "layernorm")
-load("//lib/schedules.poem", "exponential_sigmas")
+load("//lib/audio_schedules.poem", "exponential_sigmas")
 
 TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])

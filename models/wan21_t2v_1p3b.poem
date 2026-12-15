@@ -1,0 +1,22 @@
+# Wan 2.1 T2V-1.3B: the 1.3B Wan video DiT over UMT5-XXL, with Wan 2.1's
+# 16-channel VAE.
+
+load("./lib/wan2.poem", "wan2")
+
+WAN21_T2V_1P3B = struct(
+    layers = 24,
+    vocab = 256384,
+    dim = 1536,
+    heads = 12,
+    head_dim = 128,
+    ffn = 8960,
+    dit_layers = 30,
+    channels = 16,
+    text_dim = 4096,
+    freq_dim = 256,
+    shift = 3.0,
+    spatial_compression = 8,
+    whole = True,
+)
+
+MODEL = wan2(WAN21_T2V_1P3B)

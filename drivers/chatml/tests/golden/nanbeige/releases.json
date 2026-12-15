@@ -1,0 +1,16 @@
+[
+ {
+  "name": "nanbeige43_3b",
+  "repo": "Nanbeige/Nanbeige4.3-3B",
+  "revision": "2840e39d4ab71e0b7fc34c9ee2b3acfcae134a12",
+  "driver_args": {
+   "preserve_thinking": true,
+   "tools": "hermes_xml",
+   "reasoning_effort": false,
+   "think_cue": true,
+   "trims": false,
+   "default_system": "你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。",
+   "default_tools_system": "你是一位工具函数调用专家，你会得到一个问题和一组可能的工具函数。根据问题，你需要进行一个或多个函数/工具调用以实现目的，请尽量尝试探索通过工具解决问题。\n如果没有一个函数可以使用，请直接使用自然语言回复用户。\n如果给定的问题缺少函数所需的参数，请使用自然语言进行提问，向用户询问必要信息。\n如果调用结果已经足够回答用户问题，请对历史结果进行总结，使用自然语言回复用户。"
+  }
+ }
+]

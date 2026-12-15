@@ -3924,13 +3924,16 @@ impl LoadedPacks {
         let capturing = crate::device::alloc::is_capturing(stream);
         // A native pass (`launch(native = ...)`) has no module: its entry,
         // linked into the crate, launches its own kernels.
+        // ROCm links no native entry: every one is refused as not in its build.
+        #[cfg(not(feature = "rocm"))]
+        let linked = crate::kernels_cuda::attn::native::entry;
+        #[cfg(feature = "rocm")]
+        let linked = |_: &str| None::<NativeEntry>;
         let native = match &pass.native {
-            Some(name) => Some(crate::kernels_cuda::attn::native::entry(name).ok_or_else(
-                || KernelError::Backend {
-                    op: "poem_launch",
-                    detail: format!("native entry `{name}` is not in this build"),
-                },
-            )?),
+            Some(name) => Some(linked(name).ok_or_else(|| KernelError::Backend {
+                op: "poem_launch",
+                detail: format!("native entry `{name}` is not in this build"),
+            })?),
             None => None,
         };
         let func = if native.is_some() {
@@ -5780,6 +5783,15 @@ fn plan_requires_cuda_only(plan: &ConcreteLaunchPlan) -> bool {
             PassOp::BlasGemm(_) | PassOp::MemsetZero(_) => false,
         })
 }
+
+/// A native pass's entry: it reads `count` launch pointers and launches
+/// its own kernels on `stream` (`kernels_cuda::attn::native::Entry`).
+#[cfg(feature = "rocm")]
+type NativeEntry = unsafe extern "C" fn(
+    params: *mut *mut core::ffi::c_void,
+    count: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
 
 /// Whether this build links the native entry `name` (`launch(native = ...)`).
 #[cfg(feature = "device")]

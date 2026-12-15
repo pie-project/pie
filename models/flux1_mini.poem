@@ -1,0 +1,48 @@
+# FLUX.1's miniature: narrow, two blocks of each kind, two-layer encoders.
+
+load("./lib/flux.poem", "flux")
+
+FLUX1_MINI = struct(
+    layers = 2,
+    vocab = 0,
+    dim = 256,
+    heads = 2,
+    head_dim = 128,
+    inter = 1024,
+    latent_ch = 16,
+    patch = 2,
+    context_in = 128,
+    pooled_in = 128,
+    double_blocks = 2,
+    single_blocks = 2,
+    guidance_embeds = True,
+    rope_dims = [16, 56, 56, 0],
+    rope_theta = 10000.0,
+    eps = 1e-6,
+    shift = 3.0,
+    steps = 4,
+    clip_vocab = 1024,
+    clip_hidden = 128,
+    clip_heads = 2,
+    clip_head_dim = 64,
+    clip_inter = 256,
+    clip_layers = 2,
+    clip_max_pos = 77,
+    clip_eps = 1e-5,
+    t5_vocab = 1024,
+    t5_hidden = 128,
+    t5_heads = 2,
+    t5_head_dim = 64,
+    t5_inter = 256,
+    t5_layers = 2,
+    t5_buckets = 32,
+    t5_max_tokens = 64,
+    t5_eps = 1e-6,
+    vae_blocks = [32, 32, 32, 32],
+    vae_layers_per_block = 1,
+    vae_groups = 8,
+    vae_scale = 0.3611,
+    vae_shift = 0.1159,
+)
+
+MODEL = flux(FLUX1_MINI)

@@ -1,0 +1,21 @@
+# A Wan 2.2 miniature: its denoiser alone, 48 wide.
+
+load("./lib/wan2.poem", "wan2")
+
+WAN22_MINI_NANO = struct(
+    layers = 2,
+    vocab = 0,
+    dim = 48,
+    heads = 2,
+    head_dim = 24,
+    ffn = 128,
+    dit_layers = 2,
+    channels = 16,
+    text_dim = 64,
+    freq_dim = 32,
+    shift = 5.0,
+    spatial_compression = 16,
+    whole = False,
+)
+
+MODEL = wan2(WAN22_MINI_NANO)

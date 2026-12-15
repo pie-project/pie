@@ -11,6 +11,10 @@
 //!
 //! The knobs are the deployment's, each weight's activations' quantization
 //! stated by its group (`act`), as a program is given it.
+//!
+//! The Qwen 3.5 family's older package is gone: its programs are tested by
+//! what they read and serve ([`served`], [`loads`]) over checkpoints spelled
+//! as its releases spell them, and held by their pinned digests.
 
 pub mod audio;
 pub mod chatterbox;
@@ -24,18 +28,52 @@ pub mod stable_audio;
 pub mod voxcpm2;
 pub mod zonos3;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use checkpoint::contract::ModelContract;
 use poem::Platform;
 use poem::star::{Knobs, Program, Source, same_lanes};
-use poem_compiler::catalog::Deployment;
+use poem_compiler::catalog::{Deployment, Refused, one_rank};
 use serde_json::Value;
 
-/// What the gate found alike: the lanes it compared, whether it read a
-/// checkpoint's contract, and the parts whose media it compared.
+pub mod altered;
+pub mod deepseek3;
+pub mod deepseek4;
+pub mod diffusion;
+pub mod dots3_note;
+pub mod encoders;
+pub mod ergo;
+pub mod ernie5;
+pub mod gigachat4;
+pub mod glm4;
+pub mod glm5;
+pub mod glm5_next;
+pub mod gpt2;
+pub mod gpt_neox;
+pub mod gpt_oss;
+pub mod haru;
+pub mod hunyuan4;
+pub mod infix;
+pub mod inkling;
+pub mod lfm2_moe;
+pub mod lfm3;
+pub mod mimo2;
+pub mod minicpm5;
+pub mod minimax_m2;
+pub mod minimax_m3;
+pub mod muse;
+pub mod nanbeige4;
+pub mod nemotron_h;
+pub mod owl2;
+pub mod quant;
+pub mod qwen;
+
+/// What the gate found alike: whether it read a checkpoint's contract, and the parts whose media it compared.
 #[derive(Debug)]
 pub struct Alike {
+    /// The lanes compared, one per pick of a value for every switch.
     pub lanes: usize,
     pub contract: bool,
     pub media: Vec<String>,
@@ -47,12 +85,75 @@ pub fn models() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")
 }
 
+/// The program `entry` (a path under [`models`]).
+pub fn program(entry: &str) -> Program {
+    Program::open(&Source::dir(models()), entry).unwrap_or_else(|e| panic!("`{entry}`: {e:#}"))
+}
+
+/// `entry` served from `src` as it is stored, where no older deployment is
+/// left to set it against.
+pub fn served(entry: &str, src: &ztensor::Source) -> Result<Deployment, Refused> {
+    Deployment::of_program(program(entry), "default", src, None, None, 1, 1)
+}
+
+/// `entry` served from `src`, an import to the one dtype `weights` of it,
+/// with `parts` and drafting by `drafter`.
+pub fn imported(
+    entry: &str,
+    weights: poem::Precision,
+    parts: &[&str],
+    drafter: Option<&str>,
+) -> Result<Deployment, Refused> {
+    Deployment::of_target(
+        program(entry),
+        poem::star::Deploy {
+            weights: vec![weights],
+            parts: parts.iter().map(|p| (*p).to_string()).collect(),
+            drafter: drafter.map(str::to_string),
+            ..one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16)
+        },
+    )
+}
+
+/// What `d` reads of `src`, its load planned over the checkpoint: a plane
+/// read at extents its bytes do not hold (an unpack, a scale) fails here.
+pub fn loads(d: &Deployment, src: &ztensor::Source) -> Result<ModelContract, String> {
+    let contract = d
+        .contract(src, Platform::Cuda)
+        .map_err(|e| format!("does not read the checkpoint: {e}"))?;
+    planned(src, &contract)?;
+    Ok(contract)
+}
+
+/// The load of `contract` planned over `src`, its stated tables (a route's
+/// one-hots) mounted as a load mounts them.
+fn planned(src: &ztensor::Source, contract: &ModelContract) -> Result<(), String> {
+    let held = checkpoint::file::zt::describe(src)
+        .map_err(|e| format!("does not describe the checkpoint: {e}"))?;
+    let (held, mounted) = checkpoint::plan::constant::mounted(&held, contract)
+        .map_err(|e| format!("does not mount its constants: {e}"))?;
+    checkpoint::plan::build::build(&held, &mounted, checkpoint::plan::StorageTarget::default())
+        .map_err(|e| format!("does not plan its load of the checkpoint: {e:#}"))?;
+    Ok(())
+}
+
+/// How `contract` reads the plane `name`.
+pub fn read_of(contract: &ModelContract, name: &str) -> String {
+    let t = contract
+        .tensors
+        .iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| panic!("the contract reads no `{name}`"));
+    format!("{:?}", t.expr)
+}
+
 /// The knobs a program is given to serve as `d` does: its kv dtype, the dtype
 /// its weights compute in, each weight's precision (its activations'
 /// quantization with it), and the parts it serves, its drafter among them.
 pub fn knobs(d: &Deployment) -> Result<Knobs, String> {
     let precisions = d
-        .package
+        .package()
+        .unwrap()
         .precisions(&d.model.id, &d.deploy)
         .map_err(|e| format!("`{}`: its precisions: {e:#}", d.name))?;
     let mut parts: BTreeSet<String> = d.deploy.parts.iter().cloned().collect();
@@ -68,6 +169,8 @@ pub fn knobs(d: &Deployment) -> Result<Knobs, String> {
         parts: Some(parts),
         act: BTreeMap::new(),
         weights: None,
+        layers: None,
+        yarn: d.deploy.yarn,
     })
 }
 
@@ -124,6 +227,27 @@ pub fn acts_by_group(knobs: &mut Knobs, groups: &BTreeMap<String, String>) -> Re
         .map(|(group, (_, act))| (group, act))
         .collect();
     Ok(())
+}
+
+thread_local! {
+    static ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Where the gate opens a program's entry: [`models`], unless [`within`]
+/// says otherwise on this thread.
+fn root() -> PathBuf {
+    ROOT.with(|r| r.borrow().clone()).unwrap_or_else(models)
+}
+
+/// `f` run with the gate opening its programs from `dir` (a models
+/// directory of altered entries, [`altered::altered_models`]) rather than
+/// [`models`]: how a family gates its older deployments against a program
+/// with an intended divergence taken out.
+pub fn within<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+    let was = ROOT.with(|r| r.replace(Some(dir.to_path_buf())));
+    let out = f();
+    ROOT.with(|r| *r.borrow_mut() = was);
+    out
 }
 
 /// Whether the program `entry` (a path under [`models`]) serves what the
@@ -230,7 +354,7 @@ fn gated(
 ) -> Result<Alike, String> {
     let d = poem_compiler::catalog::deployment(deployment)
         .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
-    let program = Program::open(&Source::dir(models()), entry)
+    let program = Program::open(&Source::dir(root()), entry)
         .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
     let mut knobs = knobs(d)?;
     // A deployment naming no drafter drafts by itself, where it can: the
@@ -267,7 +391,8 @@ fn gated(
         .map_err(|how| format!("`{entry}` reads media otherwise than `{deployment}`: {how}"))?;
     let platform = Platform::Cuda;
     let old = d
-        .package
+        .package()
+        .unwrap()
         .trace(&d.model.id, &d.deploy, &d.name, platform)
         .map_err(|e| format!("`{deployment}` does not trace: {e:#}"))?;
     let new = program
@@ -287,28 +412,48 @@ fn gated(
             media,
         });
     };
+    // Each imported as it stands. A side a plain import cannot read (a
+    // reader taking one plane apart into a join's legs reads only under that
+    // join) is imported again with the joins the compiler makes of its own
+    // trace, as a load imports it. Tiling and cuts lay the planes out
+    // otherwise, and the contract read is not theirs to change; nor are the
+    // joins where a side reads without them, so no gate a plain import
+    // passes or fails turns on them (and a join's materialized legs cost a
+    // full-size fixture its weight in memory).
+    let joined = |lowering: poem::Lowering| poem::Lowering {
+        joins: lowering.joins,
+        ..Default::default()
+    };
     let was = d
-        .package
+        .package()
+        .unwrap()
         .import(&d.model.id, &d.deploy, src, platform)
+        .or_else(|_| {
+            d.package().unwrap().import_lowered(
+                &d.model.id,
+                &d.deploy,
+                src,
+                platform,
+                &joined(d.lowering(platform)),
+            )
+        })
         .map_err(|e| format!("`{deployment}` does not import the checkpoint: {e}"))?;
     let is = program
         .import(src, platform, &knobs)
+        .or_else(|_| {
+            let lowering = joined(poem_compiler::catalog::lowering_of(&new, d.deploy.tp));
+            program.import_lowered(src, platform, &knobs, &lowering)
+        })
         .map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))?;
     if let Some(how) = contract_difference(&was, &is) {
         return Err(format!(
             "`{entry}` reads the checkpoint otherwise than `{deployment}`: {how}"
         ));
     }
-    // Its reads typed over the checkpoint, as a load's or an import's plan
-    // types them: a plane read at extents its bytes do not hold (an unpack,
-    // a scale) fails here.
-    let held = checkpoint::file::zt::describe(src)
-        .map_err(|e| format!("the checkpoint is not described: {e}"))?;
-    // Its stated tables (a route's one-hots) mounted as a load mounts them.
-    let (held, is) = checkpoint::plan::constant::mounted(&held, &is)
-        .map_err(|e| format!("`{entry}` does not mount its constants: {e}"))?;
-    checkpoint::plan::build::build(&held, &is, checkpoint::plan::StorageTarget::default())
-        .map_err(|e| format!("`{entry}` does not plan its load of the checkpoint: {e:#}"))?;
+    // The older contract is done with; a full-size fixture's plan is
+    // as large again.
+    drop(was);
+    planned(src, &is).map_err(|e| format!("`{entry}` {e}"))?;
     Ok(Alike {
         lanes,
         contract: true,
@@ -346,7 +491,8 @@ fn media_difference(
     ids: Option<&Ids>,
 ) -> Result<Vec<String>, String> {
     let was = d
-        .package
+        .package()
+        .unwrap()
         .image(&d.model.id, &d.deploy)
         .map_err(|e| format!("the deployment's image: {e:#}"))?;
     let is = program.media(knobs);
@@ -372,7 +518,8 @@ fn media_difference(
             }
             for (h, w) in FRAMED {
                 let old = d
-                    .package
+                    .package()
+                    .unwrap()
                     .frame(&d.model.id, &d.deploy, h, w, "still")
                     .map_err(|e| format!("{e:#}"));
                 let new = is.resize.frame(h, w).map_err(|e| format!("{e:#}"));
@@ -494,6 +641,7 @@ fn shown(v: Option<&Value>) -> String {
 }
 
 /// A Qwen 3.5 model's dimensions, as its spec and its entry state them.
+#[derive(Clone, Copy)]
 pub struct Qwen35 {
     pub vocab: u64,
     pub hidden: u64,
@@ -577,6 +725,14 @@ pub enum Layout {
     /// `.weight_scale_inv` factors a 128-square block; `in_proj_ba`, the
     /// router and the shared expert's gate bf16.
     NextFp8,
+    /// [`Layout::Next`] as mlx-community's 4-bit recipe stores it
+    /// ([`Layout::MlxU4`]'s codes under the release's names).
+    NextMlxU4,
+    /// Transformers' names as Qwen's FP8 releases store them: each
+    /// attention and recurrence projection, expert, shared expert and
+    /// dense MLP e4m3 beside f32 `.weight_scale_inv` factors a 128-square
+    /// block, as [`Layout::NextFp8`]; the rest bf16.
+    HfFp8,
 }
 
 /// A tensor of a fixture checkpoint: its name, shape and dtype.
@@ -606,7 +762,12 @@ pub fn qwen35_checkpoint_with(
 ) -> ztensor::Source {
     let mlx = matches!(layout, Layout::Mlx | Layout::MlxU4);
     let modelopt = layout == Layout::ModelOpt;
-    let next = matches!(layout, Layout::Next | Layout::NextFp8);
+    let next = matches!(layout, Layout::Next | Layout::NextFp8 | Layout::NextMlxU4);
+    // MLX's shapes (its convolutions channels last, its experts banked),
+    // under whichever names.
+    let mlx_shaped = mlx || layout == Layout::NextMlxU4;
+    // Expert by expert, as a quantizer of each linear stores them.
+    let by_expert = modelopt || next || layout == Layout::HfFp8;
     let p = if mlx {
         "language_model.model."
     } else if next {
@@ -670,7 +831,7 @@ pub fn qwen35_checkpoint_with(
                 put(n("linear_attn.in_proj_b.weight"), vec![c.v_heads, c.hidden]);
                 put(n("linear_attn.in_proj_a.weight"), vec![c.v_heads, c.hidden]);
             }
-            let conv = if mlx {
+            let conv = if mlx_shaped {
                 vec![qkv, c.conv_kernel, 1]
             } else {
                 vec![qkv, 1, c.conv_kernel]
@@ -692,12 +853,12 @@ pub fn qwen35_checkpoint_with(
             }
             Some((experts, shared)) => {
                 put(n("mlp.gate.weight"), vec![experts, c.hidden]);
-                if mlx {
+                if mlx_shaped {
                     let e = |leg: &str| n(&format!("mlp.switch_mlp.{leg}.weight"));
                     put(e("gate_proj"), vec![experts, c.inter, c.hidden]);
                     put(e("up_proj"), vec![experts, c.inter, c.hidden]);
                     put(e("down_proj"), vec![experts, c.hidden, c.inter]);
-                } else if modelopt || next {
+                } else if by_expert {
                     // Expert by expert, as ModelOpt exports them.
                     for i in 0..experts {
                         let e = |leg: &str| n(&format!("mlp.experts.{i}.{leg}.weight"));
@@ -865,11 +1026,14 @@ pub fn qwen35_checkpoint_with(
     if modelopt {
         tensors = modelopt_quantized(tensors);
     }
-    if layout == Layout::MlxU4 {
+    if matches!(layout, Layout::MlxU4 | Layout::NextMlxU4) {
         tensors = mlx_quantized(tensors);
     }
     if layout == Layout::NextFp8 {
-        tensors = block_fp8(tensors);
+        tensors = block_fp8(tensors, "model.layers.");
+    }
+    if layout == Layout::HfFp8 {
+        tensors = block_fp8(tensors, "model.language_model.layers.");
     }
     edit(&mut tensors);
     sparse_safetensors(&dir.join("model.safetensors"), tensors)
@@ -885,7 +1049,9 @@ fn mlx_quantized(tensors: Vec<Held>) -> Vec<Held> {
             && shape.len() >= 2
             && !name.contains("norm")
             && !name.contains("conv1d")
-            && !name.starts_with("vision_tower.");
+            && !name.starts_with("vision_tower.")
+            // A draft head merged in, as its maker ships it: bf16.
+            && !name.starts_with("aux.");
         if !matrix {
             out.push((name, shape, dtype));
             continue;
@@ -916,15 +1082,17 @@ fn mlx_quantized(tensors: Vec<Held>) -> Vec<Held> {
 /// and recurrence projection FP8 (e4m3 under a scalar `.weight_scale`, and
 /// `.input_scale`); the rest as they were.
 /// The release's block FP8, as Qwen's FP8 releases store it: each
-/// projection e4m3 beside an f32 `.weight_scale_inv` factor a 128-square
-/// block.
-fn block_fp8(tensors: Vec<Held>) -> Vec<Held> {
-    const FP8: [&str; 9] = [
+/// projection of the trunk (its tensors under `prefix`) e4m3 beside an f32
+/// `.weight_scale_inv` factor a 128-square block.
+fn block_fp8(tensors: Vec<Held>, prefix: &str) -> Vec<Held> {
+    const FP8: [&str; 11] = [
         "self_attn.q_proj.weight",
         "self_attn.k_proj.weight",
         "self_attn.v_proj.weight",
         "self_attn.o_proj.weight",
         "linear_attn.in_proj_qkvz.weight",
+        "linear_attn.in_proj_qkv.weight",
+        "linear_attn.in_proj_z.weight",
         "linear_attn.out_proj.weight",
         ".gate_proj.weight",
         ".up_proj.weight",
@@ -932,7 +1100,7 @@ fn block_fp8(tensors: Vec<Held>) -> Vec<Held> {
     ];
     let mut out = Vec::new();
     for (name, shape, dtype) in tensors {
-        if name.starts_with("model.layers.") && FP8.iter().any(|t| name.ends_with(t)) {
+        if name.starts_with(prefix) && FP8.iter().any(|t| name.ends_with(t)) {
             let blocks = vec![shape[0].div_ceil(128), shape[1].div_ceil(128)];
             out.push((format!("{name}_scale_inv"), blocks, "F32"));
             out.push((name, shape, "F8_E4M3"));
@@ -962,8 +1130,9 @@ fn modelopt_quantized(tensors: Vec<Held>) -> Vec<Held> {
     let mut out = Vec::new();
     for (name, shape, dtype) in tensors {
         let stem = name.strip_suffix(".weight").unwrap_or(&name).to_string();
-        let routed = name.contains(".mlp.experts.") || name.contains(".mlp.shared_expert.");
-        if (routed || name == "lm_head.weight") && NVFP4.iter().any(|t| name.ends_with(t)) {
+        // The trunk's MLPs, routed or dense, and the head.
+        let mlp = name.starts_with("model.language_model.layers.") && name.contains(".mlp.");
+        if (mlp || name == "lm_head.weight") && NVFP4.iter().any(|t| name.ends_with(t)) {
             let (rows, cols) = (shape[0], shape[1]);
             out.push((name, vec![rows, cols / 2], "U8"));
             out.push((
@@ -992,8 +1161,9 @@ fn sparse_safetensors(path: &Path, mut tensors: Vec<Held>) -> ztensor::Source {
     let mut at = 0u64;
     for (name, shape, dtype) in &tensors {
         let width = match *dtype {
+            "I64" => 8,
             "F32" | "U32" => 4,
-            "U8" | "F8_E4M3" => 1,
+            "U8" | "F8_E4M3" | "I8" | "F8_E8M0" => 1,
             _ => 2,
         };
         let end = at + shape.iter().product::<u64>() * width;

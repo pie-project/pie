@@ -43,18 +43,16 @@ struct Body {
     previous_response_id: Option<String>,
 }
 
-/// The text of a message's `content`, and the pictures its `input_image`
-/// parts carry.
-fn content_parts(content: &Value, what: &str) -> Result<(String, Vec<Vec<u8>>), ApiError> {
+/// Appends `content` to `message`: its texts, and the pictures its
+/// `input_image` parts carry.
+fn push_content(message: &mut Message, content: &Value, what: &str) -> Result<(), ApiError> {
     match content {
-        Value::String(s) => Ok((s.clone(), Vec::new())),
+        Value::String(s) => message.push_text(s.as_str()),
         Value::Array(parts) => {
-            let mut text = String::new();
-            let mut images = Vec::new();
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
                     Some("input_text") | Some("output_text") | Some("text") => {
-                        text.push_str(part.get("text").and_then(Value::as_str).unwrap_or(""));
+                        message.push_text(part.get("text").and_then(Value::as_str).unwrap_or(""));
                     }
                     Some("input_image") => {
                         if part.get("file_id").is_some_and(|f| !f.is_null()) {
@@ -70,7 +68,7 @@ fn content_parts(content: &Value, what: &str) -> Result<(String, Vec<Vec<u8>>), 
                             .and_then(|u| u.get("url").or(Some(u)))
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        images.push(
+                        message.push_image(
                             crate::image::data_url(url)
                                 .map_err(|e| invalid(format!("{what}: {e}"), Some("input")))?,
                         );
@@ -91,14 +89,16 @@ fn content_parts(content: &Value, what: &str) -> Result<(String, Vec<Vec<u8>>), 
                     }
                 }
             }
-            Ok((text, images))
         }
-        Value::Null => Ok((String::new(), Vec::new())),
-        _ => Err(invalid(
-            format!("{what}: content must be a string or parts"),
-            Some("input"),
-        )),
+        Value::Null => {}
+        _ => {
+            return Err(invalid(
+                format!("{what}: content must be a string or parts"),
+                Some("input"),
+            ));
+        }
     }
+    Ok(())
 }
 
 pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
@@ -139,16 +139,18 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
                                 ));
                             }
                         };
-                        let (text, images) =
-                            content_parts(item.get("content").unwrap_or(&Value::Null), &what)?;
-                        if !images.is_empty() && role != Role::User {
+                        let mut message = Message::new(role);
+                        push_content(
+                            &mut message,
+                            item.get("content").unwrap_or(&Value::Null),
+                            &what,
+                        )?;
+                        if !message.images.is_empty() && role != Role::User {
                             return Err(invalid(
                                 format!("{what}: only user messages may carry images"),
                                 Some("input"),
                             ));
                         }
-                        let mut message = Message::text(role, text);
-                        message.images = images;
                         messages.push(message);
                     }
                     Some("function_call") => {
@@ -178,7 +180,7 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
                                 last.tool_calls.push(call)
                             }
                             _ => {
-                                let mut m = Message::text(Role::Assistant, String::new());
+                                let mut m = Message::new(Role::Assistant);
                                 m.tool_calls.push(call);
                                 messages.push(m);
                             }
@@ -196,6 +198,10 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
                             .iter()
                             .find(|(id, _)| id == call_id)
                             .map(|(_, name)| name.clone());
+                        m.tool_call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
                         messages.push(m);
                     }
                     Some("reasoning") => {}
@@ -626,6 +632,7 @@ pub(crate) fn body(host: &Host, outcome: &Finished) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::Part;
 
     fn turn(role: &str, content: Value) -> Result<ChatRequest, ApiError> {
         parse(json!({"input": [{"type": "message", "role": role, "content": content}]}))
@@ -644,6 +651,10 @@ mod tests {
         let user = req.messages.last().expect("a user turn");
         assert_eq!(user.content, "What is this?");
         assert_eq!(user.images, vec![b"hello".to_vec()]);
+        assert_eq!(
+            user.parts,
+            [Part::Text("What is this?".into()), Part::Image(0)]
+        );
     }
 
     #[test]

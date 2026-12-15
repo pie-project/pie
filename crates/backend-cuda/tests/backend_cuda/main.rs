@@ -49,6 +49,8 @@ mod a_fused_swiglu_sizes_the_decoded_tile_to_its_packed_plane;
 mod a_grouped_window_is_one_window_and_a_segment_list;
 mod a_guest_reads_no_row_past_its_seat;
 mod a_guest_slot_parks_on_the_host_and_comes_back;
+#[cfg(feature = "cuda")]
+mod a_head_mix_answers_what_the_host_answers;
 mod a_host_function_runs_off_the_drivers_thread;
 #[cfg(feature = "cuda")]
 mod a_joined_projection_answers_what_its_legs_answer;
@@ -64,6 +66,7 @@ mod a_masked_beam_beside_plain_decodes_answers_as_each_alone;
 mod a_missing_or_misshapen_input_feed_is_refused_by_name;
 mod a_mixed_fires_last_rows_are_each_lanes_own;
 #[cfg(feature = "cuda")]
+mod a_module_that_spills_past_the_device_is_refused_by_name;
 mod a_no_kernels_floor_matches_cpu_oracle_gate_b;
 mod a_nucleus_cut_agrees_with_the_host_interpreter;
 mod a_padded_row_writes_nothing;
@@ -102,12 +105,16 @@ mod a_two_axis_plan_arms_its_token_bodies;
 mod a_two_class_plan_reads_each_lane_back_from_its_own_seam;
 mod a_verify_lands_what_the_point_rule_reads;
 mod a_vm_pin_unpin_cuda;
+mod a_weight_wider_than_the_compute_dtype_is_refused_by_name;
 mod a_wide_class_attends_every_key_without_a_mask;
 mod a_windowed_row_reads_what_the_full_row_reads;
 mod an_adapted_lane_beside_a_plain_one_answers_as_alone;
 mod an_adapter_is_not_a_lanes_scratch;
 mod an_epilogue_agrees_with_the_host_interpreter;
+mod an_epilogue_past_a_regions_lanes_is_split_and_answers_the_same;
 mod an_exported_kv_stays_mapped;
+#[cfg(feature = "cuda")]
+mod an_mla_absorb_answers_its_formula;
 #[cfg(feature = "cuda")]
 mod an_mxfp4_w4a8_tma_select_matches_its_reference;
 mod an_output_of_ids_reads_as_stored;

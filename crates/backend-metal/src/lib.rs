@@ -92,13 +92,33 @@ pub fn catalog() -> poem_compiler::fuse::select::CompiledCatalog {
 
 #[cfg(test)]
 mod tests {
+    /// The formats each program is swept at.
+    const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+        (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+        (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+    ];
+
+    /// A part and each kind of drafter, each on a small program that has it. No
+    /// split: this backend has one device, and refuses the collectives one names.
+    const ROWS: &[&str] = &[
+        "qwen35_d9b-vision-u4g64-kv-bf16",
+        "qwen35_d9b-mtp-u4g64-kv-bf16",
+        "qwen35_d9b-dflash-u4g64-kv-bf16",
+        "qwen35_d0p8b-eagle-u4g64-kv-bf16",
+        "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
+        "qwen38_27b-dspark-u4g64-kv-bf16",
+    ];
+
     /// Every cover symbol this backend's catalog forms on a catalog deployment is
     /// one its dispatch fires.
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
         let mut refused = std::collections::BTreeSet::new();
         let catalog = super::catalog();
-        for row in poem_compiler::catalog::deployments() {
+        for row in poem_compiler::catalog::deployments()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS))
+        {
             let Ok(trace) = row.try_trace(poem_ir::Platform::Metal) else {
                 continue;
             };
@@ -232,8 +252,8 @@ mod tests {
     #[test]
     fn ane_mlp_weights_are_found_and_excluded_from_plain_projections() {
         let catalog = super::catalog();
-        let row = poem_compiler::catalog::deployment("qwen35-d0.8b-u4g64-kv-bf16")
-            .expect("qwen35-d0.8b-u4g64-kv-bf16 in catalog");
+        let row = poem_compiler::catalog::deployment("qwen35_d0p8b-u4g64-kv-bf16")
+            .expect("the 0.8B at u4g64");
         let covered = poem_compiler::fuse::select::annotate_specs(
             row.trace(poem_ir::Platform::Metal),
             &catalog,
@@ -243,7 +263,7 @@ mod tests {
         assert_eq!(
             mlp_keys.len(),
             24,
-            "qwen35-d0.8b has 24 dense SwiGLU MLPs eligible for ANE splitting"
+            "the 0.8B has 24 dense SwiGLU MLPs eligible for ANE splitting"
         );
         let claimed: Vec<_> = mlp_keys.iter().map(|&(g, d, _)| (g, d)).collect();
         let cover_gate_ups: std::collections::BTreeSet<_> = covered

@@ -59,6 +59,16 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     if boot.world.size > 1 && boot.comm.is_null() {
         device.set_rank(boot.world.rank);
     }
+    // The local memory kernels spill to, reserved for every thread before
+    // the ceiling below reads the card's room: the pool sizes around it,
+    // and a region that spills within it never asks the device for more.
+    #[cfg(not(feature = "rocm"))]
+    crate::program::compile::reserve_spill(
+        "[engine] spill_per_thread",
+        boot.knobs
+            .spill_per_thread
+            .unwrap_or(super::SPILL_PER_THREAD),
+    )?;
     // What the card may hold while this load runs, resolved here before the
     // load takes anything: every later reading of its room is under it.
     let ceiling = crate::store::load_ceiling(boot.allowance, true)?;

@@ -155,7 +155,8 @@ fn resumed_walks_infer_as_fresh_ones(
     let mut wrong = Vec::new();
     for row in rows {
         let trace = row
-            .package
+            .package()
+            .unwrap()
             .trace(
                 &row.model.id,
                 &row.deploy,

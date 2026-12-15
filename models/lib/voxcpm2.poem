@@ -11,7 +11,7 @@ load("./checkpoints.poem", "read_expr", "read_tensor")
 load("./attn.poem", "attend")
 load("./elemwise.poem", "residual_add", "sinusoid")
 load("./nn.poem", "rmsnorm", "swiglu")
-load("./schedules.poem", "falling_sway_times")
+load("./audio_schedules.poem", "falling_sway_times")
 
 # VoxCPM2's tokenizer: SentencePiece-style BPE, a word marker before every
 # span between specials, bytes it cannot spell as `<0xNN>` pieces, and each

@@ -21,7 +21,7 @@ impl pie::inferlet::reasoning::Host for ProcessCtx {}
 
 impl pie::inferlet::reasoning::HostDecoder for ProcessCtx {
     async fn new(&mut self) -> Result<Resource<Decoder>> {
-        let inner = crate::model::model().instruct().reasoning_decoder();
+        let inner = crate::model::model().templated()?.reasoning_decoder();
         let decoder = Decoder {
             inner,
             pending: VecDeque::new(),
@@ -31,7 +31,7 @@ impl pie::inferlet::reasoning::HostDecoder for ProcessCtx {
 
     async fn for_cue(&mut self, cue: Vec<u32>) -> Result<Resource<Decoder>> {
         let inner = crate::model::model()
-            .instruct()
+            .templated()?
             .reasoning_decoder_for_cue(&cue);
         let decoder = Decoder {
             inner,

@@ -19,7 +19,7 @@
 <fieldset>
   <legend>1. Model</legend>
   <label for="model">artifact URL</label>
-  <input id="model" type="text" value="models/qwen--qwen3-5-0-8b.qwen35-d0-8b-u4g64-kv-bf16.wgpu.zt">
+  <input id="model" type="text" value="models/qwen--qwen3-5-0-8b.qwen35_d0p8b.wgpu.zt">
   <br>
   <label for="config">engine config</label>
   <input id="config" type="text" value='budget_device = "1GiB"'>
@@ -92,6 +92,8 @@
 
   function configToml() {
     const lines = $("config").value.split(",").map((s) => s.trim()).filter(Boolean);
+    // `spec`: the model entry serving an artifact a program's target was imported to.
+    if (params.get("spec")) lines.push(`spec = ${JSON.stringify(params.get("spec"))}`);
     return lines.join("\n") + "\n";
   }
 

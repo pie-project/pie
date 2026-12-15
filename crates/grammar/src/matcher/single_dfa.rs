@@ -75,7 +75,7 @@ impl SingleDfaEngine {
                     bitmask[j] |= word;
                 }
             }
-            if !mask.uncertain_tokens.is_empty() {
+            if mask.undecided {
                 need_trie_walk = true;
             }
         }

@@ -11,7 +11,7 @@ load("./checkpoints.poem", "read_expr", "read_tensor")
 load("./attn.poem", "attend")
 load("./elemwise.poem", "residual_add", "sinusoid")
 load("./nn.poem", "conv3d", "layernorm", "rmsnorm", "swiglu")
-load("./schedules.poem", "cosine_times")
+load("./audio_schedules.poem", "cosine_times")
 
 # Chatterbox's tokenizer: BPE over characters, split at word and punctuation
 # runs, each space of the text the token `[SPACE]`. The file wraps no text,
