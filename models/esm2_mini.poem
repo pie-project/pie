@@ -11,6 +11,7 @@ MINI = struct(
     inter = 512,
     theta = 10000.0,
     eps = 1e-5,
+    token_dropout = True,
 )
 
 MODEL = esm2(MINI)

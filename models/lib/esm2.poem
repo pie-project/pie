@@ -5,7 +5,12 @@
 # NeoX rotary positions, ragged unmasked attention over each lane's rows, an
 # exact-GELU FFN and a final LayerNorm, under its masked-LM head (`dense ->
 # GELU -> LayerNorm -> tied decoder + bias`). It emits the head's `"logits"`
-# and the final hidden `"embeddings"` at the rows read out.
+# and the final hidden `"embeddings"` at the rows read out. Where the release
+# states `token_dropout`, its embeddings are rescaled by each lane's masked
+# share (`drop_masked`); the older package leaves them as they are.
+#
+# It runs on CUDA and the CPU alone: that share is a `gather.segment_pool`,
+# which Metal, wgpu, Vulkan, XLA and ROCm refuse by name, having no kernel.
 #
 # Its weights state no dtype: the deployment's precisions hold them. The group
 # `proj` is every projection of the encoder; `table` the token table and
@@ -18,11 +23,12 @@ load("./nn.poem", "layernorm")
 
 # ESM's residue vocabulary, as its `vocab.txt` lists it: its markers, one
 # token a residue, split on whitespace as its tokenizer splits.
+TOKENIZER_MASK = 32
 TOKENIZER = tokenizer.char_bpe(
     vocab = 33,
     split = r"[^\s]+",
     unk_id = 3,
-    specials = {"<cls>": 0, "<pad>": 1, "<eos>": 2, "<unk>": 3, "<null_1>": 31, "<mask>": 32},
+    specials = {"<cls>": 0, "<pad>": 1, "<eos>": 2, "<unk>": 3, "<null_1>": 31, "<mask>": TOKENIZER_MASK},
     # The tokens its release's post-processor wraps a text in.
     roles = {"bos": "<cls>", "eos": "<eos>"},
 )
@@ -66,6 +72,28 @@ def encoder_layer(c):
         return residual_add(h, y)
 
     return module(s, forward)
+
+# The share of tokens ESM's training masked out of the input: 15% chosen, 80%
+# of them replaced by `<mask>`.
+TRAINED_MASKED = 0.15 * 0.8
+
+def drop_masked(y, ids, inputs):
+    """`y`, the embedding of `ids`, as the release reads it (its config's
+    `token_dropout`): a `<mask>`'s row zeroed, and every row scaled by the
+    share of tokens left unmasked in training over the share its own lane
+    leaves unmasked, its markers counted. A lane masking nothing is scaled
+    by 0.88."""
+    kept = ops.gather.reshape(ids.cast(dtype.f32).ne(float(TOKENIZER_MASK)), [1])
+    share = ops.gather.segment_pool(
+        ops.gather.pack_rows(kept, inputs.row_permutation()),
+        inputs.lane_indptr(),
+        "mean",
+    )
+    # A lane of nothing but masks keeps no row, so what it divides by is moot;
+    # the floor keeps it from dividing by none.
+    share = ops.gather.rows(share, inputs.request_of_token()).max(1e-6)
+    scale = kept * (1.0 - TRAINED_MASKED) / share
+    return (y.cast(dtype.f32) * scale).cast(y.dtype)
 
 def mlm_head(c):
     s = struct(
@@ -134,7 +162,10 @@ def esm2(c, layers = None):
     def forward(s, inputs):
         positions = inputs.positions()
         g = struct(perm = inputs.row_permutation(), csr = inputs.lane_indptr())
-        y = s.word_embed(inputs.tokens())
+        ids = inputs.tokens()
+        y = s.word_embed(ids)
+        if c.token_dropout:
+            y = drop_masked(y, ids, inputs)
         for layer in s.layers:
             y = layer(y, g, positions)
         y = s.final_norm(y)

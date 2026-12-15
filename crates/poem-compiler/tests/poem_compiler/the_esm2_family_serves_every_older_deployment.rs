@@ -3,9 +3,17 @@
 //! imported to its one dtype (`gate_by_target`) over a fixture of its
 //! release (f32, as each ships), and served as stored (`gate_as_stored`, its
 //! bf16 deployments) over the release re-saved at bf16.
+//!
+//! One intended divergence: every ESM-2 release states `token_dropout`, which
+//! zeroes a `<mask>`'s embedding and rescales each lane's rows by its masked
+//! share (`drop_masked`); the older package reads the table and no more. Each
+//! entry states that model fact (`FIDELITY`), and the older deployments are
+//! gated against the entries with it taken out; that it alone sets the two
+//! apart is shown by gating the committed entries, which fails.
 
+use crate::equivalence::altered::altered_models;
 use crate::equivalence::encoders::{Protein, esm2_checkpoint, esm2_checkpoint_with};
-use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target};
+use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, within};
 
 const T33_650M: Protein = Protein {
     vocab: 33,
@@ -50,8 +58,43 @@ const SIZES: [(&str, &str, Protein); 5] = [
     ("esm2-mini", "esm2_mini.poem", MINI),
 ];
 
+/// The model facts the program reads and the older package does not, by the
+/// text an entry states each at: ESM-2's `token_dropout`.
+const FIDELITY: [(&str, &str); 1] = [("token_dropout = True", "token_dropout = False")];
+
+/// A models directory whose ESM-2 entries state none of [`FIDELITY`]: what
+/// the older package serves.
+fn older() -> Scratch {
+    let entries: Vec<&str> = SIZES.iter().map(|(_, entry, _)| *entry).collect();
+    let edits: Vec<(&str, &str, &str)> = (entries.iter())
+        .flat_map(|&entry| FIDELITY.map(|(is, was)| (entry, is, was)))
+        .collect();
+    altered_models(&entries, &edits)
+}
+
 #[test]
 fn every_older_deployment_is_served_by_its_size_s_program() {
+    let older = older();
+    within(older.path(), every_older_deployment_gated);
+}
+
+/// Each of [`FIDELITY`] alone sets the program apart from an older
+/// deployment: its graph, not its lanes' count, differs.
+#[test]
+fn each_intended_divergence_is_one() {
+    for (fact, _) in FIDELITY {
+        let why = gate("esm2-mini-bf16-kv-bf16", "esm2_mini.poem", None, None).expect_err(fact);
+        assert!(
+            why.contains("esm2_mini.poem")
+                && why.contains("differs")
+                && !why.contains("does not open")
+                && !why.contains("does not trace"),
+            "{fact}: {why}"
+        );
+    }
+}
+
+fn every_older_deployment_gated() {
     let (mut weighed, mut targeted, mut stored) = (0, 0, 0);
     for (id, entry, c) in SIZES {
         let dir = Scratch::new("esm2");
@@ -105,18 +148,21 @@ fn a_program_of_another_width_is_caught() {
 
 #[test]
 fn a_checkpoint_one_width_off_is_caught_by_its_tensor() {
+    let older = older();
     let dir = Scratch::new("esm2-wide");
     let name = "esm.encoder.layer.4.intermediate.dense.weight";
     let src = esm2_checkpoint_with(dir.path(), &T12_35M, "F32", |tensors| {
         let t = tensors.iter_mut().find(|t| t.0 == name).unwrap();
         t.1 = vec![1921, 480];
     });
-    let why = gate(
-        "esm2-t12-35m-bf16-kv-bf16",
-        "esm2_t12_35m.poem",
-        Some(&src),
-        None,
-    )
+    let why = within(older.path(), || {
+        gate(
+            "esm2-t12-35m-bf16-kv-bf16",
+            "esm2_t12_35m.poem",
+            Some(&src),
+            None,
+        )
+    })
     .unwrap_err();
     // The contract catches it at the leaf the tensor feeds.
     assert!(
@@ -127,13 +173,16 @@ fn a_checkpoint_one_width_off_is_caught_by_its_tensor() {
 
 #[test]
 fn a_bf16_checkpoint_served_as_stored_by_an_8_bit_deployment_is_caught() {
+    let older = older();
     let dir = Scratch::new("esm2-stored-otherwise");
     let src = esm2_checkpoint(dir.path(), &T30_150M, "BF16");
-    gate_as_stored(
-        "esm2-t30-150m-u8g64-kv-bf16",
-        "esm2_t30_150m.poem",
-        &src,
-        None,
-    )
+    within(older.path(), || {
+        gate_as_stored(
+            "esm2-t30-150m-u8g64-kv-bf16",
+            "esm2_t30_150m.poem",
+            &src,
+            None,
+        )
+    })
     .unwrap_err();
 }

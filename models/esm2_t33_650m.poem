@@ -11,6 +11,7 @@ T33_650M = struct(
     inter = 5120,
     theta = 10000.0,
     eps = 1e-5,
+    token_dropout = True,
 )
 
 MODEL = esm2(T33_650M)
