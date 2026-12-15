@@ -12,7 +12,7 @@ use crate::envelope::Envelope;
 use crate::error::ApiError;
 use crate::frame::Frame;
 use crate::reply::{Finished, Host, Logprob, Token};
-use crate::request::{ChatRequest, ToolCall};
+use crate::request::{ChatRequest, Role, ToolCall};
 use crate::{anthropic, gemini, openai};
 
 /// The wire a request came in on, and what its reply is shaped by.
@@ -87,18 +87,55 @@ pub fn parse_chat(envelope: &Envelope) -> Result<(ChatProtocol, ChatRequest), Ap
     Ok((protocol, req))
 }
 
+/// [`parse_chat`] for a driver that also places the pictures of a system
+/// message and of a tool's result: those are read too, where [`parse_chat`]
+/// refuses them. An assistant message's are still refused.
+pub fn parse_chat_pictured(envelope: &Envelope) -> Result<(ChatProtocol, ChatRequest), ApiError> {
+    let protocol = ChatProtocol::of(envelope)?;
+    let req = parse_as(&protocol, envelope, Pictures::AllButAssistant)?;
+    Ok((protocol, req))
+}
+
 /// `envelope`'s request read as `protocol`, whatever its path says: for a
 /// driver that serves one protocol whatever route reached it.
 pub fn parse_chat_as(
     protocol: &ChatProtocol,
     envelope: &Envelope,
 ) -> Result<ChatRequest, ApiError> {
+    parse_as(protocol, envelope, Pictures::User)
+}
+
+/// The messages whose pictures are read; another's are refused.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pictures {
+    User,
+    AllButAssistant,
+}
+
+impl Pictures {
+    /// Why a picture in a message of `role` is refused, where it is.
+    pub(crate) fn refuse(self, role: Role) -> Option<&'static str> {
+        match self {
+            Self::User if role != Role::User => Some("only user messages may carry images"),
+            Self::AllButAssistant if role == Role::Assistant => {
+                Some("an assistant message may carry no images")
+            }
+            _ => None,
+        }
+    }
+}
+
+fn parse_as(
+    protocol: &ChatProtocol,
+    envelope: &Envelope,
+    pictures: Pictures,
+) -> Result<ChatRequest, ApiError> {
     let body = envelope.body.clone();
     match protocol {
-        ChatProtocol::OpenAiChat => openai::chat::parse(body),
+        ChatProtocol::OpenAiChat => openai::chat::parse(body, pictures),
         ChatProtocol::OpenAiCompletions => openai::completions::parse(body),
-        ChatProtocol::OpenAiResponses => openai::responses::parse(body),
-        ChatProtocol::Anthropic => anthropic::parse(body),
+        ChatProtocol::OpenAiResponses => openai::responses::parse(body, pictures),
+        ChatProtocol::Anthropic => anthropic::parse(body, pictures),
         ChatProtocol::Gemini { .. } => gemini::parse(&envelope.body),
     }
 }

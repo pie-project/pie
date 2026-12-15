@@ -21,6 +21,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::chat::Pictures;
 use crate::error::ApiError;
 use crate::frame::Frame;
 use crate::reply::{Finish, Finished, Host};
@@ -99,7 +100,29 @@ fn push_texts(message: &mut Message, value: &Value, what: &str) -> Result<(), Ap
     Ok(())
 }
 
-pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
+/// Appends a tool result's blocks to `message`: its texts, and its pictures
+/// where `pictures` reads a result's.
+fn push_result(
+    message: &mut Message,
+    value: &Value,
+    what: &str,
+    pictures: Pictures,
+) -> Result<(), ApiError> {
+    let blocks = match value {
+        Value::Array(blocks) if pictures.refuse(Role::Tool).is_none() => blocks,
+        _ => return push_texts(message, value, what),
+    };
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("image") {
+            message.push_image(image_of(block, what)?);
+        } else {
+            push_texts(message, &Value::Array(vec![block.clone()]), what)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiError> {
     let body: Body =
         serde_json::from_value(body).map_err(|e| invalid(format!("request body: {e}")))?;
     let max_tokens = body
@@ -144,7 +167,8 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
                                     .unwrap_or("");
                                 let mut result = Message::new(Role::Tool);
                                 if let Some(v) = block.get("content") {
-                                    push_texts(&mut result, v, &format!("{what}.tool_result"))?;
+                                    let what = format!("{what}.tool_result");
+                                    push_result(&mut result, v, &what, pictures)?;
                                 }
                                 result.tool_name = call_names
                                     .iter()
@@ -498,7 +522,10 @@ mod tests {
     use crate::request::Part;
 
     fn turn(content: Value) -> Result<ChatRequest, ApiError> {
-        parse(json!({"max_tokens": 8, "messages": [{"role": "user", "content": content}]}))
+        parse(
+            json!({"max_tokens": 8, "messages": [{"role": "user", "content": content}]}),
+            Pictures::User,
+        )
     }
 
     #[test]

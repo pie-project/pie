@@ -52,6 +52,9 @@ pub struct Variant {
     pub vision: bool,
 }
 
+/// The tokens a picture's encoded bytes stand as, asked for as it is written.
+pub type See<'a> = dyn FnMut(&[u8]) -> Result<Vec<u32>, String> + 'a;
+
 impl Variant {
     /// The variant `driver_args` states. `format` has no default: one
     /// release's template is wrong for another's model. A key this driver
@@ -114,17 +117,17 @@ impl Variant {
     }
 
     /// The conversation and the cue, or why the template cannot hold it.
-    /// `spans` are each message's pictures, as tokens, each written where its
-    /// message holds it; only a `vision` release is given any.
-    pub fn write(&self, req: &ChatRequest, spans: &[Vec<Vec<u32>>]) -> Result<Pieces, String> {
+    /// `see` is a picture's tokens, asked for as each is written: in the
+    /// order they stand in the prompt, which is not the request's where
+    /// results are put in the order of their calls. Only a `vision` release
+    /// asks.
+    pub fn write(&self, req: &ChatRequest, see: &mut See<'_>) -> Result<Pieces, String> {
         let pictured = req.messages.iter().any(|m| !m.images.is_empty());
         if pictured && !self.vision && !self.reminds() {
             return Err("this model takes no pictures".into());
         }
-        if self.vision
-            && (req.messages.iter()).any(|m| m.role != Role::User && !m.images.is_empty())
-        {
-            return Err("this model takes pictures in user messages only".into());
+        if (req.messages.iter()).any(|m| m.role == Role::Assistant && !m.images.is_empty()) {
+            return Err("this model takes no pictures in an assistant message".into());
         }
         // What GLM-4.5 puts between parts, later releases having nothing.
         let line = if self.format == Format::Glm45 {
@@ -169,26 +172,12 @@ impl Variant {
             let m = &run[0];
             match m.role {
                 Role::System => {
-                    p.control("<|system|>").control(line).data(&m.content);
+                    p.control("<|system|>").control(line);
+                    self.content(&mut p, m, see)?;
                 }
                 Role::User => {
                     p.control("<|user|>").control(line);
-                    let mut seen = spans.get(first).into_iter().flatten();
-                    for part in &m.parts {
-                        match part {
-                            Part::Text(text) => {
-                                p.data(text);
-                            }
-                            Part::Image(_) if self.vision => {
-                                let span = seen.next().ok_or("a picture came with no tokens")?;
-                                p.tokens(span.clone());
-                            }
-                            // Refused above where the release writes no words for one.
-                            Part::Image(_) => {
-                                p.control(NO_PICTURES);
-                            }
-                        }
-                    }
+                    self.content(&mut p, m, see)?;
                     if self.format == Format::Glm45
                         && req.thinking == Thinking::Disabled
                         && !m.content.ends_with("/nothink")
@@ -204,12 +193,9 @@ impl Variant {
                     p.control("<|observation|>");
                     let before = first.checked_sub(1).map(|i| &req.messages[i]);
                     for result in self.in_call_order(before, run) {
-                        p.control(line)
-                            .control("<tool_response>")
-                            .control(line)
-                            .data(&result.content)
-                            .control(line)
-                            .control("</tool_response>");
+                        p.control(line).control("<tool_response>").control(line);
+                        self.content(&mut p, result, see)?;
+                        p.control(line).control("</tool_response>");
                     }
                 }
             }
@@ -223,6 +209,19 @@ impl Variant {
             (_, false) => THINK_CLOSE,
         });
         Ok(p)
+    }
+
+    /// A message's texts and pictures, in the order it holds them.
+    fn content(&self, p: &mut Pieces, m: &Message, see: &mut See<'_>) -> Result<(), String> {
+        for part in &m.parts {
+            match part {
+                Part::Text(text) => p.data(text),
+                Part::Image(i) if self.vision => p.tokens(see(&m.images[*i])?),
+                // `write` refuses one where the release writes no words for it.
+                Part::Image(_) => p.control(NO_PICTURES),
+            };
+        }
+        Ok(())
     }
 
     /// Whether a picture is written as the words for a model that sees none.
@@ -568,31 +567,70 @@ mod tests {
 
     #[test]
     fn a_picture_is_its_span_or_words_or_refused_as_the_release_takes_it() {
+        let blind = |_: &[u8]| panic!("no picture is seen");
+        let see = |bytes: &[u8]| Ok(vec![900 + u32::from(bytes[0])]);
+        let chars = |t: &str| t.chars().map(u32::from).collect::<Vec<u32>>();
         let mut m = Message::text(Role::User, "what?");
-        m.push_image(vec![0]);
+        m.push_image(vec![1]);
         m.push_text(" and this?");
-        let req = ChatRequest::new(vec![m]);
-        let blind = variant("glm53").write(&req, &[]).unwrap().text();
-        assert!(blind.contains("<|user|>what?<reminder>You are unable to process this image"));
-        assert!(blind.contains("</reminder> and this?"));
+        let req = ChatRequest::new(vec![m.clone()]);
+        let text = variant("glm53").write(&req, &mut { blind }).unwrap().text();
+        assert!(text.contains("<|user|>what?<reminder>You are unable to process this image"));
+        assert!(text.contains("</reminder> and this?"));
         let sees = Variant {
             vision: true,
             ..variant("glm53")
         };
-        let seen = sees.write(&req, &[vec![vec![901, 902]]]).unwrap();
+        let seen = sees.write(&req, &mut { see }).unwrap();
         assert!(!seen.text().contains("reminder"));
-        let tokens = seen.encode(|t| t.bytes().map(u32::from).collect()).tokens;
-        let at = tokens.iter().position(|&t| t == 901).unwrap();
-        assert_eq!(
-            tokens[at - 1..at + 3],
-            [u32::from(b'?'), 901, 902, u32::from(b' ')]
-        );
-        let mut elsewhere = req.clone();
-        elsewhere.messages[0].role = Role::Tool;
-        let refused = sees.write(&elsewhere, &[vec![vec![901]]]).unwrap_err();
-        assert!(refused.contains("user messages only"), "{refused}");
-        let refused = variant("glm47").write(&req, &[]).unwrap_err();
+        let tokens = seen.encode(|t| t.chars().map(u32::from).collect()).tokens;
+        // Between the texts it was sent between.
+        let between = [chars("what?"), vec![901], chars(" and this?")].concat();
+        assert!(tokens.windows(between.len()).any(|w| w == between));
+        let refused = variant("glm47").write(&req, &mut { blind }).unwrap_err();
         assert!(refused.contains("no pictures"), "{refused}");
+        for variant in [sees, variant("glm53")] {
+            let mut m = m.clone();
+            m.role = Role::Assistant;
+            let req = ChatRequest::new(vec![m]);
+            let refused = variant.write(&req, &mut { see }).unwrap_err();
+            assert!(refused.contains("assistant message"), "{refused}");
+        }
+    }
+
+    /// The engine is handed pictures in the order they are asked for, so that
+    /// must be their order in the prompt, whatever the request's.
+    #[test]
+    fn pictures_are_seen_in_the_order_they_are_written() {
+        let req = r#"{"model": "m", "messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "b", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "b", "content": "second"},
+            {"role": "tool", "tool_call_id": "a", "content": "first"}]}"#;
+        let envelope = inferlet_wire::Envelope::parse(&format!(r#"{{"body": {req}}}"#)).unwrap();
+        let mut req =
+            inferlet_wire::parse_chat_as(&inferlet_wire::ChatProtocol::OpenAiChat, &envelope)
+                .unwrap();
+        req.messages[2].push_image(vec![2]);
+        req.messages[3].push_image(vec![1]);
+        let sees = Variant {
+            vision: true,
+            ..variant("glm53")
+        };
+        let mut asked = Vec::new();
+        let written = sees
+            .write(&req, &mut |bytes| {
+                asked.push(900 + u32::from(bytes[0]));
+                Ok(vec![900 + u32::from(bytes[0])])
+            })
+            .unwrap();
+        let tokens = written
+            .encode(|t| t.bytes().map(u32::from).collect())
+            .tokens;
+        let placed: Vec<u32> = tokens.into_iter().filter(|&t| t > 900).collect();
+        assert_eq!((placed, asked), (vec![901, 902], vec![901, 902]));
     }
 
     #[test]
