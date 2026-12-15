@@ -49,6 +49,8 @@ mod a_fused_swiglu_sizes_the_decoded_tile_to_its_packed_plane;
 mod a_grouped_window_is_one_window_and_a_segment_list;
 mod a_guest_reads_no_row_past_its_seat;
 mod a_guest_slot_parks_on_the_host_and_comes_back;
+#[cfg(feature = "cuda")]
+mod a_head_mix_answers_what_the_host_answers;
 mod a_host_function_runs_off_the_drivers_thread;
 #[cfg(feature = "cuda")]
 mod a_joined_projection_answers_what_its_legs_answer;

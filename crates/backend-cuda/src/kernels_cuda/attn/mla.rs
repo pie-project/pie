@@ -308,6 +308,77 @@ pub fn batched_matmul(
     }
 }
 
+/// Contraction over the head axis (`Linear::MixHeads`): `y[t, n, d] =
+/// sum_h w[n, h] * act[t, h, d]` (`w` stored `[n, h]`, or `[h, n]` when
+/// `!w_transposed`), one product a token over the one weight, accumulated
+/// in f32.
+#[allow(clippy::too_many_arguments)]
+pub fn mix_heads(
+    ctx: &Ctx,
+    act: Tensor,
+    w: Tensor,
+    heads: u32,
+    n: u32,
+    d: u32,
+    w_transposed: bool,
+    y: &mut Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "linear.mix_heads";
+    dtype_dispatch!(OP, act.dtype, { Bf16 => () });
+    dtype_dispatch!(OP, w.dtype, { Bf16 => () });
+    dtype_dispatch!(OP, y.dtype, { Bf16 => () });
+    let tokens = count(OP, "rows", act.rows)?;
+    let heads_i = stated(OP, heads)?;
+    let n_i = stated(OP, n)?;
+    let d_i = stated(OP, d)?;
+    let handle = ctx.cublas(OP)?;
+    #[cfg(feature = "cuda")]
+    {
+        use cudarc::cublas::sys::cublasOperation_t;
+        // Row-major `y[t] = w . act[t]` read column-major is
+        // `y[t]^T = act[t]^T . w^T`: `act[t]^T` is `d x heads` (ld `d`),
+        // `w^T` is `heads x n`, what a `[n, heads]` weight is read
+        // column-major (ld `heads`), and a `[heads, n]` one transposed.
+        let op_b = if w_transposed {
+            cublasOperation_t::CUBLAS_OP_N
+        } else {
+            cublasOperation_t::CUBLAS_OP_T
+        };
+        let ldb = if w_transposed { heads_i } else { n_i };
+        let stride_act = i64::from(heads) * i64::from(d);
+        let stride_y = i64::from(n) * i64::from(d);
+        // SAFETY: `handle` is `ctx`'s bound cuBLAS handle; `act` and `y`
+        // hold `tokens` matrices of `heads x d` and `n x d`, `w` the one
+        // `n x heads` (or `heads x n`) read by every token (stride 0).
+        unsafe {
+            gemm_strided(
+                handle,
+                cublasOperation_t::CUBLAS_OP_N,
+                op_b,
+                act.ptr,
+                w.ptr,
+                y.ptr,
+                d_i,
+                n_i,
+                heads_i,
+                d_i,
+                stride_act,
+                ldb,
+                0,
+                d_i,
+                stride_y,
+                tokens,
+            )
+        }
+        .map_err(|status| cublas_refused(OP, status))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (handle, act, w, y, tokens, heads_i, n_i, d_i, w_transposed);
+        Err(crate::kernels_cuda::jit::runtimeless(OP))
+    }
+}
+
 #[cfg(feature = "cuda")]
 fn cublas_refused(op: &'static str, status: i32) -> Error {
     refuse(
@@ -340,9 +411,46 @@ unsafe fn absorb(
     stride_c: i64,
     heads: i32,
 ) -> Result<(), i32> {
+    let op_b = cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_N;
+    // SAFETY: as this fn's contract states.
+    unsafe {
+        gemm_strided(
+            handle, op_a, op_b, a, b, c, m, n, k, lda, stride_a, ldb, stride_b, ldc, stride_c,
+            heads,
+        )
+    }
+}
+
+/// # Safety
+///
+/// `handle` is a live cuBLAS handle; `a`, `b` and `c` are device addresses
+/// of `batch` bf16 matrices each, `op_a(a)` `m x k`, `op_b(b)` `k x n` and
+/// `c` `m x n` column-major, at the given strides (0 for one read by every
+/// product) and leading dimensions, with `c` writable and not overlapping
+/// `a` or `b`.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_strided(
+    handle: *mut core::ffi::c_void,
+    op_a: cudarc::cublas::sys::cublasOperation_t,
+    op_b: cudarc::cublas::sys::cublasOperation_t,
+    a: u64,
+    b: u64,
+    c: u64,
+    m: i32,
+    n: i32,
+    k: i32,
+    lda: i32,
+    stride_a: i64,
+    ldb: i32,
+    stride_b: i64,
+    ldc: i32,
+    stride_c: i64,
+    batch: i32,
+) -> Result<(), i32> {
     use cudarc::cublas::sys::{
         cublasComputeType_t, cublasContext, cublasGemmAlgo_t, cublasGemmStridedBatchedEx,
-        cublasOperation_t, cublasStatus_t, cudaDataType,
+        cublasStatus_t, cudaDataType,
     };
 
     let alpha = 1.0f32;
@@ -359,7 +467,7 @@ unsafe fn absorb(
             cublasGemmStridedBatchedEx(
                 handle.cast::<cublasContext>(),
                 op_a,
-                cublasOperation_t::CUBLAS_OP_N,
+                op_b,
                 m,
                 n,
                 k,
@@ -377,7 +485,7 @@ unsafe fn absorb(
                 cudaDataType::CUDA_R_16BF,
                 ldc,
                 stride_c,
-                heads,
+                batch,
                 cublasComputeType_t::CUBLAS_COMPUTE_32F,
                 cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
             )
