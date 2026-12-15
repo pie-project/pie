@@ -103,6 +103,28 @@ impl Guide for Held {
     }
 }
 
+/// Take a continued turn past `tokens`, which its client was sent: each
+/// through the guide and then `read`, which answers whether the demux still
+/// reads reasoning after it, in the order a sampled token goes. The grammar
+/// goes on where the turn was cut; begun anew, it would hold the rest to a
+/// second answer, or wait for a thinking block to close that had.
+fn replay(
+    tokens: &[u32],
+    mut guide: Option<&mut dyn Guide>,
+    reasoning: &Cell<bool>,
+    mut read: impl FnMut(u32) -> bool,
+) -> Result<(), String> {
+    for &token in tokens {
+        if let Some(guide) = guide.as_deref_mut() {
+            guide
+                .accept(token)
+                .map_err(|e| format!("advance grammar: {e}"))?;
+        }
+        reasoning.set(read(token));
+    }
+    Ok(())
+}
+
 /// The constraint a request puts on the output, as a live guide.
 fn constraint(req: &Request) -> Result<Option<Box<dyn Guide>>, String> {
     let forced = req.forces_tool_call();
@@ -275,7 +297,8 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
     // What the client was sent already passes through the decoders, the
     // stop hold-back and the adapter's stream, whose frames the client has
     // (`crate::continuation`), so they all stand where they stood.
-    for &token in &continued {
+    let replayed = guide.as_mut().map(|g| g.as_mut() as &mut dyn Guide);
+    replay(&continued, replayed, &reasoning, |token| {
         if ids {
             token_ids.push(token);
             if req.stream {
@@ -285,7 +308,14 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
         if let Ok(events) = demux.feed(token) {
             let _ = out.deliver(events, &mut *sink.borrow_mut());
         }
-    }
+        demux.in_reasoning()
+    })?;
+    // One of them may have ended the answer: nothing follows it.
+    let budget = if guide.as_ref().is_some_and(|g| g.is_terminated()) {
+        0
+    } else {
+        req.max_tokens.saturating_sub(continued.len())
+    };
 
     // A continued turn's own tokens are no part of the prompt it scores.
     let mut prompt_logprobs = Vec::new();
@@ -347,7 +377,7 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
     let ran = generate(
         &prompt,
         req.sampling,
-        req.max_tokens.saturating_sub(continued.len()),
+        budget,
         guide.as_mut().map(|g| g.as_mut() as &mut dyn Guide),
         &mut on_prompt,
         &mut on_token,
@@ -407,6 +437,92 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A grammar of one answer, its tokens in order, the last a stop.
+    struct Spelled(&'static [u32], usize);
+
+    impl Guide for Spelled {
+        fn mask(&mut self) -> Vec<u32> {
+            self.0.get(self.1).map_or(vec![0], |t| vec![1 << t])
+        }
+
+        fn accept(&mut self, token: u32) -> Result<(), String> {
+            if self.0.get(self.1) != Some(&token) {
+                return Err(format!("token {token} rejected"));
+            }
+            self.1 += 1;
+            Ok(())
+        }
+
+        fn is_terminated(&self) -> bool {
+            self.1 == self.0.len()
+        }
+    }
+
+    const CLOSE: u32 = 9;
+    const MARKER: u32 = 8;
+    const ANSWER: &[u32] = &[MARKER, 1, 2, 1, 3];
+
+    /// The turn's guide, held past its reasoning where it has any, and
+    /// whether its demux reads reasoning.
+    fn held(thinks: bool) -> (Box<dyn Guide>, Rc<Cell<bool>>) {
+        let reasoning = Rc::new(Cell::new(thinks));
+        let then: Box<dyn Guide> = Box::new(Spelled(ANSWER, 0));
+        let guide = if thinks {
+            Box::new(Held {
+                reasoning: reasoning.clone(),
+                then,
+            })
+        } else {
+            then
+        };
+        (guide, reasoning)
+    }
+
+    /// `turn` cut after every one of its tokens: from there on, the run that
+    /// takes it up allows what the one never cut does, and ends where it does.
+    fn cut_anywhere(thinks: bool, turn: &[u32]) {
+        for cut in 0..=turn.len() {
+            let (mut whole, at_whole) = held(thinks);
+            let (mut taken_up, at_taken_up) = held(thinks);
+            let step = |guide: &mut Box<dyn Guide>, reasoning: &Cell<bool>, token| {
+                guide.accept(token).unwrap();
+                reasoning.set(reasoning.get() && token != CLOSE);
+            };
+            for &token in &turn[..cut] {
+                step(&mut whole, &at_whole, token);
+            }
+            let mut reads = thinks;
+            let read = |token| {
+                reads = reads && token != CLOSE;
+                reads
+            };
+            replay(&turn[..cut], Some(taken_up.as_mut()), &at_taken_up, read).unwrap();
+            for at in cut..=turn.len() {
+                assert_eq!(
+                    (taken_up.mask(), taken_up.is_terminated()),
+                    (whole.mask(), whole.is_terminated()),
+                    "cut after {cut} of {turn:?}, at {at}"
+                );
+                if let Some(&token) = turn.get(at) {
+                    step(&mut whole, &at_whole, token);
+                    step(&mut taken_up, &at_taken_up, token);
+                }
+            }
+            assert!(taken_up.is_terminated());
+        }
+    }
+
+    #[test]
+    fn a_turn_cut_anywhere_goes_on_under_its_grammar_where_it_stood() {
+        // The marker a call opens on and its arguments among the cuts.
+        cut_anywhere(false, ANSWER);
+    }
+
+    #[test]
+    fn a_turn_cut_in_its_reasoning_or_past_it_is_held_past_it_alone() {
+        cut_anywhere(true, &[&[5, 1, MARKER, 5, CLOSE][..], ANSWER].concat());
+    }
 
     #[test]
     fn the_first_prompt_token_has_no_score_and_each_after_it_the_row_before_its() {
