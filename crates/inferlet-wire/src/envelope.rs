@@ -180,7 +180,7 @@ mod tests {
         for path in ["/v1/embeddings", "/v1/images/generations"] {
             let body = json!({"input": "x", "prompt": "x", "messages": []});
             let asked = Envelope::parse(&json!({"path": path, "body": body}).to_string()).unwrap();
-            let why = crate::parse_chat(&asked).err().expect("refused");
+            let why = crate::parse_chat(&asked).expect_err("refused");
             assert_eq!(why.status, 404);
             assert!(why.body.to_string().contains(path), "{}", why.body);
         }
