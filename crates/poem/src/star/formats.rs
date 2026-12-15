@@ -609,9 +609,10 @@ pub(crate) fn yields_kept(reads: &[Read]) -> Result<(), String> {
                     "`{}`: its reader states its read yields {:?}, and the read lands {}",
                     w.name,
                     w.dtype,
-                    held.map_or("planes of no dtype it is checked against".to_string(), |d| {
-                        format!("{d:?}")
-                    }),
+                    held.map_or(
+                        "planes of no dtype it is checked against".to_string(),
+                        |d| { format!("{d:?}") }
+                    ),
                 ));
             }
         }

@@ -138,9 +138,15 @@ fn a_part_below_a_field_decides_the_value_as_a_field_does() {
     // The part `audio` a path below a field: the adapter is decided by it
     // as by a part that is a field.
     let nested = ENTRY
-        .replace("audio = linear(16, 4),", "codec = struct(audio = linear(16, 4)),")
+        .replace(
+            "audio = linear(16, 4),",
+            "codec = struct(audio = linear(16, 4)),",
+        )
         .replace("s.audio", "s.codec.audio")
-        .replace(r#"parts = {"audio": "audio"}"#, r#"parts = {"audio": "codec.audio"}"#);
+        .replace(
+            r#"parts = {"audio": "audio"}"#,
+            r#"parts = {"audio": "codec.audio"}"#,
+        );
     let p = program(&nested).unwrap_or_else(|e| panic!("{e:#}"));
     let cut = params(&p, &[]);
     assert!(cut.iter().any(|n| n == "layers.1.adapter"), "{cut:?}");
@@ -172,7 +178,10 @@ fn a_part_below_a_value_held_unless_another_is_served_is_cut_there() {
     let vision = params(&p, &["vision"]);
     assert!(vision.iter().any(|n| n == "extra.tower"), "{vision:?}");
     let neither = params(&p, &[]);
-    assert!(!neither.iter().any(|n| n.starts_with("extra")), "{neither:?}");
+    assert!(
+        !neither.iter().any(|n| n.starts_with("extra")),
+        "{neither:?}"
+    );
     let both = params(&p, &["audio", "vision"]);
     assert!(!both.iter().any(|n| n.starts_with("extra")), "{both:?}");
 }

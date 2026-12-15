@@ -223,7 +223,9 @@ pub enum UnaryOp {
     Sign,
     Sigmoid,
     Silu,
-    Gelu { tanh: bool },
+    Gelu {
+        tanh: bool,
+    },
     /// `atan(x)`, as `atanf` computes it.
     Atan,
 }

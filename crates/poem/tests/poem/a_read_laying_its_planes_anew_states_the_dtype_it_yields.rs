@@ -45,13 +45,15 @@ const LAID: &str = r#"rows = [r // 128 for r in range(256)]
             tensor(scales_name(s.proj.name), src("proj.weight_scale_inv").gather(0, rows), encoding(dtype.f32), shape = [256, 2]),
         ])"#;
 
-const WIDENED: &str =
-    r#"b.push(tensor(s.proj.name, src("proj.weight").cast(encoding(dtype.bf16)), encoding(dtype.bf16)))"#;
+const WIDENED: &str = r#"b.push(tensor(s.proj.name, src("proj.weight").cast(encoding(dtype.bf16)), encoding(dtype.bf16)))"#;
 
 fn program(push: &str) -> Program {
     let entry = entry(push);
-    Program::open(&Source::files([("m.poem", entry.as_str())]).unwrap(), "m.poem")
-        .unwrap_or_else(|e| panic!("{e:#}"))
+    Program::open(
+        &Source::files([("m.poem", entry.as_str())]).unwrap(),
+        "m.poem",
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"))
 }
 
 /// A release's e4m3 plane beside the f32 factors of its 128-square tiles.
