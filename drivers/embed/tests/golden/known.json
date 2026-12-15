@@ -1,0 +1,6 @@
+[
+{"release": "siglip_so400m_patch14_384", "what": "`/`, `<` and `>`: the processor drops them with the other punctuation, the tokenizer.json keeps them", "text": "and/or, 1/2 < 3, a <b> c"},
+{"release": "siglip_so400m_patch14_384", "what": "a special token typed in the text: what follows it, and one that ends the text", "text": "a </s> literal</s>B </s>"},
+{"release": "siglip_so400m_patch14_384", "what": "the same, among ordinary text", "text": "a <s> literal </s> [SEP] and <|endoftext|> in the text"},
+{"release": "siglip_so400m_patch14_384", "what": "a final sigma: the processor lower-cases a word, the tokenizer.json a character", "text": "ΟΔΟΣ ΣΟΦΟΣ"}
+]

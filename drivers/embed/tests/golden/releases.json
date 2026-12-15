@@ -13,5 +13,11 @@
 {"name": "nomic_embed_text_v1p5", "repo": "nomic-ai/nomic-embed-text-v1.5", "revision": "e9b6763023c676ca8431644204f50c2b100d9aab", "bos": "[CLS]", "eos": "[SEP]"},
 {"name": "modernbert_base", "repo": "answerdotai/ModernBERT-base", "revision": "8949b909ec900327062f0ebf497f51aef5e6f0c8", "bos": "[CLS]", "eos": "[SEP]"},
 {"name": "modernbert_large", "repo": "answerdotai/ModernBERT-large", "revision": "45bb4654a4d5aaff24dd11d4781fa46d39bf8c13", "bos": "[CLS]", "eos": "[SEP]"},
-{"name": "all_mpnet_base_v2", "repo": "sentence-transformers/all-mpnet-base-v2", "revision": "e8c3b32edf5434bc2275fc9bab85f82640a19130", "bos": "<s>", "eos": "</s>"}
+{"name": "all_mpnet_base_v2", "repo": "sentence-transformers/all-mpnet-base-v2", "revision": "e8c3b32edf5434bc2275fc9bab85f82640a19130", "bos": "<s>", "eos": "</s>"},
+{"name": "clip_vit_base_patch32", "repo": "openai/clip-vit-base-patch32", "revision": "3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268", "bos": "<|startoftext|>", "eos": "<|endoftext|>"},
+{"name": "clip_vit_large_patch14", "repo": "openai/clip-vit-large-patch14", "revision": "32bd64288804d66eefd0ccbe215aa642df71cc41", "bos": "<|startoftext|>", "eos": "<|endoftext|>"},
+{"name": "clip_vit_large_patch14_336", "repo": "openai/clip-vit-large-patch14-336", "revision": "ce19dc912ca5cd21c8a653c79e251e808ccabcd1", "bos": "<|startoftext|>", "eos": "<|endoftext|>"},
+{"name": "siglip2_base_patch16_224", "repo": "google/siglip2-base-patch16-224", "revision": "75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2", "eos": "<eos>", "pad": "<pad>", "pad_to": 64},
+{"name": "siglip2_so400m_patch14_384", "repo": "google/siglip2-so400m-patch14-384", "revision": "e8e487298228002f3d8a82e0cd5c8ea9c567f57f", "eos": "<eos>", "pad": "<pad>", "pad_to": 64},
+{"name": "siglip_so400m_patch14_384", "repo": "google/siglip-so400m-patch14-384", "revision": "9fdffc58afc957d1a03a25b10dba0329ab15c2a3", "eos": "</s>", "pad": "</s>", "pad_to": 64}
 ]
