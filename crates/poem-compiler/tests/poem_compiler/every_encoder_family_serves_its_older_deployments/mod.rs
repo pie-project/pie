@@ -102,7 +102,7 @@ pub fn program_of(text: &str) -> Result<poem::star::Program, String> {
 /// Why the program whose entry is `text` is refused: where it opens, or
 /// else where it traces under no knobs.
 pub fn refusal(text: &str) -> String {
-    let why = match program_of(text) {
+    match program_of(text) {
         Err(why) => why,
         Ok(program) => {
             match program.trace("m", poem::Platform::Cuda, &poem::star::Knobs::default()) {
@@ -110,8 +110,7 @@ pub fn refusal(text: &str) -> String {
                 Ok(_) => panic!("the program is not refused"),
             }
         }
-    };
-    why
+    }
 }
 
 /// A family's checkpoint of one size, stored at a dtype, its tensors edited.

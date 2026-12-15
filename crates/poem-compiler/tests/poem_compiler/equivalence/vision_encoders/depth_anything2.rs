@@ -60,10 +60,10 @@ pub fn depth_anything2_checkpoint_with(
     }
     t.norm("backbone.layernorm", h);
     let (nh, fh) = (c.neck, c.fusion);
-    for i in 0..4 {
+    for (i, &n) in nh.iter().enumerate() {
         let r = |leaf: &str| format!("neck.reassemble_stage.layers.{i}.{leaf}");
-        conv(&mut t, &r("projection"), [nh[i], h, 1, 1], true);
-        conv(&mut t, &format!("neck.convs.{i}"), [fh, nh[i], 3, 3], false);
+        conv(&mut t, &r("projection"), [n, h, 1, 1], true);
+        conv(&mut t, &format!("neck.convs.{i}"), [fh, n, 3, 3], false);
     }
     // ConvTranspose2d stores `[in, out, k, k]`.
     let r = |i: u64, leaf: &str| format!("neck.reassemble_stage.layers.{i}.{leaf}");
