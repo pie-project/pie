@@ -218,6 +218,22 @@ impl Output {
     }
 }
 
+/// Whether `req`'s grammar waits for the thinking block its cue opened
+/// (`opened`) to close. One that holds from the first token (a forced call,
+/// a JSON response_format) does: the model reasons first, and the answer is
+/// held to the grammar after (as vLLM holds a guided answer past the
+/// reasoning). A structural tag waits for its own triggers, and a raw
+/// prompt has no cue, so nothing would ever close its block.
+fn past_reasoning(req: &Request, opened: bool) -> bool {
+    let whole = req.forces_tool_call()
+        || matches!(
+            req.response_format,
+            ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
+        );
+    let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
+    whole && opened && !raw
+}
+
 /// Run `req`, handing every event to `sink` as it happens.
 pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, String> {
     // The prompt's logprobs and the tokens' events both go out through it.
@@ -241,18 +257,8 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
     if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
         demux.verbatim();
     }
-    // A grammar that holds from the first token (a forced call, a JSON
-    // response_format) under a cue that opened a thinking block: the model
-    // reasons first, and the answer is held to the grammar once the block
-    // closes (as vLLM holds a guided answer past the reasoning). A
-    // structural tag waits for its own triggers.
     let reasoning = Rc::new(Cell::new(demux.in_reasoning()));
-    let whole = req.forces_tool_call()
-        || matches!(
-            req.response_format,
-            ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
-        );
-    if whole && reasoning.get() {
+    if past_reasoning(req, reasoning.get()) {
         guide = guide.map(|then| {
             Box::new(Held {
                 reasoning: reasoning.clone(),
@@ -420,6 +426,19 @@ mod tests {
             paired,
             vec![(10, None), (11, Some(score(-1.0))), (12, Some(score(-2.0)))]
         );
+    }
+
+    #[test]
+    fn a_raw_prompts_grammar_waits_for_no_reasoning() {
+        let mut req = Request::new(Vec::new());
+        req.response_format = ResponseFormat::JsonObject;
+        assert!(past_reasoning(&req, true), "the cue opened a block");
+        assert!(!past_reasoning(&req, false), "the cue opened none");
+        req.raw_prompt = Some("1 + 1 =".into());
+        assert!(!past_reasoning(&req, true), "a raw prompt has no cue");
+        req.raw_prompt = None;
+        req.prompt_tokens = Some(vec![1, 2]);
+        assert!(!past_reasoning(&req, true), "nor has a prompt of tokens");
     }
 
     fn stream(stop: &str, include: bool, pieces: &[&str]) -> (String, Option<String>) {
