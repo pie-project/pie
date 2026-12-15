@@ -14,6 +14,7 @@ TEMPLATE = template("raw", stop = ["</s>"])
 TOKENIZER = tokenizer(
     markers = [["</s>", "<pad>", "<unk>"]],
     pinned = {"<pad>": 0, "</s>": 1, "<unk>": 2},
+    roles = {"eos": "</s>"},
 )
 
 SPECS = [
