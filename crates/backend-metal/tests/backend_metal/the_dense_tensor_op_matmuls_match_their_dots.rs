@@ -60,7 +60,6 @@ fn every_dense_tensor_op_row_count_lands_its_dots() {
                 Tensor::new(hy, m, n, Dtype::Bf16),
             )
             .expect("matmul");
-            drop(sink);
             frame.commit().expect("commit");
             let got = handles.read(hy, out + 256).expect("read");
             assert!(

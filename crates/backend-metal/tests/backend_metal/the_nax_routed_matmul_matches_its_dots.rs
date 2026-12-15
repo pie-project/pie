@@ -61,7 +61,7 @@ moe.tile_rows = [{ value = 64 }]
         };
         // Lopsided routes: expert 0 takes most, so tiles fill whole and in part.
         let route = |token: u32, slot: u32| {
-            if slot == 0 && token % 3 != 0 {
+            if slot == 0 && !token.is_multiple_of(3) {
                 0
             } else {
                 (token * 3 + slot * 5 + token / 7) % experts
