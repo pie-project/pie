@@ -4167,7 +4167,7 @@ impl VmPool {
                 self.free_device_slot(m, s);
             }
             if let Some((first, run)) = owned.instance_chunks {
-                self.free_channel_chunk_run(first, run);
+                self.free_chunk_run(first, run);
             }
         }
         if let Some(m) = self.channel_shape {
@@ -4176,7 +4176,7 @@ impl VmPool {
                     self.free_device_slot(m, s);
                 }
                 if let Some((first, run)) = rs.chunks {
-                    self.free_channel_chunk_run(first, run);
+                    self.free_chunk_run(first, run);
                 }
             }
         }
