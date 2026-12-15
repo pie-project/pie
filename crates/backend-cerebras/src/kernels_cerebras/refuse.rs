@@ -96,6 +96,16 @@ pub fn admit(trace: &Trace) -> Result<(), Refusal> {
     {
         return Err(Refusal::Op(node.op.name()));
     }
+    // (each token row's image mark: no stage fills it, and a zero read in its place would
+    // leave the rows a model fills itself unfilled)
+    if trace.values.iter().any(|decl| {
+        matches!(
+            decl.def,
+            poem_ir::Def::Input(poem_ir::RuntimeInput::ImageMarks)
+        )
+    }) {
+        return Err(Refusal::Op("inputs.image_marks"));
+    }
     match trace
         .params
         .iter()

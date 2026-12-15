@@ -215,6 +215,8 @@ fn a_fire_carrying_a_span_leaves_its_lag() {
         prefix: Vec::new(),
         placeholder: 0,
         suffix: Vec::new(),
+        row_end: 0,
+        end: 0,
     });
     let run = crate::pipeline::media::MatchedRun {
         lane: 0,

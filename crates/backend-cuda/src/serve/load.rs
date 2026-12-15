@@ -1567,6 +1567,20 @@ impl Shell {
                 poem_ir::Def::Input(poem_ir::RuntimeInput::MropePositions)
             )
         });
+        // No stage of this backend fills a fire's image marks yet: a trace
+        // that reads them is refused here, at load, not read as zeros.
+        if boot.trace.values.iter().any(|decl| {
+            matches!(
+                decl.def,
+                poem_ir::Def::Input(poem_ir::RuntimeInput::ImageMarks)
+            )
+        }) {
+            return Err(Fault::Unbound {
+                what: "each token row's image mark (`inputs.image_marks()`): this backend \
+                       does not stage image marks"
+                    .to_string(),
+            });
+        }
         let patch_fold = patch_fold(&boot.trace);
         let voxels = match boot.voxels.as_ref() {
             Some(ladder) if compiled.order_for(poem_ir::RowAxis::Voxels).is_some() => {

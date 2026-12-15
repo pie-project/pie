@@ -2373,6 +2373,8 @@ mod tests {
             prefix: vec![1],
             placeholder: 151_655,
             suffix: vec![2],
+            row_end: 0,
+            end: 0,
         });
         assert_eq!(
             attach_lane_media(&mut pass, 0, vec![Arc::clone(&huge)]),

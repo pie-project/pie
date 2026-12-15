@@ -2418,6 +2418,7 @@ impl<'c> Run<'c> {
                 RuntimeInput::Patches => self.fire.patches.is_some(),
                 RuntimeInput::PatchSegments => self.fire.patch_segments.is_some(),
                 RuntimeInput::PatchRoutes => self.fire.patch_routes.is_some(),
+                RuntimeInput::ImageMarks => false,
                 RuntimeInput::ImageGrids => self.fire.patch_grids.is_some(),
                 RuntimeInput::PatchPositions => self.fire.patch_positions.is_some(),
                 RuntimeInput::MropePositions => self.fire.mrope_positions.is_some(),
@@ -2529,6 +2530,10 @@ impl<'c> Run<'c> {
                     )
                 })
             }
+            Def::Input(RuntimeInput::ImageMarks) => panic!(
+                "value {at} reads this fire's image marks, which this backend does not stage; \
+                 its load refuses a trace that reads them"
+            ),
             Def::Input(RuntimeInput::PatchRoutes) => self.fire.patch_routes.unwrap_or_else(|| {
                 panic!(
                     "value {at} reads where this fire's tower rows land, and no lane of it \

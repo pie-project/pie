@@ -48,6 +48,7 @@ impl Front {
             patch: self.spec.patch,
             block: self.spec.block,
             mrope: self.spec.mrope,
+            ..Image::default()
         }
         .encode(&rgb, framed, decode::resize_exact)
     }

@@ -40,6 +40,8 @@ fn encode(rgb: &Rgb8, budget: Budget) -> Result<EncodedSpan, String> {
         patch: spec.patch,
         block: spec.block,
         mrope: spec.mrope,
+        // An older package states no row ends: its stills are their blocks.
+        ..media::front::Image::default()
     };
     let mut span = image
         .encode(rgb, framed, decode::resize_exact)
@@ -92,6 +94,12 @@ pub fn span_digest(span: &EncodedSpan) -> Vec<u8> {
         h.update(&n.to_le_bytes());
     }
     h.update(&[u8::from(span.uses_mrope)]);
+    // A span with marked rows hashes them; one without hashes as it always
+    // has.
+    if span.is_marked() {
+        h.update(&span.row_end.to_le_bytes());
+        h.update(&span.end.to_le_bytes());
+    }
     h.update(&span.payload);
     for p in &span.positions {
         h.update(&p.to_le_bytes());
