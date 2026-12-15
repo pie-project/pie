@@ -50,7 +50,9 @@ functions call it), and records both sets:
 ## Releases
 
 `release.expected.json` is what each Qwen text release's own chat template
-writes for the same requests, read from its public repository and rendered by
+writes for the same requests and for those of `release.scenario.json` (a call's
+arguments as a client sends them, compact, which the host wrote as they came and
+a release's template writes again), read from its public repository and rendered by
 `harness/releases.py` (which names every repository and the knobs its programs
 state). `src/golden.rs` holds the driver to it, and lists where the two are
 known to differ. It compares text over Qwen3.5's tokenizer, not each
