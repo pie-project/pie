@@ -1,3 +1,4 @@
+pub mod driver;
 pub(crate) mod host;
 pub use host::frames::{FrameStore, Frames, H264Encoder, Pcm, register_h264_encoder};
 pub use host::media::{decode as media_decode, span_digest};

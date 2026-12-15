@@ -495,8 +495,16 @@ fn served_program(
         runtime::catalog::clear_program();
         return Ok(None);
     };
+    let said = |why: &dyn std::fmt::Display| anyhow!("model {:?}: {why}", m.name);
     let served = runtime::catalog::serve_program(spec, checkpoint, overrides.kv, platform)
-        .map_err(|why| anyhow!("model {:?}: {}", m.name, why.0))?;
+        .map_err(|why| said(&why.0))?;
+    // A driver this build has not is refused before any weight is read.
+    if let Some(program) = served.program().map(|s| &s.program)
+        && let Some((driver, _)) = program.driver()
+    {
+        runtime::inferlet::driver::find(program.entry(), &driver, &translate::drivers())
+            .map_err(|why| said(&why))?;
+    }
     tracing::info!(
         model = m.name,
         entry = served.origin_name(),

@@ -273,6 +273,23 @@ fn overflow(message: &str) -> Option<Response> {
     })
 }
 
+/// A route whose model states no driver to run it: nothing a retry changes,
+/// and the answer says what does.
+fn undriven(message: &str) -> Option<Response> {
+    message.starts_with(client::NO_DRIVER).then(|| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": {
+                "message": message,
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "no_driver",
+            }})),
+        )
+            .into_response()
+    })
+}
+
 /// The runtime's stable error codes, carried at the head of a failed
 /// process's result as `[code] ...` (`runtime::planner::PlannerError::code`)
 /// through the worker's reply unchanged: the client reads `code` by machine.
@@ -517,6 +534,9 @@ async fn relay(
             Some(Tokens::Chunk(ServerMessage::Response { ok, result, .. })) => {
                 if !ok {
                     if let Some(response) = coded(&result).or_else(|| overflow(&result)) {
+                        return response;
+                    }
+                    if let Some(response) = undriven(&result) {
                         return response;
                     }
                     let status = if result.contains("not installed")
@@ -1005,6 +1025,14 @@ mod tests {
             assert!(path.starts_with("/v1"), "{path}");
             assert!(!inferlet.is_empty());
         }
+    }
+
+    #[test]
+    fn a_model_stating_no_driver_is_the_requests_error() {
+        let said = format!("{}: `q.poem` names none", client::NO_DRIVER);
+        let response = undriven(&said).expect("answered");
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(undriven("no program compat-openai is installed").is_none());
     }
 
     #[test]

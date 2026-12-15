@@ -18,6 +18,10 @@ pub const COMPAT_ROUTES: &[(&str, &str)] = &[
     ("/v1beta/models/{model}", "compat-gemini"),
 ];
 
+/// How a worker's answer begins where one of [`COMPAT_ROUTES`] has nothing to
+/// run because the model states no driver: the gateway answers it as a 422.
+pub const NO_DRIVER: &str = "the model states no driver";
+
 #[cfg(feature = "net")]
 pub mod client;
 #[cfg(feature = "net")]
