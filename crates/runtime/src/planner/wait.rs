@@ -72,6 +72,8 @@ pub(super) enum IdleWait {
 pub(super) struct Waiter {
     pub(super) pid: ProcessId,
     pub(super) kind: WaitKind,
+    /// Memory reading: not asked (0), pending (1), answered (2), or replanning (3).
+    pub(super) stall_read: Arc<std::sync::atomic::AtomicU8>,
     /// When it was queued: a wait past [`LONG_WAIT`] is said with what
     /// woke the pass that served it.
     pub(super) since: crate::rt::Instant,

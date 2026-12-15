@@ -828,10 +828,31 @@ impl ResidencyPlanner {
             again
         });
         if forced_here {
-            if !self.force_moves.load(Ordering::Acquire) {
-                self.end_stall(key, pid, kv_missing);
+            if self.force_moves.load(Ordering::Acquire) {
+                return;
             }
-            return;
+            let read = self.with_inner(|inner| {
+                let head = inner.queue.get(&inner.locate(key)?)?;
+                (self.returns.drain.get().is_some()
+                    && matches!(head.kind, WaitKind::Allocation { rise: false, .. }))
+                .then(|| head.stall_read.clone())
+            });
+            match read.map(|read| (read.load(Ordering::Acquire), read)) {
+                Some((0, read)) => {
+                    read.store(1, Ordering::Release);
+                    let planner = self.clone();
+                    crate::rt::spawn(async move {
+                        use crate::scheduler::worker::PoolOp;
+                        let _ = crate::scheduler::pool(planner.locus().1, PoolOp::ReadMemory).await;
+                        read.store(2, Ordering::Release);
+                        planner.poke();
+                    });
+                    return;
+                }
+                Some((1, _)) => return,
+                Some((2, read)) => read.store(3, Ordering::Release),
+                _ => return self.end_stall(key, pid, kv_missing),
+            }
         }
         self.with_inner(|inner| {
             inner.host_swap_blocked.clear();

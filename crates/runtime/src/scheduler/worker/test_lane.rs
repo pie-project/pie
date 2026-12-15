@@ -64,6 +64,14 @@ impl TestLane {
         Self { engine, rx }
     }
 
+    pub(crate) async fn memory_read(&mut self) -> tokio::sync::oneshot::Sender<Result<()>> {
+        let Some(SchedulerItem::Pool { op, response }) = self.rx.recv().await else {
+            panic!("expected a memory read on the engine lane");
+        };
+        assert_eq!(op.name(), "read memory");
+        response
+    }
+
     /// The copies submitted since the last take, in order; every pool
     /// request is answered, a rebind by `rebind` as the lane runs it
     /// (`store::roles::rebind`), every other item dropped.
