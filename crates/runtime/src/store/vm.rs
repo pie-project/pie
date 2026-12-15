@@ -543,33 +543,18 @@ impl VmTracker {
         if pin_ops.is_empty() || !engine.supports_vm_memory() {
             return Ok(());
         }
-        let n_pin: u64 = pin_ops
-            .iter()
-            .map(|op| match op {
-                ShardMutation::PinPages { pages, .. } => pages.len() as u64,
-                _ => 0,
-            })
-            .sum();
-        let pinned_by_kind: Vec<(PageKind, Vec<u32>)> = pin_ops
-            .iter()
-            .filter_map(|op| match op {
+        for op in pin_ops {
+            let pinned = match &op {
                 ShardMutation::PinPages { kind, pages } => Some((*kind, pages.clone())),
                 _ => None,
-            })
-            .collect();
-        engine.apply_vm_batch(pin_ops)?;
-        {
-            let mut s = self.state.lock().unwrap();
-            s.pin_ops += n_pin;
-            for (kind, pages) in pinned_by_kind {
+            };
+            engine.apply_vm_batch(vec![op])?;
+            // A later kind may fail. Record this success so release can undo it.
+            if let Some((kind, pages)) = pinned {
+                let mut s = self.state.lock().unwrap();
+                s.pin_ops += pages.len() as u64;
                 self.remove_idle(&mut s, kind, &pages);
             }
-            tracing::debug!(
-                target: "runtime::store::vm",
-                pinned = n_pin,
-                pin_pages = s.pin_ops,
-                "vm_memory pin_vm applied"
-            );
         }
         Ok(())
     }
@@ -1178,9 +1163,16 @@ mod tests {
             })
         }
         fn apply(&mut self, ops: Vec<ShardMutation>) -> Result<ApplyAck> {
-            for op in &ops {
+            let n = ops.len();
+            for op in ops {
                 if self.reject_pin.load(Ordering::Acquire)
-                    && matches!(op, ShardMutation::PinPages { .. })
+                    && matches!(
+                        op,
+                        ShardMutation::PinPages {
+                            kind: PageKind::Kv,
+                            ..
+                        }
+                    )
                 {
                     return Err(Error::Exhausted {
                         resource: "kv_pages",
@@ -1188,9 +1180,8 @@ mod tests {
                         available: 0,
                     });
                 }
+                self.seen.lock().unwrap().push(op);
             }
-            let n = ops.len();
-            self.seen.lock().unwrap().extend(ops);
             Ok(ApplyAck {
                 results: vec![ApplyResult::Unit; n],
             })
@@ -1240,6 +1231,42 @@ mod tests {
         };
         let _ = group.load(req).expect("open mock vm group");
         (group, reject, seen)
+    }
+
+    #[test]
+    fn partial_pin_failure_leaves_earlier_record_eligible_to_unpin() {
+        let tracker = VmTracker::new(64);
+        let (mut engine, _, seen) = open_mock_vm_group(true);
+        for kind in [PageKind::Record, PageKind::Kv] {
+            tracker.note_alloc(kind, &[1]);
+            tracker.note_unpin(kind, &[1], UnpinMode::Droppable);
+        }
+        tracker.flush_pending_ops(&mut engine).unwrap();
+        seen.lock().unwrap().clear();
+
+        let mut pins = tracker.try_repin_local_or_build_ops(PageKind::Record, &[1]);
+        pins.extend(tracker.try_repin_local_or_build_ops(PageKind::Kv, &[1]));
+        assert!(tracker.apply_vm_pins(&mut engine, pins).is_err());
+        assert!(matches!(
+            seen.lock().unwrap().as_slice(),
+            [ShardMutation::PinPages {
+                kind: PageKind::Record,
+                ..
+            }]
+        ));
+
+        tracker.note_unpin(PageKind::Record, &[1], UnpinMode::Droppable);
+        tracker.flush_pending_ops(&mut engine).unwrap();
+        assert!(
+            seen.lock().unwrap().iter().any(|op| matches!(
+                op,
+                ShardMutation::UnpinPages {
+                    kind: PageKind::Record,
+                    ..
+                }
+            )),
+            "a failed KV pin must leave the earlier record eligible to unpin"
+        );
     }
 
     #[test]
