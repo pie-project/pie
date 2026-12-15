@@ -20,6 +20,7 @@ pub mod fish_drama3;
 pub mod kokoro;
 pub mod omnivoice;
 pub mod qwen3_tts;
+pub mod stable_audio;
 pub mod voxcpm2;
 pub mod zonos3;
 
