@@ -10,10 +10,10 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
-use tokenizer::{Candidate, Source, Tokenizer, TokenizerSpec};
+use tokenizer::{Candidate, Source, Specials, Tokenizer, TokenizerSpec};
 
 /// Every tokenizer `program` states, by its field's name, read against the
 /// checkpoint at `weights` (a directory or one checkpoint file).
@@ -30,6 +30,94 @@ pub fn read_all(
             Ok((field.clone(), Arc::new(tokenizer)))
         })
         .collect()
+}
+
+/// [`read_all`], each with the ids of the roles `program` gives in it.
+pub fn read_named(
+    program: &poem::star::Program,
+    weights: &Path,
+) -> Result<BTreeMap<String, Arc<Named>>> {
+    read_all(program, weights)?
+        .into_iter()
+        .map(|(field, tokenizer)| {
+            let (spec, _) = &program.tokenizers()[&field];
+            let named = Named::new(tokenizer, &spec.roles)
+                .map_err(|fault| anyhow!("the tokenizer `s.{field}`: {fault}"))?;
+            Ok((field, Arc::new(named)))
+        })
+        .collect()
+}
+
+/// A tokenizer the model names, as a guest asks it.
+pub struct Named {
+    tokenizer: Arc<Tokenizer>,
+    /// Each role the model gives a token of it, as its id.
+    roles: BTreeMap<String, u32>,
+    vocab: OnceLock<(Vec<u32>, Vec<Vec<u8>>)>,
+}
+
+impl Named {
+    pub fn new<'a>(
+        tokenizer: Arc<Tokenizer>,
+        roles: impl IntoIterator<Item = (&'a String, &'a String)>,
+    ) -> Result<Self, tokenizer::contract::Fault> {
+        let roles = tokenizer::contract::roles(roles, &tokenizer)?;
+        Ok(Named {
+            tokenizer,
+            roles,
+            vocab: OnceLock::new(),
+        })
+    }
+
+    #[must_use]
+    pub fn tokenizer(&self) -> &Arc<Tokenizer> {
+        &self.tokenizer
+    }
+
+    #[must_use]
+    pub fn decode(&self, tokens: &[u32]) -> String {
+        self.tokenizer.decode(tokens, Specials::Keep)
+    }
+
+    /// Every token the vocabulary spells, each with its bytes.
+    pub fn vocabs(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        let (ids, bytes) = self.vocab.get_or_init(|| {
+            let each = 0..self.tokenizer.vocab_size() as u32;
+            each.filter_map(|id| Some((id, self.tokenizer.id_to_text(id)?.into_owned())))
+                .unzip()
+        });
+        ids.iter().copied().zip(bytes.iter().map(Vec::as_slice))
+    }
+
+    #[must_use]
+    pub fn token_bytes(&self, tokens: &[u32]) -> Vec<Vec<u8>> {
+        let text = |&id| self.tokenizer.id_to_text(id).unwrap_or_default();
+        tokens.iter().map(|id| text(id).into_owned()).collect()
+    }
+
+    /// The id of the token the model gives `role`, if it gives one.
+    #[must_use]
+    pub fn role(&self, role: &str) -> Option<u32> {
+        self.roles.get(role).copied()
+    }
+}
+
+/// A guest's hold on one of the model's tokenizers.
+pub struct Handle(pub(crate) Arc<Named>);
+
+/// The one of `named`, the model `model`'s: none or several is refused.
+pub(crate) fn only<'a>(
+    model: &str,
+    named: &'a BTreeMap<String, Arc<Named>>,
+) -> Result<&'a Arc<Named>> {
+    match named.len() {
+        1 => Ok(named.values().next().expect("one")),
+        0 => bail!("`{model}` has no tokenizer (`tokenizer.list()` names a model's)"),
+        _ => bail!(
+            "`{model}` has the tokenizers {:?}: ask for one by name (`tokenizer.get(name)`)",
+            named.keys().collect::<Vec<_>>()
+        ),
+    }
 }
 
 /// Whether the checkpoint at `weights` ships a tokenizer `program`'s
@@ -165,7 +253,7 @@ fn is_gguf(path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokenizer::{Kind, Specials};
+    use tokenizer::Kind;
 
     const SPLIT: &str = r"\p{L}+|\p{N}|\s+|[^\s\p{L}\p{N}]+";
 
@@ -641,5 +729,45 @@ mod tests {
         assert!(refuses(&program(300, 258), &dir), "a larger vocabulary");
         assert!(refuses(&program(259, 257), &dir), "a special elsewhere");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_program_s_tokenizers_are_asked_for_by_name() {
+        // Two named, with the role `end` on another token in each.
+        let entry = format!(
+            "def read(b, s):\n    b.read_tokenizer(s.tokenizer, [\"tokenizer.json\"])\n    \
+             b.read_tokenizer(s.tokenizer_2, [\"tokenizer_2/tokenizer.json\"])\n\
+             def tok(end):\n    return tokenizer.byte_bpe(split = {SPLIT:?}, vocab = 259, \
+             specials = {{\"<|end|>\": 258}}, roles = {{\"end\": end}})\n\
+             MODEL = model(struct(tokenizer = tok(\"<|end|>\"), tokenizer_2 = tok(\"a\")), \
+             lambda s, inputs: None, checkpoints = read)\n"
+        );
+        let source = poem::star::Source::files([("entry.poem", entry.as_str())]).unwrap();
+        let program =
+            poem::star::Program::open(&source, "entry.poem").unwrap_or_else(|e| panic!("{e:#}"));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tokenizer_2")).unwrap();
+        for file in ["tokenizer.json", "tokenizer_2/tokenizer.json"] {
+            std::fs::write(dir.path().join(file), tokenizer_json()).unwrap();
+        }
+        let named = read_named(&program, dir.path()).unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(
+            named.keys().collect::<Vec<_>>(),
+            ["tokenizer", "tokenizer_2"]
+        );
+        assert_eq!(named["tokenizer"].role("end"), Some(258));
+        let a = named["tokenizer_2"].tokenizer().encode("a");
+        assert_eq!(named["tokenizer_2"].role("end"), Some(a[0]));
+        assert_eq!(named["tokenizer"].role("pad"), None);
+
+        // Asked without a name, several are refused with their names, and so
+        // are none.
+        let why = only("m", &named).err().expect("several").to_string();
+        assert!(why.contains(r#"["tokenizer", "tokenizer_2"]"#), "{why}");
+        assert!(why.contains("tokenizer.get(name)"), "{why}");
+        let why = only("m", &BTreeMap::new()).err().expect("none").to_string();
+        assert!(why.contains("has no tokenizer"), "{why}");
+        let one = BTreeMap::from([("tokenizer".to_string(), named["tokenizer"].clone())]);
+        assert!(only("m", &one).is_ok());
     }
 }

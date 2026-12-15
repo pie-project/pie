@@ -56,11 +56,13 @@ fn spell(
     placeholder: &str,
     suffix: &str,
 ) -> Result<(), String> {
+    let model = crate::model::model();
+    let tokenizer = model.tokenizer().map_err(|why| why.to_string())?;
     let encode = |s: &str| -> Vec<u32> {
         if s.is_empty() {
             Vec::new()
         } else {
-            crate::model::model().tokenize(s)
+            tokenizer.tokenizer().encode(s)
         }
     };
     let pad = encode(placeholder);

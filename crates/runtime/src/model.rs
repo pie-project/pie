@@ -1,11 +1,11 @@
 pub mod reload;
 pub mod tokenizers;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use tokenizer::Specials;
+use std::sync::Arc;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 
 use chat_template::Instruct;
 use tokenizer::Tokenizer;
@@ -110,30 +110,47 @@ pub fn register(
     metadata: &ModelMetadata,
 ) -> Result<()> {
     let deployment = deployment_of(model_id, &tokenizer_path)?;
+    let stated: Vec<String> = deployment
+        .program()
+        .map(|served| served.program.tokenizers().keys().cloned().collect())
+        .unwrap_or_default();
+    let several = match (deployment.program(), &stated[..]) {
+        (Some(served), [_, _, ..]) => Some(
+            tokenizers::read_named(&served.program, &tokenizer_path)
+                .with_context(|| format!("`{model_id}` names the tokenizers {stated:?}"))?,
+        ),
+        _ => None,
+    };
     let absent_tokenizer =
         metadata.tokenizer.is_none() && !is_standalone_tokenizer_file(&tokenizer_path);
+    let mut placeholder = false;
     let tokenizer = match compiled_tokenizer(metadata) {
         Some(compiled) => compiled?,
         None if is_standalone_tokenizer_file(&tokenizer_path) => {
             Tokenizer::from_file(&tokenizer_path)?
         }
-        None if allows_absent_tokenizer(&deployment, &tokenizer_path) => {
+        None if several.is_some() || allows_absent_tokenizer(&deployment, &tokenizer_path) => {
+            placeholder = true;
             Tokenizer::from_vocab(&["</s>".into()])
         }
         None => Tokenizer::from_file(&tokenizer_path)?,
     };
     let identity = identity_of(&deployment, metadata, &tokenizer_path)?;
-    let roles = tokenizer::contract::roles(
-        deployment
-            .model
-            .tokenizer
-            .roles
-            .iter()
-            .map(|(role, token)| (role, token)),
-        &tokenizer,
-    )
-    .map_err(|fault| anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}"))?;
     let tokenizer = Arc::new(tokenizer);
+    let tokenizers = match several {
+        Some(several) => several,
+        None if placeholder => BTreeMap::new(),
+        None => {
+            let roles = &deployment.model.tokenizer.roles;
+            let named = tokenizers::Named::new(
+                tokenizer.clone(),
+                roles.iter().map(|(role, token)| (role, token)),
+            )
+            .map_err(|fault| anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}"))?;
+            let name = stated.first().map_or("tokenizer", String::as_str);
+            BTreeMap::from([(name.to_string(), Arc::new(named))])
+        }
+    };
     // A model a program serves states no template, a driver assembling its
     // turns: the host builds none.
     let instruct = if let Some(mut raw) = template_of(&deployment.model)
@@ -180,9 +197,7 @@ pub fn register(
         kv_page_size,
         rs_caps: rs,
         eta_caps: eta,
-        tokenizer,
-        roles,
-        vocab: OnceLock::new(),
+        tokenizers,
         vocab_size: deployment.model.vocab,
         num_layers: deployment.deploy.layers.unwrap_or(deployment.model.layers),
         generative,
@@ -340,7 +355,7 @@ pub fn media_pad() -> Option<u32> {
     PAD.get_or_init(|| {
         let m = model();
         let spelling = m.image()?.placeholder.clone();
-        match m.tokenize(&spelling)[..] {
+        match m.tokenizer().ok()?.tokenizer().encode(&spelling)[..] {
             [id] => Some(id),
             _ => None,
         }
@@ -359,10 +374,7 @@ pub struct Model {
     kv_page_size: u32,
     rs_caps: RsCaps,
     eta_caps: EtaCaps,
-    tokenizer: Arc<Tokenizer>,
-    /// Each role the model gives a token, as its id (`tokenizer.role`).
-    roles: std::collections::BTreeMap<String, u32>,
-    vocab: OnceLock<(Vec<u32>, Vec<Vec<u8>>)>,
+    tokenizers: BTreeMap<String, Arc<tokenizers::Named>>,
     vocab_size: u32,
     num_layers: u32,
     generative: Option<poem::generative::Generative>,
@@ -512,70 +524,21 @@ impl Model {
         })
     }
 
-    pub fn tokenizer(&self) -> &Arc<Tokenizer> {
-        &self.tokenizer
+    /// The model's tokenizers, by the names it gives them: none for a model
+    /// that reads no text.
+    #[must_use]
+    pub fn tokenizers(&self) -> &BTreeMap<String, Arc<tokenizers::Named>> {
+        &self.tokenizers
+    }
+
+    /// The model's only tokenizer. One of none or of several is refused:
+    /// its tokenizers are asked for by name.
+    pub fn tokenizer(&self) -> Result<&Arc<tokenizers::Named>> {
+        tokenizers::only(&self.name, &self.tokenizers)
     }
 
     pub fn vocab_size(&self) -> u32 {
         self.vocab_size
-    }
-
-    pub fn tokenize(&self, text: &str) -> Vec<u32> {
-        self.tokenizer.encode(text)
-    }
-
-    pub fn detokenize(&self, tokens: &[u32]) -> String {
-        self.tokenizer.decode(tokens, Specials::Keep)
-    }
-
-    /// Every token the vocabulary spells, each with its bytes.
-    pub fn vocabs(&self) -> impl Iterator<Item = (u32, &[u8])> {
-        let (ids, bytes) = self.vocab();
-        ids.iter().copied().zip(bytes.iter().map(Vec::as_slice))
-    }
-
-    fn vocab(&self) -> &(Vec<u32>, Vec<Vec<u8>>) {
-        self.vocab.get_or_init(|| {
-            let size = self.tokenizer.vocab_size();
-            let mut ids = Vec::with_capacity(size);
-            let mut bytes = Vec::with_capacity(size);
-            for id in 0..size as u32 {
-                if let Some(tok_bytes) = self.tokenizer.id_to_text(id) {
-                    ids.push(id);
-                    bytes.push(tok_bytes.into_owned());
-                }
-            }
-            (ids, bytes)
-        })
-    }
-
-    pub fn token_bytes(&self, tokens: &[u32]) -> Vec<Vec<u8>> {
-        tokens
-            .iter()
-            .map(|id| {
-                self.tokenizer
-                    .id_to_text(*id)
-                    .unwrap_or_default()
-                    .into_owned()
-            })
-            .collect()
-    }
-
-    pub fn tokens_with_prefix(&self, prefix: &[u8]) -> Vec<u32> {
-        self.tokenizer.ids_with_prefix(prefix)
-    }
-
-    pub fn split_regex(&self) -> Option<&str> {
-        self.tokenizer.split_regex()
-    }
-
-    pub fn special_tokens(&self) -> impl Iterator<Item = (u32, &[u8])> {
-        self.tokenizer.special_tokens()
-    }
-
-    /// The id of the token the model gives `role`, if it gives one.
-    pub fn role(&self, role: &str) -> Option<u32> {
-        self.roles.get(role).copied()
     }
 
     pub fn facts(&self) -> &poem_ir::Facts {
