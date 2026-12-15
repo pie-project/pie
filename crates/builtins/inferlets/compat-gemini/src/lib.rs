@@ -378,6 +378,7 @@ async fn main(input: String) -> Result<String, String> {
     };
     let sse = stream && envelope.query.get("alt").map(String::as_str) == Some("sse");
     let (req, include_thoughts) = parse(&envelope.body)?;
+    compat::check(&req).map_err(invalid)?;
     let shell = Shell {
         id: compat::short_id(),
         model: if model.is_empty() {

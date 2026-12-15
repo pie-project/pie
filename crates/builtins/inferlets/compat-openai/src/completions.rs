@@ -419,6 +419,7 @@ async fn choice(
 
 pub async fn serve(envelope: Envelope) -> Result<String, String> {
     let parsed = parse(envelope.body)?;
+    compat::check(&parsed.req).map_err(|e| invalid(e, None))?;
     let ids = Ids {
         id: format!("cmpl-{}", compat::short_id()),
         created: envelope.time,

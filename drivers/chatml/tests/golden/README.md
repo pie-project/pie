@@ -7,9 +7,9 @@ model on hand:
 | variant       | `driver_args`                                       | release                  |
 |---------------|-----------------------------------------------------|--------------------------|
 | `chatml`      | `{}`                                                | Qwen 3.5 / 3.6           |
-| `interleaved` | `{ preserve_thinking = true, xml_tools = false }`   | Qwen 3.6 27B, 35B-A3B    |
+| `interleaved` | `{ preserve_thinking = true, tools = "json" }`      | Qwen 3.6 27B, 35B-A3B    |
 | `qwen38`      | `{ preserve_thinking = true, reasoning_effort = true }` | Qwen 3.8             |
-| `next`        | `{ xml_tools = false, think_cue = false }`          | Qwen3-Next               |
+| `next`        | `{ tools = "json", think_cue = false }`             | Qwen3-Next               |
 
 - `render.*.json`: OpenAI chat requests (system messages empty, padded and
   several, reasoning in history inline and as `reasoning_content`, thinking
