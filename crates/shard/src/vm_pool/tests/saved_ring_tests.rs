@@ -31,7 +31,7 @@ fn round_trip(saved: u32, capacity: u32) -> (Result<()>, Vec<Vec<u8>>, Vec<Vec<u
     driver.write_slots(&source, &before).unwrap();
     let root = std::env::temp_dir().join(format!("pie-ring-save-{}", std::process::id()));
     let mut shard = ShardCore::new(driver).with_snapshot_dir(root.clone());
-    *shard.test_pool().0 = pool;
+    *shard.pool_and_driver_mut().0 = pool;
     let slots = SnapshotSlots {
         space: "test".into(),
         snapshot: "ring".into(),
@@ -42,19 +42,20 @@ fn round_trip(saved: u32, capacity: u32) -> (Result<()>, Vec<Vec<u8>>, Vec<Vec<u
     let ApplyResult::SlotsSaved { digest, .. } = kept.results[0] else {
         panic!("snapshot was not saved")
     };
-    let (pool, driver) = shard.test_pool();
+    let (pool, driver) = shard.pool_and_driver_mut();
     facts.shapes[0].kind = SlotKind::Fixed { pieces: capacity };
     driver.bytes.clear();
     pool.init(&facts, dev_domain(), None);
     pool.alloc_record(driver, record, ev).unwrap();
     let loaded = shard.apply(vec![LoadSlots { slots, digest }]);
-    let (pool, driver) = shard.test_pool();
+    std::fs::remove_dir_all(root).unwrap();
+    let (pool, driver) = shard.pool_and_driver_mut();
     let after = if loaded.is_ok() {
         driver.read_slots(&record_slots(pool)).unwrap()
     } else {
-        driver.bytes.values().cloned().collect()
+        assert!(driver.bytes.is_empty());
+        Vec::new()
     };
-    std::fs::remove_dir_all(root).unwrap();
     (loaded.map(|_| ()), before, after)
 }
 
@@ -65,7 +66,6 @@ fn named_snapshots_restore_their_ring_pieces_in_order() {
         loaded.unwrap();
         assert_eq!(after, before);
     }
-    let (loaded, _, after) = round_trip(FULL, PARTIAL);
+    let (loaded, ..) = round_trip(FULL, PARTIAL);
     assert!(matches!(loaded, Err(Error::Invalid(_))));
-    assert!(after.is_empty());
 }
