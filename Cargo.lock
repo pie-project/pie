@@ -5345,6 +5345,7 @@ dependencies = [
  "chat-template",
  "checkpoint",
  "crossbeam",
+ "daemon",
  "dashmap",
  "engine",
  "eta-compiler",
