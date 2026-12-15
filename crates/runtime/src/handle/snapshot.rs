@@ -1382,19 +1382,15 @@ async fn load_on_shards(
         u32::try_from(count).map_err(|_| HandleError::invalid("too many snapshot pages"))?;
     let planner = planner::planner_for(0, engine)
         .ok_or_else(|| HandleError::invalid("no device planner for the snapshot"))?;
-    let mut grant = planner
-        .acquire_snapshot(holder, Demand { kv_pages, rs })
+    let mut load = planner
+        .acquire_snapshot(ProcessId::new_v4(), Demand { kv_pages, rs })
         .await
         .ok_or_else(|| {
             HandleError::quota(format!(
                 "the device has no room for {count} kv pages and recurrent state ({rs})"
             ))
         })?;
-    let give_pages = |pages: Vec<_>| {
-        store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
-            kv.release_device_reservation(pages)
-        });
-    };
+    let grant = &mut load.0;
     let Some(lids) =
         store_registry::with_kv_lock(&stores.kv, "snapshot-vm", |kv| kv.vm_lids(grant.lend_kv()))
     else {
@@ -1415,11 +1411,10 @@ async fn load_on_shards(
                     ));
                 }
             }
-            Some((std::mem::take(grant.lend_rs()), set))
+            Some(set)
         }
         None => None,
     };
-    let pages = std::mem::take(grant.lend_kv());
     let shards = space(&tenant_dir(&store()?.0, tenant));
     let (d, n) = (dir.to_path_buf(), count);
     let hashes = blocking(move || {
@@ -1427,27 +1422,22 @@ async fn load_on_shards(
         token_hashes(&hashes, n)
             .ok_or_else(|| std::io::Error::other("its token hashes are cut short"))
     })
-    .await;
-    let written = match hashes {
-        Ok(hashes) => scheduler::load_slots(engine, shards, shares.id.clone(), units, digests)
+    .await?;
+    let snapshot = shares.id.clone();
+    // A queued shard write can outlive its caller.
+    let mut load = crate::rt::spawn(async move {
+        scheduler::load_slots(engine, shards, snapshot, units, digests)
             .await
-            .map(|()| hashes)
-            .map_err(|error| failed("writing the snapshot from its shards", error)),
-        Err(error) => Err(error),
-    };
-    let hashes = match written {
-        Ok(hashes) => hashes,
-        Err(error) => {
-            if let Some((grant, _)) = state {
-                stores.rs.lock().unwrap().release_reservation(grant);
-            }
-            give_pages(pages);
-            return Err(error);
-        }
-    };
-    let rs = state.map(|(_, set)| {
+            .map(|()| load)
+    })
+    .await
+    .map_err(|error| failed("waiting for the snapshot load", error))?
+    .map_err(|error| failed("writing the snapshot from its shards", error))?;
+    let pages = std::mem::take(load.0.lend_kv());
+    let rs = state.map(|set| {
         let geom = geom.expect("a state's geometry, checked above");
         let id = stores.rs.lock().unwrap().import(geom, set);
+        *load.0.lend_rs() = Default::default();
         RsWorkingSet::new(0, engine, id, geom)
     });
     let Manifest {
