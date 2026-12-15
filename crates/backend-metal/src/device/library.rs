@@ -23,17 +23,18 @@ pub(crate) type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) type Pipeline = ();
 
-/// A pipeline's file, entrypoint, stamp and page-stride specialization.
-type PipelineKey = (&'static str, &'static str, &'static str, Option<[u64; 2]>);
-
-/// Internal cache key including `.poem` `[[function_constant(n)]]` specializations.
-type InternalPipelineKey = (
+/// A pipeline's file, entrypoint, stamp, page-stride specialization and
+/// `[[function_constant(n)]]` specializations (a kernel's own, or `.poem`
+/// `configure`'s).
+type PipelineKey = (
     &'static str,
     &'static str,
     &'static str,
     Option<[u64; 2]>,
     &'static [(u32, crate::kernels_metal::encode::FunctionConst)],
 );
+
+type InternalPipelineKey = PipelineKey;
 
 #[derive(Default)]
 pub struct Pipelines {
@@ -146,12 +147,7 @@ impl Pipelines {
     /// before ready without walking.
     #[must_use]
     pub fn keys(&self) -> Vec<PipelineKey> {
-        let mut keys: Vec<PipelineKey> = self
-            .pipelines
-            .borrow()
-            .keys()
-            .map(|&(f, e, s, ps, _)| (f, e, s, ps))
-            .collect();
+        let mut keys: Vec<PipelineKey> = self.pipelines.borrow().keys().copied().collect();
         keys.sort();
         keys.dedup();
         keys

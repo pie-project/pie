@@ -108,6 +108,14 @@ fn read_only_by(trace: &Trace, at: usize, reads: impl Fn(&Operation) -> bool) ->
     read
 }
 
+/// Whether param `at` is read, and only by nodes other than a routed
+/// select ([`poem_ir::Linear::IndexedMatmul`]).
+fn read_off_the_selects(trace: &Trace, at: usize) -> bool {
+    read_only_by(trace, at, |op| {
+        !matches!(op, Operation::Linear(poem_ir::Linear::IndexedMatmul { .. }))
+    })
+}
+
 /// The tables of `trace` this engine streams by their rows, in every load
 /// (the runtime then holds or streams them as it does routed banks): read
 /// only by the embedding gather, out of the checkpoint (as `backend-cuda`'s
@@ -667,7 +675,12 @@ impl Shape {
                 let held = &trace.params[param];
                 // A scalar an expert no routed arm reads (an NVFP4 bank's
                 // input scales) is not streamed: it stays a dense weight.
-                if held.shape.len() < 2 && !streamed.contains(&param) {
+                // Nor is a plane no routed select reads at all (gpt-oss's
+                // `down_bias`, which a route-weighted gather adds after the
+                // sum): it is read whole, in place, beside the slots.
+                if !streamed.contains(&param)
+                    && (held.shape.len() < 2 || read_off_the_selects(trace, param))
+                {
                     continue;
                 }
                 if !streamed.contains(&param) || held.shape.first().copied() != Some(experts) {

@@ -117,35 +117,50 @@ impl Shell {
             self.nan_flags.is_some(),
         );
         format!(
-            "metal-pipelines-2|{}|{os}|{binary}|{trace:016x}|{:016x}",
+            "metal-pipelines-3|{}|{os}|{binary}|{trace:016x}|{:016x}",
             self.device.name(),
             fnv(shape.as_bytes())
         )
     }
 
-    /// The keys of every pipeline built: file, entrypoint, stamp and page
-    /// strides.
+    /// The keys of every pipeline built: file, entrypoint, stamp, page
+    /// strides and function constants.
     #[must_use]
-    pub fn pipeline_keys(&self) -> Vec<(String, String, String, Option<[u64; 2]>)> {
+    pub fn pipeline_keys(&self) -> Vec<crate::api::PipelineKeyText> {
         self.pipelines
             .keys()
             .into_iter()
-            .map(|(file, entry, stamp, strides)| (file.into(), entry.into(), stamp.into(), strides))
+            .map(|(file, entry, stamp, strides, constants)| {
+                (
+                    file.into(),
+                    entry.into(),
+                    stamp.into(),
+                    strides,
+                    constants.to_vec(),
+                )
+            })
             .collect()
     }
 
     /// Builds `keys` (a list an earlier boot of the same load wrote): the
     /// pipelines, before ready, without walking. Returns how many it built.
-    pub fn build_pipelines(
-        &self,
-        keys: &[(String, String, String, Option<[u64; 2]>)],
-    ) -> Result<u64> {
+    pub fn build_pipelines(&self, keys: &[crate::api::PipelineKeyText]) -> Result<u64> {
         let before = self.pipelines.compiled();
-        for (file, entry, stamp, strides) in keys {
+        for (file, entry, stamp, strides, constants) in keys {
             let leak = |text: &str| -> &'static str { Box::leak(text.to_owned().into_boxed_str()) };
+            // A fire states its constants as a static slice; a listed key's
+            // are leaked once, as its names are, and the pipeline built is
+            // keyed by their values.
+            let constants: &'static [(u32, crate::kernels_metal::encode::FunctionConst)] =
+                if constants.is_empty() {
+                    &[]
+                } else {
+                    Box::leak(constants.clone().into_boxed_slice())
+                };
             let fire = crate::kernels_metal::Fire {
                 stamp: leak(stamp),
                 page_strides: *strides,
+                function_constants: constants,
                 ..crate::kernels_metal::Fire::at(leak(file), leak(entry))
             };
             self.pipelines.warm(&self.device, fire)?;

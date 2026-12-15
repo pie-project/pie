@@ -2068,6 +2068,7 @@ impl PreparedLoad<'_> {
             && boot.voxels.is_none()
             && poem_compiler::state_slots(0, &boot.trace, 1) != 0
             && !boot.residency.tables_in_place()
+            && !boot.residency.experts_in_place()
         {
             boot.context = paging.context();
             let budgets = prepared.clone();
@@ -2176,6 +2177,78 @@ impl PreparedLoad<'_> {
                 model_bytes.set(model_base + u64::from(ring_chunks) * rows.chunk_bytes);
                 (paging, pool_bytes, layout) =
                     room(tables_chunks.saturating_add(ring_chunks)).lay()?;
+            }
+        }
+        // A held load's routed banks the pool seats whole are never
+        // evicted: the runtime refuses to stream a held set
+        // (`Pools::weight_residency`), so no slot of theirs ever changes
+        // hands. Each such bank is read whole, in place, out of its own
+        // window, as before the weight cache: the routed kernels then read
+        // it with no slot table between them and its bytes and keep no
+        // use record. Its window counts with the model's bytes, which the
+        // seats it leaves the pool make room for; the load is laid again
+        // over the same placed weights. A bank the pool cannot seat whole
+        // rings, read through its slots.
+        if boot.residency.weights_held() && !boot.residency.experts_in_place() {
+            let whole: Vec<bool> = weight_caches
+                .iter()
+                .zip(&ring)
+                .map(|(cache, ringed)| {
+                    !*ringed && cache.shape.kind == engine::chunk::WeightKind::Expert
+                })
+                .collect();
+            if whole.iter().any(|whole| *whole) {
+                let banks: usize = weight_caches
+                    .iter()
+                    .zip(&whole)
+                    .filter(|(_, whole)| **whole)
+                    .map(|(cache, _)| cache.shape.planes.len())
+                    .sum();
+                tracing::info!(
+                    "{banks} routed bank planes the pool seats whole are read in place: no \
+                     slot of theirs is ever evicted"
+                );
+                boot.residency = boot.residency.clone().with_experts_in_place();
+                drop(scratch);
+                let mut kept = Vec::with_capacity(weight_caches.len());
+                for (cache, whole) in weight_caches.into_iter().zip(whole) {
+                    if whole {
+                        for plane in &cache.shape.planes {
+                            weights.read_whole(plane.param);
+                        }
+                    } else {
+                        kept.push(cache);
+                    }
+                }
+                let weight_caches = kept;
+                let claimed: std::collections::BTreeSet<usize> = weight_caches
+                    .iter()
+                    .flat_map(|cache| cache.shape.planes.iter().map(|plane| plane.param))
+                    .collect();
+                weights.open_unclaimed(&device, &handles, &boot.trace, &claimed, false)?;
+                return PreparedLoad {
+                    boot,
+                    device,
+                    chip,
+                    tuning,
+                    outside,
+                    keepalive,
+                    budgets,
+                    compiled,
+                    profile,
+                    placed: Some(Placed {
+                        handles,
+                        weights,
+                        ane,
+                        recipe,
+                        weight_caches,
+                    }),
+                    ruled,
+                    ane_cache,
+                    addressing,
+                    prepared,
+                }
+                .load();
             }
         }
         let ringed = ring.iter().any(|r| *r);
