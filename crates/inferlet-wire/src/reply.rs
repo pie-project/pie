@@ -14,20 +14,22 @@ pub enum Finish {
     Abort,
 }
 
-/// A token and its text decoded on its own, as the driver's tokenizer
-/// spells it (a lone token that only begins a character decodes with
-/// U+FFFD, which a reply shows as empty).
+/// A token on its own, as the driver's tokenizer spells it: its text (a
+/// lone token that only begins a character has U+FFFD in it, which a reply
+/// shows as empty) and the bytes it stands for, exact.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Token {
     pub id: u32,
     pub text: String,
+    pub bytes: Vec<u8>,
 }
 
 impl Token {
-    pub fn new(id: u32, text: impl Into<String>) -> Self {
+    pub fn new(id: u32, text: impl Into<String>, bytes: Vec<u8>) -> Self {
         Self {
             id,
             text: text.into(),
+            bytes,
         }
     }
 
