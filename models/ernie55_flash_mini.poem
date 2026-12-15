@@ -1,0 +1,50 @@
+# ERNIE-5.5 Flash's miniature: four layers (the last gated MLA), 16 routed
+# experts, at narrow widths. Its checkpoint is synthetic (vocab 32768): it
+# ships no tokenizer of its own.
+
+load("./lib/ernie5.poem", "ernie5")
+
+ERNIE55_FLASH_MINI = struct(
+    layers = 4,
+    vocab = 32768,
+    hidden = 2048,
+    mla_layers = [3],
+    heads = 16,
+    head_dim = 256,
+    q_lora = 512,
+    kv_latent = 256,
+    o_groups = 4,
+    o_lora = 256,
+    rope_dim = 64,
+    theta = 8000000.0,
+    compress_theta = 160000.0,
+    window = 128,
+    pool_ratio = 128,
+    mla_heads = 16,
+    mla_q_lora = 512,
+    mla_kv_lora = 512,
+    mla_qk_nope = 128,
+    mla_qk_rope = 64,
+    mla_v_dim = 128,
+    index_heads = 16,
+    index_head_dim = 128,
+    index_top_k = 512,
+    streams = 4,
+    gate_eps = 1e-6,
+    alpha = 2.0,
+    sinkhorn = 20,
+    dense_layers = 1,
+    dense_inter = 4096,
+    experts = 16,
+    top_k = 6,
+    moe_latent = 1024,
+    moe_inter = 512,
+    shared_inter = 512,
+    scaling = 3.0,
+    situ_beta = 4.0,
+    situ_cap = 25.0,
+    norm_eps = 1e-6,
+    tokenizer = None,
+)
+
+MODEL = ernie5(ERNIE55_FLASH_MINI)

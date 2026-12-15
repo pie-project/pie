@@ -26,6 +26,7 @@ pub mod deepseek4;
 pub mod dots3_note;
 pub mod encoders;
 pub mod ergo;
+pub mod ernie5;
 pub mod gigachat4;
 pub mod haru;
 pub mod hunyuan4;
