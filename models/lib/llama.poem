@@ -164,11 +164,16 @@ def checkpoints(b, s):
         ),
     ]
 
-def llama(c, layers = None, experts = None):
+# How a base release is run: it has no chat template, so the `turns` driver
+# completes text and refuses chat.
+COMPLETIONS = {"stop": "</s>"}
+
+def llama(c, layers = None, experts = None, driver = "turns", driver_args = COMPLETIONS):
     """The Llama model of dimensions `c`, `layers` deep (`c.layers` if none:
     a miniature reads its checkpoint's first layers); its MLPs routed among
     `experts` (`c.experts` if none: a miniature reads its first experts)
-    where `c.experts` states any."""
+    where `c.experts` states any. `driver` runs its turns, by the knobs
+    `driver_args`."""
     layers = layers or c.layers
     routed = getattr(c, "experts", None) != None
     experts = (experts or c.experts) if routed else None
@@ -196,4 +201,11 @@ def llama(c, layers = None, experts = None):
             held["router"] = compute(target)
         return held
 
-    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+        driver = driver,
+        driver_args = driver_args,
+    )

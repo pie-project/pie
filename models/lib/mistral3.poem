@@ -241,9 +241,11 @@ def checkpoints(b, s, c):
         ),
     ]
 
-def mistral3(c, layers = None):
+def mistral3(c, driver_args, layers = None):
     """The Mistral 3 model of dimensions `c`, `layers` deep (`c.layers` if
-    none); with Pixtral's tower where `c.vision` states one."""
+    none); with Pixtral's tower where `c.vision` states one.
+    `driver_args` are the `inst` driver's: which of Mistral's chat templates
+    is the release's."""
     layers = layers or c.layers
     t = getattr(c, "vision", None)
     window = getattr(c, "window", None)
@@ -286,4 +288,6 @@ def mistral3(c, layers = None):
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
         precisions = precisions,
+        driver = "inst",
+        driver_args = driver_args,
     )

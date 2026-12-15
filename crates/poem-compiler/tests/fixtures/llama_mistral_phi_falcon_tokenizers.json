@@ -265,5 +265,78 @@
    "[IMG_BREAK]": 12,
    "[IMG_END]": 13
   }
+ },
+ {
+  "source": "RedHatAI/Llama-2-7b-chat-hf-FP8 tokenizer.json",
+  "entries": [
+   "llama2_7b_instruct.poem",
+   "llama2_13b_instruct.poem",
+   "llama2_70b_instruct.poem"
+  ],
+  "vocab": 32000,
+  "prepend": "always",
+  "bos": "<s>",
+  "added": {
+   "<unk>": 0,
+   "<s>": 1,
+   "</s>": 2
+  }
+ },
+ {
+  "source": "mistralai/Mistral-7B-Instruct-v0.1 tokenizer.json",
+  "entries": [
+   "mistral_7b_v0p1_instruct.poem"
+  ],
+  "vocab": 32000,
+  "prepend": "first",
+  "bos": "<s>",
+  "added": {
+   "<unk>": 0,
+   "<s>": 1,
+   "</s>": 2
+  }
+ },
+ {
+  "source": "mistralai/Mistral-7B-Instruct-v0.3 tokenizer.json",
+  "entries": [
+   "mistral_7b_v0p3_instruct.poem"
+  ],
+  "vocab": 32768,
+  "prepend": "first",
+  "bos": "<s>",
+  "added": {
+   "<unk>": 0,
+   "<s>": 1,
+   "</s>": 2,
+   "[INST]": 3,
+   "[/INST]": 4
+  }
+ },
+ {
+  "source": "mistralai/Mixtral-8x7B-Instruct-v0.1 tokenizer.json",
+  "entries": [
+   "mixtral_8x7b_instruct.poem"
+  ],
+  "vocab": 32000,
+  "prepend": "first",
+  "bos": "<s>",
+  "added": {
+   "<unk>": 0,
+   "<s>": 1,
+   "</s>": 2
+  }
+ },
+ {
+  "source": "tiiuae/falcon-7b-instruct tokenizer.json",
+  "entries": [
+   "falcon_7b_instruct.poem"
+  ],
+  "vocab": 65024,
+  "split": null,
+  "prefer_whole_token": false,
+  "bos": null,
+  "added": {
+   "<|endoftext|>": 11
+  }
  }
 ]

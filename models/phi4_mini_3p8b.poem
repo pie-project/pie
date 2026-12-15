@@ -1,7 +1,7 @@
 # Phi-4-mini 3.8B (`microsoft/Phi-4-mini-instruct`): 96 of each head's 128
 # dims rotated, stretched by LongRoPE; its head the embedding table.
 
-load("./lib/phi4.poem", "phi4", "PHI4_MINI_TOKENIZER")
+load("./lib/phi4.poem", "phi4", "PHI4_MINI_CHAT", "PHI4_MINI_TOKENIZER")
 
 PHI4_MINI = struct(
     layers = 32,
@@ -74,4 +74,4 @@ PHI4_MINI = struct(
     tokenizer = PHI4_MINI_TOKENIZER,
 )
 
-MODEL = phi4(PHI4_MINI)
+MODEL = phi4(PHI4_MINI, PHI4_MINI_CHAT)

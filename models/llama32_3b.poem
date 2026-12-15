@@ -19,4 +19,4 @@ D3B = struct(
     eps = 1e-5,
 )
 
-MODEL = llama3(D3B)
+MODEL = llama3(D3B, driver_args = {"date": "today"})

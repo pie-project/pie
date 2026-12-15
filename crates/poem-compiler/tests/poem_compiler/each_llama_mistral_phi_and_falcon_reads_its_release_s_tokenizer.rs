@@ -16,6 +16,7 @@ fn each_size_states_what_its_release_s_tokenizer_json_does() {
     let releases: Vec<Value> =
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let mut checked = 0;
+    let mut by_file = Vec::new();
     for release in &releases {
         for entry in release["entries"].as_array().unwrap() {
             let entry = entry.as_str().unwrap();
@@ -60,8 +61,9 @@ fn each_size_states_what_its_release_s_tokenizer_json_does() {
                         Prepend::Always => "always",
                         Prepend::First => "first",
                     });
-                    if stated.is_some() {
-                        assert_eq!(stated, release["prepend"].as_str(), "{at}: prepend");
+                    match stated {
+                        None => by_file.push(entry.to_string()),
+                        _ => assert_eq!(stated, release["prepend"].as_str(), "{at}: prepend"),
                     }
                 }
                 other => panic!("{at}: {other:?}"),
@@ -69,5 +71,7 @@ fn each_size_states_what_its_release_s_tokenizer_json_does() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 21);
+    assert_eq!(checked, 28);
+    // Mixtral 8x7B's two releases, whose files differ in it.
+    assert_eq!(by_file, ["mixtral_8x7b.poem", "mixtral_8x7b_instruct.poem"]);
 }

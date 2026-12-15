@@ -1,5 +1,6 @@
 # Falcon 2 11B (`tiiuae/falcon-11B`): 32 query heads over 8 kv heads, their
-# QKV stored grouped, one norm a block, an untied head.
+# QKV stored grouped, one norm a block, an untied head. A base release:
+# completions alone, though its tokenizer's config carries a chat template.
 
 load("./lib/falcon.poem", "falcon")
 

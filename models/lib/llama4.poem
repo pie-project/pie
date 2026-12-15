@@ -322,6 +322,10 @@ def checkpoints(b, s, c):
         ),
     ]
 
+# Llama 4's chat template, by the `llama` driver's knobs: its own header
+# tokens, no date, and calls written as Python.
+CHAT = {"headers": "header_start", "date": "", "pythonic_tools": True}
+
 def llama4(c, layers = None, experts = None):
     """The Llama 4 model of dimensions `c`, `layers` deep and its MLPs routed
     among `experts` (`c.layers` and `c.experts` if none: a miniature reads its
@@ -375,4 +379,6 @@ def llama4(c, layers = None, experts = None):
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
         precisions = precisions,
+        driver = "llama",
+        driver_args = CHAT,
     )

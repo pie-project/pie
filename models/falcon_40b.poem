@@ -1,5 +1,8 @@
 # Falcon 40B (`tiiuae/falcon-40b`): 128 query heads over 8 kv heads, their
 # QKV stored grouped, two norms a block, its head the embedding table.
+#
+# Its Instruct release (`tiiuae/falcon-40b-instruct`) ships no chat template,
+# so it has no entry of its own and is served here, completions alone.
 
 load("./lib/falcon.poem", "falcon")
 

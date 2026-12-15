@@ -133,8 +133,13 @@ def checkpoints(b, s, c):
         ),
     ]
 
-def falcon(c, layers = None):
-    """The Falcon model of dimensions `c`, `layers` deep (`c.layers` if none)."""
+# How a base release is run: it has no chat template, so the `turns` driver
+# completes text and refuses chat.
+COMPLETIONS = {"stop": "<|endoftext|>"}
+
+def falcon(c, layers = None, driver = "turns", driver_args = COMPLETIONS):
+    """The Falcon model of dimensions `c`, `layers` deep (`c.layers` if none).
+    `driver` runs its turns, by the knobs `driver_args`."""
     layers = layers or c.layers
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
@@ -157,4 +162,11 @@ def falcon(c, layers = None):
     def precisions(target):
         return {"table": compute(target)}
 
-    return model(s, forward, checkpoints = lambda b, s: checkpoints(b, s, c), precisions = precisions)
+    return model(
+        s,
+        forward,
+        checkpoints = lambda b, s: checkpoints(b, s, c),
+        precisions = precisions,
+        driver = driver,
+        driver_args = driver_args,
+    )
