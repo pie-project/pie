@@ -21,6 +21,8 @@ eta-dsl = { package = "pie-eta-dsl", version = "0.6.0", path = "../eta-dsl" }
 
 [dev-dependencies]
 eta-compiler = { path = "../eta-compiler" }
+grammar = { path = "../grammar" }
+tokenizer = { path = "../tokenizer" }
 
 [lints]
 workspace = true

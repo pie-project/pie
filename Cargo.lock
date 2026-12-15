@@ -3022,10 +3022,12 @@ name = "inferlet"
 version = "0.6.0"
 dependencies = [
  "eta-compiler",
+ "grammar",
  "inferlet-macros",
  "pie-eta-dsl",
  "serde",
  "serde_json",
+ "tokenizer",
  "wit-bindgen 0.63.0",
 ]
 

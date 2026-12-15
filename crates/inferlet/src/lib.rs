@@ -48,6 +48,7 @@ pub mod eta;
 pub use eta_dsl::sampler;
 pub mod date;
 pub mod demux;
+pub mod guide;
 pub mod holdback;
 pub mod mask;
 pub mod pieces;

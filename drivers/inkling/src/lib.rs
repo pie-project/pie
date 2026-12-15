@@ -20,6 +20,7 @@ use std::cell::RefCell;
 use inferlet::demux::Event;
 use inferlet::eta::Pipeline;
 use inferlet::grammar::{Grammar, Matcher};
+use inferlet::guide::{Guide, Hold};
 use inferlet::holdback::HoldBack;
 use inferlet::step;
 use inferlet::tokenizer::token_id;
@@ -160,24 +161,6 @@ fn sampling(req: &ChatRequest) -> step::Sampling {
     }
 }
 
-/// What holds the output, fire by fire.
-enum Guide {
-    /// A grammar over a raw prompt's whole answer. It ends at a stop token,
-    /// which its mask allows once the grammar could end: a grammar that
-    /// could end may also go on (`1`, of an integer, to `12`), and which is
-    /// the model's choice.
-    Whole {
-        matcher: Matcher,
-        stops: Vec<u32>,
-        ended: bool,
-    },
-    /// A chat's: the messages around what the grammars hold are held too.
-    Framed(Box<Framed>),
-    /// A grammar that holds only after a trigger (a structural tag), free
-    /// stretches and all.
-    Trigger(Trigger),
-}
-
 /// A held answer's messages ([`frame`]), with the grammars they need.
 struct Framed {
     frame: Framing,
@@ -219,7 +202,9 @@ impl Framed {
             Need::Tokens(_) | Need::Nothing => None,
         };
     }
+}
 
+impl Hold for Framed {
     fn mask(&self) -> Vec<u32> {
         match (&self.matcher, self.frame.need()) {
             (Some(matcher), _) => matcher.mask(),
@@ -247,42 +232,9 @@ impl Framed {
         self.hold();
         Ok(())
     }
-}
 
-impl Guide {
-    /// The tokens allowed next as a packed bitmask, empty for any.
-    fn mask(&self) -> Vec<u32> {
-        match self {
-            Self::Whole { matcher, .. } => matcher.mask(),
-            Self::Framed(f) => f.mask(),
-            Self::Trigger(t) => trigger::mask(t),
-        }
-    }
-
-    fn accept(&mut self, token: u32) -> Result<(), String> {
-        match self {
-            Self::Whole {
-                matcher,
-                stops,
-                ended,
-            } => matcher
-                .accept_tokens(&[token])
-                .map(|()| *ended = stops.contains(&token))
-                .map_err(|e| format!("token {token} rejected: {e:?}")),
-            Self::Framed(f) => f.accept(token),
-            Self::Trigger(t) => trigger::accept(t, token),
-        }
-        .map_err(|e| format!("advance grammar: {e}"))
-    }
-
-    /// The answer is whole: nothing may follow it, whatever the request does
-    /// with stops (a trigger's never is).
-    fn is_terminated(&self) -> bool {
-        match self {
-            Self::Whole { ended, .. } => *ended,
-            Self::Framed(f) => f.frame.need() == Need::Nothing,
-            Self::Trigger(_) => false,
-        }
+    fn ended(&self) -> bool {
+        self.frame.need() == Need::Nothing
     }
 }
 
@@ -301,8 +253,7 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
     let framed = |kind, grammars| {
         let frame = Framing::new(model.marks, kind, model.format.cues());
-        Framed::new(frame, grammars, model.marks.end)
-            .map(|framed| Some(Guide::Framed(Box::new(framed))))
+        Framed::new(frame, grammars, model.marks.end).map(|framed| Some(Guide::by(framed)))
     };
     if req.forces_tool_call() {
         if req.response_format != ResponseFormat::Text {
@@ -348,7 +299,7 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
             let mut ends = stops.to_vec();
             ends.push(model.marks.end);
             let tag = Trigger::new(structures, tag.triggers.clone(), ends);
-            return Ok(Some(Guide::Trigger(tag)));
+            return Ok(Some(Guide::by(tag)));
         }
         ResponseFormat::JsonObject => Grammar::json(),
         ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
@@ -357,11 +308,7 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     if !raw {
         return framed(Kind::Answer, vec![grammar]);
     }
-    Ok(Some(Guide::Whole {
-        matcher: Matcher::new(&grammar, stops),
-        stops: stops.to_vec(),
-        ended: false,
-    }))
+    Ok(Some(Guide::whole(&grammar, stops)))
 }
 
 /// A choice's generation: plain fires, or a block drafter's rounds.
@@ -532,6 +479,11 @@ async fn generate(
         sse_prompt_tokens(s, &prompt_token_ids);
     }
     let mut token_ids: Vec<u32> = Vec::new();
+    // The guide stands where the turn stood, or its grammar would begin again
+    // in the middle of the answer.
+    if let Some(guide) = matcher.as_mut() {
+        guide.replay(continued)?;
+    }
     // What the client was sent passes through the decoders, the stop filter
     // and the stream again, whose frames the client has (the relay drops
     // them), so they all stand where they stood.
@@ -550,7 +502,7 @@ async fn generate(
     let budget = req.max_tokens.saturating_sub(continued.len());
     let mut sampled = 0usize;
     let ran: Result<(), String> = async {
-        if budget == 0 {
+        if budget == 0 || matcher.as_ref().is_some_and(Guide::is_terminated) {
             return Ok(());
         }
         let s = sampling(&req);
