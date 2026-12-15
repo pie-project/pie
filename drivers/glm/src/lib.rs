@@ -124,7 +124,8 @@ impl Model {
 
 /// The model's text for one token, as a logprob names it.
 fn token(id: u32) -> Token {
-    Token::new(id, inferlet::model::decode(&[id]).unwrap_or_default())
+    let (text, bytes) = inferlet::tokenizer::token_text(id);
+    Token::new(id, text, bytes)
 }
 
 fn logprob(lp: step::Logprob) -> Logprob {

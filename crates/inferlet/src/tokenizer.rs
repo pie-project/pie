@@ -37,6 +37,19 @@ fn encoded_id(literal: &str) -> Option<u32> {
     }
 }
 
+/// A token on its own, as a logprob names it: its text, U+FFFD in it where
+/// it holds only part of a character, and the exact bytes it stands for.
+/// The tokens' bytes joined are the reply's: no first space is dropped, as
+/// the host's `decode` of one token may.
+#[must_use]
+pub fn token_text(id: u32) -> (String, Vec<u8>) {
+    named(crate::model::token_bytes(&[id]).concat())
+}
+
+fn named(bytes: Vec<u8>) -> (String, Vec<u8>) {
+    (String::from_utf8_lossy(&bytes).into_owned(), bytes)
+}
+
 /// The id of the token the model gives `role` (`"pad"`, `"bos"`...), refused
 /// by role when the model gives that role none: the model states its roles,
 /// and a guest never guesses one from a literal.
@@ -282,6 +295,29 @@ mod tests {
         assert_eq!(text(&replies[1]), "Hi world Hello Hi");
         assert_eq!(text(&replies[5]), "Hi\u{5317}\u{1f321} world");
         assert_eq!(text(&replies[7]), "</s> Hi world");
+    }
+
+    #[test]
+    fn the_tokens_logprobs_name_join_to_the_reply() {
+        let byte = |b: u8| 3 + u32::from(b);
+        let mut ids = vec![262, 260, 261, 259, 263];
+        ids.extend("\u{5317}".bytes().map(byte));
+        for drops in [true, false] {
+            let t = sentencepiece(drops);
+            let names = ids
+                .iter()
+                .map(|&id| named(t.id_to_text(id).unwrap().into_owned()));
+            let (texts, bytes): (Vec<String>, Vec<Vec<u8>>) = names.unzip();
+            assert_eq!(texts[..5], [" Hi", " world", " ", "Hello", "!"]);
+            assert_eq!(texts[5..], ["\u{fffd}"; 3]);
+            let joined = String::from_utf8(bytes.concat()).unwrap();
+            let reply = t.decode(&ids, Specials::Keep);
+            assert_eq!(joined, " Hi world Hello!\u{5317}");
+            assert_eq!(
+                joined.strip_prefix(if drops { " " } else { "" }),
+                Some(&*reply)
+            );
+        }
     }
 
     #[test]
