@@ -48,21 +48,20 @@ LLAMA3_TOKENIZER = tokenizer.byte_bpe(
     roles = {"bos": "<|begin_of_text|>", "pad": "<pad>"},
 )
 
-# Gemma 3's (LTX-2's encoder): SentencePiece-style BPE, spaces as `▁`, bytes
-# it cannot spell as `<0xNN>` pieces, its 262144 pieces then the image soft
-# token.
-GEMMA3_TOKENIZER = tokenizer.sentencepiece_bpe(
-    vocab = 262145,
+# Gemma 4's (LTX-2.5's encoder): SentencePiece-style BPE, spaces as `▁`,
+# bytes it cannot spell as `<0xNN>` pieces, its 262144 pieces holding every
+# added token. A prompt is its text alone, in no turn.
+# UNCONFIRMED: read from google/gemma-4-12B-it's tokenizer.json. LTX-2.5's own
+# (Lightricks/LTX-2.5-Diffusers, tokenizer/tokenizer.json) is gated and was
+# not read. Whether `bos` is a role depends on that file's post_processor:
+# Gemma 4 12B-it's, whose chat template LTX-2.5 ships, adds none, where the
+# base Gemma 4 12B's puts `<bos>` first.
+GEMMA4_TEXT_TOKENIZER = tokenizer.sentencepiece_bpe(
+    vocab = 262144,
     prepend = "none",
     unk_id = 3,
-    specials = {
-        "<pad>": 0,
-        "<eos>": 1,
-        "<bos>": 2,
-        "<start_of_turn>": 105,
-        "<end_of_turn>": 106,
-    },
-    roles = {"bos": "<bos>", "pad": "<pad>"},
+    specials = {"<pad>": 0, "<eos>": 1, "<bos>": 2, "<unk>": 3},
+    roles = {"pad": "<pad>"},
 )
 
 # T5's (FLUX.1's and SD 3.5's T5-v1.1-XXL encoder): a SentencePiece Unigram,

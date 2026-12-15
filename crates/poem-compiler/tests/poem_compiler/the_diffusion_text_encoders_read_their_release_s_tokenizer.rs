@@ -43,11 +43,13 @@ const RELEASED: [(&str, &str, &str, &str); 18] = [
         "tokenizer_2",
         "hunyuanvideo-community--HunyuanVideo/tokenizer_2",
     ),
+    // LTX-2.5's release is gated; its encoder is Gemma 4 12B, and the chat
+    // template beside its tokenizer is Gemma 4 12B-it's.
     (
         "ltx25.poem",
         "tokenizer",
         "tokenizer",
-        "Lightricks--LTX-2/tokenizer",
+        "google--gemma-4-12B-it",
     ),
     // FLUX.3 [klein]'s and Krea-2's releases are gated; their encoder is
     // Qwen3-VL's, whose own release ships the same file.

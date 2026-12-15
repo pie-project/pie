@@ -4,6 +4,14 @@
 //! target (`gate_by_target`), each over a fixture of its bf16 release (a
 //! diffusers pipeline), which the bf16 deployments serve as stored
 //! (`gate_as_stored`).
+//!
+//! One intended divergence: the older package states a ChatML template and
+//! Qwen's `<|im_end|>` and `<|endoftext|>`, which Gemma 4, the encoder it
+//! runs, has no tokens for. The program states Gemma 4's tokenizer (google/
+//! gemma-4-12B-it's `tokenizer.json`), over a prompt in no turn, as
+//! diffusers' `LTX2Pipeline` encodes it. Unconfirmed: LTX-2.5's own
+//! `tokenizer.json` is gated and was not read; whether the program should
+//! state `<bos>` as its `bos` depends on that file's `post_processor`.
 
 use crate::equivalence::diffusion::{
     Faults, bf16_twin, each_fault_is_caught, ltx2_release, serve_every,

@@ -16,7 +16,7 @@ load("./nn.poem", "rmsnorm", "rmsnorm_head", conv_3d = "conv3d")
 load("./norm.poem", "layernorm_no_scale", "rmsnorm_no_scale", "standardize")
 load("./schedules.poem", "pinned_flow_sigmas")
 load("./staged.poem", "via")
-load("./text_tokenizers.poem", "GEMMA3_TOKENIZER")
+load("./text_tokenizers.poem", "GEMMA4_TEXT_TOKENIZER")
 
 def embedder(in_dim, dim):
     """Two-layer SiLU timestep embedder returning `(emb, hidden)`."""
@@ -731,7 +731,7 @@ DISTILLED = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875]
 def ltx2(c):
     """The LTX-2 model of dimensions `c`."""
     s = struct(
-        tokenizer = GEMMA3_TOKENIZER if c.flagship else None,
+        tokenizer = GEMMA4_TEXT_TOKENIZER if c.flagship else None,
         dit = denoiser(c),
         te = text_encoder(c, None) if c.flagship else None,
         vae = vae_decoder() if c.flagship else None,
