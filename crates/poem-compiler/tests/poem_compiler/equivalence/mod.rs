@@ -25,6 +25,7 @@ pub mod altered;
 pub mod deepseek4;
 pub mod encoders;
 pub mod gemma;
+pub mod kimi_k3;
 pub mod minimax_h3;
 pub mod qwen;
 
