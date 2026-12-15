@@ -146,6 +146,53 @@ class _Token:
     bytes: bytes
 
 
+class _Mark(enum.Enum):
+    CONTROL = 0
+    DATA = 1
+
+
+@dataclass
+class _Piece:
+    mark: _Mark
+    text: str
+
+
+class _Handle:
+    """A byte-identity codec with one added token, ``<eos>``."""
+
+    def encode(self, text):
+        return self.encode_marked([_Piece(_Mark.CONTROL, text)])
+
+    def encode_marked(self, run):
+        ids = []
+        for piece in run:
+            parts = piece.text.split("<eos>") if piece.mark is _Mark.CONTROL else [piece.text]
+            for i, part in enumerate(parts):
+                ids += ([256] if i else []) + [ord(c) for c in part]
+        return ids
+
+    def decode(self, tokens):
+        return "".join("<eos>" if t == 256 else chr(t) for t in tokens)
+
+    def token_id(self, literal):
+        return 256 if literal == "<eos>" else None
+
+    def token_bytes(self, tokens):
+        return [self.decode([t]).encode() for t in tokens]
+
+    def tokens_with_prefix(self, prefix):
+        return list(prefix)
+
+    def special_tokens(self):
+        return [_Token(256, b"<eos>")]
+
+    def vocab_size(self):
+        return 257
+
+    def role(self, name):
+        return 256 if name == "eos" else None
+
+
 def _make_tokenizer() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.tokenizer")
     # Byte-identity codec: keeps assertions readable while still exercising
@@ -153,6 +200,10 @@ def _make_tokenizer() -> types.ModuleType:
     m.encode = lambda text: [ord(c) for c in text]
     m.decode = lambda tokens: "".join(chr(t) for t in tokens)
     m.Token = _Token
+    m.Mark = _Mark
+    m.Piece = _Piece
+    m.list = lambda: ["tokenizer", "tokenizer_2"]
+    m.get = lambda name: _Handle() if name in m.list() else None
     m.vocabs = lambda: [_Token(0, b"a"), _Token(1, b"b")]
     m.split_regex = lambda: r"\w+"
     m.special_tokens = lambda: [_Token(2, b"<eos>")]

@@ -30,7 +30,7 @@ async def main(input: dict) -> dict:
 ## Modules
 
 - `inferlet.eta`: tensor eDSL (`Tensor`, `Channel`, `WorkingSet`, `StateGeometry`, `ForwardPass`, `Pipeline`); emits trace bytes identical to the Rust [`inferlet`](../../../crates/inferlet) crate.
-- `inferlet.model` / `inferlet.tokenizer`: model metadata and tokenization.
+- `inferlet.model` / `inferlet.tokenizer`: model metadata and tokenization; `tokenizer.get(name)` for a model of several tokenizers.
 - `inferlet.grammar` / `inferlet.mask`: JSON Schema, regex, and EBNF constraints.
 - `inferlet.chat` / `inferlet.reasoning` / `inferlet.tools`: chat templates, thinking blocks, and tool calls.
 - `inferlet.media`: multimodal image, video, and audio spans.
