@@ -732,6 +732,7 @@ fn patch_ladder(trace: &poem_ir::Trace) -> Option<poem_compiler::PatchLadder> {
         &engine::load::Budgets {
             max_lanes: *LANES.iter().max().expect("lanes") as u32,
             max_tokens: CONTEXT,
+            max_patches: Some(CONTEXT),
             ..engine::load::Budgets::default()
         },
     )
