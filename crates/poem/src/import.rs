@@ -3307,10 +3307,19 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
         detail,
     };
     let stored = stored_encoding(src, name)?;
-    if let Encoding::Quant(_) = stored {
+    if let Encoding::Quant(spec) = &stored {
+        // A dtype stored in its own encoding, else the dtype whose format a
+        // container's block spelling is (a GGUF's MXFP4 blocks are MXFP4's
+        // codes and exponents interleaved), which an import lays out anew.
         return Dtype::ALL
             .into_iter()
+            .filter(|d| names_a_plane(*d))
             .find(|d| encoding(*d) == stored)
+            .or_else(|| {
+                spec.term()
+                    .and_then(|f| Dtype::of_fmt(&f))
+                    .filter(|d| names_a_plane(*d))
+            })
             .ok_or_else(|| illegible(format!("`{name}` is stored {stored:?}, which no dtype is")));
     }
     let Encoding::Raw(raw) = stored else {
@@ -3385,6 +3394,19 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
                     (&shape(name)[..], &shape(&scale)[..]),
                     ([rows, bytes], [n, blocks]) if rows == n && *bytes == 16 * blocks
                 )
+            }) =>
+        {
+            Ok(Dtype::Mxfp4)
+        }
+        // compressed-tensors' MXFP4: e2m1 pairs as
+        // `.weight_packed` beside u8 e8m0 `.weight_scale` exponents, and no
+        // `.weight_global_scale`, which NVFP4's pairs keep beside theirs.
+        DType::U8
+            if name.strip_suffix(".weight_packed").is_some_and(|stem| {
+                matches!(
+                    stored_encoding(src, &format!("{stem}.weight_scale")),
+                    Ok(Encoding::Raw(DType::U8))
+                ) && !has(&format!("{stem}.weight_global_scale"))
             }) =>
         {
             Ok(Dtype::Mxfp4)
@@ -3769,6 +3791,23 @@ fn as_axis(axis: u32, name: &str) -> u8 {
         .unwrap_or_else(|_| panic!("`{name}` is cut on axis {axis}, which is no axis"))
 }
 
+/// Whether [`encoding`] names `dtype` as one stored plane: not a kv-page
+/// scheme, nor an fp8 weight whose scales a load contract declares as
+/// planes of their own.
+fn names_a_plane(dtype: Dtype) -> bool {
+    !matches!(
+        dtype,
+        Dtype::E2m1
+            | Dtype::KvU4
+            | Dtype::E4m3row
+            | Dtype::E4m3tile128
+            | Dtype::E4m3g128
+            | Dtype::Fp8b128
+            | Dtype::Fp8b32
+            | Dtype::Mxfp8
+    )
+}
+
 pub fn encoding(dtype: Dtype) -> Encoding {
     match dtype {
         Dtype::Bf16 => Encoding::Raw(DType::Bf16),
@@ -4005,7 +4044,8 @@ mod tests {
     /// MXFP4 codes beside u8 e8m0 exponents are told as MXFP4 in each
     /// spelling a checkpoint stores them in (mlx_lm's u32 words beside
     /// `.scales`, Transformers' `_blocks` beside `_scales`, a release's
-    /// `.weight` bytes beside `.weight_scale`, bytes beside `_scale`,
+    /// `.weight` bytes beside `.weight_scale`, compressed-tensors'
+    /// `.weight_packed` beside `.weight_scale`, bytes beside `_scale`,
     /// `.scale` or `_scale_inv` a sixteenth as wide), where affine words beside
     /// bf16 `.scales` and `.biases` keep their width and grouping and NVFP4
     /// pairs beside e4m3 scales and a tensor scale stay NVFP4.
@@ -4025,6 +4065,11 @@ mod tests {
         add("hf_scales", vec![R, C / 32], ztensor::Leaf::U8, 1);
         add("leg.weight", vec![R, C / 2], ztensor::Leaf::U8, 1);
         add("leg.weight_scale", vec![R, C / 32], ztensor::Leaf::U8, 1);
+        add("packed.weight_packed", vec![R, C / 2], ztensor::Leaf::U8, 1);
+        add("packed.weight_scale", vec![R, C / 32], ztensor::Leaf::U8, 1);
+        add("ctnv.weight_packed", vec![R, C / 2], ztensor::Leaf::U8, 1);
+        add("ctnv.weight_scale", vec![R, C / 16], ztensor::Leaf::U8, 1);
+        add("ctnv.weight_global_scale", vec![], ztensor::Leaf::F32, 4);
         add("nv.weight", vec![R, C / 2], ztensor::Leaf::U8, 1);
         add("nv.weight_scale", vec![R, C / 16], ztensor::Leaf::E4M3, 1);
         add("nv.weight_scale_2", vec![], ztensor::Leaf::F32, 4);
@@ -4057,6 +4102,8 @@ mod tests {
         assert_eq!(told("mlx.weight"), Dtype::Mxfp4);
         assert_eq!(told("hf_blocks"), Dtype::Mxfp4);
         assert_eq!(told("leg.weight"), Dtype::Mxfp4);
+        assert_eq!(told("packed.weight_packed"), Dtype::Mxfp4);
+        assert_ne!(told("ctnv.weight_packed"), Dtype::Mxfp4);
         assert_eq!(told("affine.weight"), Dtype::U4g64);
         assert_eq!(told("nv.weight"), Dtype::Nvfp4);
         assert_eq!(told("bank"), Dtype::Mxfp4);
