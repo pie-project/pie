@@ -1,3 +1,4 @@
+import json
 import random
 
 from inferlet import eta as E
@@ -30,6 +31,8 @@ async def main(inp):
     """An agentic loop on one working set: a system prompt, then each step
     decodes a short reply and appends a tool output of a few thousand
     tokens, as an agent harness does. Returns the context reached."""
+    if isinstance(inp, str):
+        inp = json.loads(inp)
     seed, pipe, ws = inp["seed"], E.Pipeline(), E.WorkingSet()
     rng = random.Random(seed)
     last = await read(pipe, ws, tokens(seed, -1, inp["system"]))
