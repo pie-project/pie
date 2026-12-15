@@ -441,7 +441,7 @@ fn experts(model: &str) {
 }
 
 // The other miniatures with dense routed banks do not serve on this engine
-// today, for reasons apart from the cache: dots3-note-mini needs MLA
+// today, for reasons apart from the cache: dots3_note_prev_mini needs MLA
 // prefill, and mimo26-flash-mini's layout reads an experts dtype the bf16
 // fixture does not state.
 
@@ -463,7 +463,7 @@ fn a_mixtures_dense_experts_serve_the_dense_logits_qwen38_flash_next() {
 #[test]
 fn a_mixtures_dense_experts_serve_the_dense_logits_minimax() {
     let _device = crate::device_alone();
-    experts("minimax-m3-mini");
+    experts("minimax_m3_mini");
 }
 
 #[test]
