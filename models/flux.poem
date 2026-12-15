@@ -8,6 +8,7 @@ load("//lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "s
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head")
 load("//lib/norm.poem", "layernorm_no_scale")
+load("//lib/schedules.poem", "pinned_flow_sigmas", "resolution_shifted_flow_sigmas")
 
 TEMPLATE = template("raw", stop = ["</s>"])
 TOKENIZER = tokenizer(
@@ -44,6 +45,8 @@ SPECS = [
         eps = 1e-6,
         shift = 3.0,
         steps = 50,
+        shift_seq = [256, 4096],
+        shift_range = [0.5, 1.15],
         clip_vocab = 49408,
         clip_hidden = 768,
         clip_heads = 12,
@@ -560,6 +563,15 @@ def vae(c):
 
     return module(s, forward)
 
+def pinned(c):
+    """The `c.steps` sigmas of the flow at shift `c.shift`."""
+    n = max(c.steps, 1)
+    sigmas = []
+    for i in range(n):
+        sigma = 1.0 - float(i) / float(n)
+        sigmas.append(f32(c.shift * sigma / (1.0 + (c.shift - 1.0) * sigma)))
+    return sigmas
+
 # Root model: FLUX.1 denoiser, T5-XXL + CLIP-L text encoders, and 16-ch VAE.
 
 def model(c, deploy):
@@ -574,10 +586,16 @@ def model(c, deploy):
     )
 
     def forward(s, inputs):
-        switch("reading", ["text", "clip", "denoise", "vae.decode", "vae.encode"])
+        switch("reading", ["text", "clip", "denoise", "vae.decode", "vae.encode", "schedule"])
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # Ahead of the towers, as FLUX.2's: the sigmas its fact pins, resampled to the steps asked.
+        if getattr(c, "shift_seq", None) != None:
+            # The release's resolution-dependent shift over its 2×2-patched tokens.
+            resolution_shifted_flow_sigmas(reading("schedule"), 64, 4, c.shift_seq, c.shift_range, 1000)
+        else:
+            pinned_flow_sigmas(reading("schedule"), 64, pinned(c), 1000)
         s.te(reading("text"))
         s.clip(reading("clip"))
         s.dit(reading("denoise"))
@@ -589,11 +607,6 @@ def model(c, deploy):
 
 def generative(m):
     c = m.spec
-    n = max(c.steps, 1)
-    pinned = []
-    for i in range(n):
-        sigma = 1.0 - float(i) / float(n)
-        pinned.append(f32(c.shift * sigma / (1.0 + (c.shift - 1.0) * sigma)))
     return generation(
         latent = latent_space(
             channels = c.latent_ch,
@@ -605,7 +618,7 @@ def generative(m):
             "flow",
             shift = f32(c.shift),
             train_steps = 1000,
-            pinned_sigmas = pinned,
+            pinned_sigmas = pinned(c),
         ),
     )
 

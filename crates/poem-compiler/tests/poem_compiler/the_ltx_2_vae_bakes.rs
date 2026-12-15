@@ -32,9 +32,9 @@ fn the_flagship_declares_the_decode_reading_and_the_miniature_does_not() {
             .unwrap_or_default()
     };
     assert_eq!(
-        readings(FLAGSHIP).last().map(String::as_str),
+        readings(FLAGSHIP).iter().rev().nth(1).map(String::as_str),
         Some("vae.decode"),
-        "the flagship declares `vae.decode`, the last value"
+        "the flagship declares `vae.decode`, the last value before its schedule's"
     );
     assert!(
         readings(MINI).iter().all(|r| r != "vae.decode"),

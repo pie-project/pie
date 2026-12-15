@@ -1,0 +1,24 @@
+# Muse Glimmer 30B: a dense decoder, sliding-window layers with a full one
+# every fourth.
+
+load("./lib/muse_glimmer.poem", "muse_glimmer")
+
+GLIMMER_30B = struct(
+    vocab = 202048,
+    hidden = 6656,
+    layers = 52,
+    full_every = 4,
+    q_heads = 32,
+    kv_heads = 2,
+    head_dim = 128,
+    inter = 19968,
+    window = 2048,
+    theta = 500000.0,
+    qk_scale = 3.87,
+    softcap = 20.0,
+    output_multiplier = 0.19611613,
+    norm_eps = 1e-5,
+    post_norm_eps = 1e-8,
+)
+
+MODEL = muse_glimmer(GLIMMER_30B)

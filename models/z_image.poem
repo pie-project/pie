@@ -4,6 +4,7 @@
 load("//lib/elemwise.poem", "add_bias", "clamp", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("//lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "standardize")
+load("//lib/schedules.poem", "pinned_flow_sigmas")
 
 TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
@@ -608,10 +609,12 @@ def model(c, deploy):
 
     def forward(s, inputs):
         vae_readings = ["vae.decode", "vae.encode"] if s.vae != None else []
-        switch("reading", (["text"] if s.te != None else []) + ["denoise"] + vae_readings)
+        switch("reading", (["text"] if s.te != None else []) + ["denoise"] + vae_readings + ["schedule"])
         switch("stream", ["latents", "context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # Ahead of the towers, as FLUX.2's: the sigmas its fact pins, resampled to the steps asked.
+        pinned_flow_sigmas(reading("schedule"), 64, turbo_pinned(c), c.train_steps)
         if s.te != None:
             s.te(reading("text"))
         s.dit(reading("denoise"))
@@ -623,12 +626,16 @@ def model(c, deploy):
 
 # Domain metadata: latent space and 8-step turbo flow schedule.
 
-def generative(m):
-    c = m.spec
+def turbo_pinned(c):
+    """Z-Image Turbo's eight sigmas: the flow at shift `c.shift`, in f32."""
     pinned = []
     for i in range(8):
         sigma = f32(1.0 - f32(f32(i) / 8.0))
         pinned.append(f32(f32(c.shift * sigma) / f32(1.0 + f32((c.shift - 1.0) * sigma))))
+    return pinned
+
+def generative(m):
+    c = m.spec
     return generation(
         latent = latent_space(
             channels = c.channels,
@@ -640,7 +647,7 @@ def generative(m):
             "flow",
             shift = c.shift,
             train_steps = c.train_steps,
-            pinned_sigmas = pinned,
+            pinned_sigmas = turbo_pinned(c),
         ),
     )
 
