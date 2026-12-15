@@ -1,0 +1,577 @@
+//! GLM's chat templates as the releases write them: a conversation opened on
+//! `[gMASK]<sop>`, turns opened by a role token and closed by the next one,
+//! a system turn describing the tools, calls as `<arg_key>` and `<arg_value>`
+//! pairs, results in one `<|observation|>` turn. The releases differ in whole
+//! forms that do not vary apart ([`Format`], a model's `driver_args`).
+
+use inferlet::pieces::Pieces;
+use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
+use serde_json::{Map, Value};
+
+pub const THINK_OPEN: &str = "<think>";
+pub const THINK_CLOSE: &str = "</think>";
+pub const TOOL_CALL_OPEN: &str = "<tool_call>";
+pub const TOOL_CALL_CLOSE: &str = "</tool_call>";
+
+/// The literals of the tokens that end the model's turn (each release's
+/// `generation_config.json`).
+pub const STOPS: [&str; 3] = ["<|endoftext|>", "<|user|>", "<|observation|>"];
+
+const TOOLS_HEAD: &str = "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+const TOOLS_TAIL: &str = "</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n";
+const CALL_IN_LINES: &str = "<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>";
+const CALL_TIGHT: &str = "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>";
+
+/// What GLM-5.3 reads in a picture's place.
+const NO_PICTURES: &str = "<reminder>You are unable to process this image because you don't have multi-modal input ability. Try different methods.</reminder>";
+
+/// A release's form of the template.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// GLM-4.5, 4.5-Air and 4.6: each part on a line of its own, and a cue
+    /// that leaves the model to open its thinking block.
+    Glm45,
+    /// GLM-4.7 and GLM-5: no lines between parts, and a cue that opens the
+    /// block or closes it.
+    Glm47,
+    /// GLM-5.1: 4.7's, a tool described by its function alone, and reasoning
+    /// as it came.
+    Glm51,
+    /// GLM-5.3 and 5.3-Flash: 5.1's, the reasoning effort stated first, every
+    /// past turn's reasoning kept, results in the order of their calls, and a
+    /// cue that always opens the block.
+    Glm53,
+}
+
+/// Where the releases differ, as a model's `driver_args` state it:
+/// `{ format, vision }`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Variant {
+    pub format: Format,
+    /// The release takes pictures (GLM-5.3-Flash).
+    pub vision: bool,
+}
+
+impl Variant {
+    /// The variant `driver_args` states. `format` has no default: one
+    /// release's template is wrong for another's model. A key this driver
+    /// does not read, or a value it cannot, is refused by name.
+    pub fn of_args(args: &Value) -> Result<Self, String> {
+        let empty = Map::new();
+        let args = match args {
+            Value::Null => &empty,
+            Value::Object(args) => args,
+            other => {
+                return Err(format!(
+                    "the GLM driver's `driver_args` is a table, not {other}"
+                ));
+            }
+        };
+        let (mut format, mut vision) = (None, false);
+        for (key, value) in args {
+            match key.as_str() {
+                "format" => {
+                    format = Some(match value.as_str() {
+                        Some("glm45") => Format::Glm45,
+                        Some("glm47") => Format::Glm47,
+                        Some("glm51") => Format::Glm51,
+                        Some("glm53") => Format::Glm53,
+                        _ => {
+                            return Err(format!(
+                                "`driver_args.format` is \"glm45\", \"glm47\", \"glm51\" or \
+                                 \"glm53\", not {value}"
+                            ));
+                        }
+                    });
+                }
+                "vision" => {
+                    vision = value
+                        .as_bool()
+                        .ok_or_else(|| format!("`driver_args.vision` is a boolean, not {value}"))?;
+                }
+                other => {
+                    return Err(format!(
+                        "the GLM driver reads `format` and `vision` from `driver_args`, not \
+                         `{other}`"
+                    ));
+                }
+            }
+        }
+        let format = format.ok_or(
+            "the GLM driver needs `driver_args.format`: \"glm45\", \"glm47\", \"glm51\" or \
+             \"glm53\"",
+        )?;
+        Ok(Self { format, vision })
+    }
+
+    /// Whether the cue leaves the generation inside a thinking block.
+    pub fn cue_opens(&self, req: &ChatRequest) -> bool {
+        match self.format {
+            Format::Glm45 => false,
+            Format::Glm47 | Format::Glm51 => req.thinking != Thinking::Disabled,
+            Format::Glm53 => true,
+        }
+    }
+
+    /// The conversation and the cue. `spans` are each message's pictures, as
+    /// tokens, ahead of its text; only a `vision` release is given any.
+    pub fn write(&self, req: &ChatRequest, spans: &[Vec<Vec<u32>>]) -> Result<Pieces, String> {
+        // What GLM-4.5 puts between parts, later releases having nothing.
+        let line = if self.format == Format::Glm45 {
+            "\n"
+        } else {
+            ""
+        };
+        let mut p = Pieces::new();
+        p.control("[gMASK]<sop>");
+        if self.format == Format::Glm53 {
+            p.control("<|system|>Reasoning Effort: ")
+                .control(match req.effort {
+                    Some(Effort::Low) => "Low",
+                    Some(Effort::High) => "High",
+                    _ => "Max",
+                })
+                .close();
+        }
+        if !req.tools.is_empty() {
+            p.control(TOOLS_HEAD);
+            for tool in &req.tools {
+                if let Some(tool) = self.tool(tool) {
+                    p.data(&tool).control("\n");
+                }
+            }
+            p.control(TOOLS_TAIL)
+                .control(if self.format == Format::Glm45 {
+                    CALL_IN_LINES
+                } else {
+                    CALL_TIGHT
+                })
+                .close();
+        }
+        let last_user = req.messages.iter().rposition(|m| m.role == Role::User);
+        let mut at = 0;
+        for run in req
+            .messages
+            .chunk_by(|a, b| a.role == Role::Tool && b.role == Role::Tool)
+        {
+            let first = at;
+            at += run.len();
+            let m = &run[0];
+            match m.role {
+                Role::System => {
+                    p.control("<|system|>").control(line).data(&m.content);
+                }
+                Role::User => {
+                    p.control("<|user|>").control(line);
+                    for span in spans.get(first).into_iter().flatten() {
+                        p.tokens(span.clone());
+                    }
+                    if self.reminds() {
+                        for _ in &m.images {
+                            p.control(NO_PICTURES);
+                        }
+                    }
+                    p.data(&m.content);
+                    if self.format == Format::Glm45
+                        && req.thinking == Thinking::Disabled
+                        && !m.content.ends_with("/nothink")
+                    {
+                        p.control("/nothink");
+                    }
+                }
+                Role::Assistant => {
+                    let current = last_user.is_none_or(|user| first > user);
+                    self.assistant(&mut p, m, current, req.thinking)?;
+                }
+                Role::Tool => {
+                    p.control("<|observation|>");
+                    let before = first.checked_sub(1).map(|i| &req.messages[i]);
+                    for result in self.in_call_order(before, run) {
+                        p.control(line)
+                            .control("<tool_response>")
+                            .control(line)
+                            .data(&result.content)
+                            .control(line)
+                            .control("</tool_response>");
+                    }
+                }
+            }
+            p.close();
+        }
+        p.control("<|assistant|>");
+        p.control(match (self.format, self.cue_opens(req)) {
+            (Format::Glm45, _) if req.thinking == Thinking::Disabled => "\n<think></think>",
+            (Format::Glm45, _) => "",
+            (_, true) => THINK_OPEN,
+            (_, false) => THINK_CLOSE,
+        });
+        Ok(p)
+    }
+
+    /// Whether a picture is written as the words for a model that sees none.
+    pub fn reminds(&self) -> bool {
+        self.format == Format::Glm53 && !self.vision
+    }
+
+    /// A tool's line: as it was given, or from 5.1 its function alone, less
+    /// what the model is not told of; none for a tool whose loading is
+    /// deferred.
+    fn tool(&self, tool: &str) -> Option<String> {
+        let Ok(value) = serde_json::from_str::<Value>(tool) else {
+            return Some(tool.to_string());
+        };
+        if matches!(self.format, Format::Glm45 | Format::Glm47) {
+            return Some(tojson(&value));
+        }
+        let mut function = match value {
+            Value::Object(mut tool) => match tool.shift_remove("function") {
+                Some(Value::Object(function)) => function,
+                Some(other) => return Some(tojson(&other)),
+                None => tool,
+            },
+            other => return Some(tojson(&other)),
+        };
+        if function.get("defer_loading") == Some(&Value::Bool(true)) {
+            return None;
+        }
+        function.shift_remove("defer_loading");
+        function.shift_remove("strict");
+        Some(tojson(&Value::Object(function)))
+    }
+
+    /// An assistant turn; `current` is whether no user turn follows it.
+    fn assistant(
+        &self,
+        p: &mut Pieces,
+        m: &Message,
+        current: bool,
+        asked: Thinking,
+    ) -> Result<(), String> {
+        p.control("<|assistant|>");
+        let inline = (m.reasoning.is_empty()).then(|| inline(&m.content));
+        let (reasoning, content) = match inline.flatten() {
+            Some((reasoning, content)) => (Some(reasoning), content),
+            None if m.reasoning.is_empty() => (None, m.content.as_str()),
+            None => (Some(m.reasoning.as_str()), m.content.as_str()),
+        };
+        // The text of the block, or none where the turn is written without.
+        let block = match self.format {
+            Format::Glm45 | Format::Glm47 => reasoning
+                .map(str::trim)
+                .filter(|reasoning| current && !reasoning.is_empty()),
+            Format::Glm51 if !current => None,
+            Format::Glm51 => reasoning.or((asked != Thinking::Disabled).then_some("")),
+            Format::Glm53 => Some(reasoning.unwrap_or_default()),
+        };
+        let line = if self.format == Format::Glm45 {
+            "\n"
+        } else {
+            ""
+        };
+        p.control(line);
+        match block {
+            Some(reasoning) => {
+                p.control(THINK_OPEN).data(reasoning).control(THINK_CLOSE);
+            }
+            None if self.format == Format::Glm45 => {
+                p.control("<think></think>");
+            }
+            None => {
+                p.control(THINK_CLOSE);
+            }
+        }
+        let content = content.trim();
+        if !content.is_empty() {
+            p.control(line).data(content);
+        }
+        for call in &m.tool_calls {
+            p.control(line)
+                .control(TOOL_CALL_OPEN)
+                .data(&call.name)
+                .control(line);
+            for (key, value) in arguments(&call.name, &call.arguments)? {
+                let value = match value {
+                    Value::String(text) => text,
+                    other => tojson(&other),
+                };
+                p.control("<arg_key>")
+                    .data(&key)
+                    .control("</arg_key>")
+                    .control(line)
+                    .control("<arg_value>")
+                    .data(&value)
+                    .control("</arg_value>")
+                    .control(line);
+            }
+            p.control(TOOL_CALL_CLOSE);
+        }
+        Ok(())
+    }
+
+    /// A run of results: from 5.3 in the order `before`, the turn ahead of
+    /// them, made the calls, where every id is one of its and none is twice.
+    fn in_call_order<'a>(&self, before: Option<&Message>, run: &'a [Message]) -> Vec<&'a Message> {
+        let mut results: Vec<&Message> = run.iter().collect();
+        if self.format != Format::Glm53 {
+            return results;
+        }
+        let calls: Vec<&str> = before
+            .iter()
+            .flat_map(|m| &m.tool_calls)
+            .map(|c| c.id.as_str())
+            .collect();
+        let of = |m: &Message| {
+            let id = m.tool_call_id.as_deref().filter(|id| !id.is_empty())?;
+            calls.iter().position(|call| *call == id)
+        };
+        let unique = |ids: &[Option<usize>]| {
+            ids.iter().all(Option::is_some) && (1..ids.len()).all(|i| !ids[..i].contains(&ids[i]))
+        };
+        let distinct =
+            (0..calls.len()).all(|i| !calls[i].is_empty() && !calls[..i].contains(&calls[i]));
+        let places: Vec<Option<usize>> = run.iter().map(of).collect();
+        if distinct && unique(&places) {
+            results.sort_by_key(|m| of(m));
+        }
+        results
+    }
+
+    /// The grammar a forced call is held to: calls to the tools named.
+    pub fn tool_call_grammar(&self, tools: &[String], one: bool) -> Option<String> {
+        let names: Vec<String> = tools
+            .iter()
+            .filter_map(|tool| {
+                let tool: Value = serde_json::from_str(tool).ok()?;
+                let name = tool["function"]["name"]
+                    .as_str()
+                    .or_else(|| tool["name"].as_str())?
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                Some(format!("\"{name}\""))
+            })
+            .collect();
+        if names.is_empty() {
+            return None;
+        }
+        let names = names.join(" | ");
+        let (open, line) = if self.format == Format::Glm45 {
+            (r#""\n"? "#, r"\n")
+        } else {
+            ("", "")
+        };
+        let more = if one {
+            String::new()
+        } else if line.is_empty() {
+            " call*".to_string()
+        } else {
+            format!(" (\"{line}\" call)*")
+        };
+        Some(format!(
+            r#"root ::= {open}call{more}
+call ::= "<tool_call>" tool-name "{line}" argument* "</tool_call>"
+argument ::= "<arg_key>" key "</arg_key>{line}<arg_value>" value "</arg_value>{line}"
+key ::= [A-Za-z0-9_.-]+
+value ::= ([^<] | "<" [^/])*
+tool-name ::= {names}"#
+        ))
+    }
+}
+
+/// Reasoning spelled inside the content, and what follows it.
+fn inline(content: &str) -> Option<(&str, &str)> {
+    let (reasoning, _) = content.split_once(THINK_CLOSE)?;
+    let (_, rest) = content.rsplit_once(THINK_CLOSE)?;
+    let reasoning = reasoning
+        .rsplit_once(THINK_OPEN)
+        .map_or(reasoning, |(_, after)| after);
+    Some((reasoning, rest))
+}
+
+/// A past call's arguments, in order.
+fn arguments(name: &str, arguments: &str) -> Result<Map<String, Value>, String> {
+    if arguments.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    match serde_json::from_str(arguments) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Err(format!(
+            "the arguments of the call to `{name}` are not a JSON object"
+        )),
+    }
+}
+
+/// A call's name and arguments from between its `<tool_call>` tokens, each
+/// value the text the model wrote ([`typed`] reads it); none where it is no
+/// call.
+pub fn parse_call(span: &str) -> Option<(String, String)> {
+    let at = span.find("<arg_key>").unwrap_or(span.len());
+    let (name, mut rest) = span.split_at(at);
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut arguments = Map::new();
+    while let Some((_, after)) = rest.split_once("<arg_key>") {
+        let (key, after) = after.split_once("</arg_key>")?;
+        let (_, after) = after.split_once("<arg_value>")?;
+        let (value, after) = after.split_once("</arg_value>")?;
+        arguments.insert(key.trim().to_string(), Value::String(value.to_string()));
+        rest = after;
+    }
+    Some((name.to_string(), Value::Object(arguments).to_string()))
+}
+
+/// The arguments of a call to `name`, each text read as what its tool's
+/// schema says it is: a string where the schema says string, else JSON where
+/// it reads as JSON.
+pub fn typed(name: &str, arguments: &str, tools: &[String]) -> String {
+    let Ok(Value::Object(mut arguments)) = serde_json::from_str(arguments) else {
+        return arguments.to_string();
+    };
+    let schema = tools.iter().find_map(|tool| {
+        let tool: Value = serde_json::from_str(tool).ok()?;
+        let function = tool.get("function").unwrap_or(&tool);
+        (function["name"] == name).then(|| function["parameters"]["properties"].clone())
+    });
+    for (key, value) in &mut arguments {
+        let schema = schema.as_ref().map_or(&Value::Null, |of| &of[key]);
+        if let Some(text) = value.as_str()
+            && !is_string(text, schema)
+            && let Ok(read) = serde_json::from_str(text)
+        {
+            *value = read;
+        }
+    }
+    Value::Object(arguments).to_string()
+}
+
+/// Whether a schema allows a value of `kind`, by its type, its types, or any
+/// of its alternatives.
+fn admits(schema: &Value, kind: &str) -> bool {
+    match &schema["type"] {
+        Value::String(one) => one == kind,
+        Value::Array(several) => several.iter().any(|one| one == kind),
+        _ => ["anyOf", "oneOf"]
+            .iter()
+            .filter_map(|of| schema[of].as_array())
+            .flatten()
+            .any(|one| admits(one, kind)),
+    }
+}
+
+/// Whether `text` is a string to its schema: one that allows strings, and
+/// not the `null` of one that allows that too.
+fn is_string(text: &str, schema: &Value) -> bool {
+    admits(schema, "string") && !(text == "null" && admits(schema, "null"))
+}
+
+/// JSON as Jinja's `tojson` writes it: Python's `json.dumps`, with `", "`
+/// and `": "` between items and non-ASCII text as it is.
+fn tojson(value: &Value) -> String {
+    match value {
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(tojson).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Object(map) => {
+            let items: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), tojson(v)))
+                .collect();
+            format!("{{{}}}", items.join(", "))
+        }
+        scalar => scalar.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn variant(format: &str) -> Variant {
+        Variant::of_args(&json!({ "format": format })).unwrap()
+    }
+
+    #[test]
+    fn a_variant_is_read_from_driver_args_and_refused_by_name() {
+        let flash = Variant::of_args(&json!({"format": "glm53", "vision": true})).unwrap();
+        assert!(flash.vision && !flash.reminds());
+        assert!(variant("glm53").reminds());
+        let refused = |args: Value| Variant::of_args(&args).unwrap_err();
+        for none in [json!({}), Value::Null, json!({"vision": true})] {
+            assert!(refused(none).contains("needs `driver_args.format`"));
+        }
+        assert!(refused(json!({"format": "glm5"})).contains("driver_args.format"));
+        assert!(refused(json!({"format": "glm53", "vision": 1})).contains("driver_args.vision"));
+        assert!(refused(json!({"format": "glm53", "think": 1})).contains("`think`"));
+        assert!(refused(json!([1])).contains("table"));
+    }
+
+    #[test]
+    fn a_call_reads_back_by_its_tools_schema() {
+        let tools = [
+            json!({"type": "function", "function": {"name": "f", "parameters": {
+            "type": "object",
+            "properties": {"zip": {"type": "string"}, "n": {"type": "integer"}}}}})
+            .to_string(),
+        ];
+        for span in [
+            "f\n<arg_key>zip</arg_key>\n<arg_value>02139</arg_value>\n<arg_key>n</arg_key>\n<arg_value>3</arg_value>\n<arg_key>x</arg_key>\n<arg_value>a b</arg_value>\n",
+            "f<arg_key>zip</arg_key><arg_value>02139</arg_value><arg_key>n</arg_key><arg_value>3</arg_value><arg_key>x</arg_key><arg_value>a b</arg_value>",
+        ] {
+            let (name, arguments) = parse_call(span).unwrap();
+            assert_eq!(name, "f");
+            assert_eq!(
+                typed(&name, &arguments, &tools),
+                r#"{"zip":"02139","n":3,"x":"a b"}"#
+            );
+        }
+        assert_eq!(parse_call("g"), Some(("g".into(), "{}".into())));
+        assert_eq!(parse_call(" <arg_key>a</arg_key>"), None);
+        assert_eq!(parse_call("f<arg_key>a</arg_key><arg_value>1"), None);
+    }
+
+    #[test]
+    fn a_value_that_may_be_a_string_is_one() {
+        let tools = [
+            json!({"function": {"name": "f", "parameters": {"properties": {
+                "a": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "b": {"type": ["string", "null"]},
+                "c": {"type": ["integer", "null"]},
+            }}}})
+            .to_string(),
+        ];
+        assert_eq!(
+            typed("f", r#"{"a":"02139","b":"null","c":"7"}"#, &tools),
+            r#"{"a":"02139","b":null,"c":7}"#
+        );
+        assert_eq!(typed("g", r#"{"a":"7"}"#, &tools), r#"{"a":7}"#);
+    }
+
+    #[test]
+    fn a_picture_is_words_where_the_release_sees_none() {
+        let mut m = Message::text(Role::User, "what?");
+        m.images = vec![vec![0]];
+        let req = ChatRequest::new(vec![m]);
+        let blind = variant("glm53").write(&req, &[]).unwrap().text();
+        assert!(blind.contains("<|user|><reminder>You are unable to process this image"));
+        assert!(blind.contains("</reminder>what?"));
+        let sees = Variant {
+            vision: true,
+            ..variant("glm53")
+        };
+        let seen = sees.write(&req, &[vec![vec![901, 902]]]).unwrap();
+        assert!(!seen.text().contains("reminder"));
+        let tokens = seen.encode(|t| t.bytes().map(u32::from).collect()).tokens;
+        let at = tokens.iter().position(|&t| t == 901).unwrap();
+        assert_eq!(tokens[at + 1..at + 3], [902, u32::from(b'w')]);
+    }
+
+    #[test]
+    fn arguments_that_are_no_object_are_refused_by_the_calls_name() {
+        assert!(arguments("f", "[1]").unwrap_err().contains("`f`"));
+        assert!(arguments("f", "{oops").is_err());
+        assert!(arguments("f", "").unwrap().is_empty());
+    }
+}

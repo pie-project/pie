@@ -164,6 +164,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "glm"
+version = "0.1.0"
+dependencies = [
+ "grammar",
+ "inferlet",
+ "inferlet-wire",
+ "serde_json",
+ "tokenizer",
+]
+
+[[package]]
 name = "grammar"
 version = "0.6.0"
 dependencies = [
@@ -314,6 +325,17 @@ name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
+name = "minimax"
+version = "0.1.0"
+dependencies = [
+ "grammar",
+ "inferlet",
+ "inferlet-wire",
+ "serde_json",
+ "tokenizer",
+]
 
 [[package]]
 name = "nom"
