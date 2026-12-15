@@ -43,8 +43,8 @@ fn assert_states(entry: &str, release: &Value) {
         panic!("{entry}: a byte-level BPE");
     };
     assert_eq!(
-        split.as_deref(),
-        release["split"].as_str(),
+        split.as_ref().map(tokenizer::Split::steps),
+        release["split"].as_str().map(|one| vec![one]),
         "{entry}: the split"
     );
     assert_eq!(*nfc, release["nfc"].as_bool().unwrap(), "{entry}: NFC");

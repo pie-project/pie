@@ -12,6 +12,7 @@
 //! The knobs are the deployment's, each weight's activations' quantization
 //! stated by its group (`act`), as a program is given it.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -20,7 +21,9 @@ use poem::star::{Knobs, Program, Source, same_lanes};
 use poem_compiler::catalog::Deployment;
 use serde_json::Value;
 
+pub mod altered;
 pub mod deepseek4;
+pub mod encoders;
 pub mod qwen;
 
 /// What the gate found alike: the lanes it compared, whether it read a
@@ -118,6 +121,27 @@ pub fn acts_by_group(knobs: &mut Knobs, groups: &BTreeMap<String, String>) -> Re
         .map(|(group, (_, act))| (group, act))
         .collect();
     Ok(())
+}
+
+thread_local! {
+    static ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Where the gate opens a program's entry: [`models`], unless [`within`]
+/// says otherwise on this thread.
+fn root() -> PathBuf {
+    ROOT.with(|r| r.borrow().clone()).unwrap_or_else(models)
+}
+
+/// `f` run with the gate opening its programs from `dir` (a models
+/// directory of altered entries, [`altered::altered_models`]) rather than
+/// [`models`]: how a family gates its older deployments against a program
+/// with an intended divergence taken out.
+pub fn within<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+    let was = ROOT.with(|r| r.replace(Some(dir.to_path_buf())));
+    let out = f();
+    ROOT.with(|r| *r.borrow_mut() = was);
+    out
 }
 
 /// Whether the program `entry` (a path under [`models`]) serves what the
@@ -258,7 +282,7 @@ fn gated(
 ) -> Result<Alike, String> {
     let d = poem_compiler::catalog::deployment(deployment)
         .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
-    let program = Program::open(&Source::dir(models()), entry)
+    let program = Program::open(&Source::dir(root()), entry)
         .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
     let mut knobs = knobs(d)?;
     // A deployment naming no drafter drafts by itself, where it can: the
