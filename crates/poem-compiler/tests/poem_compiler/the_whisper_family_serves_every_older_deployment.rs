@@ -135,16 +135,15 @@ fn a_bf16_release_served_as_a_quantized_deployment_is_caught() {
 }
 
 #[test]
-fn a_projection_stored_at_another_dtype_is_caught_as_stored() {
+fn a_projection_stored_wider_is_read_over_as_stored() {
     let dir = Scratch::new("whisper-two-dtypes");
     let src = whisper_checkpoint_with(dir.path(), &BASE, |t| {
         edit_tensor(t, "model.encoder.layers.0.self_attn.q_proj.weight", |t| {
             t.2 = "F32";
         });
     });
-    let why =
-        gate_as_stored("whisper-base-bf16-kv-bf16", "whisper_base.poem", &src, None).unwrap_err();
-    assert!(why.contains("q_proj") || why.contains(".q"), "{why}");
+    gate_as_stored("whisper-base-bf16-kv-bf16", "whisper_base.poem", &src, None)
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
