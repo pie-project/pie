@@ -84,6 +84,7 @@ mod the_ergo_family_serves_every_older_deployment;
 mod the_ernie5_family_serves_every_older_deployment;
 mod the_esm2_family_serves_every_older_deployment;
 mod the_esm_c_family_serves_every_older_deployment;
+mod the_flux2_family_serves_every_older_deployment;
 mod the_flux3_family_serves_every_older_deployment;
 mod the_flux_2_import_reads_the_klein_snapshot;
 mod the_flux_2_rows_bake;
