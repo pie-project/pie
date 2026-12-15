@@ -81,7 +81,7 @@ fn every_older_deployment_is_served_by_its_program() {
     let (mut weighed, mut targeted, mut stored) = (0, 0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == "gemma4_diffusion")
+        .filter(|d| d.package().is_some_and(|p| p.name() == "gemma4_diffusion"))
     {
         let alike =
             gate_with(&d.name, ENTRY, Some(&hf), None, dropped).unwrap_or_else(|e| panic!("{e}"));
@@ -136,7 +136,8 @@ fn selfcond_is_only_the_self_conditioning_mlp_s_precision() {
         k.precisions.insert(name.clone(), selfcond.precisions[name]);
     }
     let old = with
-        .package
+        .package()
+        .unwrap()
         .trace(
             &with.model.id,
             &with.deploy,
