@@ -3307,11 +3307,19 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
         detail,
     };
     let stored = stored_encoding(src, name)?;
-    if let Encoding::Quant(_) = stored {
+    if let Encoding::Quant(spec) = &stored {
+        // A dtype stored in its own encoding, else the dtype whose format a
+        // container's block spelling is (a GGUF's MXFP4 blocks are MXFP4's
+        // codes and exponents interleaved), which an import lays out anew.
         return Dtype::ALL
             .into_iter()
             .filter(|d| names_a_plane(*d))
             .find(|d| encoding(*d) == stored)
+            .or_else(|| {
+                spec.term()
+                    .and_then(|f| Dtype::of_fmt(&f))
+                    .filter(|d| names_a_plane(*d))
+            })
             .ok_or_else(|| illegible(format!("`{name}` is stored {stored:?}, which no dtype is")));
     }
     let Encoding::Raw(raw) = stored else {
