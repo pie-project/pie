@@ -463,6 +463,25 @@ fn sealed(store: &mut KvStore, ws: WorkingSetId, tokens: &[u32]) {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn a_resident_snapshot_attaches_without_a_free_page() {
+    let mut store = KvStore::new(1, h(19));
+    store.set_keeps(true);
+    let source = store.create_shared_working_set();
+    let tokens = prompt(1, 1);
+    let keys = keys_ahead(&store, source, 0, &tokens);
+    sealed(&mut store, source, &tokens);
+    let page = store.lookup(source, 0).unwrap();
+    assert!(store.reserve_device_pages(1).is_none());
+
+    let (loaded, _) = store.attach_snapshot(&keys, &tokens).unwrap();
+
+    assert_eq!(store.lookup(loaded, 0).unwrap(), page);
+    assert_eq!(store.folded(loaded).unwrap(), tokens.len() as u64);
+    assert_eq!(store.pages_out(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn a_failed_snapshot_pin_does_not_keep_evicted_pages() {
     let mut store = KvStore::new(16, h(19));
     store.set_keeps(true);
