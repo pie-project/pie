@@ -315,4 +315,11 @@ def nemotron_h(c, layers = None, experts = None):
             return {"attn": dtype.bf16, "table": compute(target), "head": compute(target)}
         return {}
 
-    return model(s, forward, checkpoints = lambda b, s: checkpoints(b, s, c), precisions = precisions)
+    return model(
+        s,
+        forward,
+        checkpoints = lambda b, s: checkpoints(b, s, c),
+        precisions = precisions,
+        driver = "nemotron",
+        driver_args = getattr(c, "chat", {}),
+    )

@@ -35,3 +35,19 @@ fn every_gpt_oss_entry_states_its_chat_template() {
         states(entry, "harmony", &golden("harmony", release));
     }
 }
+
+#[test]
+fn every_nemotron_entry_states_its_chat_template() {
+    for (entry, release) in [
+        ("nemotron_h_super", "nemotron3_super"),
+        ("nemotron_h_super_mini", "nemotron3_super"),
+        ("nemotron_h_ultra", "nemotron3_ultra"),
+        ("nemotron_h_ultra_mini", "nemotron3_ultra"),
+        ("nemotron_h_nano", "nemotron3_nano"),
+        ("nemotron_h_nano_mini", "nemotron3_nano"),
+        ("nemotron_h_nano_4b", "nemotron3_nano_4b"),
+        ("nemotron_h_nano_4b_mini", "nemotron3_nano_4b"),
+    ] {
+        states(entry, "nemotron", &golden("nemotron", release));
+    }
+}
