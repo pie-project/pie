@@ -30,6 +30,14 @@ load("./elemwise.poem", "relu")
 
 NAMES = ["conv_in", "dw0", "pw0", "dw1", "pw1"]
 
+# The release's SentencePiece BPE (no byte pieces: what it does not spell is
+# `<unk>`), its control tokens and the transducer's blank.
+SPECIALS = {
+    "<unk>": 0,
+    "<pad>": 13087,
+    "<blank>": 13088,
+}
+
 def prompt_projector(c):
     """The prompt's projection of each encoder row at the prompt `c.prompt`
     of `c.prompts`: the row's columns of `linear_1`, its bias and the
@@ -85,7 +93,7 @@ def nemotron_asr(c):
         conv = subsampler(c, names = NAMES),
         encoder = conformer_encoder(c, c.dec_dim, norm = "layer", causal = True, then = ("prompt", prompt_projector(c))),
         decoder = transducer_decoder(c, c.vocab),
-        tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = {"<unk>": 0}) if spelled != None else None,
+        tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS) if spelled != None else None,
     )
 
     def forward(s, inputs):

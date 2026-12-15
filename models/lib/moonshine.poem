@@ -19,7 +19,8 @@ load("./mlp.poem", "gating", "glu")
 load("./nn.poem", "conv3d", "layernorm")
 
 # The release's SentencePiece BPE (byte fallback, `▁` prepended to every
-# segment) and the specials a transcript is framed with.
+# segment) and the specials a transcript is framed with; the release puts
+# `<s>` first.
 SPECIALS = {
     "<unk>": 0,
     "<s>": 1,
@@ -247,7 +248,7 @@ def moonshine(c):
         conv = audio_stem(c),
         encoder = moonshine_encoder(c),
         decoder = moonshine_decoder(c),
-        tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS) if spelled != None else None,
+        tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS, roles = {"bos": "<s>"}) if spelled != None else None,
     )
 
     def forward(s, inputs):

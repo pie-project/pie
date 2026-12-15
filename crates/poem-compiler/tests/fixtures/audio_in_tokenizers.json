@@ -1,0 +1,225 @@
+[
+ {
+  "source": "openai/whisper-base tokenizer.json",
+  "entries": [
+   "whisper_base.poem"
+  ],
+  "vocab": 51865,
+  "kind": "byte_bpe",
+  "nfc": false,
+  "prefer_whole_token": false,
+  "wraps": [
+   "<|startoftranscript|>",
+   "<|notimestamps|>",
+   "<|endoftext|>"
+  ],
+  "added": {
+   "<|endoftext|>": 50257,
+   "<|startoftranscript|>": 50258,
+   "<|en|>": 50259,
+   "<|translate|>": 50358,
+   "<|transcribe|>": 50359,
+   "<|startofprev|>": 50361,
+   "<|notimestamps|>": 50363,
+   "<|0.00|>": 50364,
+   "<|30.00|>": 51864
+  }
+ },
+ {
+  "source": "openai/whisper-small tokenizer.json",
+  "entries": [
+   "whisper_small.poem"
+  ],
+  "vocab": 51865,
+  "kind": "byte_bpe",
+  "nfc": false,
+  "prefer_whole_token": false,
+  "wraps": [
+   "<|startoftranscript|>",
+   "<|notimestamps|>",
+   "<|endoftext|>"
+  ],
+  "added": {
+   "<|endoftext|>": 50257,
+   "<|startoftranscript|>": 50258,
+   "<|en|>": 50259,
+   "<|translate|>": 50358,
+   "<|transcribe|>": 50359,
+   "<|startofprev|>": 50361,
+   "<|notimestamps|>": 50363,
+   "<|0.00|>": 50364,
+   "<|30.00|>": 51864
+  }
+ },
+ {
+  "source": "openai/whisper-large-v3 tokenizer.json",
+  "entries": [
+   "whisper_large_v3.poem"
+  ],
+  "vocab": 51866,
+  "kind": "byte_bpe",
+  "nfc": false,
+  "prefer_whole_token": false,
+  "wraps": [
+   "<|startoftranscript|>",
+   "<|notimestamps|>",
+   "<|endoftext|>"
+  ],
+  "added": {
+   "<|endoftext|>": 50257,
+   "<|startoftranscript|>": 50258,
+   "<|en|>": 50259,
+   "<|translate|>": 50359,
+   "<|transcribe|>": 50360,
+   "<|startofprev|>": 50362,
+   "<|notimestamps|>": 50364,
+   "<|0.00|>": 50365,
+   "<|30.00|>": 51865
+  }
+ },
+ {
+  "source": "openai/whisper-large-v3-turbo tokenizer.json",
+  "entries": [
+   "whisper_large_v3_turbo.poem"
+  ],
+  "vocab": 51866,
+  "kind": "byte_bpe",
+  "nfc": false,
+  "prefer_whole_token": false,
+  "wraps": [
+   "<|startoftranscript|>",
+   "<|notimestamps|>",
+   "<|endoftext|>"
+  ],
+  "added": {
+   "<|endoftext|>": 50257,
+   "<|startoftranscript|>": 50258,
+   "<|en|>": 50259,
+   "<|translate|>": 50359,
+   "<|transcribe|>": 50360,
+   "<|startofprev|>": 50362,
+   "<|notimestamps|>": 50364,
+   "<|0.00|>": 50365,
+   "<|30.00|>": 51865
+  }
+ },
+ {
+  "source": "UsefulSensors/moonshine-tiny tokenizer.json",
+  "entries": [
+   "moonshine_tiny.poem"
+  ],
+  "vocab": 32768,
+  "kind": "sentencepiece_bpe",
+  "prepend": "always",
+  "unk": 0,
+  "wraps": [
+   "<s>"
+  ],
+  "added": {
+   "<unk>": 0,
+   "<s>": 1,
+   "</s>": 2
+  }
+ },
+ {
+  "source": "UsefulSensors/moonshine-base tokenizer.json",
+  "entries": [
+   "moonshine_base.poem"
+  ],
+  "vocab": 32768,
+  "kind": "sentencepiece_bpe",
+  "prepend": "always",
+  "unk": 0,
+  "wraps": [
+   "<s>"
+  ],
+  "added": {
+   "<unk>": 0,
+   "<s>": 1,
+   "</s>": 2
+  }
+ },
+ {
+  "source": "nvidia/parakeet-tdt-0.6b-v3 tokenizer.json",
+  "entries": [
+   "parakeet_tdt_0p6b_v3.poem"
+  ],
+  "vocab": 8193,
+  "kind": "sentencepiece_bpe",
+  "prepend": "always",
+  "unk": 0,
+  "wraps": [],
+  "added": {
+   "<unk>": 0,
+   "<pad>": 2,
+   "<|endoftext|>": 3,
+   "<blank>": 8192
+  }
+ },
+ {
+  "source": "nvidia/nemotron-3.5-asr-streaming-0.6b tokenizer.json",
+  "entries": [
+   "nemotron35_asr_0p6b.poem"
+  ],
+  "vocab": 13089,
+  "kind": "sentencepiece_bpe",
+  "prepend": "always",
+  "unk": 0,
+  "wraps": [],
+  "added": {
+   "<unk>": 0,
+   "<pad>": 13087,
+   "<blank>": 13088
+  }
+ },
+ {
+  "source": "mlx-community/cohere-transcribe-03-2026-mlx-8bit mlx-int8/tokenizer.json, the blob CohereLabs/cohere-transcribe-03-2026 (gated) lists as its own",
+  "entries": [
+   "cohere_transcribe_03_2026.poem"
+  ],
+  "vocab": 16384,
+  "kind": "sentencepiece_bpe",
+  "prepend": "always",
+  "unk": 0,
+  "wraps": [],
+  "added": {
+   "<unk>": 0,
+   "<|nospeech|>": 1,
+   "<pad>": 2,
+   "<|endoftext|>": 3,
+   "<|startoftranscript|>": 4,
+   "<|pnc|>": 5,
+   "<|nopnc|>": 6,
+   "<|startofcontext|>": 7,
+   "<|itn|>": 8,
+   "<|noitn|>": 9,
+   "<|timestamp|>": 10,
+   "<|notimestamp|>": 11,
+   "<|diarize|>": 12,
+   "<|nodiarize|>": 13,
+   "<|emo:undefined|>": 16,
+   "<|en|>": 62
+  }
+ },
+ {
+  "source": "Qwen/Qwen3-ASR-0.6B and Qwen/Qwen3-ASR-1.7B vocab.json, merges.txt, tokenizer_config.json (Transformers' Qwen2Tokenizer: NFC, no wrap)",
+  "entries": [
+   "qwen3_asr_0p6b.poem",
+   "qwen3_asr_1p7b.poem"
+  ],
+  "vocab": 151705,
+  "kind": "byte_bpe",
+  "nfc": true,
+  "prefer_whole_token": false,
+  "wraps": [],
+  "added": {
+   "<|endoftext|>": 151643,
+   "<|im_start|>": 151644,
+   "<|im_end|>": 151645,
+   "<|audio_start|>": 151669,
+   "<|audio_end|>": 151670,
+   "<|audio_pad|>": 151676,
+   "<asr_text>": 151704
+  }
+ }
+]

@@ -24,6 +24,15 @@ load(
     "transducer_decoder",
 )
 
+# The release's SentencePiece BPE (no byte pieces: what it does not spell is
+# `<unk>`), its control tokens and the transducer's blank.
+SPECIALS = {
+    "<unk>": 0,
+    "<pad>": 2,
+    "<|endoftext|>": 3,
+    "<blank>": 8192,
+}
+
 def read_hf(b, s):
     """NeMo's names as Transformers' `ParakeetForTDT` keeps them."""
     for f, stem in [("conv0", "layers.0"), ("dw0", "layers.2"), ("pw0", "layers.3"), ("dw1", "layers.5"), ("pw1", "layers.6")]:
@@ -77,7 +86,7 @@ def parakeet(c):
         conv = subsampler(c),
         encoder = conformer_encoder(c, c.dec_dim),
         decoder = transducer_decoder(c, c.vocab + c.durations),
-        tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = {"<unk>": 0}) if spelled != None else None,
+        tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS) if spelled != None else None,
     )
 
     def forward(s, inputs):

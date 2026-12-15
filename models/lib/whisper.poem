@@ -19,13 +19,32 @@ load("./checkpoints.poem", "read_expr")
 load("./elemwise.poem", "residual_add")
 load("./nn.poem", "conv3d", "layernorm")
 
-# The multilingual tokenizer's added tokens the driver frames a transcript
-# with: byte-level BPE, the rest of its 1600-odd added tokens (languages,
-# tasks, timestamps) spelled as the release's `tokenizer.json` does.
-SPECIALS = {
-    "<|endoftext|>": 50257,
-    "<|startoftranscript|>": 50258,
-}
+def spelled_tokenizer(ids):
+    """The multilingual tokenizer of `ids` ids: byte-level BPE, the added
+    tokens a driver frames a transcript with pinned. The languages follow
+    `<|startoftranscript|>`, as many as the release names, so the tasks and
+    the 1501 timestamps that end the vocabulary are placed from its end. The
+    release wraps a text as `bos`, `notimestamps`, the text, `eos`."""
+    last = ids - 1
+    return tokenizer.byte_bpe(
+        vocab = ids,
+        specials = {
+            "<|endoftext|>": 50257,
+            "<|startoftranscript|>": 50258,
+            "<|en|>": 50259,
+            "<|translate|>": last - 1506,
+            "<|transcribe|>": last - 1505,
+            "<|startofprev|>": last - 1503,
+            "<|notimestamps|>": last - 1501,
+            "<|0.00|>": last - 1500,
+            "<|30.00|>": last,
+        },
+        roles = {
+            "bos": "<|startoftranscript|>",
+            "notimestamps": "<|notimestamps|>",
+            "eos": "<|endoftext|>",
+        },
+    )
 
 def mel_stem(c):
     s_conv1 = conv([1, 3], [1, 1], [0, 1])
@@ -237,7 +256,7 @@ def whisper(c):
         conv = mel_stem(c),
         encoder = whisper_encoder(c),
         decoder = whisper_decoder(c),
-        tokenizer = tokenizer.byte_bpe(vocab = spelled, specials = SPECIALS) if spelled != None else None,
+        tokenizer = spelled_tokenizer(spelled) if spelled != None else None,
     )
 
     def forward(s, inputs):

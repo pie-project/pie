@@ -3,6 +3,7 @@
 mod a_score_output_states_its_heads_and_keys;
 mod a_size_drafts_by_the_variant_its_checkpoint_holds;
 mod common;
+mod each_audio_input_family_reads_its_release_s_tokenizer;
 mod each_encoder_reads_its_release_s_tokenizer;
 mod each_qwen_and_deepseek4_size_states_its_release_s_tokenizer;
 mod each_size_reads_its_release_s_tokenizer;

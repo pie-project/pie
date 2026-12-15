@@ -1,5 +1,4 @@
-# Cohere Transcribe (`CohereLabs/cohere-transcribe-03-2026`). Its tokenizer
-# is not stated yet: the release is gated, and its file unread.
+# Cohere Transcribe (`CohereLabs/cohere-transcribe-03-2026`).
 
 load("./lib/cohere_transcribe.poem", "cohere_transcribe")
 
@@ -18,6 +17,7 @@ SIZE = struct(
     dec_layers = 8,
     max_pos = 1024,
     eps = 1e-5,
+    tokenizer_vocab = 16384,
 )
 
 MODEL = cohere_transcribe(SIZE)

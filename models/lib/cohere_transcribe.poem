@@ -28,6 +28,28 @@ load("./nn.poem", "layernorm")
 
 NAMES = ["conv0", "conv2", "conv3", "conv5", "conv6"]
 
+# The release's SentencePiece BPE (byte fallback, `▁` prepended to every
+# segment) and the specials a transcript is framed with. Its file adds no
+# token to a text.
+SPECIALS = {
+    "<unk>": 0,
+    "<|nospeech|>": 1,
+    "<pad>": 2,
+    "<|endoftext|>": 3,
+    "<|startoftranscript|>": 4,
+    "<|pnc|>": 5,
+    "<|nopnc|>": 6,
+    "<|startofcontext|>": 7,
+    "<|itn|>": 8,
+    "<|noitn|>": 9,
+    "<|timestamp|>": 10,
+    "<|notimestamp|>": 11,
+    "<|diarize|>": 12,
+    "<|nodiarize|>": 13,
+    "<|emo:undefined|>": 16,
+    "<|en|>": 62,
+}
+
 def decoder_layer(c):
     dim = c.dec_dim
     hd = dim // c.dec_heads
@@ -140,6 +162,8 @@ def read_hf(b, s):
     read_biased(b, d.head, "log_softmax.mlp.layer0")
 
 def checkpoints(b, s):
+    if s.tokenizer != None:
+        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
@@ -149,11 +173,14 @@ def checkpoints(b, s):
     ]
 
 def cohere_transcribe(c):
-    """The Cohere Transcribe model of dimensions `c`."""
+    """The Cohere Transcribe model of dimensions `c`; its tokenizer where
+    `c.tokenizer_vocab` states the release's id count."""
+    spelled = getattr(c, "tokenizer_vocab", None)
     s = struct(
         conv = subsampler(c, names = NAMES),
         encoder = conformer_encoder(c, c.dec_dim, biased = True),
         decoder = decoder(c),
+        tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS) if spelled != None else None,
     )
 
     def forward(s, inputs):
