@@ -122,7 +122,8 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// A program's model: declared state `state`, the `forward(s, inputs)` it
     /// runs over it, and `checkpoints(b, s)`, how a checkpoint is read onto
     /// it; `parts`, each part's name and the field of its state it is
-    /// (`{"vision": "tower"}`) or the fields, cut and probed together
+    /// (`{"vision": "tower"}`), a path to one below a field
+    /// (`{"vision": "vlm.tower"}`), or the fields, cut and probed together
     /// (`{"audio": ["codec_dec", "codec_q"]}`), which a deployment may serve
     /// without, its weights read by `read_*(..., part = "vision")`; `media`, each part's
     /// media by the part's name (`{"vision": media.image(...)}`). A
@@ -225,6 +226,9 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] field: String,
         #[starlark(require = named, default = UnpackList::default())] without: UnpackList<String>,
     ) -> anyhow::Result<PartField> {
+        if field.split('.').any(str::is_empty) {
+            anyhow::bail!("`part({field:?}, ...)`: {field:?} is no path of the state's fields");
+        }
         let stray = without
             .items
             .iter()
@@ -335,6 +339,32 @@ impl PartField {
     fn is(&self, field: &str) -> bool {
         self.fields.iter().any(|f| f == field)
     }
+
+    /// A field of the part and one of `other`'s that overlap, the one the
+    /// other or below it (`vlm` and `vlm.tower`), if any.
+    fn overlapping<'a>(&'a self, other: &'a PartField) -> Option<(&'a str, &'a str)> {
+        self.fields.iter().find_map(|f| {
+            other
+                .fields
+                .iter()
+                .find(|g| within(f, g) || within(g, f))
+                .map(|g| (f.as_str(), g.as_str()))
+        })
+    }
+}
+
+/// Whether the path `inner` (`vlm.tower`) is `outer` (`vlm`) or below it.
+fn within(inner: &str, outer: &str) -> bool {
+    inner == outer
+        || inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// The steps of the path `field` (`vlm.tower`): the field of the state and
+/// each below it.
+fn steps(field: &str) -> Vec<&str> {
+    field.split('.').collect()
 }
 
 starlark_simple_value!(PartField);
@@ -410,6 +440,16 @@ impl Declared {
                      fields' names or a `part(...)`, not {value}"
                 ),
             };
+            if let Some(stray) = field
+                .fields
+                .iter()
+                .find(|f| f.split('.').any(str::is_empty))
+            {
+                anyhow::bail!(
+                    "`model(..., parts = ...)`: the part `{name}` is {stray:?}, no path of the \
+                     state's fields"
+                );
+            }
             declared.parts.insert(name.to_string(), field);
         }
         let not_groups = || {
@@ -451,13 +491,19 @@ impl Declared {
             for (b, pb) in &declared.parts {
                 let together =
                     declared.group_of(a).is_some() && declared.group_of(a) == declared.group_of(b);
-                let shared = pa.fields.iter().find(|f| pb.is(f));
-                if let (true, Some(field), false) = (a < b, shared, together) {
-                    anyhow::bail!(
+                let shared = pa.overlapping(pb);
+                match (a < b, shared, together) {
+                    (true, Some((fa, fb)), false) if fa == fb => anyhow::bail!(
                         "`model(..., parts = ...)`: the parts `{a}` and `{b}` are both the field \
-                         `{field}`; parts share a field only in one `exclusive` group, never \
+                         `{fa}`; parts share a field only in one `exclusive` group, never \
                          served together"
-                    );
+                    ),
+                    (true, Some((fa, fb)), false) => anyhow::bail!(
+                        "`model(..., parts = ...)`: the part `{a}` is `{fa}` and `{b}` is `{fb}`, \
+                         the one within the other; parts overlap only in one `exclusive` group, \
+                         never served together"
+                    ),
+                    _ => {}
                 }
                 if a < b && shared.is_some() && (pa.fields.len() > 1 || pb.fields.len() > 1) {
                     anyhow::bail!(
@@ -609,7 +655,6 @@ impl Program {
         // deployment states not known yet: a trace reads it again with them.
         let (modules, order, model) = evaluate(source, &key, &Knobs::default())?;
         let (tokenizers, read) = stated_of(&key, &model, None)?;
-        let fields = state_fields_of(&model);
         let mut parts = PartReads::new();
         let declared = declared_parts(&model);
         let state = model
@@ -620,7 +665,7 @@ impl Program {
             .to_value();
         for (part, place) in &declared.parts {
             for field in &place.fields {
-                if !fields.contains(field) {
+                if below(state, &steps(field)).is_none() {
                     anyhow::bail!(
                         "`{key}`: the part `{part}` is the field `{field}`, which the model's \
                          state has not; a part is the field of the state its weights hang under"
@@ -630,9 +675,7 @@ impl Program {
             // `without` is stated of a `part(field, ...)`: one field.
             let field = &place.fields[0];
             for path in &place.without {
-                let at: Vec<&str> = std::iter::once(field.as_str())
-                    .chain(path.split('.'))
-                    .collect();
+                let at: Vec<&str> = steps(field).into_iter().chain(path.split('.')).collect();
                 if below(state, &at).is_none() {
                     anyhow::bail!(
                         "`{key}`: the part `{part}` is `{field}` without `{path}`, which is no \
@@ -650,7 +693,7 @@ impl Program {
                 place
                     .fields
                     .iter()
-                    .all(|f| below(state, &[f.as_str()]).is_some_and(weightless))
+                    .all(|f| below(state, &steps(f)).is_some_and(weightless))
             })
             .map(|(part, _)| part.clone())
             .collect();
@@ -1291,13 +1334,24 @@ impl Program {
                 .parts
                 .iter()
                 .find(|(part, place)| place.is(field) && served.contains(*part));
+            // A field within one a served part is, or holding one, is that
+            // part's to keep: the parts of one `exclusive` group may overlap.
+            let kept = || {
+                self.declared.parts.iter().any(|(part, place)| {
+                    served.contains(part)
+                        && place.fields.iter().any(|f| within(f, field) || within(field, f))
+                })
+            };
+            let path = || steps(field).into_iter().map(str::to_string);
             match owner {
-                None => paths.push(vec![field.clone()]),
-                Some((_, place)) => paths.extend(place.without.iter().map(|path| {
-                    std::iter::once(field.clone())
-                        .chain(path.split('.').map(str::to_string))
-                        .collect()
-                })),
+                None if kept() => {}
+                None => paths.push(path().collect()),
+                Some((_, place)) => paths.extend(
+                    place
+                        .without
+                        .iter()
+                        .map(|below| path().chain(below.split('.').map(str::to_string)).collect()),
+                ),
             }
         }
         Ok(paths)
@@ -1655,17 +1709,6 @@ fn declared_media(model: &OwnedFrozenValue) -> BTreeMap<String, Media> {
             Some((k.unpack_str()?.to_string(), media.0.clone()))
         })
         .collect()
-}
-
-/// The names of the fields of `model`'s state, when it is a struct.
-fn state_fields_of(model: &OwnedFrozenValue) -> Vec<String> {
-    let frozen = model
-        .value()
-        .downcast_ref::<FrozenModel>()
-        .expect("a program's `MODEL` is a model");
-    starlark::values::structs::FrozenStructRef::from_value(frozen.state)
-        .map(|s| s.iter().map(|(k, _)| k.as_str().to_string()).collect())
-        .unwrap_or_default()
 }
 
 /// The value below `value` at `path`: a field of a struct, or of a
