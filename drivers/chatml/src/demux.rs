@@ -6,7 +6,9 @@ pub use inferlet::demux::Text;
 use inferlet::demux::{self, Protocol};
 use inferlet_wire::{ToolCall, call_id};
 
-use crate::template::{TOOL_CALL_CLOSE, TOOL_CALL_OPEN, parse_call, parse_json_call};
+use crate::template::{
+    TOOL_CALL_CLOSE, TOOL_CALL_OPEN, parse_call, parse_json_call, python_literals,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -28,6 +30,8 @@ pub struct Demux {
     choice: u32,
     pub reasoning_text: String,
     pub tool_calls: Vec<ToolCall>,
+    /// The tools whose calls spell Python's literals ([`Self::python`]).
+    python: Vec<String>,
 }
 
 impl Demux {
@@ -69,7 +73,14 @@ impl Demux {
             choice,
             reasoning_text: String::new(),
             tool_calls: Vec::new(),
+            python: Vec::new(),
         }
+    }
+
+    /// A call to one of `tools` spells its booleans and nulls as Python
+    /// does, read by the tool's schema ([`python_literals`]).
+    pub fn python(&mut self, tools: &[String]) {
+        self.python = tools.to_vec();
     }
 
     /// A raw prompt's continuation: every token is text.
@@ -99,6 +110,8 @@ impl Demux {
                 demux::Event::ReasoningEnd => Event::ReasoningEnd,
                 demux::Event::Text(s) => Event::Text(s),
                 demux::Event::ToolCall { name, arguments } => {
+                    let arguments =
+                        python_literals(&self.python, &name, &arguments).unwrap_or(arguments);
                     let call = ToolCall {
                         id: call_id(&self.short_id, self.choice, self.tool_calls.len()),
                         name,
@@ -153,5 +166,34 @@ mod tests {
         );
         assert_eq!(d.reasoning_text, "hello");
         assert_eq!(d.tool_calls.len(), 1);
+    }
+
+    #[test]
+    fn a_calls_python_literals_are_read_only_where_stated() {
+        const LITERAL: fn(u32) -> Vec<u8> = |token| match token {
+            6 => b"\n<function=f>\n<parameter=a>\nTrue\n</parameter>\n</function>\n".to_vec(),
+            token => bytes(token),
+        };
+        let tools = [
+            r#"{"function":{"name":"f","parameters":{"properties":{"a":{"type":"boolean"}}}}}"#
+                .to_string(),
+        ];
+        for (tools, arguments) in [(&tools[..], r#"{"a":true}"#), (&[], r#"{"a":"True"}"#)] {
+            let mut d = Demux::new(
+                || Text::new(LITERAL),
+                None,
+                false,
+                "x".into(),
+                0,
+                true,
+                true,
+            );
+            d.python(tools);
+            for token in [5, 6, 7] {
+                d.feed(token);
+            }
+            d.finish();
+            assert_eq!(d.tool_calls[0].arguments, arguments);
+        }
     }
 }

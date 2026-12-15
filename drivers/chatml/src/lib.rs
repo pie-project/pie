@@ -30,7 +30,7 @@ use inferlet_wire::{
 
 use crate::demux::{Demux, Event, Text};
 use crate::relay::Relay;
-use crate::template::{Specials, Template, Variant, tool_call_grammar};
+use crate::template::{Specials, Template, ToolSyntax, Variant, tool_call_grammar};
 
 /// How a fire refused because the host stopped the process reads: this,
 /// then the reason. The runtime's `policy::STOPPED`.
@@ -365,8 +365,8 @@ async fn generate(
     // Ahead of the stream's first frame: a grammar that cannot be built is
     // the request's mistake, a 400 in its protocol's shape.
     let stops = t.specials.stops();
-    let mut matcher =
-        guide(&req, stops, t.variant.xml_tools).map_err(|e| emit_error(protocol.invalid(e)))?;
+    let mut matcher = guide(&req, stops, t.variant.tools.xml_calls())
+        .map_err(|e| emit_error(protocol.invalid(e)))?;
     let mut prompt = prompt::build(&req, t)?;
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {
@@ -408,8 +408,11 @@ async fn generate(
         host.short_id.clone(),
         req.choice,
         callable,
-        t.variant.xml_tools,
+        t.variant.tools.xml_calls(),
     );
+    if t.variant.tools == ToolSyntax::Coder {
+        demux.python(&req.callable_tools());
+    }
     if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
         demux.verbatim();
     }

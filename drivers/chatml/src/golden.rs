@@ -116,7 +116,7 @@ fn an_output_reads_as_the_hosts_decoders_read_it_in_every_variant() {
             "SHORTID00000".into(),
             0,
             true,
-            t.variant.xml_tools,
+            t.variant.tools.xml_calls(),
         );
         let tokens: Vec<u32> = serde_json::from_value(want["tokens"].clone()).unwrap();
         let mut events: Vec<Event> = tokens.iter().flat_map(|&t| demux.feed(t)).collect();

@@ -25,9 +25,9 @@ fn variants() -> Vec<(&'static str, chat_template::chatml::ChatML, Value)> {
     };
     vec![
         ("chatml", chatml(false, false, true, "<think>\n"), json!({})),
-        ("interleaved", chatml(true, false, false, "<think>\n"), json!({"preserve_thinking": true, "xml_tools": false})),
+        ("interleaved", chatml(true, false, false, "<think>\n"), json!({"preserve_thinking": true, "tools": "json"})),
         ("qwen38", chatml(true, true, true, "<think>\n"), json!({"preserve_thinking": true, "reasoning_effort": true})),
-        ("next", chatml(false, false, false, ""), json!({"xml_tools": false, "think_cue": false})),
+        ("next", chatml(false, false, false, ""), json!({"tools": "json", "think_cue": false})),
     ]
 }
 
