@@ -651,10 +651,13 @@ def checkpoints_of(c):
         read_dit_bfl(reads, m.dit, p)
         read_extras(reads, m)
 
+    # Its single-stream blocks beside a linear context embedder: SD3.5 and
+    # P-Image hold the same double-stream names, HunyuanVideo both streams'.
+    diffusers = lambda p: has(p + "single_transformer_blocks.0.attn.to_q.weight") and has(p + "context_embedder.weight")
     return [
         checkpoint(
             "hf",
-            recognizes = lambda chk: has("dit.transformer_blocks.0.attn.to_q.weight") or has("transformer_blocks.0.attn.to_q.weight"),
+            recognizes = lambda chk: diffusers("dit.") or diffusers(""),
             extra = via(read_diffusers),
         ),
         checkpoint(

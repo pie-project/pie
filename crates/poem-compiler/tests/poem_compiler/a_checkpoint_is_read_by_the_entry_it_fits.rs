@@ -282,6 +282,172 @@ fn no_other_family_s_format_recognizes_a_qwen_3_5_checkpoint() {
     }
 }
 
+/// Names each family's release stores, those other families store too among
+/// them, by the library its entries load.
+const RELEASES: &[(&str, &[&str])] = &[
+    (
+        "muse_glimmer",
+        &[
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+            "model.language_model.layers.0.self_attn.gate_proj.weight",
+            "model.language_model.layers.0.mlp.gate_proj.weight",
+            "lm_head.weight",
+        ],
+    ),
+    (
+        "muse_glimmer",
+        &[
+            "language_model.model.embed_tokens.weight",
+            "language_model.model.layers.0.self_attn.q_proj.weight",
+            "language_model.model.layers.0.self_attn.gate_proj.weight",
+            "language_model.model.layers.0.mlp.gate_proj.weight",
+            "language_model.lm_head.weight",
+        ],
+    ),
+    (
+        "muse_spark",
+        &[
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+            "model.language_model.layers.0.self_attn.gate_proj.weight",
+            "model.language_model.layers.0.post_attention_residual_gate.gate",
+            "model.language_model.layers.0.mlp.gate.weight",
+            "lm_head.weight",
+        ],
+    ),
+    (
+        "z_image",
+        &[
+            "dit.all_x_embedder.2-1.weight",
+            "dit.cap_embedder.0.weight",
+            "dit.layers.0.attention.to_q.weight",
+            "vae.decoder.conv_in.weight",
+        ],
+    ),
+    (
+        "wan2",
+        &[
+            "dit.patch_embedding.weight",
+            "dit.condition_embedder.text_embedder.linear_1.weight",
+            "dit.blocks.0.attn1.to_q.weight",
+            "te.shared.weight",
+            "te.encoder.block.0.layer.0.SelfAttention.q.weight",
+        ],
+    ),
+    (
+        "ltx2",
+        &[
+            "dit.proj_in.weight",
+            "dit.transformer_blocks.0.attn1.to_q.weight",
+            "dit.transformer_blocks.0.audio_to_video_attn.to_q.weight",
+        ],
+    ),
+    (
+        "flux",
+        &[
+            "dit.x_embedder.weight",
+            "dit.context_embedder.weight",
+            "dit.transformer_blocks.0.attn.to_q.weight",
+            "dit.transformer_blocks.0.attn.add_q_proj.weight",
+            "dit.single_transformer_blocks.0.attn.to_q.weight",
+            "te.text_model.embeddings.token_embedding.weight",
+            "te2.shared.weight",
+        ],
+    ),
+    (
+        "hunyuan_video",
+        &[
+            "dit.x_embedder.proj.weight",
+            "dit.context_embedder.proj_in.weight",
+            "dit.transformer_blocks.0.attn.to_q.weight",
+            "dit.single_transformer_blocks.0.attn.to_q.weight",
+        ],
+    ),
+    (
+        "sd35",
+        &[
+            "dit.pos_embed.proj.weight",
+            "dit.pos_embed.pos_embed",
+            "dit.context_embedder.weight",
+            "dit.transformer_blocks.0.attn.to_q.weight",
+            "dit.transformer_blocks.0.attn.add_q_proj.weight",
+        ],
+    ),
+    (
+        "p_image",
+        &[
+            "dit.transformer_blocks.0.attn.to_q.weight",
+            "dit.transformer_blocks.0.adaln_proj.linear.weight",
+            "dit.norm_out.norm.weight",
+        ],
+    ),
+    (
+        "sdxl",
+        &[
+            "unet.down_blocks.0.resnets.0.conv1.weight",
+            "unet.down_blocks.2.resnets.0.conv1.weight",
+            "unet.add_embedding.linear_1.weight",
+        ],
+    ),
+    (
+        "sd15",
+        &[
+            "unet.down_blocks.0.resnets.0.conv1.weight",
+            "unet.down_blocks.3.resnets.0.conv1.weight",
+        ],
+    ),
+    (
+        "chronos",
+        &[
+            "shared.weight",
+            "input_patch_embedding.hidden_layer.weight",
+            "output_patch_embedding.output_layer.weight",
+            "encoder.block.0.layer.0.SelfAttention.q.weight",
+            "decoder.block.0.layer.1.EncDecAttention.q.weight",
+        ],
+    ),
+];
+
+#[test]
+fn a_format_recognizes_its_own_family_s_release_and_no_other_s() {
+    let mut shelf = Shelf::over(poem::star::Source::dir(models()));
+    let programs: Vec<Program> = entries()
+        .iter()
+        .map(|stem| shelf.open(&format!("{stem}.poem")).unwrap())
+        .collect();
+    let mut wrong = Vec::new();
+    for (family, names) in RELEASES {
+        let dir = Scratch::new(&format!("names-{family}"));
+        let path = dir.path().join("model.zt");
+        let mut writer = ztensor::Writer::create(&path).unwrap();
+        let mut names = names.to_vec();
+        names.sort_unstable();
+        for name in names {
+            let held = vec![1u64, 1];
+            writer
+                .add(name, held, ztensor::Leaf::BF16, &[0, 0])
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        let src = ztensor::Source::open(&path).unwrap();
+        let library = format!("lib/{family}.poem");
+        let mut read = false;
+        for program in &programs {
+            let own = program.files().any(|f| f == library);
+            let recognized = !matches!(program.fits(&src), Fit::Foreign);
+            read |= own && recognized;
+            if recognized && !own {
+                wrong.push(format!("{family}'s is recognized by `{}`", program.entry()));
+            }
+        }
+        if !read {
+            wrong.push(format!("{family}'s is recognized by no entry of its own"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn a_checkpoint_no_entry_reads_names_the_nearest_and_what_it_misses() {
     let tiny = PINS.iter().find(|p| p.entry == "qwen35_tiny.poem").unwrap();

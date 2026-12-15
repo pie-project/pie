@@ -230,7 +230,9 @@ def muse_spark(c, layers = None, experts = None):
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
         return [checkpoint(
             "hf",
-            recognizes = lambda checkpoint: has("model.language_model.embed_tokens.weight"),
+            # Its first residual gate: every multimodal release under
+            # `model.language_model.` holds the table.
+            recognizes = lambda checkpoint: has("model.language_model.layers.0.post_attention_residual_gate.gate"),
             extra = lambda b, s: read_spark(b, s, c),
         )]
 

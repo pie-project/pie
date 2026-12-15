@@ -616,9 +616,11 @@ def checkpoints_of(c):
     return [
         checkpoint(
             "hf",
+            # Its blocks' shared modulation: FLUX.1 and SD3.5 hold the same
+            # attention names.
             recognizes = lambda chk: (
-                has("dit.transformer_blocks.0.attn.to_q.weight")
-                or has("transformer_blocks.0.attn.to_q.weight")
+                has("dit.transformer_blocks.0.adaln_proj.linear.weight")
+                or has("transformer_blocks.0.adaln_proj.linear.weight")
             ),
             extra = via(lambda reads, m: read(
                 reads,

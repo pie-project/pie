@@ -673,16 +673,17 @@ def checkpoints_of(c):
         if m.vae != None:
             read_vae(reads, m.vae, 2 * c.channels)
 
-    pipeline = lambda checkpoint: has_prefix("dit.")
+    # Its patch embedder: any pipeline holds tensors under `dit.`.
+    image = lambda prefix: has(prefix + "all_x_embedder.2-1.weight")
     entries = [checkpoint(
         "hf",
-        recognizes = pipeline,
+        recognizes = lambda checkpoint: image("dit."),
         extra = via(lambda reads, m: read(reads, m, "dit.")),
     )]
     if not c.has_te:
         entries.append(checkpoint(
             "hf",
-            recognizes = lambda checkpoint: not pipeline(checkpoint),
+            recognizes = lambda checkpoint: image(""),
             extra = via(lambda reads, m: read(reads, m, "")),
         ))
     return entries

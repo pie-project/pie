@@ -714,11 +714,9 @@ def checkpoints_of(c):
         ),
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: (
-                has("dit.transformer_blocks.0.attn.to_q.weight")
-                or has("transformer.transformer_blocks.0.attn.to_q.weight")
-                or has("transformer_blocks.0.attn.to_q.weight")
-            ),
+            # Its table of positions: FLUX.1 and P-Image hold the same
+            # block names.
+            recognizes = lambda ckpt: any([has(p + "pos_embed.pos_embed") for p in ["dit.", "transformer.", ""]]),
             extra = via(read_diffusers),
         ),
     ]

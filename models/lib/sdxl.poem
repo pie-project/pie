@@ -620,11 +620,12 @@ def checkpoints_of(c):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda chk: (
-                has("unet.down_blocks.0.resnets.0.conv1.weight")
-                or has("dit.down_blocks.0.resnets.0.conv1.weight")
-                or has("down_blocks.0.resnets.0.conv1.weight")
-            ),
+            # Its embedding of sizes and pooled text: SD 1.5 holds the same
+            # block names.
+            recognizes = lambda chk: any([
+                has(p + "down_blocks.0.resnets.0.conv1.weight") and has(p + "add_embedding.linear_1.weight")
+                for p in ["unet.", "dit.", ""]
+            ]),
             extra = via(read),
         ),
     ]
