@@ -14,7 +14,7 @@ load("./elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinus
 load("./mlp.poem", "gating", "glu")
 load("./nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head")
 load("./norm.poem", "layernorm_no_scale")
-load("./schedules.poem", "pinned_flow_sigmas")
+load("./schedules.poem", "pinned_flow_sigmas", "resolution_shifted_flow_sigmas")
 load("./staged.poem", "via")
 load("./text_tokenizers.poem", "CLIP_L_TOKENIZER", "T5_TOKENIZER")
 
@@ -692,7 +692,11 @@ def flux(c):
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        pinned_flow_sigmas(reading("schedule"), 64, flow_pinned(c), 1000)
+        if getattr(c, "shift_seq", None) != None:
+            # The release's resolution-dependent shift over its 2×2-patched tokens.
+            resolution_shifted_flow_sigmas(reading("schedule"), 64, 4, c.shift_seq, c.shift_range, 1000)
+        else:
+            pinned_flow_sigmas(reading("schedule"), 64, flow_pinned(c), 1000)
         s.te(reading("text"))
         s.clip(reading("clip"))
         s.dit(reading("denoise"))

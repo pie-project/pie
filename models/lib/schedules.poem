@@ -9,11 +9,17 @@
 # fires `denoise` where `k` is 0 and `denoise_{k+1}` otherwise.
 # The host never knows a schedule: a model states the arithmetic here.
 
+def _inputs(arm, width):
+    """The lane's `steps` and `latent_cells` rows and each column's index
+    `i` of a `width` row."""
+    n = arm.input("steps", dtype.f32, "row", 1)
+    cells = arm.input("latent_cells", dtype.f32, "row", 1)
+    return n, cells, iota_like(n, width)
+
 def _columns(arm, width):
     """The lane's `steps` row and each column's index `i` of a `width` row."""
-    n = arm.input("steps", dtype.f32, "row", 1)
-    arm.input("latent_cells", dtype.f32, "row", 1)
-    return n, iota_like(n, width)
+    n, _, i = _inputs(arm, width)
+    return n, i
 
 def _schedule(n, i, sigma, train_steps):
     """Outputs `sigma` over the first `n` columns, 0 past them, and each as
@@ -30,6 +36,30 @@ def shifted_flow_sigmas(arm, width, shift, train_steps):
     n, i = _columns(arm, width)
     t = (i / n) * -1.0 + 1.0
     sigma = t if shift == 1.0 else (t * shift) / (t * (shift - 1.0) + 1.0)
+    return _schedule(n, i, sigma, train_steps)
+
+def resolution_shifted_flow_sigmas(arm, width, cells_per_token, seq, shifts, train_steps, terminal = None):
+    """diffusers' resolution-dependent shift (`use_dynamic_shifting`,
+    exponential): `e^mu / (e^mu + 1/t - 1)` on `t_i = 1 - i/n`, where `mu`
+    is the line from `shifts[0]` at `seq[0]` tokens to `shifts[1]` at
+    `seq[1]`, read at the latent's token count
+    (`latent_cells / cells_per_token`; `calculate_shift`). Where `terminal`
+    is given, the shifted sigmas are then stretched so the last is
+    `terminal` (`shift_terminal`:
+    `1 - (1 - sigma) · (1 - terminal) / (1 - sigma_last)`)."""
+    n, cells, i = _inputs(arm, width)
+    tokens = cells * (1.0 / float(cells_per_token))
+    slope = (shifts[1] - shifts[0]) / float(seq[1] - seq[0])
+    mu = tokens * slope + (shifts[0] - slope * float(seq[0]))
+    shift = mu.exp()
+    shifted = lambda t: shift / (shift + t.recip() - 1.0)
+    t = (i / n) * -1.0 + 1.0
+    sigma = shifted(t)
+    if terminal != None:
+        # the last step's `t` is `1/n`
+        last = shifted(n.recip())
+        scale = (last * -1.0 + 1.0) * (1.0 / (1.0 - terminal))
+        sigma = ((sigma * -1.0 + 1.0) / scale) * -1.0 + 1.0
     return _schedule(n, i, sigma, train_steps)
 
 def pinned_flow_sigmas(arm, width, pinned, train_steps):

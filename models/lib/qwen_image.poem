@@ -14,7 +14,7 @@ load("./elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinus
 load("./mlp.poem", "gating", "glu")
 load("./nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./norm.poem", "layernorm_no_scale")
-load("./schedules.poem", "shifted_flow_sigmas")
+load("./schedules.poem", "resolution_shifted_flow_sigmas", "shifted_flow_sigmas")
 load("./staged.poem", "via")
 load("./text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 
@@ -390,7 +390,11 @@ def qwen_image(c):
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        shifted_flow_sigmas(reading("schedule"), 64, 3.0, 1000)
+        if getattr(c, "shift_seq", None) != None:
+            # The release's resolution-dependent shift, a token a latent cell.
+            resolution_shifted_flow_sigmas(reading("schedule"), 64, 1, c.shift_seq, c.shift_range, 1000, terminal = c.shift_terminal)
+        else:
+            shifted_flow_sigmas(reading("schedule"), 64, 3.0, 1000)
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))

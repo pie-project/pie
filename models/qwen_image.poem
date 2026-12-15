@@ -6,7 +6,7 @@ load("//lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "s
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "layernorm_no_scale")
-load("//lib/schedules.poem", "shifted_flow_sigmas")
+load("//lib/schedules.poem", "resolution_shifted_flow_sigmas", "shifted_flow_sigmas")
 
 TEMPLATE = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
@@ -47,6 +47,9 @@ SPECS = [
         vae_dec_resnets = 3,
         vae_enc_resnets = 2,
         vae_img_ch = 4,
+        shift_seq = [256, 8192],
+        shift_range = [0.5, 0.9],
+        shift_terminal = 0.02,
     ),
     spec(
         "qwen-image-2.1-mini",
@@ -356,7 +359,11 @@ def model(c, deploy):
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # Ahead of the towers, as FLUX.2's: the flow schedule its fact states, a static shift of 3.
-        shifted_flow_sigmas(reading("schedule"), 64, 3.0, 1000)
+        if getattr(c, "shift_seq", None) != None:
+            # The release's resolution-dependent shift, a token a latent cell.
+            resolution_shifted_flow_sigmas(reading("schedule"), 64, 1, c.shift_seq, c.shift_range, 1000, terminal = c.shift_terminal)
+        else:
+            shifted_flow_sigmas(reading("schedule"), 64, 3.0, 1000)
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))

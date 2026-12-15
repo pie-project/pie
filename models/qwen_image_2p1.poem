@@ -30,6 +30,9 @@ QWEN_IMAGE_2P1 = struct(
     vae_dec_resnets = 3,
     vae_enc_resnets = 2,
     vae_img_ch = 4,
+    shift_seq = [256, 8192],
+    shift_range = [0.5, 0.9],
+    shift_terminal = 0.02,
 )
 
 MODEL = qwen_image(QWEN_IMAGE_2P1)
