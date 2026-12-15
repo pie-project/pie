@@ -142,7 +142,18 @@ fn byte_fallback_over_a_complete_byte_level_vocabulary_is_exact() {
         &["abc", "1234", "héllo wörld 🙂", "abc<|special|>"],
     );
 
-    // One byte's symbol gone: fallback could fire, and it is refused by name.
+    // The bytes no UTF-8 text holds are never asked for, and may be missing.
+    let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+    for byte in [0xC0, 0xC1].into_iter().chain(0xF5..=0xFFu8) {
+        let id = vocab.remove(&crate::common::mapped(&[byte])).unwrap();
+        vocab.insert(format!("unused {byte}"), id);
+    }
+    assert_exact(
+        &tokenizer,
+        &["abc", "1234", "héllo wörld 🙂", "\u{10FFFF}\0"],
+    );
+
+    // A byte's symbol gone: fallback could fire, and it is refused by name.
     let a = crate::common::mapped(b"a");
     tokenizer["model"]["vocab"]
         .as_object_mut()

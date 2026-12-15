@@ -730,23 +730,26 @@ fn compile_metaspace_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
 
 fn compile_byte_level_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
     // Byte fallback spells a piece the vocabulary lacks as its bytes' tokens.
-    // A byte-level vocabulary holding every byte's symbol lacks no piece, so
-    // there fallback never fires and the flag changes nothing; elsewhere it
-    // would, and is refused.
+    // A byte-level vocabulary holding the symbol of every byte UTF-8 uses
+    // (never 0xC0, 0xC1 or 0xF5 and up) lacks no piece of any text, so there
+    // fallback never fires and the flag changes nothing; elsewhere it would,
+    // and is refused.
     if hf.model.byte_fallback {
         let missing: Vec<String> = (0..=255u8)
             .filter(|&byte| {
-                !hf.model
-                    .vocab
-                    .contains_key(&crate::bpe::byte_level_symbol(byte).to_string())
+                !matches!(byte, 0xC0 | 0xC1 | 0xF5..)
+                    && !hf
+                        .model
+                        .vocab
+                        .contains_key(&crate::bpe::byte_level_symbol(byte).to_string())
             })
             .map(|byte| format!("0x{byte:02X}"))
             .collect();
         ensure!(
             missing.is_empty(),
             "byte-level profile enables byte_fallback, served only where the \
-             vocabulary holds every byte's byte-level symbol (fallback then never \
-             fires); it lacks {} of them: {}",
+             vocabulary holds the byte-level symbol of every byte UTF-8 uses \
+             (fallback then never fires); it lacks {} of them: {}",
             missing.len(),
             missing.join(", ")
         );
