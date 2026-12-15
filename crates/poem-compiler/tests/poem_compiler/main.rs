@@ -92,6 +92,7 @@ mod the_flux_2_rows_bake;
 mod the_flux_2_vae_bakes;
 mod the_flux_family_serves_every_older_deployment;
 mod the_gemma2_family_serves_every_older_deployment;
+mod the_gemma3_family_serves_every_older_deployment;
 mod the_gigachat4_family_serves_every_older_deployment;
 mod the_glm4_family_serves_every_older_deployment;
 mod the_glm5_family_serves_every_older_deployment;
