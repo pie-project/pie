@@ -85,8 +85,13 @@ fn a_release_without_its_tower_or_head_is_caught() {
     let dir = Scratch::new("qwen4-hf-text");
     let text = qwen4_hf(dir.path(), &MINI, false, false, |_| {});
     let ids = added_tokens("qwen35_added_tokens");
-    gate("qwen4-35b-a3b-mini-vision-mtp-bf16-kv-bf16", MINI_ENTRY, Some(&text), Some(&ids))
-        .unwrap_err();
+    gate(
+        "qwen4-35b-a3b-mini-vision-mtp-bf16-kv-bf16",
+        MINI_ENTRY,
+        Some(&text),
+        Some(&ids),
+    )
+    .unwrap_err();
     let program = poem::star::Program::open(
         &poem::star::Source::dir(crate::equivalence::models()),
         MINI_ENTRY,
@@ -113,7 +118,13 @@ fn a_wrong_width_in_the_checkpoint_is_caught() {
             .unwrap();
         held.1 = vec![2048, 2048];
     });
-    let why = gate("qwen4-35b-a3b-mini-bf16-kv-bf16", MINI_ENTRY, Some(&src), None).unwrap_err();
+    let why = gate(
+        "qwen4-35b-a3b-mini-bf16-kv-bf16",
+        MINI_ENTRY,
+        Some(&src),
+        None,
+    )
+    .unwrap_err();
     assert!(why.contains("in_proj_z"), "{why}");
 }
 
@@ -133,7 +144,10 @@ fn a_program_serving_other_parts_is_caught() {
         None,
         None,
         |knobs| {
-            knobs.parts.get_or_insert_with(Default::default).remove("vision");
+            knobs
+                .parts
+                .get_or_insert_with(Default::default)
+                .remove("vision");
         },
     )
     .unwrap_err();
@@ -145,7 +159,10 @@ fn a_program_serving_other_parts_is_caught() {
         None,
         None,
         |knobs| {
-            knobs.parts.get_or_insert_with(Default::default).insert("mtp".to_string());
+            knobs
+                .parts
+                .get_or_insert_with(Default::default)
+                .insert("mtp".to_string());
         },
     )
     .unwrap_err();
@@ -154,9 +171,21 @@ fn a_program_serving_other_parts_is_caught() {
 
 #[test]
 fn a_miniature_against_the_whole_model_is_caught() {
-    let why = gate("qwen4-35b-a3b-bf16-kv-bf16", "qwen4_35b_a3b_mini.poem", None, None).unwrap_err();
+    let why = gate(
+        "qwen4-35b-a3b-bf16-kv-bf16",
+        "qwen4_35b_a3b_mini.poem",
+        None,
+        None,
+    )
+    .unwrap_err();
     assert!(why.contains("qwen4_35b_a3b_mini.poem"), "{why}");
-    let why = gate("qwen4-35b-a3b-bf16-kv-bf16", "qwen38_flash_next.poem", None, None).unwrap_err();
+    let why = gate(
+        "qwen4-35b-a3b-bf16-kv-bf16",
+        "qwen38_flash_next.poem",
+        None,
+        None,
+    )
+    .unwrap_err();
     assert!(why.contains("qwen38_flash_next.poem"), "{why}");
 }
 

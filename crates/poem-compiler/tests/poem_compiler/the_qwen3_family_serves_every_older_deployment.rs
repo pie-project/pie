@@ -67,19 +67,20 @@ fn a_release_reads_into_the_older_contracts() {
             "qwen3_0p6b.poem",
             &D0P6B,
             QwenLayout::ChannelFp8,
-            &["qwen3-0.6b-e4m3g128a8-kv-e4m3", "qwen3-0.6b-e4m3g128a8-kv-bf16"],
+            &[
+                "qwen3-0.6b-e4m3g128a8-kv-e4m3",
+                "qwen3-0.6b-e4m3g128a8-kv-bf16",
+            ],
         ),
-        (
-            ENTRY_8B,
-            &D8B,
-            QwenLayout::Hf,
-            &["qwen3-8b-bf16-kv-bf16"],
-        ),
+        (ENTRY_8B, &D8B, QwenLayout::Hf, &["qwen3-8b-bf16-kv-bf16"]),
         (
             ENTRY_8B,
             &D8B,
             QwenLayout::BlockFp8,
-            &["qwen3-8b-e4m3tile128a8-kv-bf16", "qwen3-8b-e4m3tile128a8-kv-e4m3"],
+            &[
+                "qwen3-8b-e4m3tile128a8-kv-bf16",
+                "qwen3-8b-e4m3tile128a8-kv-e4m3",
+            ],
         ),
         (
             ENTRY_8B,
@@ -195,15 +196,27 @@ fn a_wrong_width_in_the_entry_is_caught() {
             .unwrap();
         held.1 = vec![512, 1024];
     });
-    let why = gate("qwen3-0.6b-bf16-kv-bf16", "qwen3_0p6b.poem", Some(&src), None).unwrap_err();
+    let why = gate(
+        "qwen3-0.6b-bf16-kv-bf16",
+        "qwen3_0p6b.poem",
+        Some(&src),
+        None,
+    )
+    .unwrap_err();
     assert!(why.contains("k_proj"), "{why}");
 }
 
 #[test]
 fn activations_quantized_otherwise_than_the_deployment_are_caught() {
-    let why = gate_with("qwen3-8b-e4m3tile128a8-kv-e4m3", ENTRY_8B, None, None, |knobs| {
-        knobs.act.remove("proj");
-    })
+    let why = gate_with(
+        "qwen3-8b-e4m3tile128a8-kv-e4m3",
+        ENTRY_8B,
+        None,
+        None,
+        |knobs| {
+            knobs.act.remove("proj");
+        },
+    )
     .unwrap_err();
     assert!(why.contains(ENTRY_8B), "{why}");
     let why = gate_with("qwen3-8b-nvfp4-kv-e4m3", ENTRY_8B, None, None, |knobs| {

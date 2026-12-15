@@ -200,7 +200,9 @@ fn weight_methods(builder: &mut MethodsBuilder) {
     /// The weight is a bank of experts, each one's rows cut into
     /// `segments`, a rank holding a share of every expert.
     fn bank(this: &WeightValue, segments: UnpackList<u64>) -> anyhow::Result<WeightValue> {
-        crate::star::forward::dsl("bank", || WeightValue::new(this.0.clone().bank(segments.items)))
+        crate::star::forward::dsl("bank", || {
+            WeightValue::new(this.0.clone().bank(segments.items))
+        })
     }
 
     /// The weight is cut along its rows between ranks; `heads` are the

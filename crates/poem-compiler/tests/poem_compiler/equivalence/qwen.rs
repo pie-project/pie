@@ -192,7 +192,11 @@ fn nvfp4(tensors: Vec<Held>, prefix: &str) -> Vec<Held> {
         if quantized_leg(&name, prefix) {
             let stem = name.strip_suffix(".weight").expect("a leg is a `.weight`");
             let (rows, cols) = (shape[0], shape[1]);
-            out.push((format!("{stem}.weight_scale"), vec![rows, cols / 16], "F8_E4M3"));
+            out.push((
+                format!("{stem}.weight_scale"),
+                vec![rows, cols / 16],
+                "F8_E4M3",
+            ));
             out.push((format!("{stem}.weight_scale_2"), vec![], "F32"));
             out.push((format!("{stem}.input_scale"), vec![], "F32"));
             out.push((name, vec![rows, cols / 2], "U8"));
@@ -265,8 +269,16 @@ pub fn bonsai_mlx(dir: &Path, c: &Bonsai, edit: impl FnOnce(&mut Vec<Held>)) -> 
     let mut tensors: Vec<Held> = vec![
         (t("embed_tokens.weight"), vec![c.vocab, c.hidden], "BF16"),
         (t("norm.weight"), vec![c.hidden], "BF16"),
-        ("language_model.lm_head.weight".to_string(), vec![c.vocab, c.hidden], "BF16"),
-        (t("layers.0.linear_attn.in_proj_qkv.signs"), vec![c.hidden], "BF16"),
+        (
+            "language_model.lm_head.weight".to_string(),
+            vec![c.vocab, c.hidden],
+            "BF16",
+        ),
+        (
+            t("layers.0.linear_attn.in_proj_qkv.signs"),
+            vec![c.hidden],
+            "BF16",
+        ),
         (t("layers.0.linear_attn.out_proj.signs"), vec![v_w], "BF16"),
         (t("layers.0.mlp.down_proj.signs"), vec![c.inter], "BF16"),
     ];
@@ -286,11 +298,27 @@ pub fn bonsai_mlx(dir: &Path, c: &Bonsai, edit: impl FnOnce(&mut Vec<Held>)) -> 
             put("self_attn.q_norm.weight", vec![c.head_dim], "BF16");
             put("self_attn.k_norm.weight", vec![c.head_dim], "BF16");
         } else {
-            put("linear_attn.in_proj_qkv.weight", vec![qkv, c.hidden], "BF16");
+            put(
+                "linear_attn.in_proj_qkv.weight",
+                vec![qkv, c.hidden],
+                "BF16",
+            );
             put("linear_attn.in_proj_z.weight", vec![v_w, c.hidden], "BF16");
-            put("linear_attn.in_proj_b.weight", vec![c.v_heads, c.hidden], "BF16");
-            put("linear_attn.in_proj_a.weight", vec![c.v_heads, c.hidden], "BF16");
-            put("linear_attn.conv1d.weight", vec![qkv, c.conv_kernel, 1], "BF16");
+            put(
+                "linear_attn.in_proj_b.weight",
+                vec![c.v_heads, c.hidden],
+                "BF16",
+            );
+            put(
+                "linear_attn.in_proj_a.weight",
+                vec![c.v_heads, c.hidden],
+                "BF16",
+            );
+            put(
+                "linear_attn.conv1d.weight",
+                vec![qkv, c.conv_kernel, 1],
+                "BF16",
+            );
             put("linear_attn.dt_bias", vec![c.v_heads], "BF16");
             put("linear_attn.A_log", vec![c.v_heads], "F32");
             put("linear_attn.norm.weight", vec![c.v_dim], "F32");
@@ -340,7 +368,12 @@ impl Qwen4 {
     /// The n-gram table's rows: a prime a head from the base vocabulary up,
     /// summed and padded, as the checkpoint's own code derives them.
     fn ple_rows(&self) -> u64 {
-        let is_prime = |v: u64| v >= 2 && (2..).take_while(|d| d * d <= v).all(|d| !v.is_multiple_of(d));
+        let is_prime = |v: u64| {
+            v >= 2
+                && (2..)
+                    .take_while(|d| d * d <= v)
+                    .all(|d| !v.is_multiple_of(d))
+        };
         let heads = (self.ple_ngram - 1) * self.ple_heads_per_ngram;
         let (mut total, mut prime) = (0, self.ple_base_vocab - 1);
         for _ in 0..heads {
@@ -376,10 +409,19 @@ pub fn qwen4_hf(
     put("lm_head.weight".to_string(), vec![c.vocab, c.hidden]);
     let mixer = |put: &mut dyn FnMut(String, Vec<u64>), site: &str, injects: bool| {
         put(format!("{site}.hc_norm.weight"), vec![sh]);
-        put(format!("{site}.input_mix_weight_down.weight"), vec![c.lowrank, sh]);
-        put(format!("{site}.input_mix_weight_up.weight"), vec![sh, c.lowrank]);
+        put(
+            format!("{site}.input_mix_weight_down.weight"),
+            vec![c.lowrank, sh],
+        );
+        put(
+            format!("{site}.input_mix_weight_up.weight"),
+            vec![sh, c.lowrank],
+        );
         if injects {
-            put(format!("{site}.block_inject_weight.weight"), vec![c.streams, sh]);
+            put(
+                format!("{site}.block_inject_weight.weight"),
+                vec![c.streams, sh],
+            );
         }
     };
     let attention = |put: &mut dyn FnMut(String, Vec<u64>), n: &dyn Fn(&str) -> String| {
@@ -393,11 +435,26 @@ pub fn qwen4_hf(
     };
     let routed = |put: &mut dyn FnMut(String, Vec<u64>), n: &dyn Fn(&str) -> String| {
         put(n("mlp.gate.weight"), vec![c.experts, c.hidden]);
-        put(n("mlp.experts.gate_up_proj"), vec![c.experts, 2 * c.inter, c.hidden]);
-        put(n("mlp.experts.down_proj"), vec![c.experts, c.hidden, c.inter]);
-        put(n("mlp.shared_expert.gate_proj.weight"), vec![c.shared_inter, c.hidden]);
-        put(n("mlp.shared_expert.up_proj.weight"), vec![c.shared_inter, c.hidden]);
-        put(n("mlp.shared_expert.down_proj.weight"), vec![c.hidden, c.shared_inter]);
+        put(
+            n("mlp.experts.gate_up_proj"),
+            vec![c.experts, 2 * c.inter, c.hidden],
+        );
+        put(
+            n("mlp.experts.down_proj"),
+            vec![c.experts, c.hidden, c.inter],
+        );
+        put(
+            n("mlp.shared_expert.gate_proj.weight"),
+            vec![c.shared_inter, c.hidden],
+        );
+        put(
+            n("mlp.shared_expert.up_proj.weight"),
+            vec![c.shared_inter, c.hidden],
+        );
+        put(
+            n("mlp.shared_expert.down_proj.weight"),
+            vec![c.hidden, c.shared_inter],
+        );
         put(n("mlp.shared_expert_gate.weight"), vec![1, c.hidden]);
     };
     for l in 0..c.layers {
@@ -405,7 +462,10 @@ pub fn qwen4_hf(
         if l % 4 == 3 {
             attention(&mut put, &n);
             let ihd = c.index_head_dim;
-            put(n("self_attn.indexer.index_qk_proj.weight"), vec![c.index_heads * ihd + ihd, c.hidden]);
+            put(
+                n("self_attn.indexer.index_qk_proj.weight"),
+                vec![c.index_heads * ihd + ihd, c.hidden],
+            );
             put(n("self_attn.indexer.q_layernorm.weight"), vec![ihd]);
             put(n("self_attn.indexer.k_layernorm.weight"), vec![ihd]);
         } else {
@@ -439,9 +499,15 @@ pub fn qwen4_hf(
     put(p("conv1d.weight"), vec![sh, 1, c.ple_conv_kernel]);
     mixer(&mut put, &t("hyper_connection_mixer"), false);
     if mtp {
-        put("mtp.pre_fc_norm_embedding.weight".to_string(), vec![c.hidden]);
+        put(
+            "mtp.pre_fc_norm_embedding.weight".to_string(),
+            vec![c.hidden],
+        );
         put("mtp.pre_fc_norm_hidden.weight".to_string(), vec![sh]);
-        put("mtp.fc_embedding.weight".to_string(), vec![c.hidden, c.hidden]);
+        put(
+            "mtp.fc_embedding.weight".to_string(),
+            vec![c.hidden, c.hidden],
+        );
         put("mtp.fc_hidden.weight".to_string(), vec![c.hidden, c.hidden]);
         let n = |leaf: &str| format!("mtp.layers.0.{leaf}");
         attention(&mut put, &n);

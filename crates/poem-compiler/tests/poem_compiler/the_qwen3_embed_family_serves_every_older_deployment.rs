@@ -94,7 +94,10 @@ fn each_layout_reads_into_the_older_contracts() {
             "qwen3_reranker_8b.poem",
             &RERANKER_8B,
             QwenLayout::Hf,
-            &["qwen3-reranker-8b-bf16-kv-bf16", "qwen3-reranker-8b-u4g64-kv-bf16"],
+            &[
+                "qwen3-reranker-8b-bf16-kv-bf16",
+                "qwen3-reranker-8b-u4g64-kv-bf16",
+            ],
         ),
     ];
     for (entry, c, layout, deployments) in cases {
@@ -157,8 +160,10 @@ fn a_bf16_release_served_as_a_quantized_deployment_is_caught() {
         "qwen3-embedding-0.6b-u4g64-kv-bf16",
         "qwen3-embedding-0.6b-e4m3g128a8-kv-e4m3",
     ] {
-        let why =
-            gate_as_stored(deployment, "qwen3_embedding_0p6b.poem", &src, None).unwrap_err();
-        assert!(why.contains("qwen3_embedding_0p6b.poem"), "{deployment}: {why}");
+        let why = gate_as_stored(deployment, "qwen3_embedding_0p6b.poem", &src, None).unwrap_err();
+        assert!(
+            why.contains("qwen3_embedding_0p6b.poem"),
+            "{deployment}: {why}"
+        );
     }
 }

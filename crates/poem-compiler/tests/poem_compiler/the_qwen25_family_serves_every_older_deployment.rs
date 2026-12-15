@@ -177,7 +177,13 @@ fn a_wrong_width_in_the_entry_is_caught() {
             .unwrap();
         held.1 = vec![4800, 896];
     });
-    let why = gate("qwen25-0.5b-bf16-kv-bf16", "qwen25_0p5b.poem", Some(&src), None).unwrap_err();
+    let why = gate(
+        "qwen25-0.5b-bf16-kv-bf16",
+        "qwen25_0p5b.poem",
+        Some(&src),
+        None,
+    )
+    .unwrap_err();
     assert!(why.contains("up_proj"), "{why}");
 }
 
@@ -231,10 +237,7 @@ fn a_quantized_plane_stored_at_other_extents_is_caught() {
 fn a_bf16_release_served_as_a_quantized_deployment_is_caught() {
     let dir = Scratch::new("qwen25-otherwise");
     let src = qwen_checkpoint(dir.path(), &D7B, QwenLayout::Hf);
-    for deployment in [
-        "qwen25-7b-u4g64-kv-bf16",
-        "qwen25-7b-e4m3tile128a8-kv-e4m3",
-    ] {
+    for deployment in ["qwen25-7b-u4g64-kv-bf16", "qwen25-7b-e4m3tile128a8-kv-e4m3"] {
         let why = gate_as_stored(deployment, "qwen25_7b.poem", &src, None).unwrap_err();
         assert!(why.contains("qwen25_7b.poem"), "{deployment}: {why}");
     }
@@ -251,7 +254,12 @@ fn a_projection_stored_bf16_among_fp8_ones_is_caught() {
         tensors.retain(|t| !t.0.starts_with(&format!("{leg}.")));
         tensors.push((format!("{leg}.weight"), vec![3584, 3584], "BF16"));
     });
-    let why = gate_as_stored("qwen25-7b-e4m3tile128a8-kv-e4m3", "qwen25_7b.poem", &src, None)
-        .unwrap_err();
+    let why = gate_as_stored(
+        "qwen25-7b-e4m3tile128a8-kv-e4m3",
+        "qwen25_7b.poem",
+        &src,
+        None,
+    )
+    .unwrap_err();
     assert!(why.contains("qwen25_7b.poem"), "{why}");
 }

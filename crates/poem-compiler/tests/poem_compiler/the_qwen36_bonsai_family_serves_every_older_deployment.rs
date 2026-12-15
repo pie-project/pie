@@ -49,14 +49,19 @@ fn an_mlx_pack_reads_into_the_older_contracts() {
         "qwen36-27b-bonsai-mini-bf16-kv-bf16",
         "qwen36-27b-bonsai-mini-u2g128-kv-bf16",
     ] {
-        let alike = gate(deployment, MINI_ENTRY, Some(&src), None)
-            .unwrap_or_else(|why| panic!("{why}"));
+        let alike =
+            gate(deployment, MINI_ENTRY, Some(&src), None).unwrap_or_else(|why| panic!("{why}"));
         assert!(alike.contract, "{deployment}");
         gate_by_target(deployment, MINI_ENTRY, Some(&src), None)
             .unwrap_or_else(|why| panic!("by target: {why}"));
     }
-    gate_as_stored("qwen36-27b-bonsai-mini-bf16-kv-bf16", MINI_ENTRY, &src, None)
-        .unwrap_or_else(|why| panic!("as stored: {why}"));
+    gate_as_stored(
+        "qwen36-27b-bonsai-mini-bf16-kv-bf16",
+        MINI_ENTRY,
+        &src,
+        None,
+    )
+    .unwrap_or_else(|why| panic!("as stored: {why}"));
 }
 
 /// Prism's GGUF metadata: Qwen 3.5's architecture, its value heads grouped,
@@ -96,7 +101,12 @@ fn program_reads(tag: &str, entry: &str, deployment: &str, kvs: &[(&str, Kv)]) -
 fn a_prism_gguf_reads_as_the_older_package_reads_it() {
     let kvs = prism(&[5120, 6144, 17408]);
     let scratch = sparse_gguf::Scratch::new("bonsai-gguf-old");
-    let old = sparse_gguf::reads(&scratch.0, "qwen36-27b-bonsai-2.5", poem::Dtype::Ptq1_0, &kvs);
+    let old = sparse_gguf::reads(
+        &scratch.0,
+        "qwen36-27b-bonsai-2.5",
+        poem::Dtype::Ptq1_0,
+        &kvs,
+    );
     let new = program_reads(
         "bonsai-gguf-new",
         "qwen36_27b_bonsai_2p5.poem",
@@ -136,7 +146,13 @@ fn a_wrong_width_in_the_checkpoint_is_caught() {
             .unwrap();
         held.1 = vec![4096, 5120];
     });
-    let why = gate("qwen36-27b-bonsai-mini-bf16-kv-bf16", MINI_ENTRY, Some(&src), None).unwrap_err();
+    let why = gate(
+        "qwen36-27b-bonsai-mini-bf16-kv-bf16",
+        MINI_ENTRY,
+        Some(&src),
+        None,
+    )
+    .unwrap_err();
     assert!(why.contains("in_proj_z"), "{why}");
 }
 
@@ -150,7 +166,13 @@ fn signs_stored_at_another_width_are_caught() {
             .unwrap();
         held.1 = vec![6144];
     });
-    let why = gate("qwen36-27b-bonsai-mini-bf16-kv-bf16", MINI_ENTRY, Some(&src), None).unwrap_err();
+    let why = gate(
+        "qwen36-27b-bonsai-mini-bf16-kv-bf16",
+        MINI_ENTRY,
+        Some(&src),
+        None,
+    )
+    .unwrap_err();
     assert!(why.contains(MINI_ENTRY), "{why}");
 }
 

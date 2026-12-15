@@ -18,9 +18,15 @@ const MOVED: [(&str, &str); 9] = [
     ("qwen3-30b-a3b-mini", "qwen3_30b_a3b_mini.poem"),
     ("qwen3-235b-a22b", "qwen3_235b_a22b.poem"),
     ("qwen3-235b-a22b-2507", "qwen3_235b_a22b_2507.poem"),
-    ("qwen3-235b-a22b-2507-mini", "qwen3_235b_a22b_2507_mini.poem"),
+    (
+        "qwen3-235b-a22b-2507-mini",
+        "qwen3_235b_a22b_2507_mini.poem",
+    ),
     ("qwen3-coder-480b-a35b", "qwen3_coder_480b_a35b.poem"),
-    ("qwen3-coder-480b-a35b-mini", "qwen3_coder_480b_a35b_mini.poem"),
+    (
+        "qwen3-coder-480b-a35b-mini",
+        "qwen3_coder_480b_a35b_mini.poem",
+    ),
     ("qwen3-coder-30b-a3b", "qwen3_coder_30b_a3b.poem"),
 ];
 
@@ -170,7 +176,10 @@ fn a_wrong_width_in_the_entry_is_caught() {
     // One expert's leg of the stacked bank is short: its load does not
     // plan, the bank's bytes not filling its extents.
     let why = gate("qwen3-30b-a3b-mini-bf16-kv-bf16", ENTRY, Some(&src), None).unwrap_err();
-    assert!(why.contains(ENTRY) && why.contains("layers.1.down"), "{why}");
+    assert!(
+        why.contains(ENTRY) && why.contains("layers.1.down"),
+        "{why}"
+    );
 }
 
 #[test]
