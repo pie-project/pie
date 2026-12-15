@@ -13,6 +13,7 @@ use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
 use starlark::coerce::Coerce;
 use starlark::environment::{FrozenModule, GlobalsBuilder};
+use starlark::values::float::StarlarkFloat;
 use starlark::values::none::NoneOr;
 use starlark::values::{
     Freeze, FreezeResult, Freezer, FrozenValue, Heap, NoSerialize, OwnedFrozenValue, StarlarkValue,
@@ -155,7 +156,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// a product over block-FP8 codes reads e4m3 activations in 1x128
     /// blocks), which a checkpoint served as stored takes; `driver`, the
     /// driver a host runs its turns by (`"chatml"`), and `driver_args`, the
-    /// knobs it reads, each a bool, an int or a string; `latent`, the latent
+    /// knobs it reads, plain data that may nest; `latent`, the latent
     /// space it denoises in (`latent_space(...)`), for a diffusion model. A
     /// program's entry binds one as `MODEL`.
     fn model<'v>(
@@ -2909,8 +2910,13 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
     Ok(picks.len())
 }
 
+/// The deepest a driver's knobs nest: what holds itself is refused.
+const ARGS_DEPTH: usize = 16;
+
 /// A driver's knobs (`model(..., driver_args = ...)`): a dict of names to
-/// plain values, each a bool, an int or a string.
+/// plain data, each a bool, an int, a finite float, a string, or a list or a
+/// string-keyed dict of them. Every dict's keys come sorted, so the order a
+/// program writes them in states nothing.
 fn args_of(v: Value<'_>) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
     let entries = dict_entries(v).ok_or_else(|| {
         anyhow::anyhow!(
@@ -2918,25 +2924,74 @@ fn args_of(v: Value<'_>) -> anyhow::Result<serde_json::Map<String, serde_json::V
             v.get_type()
         )
     })?;
-    let mut args = serde_json::Map::new();
+    named_args(entries, "", 1)
+}
+
+/// The dict of `entries` at `path`, `depth` levels down.
+fn named_args<'v>(
+    entries: impl IntoIterator<Item = (Value<'v>, Value<'v>)>,
+    path: &str,
+    depth: usize,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let mut args = BTreeMap::new();
     for (key, value) in entries {
         let key = key.unpack_str().ok_or_else(|| {
-            anyhow::anyhow!("`model(..., driver_args = ...)`: a knob is named, not {key}")
+            let of = if path.is_empty() {
+                String::new()
+            } else {
+                format!(" of `{path}`")
+            };
+            anyhow::anyhow!("`model(..., driver_args = ...)`: a knob{of} is named, not {key}")
         })?;
-        let plain = if let Some(b) = value.unpack_bool() {
-            serde_json::Value::Bool(b)
-        } else if let Some(i) = value.unpack_i32() {
-            serde_json::Value::from(i)
-        } else if let Some(text) = value.unpack_str() {
-            serde_json::Value::String(text.to_string())
+        let path = if path.is_empty() {
+            key.to_string()
         } else {
-            anyhow::bail!(
-                "`model(..., driver_args = ...)`: the knob `{key}` is a bool, an int or a \
-                 string, not {}",
-                value.get_type()
-            );
+            format!("{path}.{key}")
         };
-        args.insert(key.to_string(), plain);
+        args.insert(key.to_string(), arg_of(value, &path, depth)?);
     }
-    Ok(args)
+    Ok(args.into_iter().collect())
+}
+
+/// The plain value at `path` (`features.hop`, `steps[0]`).
+fn arg_of(value: Value<'_>, path: &str, depth: usize) -> anyhow::Result<serde_json::Value> {
+    if depth > ARGS_DEPTH {
+        anyhow::bail!(
+            "`model(..., driver_args = ...)`: the knob `{path}` nests past {ARGS_DEPTH} levels"
+        );
+    }
+    if let Some(b) = value.unpack_bool() {
+        return Ok(serde_json::Value::Bool(b));
+    }
+    if let Some(i) = value.unpack_i32() {
+        return Ok(serde_json::Value::from(i));
+    }
+    if let Some(text) = value.unpack_str() {
+        return Ok(serde_json::Value::String(text.to_string()));
+    }
+    if let Some(float) = value.downcast_ref::<StarlarkFloat>() {
+        return serde_json::Number::from_f64(float.0)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "`model(..., driver_args = ...)`: the knob `{path}` is a finite float, not \
+                     {value}"
+                )
+            });
+    }
+    if let Some(list) = ListRef::from_value(value) {
+        let items = list.iter().enumerate();
+        return items
+            .map(|(at, item)| arg_of(item, &format!("{path}[{at}]"), depth + 1))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map(serde_json::Value::Array);
+    }
+    if let Some(entries) = dict_entries(value) {
+        return named_args(entries, path, depth + 1).map(serde_json::Value::Object);
+    }
+    anyhow::bail!(
+        "`model(..., driver_args = ...)`: the knob `{path}` is a bool, an int of 32 bits, a \
+         float, a string, or a list or a dict of them, not {}",
+        value.get_type()
+    )
 }
