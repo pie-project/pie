@@ -537,7 +537,11 @@ impl Declared {
                     .map(|v| v.unpack_str().map(str::to_string))
                     .collect::<Option<Vec<String>>>()
             });
-            let field = match (value.unpack_str(), value.downcast_ref::<PartField>(), listed) {
+            let field = match (
+                value.unpack_str(),
+                value.downcast_ref::<PartField>(),
+                listed,
+            ) {
                 (Some(field), _, _) => PartField {
                     fields: vec![field.to_string()],
                     without: Vec::new(),
@@ -1483,7 +1487,10 @@ impl Program {
             let kept = || {
                 self.declared.parts.iter().any(|(part, place)| {
                     served.contains(part)
-                        && place.fields.iter().any(|f| within(f, field) || within(field, f))
+                        && place
+                            .fields
+                            .iter()
+                            .any(|f| within(f, field) || within(field, f))
                 })
             };
             let path = || steps(field).into_iter().map(str::to_string);
@@ -1925,7 +1932,11 @@ fn leaves<'v>(
         ) {
             (Some(primary), Some(s)) => s.iter().for_each(|(k, v)| {
                 let k = k.as_str();
-                let field = if k == primary { path.to_string() } else { at(k) };
+                let field = if k == primary {
+                    path.to_string()
+                } else {
+                    at(k)
+                };
                 leaves(v, &field, out);
             }),
             _ => leaves(m.state, path, out),

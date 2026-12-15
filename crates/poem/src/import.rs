@@ -3935,7 +3935,9 @@ mod tests {
         let mut writer = ztensor::Writer::create(&path).expect("the container opens");
         for (name, shape, leaf, width) in planes {
             let bytes = vec![0u8; (shape.iter().product::<u64>() * width) as usize];
-            writer.add(name, shape, leaf, &bytes).expect("a plane lands");
+            writer
+                .add(name, shape, leaf, &bytes)
+                .expect("a plane lands");
         }
         writer.finish().expect("the container closes");
         let src = ztensor::Source::open(&path).expect("it reads back");

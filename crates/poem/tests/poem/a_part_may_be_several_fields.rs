@@ -85,7 +85,8 @@ fn a_part_of_two_fields_is_served_and_cut_whole() {
     assert!(served.contains(&"q.proj".to_string()), "{served:?}");
     let cut = params(&p, &[]);
     assert!(
-        !cut.iter().any(|n| n.starts_with("dec") || n.starts_with("q.")),
+        !cut.iter()
+            .any(|n| n.starts_with("dec") || n.starts_with("q.")),
         "{cut:?}"
     );
 }

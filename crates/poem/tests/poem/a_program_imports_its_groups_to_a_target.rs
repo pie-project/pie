@@ -193,14 +193,23 @@ MODEL = model(
 )
 "#;
     let program = Program::open(&Source::files([("m.poem", NAMED)]).unwrap(), "m.poem").unwrap();
-    let trace = program.trace("m", Platform::Cuda, &Knobs::default()).unwrap();
+    let trace = program
+        .trace("m", Platform::Cuda, &Knobs::default())
+        .unwrap();
     let groups = program.groups();
     for name in ["q.w", "o"] {
         assert!(
             trace.params.iter().any(|p| p.name == name),
             "the trace holds `{name}`"
         );
-        assert_eq!(groups.get(name).map(String::as_str), Some("proj"), "{groups:?}");
+        assert_eq!(
+            groups.get(name).map(String::as_str),
+            Some("proj"),
+            "{groups:?}"
+        );
     }
-    assert!(!groups.contains_key("q") && !groups.contains_key("o.base"), "{groups:?}");
+    assert!(
+        !groups.contains_key("q") && !groups.contains_key("o.base"),
+        "{groups:?}"
+    );
 }
