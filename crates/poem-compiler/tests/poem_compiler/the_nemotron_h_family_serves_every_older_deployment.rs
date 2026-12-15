@@ -1,16 +1,14 @@
 //! The Nemotron-3 family's closure: every older deployment of the
 //! `nemotron_h` package is served by the program of its size, read from a
 //! checkpoint of the size's widths and depth as its release stores it (the
-//! bf16 release, ModelOpt's Super and Nano exports, mlx_lm's 4-bit Ultra),
-//! gated weight by weight (`gate`), imported to its one dtype as its target
-//! (`gate_by_target`) and served as stored (`gate_as_stored`).
+//! bf16 release, ModelOpt's Super and Nano exports, mlx_lm's 4-bit Ultra
+//! and Nano), gated weight by weight (`gate`), imported to its one dtype as
+//! its target (`gate_by_target`) and served as stored (`gate_as_stored`).
 //!
-//! Two deployments' releases are not served as stored as the older
-//! deployment serves them. Super's ModelOpt export stores layer 1's shared
-//! expert's down projection NVFP4, which the older package widens to bf16
-//! and the program serves as stored. mlx_lm leaves Ultra's table and head
-//! bf16, which the older deployment quantizes as it imports them; that row
-//! is covered by its target instead.
+//! One release is not served as stored as the older deployments serve it:
+//! Super's ModelOpt export stores layer 1's shared expert's down projection
+//! NVFP4, which the older package widens to bf16 and the program serves as
+//! stored.
 
 use poem::star::{Program, Source};
 use poem_ir::ActQuant;
@@ -21,7 +19,8 @@ use crate::equivalence::nemotron_h::{
 };
 use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with};
 
-const SUPER: &str = "MEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEM*EMEMEMEME";
+const SUPER: &str =
+    "MEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEMEM*EMEMEMEM*EMEMEMEME";
 const ULTRA: &str = "MEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME";
 const NANO: &str = "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME";
 const NANO_4B: &str = "M-M-M-MM-M-M*-M-M*-M-M-M*-M-M-MM*-MMM-M-M-";
@@ -120,13 +119,13 @@ const NANO_MINI: &str = "nemotron_h_nano_mini.poem";
 const NANO_MINI_NVFP4: &str = "nemotron3-nano-mini-nvfp4-nvfp4-kv-e4m3";
 
 /// The release a deployment's weights are read from: ModelOpt's export for
-/// Super and for NVFP4, mlx_lm's for Ultra at 4 bits, else the bf16 release
-/// (a 4-bit Nano imported from it).
+/// Super and for NVFP4, mlx_lm's for Ultra and Nano at 4 bits, else the bf16
+/// release (a 4-bit Nano 4B imported from it).
 fn layout(id: &str, weights: poem::Dtype) -> NemotronHLayout {
     match weights {
         _ if id.starts_with("nemotron3-super") => NemotronHLayout::ModelOptSuper,
         poem::Dtype::Nvfp4 => NemotronHLayout::ModelOptNano,
-        poem::Dtype::U4g64 if id.starts_with("nemotron3-ultra") => NemotronHLayout::MlxU4,
+        poem::Dtype::U4g64 if !id.starts_with("nemotron3-nano-4b") => NemotronHLayout::MlxU4,
         _ => NemotronHLayout::Hf,
     }
 }
@@ -158,7 +157,7 @@ fn every_older_nemotron_h_deployment_is_served_by_its_size_s_program() {
             targeted += 1;
         }
         match layout {
-            // A 4-bit Nano is an import's to make from the bf16 release.
+            // A 4-bit Nano 4B is an import's to make from the bf16 release.
             NemotronHLayout::Hf if weights != poem::Dtype::Bf16 => {}
             // Stored otherwise than the older deployment serves it: ModelOpt
             // left layer 1's shared down projection NVFP4, which the older
@@ -168,14 +167,14 @@ fn every_older_nemotron_h_deployment_is_served_by_its_size_s_program() {
                 otherwise.push((d.name.clone(), why));
             }
             _ => {
-                let alike = gate_as_stored(&d.name, entry, &src, None)
-                    .unwrap_or_else(|e| panic!("{e}"));
+                let alike =
+                    gate_as_stored(&d.name, entry, &src, None).unwrap_or_else(|e| panic!("{e}"));
                 assert!(alike.contract, "{}: {alike:?}", d.name);
                 stored += 1;
             }
         }
     }
-    assert_eq!((weighed, targeted, stored), (17, 12, 11));
+    assert_eq!((weighed, targeted, stored), (17, 12, 12));
     let names: Vec<&str> = otherwise.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(
         names,
@@ -200,13 +199,16 @@ fn nemotron_h_declares_its_groups() {
     assert_eq!(groups["layers.1.moe.up"], "experts");
     assert_eq!(groups["layers.1.moe.shared_up"], "shared");
     assert_eq!(groups["layers.7.attn.q"], "proj");
-    // The router and Nano's bf16 mixers state their dtype.
+    // The router states its dtype.
     assert!(!groups.contains_key("layers.1.moe.router"));
     let nano = program(NANO_MINI);
-    assert!(!nano.groups().contains_key("layers.5.attn.q"));
-    assert!(!nano.groups().contains_key("layers.4.mamba.in_proj"));
+    assert_eq!(nano.groups()["layers.5.attn.q"], "attn");
+    assert_eq!(nano.groups()["layers.4.mamba.in_proj"], "attn");
     assert_eq!(nano.groups()["layers.2.mamba.in_proj"], "proj");
-    assert_eq!(program("nemotron_h_nano_4b_mini.poem").groups()["layers.1.mlp.up"], "mlp");
+    assert_eq!(
+        program("nemotron_h_nano_4b_mini.poem").groups()["layers.1.mlp.up"],
+        "mlp"
+    );
 }
 
 #[test]
@@ -219,8 +221,13 @@ fn a_nemotron_h_entry_stating_a_wrong_width_is_caught() {
 
 #[test]
 fn another_size_s_nemotron_h_program_is_caught() {
-    let why = gate("nemotron3-nano-mini-bf16-kv-bf16", "nemotron_h_nano.poem", None, None)
-        .unwrap_err();
+    let why = gate(
+        "nemotron3-nano-mini-bf16-kv-bf16",
+        "nemotron_h_nano.poem",
+        None,
+        None,
+    )
+    .unwrap_err();
     assert!(why.contains("nemotron_h_nano.poem"), "{why}");
 }
 
@@ -240,7 +247,13 @@ fn a_nemotron_h_checkpoint_missing_an_expert_is_refused() {
     let src = nemotron_h_checkpoint_with(dir.path(), &dims, NemotronHLayout::Hf, |tensors| {
         tensors.retain(|t| t.0 != "backbone.layers.3.mixer.experts.5.up_proj.weight");
     });
-    let why = gate("nemotron3-nano-mini-bf16-kv-bf16", NANO_MINI, Some(&src), None).unwrap_err();
+    let why = gate(
+        "nemotron3-nano-mini-bf16-kv-bf16",
+        NANO_MINI,
+        Some(&src),
+        None,
+    )
+    .unwrap_err();
     assert!(why.contains("experts.5.up_proj"), "{why}");
 }
 
@@ -249,7 +262,10 @@ fn a_nemotron_h_quantized_plane_stored_at_other_extents_is_caught() {
     let (_, dims) = sizes("nemotron3-nano-mini").unwrap();
     for (name, shape) in [
         // An expert's NVFP4 scales a 32, not a 16.
-        ("backbone.layers.3.mixer.experts.2.up_proj.weight_scale", vec![1856, 84]),
+        (
+            "backbone.layers.3.mixer.experts.2.up_proj.weight_scale",
+            vec![1856, 84],
+        ),
         // A Mamba-2 projection's codes a row short.
         ("backbone.layers.2.mixer.in_proj.weight", vec![10303, 1344]),
     ] {

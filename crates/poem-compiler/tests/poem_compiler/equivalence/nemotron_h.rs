@@ -3,7 +3,7 @@
 //! ModelOpt exports Super (routed experts NVFP4, most projections e4m3
 //! under one scale, the rest bf16, layer by layer as the export chose) and
 //! Nano (its experts, shared experts and the Mamba-2 mixers away from the
-//! attention NVFP4), and as mlx_lm converts Ultra to 4 bits (each Linear
+//! attention NVFP4), and as mlx_lm converts Ultra and Nano to 4 bits (each Linear
 //! U32 codes beside bf16 `.scales`/`.biases` a 64, the experts stacked under
 //! `switch_mlp`, the table and the head quantized alike, the router left as
 //! it was).
@@ -75,7 +75,11 @@ enum Kept {
 
 /// A Nemotron-3 checkpoint of dimensions `c` laid out as `layout`, its
 /// values zero.
-pub fn nemotron_h_checkpoint(dir: &Path, c: &NemotronH, layout: NemotronHLayout) -> ztensor::Source {
+pub fn nemotron_h_checkpoint(
+    dir: &Path,
+    c: &NemotronH,
+    layout: NemotronHLayout,
+) -> ztensor::Source {
     nemotron_h_checkpoint_with(dir, c, layout, |_| {})
 }
 
@@ -95,8 +99,7 @@ pub fn nemotron_h_checkpoint_with(
     let mlx = layout == NemotronHLayout::MlxU4;
     // A Mamba-2 mixer ahead of an attention layer, Nano's ModelOpt export
     // keeps bf16.
-    let beside_attention =
-        |l: usize| pattern[l] == '*' || pattern.get(l + 1) == Some(&'*');
+    let beside_attention = |l: usize| pattern[l] == '*' || pattern.get(l + 1) == Some(&'*');
     let at = |table: &[(&str, &[u64])], kind: &str, l: u64| {
         table.iter().any(|(k, ls)| *k == kind && ls.contains(&l))
     };
@@ -124,14 +127,13 @@ pub fn nemotron_h_checkpoint_with(
         layout,
         NemotronHLayout::ModelOptSuper | NemotronHLayout::ModelOptNano
     );
-    let mut put = |name: String, shape: Vec<u64>, dtype: &'static str| {
-        tensors.push((name, shape, dtype))
-    };
+    let mut put =
+        |name: String, shape: Vec<u64>, dtype: &'static str| tensors.push((name, shape, dtype));
     let proj = |put: &mut dyn FnMut(String, Vec<u64>, &'static str),
-                    stem: String,
-                    rows: u64,
-                    cols: u64,
-                    how: Kept| match how {
+                stem: String,
+                rows: u64,
+                cols: u64,
+                how: Kept| match how {
         Kept::Bf16 => put(format!("{stem}.weight"), vec![rows, cols], "BF16"),
         Kept::Fp8 => {
             put(format!("{stem}.weight"), vec![rows, cols], "F8_E4M3");
@@ -140,7 +142,11 @@ pub fn nemotron_h_checkpoint_with(
         }
         Kept::Nvfp4 => {
             put(format!("{stem}.weight"), vec![rows, cols / 2], "U8");
-            put(format!("{stem}.weight_scale"), vec![rows, cols / 16], "F8_E4M3");
+            put(
+                format!("{stem}.weight_scale"),
+                vec![rows, cols / 16],
+                "F8_E4M3",
+            );
             put(format!("{stem}.weight_scale_2"), vec![], "F32");
             put(format!("{stem}.input_scale"), vec![], "F32");
         }
@@ -151,7 +157,11 @@ pub fn nemotron_h_checkpoint_with(
         }
     };
     // The release's f32 Mamba-2 scalars; ModelOpt's and mlx_lm's are bf16.
-    let scalar = if layout == NemotronHLayout::Hf { "F32" } else { "BF16" };
+    let scalar = if layout == NemotronHLayout::Hf {
+        "F32"
+    } else {
+        "BF16"
+    };
     // mlx_lm quantizes the table and the head as it does every Linear.
     let ends = if mlx { Kept::Mlx } else { Kept::Bf16 };
     proj(&mut put, "backbone.embeddings".into(), VOCAB, h, ends);
@@ -167,7 +177,11 @@ pub fn nemotron_h_checkpoint_with(
                 put(m("D"), vec![c.mamba_heads], scalar);
                 put(m("dt_bias"), vec![c.mamba_heads], "BF16");
                 put(m("conv1d.bias"), vec![conv], "BF16");
-                let conv_shape = if mlx { vec![conv, KERNEL, 1] } else { vec![conv, 1, KERNEL] };
+                let conv_shape = if mlx {
+                    vec![conv, KERNEL, 1]
+                } else {
+                    vec![conv, 1, KERNEL]
+                };
                 put(m("conv1d.weight"), conv_shape, "BF16");
                 put(m("norm.weight"), vec![inner], "BF16");
                 let width = inner + conv + c.mamba_heads;
@@ -189,7 +203,10 @@ pub fn nemotron_h_checkpoint_with(
             'E' => {
                 // mlx_lm's router stays f32, as Nano's ModelOpt export
                 // stores it; the others' is bf16.
-                let router = if matches!(layout, NemotronHLayout::MlxU4 | NemotronHLayout::ModelOptNano) {
+                let router = if matches!(
+                    layout,
+                    NemotronHLayout::MlxU4 | NemotronHLayout::ModelOptNano
+                ) {
                     "F32"
                 } else {
                     "BF16"
@@ -198,12 +215,36 @@ pub fn nemotron_h_checkpoint_with(
                 put(m("gate.e_score_correction_bias"), vec![c.experts], "F32");
                 let width = c.latent.unwrap_or(h);
                 if let Some(latent) = c.latent {
-                    proj(&mut put, m("fc1_latent_proj"), latent, h, kept("fc1_latent_proj", l));
-                    proj(&mut put, m("fc2_latent_proj"), h, latent, kept("fc2_latent_proj", l));
+                    proj(
+                        &mut put,
+                        m("fc1_latent_proj"),
+                        latent,
+                        h,
+                        kept("fc1_latent_proj", l),
+                    );
+                    proj(
+                        &mut put,
+                        m("fc2_latent_proj"),
+                        h,
+                        latent,
+                        kept("fc2_latent_proj", l),
+                    );
                 }
                 let si = c.shared_inter;
-                proj(&mut put, m("shared_experts.up_proj"), si, h, kept("shared_experts.up_proj", l));
-                proj(&mut put, m("shared_experts.down_proj"), h, si, kept("shared_experts.down_proj", l));
+                proj(
+                    &mut put,
+                    m("shared_experts.up_proj"),
+                    si,
+                    h,
+                    kept("shared_experts.up_proj", l),
+                );
+                proj(
+                    &mut put,
+                    m("shared_experts.down_proj"),
+                    h,
+                    si,
+                    kept("shared_experts.down_proj", l),
+                );
                 let e = c.experts;
                 let mi = c.moe_inter;
                 if mlx {
@@ -215,10 +256,26 @@ pub fn nemotron_h_checkpoint_with(
                     }
                     continue;
                 }
-                let expert = if quantized_scalars { Kept::Nvfp4 } else { Kept::Bf16 };
+                let expert = if quantized_scalars {
+                    Kept::Nvfp4
+                } else {
+                    Kept::Bf16
+                };
                 for x in 0..e {
-                    proj(&mut put, m(&format!("experts.{x}.up_proj")), mi, width, expert);
-                    proj(&mut put, m(&format!("experts.{x}.down_proj")), width, mi, expert);
+                    proj(
+                        &mut put,
+                        m(&format!("experts.{x}.up_proj")),
+                        mi,
+                        width,
+                        expert,
+                    );
+                    proj(
+                        &mut put,
+                        m(&format!("experts.{x}.down_proj")),
+                        width,
+                        mi,
+                        expert,
+                    );
                 }
             }
             kind => panic!("no Nemotron-3 mixer is `{kind}`"),

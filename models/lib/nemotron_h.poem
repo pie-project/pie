@@ -6,15 +6,14 @@
 # `c.pattern` lays them out: Mamba-2 (`M`), NoPE GQA attention (`*`), routed
 # relu2 experts beside a shared relu2 expert (`E`; Super's and Ultra's read
 # the residual squeezed to `c.latent`, Nano's read it whole), or a dense
-# relu2 MLP (`-`, Nano 4B). Its weights state no dtype but Nano's
-# attention and the Mamba-2 ahead of each (bf16, as Nano is served): the
-# Mamba-2 projections, the attention's and the latent projections (the
-# group `proj`), the routed experts (`experts`), the shared expert
-# (`shared`), the dense MLPs (`mlp`), the table (`table`) and the head
-# (`head`) take the deployment's precisions, or its `weights` knob as
-# `precisions(target)` lays them out (Nano's table and head at the compute
-# dtype); the router computes at bf16. Its kv rows are kept
-# at the deployment's kv dtype. Read from Hugging Face names under
+# relu2 MLP (`-`, Nano 4B). Its weights state no dtype: the Mamba-2
+# projections, the attention's and the latent projections (the group
+# `proj`; Nano's attention and the Mamba-2 ahead of each, which its
+# quantized release keeps bf16, the group `attn`), the routed experts
+# (`experts`), the shared expert (`shared`), the dense MLPs (`mlp`), the
+# table (`table`) and the head (`head`) take the deployment's precisions,
+# or its `weights` knob as `precisions(target)` lays them out; the router
+# computes at bf16. Its kv rows are kept at the deployment's kv dtype. Read from Hugging Face names under
 # `backbone.` (a release's bf16, or modelopt's mixed-precision export), or
 # mlx_lm's conversion (the experts stacked under `switch_mlp`).
 
@@ -40,21 +39,19 @@ TOKENIZER = tokenizer.byte_bpe(
     },
 )
 
-def mamba_mixer(c, kept):
-    """A Mamba-2 mixer, its projections bf16 where `kept`."""
+def mamba_mixer(c, group):
+    """A Mamba-2 mixer, its projections in `group`."""
     inner = c.mamba_heads * c.mamba_head_dim
     conv_dim = inner + 2 * c.groups * c.state_dim
-    dt = dtype.bf16 if kept else None
-    grp = None if kept else "proj"
     s = struct(
         # tensor parallel: a rank holds a share of the Mamba heads and of the B/C groups
-        in_proj = linear(c.hidden, inner + conv_dim + c.mamba_heads, dt, group = grp),
+        in_proj = linear(c.hidden, inner + conv_dim + c.mamba_heads, group = group),
         conv = causal_conv(conv_dim, c.conv_kernel, bias = True),
         a_log = weight([c.mamba_heads], dtype.f32),
         dt_bias = weight([c.mamba_heads], dtype.f32),
         d = weight([c.mamba_heads], dtype.f32),
         norm = weight([inner]),
-        out_proj = linear(inner, c.hidden, dt, group = grp),
+        out_proj = linear(inner, c.hidden, group = group),
         conv_state = state([c.conv_kernel, conv_dim], dtype.bf16),
         ssm_state = state([c.mamba_heads, c.mamba_head_dim, c.state_dim], dtype.f32),
     )
@@ -80,17 +77,15 @@ def mamba_mixer(c, kept):
 
     return module(s, forward)
 
-def nope_attention(c, kept):
-    """NoPE GQA, its projections bf16 where `kept`."""
+def nope_attention(c, group):
+    """NoPE GQA, its projections in `group`."""
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
-    dt = dtype.bf16 if kept else None
-    grp = None if kept else "proj"
     s = struct(
-        q = linear(c.hidden, c.heads * hd, dt, group = grp),
-        k = linear(c.hidden, c.kv_heads * hd, dt, group = grp),
-        v = linear(c.hidden, c.kv_heads * hd, dt, group = grp),
-        o = linear(c.heads * hd, c.hidden, dt, group = grp),
+        q = linear(c.hidden, c.heads * hd, group = group),
+        k = linear(c.hidden, c.kv_heads * hd, group = group),
+        v = linear(c.hidden, c.kv_heads * hd, group = group),
+        o = linear(c.heads * hd, c.hidden, group = group),
         kv = state([tokens, 2, c.kv_heads, hd]),
     )
 
@@ -281,17 +276,18 @@ def nemotron_h(c, layers = None, experts = None):
     n_experts = experts or c.experts
     top_k = min(c.top_k, n_experts)
     latent = getattr(c, "latent", None)
-    # Nano (routed experts on the residual itself) serves its attention and
-    # the Mamba-2 ahead of each bf16, whatever its other weights are.
+    # Nano (routed experts on the residual itself) holds its attention and
+    # the Mamba-2 ahead of each apart from its other mixers.
     nano = latent == None and n_experts > 0
-    kept = lambda l: nano and (c.pattern[l] == "*" or (l + 1 < len(c.pattern) and c.pattern[l + 1] == "*"))
+    beside = lambda l: c.pattern[l] == "*" or (l + 1 < len(c.pattern) and c.pattern[l + 1] == "*")
+    group = lambda l: "attn" if nano and beside(l) else "proj"
     layers_ = []
     for l in range(n_layers):
         kind = c.pattern[l]
         layers_.append(hybrid_layer(
             c,
-            mamba = mamba_mixer(c, kept(l)) if kind == "M" else None,
-            attn = nope_attention(c, kept(l)) if kind == "*" else None,
+            mamba = mamba_mixer(c, group(l)) if kind == "M" else None,
+            attn = nope_attention(c, group(l)) if kind == "*" else None,
             moe = moe_mixer(c, n_experts, top_k) if kind == "E" else None,
             mlp = mlp_mixer(c) if kind == "-" else None,
         ))
@@ -311,11 +307,12 @@ def nemotron_h(c, layers = None, experts = None):
         x = ops.gather.rows(x, inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`, as the older package lays the family out: Nano
-    # keeps its table and head at the compute dtype.
+    # Imported to `target`, Nano lies as its releases do: NVIDIA's keeps the
+    # attention, the Mamba-2 ahead of each, the table and the head bf16, and
+    # mlx_lm's 4-bit cut quantizes them with the rest.
     def precisions(target):
-        if nano:
-            return {"table": compute(target), "head": compute(target)}
+        if nano and target != dtype.u4g64:
+            return {"attn": dtype.bf16, "table": compute(target), "head": compute(target)}
         return {}
 
     return model(s, forward, checkpoints = lambda b, s: checkpoints(b, s, c), precisions = precisions)
