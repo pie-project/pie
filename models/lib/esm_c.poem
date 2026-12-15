@@ -1,0 +1,156 @@
+# TRANSITION ONLY: the ESM-C family sits under `lib/` (the shared helpers' place) while `../esm_c.poem` still serves the specs; once they move, that file goes and this one becomes `models/esm_c.poem`.
+#
+# ESM-C (ESM++) protein language models as a program: `esm_c(c)` is the model
+# a size's entry binds, `c` its dimensions. A pre-LayerNorm bidirectional
+# encoder: packed QKV under full-width bias-free Q/K LayerNorms, NeoX rotary
+# positions, attention unmasked over each lane's rows kept at the
+# deployment's kv dtype, a packed `[gate | up]` SwiGLU FFN and a bias-free
+# final LayerNorm, under its untied sequence head (`dense -> GELU ->
+# LayerNorm -> linear`). It emits the head's `"logits"` and the final hidden
+# `"embeddings"` at the rows read out.
+#
+# Its weights state no dtype: the deployment's precisions hold them. The group
+# `proj` is every projection of the encoder; `table` the token table and
+# `head` the sequence head's projections, at the compute dtype whatever an
+# import's target.
+
+load("./checkpoints.poem", "read_tensor", "read_weight")
+load("./elemwise.poem", "add_bias", "residual_add")
+load("./mlp.poem", "gating", "glu")
+load("./nn.poem", "layernorm")
+
+# ESM-C's residue vocabulary (ESM++'s `tokenizer.json`): its markers, one
+# token a residue, unsplit.
+TOKENIZER = tokenizer.char_bpe(
+    vocab = 33,
+    unk_id = 3,
+    specials = {"<cls>": 0, "<pad>": 1, "<eos>": 2, "<unk>": 3, "|": 31, "<mask>": 32},
+    # The tokens its release's post-processor wraps a text in.
+    roles = {"bos": "<cls>", "eos": "<eos>"},
+)
+
+def bidirectional_attention(c):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        qkv = linear(c.hidden, 3 * c.hidden, group = "proj"),
+        q_ln = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        k_ln = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        o = linear(c.hidden, c.hidden, group = "proj"),
+        kv = state([tokens, 2, c.heads, c.head_dim]),
+    )
+
+    def forward(s, x, inputs, positions):
+        plan = ops.attn.plan(inputs, c.heads, c.heads, hd, None)
+        q, k, v = ops.gather.split_qkv(s.qkv(s.norm(x)), c.hidden, c.hidden)
+        q, k = s.q_ln(q), s.k_ln(k)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        a = ops.attn.paged(q, plan, inputs.kv(s.kv), None, hd, c.heads, sm_scale, causal = False)
+        return s.o(a)
+
+    return module(s, forward)
+
+def swiglu_packed(c):
+    s = struct(
+        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        gate_up = linear(c.hidden, 2 * c.inter, group = "proj"),
+        down = linear(c.inter, c.hidden, group = "proj"),
+    )
+
+    def forward(s, x):
+        return s.down(glu(s.gate_up(s.norm(x)), gating.swiglu(), c.inter))
+
+    return module(s, forward)
+
+def encoder_layer(c):
+    s = struct(
+        attn = bidirectional_attention(c),
+        ffn = swiglu_packed(c),
+    )
+
+    def forward(s, y, inputs, positions):
+        y = residual_add(s.attn(y, inputs, positions), y)
+        return residual_add(s.ffn(y), y)
+
+    return module(s, forward)
+
+def sequence_head(c):
+    s = struct(
+        dense = linear(c.hidden, c.hidden, bias = True, group = "head"),
+        norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
+        out = linear(c.hidden, c.vocab, bias = True, group = "head"),
+    )
+
+    def forward(s, x):
+        h = s.norm(ops.elemwise.gelu(s.dense(x), False))
+        return add_bias(s.out.bias, ops.linear.lm_head(h, s.out.w))
+
+    return module(s, forward)
+
+def read_norm(b, ln, stem):
+    read_tensor(b, ln.w, stem + ".weight")
+    read_tensor(b, ln.bias, stem + ".bias")
+
+def read_linear(b, proj, stem):
+    read_weight(b, proj.w, stem + ".weight")
+    read_tensor(b, proj.bias, stem + ".bias")
+
+def read_esmplusplus(b, s):
+    """Synthyra's `ESMplusplusForMaskedLM`."""
+    read_weight(b, s.word_embed, "embed.weight")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "transformer.blocks.{}.{}".format(l, leaf)
+        read_norm(b, w.attn.norm, n("attn.layernorm_qkv.0"))
+        read_weight(b, w.attn.qkv, n("attn.layernorm_qkv.1.weight"))
+        read_tensor(b, w.attn.q_ln.w, n("attn.q_ln.weight"))
+        read_tensor(b, w.attn.k_ln.w, n("attn.k_ln.weight"))
+        read_weight(b, w.attn.o, n("attn.out_proj.weight"))
+        read_norm(b, w.ffn.norm, n("ffn.0"))
+        read_weight(b, w.ffn.gate_up, n("ffn.1.weight"))
+        read_weight(b, w.ffn.down, n("ffn.3.weight"))
+    read_tensor(b, s.final_norm.w, "transformer.norm.weight")
+    read_linear(b, s.head.dense, "sequence_head.0")
+    read_norm(b, s.head.norm, "sequence_head.2")
+    read_linear(b, s.head.out, "sequence_head.3")
+
+def checkpoints(b, s):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: (
+                has("embed.weight") and
+                has("transformer.blocks.0.attn.layernorm_qkv.1.weight") and
+                has("sequence_head.3.weight")
+            ),
+            extra = read_esmplusplus,
+        ),
+    ]
+
+def esm_c(c, layers = None):
+    """The ESM-C model of dimensions `c`, `layers` deep (`c.layers` if none)."""
+    layers = layers or c.layers
+    s = struct(
+        word_embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [encoder_layer(c) for _ in range(layers)],
+        final_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
+        head = sequence_head(c),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.word_embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        y = s.final_norm(y)
+        x = ops.gather.rows(y, inputs.readout_rows())
+        output("logits", s.head(x))
+        output("embeddings", x)
+
+    def precisions(target):
+        return {"table": compute(target), "head": compute(target)}
+
+    return model(s, forward, checkpoints = checkpoints, precisions = precisions)

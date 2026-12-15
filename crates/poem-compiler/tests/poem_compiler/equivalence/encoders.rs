@@ -399,3 +399,37 @@ pub fn esm2_checkpoint_with(
     t.put("lm_head.bias", &[c.vocab]);
     t.written(dir, edit)
 }
+
+/// Synthyra's `ESMplusplusForMaskedLM` of dimensions `c` stored at `dtype`,
+/// as ESM-C's releases spell it.
+pub fn esm_c_checkpoint(dir: &Path, c: &Protein, dtype: Stored) -> ztensor::Source {
+    esm_c_checkpoint_with(dir, c, dtype, |_| {})
+}
+
+/// [`esm_c_checkpoint`], its tensors edited by `edit` before it is written.
+pub fn esm_c_checkpoint_with(
+    dir: &Path,
+    c: &Protein,
+    dtype: Stored,
+    edit: impl FnOnce(&mut Vec<Held>),
+) -> ztensor::Source {
+    let h = c.hidden;
+    let mut t = Tensors::new(dtype);
+    t.put("embed.weight", &[c.vocab, h]);
+    for l in 0..c.layers {
+        let n = |leaf: &str| format!("transformer.blocks.{l}.{leaf}");
+        t.norm(&n("attn.layernorm_qkv.0"), h, true);
+        t.linear(&n("attn.layernorm_qkv.1"), 3 * h, h, false);
+        t.norm(&n("attn.q_ln"), h, false);
+        t.norm(&n("attn.k_ln"), h, false);
+        t.linear(&n("attn.out_proj"), h, h, false);
+        t.norm(&n("ffn.0"), h, true);
+        t.linear(&n("ffn.1"), 2 * c.inter, h, false);
+        t.linear(&n("ffn.3"), h, c.inter, false);
+    }
+    t.norm("transformer.norm", h, false);
+    t.linear("sequence_head.0", h, h, true);
+    t.norm("sequence_head.2", h, true);
+    t.linear("sequence_head.3", c.vocab, h, true);
+    t.written(dir, edit)
+}
