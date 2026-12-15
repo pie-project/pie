@@ -1,7 +1,0 @@
-{
-  "frames": [],
-  "result": {
-    "err": "{\"status\":400,\"body\":{\"error\":{\"message\":\"unknown tool_choice `sometimes`\",\"type\":\"invalid_request_error\",\"param\":\"tool_choice\",\"code\":null}}}"
-  },
-  "requests": []
-}

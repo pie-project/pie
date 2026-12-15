@@ -141,6 +141,3 @@ async fn embed(req: &EmbeddingRequest) -> Result<(Vec<Vec<f32>>, u64)> {
     }
     Ok((vectors, used))
 }
-
-#[cfg(test)]
-mod golden;

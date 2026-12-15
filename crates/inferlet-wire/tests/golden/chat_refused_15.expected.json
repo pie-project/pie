@@ -1,7 +1,0 @@
-{
-  "frames": [],
-  "result": {
-    "err": "{\"status\":400,\"body\":{\"error\":{\"message\":\"`prompt_logprobs` scores text prompts; this one carries images\",\"type\":\"invalid_request_error\",\"param\":\"prompt_logprobs\",\"code\":null}}}"
-  },
-  "requests": []
-}

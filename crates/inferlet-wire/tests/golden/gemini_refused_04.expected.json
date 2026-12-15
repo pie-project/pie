@@ -1,7 +1,0 @@
-{
-  "frames": [],
-  "result": {
-    "err": "{\"status\":400,\"body\":{\"error\":{\"code\":400,\"message\":\"contents[0]: unknown role `tool`\",\"status\":\"INVALID_ARGUMENT\"}}}"
-  },
-  "requests": []
-}

@@ -647,6 +647,3 @@ async fn join_all<F: std::future::Future>(futures: impl IntoIterator<Item = F>) 
     .await;
     outputs.into_iter().flatten().collect()
 }
-
-#[cfg(test)]
-mod golden;

@@ -1,5 +1,4 @@
-//! TRANSITIONAL (Phase 4 deletes it with `media.image(..., markers = ...)`):
-//! the tokens today's host splices a still between and fills it with are
+//! The tokens the host splices a still between and fills it with are
 //! each one its model's tokenizer pins; a program states its depth and a
 //! digest of every file it reads.
 

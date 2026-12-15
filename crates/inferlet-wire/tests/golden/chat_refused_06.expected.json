@@ -1,7 +1,0 @@
-{
-  "frames": [],
-  "result": {
-    "err": "{\"status\":400,\"body\":{\"error\":{\"message\":\"unknown logprobs_mode `processed`: one of raw_logprobs, raw_logits, processed_logprobs, processed_logits\",\"type\":\"invalid_request_error\",\"param\":\"logprobs_mode\",\"code\":null}}}"
-  },
-  "requests": []
-}

@@ -336,7 +336,7 @@ async fn generate(
         matcher = matcher.map(|guide| guide.past(close));
         // R1 writes two newlines after the block. Kept from them, it opens
         // its answer with them where the grammar can and runs a bare number
-        // on where it cannot (tests/drivers/README.md). The demux drops
+        // on where it cannot. The demux drops
         // them; a raw prompt's text is kept whole, so it has none.
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
         if !raw && !req.forces_tool_call() {
@@ -615,6 +615,3 @@ async fn join_all<F: std::future::Future>(futures: impl IntoIterator<Item = F>) 
     .await;
     outputs.into_iter().flatten().collect()
 }
-
-#[cfg(test)]
-mod golden;

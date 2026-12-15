@@ -3,7 +3,7 @@
 //! qwen35 GGUF's tiled v-heads are gathered back into block order. No GGUF
 //! spelling of a tower or an MTP head is settled: serving one is refused.
 
-use crate::equivalence::program;
+use crate::programs::program;
 use crate::sparse_gguf::{Kv, Scratch, sparse_by};
 use poem::Dtype;
 

@@ -38,14 +38,13 @@ pub struct Image {
     pub std: Vec<f64>,
     pub row_end: u32,
     pub end: u32,
-    /// TRANSITIONAL: the tokens today's host splices a still's run between
+    /// The tokens the host splices a still's run between
     /// and fills it with (`prefix`, `placeholder`, `suffix`), each a special
-    /// of the model's tokenizer. Phase 4 deletes it: media.wit hands a
-    /// driver the patches and the driver assembles the still's tokens.
+    /// of the model's tokenizer.
     pub markers: Option<Markers>,
 }
 
-/// TRANSITIONAL ([`Image::markers`]): the tokens a still's run is spliced
+/// [`Image::markers`]: the tokens a still's run is spliced
 /// between and filled with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Markers {
@@ -253,8 +252,6 @@ fn media_namespace(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] std: UnpackList<UnpackFloat>,
         #[starlark(require = named, default = 0)] row_end: u32,
         #[starlark(require = named, default = 0)] end: u32,
-        // TRANSITIONAL: read only by today's host splice; Phase 4 deletes it
-        // (media.wit, a driver assembling a still's tokens).
         #[starlark(require = named, default = NoneOr::None)] markers: NoneOr<UnpackList<String>>,
     ) -> anyhow::Result<MediaValue> {
         if patch == 0 || block == 0 {

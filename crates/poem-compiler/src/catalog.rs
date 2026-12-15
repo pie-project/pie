@@ -18,7 +18,7 @@ pub struct Refused(pub String);
 
 /// What serves a deployment: an older package, by the deployment its slug
 /// names; or a program (an entry and the files it loads), served as its
-/// checkpoint stores it. TRANSITIONAL: the package side goes with `SPECS`.
+/// checkpoint stores it.
 #[derive(Clone)]
 pub enum Origin {
     Package(Arc<Package>),

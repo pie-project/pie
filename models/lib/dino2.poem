@@ -1,7 +1,3 @@
-# TRANSITION ONLY: the DINOv2 family sits under `lib/` while `../dino2.poem`
-# still serves its specs; once they move, that file goes and this one becomes
-# `models/dino2.poem`.
-#
 # DINOv2 as a program: `dino2(c)` is the model a size's entry binds
 # (`MODEL = dino2(SIZE)`), `c` its dimensions. A pre-LayerNorm Vision
 # Transformer over a Conv2d patch stem, a CLS token, register tokens where
