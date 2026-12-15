@@ -1,0 +1,34 @@
+# MiniMax-M3.1-Flash (MiniMaxAI/MiniMax-M3.1-Flash), its language model:
+# M3's dimensions, its rope turning at 1e7.
+
+load("./lib/minimax_m3.poem", "minimax_m3")
+
+SIZE = struct(
+    layers = 60,
+    vocab = 200064,
+    hidden = 6144,
+    dense_layers = 3,
+    q_heads = 64,
+    kv_heads = 4,
+    head_dim = 128,
+    rotary_dim = 64,
+    theta = 10000000.0,
+    dense_inter = 12288,
+    experts = 128,
+    top_k = 4,
+    inter = 3072,
+    shared_inter = 3072,
+    routed_scaling = 2.0,
+    swiglu_limit = 7.0,
+    swiglu_alpha = 1.702,
+    index_heads = 4,
+    index_head_dim = 128,
+    index_block = 128,
+    index_top_k = 16,
+    # Every layer ranks its key blocks (the release's `sparse_attention_freq`
+    # all 1), its first three dense ones too.
+    index_from = 0,
+    norm_eps = 1e-6,
+)
+
+MODEL = minimax_m3(SIZE)

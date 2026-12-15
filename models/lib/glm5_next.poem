@@ -1,0 +1,754 @@
+# TRANSITION ONLY: the GLM-5.3-Flash family sits under `lib/` while `../glm5_next.poem` still serves its specs; once the last moves, that file goes and this one becomes `models/glm5_next.poem`.
+#
+# GLM-5.3-Flash as a program: `glm5_next(c)` is the model a size's entry
+# binds, `c` its dimensions. KDA linear attention with a DSA latent
+# attention layer every `c.full_attn_every`th, three dense layers and then
+# routed experts beside a shared one, the residual stream carried as
+# `c.streams` hyper-connected streams; its vision tower, the part `vision`,
+# and its MTP draft head, the part `mtp`.
+#
+# Its projections state no dtype: the deployment's precisions hold them,
+# each declared in a group: `proj` (the latent attentions' projections and
+# the dense and shared MLPs), `side` (the KDA mixers' projections, the
+# latents' up-projections and the indexers'), `experts` (the routed banks),
+# `draft` (the draft head's banks) and `table` (the table and the head).
+# Imported to the release's FP8, `side` and `table` hold bf16; to another
+# target, the table and head hold mlx's u4g64 (bf16 at bf16). The routers,
+# the pooled keys' gate, the convolutions, the hyper-connection mixes, the
+# draft head's own projections and the tower are fixed. Its latent rows
+# are kept at the deployment's kv dtype, as one fp8 row a token on an e4m3
+# kv, the index keys bf16 there.
+#
+# Read from Transformers' names (`model.language_model.`, the tower under
+# `model.visual.`, the draft head the layer after the last): the release's
+# FP8 (128-square blocks beside `*_scale_inv`) or mlx's codes. The older
+# package's overlay of an imported artifact (`aux.`) is no source a program
+# reads: an artifact is refused until it can be.
+
+load("./attn.poem", "attend_mla", "index_layernorm_rope", "index_rope", "mla_latents")
+load("./checkpoints.poem", "read_expr", "read_tensor", "read_weight")
+load("./codec.poem", "bank", "dequantized", "kept", "land")
+load("./elemwise.poem", "add_bias", "residual_add")
+load("./glm5.poem", "TOKENIZER")
+load("./hyper.poem", "hc_expand", "hc_fold", "hc_gates", "hc_project", "hc_rmsnorm_f32")
+load("./mlp.poem", "gating", "gelu_tanh", "glu")
+load("./nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head")
+load("./norm.poem", "rmsnorm_gated_by")
+load("./peft.poem", "residual_lora")
+load("./reads.poem", "flattened", "product", "squeezed")
+
+# The tower's pixels, normalized as CLIP's.
+MEAN = [0.48145466, 0.4578275, 0.40821073]
+STD = [0.26862954, 0.26130258, 0.27577711]
+
+def image(c):
+    """A still as the tower reads it: Qwen's smart resize to whole merged
+    patches, between 16 and 8000 tokens."""
+    per_token = c.vision_patch * c.vision_patch * c.vision_merge * c.vision_merge
+    return media.image(
+        patch = c.vision_patch,
+        block = c.vision_merge,
+        mrope = False,
+        resize = resize.smart(
+            factor = c.vision_patch * c.vision_merge,
+            min_pixels = 16 * per_token,
+            max_pixels = 8000 * per_token,
+        ),
+        mean = MEAN,
+        std = STD,
+    )
+
+# The dtype the layers compute at: every deployment's.
+ACT = dtype.bf16
+
+def hc_mix(c):
+    """Per-sublayer hyper-connection mix weights and Sinkhorn stream gate."""
+    width = 2 * c.streams + c.streams * c.streams
+    s = struct(
+        scale = weight([3], dtype.f32),
+        base = weight([width], dtype.f32),
+        dynamic = weight([width, c.streams * c.hidden], dtype.f32),
+    )
+
+    def forward(s, streams):
+        normed = hc_rmsnorm_f32(streams, c.norm_eps)
+        proj = hc_project(normed, s.dynamic, c.streams)
+        return hc_gates(proj, streams, s.scale, s.base, c.streams, c.gate_eps, c.alpha, c.sinkhorn)
+
+    return module(s, forward)
+
+def kda_mixer(c):
+    """KDA linear-attention mixer over a short causal conv and f32 delta-rule state."""
+    width = c.kda_heads * c.kda_head_dim
+    side = lambda i, o: linear(i, o, group = "side")
+    s = struct(
+        q = side(c.hidden, width),
+        k = side(c.hidden, width),
+        v = side(c.hidden, width),
+        conv = causal_conv(3 * width, c.kda_conv_kernel, ACT),
+        f_a = side(c.hidden, c.kda_f_rank),
+        f_b = side(c.kda_f_rank, width),
+        g_a = side(c.hidden, c.kda_f_rank),
+        g_b = side(c.kda_f_rank, width),
+        b = side(c.hidden, c.kda_heads),
+        dt_bias = weight([c.kda_heads, c.kda_head_dim], dtype.f32),
+        a_log = weight([c.kda_heads], dtype.f32),
+        o_norm = weight([c.kda_head_dim], dtype.f32),
+        o_proj = side(width, c.hidden),
+        conv_state = state([c.kda_conv_kernel, 3 * width], dtype.bf16),
+        delta_state = state([c.kda_heads, c.kda_head_dim, c.kda_head_dim], dtype.f32),
+    )
+
+    def forward(s, x, inputs):
+        conv_st = inputs.state(s.conv_state)
+        delta_st = inputs.state(s.delta_state)
+        qkv = ops.gather.concat_cols([s.q(x), s.k(x), s.v(x)])
+        f = s.f_b(s.f_a(x))
+        b = s.b(x)
+        core = ops.ssm.kda(
+            s.conv(qkv, conv_st),
+            f,
+            b,
+            s.dt_bias,
+            s.a_log,
+            delta_st,
+            c.kda_heads,
+            c.kda_head_dim,
+            c.norm_eps,
+            c.kda_gate_floor,
+        )
+        g = s.g_b(s.g_a(x))
+        o = rmsnorm_gated_by(core, g, s.o_norm, c.kda_heads, c.norm_eps)
+        return s.o_proj(o)
+
+    return module(s, forward)
+
+def dsa_indexer(c, keys):
+    """Pooling key indexer selecting top-k pooled key blocks for DSA attention."""
+    index_width = c.index_heads * c.index_head_dim
+    s = struct(
+        wq_b = linear(c.q_lora_rank, index_width, group = "side"),
+        wk = linear(c.hidden, c.index_head_dim, group = "side"),
+        weights_proj = linear(c.hidden, c.index_heads, group = "side"),
+        k_norm = layernorm(c.index_head_dim, eps = c.norm_eps),
+        kpool_ape = weight([c.index_kpool, c.index_head_dim], dtype.f32),
+        kpool_gate = linear(c.hidden, c.index_head_dim, ACT),
+        keys = keys,
+    )
+
+    def forward(s, x, q_a, inputs, positions):
+        kv_keys = inputs.kv(s.keys)
+        write_page = inputs.write_page(s.keys)
+        write_offset = inputs.write_offset(s.keys)
+        row_valid = inputs.row_valid()
+
+        state_kv = index_layernorm_rope(
+            s.wk(x),
+            positions,
+            s.k_norm.w,
+            c.norm_eps,
+            s.k_norm.bias,
+            c.qk_rope_head_dim,
+            c.theta,
+        )
+        state_score = s.kpool_gate(x)
+        ops.attn.pool_state_write(state_kv, state_score, kv_keys, write_page, write_offset, c.index_head_dim, c.index_kpool)
+
+        bpos, breq, _ = ops.attn.pool_boundary(positions, row_valid, c.index_kpool)
+        k = ops.attn.pool_gather(bpos, breq, kv_keys, s.kpool_ape, c.index_head_dim, c.index_kpool, ACT)
+        ops.attn.pool_kv_append(k, bpos, breq, kv_keys, write_page, write_offset)
+
+        q = index_rope(
+            s.wq_b(q_a),
+            positions,
+            c.index_heads,
+            c.index_head_dim,
+            c.qk_rope_head_dim,
+            c.theta,
+        )
+        weights = s.weights_proj(x)
+        # The budget is the release's in tokens: its blocks are read back as the
+        # tokens each stands for, with the row's own open block.
+        return ops.attn.index_topk(
+            q,
+            weights,
+            kv_keys,
+            c.index_heads,
+            c.index_head_dim,
+            c.index_top_k // c.index_kpool,
+            c.index_kpool,
+            "pooled_tokens",
+        )
+
+    return module(s, forward)
+
+def latent(c):
+    """An attention's latent rows: the latent and its rotated dims a token
+    (its latent alone, where it rotates none); on an e4m3 kv as vLLM's
+    standard fp8 rows (a byte a dim, one plane)."""
+    widths = [c.kv_lora_rank, c.qk_rope_head_dim] if c.qk_rope_head_dim else [c.kv_lora_rank]
+    return state([tokens, widths], by_kv = {dtype.e4m3: kv_rows.fp8})
+
+def index_keys(c):
+    """An indexer's keys: at the kv dtype, bf16 on an e4m3 kv."""
+    return state([tokens, c.index_head_dim], by_kv = {dtype.e4m3: dtype.bf16})
+
+def mla_mixer(c):
+    """DSA absorbed latent attention over the keys picked by `s.indexer`."""
+    qk_head_dim = c.qk_nope_head_dim + c.qk_rope_head_dim
+    v_width = c.mla_heads * c.v_head_dim
+    sm_scale = f32(1.0 / f32(sqrt(qk_head_dim)))
+    s = struct(
+        q_a_proj = linear(c.hidden, c.q_lora_rank, group = "proj"),
+        q_a_norm = rmsnorm(c.q_lora_rank, eps = c.norm_eps),
+        q_b_proj = linear(c.q_lora_rank, c.mla_heads * qk_head_dim, group = "proj"),
+        kv_a_proj = linear(c.hidden, c.kv_lora_rank + c.qk_rope_head_dim, group = "proj"),
+        kv_a_norm = rmsnorm(c.kv_lora_rank, eps = c.norm_eps),
+        kv_b_proj = linear(c.kv_lora_rank, c.mla_heads * (c.qk_nope_head_dim + c.v_head_dim), group = "side"),
+        o_proj = linear(v_width, c.hidden, group = "proj"),
+        kv = latent(c),
+        indexer = dsa_indexer(c, index_keys(c)),
+    )
+
+    def forward(s, x, inputs, positions, prefill_only = False):
+        pages = inputs.kv(s.kv)
+        write_page = inputs.write_page(s.kv)
+        write_offset = inputs.write_offset(s.kv)
+
+        q_a = s.q_a_norm(s.q_a_proj(x))
+        q_b = s.q_b_proj(q_a)
+        kv_a = s.kv_a_proj(x)
+
+        selection = s.indexer(x, q_a, inputs, positions)
+
+        kv_c, k_pe = mla_latents(kv_a, s.kv_a_norm.w, c.norm_eps, c.kv_lora_rank)
+        ops.attn.mla_kv_append(kv_c, k_pe, pages, write_page, write_offset)
+
+        q_nope, q_pe = ops.attn.mla_split_q_b(q_b, c.mla_heads, c.qk_nope_head_dim, c.qk_rope_head_dim)
+
+        # Plan ahead of `mla_absorb_q` so `mla_absorb_q -> mla_paged -> mla_absorb_out`
+        # stays contiguous for `fused.mla_prefill_expanded` on the first MLA layer too.
+        ops.attn.mla_plan(inputs, c.mla_heads, c.kv_lora_rank)
+        q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
+        scored = attend_mla(
+            q,
+            q_pe,
+            inputs,
+            s.kv,
+            c.mla_heads,
+            c.kv_lora_rank,
+            sm_scale,
+            selection = selection,
+            prefill_only = prefill_only,
+        )
+        o = ops.attn.mla_absorb_out(scored, s.kv_b_proj, c.mla_heads, c.kv_lora_rank, c.qk_nope_head_dim, c.v_head_dim)
+        return s.o_proj(o)
+
+    return module(s, forward)
+
+def clamped_swiglu(hidden, inter, limit):
+    """Clamped SwiGLU feed-forward block (`s.gate`, `s.up`, `s.down`) in `proj`."""
+    s = struct(
+        gate = linear(hidden, inter, group = "proj"),
+        up = linear(hidden, inter, group = "proj"),
+        down = linear(inter, hidden, group = "proj"),
+    )
+
+    def forward(s, x, _hint = None):
+        return s.down(glu(s.gate(x), gating.swiglu(), up = s.up(x), limit = limit))
+
+    return module(s, forward)
+
+def moe_mlp(c, experts, banks):
+    """Routed clamped-SwiGLU MoE (routed in f32), its banks the group
+    `banks`, beside a shared clamped-SwiGLU expert."""
+    return moe(
+        c.hidden,
+        c.moe_inter,
+        experts,
+        min(c.top_k, experts),
+        None,
+        router_dt = ACT,
+        router_f32 = True,
+        score = routing.sigmoid(renormalize = c.moe_renorm, scaling = c.moe_scaling),
+        bias = True,
+        limit = c.swiglu_limit,
+        shared = clamped_swiglu(c.hidden, c.shared_inter, c.swiglu_limit),
+        group = banks,
+    )
+
+def decoder_layer(l, c, experts):
+    """Hyper-connected decoder layer: KDA or DSA mixer (LoRA-adapted) + dense or routed MLP."""
+    is_mla = (l + 1) % c.full_attn_every == 0
+    s = struct(
+        attn_mix = hc_mix(c),
+        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mixer = mla_mixer(c) if is_mla else kda_mixer(c),
+        mlp_mix = hc_mix(c),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = (
+            clamped_swiglu(c.hidden, c.dense_inter, c.swiglu_limit)
+            if l < c.dense_layers
+            else moe_mlp(c, experts, "experts")
+        ),
+        lora = residual_lora(c.hidden),
+    )
+
+    def forward(s, streams, inputs, positions, following):
+        x, post_mix, comb_mix = s.attn_mix(streams)
+        x = s.mixer_norm(x)
+        o = s.mixer(x, inputs, positions) if is_mla else s.mixer(x, inputs)
+        o = s.lora(x, o)
+        streams = hc_fold(o, streams, post_mix, comb_mix)
+
+        x, post_mix, comb_mix = s.mlp_mix(streams)
+        x = s.mlp_norm(x)
+        # The next layer's predicted experts, where the backend streams them.
+        hint = None
+        if inputs.route_hints() and following != None and l + 1 >= c.dense_layers:
+            hx, _, _ = following.mlp_mix(streams)
+            hx = following.mlp_norm(hx)
+            hint = ops.linear.moe_route(
+                following.mlp.router(hx),
+                experts,
+                16,
+                routing.predict(),
+                bias = following.mlp.bias,
+            )[0]
+        f = s.mlp(x, hint)
+        return hc_fold(f, streams, post_mix, comb_mix)
+
+    return module(s, forward)
+
+def mtp_head(c, experts):
+    """Multi-token prediction draft head over trunk hidden rows and logits:
+    the part `mtp`."""
+    s = struct(
+        enorm = rmsnorm(c.hidden, eps = c.norm_eps),
+        hnorm = rmsnorm(c.hidden, eps = c.norm_eps),
+        e_proj = linear(c.hidden, c.hidden, dtype.bf16),
+        h_proj = linear(c.hidden, c.hidden, dtype.bf16),
+        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        attn = mla_mixer(c),
+        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        mlp = moe_mlp(c, experts, "draft"),
+        norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    )
+
+    def forward(s, embed_mod, head_mod, inputs, hidden, positions, logits):
+        drafted = inputs.on(fact.drafts)
+        hidden = hidden.on(fact.drafts)
+        positions = positions.on(fact.drafts)
+        token = ops.sampling.argmax([logits.on(fact.drafts)])
+
+        e = s.enorm(embed_mod(token))
+        h = s.hnorm(hidden)
+        fused = residual_add(s.e_proj(e), s.h_proj(h))
+        x = s.mixer_norm(fused)
+        o = s.attn(x, drafted, positions, prefill_only = True)
+        r = residual_add(o, fused)
+        x = s.mlp_norm(r)
+        r = residual_add(s.mlp(x, None), r)
+        proposal = ops.linear.lm_head(s.norm(r), head_mod)
+        output("mtp.logits", proposal)
+        output("mtp.drafts", ops.sampling.argmax([proposal]))
+        draft_depth(1)
+
+    return module(s, forward)
+
+def tower_block(c):
+    """Vision transformer block with QK RMSNorm, 2D mRoPE, and clamped SwiGLU."""
+    vh = c.vision_hidden
+    head_dim = vh // c.vision_heads
+    inter = c.vision_inter
+    bf = dtype.bf16
+    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
+    s = struct(
+        norm1 = rmsnorm(vh, bf, eps = c.norm_eps),
+        qkv = linear(vh, 3 * vh, bf, bias = bf),
+        q_norm = rmsnorm_head(head_dim, bf, eps = c.norm_eps),
+        k_norm = rmsnorm_head(head_dim, bf, eps = c.norm_eps),
+        proj = linear(vh, vh, bf, bias = bf),
+        norm2 = rmsnorm(vh, bf, eps = c.norm_eps),
+        # Keep `gate`, `up`, and `down` unbiased so leg-joining preserves the
+        # canonical `tower.blocks.<i>.gate_up` and `tower.blocks.<i>.down` paths.
+        gate = linear(vh, inter, bf),
+        gate_bias = weight([inter], bf),
+        up = linear(vh, inter, bf),
+        up_bias = weight([inter], bf),
+        down = linear(inter, vh, bf),
+        down_bias = weight([vh], bf),
+    )
+
+    def forward(s, y, segments, grid):
+        n = s.norm1(y)
+        q, k, v = ops.gather.split_qkv(s.qkv(n), vh, vh)
+        q = s.q_norm(q)
+        k = s.k_norm(k)
+        q, k = ops.elemwise.rope(q, grid, head_dim, c.vision_theta, rotary.mrope([0, head_dim // 4, head_dim // 4], "blocked", head_dim), k = k)
+        o = ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
+        y = residual_add(s.proj(o), y)
+        n = s.norm2(y)
+        gate = add_bias(s.gate_bias, s.gate(n))
+        up = add_bias(s.up_bias, s.up(n))
+        a = glu(gate, gating.swiglu(), up = up, limit = c.swiglu_limit)
+        return residual_add(add_bias(s.down_bias, s.down(a)), y)
+
+    return module(s, forward)
+
+def tower_merger(c):
+    """Vision-to-language projection, LayerNorm + GeLU, and clamped SwiGLU."""
+    out = c.hidden
+    bf = dtype.bf16
+    s = struct(
+        proj = linear(out, out, bf),
+        norm = layernorm(out, bf, eps = c.norm_eps),
+        gate = linear(out, c.vision_merger_inter, bf),
+        up = linear(out, c.vision_merger_inter, bf),
+        down = linear(c.vision_merger_inter, out, bf),
+    )
+
+    def forward(s, y):
+        g = gelu_tanh(s.norm(s.proj(y)))
+        a = glu(s.gate(g), gating.swiglu(), up = s.up(g), limit = c.swiglu_limit)
+        return s.down(a)
+
+    return module(s, forward)
+
+def vision_tower(c):
+    """The vision tower: patch embed, ViT blocks, spatial merge, and merger:
+    the part `vision`."""
+    vh = c.vision_hidden
+    patch = c.vision_patch
+    temporal = c.vision_temporal
+    merge = c.vision_merge
+    bf = dtype.bf16
+    s = struct(
+        patch_embed = linear(3 * temporal * patch * patch, vh, bf, bias = bf),
+        blocks = [tower_block(c) for _ in range(c.vision_depth)],
+        post_norm = rmsnorm(vh, bf, eps = c.norm_eps),
+        downsample = linear(merge * merge * vh, c.hidden, bf, bias = bf),
+        merger = tower_merger(c),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(3 * patch * patch), MEAN, STD, "chw", temporal)
+        segments = inputs.patch_segments()
+        grid = inputs.patch_positions()
+        y = s.patch_embed(x)
+        for b in s.blocks:
+            y = b(y, segments, grid)
+        y = s.post_norm(y)
+        folded = ops.gather.merge_rows(y, merge)
+        y = s.downsample(folded)
+        return s.merger(y)
+
+    return module(s, forward)
+
+# Reading a checkpoint: each weight from its tensor, as the release keeps it
+# (`hf`, its FP8 dequantized where the deployment holds another dtype) or
+# as mlx stores it.
+
+def reader(hf):
+    """How weights are read: from the release (`hf`) or mlx's codes."""
+    return struct(hf = hf)
+
+def one(b, r, w, name, part = None):
+    """A weight as stored, or as its codec reads another encoding."""
+    read_weight(b, w, name, quantized = "read", part = part)
+
+def leg(b, r, w, name, part = None):
+    """A projection the older package joins with its siblings: from the
+    release, as stored where `w` keeps its encoding, else dequantized to
+    bf16 and encoded to `w`'s dtype; from mlx, as stored."""
+    if not b.reads_weights:
+        b.reads_leaf(w, name)
+        if part != None:
+            b.reads_part(part, name)
+        return
+    if w == None:
+        return
+    if r.hf and kept(w):
+        read_weight(b, w, name)
+    elif r.hf and not (stored(name) == raw(dtype.bf16) and w.dtype == dtype.bf16):
+        land(b, w, dequantized(b, name))
+    else:
+        b.read(w, name)
+
+def bank_of(b, r, w, rows, part = None):
+    """A routed bank `w`, an expert a row of `rows` (each the names its rows
+    join from): as stored where it keeps the release's encoding, else each
+    expert dequantized and stacked; mlx's codes stacked."""
+    names = [n for row in rows for n in row]
+    if not b.reads_weights:
+        b.reads_leaf(w, names)
+        if part != None:
+            b.reads_part(part, names)
+        return
+    if w == None:
+        return
+    if not r.hf:
+        # The importer's own: each expert's codes, scales and biases.
+        b.read_stack(w, rows)
+    elif kept(w):
+        bank(b, w, rows)
+    else:
+        each = product(w.shape) // w.shape[0]
+
+        def expert(names):
+            legs = [dequantized(b, name) for name in names]
+            return (concat(0, legs) if len(legs) > 1 else legs[0]).transmute([1, each], raw(dtype.bf16))
+
+        land(b, w, concat(0, [expert(names) for names in rows]).transmute(w.shape, raw(dtype.bf16)))
+
+def read_mla(b, r, n, a, part = None):
+    for w, name in [
+        (a.q_a_proj, "self_attn.q_a_proj.weight"),
+        (a.q_b_proj, "self_attn.q_b_proj.weight"),
+        (a.kv_a_proj, "self_attn.kv_a_proj_with_mqa.weight"),
+        (a.kv_b_proj, "self_attn.kv_b_proj.weight"),
+        (a.o_proj, "self_attn.o_proj.weight"),
+    ]:
+        one(b, r, w, n(name), part)
+    ix = a.indexer
+    for w, name in [
+        (ix.wq_b, "self_attn.indexer.wq_b.weight"),
+        (ix.wk, "self_attn.indexer.wk.weight"),
+        (ix.weights_proj, "self_attn.indexer.weights_proj.weight"),
+    ]:
+        one(b, r, w, n(name), part)
+    for w, name in [
+        (a.q_a_norm.w, "self_attn.q_a_layernorm.weight"),
+        (a.kv_a_norm.w, "self_attn.kv_a_layernorm.weight"),
+        (ix.k_norm.w, "self_attn.indexer.k_norm.weight"),
+        (ix.k_norm.bias, "self_attn.indexer.k_norm.bias"),
+        (ix.kpool_ape, "self_attn.indexer.index_kpool_compress_ape"),
+        (ix.kpool_gate, "self_attn.indexer.index_kpool_compress_gate"),
+    ]:
+        read_tensor(b, w, n(name), part = part)
+
+def read_kda(b, r, n, k, c):
+    for w, p in [(k.q, "q"), (k.k, "k"), (k.v, "v")]:
+        leg(b, r, w, n("self_attn.{}_proj.weight".format(p)))
+    convs = [n("self_attn.{}_conv1d.weight".format(p)) for p in ["q", "k", "v"]]
+    read_expr(b, k.conv.w, convs, lambda: concat(0, [squeezed(name) for name in convs]))
+    for w, name in [(k.f_a, "f_a_proj"), (k.f_b, "f_b_proj"), (k.g_a, "g_a_proj"), (k.g_b, "g_b_proj"), (k.b, "b_proj"), (k.o_proj, "o_proj")]:
+        one(b, r, w, n("self_attn.{}.weight".format(name)))
+    dt = n("self_attn.dt_bias")
+    read_expr(b, k.dt_bias, dt, lambda: src(dt).transmute([c.kda_heads, c.kda_head_dim], encoding(dtype.f32)))
+    read_tensor(b, k.a_log, n("self_attn.A_log"))
+    read_tensor(b, k.o_norm, n("self_attn.o_norm.weight"))
+
+def read_moe(b, r, n, f, part = None):
+    count = f.gate.shape[0] if f.gate != None else 0
+    read_tensor(b, f.router, n("mlp.gate.weight"), part = part)
+    read_tensor(b, f.bias, n("mlp.gate.e_score_correction_bias"), part = part)
+    for w, which in [(f.gate, "gate"), (f.up, "up"), (f.down, "down")]:
+        bank_of(b, r, w, [[n("mlp.experts.{}.{}_proj.weight".format(e, which))] for e in range(count)], part)
+    leg(b, r, f.shared.gate, n("mlp.shared_experts.gate_proj.weight"), part)
+    leg(b, r, f.shared.up, n("mlp.shared_experts.up_proj.weight"), part)
+    one(b, r, f.shared.down, n("mlp.shared_experts.down_proj.weight"), part)
+
+def read_tower(b, r, t, c):
+    v = lambda leaf: "model.visual." + leaf
+    part = "vision"
+    t_ = lambda w, name: read_tensor(b, w, v(name), part = part)
+    patch_width = 3 * c.vision_temporal * c.vision_patch * c.vision_patch
+    pe = v("patch_embed.proj.weight")
+    read_expr(b, t.patch_embed.w if t != None else None, pe, lambda: flattened(pe, [c.vision_hidden, patch_width], broadcast = True), part = part)
+    t_(t.patch_embed.bias if t != None else None, "patch_embed.proj.bias")
+    if t == None:
+        # Probed with the part cut: its first tensors name it.
+        return
+    for l, blk in enumerate(t.blocks):
+        n = lambda leaf: "blocks.{}.{}".format(l, leaf)
+        for w, name in [
+            (blk.norm1.w, "norm1.weight"),
+            (blk.qkv.w, "attn.qkv.weight"),
+            (blk.qkv.bias, "attn.qkv.bias"),
+            (blk.q_norm.w, "attn.q_norm.weight"),
+            (blk.k_norm.w, "attn.k_norm.weight"),
+            (blk.proj.w, "attn.proj.weight"),
+            (blk.proj.bias, "attn.proj.bias"),
+            (blk.norm2.w, "norm2.weight"),
+            (blk.gate, "mlp.gate_proj.weight"),
+            (blk.gate_bias, "mlp.gate_proj.bias"),
+            (blk.up, "mlp.up_proj.weight"),
+            (blk.up_bias, "mlp.up_proj.bias"),
+            (blk.down, "mlp.down_proj.weight"),
+            (blk.down_bias, "mlp.down_proj.bias"),
+        ]:
+            t_(w, n(name))
+    t_(t.post_norm.w, "post_layernorm.weight")
+    ds = v("downsample.weight")
+
+    def downsample():
+        vh, k = c.vision_hidden, c.vision_merge
+        out = t.downsample.w.shape[0]
+        flat = flattened(ds, [out, vh * k * k], broadcast = True)
+        return flat.gather(1, [ch * k * k + kk for kk in range(k * k) for ch in range(vh)])
+
+    read_expr(b, t.downsample.w, ds, downsample, part = part)
+    t_(t.downsample.bias, "downsample.bias")
+    mg = t.merger
+    for w, name in [
+        (mg.proj, "merger.proj.weight"),
+        (mg.norm.w, "merger.post_projection_norm.weight"),
+        (mg.norm.bias, "merger.post_projection_norm.bias"),
+        (mg.gate, "merger.gate_proj.weight"),
+        (mg.up, "merger.up_proj.weight"),
+        (mg.down, "merger.down_proj.weight"),
+    ]:
+        t_(w, name)
+
+def read_mtp(b, r, s, c):
+    """The draft head, the layer after the last, as the part `mtp`: its
+    fused `eh_proj` cut in two."""
+    m = s.mtp
+    n = lambda leaf: "model.language_model.layers.{}.{}".format(c.layers, leaf)
+    part = "mtp"
+    t = lambda w, name: read_tensor(b, w, n(name), part = part)
+    t(m.enorm.w if m != None else None, "enorm.weight")
+    t(m.hnorm.w if m != None else None, "hnorm.weight")
+    eh = n("eh_proj.weight")
+    read_expr(b, m.e_proj if m != None else None, eh, lambda: src(eh).slice(1, 0, c.hidden), part = part)
+    read_expr(b, m.h_proj if m != None else None, eh, lambda: src(eh).slice(1, c.hidden, c.hidden), part = part)
+    if m == None:
+        return
+    t(m.mixer_norm.w, "input_layernorm.weight")
+    t(m.mlp_norm.w, "post_attention_layernorm.weight")
+    read_mla(b, r, n, m.attn, part)
+    read_moe(b, r, n, m.mlp, part)
+    t(m.norm.w, "shared_head.norm.weight")
+
+def read(b, s, c, r):
+    one(b, r, s.embed, "model.language_model.embed_tokens.weight")
+    read_tensor(b, s.final_norm.w, "model.language_model.norm.weight")
+    one(b, r, s.head, "lm_head.weight")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "model.language_model.layers.{}.{}".format(l, leaf)
+        for x, name in [
+            (w.attn_mix.scale, "hc_attn_scale"),
+            (w.attn_mix.base, "hc_attn_base"),
+            (w.attn_mix.dynamic, "hc_attn_fn"),
+            (w.mlp_mix.scale, "hc_ffn_scale"),
+            (w.mlp_mix.base, "hc_ffn_base"),
+            (w.mlp_mix.dynamic, "hc_ffn_fn"),
+            (w.mixer_norm.w, "input_layernorm.weight"),
+            (w.mlp_norm.w, "post_attention_layernorm.weight"),
+        ]:
+            read_tensor(b, x, n(name))
+        if hasattr(w.mixer, "q_a_proj"):
+            read_mla(b, r, n, w.mixer)
+        else:
+            read_kda(b, r, n, w.mixer, c)
+        if hasattr(w.mlp, "router"):
+            read_moe(b, r, n, w.mlp)
+        else:
+            leg(b, r, w.mlp.gate, n("mlp.gate_proj.weight"))
+            leg(b, r, w.mlp.up, n("mlp.up_proj.weight"))
+            one(b, r, w.mlp.down, n("mlp.down_proj.weight"))
+    if hasattr(s, "tower"):
+        read_tower(b, r, s.tower, c)
+    if hasattr(s, "mtp"):
+        read_mtp(b, r, s, c)
+
+def released():
+    """Whether the checkpoint is the release's: its projections FP8 beside
+    their block factors, not mlx's codes beside `.scales`."""
+    return has("model.language_model.layers.0.mlp.gate_proj.weight_scale_inv")
+
+def glm5_next(c):
+    """The GLM-5.3-Flash model of dimensions `c`: `c.layers` deep and
+    `c.experts` routed experts wide (a miniature reads its checkpoint's
+    first layers and experts); its tower where `c.vision` states one, its
+    draft head where `c.drafters` names `mtp`."""
+    sees = getattr(c, "vision", False)
+    drafts = "mtp" in getattr(c, "drafters", [])
+    fields = dict(
+        # mlx stores its table and head at four bits; the release, unquantized.
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "table"),
+        layers = [decoder_layer(l, c, c.experts) for l in range(c.layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
+        tokenizer = TOKENIZER,
+    )
+    parts = {}
+    media = {}
+    if sees:
+        fields["tower"] = vision_tower(c)
+        parts["vision"] = "tower"
+        media["vision"] = image(c)
+    if drafts:
+        fields["mtp"] = mtp_head(c, c.experts)
+        parts["mtp"] = "mtp"
+    s = struct(**fields)
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        tower = getattr(s, "tower", None)
+        towered = tower(inputs) if tower != None else None
+        narrow = s.embed(inputs.tokens())
+        if towered != None:
+            imaged = narrow.on(fact.media)
+            narrow = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+        streams = hc_expand(narrow, c.streams)
+
+        for l, layer in enumerate(s.layers):
+            streams = layer(
+                streams,
+                inputs,
+                positions,
+                s.layers[l + 1] if l + 1 < len(s.layers) else None,
+            )
+
+        # The mean of the `c.streams` streams, each `c.hidden` wide: the unweighted
+        # collapse the head reads (a sum would read the final norm's epsilon a
+        # `streams` squared smaller).
+        y, rest = ops.gather.split_cols(streams, c.hidden)
+        for _ in range(1, c.streams - 1):
+            stream, rest = ops.gather.split_cols(rest, c.hidden)
+            y = residual_add(stream, y)
+        y = residual_add(rest, y) * f32(1.0 / c.streams)
+
+        y = ops.gather.rows(y, inputs.readout_rows())
+        x = s.final_norm(y)
+        logits = ops.linear.lm_head(x, s.head)
+
+        mtp = getattr(s, "mtp", None)
+        if mtp != None:
+            mtp(s.embed, s.head, inputs, y, positions, logits)
+        output("logits", logits)
+
+    def checkpoints(b, s):
+        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+        return [
+            checkpoint(
+                "hf",
+                recognizes = lambda ckpt: released(),
+                extra = lambda b, s: read(b, s, c, reader(True)),
+            ),
+            checkpoint(
+                "mlx",
+                recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and not released(),
+                extra = lambda b, s: read(b, s, c, reader(False)),
+            ),
+        ]
+
+    # Imported to `target`, as the older package lays the family out: under
+    # the release's FP8 the KDA, latent up- and indexer projections, the
+    # table and the head bf16; else the table and head mlx's u4g64 (bf16 at
+    # bf16).
+    def precisions(target):
+        if target in [dtype.e4m3tile128, dtype.e4m3tile128a8]:
+            return {"side": dtype.bf16, "table": dtype.bf16}
+        return {"table": dtype.bf16 if target == dtype.bf16 else dtype.u4g64}
+
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        parts = parts,
+        media = media,
+        precisions = precisions,
+    )
