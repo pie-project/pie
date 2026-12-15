@@ -68,6 +68,12 @@ TOKENIZER = tokenizer.byte_bpe(
     },
 )
 
+# The deepseek driver's knobs. V4's plain turns are checked against the
+# release's encoder; the release states no default for thinking, so thinking
+# unless a request says otherwise is our choice. V4.1's prompt is not
+# checked, and is known to differ (an effort line and a system marker).
+CHAT = {"think_cue": "switch", "think_default": True, "tools": "none"}
+
 # The kv rows by the deployment's kv dtype: the window's latent rows, each
 # pool's entries, and the index keys.
 WINDOW = {dtype.e4m3: kv_rows.fp8_mla576, dtype.nvfp4: kv_rows.mx8}
@@ -1219,6 +1225,9 @@ def deepseek4(c):
         checkpoints = base_checkpoints if base else (v41_checkpoints if single_pass else flash_checkpoints),
         parts = parts,
         precisions = precisions,
+        # The small base is no chat model.
+        driver = None if base else "deepseek",
+        driver_args = None if base else CHAT,
     )
 
 # How a DeepSeek-V4 checkpoint is read. V4.1-Flash: its per-expert release
