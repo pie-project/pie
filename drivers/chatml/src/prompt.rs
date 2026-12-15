@@ -4,7 +4,7 @@
 //! handle spells.
 
 use inferlet::media;
-use inferlet_wire::{ChatRequest, Message, Role, Thinking};
+use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
 
 use crate::template::{THINK_CLOSE, THINK_OPEN, Template};
 
@@ -20,6 +20,12 @@ pub struct Prompt {
 /// the demux starts inside it.
 pub fn thinks(req: &ChatRequest) -> bool {
     req.thinking != Thinking::Disabled
+}
+
+/// The reasoning effort the system turn states: none for a request the
+/// model answers without thinking.
+fn effort(req: &ChatRequest) -> Option<Effort> {
+    thinks(req).then_some(req.effort)
 }
 
 pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
@@ -46,7 +52,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
             .first()
             .filter(|_| lead > 0)
             .map(|m| m.content.clone());
-        tokens.extend(t.open(system.as_deref(), &req.tools));
+        tokens.extend(t.open(system.as_deref(), &req.tools, effort(req)));
         if !tokens.is_empty() {
             ends.push(tokens.len() as u32);
         }

@@ -58,6 +58,7 @@ impl Demux {
             starts_inside: false,
             call_open: TOOL_CALL_BEGIN.into(),
             call_close: TOOL_CALL_END.into(),
+            quoted: false,
             parse: if calls { parse_call } else { |_| None },
             hold: vec![HOLD.into()],
         };
