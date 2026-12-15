@@ -1825,6 +1825,17 @@ async fn restore(
     crate::scheduler::nudge(engine);
 }
 
+/// Whether the engine's device pool is the shard's VM pool: a tracker
+/// registered for the engine, or one attached to its kv store's pool (the
+/// budget the stores hand out under). Its moves are the shard's own
+/// (`Unpin(Preserve)` out, `Pin` back), never the tiers'.
+fn vm_backed(engine: usize, stores: &crate::store::registry::Stores) -> bool {
+    crate::store::vm::tracker(engine).is_some()
+        || crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-backed", |kv| {
+            kv.page_pool().vm_tracker().is_some()
+        })
+}
+
 #[cfg(test)]
 mod abandon_tests {
     use super::*;
@@ -1933,15 +1944,4 @@ mod abandon_tests {
             "still out of service"
         );
     }
-}
-
-/// Whether the engine's device pool is the shard's VM pool: a tracker
-/// registered for the engine, or one attached to its kv store's pool (the
-/// budget the stores hand out under). Its moves are the shard's own
-/// (`Unpin(Preserve)` out, `Pin` back), never the tiers'.
-fn vm_backed(engine: usize, stores: &crate::store::registry::Stores) -> bool {
-    crate::store::vm::tracker(engine).is_some()
-        || crate::store::registry::with_kv_lock(&stores.kv, "planner-vm-backed", |kv| {
-            kv.page_pool().vm_tracker().is_some()
-        })
 }
