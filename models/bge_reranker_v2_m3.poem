@@ -1,0 +1,20 @@
+# BGE reranker v2 M3 (`BAAI/bge-reranker-v2-m3`): BGE-M3's encoder under a
+# one-label sequence-classification head reading the `<s>` row.
+
+load("./lib/xlm_roberta.poem", "xlm_roberta")
+
+RERANKER = struct(
+    layers = 24,
+    vocab = 250002,
+    hidden = 1024,
+    heads = 16,
+    head_dim = 64,
+    inter = 4096,
+    max_pos = 8194,
+    pos_offset = 2,
+    eps = 1e-5,
+    pooling = "cls",
+    labels = 1,
+)
+
+MODEL = xlm_roberta(RERANKER)

@@ -1289,7 +1289,7 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
             .map(|leg| crate::star::values::weight(*leg).map(resolved))
             .collect::<anyhow::Result<Vec<_>>>()?;
         crate::Weight::joined_along(name, &legs, Some(axis))
-            .map(crate::star::values::WeightValue)
+            .map(crate::star::values::WeightValue::new)
             .map_err(|why| anyhow::anyhow!("{why}"))
     }
 

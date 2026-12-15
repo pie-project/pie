@@ -1,0 +1,21 @@
+# ModernBERT at a test fixture's miniature width: four layers, a 4096-id
+# table.
+
+load("./lib/modernbert.poem", "modernbert")
+
+MINI = struct(
+    layers = 4,
+    vocab = 4096,
+    hidden = 256,
+    heads = 4,
+    head_dim = 64,
+    inter = 512,
+    global_every = 3,
+    local_window = 128,
+    global_theta = 160000.0,
+    local_theta = 10000.0,
+    eps = 1e-5,
+    pooling = "mean",
+)
+
+MODEL = modernbert(MINI)

@@ -1,0 +1,22 @@
+# UMT5 XXL (`google/umt5-xxl`): 24 layers each side at 4096 wide, each layer
+# its own relative bias, over its 256k-piece vocabulary.
+
+load("./lib/t5.poem", "t5", "UMT5_TOKENIZER")
+
+UMT5_XXL = struct(
+    layers = 24,
+    dec_layers = 24,
+    vocab = 256384,
+    d_model = 4096,
+    d_kv = 64,
+    heads = 64,
+    d_ff = 10240,
+    rel_buckets = 32,
+    rel_max_dist = 128,
+    max_len = 512,
+    per_layer_bias = True,
+    eps = 1e-6,
+    tokenizer = UMT5_TOKENIZER,
+)
+
+MODEL = t5(UMT5_XXL)

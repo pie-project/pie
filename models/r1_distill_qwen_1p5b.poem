@@ -1,0 +1,21 @@
+# DeepSeek-R1-Distill-Qwen-1.5B (`deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B`):
+# Qwen 2.5 1.5B's graph, its head its own, turning at theta 1e4, over
+# DeepSeek's tokenizer.
+
+load("./lib/qwen25.poem", "qwen25", "R1_DISTILL_TOKENIZER")
+
+R1_DISTILL_QWEN_1P5B = struct(
+    layers = 28,
+    vocab = 151936,
+    hidden = 1536,
+    q_heads = 12,
+    kv_heads = 2,
+    head_dim = 128,
+    inter = 8960,
+    tied = False,
+    theta = 10000.0,
+    norm_eps = 1e-6,
+    tokenizer = R1_DISTILL_TOKENIZER,
+)
+
+MODEL = qwen25(R1_DISTILL_QWEN_1P5B)

@@ -14,7 +14,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::loader::{gguf, huggingface, tiktoken};
+use crate::loader::{char_map, gguf, huggingface, tiktoken, vocab_list, vocab_merges};
 use crate::{BpeMode, DummyPrefix, Pipeline, Splitter, Tokenizer};
 
 /// What a model states about one of its tokenizers.
@@ -40,11 +40,11 @@ pub struct TokenizerSpec {
 pub enum Kind {
     /// Byte-level BPE.
     ByteBpe {
-        /// The pre-tokenizer's split regex. Required for sources that do not
+        /// The pre-tokenizer's split. Required for sources that do not
         /// state one (rank files, GGUF); for a `tokenizer.json`, `None` takes
-        /// the file's and `Some` must equal its single splitter.
+        /// the file's and `Some` must equal its splitters, step by step.
         #[serde(default)]
-        split: Option<String>,
+        split: Option<Split>,
         /// Match whole vocabulary entries before merging (tiktoken-style).
         #[serde(default)]
         prefer_whole_token: bool,
@@ -63,7 +63,7 @@ pub enum Kind {
     /// BPE over characters (not bytes), split on whitespace.
     CharBpe {
         #[serde(default)]
-        split: Option<String>,
+        split: Option<Split>,
         #[serde(default)]
         unk_id: Option<u32>,
     },
@@ -72,6 +72,10 @@ pub enum Kind {
         replacement: String,
         prepend_always: bool,
         unk_id: u32,
+        /// A character no piece spells is spelled as the `<0xNN>` pieces of
+        /// its bytes, not as `unk`.
+        #[serde(default)]
+        byte_fallback: bool,
     },
     WordPiece {
         #[serde(default = "continuing_prefix")]
@@ -85,9 +89,64 @@ pub enum Kind {
     SentencePieceBpe {
         #[serde(default = "metaspace")]
         replacement: String,
-        prepend: Prepend,
+        /// Where a marker goes in front of the text: `None` takes the
+        /// file's, `Some` must equal it.
+        #[serde(default)]
+        prepend: Option<Prepend>,
         unk_id: u32,
     },
+}
+
+/// How a pre-tokenizer splits text: one regex, or several applied in turn
+/// (each to the pieces the one before it left), as a `tokenizer.json` whose
+/// pre-tokenizer is a sequence of splits states them. One regex is written
+/// as a plain string.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Split {
+    One(String),
+    Steps(Vec<String>),
+}
+
+impl Split {
+    /// Its regexes, in the order they are applied.
+    #[must_use]
+    pub fn steps(&self) -> Vec<&str> {
+        match self {
+            Self::One(one) => vec![one.as_str()],
+            Self::Steps(steps) => steps.iter().map(String::as_str).collect(),
+        }
+    }
+
+    /// Its regex, where it is one.
+    #[must_use]
+    pub fn one(&self) -> Option<&str> {
+        match self.steps()[..] {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+}
+
+impl From<&str> for Split {
+    fn from(one: &str) -> Self {
+        Self::One(one.to_string())
+    }
+}
+
+impl From<String> for Split {
+    fn from(one: String) -> Self {
+        Self::One(one)
+    }
+}
+
+impl From<Vec<String>> for Split {
+    fn from(steps: Vec<String>) -> Self {
+        match <[String; 1]>::try_from(steps) {
+            Ok([one]) => Self::One(one),
+            Err(steps) => Self::Steps(steps),
+        }
+    }
 }
 
 /// Where a SentencePiece BPE puts the marker before the text.
@@ -122,12 +181,34 @@ pub enum Source<'a> {
     },
     /// The tokenizer tables of a GGUF file.
     Gguf(gguf::Tables<'a>),
+    /// A vocabulary list (`vocab.txt`): one token a line, its id the line's
+    /// number. It states no pipeline; the spec's kind supplies one.
+    VocabList(&'a [u8]),
+    /// A BPE vocabulary and its merges as two files, GPT-2's slow-tokenizer
+    /// pair: `vocab` a JSON map of byte-level token to id, `merges` one
+    /// `left right` merge a line, and the `tokenizer_config.json` beside
+    /// them when there is one: its `added_tokens_decoder` names the added
+    /// tokens. It states no pipeline; the spec's kind supplies one.
+    VocabMerges {
+        vocab: &'a [u8],
+        merges: &'a [u8],
+        config: Option<&'a [u8]>,
+    },
+    /// A character map: the JSON object of single characters to ids held
+    /// under `key` of the JSON `file` (a model config's `"vocab"`). It
+    /// states no pipeline and no id count; the spec's kind supplies the one
+    /// and its `vocab` the other.
+    CharMap { file: &'a [u8], key: &'a str },
 }
 
 /// The candidate that names a GGUF checkpoint's own tokenizer tables: the
 /// `tokenizer.ggml.*` metadata keys of the checkpoint file, not a file beside
 /// it.
 pub const GGUF_METADATA: &str = "gguf:tokenizer.ggml";
+
+/// The prefix of a candidate that names a GGUF metadata key holding a
+/// Hugging Face `tokenizer.json` as a string: `gguf-json:<key>`.
+pub const GGUF_JSON: &str = "gguf-json:";
 
 /// One of the places `b.read_tokenizer(s.tok, [candidates])` names, tried in
 /// order: the first that exists is read.
@@ -139,6 +220,21 @@ pub enum Candidate<'a> {
     /// The checkpoint's GGUF metadata ([`GGUF_METADATA`]). It exists when
     /// the checkpoint is a GGUF that carries `tokenizer.ggml.tokens`.
     GgufMetadata,
+    /// A `tokenizer.json` held as a string under a key of the checkpoint's
+    /// GGUF metadata, spelled `gguf-json:<key>` ([`GGUF_JSON`]). It exists
+    /// when the checkpoint is a GGUF whose metadata holds the key; it is
+    /// read as a `tokenizer.json` file is.
+    GgufJson(&'a str),
+    /// Two files read together, spelled `<vocab>+<merges>`
+    /// (`vocab.json+merges.txt`): a BPE vocabulary and its merges
+    /// ([`Source::VocabMerges`]), each relative to the checkpoint's
+    /// directory. It exists when both do.
+    VocabMerges { vocab: &'a str, merges: &'a str },
+    /// A character map under a key of a JSON file, spelled `<file>#<key>`
+    /// (`config.json#vocab`): the file relative to the checkpoint's
+    /// directory, the key one of its top-level keys ([`Source::CharMap`]).
+    /// It exists when the file does.
+    CharMap { file: &'a str, key: &'a str },
 }
 
 impl<'a> Candidate<'a> {
@@ -148,21 +244,59 @@ impl<'a> Candidate<'a> {
         if text == GGUF_METADATA {
             return Ok(Self::GgufMetadata);
         }
+        if let Some(key) = text.strip_prefix(GGUF_JSON) {
+            ensure!(
+                !key.is_empty(),
+                "the tokenizer candidate {text:?} names no GGUF metadata key"
+            );
+            return Ok(Self::GgufJson(key));
+        }
         ensure!(
             !text.starts_with("gguf:"),
             "the tokenizer candidate {text:?} names GGUF metadata other than \
              {GGUF_METADATA:?}, the only GGUF tables a tokenizer is read from"
         );
-        ensure!(!text.is_empty(), "a tokenizer candidate names no file");
-        let path = Path::new(text);
+        if let Some((file, key)) = text.split_once('#') {
+            ensure!(
+                !key.is_empty() && !key.contains('#'),
+                "the tokenizer candidate {text:?} names no single key; `<file>#<key>` names \
+                 a character map under a key of a JSON file"
+            );
+            return Ok(Self::CharMap {
+                file: Self::relative(file, text)?,
+                key,
+            });
+        }
+        if let Some((vocab, merges)) = text.split_once('+') {
+            ensure!(
+                !merges.contains('+'),
+                "the tokenizer candidate {text:?} names more than two files; \
+                 `<vocab>+<merges>` names a vocabulary and its merges"
+            );
+            return Ok(Self::VocabMerges {
+                vocab: Self::relative(vocab, text)?,
+                merges: Self::relative(merges, text)?,
+            });
+        }
+        Ok(Self::File(Self::relative(text, text)?))
+    }
+
+    /// `path`, one file `text` names, checked to lie inside the checkpoint's
+    /// directory.
+    fn relative(path: &'a str, text: &str) -> Result<&'a str> {
         ensure!(
-            path.is_relative()
-                && !path
+            !path.is_empty(),
+            "the tokenizer candidate {text:?} names no file"
+        );
+        let p = Path::new(path);
+        ensure!(
+            p.is_relative()
+                && !p
                     .components()
                     .any(|c| matches!(c, std::path::Component::ParentDir)),
             "the tokenizer candidate {text:?} is not a path inside the checkpoint's directory"
         );
-        Ok(Self::File(text))
+        Ok(path)
     }
 }
 
@@ -193,22 +327,29 @@ impl Kind {
                 self.name()
             );
         };
-        let split = split.as_deref().with_context(|| {
+        let split = split.as_ref().with_context(|| {
             format!("a {source} does not state its split regex, so the spec must")
         })?;
         ensure!(
             end_of_word.is_none(),
             "a {source} has no end-of-word suffix; the spec states one"
         );
+        let splitters = split
+            .steps()
+            .into_iter()
+            .map(|step| {
+                Ok(Splitter {
+                    regex: fancy_regex::Regex::new(step)
+                        .with_context(|| format!("compiling the spec's split regex {step:?}"))?,
+                    keep_gaps: true,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(Pipeline::ByteLevelRegex {
             nfc: *nfc,
             collapse_whitespace: *collapse_whitespace,
             lowercase: *lowercase,
-            splitters: vec![Splitter {
-                regex: fancy_regex::Regex::new(split)
-                    .with_context(|| format!("compiling the spec's split regex {split:?}"))?,
-                keep_gaps: true,
-            }],
+            splitters,
             bpe_mode: if *prefer_whole_token {
                 BpeMode::PreferWholeToken
             } else {
@@ -218,14 +359,65 @@ impl Kind {
         })
     }
 
+    /// The pipeline a vocabulary list, which states none, is read with:
+    /// characters looked up one by one (a list states no merges), after the
+    /// split the spec states, if any.
+    pub(crate) fn char_level_pipeline(&self, source: &str) -> Result<Pipeline> {
+        let Self::CharBpe { split, unk_id } = self else {
+            bail!(
+                "a {source} is read character by character, and the spec states a `{}` tokenizer",
+                self.name()
+            );
+        };
+        let splitters = match split {
+            None => Vec::new(),
+            Some(split) => kept_matches(split)?,
+        };
+        Ok(Pipeline::CharBpe {
+            join_with_space: !splitters.is_empty(),
+            splitters,
+            unk_token_id: *unk_id,
+        })
+    }
+
+    /// The pipeline a vocabulary and merges pair, which states none, is read
+    /// with: the spec's byte-level BPE, its split regex required. GPT-2's
+    /// and CLIP's own readers keep each match of the split and drop the
+    /// text between (`re.findall`), so the gaps are dropped here too.
+    pub(crate) fn pair_pipeline(&self, source: &str) -> Result<Pipeline> {
+        let Self::ByteBpe {
+            split,
+            prefer_whole_token,
+            nfc,
+            collapse_whitespace,
+            lowercase,
+            end_of_word,
+        } = self
+        else {
+            bail!(
+                "a {source} holds a byte-level BPE vocabulary, and the spec states a `{}` tokenizer",
+                self.name()
+            );
+        };
+        let split = split.as_ref().with_context(|| {
+            format!("a {source} does not state its split regex, so the spec must")
+        })?;
+        Ok(Pipeline::ByteLevelRegex {
+            nfc: *nfc,
+            collapse_whitespace: *collapse_whitespace,
+            lowercase: *lowercase,
+            splitters: kept_matches(split)?,
+            bpe_mode: if *prefer_whole_token {
+                BpeMode::PreferWholeToken
+            } else {
+                BpeMode::Merge
+            },
+            end_of_word_suffix: end_of_word.clone(),
+        })
+    }
+
     /// Whether a pipeline a source stated is the one this kind describes.
     fn check(&self, pipeline: &Pipeline) -> Result<()> {
-        fn single_split(splitters: &[Splitter]) -> Option<&str> {
-            match splitters {
-                [only] => Some(only.regex.as_str()),
-                _ => None,
-            }
-        }
         fn same<T: PartialEq + std::fmt::Debug>(field: &str, spec: &T, file: &T) -> Result<()> {
             ensure!(
                 spec == file,
@@ -233,16 +425,23 @@ impl Kind {
             );
             Ok(())
         }
-        fn same_split(spec: &Option<String>, splitters: &[Splitter]) -> Result<()> {
-            if let Some(want) = spec {
-                match single_split(splitters) {
-                    Some(found) => same("split", &want.as_str(), &found)?,
-                    None => bail!(
-                        "the spec states one split regex and the tokenizer file \
-                         splits in {} steps",
-                        splitters.len()
-                    ),
-                }
+        fn same_split(spec: Option<&Split>, splitters: &[Splitter]) -> Result<()> {
+            let Some(want) = spec else {
+                return Ok(());
+            };
+            let want = want.steps();
+            let found: Vec<&str> = splitters.iter().map(|s| s.regex.as_str()).collect();
+            ensure!(
+                want.len() == found.len(),
+                "the spec splits in {} steps and the tokenizer file in {}",
+                want.len(),
+                found.len()
+            );
+            for (step, (want, found)) in want.iter().zip(&found).enumerate() {
+                ensure!(
+                    want == found,
+                    "the spec's split step {step} is {want:?} and the tokenizer file's {found:?}"
+                );
             }
             Ok(())
         }
@@ -266,7 +465,7 @@ impl Kind {
                     end_of_word_suffix,
                 },
             ) => {
-                same_split(split, splitters)?;
+                same_split(split.as_ref(), splitters)?;
                 same(
                     "prefer_whole_token",
                     prefer_whole_token,
@@ -285,7 +484,7 @@ impl Kind {
                     ..
                 },
             ) => {
-                same_split(split, splitters)?;
+                same_split(split.as_ref(), splitters)?;
                 same("unk_id", unk_id, unk_token_id)
             }
             (
@@ -293,6 +492,7 @@ impl Kind {
                     replacement,
                     prepend_always,
                     unk_id,
+                    byte_fallback,
                 },
                 Pipeline::Unigram {
                     scores,
@@ -303,7 +503,8 @@ impl Kind {
             ) => {
                 same("replacement", replacement, file_replacement)?;
                 same("prepend_always", prepend_always, file_prepend)?;
-                same("unk_id", unk_id, &scores.unk_id())
+                same("unk_id", unk_id, &scores.unk_id())?;
+                same("byte_fallback", byte_fallback, &scores.byte_fallback())
             }
             (
                 Self::WordPiece {
@@ -338,12 +539,14 @@ impl Kind {
             ) => {
                 same("the replaced text", &" ", &normalizer_from.as_str())?;
                 same("replacement", replacement, normalizer_to)?;
-                let file_prepend = match dummy_prefix {
-                    DummyPrefix::None => Prepend::None,
-                    DummyPrefix::EverySegment => Prepend::Always,
-                    DummyPrefix::FirstSegment => Prepend::First,
-                };
-                same("prepend", prepend, &file_prepend)?;
+                if let Some(prepend) = prepend {
+                    let file_prepend = match dummy_prefix {
+                        DummyPrefix::None => Prepend::None,
+                        DummyPrefix::EverySegment => Prepend::Always,
+                        DummyPrefix::FirstSegment => Prepend::First,
+                    };
+                    same("prepend", prepend, &file_prepend)?;
+                }
                 same("unk_id", &Some(*unk_id), unk_token_id)
             }
             (kind, pipeline) => bail!(
@@ -411,6 +614,19 @@ impl Tokenizer {
                 tiktoken::from_spec(spec, ranks, config)?
             }
             Source::Gguf(tables) => gguf::from_spec(spec, &tables)?,
+            Source::VocabList(bytes) => {
+                let text = std::str::from_utf8(bytes).context("a vocabulary list is text")?;
+                vocab_list::from_spec(spec, text)?
+            }
+            Source::VocabMerges {
+                vocab,
+                merges,
+                config,
+            } => {
+                let merges = std::str::from_utf8(merges).context("a merges list is text")?;
+                vocab_merges::from_spec(spec, vocab, merges, config)?
+            }
+            Source::CharMap { file, key } => char_map::from_spec(spec, file, key)?,
         };
         spec.verify(&tokenizer)?;
         Ok(tokenizer)
@@ -438,11 +654,62 @@ impl Tokenizer {
                     config: config.as_deref(),
                 },
             )
+        } else if vocab_list::is_vocab_list_path(path) {
+            Self::from_spec(spec, Source::VocabList(&bytes))
         } else {
             Self::from_spec(spec, Source::HfJson(&bytes))
         };
         tokenizer.with_context(|| format!("reading {}", path.display()))
     }
+
+    /// [`Tokenizer::from_spec`] over the character map under `key` of the
+    /// JSON file at `path` ([`Source::CharMap`]).
+    pub fn from_spec_char_map(spec: &TokenizerSpec, path: &Path, key: &str) -> Result<Self> {
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::from_spec(spec, Source::CharMap { file: &bytes, key })
+            .with_context(|| format!("reading {}#{key}", path.display()))
+    }
+
+    /// [`Tokenizer::from_spec`] over a vocabulary and merges pair
+    /// ([`Source::VocabMerges`]) read from `vocab` and `merges`, with the
+    /// `tokenizer_config.json` beside `vocab`, if any.
+    pub fn from_spec_pair(spec: &TokenizerSpec, vocab: &Path, merges: &Path) -> Result<Self> {
+        let read = |path: &Path| {
+            std::fs::read(path).with_context(|| format!("reading {}", path.display()))
+        };
+        let (vocab_bytes, merges_bytes) = (read(vocab)?, read(merges)?);
+        let config_path = vocab.with_file_name("tokenizer_config.json");
+        let config = if config_path.is_file() {
+            Some(read(&config_path)?)
+        } else {
+            None
+        };
+        Self::from_spec(
+            spec,
+            Source::VocabMerges {
+                vocab: &vocab_bytes,
+                merges: &merges_bytes,
+                config: config.as_deref(),
+            },
+        )
+        .with_context(|| format!("reading {} and {}", vocab.display(), merges.display()))
+    }
+}
+
+/// A splitter a step of `split`, each keeping its matches and dropping the
+/// text between (`re.findall`).
+fn kept_matches(split: &Split) -> Result<Vec<Splitter>> {
+    split
+        .steps()
+        .into_iter()
+        .map(|step| {
+            Ok(Splitter {
+                regex: fancy_regex::Regex::new(step)
+                    .with_context(|| format!("compiling the spec's split regex {step:?}"))?,
+                keep_gaps: false,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -479,7 +746,8 @@ mod tests {
             Kind::Unigram {
                 replacement: "\u{2581}".into(),
                 prepend_always: true,
-                unk_id: 2
+                unk_id: 2,
+                byte_fallback: false,
             }
         );
         assert!(spec.specials.is_empty());

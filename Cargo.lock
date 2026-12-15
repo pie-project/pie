@@ -6515,9 +6515,11 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "spm_precompiled",
  "tempfile",
  "tokenizers",
  "unicode-normalization",
+ "unicode-segmentation",
 ]
 
 [[package]]

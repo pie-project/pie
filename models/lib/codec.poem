@@ -360,6 +360,13 @@ def recip(reads, name, expr, shape):
     reads.push(tensor(inverse, expr.unary("recip"), F32, shape = shape, internal = True))
     return out(inverse)
 
+def lifted_to(name, dims):
+    """The f32 tensor `name` at `dims`: as stored where it is stored so (a
+    transmute to its own type denotes nothing), else transmuted to them."""
+    if shape(name) == dims:
+        return src(name)
+    return src(name).transmute(dims, F32)
+
 def nvfp4_packed_bank(reads, w, experts):
     """A routed bank of compressed-tensors NVFP4 experts ("nvfp4-pack-quantized",
     MiniMax-M3.1-Flash's), `experts` each expert's leg stems: `.weight_packed`
@@ -384,7 +391,7 @@ def nvfp4_packed_bank(reads, w, experts):
             codes.append(src(stem + ".weight_packed").transmute([1, per_leg, cols], grouped(w)))
             scales.append(src(stem + ".weight_scale").transmute([1, per_leg, cols // 16], E4M3))
             tensors.append(recip(reads, stem + ".weight_global_scale", src(stem + ".weight_global_scale").transmute([1, 1], F32).gather(1, [0] * per_leg), [1, per_leg]))
-        inputs.append(recip(reads, stems[0] + ".input_global_scale", src(stems[0] + ".input_global_scale").transmute([1], F32), [1]))
+        inputs.append(recip(reads, stems[0] + ".input_global_scale", lifted_to(stems[0] + ".input_global_scale", [1]), [1]))
     counted = scales_shape(w)
     whole = lambda expr, shape, encoding: expr if legs == 1 else expr.transmute(shape, encoding)
     reads.extend([
