@@ -2,8 +2,9 @@
 //! classified event stream — with stop tokens, stop sequences and the
 //! token budget applied.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
+use std::rc::Rc;
 
 use inferlet::chat;
 use inferlet::grammar::{Grammar, Matcher};
@@ -68,6 +69,38 @@ fn pair_prompt(tokens: &[u32], scored: &[Logprob]) -> Vec<(u32, Option<Logprob>)
         .zip(std::iter::once(None).chain(scored.iter().cloned().map(Some)))
         .map(|(&token, lp)| (token, lp))
         .collect()
+}
+
+/// A guide that holds only once the thinking block closes: free while the
+/// demux reads reasoning (`reasoning`, which it sets as it reads each
+/// token), then `then` from the token after the block's close on.
+struct Held {
+    reasoning: Rc<Cell<bool>>,
+    then: Box<dyn Guide>,
+}
+
+impl Guide for Held {
+    fn mask(&mut self) -> Vec<u32> {
+        if self.reasoning.get() {
+            Vec::new()
+        } else {
+            self.then.mask()
+        }
+    }
+
+    // The guide is advanced ahead of the demux: the token that closes the
+    // block is accepted while it still reads as reasoning, and passes.
+    fn accept(&mut self, token: u32) -> Result<(), String> {
+        if self.reasoning.get() {
+            Ok(())
+        } else {
+            self.then.accept(token)
+        }
+    }
+
+    fn is_terminated(&self) -> bool {
+        !self.reasoning.get() && self.then.is_terminated()
+    }
 }
 
 /// The constraint a request puts on the output, as a live guide.
@@ -189,6 +222,18 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
     if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
         demux.verbatim();
     }
+    // A forced call under a cue that opened a thinking block: the model
+    // reasons first, and the call is held to its grammar once the block
+    // closes (as vLLM holds a guided answer past the reasoning).
+    let reasoning = Rc::new(Cell::new(demux.in_reasoning()));
+    if req.forces_tool_call() && reasoning.get() {
+        guide = guide.map(|then| {
+            Box::new(Held {
+                reasoning: reasoning.clone(),
+                then,
+            }) as Box<dyn Guide>
+        });
+    }
     let mut out = Output::new(req);
     let mut error: Option<String> = None;
     let ids = req.return_token_ids;
@@ -254,7 +299,9 @@ pub async fn run(req: &Request, sink: impl FnMut(Event)) -> Result<Outcome, Stri
             out.stop_token = Some(token);
             return ControlFlow::Break(());
         }
-        let flow = match demux.feed(token) {
+        let fed = demux.feed(token);
+        reasoning.set(demux.in_reasoning());
+        let flow = match fed {
             Ok(events) => out.deliver(events, &mut *sink.borrow_mut()),
             Err(e) => {
                 error = Some(e);
