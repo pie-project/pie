@@ -178,7 +178,7 @@ impl KnobChannels {
             repetition: f(penalized, s.repetition_penalty),
             frequency: f(penalized, s.frequency_penalty),
             presence: f(penalized, s.presence_penalty),
-            logprobs: s.logprobs,
+            logprobs: s.logprobs.map(landed_top),
             logprobs_mode: s.logprobs_mode,
         }
     }
@@ -227,9 +227,16 @@ fn logprob_of(values: &[f32], ids: &[i32]) -> Logprob {
     }
 }
 
+/// How many alternatives a step lands for a request of `top`: what the
+/// standard samplers land, where that holds them, so that the request is a
+/// program whose code a load has built. [`take_logprob`] reads those asked.
+fn landed_top(top: u32) -> u32 {
+    top.max(sampler::STANDARD_TOP_LOGPROBS)
+}
+
 /// The channels a pass lands its logprobs in, where asked.
 fn logprob_channels(logprobs: Option<u32>, capacity: u32) -> Option<(Channel, Option<Channel>)> {
-    logprobs.map(|top| {
+    logprobs.map(landed_top).map(|top| {
         (
             Channel::new([1 + top], dtype::f32).capacity(capacity),
             (top > 0).then(|| Channel::new([top], dtype::i32).capacity(capacity)),
@@ -237,16 +244,21 @@ fn logprob_channels(logprobs: Option<u32>, capacity: u32) -> Option<(Channel, Op
     })
 }
 
-/// A step's logprobs off the host side of its channels.
-async fn take_logprob(channels: Option<&(Channel, Option<Channel>)>) -> Result<Option<Logprob>> {
+/// A step's logprobs off the host side of its channels, the `asked`
+/// likeliest alternatives of those it landed.
+async fn take_logprob(
+    channels: Option<&(Channel, Option<Channel>)>,
+    asked: Option<u32>,
+) -> Result<Option<Logprob>> {
     let Some((values, ids)) = channels else {
         return Ok(None);
     };
     let values = values.take_host::<Vec<f32>>().await?;
-    let ids = match ids {
+    let mut ids = match ids {
         Some(ids) => ids.take_host::<Vec<i32>>().await?,
         None => Vec::new(),
     };
+    ids.truncate(asked.unwrap_or(0) as usize);
     Ok(Some(logprob_of(&values, &ids)))
 }
 
@@ -728,7 +740,7 @@ pub async fn take(run: &mut Run) -> Result<Option<(u32, Option<Logprob>)>> {
     match std::mem::replace(&mut run.first, First::Taken) {
         First::Unread { g0, lp } => {
             let token = g0.take_host::<i32>().await.context("prefill drain")?;
-            let logprob = take_logprob(lp.as_ref()).await?;
+            let logprob = take_logprob(lp.as_ref(), run.sampling.logprobs).await?;
             run.first = First::Read(token);
             return Ok(Some((token as u32, logprob)));
         }
@@ -753,7 +765,7 @@ pub async fn take(run: &mut Run) -> Result<Option<(u32, Option<Logprob>)>> {
     };
     let t = decode.out.take_host::<Vec<i32>>().await?;
     let token = *t.first().unwrap_or(&0) as u32;
-    let logprob = take_logprob(decode.lp.as_ref()).await?;
+    let logprob = take_logprob(decode.lp.as_ref(), run.sampling.logprobs).await?;
     run.consumed += 1;
     Ok(Some((token, logprob)))
 }
@@ -805,6 +817,18 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_few_alternatives_are_read_off_the_standard_samplers_landing() {
+        let standard = sampler::STANDARD_TOP_LOGPROBS;
+        assert_eq!([0, 1, standard].map(landed_top), [standard; 3]);
+        assert_eq!(landed_top(standard + 1), standard + 1);
+        // One asked of five landed: the likeliest, the sampled token's own
+        // logprob as it was.
+        let one = logprob_of(&[-3.0, -0.1, -0.2, -0.3, -0.4, -0.5], &[7]);
+        assert_eq!((one.logprob, one.top), (-3.0, vec![(7, -0.1)]));
+        assert!(logprob_of(&[-3.0, -0.1], &[]).top.is_empty());
     }
 
     #[test]
