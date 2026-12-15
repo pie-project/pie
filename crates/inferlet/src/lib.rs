@@ -49,6 +49,7 @@ pub use eta_dsl::sampler;
 pub mod demux;
 pub mod holdback;
 pub mod mask;
+pub mod pieces;
 pub mod speculative;
 pub mod step;
 pub mod tokenizer;
