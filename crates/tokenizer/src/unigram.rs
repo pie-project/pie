@@ -102,10 +102,15 @@ impl UnigramScores {
         Self::new(&pieces, unk_id, byte_fallback)
     }
 
-    pub(crate) fn encode(&self, text: &str, ids: &mut Vec<u32>) {
+    /// The walk's ids, over every piece but the `barred` ids' (sorted).
+    pub(crate) fn encode(&self, text: &str, barred: &[u32], ids: &mut Vec<u32>) {
         if text.is_empty() {
             return;
         }
+        let piece = |text: &str| {
+            let found = self.pieces.get(text);
+            found.filter(|(id, _)| barred.binary_search(id).is_err())
+        };
         let size = text.len();
         // The best path ending at each byte: its score, where its last piece
         // starts (`usize::MAX` while none reaches it) and that piece's id.
@@ -120,7 +125,7 @@ impl UnigramScores {
                 if !rest.is_char_boundary(end) {
                     continue;
                 }
-                let Some(&(id, score)) = self.pieces.get(&rest[..end]) else {
+                let Some(&(id, score)) = piece(&rest[..end]) else {
                     continue;
                 };
                 let node = &mut best[at + end];
@@ -154,7 +159,7 @@ impl UnigramScores {
         }
         for &(start, end, _) in spans.iter().rev() {
             let span = &text[start..end];
-            if let Some(&(id, _)) = self.pieces.get(span) {
+            if let Some(&(id, _)) = piece(span) {
                 ids.push(id);
                 continue;
             }
@@ -192,7 +197,7 @@ mod tests {
         let pieces = vec![("<unk>".to_string(), -100.0), ("a".to_string(), -1.0)];
         let table = UnigramScores::new(&pieces, 0, false).expect("a vocabulary");
         let mut ids = Vec::new();
-        table.encode("a\u{4e16}\u{4e17}a\u{4e18}", &mut ids);
+        table.encode("a\u{4e16}\u{4e17}a\u{4e18}", &[], &mut ids);
         assert_eq!(ids, vec![1, 0, 1, 0]);
     }
 
@@ -203,13 +208,13 @@ mod tests {
         assert!(table.byte_fallback());
         assert_eq!(table.byte_of(2 + 0xE4), Some(0xE4));
         let mut ids = Vec::new();
-        table.encode("a\u{4e16}", &mut ids);
+        table.encode("a\u{4e16}", &[], &mut ids);
         assert_eq!(ids, vec![1, 2 + 0xE4, 2 + 0xB8, 2 + 0x96]);
         // Without every byte's piece, the span is one unk.
         pieces.truncate(2 + 0xE4);
         let table = UnigramScores::new(&pieces, 0, true).expect("a vocabulary");
         let mut ids = Vec::new();
-        table.encode("\u{4e16}a", &mut ids);
+        table.encode("\u{4e16}a", &[], &mut ids);
         assert_eq!(ids, vec![0, 1]);
     }
 
@@ -223,7 +228,7 @@ mod tests {
         ];
         let table = UnigramScores::new(&pieces, 0, false).expect("a vocabulary");
         let mut ids = Vec::new();
-        table.encode("ab", &mut ids);
+        table.encode("ab", &[], &mut ids);
         assert_eq!(ids, vec![1, 2]);
     }
 
@@ -236,7 +241,7 @@ mod tests {
         ];
         let table = UnigramScores::new(&pieces, 0, false).expect("a vocabulary");
         let mut ids = Vec::new();
-        table.encode("ab", &mut ids);
+        table.encode("ab", &[], &mut ids);
         assert_eq!(ids, vec![1, 2], "-1 + -1 beats -9");
     }
 
@@ -249,7 +254,7 @@ mod tests {
         ];
         let table = UnigramScores::new(&pieces, 0, false).expect("a vocabulary");
         let mut ids = Vec::new();
-        table.encode("ab", &mut ids);
+        table.encode("ab", &[], &mut ids);
         assert_eq!(ids, vec![3]);
     }
 
@@ -261,7 +266,7 @@ mod tests {
         ];
         let table = UnigramScores::new(&pieces, 0, false).expect("a vocabulary");
         let mut ids = Vec::new();
-        table.encode("azb", &mut ids);
+        table.encode("azb", &[], &mut ids);
         assert_eq!(ids, vec![1, 0, 2], "`z` is one unk between two pieces");
     }
 
@@ -269,7 +274,7 @@ mod tests {
         let pieces = vec![("<unk>".to_string(), -100.0), ("a".to_string(), -1.0)];
         let table = UnigramScores::new(&pieces, 0, false).expect("a vocabulary");
         let mut ids = Vec::new();
-        table.encode("a\u{4e16}a", &mut ids);
+        table.encode("a\u{4e16}a", &[], &mut ids);
         assert_eq!(ids, vec![1, 0, 1]);
     }
 
