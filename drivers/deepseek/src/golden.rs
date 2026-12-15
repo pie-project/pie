@@ -85,7 +85,7 @@ fn the_demux_reads_a_turn_as_the_hosts_did() {
         let tools = scenario["tools"].as_bool().unwrap();
         let mut demux = Demux::new(
             || Text::new(bytes),
-            think.clone(),
+            Some(think.clone()),
             "SHORTID00000".into(),
             0,
             tools,

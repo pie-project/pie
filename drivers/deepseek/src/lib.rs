@@ -364,7 +364,7 @@ async fn generate(
     let callable = !req.callable_tools().is_empty();
     let mut demux = Demux::new(
         Text::model,
-        (t.think_open.clone(), t.specials.think_close),
+        t.think.clone(),
         host.short_id.clone(),
         req.choice,
         callable,

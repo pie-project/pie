@@ -50,8 +50,9 @@ pub struct Specials {
     pub assistant: u32,
     pub end_of_sentence: u32,
     pub end_of_turn: u32,
-    pub think_open: u32,
-    pub think_close: u32,
+    /// `<think>` and `</think>`, `None` where the tokenizer has neither
+    /// (DeepSeek-V3's): the model then reasons in no block.
+    pub think: Option<(u32, u32)>,
     /// The result markers, `None` where the tokenizer lacks the tool
     /// tokens (R1's distills): the model then calls no tools, as the host's
     /// template had it.
@@ -93,6 +94,8 @@ impl Specials {
                 output_begin: ids[7],
                 output_end: ids[8],
             });
+        // One of the two alone marks no block: refused by the other's name.
+        let has_think = id(THINK_OPEN).is_some() || id(THINK_CLOSE).is_some();
         let id = |literal: &str| {
             id(literal).ok_or_else(|| {
                 format!(
@@ -101,14 +104,18 @@ impl Specials {
                 )
             })
         };
+        let think = if has_think {
+            Some((id(THINK_OPEN)?, id(THINK_CLOSE)?))
+        } else {
+            None
+        };
         Ok(Self {
             bos: id("<｜begin▁of▁sentence｜>")?,
             user: id("<｜User｜>")?,
             assistant: id("<｜Assistant｜>")?,
             end_of_sentence: id("<｜end▁of▁sentence｜>")?,
             end_of_turn: id("<|EOT|>")?,
-            think_open: id(THINK_OPEN)?,
-            think_close: id(THINK_CLOSE)?,
+            think,
             tools,
         })
     }
@@ -127,18 +134,22 @@ impl Specials {
 pub struct Template {
     encode: fn(&str) -> Vec<u32>,
     pub specials: Specials,
-    /// The tokens that open a thinking block: `<think>` and a newline.
-    pub think_open: Vec<u32>,
+    /// The tokens that open a thinking block (`<think>` and a newline) and
+    /// the one that closes it, where the tokenizer has them.
+    pub think: Option<(Vec<u32>, u32)>,
 }
 
 impl Template {
     pub fn new(encode: fn(&str) -> Vec<u32>, specials: Specials) -> Self {
-        let mut think_open = vec![specials.think_open];
-        think_open.extend(encode("\n"));
+        let think = specials.think.map(|(open, close)| {
+            let mut opens = vec![open];
+            opens.extend(encode("\n"));
+            (opens, close)
+        });
         Self {
             encode,
             specials,
-            think_open,
+            think,
         }
     }
 
@@ -184,7 +195,12 @@ impl Template {
     /// An assistant turn, its reasoning dropped.
     pub fn assistant(&self, msg: &str) -> Vec<u32> {
         let mut tokens = vec![self.specials.assistant];
-        tokens.extend(self.encode(without_thinking(msg)));
+        // V3's template, whose model reasons in no block, keeps the text.
+        let msg = match self.think {
+            Some(_) => without_thinking(msg),
+            None => msg,
+        };
+        tokens.extend(self.encode(msg));
         tokens.push(self.specials.end_of_sentence);
         tokens
     }
@@ -400,6 +416,40 @@ mod tests {
         assert!(with.calls_tools());
         assert_ne!(with.open(Some("x"), &tools), with.open(Some("x"), &[]));
         assert_eq!(with.answers(&["x".into()]).len(), 5);
+    }
+
+    /// The tokens of DeepSeek-V3's tokenizer this driver asks for, which has
+    /// no think tokens, less the tool ones.
+    const V3: [&str; 5] = [
+        "<｜begin▁of▁sentence｜>",
+        "<｜User｜>",
+        "<｜Assistant｜>",
+        "<｜end▁of▁sentence｜>",
+        "<|EOT|>",
+    ];
+
+    fn find(literals: &[&str]) -> Result<Specials, String> {
+        Specials::find(|l| literals.iter().position(|x| *x == l).map(|i| i as u32))
+    }
+
+    #[test]
+    fn a_tokenizer_without_the_think_tokens_is_served() {
+        assert_eq!(find(&V3).unwrap().think, None);
+        let t = Template::new(bytes, find(&V3).unwrap());
+        assert_eq!(t.think, None);
+        // Its template strips no past turn.
+        let past = t.assistant("a</think>b");
+        assert!(
+            past.windows(10).any(|w| w == bytes("a</think>b")),
+            "{past:?}"
+        );
+        let both = [&V3[..], &[THINK_OPEN, THINK_CLOSE]].concat();
+        assert_eq!(find(&both).unwrap().think, Some((5, 6)));
+        // One of the two alone is a tokenizer this driver does not know.
+        for (one, other) in [(THINK_OPEN, THINK_CLOSE), (THINK_CLOSE, THINK_OPEN)] {
+            let why = find(&[&V3[..], &[one]].concat()).unwrap_err();
+            assert!(why.contains(other), "{why}");
+        }
     }
 
     #[test]
