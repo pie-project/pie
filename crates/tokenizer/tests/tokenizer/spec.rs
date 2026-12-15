@@ -160,6 +160,7 @@ fn a_unigram_reads_as_the_spec_states_it() {
         replacement: "\u{2581}".into(),
         prepend_always: true,
         unk_id,
+        byte_fallback: false,
     };
     read(&spec(kind(3), 12, &[("</s>", 1)]), &unigram_json()).unwrap();
     let err = refusal(read(&spec(kind(2), 12, &[]), &unigram_json()));

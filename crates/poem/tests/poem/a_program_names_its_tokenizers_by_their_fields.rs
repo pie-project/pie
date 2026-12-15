@@ -119,6 +119,7 @@ MODEL = model(s, forward, checkpoints = checkpoints)
             replacement: "\u{2581}".to_string(),
             prepend_always: true,
             unk_id: 2,
+            byte_fallback: false,
         }
     );
     assert_eq!(t5.specials.len(), 3);

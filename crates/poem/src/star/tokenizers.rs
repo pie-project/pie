@@ -197,6 +197,7 @@ fn kinds(builder: &mut MethodsBuilder) {
         #[starlark(require = named, default = UnpackDictEntries::default())]
         roles: UnpackDictEntries<String, String>,
         #[starlark(require = named, default = METASPACE.to_owned())] replacement: String,
+        #[starlark(require = named, default = false)] byte_fallback: bool,
     ) -> anyhow::Result<SpecValue> {
         Ok(spec(
             vocab,
@@ -206,6 +207,7 @@ fn kinds(builder: &mut MethodsBuilder) {
                 replacement,
                 prepend_always,
                 unk_id,
+                byte_fallback,
             },
         ))
     }

@@ -2,6 +2,7 @@ mod bpe;
 pub mod canonical;
 pub mod contract;
 pub mod loader;
+mod normalize;
 pub mod spec;
 mod unigram;
 mod wordpiece;
@@ -53,26 +54,6 @@ pub(crate) struct Splitter {
     pub(crate) keep_gaps: bool,
 }
 
-fn collapse_space_runs(text: &str) -> Cow<'_, str> {
-    if !text.contains("  ") {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut in_run = false;
-    for ch in text.chars() {
-        if ch == ' ' {
-            if !in_run {
-                out.push(' ');
-            }
-            in_run = true;
-        } else {
-            in_run = false;
-            out.push(ch);
-        }
-    }
-    Cow::Owned(out)
-}
-
 fn collapse_whitespace_to_space(text: &str) -> Cow<'_, str> {
     let mut needs_change = false;
     let mut prev_ws = false;
@@ -106,6 +87,19 @@ fn collapse_whitespace_to_space(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// How a Unigram's pre-tokenizer cuts normalized text into the pieces each
+/// walked alone: Hugging Face's `Metaspace` (spaces become the replacement,
+/// the text prefixed with one), split before each replacement or not, or a
+/// `WhitespaceSplit` before it (each word its own piece, prefixed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnigramSplit {
+    Whole,
+    Metaspace,
+    Whitespace,
+    /// A `Whitespace` pre-tokenizer first: words and runs of punctuation.
+    Words,
+}
+
 #[derive(Debug)]
 pub(crate) enum Pipeline {
     ByteLevelRegex {
@@ -133,6 +127,10 @@ pub(crate) enum Pipeline {
         replacement: String,
         prepend_always: bool,
         eos_id: Option<u32>,
+        /// The normalizer's steps, run before the pre-tokenizer.
+        normalizers: Vec<normalize::Step>,
+        /// How the normalized text is cut into the pieces each walked alone.
+        split: UnigramSplit,
     },
     WordPiece {
         prefix: String,
@@ -169,6 +167,7 @@ impl Pipeline {
             Self::Unigram { replacement, .. } => {
                 replace_bytes(raw.as_ref(), replacement.as_bytes(), b" ").into()
             }
+            // A byte-fallback piece is mapped to its byte by the caller.
             Self::ByteFallbackReplace {
                 normalizer_from,
                 normalizer_to,
@@ -472,21 +471,54 @@ impl Tokenizer {
             Pipeline::Unigram {
                 replacement,
                 prepend_always,
+                normalizers,
+                split,
                 ..
             } => {
-                let collapsed = collapse_space_runs(text);
-                let mut piece = String::with_capacity(replacement.len() + collapsed.len());
-                if *prepend_always {
-                    piece.push_str(replacement);
-                }
-                for ch in collapsed.chars() {
-                    if ch == ' ' {
-                        piece.push_str(replacement);
-                    } else {
-                        piece.push(ch);
+                let normalized = normalize::normalize(normalizers, text);
+                let prefixed = |piece: &str| {
+                    let mut out = piece.replace(' ', replacement);
+                    if *prepend_always && !out.starts_with(replacement.as_str()) {
+                        out.insert_str(0, replacement);
+                    }
+                    out
+                };
+                match split {
+                    UnigramSplit::Whitespace => {
+                        for word in normalized.split_whitespace() {
+                            self.encode_piece(&prefixed(word), ids);
+                        }
+                    }
+                    UnigramSplit::Words => {
+                        static WORDS: OnceLock<fancy_regex::Regex> = OnceLock::new();
+                        let words = WORDS.get_or_init(|| {
+                            fancy_regex::Regex::new(r"\w+|[^\w\s]+").expect("a fixed regex")
+                        });
+                        for word in words.find_iter(&normalized).flatten() {
+                            self.encode_piece(&prefixed(word.as_str()), ids);
+                        }
+                    }
+                    UnigramSplit::Whole => {
+                        if !normalized.is_empty() {
+                            self.encode_piece(&prefixed(&normalized), ids);
+                        }
+                    }
+                    UnigramSplit::Metaspace => {
+                        if normalized.is_empty() {
+                            return;
+                        }
+                        let spaced = prefixed(&normalized);
+                        // Each replacement starts a piece (`MergedWithNext`).
+                        let mut start = 0;
+                        for (at, _) in spaced.match_indices(replacement.as_str()) {
+                            if at > start {
+                                self.encode_piece(&spaced[start..at], ids);
+                                start = at;
+                            }
+                        }
+                        self.encode_piece(&spaced[start..], ids);
                     }
                 }
-                self.encode_piece(&piece, ids);
             }
             Pipeline::RawChar => self.encode_piece(text, ids),
         }
@@ -577,7 +609,16 @@ impl Tokenizer {
                 )
             }
             Pipeline::Unigram { replacement, .. } => {
-                let text = self.decode_raw(ids, skip_special);
+                let mut bytes = Vec::with_capacity(ids.len() * 4);
+                for &id in ids {
+                    if skip_special && self.special_token_ids.binary_search(&id).is_ok() {
+                        continue;
+                    }
+                    if let Some(raw) = self.piece_bytes(id) {
+                        bytes.extend_from_slice(raw);
+                    }
+                }
+                let text = bytes_to_string(bytes);
                 let text = text.replace(replacement.as_str(), " ");
                 text.strip_prefix(' ').map_or(text.clone(), str::to_string)
             }
@@ -621,6 +662,27 @@ impl Tokenizer {
             }
         }
         bytes_to_string(bytes)
+    }
+
+    /// The bytes `id` spells: a Unigram's byte-fallback piece its byte,
+    /// any other token its text.
+    fn piece_bytes(&self, id: u32) -> Option<&[u8]> {
+        static BYTES: [u8; 256] = {
+            let mut bytes = [0u8; 256];
+            let mut b = 0;
+            while b < 256 {
+                bytes[b] = b as u8;
+                b += 1;
+            }
+            bytes
+        };
+        if let Pipeline::Unigram { scores, .. } = &self.pipeline
+            && let Some(byte) = scores.byte_of(id)
+        {
+            let at = byte as usize;
+            return Some(&BYTES[at..=at]);
+        }
+        self.bpe.id_to_bytes(id)
     }
 
     fn decode_raw(&self, ids: &[u32], skip_special: bool) -> String {
@@ -737,9 +799,15 @@ impl Tokenizer {
                 let bytes = if self.special_token_ids.binary_search(&id).is_ok() {
                     None
                 } else {
-                    self.bpe
-                        .id_to_shared_bytes(id)
-                        .map(|raw| self.pipeline.grammar_token_bytes(raw))
+                    match &self.pipeline {
+                        Pipeline::Unigram { scores, .. } if scores.byte_of(id).is_some() => {
+                            scores.byte_of(id).map(|byte| Arc::from([byte]))
+                        }
+                        _ => self
+                            .bpe
+                            .id_to_shared_bytes(id)
+                            .map(|raw| self.pipeline.grammar_token_bytes(raw)),
+                    }
                 };
                 token_bytes.push(bytes);
             }
@@ -833,7 +901,7 @@ impl TokenizerDecoder {
                     {
                         continue;
                     }
-                    if let Some(raw) = self.tokenizer.bpe.id_to_bytes(id) {
+                    if let Some(raw) = self.tokenizer.piece_bytes(id) {
                         self.pending_utf8.extend_from_slice(raw);
                         drain_utf8(&mut self.pending_utf8, &mut output, false);
                     }

@@ -72,6 +72,10 @@ pub enum Kind {
         replacement: String,
         prepend_always: bool,
         unk_id: u32,
+        /// A character no piece spells is spelled as the `<0xNN>` pieces of
+        /// its bytes, not as `unk`.
+        #[serde(default)]
+        byte_fallback: bool,
     },
     WordPiece {
         #[serde(default = "continuing_prefix")]
@@ -485,6 +489,7 @@ impl Kind {
                     replacement,
                     prepend_always,
                     unk_id,
+                    byte_fallback,
                 },
                 Pipeline::Unigram {
                     scores,
@@ -495,7 +500,8 @@ impl Kind {
             ) => {
                 same("replacement", replacement, file_replacement)?;
                 same("prepend_always", prepend_always, file_prepend)?;
-                same("unk_id", unk_id, &scores.unk_id())
+                same("unk_id", unk_id, &scores.unk_id())?;
+                same("byte_fallback", byte_fallback, &scores.byte_fallback())
             }
             (
                 Self::WordPiece {
@@ -735,7 +741,8 @@ mod tests {
             Kind::Unigram {
                 replacement: "\u{2581}".into(),
                 prepend_always: true,
-                unk_id: 2
+                unk_id: 2,
+                byte_fallback: false,
             }
         );
         assert!(spec.specials.is_empty());
