@@ -1,0 +1,17 @@
+# ESM-2 at a test fixture's miniature width: two layers at 256 wide.
+
+load("./lib/esm2.poem", "esm2")
+
+MINI = struct(
+    layers = 2,
+    vocab = 33,
+    hidden = 256,
+    heads = 4,
+    head_dim = 64,
+    inter = 512,
+    theta = 10000.0,
+    eps = 1e-5,
+    token_dropout = True,
+)
+
+MODEL = esm2(MINI)

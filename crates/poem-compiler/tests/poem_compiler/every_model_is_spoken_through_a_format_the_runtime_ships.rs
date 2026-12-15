@@ -7,7 +7,10 @@
 fn every_model_is_spoken_through_a_format_the_runtime_ships() {
     let mut faults = Vec::new();
     for (package, model) in poem_compiler::catalog::repository().models() {
-        let t = &model.template;
+        let t = model
+            .template
+            .as_ref()
+            .unwrap_or_else(|| panic!("`{}`: a package's model states a template", model.id));
         let spec = chat_template::Spec {
             format: t.format.clone(),
             thinking: t.thinking,

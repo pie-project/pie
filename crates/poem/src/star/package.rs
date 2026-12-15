@@ -222,9 +222,28 @@ pub(crate) struct Evaluated {
     pub(crate) loaded: BTreeMap<String, BTreeSet<String>>,
     /// Each file as it was evaluated, in order: once each.
     pub(crate) order: Vec<String>,
+    /// The files each file loads, by their paths, in order.
+    pub(crate) loads: BTreeMap<String, Vec<String>>,
 }
 
 impl Evaluated {
+    /// The files `file` was evaluated with, itself last, in the order they
+    /// are evaluated in when it is the first: what each loads before it.
+    pub(crate) fn order_of(&self, file: &str) -> Vec<String> {
+        fn visit(of: &Evaluated, file: &str, order: &mut Vec<String>) {
+            if order.iter().any(|f| f == file) {
+                return;
+            }
+            for load in &of.loads[file] {
+                visit(of, load, order);
+            }
+            order.push(file.to_string());
+        }
+        let mut order = Vec::new();
+        visit(self, file, &mut order);
+        order
+    }
+
     /// Evaluate the file at `file` (a key of `source`) and what it loads, in
     /// `stage`, each file once; `loading` is the chain of loads that led here.
     pub(crate) fn freeze(
@@ -280,6 +299,10 @@ impl Evaluated {
             keys.push((load.module_id.to_string(), key));
         }
         loading.pop();
+        self.loads.insert(
+            file.to_string(),
+            keys.iter().map(|(_, key)| key.clone()).collect(),
+        );
         let loads_map = keys
             .iter()
             .map(|(id, key)| (id.as_str(), &self.modules[key]))
@@ -308,7 +331,7 @@ impl Evaluated {
 
 /// Whether the file at `key` is a library's: a helper, whose names are never
 /// a package's entries.
-fn is_library(key: &str) -> bool {
+pub(crate) fn is_library(key: &str) -> bool {
     key.starts_with("lib/")
 }
 

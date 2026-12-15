@@ -38,7 +38,8 @@ class TestGrammar:
     def test_matcher_walks_and_terminates(self):
         g = grammar.Grammar.from_json_schema('{"type": "object"}')
         assert str(g) == '{"type": "object"}'
-        m = grammar.Matcher(g)
+        m = grammar.Matcher(g, (7, 9))
+        assert m._inner.stop_tokens == [7, 9]
         assert m.mask() == [0b101]
         m.accept_tokens([1, 2])
         assert not m.is_terminated()
@@ -51,7 +52,7 @@ class TestGrammar:
     def test_errors_are_grammar_errors(self):
         with pytest.raises(grammar.GrammarError, match="not a schema"):
             grammar.Grammar.from_json_schema("bad")
-        m = grammar.Matcher(grammar.Grammar.json())
+        m = grammar.Matcher(grammar.Grammar.json(), [])
         with pytest.raises(grammar.GrammarError, match="999"):
             m.accept_tokens([999])
 

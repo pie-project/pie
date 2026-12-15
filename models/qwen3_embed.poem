@@ -11,6 +11,7 @@ load("//lib/peft.poem", "residual_lora")
 load("//lib/pool.poem", "pooled", "pooled_embedding")
 load("//lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("//lib/rope.poem", "yarn")
+load("//pie/codec.poem", "weight")
 
 TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
@@ -265,16 +266,18 @@ def checkpoints(m):
         for l, w in enumerate(m.layers):
             n = lambda leaf: "{}layers.{}.{}".format(p, l, leaf)
             reads.read(w.attn_norm.w, n("input_layernorm.weight"))
-            reads.read(w.attn.q, n("self_attn.q_proj.weight"))
-            reads.read(w.attn.k, n("self_attn.k_proj.weight"))
-            reads.read(w.attn.v, n("self_attn.v_proj.weight"))
-            reads.read(w.attn.o, n("self_attn.o_proj.weight"))
+            # The projections through the codec: a compressed-tensors FP8
+            # release (`e4m3g128a8`) keeps its codes and row scales.
+            weight(reads, w.attn.q, n("self_attn.q_proj.weight"))
+            weight(reads, w.attn.k, n("self_attn.k_proj.weight"))
+            weight(reads, w.attn.v, n("self_attn.v_proj.weight"))
+            weight(reads, w.attn.o, n("self_attn.o_proj.weight"))
             reads.read(w.attn.q_norm.w, n("self_attn.q_norm.weight"))
             reads.read(w.attn.k_norm.w, n("self_attn.k_norm.weight"))
             reads.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
-            reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
-            reads.read(w.mlp.up, n("mlp.up_proj.weight"))
-            reads.read(w.mlp.down, n("mlp.down_proj.weight"))
+            weight(reads, w.mlp.gate, n("mlp.gate_proj.weight"))
+            weight(reads, w.mlp.up, n("mlp.up_proj.weight"))
+            weight(reads, w.mlp.down, n("mlp.down_proj.weight"))
 
     return [
         checkpoint(

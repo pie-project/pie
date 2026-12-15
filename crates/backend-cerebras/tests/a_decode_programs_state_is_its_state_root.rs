@@ -5,8 +5,7 @@
 use backend_cerebras::reading::Reading;
 
 fn decode(model: &str, lanes: u32) -> (tempfile::TempDir, Reading) {
-    let trace = poem_compiler::catalog::repository()
-        .parse(model)
+    let trace = poem_compiler::catalog::parse(model)
         .unwrap_or_else(|| panic!("{model} parses"))
         .trace(poem_ir::Platform::Cerebras);
     let dir = tempfile::tempdir().expect("a scratch directory");
@@ -48,7 +47,7 @@ fn a_paged_programs_lanes_pages_and_rows_are_its_state_roots() {
 #[test]
 fn a_recurrences_rows_go_to_its_state_columns() {
     // (Qwen3.5's first layer a gated delta rule: no pages, its state a lane slot)
-    let (_dir, r) = decode("qwen35-d0.8b-bf16-kv-bf16-l1", 1);
+    let (_dir, r) = decode("qwen35_d0p8b-bf16-kv-bf16-l1", 1);
     assert!(r.paging.is_none());
     assert!(r.ptab.is_empty());
     assert!(!r.rowp.is_empty(), "the state columns take a step's rows");

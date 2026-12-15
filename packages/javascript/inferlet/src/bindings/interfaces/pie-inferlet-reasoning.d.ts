@@ -22,6 +22,9 @@ export interface EventComplete {
   val: string,
 }
 
+/**
+* Detects reasoning blocks in generated tokens.
+*/
 export class Decoder {
   constructor()
   /**
@@ -30,6 +33,9 @@ export class Decoder {
   * `<think>` into its generation cue), so no `start` comes.
   */
   static forCue(cue: Uint32Array): Decoder;
+  /**
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+  */
   feed(tokens: Uint32Array): Event;
   reset(): void;
   /**

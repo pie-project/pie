@@ -238,6 +238,29 @@ def test_forced_tool_call(http: Http):
     assert "<tool_call>" not in (choice["message"]["content"] or ""), choice
 
 
+def test_forced_tool_call_while_thinking(http: Http):
+    # The model reasons first; the call is held to its grammar once the
+    # thinking block closes, and comes back parsed, not as reasoning.
+    status, _, text = chat(
+        http,
+        messages=[{"role": "user", "content": "What is the weather in Paris right now?"}],
+        tools=[WEATHER_TOOL],
+        tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        max_tokens=2048,
+        chat_template_kwargs={"enable_thinking": True},
+    )
+    assert status == 200, text
+    choice = json.loads(text)["choices"][0]
+    message = choice["message"]
+    assert message.get("reasoning_content"), choice
+    assert "<tool_call>" not in message["reasoning_content"], choice
+    assert choice["finish_reason"] == "tool_calls", choice
+    calls = message["tool_calls"]
+    assert calls and calls[0]["function"]["name"] == "get_weather", choice
+    assert "city" in json.loads(calls[0]["function"]["arguments"]), calls
+    assert "<tool_call>" not in (message["content"] or ""), choice
+
+
 def test_named_tool_call_streaming(http: Http):
     status, _, resp = chat(
         http,
@@ -262,6 +285,22 @@ def test_named_tool_call_streaming(http: Http):
     assert "city" in json.loads(calls[0]["function"]["arguments"]), calls
     finishes = [c["choices"][0]["finish_reason"] for c in chunks if c["choices"]]
     assert finishes[-1] == "tool_calls", finishes
+
+
+def test_named_tool_is_called_once(http: Http):
+    # The question asks for three calls; a choice that names the tool makes one.
+    status, _, text = chat(
+        http,
+        messages=[{"role": "user", "content": "Get the weather in Tokyo, in Paris and in London."}],
+        tools=[WEATHER_TOOL],
+        tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        max_tokens=256,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    assert status == 200, text
+    choice = json.loads(text)["choices"][0]
+    assert len(choice["message"]["tool_calls"]) == 1, choice
+    assert choice["finish_reason"] == "tool_calls", choice
 
 
 def test_tool_result_round_trip(http: Http):
@@ -311,6 +350,63 @@ def test_json_schema(http: Http):
     assert isinstance(parsed["city"], str) and isinstance(parsed["population"], int), parsed
 
 
+def test_json_schema_top_level_number(http: Http):
+    # Such a grammar could end after any digit and could go on as well: the
+    # answer ends where the model stops, not at the first digit.
+    for kind, number in (("integer", "48151623"), ("number", "2718.28")):
+        status, _, text = chat(
+            http,
+            messages=[{"role": "user", "content": f"Repeat this number exactly, and nothing else: {number}"}],
+            response_format={"type": "json_schema", "json_schema": {"name": "n", "schema": {"type": kind}}},
+            max_tokens=32,
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        assert status == 200, text
+        choice = json.loads(text)["choices"][0]
+        assert choice["message"]["content"] == number, choice
+        assert choice["finish_reason"] == "stop", choice
+
+
+def test_json_schema_while_thinking(http: Http):
+    # The model reasons first; the answer is held to the schema once the
+    # thinking block closes, and parses against it. The question names no
+    # format (asked for JSON, a small model reasons past any budget about how
+    # to write it), and it is sampled as the release recommends for thinking:
+    # greedy, a small model's reasoning loops. Even sampled, a seed now and
+    # then reasons past the budget, schema or none, so a few seeds are tried:
+    # every answer that ends parses, and one must end.
+    schema = {
+        "type": "object",
+        "properties": {"capital": {"type": "string"}},
+        "required": ["capital"],
+        "additionalProperties": False,
+    }
+    finished = []
+    for seed in (2, 1, 3):
+        status, _, text = chat(
+            http,
+            messages=[{"role": "user", "content": "What is the capital of France?"}],
+            response_format={"type": "json_schema", "json_schema": {"name": "capital", "schema": schema}},
+            max_tokens=4096,
+            temperature=0.6,
+            top_p=0.95,
+            seed=seed,
+            chat_template_kwargs={"enable_thinking": True},
+        )
+        assert status == 200, text
+        choice = json.loads(text)["choices"][0]
+        message = choice["message"]
+        assert message.get("reasoning_content"), choice
+        if choice["finish_reason"] != "stop":
+            assert choice["finish_reason"] == "length" and not message["content"], choice
+            continue
+        value = json.loads(message["content"])
+        assert set(value) == {"capital"} and isinstance(value["capital"], str), value
+        finished.append(value)
+        break
+    assert finished, "every seed reasoned past the budget"
+
+
 def test_json_object(http: Http):
     status, _, text = chat(
         http,
@@ -354,6 +450,30 @@ def test_structural_tag(http: Http):
     assert isinstance(json.loads(inside.split("</city>", 1)[0])["name"], str), out
 
 
+def test_apis_a_chat_model_does_not_serve(http: Http):
+    for path, body in (
+        ("/v1/embeddings", {"input": "hi"}),
+        ("/v1/images/generations", {"prompt": "a cat"}),
+    ):
+        status, _, text = http.post(path, body)
+        assert status == 404, (path, status, text)
+        assert path in json.loads(text)["error"]["message"], text
+
+
+def test_a_prompt_past_the_context_holds_up_no_one(http: Http):
+    """It is refused whole, before any of it runs: the next request does not wait on it."""
+    ids = [1000 + i * 7919 % 9000 for i in range(1_000_000)]
+    for extra in ({}, {"prompt_logprobs": 1}):
+        status, _, text = http.post("/v1/completions", {"prompt": ids, "max_tokens": 4, **extra})
+        assert status == 400, (status, text)
+        assert json.loads(text)["error"]["code"] == "context_length_exceeded", text
+        began = time.monotonic()
+        status, _, text = http.post("/v1/completions", {"prompt": ids[:5], "max_tokens": 4})
+        waited = time.monotonic() - began
+        assert status == 200, text
+        assert waited < 2.0, f"the next request took {waited:.1f}s"
+
+
 def test_bad_requests(http: Http):
     status, _, text = chat(http, messages=[])
     assert status == 400, (status, text)
@@ -378,6 +498,39 @@ def test_bad_requests(http: Http):
 
     status, _, text = http.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "tool_choice": "sometimes"})
     assert status == 400 and json.loads(text)["error"]["param"] == "tool_choice", text
+
+
+def test_a_grammar_that_cannot_be_built_is_a_bad_request(http: Http):
+    # The request's mistake, so a 400 with its reason, streamed or not.
+    unread = {"type": "json_schema", "json_schema": {"name": "n", "schema": {"type": "nonsense"}}}
+    for body, why in (
+        ({"response_format": unread}, "nonsense"),
+        (
+            {"response_format": {"type": "json_object"}, "tools": [WEATHER_TOOL], "tool_choice": "required"},
+            "cannot both",
+        ),
+        (
+            {"tools": [WEATHER_TOOL], "tool_choice": {"type": "function", "function": {"name": "nope"}}},
+            "not in `tools`",
+        ),
+    ):
+        for stream in (False, True):
+            status, _, text = chat(http, stream=stream, **body)
+            text = text if isinstance(text, str) else text.read().decode()
+            assert status == 400, (status, text)
+            error = json.loads(text)["error"]
+            assert error["type"] == "invalid_request_error" and why in error["message"], text
+    status, _, text = http.post(
+        "/v1/messages",
+        {
+            "model": "pie",
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "f", "input_schema": {"type": "object"}}],
+            "tool_choice": {"type": "tool", "name": "nope"},
+        },
+    )
+    assert status == 400 and json.loads(text)["type"] == "error", (status, text)
 
 
 def test_official_openai_client(http: Http):
@@ -1265,12 +1418,19 @@ TESTS = [
     test_reasoning_content,
     test_stop_sequence,
     test_forced_tool_call,
+    test_forced_tool_call_while_thinking,
     test_named_tool_call_streaming,
+    test_named_tool_is_called_once,
     test_tool_result_round_trip,
     test_json_schema,
+    test_json_schema_top_level_number,
+    test_json_schema_while_thinking,
     test_json_object,
     test_structural_tag,
+    test_apis_a_chat_model_does_not_serve,
     test_bad_requests,
+    test_a_grammar_that_cannot_be_built_is_a_bad_request,
+    test_a_prompt_past_the_context_holds_up_no_one,
     test_official_openai_client,
     test_anthropic_non_streaming,
     test_anthropic_streaming,

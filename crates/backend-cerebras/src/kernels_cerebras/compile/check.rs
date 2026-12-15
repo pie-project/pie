@@ -1151,8 +1151,8 @@ mod tests {
     #[test]
     fn the_decode_programs_pass_the_check() {
         let models = [
-            "qwen35-d0.8b-bf16-kv-bf16",
-            "qwen35-d9b-bf16-kv-bf16",
+            "qwen35_d0p8b-bf16-kv-bf16",
+            "qwen35_d9b-bf16-kv-bf16",
             "llama31-8b-bf16-kv-bf16",
             "gptoss-20b-bf16-mxfp4-kv-bf16",
             // one unit on the band
@@ -1161,8 +1161,7 @@ mod tests {
         ];
         let mut plans = Vec::new();
         for m in models {
-            let t = poem_compiler::catalog::repository()
-                .parse(m)
+            let t = poem_compiler::catalog::parse(m)
                 .unwrap_or_else(|| panic!("{m} parses"))
                 .trace(poem_ir::Platform::Cerebras);
             let p = crate::kernels_cerebras::compile::target::plan(
@@ -1218,8 +1217,7 @@ mod tests {
             anneal: Default::default(),
         };
         let trace = |m: &str| {
-            poem_compiler::catalog::repository()
-                .parse(m)
+            poem_compiler::catalog::parse(m)
                 .unwrap_or_else(|| panic!("{m} parses"))
                 .trace(poem_ir::Platform::Cerebras)
         };

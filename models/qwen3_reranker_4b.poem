@@ -1,0 +1,20 @@
+# Qwen3-Reranker-4B (`Qwen/Qwen3-Reranker-4B`): its last token's logits.
+
+load("./lib/qwen3_embed.poem", "qwen3_embed")
+
+QWEN3_RERANKER_4B = struct(
+    layers = 36,
+    vocab = 151669,
+    hidden = 2560,
+    q_heads = 32,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 9728,
+    tied = True,
+    reranker = True,
+    pooling = "last",
+    theta = 1000000.0,
+    norm_eps = 1e-6,
+)
+
+MODEL = qwen3_embed(QWEN3_RERANKER_4B)

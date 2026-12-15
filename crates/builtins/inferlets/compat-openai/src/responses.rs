@@ -525,6 +525,7 @@ impl Stream {
 
 pub async fn serve(envelope: Envelope) -> Result<String, String> {
     let req = parse(envelope.body)?;
+    compat::check(&req).map_err(|e| invalid(e, None))?;
     let shell = Shell {
         id: format!("resp_{}", compat::short_id()),
         created_at: envelope.time,

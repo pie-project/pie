@@ -56,8 +56,7 @@ pub fn bf16(x: f32) -> f32 {
 }
 
 pub fn trace() -> Trace {
-    poem_compiler::catalog::repository()
-        .parse(MINI)
+    poem_compiler::catalog::parse(MINI)
         .expect("the catalog holds flux2-mini")
         .trace(poem_ir::Platform::Cerebras)
 }

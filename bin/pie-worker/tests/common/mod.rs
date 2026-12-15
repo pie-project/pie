@@ -1106,7 +1106,7 @@ pub fn pack_snapshot_to_zt(
     let trace = runtime::engine::load::trace(&deployment, platform).expect("trace");
     let backend_word = format!("{platform:?}").to_lowercase();
     let stamp = checkpoint::serving::Stamp::of(&backend_word, &deployment)
-        .with_package(row.package.name(), &row.package.digest());
+        .with_package(row.origin_name(), &row.digest());
     let mut writer = checkpoint::file::write::Writer::create_serving(
         out_zt,
         &std::collections::BTreeMap::new(),

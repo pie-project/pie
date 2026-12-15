@@ -23,7 +23,7 @@ fn every_older_lfm3_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut targeted, mut stored) = (0, 0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == "lfm3")
+        .filter(|d| d.package().is_some_and(|p| p.name() == "lfm3"))
     {
         let entry = match d.model.id.as_str() {
             "lfm3-1.7b" => "lfm3_1p7b.poem",

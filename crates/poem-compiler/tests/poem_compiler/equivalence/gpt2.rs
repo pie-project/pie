@@ -100,7 +100,8 @@ pub fn traced_difference(deployment: &str, program: &poem::star::Program) -> Opt
     let knobs = super::knobs(d).expect("the deployment's knobs");
     let platform = poem::Platform::Cuda;
     let old = d
-        .package
+        .package()
+        .unwrap()
         .trace(&d.model.id, &d.deploy, &d.name, platform)
         .expect("the deployment traces");
     let new = match program.trace(&d.name, platform, &knobs) {

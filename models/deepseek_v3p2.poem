@@ -1,0 +1,38 @@
+# DeepSeek-V3.2 (deepseek-ai/DeepSeek-V3.2): DeepSeek-V3's dimensions and a
+# lightning indexer on every layer. Not DeepSeek-V3.2-Exp, whose tokenizer
+# holds placeholders where this one's DSML markers are.
+
+load("./lib/deepseek3.poem", "CHAT_V32", "deepseek3", "V32_TOKENIZER")
+
+SIZE = struct(
+    layers = 61,
+    vocab = 129280,
+    hidden = 7168,
+    dense_layers = 3,
+    heads = 128,
+    q_lora_rank = 1536,
+    kv_lora_rank = 512,
+    qk_nope_head_dim = 128,
+    qk_rope_head_dim = 64,
+    v_head_dim = 128,
+    theta = 10000.0,
+    rope_factor = 40.0,
+    rope_original_max_position = 4096,
+    rope_beta_fast = 32.0,
+    rope_beta_slow = 1.0,
+    attn_mscale = 1.3688879454113936,
+    index_heads = 64,
+    index_head_dim = 128,
+    index_top_k = 2048,
+    dense_inter = 18432,
+    experts = 256,
+    top_k = 8,
+    moe_inter = 2048,
+    shared_inter = 2048,
+    scaling = 2.5,
+    norm_eps = 1e-6,
+    tokenizer = V32_TOKENIZER,
+    chat = CHAT_V32,
+)
+
+MODEL = deepseek3(SIZE)

@@ -1,0 +1,17 @@
+[package]
+name = "llama"
+version = "0.1.0"
+edition = "2024"
+description = "The Llama driver: Llama 3.1 to 3.3 and Llama 4 chat, its header-delimited turns, dates and JSON or Pythonic tool calls per driver_args, over OpenAI, Anthropic and Gemini."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+inferlet = { path = "../../crates/inferlet" }
+inferlet-wire = { path = "../../crates/inferlet-wire" }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+
+[dev-dependencies]
+grammar = { path = "../../crates/grammar" }
+tokenizer = { path = "../../crates/tokenizer" }

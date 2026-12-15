@@ -1,0 +1,60 @@
+# ChatML goldens
+
+What the host did for each ChatML template `models/qwen35.poem` states,
+recorded so the driver can be held to it, variant by variant, with no
+model on hand:
+
+| variant       | `driver_args`                                       | release                  |
+|---------------|-----------------------------------------------------|--------------------------|
+| `chatml`      | `{}`                                                | Qwen 3.5 / 3.6           |
+| `interleaved` | `{ preserve_thinking = true, tools = "json" }`      | Qwen 3.6 27B, 35B-A3B    |
+| `qwen38`      | `{ preserve_thinking = true, reasoning_effort = true }` | Qwen 3.8             |
+| `next`        | `{ tools = "json", think_cue = false }`             | Qwen3-Next               |
+
+- `render.*.json`: OpenAI chat requests (system messages empty, padded and
+  several, reasoning in history inline and as `reasoning_content`, thinking
+  off, each reasoning effort, tools with and without a system message, tool
+  rounds with and without text and reasoning, two calls and two results, an
+  earlier tool loop before a new query, nested arguments, unicode) and, for
+  each variant, the prompt tokens compat's prompt built over the host's
+  template, whether the cue left a thinking block open, and the stops.
+- `parse.*.json`: model outputs in both call syntaxes (plain, thinking then
+  text, one call, text then a call, two calls, unicode; for Hermes also an
+  argument that spells `</tool_call>` and nested arguments), tokenized, and
+  the reasoning and calls the host's own decoders read from each.
+
+`src/golden.rs` checks the driver against them: every prompt token for
+token, and every call exactly (reasoning compared trimmed: the host's
+decoder keeps the block's newlines). Both need the tokenizer the goldens
+were recorded with, so they are `#[ignore]`d:
+
+    QWEN35_TOKENIZER=DIR/tokenizer.json cargo test -p chatml --target x86_64-unknown-linux-gnu -- --include-ignored
+
+`DIR` is a `Qwen/Qwen3.5-0.8B` snapshot (sha256 of its `tokenizer.json`:
+`5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42`). The
+Qwen 3.8 and Qwen3-Next releases have tokenizers of their own; the
+template's text is the same over any of them, and these goldens hold that
+text to the host's over one.
+
+## Recording
+
+`harness/` compiles compat's `prompt.rs` as it is (the repo's compat crates
+are never touched), its host boundary served by the host's own
+`chat_template::chatml::ChatMLInstruct` with each variant's knobs as
+`qwen35.poem` states them (`harness/inferlet`, as the runtime's host
+functions call it), and records both sets:
+
+    cd harness
+    cargo run --target x86_64-unknown-linux-gnu -- DIR/tokenizer.json ..
+
+## Releases
+
+`release.expected.json` is what each Qwen text release's own chat template
+writes for the same requests, read from its public repository and rendered by
+`harness/releases.py` (which names every repository and the knobs its programs
+state). `src/golden.rs` holds the driver to it, and lists where the two are
+known to differ. It compares text over Qwen3.5's tokenizer, not each
+release's own.
+
+    pip install jinja2
+    python3 harness/releases.py

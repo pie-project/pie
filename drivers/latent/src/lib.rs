@@ -22,6 +22,25 @@ fn on(pass: &ForwardPass, at: u32, reading: &str, stream: &str) -> Result<()> {
     Ok(())
 }
 
+/// A prompt's turn as the text encoder reads it, in the tokens its model
+/// states as roles: one `bos` before it (a template may have written it), then
+/// up to the template's cue, or with no template (T5 reads the text alone) up
+/// to `eos`. A role the model does not state adds nothing.
+fn wrapped(turn: Vec<u32>, cue: Vec<u32>, (bos, eos): (Option<u32>, Option<u32>)) -> Vec<u32> {
+    let written = turn.first().copied();
+    let mut ids: Vec<u32> = bos
+        .filter(|&bos| written != Some(bos))
+        .into_iter()
+        .collect();
+    ids.extend(turn);
+    if cue.is_empty() {
+        ids.extend(eos);
+    } else {
+        ids.extend(cue);
+    }
+    ids
+}
+
 /// Each prompt's hidden rows, zero-padded to the rows `context` takes, and
 /// their count: one text pass, a lane and group a prompt.
 fn encode(
@@ -47,8 +66,11 @@ fn encode(
     let (mut tokens, mut indptr, mut lens) = (Vec::new(), vec![0u32], Vec::new());
     let mut out = Vec::with_capacity(prompts.len());
     for (i, prompt) in prompts.iter().enumerate() {
-        let mut ids = inferlet::chat::first_user(prompt);
-        ids.extend(inferlet::chat::cue());
+        let ids = wrapped(
+            inferlet::chat::first_user(prompt),
+            inferlet::chat::cue(),
+            (model::role("bos"), model::role("eos")),
+        );
         if let Some(trace) = trace {
             trace.prompts.push(ids.clone());
         }
@@ -104,6 +126,9 @@ fn encode(
 #[inferlet::main]
 async fn main(input: String) -> Result<String> {
     let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
+    envelope
+        .asks_for("/v1/images/generations")
+        .map_err(emit_error)?;
     let req = images::parse(&envelope.body).map_err(emit_error)?;
     let (pngs, trace) = generate(&req).await.map_err(|e| {
         if is_emitted(&e) {
@@ -307,4 +332,29 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
     }
     pipe.close();
     Ok((pngs, trace))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_ends_at_its_cue_or_in_one_stated_eos() {
+        let eos = (None, Some(1));
+        assert_eq!(wrapped(vec![7, 8], vec![], eos), [7, 8, 1]);
+        assert_eq!(wrapped(vec![], vec![], eos), [1]);
+        assert_eq!(wrapped(vec![7, 8], vec![], (None, None)), [7, 8]);
+        assert_eq!(wrapped(vec![7, 8], vec![5, 6], eos), [7, 8, 5, 6]);
+    }
+
+    #[test]
+    fn a_prompt_starts_with_one_stated_bos() {
+        let bos = (Some(2), None);
+        assert_eq!(wrapped(vec![7, 8], vec![], bos), [2, 7, 8]);
+        assert_eq!(wrapped(vec![], vec![], bos), [2]);
+        // A template that writes it already, and one that does not.
+        assert_eq!(wrapped(vec![2, 7], vec![5], bos), [2, 7, 5]);
+        assert_eq!(wrapped(vec![7], vec![5], bos), [2, 7, 5]);
+        assert_eq!(wrapped(vec![7], vec![], (Some(2), Some(1))), [2, 7, 1]);
+    }
 }

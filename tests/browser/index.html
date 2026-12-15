@@ -92,6 +92,8 @@
 
   function configToml() {
     const lines = $("config").value.split(",").map((s) => s.trim()).filter(Boolean);
+    // `spec`: the model entry serving an artifact a program's target was imported to.
+    if (params.get("spec")) lines.push(`spec = ${JSON.stringify(params.get("spec"))}`);
     return lines.join("\n") + "\n";
   }
 

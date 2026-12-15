@@ -5,7 +5,7 @@ use checkpoint::contract::Expr;
 use poem::{Attn, CacheRow, Operation, Platform};
 
 /// qwen 3.5 0.8b attends 8 query heads to 2 kv heads 256 wide.
-const ROW: &str = "qwen35-d0.8b-bf16-kv-bf16-tp4";
+const ROW: &str = "qwen35_d0p8b-bf16-kv-bf16-tp4";
 
 #[test]
 fn a_kv_head_is_held_by_a_group_of_ranks() {

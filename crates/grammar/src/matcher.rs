@@ -110,6 +110,11 @@ impl GrammarMatcher {
         }
     }
 
+    /// The tokens that end the output, empty where none does.
+    pub fn stop_token_ids(&self) -> &[u32] {
+        &self.stop_token_ids
+    }
+
     pub fn accept_token(&mut self, token_id: u32) -> bool {
         if self.terminated {
             return false;

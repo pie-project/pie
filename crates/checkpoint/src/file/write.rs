@@ -65,6 +65,7 @@ pub struct Writer {
     open: Option<Open>,
     groups: BTreeMap<String, Group>,
     member_of: BTreeMap<String, String>,
+    plane_of: BTreeMap<String, ztensor::format::plane_of::PlaneOf>,
     sharding: Option<Sharding>,
     metadata: BTreeMap<String, String>,
     serving: Option<Stamp>,
@@ -191,6 +192,7 @@ impl Writer {
             writer: Some(writer),
             open: None,
             groups: BTreeMap::new(),
+            plane_of: BTreeMap::new(),
             member_of: BTreeMap::new(),
             sharding: None,
             metadata: carried,
@@ -218,6 +220,7 @@ impl Writer {
             writer: Some(writer),
             open: None,
             groups: BTreeMap::new(),
+            plane_of: BTreeMap::new(),
             member_of: BTreeMap::new(),
             sharding: None,
             metadata: metadata.clone(),
@@ -246,6 +249,7 @@ impl Writer {
             writer: Some(writer),
             open: None,
             groups: BTreeMap::new(),
+            plane_of: BTreeMap::new(),
             member_of: BTreeMap::new(),
             metadata: metadata.clone(),
             serving: None,
@@ -259,6 +263,16 @@ impl Writer {
                 meta: Vec::new(),
             }),
         })
+    }
+
+    /// States what the object `name` stands for in the weight it is a
+    /// plane of (`ztensor::format::plane_of`), beside what its type states.
+    pub fn plane_of(
+        &mut self,
+        name: impl Into<String>,
+        plane_of: ztensor::format::plane_of::PlaneOf,
+    ) {
+        self.plane_of.insert(name.into(), plane_of);
     }
 
     pub fn group(
@@ -364,7 +378,10 @@ impl Writer {
             Some(group) => (group.planes.clone(), group.tiled),
             None => (vec![decl.name.clone()], false),
         };
-        let described = object_of(decl, tiled)?;
+        let mut described = object_of(decl, tiled)?;
+        if let Some(plane_of) = self.plane_of.get(&decl.name) {
+            described.attributes = Some(plane_of.with(described.attributes.take()));
+        }
         let shape: Vec<u64> = decl
             .shape
             .iter()

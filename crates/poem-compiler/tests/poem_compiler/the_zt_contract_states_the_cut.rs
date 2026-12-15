@@ -5,6 +5,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use checkpoint::contract::{Expr, ModelContract, TensorContract, Visibility};
 use poem::{Dtype, Param, Platform, Split};
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
+/// A split, a part and each kind of drafter, each on a small program that
+/// has it.
+const ROWS: &[&str] = &[
+    "qwen35_d9b-u4g64-kv-bf16-tp2",
+    "qwen35_d9b-vision-u4g64-kv-bf16",
+    "qwen35_d9b-mtp-u4g64-kv-bf16",
+    "qwen35_d9b-dflash-u4g64-kv-bf16",
+    "qwen35_d0p8b-eagle-u4g64-kv-bf16",
+    "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
+    "qwen38_27b-dspark-u4g64-kv-bf16",
+];
+
 const GROUP: u64 = 32;
 
 struct Stated {
@@ -210,7 +228,11 @@ fn by_load(row: &poem_compiler::catalog::Deployment) -> bool {
 
 #[test]
 fn the_zt_contract_states_the_cut_every_case() {
-    the_zt_contract_states_the_cut(poem_compiler::catalog::sample());
+    the_zt_contract_states_the_cut(
+        poem_compiler::catalog::sample()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
+    );
 }
 
 /// [`the_zt_contract_states_the_cut_every_case`] over every split the
@@ -218,7 +240,11 @@ fn the_zt_contract_states_the_cut_every_case() {
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn the_zt_contract_states_the_cut_every_row() {
-    the_zt_contract_states_the_cut(poem_compiler::catalog::every());
+    the_zt_contract_states_the_cut(
+        poem_compiler::catalog::every()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
+    );
 }
 
 fn the_zt_contract_states_the_cut(

@@ -1,18 +1,174 @@
-//! The ChatML template as Qwen 3.5 and 3.6 write it, token for token: turns
-//! `<|im_start|>{role}\n{body}<|im_end|>\n`, a thinking request's cue ending
-//! inside an open `<think>\n`, the tools described in the system turn as
-//! the reference template's XML, calls written as `<tool_call><function=…>
-//! <parameter=…>`, and results as `<tool_response>`s in a user turn.
+//! The ChatML template as the Qwen 3.5–3.8 and Qwen3-Next releases write it,
+//! token for token: turns `<|im_start|>{role}\n{body}<|im_end|>\n`, tools
+//! described in the system turn, calls written in `<tool_call>`s and results
+//! as `<tool_response>`s in a user turn. Where the releases differ, a
+//! [`Variant`] (the deployment's `driver_args`, never the model) says which:
+//! Qwen3-Coder's XML calls or Hermes JSON ones, whether past reasoning is
+//! replayed, Qwen3.8's reasoning-effort instruction, and whether a thinking
+//! request's cue ends inside an open `<think>\n`.
 //!
 //! Its text goes through the model's own `encode`, as the host's template
 //! did, so a prompt is the same tokens it was.
 
+use inferlet_wire::Effort;
 use serde_json::Value;
 
 pub const THINK_OPEN: &str = "<think>";
 pub const THINK_CLOSE: &str = "</think>";
 pub const TOOL_CALL_OPEN: &str = "<tool_call>";
 pub const TOOL_CALL_CLOSE: &str = "</tool_call>";
+
+/// Qwen3's (and Qwen3-Next's) Hermes tool description, word for word.
+const HERMES_TOOLS_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+const HERMES_TOOLS_TAIL: &str = "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
+/// Qwen3.8's `chat_template.jinja`, word for word; `medium` writes none.
+const EFFORT_XHIGH: &str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+const EFFORT_LOW: &str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+
+/// How a release describes its tools, and what calls and results it writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolSyntax {
+    /// `"json"`: Hermes, each tool and call as JSON (Qwen 2.5, Qwen 3, Qwen
+    /// 3.6's 27B and 35B-A3B, Qwen3-Next).
+    Json,
+    /// `"xml"`: each tool as JSON ahead of the system message, its calls in
+    /// Qwen3-Coder's XML (Qwen 3.5 and later).
+    Xml,
+    /// `"coder"`: Qwen3-Coder's own, each tool as nested XML behind the
+    /// system message.
+    Coder,
+}
+
+impl ToolSyntax {
+    fn of_arg(value: &Value) -> Result<Self, String> {
+        match value.as_str() {
+            Some("json") => Ok(Self::Json),
+            Some("xml") => Ok(Self::Xml),
+            Some("coder") => Ok(Self::Coder),
+            _ => Err(format!(
+                "`driver_args.tools` is \"json\", \"xml\" or \"coder\", not {value}"
+            )),
+        }
+    }
+
+    /// Whether calls are XML, not Hermes JSON.
+    pub fn xml_calls(self) -> bool {
+        self != Self::Json
+    }
+}
+
+/// Where the ChatML releases differ, as a deployment's `driver_args` state
+/// it: `{ preserve_thinking, tools, reasoning_effort, think_cue, thinks,
+/// default_system, default_tools_system, trims }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Variant {
+    /// Every past assistant turn is replayed with its reasoning (Qwen 3.6's
+    /// 27B and 35B-A3B, Qwen3.8), not only the current tool loop's.
+    pub preserve_thinking: bool,
+    pub tools: ToolSyntax,
+    /// A thinking request's system turn opens with its reasoning-effort
+    /// instruction, and an empty system message writes no turn (Qwen3.8).
+    pub reasoning_effort: bool,
+    /// A thinking request's cue ends inside an open `<think>\n`; without it
+    /// (Qwen3-Next) the model opens its own block.
+    pub think_cue: bool,
+    /// The template knows thinking blocks. Where it does not (Qwen 2.5, whose
+    /// tokenizer has no tokens for one; Qwen 3's 2507 Instructs and
+    /// Qwen3-Coder, whose templates never write them), none is cued, replayed
+    /// or read, and one spelled in a message is its text.
+    pub thinks: bool,
+    /// The system text of a request that has no system message, and of one
+    /// that also offers tools; `None` writes no text (Qwen 2.5 states both,
+    /// Qwen3-Coder the second).
+    pub default_system: Option<String>,
+    pub default_tools_system: Option<String>,
+    /// A message is written without its outer spaces; otherwise as it came
+    /// (Qwen 2.5, Qwen 3 and its 2507 Instructs, Qwen3-Coder).
+    pub trims: bool,
+}
+
+impl Default for Variant {
+    /// Qwen 3.5's template.
+    fn default() -> Self {
+        Self {
+            preserve_thinking: false,
+            tools: ToolSyntax::Xml,
+            reasoning_effort: false,
+            think_cue: true,
+            thinks: true,
+            default_system: None,
+            default_tools_system: None,
+            trims: true,
+        }
+    }
+}
+
+/// `driver_args.{key}`, a boolean.
+fn flag(key: &str, value: &Value) -> Result<bool, String> {
+    value
+        .as_bool()
+        .ok_or_else(|| format!("`driver_args.{key}` is a boolean, not {value}"))
+}
+
+/// `driver_args.{key}`, a string.
+fn text(key: &str, value: &Value) -> Result<String, String> {
+    value
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("`driver_args.{key}` is a string, not {value}"))
+}
+
+impl Variant {
+    /// The variant `driver_args` states: `{}` is Qwen 3.5's. Refused by name:
+    /// a key this driver does not read, a value of another type, and a block
+    /// cued or preserved by a template that knows none.
+    pub fn of_args(args: &Value) -> Result<Self, String> {
+        let mut variant = Self::default();
+        let Some(args) = args.as_object() else {
+            return if args.is_null() {
+                Ok(variant)
+            } else {
+                Err(format!(
+                    "the ChatML driver's `driver_args` is a table, not {args}"
+                ))
+            };
+        };
+        for (key, value) in args {
+            match key.as_str() {
+                "preserve_thinking" => variant.preserve_thinking = flag(key, value)?,
+                "tools" => variant.tools = ToolSyntax::of_arg(value)?,
+                "reasoning_effort" => variant.reasoning_effort = flag(key, value)?,
+                "think_cue" => variant.think_cue = flag(key, value)?,
+                "thinks" => variant.thinks = flag(key, value)?,
+                "trims" => variant.trims = flag(key, value)?,
+                "default_system" => variant.default_system = Some(text(key, value)?),
+                "default_tools_system" => {
+                    variant.default_tools_system = Some(text(key, value)?);
+                }
+                other => {
+                    return Err(format!(
+                        "the ChatML driver reads `preserve_thinking`, `tools`, \
+                         `reasoning_effort`, `think_cue`, `thinks`, `default_system`, \
+                         `default_tools_system` and `trims` from `driver_args`, not `{other}`"
+                    ));
+                }
+            }
+        }
+        if !variant.thinks {
+            for key in ["think_cue", "preserve_thinking"] {
+                if args.get(key) == Some(&Value::Bool(true)) {
+                    return Err(format!(
+                        "`driver_args.{key}` is of a thinking block, and `thinks` is false: the \
+                         template knows none"
+                    ));
+                }
+            }
+            // Unstated: no block to cue.
+            variant.think_cue = false;
+        }
+        Ok(variant)
+    }
+}
 
 /// Qwen 3.5–3.8's `chat_template.jinja`, word for word.
 const XML_TOOLS_HEAD: &str = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
@@ -24,15 +180,23 @@ pub struct Specials {
     pub im_start: u32,
     pub im_end: u32,
     pub endoftext: u32,
-    pub think_open: u32,
-    pub think_close: u32,
+    /// `<think>` and `</think>`, `None` where the tokenizer has neither (Qwen
+    /// 2.5's).
+    pub think: Option<(u32, u32)>,
 }
 
 impl Specials {
     /// The model's, found by their literals.
     pub fn of_model() -> Result<Self, String> {
+        Self::find(inferlet::tokenizer::token_id)
+    }
+
+    /// Found by their literals through `id` (the model's: [`Specials::of_model`]).
+    pub fn find(id: impl Fn(&str) -> Option<u32>) -> Result<Self, String> {
+        // One of the two alone marks no block: refused by the other's name.
+        let has_think = id(THINK_OPEN).is_some() || id(THINK_CLOSE).is_some();
         let id = |literal: &str| {
-            inferlet::tokenizer::token_id(literal).ok_or_else(|| {
+            id(literal).ok_or_else(|| {
                 format!(
                     "this tokenizer has no `{literal}`; the ChatML driver serves models whose \
                      tokenizer marks turns with it"
@@ -43,8 +207,9 @@ impl Specials {
             im_start: id("<|im_start|>")?,
             im_end: id("<|im_end|>")?,
             endoftext: id("<|endoftext|>")?,
-            think_open: id(THINK_OPEN)?,
-            think_close: id(THINK_CLOSE)?,
+            think: has_think
+                .then(|| Ok::<_, String>((id(THINK_OPEN)?, id(THINK_CLOSE)?)))
+                .transpose()?,
         })
     }
 
@@ -58,6 +223,9 @@ impl Specials {
 pub struct Template {
     encode: fn(&str) -> Vec<u32>,
     pub specials: Specials,
+    pub variant: Variant,
+    /// The tokens of the thinking block, `None` where the template knows none.
+    pub think: Option<(u32, u32)>,
     system_prefix: Vec<u32>,
     user_prefix: Vec<u32>,
     assistant_prefix: Vec<u32>,
@@ -69,7 +237,21 @@ pub struct Template {
 }
 
 impl Template {
-    pub fn new(encode: fn(&str) -> Vec<u32>, specials: Specials) -> Self {
+    /// Refused where `variant` knows thinking blocks and the tokenizer has no
+    /// tokens for one.
+    pub fn new(
+        encode: fn(&str) -> Vec<u32>,
+        specials: Specials,
+        variant: Variant,
+    ) -> Result<Self, String> {
+        // The block's tokens, where the template writes and reads one.
+        let think = specials.think.filter(|_| variant.thinks);
+        if variant.thinks && think.is_none() {
+            return Err(format!(
+                "this tokenizer has no `{THINK_OPEN}`, which the ChatML driver marks reasoning \
+                 with; a model whose template knows no thinking states `thinks = False`"
+            ));
+        }
         let newline = encode("\n");
         let header = |role: &str| -> Vec<u32> {
             let mut tokens = vec![specials.im_start];
@@ -84,18 +266,24 @@ impl Template {
         let mut tool_response_suffix = newline.clone();
         tool_response_suffix.extend(encode("</tool_response>"));
         let mut generation_header = header("assistant");
-        generation_header.extend(encode("<think>\n"));
+        if variant.think_cue {
+            generation_header.extend(encode("<think>\n"));
+        }
         // An empty thinking block, as the reference template writes for
-        // `enable_thinking: false`.
-        let gap = encode("\n\n");
+        // `enable_thinking: false`; none where there is no block to write.
         let mut quiet_header = header("assistant");
-        quiet_header.push(specials.think_open);
-        quiet_header.extend(&gap);
-        quiet_header.push(specials.think_close);
-        quiet_header.extend(&gap);
-        Self {
+        if let Some((open, close)) = think {
+            let gap = encode("\n\n");
+            quiet_header.push(open);
+            quiet_header.extend(&gap);
+            quiet_header.push(close);
+            quiet_header.extend(&gap);
+        }
+        Ok(Self {
             encode,
             specials,
+            variant,
+            think,
             system_prefix: header("system"),
             user_prefix: header("user"),
             assistant_prefix: header("assistant"),
@@ -104,15 +292,20 @@ impl Template {
             quiet_header,
             tool_response_prefix,
             tool_response_suffix,
-        }
+        })
     }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
         (self.encode)(text)
     }
 
+    /// A message's text, without its outer spaces where the variant trims.
+    fn outer<'a>(&self, msg: &'a str) -> &'a str {
+        if self.variant.trims { msg.trim() } else { msg }
+    }
+
     fn turn(&self, prefix: &[u32], msg: &str) -> Vec<u32> {
-        self.verbatim(prefix, msg.trim())
+        self.verbatim(prefix, self.outer(msg))
     }
 
     fn verbatim(&self, prefix: &[u32], msg: &str) -> Vec<u32> {
@@ -130,8 +323,15 @@ impl Template {
         self.turn(&self.user_prefix, msg)
     }
 
-    /// The generation cue: inside an open thinking block, or past an empty
-    /// one for a request that asks for no thinking.
+    /// Whether a request's cue leaves a thinking block open, so its answer
+    /// starts inside it.
+    pub fn cue_opens(&self, thinking: bool) -> bool {
+        thinking && self.variant.think_cue
+    }
+
+    /// The generation cue: inside an open thinking block (or at the turn's
+    /// start, where the variant cues none), or past an empty one for a
+    /// request that asks for no thinking.
     pub fn cue(&self, thinking: bool) -> &[u32] {
         if thinking {
             &self.generation_header
@@ -140,24 +340,73 @@ impl Template {
         }
     }
 
-    /// The opening system turn: the tools ahead of the system message, or
-    /// the system message alone (an empty one is still a turn).
-    pub fn open(&self, system: Option<&str>, tools: &[String]) -> Vec<u32> {
+    /// The reasoning-effort instruction a thinking request with `effort`
+    /// opens with, where the variant writes one.
+    fn instruction(&self, effort: Option<Effort>) -> Option<&'static str> {
+        if !self.variant.reasoning_effort {
+            return None;
+        }
+        match effort? {
+            Effort::Xhigh | Effort::High => Some(EFFORT_XHIGH),
+            Effort::Low => Some(EFFORT_LOW),
+            Effort::Medium => None,
+        }
+    }
+
+    /// The system turn without tools. Qwen3.8 writes no turn for an empty
+    /// system message; the templates before it write the empty turn.
+    fn plain_system(&self, msg: Option<&str>, effort: Option<Effort>) -> Vec<u32> {
+        let content = msg.map(|msg| self.outer(msg));
+        let skip_empty = self.variant.reasoning_effort;
+        match (self.instruction(effort), content) {
+            (Some(i), Some(c)) if !c.is_empty() => {
+                self.turn(&self.system_prefix, &format!("{i}\n\n{c}"))
+            }
+            (Some(i), _) => self.turn(&self.system_prefix, i),
+            (None, Some(c)) if !(skip_empty && c.is_empty()) => self.system(c),
+            (None, _) => Vec::new(),
+        }
+    }
+
+    /// The opening system turn: the system message, the tools and a
+    /// thinking request's reasoning effort (`effort`, `None` for a request
+    /// that does not think), as the variant combines them. XML tools go
+    /// ahead of the system message, behind the instruction; Hermes tools
+    /// after it. A request without a system message has the variant's.
+    pub fn open(&self, system: Option<&str>, tools: &[String], effort: Option<Effort>) -> Vec<u32> {
+        let default = if tools.is_empty() {
+            &self.variant.default_system
+        } else {
+            &self.variant.default_tools_system
+        };
+        let system = system.or(default.as_deref());
         if tools.is_empty() {
-            return match system.map(str::trim) {
-                Some(content) => self.system(content),
-                None => Vec::new(),
-            };
+            return self.plain_system(system, effort);
         }
-        let mut text = tools_block(tools);
-        if let Some(content) = system.map(str::trim).filter(|c| !c.is_empty()) {
-            text.push_str("\n\n");
-            text.push_str(content);
-        }
+        let block = self.tools_block(tools);
+        let text = if self.variant.tools == ToolSyntax::Xml {
+            let mut text = String::new();
+            if let Some(instruction) = self.instruction(effort) {
+                text.push_str(instruction);
+                text.push_str("\n\n");
+            }
+            text.push_str(&block);
+            if let Some(content) = system.map(|msg| self.outer(msg)).filter(|c| !c.is_empty()) {
+                text.push_str("\n\n");
+                text.push_str(content);
+            }
+            text
+        } else {
+            match system {
+                Some(content) => format!("{content}\n\n{block}"),
+                None => block,
+            }
+        };
         self.verbatim(&self.system_prefix, &text)
     }
 
-    /// Consecutive tool results, in one user turn.
+    /// Consecutive tool results, in one user turn. Qwen3-Coder's ends each
+    /// result's line, the last one's too.
     pub fn answers(&self, results: &[String]) -> Vec<u32> {
         if results.is_empty() {
             return Vec::new();
@@ -167,75 +416,239 @@ impl Template {
             if i > 0 {
                 tokens.extend(self.encode("\n"));
             }
+            // Hermes and Qwen3-Coder write a result as it came; the XML
+            // templates trim it.
+            let value = if self.variant.tools == ToolSyntax::Xml {
+                value.trim()
+            } else {
+                value
+            };
             tokens.extend(&self.tool_response_prefix);
-            tokens.extend(self.encode(value.trim()));
+            tokens.extend(self.encode(value));
             tokens.extend(&self.tool_response_suffix);
+        }
+        if self.variant.tools == ToolSyntax::Coder {
+            tokens.extend(self.encode("\n"));
         }
         tokens.extend(&self.turn_suffix);
         tokens
     }
 
-    /// An assistant turn and its calls. Its reasoning is replayed only for
-    /// a turn after the last user query (`current`), the current tool loop.
+    /// An assistant turn and its calls. Its reasoning is replayed where the
+    /// variant preserves thinking, or for a turn after the last user query
+    /// (`current`, the current tool loop): always there in the XML
+    /// templates, and in Hermes only when the turn has reasoning to replay. A
+    /// template that knows no thinking is replayed the text alone.
     pub fn assistant_calls(
         &self,
         msg: &str,
         calls: &[(String, String)],
         current: bool,
     ) -> Vec<u32> {
-        let (reasoning, answer) = split_reasoning(msg);
-        let mut body = if current {
+        let blocks = self.think.is_some();
+        let (reasoning, answer) = if blocks {
+            split_reasoning(msg, self.variant.trims)
+        } else {
+            ("", self.outer(msg))
+        };
+        // Qwen3-Coder's trims the text ahead of a call, whatever it keeps of others.
+        let answer = if self.variant.tools == ToolSyntax::Coder && !calls.is_empty() {
+            answer.trim()
+        } else {
+            answer
+        };
+        let v = &self.variant;
+        let keep = blocks
+            && (v.preserve_thinking || (current && (v.tools.xml_calls() || !reasoning.is_empty())));
+        let mut body = if keep {
             format!("{THINK_OPEN}\n{reasoning}\n{THINK_CLOSE}\n\n{answer}")
         } else {
             answer.to_string()
         };
         for (i, (name, arguments)) in calls.iter().enumerate() {
-            let gap = match (i, answer.is_empty()) {
-                (0, false) => "\n\n",
-                (0, true) => "",
+            let gap = match (v.tools.xml_calls(), i, answer.is_empty()) {
+                (true, 0, false) => "\n\n",
+                (_, 0, true) => "",
                 _ => "\n",
             };
             body.push_str(gap);
-            body.push_str(&call_text(name, arguments));
+            body.push_str(&self.call_text(name, arguments));
         }
         self.verbatim(&self.assistant_prefix, &body)
     }
 }
 
 /// An assistant turn's reasoning and answer, split where its thinking block
-/// closes.
-fn split_reasoning(msg: &str) -> (&str, &str) {
+/// closes: each without its outer spaces, or (`trims` false) without the
+/// newlines between it and the block's marks alone.
+fn split_reasoning(msg: &str, trims: bool) -> (&str, &str) {
     match msg.rfind(THINK_CLOSE) {
         Some(at) => {
             let head = &msg[..at];
             let reasoning = head
                 .rfind(THINK_OPEN)
                 .map_or(head, |open| &head[open + THINK_OPEN.len()..]);
-            (reasoning.trim(), msg[at + THINK_CLOSE.len()..].trim())
+            let answer = &msg[at + THINK_CLOSE.len()..];
+            if trims {
+                (reasoning.trim(), answer.trim())
+            } else {
+                (
+                    reasoning.trim_matches('\n'),
+                    answer.trim_start_matches('\n'),
+                )
+            }
         }
-        None => ("", msg.trim()),
+        None => ("", if trims { msg.trim() } else { msg }),
     }
 }
 
-/// The template's tool description, each tool written as `tojson` writes it.
-fn tools_block(tools: &[String]) -> String {
-    let mut block = String::from(XML_TOOLS_HEAD);
-    for tool in tools {
-        block.push('\n');
-        block.push_str(&retojson(tool));
+impl Template {
+    /// The template's tool description, each tool written as `tojson`
+    /// writes it.
+    fn tools_block(&self, tools: &[String]) -> String {
+        let syntax = self.variant.tools;
+        let (head, tail) = if syntax.xml_calls() {
+            (XML_TOOLS_HEAD, XML_TOOLS_TAIL)
+        } else {
+            (HERMES_TOOLS_HEAD, HERMES_TOOLS_TAIL)
+        };
+        let mut block = String::from(head);
+        for tool in tools {
+            block.push('\n');
+            match serde_json::from_str(tool) {
+                Ok(tool) if syntax == ToolSyntax::Coder => block.push_str(&coder_tool(&tool)),
+                _ => block.push_str(&retojson(tool)),
+            }
+        }
+        block.push_str(tail);
+        block
     }
-    block.push_str(XML_TOOLS_TAIL);
-    block
+
+    /// One call in the template's syntax.
+    fn call_text(&self, name: &str, arguments: &str) -> String {
+        match self.variant.tools {
+            ToolSyntax::Json => format!(
+                "<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {arguments}}}\n</tool_call>"
+            ),
+            ToolSyntax::Xml => xml_call_text(name, arguments, tojson),
+            ToolSyntax::Coder => xml_call_text(name, arguments, coder_value),
+        }
+    }
 }
 
-/// One call in the template's syntax.
-fn call_text(name: &str, arguments: &str) -> String {
+/// One tool as Qwen3-Coder's template describes it: each parameter's name,
+/// type and description, then its other keys and the tool's as they come.
+fn coder_tool(tool: &Value) -> String {
+    let tool = tool.get("function").unwrap_or(tool);
+    let shown = |value: Option<&Value>| value.map_or_else(String::new, python_str);
+    let described = |text: &mut String, of: &Value| {
+        if let Some(description) = of.get("description") {
+            let description = python_str(description);
+            text.push_str(&format!(
+                "\n<description>{}</description>",
+                description.trim()
+            ));
+        }
+    };
+    let others = |text: &mut String, of: &Value, written: &[&str]| {
+        for (key, value) in of.as_object().into_iter().flatten() {
+            if !written.contains(&key.as_str()) {
+                text.push_str(&format!("\n<{key}>{}</{key}>", coder_value(value)));
+            }
+        }
+    };
+    let mut text = format!("<function>\n<name>{}</name>", shown(tool.get("name")));
+    described(&mut text, tool);
+    text.push_str("\n<parameters>");
+    let parameters = tool.get("parameters").unwrap_or(&Value::Null);
+    let properties = parameters.get("properties").and_then(Value::as_object);
+    for (name, fields) in properties.into_iter().flatten() {
+        text.push_str(&format!("\n<parameter>\n<name>{name}</name>"));
+        if let Some(kind) = fields.get("type") {
+            text.push_str(&format!("\n<type>{}</type>", python_str(kind)));
+        }
+        described(&mut text, fields);
+        others(&mut text, fields, &["name", "type", "description"]);
+        text.push_str("\n</parameter>");
+    }
+    others(&mut text, parameters, &["type", "properties"]);
+    text.push_str("\n</parameters>");
+    others(
+        &mut text,
+        tool,
+        &["type", "name", "description", "parameters"],
+    );
+    text.push_str("\n</function>");
+    text
+}
+
+/// A value as Qwen3-Coder's template writes one: a table or a list by
+/// `tojson`, anything else by `string`.
+fn coder_value(value: &Value) -> String {
+    match value {
+        Value::Array(_) | Value::Object(_) => tojson(value),
+        other => python_str(other),
+    }
+}
+
+/// `value` as Jinja's `string` writes it, Python's `str`: `True`, `None`, and
+/// a list (a union `type`) as `['string', 'null']`.
+fn python_str(value: &Value) -> String {
+    fn repr(value: &Value) -> String {
+        let Value::String(s) = value else {
+            return python_str(value);
+        };
+        let quote = if s.contains('\'') && !s.contains('"') {
+            '"'
+        } else {
+            '\''
+        };
+        let mut text = String::from(quote);
+        for c in s.chars() {
+            match c {
+                '\\' => text.push_str("\\\\"),
+                '\n' => text.push_str("\\n"),
+                '\r' => text.push_str("\\r"),
+                '\t' => text.push_str("\\t"),
+                c if c == quote => {
+                    text.push('\\');
+                    text.push(c);
+                }
+                c => text.push(c),
+            }
+        }
+        text.push(quote);
+        text
+    }
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => "None".into(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Number(n) => n.to_string(),
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(repr).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Object(fields) => {
+            let fields: Vec<String> = fields
+                .iter()
+                .map(|(k, v)| format!("{}: {}", repr(&Value::String(k.clone())), repr(v)))
+                .collect();
+            format!("{{{}}}", fields.join(", "))
+        }
+    }
+}
+
+/// One call in Qwen3-Coder's XML, a value that is no string as `written`
+/// writes it.
+fn xml_call_text(name: &str, arguments: &str, written: fn(&Value) -> String) -> String {
     let mut text = format!("<tool_call>\n<function={name}>\n");
     if let Ok(Value::Object(arguments)) = serde_json::from_str(arguments) {
         for (key, value) in arguments {
             let value = match value {
                 Value::String(s) => s,
-                other => tojson(&other),
+                other => written(&other),
             };
             text.push_str(&format!("<parameter={key}>\n{value}\n</parameter>\n"));
         }
@@ -244,9 +657,23 @@ fn call_text(name: &str, arguments: &str) -> String {
     text
 }
 
-/// The grammar a forced call is held to: calls in the template's syntax to
+/// The JSON value production the Hermes grammar ends with (the host's
+/// `chat_template::chatml::JSON_GRAMMAR`, word for word).
+const JSON_GRAMMAR: &str = r#"json-object ::= "{" ws (json-members ws)? "}"
+json-members ::= json-pair (ws "," ws json-pair)*
+json-pair ::= json-string ws ":" ws json-value
+json-value ::= json-string | json-number | json-object | json-array | "true" | "false" | "null"
+json-string ::= "\"" json-chars "\""
+json-chars ::= json-char*
+json-char ::= [^"\\\x00-\x1f] | "\\" ["\\/bfnrt] | "\\u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F]
+json-number ::= "-"? [0-9]+ ("." [0-9]+)? ([eE] [+-]? [0-9]+)?
+json-array ::= "[" ws (json-value (ws "," ws json-value)* ws)? "]"
+ws ::= [ \t\n\r]{0,20}
+"#;
+
+/// The grammar a forced call is held to: calls in the variant's syntax to
 /// the tools named.
-pub fn tool_call_grammar(tools: &[String]) -> Option<String> {
+pub fn tool_call_grammar(tools: &[String], xml: bool, one: bool) -> Option<String> {
     let mut names: Vec<String> = Vec::new();
     for tool in tools {
         if let Ok(parsed) = serde_json::from_str::<Value>(tool) {
@@ -264,14 +691,33 @@ pub fn tool_call_grammar(tools: &[String]) -> Option<String> {
         return None;
     }
     let alternatives = names.join(" | ");
+    let more = if one { "" } else { r#" ("\n" tool-call)*"# };
+    if !xml {
+        return Some(format!(
+            r#"root ::= tool-call{more}
+tool-call ::= "<tool_call>\n" tool-json "\n</tool_call>"
+tool-json ::= "{{"  "\"name\": \"" tool-name "\", \"arguments\": " json-object "}}"
+tool-name ::= {alternatives}
+{JSON_GRAMMAR}"#
+        ));
+    }
     Some(format!(
-        r#"root ::= tool-call ("\n" tool-call)*
+        r#"root ::= tool-call{more}
 tool-call ::= "<tool_call>\n<function=" tool-name ">\n" parameter* "</function>\n</tool_call>"
 parameter ::= "<parameter=" parameter-name ">\n" parameter-value "\n</parameter>\n"
 parameter-name ::= [A-Za-z0-9_.-]+
 parameter-value ::= ([^<] | "<" [^/])*
 tool-name ::= {alternatives}"#
     ))
+}
+
+/// A Hermes call's `{"name": …, "arguments": …}` as its name and its
+/// arguments' JSON (`null` where it states none), as the host's decoder
+/// read it.
+pub fn parse_json_call(span: &str) -> Option<(String, String)> {
+    let call: Value = serde_json::from_str(span.trim()).ok()?;
+    let name = call["name"].as_str()?.to_string();
+    Some((name, call["arguments"].to_string()))
 }
 
 /// A `<function=NAME><parameter=K>V</parameter>…</function>` span as the
@@ -303,6 +749,49 @@ pub fn parse_call(span: &str) -> Option<(String, String)> {
         body = &value[end + PARAMETER_CLOSE.len()..];
     }
     Some((name, Value::Object(arguments).to_string()))
+}
+
+/// The arguments of a call to one of `tools`, `True`, `False` and `None` read
+/// as JSON's where the tool's schema has the argument a boolean or nullable:
+/// Qwen3-Coder's template shows the model its past calls spelled so. One the
+/// schema has a string, or does not name, stays the text it is.
+pub fn python_literals(tools: &[String], name: &str, arguments: &str) -> Option<String> {
+    let tool = tools.iter().find_map(|tool| {
+        let tool: Value = serde_json::from_str(tool).ok()?;
+        let tool = tool.get("function").cloned().unwrap_or(tool);
+        (tool["name"] == name).then_some(tool)
+    })?;
+    let properties = tool["parameters"]["properties"].as_object()?;
+    let mut arguments: Value = serde_json::from_str(arguments).ok()?;
+    for (key, value) in arguments.as_object_mut()? {
+        let (kind, read) = match value.as_str() {
+            Some("True") => ("boolean", Value::Bool(true)),
+            Some("False") => ("boolean", Value::Bool(false)),
+            Some("None") => ("null", Value::Null),
+            _ => continue,
+        };
+        if properties.get(key).is_some_and(|of| allows(of, kind)) {
+            *value = read;
+        }
+    }
+    Some(arguments.to_string())
+}
+
+/// Whether `schema` names `kind` among its types: its `type`, one or a list,
+/// or a branch of its `anyOf` or `oneOf`; OpenAPI's `nullable` names null.
+fn allows(schema: &Value, kind: &str) -> bool {
+    let branches = |key: &str| {
+        schema[key]
+            .as_array()
+            .is_some_and(|of| of.iter().any(|branch| allows(branch, kind)))
+    };
+    schema["type"] == kind
+        || schema["type"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|named| named == kind))
+        || branches("anyOf")
+        || branches("oneOf")
+        || (kind == "null" && schema["nullable"] == true)
 }
 
 /// JSON as the reference template writes it: Jinja's `tojson`, which is
@@ -353,6 +842,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_variant_is_read_from_driver_args_and_refused_by_name() {
+        assert_eq!(
+            Variant::of_args(&serde_json::json!({})),
+            Ok(Variant::default())
+        );
+        assert_eq!(Variant::of_args(&Value::Null), Ok(Variant::default()));
+        assert_eq!(
+            Variant::of_args(&serde_json::json!({"tools": "json", "think_cue": false})),
+            Ok(Variant {
+                tools: ToolSyntax::Json,
+                think_cue: false,
+                ..Variant::default()
+            })
+        );
+        let unknown = Variant::of_args(&serde_json::json!({"interleaved": true})).unwrap_err();
+        assert!(unknown.contains("`interleaved`"), "{unknown}");
+        let typed = Variant::of_args(&serde_json::json!({"think_cue": "no"})).unwrap_err();
+        assert!(typed.contains("driver_args.think_cue"), "{typed}");
+        for tools in [serde_json::json!("yaml"), true.into()] {
+            let why = Variant::of_args(&serde_json::json!({"tools": tools})).unwrap_err();
+            assert!(
+                why.contains("driver_args.tools") && why.contains("coder"),
+                "{why}"
+            );
+        }
+        assert!(Variant::of_args(&serde_json::json!([1])).is_err());
+    }
+
+    #[test]
     fn json_is_written_as_tojson_writes_it() {
         assert_eq!(
             retojson(
@@ -378,7 +896,7 @@ mod tests {
     #[test]
     fn a_call_is_written_in_the_templates_syntax() {
         assert_eq!(
-            call_text("f", r#"{"a":"x","b":[1,2]}"#),
+            xml_call_text("f", r#"{"a":"x","b":[1,2]}"#, tojson),
             "<tool_call>\n<function=f>\n<parameter=a>\nx\n</parameter>\n<parameter=b>\n[1, 2]\n</parameter>\n</function>\n</tool_call>"
         );
     }
@@ -386,9 +904,210 @@ mod tests {
     #[test]
     fn reasoning_splits_where_the_block_closes() {
         assert_eq!(
-            split_reasoning("<think>\nhm\n</think>\n\nfour"),
+            split_reasoning("<think>\nhm\n</think>\n\nfour", true),
             ("hm", "four")
         );
-        assert_eq!(split_reasoning(" four "), ("", "four"));
+        assert_eq!(split_reasoning(" four ", true), ("", "four"));
+        assert_eq!(
+            split_reasoning("<think>\n hm \n</think>\n\n four ", false),
+            (" hm ", " four ")
+        );
+        assert_eq!(split_reasoning(" four ", false), ("", " four "));
+    }
+
+    #[test]
+    fn a_tool_named_is_called_once() {
+        let tools = [r#"{"type":"function","function":{"name":"f"}}"#.to_string()];
+        for xml in [false, true] {
+            let root = |one| {
+                let g = tool_call_grammar(&tools, xml, one).unwrap();
+                g.lines().next().unwrap().to_string()
+            };
+            assert_eq!(root(false), r#"root ::= tool-call ("\n" tool-call)*"#);
+            assert_eq!(root(true), "root ::= tool-call");
+        }
+    }
+
+    /// The tokens of Qwen 2.5's tokenizer this driver asks for, which has no
+    /// think tokens.
+    const QWEN25: [&str; 3] = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"];
+
+    fn find(literals: &[&str]) -> Result<Specials, String> {
+        Specials::find(|l| {
+            literals
+                .iter()
+                .position(|x| *x == l)
+                .map(|i| 1000 + i as u32)
+        })
+    }
+
+    /// The template `args` state over `specials`, a text's tokens its bytes.
+    fn stated(specials: Specials, args: Value) -> Result<Template, String> {
+        Template::new(
+            |text| text.bytes().map(u32::from).collect(),
+            specials,
+            Variant::of_args(&args)?,
+        )
+    }
+
+    /// What `tokens` spell, over [`stated`]'s bytes.
+    fn spelled(tokens: &[u32]) -> String {
+        let all = [&QWEN25[..], &[THINK_OPEN, THINK_CLOSE]].concat();
+        let bytes = tokens.iter().flat_map(|&t| match t.checked_sub(1000) {
+            Some(at) => all[at as usize].as_bytes().to_vec(),
+            None => vec![t as u8],
+        });
+        String::from_utf8(bytes.collect()).unwrap()
+    }
+
+    #[test]
+    fn a_template_that_knows_no_thinking_writes_and_reads_none() {
+        let no = || serde_json::json!({"thinks": false});
+        let qwen25 = find(&QWEN25).unwrap();
+        // Qwen3-Coder's tokenizer has the tokens, its template no use of them.
+        let coder = find(&[&QWEN25[..], &[THINK_OPEN, THINK_CLOSE]].concat()).unwrap();
+        for specials in [qwen25, coder] {
+            let t = stated(specials, no()).unwrap();
+            assert_eq!(t.think, None);
+            assert!(!t.cue_opens(true));
+            for thinking in [true, false] {
+                assert_eq!(spelled(t.cue(thinking)), "<|im_start|>assistant\n");
+            }
+            let past = "<think>\none\n</think>\n\nthree";
+            assert_eq!(
+                spelled(&t.assistant_calls(past, &[], true)),
+                format!("<|im_start|>assistant\n{past}<|im_end|>\n")
+            );
+        }
+        let why = stated(qwen25, Value::Null).err().unwrap();
+        assert!(why.contains("`thinks = False`"), "{why}");
+        for key in ["think_cue", "preserve_thinking"] {
+            let mut args = no();
+            args[key] = true.into();
+            let why = stated(coder, args).err().unwrap();
+            assert!(why.contains(key), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_request_without_a_system_message_has_the_variants() {
+        let tools = [r#"{"type":"function","function":{"name":"f"}}"#.to_string()];
+        let held = find(&[&QWEN25[..], &[THINK_OPEN, THINK_CLOSE]].concat()).unwrap();
+        let none = stated(held, serde_json::json!({"tools": "json"})).unwrap();
+        let both = stated(
+            held,
+            serde_json::json!({"tools": "json", "default_system": "A.",
+                               "default_tools_system": "B."}),
+        )
+        .unwrap();
+        assert!(none.open(None, &[], None).is_empty());
+        assert_eq!(
+            spelled(&both.open(None, &[], None)),
+            "<|im_start|>system\nA.<|im_end|>\n"
+        );
+        assert!(spelled(&none.open(None, &tools, None)).starts_with("<|im_start|>system\n# Tools"));
+        assert!(
+            spelled(&both.open(None, &tools, None))
+                .starts_with("<|im_start|>system\nB.\n\n# Tools")
+        );
+        // A message of the request's own stands, an empty one too.
+        for own in ["Mine.", ""] {
+            for tools in [&[][..], &tools] {
+                assert_eq!(
+                    both.open(Some(own), tools, None),
+                    none.open(Some(own), tools, None)
+                );
+            }
+        }
+        for key in ["default_system", "default_tools_system"] {
+            let mut args = serde_json::json!({});
+            args[key] = true.into();
+            let why = stated(held, args).err().unwrap();
+            assert!(why.contains(key) && why.contains("a string"), "{why}");
+        }
+    }
+
+    /// What Qwen3-Coder's own template renders of the test's tool.
+    const CODER_TOOL: &str = "<function>\n<name>f</name>\n<description>Does f.</description>\n<parameters>\n<parameter>\n<name>a</name>\n<type>['string', 'null']</type>\n<description>An a.</description>\n<enum>[\"x\", \"y\"]</enum>\n</parameter>\n<parameter>\n<name>b</name>\n<type>integer</type>\n<default>None</default>\n<minimum>1</minimum>\n</parameter>\n<additionalProperties>False</additionalProperties>\n<required>[\"a\"]</required>\n</parameters>\n<strict>True</strict>\n</function>";
+
+    #[test]
+    fn a_coder_calls_python_literals_are_read_by_the_tools_schema() {
+        let tools = [serde_json::json!({"type": "function", "function": {
+            "name": "f", "parameters": {"type": "object", "properties": {
+                "flag": {"type": "boolean"}, "off": {"type": "boolean"},
+                "text": {"type": "string"}, "none_text": {"type": "string"},
+                "maybe": {"type": ["string", "null"]},
+                "any": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                "count": {"type": "integer"}
+            }}
+        }})
+        .to_string()];
+        let stated = r#"{"flag":"True","off":"False","text":"True","none_text":"None","maybe":"None","any":"None","count":"None","unnamed":"True","n":3}"#;
+        let read = python_literals(&tools, "f", stated).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&read).unwrap(),
+            serde_json::json!({"flag": true, "off": false, "text": "True", "none_text": "None",
+                               "maybe": null, "any": null, "count": "None", "unnamed": "True",
+                               "n": 3})
+        );
+        // A tool the request does not offer has no schema to read by.
+        assert_eq!(python_literals(&tools, "g", stated), None);
+    }
+
+    /// Held to its own template's rendering, the call too.
+    #[test]
+    fn a_tool_is_described_as_qwen3_coders_template_describes_it() {
+        let tool = serde_json::json!({"type": "function", "function": {
+            "name": "f", "description": " Does f. ", "strict": true,
+            "parameters": {"type": "object", "additionalProperties": false, "properties": {
+                "a": {"type": ["string", "null"], "description": "An a.\n", "enum": ["x", "y"]},
+                "b": {"type": "integer", "default": null, "minimum": 1}
+            }, "required": ["a"]}
+        }});
+        assert_eq!(coder_tool(&tool), CODER_TOOL);
+        assert_eq!(
+            xml_call_text("f", r#"{"a":true,"b":null,"c":{"d":true}}"#, coder_value),
+            "<tool_call>\n<function=f>\n<parameter=a>\nTrue\n</parameter>\n<parameter=b>\nNone\n</parameter>\n<parameter=c>\n{\"d\": true}\n</parameter>\n</function>\n</tool_call>"
+        );
+    }
+
+    #[test]
+    fn a_messages_outer_spaces_are_kept_where_the_template_keeps_them() {
+        let held = find(&[&QWEN25[..], &[THINK_OPEN, THINK_CLOSE]].concat()).unwrap();
+        let t = |tools: &str, trims: bool| {
+            stated(held, serde_json::json!({"tools": tools, "trims": trims})).unwrap()
+        };
+        let call = [("f".to_string(), "{}".to_string())];
+        for (trims, text) in [(true, "hi"), (false, " hi\n")] {
+            let t = t("json", trims);
+            let turn = |role: &str| format!("<|im_start|>{role}\n{text}<|im_end|>\n");
+            assert_eq!(spelled(&t.open(Some(" hi\n"), &[], None)), turn("system"));
+            assert_eq!(spelled(&t.system(" hi\n")), turn("system"));
+            assert_eq!(spelled(&t.user(" hi\n")), turn("user"));
+            assert_eq!(
+                spelled(&t.assistant_calls(" hi\n", &[], false)),
+                turn("assistant")
+            );
+        }
+        let coder = spelled(&t("coder", false).assistant_calls(" hi\n", &call, false));
+        assert!(coder.contains("\nhi\n\n<tool_call>"), "{coder}");
+        let why = stated(held, serde_json::json!({"trims": "no"}))
+            .err()
+            .unwrap();
+        assert!(why.contains("driver_args.trims"), "{why}");
+    }
+
+    #[test]
+    fn one_think_token_without_the_other_is_refused_by_name() {
+        for (held, missing) in [(THINK_OPEN, THINK_CLOSE), (THINK_CLOSE, THINK_OPEN)] {
+            let why = find(&[&QWEN25[..], &[held]].concat()).unwrap_err();
+            assert!(why.contains(&format!("`{missing}`")), "{why}");
+        }
+        assert!(
+            find(&[&QWEN25[..], &[THINK_OPEN, THINK_CLOSE]].concat())
+                .unwrap()
+                .think
+                .is_some()
+        );
     }
 }

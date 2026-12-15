@@ -55,7 +55,7 @@ fn every_older_gpt_oss_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut stored) = (0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == "gpt_oss")
+        .filter(|d| d.package().is_some_and(|p| p.name() == "gpt_oss"))
     {
         let id = d.model.id.as_str();
         let (_, entry, dims) = SIZES
@@ -135,7 +135,8 @@ fn an_interleaved_gate_and_up_release_is_read_by_both_under_their_joins() {
     let src = gpt_oss_checkpoint(dir.path(), &SIZES[1].2, GptOssLayout::Hf);
     let d = poem_compiler::catalog::deployment(MINI).unwrap();
     let why = d
-        .package
+        .package()
+        .unwrap()
         .import(&d.model.id, &d.deploy, &src, poem::Platform::Cuda)
         .unwrap_err()
         .to_string();

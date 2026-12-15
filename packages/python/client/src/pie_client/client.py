@@ -690,7 +690,10 @@ class PieClient:
     ) -> Matcher:
         """A matcher at the start of one grammar, or of any JSON given none.
         The grammar compiles where a process binds it, and an error in it
-        fails that launch."""
+        fails that launch. It ends at the stop tokens the model's template
+        states; a model served by a program states none, so its guest must
+        check that the matcher is terminated before asking for a mask, which
+        traps once nothing more may come."""""
         source: Any = "json"
         if json_schema is not None:
             source = {"json_schema": json_schema}

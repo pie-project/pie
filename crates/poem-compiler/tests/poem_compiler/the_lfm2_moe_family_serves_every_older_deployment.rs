@@ -59,7 +59,7 @@ fn every_older_lfm2_moe_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut targeted, mut stored) = (0, 0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == "lfm2_moe")
+        .filter(|d| d.package().is_some_and(|p| p.name() == "lfm2_moe"))
     {
         let (entry, dims) = match d.model.id.as_str() {
             "lfm25-24b-a2b" => ("lfm2_moe_24b_a2b.poem", a2b(40)),

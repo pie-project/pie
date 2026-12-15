@@ -346,6 +346,7 @@ pub async fn dflash_prefill(
     if prompt.is_empty() {
         return Err("a prefill needs at least one token".into());
     }
+    super::prompt_fits(prompt.len())?;
     let block = draft.rows;
     let from = draft.proposals_from.min(1) as usize;
     let widest = block + 1 - from as u32;

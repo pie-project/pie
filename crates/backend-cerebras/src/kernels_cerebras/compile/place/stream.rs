@@ -127,8 +127,7 @@ mod tests {
     use crate::kernels_cerebras::compile::stream::build::Program;
 
     fn trace(name: &str) -> poem_ir::Trace {
-        poem_compiler::catalog::repository()
-            .parse(name)
+        poem_compiler::catalog::parse(name)
             .unwrap_or_else(|| panic!("{name} parses"))
             .trace(poem_ir::Platform::Cerebras)
     }

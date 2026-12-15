@@ -25,8 +25,6 @@ pub trait Grammars {
     /// A matcher over the documents `schema` (a JSON Schema) admits.
     fn schema(&self, schema: &str) -> Result<Self::Matcher, String>;
     fn decode(&self, tokens: &[u32]) -> String;
-    /// The tokens a matcher allows exactly where its grammar could end.
-    fn stops(&self) -> &[u32];
 }
 
 enum Phase<M> {
@@ -156,15 +154,6 @@ impl<G: Grammars> Triggered<G> {
             matcher: self.grammars.literal(&[end.as_str()])?,
         })
     }
-
-    /// Whether `matcher`'s grammar could end here.
-    fn complete(&self, matcher: &mut G::Matcher) -> bool {
-        let mask = matcher.mask();
-        self.grammars
-            .stops()
-            .iter()
-            .any(|&stop| inferlet::mask::bit_allowed(&mask, stop as usize))
-    }
 }
 
 impl<G: Grammars> Guide for Triggered<G> {
@@ -217,7 +206,7 @@ impl<G: Grammars> Guide for Triggered<G> {
                 mut matcher,
             } => {
                 matcher.accept(token)?;
-                if self.complete(&mut matcher) {
+                if matcher.is_terminated() {
                     self.end(structure)?
                 } else {
                     Phase::Schema { structure, matcher }
@@ -225,7 +214,7 @@ impl<G: Grammars> Guide for Triggered<G> {
             }
             Phase::End { mut matcher } => {
                 matcher.accept(token)?;
-                if self.complete(&mut matcher) {
+                if matcher.is_terminated() {
                     Phase::Free {
                         tail: String::new(),
                     }
@@ -244,14 +233,15 @@ impl<G: Grammars> Guide for Triggered<G> {
 
 /// The host's grammars, over the loaded model's tokenizer.
 pub struct Host {
+    /// The tokens its matchers allow exactly where their grammar could end.
     stops: Vec<u32>,
 }
 
 impl Host {
     pub fn new() -> Self {
-        let mut stops = inferlet::chat::stop_tokens();
-        stops.extend(inferlet::chat::seal());
-        Self { stops }
+        Self {
+            stops: inferlet::chat::stop_tokens(),
+        }
     }
 }
 
@@ -288,21 +278,17 @@ impl Grammars for Host {
         let grammar =
             inferlet::grammar::Grammar::from_ebnf(&format!("root ::= {}", body.join(" | ")))
                 .map_err(|e| format!("structural tag literal: {e:?}"))?;
-        Ok(inferlet::grammar::Matcher::new(&grammar))
+        Ok(inferlet::grammar::Matcher::new(&grammar, &self.stops))
     }
 
     fn schema(&self, schema: &str) -> Result<Self::Matcher, String> {
         let grammar = inferlet::grammar::Grammar::from_json_schema(schema)
             .map_err(|e| format!("structural tag schema: {e:?}"))?;
-        Ok(inferlet::grammar::Matcher::new(&grammar))
+        Ok(inferlet::grammar::Matcher::new(&grammar, &self.stops))
     }
 
     fn decode(&self, tokens: &[u32]) -> String {
         inferlet::model::decode(tokens).unwrap_or_default()
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
     }
 }
 
@@ -331,14 +317,11 @@ mod tests {
     }
 
     /// Every token whose text keeps `done` a prefix of something `ok`
-    /// admits, and the stop where `end` says the grammar could end.
-    fn allowed(done: &str, ok: impl Fn(&str) -> bool, end: bool) -> Vec<u32> {
-        let mut ids: Vec<u32> = (0..VOCAB as u32)
+    /// admits.
+    fn allowed(done: &str, ok: impl Fn(&str) -> bool) -> Vec<u32> {
+        let ids: Vec<u32> = (0..VOCAB as u32)
             .filter(|&t| t != STOP && !spell(t).is_empty() && ok(&format!("{done}{}", spell(t))))
             .collect();
-        if end {
-            ids.push(STOP);
-        }
         pack_allowed(VOCAB, &ids)
     }
 
@@ -379,7 +362,9 @@ mod tests {
 
     impl Guide for Fake {
         fn mask(&mut self) -> Vec<u32> {
-            allowed(self.done(), |t| self.admits(t), self.complete())
+            // The host's traps here for a model that states no stop tokens.
+            assert!(!self.complete(), "a mask past a complete grammar");
+            allowed(self.done(), |t| self.admits(t))
         }
 
         fn accept(&mut self, token: u32) -> Result<(), String> {
@@ -394,7 +379,7 @@ mod tests {
         }
 
         fn is_terminated(&self) -> bool {
-            false
+            self.complete()
         }
     }
 
@@ -416,10 +401,6 @@ mod tests {
 
         fn decode(&self, tokens: &[u32]) -> String {
             tokens.iter().map(|&t| spell(t)).collect()
-        }
-
-        fn stops(&self) -> &[u32] {
-            &[STOP]
         }
     }
 

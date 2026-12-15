@@ -17,7 +17,8 @@ fn a_miniature_cut_short_of_its_shared_tail_traces() {
             .clone();
         cut.deploy.layers = Some(layers);
         for platform in [Platform::Metal, Platform::Xla] {
-            cut.package
+            cut.package()
+                .unwrap()
                 .trace(&cut.model.id, &cut.deploy, &cut.name, platform)
                 .unwrap_or_else(|why| panic!("{name} at {layers} layers on {platform:?}: {why:#}"));
         }

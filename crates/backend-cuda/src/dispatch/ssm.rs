@@ -1626,6 +1626,17 @@ impl Run<'_> {
             }
             t
         });
+        // ROCm has no chunked gated-delta kernel.
+        #[cfg(feature = "rocm")]
+        {
+            let _ = (
+                ctx, qkv, z, gates, pool, tail, k_heads, v_heads, k_dim, v_dim, y,
+            );
+            Err(crate::kernels_cuda::Error::Unsupported {
+                op: "ssm.gated_delta_chunked",
+            })
+        }
+        #[cfg(not(feature = "rocm"))]
         crate::kernels_cuda::ssm::gated_delta_chunked_with_tail(
             ctx,
             qkv,

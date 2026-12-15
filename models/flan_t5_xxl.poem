@@ -1,0 +1,20 @@
+# Flan-T5 XXL (`google/flan-t5-xxl`): 24 layers each side at 4096 wide.
+
+load("./lib/t5.poem", "t5")
+
+FLAN_T5_XXL = struct(
+    layers = 24,
+    dec_layers = 24,
+    vocab = 32128,
+    d_model = 4096,
+    d_kv = 64,
+    heads = 64,
+    d_ff = 10240,
+    rel_buckets = 32,
+    rel_max_dist = 128,
+    max_len = 512,
+    per_layer_bias = False,
+    eps = 1e-6,
+)
+
+MODEL = t5(FLAN_T5_XXL)

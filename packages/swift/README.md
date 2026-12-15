@@ -59,11 +59,13 @@ A refusal throws `PieError.handleFailed(code, reason)`, whose `code` is a `Handl
 
 ## Models & build
 
-Import a `.metal.zt` artifact on macOS:
+Import a `.metal.zt` artifact on macOS, the model entry `qwen35_d0p8b` at 4-bit weights:
 
 ```bash
-ztensor import /path/to/Qwen3.5-0.8B --deployment qwen35-d0.8b-u4g64-kv-bf16
+ztensor import /path/to/Qwen3.5-0.8B --platform metal --spec qwen35_d0p8b --weights u4g64
 ```
+
+and serve it by that entry (`Configuration.spec = "qwen35_d0p8b"`), as stored.
 
 ```bash
 ./build-xcframework.sh                  # ../c → build/PieServerCore.xcframework

@@ -67,7 +67,7 @@ fn every_older_mimo2_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut stored) = (0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == "mimo2")
+        .filter(|d| d.package().is_some_and(|p| p.name() == "mimo2"))
     {
         let (entry, dims) = sizes(&d.model.id)
             .unwrap_or_else(|| panic!("`{}`: no program serves `{}`", d.name, d.model.id));

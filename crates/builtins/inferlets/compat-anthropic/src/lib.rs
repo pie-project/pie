@@ -409,6 +409,7 @@ impl Stream {
 async fn main(input: String) -> Result<String, String> {
     let envelope = Envelope::parse(&input).map_err(invalid)?;
     let req = parse(envelope.body)?;
+    compat::check(&req).map_err(invalid)?;
     let id = format!("msg_{}", compat::short_id());
     let model = inferlet::model::name();
     let stream = req.stream;

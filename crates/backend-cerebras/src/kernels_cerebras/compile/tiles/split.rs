@@ -498,8 +498,7 @@ mod tests {
     /// in rb's second half.
     #[test]
     fn a_shared_expert_and_a_dense_layer_cut_into_the_bank() {
-        let t = poem_compiler::catalog::repository()
-            .parse("unlimited-ocr-mini-bf16-kv-bf16")
+        let t = poem_compiler::catalog::parse("unlimited-ocr-mini-bf16-kv-bf16")
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
         let shape = target::shape(&t).unwrap();
@@ -645,8 +644,7 @@ mod tests {
     #[test]
     fn q_k_biases_and_head_norms_share_qb() {
         use crate::kernels_cerebras::compile::tiles::spec::{Fill, Gather};
-        let t = poem_compiler::catalog::repository()
-            .parse("glm47-mini-bf16-kv-bf16")
+        let t = poem_compiler::catalog::parse("glm47-mini-bf16-kv-bf16")
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
         let shape = target::shape(&t).unwrap();
@@ -716,8 +714,7 @@ mod tests {
     #[test]
     fn a_sigmoid_routers_pick_biases_ride_in_rb() {
         use crate::kernels_cerebras::compile::tiles::spec::{Fill, Gather};
-        let t = poem_compiler::catalog::repository()
-            .parse("glm45-air-mini-bf16-kv-bf16")
+        let t = poem_compiler::catalog::parse("glm45-air-mini-bf16-kv-bf16")
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
         let shape = target::shape(&t).unwrap();

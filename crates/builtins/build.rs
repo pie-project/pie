@@ -14,6 +14,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The guest crates every built-in is built on.
+const GUEST_CRATES: &[&str] = &[
+    "crates/inferlet/src",
+    "crates/inferlet/wit",
+    "crates/client/src",
+    "crates/inferlet-macros/src",
+    "crates/eta-dsl/src",
+];
+
+/// What the drivers are built on beside them.
+const WIRE: &[&str] = &["crates/inferlet-wire/src"];
+
 struct Builtin {
     name: String,
     dir: PathBuf,
@@ -25,6 +37,7 @@ fn main() {
         .canonicalize()
         .expect("repository root");
     let inferlets = manifest_dir().join("inferlets");
+    let drivers = root.join("drivers");
     let policies = root.join("policies");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let target_dir = env::var_os("PIE_BUILTINS_TARGET_DIR").map(PathBuf::from);
@@ -34,17 +47,15 @@ fn main() {
     for dep in ["compat", "Cargo.toml", "Cargo.lock"] {
         println!("cargo:rerun-if-changed={}", inferlets.join(dep).display());
     }
-    for dep in [
-        "crates/inferlet/src",
-        "crates/inferlet/wit",
-        "crates/client/src",
-        "crates/inferlet-macros/src",
-        "crates/eta-dsl/src",
-    ] {
+    for dep in ["Cargo.toml", "Cargo.lock"] {
+        println!("cargo:rerun-if-changed={}", drivers.join(dep).display());
+    }
+    for dep in GUEST_CRATES.iter().chain(WIRE) {
         println!("cargo:rerun-if-changed={}", root.join(dep).display());
     }
 
     let builtins = find_builtins(&inferlets);
+    let driver_builtins = find_builtins(&drivers);
     // Policies are no binary's: pie loads them at run time
     // (`daemon::paths::policy_component`). The `test-policies` feature, a
     // dev-dependency's, builds every one of `policies/` for the policy
@@ -68,7 +79,11 @@ fn main() {
         Vec::new()
     };
     let components = policies.join("target").join("components");
-    for builtin in builtins.iter().chain(&policy_builtins) {
+    for builtin in builtins
+        .iter()
+        .chain(&driver_builtins)
+        .chain(&policy_builtins)
+    {
         println!("cargo:rerun-if-changed={}", builtin.dir.display());
     }
 
@@ -84,25 +99,25 @@ fn main() {
     // keys a path crate's symbols by where it lies), so a key on a
     // built-in's behaviour (a committed host cover's) takes this, not the
     // component's hash.
-    let mut inputs: Vec<PathBuf> = vec![inferlets.clone()];
-    for dep in [
-        "crates/inferlet/src",
-        "crates/inferlet/wit",
-        "crates/client/src",
-        "crates/inferlet-macros/src",
-        "crates/eta-dsl/src",
-    ] {
-        inputs.push(root.join(dep));
-    }
-    let source = source_fingerprint(&root, &inputs);
+    // The drivers have their own: an edit to one changes no key of a
+    // built-in it is no part of.
+    let of = |workspace: &PathBuf, deps: &[&[&str]]| {
+        let mut inputs = vec![workspace.clone()];
+        inputs.extend(deps.iter().copied().flatten().map(|dep| root.join(dep)));
+        source_fingerprint(&root, &inputs)
+    };
+    let source = of(&inferlets, &[GUEST_CRATES]);
+    let driver_source = of(&drivers, &[GUEST_CRATES, WIRE]);
     let mut generated = format!(
-        "/// What the built-ins are built from, by content.\npub const SOURCE: &str = {source:?};\n"
+        "/// What the built-ins are built from, by content.\npub const SOURCE: &str = {source:?};\n\
+         /// What the drivers are built from, by content.\npub const DRIVER_SOURCE: &str = {driver_source:?};\n"
     );
     // Inferlets are WASI 0.3 components as built. PLEX 1.1 policies are
     // core modules carrying their component type, made components here: a
     // policy imports only the contract, no WASI.
     for (name, workspace, set, target) in [
         ("ALL", &inferlets, &builtins, "wasm32-wasip3"),
+        ("DRIVERS", &drivers, &driver_builtins, "wasm32-wasip3"),
         (
             "POLICIES",
             &policies,
@@ -110,6 +125,11 @@ fn main() {
             "wasm32-unknown-unknown",
         ),
     ] {
+        let states = if name == "DRIVERS" {
+            "DRIVER_SOURCE"
+        } else {
+            "SOURCE"
+        };
         let staged_dir = out_dir.join(name.to_lowercase());
         fs::create_dir_all(&staged_dir).expect("create staging directory");
         generated.push_str(&format!("static {name}: &[Builtin] = &[\n"));
@@ -143,7 +163,7 @@ fn main() {
                         .unwrap_or_else(|e| panic!("{} was not built: {e}", wasm.display()));
                 }
                 generated.push_str(&format!(
-                    "    Builtin {{ name: {:?}, component: include_bytes!({:?}), source: SOURCE }},\n",
+                    "    Builtin {{ name: {:?}, component: include_bytes!({:?}), source: {states} }},\n",
                     builtin.name,
                     staged.display().to_string(),
                 ));

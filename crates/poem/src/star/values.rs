@@ -102,9 +102,24 @@ pub fn alloc_precision<'v>(heap: Heap<'v>, precision: Precision) -> Value<'v> {
     }
 }
 
-/// A weight a layout declares.
+/// A weight a layout declares, and which declaration it is: a serial that
+/// follows the value when a program's model is frozen, as its heap identity
+/// does not (a turn names its signs by it).
 #[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
-pub struct WeightValue(#[allocative(skip)] pub Weight);
+pub struct WeightValue(#[allocative(skip)] pub Weight, u64);
+
+impl WeightValue {
+    /// `w`, a declaration of its own.
+    pub fn new(w: Weight) -> WeightValue {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        WeightValue(w, SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Which declaration this is.
+    pub(crate) fn serial(&self) -> u64 {
+        self.1
+    }
+}
 
 starlark_simple_value!(WeightValue);
 
@@ -176,8 +191,8 @@ fn weight_methods(builder: &mut MethodsBuilder) {
         crate::star::forward::dsl("packed", || {
             let w = this.0.clone().packed(segments.items);
             match heads.into_option() {
-                Some(heads) => WeightValue(w.heads(heads.items)),
-                None => WeightValue(w),
+                Some(heads) => WeightValue::new(w.heads(heads.items)),
+                None => WeightValue::new(w),
             }
         })
     }
@@ -185,7 +200,9 @@ fn weight_methods(builder: &mut MethodsBuilder) {
     /// The weight is a bank of experts, each one's rows cut into
     /// `segments`, a rank holding a share of every expert.
     fn bank(this: &WeightValue, segments: UnpackList<u64>) -> anyhow::Result<WeightValue> {
-        crate::star::forward::dsl("bank", || WeightValue(this.0.clone().bank(segments.items)))
+        crate::star::forward::dsl("bank", || {
+            WeightValue::new(this.0.clone().bank(segments.items))
+        })
     }
 
     /// The weight is cut along its rows between ranks; `heads` are the
@@ -197,15 +214,15 @@ fn weight_methods(builder: &mut MethodsBuilder) {
         crate::star::forward::dsl("columns", || {
             let w = this.0.clone().columns();
             match heads.into_option() {
-                Some(heads) => WeightValue(w.heads([heads])),
-                None => WeightValue(w),
+                Some(heads) => WeightValue::new(w.heads([heads])),
+                None => WeightValue::new(w),
             }
         })
     }
 
     /// The weight is cut along its last axis between ranks.
     fn rows(this: &WeightValue) -> anyhow::Result<WeightValue> {
-        crate::star::forward::dsl("rows", || WeightValue(this.0.clone().rows()))
+        crate::star::forward::dsl("rows", || WeightValue::new(this.0.clone().rows()))
     }
 
     /// The weight is stored against inputs turned by `H·S`, the blockwise
@@ -222,7 +239,7 @@ fn weight_methods(builder: &mut MethodsBuilder) {
             block,
             origin: crate::star::paths::origin(signs),
         }));
-        Ok(WeightValue(w))
+        Ok(WeightValue::new(w))
     }
 
     #[starlark(attribute)]

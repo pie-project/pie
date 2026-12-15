@@ -327,6 +327,7 @@ async fn main(raw: String) -> Result<String, String> {
     let im_start  = tok.token_id("<|im_start|>").ok_or("missing <|im_start|>")?;
     let im_end    = tok.token_id("<|im_end|>").ok_or("missing <|im_end|>")?;
     let eot       = tok.token_id("<|endoftext|>");
+    let stops: Vec<u32> = [Some(im_end), eot].into_iter().flatten().collect();
     let think_open  = tok.token_id("<think>");
     let think_close = tok.token_id("</think>");
     let tool_open   = tok.token_id("<tool_call>");
@@ -360,7 +361,7 @@ async fn main(raw: String) -> Result<String, String> {
     let tool_grammar = req.tool_json_schema().map(|s| Grammar::from_json_schema(&tok, &s)).transpose()?;
     let mut active_matcher: Option<Matcher> = req
         .response_json_schema()
-        .map(|s| Grammar::from_json_schema(&tok, &s).map(|g| Matcher::new(&g)))
+        .map(|s| Grammar::from_json_schema(&tok, &s).map(|g| Matcher::new(&g, &stops)))
         .transpose()?;
 
     let has_dflash = inferlet::model::has_switch("mode", "dflash");
@@ -385,7 +386,7 @@ async fn main(raw: String) -> Result<String, String> {
             if tool_buf.is_none() && Some(cur) == tool_open {
                 tool_buf = Some(String::new());
                 if let Some(g) = &tool_grammar {
-                    active_matcher = Some(Matcher::new(g));
+                    active_matcher = Some(Matcher::new(g, &stops));
                 }
                 continue;
             }

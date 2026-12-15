@@ -253,7 +253,7 @@ fn a_device_fold_replays_what_a_host_fold_replays() {
     if crate::common_dit::device().is_none() {
         return;
     }
-    let mut model = Model::load_with("qwen35-tiny", None, 256, 7, None);
+    let mut model = Model::load_with("qwen35_tiny", None, 256, 7, None);
     let mut refs = Refs::of(&model);
     let (rs_shape, rs_tokens) = rs_list(&refs);
     let instance = bind_fold(&mut model);

@@ -32,6 +32,14 @@ pub struct CudaEngineOptions {
     pub expert_load_window: Option<u32>,
     pub expert_rebalance_moves: Option<u32>,
     pub expert_rebalance_gain: Option<f64>,
+    /// The bytes of local memory a kernel thread may spill, reserved at
+    /// load for every thread the device holds at once and taken before the
+    /// pool sizes its kv and state (2048 bytes a thread is ~250 MiB over
+    /// 82 units of 1536 threads). A fused region of many lanes spills
+    /// more (16 lanes 464 bytes, 32 lanes 1464); one past the reservation
+    /// grows it at its load where the device has room, and is refused by
+    /// name where it has none. Omit for 2048.
+    pub spill_per_thread: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

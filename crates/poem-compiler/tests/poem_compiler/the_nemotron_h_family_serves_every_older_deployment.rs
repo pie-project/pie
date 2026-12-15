@@ -139,7 +139,7 @@ fn every_older_nemotron_h_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut targeted, mut stored, mut otherwise) = (0, 0, 0, Vec::new());
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == "nemotron_h")
+        .filter(|d| d.package().is_some_and(|p| p.name() == "nemotron_h"))
     {
         let (entry, dims) = sizes(&d.model.id)
             .unwrap_or_else(|| panic!("`{}`: no program serves `{}`", d.name, d.model.id));

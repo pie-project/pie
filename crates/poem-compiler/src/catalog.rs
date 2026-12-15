@@ -2,12 +2,13 @@
 //! the name it is served by. A build embeds its packages; the tests read the
 //! repository's through [`repository`]. Nothing here names a model.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use checkpoint::contract::ModelContract;
 use poem::generative::Generative;
-use poem::star::{Deploy, Model, Package, Published};
+use poem::star::{Deploy, Knobs, Model, Package, Program, Published};
 use poem::{Dtype, Platform, Trace};
 
 /// Why a model does not serve a deployment.
@@ -15,11 +16,30 @@ use poem::{Dtype, Platform, Trace};
 #[error("{0}")]
 pub struct Refused(pub String);
 
+/// What serves a deployment: an older package, by the deployment its slug
+/// names; or a program (an entry and the files it loads), served as its
+/// checkpoint stores it. TRANSITIONAL: the package side goes with `SPECS`.
+#[derive(Clone)]
+pub enum Origin {
+    Package(Arc<Package>),
+    Program(Arc<Served>),
+}
+
+/// A program and the knobs it serves a checkpoint by.
+pub struct Served {
+    pub program: Arc<Program>,
+    pub knobs: Knobs,
+    digest: String,
+    /// Whether it serves an artifact, its planes as the lowered trace names
+    /// them, not a release its formats read.
+    artifact: bool,
+}
+
 /// One deployment of one model, under the name it is served by.
 #[derive(Clone)]
 pub struct Deployment {
     pub name: String,
-    pub package: Arc<Package>,
+    pub origin: Origin,
     pub model: Model,
     pub deploy: Deploy,
 }
@@ -29,25 +49,548 @@ impl Deployment {
     pub fn of(package: Arc<Package>, model: &Model, deploy: Deploy) -> Deployment {
         Deployment {
             name: model.name(&deploy),
-            package,
+            origin: Origin::Package(package),
             model: model.clone(),
             deploy,
         }
     }
 
+    /// The program `program` serving `src` as `src` stores it, under
+    /// `name`: the parts it holds, of each exclusive group `drafter` where
+    /// it is the group's, else the first it holds; each weight at the
+    /// precision it is stored at; its kv at `kv`, else the model's own;
+    /// across `tp` tensor and `ep` expert ranks.
+    pub fn of_program(
+        program: Program,
+        name: &str,
+        src: &ztensor::Source,
+        drafter: Option<&str>,
+        kv: Option<Dtype>,
+        tp: u32,
+        ep: u32,
+    ) -> Result<Deployment, Refused> {
+        let entry = program.entry().to_string();
+        let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
+        if artifact_formats(src).map_err(|e| said(&e))?.is_some() {
+            return Err(said(
+                &"this checkpoint is an artifact, served at the platform its planes are lowered \
+                  for (`Deployment::of_artifact`)",
+            ));
+        }
+        let parts = program
+            .serving_parts(src, None, drafter)
+            .map_err(|e| said(&e))?;
+        let precisions = program.stored_precisions(src).map_err(|e| said(&e))?;
+        let digest = program.digest().map_err(|e| said(&e))?;
+        let drafters: Vec<String> = program.exclusive().iter().flatten().cloned().collect();
+        // A weightless part (a drafter's rows alone) is the model's own, as
+        // an older deployment drafting by itself states no drafter.
+        let weightless = program.weightless();
+        let (served_drafters, served_parts): (Vec<String>, Vec<String>) = parts
+            .iter()
+            .filter(|p| !weightless.contains(*p))
+            .cloned()
+            .partition(|p| drafters.contains(p));
+        // Its weights named with their activations' quantization, as the
+        // model computes over what it stores (`model(..., acts = ...)`):
+        // the program applies it, given no `act` knob.
+        let act = program.stored_acts(&precisions).map_err(|e| said(&e))?;
+        let groups = program.groups();
+        let mut stored: Vec<poem::Precision> = precisions
+            .iter()
+            .map(|(name, p)| poem::Precision {
+                act: groups.get(name).and_then(|g| act.get(g).copied()),
+                ..*p
+            })
+            .collect();
+        stored.sort_by_key(|p| format!("{p:?}"));
+        stored.dedup();
+        let kv = kv.or(program.kv()).unwrap_or(Dtype::Bf16);
+        let knobs = Knobs {
+            kv: Some(kv),
+            precisions,
+            parts: Some(parts),
+            ..Knobs::default()
+        };
+        let deploy = Deploy {
+            weights: stored,
+            kv,
+            tp,
+            ep,
+            parts: served_parts,
+            drafter: served_drafters.into_iter().next(),
+            yarn: None,
+            tap: None,
+            layers: None,
+            experts: None,
+        };
+        Deployment::of_served(Arc::new(program), name, knobs, deploy, digest)
+            .map_err(|e| said(&e.0))
+    }
+
+    /// The program `program` serving the artifact `src` as it stores it:
+    /// each weight at the format its plane states (`formats`, by object),
+    /// read back through the joins the compiler lowers it by; its parts and
+    /// drafter those whose lowered trace reads every object the artifact
+    /// holds and no other, `drafter` if named; its kv and ranks the
+    /// config's; lowered for `platform`, the one its planes are laid out
+    /// for (an artifact is imported to one).
+    #[allow(clippy::too_many_arguments)]
+    pub fn of_artifact(
+        program: Program,
+        name: &str,
+        src: &ztensor::Source,
+        formats: &BTreeMap<String, Dtype>,
+        drafter: Option<&str>,
+        kv: Option<Dtype>,
+        tp: u32,
+        ep: u32,
+        platform: Platform,
+    ) -> Result<Deployment, Refused> {
+        let program = Arc::new(program);
+        let entry = program.entry().to_string();
+        let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
+        let held = |part: &str| {
+            program.fields_of(part).iter().any(|field| {
+                formats
+                    .keys()
+                    .any(|o| o == field || o.starts_with(&format!("{field}.")))
+            })
+        };
+        let weightless = program.weightless().clone();
+        let drafters: Vec<String> = program.exclusive().iter().flatten().cloned().collect();
+        let parts: BTreeSet<String> = program
+            .parts()
+            .filter(|p| !drafters.iter().any(|d| d == p) && !weightless.contains(*p))
+            .filter(|p| held(p))
+            .map(str::to_string)
+            .collect();
+        // The drafters it may draft by, in the order a checkpoint is served
+        // by: its weighted ones it holds, then by itself, then by none.
+        let candidates: Vec<Option<String>> = match drafter {
+            Some(d) if drafters.iter().any(|x| x == d) => vec![Some(d.to_string())],
+            Some(d) => return Err(said(&format!("the model has no drafter `{d}`"))),
+            None => drafters
+                .iter()
+                .filter(|d| !weightless.contains(*d) && held(d))
+                .chain(drafters.iter().filter(|d| weightless.contains(*d)))
+                .map(|d| Some(d.clone()))
+                .chain([None])
+                .collect(),
+        };
+        let kv = kv.or(program.kv()).unwrap_or(Dtype::Bf16);
+        let digest = program.digest().map_err(|e| said(&e))?;
+        let objects: BTreeSet<&str> = formats.keys().map(String::as_str).collect();
+        let mut tried = Vec::new();
+        for candidate in candidates {
+            let mut serving = parts.clone();
+            serving.extend(candidate.iter().cloned());
+            // The joins the compiler lowers these parts by, which its
+            // weights' dtypes do not move: at a nominal target.
+            let nominal = Knobs {
+                kv: Some(kv),
+                weights: Some(Dtype::Bf16),
+                parts: Some(serving.clone()),
+                ..Knobs::default()
+            };
+            let joins = match program.trace(name, platform, &nominal) {
+                Ok(trace) => lowering_of(&trace, tp).joins,
+                Err(why) => {
+                    tried.push(format!("{candidate:?}: {why:#}"));
+                    continue;
+                }
+            };
+            let precisions = program.artifact_precisions(formats, &joins);
+            let act = program.stored_acts(&precisions).map_err(|e| said(&e))?;
+            let groups = program.groups();
+            let mut stored: Vec<poem::Precision> = precisions
+                .iter()
+                .map(|(weight, p)| poem::Precision {
+                    act: groups.get(weight).and_then(|g| act.get(g).copied()),
+                    ..*p
+                })
+                .collect();
+            stored.sort_by_key(|p| format!("{p:?}"));
+            stored.dedup();
+            let knobs = Knobs {
+                kv: Some(kv),
+                precisions,
+                parts: Some(serving.clone()),
+                ..Knobs::default()
+            };
+            let deploy = Deploy {
+                weights: stored,
+                kv,
+                tp,
+                ep,
+                parts: serving
+                    .iter()
+                    .filter(|p| !drafters.contains(*p))
+                    .cloned()
+                    .collect(),
+                drafter: candidate.clone().filter(|d| !weightless.contains(d)),
+                yarn: None,
+                tap: None,
+                layers: None,
+                experts: None,
+            };
+            let mut served = match Deployment::of_served(
+                Arc::clone(&program),
+                name,
+                knobs,
+                deploy,
+                digest.clone(),
+            ) {
+                Ok(served) => served,
+                Err(why) => {
+                    tried.push(format!("{candidate:?}: {}", why.0));
+                    continue;
+                }
+            };
+            if let Origin::Program(s) = &mut served.origin {
+                Arc::get_mut(s).expect("one owner yet").artifact = true;
+            }
+            let read: BTreeSet<String> = served
+                .lowering(platform)
+                .read
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let unread: Vec<&str> = objects
+                .iter()
+                .filter(|o| !read.contains(**o))
+                .copied()
+                .collect();
+            if !unread.is_empty() {
+                tried.push(format!("{candidate:?}: reads none of {unread:?}"));
+                continue;
+            }
+            match served.contract(src, platform) {
+                Ok(_) => return Ok(served),
+                Err(why) => tried.push(format!("{candidate:?}: {why}")),
+            }
+        }
+        Err(said(&format!(
+            "no deployment of its parts reads this artifact's planes as they are, drafting by \
+             each it may: {}",
+            tried.join("; ")
+        )))
+    }
+
+    /// The program `program` imported to `deploy`'s target, its one dtype
+    /// (each group laid out as the model's `precisions(target)` states, its
+    /// activations as the model computes over them): its parts and drafter
+    /// `deploy`'s, else, naming no drafter, drafting by itself where it can;
+    /// its kv and ranks `deploy`'s; under its entry's stem. What
+    /// `ztensor import --spec` stamps. A part, precision or kv the program
+    /// cannot lay out is refused by name, never defaulted. Its layers, if
+    /// stated, cut the model short: fewer than its depth.
+    pub fn of_target(program: Program, deploy: Deploy) -> Result<Deployment, Refused> {
+        let entry = program.entry().to_string();
+        let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
+        for (stated, what) in [
+            (deploy.tap.is_some(), "a tap"),
+            (deploy.experts.is_some(), "an expert count"),
+        ] {
+            if stated {
+                return Err(said(&format!(
+                    "a target states {what}, which a program states itself"
+                )));
+            }
+        }
+        let [target] = deploy.weights[..] else {
+            return Err(said(&format!(
+                "a target is one dtype, not {:?}",
+                deploy.weights
+            )));
+        };
+        let declared: BTreeSet<&str> = program.parts().collect();
+        let drafters: Vec<String> = program.exclusive().iter().flatten().cloned().collect();
+        let mut parts: BTreeSet<String> = BTreeSet::new();
+        for part in &deploy.parts {
+            if !declared.contains(part.as_str()) || drafters.contains(part) {
+                return Err(said(&format!("the model has no part `{part}`")));
+            }
+            parts.insert(part.clone());
+        }
+        if let Some(d) = &deploy.drafter {
+            if !drafters.contains(d) {
+                return Err(said(&format!("the model has no drafter `{d}`")));
+            }
+            parts.insert(d.clone());
+        }
+        if let Some(layers) = deploy.layers {
+            let depth = program.depth().unwrap_or(0);
+            if layers == 0 || layers >= depth {
+                return Err(said(&format!(
+                    "a cut to {layers} layers of a model {depth} deep: a cut keeps fewer, and one"
+                )));
+            }
+        }
+        let knobs = |parts: BTreeSet<String>| Knobs {
+            kv: Some(deploy.kv),
+            weights: Some(target.dtype),
+            parts: Some(parts),
+            layers: deploy.layers,
+            yarn: deploy.yarn,
+            ..Knobs::default()
+        };
+        let name = Path::new(&entry)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&entry)
+            .to_string();
+        // Naming none, it drafts by itself where it can (its weightless
+        // drafter), as an older deployment naming none did: not where a cut
+        // leaves it nothing to draft by.
+        let mut knobs = knobs(parts.clone());
+        if deploy.drafter.is_none() {
+            let weightless = program.weightless();
+            let mut drafting = parts;
+            drafting.extend(drafters.iter().filter(|d| weightless.contains(*d)).cloned());
+            let by_itself = Knobs {
+                parts: Some(drafting),
+                ..knobs.clone()
+            };
+            if by_itself.parts != knobs.parts
+                && program.trace(&name, Platform::Cuda, &by_itself).is_ok()
+            {
+                knobs = by_itself;
+            }
+        }
+        let digest = program.digest().map_err(|e| said(&e))?;
+        let served = Deployment::of_served(Arc::new(program), &name, knobs, deploy, digest)
+            .map_err(|e| said(&e.0))?;
+        // Its activations as the target states them: the model's to state.
+        if let Some(act) = target.act {
+            let s = served.program().expect("served by a program");
+            let acted = s
+                .program
+                .target_acts(&s.knobs)
+                .map_err(|e| said(&e))?
+                .into_values()
+                .any(|a| a == act);
+            if !acted {
+                return Err(said(&format!(
+                    "the model computes over {:?} at no {act:?}: it states how it computes \
+                     over what it holds (`model(..., acts = ...)`)",
+                    target.dtype
+                )));
+            }
+        }
+        Ok(served)
+    }
+
+    /// The program `program` served under `name` by `knobs`, deployed as
+    /// `deploy`: its model's facts the program's.
+    fn of_served(
+        program: Arc<Program>,
+        name: &str,
+        knobs: Knobs,
+        deploy: Deploy,
+        digest: String,
+    ) -> Result<Deployment, Refused> {
+        let drafters: Vec<String> = program.exclusive().iter().flatten().cloned().collect();
+        let weightless = program.weightless().clone();
+        let (spelled, pinned, roles) = program
+            .tokenizers()
+            .values()
+            .next()
+            .map(|(spec, _)| {
+                let pinned = spec
+                    .specials
+                    .iter()
+                    .map(|(t, id)| (t.clone(), *id))
+                    .collect();
+                let roles = spec
+                    .roles
+                    .iter()
+                    .map(|(role, t)| (role.clone(), t.clone()))
+                    .collect();
+                (spec.vocab, pinned, roles)
+            })
+            .unwrap_or_default();
+        // Its vocabulary as an inferlet sizes a distribution: the width of
+        // the logits it scores, padded past the ids its tokenizer spells.
+        let traced = program
+            .trace(name, Platform::Cuda, &knobs)
+            .map_err(|e| Refused(format!("{e:#}")))?;
+        let vocab = logits_width(&traced).unwrap_or(spelled);
+        let mut marked = std::collections::BTreeMap::new();
+        for (part, media) in program.media(&knobs) {
+            let poem::star::Media::Image(image) = media;
+            if let Some(m) = image.markers {
+                marked.insert(part, vec![vec![m.prefix, m.placeholder, m.suffix]]);
+            }
+        }
+        let id = Path::new(program.entry())
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(program.entry())
+            .to_string();
+        let model = Model {
+            id: id.clone(),
+            mini: false,
+            parts: program
+                .parts()
+                .filter(|p| !drafters.iter().any(|d| d == p) && !weightless.contains(*p))
+                .map(str::to_string)
+                .collect(),
+            drafters: drafters
+                .into_iter()
+                .filter(|d| !weightless.contains(d))
+                .collect(),
+            taps: false,
+            // A program states no template: a driver assembles its turns.
+            template: None,
+            tokenizer: poem::star::Tokenizer {
+                markers: Vec::new(),
+                pinned,
+                roles,
+                parts: marked,
+            },
+            arch: id,
+            layers: knobs.layers.or(program.depth()).unwrap_or(0),
+            vocab,
+            configs: Vec::new(),
+            spec_config: None,
+        };
+        Ok(Deployment {
+            name: name.to_string(),
+            origin: Origin::Program(Arc::new(Served {
+                program,
+                knobs,
+                digest,
+                artifact: false,
+            })),
+            model,
+            deploy,
+        })
+    }
+
+    /// This deployment's model, by what serves it, deployed as `deploy`: a
+    /// package's under the name its slug spells, a program's under its own.
+    #[must_use]
+    pub fn with(&self, deploy: Deploy) -> Deployment {
+        let (name, origin) = match &self.origin {
+            Origin::Package(_) => (self.model.name(&deploy), self.origin.clone()),
+            // A program serves its checkpoint as stored: only its kv is the
+            // deployment's to change.
+            Origin::Program(s) => (
+                self.name.clone(),
+                Origin::Program(Arc::new(Served {
+                    program: Arc::clone(&s.program),
+                    knobs: Knobs {
+                        kv: Some(deploy.kv),
+                        ..s.knobs.clone()
+                    },
+                    digest: s.digest.clone(),
+                    artifact: s.artifact,
+                })),
+            ),
+        };
+        Deployment {
+            name,
+            origin,
+            model: self.model.clone(),
+            deploy,
+        }
+    }
+
+    /// The older package serving it, where one does.
+    #[must_use]
+    pub fn package(&self) -> Option<&Arc<Package>> {
+        match &self.origin {
+            Origin::Package(p) => Some(p),
+            Origin::Program(_) => None,
+        }
+    }
+
+    /// The program serving it, where one does.
+    #[must_use]
+    pub fn program(&self) -> Option<&Served> {
+        match &self.origin {
+            Origin::Package(_) => None,
+            Origin::Program(s) => Some(s),
+        }
+    }
+
+    /// What serves it, as an artifact's stamp records it: the package's
+    /// name, or the program's entry.
+    #[must_use]
+    pub fn origin_name(&self) -> &str {
+        match &self.origin {
+            Origin::Package(p) => p.name(),
+            Origin::Program(s) => s.program.entry(),
+        }
+    }
+
+    /// A digest of what serves it: the package's, or every file of the
+    /// program's.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        match &self.origin {
+            Origin::Package(p) => p.digest(),
+            Origin::Program(s) => s.digest.clone(),
+        }
+    }
+
+    /// How it reads a still, where it reads stills. A program's still
+    /// marked by no tokens (`media.image(..., markers = ...)`) is read by no
+    /// host splice: none, here.
+    pub fn image(&self) -> Result<Option<poem::star::ImageSpec>, Refused> {
+        match &self.origin {
+            Origin::Package(p) => p
+                .image(&self.model.id, &self.deploy)
+                .map_err(|why| Refused(format!("{why:#}"))),
+            Origin::Program(s) => Ok(served_image(s).map(|(image, m)| poem::star::ImageSpec {
+                patch: image.patch,
+                block: image.block,
+                mrope: image.mrope,
+                prefix: m.prefix,
+                placeholder: m.placeholder,
+                suffix: m.suffix,
+            })),
+        }
+    }
+
+    /// The size an `h` × `w` still is framed to before it is read, under
+    /// `budget` (`still` or `video`; a program frames both alike).
+    pub fn frame(&self, h: u32, w: u32, budget: &str) -> Result<(u32, u32), Refused> {
+        let framed = match &self.origin {
+            Origin::Package(p) => p.frame(&self.model.id, &self.deploy, h, w, budget),
+            Origin::Program(s) => {
+                let Some((image, _)) = served_image(s) else {
+                    return Err(Refused(format!("`{}` reads no stills", self.name)));
+                };
+                image.resize.frame(h, w)
+            }
+        };
+        framed.map_err(|why| Refused(format!("{why:#}")))
+    }
+
     /// The model admits the deployment and its trace builds and shards.
     pub fn check(&self, platform: Platform) -> Result<(), Refused> {
-        self.model
-            .admits(&self.deploy)
-            .map_err(|why| Refused(format!("{why:#}")))?;
+        if self.package().is_some() {
+            self.model
+                .admits(&self.deploy)
+                .map_err(|why| Refused(format!("{why:#}")))?;
+        }
         self.try_trace(platform).map(drop)
     }
 
+    /// The trace its package or program records, as one rank runs it
+    /// unlowered.
+    pub fn recorded(&self, platform: Platform) -> Result<Trace, Refused> {
+        match &self.origin {
+            Origin::Package(p) => p.trace(&self.model.id, &self.deploy, &self.name, platform),
+            Origin::Program(s) => s.program.trace(&self.name, platform, &s.knobs),
+        }
+        .map_err(|why| Refused(format!("{why:#}")))
+    }
+
     pub fn try_trace(&self, platform: Platform) -> Result<Trace, Refused> {
-        let trace = self
-            .package
-            .trace(&self.model.id, &self.deploy, &self.name, platform)
-            .map_err(|why| Refused(format!("{why:#}")))?;
+        let trace = self.recorded(platform)?;
         lowered(trace, &self.deploy).map_err(Refused)
     }
 
@@ -64,10 +607,26 @@ impl Deployment {
         platform: Platform,
     ) -> Result<ModelContract, poem::import::Error> {
         whole(self.deploy.tp)?;
-        self.package
-            .import_lazy_lowered(&self.model.id, &self.deploy, src, platform, || {
-                self.lowering(platform)
-            })
+        match &self.origin {
+            Origin::Package(p) => {
+                p.import_lazy_lowered(&self.model.id, &self.deploy, src, platform, || {
+                    self.lowering(platform)
+                })
+            }
+            Origin::Program(s) if s.artifact => {
+                let trace =
+                    self.try_trace(platform)
+                        .map_err(|why| poem::import::Error::Illegible {
+                            name: self.name.clone(),
+                            detail: why.0,
+                        })?;
+                poem::import::own_contract(src, &trace.params, self.deploy.tp, platform)
+            }
+            Origin::Program(s) => {
+                s.program
+                    .import_lowered(src, platform, &s.knobs, &self.lowering(platform))
+            }
+        }
     }
 
     /// What the compiler decides of this deployment's weights that its
@@ -79,7 +638,7 @@ impl Deployment {
         static LOWERED: LazyLock<std::sync::Mutex<std::collections::HashMap<Key, poem::Lowering>>> =
             LazyLock::new(Default::default);
         let key = (
-            self.package.digest(),
+            self.digest(),
             self.model.id.clone(),
             self.deploy.clone(),
             platform,
@@ -88,8 +647,7 @@ impl Deployment {
             return lowering;
         }
         let lowering = self
-            .package
-            .trace(&self.model.id, &self.deploy, &self.name, platform)
+            .recorded(platform)
             .map(|trace| lowering_of(&trace, self.deploy.tp))
             .unwrap_or_default();
         if let Ok(mut held) = LOWERED.lock() {
@@ -103,14 +661,21 @@ impl Deployment {
     /// takes the checkpoint by its header facts (`Package::may_read`).
     #[must_use]
     pub fn may_read(&self, src: &ztensor::Source, platform: Platform) -> bool {
-        self.package
-            .may_read(&self.model.id, &self.deploy, src, platform)
+        match &self.origin {
+            Origin::Package(p) => p.may_read(&self.model.id, &self.deploy, src, platform),
+            // A program is bound to the checkpoint it serves when made.
+            Origin::Program(_) => true,
+        }
     }
 
+    /// What it states of itself as a generative model: a program, nothing.
     pub fn try_generative(&self) -> Result<Option<Generative>, Refused> {
-        self.package
-            .generative(&self.model.id, &self.deploy)
-            .map_err(|why| Refused(format!("{why:#}")))
+        match &self.origin {
+            Origin::Package(p) => p
+                .generative(&self.model.id, &self.deploy)
+                .map_err(|why| Refused(format!("{why:#}"))),
+            Origin::Program(_) => Ok(None),
+        }
     }
 
     /// [`Deployment::try_generative`], panicking: for a listed deployment.
@@ -125,6 +690,7 @@ impl Deployment {
     /// them than at its own: a checkpoint cut to other counts than listed.
     #[must_use]
     pub fn cut(&self, src: &ztensor::Source, platform: Platform) -> Option<Deployment> {
+        let package = self.package()?;
         if !self.model.mini {
             return None;
         }
@@ -143,13 +709,8 @@ impl Deployment {
         if deploy == self.deploy {
             return None;
         }
-        let cut = Deployment::of(Arc::clone(&self.package), &self.model, deploy);
-        let params = |d: &Deployment| {
-            d.package
-                .trace(&d.model.id, &d.deploy, &d.name, platform)
-                .ok()
-                .map(|trace| trace.params)
-        };
+        let cut = Deployment::of(Arc::clone(package), &self.model, deploy);
+        let params = |d: &Deployment| d.recorded(platform).ok().map(|trace| trace.params);
         let own = params(self)?;
         params(&cut).filter(|cut| *cut != own)?;
         Some(cut)
@@ -160,6 +721,16 @@ impl Deployment {
     pub fn markers(&self) -> Vec<Vec<String>> {
         self.model.tokenizer.markers_for(&self.deploy.parts)
     }
+}
+
+/// The still a served program reads and the tokens marking it, where it
+/// reads marked stills.
+fn served_image(s: &Served) -> Option<(poem::star::Image, poem::star::Markers)> {
+    s.program.media(&s.knobs).into_values().find_map(|media| {
+        let poem::star::Media::Image(image) = media;
+        let markers = image.markers.clone()?;
+        Some((image, markers))
+    })
 }
 
 /// The refusal of a deployment no format of which takes a checkpoint by
@@ -224,6 +795,58 @@ fn resolved(trace: &mut Trace, tp: u32) -> (Vec<poem_ir::Param>, Vec<(String, po
 /// What [`lowered`] decides of `trace`'s weights that an import across `tp`
 /// ranks stores so.
 #[must_use]
+/// The width of `trace`'s logits, where it scores any.
+fn logits_width(trace: &Trace) -> Option<u32> {
+    let out = trace.outputs.iter().find(|o| o.name == "logits")?;
+    match &trace.values[out.value.0 as usize].ty {
+        poem_ir::Ty::Tensor { shape, .. } => match shape.last() {
+            Some(poem_ir::Dim::Const(w)) => u32::try_from(*w).ok(),
+            _ => None,
+        },
+        poem_ir::Ty::Struct(_) => None,
+    }
+}
+
+/// What an artifact's objects state of the weights they are
+/// (`ztensor::format::plane_of`): each one's format, by the object's name;
+/// none where `src` is no artifact stating it (a release's tensors). An
+/// artifact some of whose objects state it and some not, or one stating a
+/// format this build does not spell, is refused.
+pub fn artifact_formats(src: &ztensor::Source) -> Result<Option<BTreeMap<String, Dtype>>, String> {
+    use ztensor::format::plane_of::{PlaneOf, Role};
+    let mut formats = BTreeMap::new();
+    let mut unstated = Vec::new();
+    for name in src.names().filter(|n| !n.starts_with("__meta__/")) {
+        let tensor = src
+            .tensor(name)
+            .map_err(|e| format!("read `{name}`: {e}"))?;
+        match PlaneOf::of(tensor.attributes()).map_err(|e| format!("`{name}`: {e}"))? {
+            None => unstated.push(name.to_string()),
+            Some(PlaneOf { role, .. }) if role != Role::Codes => {}
+            Some(PlaneOf { format, .. }) => {
+                let dtype = Dtype::ALL
+                    .iter()
+                    .copied()
+                    .find(|d| d.spelling() == format)
+                    .ok_or_else(|| {
+                        format!("`{name}` is stored `{format}`, a format this build does not spell")
+                    })?;
+                formats.insert(name.to_string(), dtype);
+            }
+        }
+    }
+    if formats.is_empty() {
+        return Ok(None);
+    }
+    if let Some(first) = unstated.first() {
+        return Err(format!(
+            "the artifact states the format of some planes and not of `{first}` ({} in all)",
+            unstated.len()
+        ));
+    }
+    Ok(Some(formats))
+}
+
 pub fn lowering_of(trace: &Trace, tp: u32) -> poem::Lowering {
     let mut trace = trace.clone();
     let (shape, cuts) = resolved(&mut trace, tp);
@@ -528,7 +1151,7 @@ impl Catalog {
                     tp,
                     ..whole.deploy.clone()
                 };
-                Deployment::of(Arc::clone(&whole.package), &whole.model, deploy)
+                whole.with(deploy)
             })
         })
     }
@@ -1057,6 +1680,170 @@ pub fn deployment(name: &str) -> Option<&'static Deployment> {
     repository()
         .deployment(name)
         .or_else(|| FIXTURE_CATALOG.deployment(name))
+        .or_else(|| spelled(name))
+}
+
+static SPELLED: LazyLock<std::sync::Mutex<std::collections::HashMap<String, &'static Deployment>>> =
+    LazyLock::new(Default::default);
+
+/// The test spelling of a target, not a slug: `{entry stem}-{deploy}`, the
+/// repository's program `models/{entry stem}.poem` imported to the
+/// [`Deploy`] its [`Display`](std::fmt::Display) spells
+/// ([`Deployment::of_target`]), under that name. For a caller naming a
+/// traced model by a string; a server serves a bare entry, never this.
+fn spelled(name: &str) -> Option<&'static Deployment> {
+    if let Some(d) = SPELLED
+        .lock()
+        .expect("the spellings' lock is poisoned")
+        .get(name)
+    {
+        return Some(d);
+    }
+    let (stem, rest) = name.split_once('-')?;
+    let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
+    if !Path::new(&dir).join(format!("{stem}.poem")).is_file() {
+        return None;
+    }
+    let deploy = spelled_deploy(stem, rest)?;
+    Some(
+        spelled_target(name, stem, deploy).unwrap_or_else(|why| {
+            panic!("`{name}` spells a target its program refuses: {}", why.0)
+        }),
+    )
+}
+
+/// [`target`] under its test spelling, `name`, once a process.
+fn spelled_target(name: &str, stem: &str, deploy: Deploy) -> Result<&'static Deployment, Refused> {
+    if let Some(d) = SPELLED
+        .lock()
+        .expect("the spellings' lock is poisoned")
+        .get(name)
+    {
+        return Ok(d);
+    }
+    let d = target(stem, deploy)?;
+    let d: &'static Deployment = Box::leak(Box::new(Deployment {
+        name: name.to_string(),
+        ..d.clone()
+    }));
+    Ok(*SPELLED
+        .lock()
+        .expect("the spellings' lock is poisoned")
+        .entry(name.to_string())
+        .or_insert(d))
+}
+
+/// The programs `models/` holds, each by its entry's stem, in order: every
+/// file at its top that binds a `MODEL`.
+pub fn entries() -> &'static [String] {
+    static ENTRIES: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
+        let tree = Tree::read(Path::new(&dir))
+            .unwrap_or_else(|why| panic!("the models under {dir}: {}", why.0));
+        tree.packages
+            .into_iter()
+            .filter(|(_, files)| is_program(files))
+            .map(|(stem, _)| stem)
+            .collect()
+    });
+    &ENTRIES
+}
+
+/// Each of [`entries`] imported to each of `formats` (its weights' one dtype
+/// and its kv), one rank and no part, under its test spelling
+/// ([`deployment`]): what a sweep checks of the programs, which no catalog
+/// row lists. A format a program refuses is left out, its reason printed; a
+/// program that admits none of them panics, since the sweep would pass over
+/// it unseen.
+pub fn targets(formats: &[(Dtype, Dtype)]) -> impl Iterator<Item = &'static Deployment> + use<> {
+    let entries = entries();
+    let slots: Vec<std::sync::Mutex<Vec<&'static Deployment>>> = entries
+        .iter()
+        .map(|_| std::sync::Mutex::default())
+        .collect();
+    let refused = std::sync::Mutex::new(Vec::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    on_threads(entries.len(), || {
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(stem) = entries.get(at) else { break };
+            let mut admitted = Vec::new();
+            for &(weights, kv) in formats {
+                let deploy = one_rank(weights, kv);
+                let name = format!("{stem}-{deploy}");
+                match spelled_target(&name, stem, deploy) {
+                    Ok(d) => admitted.push(d),
+                    Err(why) => eprintln!("no target `{name}`: {}", why.0),
+                }
+            }
+            if admitted.is_empty() {
+                refused
+                    .lock()
+                    .expect("the refusals' lock is poisoned")
+                    .push(stem.as_str());
+            }
+            *slots[at].lock().expect("target slot") = admitted;
+        }
+    });
+    let refused = refused
+        .into_inner()
+        .expect("the refusals' lock is poisoned");
+    assert!(
+        refused.is_empty(),
+        "these programs admit none of {formats:?}, so a sweep passes over them: {refused:?}"
+    );
+    slots
+        .into_iter()
+        .flat_map(|slot| slot.into_inner().expect("target slot"))
+}
+
+/// The [`Deploy`] `rest` spells of the program `stem`, by its model's parts
+/// and drafters.
+pub fn spelled_deploy(stem: &str, rest: &str) -> Option<Deploy> {
+    let plain = target(stem, one_rank(Dtype::Bf16, Dtype::Bf16)).ok()?;
+    plain.model.parse(rest)
+}
+
+/// The repository's program `models/<entry>.poem` imported to `deploy`
+/// ([`Deployment::of_target`]), once a process: a model traced at a stated
+/// precision, its parts and its kv, with no checkpoint.
+pub fn target(entry: &str, deploy: Deploy) -> Result<&'static Deployment, Refused> {
+    type Targets = std::collections::HashMap<(String, Deploy), &'static Deployment>;
+    static TARGETS: LazyLock<std::sync::Mutex<Targets>> = LazyLock::new(Default::default);
+    let key = (entry.to_string(), deploy);
+    if let Some(d) = TARGETS
+        .lock()
+        .expect("the targets' lock is poisoned")
+        .get(&key)
+    {
+        return Ok(d);
+    }
+    let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
+    let file = format!("{entry}.poem");
+    let program = Program::open(&poem::star::Source::dir(Path::new(&dir)), &file)
+        .map_err(|e| Refused(format!("`{file}` does not open: {e:#}")))?;
+    let d: &'static Deployment =
+        Box::leak(Box::new(Deployment::of_target(program, key.1.clone())?));
+    Ok(*TARGETS
+        .lock()
+        .expect("the targets' lock is poisoned")
+        .entry(key)
+        .or_insert(d))
+}
+
+/// The programs' targets `names` spell ([`deployment`]): a sweep's rows past
+/// its formats, as a split, a part or a drafter. A target its program
+/// refuses is left out, its reason printed; a name that spells none panics.
+pub fn rows<'a>(names: &'a [&'a str]) -> impl Iterator<Item = &'static Deployment> + use<'a> {
+    names.iter().filter_map(|name| {
+        let (stem, deploy) = name
+            .split_once('-')
+            .and_then(|(stem, rest)| Some((stem, spelled_deploy(stem, rest)?)))
+            .unwrap_or_else(|| panic!("`{name}` spells no target of a program"));
+        spelled_target(name, stem, deploy)
+            .inspect_err(|why| eprintln!("no target `{name}`: {}", why.0))
+            .ok()
+    })
 }
 
 pub fn deployments() -> impl Iterator<Item = &'static Deployment> {
@@ -1154,8 +1941,44 @@ pub fn package_of(id: &str) -> Option<&'static Arc<Package>> {
         .or_else(|| FIXTURE_CATALOG.package_of(id))
 }
 
+/// The deployment `name` spells: a package's model's, listed or not, else
+/// the test spelling of a program's target ([`deployment`]).
+#[must_use]
+pub fn parse(name: &str) -> Option<Deployment> {
+    repository().parse(name).or_else(|| spelled(name).cloned())
+}
+
+/// `model` deployed as `deploy`, traced as recorded under `name`: a
+/// package's model by its id, else the repository's program by its entry
+/// stem (its target as [`deployment`] spells it).
+pub fn traced(
+    model: &str,
+    deploy: &Deploy,
+    name: &str,
+    platform: Platform,
+) -> Result<Trace, Refused> {
+    if let Some(package) = package_of(model) {
+        return package
+            .trace(model, deploy, name, platform)
+            .map_err(|why| Refused(format!("{why:#}")));
+    }
+    let spelling = format!("{model}-{deploy}");
+    let d = spelled(&spelling)
+        .ok_or_else(|| Refused(format!("no package or program holds `{model}`")))?;
+    let s = d.program().expect("a spelled target is a program's");
+    s.program
+        .trace(name, platform, &s.knobs)
+        .map_err(|why| Refused(format!("{why:#}")))
+}
+
+/// The model `id` traced with every plane at `w` and its kv at `kv`: a
+/// package's, else the repository's program by its entry stem.
 #[must_use]
 pub fn trace_of(id: &str, w: Dtype, kv: Dtype, platform: Platform) -> Trace {
+    if package_of(id).is_none() {
+        return traced(id, &one_rank(w, kv), id, platform)
+            .unwrap_or_else(|why| panic!("`{id}` does not trace: {}", why.0));
+    }
     if repository().package_of(id).is_some() {
         repository().trace_of(id, w, kv, platform)
     } else {
@@ -1387,7 +2210,7 @@ mod lb1_tests {
 
         for &(pkg, dep_name) in deployments_list {
             let dep = deployments()
-                .find(|d| d.package.name() == pkg && d.name == dep_name)
+                .find(|d| d.origin_name() == pkg && d.name == dep_name)
                 .unwrap_or_else(|| panic!("missing deployment {pkg}/{dep_name}"));
             let mut trace = dep.trace(Platform::Cuda);
             poem_ir::check(&trace).unwrap_or_else(|e| panic!("raw trace check `{pkg}`: {e:?}"));
@@ -1640,7 +2463,7 @@ mod lb1_tests {
         let pre_rename = dir.join("pre_rename.zt");
         let bytes = vec![0u8; 64];
         let stamp_same =
-            Stamp::of("cuda", &dep.name).with_package(dep.package.name(), &dep.package.digest());
+            Stamp::of("cuda", &dep.name).with_package(dep.origin_name(), &dep.digest());
         emit::write(
             &pre_rename,
             &stamp_same,
@@ -1676,7 +2499,7 @@ mod lb1_tests {
         //    clear re-import message.
         let stale_digest = dir.join("stale_digest.zt");
         let stamp_old =
-            Stamp::of("cuda", &dep.name).with_package(dep.package.name(), "0000000000000000");
+            Stamp::of("cuda", &dep.name).with_package(dep.origin_name(), "0000000000000000");
         emit::write(
             &stale_digest,
             &stamp_old,

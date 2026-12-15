@@ -1,18 +1,44 @@
 use poem::Platform;
 
+/// The formats each program is swept at.
+const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
+    (poem_ir::Dtype::Bf16, poem_ir::Dtype::Bf16),
+    (poem_ir::Dtype::U4g64, poem_ir::Dtype::Bf16),
+];
+
+/// A split, a part and each kind of drafter, each on a small program that
+/// has it.
+const ROWS: &[&str] = &[
+    "qwen35_d9b-u4g64-kv-bf16-tp2",
+    "qwen35_d9b-vision-u4g64-kv-bf16",
+    "qwen35_d9b-mtp-u4g64-kv-bf16",
+    "qwen35_d9b-dflash-u4g64-kv-bf16",
+    "qwen35_d0p8b-eagle-u4g64-kv-bf16",
+    "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
+    "qwen38_27b-dspark-u4g64-kv-bf16",
+];
+
 /// An engine refuses to bake a plan whose request classes leave a merge
 /// unwritten (`this plan does not bake: Classes([Uncovered ..])`), so a
 /// deployment that fails here ships but never boots.
 #[test]
 fn every_deployment_resolves_its_request_classes() {
-    every_deployment_resolves_its_request_classes_over(poem_compiler::catalog::sample());
+    every_deployment_resolves_its_request_classes_over(
+        poem_compiler::catalog::sample()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
+    );
 }
 
 /// [`every_deployment_resolves_its_request_classes`] over every row and split the catalog builds, not a sample of them.
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn every_deployment_resolves_its_request_classes_every_row() {
-    every_deployment_resolves_its_request_classes_over(poem_compiler::catalog::every());
+    every_deployment_resolves_its_request_classes_over(
+        poem_compiler::catalog::every()
+            .chain(poem_compiler::catalog::targets(TARGETS))
+            .chain(poem_compiler::catalog::rows(ROWS)),
+    );
 }
 
 fn every_deployment_resolves_its_request_classes_over(

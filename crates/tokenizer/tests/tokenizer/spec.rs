@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use tokenizer::loader::gguf::Tables;
-use tokenizer::{Candidate, Kind, Prepend, Source, Specials, Tokenizer, TokenizerSpec};
+use tokenizer::{Candidate, Kind, Prepend, Source, Specials, Split, Tokenizer, TokenizerSpec};
 
 use crate::common::{MergeFormat, TEXTS, byte_level_json, gemma_json, mapped, unigram_json};
 
@@ -10,7 +10,7 @@ const SPLIT: &str = r"\p{N}{1,3}| ?\p{L}+|\s+";
 
 fn byte_bpe(split: Option<&str>) -> Kind {
     Kind::ByteBpe {
-        split: split.map(str::to_string),
+        split: split.map(Into::into),
         prefer_whole_token: false,
         nfc: false,
         collapse_whitespace: false,
@@ -58,6 +58,54 @@ fn a_tokenizer_json_reads_as_the_spec_states_it() {
     assert_eq!(tokenizer.encode("1234"), vec![257, u32::from(b'4')]);
     // `None` takes the file's own split.
     read(&spec(byte_bpe(None), 261, &[]), &byte_level()).unwrap();
+}
+
+/// A file splitting in two steps reads where the spec states both, in its
+/// order; a spec stating one of them, or both in the other order, is
+/// refused.
+#[test]
+fn a_split_in_steps_is_checked_step_by_step() {
+    const DIGITS: &str = r"\p{N}{1,3}";
+    const WORDS: &str = r" ?\p{L}+|\s+|\p{N}+";
+    let file = byte_level_json(
+        Value::Null,
+        &[DIGITS, WORDS],
+        false,
+        MergeFormat::Tuple,
+        false,
+    );
+    let steps = |steps: &[&str]| Kind::ByteBpe {
+        split: Some(Split::from(
+            steps.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        )),
+        prefer_whole_token: false,
+        nfc: false,
+        collapse_whitespace: false,
+        lowercase: false,
+        end_of_word: None,
+    };
+    read(&spec(steps(&[DIGITS, WORDS]), 261, &[]), &file).unwrap();
+    let why = refusal(read(&spec(byte_bpe(Some(DIGITS)), 261, &[]), &file));
+    assert!(why.contains("1 steps and the tokenizer file in 2"), "{why}");
+    let why = refusal(read(&spec(steps(&[WORDS, DIGITS]), 261, &[]), &file));
+    assert!(why.contains("split step 0"), "{why}");
+    // One regex stated as a list of one is that regex.
+    assert_eq!(Split::from(vec![SPLIT.to_string()]), Split::from(SPLIT));
+}
+
+/// One regex serializes as the plain string it always did; steps as a list.
+#[test]
+fn a_split_serializes_as_a_string_or_a_list() {
+    assert_eq!(
+        serde_json::to_value(Split::from(SPLIT)).unwrap(),
+        json!(SPLIT)
+    );
+    let steps = Split::from(vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(serde_json::to_value(&steps).unwrap(), json!(["a", "b"]));
+    assert_eq!(
+        serde_json::from_value::<Split>(json!(["a", "b"])).unwrap(),
+        steps
+    );
 }
 
 #[test]
@@ -112,12 +160,81 @@ fn a_sentencepiece_bpe_reads_as_the_spec_states_it() {
         unk_id: 0,
     };
     read(
-        &spec(kind(Prepend::None), 263, &[("<special>", 262)]),
+        &spec(kind(Some(Prepend::None)), 263, &[("<special>", 262)]),
         &gemma_json(),
     )
     .unwrap();
-    let err = refusal(read(&spec(kind(Prepend::Always), 263, &[]), &gemma_json()));
+    let err = refusal(read(
+        &spec(kind(Some(Prepend::Always)), 263, &[]),
+        &gemma_json(),
+    ));
     assert!(err.contains("prepend"), "{err}");
+}
+
+#[test]
+fn an_unstated_prepend_is_the_file_s() {
+    let marker = "\u{2581}";
+    // Llama's decoder, which drops the marker in front.
+    let prefixed = || {
+        let mut json = gemma_json();
+        json["decoder"]["decoders"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "Strip", "content": " ", "start": 1, "stop": 0}));
+        json
+    };
+    // `always` as a normalizer states it, and either as a Metaspace does.
+    let mut normalized = prefixed();
+    normalized["normalizer"] = json!({"type": "Sequence", "normalizers": [
+        {"type": "Prepend", "prepend": marker},
+        {"type": "Replace", "pattern": {"String": " "}, "content": marker},
+    ]});
+    normalized["pre_tokenizer"] = Value::Null;
+    let metaspace = |scheme: &str| {
+        let mut json = prefixed();
+        json["normalizer"] = Value::Null;
+        json["pre_tokenizer"] = json!({"type": "Metaspace", "replacement": marker,
+            "prepend_scheme": scheme, "split": false});
+        json
+    };
+    let kind = |prepend| Kind::SentencePieceBpe {
+        replacement: marker.into(),
+        prepend,
+        unk_id: 0,
+    };
+    let files = [
+        (gemma_json(), Prepend::None),
+        (normalized, Prepend::Always),
+        (metaspace("always"), Prepend::Always),
+        (metaspace("first"), Prepend::First),
+    ];
+    // Text after a special token is where `always` and `first` part.
+    let after_special = "a b<special>a b";
+    let mut spelled = Vec::new();
+    for (json, states) in &files {
+        let pie = read(&spec(kind(None), 263, &[]), json).unwrap();
+        let baked = Tokenizer::from_canonical(&pie.to_canonical().unwrap()).unwrap();
+        let hf = tokenizers::Tokenizer::from_bytes(json.to_string()).unwrap();
+        for text in ["a b", "ab a", "b<special>", after_special] {
+            let ids = hf.encode(text, false).unwrap().get_ids().to_vec();
+            assert_eq!(pie.encode(text), ids, "{states:?}: {text:?}");
+            assert_eq!(baked.encode(text), ids, "baked, {states:?}: {text:?}");
+        }
+        spelled.push(pie.encode(after_special));
+        // Stated, it is held to the file's.
+        for prepend in [Prepend::None, Prepend::Always, Prepend::First] {
+            let stated = read(&spec(kind(Some(prepend)), 263, &[]), json);
+            if prepend == *states {
+                stated.unwrap();
+            } else {
+                let err = refusal(stated);
+                assert!(err.contains("the spec states prepend"), "{err}");
+            }
+        }
+    }
+    assert_eq!(spelled[1], spelled[2]);
+    assert_ne!(spelled[2], spelled[3], "`always` and `first` read alike");
+    assert_ne!(spelled[0], spelled[3]);
 }
 
 #[test]
@@ -126,6 +243,7 @@ fn a_unigram_reads_as_the_spec_states_it() {
         replacement: "\u{2581}".into(),
         prepend_always: true,
         unk_id,
+        byte_fallback: false,
     };
     read(&spec(kind(3), 12, &[("</s>", 1)]), &unigram_json()).unwrap();
     let err = refusal(read(&spec(kind(2), 12, &[]), &unigram_json()));
@@ -554,4 +672,415 @@ fn a_spec_is_plain_json() {
             end_of_word: None,
         }
     );
+}
+
+/// A vocabulary list in the manner of a protein model's `vocab.txt`: its
+/// markers first, one residue a line, a mask last.
+const LIST: &str = "<cls>\n<pad>\n<eos>\n<unk>\nL\nA\nG\nV\nX\n<mask>\n";
+
+fn list_spec(split: Option<&str>) -> TokenizerSpec {
+    spec(
+        Kind::CharBpe {
+            split: split.map(Into::into),
+            unk_id: Some(3),
+        },
+        10,
+        &[
+            ("<cls>", 0),
+            ("<pad>", 1),
+            ("<eos>", 2),
+            ("<unk>", 3),
+            ("<mask>", 9),
+        ],
+    )
+}
+
+fn list(spec: &TokenizerSpec, text: &str) -> anyhow::Result<Tokenizer> {
+    Tokenizer::from_spec(spec, Source::VocabList(text.as_bytes()))
+}
+
+#[test]
+fn a_vocabulary_list_spells_each_line_at_its_number() {
+    let tok = list(&list_spec(None), LIST).unwrap();
+    assert_eq!(tok.vocab_size(), 10);
+    // Residues one by one, a marker whole, one unlisted character unknown.
+    assert_eq!(tok.encode("LAG<mask>VX"), [4, 5, 6, 9, 7, 8]);
+    assert_eq!(tok.encode("LZA"), [4, 3, 5]);
+    assert_eq!(tok.token_to_id("<eos>"), Some(2));
+    // A CRLF list reads alike.
+    let crlf = LIST.replace('\n', "\r\n");
+    assert_eq!(
+        list(&list_spec(None), &crlf).unwrap().encode("GAL"),
+        [6, 5, 4]
+    );
+}
+
+#[test]
+fn a_vocabulary_list_split_on_whitespace_drops_the_gaps() {
+    let tok = list(&list_spec(Some(r"[^\s]+")), LIST).unwrap();
+    assert_eq!(tok.encode("LA GV"), [4, 5, 6, 7]);
+    // Unsplit, the space is a character the list does not hold.
+    let tok = list(&list_spec(None), LIST).unwrap();
+    assert_eq!(tok.encode("LA GV"), [4, 5, 3, 6, 7]);
+}
+
+#[test]
+fn a_vocabulary_list_read_otherwise_than_its_spec_is_refused() {
+    // One line short of the count the spec states.
+    let short = LIST.replace("X\n", "");
+    let err = refusal(list(&list_spec(None), &short));
+    assert!(
+        err.contains("10-token vocabulary") && err.contains("holds 9"),
+        "{err}"
+    );
+    // A special pinned off its line.
+    let mut moved = list_spec(None);
+    moved.specials.insert("<mask>".into(), 8);
+    let err = refusal(list(&moved, LIST));
+    assert!(err.contains("\"<mask>\" at id 8"), "{err}");
+    // A token listed twice, and an empty line.
+    let err = refusal(list(&list_spec(None), &LIST.replace("X\n", "L\n")));
+    assert!(err.contains("listed again"), "{err}");
+    let err = refusal(list(&list_spec(None), &LIST.replace("X\n", "\n")));
+    assert!(err.contains("an empty token"), "{err}");
+    // A kind that is not read character by character.
+    let err = refusal(list(&spec(byte_bpe(Some(SPLIT)), 10, &[]), LIST));
+    assert!(err.contains("character by character"), "{err}");
+}
+
+#[test]
+fn a_vocabulary_list_file_is_read_by_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vocab.txt");
+    std::fs::write(&path, LIST).unwrap();
+    let tok = Tokenizer::from_spec_file(&list_spec(None), &path).unwrap();
+    assert_eq!(tok.encode("VAL"), [7, 5, 4]);
+    // Without a spec it states no pipeline.
+    let err = refusal(Tokenizer::from_file(&path));
+    assert!(err.contains("vocabulary list"), "{err}");
+    assert_eq!(
+        Candidate::parse("vocab.txt").unwrap(),
+        Candidate::File("vocab.txt")
+    );
+}
+
+/// GPT-2's own split, which leaves no gap between its matches.
+const GPT2_SPLIT: &str =
+    r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
+
+/// A `tokenizer.json` over GPT-2's split and the `vocab.json` + `merges.txt`
+/// pair that spells the same vocabulary and merges.
+fn pair_and_json() -> (Value, Vec<u8>, String) {
+    let json = byte_level_json(
+        Value::Null,
+        &[GPT2_SPLIT],
+        false,
+        MergeFormat::String,
+        false,
+    );
+    let vocab = serde_json::to_vec(&json["model"]["vocab"]).unwrap();
+    let mut merges = "#version: 0.2\n".to_string();
+    for merge in json["model"]["merges"].as_array().unwrap() {
+        merges.push_str(merge.as_str().unwrap());
+        merges.push('\n');
+    }
+    (json, vocab, merges)
+}
+
+fn pair(spec: &TokenizerSpec, vocab: &[u8], merges: &str) -> anyhow::Result<Tokenizer> {
+    Tokenizer::from_spec(
+        spec,
+        Source::VocabMerges {
+            vocab,
+            merges: merges.as_bytes(),
+            config: None,
+        },
+    )
+}
+
+#[test]
+fn a_vocabulary_and_merges_pair_reads_as_its_tokenizer_json_does() {
+    let (json, vocab, merges) = pair_and_json();
+    let spec = spec(byte_bpe(Some(GPT2_SPLIT)), 261, &[("<|special|>", 260)]);
+    let from_json = read(&spec, &json).unwrap();
+    let from_pair = pair(&spec, &vocab, &merges).unwrap();
+    for text in TEXTS.iter().copied().chain(["12345 <|special|>abc"]) {
+        assert_eq!(from_pair.encode(text), from_json.encode(text), "{text:?}");
+    }
+    assert_eq!(from_pair.encode("1234"), vec![258]);
+    assert_eq!(from_pair.encode("x<|special|>"), vec![u32::from(b'x'), 260]);
+}
+
+#[test]
+fn a_vocabulary_and_merges_pair_keeps_only_what_its_split_matches() {
+    // GPT-2's and CLIP's readers keep each match (`re.findall`): text the
+    // split does not match is dropped, not spelled.
+    let (_, vocab, merges) = pair_and_json();
+    let tok = pair(&spec(byte_bpe(Some(r"\p{N}+")), 261, &[]), &vocab, &merges).unwrap();
+    assert_eq!(tok.encode("12, 3"), vec![256, u32::from(b'3')]);
+}
+
+#[test]
+fn a_vocabulary_and_merges_pair_read_otherwise_than_its_spec_is_refused() {
+    let (_, vocab, merges) = pair_and_json();
+    let err = refusal(pair(
+        &spec(byte_bpe(Some(GPT2_SPLIT)), 262, &[]),
+        &vocab,
+        &merges,
+    ));
+    assert!(
+        err.contains("262-token vocabulary") && err.contains("holds 261"),
+        "{err}"
+    );
+    let err = refusal(pair(
+        &spec(byte_bpe(Some(GPT2_SPLIT)), 261, &[("<|special|>", 259)]),
+        &vocab,
+        &merges,
+    ));
+    assert!(err.contains("\"<|special|>\" at id 259"), "{err}");
+    let err = refusal(pair(&spec(byte_bpe(None), 261, &[]), &vocab, &merges));
+    assert!(err.contains("split regex"), "{err}");
+    let err = refusal(pair(&list_spec(None), &vocab, &merges));
+    assert!(err.contains("byte-level BPE"), "{err}");
+    let err = refusal(pair(
+        &spec(byte_bpe(Some(GPT2_SPLIT)), 261, &[]),
+        &vocab,
+        &format!("{merges}lonely\n"),
+    ));
+    assert!(err.contains("no `left right` pair"), "{err}");
+}
+
+#[test]
+fn a_vocabulary_and_merges_pair_is_one_candidate_of_two_files() {
+    assert_eq!(
+        Candidate::parse("vocab.json+merges.txt").unwrap(),
+        Candidate::VocabMerges {
+            vocab: "vocab.json",
+            merges: "merges.txt"
+        }
+    );
+    for text in [
+        "vocab.json+",
+        "+merges.txt",
+        "a+b+c",
+        "../vocab.json+merges.txt",
+    ] {
+        refusal(Candidate::parse(text));
+    }
+    let (_, vocab, merges) = pair_and_json();
+    let dir = tempfile::tempdir().unwrap();
+    let (v, m) = (dir.path().join("vocab.json"), dir.path().join("merges.txt"));
+    std::fs::write(&v, vocab).unwrap();
+    std::fs::write(&m, merges).unwrap();
+    let tok =
+        Tokenizer::from_spec_pair(&spec(byte_bpe(Some(GPT2_SPLIT)), 261, &[]), &v, &m).unwrap();
+    assert_eq!(tok.encode("123"), vec![257]);
+}
+
+fn configured(
+    spec: &TokenizerSpec,
+    vocab: &[u8],
+    merges: &str,
+    config: &Value,
+) -> anyhow::Result<Tokenizer> {
+    let config = serde_json::to_vec(config).unwrap();
+    Tokenizer::from_spec(
+        spec,
+        Source::VocabMerges {
+            vocab,
+            merges: merges.as_bytes(),
+            config: Some(&config),
+        },
+    )
+}
+
+/// A `tokenizer_config.json` naming `<|special|>` (in the vocabulary) and
+/// two tokens past it.
+fn added_config() -> Value {
+    json!({
+        "added_tokens_decoder": {
+            "260": {"content": "<|special|>", "special": true},
+            "261": {"content": "<|a|>", "special": true},
+            "262": {"content": "<b>", "special": false},
+        }
+    })
+}
+
+#[test]
+fn a_vocabulary_and_merges_pair_takes_its_config_s_added_tokens() {
+    let (_, vocab, merges) = pair_and_json();
+    let spec = spec(
+        byte_bpe(Some(GPT2_SPLIT)),
+        263,
+        &[("<|special|>", 260), ("<|a|>", 261)],
+    );
+    let tok = configured(&spec, &vocab, &merges, &added_config()).unwrap();
+    assert_eq!(tok.vocab_size(), 263);
+    assert_eq!(
+        tok.encode("12<|a|>1234<b><|special|>"),
+        vec![256, 261, 258, 262, 260]
+    );
+    assert_eq!(tok.token_to_id("<b>"), Some(262));
+}
+
+#[test]
+fn a_config_that_disagrees_with_its_pair_or_spec_is_refused() {
+    let (_, vocab, merges) = pair_and_json();
+    let spec_of = |n, specials: &[(&str, u32)]| spec(byte_bpe(Some(GPT2_SPLIT)), n, specials);
+    // The count is the vocabulary's and the config's past it together.
+    let err = refusal(configured(
+        &spec_of(262, &[]),
+        &vocab,
+        &merges,
+        &added_config(),
+    ));
+    assert!(err.contains("holds 263"), "{err}");
+    // An added token past the vocabulary leaves a gap.
+    let mut gap = added_config();
+    gap["added_tokens_decoder"]["264"] = gap["added_tokens_decoder"]["262"].take();
+    gap["added_tokens_decoder"]
+        .as_object_mut()
+        .unwrap()
+        .remove("262");
+    let err = refusal(configured(&spec_of(263, &[]), &vocab, &merges, &gap));
+    assert!(err.contains("gap"), "{err}");
+    // An added token within the vocabulary names another token.
+    let mut moved = added_config();
+    moved["added_tokens_decoder"]["259"] = json!({"content": "<|x|>", "special": true});
+    let err = refusal(configured(&spec_of(263, &[]), &vocab, &merges, &moved));
+    assert!(err.contains("\"<|x|>\" at id 259"), "{err}");
+    // A special pinned where the config adds another.
+    let err = refusal(configured(
+        &spec_of(263, &[("<|a|>", 262)]),
+        &vocab,
+        &merges,
+        &added_config(),
+    ));
+    assert!(err.contains("config adds \"<b>\""), "{err}");
+}
+
+#[test]
+fn a_pair_file_reads_the_config_beside_it() {
+    let (_, vocab, merges) = pair_and_json();
+    let dir = tempfile::tempdir().unwrap();
+    let (v, m) = (dir.path().join("vocab.json"), dir.path().join("merges.txt"));
+    std::fs::write(&v, vocab).unwrap();
+    std::fs::write(&m, merges).unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::to_vec(&added_config()).unwrap(),
+    )
+    .unwrap();
+    let spec = spec(byte_bpe(Some(GPT2_SPLIT)), 263, &[("<|a|>", 261)]);
+    let tok = Tokenizer::from_spec_pair(&spec, &v, &m).unwrap();
+    assert_eq!(tok.encode("<|a|>1"), vec![261, u32::from(b'1')]);
+}
+
+/// A model config holding a character map under `"vocab"`: ids 1 to 5 of
+/// eight, 0, 6 and 7 unnamed.
+fn char_config() -> Value {
+    json!({
+        "n_token": 8,
+        "vocab": {";": 1, "a": 2, " ": 3, "ə": 4, "ˈ": 5},
+    })
+}
+
+fn char_map(spec: &TokenizerSpec, config: &Value, key: &str) -> anyhow::Result<Tokenizer> {
+    let file = serde_json::to_vec(config).unwrap();
+    Tokenizer::from_spec(spec, Source::CharMap { file: &file, key })
+}
+
+fn char_spec(unk_id: Option<u32>) -> TokenizerSpec {
+    spec(
+        Kind::CharBpe {
+            split: None,
+            unk_id,
+        },
+        8,
+        &[],
+    )
+}
+
+#[test]
+fn a_character_map_spells_each_character_and_drops_the_rest() {
+    let tok = char_map(&char_spec(None), &char_config(), "vocab").unwrap();
+    assert_eq!(tok.vocab_size(), 8);
+    // A space is a character like any other; `z` and `中` are not held.
+    assert_eq!(tok.encode("aˈə z;中a"), vec![2, 5, 4, 3, 1, 2]);
+    // With an unk stated, an unheld character spells as it.
+    let tok = char_map(&char_spec(Some(7)), &char_config(), "vocab").unwrap();
+    assert_eq!(tok.encode("az"), vec![2, 7]);
+}
+
+#[test]
+fn a_character_map_read_otherwise_than_its_spec_is_refused() {
+    let err = refusal(char_map(&char_spec(None), &char_config(), "vocabulary"));
+    assert!(err.contains("no key \"vocabulary\""), "{err}");
+    let err = refusal(char_map(&char_spec(None), &char_config(), "n_token"));
+    assert!(err.contains("no JSON object"), "{err}");
+    let mut past = char_config();
+    past["vocab"]["b"] = json!(8);
+    let err = refusal(char_map(&char_spec(None), &past, "vocab"));
+    assert!(err.contains("past the spec's 8-token vocabulary"), "{err}");
+    let mut twice = char_config();
+    twice["vocab"]["b"] = json!(2);
+    let err = refusal(char_map(&char_spec(None), &twice, "vocab"));
+    assert!(err.contains("both map to id 2"), "{err}");
+    let mut long = char_config();
+    long["vocab"]["ab"] = json!(6);
+    let err = refusal(char_map(&char_spec(None), &long, "vocab"));
+    assert!(err.contains("no single character"), "{err}");
+    let err = refusal(char_map(
+        &spec(
+            Kind::CharBpe {
+                split: None,
+                unk_id: None,
+            },
+            8,
+            &[(";", 2)],
+        ),
+        &char_config(),
+        "vocab",
+    ));
+    assert!(err.contains("\";\" at id 2"), "{err}");
+    let err = refusal(char_map(
+        &spec(byte_bpe(Some(SPLIT)), 8, &[]),
+        &char_config(),
+        "vocab",
+    ));
+    assert!(err.contains("character by character"), "{err}");
+}
+
+#[test]
+fn a_character_map_is_one_candidate_of_a_file_and_a_key() {
+    assert_eq!(
+        Candidate::parse("config.json#vocab").unwrap(),
+        Candidate::CharMap {
+            file: "config.json",
+            key: "vocab"
+        }
+    );
+    for text in [
+        "config.json#",
+        "#vocab",
+        "a.json#b#c",
+        "../config.json#vocab",
+    ] {
+        refusal(Candidate::parse(text));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, serde_json::to_vec(&char_config()).unwrap()).unwrap();
+    let tok = Tokenizer::from_spec_char_map(&char_spec(None), &path, "vocab").unwrap();
+    assert_eq!(tok.encode("a;"), vec![2, 1]);
+}
+
+#[test]
+fn a_gguf_json_candidate_names_a_metadata_key() {
+    assert_eq!(
+        Candidate::parse("gguf-json:arch.tokenizer.json").unwrap(),
+        Candidate::GgufJson("arch.tokenizer.json")
+    );
+    assert_eq!(tokenizer::GGUF_JSON, "gguf-json:");
+    refusal(Candidate::parse("gguf-json:"));
 }

@@ -28,9 +28,15 @@ struct Cli {
     #[command(flatten)]
     global: daemon::GlobalArgs,
 
-    /// Model path (`.zt` serving artifact or local checkpoint directory).
+    /// Model path (`.zt` serving artifact or local checkpoint directory);
+    /// or, followed by `<weights>`, the program serving them: an entry's
+    /// stem (`qwen35_d0p8b`) or a path to one (`./my_model.poem`).
     /// Optional when `--config <path>` or `--join <addr>` is provided.
     model: Option<String>,
+
+    /// The checkpoint the program `<model>` names serves (a directory or a
+    /// GGUF), as it is stored.
+    weights: Option<String>,
 
     /// Worker address advertised to `pie-controller` (`host:port`, default `127.0.0.1:8080`).
     #[arg(long, value_name = "ADDR")]
@@ -121,7 +127,8 @@ struct Cli {
 impl Cli {
     fn common_overrides(&self) -> CommonOverrides {
         CommonOverrides {
-            model: self.model.clone(),
+            model: self.weights.clone().or_else(|| self.model.clone()),
+            spec: self.weights.as_ref().and(self.model.clone()),
             listen: self.listen,
             engine: self.engine.clone(),
             devices: self.devices.clone(),
@@ -619,6 +626,7 @@ mod tests {
         Cli {
             global: daemon::GlobalArgs::default(),
             model: Some("org/model-\"quoted\"\\path.zt".into()),
+            weights: None,
             listen: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))),
             engine: Some("cpu".into()),
             devices: vec!["cpu:0".into()],

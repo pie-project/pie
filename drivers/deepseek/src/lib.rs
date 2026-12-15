@@ -22,14 +22,14 @@ use inferlet::step;
 use inferlet::trigger::{self, Trigger};
 use inferlet_wire::{
     ApiError, ChatProtocol, ChatRequest, ChatStream, Envelope, Finish, Finished, Frame, Host,
-    Logprob, LogprobsMode, ResponseFormat, Token, emit_error, emit_json, parse_chat, sse_content,
-    sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs, sse_prompt_tokens, sse_reasoning,
-    sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
+    Logprob, LogprobsMode, ResponseFormat, Token, ToolChoice, emit_error, emit_json, parse_chat,
+    sse_content, sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs, sse_prompt_tokens,
+    sse_reasoning, sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
 };
 
 use crate::demux::{Demux, Event, Text};
 use crate::relay::Relay;
-use crate::template::{Specials, Template, tool_call_grammar};
+use crate::template::{Specials, Template, Variant, tool_call_grammar};
 
 /// How a fire refused because the host stopped the process reads: this,
 /// then the reason. The runtime's `policy::STOPPED`.
@@ -47,7 +47,10 @@ async fn main(input: String) -> Result<String, String> {
             .take(12)
             .collect(),
     };
-    let template = Template::new(inferlet::model::encode, Specials::of_model()?);
+    // The release's form of the template: its model's fact, never the request's.
+    let template = Variant::of_args(&envelope.driver_args)
+        .and_then(|variant| Template::new(inferlet::model::encode, Specials::of_model()?, variant))
+        .map_err(|e| emit_error(ApiError::openai_server(e)))?;
     let host = Host {
         short_id: short_id.clone(),
         created: envelope.time,
@@ -123,41 +126,83 @@ fn sampling(req: &ChatRequest) -> step::Sampling {
 /// that holds only after a trigger (a structural tag), free stretches and
 /// all, so it goes a fire at a time throughout.
 enum Guide {
-    Matcher(Matcher),
+    /// A grammar over the whole answer. It ends at a stop token, which its
+    /// mask allows once the grammar could end: a grammar that could end may
+    /// also go on (`1`, of an integer, to `12`), and which is the model's
+    /// choice.
+    Matcher {
+        matcher: Matcher,
+        stops: Vec<u32>,
+        ended: bool,
+    },
     Trigger(Trigger),
+    /// A grammar that holds only once the thinking block the cue opened
+    /// closes (on `close`, then `closed`): what is asked for is the answer
+    /// after the reasoning, not the reasoning itself.
+    Held {
+        close: u32,
+        closed: bool,
+        then: Box<Guide>,
+    },
 }
 
 impl Guide {
+    fn whole(matcher: Matcher, stops: &[u32]) -> Self {
+        Self::Matcher {
+            matcher,
+            stops: stops.to_vec(),
+            ended: false,
+        }
+    }
+
     /// The tokens allowed next as a packed bitmask, empty for any.
     fn mask(&self) -> Vec<u32> {
         match self {
-            Self::Matcher(m) => m.mask(),
+            Self::Matcher { matcher, .. } => matcher.mask(),
             Self::Trigger(t) => trigger::mask(t),
+            Self::Held {
+                closed: true, then, ..
+            } => then.mask(),
+            Self::Held { .. } => Vec::new(),
         }
     }
 
     fn accept(&mut self, token: u32) -> Result<(), String> {
         match self {
-            Self::Matcher(m) => m
+            Self::Matcher {
+                matcher,
+                stops,
+                ended,
+            } => matcher
                 .accept_tokens(&[token])
+                .map(|()| *ended = stops.contains(&token))
                 .map_err(|e| format!("token {token} rejected: {e:?}")),
             Self::Trigger(t) => trigger::accept(t, token),
+            Self::Held {
+                closed: true, then, ..
+            } => return then.accept(token),
+            Self::Held { close, closed, .. } => {
+                *closed = token == *close;
+                Ok(())
+            }
         }
         .map_err(|e| format!("advance grammar: {e}"))
     }
 
-    /// The grammar ended the turn (a trigger's never does).
+    /// The grammar ended the turn, a stop token accepted: nothing may follow
+    /// it, whatever the request does with stops (a trigger's never does).
     fn is_terminated(&self) -> bool {
         match self {
-            Self::Matcher(m) => m.is_terminated(),
+            Self::Matcher { ended, .. } => *ended,
             Self::Trigger(_) => false,
+            Self::Held { closed, then, .. } => *closed && then.is_terminated(),
         }
     }
 }
 
 /// The grammar a request holds the output to, live.
 /// `calls` is whether the model calls tools at all.
-fn guide(req: &ChatRequest, stops: [u32; 2], calls: bool) -> Result<Option<Guide>, String> {
+fn guide(req: &ChatRequest, stops: &[u32], calls: bool) -> Result<Option<Guide>, String> {
     let forced = req.forces_tool_call();
     let formatted = req.response_format != ResponseFormat::Text;
     if forced && formatted {
@@ -170,12 +215,14 @@ fn guide(req: &ChatRequest, stops: [u32; 2], calls: bool) -> Result<Option<Guide
         if callable.is_empty() {
             return Err("tool_choice names a tool that is not in `tools`".into());
         }
+        // A tool named is called once; `required` may call several times.
+        let one = matches!(req.tool_choice, ToolChoice::Named(_));
         let source = calls
-            .then(|| tool_call_grammar(&callable))
+            .then(|| tool_call_grammar(&callable, one))
             .flatten()
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
         let grammar = Grammar::from_ebnf(&source).map_err(|e| format!("tool grammar: {e:?}"))?;
-        return Ok(Some(Guide::Matcher(Matcher::new(&grammar))));
+        return Ok(Some(Guide::whole(Matcher::new(&grammar, stops), stops)));
     }
     let grammar = match &req.response_format {
         ResponseFormat::Text => return Ok(None),
@@ -193,7 +240,7 @@ fn guide(req: &ChatRequest, stops: [u32; 2], calls: bool) -> Result<Option<Guide
             // A grammar could end where the turn could: at a stop token
             // (the host's list named each stop twice, as its stops and its seal).
             let mut ends = stops.to_vec();
-            ends.extend(stops);
+            ends.extend_from_slice(stops);
             let tag = Trigger::new(structures, tag.triggers.clone(), ends);
             return Ok(Some(Guide::Trigger(tag)));
         }
@@ -201,7 +248,7 @@ fn guide(req: &ChatRequest, stops: [u32; 2], calls: bool) -> Result<Option<Guide
         ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
             .map_err(|e| format!("response_format schema: {e:?}"))?,
     };
-    Ok(Some(Guide::Matcher(Matcher::new(&grammar))))
+    Ok(Some(Guide::whole(Matcher::new(&grammar, stops), stops)))
 }
 
 /// A choice's generation: plain fires, or a block drafter's rounds.
@@ -319,7 +366,32 @@ async fn generate(
     continued: &[u32],
 ) -> Result<Finished, String> {
     let streaming = protocol.streams(&req);
+    // Ahead of the stream's first frame: a grammar that cannot be built is
+    // the request's mistake, a 400 in its protocol's shape.
+    let stops = t.specials.stops();
+    let mut matcher = prompt::tools_written(&req, t)
+        .and_then(|()| guide(&req, &stops, t.calls_tools()))
+        .map_err(|e| emit_error(protocol.invalid(e)))?;
     let mut prompt = prompt::build(&req, t)?;
+    // A grammar that holds from the first token (a forced call, a JSON
+    // response_format) past a cue that opened a thinking block: the model
+    // reasons first, and the answer is held once the block closes. A
+    // structural tag waits for its own triggers.
+    let whole = req.forces_tool_call()
+        || matches!(
+            req.response_format,
+            ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
+        );
+    if whole
+        && prompt.thinking
+        && let Some((_, close)) = t.think
+    {
+        matcher = matcher.map(|then| Guide::Held {
+            close,
+            closed: false,
+            then: Box::new(then),
+        });
+    }
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {
         stream: streaming.then(|| ChatStream::new(protocol, &req, host)),
@@ -332,12 +404,11 @@ async fn generate(
     // A turn continued here goes on after what the client was sent.
     prompt.tokens.extend_from_slice(continued);
     let mut generated = continued.len();
-    let stops = t.specials.stops();
-    let mut matcher = guide(&req, stops, t.calls_tools())?;
     let callable = !req.callable_tools().is_empty();
     let mut demux = Demux::new(
         Text::model,
-        (t.think_open.clone(), t.specials.think_close),
+        t.think.clone(),
+        prompt.thinking,
         host.short_id.clone(),
         req.choice,
         callable,

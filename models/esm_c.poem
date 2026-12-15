@@ -104,14 +104,20 @@ def swiglu_packed(c, proj):
     return module(s, forward)
 
 def encoder_layer(c, proj, kv):
+    # Each residual divided by the release's `residue_scaling_factor`
+    # (`sqrt(n_layers / 36)`), of the model's own depth.
+    scale = sqrt(36.0 / float(c.layers))
     s = struct(
         attn = bidirectional_attention(c, proj, kv),
         ffn = swiglu_packed(c, proj),
     )
 
+    def add(x, y):
+        return residual_add((x.cast(dtype.f32) * scale).cast(x.dtype) if scale != 1.0 else x, y)
+
     def forward(s, y, inputs, positions):
-        y = residual_add(s.attn(y, inputs, positions), y)
-        return residual_add(s.ffn(y), y)
+        y = add(s.attn(y, inputs, positions), y)
+        return add(s.ffn(y), y)
 
     return module(s, forward)
 

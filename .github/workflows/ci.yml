@@ -329,14 +329,15 @@ jobs:
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
       # The tab boots a random-weight miniature on SwiftShader; the artifact
-      # is what `ztensor import --platform wgpu` packs.
+      # is what `ztensor import --platform wgpu --spec qwen35_tiny` packs,
+      # served as stored by that entry (`spec=`).
       - name: serve in Chromium
         run: |
           [[ -x ~/.cargo/bin/wasm-bindgen ]] || cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
           cargo build --release -p ztensor-cli
           python3 scripts/tiny_qwen35.py "$RUNNER_TEMP/snapshot" --tokenizer ~/qwen35-tokenizer
           mkdir -p tests/browser/models
-          target/release/ztensor import "$RUNNER_TEMP/snapshot" --platform wgpu --deployment qwen35-tiny-u4g64-kv-bf16 --out tests/browser/models/tiny.wgpu.zt
+          target/release/ztensor import "$RUNNER_TEMP/snapshot" --platform wgpu --spec qwen35_tiny --weights u4g64 --out tests/browser/models/tiny.wgpu.zt
           ./packages/javascript/server-web/build.sh release
           mkdir -p "$RUNNER_TEMP/lang-root"
           for l in python javascript; do tar xzf "$RUNNER_TEMP/languages/pie-language-$l.tar.gz" -C "$RUNNER_TEMP/lang-root"; done
@@ -350,9 +351,9 @@ jobs:
           # Temporary: the load times resident_workgroups even with measure = false
           # (~870 s on SwiftShader); the timeout goes back to 900 s once that's fixed.
           node tests/browser/tools/headless.mjs . --timeout 1800000 \
-            "tests/browser/transport.html?n=20&model=models/tiny.wgpu.zt" \
-            "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.wgpu.zt&config=budget_device%20%3D%20%221GiB%22%2C%20measure%20%3D%20false" \
-            "tests/browser/server.html?model=models/tiny.wgpu.zt&measure=false"
+            "tests/browser/transport.html?n=20&model=models/tiny.wgpu.zt&spec=qwen35_tiny" \
+            "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.wgpu.zt&spec=qwen35_tiny&config=budget_device%20%3D%20%221GiB%22%2C%20measure%20%3D%20false" \
+            "tests/browser/server.html?model=models/tiny.wgpu.zt&spec=qwen35_tiny&measure=false"
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
 

@@ -1,0 +1,36 @@
+# Haru-4B (higurashi-ai/Haru-4B): a 32-layer 3:1 Gated DeltaNet + gated
+# GQA trunk; its audio part a flow-matching audio head and a 24kHz ConvNeXt
+# codec.
+
+load("./lib/haru.poem", "haru")
+
+HARU_4B = struct(
+    layers = 32,
+    vocab = 248320,
+    hidden = 2560,
+    inter = 9216,
+    attn_every = 4,
+    q_heads = 16,
+    kv_heads = 4,
+    head_dim = 256,
+    rotary_dim = 64,
+    k_heads = 16,
+    v_heads = 32,
+    k_dim = 128,
+    v_dim = 128,
+    conv_kernel = 4,
+    theta = 10000000.0,
+    eps = 1e-6,
+    audio = struct(
+        latent_dim = 64,
+        head_layers = 4,
+        head_inter = 7680,
+        codec_dims = [2048, 1024, 512, 256, 128, 64, 32],
+        dec_depths = [8, 3, 3, 3, 3, 3, 3],
+        enc_depths = [3, 3, 3, 3, 3, 3, 8],
+        strides = [8, 5, 5, 4, 2, 2],
+        kernels = [16, 10, 10, 8, 4, 4],
+    ),
+)
+
+MODEL = haru(HARU_4B)

@@ -1,0 +1,28 @@
+# Snowflake Arctic-Embed L v2.0 (`Snowflake/snowflake-arctic-embed-l-v2.0`): an
+# XLM-RoBERTa encoder, 24 layers at 1024 wide, learned positions offset past
+# its padding id, pooled at `<s>`.
+
+load("./lib/nomic_embed.poem", "nomic_embed", "XLMR_TOKENIZER")
+
+ARCTIC_L_V2 = struct(
+    layers = 24,
+    vocab = 250002,
+    hidden = 1024,
+    heads = 16,
+    head_dim = 64,
+    inter = 4096,
+    max_pos = 8194,
+    pos_offset = 2,
+    rotary = False,
+    theta = 0.0,
+    rope_factor = 0.0,
+    qkv_packed = False,
+    qkv_bias = True,
+    mlp_kind = "gelu",
+    down_bias = True,
+    eps = 1e-5,
+    pooling = "cls",
+    tokenizer = XLMR_TOKENIZER,
+)
+
+MODEL = nomic_embed(ARCTIC_L_V2)

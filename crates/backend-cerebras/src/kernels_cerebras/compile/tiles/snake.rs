@@ -451,8 +451,7 @@ mod tests {
     /// rows its q / k / v weight rows are (ops/cy_att.csl adds them in that order).
     #[test]
     fn q_k_v_biases_follow_their_weight_rows() {
-        let t = poem_compiler::catalog::repository()
-            .parse("qwen25-0.5b-bf16-kv-bf16")
+        let t = poem_compiler::catalog::parse("qwen25-0.5b-bf16-kv-bf16")
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
         let shape = target::shape(&t).unwrap();

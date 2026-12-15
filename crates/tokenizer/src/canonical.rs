@@ -79,6 +79,9 @@ struct Descriptor {
     version: String,
     pipeline: PipelineDescriptor,
     added_tokens: Vec<AddedTokenDescriptor>,
+    /// The added tokens matched after the normalizer, by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    normalized_tokens: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -145,8 +148,17 @@ enum PipelineDescriptor {
     Unigram {
         replacement: String,
         prepend_always: bool,
-        eos_id: Option<u32>,
         unk_id: u32,
+        /// The normalizer's steps; an artifact baked before they were kept
+        /// stated none and collapsed space runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        normalizers: Option<Vec<crate::normalize::StepDescriptor>>,
+        /// `whole`, `metaspace` or `whitespace` ([`crate::UnigramSplit`]);
+        /// an artifact baked before it was kept walked the text whole.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        split: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        byte_fallback: bool,
     },
     WordPiece {
         prefix: String,
@@ -212,6 +224,7 @@ impl Tokenizer {
             version: VERSION.to_string(),
             pipeline: describe_pipeline(&self.pipeline),
             added_tokens: self.added_token_descriptors(),
+            normalized_tokens: self.matched_after_normalizer(),
         };
         let descriptor = serde_json::to_vec(&descriptor).context("encoding the descriptor")?;
 
@@ -261,13 +274,29 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
         Pipeline::Unigram {
             replacement,
             prepend_always,
-            eos_id,
             scores,
+            normalizers,
+            split,
         } => PipelineDescriptor::Unigram {
             replacement: replacement.clone(),
             prepend_always: *prepend_always,
-            eos_id: *eos_id,
             unk_id: scores.unk_id(),
+            normalizers: Some(
+                normalizers
+                    .iter()
+                    .map(crate::normalize::Step::describe)
+                    .collect(),
+            ),
+            split: Some(
+                match split {
+                    crate::UnigramSplit::Whole => "whole",
+                    crate::UnigramSplit::Metaspace => "metaspace",
+                    crate::UnigramSplit::Whitespace => "whitespace",
+                    crate::UnigramSplit::Words => "words",
+                }
+                .to_string(),
+            ),
+            byte_fallback: scores.byte_fallback(),
         },
         Pipeline::WordPiece {
             prefix,
@@ -413,7 +442,8 @@ impl Tokenizer {
                 rstrip: token.rstrip,
             })
             .collect();
-        Tokenizer::new(bpe, pipeline, added_tokens)
+        Tokenizer::new(bpe, pipeline, added_tokens)?
+            .match_after_normalizer(&descriptor.normalized_tokens)
     }
 }
 
@@ -426,8 +456,10 @@ fn rebuild_pipeline(
         PipelineDescriptor::Unigram {
             replacement,
             prepend_always,
-            eos_id,
             unk_id,
+            normalizers,
+            split,
+            byte_fallback,
         } => {
             let raw = scores.context(
                 "this artifact's tokenizer is a Unigram and carries no \
@@ -451,11 +483,32 @@ fn rebuild_pipeline(
                     Ok((piece, score))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let normalizers = match normalizers {
+                Some(steps) => steps
+                    .iter()
+                    .map(crate::normalize::Step::rebuild)
+                    .collect::<Result<Vec<_>>>()?,
+                None => vec![crate::normalize::Step::rebuild(
+                    &crate::normalize::StepDescriptor::Replace {
+                        literal: None,
+                        regex: Some(" {2,}".to_string()),
+                        content: " ".to_string(),
+                    },
+                )?],
+            };
+            let split = match split.as_deref() {
+                None | Some("whole") => crate::UnigramSplit::Whole,
+                Some("metaspace") => crate::UnigramSplit::Metaspace,
+                Some("whitespace") => crate::UnigramSplit::Whitespace,
+                Some("words") => crate::UnigramSplit::Words,
+                Some(other) => anyhow::bail!("a Unigram split {other:?}"),
+            };
             Pipeline::Unigram {
-                scores: crate::unigram::UnigramScores::from_scores(&pieces, unk_id)?,
+                scores: crate::unigram::UnigramScores::from_scores(&pieces, unk_id, byte_fallback)?,
                 replacement,
                 prepend_always,
-                eos_id,
+                normalizers,
+                split,
             }
         }
         PipelineDescriptor::ByteLevelRegex {

@@ -7,6 +7,8 @@
 export function encode(text: string): Uint32Array;
 /**
  * Converts token IDs back into a decoded string
+ *
+ * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
  */
 export function decode(tokens: Uint32Array): string;
 /**

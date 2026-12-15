@@ -282,7 +282,7 @@ export class GrammarStub {
 
 export class MatcherStub {
   accepted: number[] = [];
-  constructor(readonly grammar: GrammarStub) {}
+  constructor(readonly grammar: GrammarStub, readonly stopTokens: Uint32Array) {}
   acceptTokens(ids: Uint32Array) {
     if (Array.from(ids).includes(999)) throw witErr('token 999 is not allowed');
     this.accepted.push(...ids);
@@ -297,7 +297,7 @@ export class MatcherStub {
     this.accepted = [];
   }
   fork() {
-    const m = new MatcherStub(this.grammar);
+    const m = new MatcherStub(this.grammar, this.stopTokens);
     m.accepted = [...this.accepted];
     return m;
   }
