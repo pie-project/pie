@@ -95,8 +95,8 @@ pub(crate) fn undriven() -> Option<String> {
 /// 422 by its first words ([`client::NO_DRIVER`]).
 pub(crate) fn refusal(entry: &str, name: &str) -> String {
     format!(
-        "{}: `{entry}` names none to run a request's turns by, so this route serves nothing. \
-         State one in the entry (`model(..., driver = \"chatml\")`), or install a program \
+        "{}: `{entry}` names none to answer a request by, so this route serves nothing. State the \
+         one that serves it in the entry (`model(..., driver = \"...\")`), or install a program \
          under the name `{name}`",
         client::NO_DRIVER
     )

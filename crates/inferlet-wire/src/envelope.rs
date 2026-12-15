@@ -174,6 +174,18 @@ impl Envelope {
 mod tests {
     use super::*;
 
+    /// What every chat driver reads its request by.
+    #[test]
+    fn a_chat_driver_refuses_the_apis_it_does_not_serve() {
+        for path in ["/v1/embeddings", "/v1/images/generations"] {
+            let body = json!({"input": "x", "prompt": "x", "messages": []});
+            let asked = Envelope::parse(&json!({"path": path, "body": body}).to_string()).unwrap();
+            let why = crate::parse_chat(&asked).err().expect("refused");
+            assert_eq!(why.status, 404);
+            assert!(why.body.to_string().contains(path), "{}", why.body);
+        }
+    }
+
     #[test]
     fn a_request_for_another_api_is_a_404() {
         let to = |path: &str| Envelope::parse(&json!({"path": path, "body": {}}).to_string());

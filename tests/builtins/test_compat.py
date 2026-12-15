@@ -450,6 +450,16 @@ def test_structural_tag(http: Http):
     assert isinstance(json.loads(inside.split("</city>", 1)[0])["name"], str), out
 
 
+def test_apis_a_chat_model_does_not_serve(http: Http):
+    for path, body in (
+        ("/v1/embeddings", {"input": "hi"}),
+        ("/v1/images/generations", {"prompt": "a cat"}),
+    ):
+        status, _, text = http.post(path, body)
+        assert status == 404, (path, status, text)
+        assert path in json.loads(text)["error"]["message"], text
+
+
 def test_bad_requests(http: Http):
     status, _, text = chat(http, messages=[])
     assert status == 400, (status, text)
@@ -1370,6 +1380,7 @@ TESTS = [
     test_json_schema_while_thinking,
     test_json_object,
     test_structural_tag,
+    test_apis_a_chat_model_does_not_serve,
     test_bad_requests,
     test_official_openai_client,
     test_anthropic_non_streaming,

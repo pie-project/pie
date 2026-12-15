@@ -273,6 +273,26 @@ fn overflow(message: &str) -> Option<Response> {
     })
 }
 
+/// What the worker says of a reply past one message of its link.
+const OVERSIZE: &str = "-byte message limit";
+
+/// A whole reply too large to relay (ten pictures of 2048x2048, say) is the
+/// client's to ask for in parts: a 400, whose limit a retry does not move.
+fn oversize(message: &str) -> Option<Response> {
+    message.contains(OVERSIZE).then(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {
+                "message": format!("the reply is too large to send whole; ask for less in one request (fewer or smaller pictures, fewer inputs): {message}"),
+                "type": "invalid_request_error",
+                "param": null,
+                "code": "reply_too_large",
+            }})),
+        )
+            .into_response()
+    })
+}
+
 /// A route whose model states no driver to run it: nothing a retry changes,
 /// and the answer says what does.
 fn undriven(message: &str) -> Option<Response> {
@@ -624,6 +644,7 @@ fn error_response(value: &str) -> Response {
     if let Some(response) = coded(value)
         .or_else(|| media_limit(value))
         .or_else(|| overflow(value))
+        .or_else(|| oversize(value))
     {
         return response;
     }
@@ -1025,6 +1046,14 @@ mod tests {
             assert!(path.starts_with("/v1"), "{path}");
             assert!(!inferlet.is_empty());
         }
+    }
+
+    #[test]
+    fn a_reply_past_the_links_limit_is_the_requests_error() {
+        let said = "`return` of 70000000 bytes exceeds the 67043328-byte message limit; send \
+                    large results with session.send-file";
+        assert_eq!(error_response(said).status(), StatusCode::BAD_REQUEST);
+        assert!(oversize("`return` trapped").is_none());
     }
 
     #[test]
