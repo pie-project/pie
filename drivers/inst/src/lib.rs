@@ -184,11 +184,7 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
             .tool_call_grammar(&callable, one)
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
         let grammar = Grammar::from_ebnf(&source).map_err(|e| format!("tool grammar: {e:?}"))?;
-        let guide = Guide::whole(&grammar, stops);
-        return Ok(Some(match model.calls {
-            Some(id) => guide.opening(id),
-            None => guide,
-        }));
+        return Ok(Some(Guide::whole(&grammar, stops).opening(model.calls)));
     }
     let grammar = match &req.response_format {
         ResponseFormat::Text => return Ok(None),

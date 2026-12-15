@@ -1,6 +1,6 @@
 //! What holds a generation's output, token by token ([`Guide`]): a grammar,
 //! a structural tag's ([`crate::trigger`]), or a driver's own ([`Hold`]),
-//! after what may come first, a thinking block that closes and a token no
+//! after what may come first, a thinking block that closes and tokens no
 //! grammar's mask allows.
 //!
 //! A driver asks [`Guide::mask`] before each fire and hands each sampled
@@ -9,7 +9,10 @@
 //! through [`Guide::replay`], or the grammar would begin again in the middle
 //! of the answer.
 
+use std::collections::VecDeque;
+
 use crate::grammar::{Grammar, Matcher};
+use crate::stand_in::StandIns;
 use crate::trigger::{self, Trigger};
 
 /// What a [`Guide`] holds an answer by. Plain state: the same tokens
@@ -31,20 +34,26 @@ pub trait Hold {
 /// on (`1`, of an integer, to `12`), and which is the model's choice.
 struct Whole {
     matcher: Matcher,
+    /// The special tokens the grammar writes by stand-ins, or may not write.
+    stand_ins: StandIns,
     stops: Vec<u32>,
     ended: bool,
 }
 
 impl Hold for Whole {
     fn mask(&self) -> Vec<u32> {
-        self.matcher.mask()
+        self.stand_ins.mask(self.matcher.mask())
     }
 
     fn accept(&mut self, token: u32) -> Result<(), String> {
+        let fed = self
+            .stand_ins
+            .token(token)
+            .ok_or_else(|| format!("token {token} only stands in for another"))?;
         self.matcher
-            .accept_tokens(&[token])
+            .accept_tokens(&[fed])
             .map_err(|e| format!("token {token} rejected: {e:?}"))?;
-        self.ended = self.stops.contains(&token);
+        self.ended = self.stops.contains(&fed);
         Ok(())
     }
 
@@ -91,10 +100,10 @@ pub struct Guide {
     past: Option<u32>,
     /// What may still come between that block and the answer.
     gap: Gap,
-    /// The token the answer opens on, till it is taken: a special one, which
-    /// no grammar's mask allows (the model would spell it in ordinary ones),
-    /// so it is held by its id and the rest holds what follows.
-    opens: Option<u32>,
+    /// The tokens the answer opens on, till they are taken: special ones,
+    /// which no grammar's mask allows (the model would spell them in ordinary
+    /// ones), so they are held by id and the rest holds what follows.
+    opens: VecDeque<u32>,
     hold: Box<dyn Hold>,
 }
 
@@ -102,8 +111,15 @@ impl Guide {
     /// The whole answer under `grammar`, ended by one of `stops`.
     #[must_use]
     pub fn whole(grammar: &Grammar, stops: &[u32]) -> Self {
+        Self::standing_in(grammar, stops, StandIns::default())
+    }
+
+    /// [`Guide::whole`], `grammar` writing special tokens by `stand_ins`.
+    #[must_use]
+    pub fn standing_in(grammar: &Grammar, stops: &[u32], stand_ins: StandIns) -> Self {
         Self::by(Whole {
             matcher: Matcher::new(grammar, stops),
+            stand_ins,
             stops: stops.to_vec(),
             ended: false,
         })
@@ -115,15 +131,16 @@ impl Guide {
         Self {
             past: None,
             gap: Gap::default(),
-            opens: None,
+            opens: VecDeque::new(),
             hold: Box::new(hold),
         }
     }
 
-    /// The answer opens on the token `id`, and is held from past it.
+    /// The answer opens on the tokens `ids`, in order, and is held from past
+    /// them.
     #[must_use]
-    pub fn opening(mut self, id: u32) -> Self {
-        self.opens = Some(id);
+    pub fn opening(mut self, ids: impl IntoIterator<Item = u32>) -> Self {
+        self.opens = ids.into_iter().collect();
         self
     }
 
@@ -152,7 +169,7 @@ impl Guide {
             return Vec::new();
         }
         let mut mask = self.hold.mask();
-        if let Some(id) = self.opens {
+        if let Some(&id) = self.opens.front() {
             mask.fill(0);
             if let Some(word) = mask.get_mut(id as usize / 32) {
                 *word = 1 << (id % 32);
@@ -180,13 +197,13 @@ impl Guide {
             return Ok(());
         }
         self.gap.left = 0;
-        if let Some(id) = self.opens {
+        if let Some(&id) = self.opens.front() {
             if token != id {
                 return Err(format!(
                     "advance grammar: token {token} does not open the answer"
                 ));
             }
-            self.opens = None;
+            self.opens.pop_front();
             return Ok(());
         }
         self.hold
@@ -206,6 +223,31 @@ impl Guide {
     #[must_use]
     pub fn is_terminated(&self) -> bool {
         self.past.is_none() && self.hold.ended()
+    }
+}
+
+/// For tests: `turn` through a guide cut after every one of its tokens. The
+/// one that takes it up allows the same tokens, at every token after, as the
+/// one never cut, and ends where it does, at the turn's end and not before.
+#[doc(hidden)]
+pub fn check_cuts(guide: impl Fn() -> Guide, turn: &[u32]) {
+    for cut in 0..=turn.len() {
+        let (mut whole, mut taken_up) = (guide(), guide());
+        for &token in &turn[..cut] {
+            whole.accept(token).unwrap();
+        }
+        taken_up.replay(&turn[..cut]).unwrap();
+        for at in cut..=turn.len() {
+            assert_eq!(
+                (taken_up.mask(), taken_up.is_terminated()),
+                (whole.mask(), at == turn.len()),
+                "cut after {cut} of {turn:?}, at {at}"
+            );
+            if let Some(&token) = turn.get(at) {
+                whole.accept(token).unwrap();
+                taken_up.accept(token).unwrap();
+            }
+        }
     }
 }
 
@@ -265,36 +307,12 @@ num ::= [0-9]+"#,
         ))
     }
 
-    /// `answer` through a guide cut after every one of its tokens: the one
-    /// that takes it up allows the same tokens, at every token after, as the
-    /// one that was never cut, and ends where it does.
-    fn cut_anywhere(guide: fn() -> Guide, answer: &[u32]) {
-        for cut in 0..=answer.len() {
-            let (mut whole, mut taken_up) = (guide(), guide());
-            for &token in &answer[..cut] {
-                whole.accept(token).unwrap();
-            }
-            taken_up.replay(&answer[..cut]).unwrap();
-            for at in cut..=answer.len() {
-                assert_eq!(
-                    (taken_up.mask(), taken_up.is_terminated()),
-                    (whole.mask(), whole.is_terminated()),
-                    "cut after {cut} of {answer:?}, at {at}"
-                );
-                if let Some(&token) = answer.get(at) {
-                    whole.accept(token).unwrap();
-                    taken_up.accept(token).unwrap();
-                }
-            }
-        }
-    }
-
     // `[12,3]` and the stop.
     const ANSWER: [u32; 7] = [10, 1, 2, 12, 3, 11, STOP];
 
     #[test]
     fn a_turn_cut_anywhere_goes_on_under_the_grammar_where_it_stood() {
-        cut_anywhere(list, &ANSWER);
+        check_cuts(list, &ANSWER);
     }
 
     #[test]
@@ -302,7 +320,7 @@ num ::= [0-9]+"#,
         // The reasoning spells what the grammar would refuse, and the
         // grammar's own first token.
         let turn = [&[7, 13, 10, 7, CLOSE][..], &ANSWER].concat();
-        cut_anywhere(|| list().past(CLOSE), &turn);
+        check_cuts(|| list().past(CLOSE), &turn);
         let mut held = list().past(CLOSE);
         held.replay(&turn[..4]).unwrap();
         assert!(held.mask().is_empty(), "still reasoning: anything goes");
@@ -313,12 +331,15 @@ num ::= [0-9]+"#,
     #[test]
     fn a_turn_cut_around_the_token_it_opens_on_takes_it_once() {
         let turn = [&[7, CLOSE, OPEN][..], &ANSWER].concat();
-        cut_anywhere(|| list().opening(OPEN).past(CLOSE), &turn);
-        let mut held = list().opening(OPEN);
+        check_cuts(|| list().opening([OPEN]).past(CLOSE), &turn);
+        // A frame of several, the close of the reasoning among them.
+        let turn = [&[7, CLOSE, OPEN, CLOSE, OPEN][..], &ANSWER].concat();
+        check_cuts(|| list().opening([OPEN, CLOSE, OPEN]).past(CLOSE), &turn);
+        let mut held = list().opening([OPEN]);
         assert_eq!(held.mask()[0], 1 << OPEN);
         assert!(held.accept(10).is_err(), "only that token opens it");
         assert_eq!(
-            list().opening(40).mask()[..2],
+            list().opening([40]).mask()[..2],
             [0, 1 << 8],
             "an id past the first word"
         );
@@ -333,7 +354,7 @@ num ::= [0-9]+"#,
         let gapped = || list().past(CLOSE).after_lines(vec![(LINE, 1), (TWO, 2)], 2);
         for lines in [&[][..], &[LINE], &[LINE, LINE], &[TWO]] {
             let turn = [&[7, CLOSE][..], lines, &ANSWER].concat();
-            cut_anywhere(gapped, &turn);
+            check_cuts(gapped, &turn);
         }
         let mut guide = gapped();
         assert!(guide.mask().is_empty(), "still reasoning");
