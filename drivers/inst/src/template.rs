@@ -338,7 +338,13 @@ impl Variant {
         }
     }
 
-    /// The grammar a forced call is held to: calls to the tools named.
+    /// The token an answer's calls open on, where the template has any.
+    pub fn call_marker(&self) -> Option<&'static str> {
+        self.tools.then_some(TOOL_CALLS)
+    }
+
+    /// The grammar a forced call is held to past [`Self::call_marker`]:
+    /// calls to the tools named.
     pub fn tool_call_grammar(&self, tools: &[String], one: bool) -> Option<String> {
         if !self.tools {
             return None;
@@ -358,7 +364,7 @@ impl Variant {
         let gap = self.format.gap();
         let more = if one { "" } else { r#" (", " call)*"# };
         Some(format!(
-            r#"root ::= "{TOOL_CALLS}{gap}[" call{more} "]"
+            r#"root ::= "{gap}[" call{more} "]"
 call ::= "{{\"name\": \"" tool-name "\", \"arguments\": " json-object "}}"
 tool-name ::= {names}
 {JSON_GRAMMAR}"#
@@ -711,7 +717,7 @@ mod tests {
             let one = r#"{"name": "f", "arguments": {"a": [1, "]"]}}"#;
             let two = format!(r#"{one}, {{"name": "g", "arguments": {{}}}}"#);
             let grammar = |one| v.tool_call_grammar(&tools, one).unwrap();
-            let text = |calls: &str| format!("[TOOL_CALLS]{gap}[{calls}]");
+            let text = |calls: &str| format!("{gap}[{calls}]");
             assert!(admits(&grammar(true), &text(one)));
             assert!(!admits(&grammar(true), &text(&two)));
             assert!(admits(&grammar(false), &text(&two)));
@@ -719,12 +725,7 @@ mod tests {
                 &grammar(false),
                 &text(&one.replace("\"f\"", "\"h\""))
             ));
-            assert_eq!(
-                parse_calls(&text(&two)["[TOOL_CALLS]".len()..])
-                    .unwrap()
-                    .len(),
-                2
-            );
+            assert_eq!(parse_calls(&text(&two)).unwrap().len(), 2);
         }
     }
 }

@@ -91,6 +91,8 @@ struct Model {
     variant: Variant,
     /// The tokens that end its turn.
     stops: Vec<u32>,
+    /// The token its calls open on, where its template has any.
+    calls: Option<u32>,
     bos: u32,
     /// When the request arrived, in unix seconds.
     time: u64,
@@ -110,6 +112,7 @@ impl Model {
         let stops = variant.stops().iter().map(|stop| id(stop));
         Ok(Self {
             stops: stops.collect::<Result<_, _>>()?,
+            calls: variant.call_marker().map(id).transpose()?,
             bos: id(BOS)?,
             variant,
             time,
@@ -169,6 +172,11 @@ enum Guide {
     /// choice.
     Matcher {
         matcher: Matcher,
+        /// The token the answer opens on, till it is taken: a special one,
+        /// which no grammar's mask allows (the model would spell it in
+        /// ordinary ones), so it is held by its id and the grammar holds
+        /// what follows.
+        opens: Option<u32>,
         stops: Vec<u32>,
         ended: bool,
     },
@@ -176,9 +184,10 @@ enum Guide {
 }
 
 impl Guide {
-    fn whole(matcher: Matcher, stops: Vec<u32>) -> Self {
+    fn whole(matcher: Matcher, stops: Vec<u32>, opens: Option<u32>) -> Self {
         Self::Matcher {
             matcher,
+            opens,
             stops,
             ended: false,
         }
@@ -187,6 +196,11 @@ impl Guide {
     /// The tokens allowed next as a packed bitmask, empty for any.
     fn mask(&self) -> Vec<u32> {
         match self {
+            Self::Matcher {
+                matcher,
+                opens: Some(id),
+                ..
+            } => only(*id, matcher.mask().len()),
             Self::Matcher { matcher, .. } => matcher.mask(),
             Self::Trigger(t) => trigger::mask(t),
         }
@@ -195,9 +209,17 @@ impl Guide {
     fn accept(&mut self, token: u32) -> Result<(), String> {
         match self {
             Self::Matcher {
+                opens: opens @ Some(_),
+                ..
+            } => match opens.take() {
+                Some(id) if id == token => Ok(()),
+                _ => Err(format!("token {token} does not open a call")),
+            },
+            Self::Matcher {
                 matcher,
                 stops,
                 ended,
+                ..
             } => matcher
                 .accept_tokens(&[token])
                 .map(|()| *ended = stops.contains(&token))
@@ -215,6 +237,13 @@ impl Guide {
             Self::Trigger(_) => false,
         }
     }
+}
+
+/// A packed bitmask of `words` words that allows `id` alone.
+fn only(id: u32, words: usize) -> Vec<u32> {
+    let mut mask = vec![0; words];
+    mask[id as usize / 32] = 1 << (id % 32);
+    mask
 }
 
 /// The grammar a request holds the output to, live.
@@ -241,6 +270,7 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
         return Ok(Some(Guide::whole(
             Matcher::new(&grammar, stops),
             stops.to_vec(),
+            model.calls,
         )));
     }
     let grammar = match &req.response_format {
@@ -270,6 +300,7 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     Ok(Some(Guide::whole(
         Matcher::new(&grammar, stops),
         stops.to_vec(),
+        None,
     )))
 }
 
@@ -693,3 +724,14 @@ async fn join_all<F: std::future::Future>(futures: impl IntoIterator<Item = F>) 
 
 #[cfg(test)]
 mod golden;
+
+#[cfg(test)]
+mod tests {
+    use super::only;
+
+    #[test]
+    fn a_mask_allows_the_opening_token_alone() {
+        assert_eq!(only(5, 2), [1 << 5, 0]);
+        assert_eq!(only(40, 2), [0, 1 << 8]);
+    }
+}

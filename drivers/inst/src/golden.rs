@@ -108,3 +108,69 @@ fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
         assert!(!prompt.ends.is_empty());
     }
 }
+
+/// A forced call by the tokens a release spells it in, not its text: the
+/// marker is a special token, which the grammar's mask never allows, and
+/// what follows it is allowed token by token, to the stop.
+#[test]
+#[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
+fn a_forced_call_is_allowed_in_the_releases_tokens() {
+    use std::sync::Arc;
+    // An unoptimized build compiles past the host's five seconds.
+    let limits = grammar::compiler::GrammarLimits {
+        max_compile_duration: std::time::Duration::from_secs(300),
+        ..Default::default()
+    };
+    let dir = std::env::var("RELEASE_DIR").expect("RELEASE_DIR names the releases' directory");
+    let tool = json!({"type": "function", "function": {"name": "f"}}).to_string();
+    let mut held = 0;
+    for release in golden("releases.json") {
+        let variant = Variant::of_args(&release["driver_args"]).unwrap();
+        let Some(marker) = variant.call_marker() else {
+            continue;
+        };
+        let at = &release["name"];
+        let path = format!(
+            "{dir}/{}/{}/tokenizer.json",
+            release["repo"].as_str().unwrap().replace('/', "--"),
+            release["revision"].as_str().unwrap()
+        );
+        let t = tokenizer::Tokenizer::from_file(std::path::Path::new(&path)).expect(&path);
+        let t = Arc::new(t);
+        let marker_id = t.token_to_id(marker).unwrap();
+        let stop = t.token_to_id(variant.stops()[0]).unwrap();
+        let grammar = variant
+            .tool_call_grammar(std::slice::from_ref(&tool), true)
+            .unwrap();
+        // The call as the release's template spells one, after its marker.
+        let gap = if grammar.starts_with("root ::= \" [") {
+            " "
+        } else {
+            ""
+        };
+        let call = format!(r#"{gap}[{{"name": "f", "arguments": {{"a": "é 1"}}}}]"#);
+        let tokens = t.encode(&format!("{marker}{call}"));
+        assert_eq!(tokens[0], marker_id, "{at}");
+        let compiled = grammar::compiler::GrammarCompiler::with_limits(t.clone(), limits.clone())
+            .compile_ebnf(&grammar, "root")
+            .unwrap();
+        let mut m = grammar::matcher::GrammarMatcher::with_compiled(compiled, vec![stop], 0);
+        let allows = |m: &mut grammar::matcher::GrammarMatcher, id: u32| {
+            m.fill_next_token_mask()[id as usize / 32] >> (id % 32) & 1 == 1
+        };
+        assert!(!allows(&mut m, marker_id), "{at}: a mask allows the marker");
+        assert!(!m.accept_token(marker_id), "{at}");
+        for &id in &tokens[1..] {
+            assert!(!allows(&mut m, stop), "{at}: the stop is allowed early");
+            assert!(
+                allows(&mut m, id),
+                "{at}: {id} {:?}",
+                t.decoded_token_bytes(id)
+            );
+            assert!(m.accept_token(id), "{at}: {id}");
+        }
+        assert!(allows(&mut m, stop) && m.accept_token(stop), "{at}");
+        held += 1;
+    }
+    assert_eq!(held, 4);
+}
