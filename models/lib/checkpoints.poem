@@ -22,6 +22,34 @@
 
 load("./codec.poem", "bank", "fused", "stack", "stacked_bank", "weight")
 
+def plain_decoder(biased = False, normed = False):
+    """Whether the checkpoint stores a decoder of one attention and one dense
+    MLP a layer under `model.`, its query projection `biased` and the queries
+    `normed` or not: names many families share, so nothing that another adds
+    to them is stored beside: more norms, routed layers, a tower."""
+    first = "model.layers.0."
+    others = [
+        first + "operator_norm.weight",
+        first + "pre_feedforward_layernorm.weight",
+        first + "self_attn.dense.weight",
+        first + "self_attn.softmax_offset",
+        "mlp_AR.linear_1.weight",
+        "model.sam_model.neck.0.weight",
+        "visual.patch_embed.proj.weight",
+    ] + [
+        # A mixture's first layers may be dense: one, or three, of them.
+        "model.layers.{}.{}.weight".format(l, leaf)
+        for l in [0, 1, 3]
+        for leaf in ["block_sparse_moe.gate", "mlp.experts.0.down_proj", "mlp.gate", "mlp.router", "mlp.switch_mlp.down_proj"]
+    ]
+    return (
+        has("model.embed_tokens.weight")
+        and has(first + "self_attn.q_proj.weight")
+        and has(first + "self_attn.q_proj.bias") == biased
+        and has(first + "self_attn.q_norm.weight") == normed
+        and not any([has(name) for name in others])
+    )
+
 def read_weight(b, w, names, rows = None, quantized = "refuse", part = None):
     """The weight `w` from its legs `names` (one name, or several joined
     along its rows): `codec.weight`."""

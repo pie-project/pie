@@ -315,14 +315,14 @@ def checkpoints(b, s, c):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight"),
+            recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and has("model.visual.deepstack_merger_list.0.norm.weight"),
             extra = lambda b, s: read_safetensors(b, s, c, "model.language_model.", "lm_head.weight", "model.visual.", False),
         ),
         # mlx_vlm's conversion: `language_model.model.` and `vision_tower.`
         # names, the patch convolution channels last.
         checkpoint(
             "mlx",
-            recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight"),
+            recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and has("vision_tower.deepstack_merger_list.0.norm.weight"),
             extra = lambda b, s: read_mlx(b, s, c),
         ),
     ]

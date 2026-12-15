@@ -209,7 +209,7 @@ def checkpoints(b, s):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("model.embed_tokens.weight"),
+            recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("mlp_AR.linear_1.weight"),
             extra = read_hf,
         ),
     ]

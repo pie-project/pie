@@ -9,7 +9,7 @@
 # A miniature reads the first layers of the whole model's checkpoint.
 
 load("./attn.poem", "attend")
-load("./checkpoints.poem", "read_weight")
+load("./checkpoints.poem", "plain_decoder", "read_weight")
 load("./elemwise.poem", "residual_add")
 load("./nn.poem", "rmsnorm", "swiglu")
 load("./qwen3.poem", "turns_at")
@@ -99,13 +99,7 @@ def checkpoints(b, s, c):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: (
-                has("model.embed_tokens.weight")
-                and has("model.layers.0.self_attn.q_proj.weight")
-                and not has("model.layers.0.self_attn.q_proj.bias")
-                and not has("model.layers.0.self_attn.q_norm.weight")
-                and not has("model.layers.1.mlp.gate.weight")
-            ),
+            recognizes = lambda ckpt: plain_decoder(),
             # A Llama stores the same names: its configuration tells it.
             states = turns_at(c.theta),
             extra = read_hf,

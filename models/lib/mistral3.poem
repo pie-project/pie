@@ -14,7 +14,7 @@
 # imports to (`precisions(target)`).
 
 load("./attn.poem", "attend")
-load("./checkpoints.poem", "read_expr", "read_weight")
+load("./checkpoints.poem", "plain_decoder", "read_expr", "read_weight")
 load("./elemwise.poem", "residual_add")
 load("./nn.poem", "rmsnorm", "swiglu")
 load("./peft.poem", "residual_lora")
@@ -230,13 +230,7 @@ def checkpoints(b, s, c):
         ),
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: (
-                has("model.embed_tokens.weight")
-                and has("model.layers.0.self_attn.q_proj.weight")
-                and not has("model.layers.0.self_attn.q_proj.bias")
-                and not has("model.layers.0.self_attn.q_norm.weight")
-                and not has("model.layers.0.pre_feedforward_layernorm.weight")
-            ),
+            recognizes = lambda ckpt: plain_decoder(),
             extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight"),
         ),
     ]

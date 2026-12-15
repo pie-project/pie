@@ -9,7 +9,7 @@
 # states, each group as `precisions(target)` lays it out. `yarn` (a factor)
 # stretches its native 32768-token context as vLLM's YaRN does.
 
-load("./checkpoints.poem", "read_weight")
+load("./checkpoints.poem", "plain_decoder", "read_weight")
 load("./elemwise.poem", "residual_add")
 load("./nn.poem", "attention", "rmsnorm", "swiglu")
 load("./peft.poem", "residual_lora")
@@ -156,15 +156,7 @@ def checkpoints(b, s, c):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: (
-                has("model.embed_tokens.weight")
-                and has("model.layers.0.self_attn.q_proj.bias")
-                and not has("model.layers.0.self_attn.q_norm.weight")
-                and not has("model.layers.0.mlp.experts.0.down_proj.weight")
-                # GLM-4.5's projections are biased too, its later layers routed.
-                and not has("model.layers.1.mlp.gate.weight")
-                and not has("model.layers.3.mlp.gate.weight")
-            ),
+            recognizes = lambda ckpt: plain_decoder(biased = True),
             states = turns_at(c.theta),
             extra = read_hf,
         ),

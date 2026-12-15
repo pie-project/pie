@@ -286,7 +286,8 @@ fn no_other_family_s_format_recognizes_a_qwen_3_5_checkpoint() {
 }
 
 /// Names each family's release stores, those other families store too among
-/// them, by the library its entries load.
+/// them, by the library its entries load, or the libraries of families that
+/// store one set of names.
 const RELEASES: &[(&str, &[&str])] = &[
     (
         "muse_glimmer",
@@ -534,6 +535,319 @@ const RELEASES: &[(&str, &[&str])] = &[
             "blk.0.hc_attn_base.weight",
         ],
     ),
+    // A dense Llama's, Llama 3's, Mistral's or Nanbeige's: the same names, told
+    // apart by shape.
+    (
+        "llama llama3 mistral3 nanbeige4",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.mlp.gate_proj.weight",
+            "model.norm.weight",
+        ],
+    ),
+    // Mixtral's.
+    (
+        "llama",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.block_sparse_moe.gate.weight",
+            "model.layers.0.block_sparse_moe.experts.0.w1.weight",
+        ],
+    ),
+    (
+        "mistral3",
+        &[
+            "language_model.model.embed_tokens.weight",
+            "language_model.model.layers.0.self_attn.q_proj.weight",
+            "vision_tower.patch_conv.weight",
+        ],
+    ),
+    (
+        "llama4",
+        &[
+            "language_model.model.embed_tokens.weight",
+            "language_model.model.layers.0.self_attn.q_proj.weight",
+            "language_model.model.layers.1.feed_forward.router.weight",
+        ],
+    ),
+    (
+        "phi2",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.q_proj.bias",
+            "model.layers.0.self_attn.dense.weight",
+            "model.final_layernorm.weight",
+            "lm_head.bias",
+        ],
+    ),
+    (
+        "phi4",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.qkv_proj.weight",
+            "model.layers.0.mlp.gate_up_proj.weight",
+        ],
+    ),
+    // Falcon 7B's, then 40B's.
+    (
+        "falcon",
+        &[
+            "transformer.word_embeddings.weight",
+            "transformer.h.0.self_attention.query_key_value.weight",
+            "transformer.h.0.input_layernorm.weight",
+        ],
+    ),
+    (
+        "falcon",
+        &[
+            "transformer.word_embeddings.weight",
+            "transformer.h.0.self_attention.query_key_value.weight",
+            "transformer.h.0.ln_attn.weight",
+        ],
+    ),
+    (
+        "qwen25_vl",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.q_proj.bias",
+            "visual.patch_embed.proj.weight",
+            "visual.blocks.0.mlp.gate_proj.weight",
+            "visual.merger.ln_q.weight",
+        ],
+    ),
+    (
+        "qwen3_vl",
+        &[
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+            "model.language_model.layers.0.self_attn.q_norm.weight",
+            "model.visual.patch_embed.proj.weight",
+            "model.visual.deepstack_merger_list.0.norm.weight",
+        ],
+    ),
+    (
+        "qwen3_vl",
+        &[
+            "language_model.model.embed_tokens.weight",
+            "language_model.model.layers.0.self_attn.q_proj.weight",
+            "language_model.model.layers.0.self_attn.q_norm.weight",
+            "vision_tower.patch_embed.proj.weight",
+            "vision_tower.deepstack_merger_list.0.norm.weight",
+        ],
+    ),
+    (
+        "paddleocr_vl",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "visual.vision_model.embeddings.patch_embedding.weight",
+            "mlp_AR.linear_1.weight",
+        ],
+    ),
+    (
+        "unlimited_ocr",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.1.mlp.gate.weight",
+            "model.layers.1.mlp.experts.0.down_proj.weight",
+            "model.sam_model.neck.0.weight",
+        ],
+    ),
+    (
+        "moondream2",
+        &[
+            "model.text.wte",
+            "model.text.blocks.0.attn.qkv.weight",
+            "model.vision.patch_emb.weight",
+        ],
+    ),
+    (
+        "granite_docling",
+        &[
+            "model.text_model.embed_tokens.weight",
+            "model.text_model.layers.0.self_attn.q_proj.weight",
+            "model.vision_model.embeddings.patch_embedding.weight",
+        ],
+    ),
+    (
+        "smolvla",
+        &[
+            "model.action_in_proj.weight",
+            "model.vlm_with_expert.vlm.model.text_model.embed_tokens.weight",
+        ],
+    ),
+    (
+        "florence2",
+        &[
+            "language_model.model.shared.weight",
+            "vision_tower.convs.0.proj.weight",
+        ],
+    ),
+    (
+        "whisper",
+        &[
+            "model.encoder.conv1.weight",
+            "model.decoder.embed_positions.weight",
+            "model.decoder.embed_tokens.weight",
+        ],
+    ),
+    (
+        "moonshine",
+        &[
+            "model.encoder.conv3.weight",
+            "model.encoder.groupnorm.weight",
+            "model.decoder.embed_tokens.weight",
+            "model.decoder.norm.weight",
+        ],
+    ),
+    (
+        "parakeet",
+        &[
+            "encoder.subsampling.layers.0.weight",
+            "encoder_projector.weight",
+            "joint.head.weight",
+            "decoder.lstm.weight_ih_l0",
+        ],
+    ),
+    (
+        "cohere_transcribe",
+        &[
+            "encoder_decoder_proj.weight",
+            "transf_decoder._embedding.token_embedding.weight",
+        ],
+    ),
+    (
+        "qwen3_asr",
+        &[
+            "thinker.audio_tower.conv_out.weight",
+            "thinker.model.embed_tokens.weight",
+        ],
+    ),
+    (
+        "qwen3_tts",
+        &[
+            "talker.model.embed_tokens.weight",
+            "talker.code_predictor.lm_head.0.weight",
+            "talker.code_predictor.small_to_mtp_projection.weight",
+        ],
+    ),
+    (
+        "csm",
+        &[
+            "backbone_model.layers.0.self_attn.q_proj.weight",
+            "depth_decoder.codebooks_head.weight",
+            "codec_model.upsample.conv.weight",
+        ],
+    ),
+    (
+        "voxcpm2",
+        &[
+            "base_lm.embed_tokens.weight",
+            "feat_decoder.estimator.out_proj.weight",
+            "residual_lm.norm.weight",
+        ],
+    ),
+    (
+        "omnivoice",
+        &[
+            "audio_embeddings.weight",
+            "audio_heads.weight",
+            "llm.embed_tokens.weight",
+        ],
+    ),
+    (
+        "haru",
+        &["lm.embed_tokens.weight", "head.latent_proj.weight"],
+    ),
+    (
+        "fish_drama3",
+        &[
+            "model.language_model.embed_tokens.weight",
+            "audio_decoder_mtp_shared.layers.0.enorm.weight",
+        ],
+    ),
+    // GPT-OSS's, whose own format asks for its codes' dtype too.
+    (
+        "",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.q_proj.bias",
+            "model.layers.0.mlp.router.weight",
+            "model.layers.0.mlp.experts.gate_up_proj_blocks",
+        ],
+    ),
+    (
+        "infix",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.q_norm.weight",
+            "model.layers.0.self_attn.softmax_offset",
+        ],
+    ),
+    (
+        "lfm3",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.q_norm.weight",
+            "model.layers.0.operator_norm.weight",
+            "model.embedding_norm.weight",
+        ],
+    ),
+    (
+        "minimax_m2",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.q_norm.weight",
+            "model.layers.0.block_sparse_moe.gate.weight",
+            "model.layers.0.block_sparse_moe.e_score_correction_bias",
+        ],
+    ),
+    (
+        "qwen3_moe",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.q_norm.weight",
+            "model.layers.0.mlp.gate.weight",
+            "model.layers.0.mlp.experts.0.down_proj.weight",
+        ],
+    ),
+    (
+        "mimo2",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.qkv_proj.weight",
+            "model.layers.1.mlp.gate.weight",
+        ],
+    ),
+    (
+        "nemotron_asr",
+        &[
+            "encoder.subsampling.conv_in.weight",
+            "encoder_projector.weight",
+            "prompt_projector.linear_1.weight",
+            "joint.head.weight",
+            "decoder.lstm.weight_ih_l0",
+        ],
+    ),
+    (
+        "qwen3 qwen3_embed",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.q_norm.weight",
+            "model.layers.0.mlp.gate_proj.weight",
+        ],
+    ),
     // A Llama's GGUF, which no entry reads.
     (
         "",
@@ -659,10 +973,13 @@ fn a_format_recognizes_its_own_family_s_release_and_no_other_s() {
         }
         writer.finish().unwrap();
         let src = ztensor::Source::open(&path).unwrap();
-        let library = format!("lib/{family}.poem");
+        let libraries: Vec<String> = family
+            .split_whitespace()
+            .map(|family| format!("lib/{family}.poem"))
+            .collect();
         let mut read = false;
         for program in &programs {
-            let own = program.files().any(|f| f == library);
+            let own = program.files().any(|f| libraries.iter().any(|l| f == *l));
             let recognized = !matches!(program.fits(&src), Fit::Foreign);
             read |= own && recognized;
             if recognized && !own {

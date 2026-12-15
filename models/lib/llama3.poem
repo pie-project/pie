@@ -13,7 +13,7 @@
 # projection) by its `act` knob, and imports its weights to the dtype its
 # `weights` knob states, each group as `precisions(target)` lays it out.
 
-load("./checkpoints.poem", "read_weight")
+load("./checkpoints.poem", "plain_decoder", "read_weight")
 load("./elemwise.poem", "residual_add")
 load("./nn.poem", "attention", "rmsnorm", "swiglu")
 
@@ -146,7 +146,7 @@ def checkpoints(b, s):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.q_proj.weight") and not has("model.layers.0.self_attn.q_norm.weight"),
+            recognizes = lambda ckpt: plain_decoder(),
             extra = read_hf,
         ),
     ]

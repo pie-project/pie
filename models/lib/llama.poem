@@ -13,7 +13,7 @@
 # compute dtype: `precisions(target)`.
 
 load("./attn.poem", "attend")
-load("./checkpoints.poem", "read_bank", "read_weight")
+load("./checkpoints.poem", "plain_decoder", "read_bank", "read_weight")
 load("./elemwise.poem", "residual_add")
 load("./nn.poem", "attention", "moe", "rmsnorm", "swiglu")
 
@@ -152,14 +152,7 @@ def checkpoints(b, s):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: (
-                has("model.embed_tokens.weight")
-                and has("model.layers.0.self_attn.q_proj.weight")
-                and not has("model.layers.0.self_attn.q_proj.bias")
-                and not has("model.layers.0.self_attn.q_norm.weight")
-                and not has("model.layers.0.block_sparse_moe.gate.weight")
-                and not has("model.layers.0.mlp.experts.0.down_proj.weight")
-            ),
+            recognizes = lambda ckpt: plain_decoder(),
             extra = read_hf,
         ),
     ]
