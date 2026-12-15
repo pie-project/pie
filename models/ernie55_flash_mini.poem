@@ -20,6 +20,7 @@ ERNIE55_FLASH_MINI = struct(
     compress_theta = 160000.0,
     window = 128,
     pool_ratio = 128,
+    vha_rank = 16,
     mla_heads = 16,
     mla_q_lora = 512,
     mla_kv_lora = 512,

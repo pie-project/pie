@@ -121,6 +121,13 @@ def pool_compressor(c):
 
     return module(s, forward)
 
+def vha_mix(o, u, v, heads, dim):
+    """ERNIE 5.5's post-mix of an attention's heads: over every head `h`,
+    `o[h] + sum_r v[h, r] * sum_g u[g, r] * o[g]` (`dim` a head)."""
+    by_rank = ops.linear.einsum("mgd,gr->mrd", ops.gather.reshape(o, [heads, dim]), u)
+    mixed = ops.linear.einsum("mrd,hr->mhd", by_rank, v)
+    return residual_add(ops.gather.reshape(mixed, [heads * dim]), o)
+
 def vha_attention(c):
     """Compressed sliding-128 VHA attention with gated grouped output."""
     q_w = c.heads * c.head_dim
@@ -138,6 +145,8 @@ def vha_attention(c):
         o_down = linear(o_in, o_out, group = "dense"),
         o_up = linear(o_out, c.hidden, group = "proj"),
         sink = weight([c.heads], dtype.f32),
+        vha_u = weight([c.heads, c.vha_rank]) if c.vha_rank else None,
+        vha_v = weight([c.heads, c.vha_rank]) if c.vha_rank else None,
         kv = state([tokens, c.kv_latent]),
         pool_entries = state([tokens // ratio, c.kv_latent]),
         compressor = pool_compressor(c),
@@ -174,6 +183,8 @@ def vha_attention(c):
         o, lse = merge_lse(o, lse, po, plse, c.heads, c.head_dim)
         o = sink(o, lse, s.sink, c.head_dim)
         o = rotate(o, positions, c.theta, inverse = True)
+        if c.vha_rank:
+            o = vha_mix(o, s.vha_u, s.vha_v, c.heads, c.head_dim)
         routes = ops.linear.group_routes(o, c.o_groups)
         o = ops.linear.matmul_grouped(o, s.o_down, routes, c.o_groups)
         o = gate_sigmoid_mul(o, s.gate(q_a))
@@ -217,6 +228,8 @@ def mla_attention(c):
         gate = linear(c.mla_q_lora, v_width, group = "proj"),
         o_proj = linear(v_width, c.hidden, group = "proj"),
         sink = weight([c.mla_heads]),
+        vha_u = weight([c.mla_heads, c.vha_rank]) if c.vha_rank else None,
+        vha_v = weight([c.mla_heads, c.vha_rank]) if c.vha_rank else None,
         kv = state([tokens, [c.mla_kv_lora, c.mla_qk_rope]]),
         indexer = dsa_indexer(c, state([tokens, c.index_head_dim])),
     )
@@ -238,6 +251,8 @@ def mla_attention(c):
         q = ops.attn.mla_absorb_q(q_nope, s.kv_b_proj, c.mla_heads, c.mla_kv_lora, c.mla_qk_nope, c.mla_v_dim)
         scored = attend_mla(q, q_pe, inputs, s.kv, c.mla_heads, c.mla_kv_lora, sm_scale, selection = selection, sinks = s.sink)
         o = ops.attn.mla_absorb_out(scored, s.kv_b_proj, c.mla_heads, c.mla_kv_lora, c.mla_qk_nope, c.mla_v_dim)
+        if c.vha_rank:
+            o = vha_mix(o, s.vha_u, s.vha_v, c.mla_heads, c.mla_v_dim)
         return s.o_proj(gate_sigmoid_mul(o, s.gate(q_a)))
 
     return module(s, forward)
@@ -439,6 +454,9 @@ def read_hf(b, s, c):
             read_mla(b, w.attn, n)
         else:
             read_vha(b, w.attn, n)
+        if c.vha_rank:
+            read_tensor(b, w.attn.vha_u, n("self_attn.vha_postmix_U"))
+            read_tensor(b, w.attn.vha_v, n("self_attn.vha_postmix_V"))
         f = w.mlp
         if not hasattr(f, "router"):
             read_weight(b, f.gate, n("mlp.gate_proj.weight"), quantized = "widen")

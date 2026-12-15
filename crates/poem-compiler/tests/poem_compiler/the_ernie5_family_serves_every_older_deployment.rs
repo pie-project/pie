@@ -49,11 +49,14 @@ fn target(weights: &[poem::Dtype]) -> poem::Dtype {
 /// - `split_routing`: the second router each expert is scored by
 ///   (`gate.weight_1`);
 /// - `learned_scaling`: each expert's own scale on its routed weight
-///   (`gate.routed_scaling_factor_param`), not one for all.
-const FIDELITY: [(&str, &str); 3] = [
+///   (`gate.routed_scaling_factor_param`), not one for all;
+/// - `vha_rank`: the post-mix of every attention's heads
+///   (`self_attn.vha_postmix_U`, `vha_postmix_V`).
+const FIDELITY: [(&str, &str); 4] = [
     ("multimax = True", "multimax = False"),
     ("split_routing = True", "split_routing = False"),
     ("learned_scaling = True", "learned_scaling = False"),
+    ("vha_rank = 16", "vha_rank = 0"),
 ];
 
 /// A models directory whose ERNIE entries state none of [`FIDELITY`] but
@@ -121,7 +124,14 @@ fn the_entries_read_what_the_older_package_drops() {
             .iter()
             .filter_map(|t| t["name"].as_str().map(str::to_string))
             .collect();
-        for drop in ["multimax_ranges", "multimax_ts", ".router_1", ".gain"] {
+        for drop in [
+            "multimax_ranges",
+            "multimax_ts",
+            ".router_1",
+            ".gain",
+            ".vha_u",
+            ".vha_v",
+        ] {
             assert!(
                 names.iter().any(|n| n.contains(drop)),
                 "{deployment}: no {drop} in {names:?}"

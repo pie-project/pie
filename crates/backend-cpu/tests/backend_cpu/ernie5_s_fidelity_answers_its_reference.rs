@@ -87,8 +87,10 @@ fn released(leaf: &str) -> Vec<f32> {
     let dir = std::env::var("PIE_ERNIE5_LAYER").expect("PIE_ERNIE5_LAYER");
     std::fs::read(std::path::Path::new(&dir).join(format!("{leaf}.f32")))
         .expect(leaf)
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect()
 }
 
@@ -235,4 +237,73 @@ fn the_split_routing_is_the_reference_s_over_the_release() {
         ("gain", released("gate.routed_scaling_factor_param")),
     ]);
     routes_as_the_reference(4096, 10, &planes);
+}
+
+/// `VHAPostMix`'s: the heads of a row through `m = I + V U^T`, in f32.
+fn post_mixed(x: &[f32], u: &[f32], v: &[f32], heads: usize, rank: usize) -> Vec<f32> {
+    let dim = x.len() / heads;
+    let mut y = vec![0.0f32; x.len()];
+    for h in 0..heads {
+        for g in 0..heads {
+            let low: f32 = (0..rank)
+                .map(|r| v[h * rank + r] * u[g * rank + r])
+                .sum::<f32>();
+            let m = low + if h == g { 1.0 } else { 0.0 };
+            for d in 0..dim {
+                y[h * dim + d] += m * x[g * dim + d];
+            }
+        }
+    }
+    y
+}
+
+fn mixes_heads_as_the_reference(heads: usize, dim: usize, planes: &BTreeMap<&str, Vec<f32>>) {
+    const ROWS: usize = 8;
+    const RANK: usize = 16;
+    let width = heads * dim;
+    let entry = format!(
+        r#"
+load("./lib/ernie5.poem", "vha_mix")
+
+def forward(s, inputs):
+    x = inputs.input("x", dtype.bf16, "row", {width})
+    output("y", vha_mix(x, s.u, s.v, {heads}, {dim}).cast(dtype.f32))
+
+MODEL = model(struct(u = weight([{heads}, {RANK}]), v = weight([{heads}, {RANK}])), forward)
+"#
+    );
+    let x = noise(11, ROWS * width);
+    let y = floats(&run(&entry, width, &x, planes), "y");
+    assert_eq!(y.len(), x.len());
+    let mut moved = 0.0f32;
+    for (t, (got, x)) in y.chunks(width).zip(x.chunks(width)).enumerate() {
+        let want = post_mixed(x, &planes["u"], &planes["v"], heads, RANK);
+        let top = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            // Three bf16 roundings, each within 2^-8 of a value of the row.
+            assert!((g - w).abs() <= 0.012 * top, "row {t}, {i}: {g} vs {w}");
+            moved = moved.max((w - x[i]).abs() / top);
+        }
+    }
+    assert!(
+        moved > 0.05,
+        "the mix moves nothing the bound would see: {moved}"
+    );
+}
+
+#[test]
+fn the_heads_post_mix_is_the_reference_s() {
+    let small = |seed, n| noise(seed, n).iter().map(|v| v * 0.125).collect::<Vec<_>>();
+    let planes = BTreeMap::from([("u", small(5, 8 * 16)), ("v", small(6, 8 * 16))]);
+    mixes_heads_as_the_reference(8, 32, &planes);
+}
+
+#[test]
+#[ignore = "needs a layer of the release"]
+fn the_heads_post_mix_is_the_reference_s_over_the_release() {
+    let planes = BTreeMap::from([
+        ("u", released("vha_postmix_U")),
+        ("v", released("vha_postmix_V")),
+    ]);
+    mixes_heads_as_the_reference(64, 512, &planes);
 }
