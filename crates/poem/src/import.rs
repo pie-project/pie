@@ -3310,6 +3310,7 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
     if let Encoding::Quant(_) = stored {
         return Dtype::ALL
             .into_iter()
+            .filter(|d| names_a_plane(*d))
             .find(|d| encoding(*d) == stored)
             .ok_or_else(|| illegible(format!("`{name}` is stored {stored:?}, which no dtype is")));
     }
@@ -3767,6 +3768,23 @@ fn leg_extent(segment: u64, parts: u32, name: &str) -> i64 {
 fn as_axis(axis: u32, name: &str) -> u8 {
     u8::try_from(axis)
         .unwrap_or_else(|_| panic!("`{name}` is cut on axis {axis}, which is no axis"))
+}
+
+/// Whether [`encoding`] names `dtype` as one stored plane: not a kv-page
+/// scheme, nor an fp8 weight whose scales a load contract declares as
+/// planes of their own.
+fn names_a_plane(dtype: Dtype) -> bool {
+    !matches!(
+        dtype,
+        Dtype::E2m1
+            | Dtype::KvU4
+            | Dtype::E4m3row
+            | Dtype::E4m3tile128
+            | Dtype::E4m3g128
+            | Dtype::Fp8b128
+            | Dtype::Fp8b32
+            | Dtype::Mxfp8
+    )
 }
 
 pub fn encoding(dtype: Dtype) -> Encoding {
