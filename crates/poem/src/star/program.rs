@@ -1401,6 +1401,7 @@ impl Program {
                             build(formats::READS.with(|r| std::mem::take(&mut *r.borrow_mut())))
                         },
                     )
+                    .stating(format.states)
                 })
                 .collect();
             crate::import::format::read_one(&self.entry, src, formats_read)
@@ -2003,8 +2004,8 @@ impl Program {
 /// fields of its state that hold one, and where its `checkpoints(b, s)` reads
 /// Whether each weight `contract` reads whole from one tensor of `src`, as
 /// it is stored, is declared at that tensor's extents: what a program checks
-/// a checkpoint by, where an older package checked the configuration it
-/// states. A dimension stated otherwise (a hidden size, a vocabulary) fails
+/// a checkpoint's dimensions by, where an older package checked the
+/// configuration it states. A dimension stated otherwise (a hidden size, a vocabulary) fails
 /// here, naming the tensor, the shape declared and the shape stored; a read
 /// that slices, joins or unpacks is checked when its contract is planned.
 fn extents_agree(contract: &ModelContract, src: &ztensor::Source) -> Result<(), String> {
@@ -2035,19 +2036,23 @@ fn extents_agree(contract: &ModelContract, src: &ztensor::Source) -> Result<(), 
 }
 
 /// One format a program's `checkpoints(b, s)` lists: a checkpoint holding
-/// the tensors `recognizes` asks of is one of it, and `extra(b, s)` reads it.
+/// the tensors `recognizes` asks of is one of it, and `extra(b, s)` reads it
+/// unless its configuration disagrees with `states`.
 struct Listed<'v> {
     name: String,
     recognizes: Value<'v>,
+    states: Vec<crate::import::format::Stated>,
     extra: Value<'v>,
 }
 
 impl<'v> Listed<'v> {
     /// The formats `listed` (what `checkpoints(b, s)` returned) states. A
     /// program's format is recognized by the tensors a checkpoint holds and
-    /// read by `extra`: it states no configuration a checkpoint must agree
-    /// with (a dimension it disagrees on fails on the extents its tensors
-    /// are read at) and no declarative `map`.
+    /// read by `extra`, and has no declarative `map`. What no tensor's extent
+    /// shows and tells the model from another stored alike (a rope's theta)
+    /// it states: `states = {"rope_theta": 1000000.0}`, each a dotted path
+    /// into the checkpoint's configuration and the number the model is built
+    /// with. A checkpoint with no configuration, or none there, agrees.
     fn of(listed: Value<'v>, heap: Heap<'v>) -> anyhow::Result<Vec<Listed<'v>>> {
         let items = listed.iterate(heap).map_err(|e| {
             anyhow::anyhow!(
@@ -2068,13 +2073,7 @@ impl<'v> Listed<'v> {
                     .unpack_str()
                     .expect("`checkpoint` names its format kind")
                     .to_string();
-                if !field("states")?.is_none() {
-                    anyhow::bail!(
-                        "a program's `{name}` format states a configuration; a program's \
-                         checkpoints are checked by the extents their tensors are read at, \
-                         not by the configuration they state"
-                    );
-                }
+                let states = stated_numbers(&name, field("states")?)?;
                 if field("map")?.length().unwrap_or(0) > 0 {
                     anyhow::bail!(
                         "a program's `{name}` format maps tensors declaratively; a program reads \
@@ -2097,11 +2096,43 @@ impl<'v> Listed<'v> {
                 Ok(Listed {
                     name,
                     recognizes,
+                    states,
                     extra,
                 })
             })
             .collect()
     }
+}
+
+/// The configuration values a program's format `name` states (`states`): a
+/// dict of dotted paths to numbers, or nothing.
+fn stated_numbers(
+    name: &str,
+    states: Value<'_>,
+) -> anyhow::Result<Vec<crate::import::format::Stated>> {
+    use starlark::values::UnpackValue;
+    use starlark::values::float::UnpackFloat;
+    if states.is_none() {
+        return Ok(Vec::new());
+    }
+    let dict = starlark::values::dict::DictRef::from_value(states).ok_or_else(|| {
+        anyhow::anyhow!(
+            "a program's `{name}` format states its configuration as a dict of paths to \
+             numbers, not {}",
+            states.get_type()
+        )
+    })?;
+    dict.iter()
+        .map(
+            |(key, want)| match (key.unpack_str(), UnpackFloat::unpack_value_opt(want)) {
+                (Some(key), Some(want)) => Ok(crate::import::format::config(key, want.0)),
+                _ => anyhow::bail!(
+                    "a program's `{name}` format states {key} as {want}: a path into the \
+                     configuration is text, and what it holds a number"
+                ),
+            },
+        )
+        .collect()
 }
 
 /// Tokenizers by field: their specs and the paths they are read from.
