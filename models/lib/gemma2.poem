@@ -1,0 +1,174 @@
+# TRANSITION ONLY: the Gemma 2 family sits under `lib/` (the shared helpers' place) while `../gemma2.poem` still serves its specs; once they move, that file goes and this one becomes `models/gemma2.poem`.
+#
+# The Gemma 2 family as a program: `gemma2(c)` is the model a size's entry
+# binds (`MODEL = gemma2(SIZE)`), `c` its dimensions. Alternating local
+# sliding-window and global GQA scaled by `query_pre_attn_scalar`, four
+# plus-one RMSNorms a layer, plain RoPE, a GeGLU-tanh MLP, tied embeddings
+# scaled by `sqrt(hidden)`, and the final logits softcapped. Its weights state
+# no dtype: the deployment's precisions hold them, the attentions' and MLPs'
+# projections the group `proj`, the table the group `table` (at the
+# compute dtype under an import). Its kv rows are
+# kept at the deployment's kv dtype.
+
+load("./attn.poem", "attend", "logit_softcap")
+load("./checkpoints.poem", "read_tensor")
+load("./elemwise.poem", "residual_add")
+load("./mlp.poem", "gating", "glu")
+load("./nn.poem", "rmsnorm")
+
+# Gemma's tokenizer: SentencePiece BPE (spaces as `▁`, no dummy prefix,
+# bytes it cannot spell as `<0xNN>`), its 256000 ids. A driver finds its
+# markers among these.
+TOKENIZER = tokenizer.sentencepiece_bpe(
+    vocab = 256000,
+    prepend = "none",
+    unk_id = 3,
+    specials = {
+        "<pad>": 0,
+        "<eos>": 1,
+        "<bos>": 2,
+        "<unk>": 3,
+        "<mask>": 4,
+        "<start_of_turn>": 106,
+        "<end_of_turn>": 107,
+    },
+    # its post-processor puts `<bos>` first
+    roles = {"bos": "<bos>"},
+)
+
+def geglu(hidden, inter):
+    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`)."""
+    s = struct(
+        gate = linear(hidden, inter, group = "proj"),
+        up = linear(hidden, inter, group = "proj"),
+        down = linear(inter, hidden, group = "proj"),
+    )
+
+    def forward(s, x):
+        return s.down(glu(s.gate(x), gating.geglu_tanh(), up = s.up(x)))
+
+    return module(s, forward)
+
+def attention(c, is_global, kv):
+    """Local sliding-window (even layers) or global (odd layers) GQA."""
+    hd = c.head_dim
+    q_w = c.q_heads * hd
+    kv_w = c.kv_heads * hd
+    win = None if is_global else c.window
+    sm_scale = f32(1.0 / f32(sqrt(c.query_pre_attn_scalar)))
+    s = struct(
+        q = linear(c.hidden, q_w, group = "proj"),
+        k = linear(c.hidden, kv_w, group = "proj"),
+        v = linear(c.hidden, kv_w, group = "proj"),
+        o = linear(q_w, c.hidden, group = "proj"),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions):
+        q, k, v = s.q(x), s.k(x), s.v(x)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(
+            q,
+            inputs,
+            s.kv,
+            c.q_heads,
+            c.kv_heads,
+            hd,
+            sm_scale,
+            window = win,
+            mask = True,
+            scores = is_global,
+        )
+        return s.o(o)
+
+    return module(s, forward)
+
+def decoder_layer(c, is_global, kv):
+    """Gemma 2 decoder layer: four plus-one RMSNorms around GQA and GeGLU-tanh."""
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        attn = attention(c, is_global, kv),
+        post_attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp = geglu(c.hidden, c.inter),
+        post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+    )
+
+    def forward(s, y, inputs, positions):
+        o = s.attn(s.attn_norm(y), inputs, positions)
+        y = residual_add(s.post_attn_norm(o), y)
+        f = s.mlp(s.pre_ffw_norm(y))
+        return residual_add(s.post_ffw_norm(f), y)
+
+    return module(s, forward)
+
+# How a Gemma 2 checkpoint is laid out: Hugging Face `Gemma2ForCausalLM`
+# (`model.embed_tokens.weight`, `model.layers.{l}.*`, `model.norm.weight`).
+
+def read_hf(b, s):
+    read = lambda w, name: read_tensor(b, w, name)
+    read(s.embed, "model.embed_tokens.weight")
+    read(s.final_norm.w, "model.norm.weight")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
+        read(w.attn_norm.w, n("input_layernorm.weight"))
+        read(w.post_attn_norm.w, n("post_attention_layernorm.weight"))
+        read(w.pre_ffw_norm.w, n("pre_feedforward_layernorm.weight"))
+        read(w.post_ffw_norm.w, n("post_feedforward_layernorm.weight"))
+        read(w.attn.q, n("self_attn.q_proj.weight"))
+        read(w.attn.k, n("self_attn.k_proj.weight"))
+        read(w.attn.v, n("self_attn.v_proj.weight"))
+        read(w.attn.o, n("self_attn.o_proj.weight"))
+        read(w.mlp.gate, n("mlp.gate_proj.weight"))
+        read(w.mlp.up, n("mlp.up_proj.weight"))
+        read(w.mlp.down, n("mlp.down_proj.weight"))
+
+def checkpoints(b, s):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: (
+                has("model.embed_tokens.weight") and
+                has("model.layers.0.pre_feedforward_layernorm.weight") and
+                not has("model.layers.0.self_attn.q_norm.weight")
+            ),
+            extra = read_hf,
+        ),
+    ]
+
+def gemma2(c, layers = None):
+    """The Gemma 2 model of dimensions `c`, `layers` deep (`c.layers` if
+    none: a miniature reads its checkpoint's first layers)."""
+    layers = layers or c.layers
+    kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim])
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [decoder_layer(c, l % 2 == 1, kv()) for l in range(layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        root = f32(sqrt(c.hidden))
+        y = s.embed(inputs.tokens()) * root
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", logit_softcap(ops.linear.lm_head(x, s.embed), c.softcap))
+
+    # Imported to `target`, as the older package lays the family out: the
+    # projections at the target, the table at the compute dtype.
+    def precisions(target):
+        return {"table": compute(target)}
+
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+        driver = "gemma",
+        driver_args = {"format": "gemma2"},
+    )

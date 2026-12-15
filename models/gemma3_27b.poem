@@ -1,0 +1,33 @@
+# Gemma 3 27B (`google/gemma-3-27b-it`),
+# its SigLIP tower a part a deployment may serve without.
+
+load("./lib/gemma3.poem", "gemma3")
+
+D27B = struct(
+    vocab = 262208,
+    hidden = 5376,
+    layers = 62,
+    q_heads = 32,
+    kv_heads = 16,
+    head_dim = 128,
+    inter = 21504,
+    window = 1024,
+    full_every = 6,
+    query_pre_attn_scalar = 168,
+    theta_local = 10000.0,
+    theta_global = 1000000.0,
+    rope_factor = 8.0,
+    norm_eps = 1e-6,
+    vision = struct(
+        depth = 27,
+        hidden = 1152,
+        heads = 16,
+        inter = 4304,
+        patch = 14,
+        image_size = 896,
+        pool = 4,
+        norm_eps = 1e-6,
+    ),
+)
+
+MODEL = gemma3(D27B)
