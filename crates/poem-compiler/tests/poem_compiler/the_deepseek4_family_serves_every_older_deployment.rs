@@ -12,8 +12,8 @@ use std::collections::BTreeSet;
 use poem::star::{Program, Source};
 
 use crate::equivalence::deepseek4::{
-    Experts, ds4_base_gguf, ds4_base_hf, ds4_release, released_fp8, served_fp8, v4_flash,
-    v4_flash_mini, v41_flash_mini,
+    Experts, ds4_base_gguf, ds4_base_hf, ds4_release, released_fp8, v4_flash, v4_flash_mini,
+    v41_flash_mini,
 };
 use crate::equivalence::qwen::closure;
 use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with, models};
@@ -102,9 +102,9 @@ fn v41_flash_s_release_reads_as_its_older_deployments_do() {
 }
 
 /// Each release as DeepSeek stores it, its projections block FP8: its
-/// deployments read it alike, and one serving it as stored holds each
-/// projection but the grouped one (`wo_a`), which no grouped product reads
-/// at FP8 and each deployment widens to bf16.
+/// deployments read it alike, and the one keeping them FP8 is the release
+/// served as stored, the grouped projection (`wo_a`), which no grouped
+/// product reads at FP8, held at the bf16 its read yields.
 #[test]
 fn a_release_s_fp8_projections_read_as_its_older_deployments_read_them() {
     for (entry, c, block, deployments) in [
@@ -136,16 +136,9 @@ fn a_release_s_fp8_projections_read_as_its_older_deployments_read_them() {
                 gate(deployment, entry, Some(&released), None).unwrap_or_else(|e| panic!("{e}"));
             assert!(alike.contract, "{deployment}: {alike:?}");
         }
-        let held = deployments[1];
-        let why = gate_as_stored(held, entry, &released, None).unwrap_err();
-        assert!(why.contains("attn.o_down"), "{held}: {why}");
-        let dir = Scratch::new("ds4-served");
-        let served = ds4_release(dir.path(), &c, Experts::Mxfp4, true, |t| {
-            served_fp8(t, block)
-        });
-        for deployment in &deployments[if block == 32 { 0 } else { 1 }..] {
-            let alike =
-                gate_as_stored(deployment, entry, &served, None).unwrap_or_else(|e| panic!("{e}"));
+        for deployment in deployments.iter().filter(|d| d.contains("-fp8b")) {
+            let alike = gate_as_stored(deployment, entry, &released, None)
+                .unwrap_or_else(|e| panic!("{e}"));
             assert!(alike.contract, "{deployment}: {alike:?}");
         }
     }

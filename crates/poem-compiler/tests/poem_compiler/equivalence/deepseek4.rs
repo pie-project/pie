@@ -437,20 +437,11 @@ pub fn ds4_release(
 /// one e8m0 exponent a `block`-square block (128 in V4's releases, 32 in
 /// V4.1's), Engram's table beside one a 1x32 block.
 pub fn released_fp8(tensors: &mut Vec<Held>, block: u64) {
-    fp8(tensors, block, &["attn.wo_a.weight"]);
-}
-
-/// [`released_fp8`] with the grouped projection (`wo_a`) bf16, as the
-/// deployments hold it: a grouped product reads no block FP8.
-pub fn served_fp8(tensors: &mut Vec<Held>, block: u64) {
-    fp8(tensors, block, &[]);
-}
-
-fn fp8(tensors: &mut Vec<Held>, block: u64, also: &[&str]) {
-    const PROJ: [&str; 12] = [
+    const PROJ: [&str; 13] = [
         "attn.wq_a.weight",
         "attn.wq_b.weight",
         "attn.wkv.weight",
+        "attn.wo_a.weight",
         "attn.wo_b.weight",
         "attn.indexer.wq_b.weight",
         "shared_experts.w1.weight",
@@ -465,7 +456,7 @@ fn fp8(tensors: &mut Vec<Held>, block: u64, also: &[&str]) {
     for (name, shape, dtype) in held {
         let (rows, cols) = if name.ends_with("engram.embed.weight") {
             (1, 32)
-        } else if PROJ.iter().chain(also).any(|p| name.ends_with(p)) {
+        } else if PROJ.iter().any(|p| name.ends_with(p)) {
             (block, block)
         } else {
             tensors.push((name, shape, dtype));

@@ -1270,6 +1270,16 @@ def reader(b, part = None):
     def read(w, name):
         read_tensor(b, w, name, part = part)
 
+    def widened(w, name):
+        # `w` as `b.read` lands it, held at bf16 where the checkpoint is
+        # served as stored: no grouped product reads a release's block FP8.
+        if b.reads_weights:
+            read(w, name)
+            return
+        b.reads_leaf(w, name, yields = dtype.bf16)
+        if part != None:
+            b.reads_part(part, name)
+
     def read_over(w, name, fn):
         if not b.reads_weights:
             probed(w, name)
@@ -1291,7 +1301,7 @@ def reader(b, part = None):
     def expr(w, names, value):
         read_expr(b, w, names, value, part = part)
 
-    return struct(read = read, read_over = read_over, bank = bank, concat_rows = concat_rows, expr = expr)
+    return struct(read = read, widened = widened, read_over = read_over, bank = bank, concat_rows = concat_rows, expr = expr)
 
 def owned(b):
     """Reads of the planes an artifact already holds: each weight as the
@@ -1311,7 +1321,7 @@ def owned(b):
         if all([leg in legs for leg in j.legs]):
             b.read_own(join([legs[leg] for leg in j.legs], j.name, axis = j.axis))
 
-    return struct(read = own, read_over = own, bank = lambda w, names: own(w))
+    return struct(read = own, widened = own, read_over = own, bank = lambda w, names: own(w))
 
 # V4-Flash and V4-Pro.
 
@@ -1459,7 +1469,7 @@ def release_layer(rd, w, at):
     rd.read(a.q_up, n("attn.wq_b.weight"))
     rd.read(a.kv_down, n("attn.wkv.weight"))
     rd.read(a.kv_norm.w, n("attn.kv_norm.weight"))
-    rd.read(a.o_down, n("attn.wo_a.weight"))
+    rd.widened(a.o_down, n("attn.wo_a.weight"))
     rd.read(a.o_up, n("attn.wo_b.weight"))
     rd.read(a.sink, n("attn.attn_sink"))
     if a.pool != None and a.pool.compressor != None:
@@ -1537,7 +1547,7 @@ def v41_block(rd, w, n, mlx):
     rd.read(at.q_up, n("attn.wq_b.weight"))
     rd.read(at.kv_down, n("attn.wkv.weight"))
     rd.read(at.kv_norm.w, n("attn.kv_norm.weight"))
-    rd.read(at.o_down, n("attn.wo_a.weight"))
+    (rd.read if mlx else rd.widened)(at.o_down, n("attn.wo_a.weight"))
     rd.read(at.o_up, n("attn.wo_b.weight"))
     rd.read(at.sink, n("attn.attn_sink"))
 
