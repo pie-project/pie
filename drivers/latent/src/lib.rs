@@ -1,5 +1,7 @@
 //! The latent driver: OpenAI's `/v1/images/generations` over a model that
-//! states a latent space and a schedule.
+//! states a latent space and its schedule: its `schedule` reading, or the
+//! fact where it has none. Its text encoder reads a prompt as the model's
+//! `driver_args` write it ([`template`]).
 //!
 //! `main` reads the request ([`inferlet_wire::images`]) and runs one flat
 //! sampler, the text-to-image path of `examples/text-to-media`: one text
@@ -12,6 +14,8 @@ use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
 use inferlet_wire::{ApiError, Envelope, emit_error, images, is_emitted};
 
+mod template;
+
 fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
     model::lane_of(&[("reading", reading), ("stream", stream)])
 }
@@ -22,31 +26,15 @@ fn on(pass: &ForwardPass, at: u32, reading: &str, stream: &str) -> Result<()> {
     Ok(())
 }
 
-/// A prompt's turn as the text encoder reads it, in the tokens its model
-/// states as roles: one `bos` before it (a template may have written it), then
-/// up to the template's cue, or with no template (T5 reads the text alone) up
-/// to `eos`. A role the model does not state adds nothing.
-fn wrapped(turn: Vec<u32>, cue: Vec<u32>, (bos, eos): (Option<u32>, Option<u32>)) -> Vec<u32> {
-    let written = turn.first().copied();
-    let mut ids: Vec<u32> = bos
-        .filter(|&bos| written != Some(bos))
-        .into_iter()
-        .collect();
-    ids.extend(turn);
-    if cue.is_empty() {
-        ids.extend(eos);
-    } else {
-        ids.extend(cue);
-    }
-    ids
-}
-
 /// Each prompt's hidden rows, zero-padded to the rows `context` takes, and
-/// their count: one text pass, a lane and group a prompt.
+/// their count: one text pass, a lane and group a prompt. The first `drop`
+/// rows of each, its template's own, are left out.
 fn encode(
     pipe: &Pipeline,
     context: &model::InputDecl,
     prompts: &[&str],
+    read: impl Fn(&str) -> Vec<u32>,
+    drop: u32,
     trace: &mut Option<Trace>,
 ) -> Result<Vec<(Channel, Channel)>> {
     let text =
@@ -66,15 +54,14 @@ fn encode(
     let (mut tokens, mut indptr, mut lens) = (Vec::new(), vec![0u32], Vec::new());
     let mut out = Vec::with_capacity(prompts.len());
     for (i, prompt) in prompts.iter().enumerate() {
-        let ids = wrapped(
-            inferlet::chat::first_user(prompt),
-            inferlet::chat::cue(),
-            (model::role("bos"), model::role("eos")),
-        );
+        let ids = read(prompt);
         if let Some(trace) = trace {
             trace.prompts.push(ids.clone());
         }
-        let len = ids.len() as u32;
+        let total = ids.len() as u32;
+        let len = (total.checked_sub(drop).filter(|&len| len > 0)).ok_or_else(|| {
+            format!("the prompt is {total} rows and its template cuts the first {drop}")
+        })?;
         let rows = match context.rows {
             None => len,
             Some(model::RowCount::Exact(n)) if len <= n => n,
@@ -90,8 +77,8 @@ fn encode(
             pass.group(i as u32, i as u32)?;
         }
         tokens.extend(ids.iter().map(|&id| id as i32));
-        indptr.push(indptr[i] + len);
-        lens.push((len, rows));
+        indptr.push(indptr[i] + total);
+        lens.push((total, len, rows));
         out.push((
             Channel::new([rows, width], dtype::f32).queued(),
             Channel::from([len as f32]),
@@ -106,12 +93,12 @@ fn encode(
     }
     let hidden: Vec<Channel> = out.iter().map(|o| o.0).collect();
     pass.epilogue(move || {
-        for (i, (&(len, rows), h_ch)) in lens.iter().zip(&hidden).enumerate() {
+        for (i, (&(total, len, rows), h_ch)) in lens.iter().zip(&hidden).enumerate() {
             let r = iota(rows);
             let keep = cast(lt(&r, len), dtype::f32);
             let h = gather(
-                intrinsics::output_rows(i as u32, "hidden", len),
-                min_elem(&r, len - 1),
+                intrinsics::output_rows(i as u32, "hidden", total),
+                min_elem(&r + drop, total - 1),
             );
             h_ch.put(&h * &broadcast(reshape(&keep, [rows, 1]), [rows, width]));
         }
@@ -130,7 +117,9 @@ async fn main(input: String) -> Result<String> {
         .asks_for("/v1/images/generations")
         .map_err(emit_error)?;
     let req = images::parse(&envelope.body).map_err(emit_error)?;
-    let (pngs, trace) = generate(&req).await.map_err(|e| {
+    let template = template::of_args(&envelope.driver_args)
+        .map_err(|e| emit_error(ApiError::openai_server(e)))?;
+    let (pngs, trace) = generate(&req, &template).await.map_err(|e| {
         if is_emitted(&e) {
             return e;
         }
@@ -142,7 +131,10 @@ async fn main(input: String) -> Result<String> {
     Ok(images::body(envelope.time, &pngs, trace))
 }
 
-async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Trace>)> {
+async fn generate(
+    req: &images::ImageRequest,
+    template: &PromptTemplate,
+) -> Result<(Vec<Vec<u8>>, Option<Trace>)> {
     let images = req.n as usize;
     let space = model::latent().ok_or("this model states no latent space")?;
     if space.temporal_compression > 1 {
@@ -155,15 +147,16 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
     let lat = [1, lh, lw, c];
     let n = lh * lw;
 
-    let fact = model::schedule().ok_or("this model states no schedule")?;
+    // A model whose schedule is a reading states no fact, and no step count.
+    let pinned = model::schedule().map_or(0, |fact| fact.pinned_sigmas.len() as u32);
     let steps = match req.steps {
-        None if !fact.pinned_sigmas.is_empty() => fact.pinned_sigmas.len() as u32,
-        None => return Err("`steps` is required for this model".into()),
         Some(steps) => steps,
+        None if pinned > 0 => pinned,
+        None => return Err(emit_error(images::steps_required())),
     };
     let sched = FlowMatchEuler::of_model(steps, n).await?;
     let mut ts = sched.timesteps();
-    ts.push(0.0);
+    ts.push(0.0); // where the last step lands
 
     let latents = lane("denoise", "latents")?;
     let context = lane("denoise", "context")?;
@@ -177,7 +170,17 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
     let mut trace = req.trace.then(Trace::default);
     let pipe = Pipeline::new();
     let texts: Vec<&str> = vec![req.prompt.as_str(); images];
-    let conds = encode(&pipe, context_in, &texts, &mut trace)?;
+    let conds = encode(
+        &pipe,
+        context_in,
+        &texts,
+        |prompt| {
+            let roles = (model::role("bos"), model::role("eos"));
+            template.tokens(prompt, roles, model::encode)
+        },
+        template.drop,
+        &mut trace,
+    )?;
 
     let xs: Vec<Channel> = (0..images)
         .map(|_| Channel::new(lat, dtype::f32).queued())
@@ -199,6 +202,11 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
     }
     let k = Channel::new([1], dtype::u32).queued();
     let t = Channel::new([1], dtype::f32).queued();
+    // The timestep the step lands on, which a flow map reads beside its own.
+    let lands = [&context, &latents]
+        .iter()
+        .any(|lane| lane.inputs.iter().any(|i| i.name == "target_timestep"))
+        .then(|| Channel::new([1], dtype::f32).queued());
     let ts = Channel::from(ts);
     let sigmas = Channel::from(sched.sigmas.clone());
     let guidance_ch = Channel::from([guidance]);
@@ -217,6 +225,9 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
         }
         k.put(&zero);
         t.put(at(&ts.read(), &zero));
+        if let Some(lands) = lands {
+            lands.put(at(&ts.read(), &Tensor::constant([1u32])));
+        }
     };
     let denoise = |reading: &str, first: bool| -> Result<ForwardPass> {
         let pass = ForwardPass::new();
@@ -230,13 +241,14 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
                 on(&pass, at, reading, stream)?;
                 pass.group(at, g as u32)?;
                 for decl in &lane.inputs {
-                    let ch = match decl.name.as_str() {
-                        "latents" => x,
-                        "timestep" => &t,
-                        "guidance" => &guidance_ch,
-                        "context" => ctx,
-                        "length" => len,
-                        other => {
+                    let ch = match (decl.name.as_str(), &lands) {
+                        ("latents", _) => x,
+                        ("timestep", _) => &t,
+                        ("target_timestep", Some(lands)) => lands,
+                        ("guidance", _) => &guidance_ch,
+                        ("context", _) => ctx,
+                        ("length", _) => len,
+                        (other, _) => {
                             return Err(format!(
                                 "`denoise` reads `{other}`, which this sampler does not bind"
                             ));
@@ -275,6 +287,12 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
             }
             t.take();
             t.put(at(&ts.read(), &next));
+            if let Some(lands) = lands {
+                // (past the last step, the terminal 0 once more)
+                let after = min_elem(&next + 1u32, num_steps);
+                lands.take();
+                lands.put(at(&ts.read(), &after));
+            }
             k.put(&next);
         });
         Ok(pass)
@@ -332,29 +350,4 @@ async fn generate(req: &images::ImageRequest) -> Result<(Vec<Vec<u8>>, Option<Tr
     }
     pipe.close();
     Ok((pngs, trace))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_prompt_ends_at_its_cue_or_in_one_stated_eos() {
-        let eos = (None, Some(1));
-        assert_eq!(wrapped(vec![7, 8], vec![], eos), [7, 8, 1]);
-        assert_eq!(wrapped(vec![], vec![], eos), [1]);
-        assert_eq!(wrapped(vec![7, 8], vec![], (None, None)), [7, 8]);
-        assert_eq!(wrapped(vec![7, 8], vec![5, 6], eos), [7, 8, 5, 6]);
-    }
-
-    #[test]
-    fn a_prompt_starts_with_one_stated_bos() {
-        let bos = (Some(2), None);
-        assert_eq!(wrapped(vec![7, 8], vec![], bos), [2, 7, 8]);
-        assert_eq!(wrapped(vec![], vec![], bos), [2]);
-        // A template that writes it already, and one that does not.
-        assert_eq!(wrapped(vec![2, 7], vec![5], bos), [2, 7, 5]);
-        assert_eq!(wrapped(vec![7], vec![5], bos), [2, 7, 5]);
-        assert_eq!(wrapped(vec![7], vec![], (Some(2), Some(1))), [2, 7, 1]);
-    }
 }
