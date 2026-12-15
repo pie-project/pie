@@ -89,6 +89,108 @@ pub fn gate_family(package: &str, moved: &[(&str, &str, Fixture)]) -> (usize, us
     (weighed, targeted, stored)
 }
 
+/// A size whose program departs from its older deployment on purpose: the
+/// older package lacks what the release states, and the program follows
+/// the release. `shows` is what the gate's difference names.
+pub struct Divergence<'a> {
+    pub model: &'a str,
+    pub why: &'a str,
+    pub shows: &'a str,
+}
+
+/// [`gate_family`], save the sizes `diverging` names: each of their
+/// deployments is shown to differ from the program where the divergence
+/// says (the reason recorded with it), and the program is shown to serve
+/// the fixture alone, at the deployment's precisions and imported to its
+/// one dtype. The counts gated each way, and the deployments diverging.
+pub fn gate_family_diverging(
+    package: &str,
+    moved: &[(&str, &str, Fixture)],
+    diverging: &[Divergence],
+) -> (usize, usize, usize, usize) {
+    use super::{Scratch, gate, gate_as_stored, gate_by_target};
+    let (mut weighed, mut targeted, mut stored, mut diverged) = (0, 0, 0, 0);
+    for d in poem_compiler::catalog::repository()
+        .deployments()
+        .filter(|d| d.package.name() == package)
+    {
+        let id = d.model.id.as_str();
+        let (_, entry, fixture) = moved
+            .iter()
+            .find(|(m, _, _)| *m == id)
+            .unwrap_or_else(|| panic!("`{}`: no program serves `{id}`", d.name));
+        let dir = Scratch::new(package);
+        let src = fixture(dir.path());
+        if let Some(why) = diverging.iter().find(|v| v.model == id) {
+            let differs = gate(&d.name, entry, Some(&src), None)
+                .expect_err(&format!("{}: diverges ({})", d.name, why.why));
+            assert!(
+                differs.contains(why.shows),
+                "{}: diverges ({}) where it names `{}`: {differs}",
+                d.name,
+                why.why,
+                why.shows
+            );
+            served_alone(d, entry, &src, false).unwrap_or_else(|e| panic!("{e}"));
+            if d.deploy.weights.len() == 1 {
+                served_alone(d, entry, &src, true).unwrap_or_else(|e| panic!("{e}"));
+            }
+            diverged += 1;
+            continue;
+        }
+        let alike = gate(&d.name, entry, Some(&src), None).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            alike.contract && alike.media.is_empty(),
+            "{}: {alike:?}",
+            d.name
+        );
+        weighed += 1;
+        if d.deploy.weights.len() == 1 {
+            gate_by_target(&d.name, entry, Some(&src), None).unwrap_or_else(|e| panic!("{e}"));
+            targeted += 1;
+        }
+        if d.deploy
+            .weights
+            .iter()
+            .all(|w| w.dtype == poem::Dtype::Bf16)
+        {
+            gate_as_stored(&d.name, entry, &src, None).unwrap_or_else(|e| panic!("{e}"));
+            stored += 1;
+        }
+    }
+    (weighed, targeted, stored, diverged)
+}
+
+/// The program `entry` alone, at the deployment `d`'s knobs (or imported
+/// to its one dtype, `targeted`): it traces, imports the checkpoint `src`,
+/// and plans its load.
+fn served_alone(
+    d: &poem_compiler::catalog::Deployment,
+    entry: &str,
+    src: &ztensor::Source,
+    targeted: bool,
+) -> Result<(), String> {
+    let program = Program::open(&Source::dir(models()), entry)
+        .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
+    let mut k = knobs(d)?;
+    super::acts_by_group(&mut k, program.groups())?;
+    if targeted {
+        k.precisions.clear();
+        k.weights = Some(d.deploy.weights[0].dtype);
+    }
+    program
+        .trace(&d.name, Platform::Cuda, &k)
+        .map_err(|e| format!("`{entry}` does not trace: {e:#}"))?;
+    let is = program
+        .import(src, Platform::Cuda, &k)
+        .map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))?;
+    let held = checkpoint::file::zt::describe(src)
+        .map_err(|e| format!("the checkpoint is not described: {e}"))?;
+    checkpoint::plan::build::build(&held, &is, checkpoint::plan::StorageTarget::default())
+        .map_err(|e| format!("`{entry}` does not plan its load of the checkpoint: {e:#}"))?;
+    Ok(())
+}
+
 /// The tensor `name` of `tensors` edited by `f`; refused where there is none.
 pub fn edit_tensor(tensors: &mut [super::Held], name: &str, f: impl FnOnce(&mut super::Held)) {
     let t = tensors

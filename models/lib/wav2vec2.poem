@@ -167,6 +167,25 @@ def prefix():
         return "wavlm."
     return ""
 
+def push_weight_norm(b, v, g, name, shape, want):
+    """Pushes `name`, the kernel `g * v / ‖v‖` of shape `shape` [out, in,
+    taps] at the encoding `want`, the norm over each tap's out x in: `v`
+    over its norm, then times `g`, each tap's factor scaling its block;
+    every step held in f32."""
+    F32 = raw(dtype.f32)
+    taps = [1, 1, shape[2]]
+    f32_of = lambda n: src(n) if stored(n) == F32 else src(n).cast(F32)
+    b.push(tensor(name + ".v32", f32_of(v), F32, shape = shape, internal = True))
+    b.push(tensor(name + ".g32", f32_of(g), F32, shape = taps, internal = True))
+    b.push(tensor(name + ".sq", out(name + ".v32").unary("square"), F32, shape = shape, internal = True))
+    b.push(tensor(name + ".ss", out(name + ".sq").sum([0, 1]), F32, shape = taps, internal = True))
+    b.push(tensor(name + ".rnorm", out(name + ".ss").unary("rsqrt"), F32, shape = taps, internal = True))
+    b.push(tensor(name + ".unit", out(name + ".v32").scale_by(out(name + ".rnorm")), F32, shape = shape, internal = True))
+    w32 = name + ".w32" if want != F32 else name
+    b.push(tensor(w32, out(name + ".unit").scale_by(out(name + ".g32")), F32, shape = shape, internal = True))
+    if want != F32:
+        b.push(tensor(name, out(w32).cast(want), want, shape = shape, internal = True))
+
 def read_hf(b, s, c):
     def biased(proj, stem):
         b.read(proj.w, stem + ".weight")
@@ -192,17 +211,35 @@ def read_hf(b, s, c):
     biased(fe.feat_norm, p + "feature_projection.layer_norm")
     biased(fe.feat_proj, p + "feature_projection.projection")
 
-    # The position convolution's kernel, under whichever name the release's
-    # weight norm left it; while probed, each name it may be read from.
+    # The position convolution's kernel: stored whole (`.weight`), or as the
+    # release's weight norm left it, its direction `v` and magnitude `g`
+    # (`weight_v`/`weight_g`, or torch's parametrization `original1`/
+    # `original0`), the kernel `g * v / ‖v‖` with the norm over each tap's
+    # out x in (torch's `weight_norm(dim = 2)`); while probed, each name it
+    # may be read from.
     pos_stem = p + "encoder.pos_conv_embed.conv"
-    candidates = [pos_stem + ".weight", pos_stem + ".weight_v", pos_stem + ".parametrizations.weight.original1"]
-    held = [n for n in candidates if has(n)]
-    pos_w = held[0] if held else candidates[-1]
-    names = candidates if not b.reads_weights else pos_w
+    pairs = [
+        (pos_stem + ".weight", None),
+        (pos_stem + ".weight_v", pos_stem + ".weight_g"),
+        (pos_stem + ".parametrizations.weight.original1", pos_stem + ".parametrizations.weight.original0"),
+    ]
+    held = [pair for pair in pairs if has(pair[0])]
+    pos_v, pos_g = held[0] if held else pairs[-1]
+    names = [n for pair in pairs for n in pair if n != None] if not b.reads_weights else [n for n in [pos_v, pos_g] if n != None]
     pos_b = pos_stem + ".bias"
     g_ch = c.hidden // c.conv_pos_groups
+    normed = pos_g != None and b.reads_weights
+    if normed:
+        # The kernel computed whole, then each group's rows landed as its
+        # convolution's weight.
+        kernel = "wav2vec2.pos_conv.kernel"
+        want = encoding(fe.pos_conv.convs[0].w.dtype)
+        push_weight_norm(b, pos_v, pos_g, kernel, [c.hidden, g_ch, c.conv_pos_kernel], want)
     for i, cv in enumerate(fe.pos_conv.convs):
-        read_expr(b, cv.w, names, lambda: src(pos_w).slice(0, i * g_ch, g_ch).transmute(cv.w.shape, stored(pos_w)))
+        if normed:
+            b.push(tensor(cv.w.name, out(kernel).slice(0, i * g_ch, g_ch).transmute(cv.w.shape, want), want, shape = cv.w.shape))
+        else:
+            read_expr(b, cv.w, names, lambda: src(pos_v).slice(0, i * g_ch, g_ch).transmute(cv.w.shape, stored(pos_v)))
         read_expr(b, cv.bias, pos_b, lambda: src(pos_b).slice(0, i * g_ch, g_ch))
 
     enc = s.encoder
