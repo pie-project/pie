@@ -4927,22 +4927,11 @@ pub(crate) mod tests {
     /// pressure trimmed 355 chunks to 260 and failed every lane of a frame).
     #[test]
     fn a_live_page_short_of_a_yield_trim_is_seated_and_stated_as_debt() {
-        let (mut pool, mut eng, _) = refusal_tests::elastic_pool();
+        let (mut pool, mut eng) = init_pool(6, 0, 0, false);
         pool.budget_chunks = 3;
         let mut ev = Vec::new();
-        let kind = PageKind::Kv;
-        pool.alloc_pages(&mut eng, kind, &[1, 2, 3, 5], &mut ev)
+        pool.alloc_pages(&mut eng, PageKind::Kv, &[1, 2, 3, 4], &mut ev)
             .unwrap();
-        pool.unpin_pages(&mut eng, kind, &[5], UnpinMode::Preserve, &mut ev)
-            .unwrap();
-        pool.alloc_pages(&mut eng, kind, &[4], &mut ev).unwrap();
-        assert!(matches!(
-            pool.pin_units(&mut eng, &[(kind, vec![5])], &mut ev),
-            Err(Error::Exhausted { resource: "device memory", wanted, available: 0 })
-                if Some(wanted) == eng.refused_bytes
-        ));
-        assert_eq!(pool.budget_chunks, 3);
-        eng.refused_bytes = None;
         ev.clear();
         pool.alloc_pages(&mut eng, PageKind::Kv, &[5], &mut ev)
             .unwrap();

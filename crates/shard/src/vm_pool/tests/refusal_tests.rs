@@ -28,3 +28,24 @@ fn commit_refusal_reclaims_an_idle_page() {
         matches!(events.as_slice(), [ShardEvent::EvictedDroppable { pages, .. }] if pages.len() == 1)
     );
 }
+
+#[test]
+fn commit_refusal_during_pin_restores_the_trimmed_budget() {
+    let (mut pool, mut driver, _) = elastic_pool();
+    let trimmed = pool.segment_chunks;
+    pool.budget_chunks = trimmed;
+    let kind = PageKind::Kv;
+    let mut events = Vec::new();
+    pool.alloc_pages(&mut driver, kind, &[1, 2, 3, 5], &mut events)
+        .unwrap();
+    pool.unpin_pages(&mut driver, kind, &[5], UnpinMode::Preserve, &mut events)
+        .unwrap();
+    pool.alloc_pages(&mut driver, kind, &[4], &mut events)
+        .unwrap();
+    assert!(matches!(
+        pool.pin_units(&mut driver, &[(kind, vec![5])], &mut events),
+        Err(Error::Exhausted { resource: "device memory", wanted, available: 0 })
+            if Some(wanted) == driver.refused_bytes
+    ));
+    assert_eq!(pool.budget_chunks, trimmed);
+}
