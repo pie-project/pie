@@ -223,7 +223,7 @@ def read_mxfp4_bank(b, w, codes_name, scale_name):
     and exponents as the release stores them, where `w` keeps them, else the
     tensor as stored."""
     if not b.reads_weights:
-        b.reads_leaf(w, [codes_name, scale_name])
+        b.reads_leaf(w, codes_name)
         return
     if w.dtype == dtype.mxfp4 and has(scale_name):
         b.extend([

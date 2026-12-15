@@ -37,36 +37,13 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
             assert!(alike.contract, "{}: {alike:?}", d.name);
             gated.1 += 1;
         }
-        // The MXFP4 release served as stored is gated apart (below).
-        if !mxfp4 {
-            let alike =
-                gate_as_stored(&d.name, entry, &src, None).unwrap_or_else(|e| panic!("{e}"));
-            assert!(alike.contract, "{}: {alike:?}", d.name);
-            gated.2 += 1;
-        }
+        let alike = gate_as_stored(&d.name, entry, &src, None).unwrap_or_else(|e| panic!("{e}"));
+        assert!(alike.contract, "{}: {alike:?}", d.name);
+        gated.2 += 1;
     }
     // The older package's four deployments (bf16, and bf16 beside MXFP4
     // routed experts; the size and its miniature).
-    assert_eq!(gated, (4, 2, 2));
-}
-
-/// The `[bf16, mxfp4]` deployments served as the release stores them: its
-/// routed experts' MXFP4 codes (u8, two a byte) beside their e8m0
-/// exponents (`<name>_scale`, u8) are told apart from raw bytes by no rule
-/// `stored_precisions` has (it knows NVFP4's `weight_scale_2` and FP8's
-/// scales), so they are held as u8 and the program does not trace.
-#[test]
-#[ignore = "pending: stored_precisions reads Ergo's MXFP4 codes as raw u8"]
-fn the_mxfp4_release_is_served_as_it_stores_it() {
-    for (deployment, entry, c) in [
-        ("ergo-1.1t-bf16-mxfp4-kv-bf16", ENTRY, ERGO_1P1T),
-        ("ergo-mini-bf16-mxfp4-kv-bf16", MINI, ERGO_MINI),
-    ] {
-        let dir = Scratch::new("ergo-as-stored");
-        let src = ergo_checkpoint(dir.path(), &c, true, |_| {});
-        let alike = gate_as_stored(deployment, entry, &src, None).unwrap_or_else(|e| panic!("{e}"));
-        assert!(alike.contract, "{deployment}: {alike:?}");
-    }
+    assert_eq!(gated, (4, 2, 4));
 }
 
 #[test]
