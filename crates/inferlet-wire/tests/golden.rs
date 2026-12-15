@@ -192,7 +192,8 @@ fn canonical(req: &ChatRequest, seeded: bool) -> Value {
         "stop_token_ids": req.stop_token_ids,
         "include_stop_str_in_output": req.include_stop_str_in_output,
         "thinking": match req.thinking { Thinking::ModelDefault => "model_default", Thinking::Enabled => "enabled", Thinking::Disabled => "disabled" },
-        "effort": match req.effort { Effort::Xhigh => "xhigh", Effort::Medium => "medium", Effort::Low => "low" },
+        // The compat inferlet read `high`, and no effort at all, as `xhigh`.
+        "effort": match req.effort { None | Some(Effort::Xhigh | Effort::High) => "xhigh", Some(Effort::Medium) => "medium", Some(Effort::Low) => "low" },
         "stream": req.stream,
         "return_token_ids": req.return_token_ids,
         "choice": req.choice,

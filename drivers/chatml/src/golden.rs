@@ -310,3 +310,22 @@ fn a_prompt_is_the_text_each_releases_template_writes_but_where_known() {
     }
     assert_eq!(recorded.len(), DIFFERS.len() * scenarios.len());
 }
+
+/// Qwen 3.8 writes one instruction for `xhigh`, for `high` and for a
+/// request that states no effort.
+#[test]
+#[ignore = "needs QWEN35_TOKENIZER: Qwen3.5's tokenizer.json"]
+fn a_high_effort_and_none_stated_read_as_xhigh() {
+    let t = template("qwen38");
+    let tokens = |effort: Value| {
+        let body = json!({"model": "m", "reasoning_effort": effort,
+            "messages": [{"role": "user", "content": "Hi"}]});
+        let envelope = Envelope::parse(&json!({ "body": body }).to_string()).unwrap();
+        let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap();
+        prompt::build(&req, &t).unwrap().tokens
+    };
+    let xhigh = tokens(json!("xhigh"));
+    assert_eq!(tokens(json!("high")), xhigh);
+    assert_eq!(tokens(Value::Null), xhigh);
+    assert_ne!(tokens(json!("low")), xhigh);
+}
