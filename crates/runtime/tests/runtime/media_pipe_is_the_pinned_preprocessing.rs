@@ -1,20 +1,16 @@
 //! A still goes through the package's frame and the host's cut exactly as
 //! the models' own processors would have it: Qwen's smart resize and 2 x 2
 //! merge blocks, Gemma's soft-token budget and 3 x 3 pooling blocks, each
-//! read off the repository's packages, not off anything in Rust.
-
-use std::sync::Arc;
+//! read off the repository's models, not off anything in Rust.
 
 use media::front::{Budget, EncodedSpan, Fault, Grid, Image};
-use poem::star::{Deploy, ImageSpec, Package};
+use poem::star::ImageSpec;
 use runtime::inferlet::media_decode as decode;
 use runtime::inferlet::span_digest;
 
 /// A deployment's still front end, as the runtime assembles it.
 struct Front {
-    package: Arc<Package>,
-    id: String,
-    deploy: Deploy,
+    deployment: poem_compiler::catalog::Deployment,
     spec: ImageSpec,
 }
 
@@ -24,20 +20,18 @@ impl Front {
             .unwrap_or_else(|| panic!("the catalog lists {deployment}"));
         let spec = d
             .image()
-            .expect("the package states its media")
+            .expect("the model states its media")
             .expect("a vision deployment reads stills");
         Front {
-            package: Arc::clone(d.package().expect("a listed deployment is a package's")),
-            id: d.model.id.clone(),
-            deploy: d.deploy.clone(),
+            deployment: d.clone(),
             spec,
         }
     }
 
     fn frame(&self, h: u32, w: u32, budget: Budget) -> (u32, u32) {
-        self.package
-            .frame(&self.id, &self.deploy, h, w, budget.word())
-            .expect("the package frames the still")
+        self.deployment
+            .frame(h, w, budget.word())
+            .unwrap_or_else(|why| panic!("the model frames the still: {}", why.0))
     }
 
     fn encode(&self, bytes: &[u8], budget: Budget) -> media::front::Result<EncodedSpan> {
