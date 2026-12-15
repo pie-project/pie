@@ -380,11 +380,11 @@ async fn generate(
     // A turn continued here goes on after what the client was sent.
     prompt.tokens.extend_from_slice(continued);
     let mut generated = continued.len();
-    let thinking = prompt::thinks(&req);
     // A grammar that holds from the first token (a forced call, a JSON
     // response_format) under a cue that opened a thinking block: the model
     // reasons first, and the answer is held to the grammar once the block
-    // closes (as vLLM holds a guided answer past the reasoning). A
+    // closes (as vLLM holds a guided answer past the reasoning). A raw
+    // prompt has no cue, so its grammar holds from the first token. A
     // structural tag waits for its own triggers.
     let whole = req.forces_tool_call()
         || matches!(
@@ -392,7 +392,7 @@ async fn generate(
             ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
         );
     if whole
-        && t.cue_opens(thinking)
+        && prompt.thinking
         && let Some((_, close)) = t.think
     {
         matcher = matcher.map(|then| Guide::Held {
@@ -404,7 +404,7 @@ async fn generate(
     let mut demux = Demux::new(
         Text::model,
         t.think,
-        t.cue_opens(thinking),
+        prompt.thinking,
         host.short_id.clone(),
         req.choice,
         callable,

@@ -14,10 +14,12 @@ pub struct Prompt {
     pub images: Vec<media::Image>,
     /// Where each message ends: the prefill's checkpoints.
     pub ends: Vec<u32>,
+    /// It ends inside a thinking block the cue opened.
+    pub thinking: bool,
 }
 
-/// Whether `req` asks for a thinking answer: its cue opens the block, and
-/// the demux starts inside it.
+/// Whether `req` asks for a thinking answer. Whether its prompt ends inside
+/// the block is [`Prompt::thinking`].
 pub fn thinks(req: &ChatRequest) -> bool {
     req.thinking != Thinking::Disabled
 }
@@ -32,6 +34,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
     let mut tokens = Vec::new();
     let mut images = Vec::new();
     let mut ends = Vec::new();
+    let mut thinking = false;
     if let Some(ids) = &req.prompt_tokens {
         tokens.extend_from_slice(ids);
         ends.push(tokens.len() as u32);
@@ -105,6 +108,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
             at += 1;
         }
         tokens.extend(t.cue(thinks(req)));
+        thinking = t.cue_opens(thinks(req));
     }
     // The prefill needs at least one token.
     if tokens.is_empty() {
@@ -114,6 +118,7 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
         tokens,
         images,
         ends,
+        thinking,
     })
 }
 
@@ -148,5 +153,35 @@ fn assistant_body(m: &Message, t: &Template) -> String {
             m.reasoning.trim(),
             m.content
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::template::{Specials, Variant};
+
+    #[test]
+    fn a_raw_prompt_ends_inside_no_thinking_block() {
+        let t = Template::new(
+            |text| text.bytes().map(u32::from).collect(),
+            Specials {
+                im_start: 1000,
+                im_end: 1001,
+                endoftext: 1002,
+                think: Some((1003, 1004)),
+            },
+            Variant::default(),
+        )
+        .unwrap();
+        let asked = || ChatRequest::new(vec![Message::text(Role::User, "hi")]);
+        let thinking = |req: &ChatRequest| build(req, &t).unwrap().thinking;
+        assert!(thinking(&asked()), "the cue opens the block");
+        let mut raw = asked();
+        raw.raw_prompt = Some("1 + 1 =".into());
+        assert!(!thinking(&raw), "no cue follows a raw prompt");
+        let mut tokens = asked();
+        tokens.prompt_tokens = Some(vec![1, 2]);
+        assert!(!thinking(&tokens), "nor a prompt of tokens");
     }
 }
