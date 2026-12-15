@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 
 use checkpoint::contract::ModelContract;
 use poem::Platform;
-use poem::star::{Knobs, Program, Source, same_lanes};
+use poem::star::{Knobs, Program, Source};
 use poem_compiler::catalog::{Deployment, Refused, one_rank};
 use serde_json::Value;
 
@@ -90,6 +90,7 @@ pub mod qwen;
 pub mod qwen25_vl;
 pub mod qwen3_asr;
 pub mod qwen3_vl;
+pub mod retired;
 pub mod smolvla;
 pub mod unlimited_ocr;
 pub mod vision_encoders;
@@ -389,10 +390,8 @@ pub fn gate_program(
     precisions: Precisions,
     knob: impl FnOnce(&mut Knobs),
 ) -> Result<Alike, String> {
-    let d = poem_compiler::catalog::repository()
-        .deployment(deployment)
-        .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
-    let mut knobs = knobs(d)?;
+    let d = retired::older(deployment)?;
+    let mut knobs = d.knobs()?;
     // A deployment naming no drafter drafts by itself, where it can: the
     // program's part `self`.
     if d.deploy.drafter.is_none() && program.parts().any(|p| p == "self") {
@@ -423,24 +422,12 @@ pub fn gate_program(
         }
     }
     knob(&mut knobs);
-    let media = media_difference(d, program, &knobs, ids)
+    let media = media_difference(&d, program, &knobs, ids)
         .map_err(|how| format!("`{entry}` reads media otherwise than `{deployment}`: {how}"))?;
-    let platform = Platform::Cuda;
-    let old = d
-        .package()
-        .unwrap()
-        .trace(&d.model.id, &d.deploy, &d.name, platform)
-        .map_err(|e| format!("`{deployment}` does not trace: {e:#}"))?;
     let new = program
-        .trace(&d.name, platform, &knobs)
+        .trace(&d.name, Platform::Cuda, &knobs)
         .map_err(|e| format!("`{entry}` does not trace: {e:#}"))?;
-    let lanes =
-        same_lanes(&old, &new).map_err(|e| format!("`{entry}` against `{deployment}`: {e}"))?;
-    if let Some(how) = poem_ir::canon::difference(&old, &new) {
-        return Err(format!(
-            "`{entry}` against `{deployment}`: the lanes hash alike, the graphs do not: {how}"
-        ));
-    }
+    let lanes = d.same_graph(&new, entry)?;
     let Some(src) = checkpoint else {
         return Ok(Alike {
             lanes,
@@ -448,47 +435,15 @@ pub fn gate_program(
             media,
         });
     };
-    // Each imported as it stands. A side a plain import cannot read (a
-    // reader taking one plane apart into a join's legs reads only under that
-    // join) is imported again with the joins the compiler makes of its own
-    // trace, as a load imports it. Tiling and cuts lay the planes out
-    // otherwise, and the contract read is not theirs to change; nor are the
-    // joins where a side reads without them, so no gate a plain import
-    // passes or fails turns on them (and a join's materialized legs cost a
-    // full-size fixture its weight in memory).
-    let joined = |lowering: poem::Lowering| poem::Lowering {
-        joins: lowering.joins,
-        ..Default::default()
-    };
-    let was = d
-        .package()
-        .unwrap()
-        .import(&d.model.id, &d.deploy, src, platform)
-        .or_else(|_| {
-            d.package().unwrap().import_lowered(
-                &d.model.id,
-                &d.deploy,
-                src,
-                platform,
-                &joined(d.lowering(platform)),
-            )
-        })
-        .map_err(|e| format!("`{deployment}` does not import the checkpoint: {e}"))?;
-    let is = program
-        .import(src, platform, &knobs)
-        .or_else(|_| {
-            let lowering = joined(poem_compiler::catalog::lowering_of(&new, d.deploy.tp));
-            program.import_lowered(src, platform, &knobs, &lowering)
-        })
-        .map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))?;
-    if let Some(how) = contract_difference(&was, &is) {
-        return Err(format!(
-            "`{entry}` reads the checkpoint otherwise than `{deployment}`: {how}"
-        ));
-    }
-    // The older contract is done with; a full-size fixture's plan is
-    // as large again.
-    drop(was);
+    let is = d.same_contract(src, entry, || {
+        program
+            .import(src, Platform::Cuda, &knobs)
+            .or_else(|_| {
+                let lowering = poem_compiler::catalog::lowering_of(&new, d.deploy.tp);
+                program.import_lowered(src, Platform::Cuda, &knobs, &retired::joined(lowering))
+            })
+            .map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))
+    })?;
     planned(src, &is).map_err(|e| format!("`{entry}` {e}"))?;
     Ok(Alike {
         lanes,
@@ -521,16 +476,12 @@ const FRAMED: [(u32, u32); 12] = [
 /// tokenizer exactly once, at the id the release's tokenizer (`ids`) spells
 /// it: a driver frames a still with these and finds their ids by name.
 fn media_difference(
-    d: &Deployment,
+    d: &retired::Older,
     program: &Program,
     knobs: &Knobs,
     ids: Option<&Ids>,
 ) -> Result<Vec<String>, String> {
-    let was = d
-        .package()
-        .unwrap()
-        .image(&d.model.id, &d.deploy)
-        .map_err(|e| format!("the deployment's image: {e:#}"))?;
+    let was = d.stills(&FRAMED)?;
     let is = program.media(knobs);
     let image = is
         .iter()
@@ -552,19 +503,14 @@ fn media_difference(
             if a != b {
                 return Err(format!("`{part}`: (patch, block, mrope) {a:?} vs {b:?}"));
             }
-            for (h, w) in FRAMED {
-                let old = d
-                    .package()
-                    .unwrap()
-                    .frame(&d.model.id, &d.deploy, h, w, "still")
-                    .map_err(|e| format!("{e:#}"));
+            for ((h, w), old) in FRAMED.into_iter().zip(&was.frames) {
                 let new = is.resize.frame(h, w).map_err(|e| format!("{e:#}"));
-                if old.is_ok() != new.is_ok() || (old.is_ok() && old != new) {
+                if new.as_ref().ok() != old.as_ref() {
                     return Err(format!("`{part}` frames {h} x {w} as {new:?}, not {old:?}"));
                 }
                 // The host counts a still's tokens; an older deployment
                 // spends one a block.
-                if let Ok((fh, fw)) = old {
+                if let Some((fh, fw)) = *old {
                     let side = was.patch * was.block;
                     let spent = u64::from(fh / side) * u64::from(fw / side);
                     let counted = is.tokens(h, w).map_err(|e| format!("`{part}`: {e:#}"))?;
@@ -580,10 +526,7 @@ fn media_difference(
             })?;
             // A still framed by no prefix or suffix states the marker empty:
             // no marker, no id to pin.
-            for marker in [&was.prefix, &was.placeholder, &was.suffix]
-                .into_iter()
-                .filter(|m| !m.is_empty())
-            {
+            for marker in was.markers.iter().filter(|m| !m.is_empty()) {
                 let held: Vec<u32> = program
                     .tokenizers()
                     .values()

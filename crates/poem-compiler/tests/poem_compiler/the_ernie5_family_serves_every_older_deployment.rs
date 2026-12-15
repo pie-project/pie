@@ -23,7 +23,7 @@ use crate::equivalence::ernie5::{
     ernie5_checkpoint, ernie5_checkpoint_e8m0, ernie55_flash, ernie55_flash_mini,
 };
 use crate::equivalence::{
-    Scratch, acts_by_group, gate, gate_as_stored, gate_by_target, gate_with, knobs, models, within,
+    Scratch, acts_by_group, gate, gate_as_stored, gate_by_target, gate_with, models, within,
 };
 
 const ENTRY: &str = "ernie55_flash.poem";
@@ -147,9 +147,9 @@ fn imported(
     entry: &str,
     src: &ztensor::Source,
 ) -> checkpoint::contract::ModelContract {
-    let d = poem_compiler::catalog::deployment(deployment).unwrap();
+    let d = crate::equivalence::retired::older(deployment).unwrap();
     let program = Program::open(&Source::dir(models()), entry).unwrap();
-    let mut knobs = knobs(d).unwrap();
+    let mut knobs = d.knobs().unwrap();
     acts_by_group(&mut knobs, program.groups()).unwrap();
     let is = program
         .import(src, Platform::Cuda, &knobs)
@@ -162,10 +162,7 @@ fn imported(
 
 fn every_older_deployment_gated() {
     let mut gated = (0, 0, 0);
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == "ernie5"))
-    {
+    for d in crate::equivalence::retired::older_of("ernie5") {
         let (entry, c) = match d.model.id.as_str() {
             "ernie55-flash" => (ENTRY, ernie55_flash()),
             "ernie55-flash-mini" => (MINI, ernie55_flash_mini()),

@@ -2115,23 +2115,17 @@ mod lb1_tests {
                 "gemma4_diffusion",
                 "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16",
             ),
-            ("dots3_note", "dots3-note-mini-bf16-kv-bf16"),
             ("flux2", "flux2-mini-bf16-kv-bf16"),
             ("gemma4", "gemma4-sim-bf16-kv-bf16"),
-            ("glm4", "glm47-mini-bf16-kv-bf16"),
-            ("glm5", "glm53-mini-bf16-kv-bf16"),
             ("glm5_next", "glm53-flash-mini-u4g64-u4g64-kv-bf16"),
             ("gpt_oss", "gptoss-20b-mini-bf16-mxfp4-kv-bf16"),
             ("hunyuan3_image", "hunyuanimage3-mini-bf16-kv-bf16"),
-            ("hunyuan4", "hy4-mini-bf16-kv-bf16"),
             ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16"),
             ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
             ("llama3", "llama33-70b-mini-l4-bf16-kv-bf16"),
             ("ltx2", "ltx25-mini-bf16-kv-bf16"),
             ("mimo2", "mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16"),
             ("minimax_h3", "minimax-h3-fl2va-bf16-kv-bf16"),
-            ("minimax_m2", "minimax-m25-e4m3tile128a8-kv-e4m3"),
-            ("minimax_m3", "minimax-m3-mxfp8a8g32-kv-bf16"),
             ("muse_glimmer", "muse-glimmer-30b-mini-l24-bf16-kv-bf16"),
             ("muse_spark", "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-bf16"),
             (
@@ -2145,17 +2139,12 @@ mod lb1_tests {
             ("qwen4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
             ("wan2", "wan22-mini-d128-bf16-kv-bf16"),
             ("z_image", "z-image-mini-bf16-kv-bf16"),
-            ("ergo", "ergo-mini-bf16-kv-bf16"),
             ("minicpm5", "minicpm5-15b-a2.5b-mini-bf16-kv-bf16"),
             ("lfm3", "lfm3-1.7b-mini-bf16-kv-bf16"),
             ("lfm2_moe", "lfm25-24b-a2b-mini-bf16-kv-bf16"),
             ("nanbeige4", "nanbeige43-3b-mini-bf16-kv-bf16"),
-            ("infix", "infix-v1-mini-bf16-kv-bf16"),
-            ("gigachat4", "gigachat4-mini-bf16-kv-bf16"),
-            ("ernie5", "ernie55-flash-mini-bf16-kv-bf16"),
             ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
             ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
-            ("haru", "haru-4b-mini-bf16-kv-bf16"),
             ("fish_drama3", "fish-drama3-mini-bf16-kv-bf16"),
             ("flux3", "flux3-klein-mini-bf16-kv-bf16"),
             ("qwen_image", "qwen-image-2.1-mini-bf16-kv-bf16"),
@@ -2164,7 +2153,6 @@ mod lb1_tests {
             ("nemotron_asr", "nemotron35-asr-mini-bf16-kv-bf16"),
             ("zonos3", "zonos3-sim-bf16-kv-bf16"),
             ("chatterbox", "chatterbox-mini-bf16-kv-bf16"),
-            ("deepseek3", "deepseek-v3-mini-bf16-kv-bf16"),
             ("f5_tts", "f5-tts-mini-bf16-kv-bf16"),
             ("florence2", "florence2-mini-bf16-kv-bf16"),
             ("flux", "flux1-mini-bf16-kv-bf16"),
@@ -2197,7 +2185,6 @@ mod lb1_tests {
             ("hunyuan_video", "hunyuan-video-mini-bf16-kv-bf16"),
             ("mimi", "mimi-mini-bf16-kv-bf16"),
             ("moonshine", "moonshine-mini-bf16-kv-bf16"),
-            ("owl2", "owl2-mini-bf16-kv-bf16"),
             ("pi0", "pi0-mini-bf16-kv-bf16"),
             ("sam2", "sam2-mini-bf16-kv-bf16"),
             ("sd35", "sd35-mini-bf16-kv-bf16"),
@@ -2302,8 +2289,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            106,
-            "expected 106 single-file model packages in models/"
+            93,
+            "expected 93 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();

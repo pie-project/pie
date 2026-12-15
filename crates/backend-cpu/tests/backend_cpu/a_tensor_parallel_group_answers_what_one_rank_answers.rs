@@ -12,20 +12,23 @@
 //! moves the logits by f32 roundings only, far under what a share normed by
 //! its own sum, or a kv head counted once too often, misses by.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use backend_cpu::forward::{Output, Values};
 use backend_cpu::{Exchange, Forward, Group};
-use poem::star::{Deploy, Package};
+use poem::star::{Deploy, Knobs, Program, Source};
 use poem_ir::{Dtype, Platform, Request, Trace};
 
-const MODEL: &str = "minimax-m25-mini";
+const ENTRY: &str = "minimax_m25_mini.poem";
 
-/// MiniMax-M2's package at a micro's widths: every dimension its mini states
-/// but the layers and experts made small, the forward as it is.
-fn micro() -> Package {
-    let package = poem_compiler::catalog::package_of(MODEL).expect("the catalog holds MiniMax-M2");
-    let small = [
+/// MiniMax-M2.5's program at a micro's widths: every dimension its mini
+/// states but the layers and experts made small, the forward as it is.
+fn micro() -> Program {
+    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let read = |path: &Path| std::fs::read_to_string(path).expect("a model's file is read");
+    let mut entry = read(&models.join(ENTRY));
+    for (from, to) in [
         ("hidden = 3072,", "hidden = 256,"),
         ("q_heads = 48,", "q_heads = 8,"),
         ("kv_heads = 8,", "kv_heads = 2,"),
@@ -33,28 +36,18 @@ fn micro() -> Package {
         ("rotary_dim = 64,", "rotary_dim = 16,"),
         ("inter = 1536,", "inter = 64,"),
         ("200064", "512"),
-    ];
-    let mut shrunk = false;
-    let files: Vec<(String, String)> = package
-        .files()
-        .map(|(file, source)| {
-            let mut source = source.to_string();
-            if source.contains("SPECS =") {
-                for (from, to) in small {
-                    assert!(source.contains(from), "the package states `{from}`");
-                    source = source.replace(from, to);
-                }
-                shrunk = true;
-            }
-            (file.to_string(), source)
-        })
-        .collect();
-    assert!(shrunk, "the package states `SPECS =` to shrink");
-    let files: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(f, s)| (f.as_str(), s.as_str()))
-        .collect();
-    Package::new(package.name(), &files).unwrap_or_else(|why| panic!("{why:#}"))
+    ] {
+        assert!(entry.contains(from), "the entry states `{from}`");
+        entry = entry.replace(from, to);
+    }
+    let mut files = vec![(ENTRY.to_string(), entry)];
+    for lib in std::fs::read_dir(models.join("lib")).expect("models/lib is read") {
+        let path = lib.expect("a lib file").path();
+        let name = path.file_name().expect("its name").to_string_lossy();
+        files.push((format!("lib/{name}"), read(&path)));
+    }
+    let source = Source::files(files).expect("the files are held");
+    Program::open(&source, ENTRY).unwrap_or_else(|why| panic!("{why:#}"))
 }
 
 fn deploy(tp: u32) -> Deploy {
@@ -65,10 +58,15 @@ fn deploy(tp: u32) -> Deploy {
 }
 
 /// The trace each of `tp` ranks runs.
-fn lowered(package: &Package, tp: u32) -> Trace {
+fn lowered(program: &Program, tp: u32) -> Trace {
     let deploy = deploy(tp);
-    let trace = package
-        .trace(MODEL, &deploy, MODEL, Platform::Cuda)
+    let knobs = Knobs {
+        kv: Some(deploy.kv),
+        compute: Some(Dtype::Bf16),
+        ..Knobs::default()
+    };
+    let trace = program
+        .trace("minimax_m25_micro", Platform::Cuda, &knobs)
         .unwrap_or_else(|why| panic!("the micro traces: {why:#}"));
     let mut trace = poem_compiler::catalog::lowered(trace, &deploy)
         .unwrap_or_else(|why| panic!("the micro splits {tp} ways: {why}"));
@@ -176,8 +174,8 @@ fn apart(got: &[f32], want: &[f32]) -> f32 {
 
 #[test]
 fn a_tensor_parallel_group_answers_what_one_rank_answers() {
-    let package = micro();
-    let whole = lowered(&package, 1);
+    let program = micro();
+    let whole = lowered(&program, 1);
     let want = steps(&whole, None);
     for (s, [logits, scores, pages]) in want.iter().enumerate() {
         assert_eq!(logits.len(), 512, "a micro's vocabulary");
@@ -206,7 +204,7 @@ fn a_tensor_parallel_group_answers_what_one_rank_answers() {
         }
     }
     for ranks in [2u32, 4, 8] {
-        let split = lowered(&package, ranks);
+        let split = lowered(&program, ranks);
         let count = |op: &str| {
             (split.nodes.iter())
                 .filter(|n| poem_ir::Operands::name(&n.op) == op)

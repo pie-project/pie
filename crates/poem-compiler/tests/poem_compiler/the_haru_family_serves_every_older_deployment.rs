@@ -14,10 +14,7 @@ const MINI: &str = "haru_4b_mini.poem";
 #[test]
 fn every_older_deployment_is_served_by_its_size_s_program() {
     let mut gated = (0, 0, 0);
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == "haru"))
-    {
+    for d in crate::equivalence::retired::older_of("haru") {
         let (entry, c) = match d.model.id.as_str() {
             "haru-4b" => ("haru_4b.poem", HARU_4B),
             "haru-4b-mini" => (MINI, HARU_4B_MINI),

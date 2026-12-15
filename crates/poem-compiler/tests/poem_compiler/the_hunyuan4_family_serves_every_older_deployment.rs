@@ -18,10 +18,7 @@ const MINI: &str = "hy4_mini.poem";
 fn every_older_deployment_is_served_by_its_size_s_program() {
     let mut gated = (0, 0, 0);
     for fp8 in [false, true] {
-        for d in poem_compiler::catalog::repository()
-            .deployments()
-            .filter(|d| d.package().is_some_and(|p| p.name() == "hunyuan4"))
-        {
+        for d in crate::equivalence::retired::older_of("hunyuan4") {
             let (entry, c) = match d.model.id.as_str() {
                 "hy4-preview" => ("hy4_preview.poem", HY4_PREVIEW),
                 "hy4-mini" => (MINI, HY4_MINI),
