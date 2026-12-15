@@ -63,6 +63,11 @@ not each release's own.
     pip install jinja2
     python3 harness/releases.py
 
+An older conversion of a release may ship the template its repository had
+then: mlx-community's 4-bit Qwen3-Coder-30B has no `# Tools` heading ahead of
+its tools. It is served the repository's current template, which the goldens
+hold, not its own.
+
 A number in a call's arguments is written as serde_json writes it. An integer
 of 64 bits, signed or not, keeps its digits (`compact_args`). Two kinds differ
 from a release's `tojson`, in every driver that writes arguments again: a

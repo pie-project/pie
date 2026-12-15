@@ -69,16 +69,10 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
             .iter()
             .take_while(|m| m.role == Role::System)
             .count();
-        let system = messages
-            .first()
-            .filter(|_| lead > 0)
-            .map(|m| m.content.clone());
-        tokens.extend(t.open(system.as_deref(), &req.tools));
+        let systems: Vec<&str> = messages[..lead].iter().map(|m| &*m.content).collect();
+        let further = systems.get(1..).unwrap_or_default();
+        tokens.extend(t.open(systems.first().copied(), &req.tools, further));
         if !tokens.is_empty() {
-            ends.push(tokens.len() as u32);
-        }
-        for m in messages.iter().take(lead).skip(1) {
-            tokens.extend(t.system(&m.content));
             ends.push(tokens.len() as u32);
         }
 

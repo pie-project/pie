@@ -135,12 +135,13 @@ fn encode(text: &str) -> Vec<u32> {
 
 #[test]
 #[ignore = "needs DEEPSEEK_TOKENIZER: DeepSeek-R1's tokenizer.json"]
-fn a_prompt_is_the_tokens_the_hosts_template_wrote() {
+fn a_prompt_is_the_text_the_hosts_template_wrote() {
     let specials = Specials::find(|literal| tokenizer().token_to_id(literal)).unwrap();
     let t = Template::new(encode, specials, Variant::default()).unwrap();
     let scenarios = golden("render.scenario.json");
     let expected = golden("render.expected.json");
     assert_eq!(scenarios.len(), expected.len());
+    let mut split = Vec::new();
     for (scenario, want) in scenarios.iter().zip(&expected) {
         let name = want["name"].as_str().unwrap();
         let envelope = Envelope::parse(&scenario["body"].to_string()).unwrap();
@@ -153,17 +154,25 @@ fn a_prompt_is_the_tokens_the_hosts_template_wrote() {
             .iter()
             .map(|t| t.as_u64().unwrap() as u32)
             .collect();
+        // The host encoded the system prompt and the tools apart; a release
+        // encodes its text whole.
+        let text = want["text"].as_str().unwrap();
+        let host = tokenizer().decode(&want_tokens, tokenizer::Specials::Keep);
+        assert_eq!(host, text, "{name}");
+        if want_tokens != encode(text) {
+            split.push(name);
+        }
         assert_eq!(
             prompt.tokens,
-            want_tokens,
-            "{name}:\n got {:?}\nwant {:?}",
+            encode(text),
+            "{name}:\n got {:?}\nwant {text:?}",
             tokenizer().decode(&prompt.tokens, tokenizer::Specials::Keep),
-            want["text"]
         );
         assert!(!prompt.thinking, "{name}");
         let stops: Vec<u32> = t.specials.stops().to_vec();
         assert_eq!(json!(stops), want["stops"], "{name}: stops");
     }
+    assert_eq!(split, ["tools_system", "two_calls_two_answers"]);
 }
 
 /// The specials' ids here, past every byte's; a text's tokens are its bytes.
@@ -251,4 +260,26 @@ fn a_prompt_ends_as_its_releases_template_ends_it() {
         inside += usize::from(prompt.thinking);
     }
     assert!(inside > 0, "no golden ends inside a block");
+}
+
+/// The releases' own texts over R1's tokenizer, not each release's own.
+#[test]
+#[ignore = "needs DEEPSEEK_TOKENIZER: DeepSeek-R1's tokenizer.json"]
+fn a_prompt_is_the_tokens_of_each_releases_text() {
+    let specials = |thinks: bool| {
+        let mut specials = Specials::find(|literal| tokenizer().token_to_id(literal)).unwrap();
+        specials.think = specials.think.filter(|_| thinks);
+        specials
+    };
+    let mut split = Vec::new();
+    for case in golden("cue.expected.json") {
+        let variant = Variant::of_args(&case["driver_args"]).unwrap();
+        let held = specials(case["think_tokens"].as_bool().unwrap());
+        let t = Template::new(encode, held, variant).unwrap();
+        let prompt = prompt::build(&request(&case["body"]), &t).unwrap();
+        if prompt.tokens != encode(case["text"].as_str().unwrap()) {
+            split.push(case["name"].clone());
+        }
+    }
+    assert_eq!(split, Vec::<Value>::new());
 }

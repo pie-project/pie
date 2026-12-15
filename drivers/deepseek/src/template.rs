@@ -300,17 +300,21 @@ impl Template {
         self.encode(msg)
     }
 
-    /// The conversation's opening: BOS, the system prompt and the tool
-    /// instructions; with neither, nothing ([`Template::first_user`] opens it).
-    pub fn open(&self, system: Option<&str>, tools: &[String]) -> Vec<u32> {
+    /// The conversation's opening: BOS, the system prompt, the tool
+    /// instructions and any `further` system messages, their text encoded
+    /// whole as a release encodes it; with none of them, nothing
+    /// ([`Template::first_user`] opens it).
+    pub fn open(&self, system: Option<&str>, tools: &[String], further: &[&str]) -> Vec<u32> {
         if system.is_none() && tools.is_empty() {
             return Vec::new();
         }
-        let mut tokens = self.prefix();
-        tokens.extend(system.map(|msg| self.system(msg)).unwrap_or_default());
+        let mut text = system.unwrap_or_default().to_string();
         if !tools.is_empty() && self.calls_tools() {
-            tokens.extend(self.system(&tools_prompt(tools)));
+            text.push_str(&tools_prompt(tools));
         }
+        text.extend(further.iter().copied());
+        let mut tokens = self.prefix();
+        tokens.extend(self.system(&text));
         tokens
     }
 
@@ -562,14 +566,17 @@ mod tests {
         let without = new(false);
         assert!(!without.calls_tools());
         assert_eq!(
-            without.open(Some("x"), &tools),
-            without.open(Some("x"), &[])
+            without.open(Some("x"), &tools, &[]),
+            without.open(Some("x"), &[], &[])
         );
         assert_eq!(without.answers(&["x".into()]), Vec::<u32>::new());
 
         let with = new(true);
         assert!(with.calls_tools());
-        assert_ne!(with.open(Some("x"), &tools), with.open(Some("x"), &[]));
+        assert_ne!(
+            with.open(Some("x"), &tools, &[]),
+            with.open(Some("x"), &[], &[])
+        );
         assert_eq!(with.answers(&["x".into()]).len(), 5);
     }
 

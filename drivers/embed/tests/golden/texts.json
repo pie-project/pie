@@ -1,0 +1,14 @@
+[
+"Hello, world.",
+"  two  spaces, then a newline\nand a tab\there \n",
+"\n\nstarts and ends on newlines\n\n",
+"search_query: what is a lighthouse?",
+"Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:What is the capital of France?",
+"Crème brûlée, naïve façade, ÉCOLE",
+"東京は日本の首都です。北京是中国的首都。",
+"Привет, мир! مرحبا بالعالم שלום",
+"emoji 👩‍🚀🎉 and ½ ﬁ ligature",
+"fn main() { println!(\"{}\", 1_000_000 + 0x1F); }",
+"a <s> literal </s> [SEP] and <|endoftext|> in the text",
+"antidisestablishmentarianism xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+]
