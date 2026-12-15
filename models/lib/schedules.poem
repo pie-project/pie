@@ -48,3 +48,38 @@ def pinned_flow_sigmas(arm, width, pinned, train_steps):
         high = hi.eq(float(k)).select(zero + p, high)
     sigma = low * (frac * -1.0 + 1.0) + high * frac
     _schedule(n, i, sigma, train_steps)
+
+def _shifted(n, i, shift):
+    t = (i / n) * -1.0 + 1.0
+    return t if shift == 1.0 else (t * shift) / (t * (shift - 1.0) + 1.0)
+
+def _pinned(n, i, pinned):
+    if len(pinned) < 2:
+        fail("a pinned schedule resamples two sigmas at least, not {}".format(len(pinned)))
+    last = float(len(pinned) - 1)
+    at = i * last / (n.max(2.0) - 1.0)
+    lo = at.floor()
+    frac = at - lo
+    hi = (lo + 1.0).min(last)
+    zero = 0.0 * i
+    low, high = zero, zero
+    for k, p in enumerate(pinned):
+        low = lo.eq(float(k)).select(zero + p, low)
+        high = hi.eq(float(k)).select(zero + p, high)
+    return low * (frac * -1.0 + 1.0) + high * frac
+
+def stream_flow_sigmas(arm, width, train_steps, shift = None, pinned = None, streams = []):
+    """A schedule several streams advance on at once, in one evaluation: the
+    rows `sigmas` and `timesteps` as `shifted_flow_sigmas` (`shift`) or
+    `pinned_flow_sigmas` (`pinned`) read them out, and, for each
+    `(stream, shift)` of `streams`, the rows `<stream>.sigmas` and
+    `<stream>.timesteps`, that stream's own grid at its own static shift."""
+    if (shift == None) == (pinned == None):
+        fail("a stream schedule states one of `shift` and `pinned`")
+    n, i = _columns(arm, width)
+    sigma = _shifted(n, i, shift) if pinned == None else _pinned(n, i, pinned)
+    _schedule(n, i, sigma, train_steps)
+    for stream, at in streams:
+        own = i.lt(n).select(_shifted(n, i, at), 0.0 * i)
+        output(stream + ".sigmas", own)
+        output(stream + ".timesteps", own * float(max(train_steps, 1)))
