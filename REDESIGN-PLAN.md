@@ -241,11 +241,13 @@ that behavior.
   **Rule:** compare performance on release builds (`PIE_E2E_RELEASE=1`).
 - **Checkpoint formats in new-style models.** `checkpoints(b, s)` may return a list of
   `checkpoint(name, recognizes=, extra = extra(b, s))`. The import picks with the existing
-  `read_one`, which requires exactly one format to recognize the checkpoint. There are no
-  `states=`: nothing is checked against config.json or GGUF attributes (REDESIGN §4).
+  `read_one`, which requires exactly one format to recognize the checkpoint.
   `recognizes` tests tensor names only. `read_weight` checks each declared shape against the
   stored extent and fails at boot, naming the tensor. Values with no tensor shape (rope theta,
-  eps) are what the entry file states, unchecked. Parts are collected per chosen format in
+  eps) are what the entry file states. One that tells an entry from another stored alike is
+  stated too: `states = {"rope_theta": c.theta}`, dotted paths into config.json and numbers. A
+  config that disagrees rules the entry out, in identification and under `--spec`; one that is
+  absent or silent does not. Parts are collected per chosen format in
   `live_parts`.
 - **Shape checks.** `Program::import` checks whole-tensor raw reads against the stored
   extents and names the tensor. Every other declared-shape read is checked at boot by

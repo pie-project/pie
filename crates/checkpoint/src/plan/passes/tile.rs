@@ -2,7 +2,7 @@ use crate::plan::index::PlanIndex;
 use crate::plan::{
     LoadPlan, SourceExtent, StorageInstr, StorageTarget, TILE_MAP_BIAS, TILE_MAP_CAST,
     TILE_MAP_DECODE, TILE_MAP_ENCODE, TILE_MAP_GATHER, TILE_MAP_REBLOCK, TILE_MAP_REPACK,
-    TILE_MAP_SCALE, TILE_MAP_UNARY, TileMapKind,
+    TILE_MAP_SCALE, TILE_MAP_SUM, TILE_MAP_UNARY, TileMapKind,
 };
 use crate::types::{BackendKind, BufferId, DType, Encoding, QuantScheme};
 
@@ -14,14 +14,16 @@ pub const CUDA_TILE_MAP_MASK: u32 = TILE_MAP_CAST
     | TILE_MAP_SCALE
     | TILE_MAP_DECODE
     | TILE_MAP_BIAS
-    | TILE_MAP_UNARY;
+    | TILE_MAP_UNARY
+    | TILE_MAP_SUM;
 
 pub const METAL_TILE_MAP_MASK: u32 = TILE_MAP_CAST
     | TILE_MAP_REBLOCK
     | TILE_MAP_SCALE
     | TILE_MAP_DECODE
     | TILE_MAP_BIAS
-    | TILE_MAP_UNARY;
+    | TILE_MAP_UNARY
+    | TILE_MAP_SUM;
 
 pub const VULKAN_TILE_MAP_MASK: u32 = TILE_MAP_CAST | TILE_MAP_SCALE | TILE_MAP_DECODE;
 
@@ -31,14 +33,16 @@ pub const XLA_TILE_MAP_MASK: u32 = WGPU_TILE_MAP_MASK;
 
 /// The cerebras engine cuts its tiles from planes landed on the host, so it takes what the host
 /// executor runs (a VAE's batch norm statistics too).
-pub const CEREBRAS_TILE_MAP_MASK: u32 = WGPU_TILE_MAP_MASK | TILE_MAP_BIAS | TILE_MAP_UNARY;
+pub const CEREBRAS_TILE_MAP_MASK: u32 =
+    WGPU_TILE_MAP_MASK | TILE_MAP_BIAS | TILE_MAP_UNARY | TILE_MAP_SUM;
 
 pub const HOST_TILE_MAP_MASK: u32 = TILE_MAP_CAST
     | TILE_MAP_REBLOCK
     | TILE_MAP_SCALE
     | TILE_MAP_BIAS
     | TILE_MAP_UNARY
-    | TILE_MAP_GATHER;
+    | TILE_MAP_GATHER
+    | TILE_MAP_SUM;
 
 pub const CONVERT_TILE_MAP_MASK: u32 =
     HOST_TILE_MAP_MASK | TILE_MAP_ENCODE | TILE_MAP_DECODE | TILE_MAP_REPACK;
@@ -147,6 +151,7 @@ fn cuda_kernel(facts: &TileMapFacts) -> Option<&'static str> {
         | TileMapKind::Reblock
         | TileMapKind::Unary
         | TileMapKind::Gather
+        | TileMapKind::Sum
         | TileMapKind::Repack => None,
     }
 }

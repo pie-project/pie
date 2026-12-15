@@ -91,10 +91,7 @@ pub(crate) fn alternatives<'a>(
 /// One chat-completions logprob entry: the sampled token and its
 /// alternatives.
 pub(crate) fn chat_logprob(token: &Token, logprob: &Logprob, as_ids: bool) -> Value {
-    let entry = |token: &Token, logprob: f32| {
-        let bytes: Vec<u8> = token.shown().into_bytes();
-        json!({"token": token.label(as_ids), "logprob": logprob.max(-9999.0), "bytes": bytes})
-    };
+    let entry = |token: &Token, logprob: f32| json!({"token": token.label(as_ids), "logprob": logprob.max(-9999.0), "bytes": token.bytes});
     let mut out = entry(token, logprob.logprob);
     out["top_logprobs"] = Value::Array(
         alternatives(token, logprob)
@@ -329,5 +326,28 @@ pub(crate) fn route(envelope: &Envelope) -> Result<Api, ApiError> {
             "the body has none of `messages`, `prompt` or `input`, so it is not a chat completion, a completion or a response",
             None,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_logprob_s_bytes_are_the_token_s_own_where_its_text_is_none() {
+        // Two of a character's three bytes, then a word with its space.
+        let part = Token::new(8, "\u{fffd}", vec![0xE5, 0x8C]);
+        let word = Token::new(9, " Hi", b" Hi".to_vec());
+        let scored = Logprob {
+            logprob: -1.0,
+            rank: None,
+            top: vec![(part.clone(), -1.0), (word, -2.0)],
+        };
+        let entry = chat_logprob(&part, &scored, false);
+        assert_eq!(entry["token"], "");
+        assert_eq!(entry["bytes"], json!([0xE5, 0x8C]));
+        assert_eq!(entry["top_logprobs"][0]["bytes"], json!([0xE5, 0x8C]));
+        assert_eq!(entry["top_logprobs"][1]["token"], " Hi");
+        assert_eq!(entry["top_logprobs"][1]["bytes"], json!(b" Hi"));
     }
 }

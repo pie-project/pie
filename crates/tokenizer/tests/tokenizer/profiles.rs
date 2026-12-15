@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use tokenizer::Specials;
 
-use crate::common::{MergeFormat, byte_level_json, gemma_json, unigram_json};
+use crate::common::{MergeFormat, byte_level_json, gemma_json, llama2_json, unigram_json};
 use serde_json::json;
 use tokenizer::Tokenizer;
 use tokenizers::Tokenizer as HfTokenizer;
@@ -64,12 +64,14 @@ fn profiles_every_case() {
     an_interval_a_plus_follows_repeats_as_oniguruma_reads_it();
     a_lone_replace_normalizer_without_a_pre_tokenizer_is_exact();
     a_normalized_marker_token_matches_what_the_normalizer_writes();
+    a_metaspace_bpe_normalizes_splits_and_fuses_its_unknowns_as_hugging_face_does();
     falcon_punctuation_digits_byte_level_profile_is_exact();
     clip_end_of_word_suffix_and_normalizer_profile_is_exact();
     chatterbox_whitespace_char_bpe_profile_is_exact();
     bert_wordpiece_profile_is_exact();
     gemma_byte_fallback_profile_is_exact();
     grammar_bytes_are_decoder_aware_and_exclude_specials();
+    a_token_s_text_is_the_bytes_it_stands_for();
     a_unigram_walks_exactly_as_hugging_face_does();
     a_unigram_survives_being_baked_and_read_back();
     a_unigram_appends_nothing_its_release_s_template_does();
@@ -459,6 +461,58 @@ fn a_normalized_marker_token_matches_what_the_normalizer_writes() {
     }
 }
 
+/// A SentencePiece BPE holding no byte pieces (NeMo's ASR vocabularies).
+fn metaspace_bpe_json(prepend: &str, split: bool) -> serde_json::Value {
+    let mut tokenizer = gemma_json();
+    tokenizer["model"]["vocab"] = json!({
+        "<unk>": 0, "a": 1, "▁": 2, "b": 3, "a▁": 4, "a▁b": 5, "▁▁": 6, "▁a": 7, "<special>": 8
+    });
+    tokenizer["model"]["merges"] = json!([["▁", "▁"], ["▁", "a"], ["a", "▁"], ["a▁", "b"]]);
+    tokenizer["added_tokens"][0]["id"] = json!(8);
+    tokenizer["normalizer"] = json!({"type": "Sequence", "normalizers": [
+        {"type": "Replace", "pattern": {"String": "B"}, "content": "b"},
+    ]});
+    let metaspace = json!({
+        "type": "Metaspace", "replacement": "▁", "prepend_scheme": prepend, "split": split
+    });
+    tokenizer["pre_tokenizer"] = metaspace.clone();
+    tokenizer["decoder"] = metaspace;
+    tokenizer
+}
+
+fn a_metaspace_bpe_normalizes_splits_and_fuses_its_unknowns_as_hugging_face_does() {
+    let texts = [
+        "",
+        " ",
+        "a",
+        "a b",
+        "aB",
+        "  a  b",
+        "▁a ▁▁ b",
+        "叫叫a叫",
+        "叫 叫叫",
+        "a<special>a 叫",
+        "<special> a",
+    ];
+    for prepend in ["always", "first"] {
+        for split in [true, false] {
+            let json = metaspace_bpe_json(prepend, split).to_string();
+            let hf = HfTokenizer::from_bytes(json.as_bytes()).unwrap();
+            let pie: Tokenizer = json.parse().unwrap();
+            let kept = Tokenizer::from_canonical(&pie.to_canonical().unwrap()).unwrap();
+            for text in texts {
+                let want = hf.encode(text, false).unwrap().get_ids().to_vec();
+                assert_eq!(pie.encode(text), want, "{prepend} {split}: {text:?}");
+                assert_eq!(
+                    kept.encode(text),
+                    want,
+                    "baked, {prepend} {split}: {text:?}"
+                );
+            }
+        }
+    }
+}
+
 fn grammar_bytes_are_decoder_aware_and_exclude_specials() {
     let byte_level = byte_level_json(
         serde_json::Value::Null,
@@ -476,6 +530,41 @@ fn grammar_bytes_are_decoder_aware_and_exclude_specials() {
     let gemma: Tokenizer = gemma_json().to_string().parse().unwrap();
     assert_eq!(gemma.decoded_token_bytes(4), Some(&b"a "[..]));
     assert_eq!(gemma.decoded_token_bytes(6 + 0xE5), Some(&[0xE5][..]));
+}
+
+/// What a guest decodes a reply from, finds a token by its prefix from and
+/// looks a marker up by.
+fn a_token_s_text_is_the_bytes_it_stands_for() {
+    let null = serde_json::Value::Null;
+    let byte_level = byte_level_json(null, &[r".+"], true, MergeFormat::Tuple, false);
+    for json in [byte_level, gemma_json(), llama2_json(), unigram_json()] {
+        let t: Tokenizer = json.to_string().parse().unwrap();
+        for id in 0..t.vocab_size() as u32 {
+            let text = t.id_to_text(id).unwrap();
+            if t.special_token_ids().contains(&id) {
+                assert_eq!(Some(text.to_vec()), t.id_to_token(id), "{id}");
+            } else {
+                assert_eq!(Some(&*text), t.decoded_token_bytes(id), "{id}");
+            }
+            let found = t.ids_with_prefix(&text);
+            assert!(found.contains(&id), "{id}");
+            for other in found {
+                assert!(t.id_to_text(other).unwrap().starts_with(&text), "{other}");
+            }
+        }
+        for (id, literal) in t.special_tokens() {
+            assert_eq!(t.id_to_text(id).as_deref(), Some(literal));
+        }
+    }
+    for json in [gemma_json(), llama2_json()] {
+        let t: Tokenizer = json.to_string().parse().unwrap();
+        assert_eq!(t.id_to_text(4).as_deref(), Some(&b"a "[..]));
+        assert_eq!(t.id_to_text(6 + 0xE5).as_deref(), Some(&[0xE5][..]));
+        assert_eq!(t.ids_with_prefix(b"a "), [4, 5]);
+        // The space itself, and the byte that spells one.
+        assert_eq!(t.ids_with_prefix(b" "), [2, 6 + 0x20]);
+        assert_eq!(t.ids_with_prefix(&[0xE5]), [6 + 0xE5]);
+    }
 }
 
 fn a_unigram_walks_exactly_as_hugging_face_does() {

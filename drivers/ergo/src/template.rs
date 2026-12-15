@@ -338,7 +338,41 @@ ws ::= [ \t\n\r]{{0,20}}"#
 
 #[cfg(test)]
 mod tests {
+    use inferlet::guide::{Guide, Hold, check_cuts};
+
     use super::*;
+
+    /// The calls' frame by itself: within one, whatever it spells.
+    struct Frame(Calls);
+
+    impl Hold for Frame {
+        fn mask(&self) -> Vec<u32> {
+            self.0.allowed()
+        }
+
+        fn accept(&mut self, token: u32) -> Result<(), String> {
+            if self.0.at == At::Inside && token != self.0.close {
+                return Ok(());
+            }
+            self.0.take(token)
+        }
+
+        fn ended(&self) -> bool {
+            self.0.at == At::Ended
+        }
+    }
+
+    #[test]
+    fn a_turn_cut_at_a_calls_token_or_within_it_goes_on_where_it_stood() {
+        const CLOSE: u32 = 5;
+        for (one, turn) in [
+            (true, &[7, 1, CLOSE, 1, 8, 9, 2, 3][..]),
+            (false, &[CLOSE, 1, 8, 2, 1, 9, 2, 3]),
+        ] {
+            let frame = || Frame(Calls::new((1, 2), vec![3], one));
+            check_cuts(|| Guide::by(frame()).past(CLOSE), turn);
+        }
+    }
 
     #[test]
     fn driver_args_are_refused_by_name() {

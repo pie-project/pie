@@ -11,7 +11,7 @@ use poem_ir::{
     RaggedMask, RopeForm, RuntimeInput, Ty, ValueId,
 };
 
-use super::{Forward, Held, Output, Run, Values, dot, sigmoid};
+use super::{Forward, Held, Output, Run, Values, dot, dot_f64, sigmoid};
 
 /// One lane of a stream step: its request word, its rows and, for a media lane, its clip's voxel
 /// grid `(t, h, w)`.
@@ -99,6 +99,31 @@ fn clip_of(clips: &[Clip], r: usize) -> Option<(usize, Clip)> {
         .enumerate()
         .find(|(_, c)| r >= c.off && r < c.off + c.rows())
         .map(|(i, c)| (i, *c))
+}
+
+/// `attn.rel_pos`'s projected relative positions: row `t` (of `2·longest − 1`, each `c` wide)
+/// is `w · P(longest − 1 − t)`, `w` `[c, c]` (out, in) and `P(r)` the interleaved sinusoid
+/// `[sin(r·f_m), cos(r·f_m)]`, `f_m = 1 / base^(2m / c)`, both in f32 as HF's Parakeet
+/// computes them.
+pub(crate) fn rel_pos_table(w: &[f32], c: usize, base: f32, longest: usize) -> Vec<f32> {
+    let span = (2 * longest).saturating_sub(1);
+    let inv: Vec<f32> = (0..c / 2)
+        .map(|m| 1.0 / base.powf((2 * m) as f32 / c as f32))
+        .collect();
+    let mut out = vec![0.0f32; span * c];
+    let mut pe = vec![0.0f32; c];
+    for t in 0..span {
+        let r = (longest as f32 - 1.0) - t as f32;
+        for (m, f) in inv.iter().enumerate() {
+            let a = f64::from(r * f);
+            pe[2 * m] = a.sin() as f32;
+            pe[2 * m + 1] = a.cos() as f32;
+        }
+        for (o, row) in out[t * c..(t + 1) * c].iter_mut().zip(w.chunks_exact(c)) {
+            *o = dot_f64(row, &pe) as f32;
+        }
+    }
+    out
 }
 
 /// erf to about 1.5e-7 (Abramowitz and Stegun 7.1.26), for the exact GELU.
@@ -1315,6 +1340,91 @@ impl Run<'_> {
                         }
                         for x in o_row.iter_mut() {
                             *x /= den;
+                        }
+                    }
+                }
+                self.put(o, rows, out)
+            }
+            // Transformer-XL relative-position attention, each head of each row over its
+            // clip's keys (or its chunks'): the reference the CUDA kernel answers
+            Attn::RelPos {
+                q,
+                k,
+                v,
+                grid,
+                rel_k,
+                bias_u,
+                bias_v,
+                heads,
+                sm_scale,
+                base,
+                chunks,
+                o,
+            } => {
+                let (qs, ks, vs) = (self.floats(q)?, self.floats(k)?, self.floats(v)?);
+                let (w, u, vb) = (
+                    self.floats(rel_k)?,
+                    self.floats(bias_u)?,
+                    self.floats(bias_v)?,
+                );
+                let g = clips(self.ints(grid)?.v);
+                let (c, rows) = (qs.width, qs.rows);
+                let heads = heads as usize;
+                let d = c / heads.max(1);
+                if heads * d != c || w.v.len() != c * c || u.v.len() != c || vb.v.len() != c {
+                    return Err(format!(
+                        "`attn.rel_pos`: {c}-wide rows against {heads} heads, a {} position \
+                         projection and {} + {} bias values",
+                        w.v.len(),
+                        u.v.len(),
+                        vb.v.len()
+                    ));
+                }
+                let longest = g.iter().map(|clip| clip.rows()).max().unwrap_or(0);
+                let rel = rel_pos_table(w.v, c, base, longest);
+                let mut out = vec![0.0f32; rows * c];
+                for clip in &g {
+                    let n = clip.rows();
+                    for i in 0..n {
+                        let r = clip.off + i;
+                        if r >= rows {
+                            return Err("a voxel row outside its clip".into());
+                        }
+                        let (b, e) = poem_ir::Chunks::bounds(chunks, n as u32, i as u32);
+                        let (b, e) = (clip.off + b as usize, clip.off + e as usize);
+                        for h in 0..heads {
+                            let cols = h * d..(h + 1) * d;
+                            let qi = &qs.row(r)[cols.clone()];
+                            let qu: Vec<f32> = qi
+                                .iter()
+                                .zip(&u.v[cols.clone()])
+                                .map(|(a, b)| a + b)
+                                .collect();
+                            let qv: Vec<f32> = qi
+                                .iter()
+                                .zip(&vb.v[cols.clone()])
+                                .map(|(a, b)| a + b)
+                                .collect();
+                            let scores: Vec<f32> = (b..e)
+                                .map(|j| {
+                                    // the table's row for distance `i - j`: `longest - 1 - (i - j)`
+                                    let at = (longest - 1 + j - r) * c;
+                                    let pos = &rel[at + h * d..at + (h + 1) * d];
+                                    (dot(&qu, &ks.row(j)[cols.clone()]) + dot(&qv, pos)) * sm_scale
+                                })
+                                .collect();
+                            let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let wts: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
+                            let den: f32 = wts.iter().sum();
+                            let o_row = &mut out[r * c + h * d..r * c + (h + 1) * d];
+                            for (wt, j) in wts.iter().zip(b..e) {
+                                for (acc, x) in o_row.iter_mut().zip(&vs.row(j)[cols.clone()]) {
+                                    *acc += wt * x;
+                                }
+                            }
+                            for x in o_row.iter_mut() {
+                                *x /= den;
+                            }
                         }
                     }
                 }

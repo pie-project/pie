@@ -1,7 +1,7 @@
 //! A checkpoint nothing named an entry for (`identify_entry`): read by the
 //! one entry that finds every weight it needs at the shapes it states. Two
-//! releases stored alike are refused, listed, unless the release's tokenizer
-//! tells them apart; so is a checkpoint no entry reads, the nearest named.
+//! releases stored alike are refused, listed, unless the release's
+//! configuration or tokenizer tells them apart; so is a checkpoint no entry reads, the nearest named.
 
 use std::collections::BTreeMap;
 
@@ -10,6 +10,7 @@ use poem_compiler::catalog::{Deployment, entries};
 use poem_compiler::identify::{Unidentified, identify_entry};
 use poem_ir::Platform;
 
+use crate::equivalence::qwen::{Qwen, QwenLayout, qwen_checkpoint};
 use crate::equivalence::{
     Layout, Qwen35, Scratch, added_tokens, models, qwen35_checkpoint, qwen35_checkpoint_with,
 };
@@ -118,9 +119,10 @@ fn releases_stored_alike_are_refused_by_name_unless_a_tokenizer_tells_them_apart
             entries: vec!["qwen36_27b".to_string(), "qwen38_27b".to_string()]
         }
     );
-    let said = why.to_string();
+    let said = why.naming_each(|entry| format!("import --spec {entry}"));
     assert!(
-        said.contains("`qwen36_27b`, `qwen38_27b`") && said.contains("--spec <entry>"),
+        said.contains("`qwen36_27b`, `qwen38_27b`")
+            && said.ends_with("name one:\n  import --spec qwen36_27b\n  import --spec qwen38_27b"),
         "{said}"
     );
     // Qwen 3.6's tokenizer spells none of the audio tokens Qwen 3.8 pins.
@@ -133,6 +135,122 @@ fn releases_stored_alike_are_refused_by_name_unless_a_tokenizer_tells_them_apart
         identified(&dir, &src, Some(released)),
         Err(Unidentified::Several { .. })
     ));
+}
+
+const QWEN3_4B: Qwen = Qwen {
+    vocab: 151_936,
+    hidden: 2560,
+    layers: 36,
+    q_heads: 32,
+    kv_heads: 8,
+    head_dim: 128,
+    inter: 9728,
+    tied: true,
+    biased: false,
+    qk_norm: true,
+    experts: None,
+    mtp: false,
+    prefix: "model.",
+};
+
+const QWEN3_30B_A3B: Qwen = Qwen {
+    hidden: 2048,
+    layers: 48,
+    kv_heads: 4,
+    inter: 768,
+    tied: false,
+    experts: Some(128),
+    ..QWEN3_4B
+};
+
+const QWEN3_235B_A22B: Qwen = Qwen {
+    hidden: 4096,
+    layers: 94,
+    q_heads: 64,
+    inter: 1536,
+    ..QWEN3_30B_A3B
+};
+
+/// The rope thetas the releases' config.json files state. Qwen3-Coder-30B's
+/// file is 30B-A3B-Instruct-2507's word for word.
+#[test]
+fn releases_stored_alike_are_told_apart_by_the_theta_their_configuration_states() {
+    use ztensor::format::cbor::Value;
+    let map = |key: &str, value| Value::Map(vec![(Value::Text(key.into()), value)]);
+    let a3b_2507: &[&str] = &["qwen3_30b_a3b_2507", "qwen3_coder_30b_a3b"];
+    for (dims, layout, all, told) in [
+        (
+            QWEN3_4B,
+            QwenLayout::Hf,
+            &["qwen3_4b", "qwen3_4b_2507"][..],
+            [
+                (1_000_000, &["qwen3_4b"][..]),
+                (5_000_000, &["qwen3_4b_2507"]),
+            ],
+        ),
+        (
+            QWEN3_30B_A3B,
+            QwenLayout::MlxU4,
+            &["qwen3_30b_a3b", "qwen3_30b_a3b_2507", "qwen3_coder_30b_a3b"],
+            [(1_000_000, &["qwen3_30b_a3b"]), (10_000_000, a3b_2507)],
+        ),
+        (
+            QWEN3_235B_A22B,
+            QwenLayout::Hf,
+            &["qwen3_235b_a22b", "qwen3_235b_a22b_2507"],
+            [
+                (1_000_000, &["qwen3_235b_a22b"]),
+                (5_000_000, &["qwen3_235b_a22b_2507"]),
+            ],
+        ),
+    ] {
+        let dir = Scratch::new(&format!("identify-{}", all[0]));
+        let read_by = |config: Option<Value>| {
+            let src = qwen_checkpoint(dir.path(), &dims, layout);
+            let src = match config {
+                Some(config) => src.with_attribute("config", config),
+                None => src,
+            };
+            match identified(&dir, &src, None) {
+                Ok(served) => vec![served.name],
+                Err(Unidentified::Several { entries }) => entries,
+                Err(none) => panic!("{}: {none}", all[0]),
+            }
+        };
+        assert_eq!(read_by(None), all, "no configuration rules none out");
+        for (theta, entries) in told {
+            let theta = || map("rope_theta", Value::Uint(theta));
+            assert_eq!(read_by(Some(theta())), entries);
+            // As Transformers 5 writes it.
+            assert_eq!(read_by(Some(map("rope_parameters", theta()))), entries);
+        }
+    }
+}
+
+#[test]
+fn an_entry_named_for_its_twin_s_release_is_refused_with_both_thetas() {
+    use ztensor::format::cbor::Value;
+    let dir = Scratch::new("named-twin");
+    let src = qwen_checkpoint(dir.path(), &QWEN3_4B, QwenLayout::Hf).with_attribute(
+        "config",
+        Value::Map(vec![(
+            Value::Text("rope_theta".into()),
+            Value::Uint(5_000_000),
+        )]),
+    );
+    let named = |entry: &str| {
+        crate::equivalence::served(entry, &src)
+            .unwrap_or_else(|e| panic!("{entry}: {}", e.0))
+            .contract(&src, Platform::Cuda)
+            .map(|_| ())
+            .map_err(|why| why.to_string())
+    };
+    assert_eq!(named("qwen3_4b_2507.poem"), Ok(()));
+    let why = named("qwen3_4b.poem").unwrap_err();
+    assert!(
+        why.contains("`rope_theta` as 5000000") && why.contains("built for 1000000"),
+        "{why}"
+    );
 }
 
 #[test]

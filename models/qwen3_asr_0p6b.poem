@@ -1,0 +1,28 @@
+# Qwen3-ASR 0.6B (`Qwen/Qwen3-ASR-0.6B`).
+
+load("./lib/qwen3_asr.poem", "qwen3_asr")
+
+SIZE = struct(
+    vocab = 151936,
+    layers = 28,
+    hidden = 1024,
+    q_heads = 16,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 3072,
+    theta = 1000000.0,
+    eps = 1e-6,
+    audio_mels = 128,
+    audio_chunk = 100,
+    audio_channels = 480,
+    audio_bands = 16,
+    audio_width = 896,
+    audio_heads = 14,
+    audio_inter = 3584,
+    audio_layers = 18,
+    audio_out = 1024,
+    audio_window = 104,
+    audio_eps = 1e-5,
+)
+
+MODEL = qwen3_asr(SIZE)

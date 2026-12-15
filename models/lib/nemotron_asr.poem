@@ -1,0 +1,122 @@
+# TRANSITION ONLY: the Nemotron ASR family sits under `lib/` (the shared helpers' place) while `../nemotron_asr.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/nemotron_asr.poem`.
+#
+# Nemotron-3.5 ASR Streaming (`nvidia/nemotron-3.5-asr-streaming-0.6b`) as a
+# program: `nemotron_asr(c)` is the model a size's entry binds. A streaming
+# FastConformer encoder (8x depthwise-separable 2D subsampling,
+# relative-position attention by chunks of rows over a window of chunks
+# before, a causal k=9 depthwise convolution with a LayerNorm), a 2-layer LSTM RNNT prediction
+# network and an additive ReLU joint head. Between the conformer layers and
+# the encoder's projection, the language prompt: Transformers' prompt
+# projector over each row joined with the one-hot of the prompt
+# (`linear_2(relu(linear_1([h, onehot(p)])))`), read here at the release's
+# default prompt (`c.prompt`, its auto-detection) as `linear_1` over `h`
+# plus that prompt's column of `linear_1` beside its bias. Three readings:
+# `audio.conv` over a clip's log-mel, `audio.encode` and `decode`.
+#
+# The conformer projections are the group `proj`; the subsampler's and the
+# encoder's own projections and the prediction network `dense`, which an
+# import to a quantized target keeps at the compute dtype.
+
+load(
+    "./conformer.poem",
+    "ATTN_HF",
+    "conformer_encoder",
+    "read_biased",
+    "read_conformer_layer",
+    "read_subsampler",
+    "subsampler",
+    "transducer_decoder",
+)
+
+load("./elemwise.poem", "relu")
+
+NAMES = ["conv_in", "dw0", "pw0", "dw1", "pw1"]
+
+# The release's SentencePiece BPE (no byte pieces: what it does not spell is
+# `<unk>`), its control tokens and the transducer's blank.
+SPECIALS = {
+    "<unk>": 0,
+    "<pad>": 13087,
+    "<blank>": 13088,
+}
+
+def prompt_projector(c):
+    """The prompt's projection of each encoder row at the prompt `c.prompt`
+    of `c.prompts`: the row's columns of `linear_1`, its bias and the
+    prompt's column added in f32, a ReLU, `linear_2`."""
+    if c.prompt < 0 or c.prompt >= c.prompts:
+        fail("the prompt {} is none of the {} prompts".format(c.prompt, c.prompts))
+    s = struct(
+        linear_1 = linear(c.enc_dim, c.prompt_ffn, group = "dense"),
+        bias_1 = weight([c.prompt_ffn], dtype.f32),
+        prompt_1 = weight([c.prompt_ffn], dtype.f32),
+        linear_2 = linear(c.prompt_ffn, c.enc_dim, bias = True, group = "dense"),
+    )
+
+    def forward(s, y):
+        h = s.linear_1(y)
+        h = (h.cast(dtype.f32) + s.bias_1 + s.prompt_1).cast(h.dtype)
+        return s.linear_2(relu(h))
+
+    return module(s, forward)
+
+def read_prompt(b, p, c):
+    """Transformers' `prompt_projector.`: `linear_1` [ffn, enc_dim + prompts]
+    cut into the rows' columns and the prompt's column."""
+    name = "prompt_projector.linear_1.weight"
+    b.read_over(p.linear_1, name, lambda x: x.slice(1, 0, c.enc_dim))
+    b.read_over(p.prompt_1, name, lambda x: x.slice(1, c.enc_dim + c.prompt, 1).transmute([c.prompt_ffn], stored(name)))
+    b.read_over(p.bias_1, "prompt_projector.linear_1.bias", lambda x: x)
+    read_biased(b, p.linear_2, "prompt_projector.linear_2")
+
+def read_hf(b, s, c):
+    stems = ["conv_in", "layers.0.depthwise_conv", "layers.0.pointwise_conv", "layers.1.depthwise_conv", "layers.1.pointwise_conv"]
+    read_subsampler(b, s.conv, ["encoder.subsampling." + stem for stem in stems], names = NAMES)
+    read_biased(b, s.conv.out, "encoder.subsampling.linear")
+    for l, layer in enumerate(s.encoder.layers):
+        p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
+        read_conformer_layer(b, layer, p, ATTN_HF, "conv.norm")
+    read_prompt(b, s.encoder.prompt, c)
+    read_biased(b, s.encoder.proj, "encoder_projector")
+    b.read(s.decoder.embed, "decoder.embedding.weight")
+    for i, cell in enumerate(s.decoder.cells):
+        b.read(cell.ih.w, "decoder.lstm.weight_ih_l{}".format(i))
+        b.read(cell.ih.bias, "decoder.lstm.bias_ih_l{}".format(i))
+        b.read(cell.hh.w, "decoder.lstm.weight_hh_l{}".format(i))
+        b.read(cell.hh.bias, "decoder.lstm.bias_hh_l{}".format(i))
+    read_biased(b, s.decoder.dec_proj, "decoder.decoder_projector")
+    read_biased(b, s.decoder.joint_head, "joint.head")
+
+def nemotron_asr(c):
+    """The Nemotron ASR model of dimensions `c`; its tokenizer where
+    `c.tokenizer_vocab` states the release's id count."""
+    spelled = getattr(c, "tokenizer_vocab", None)
+    s = struct(
+        conv = subsampler(c, names = NAMES, causal = True),
+        encoder = conformer_encoder(c, c.dec_dim, norm = "layer", causal = True, context = (c.chunk, c.left_chunks), then = ("prompt", prompt_projector(c))),
+        decoder = transducer_decoder(c, c.vocab),
+        tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS) if spelled != None else None,
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["audio.conv", "audio.encode", "decode"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.conv(reading("audio.conv"))
+        s.encoder(reading("audio.encode"))
+        s.decoder(reading("decode"))
+
+    def checkpoints(b, s):
+        if s.tokenizer != None:
+            b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+        return [
+            checkpoint(
+                "hf",
+                recognizes = lambda ckpt: has("encoder_projector.weight") and has("joint.head.weight") and has("decoder.lstm.weight_ih_l0"),
+                extra = lambda b, s: read_hf(b, s, c),
+            ),
+        ]
+
+    def precisions(target):
+        return {"dense": compute(target)}
+
+    return model(s, forward, checkpoints = checkpoints, precisions = precisions)

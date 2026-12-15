@@ -72,6 +72,20 @@ const CENSUS: &[(u32, u32, u32)] = &[
     (16384, 5376, 225),
 ];
 
+/// The shapes the quick grid measures, as `(n, k, banks)`: stated here and not
+/// picked out of [`CENSUS`], so what it measures, and how it weighs it, stays
+/// the same when the catalog's models change.
+const QUICK: [(u32, u32, u32); 8] = [
+    (34816, 5120, 846),
+    (43008, 5376, 394),
+    (5120, 17408, 914),
+    (24576, 4096, 625),
+    (16384, 5120, 660),
+    (4096, 4096, 2982),
+    (20480, 4096, 589),
+    (4096, 8192, 1010),
+];
+
 struct Grid {
     rows: Vec<u32>,
     /// `(n, k, weight)`, weighted by the shape's share of the census bytes.
@@ -106,12 +120,7 @@ impl Grid {
                 rows: vec![1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 24, 32, 64, 128, 512],
                 // Small shapes too: a crossover learned on large banks alone
                 // misplaces small ones.
-                shapes: shapes(
-                    [0, 2, 3, 5, 7, 10, 11, 17]
-                        .iter()
-                        .map(|&i| CENSUS[i])
-                        .collect(),
-                ),
+                shapes: shapes(QUICK.to_vec()),
                 banks: vec![fp16, bank(4, 64), bank(4, 32), bank(8, 64), bank(2, 64)],
             },
             Depth::Full => Grid {

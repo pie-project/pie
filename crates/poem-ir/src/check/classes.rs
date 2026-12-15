@@ -485,6 +485,7 @@ fn writes_cache(op: &Operation) -> bool {
             | Attn::Dense { .. }
             | Attn::Ragged { .. }
             | Attn::Voxel { .. }
+            | Attn::RelPos { .. }
             | Attn::ScoreCapture { .. }
             | Attn::ScorePages { .. }
             | Attn::MlaPlan { .. }

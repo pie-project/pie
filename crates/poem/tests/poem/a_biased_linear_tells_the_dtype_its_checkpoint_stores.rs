@@ -1,6 +1,7 @@
 //! A program serving a checkpoint as it is stored tells each weight's
 //! precision from the tensors it reads (`Program::stored_precisions`): a
-//! biased `linear`'s weight, held at `<path>.w`, as an unbiased one's.
+//! biased `linear`'s weight, held at `<path>.w`, as an unbiased one's. One
+//! stored wider than the compute dtype is not told: the load reads it over.
 
 use poem::star::{Program, Source};
 use poem::{Dtype, Precision};
@@ -49,20 +50,16 @@ fn checkpoint(dir: &std::path::Path, leaf: ztensor::Leaf, bytes: u64) -> ztensor
 #[test]
 fn a_biased_linear_s_weight_is_told_as_an_unbiased_one_s() {
     let program = Program::open(&Source::files([("m.poem", ENTRY)]).unwrap(), "m.poem").unwrap();
-    for (leaf, bytes, dtype) in [
-        (ztensor::Leaf::BF16, 2, Dtype::Bf16),
-        (ztensor::Leaf::F32, 4, Dtype::F32),
+    for (leaf, bytes, told) in [
+        (ztensor::Leaf::BF16, 2, Some(Precision::of(Dtype::Bf16))),
+        (ztensor::Leaf::F32, 4, None),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let held = program
             .stored_precisions(&checkpoint(dir.path(), leaf, bytes))
             .unwrap();
         for name in ["embed", "head", "proj.w"] {
-            assert_eq!(
-                held.get(name),
-                Some(&Precision::of(dtype)),
-                "{name}: {held:?}"
-            );
+            assert_eq!(held.get(name), told.as_ref(), "{name}: {held:?}");
         }
         // Its bias states its dtype (the compute's): held so, whatever is stored.
         assert!(!held.contains_key("proj.bias"), "{held:?}");

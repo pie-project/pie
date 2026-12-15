@@ -27,6 +27,8 @@ use poem_compiler::catalog::{Deployment, Refused, one_rank};
 use serde_json::Value;
 
 pub mod altered;
+pub mod audio;
+pub mod conformer;
 pub mod deepseek3;
 pub mod deepseek4;
 pub mod diffusion;
@@ -47,17 +49,22 @@ pub mod infix;
 pub mod inkling;
 pub mod lfm2_moe;
 pub mod lfm3;
+pub mod mimi;
 pub mod mimo2;
 pub mod minicpm5;
 pub mod minimax_m2;
 pub mod minimax_m3;
+pub mod moonshine;
 pub mod muse;
 pub mod nanbeige4;
 pub mod nemotron_h;
 pub mod owl2;
 pub mod quant;
+pub mod qwen3_asr;
 pub mod qwen;
 pub mod vision_encoders;
+pub mod wav2vec2;
+pub mod whisper;
 
 /// What the gate found alike: whether it read a checkpoint's contract, and the parts whose media it compared.
 #[derive(Debug)]
@@ -1145,7 +1152,7 @@ fn modelopt_quantized(tensors: Vec<Held>) -> Vec<Held> {
 
 /// A safetensors file of `tensors`, each zero: its header written and its
 /// data left a hole, so a model's checkpoint at full size costs its header.
-fn sparse_safetensors(path: &Path, mut tensors: Vec<Held>) -> ztensor::Source {
+pub fn sparse_safetensors(path: &Path, mut tensors: Vec<Held>) -> ztensor::Source {
     tensors.sort_by(|a, b| a.0.cmp(&b.0));
     let mut header = serde_json::Map::new();
     let mut at = 0u64;

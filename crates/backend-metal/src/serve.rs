@@ -719,6 +719,10 @@ impl Shell {
     /// residency check can price the arena scratch the compile reserves before
     /// it chooses which weights stay resident.
     pub fn prepare(boot: Boot<'_>) -> Result<PreparedLoad<'_>> {
+        // No kernel here runs relative-position attention: refused by name before anything loads.
+        poem_exec::refuse_ops(&boot.trace, |op| {
+            matches!(op, poem_ir::Operation::Attn(poem_ir::Attn::RelPos { .. }))
+        })?;
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
             .trace

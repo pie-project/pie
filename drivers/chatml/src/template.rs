@@ -244,6 +244,9 @@ fn within(encode: fn(&str) -> Vec<u32>, im_start: u32, text: &str) -> Vec<u32> {
 /// The template over a tokenizer's `encode`.
 pub struct Template {
     encode: fn(&str) -> Vec<u32>,
+    /// What the model's tokenizer opens a text on, where its program states
+    /// one (Nanbeige's `<|im_start|>`; Qwen's state none).
+    pub bos: Option<u32>,
     pub specials: Specials,
     pub variant: Variant,
     /// The tokens of the thinking block, `None` where the template knows none.
@@ -296,6 +299,7 @@ impl Template {
         }
         Ok(Self {
             encode: encode_start,
+            bos: None,
             specials,
             variant,
             think,
@@ -310,9 +314,13 @@ impl Template {
         within(self.encode, self.specials.im_start, text)
     }
 
-    /// A text of its own: a raw prompt.
+    /// A text of its own, a raw prompt: behind the bos, once.
     pub fn raw(&self, text: &str) -> Vec<u32> {
-        (self.encode)(text)
+        let mut tokens = (self.encode)(text);
+        if let Some(bos) = self.bos.filter(|bos| tokens.first() != Some(bos)) {
+            tokens.insert(0, bos);
+        }
+        tokens
     }
 
     /// A message's text, without its outer spaces where the variant trims.

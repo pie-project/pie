@@ -8,6 +8,7 @@
 //! answer.
 
 use inferlet::grammar::{Grammar, Matcher};
+use inferlet::guide::Hold;
 use inferlet_wire::ChatRequest;
 
 use crate::demux::Marks;
@@ -239,9 +240,10 @@ impl Forced {
             bodies,
         })
     }
+}
 
-    /// The tokens allowed next as a packed bitmask.
-    pub fn mask(&self) -> Vec<u32> {
+impl Hold for Forced {
+    fn mask(&self) -> Vec<u32> {
         let mut none = vec![0u32; self.words];
         match self.walk.allowed() {
             Allowed::Header { thought } => self.headers[usize::from(thought)].mask(),
@@ -261,7 +263,7 @@ impl Forced {
         }
     }
 
-    pub fn accept(&mut self, token: u32) -> Result<(), String> {
+    fn accept(&mut self, token: u32) -> Result<(), String> {
         let held = match self.walk.allowed() {
             Allowed::Header { thought } => Some(&self.headers[usize::from(thought)]),
             Allowed::Body(at) => Some(&self.bodies[at]),
@@ -277,13 +279,15 @@ impl Forced {
     }
 
     /// A stop token ended the answer.
-    pub fn ended(&self) -> bool {
+    fn ended(&self) -> bool {
         self.walk.ended()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use inferlet::guide::{Guide, check_cuts};
+
     use super::*;
     use crate::demux::tests::{MARKS, bytes, tokens};
 
@@ -334,6 +338,39 @@ mod tests {
         .unwrap();
         assert_eq!(w.allowed(), Allowed::Body(0));
         assert!(go(w, "1", Some(7)).unwrap().ended());
+    }
+
+    /// The answer's frame by itself, what it allows its mask.
+    struct Frame(Walk);
+
+    impl Hold for Frame {
+        fn mask(&self) -> Vec<u32> {
+            match self.0.allowed() {
+                Allowed::One(id) => vec![0, id],
+                Allowed::Header { thought } => vec![1, u32::from(thought)],
+                Allowed::Thought => vec![2],
+                Allowed::Body(at) => vec![3, u32::try_from(at).unwrap()],
+                Allowed::Nothing => vec![4],
+            }
+        }
+
+        fn accept(&mut self, token: u32) -> Result<(), String> {
+            let text = if token == 7 { Vec::new() } else { bytes(token) };
+            self.0.accept(token, &text)
+        }
+
+        fn ended(&self) -> bool {
+            self.0.ended()
+        }
+    }
+
+    #[test]
+    fn a_turn_cut_at_a_marker_or_within_a_message_goes_on_where_it_stood() {
+        let call = [tokens(&format!("{THOUGHT}{CALL}{{}}")), vec![MARKS.call]].concat();
+        check_cuts(|| Guide::by(Frame(walk(&["a", "ab"]))), &call);
+        let answer = format!("{THOUGHT}<|channel|>final<|message|>1");
+        let answer = [tokens(&answer), vec![7]].concat();
+        check_cuts(|| Guide::by(Frame(walk(&[]))), &answer);
     }
 
     #[test]

@@ -51,10 +51,10 @@ fn usage_of<'a>(outcomes: impl IntoIterator<Item = &'a compat::Outcome>) -> Valu
     })
 }
 
-/// A token's text as vLLM reports it beside a logprob: the token decoded on
-/// its own, empty where it is part of a character it does not finish.
+/// A token's text as vLLM reports it beside a logprob: the token's on its
+/// own, empty where it is part of a character it does not finish.
 fn token_text(token: u32) -> String {
-    let text = inferlet::model::decode(&[token]).unwrap_or_default();
+    let (text, _) = inferlet::tokenizer::token_text(token);
     if text.contains('\u{fffd}') {
         String::new()
     } else {
@@ -106,7 +106,7 @@ fn alternatives(token: u32, logprob: &compat::Logprob) -> impl Iterator<Item = (
 /// One chat-completions logprob entry: the sampled token and its
 fn chat_logprob(token: u32, logprob: &compat::Logprob, as_ids: bool) -> Value {
     let entry = |token: u32, logprob: f32| {
-        let bytes: Vec<u8> = token_text(token).into_bytes();
+        let (_, bytes) = inferlet::tokenizer::token_text(token);
         json!({"token": token_label(token, as_ids), "logprob": logprob.max(-9999.0), "bytes": bytes})
     };
     let mut out = entry(token, logprob.logprob);

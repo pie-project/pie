@@ -1,0 +1,27 @@
+# A Wav2Vec2 miniature: no release, three convolutions, two layers.
+
+load("./lib/wav2vec2.poem", "wav2vec2")
+
+SIZE = struct(
+    layers = 2,
+    vocab = 32,
+    hidden = 256,
+    heads = 4,
+    head_dim = 64,
+    ffn = 512,
+    conv_dims = [64, 64, 64],
+    conv_kernels = [10, 3, 2],
+    conv_strides = [5, 2, 2],
+    conv_bias = False,
+    feat_norm = "group",
+    conv_pos_kernel = 16,
+    conv_pos_groups = 4,
+    stable_ln = False,
+    rel_buckets = 0,
+    max_rel_dist = 0.0,
+    max_rel_pos = 0,
+    has_ctc_head = True,
+    eps = 1e-5,
+)
+
+MODEL = wav2vec2(SIZE)

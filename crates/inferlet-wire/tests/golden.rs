@@ -35,7 +35,7 @@ impl Scenario {
             .get(id.to_string())
             .and_then(Value::as_str)
             .unwrap_or("");
-        Token::new(id, text)
+        Token::new(id, text, text.as_bytes().to_vec())
     }
 
     fn logprob(&self, v: &Value) -> Logprob {
