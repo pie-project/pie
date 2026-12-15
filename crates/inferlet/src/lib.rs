@@ -52,6 +52,7 @@ pub mod holdback;
 pub mod mask;
 pub mod pieces;
 pub mod speculative;
+pub mod stand_in;
 pub mod step;
 pub mod tokenizer;
 pub mod trigger;
