@@ -224,7 +224,6 @@ fn unigram_from_value(root: &serde_json::Value) -> Result<Tokenizer> {
 
     let (replacement, prepend_always, split) = unigram_metaspace(root)?;
     let normalizers = crate::normalize::steps_of(root.get("normalizer"))?;
-    let eos_id = unigram_template_tail(root, &vocab)?;
     let scores = crate::unigram::UnigramScores::new(&pieces, unk_id, byte_fallback)?;
 
     let bpe = BpeTable::from_vocab_and_merges(&vocab, &[], false)?;
@@ -235,7 +234,6 @@ fn unigram_from_value(root: &serde_json::Value) -> Result<Tokenizer> {
             scores,
             replacement,
             prepend_always,
-            eos_id,
             normalizers,
             split,
         },
@@ -313,51 +311,6 @@ fn unigram_metaspace(root: &serde_json::Value) -> Result<(String, bool, crate::U
         .unwrap_or("\u{2581}")
         .to_string();
     Ok((replacement, prepend_always, split))
-}
-
-fn unigram_template_tail(
-    root: &serde_json::Value,
-    vocab: &std::collections::HashMap<String, u32>,
-) -> Result<Option<u32>> {
-    let Some(post) = root.get("post_processor") else {
-        return Ok(None);
-    };
-    if post.is_null() {
-        return Ok(None);
-    }
-    ensure!(
-        post.get("type").and_then(serde_json::Value::as_str) == Some("TemplateProcessing"),
-        "unsupported post-processor: {:?}",
-        post.get("type")
-    );
-    let single = post
-        .get("single")
-        .and_then(serde_json::Value::as_array)
-        .context("a TemplateProcessing states a `single` template")?;
-    if single.len() == 3
-        && single[0].get("SpecialToken").is_some()
-        && single[1].get("Sequence").is_some()
-        && single[2].get("SpecialToken").is_some()
-    {
-        // Encoder-style `[<s>, sequence, </s>]` (e.g., XLM-RoBERTa / E5 / BGE-M3):
-        // special wrapping is supplied by the prompt template / caller.
-        return Ok(None);
-    }
-    ensure!(
-        single.len() == 2 && single[0].get("Sequence").is_some(),
-        "only a `[sequence, special]` or `[special, sequence, special]` template is served; \
-         this states {} piece(s)",
-        single.len()
-    );
-    let name = single[1]
-        .get("SpecialToken")
-        .and_then(|t| t.get("id"))
-        .and_then(serde_json::Value::as_str)
-        .context("the template's trailing piece is not a special token")?;
-    let id = vocab.get(name).copied().with_context(|| {
-        format!("the template appends {name:?}, which the vocabulary has no id for")
-    })?;
-    Ok(Some(id))
 }
 
 fn added_tokens_of(root: &serde_json::Value) -> Result<Vec<AddedToken>> {

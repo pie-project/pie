@@ -145,7 +145,6 @@ enum PipelineDescriptor {
     Unigram {
         replacement: String,
         prepend_always: bool,
-        eos_id: Option<u32>,
         unk_id: u32,
         /// The normalizer's steps; an artifact baked before they were kept
         /// stated none and collapsed space runs.
@@ -271,14 +270,12 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
         Pipeline::Unigram {
             replacement,
             prepend_always,
-            eos_id,
             scores,
             normalizers,
             split,
         } => PipelineDescriptor::Unigram {
             replacement: replacement.clone(),
             prepend_always: *prepend_always,
-            eos_id: *eos_id,
             unk_id: scores.unk_id(),
             normalizers: Some(
                 normalizers
@@ -454,7 +451,6 @@ fn rebuild_pipeline(
         PipelineDescriptor::Unigram {
             replacement,
             prepend_always,
-            eos_id,
             unk_id,
             normalizers,
             split,
@@ -506,7 +502,6 @@ fn rebuild_pipeline(
                 scores: crate::unigram::UnigramScores::from_scores(&pieces, unk_id, byte_fallback)?,
                 replacement,
                 prepend_always,
-                eos_id,
                 normalizers,
                 split,
             }

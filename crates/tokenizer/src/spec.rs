@@ -748,4 +748,3 @@ mod tests {
         assert!(spec.specials.is_empty());
     }
 }
-
