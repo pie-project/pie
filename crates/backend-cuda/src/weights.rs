@@ -125,7 +125,9 @@ fn build_adapter_banks(trace: &Trace, stream: *mut core::ffi::c_void) -> Result<
     let mut map = BTreeMap::new();
     let mut tables = Vec::with_capacity(trace.banks.len());
     for (name, slot, rows, cols, elem, dtype) in meta {
-        let mut table_buf = Buffer::zeroed_on(stream, init_ptrs.len())?;
+        // Zeroed landed, not on `stream`: the host writes it next, and nothing
+        // orders that write behind what `stream` holds.
+        let mut table_buf = Buffer::zeroed(init_ptrs.len())?;
         table_buf.write(0, &init_ptrs)?;
         let handle = Tensor::new(
             table_buf.ptr(),
@@ -1554,7 +1556,8 @@ impl Weights {
                 let buf = match bank.owned_slots.entry(id) {
                     std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::btree_map::Entry::Vacant(v) => {
-                        v.insert(Buffer::zeroed_on(stream, slot_bytes)?)
+                        // Landed before the write below, as a bank's table is.
+                        v.insert(Buffer::zeroed(slot_bytes)?)
                     }
                 };
                 buf.write(0, plane.bytes)?;
@@ -2597,6 +2600,140 @@ mod tests {
                 Some(stat)
             ),
             1_383_000_000 * 1024
+        );
+    }
+
+    /// A trace whose sites carry adapter banks.
+    #[cfg(feature = "cuda")]
+    fn banked() -> Trace {
+        let trace = poem_compiler::catalog::trace_of(
+            "qwen3-micro-text",
+            Dtype::Bf16,
+            Dtype::Bf16,
+            Platform::Cuda,
+        );
+        assert!(!trace.banks.is_empty(), "the model declares adapter banks");
+        trace
+    }
+
+    /// Queues some tenths of a second of sets on `stream`, as another
+    /// model's load or fires would hold the device.
+    #[cfg(feature = "cuda")]
+    fn occupy(large: &mut Buffer, stream: *mut core::ffi::c_void) {
+        for _ in 0..200 {
+            large.clear(stream).expect("a set queues");
+        }
+    }
+
+    /// The addresses `bank`'s table holds, read once all of `stream` landed.
+    #[cfg(feature = "cuda")]
+    fn addresses(bank: &AdapterBank, stream: *mut core::ffi::c_void) -> Vec<u64> {
+        let mut bytes = vec![0u8; ADAPTER_IDS as usize * 8];
+        bank.table_buf
+            .read_on(stream, 0, &mut bytes)
+            .expect("the table reads");
+        bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| u64::from_le_bytes(*word))
+            .collect()
+    }
+
+    /// Two models loading at once failed with CUDA error 700: a table's
+    /// zeroing, queued behind the stream's other work, landed on the
+    /// addresses the host had written since, and the LoRA kernels read
+    /// through null.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn an_adapter_table_laid_on_a_busy_stream_holds_its_addresses() {
+        if !crate::device::present() {
+            eprintln!("no device: skipping");
+            return;
+        }
+        let device = crate::device::Context::bind(0, None).expect("a device context");
+        let trace = banked();
+        let mut large = Buffer::zeroed(1 << 30).expect("a buffer");
+        occupy(&mut large, device.stream());
+        let (banks, zero, _) = build_adapter_banks(&trace, device.stream()).expect("the banks");
+        let zero = zero.expect("a zero plane").ptr();
+        for (name, bank) in &banks {
+            assert!(
+                addresses(bank, device.stream())
+                    .iter()
+                    .all(|&at| at == zero),
+                "`{name}`'s table names the zero plane for every id"
+            );
+        }
+    }
+
+    /// An adapter registered while another model holds the device: its
+    /// planes' zeroing must not land on the weights written after it, which
+    /// would serve the base model's answers and say nothing.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn an_adapter_registered_beside_a_busy_model_keeps_its_weights() {
+        if !crate::device::present() {
+            eprintln!("no device: skipping");
+            return;
+        }
+        let device = crate::device::Context::bind(0, None).expect("a device context");
+        let other = crate::device::Context::bind(0, None).expect("another model's context");
+        let trace = banked();
+        let (adapter_banks, adapter_zero, tables) =
+            build_adapter_banks(&trace, device.stream()).expect("the banks");
+        let mut weights = Weights {
+            store: Buffer::zeroed(0).expect("no store"),
+            table: WeightTable(
+                Vec::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                tables,
+            ),
+            banks: BTreeMap::new(),
+            adapter_banks,
+            adapter_zero,
+            experts: None,
+            from_cache: false,
+            decoded: Vec::new(),
+            landing: None,
+            places: Vec::new(),
+        };
+        let written: Vec<(String, Vec<u8>)> = weights
+            .adapter_banks
+            .iter()
+            .map(|(name, bank)| (name.clone(), vec![0x3c; bank.slot as usize]))
+            .collect();
+        let planes: Vec<AdapterPlane<'_>> = written
+            .iter()
+            .map(|(bank, bytes)| AdapterPlane { bank, bytes })
+            .collect();
+        let mut large = Buffer::zeroed(1 << 30).expect("a buffer");
+        // A race against the other context's work: many ids, each laid anew.
+        let mut lost = Vec::new();
+        for id in 0..64 {
+            occupy(&mut large, other.stream());
+            weights
+                .register_adapter(device.stream(), id, &planes)
+                .expect("registered");
+            for (name, bytes) in &written {
+                let at = addresses(&weights.adapter_banks[name], device.stream())[id as usize];
+                let mut held = vec![0u8; bytes.len()];
+                crate::device::alloc::copy_d2h_on(device.stream(), at, &mut held)
+                    .expect("the plane reads");
+                if held != *bytes {
+                    lost.push((id, name));
+                }
+            }
+        }
+        assert!(
+            lost.is_empty(),
+            "{} of {} planes do not hold the weights registered: {:?}",
+            lost.len(),
+            64 * written.len(),
+            lost.first()
         );
     }
 }
