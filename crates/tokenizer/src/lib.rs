@@ -2,6 +2,7 @@ mod bpe;
 pub mod canonical;
 pub mod contract;
 pub mod loader;
+mod marked;
 mod normalize;
 pub mod spec;
 mod unigram;
@@ -10,12 +11,12 @@ mod wordpiece;
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
-use aho_corasick::AhoCorasick;
-use anyhow::Context;
 use smallvec::SmallVec;
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 use bpe::BpeTable;
+pub use marked::Mark;
+use marked::{AddedMatcher, Marked};
 pub use spec::{Candidate, GGUF_JSON, GGUF_METADATA, Kind, Prepend, Source, Split, TokenizerSpec};
 
 #[derive(Debug, Clone)]
@@ -196,34 +197,10 @@ pub struct Tokenizer {
     /// ([`Tokenizer::match_after_normalizer`]).
     normalized_token_matcher: Option<AddedMatcher>,
     added_tokens: Vec<AddedToken>,
+    /// The added tokens data never spells, sorted.
+    markers: Vec<u32>,
 
     grammar: OnceLock<GrammarVocabulary>,
-}
-
-/// Some of the added tokens, the leftmost longest of them matched first.
-struct AddedMatcher {
-    automaton: AhoCorasick,
-    /// Each pattern's index into `Tokenizer::added_tokens`.
-    tokens: Vec<usize>,
-}
-
-impl AddedMatcher {
-    /// The matcher of the `added` tokens `takes` takes, `None` where it
-    /// takes none.
-    fn of(
-        added: &[AddedToken],
-        takes: impl Fn(&AddedToken) -> bool,
-    ) -> anyhow::Result<Option<Self>> {
-        let tokens: Vec<usize> = (0..added.len()).filter(|&i| takes(&added[i])).collect();
-        if tokens.is_empty() {
-            return Ok(None);
-        }
-        let automaton = AhoCorasick::builder()
-            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
-            .build(tokens.iter().map(|&i| added[i].content.as_str()))
-            .context("building added-token matcher")?;
-        Ok(Some(AddedMatcher { automaton, tokens }))
-    }
 }
 
 struct GrammarVocabulary {
@@ -260,6 +237,12 @@ impl Tokenizer {
             .map(|at| at.id)
             .collect();
         special_token_ids.sort_unstable();
+        let mut markers: Vec<u32> = added_tokens
+            .iter()
+            .filter(|at| !marked::blank(&at.content))
+            .map(|at| at.id)
+            .collect();
+        markers.sort_unstable();
 
         let added_token_matcher = AddedMatcher::of(&added_tokens, |_| true)?;
 
@@ -270,6 +253,7 @@ impl Tokenizer {
             added_token_matcher,
             normalized_token_matcher: None,
             added_tokens,
+            markers,
             grammar: OnceLock::new(),
         })
     }
@@ -287,7 +271,7 @@ impl Tokenizer {
     /// The added tokens [`Tokenizer::match_after_normalizer`] took.
     pub(crate) fn matched_after_normalizer(&self) -> Vec<u32> {
         (self.normalized_token_matcher.iter())
-            .flat_map(|matcher| &matcher.tokens)
+            .flat_map(AddedMatcher::tokens)
             .map(|&i| self.added_tokens[i].id)
             .collect()
     }
@@ -337,47 +321,65 @@ impl Tokenizer {
         if text.is_empty() {
             return;
         }
+        self.encode_run(&Marked::control(text), ids);
+    }
+
+    /// The ids of `run`'s pieces as one text. An added token is matched
+    /// where its whole literal is [`Mark::Control`], or where it is
+    /// whitespace alone; any other spelled in [`Mark::Data`] is ordinary
+    /// text. Where data spells none, these are the joined text's ids.
+    pub fn encode_marked(&self, run: &[(Mark, &str)]) -> Vec<u32> {
+        let run = Marked::of(run);
+        let mut ids = Vec::with_capacity(run.text.len() / 3 + 1);
+        self.encode_run(&run, &mut ids);
+        ids
+    }
+
+    fn encode_run(&self, run: &Marked<'_>, ids: &mut Vec<u32>) {
         self.encode_around(
             self.added_token_matcher.as_ref(),
-            text,
+            run,
             ids,
             |segment, starts, ids| self.encode_text(segment, starts, ids),
         );
     }
 
-    /// `text`'s added tokens as `matcher` finds them, and `rest_of` each
-    /// segment between them (and whether it starts `text`).
+    /// `run`'s added tokens as `matcher` finds them, and `rest_of` each
+    /// segment between them (and whether it starts `run`).
     fn encode_around(
         &self,
         matcher: Option<&AddedMatcher>,
-        text: &str,
+        run: &Marked<'_>,
         ids: &mut Vec<u32>,
-        rest_of: impl Fn(&str, bool, &mut Vec<u32>),
+        rest_of: impl Fn(&Marked<'_>, bool, &mut Vec<u32>),
     ) {
+        let text = &*run.text;
         let Some(matcher) = matcher else {
-            rest_of(text, true, ids);
+            if !text.is_empty() {
+                rest_of(run, true, ids);
+            }
             return;
         };
         let mut last_end = 0;
-        for matched in matcher.automaton.find_iter(text) {
-            let token = &self.added_tokens[matcher.tokens[matched.pattern().as_usize()]];
-            let mut segment_end = matched.start().max(last_end);
+        for (token, matched) in matcher.matches(run) {
+            let token = &self.added_tokens[token];
+            let mut segment_end = matched.start.max(last_end);
             if token.lstrip {
                 let segment = &text[last_end..segment_end];
                 segment_end = last_end + segment.trim_end_matches(char::is_whitespace).len();
             }
             if segment_end > last_end {
-                rest_of(&text[last_end..segment_end], last_end == 0, ids);
+                rest_of(&run.part(last_end..segment_end), last_end == 0, ids);
             }
             ids.push(token.id);
-            last_end = last_end.max(matched.end());
+            last_end = last_end.max(matched.end);
             if token.rstrip {
                 let rest = &text[last_end..];
                 last_end += rest.len() - rest.trim_start_matches(char::is_whitespace).len();
             }
         }
         if last_end < text.len() {
-            rest_of(&text[last_end..], last_end == 0, ids);
+            rest_of(&run.part(last_end..text.len()), last_end == 0, ids);
         }
     }
 
@@ -413,7 +415,7 @@ impl Tokenizer {
             Pipeline::ByteFallbackReplace { unk_token_id, .. } => {
                 bpe::bpe_encode_chars(piece, &self.bpe, false, true, *unk_token_id, ids)
             }
-            Pipeline::Unigram { scores, .. } => scores.encode(piece, ids),
+            Pipeline::Unigram { scores, .. } => scores.encode(piece, &[], ids),
             Pipeline::WordPiece {
                 prefix,
                 unk_id,
@@ -431,7 +433,8 @@ impl Tokenizer {
         }
     }
 
-    fn encode_text(&self, text: &str, starts_input: bool, ids: &mut Vec<u32>) {
+    fn encode_text(&self, run: &Marked<'_>, starts_input: bool, ids: &mut Vec<u32>) {
+        let text = &*run.text;
         match &self.pipeline {
             Pipeline::ByteLevelRegex {
                 nfc,
@@ -491,11 +494,8 @@ impl Tokenizer {
                 dummy_prefix,
                 ..
             } => {
-                let text = if text.contains(normalizer_from.as_str()) {
-                    Cow::Owned(text.replace(normalizer_from.as_str(), normalizer_to.as_str()))
-                } else {
-                    Cow::Borrowed(text)
-                };
+                let run = run.replace(normalizer_from, normalizer_to);
+                let text = &*run.text;
                 let prepend = match dummy_prefix {
                     DummyPrefix::None => false,
                     DummyPrefix::EverySegment => true,
@@ -506,24 +506,28 @@ impl Tokenizer {
                 if prepend {
                     let mut prefixed = String::with_capacity(normalizer_to.len() + text.len());
                     prefixed.push_str(normalizer_to);
-                    prefixed.push_str(&text);
+                    prefixed.push_str(text);
                     self.encode_piece(&prefixed, ids);
                 } else {
                     self.encode_around(
                         self.normalized_token_matcher.as_ref(),
-                        &text,
+                        &run,
                         ids,
-                        |segment, _, ids| self.encode_piece(segment, ids),
+                        |segment, _, ids| self.encode_piece(&segment.text, ids),
                     );
                 }
             }
             Pipeline::Unigram {
+                scores,
                 replacement,
                 prepend_always,
                 normalizers,
                 split,
                 ..
             } => {
+                // The markers are pieces of the vocabulary too.
+                let barred: &[u32] = if run.has_data() { &self.markers } else { &[] };
+                let encode = |piece: &str, ids: &mut Vec<u32>| scores.encode(piece, barred, ids);
                 let normalized = normalize::normalize(normalizers, text);
                 let prefixed = |piece: &str| {
                     let mut out = piece.replace(' ', replacement);
@@ -535,7 +539,7 @@ impl Tokenizer {
                 match split {
                     UnigramSplit::Whitespace => {
                         for word in normalized.split_whitespace() {
-                            self.encode_piece(&prefixed(word), ids);
+                            encode(&prefixed(word), ids);
                         }
                     }
                     UnigramSplit::Words => {
@@ -544,12 +548,12 @@ impl Tokenizer {
                             fancy_regex::Regex::new(r"\w+|[^\w\s]+").expect("a fixed regex")
                         });
                         for word in words.find_iter(&normalized).flatten() {
-                            self.encode_piece(&prefixed(word.as_str()), ids);
+                            encode(&prefixed(word.as_str()), ids);
                         }
                     }
                     UnigramSplit::Whole => {
                         if !normalized.is_empty() {
-                            self.encode_piece(&prefixed(&normalized), ids);
+                            encode(&prefixed(&normalized), ids);
                         }
                     }
                     UnigramSplit::Metaspace => {
@@ -561,11 +565,11 @@ impl Tokenizer {
                         let mut start = 0;
                         for (at, _) in spaced.match_indices(replacement.as_str()) {
                             if at > start {
-                                self.encode_piece(&spaced[start..at], ids);
+                                encode(&spaced[start..at], ids);
                                 start = at;
                             }
                         }
-                        self.encode_piece(&spaced[start..], ids);
+                        encode(&spaced[start..], ids);
                     }
                 }
             }
