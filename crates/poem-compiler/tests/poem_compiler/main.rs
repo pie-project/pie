@@ -88,6 +88,7 @@ mod the_qwen_3_gguf_reads_gdn_heads_in_block_order;
 mod the_second_row_axis_costs_the_first_nothing;
 mod the_smolvla_family_serves_every_older_deployment;
 mod the_third_row_axis_carves_its_own_arena;
+mod the_unlimited_ocr_family_serves_every_older_deployment;
 mod the_wan_2_import_reads_the_ti2v_snapshot;
 mod the_wan_2_rows_bake;
 mod the_z_image_import_reads_the_diffusers_pipeline;

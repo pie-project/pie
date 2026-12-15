@@ -1,0 +1,628 @@
+# TRANSITION ONLY: the DeepEncoder family (Unlimited-OCR, Unlimited-SVG) sits under `lib/` (the shared helpers' place) while `../unlimited_ocr.poem` and `../unlimited_svg.poem` still serve their specs; once the serving switch lands, those files go and this one becomes `models/unlimited_ocr.poem`.
+#
+# Baidu's DeepSeek-V2 MHA MoE VLMs over the DeepSeek-OCR DeepEncoder as a
+# program: `unlimited_ocr(c)` is the model a size's entry binds, `c` its
+# dimensions, `c.tokenizer` its release's tokenizer. 12 layers (layer 0
+# dense SwiGLU, the rest a 64-expert top-6 greedy SwiGLU MoE beside 2 shared
+# experts), 10-head MHA; the DeepEncoder (SAM-ViT-B over 16x16 patches, its
+# conv neck and two stride-2 convs, then CLIP-L-14 over the SAM features)
+# and a linear 2048->1280 projector, the part `vision`.
+#
+# A still is its 1024 x 1024 base view: 16 x 16 tokens, one per 4 x 4 block
+# of patches, each row of them closed by `image_newline` and the still by
+# `view_seperator` (16 x (16 + 1) + 1 = 273 rows, as the reference lays it
+# out); the tower's rows land at the blocks, and those 17 at the rows
+# `inputs.image_marks()` marks.
+#
+# A single-request LoRA adapts each layer where `c.adapter` says: over the
+# residual stream (`"residual"`, as Unlimited-OCR's package serves it) or on
+# the attention's output projection (`"o_proj"`, as Unlimited-SVG's does).
+#
+# Its weights state no dtype: the deployment's precisions hold them;
+# imported to a target, the attention and dense projections and the routed
+# experts take it, and the table, the head, the router, the shared experts
+# and the tower stay at the compute dtype.
+
+load("./attn.poem", "attend")
+load("./checkpoints.poem", "read_expr", "read_tensor", "read_weight")
+load("./elemwise.poem", "residual_add")
+load("./nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
+load("./peft.poem", "lora", "residual_lora")
+load("./reads.poem", "flattened")
+
+# Unlimited-OCR's and Unlimited-SVG's tokenizer: DeepSeek-V3's byte-level
+# BPE (its split left unchecked), its ends and image placeholder pinned
+# where both releases spell them. Unlimited-SVG adds its own tokens past
+# these; both files hold 128,827 ids.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 128827,
+    specials = {
+        "<｜begin▁of▁sentence｜>": 0,
+        "<｜end▁of▁sentence｜>": 1,
+        "<｜▁pad▁｜>": 2,
+        "<image>": 128815,
+        "<|User|>": 128825,
+        "<|Assistant|>": 128826,
+    },
+)
+
+def image(v):
+    """How a still is read: stretched to the base view, cut into
+    `v.patch`-pixel patches, `v.block`² of them a token, each row of tokens
+    closed by a newline row and the still by a separator row."""
+    side = v.grid * v.patch
+    return media.image(
+        patch = v.patch,
+        block = v.block,
+        mrope = False,
+        resize = resize.fixed(height = side, width = side),
+        mean = [0.5, 0.5, 0.5],
+        std = [0.5, 0.5, 0.5],
+        row_end = 1,
+        end = 1,
+    )
+
+def _heads(like, heads, width):
+    """Each column of a `heads * width` row as `(head, column within it)`."""
+    c = iota_like(like, heads * width)
+    h = (c / float(width)).floor()
+    return h, c - h * float(width)
+
+def _pick(d, cuts, values):
+    """`values[i]` for the first `cuts[i]` that `d` lies below, else the last."""
+    out = values[-1]
+    for i in range(len(cuts) - 1, -1, -1):
+        out = d.lt(float(cuts[i])).select(values[i], out)
+    return out
+
+def _onehot(like, width, at):
+    return iota_like(like, width).eq(at)
+
+def attn_geometry(ph, pw, v, window):
+    """How a SAM attention reads its rows: windowed or global, with the
+    reference's decomposed relative bias.
+
+    Each head's query is `[q / sqrt(hd) | rel_h | rel_w]` and its key
+    `[k | onehot(kh) | onehot(kw)]`, `rel_h[j] = q . rel_pos_h[qh - j + n - 1]`
+    (gathered from `q @ rel_pos_h^T` at the row's own `qh`), so the product is
+    the scaled `q . k` plus `rel_h[kh] + rel_w[kw]`, the bias the reference adds.
+    A windowed head reads positions within its 14x14 window (`qh`, `kh` the
+    window-local ones) and adds `-L (wq - wk)^2` per axis, so a key of another
+    window weighs nothing: `[2 L wq, -L] . [wk, wk^2]` is that, less a constant
+    of the query's.
+    """
+    dim, heads = v.sam_hidden, v.sam_heads
+    hd = dim // heads
+    n = v.sam_window if window else v.grid
+    rel = 2 * n - 1
+    if window:
+        windows = (v.grid + n - 1) // n
+        mid = float((windows - 1) // 2)
+        bh, bw = (ph / float(n)).floor(), (pw / float(n)).floor()
+        lh, lw = ph - bh * float(n), pw - bw * float(n)
+        ch, cw = bh - mid, bw - mid
+        big = 64.0
+        q_extra = ops.gather.concat_cols([ch * (2.0 * big), fill_like(ph, -big), cw * (2.0 * big), fill_like(ph, -big)]).cast(dtype.bf16)
+        k_extra = ops.gather.concat_cols([_onehot(ph, n, lh), ch, ch * ch, _onehot(ph, n, lw), cw, cw * cw]).cast(dtype.bf16)
+        width = hd + 2 * (n + 2)
+        extra = dim + 2 * heads * rel
+        h, d = _heads(ph, heads, width)
+        q_at = _pick(d, [hd, hd + n, hd + n + 2, hd + 2 * n + 2], [
+            h * float(hd) + d,
+            h * float(rel) + lh - d + float(dim + hd + n - 1),
+            d + float(extra - hd - n),
+            h * float(rel) + lw - d + float(dim + heads * rel + hd + 2 * n + 1),
+            d + float(extra + 2 - hd - 2 * n - 2),
+        ])
+    else:
+        lh, lw = ph, pw
+        q_extra = None
+        k_extra = ops.gather.concat_cols([_onehot(ph, n, lh), _onehot(ph, n, lw)]).cast(dtype.bf16)
+        width = hd + 2 * n
+        h, d = _heads(ph, heads, width)
+        q_at = _pick(d, [hd, hd + n], [
+            h * float(hd) + d,
+            h * float(rel) + lh - d + float(dim + hd + n - 1),
+            h * float(rel) + lw - d + float(dim + heads * rel + hd + 2 * n - 1),
+        ])
+    kv_at = d.lt(float(hd)).select(h * float(hd) + d, d + float(dim - hd))
+    oh, od = _heads(ph, heads, hd)
+    v_pad = ops.elemwise.fill_width(ph, width - hd, 0.0)
+    pad = None
+    if window:
+        # The reference pads the grid to whole windows with zero rows after
+        # norm1: keys `b_k`, values `b_v`. A query's pad keys weigh
+        # `Z = exp(q . b_k) S`, `S` the sum of `exp(rel_h[a] + rel_w[b])` over
+        # its window's pad cells, and turn the output into
+        # `b_v + (o - b_v) R / (R + Z)`, `R` the real keys' weight, which the
+        # weight `o_a` the window's first row takes (a value column of its
+        # own) gives: `R = exp(s_a) / o_a`.
+        v_pad = ops.gather.concat_cols([lh.eq(0.0) * lw.eq(0.0), ops.elemwise.fill_width(ph, width - hd - 1, 0.0)])
+        hn, jn = _heads(ph, heads, n)
+        th, tw = bh * float(n), bw * float(n)
+        pad = struct(
+            n = n,
+            heads = heads,
+            anchor = _gather_geometry(ph, pw, th, tw, heads),
+            a_at = iota_like(ph, heads) * float(width) + float(hd),
+            ah_at = hn * float(width) + jn + float(hd),
+            aw_at = hn * float(width) + jn + float(hd + n + 2),
+            pad_h = iota_like(ph, n).ge((th * -1.0 + float(v.grid)).min(float(n))).gather_cols(jn),
+            pad_w = iota_like(ph, n).ge((tw * -1.0 + float(v.grid)).min(float(n))).gather_cols(jn),
+        )
+    return struct(
+        width = width,
+        q_at = q_at,
+        q_extra = q_extra,
+        k_extra = k_extra,
+        v_pad = v_pad.cast(dtype.bf16),
+        kv_at = kv_at,
+        o_at = oh * float(width) + od,
+        pad = pad,
+    )
+
+def _gather_geometry(ph, pw, th, tw, heads):
+    """Queries and keys of an attention whose `heads` heads of 64 each read
+    the row at `(th, tw)`: a position is four base-8 digits, and
+    `[2 L t, -L] . [x, x^2]` over them is `-L |x - t|^2` up to the query's
+    constant, so only the target weighs."""
+    base, big = 8.0, 32.0
+    ta, tc = (th / base).floor(), (tw / base).floor()
+    tb, td = th - ta * base, tw - tc * base
+    neg = fill_like(ph, -big)
+    q_src = ops.gather.concat_cols([ta * (2.0 * big), neg, tb * (2.0 * big), neg, tc * (2.0 * big), neg, td * (2.0 * big), neg, fill_like(ph, 0.0)]).cast(dtype.bf16)
+    ka, kc = (ph / base).floor(), (pw / base).floor()
+    kb, kd = ph - ka * base, pw - kc * base
+    k_src = ops.gather.concat_cols([ka, ka * ka, kb, kb * kb, kc, kc * kc, kd, kd * kd, fill_like(ph, 0.0)]).cast(dtype.bf16)
+    _, d = _heads(ph, heads, 64)
+    at = d.lt(8.0).select(d, fill_like(ph, 8.0))
+    return struct(q = q_src.gather_cols(at), k = k_src.gather_cols(at))
+
+def conv_geometry(ph, pw, v, stride, channels):
+    """A 3x3 conv's nine taps over `channels`-wide rows, each a gather by
+    attention: tap `t` of the row at `(h, w)` reads the row at
+    `(h + stride (kh - 1), w + stride (kw - 1))`. A position is four base-8
+    digits, and `[2 L t, -L] . [x, x^2]` over them is `-L |x - t|^2` up to the
+    query's constant, so only the target weighs; a tap past the grid's edge
+    reads zero, as the reference pads.
+    """
+    hd = 64
+    groups = channels // hd
+    base, big = 8.0, 32.0
+    t = iota_like(ph, 9)
+    kh = (t / 3.0).floor()
+    kw = t - kh * 3.0
+    th = ph + (kh - 1.0) * float(stride)
+    tw = pw + (kw - 1.0) * float(stride)
+    last = float(v.grid - 1)
+    valid = th.ge(0.0) * th.le(last) * tw.ge(0.0) * tw.le(last)
+    th, tw = th.max(0.0).min(last), tw.max(0.0).min(last)
+    ta, tc = (th / base).floor(), (tw / base).floor()
+    tb, td = th - ta * base, tw - tc * base
+    q_src = ops.gather.concat_cols([ta * (2.0 * big), tb * (2.0 * big), tc * (2.0 * big), td * (2.0 * big), fill_like(ph, -big), fill_like(ph, 0.0)]).cast(dtype.bf16)
+    ka, kc = (ph / base).floor(), (pw / base).floor()
+    kb, kd = ph - ka * base, pw - kc * base
+    k_src = ops.gather.concat_cols([ka, ka * ka, kb, kb * kb, kc, kc * kc, kd, kd * kd, fill_like(ph, 0.0)]).cast(dtype.bf16)
+
+    # Query head `g * 9 + t` reads kv head `g`: columns 2i, 2i + 1 of its
+    # first eight are digit i of tap t's target and -L.
+    qh, qd = _heads(ph, 9 * groups, hd)
+    tap = qh - (qh / 9.0).floor() * 9.0
+    pair = (qd / 2.0).floor()
+    q_at = qd.lt(8.0).select((qd - pair * 2.0).eq(1.0).select(fill_like(ph, 36.0), pair * 9.0 + tap), fill_like(ph, 37.0))
+    _, kd_at = _heads(ph, groups, hd)
+    k_at = kd_at.lt(8.0).select(kd_at, fill_like(ph, 8.0))
+    m = iota_like(ph, 9 * groups)
+    mask = valid.gather_cols(m - (m / 9.0).floor() * 9.0)
+
+    # The gathered `[g][t][d]` columns as the flattened conv weight reads
+    # them, `[g][d][t]` (input channel `g * 64 + d` major, tap minor).
+    oc = iota_like(ph, 9 * channels)
+    g = (oc / float(9 * hd)).floor()
+    rest = oc - g * float(9 * hd)
+    ch = (rest / 9.0).floor()
+    perm = g * float(9 * hd) + (rest - ch * 9.0) * float(hd) + ch
+    return struct(
+        q = q_src.gather_cols(q_at),
+        k = k_src.gather_cols(k_at),
+        mask = mask,
+        perm = perm,
+    )
+
+def conv_taps(x, g, segments):
+    """Each row's nine taps of `x`, `[rows, 9 * channels]` as a flattened
+    `[out, in, 3, 3]` conv weight reads them."""
+    o = ops.attn.dense(g.q, g.k, x, segments, 64, 1.0)
+    return (o * g.mask).cast(x.dtype).gather_cols(g.perm)
+
+def sam_block(v, window):
+    dim, heads = v.sam_hidden, v.sam_heads
+    hd = dim // heads
+    rel = 2 * (v.sam_window if window else v.grid) - 1
+    s = struct(
+        norm1 = layernorm(dim, eps = v.sam_eps),
+        qkv = linear(dim, 3 * dim, bias = True, group = "tower"),
+        rel_h = linear(dim, heads * rel, group = "tower"),
+        rel_w = linear(dim, heads * rel, group = "tower"),
+        out = linear(dim, dim, bias = True, group = "tower"),
+        norm2 = layernorm(dim, eps = v.sam_eps),
+        fc1 = linear(dim, v.sam_inter, bias = True, group = "tower"),
+        fc2 = linear(v.sam_inter, dim, bias = True, group = "tower"),
+        k_bias = weight([dim]) if window else None,
+        v_bias = weight([dim]) if window else None,
+    )
+
+    def forward(s, y, g, segments):
+        q, k, val = ops.gather.split_qkv(s.qkv(s.norm1(y)), dim, dim)
+        qs = ops.elemwise.scale(f32(1.0 / f32(sqrt(hd))), q)
+        parts = [qs, s.rel_h(q), s.rel_w(q)]
+        if g.q_extra != None:
+            parts.append(g.q_extra)
+        qx = ops.gather.concat_cols(parts).gather_cols(g.q_at)
+        kx = ops.gather.concat_cols([k, g.k_extra]).gather_cols(g.kv_at)
+        vx = ops.gather.concat_cols([val, g.v_pad]).gather_cols(g.kv_at)
+        full = ops.attn.dense(qx, kx, vx, segments, g.width, 1.0)
+        o = full.gather_cols(g.o_at)
+        if g.pad != None:
+            o = padded(s, g.pad, qs, k, qx, full, o, segments)
+        y = residual_add(s.out(o), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), False)), y)
+
+    return module(s, forward)
+
+def padded(s, p, qs, k, qx, full, o, segments):
+    """A windowed attention's output `o` with its window's pad keys (see
+    `attn_geometry`) counted in."""
+    n, hd = p.n, 64
+    qf = qs.cast(dtype.f32)
+    anchor_k = ops.attn.dense(p.anchor.q, p.anchor.k, k, segments, hd, 1.0)
+    ah, aw = qx.gather_cols(p.ah_at).cast(dtype.f32), qx.gather_cols(p.aw_at).cast(dtype.f32)
+    first = iota_like(qf, p.heads) * float(n)
+    s_a = ops.elemwise.reduce_sum_head(qf * anchor_k.cast(dtype.f32), hd) + ah.gather_cols(first) + aw.gather_cols(first)
+    mh, mw = ops.elemwise.reduce_max_head(ah, n), ops.elemwise.reduce_max_head(aw, n)
+    eh, ew = (ah - mh).exp(), (aw - mw).exp()
+    h_all, h_pad = ops.elemwise.reduce_sum_head(eh, n), ops.elemwise.reduce_sum_head(eh * p.pad_h, n)
+    w_all, w_pad = ops.elemwise.reduce_sum_head(ew, n), ops.elemwise.reduce_sum_head(ew * p.pad_w, n)
+    cells = h_pad * w_all + (h_all - h_pad) * w_pad
+    log_z = ops.elemwise.reduce_sum_head(qf * s.k_bias, hd) + mh + mw + cells.log()
+    log_r = s_a - full.gather_cols(p.a_at).cast(dtype.f32).log()
+    keep = (log_r - log_z).sigmoid()
+    return ((o.cast(dtype.f32) - s.v_bias) * keep + s.v_bias).cast(o.dtype)
+
+def quick_gelu(x):
+    """CLIP QuickGELU `x * sigmoid(1.702 x)` in F32."""
+    xf = x.cast(dtype.f32)
+    return (xf * (xf * 1.702).sigmoid()).cast(x.dtype)
+
+def clip_block(v):
+    dim, heads = v.clip_hidden, v.clip_heads
+    hd = dim // heads
+    s = struct(
+        norm1 = layernorm(dim, eps = v.clip_eps),
+        qkv = linear(dim, 3 * dim, bias = True, group = "tower"),
+        out = linear(dim, dim, bias = True, group = "tower"),
+        norm2 = layernorm(dim, eps = v.clip_eps),
+        fc1 = linear(dim, v.clip_inter, bias = True, group = "tower"),
+        fc2 = linear(v.clip_inter, dim, bias = True, group = "tower"),
+    )
+
+    def forward(s, y, g, segments):
+        q, k, val = ops.gather.split_qkv(s.qkv(s.norm1(y)), dim, dim)
+        qx = ops.gather.concat_cols([q, g.one, g.zero]).gather_cols(g.at)
+        kx = ops.gather.concat_cols([k, g.keep, g.zero]).gather_cols(g.at)
+        vx = ops.gather.concat_cols([val, g.zero, g.zero]).gather_cols(g.at)
+        o = ops.attn.dense(qx, kx, vx, segments, hd + 2, f32(1.0 / f32(sqrt(hd)))).gather_cols(g.o_at)
+        y = residual_add(s.out(o), y)
+        return residual_add(s.fc2(quick_gelu(s.fc1(s.norm2(y)))), y)
+
+    return module(s, forward)
+
+def vision_tower(v, out_dim):
+    dim, neck = v.sam_hidden, v.sam_neck
+    width = v.clip_hidden
+    patch_w = 3 * v.patch * v.patch
+    cells = v.grid * v.grid
+    s = struct(
+        patch_embed = linear(patch_w, dim, bias = True, group = "tower"),
+        sam_pos = weight([cells, dim]),
+        sam_blocks = [sam_block(v, i not in v.sam_global) for i in range(v.sam_depth)],
+        neck0 = linear(dim, neck, group = "tower"),
+        neck1 = layernorm(neck, eps = v.sam_eps),
+        neck2 = linear(9 * neck, neck, group = "tower"),
+        neck3 = layernorm(neck, eps = v.sam_eps),
+        net2 = linear(9 * neck, v.sam_down[0], group = "tower"),
+        net3 = linear(9 * v.sam_down[0], v.sam_down[1], group = "tower"),
+        cls = weight([width]),
+        clip_pos = weight([cells, width]),
+        pre_norm = layernorm(width, eps = v.clip_eps),
+        clip_blocks = [clip_block(v) for _ in range(v.clip_depth)],
+        projector = linear(v.sam_down[1] + width, out_dim, bias = True, group = "tower"),
+        # The rows the tower reads no patch for: the one closing each row of
+        # blocks, the one closing the still.
+        newline = weight([out_dim]),
+        separator = weight([out_dim]),
+    )
+
+    def forward(s, inputs):
+        dt = s.projector.bias.dtype
+        segments = inputs.patch_segments()
+        pos = inputs.patch_positions()
+        x = ops.gather.pixels(inputs.pixels(patch_w), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", 1)
+        ids, weights = ops.gather.grid_taps(pos, inputs.image_grids(), segments, "bilinear", v.grid)
+        y = residual_add(ops.gather.embed_weighted(ids, weights, s.sam_pos, cells), s.patch_embed(x))
+        _, ph, pw = ops.gather.split_cols(pos.cast(dtype.f32), [1, 1, 1])
+
+        # SAM-ViT-B: windowed blocks and the global ones.
+        local, globe = attn_geometry(ph, pw, v, True), attn_geometry(ph, pw, v, False)
+        for i, b in enumerate(s.sam_blocks):
+            y = b(y, globe if i in v.sam_global else local, segments)
+
+        # The neck (1x1 conv, LayerNorm2d, 3x3 conv, LayerNorm2d), then the
+        # two 3x3 stride-2 convs: each output at the row of its first input
+        # (a stride-2 conv's at every second row, its taps two rows apart).
+        near = conv_geometry(ph, pw, v, 1, neck)
+        y = s.neck1(s.neck0(y))
+        y = s.neck3(s.neck2(conv_taps(y, near, segments)))
+        y = s.net2(conv_taps(y, near, segments))
+        sam = s.net3(conv_taps(y, conv_geometry(ph, pw, v, 2, v.sam_down[0]), segments))
+
+        # CLIP-L over the SAM features, its class row the one at (0, 1);
+        # a row whose position is no multiple of 4 is no key.
+        block = float(v.block)
+        real = (ph - (ph / block).floor() * block).eq(0.0) * (pw - (pw / block).floor() * block).eq(0.0)
+        is_cls = ph.eq(0.0) * pw.eq(1.0)
+        y = (sam.cast(dtype.f32) * (fill_like(ph, 1.0) - is_cls) + is_cls * s.cls).cast(dt)
+        y = s.pre_norm(residual_add(ops.gather.embed_weighted(ids, weights, s.clip_pos, cells), y))
+        heads = v.clip_heads
+        hd = width // heads
+        h, d = _heads(ph, heads, hd + 2)
+        oh, od = _heads(ph, heads, hd)
+        g = struct(
+            one = fill_like(ph, 1.0).cast(dtype.bf16),
+            zero = fill_like(ph, 0.0).cast(dtype.bf16),
+            keep = ((real + is_cls - 1.0) * 512.0).cast(dtype.bf16),
+            at = d.lt(float(hd)).select(h * float(hd) + d, d + float(width - hd)),
+            o_at = oh * float(hd + 2) + od,
+        )
+        for b in s.clip_blocks:
+            y = b(y, g, segments)
+
+        # Each block's first row, landed at the block's token.
+        out = real.select(s.projector(ops.gather.concat_cols([y, sam])), fill_like(ph, 0.0)).cast(dt)
+        return ops.elemwise.scale(block * block, ops.gather.pool_rows(out, v.block))
+
+    return module(s, forward)
+
+def attention(c):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    o_proj = linear(c.q_heads * hd, c.hidden)
+    s = struct(
+        q_proj = linear(c.hidden, c.q_heads * hd),
+        k_proj = linear(c.hidden, c.kv_heads * hd),
+        v_proj = linear(c.hidden, c.kv_heads * hd),
+        o_proj = lora(o_proj) if c.adapter == "o_proj" else o_proj,
+        kv = state([tokens, 2, c.kv_heads, hd]),
+    )
+
+    def forward(s, x, inputs, positions):
+        pages = inputs.kv(s.kv)
+        q, k = ops.elemwise.rope(s.q_proj(x), positions, hd, c.theta, rotary.full(), k = s.k_proj(x))
+        ops.attn.kv_append(k, s.v_proj(x), pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        return s.o_proj(o)
+
+    return module(s, forward)
+
+def decoder_layer(l, c, n_experts, top_k):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = attention(c),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = (
+            swiglu(c.hidden, c.dense_inter)
+            if l < c.dense_layers
+            else moe(
+                c.hidden,
+                c.moe_inter,
+                n_experts,
+                top_k,
+                None,
+                group = "experts",
+                router_group = "router",
+                shared = swiglu(c.hidden, c.shared_inter, group = "shared"),
+            )
+        ),
+        lora = residual_lora(c.hidden) if c.adapter == "residual" else None,
+    )
+
+    def forward(s, y, inputs, positions):
+        x = s.attn_norm(y)
+        o = s.attn(x, inputs, positions)
+        if s.lora != None:
+            o = s.lora(x, o)
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def pick(m, f):
+    return getattr(m, f) if m != None else None
+
+def per_head(name, heads):
+    """A relative-position table `[rel, hd]` as the block-diagonal
+    `[heads * rel, heads * hd]` that scores each head's query against it."""
+    rel, hd = shape(name)
+    enc = stored(name)
+    rows = []
+    for h in range(heads):
+        parts = [src(name)]
+        if h > 0:
+            parts = [fill(0.0, [rel, h * hd], enc)] + parts
+        if h < heads - 1:
+            parts = parts + [fill(0.0, [rel, (heads - 1 - h) * hd], enc)]
+        rows.append(concat(1, parts))
+    return concat(0, rows)
+
+def on_grid(name, grid, block):
+    """CLIP's `[1 + n * n, width]` position table as a `grid * grid` one
+    each patch row reads at its own position: a block's first row the entry
+    of its block, every other row the class entry."""
+    side = grid // block
+    at = []
+    for h in range(grid):
+        for w in range(grid):
+            first = h % block == 0 and w % block == 0
+            at.append(1 + (h // block) * side + w // block if first else 0)
+    return src(name).gather(0, at)
+
+def read_tower(b, t, v):
+    """The tower `t` (None where the part is cut): SAM under
+    `model.sam_model.`, CLIP under `model.vision_model.`, the projector and
+    the newline and separator rows beside."""
+    tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
+    weight = lambda w, name: read_weight(b, w, name, part = "vision")
+    expr = lambda w, name, e: read_expr(b, w, name, e, part = "vision")
+    sam = lambda leaf: "model.sam_model." + leaf
+    clip = lambda leaf: "model.vision_model." + leaf
+
+    def ln(m, stem):
+        tensor(pick(m, "w"), stem + ".weight")
+        tensor(pick(m, "bias"), stem + ".bias")
+
+    def biased(m, stem):
+        weight(pick(m, "w"), stem + ".weight")
+        tensor(pick(m, "bias"), stem + ".bias")
+
+    def flat(w, name):
+        expr(w, name, lambda: flattened(name, w.shape))
+
+    flat(pick(pick(t, "patch_embed"), "w"), sam("patch_embed.proj.weight"))
+    tensor(pick(pick(t, "patch_embed"), "bias"), sam("patch_embed.proj.bias"))
+    flat(pick(t, "sam_pos"), sam("pos_embed"))
+    blocks = t.sam_blocks if t != None else []
+    for i, blk in enumerate(blocks):
+        bn = lambda leaf: sam("blocks.{}.{}".format(i, leaf))
+        ln(blk.norm1, bn("norm1"))
+        biased(blk.qkv, bn("attn.qkv"))
+        if blk.k_bias != None:
+            qkv_bias = bn("attn.qkv.bias")
+            expr(blk.k_bias, qkv_bias, lambda: src(qkv_bias).slice(0, v.sam_hidden, v.sam_hidden))
+            expr(blk.v_bias, qkv_bias, lambda: src(qkv_bias).slice(0, 2 * v.sam_hidden, v.sam_hidden))
+        rel_h, rel_w = bn("attn.rel_pos_h"), bn("attn.rel_pos_w")
+        expr(blk.rel_h, rel_h, lambda: per_head(rel_h, v.sam_heads))
+        expr(blk.rel_w, rel_w, lambda: per_head(rel_w, v.sam_heads))
+        biased(blk.out, bn("attn.proj"))
+        ln(blk.norm2, bn("norm2"))
+        biased(blk.fc1, bn("mlp.lin1"))
+        biased(blk.fc2, bn("mlp.lin2"))
+    flat(pick(t, "neck0"), sam("neck.0.weight"))
+    ln(pick(t, "neck1"), sam("neck.1"))
+    flat(pick(t, "neck2"), sam("neck.2.weight"))
+    ln(pick(t, "neck3"), sam("neck.3"))
+    flat(pick(t, "net2"), sam("net_2.weight"))
+    flat(pick(t, "net3"), sam("net_3.weight"))
+    tensor(pick(t, "cls"), clip("embeddings.class_embedding"))
+    pos = clip("embeddings.position_embedding.weight")
+    expr(pick(t, "clip_pos"), pos, lambda: on_grid(pos, v.grid, v.block))
+    ln(pick(t, "pre_norm"), clip("pre_layrnorm"))
+    for i, blk in enumerate(t.clip_blocks if t != None else []):
+        bn = lambda leaf: clip("transformer.layers.{}.{}".format(i, leaf))
+        ln(blk.norm1, bn("layer_norm1"))
+        biased(blk.qkv, bn("self_attn.qkv_proj"))
+        biased(blk.out, bn("self_attn.out_proj"))
+        ln(blk.norm2, bn("layer_norm2"))
+        biased(blk.fc1, bn("mlp.fc1"))
+        biased(blk.fc2, bn("mlp.fc2"))
+    biased(pick(t, "projector"), "model.projector.layers")
+    tensor(pick(t, "newline"), "model.image_newline")
+    tensor(pick(t, "separator"), "model.view_seperator")
+
+def read_hf(b, s, c):
+    read_weight(b, s.embed, "model.embed_tokens.weight")
+    b.read(s.final_norm.w, "model.norm.weight")
+    read_weight(b, s.head, "lm_head.weight")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
+        b.read(w.attn_norm.w, n("input_layernorm.weight"))
+        b.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+        read_weight(b, w.attn.q_proj, n("self_attn.q_proj.weight"))
+        read_weight(b, w.attn.k_proj, n("self_attn.k_proj.weight"))
+        read_weight(b, w.attn.v_proj, n("self_attn.v_proj.weight"))
+        read_weight(b, w.attn.o_proj, n("self_attn.o_proj.weight"))
+        f = w.mlp
+        if not hasattr(f, "router"):
+            read_weight(b, f.gate, n("mlp.gate_proj.weight"))
+            read_weight(b, f.up, n("mlp.up_proj.weight"))
+            read_weight(b, f.down, n("mlp.down_proj.weight"))
+        else:
+            read_weight(b, f.router, n("mlp.gate.weight"))
+            experts = f.gate.shape[0]
+            for bank, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
+                # Each expert's leg joined on the rows, read at the stored
+                # encoding and laid as the bank: as the older package reads it.
+                names = [n("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(experts)]
+                read_expr(b, bank, names, lambda: concat(0, [src(k) for k in names]).transmute(list(bank.shape), stored(names[0])))
+            read_weight(b, f.shared.gate, n("mlp.shared_experts.gate_proj.weight"))
+            read_weight(b, f.shared.up, n("mlp.shared_experts.up_proj.weight"))
+            read_weight(b, f.shared.down, n("mlp.shared_experts.down_proj.weight"))
+    read_tower(b, s.tower, c.vision)
+
+def checkpoints(b, s, c):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.sam_model.neck.0.weight"),
+            extra = lambda b, s: read_hf(b, s, c),
+        ),
+    ]
+
+def unlimited_ocr(c, layers = None, experts = None):
+    """The model of dimensions `c`, `layers` deep (`c.layers` if none), each
+    MoE layer of `experts` experts (`c.experts` if none), its DeepEncoder the
+    part `vision`."""
+    n_experts = experts or c.experts
+    top_k = min(c.top_k, n_experts)
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(l, c, n_experts, top_k) for l in range(layers or c.layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        tower = vision_tower(c.vision, c.hidden),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        towered = s.tower(inputs) if s.tower != None else None
+        y = s.embed(inputs.tokens())
+        if towered != None:
+            imaged = y.on(fact.media)
+            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+            # The rows no block lands at: each row of blocks' newline, the
+            # still's separator.
+            marks = inputs.image_marks().cast(dtype.f32)
+            y = marks.eq(1.0).select(s.tower.newline, y)
+            y = marks.eq(2.0).select(s.tower.separator, y)
+        positions = inputs.positions()
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    # Imported to `target`, as the older package lays the family out: the
+    # attention and dense projections and the routed experts at the target;
+    # the table, the head, the router, the shared experts and the tower at
+    # the compute dtype.
+    def precisions(target):
+        dense = compute(target)
+        return {"table": dense, "head": dense, "router": dense, "shared": dense, "tower": dense}
+
+    return model(
+        s,
+        forward,
+        checkpoints = lambda b, s: checkpoints(b, s, c),
+        parts = {"vision": "tower"},
+        media = {"vision": image(c.vision)},
+        precisions = precisions,
+    )
