@@ -1,0 +1,39 @@
+# MiniMax H3 Image: the audio-disabled six-step image DiT with its Qwen3-VL text encoder.
+
+load("./lib/minimax_h3.poem", "minimax_h3")
+
+SIZE = struct(
+    dim = 5376,
+    heads = 56,
+    head_dim = 128,
+    inter = 14336,
+    blocks = 50,
+    refiners = 2,
+    text_dim = 5120,
+    t_freq = 256,
+    t_hidden = 5376,
+    t_dim = 2688,
+    rope_freqs = 16,
+    eps = 1e-5,
+    rope_theta = 10000.0,
+    latent_channels = 24,
+    patch = [1, 2, 2],
+    spatial_compression = 16,
+    temporal_compression = 1,
+    video_shift = 12.0,
+    train_steps = 1,
+    pinned_sigmas = [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132],
+    has_audio = False,
+    has_te = True,
+    te_hidden = 5120,
+    te_vocab = 151936,
+    te_q_heads = 64,
+    te_kv_heads = 8,
+    te_head_dim = 128,
+    te_inter = 25600,
+    te_theta = 5000000.0,
+    te_eps = 1e-6,
+    te_layers = 50,
+)
+
+MODEL = minimax_h3(SIZE)
