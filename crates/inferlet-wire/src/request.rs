@@ -33,6 +33,9 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     /// For a [`Role::Tool`] message: the name of the tool that answered.
     pub tool_name: Option<String>,
+    /// For a [`Role::Tool`] message: the id of the call it answers, as the
+    /// client sent it. None where it sent none, or the API has none (Gemini).
+    pub tool_call_id: Option<String>,
 }
 
 impl Message {
@@ -44,6 +47,7 @@ impl Message {
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_name: None,
+            tool_call_id: None,
         }
     }
 }
