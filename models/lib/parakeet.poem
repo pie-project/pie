@@ -19,9 +19,8 @@ load(
     "conformer_encoder",
     "read_biased",
     "read_conformer_layer",
-    "read_conv",
-    "read_conv_mlx",
     "read_zero_bias",
+    "read_subsampler",
     "subsampler",
     "transducer_decoder",
 )
@@ -37,8 +36,7 @@ SPECIALS = {
 
 def read_hf(b, s):
     """NeMo's names as Transformers' `ParakeetForTDT` keeps them."""
-    for f, stem in [("conv0", "layers.0"), ("dw0", "layers.2"), ("pw0", "layers.3"), ("dw1", "layers.5"), ("pw1", "layers.6")]:
-        read_conv(b, getattr(s.conv, f), "encoder.subsampling." + stem)
+    read_subsampler(b, s.conv, ["encoder.subsampling.layers.{}".format(i) for i in [0, 2, 3, 5, 6]])
     read_biased(b, s.conv.out, "encoder.subsampling.linear")
     for l, layer in enumerate(s.encoder.layers):
         p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
@@ -53,18 +51,10 @@ def read_hf(b, s):
     read_biased(b, s.decoder.dec_proj, "decoder.decoder_projector")
     read_biased(b, s.decoder.joint_head, "joint.head")
 
-def read_mlx(b, s, c):
+def read_mlx(b, s):
     """NeMo's own names as mlx-community's repack stores them, each
     convolution channels last; its LSTMs hold one bias, the second zero."""
-    ch = c.conv_ch
-    for f, at, ohwi in [
-        ("conv0", 0, [ch, 3, 3, 1]),
-        ("dw0", 2, [ch, 3, 3, 1]),
-        ("pw0", 3, [ch, 1, 1, ch]),
-        ("dw1", 5, [ch, 3, 3, 1]),
-        ("pw1", 6, [ch, 1, 1, ch]),
-    ]:
-        read_conv_mlx(b, getattr(s.conv, f), "encoder.pre_encode.conv.{}".format(at), ohwi)
+    read_subsampler(b, s.conv, ["encoder.pre_encode.conv.{}".format(i) for i in [0, 2, 3, 5, 6]], channels_last = True)
     read_biased(b, s.conv.out, "encoder.pre_encode.out")
     for l, layer in enumerate(s.encoder.layers):
         p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
@@ -110,7 +100,7 @@ def parakeet(c):
             checkpoint(
                 "mlx",
                 recognizes = lambda ckpt: has("encoder.pre_encode.conv.0.weight") and has("joint.joint_net.2.weight") and has("decoder.prediction.dec_rnn.lstm.0.Wx"),
-                extra = lambda b, s: read_mlx(b, s, c),
+                extra = read_mlx,
             ),
         ]
 

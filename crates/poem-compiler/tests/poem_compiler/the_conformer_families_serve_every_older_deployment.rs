@@ -54,6 +54,7 @@ const NEMOTRON: Conformer = Conformer {
     ..PARAKEET
 };
 const NEMOTRON_MINI: Conformer = Conformer {
+    sub_bands: 17,
     durations: 0,
     prompts: 16,
     prompt_ffn: 128,
@@ -95,19 +96,27 @@ const COHERE_MINI: Conformer = Conformer {
 /// Why no conformer program is its older package's: the package's attention
 /// reads no positions, where each release states a relative-position one
 /// (`bias_u`, `bias_v` and a projection of the sinusoids, read by neither).
-/// What the two differ by is those weights alone: with them zero the rows
-/// are the older deployment's, and with them drawn transformers' (backend-cpu's
-/// `conformer_encoders_answer_transformers`).
+/// With those weights zero the encoder's rows are the older deployment's, and
+/// with them drawn transformers' (backend-cpu's
+/// `conformer_encoders_answer_transformers`). The package also slides the
+/// subsampler's kernels transposed (frames for bands), and Nemotron's pads
+/// its causal convolutions on neither side of a clip's rows and its
+/// subsampler for 16 bands where the release's has 17.
 const POSITIONS: &str = "the older package lacks the release's relative-position attention";
 
 /// Each of `moved`'s older deployments differing from its program by its
 /// attention, the program served alone over its checkpoint; how many.
 fn diverges_by_positions(package: &str, moved: &[(&str, &str, Fixture)]) -> usize {
     let diverging: Vec<Divergence> = (moved.iter())
-        .map(|(model, _, _)| Divergence {
+        .map(|(model, entry, _)| Divergence {
             model,
             why: POSITIONS,
-            shows: "rel_k",
+            // Where the lanes first differ: the Nemotron miniature's
+            // subsampler, 17 bands for the package's 16, comes before.
+            shows: match *entry {
+                "nemotron35_asr_mini.poem" => "conv.out.w",
+                _ => "rel_k",
+            },
         })
         .collect();
     let (weighed, targeted, stored, diverged) = gate_family_diverging(package, moved, &diverging);
@@ -267,5 +276,57 @@ fn a_checkpoint_missing_a_weight_is_refused() {
         )
         .unwrap_err();
         assert!(why.contains(name), "{why}");
+    }
+}
+
+/// A release slides its subsampler's kernels over frames by bands; a clip's
+/// grid is bands by frames, so each 3x3 kernel is read transposed.
+#[test]
+fn the_subsampler_s_kernels_are_read_bands_first() {
+    for (entry, size, layout, leaf) in [
+        (
+            "parakeet_mini.poem",
+            &PARAKEET_MINI,
+            Layout::ParakeetHf,
+            "conv.dw0.w",
+        ),
+        (
+            "parakeet_mini.poem",
+            &PARAKEET_MINI,
+            Layout::ParakeetMlx,
+            "conv.dw0.w",
+        ),
+        (
+            "nemotron35_asr_mini.poem",
+            &NEMOTRON_MINI,
+            Layout::Nemotron,
+            "conv.dw0.w",
+        ),
+        (
+            "cohere_transcribe_mini.poem",
+            &COHERE_MINI,
+            Layout::Cohere,
+            "conv.conv2.w",
+        ),
+    ] {
+        let dir = Scratch::new("conformer-kernels");
+        let src = conformer_checkpoint(dir.path(), size, layout);
+        let contract = poem::star::Program::open(
+            &poem::star::Source::dir(crate::equivalence::models()),
+            entry,
+        )
+        .unwrap()
+        .import(&src, poem::Platform::Cuda, &poem::star::Knobs::default())
+        .unwrap_or_else(|e| panic!("{entry}: {e}"));
+        let read = (contract.tensors.iter())
+            .find(|t| t.name == leaf)
+            .unwrap_or_else(|| panic!("{entry}: no `{leaf}`"));
+        let read = format!("{:?}", read.expr).replace(char::is_whitespace, "");
+        // The first two kernels' taps, frames by bands turned bands by frames.
+        assert!(
+            read.contains("[0,3,6,1,4,7,2,5,8,9,12,15,10,13,16,11,14,17,"),
+            "{entry}: {}",
+            &read[..read.len().min(400)]
+        );
     }
 }

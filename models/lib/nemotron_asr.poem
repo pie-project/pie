@@ -23,7 +23,7 @@ load(
     "conformer_encoder",
     "read_biased",
     "read_conformer_layer",
-    "read_conv",
+    "read_subsampler",
     "subsampler",
     "transducer_decoder",
 )
@@ -70,8 +70,8 @@ def read_prompt(b, p, c):
     read_biased(b, p.linear_2, "prompt_projector.linear_2")
 
 def read_hf(b, s, c):
-    for f, stem in zip(NAMES, ["conv_in", "layers.0.depthwise_conv", "layers.0.pointwise_conv", "layers.1.depthwise_conv", "layers.1.pointwise_conv"]):
-        read_conv(b, getattr(s.conv, f), "encoder.subsampling." + stem)
+    stems = ["conv_in", "layers.0.depthwise_conv", "layers.0.pointwise_conv", "layers.1.depthwise_conv", "layers.1.pointwise_conv"]
+    read_subsampler(b, s.conv, ["encoder.subsampling." + stem for stem in stems], names = NAMES)
     read_biased(b, s.conv.out, "encoder.subsampling.linear")
     for l, layer in enumerate(s.encoder.layers):
         p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
@@ -92,7 +92,7 @@ def nemotron_asr(c):
     `c.tokenizer_vocab` states the release's id count."""
     spelled = getattr(c, "tokenizer_vocab", None)
     s = struct(
-        conv = subsampler(c, names = NAMES),
+        conv = subsampler(c, names = NAMES, causal = True),
         encoder = conformer_encoder(c, c.dec_dim, norm = "layer", causal = True, context = (c.chunk, c.left_chunks), then = ("prompt", prompt_projector(c))),
         decoder = transducer_decoder(c, c.vocab),
         tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS) if spelled != None else None,

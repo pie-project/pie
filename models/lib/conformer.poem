@@ -13,14 +13,21 @@ load("./checkpoints.poem", "read_expr")
 load("./elemwise.poem", "residual_add")
 load("./nn.poem", "conv3d", "layernorm")
 
-def subsampler(c, names = ["conv0", "dw0", "pw0", "dw1", "pw1"]):
+# A subsampler's convolutions, by the field names the older packages gave
+# them: the stem, then each depthwise one and its pointwise.
+CONVS = ["conv0", "dw0", "pw0", "dw1", "pw1"]
+
+def subsampler(c, names = CONVS, causal = False):
     """Three stride-2 3x3 convolutions (the last two depthwise, each followed
     by a pointwise one), ReLUs between, then each time step's channels by
-    band projected to the encoder's width. `names` the fields of the five
-    convolutions, as the older packages name them."""
+    band projected to the encoder's width. A clip's grid is its mel bands
+    by its frames. `names` the fields of the five convolutions; `causal`
+    pads both axes 2 before and 1 after, as NeMo's streaming models do
+    (128 bands make 17), where the others pad 1 and 1 (16)."""
     ch = c.conv_ch
-    s_strided = conv([3, 3], [2, 2], [1, 1])
-    s_dw = conv([3, 3], [2, 2], [1, 1], depthwise = True)
+    pad, back = ([2, 2], [0, 1, 1]) if causal else ([1, 1], None)
+    s_strided = conv([3, 3], [2, 2], pad, pad_back = back)
+    s_dw = conv([3, 3], [2, 2], pad, pad_back = back, depthwise = True)
     s_pw = conv([1, 1], [1, 1], [0, 0])
     first, dw0, pw0, dw1, pw1 = names
     fields = {
@@ -71,7 +78,7 @@ def conformer_conv(dim, kernel, eps, biased, norm, causal):
     with zeros before), a BatchNorm (`norm = "batch"`, its running variance
     read as a reciprocal root) or a LayerNorm, SiLU and a pointwise one."""
     if causal:
-        shape_dw = conv([1, kernel], [1, 1], [0, 0], causal = "zero", depthwise = True)
+        shape_dw = conv([1, kernel], [1, 1], [0, kernel - 1], pad_back = [0, 0, 0], depthwise = True)
     else:
         shape_dw = conv([1, kernel], [1, 1], [0, kernel // 2], depthwise = True)
     fields = dict(
@@ -212,17 +219,27 @@ def read_biased(b, proj, stem):
     b.read(proj.bias, stem + ".bias")
 
 def read_conv(b, cv, stem, biased = True):
-    """A convolution stored `[out, in, kh, kw]`, read flat."""
+    """A convolution of one spatial axis (or of none), read flat."""
     name = stem + ".weight"
     read_expr(b, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)))
     if biased:
         b.read(cv.bias, stem + ".bias")
 
-def read_conv_mlx(b, cv, stem, ohwi):
-    """A convolution MLX stores channels last (`ohwi`), read flat."""
-    name = stem + ".weight"
-    read_expr(b, cv.w, name, lambda: src(name).permute(ohwi, [0, 3, 1, 2], stored(name)).transmute(cv.w.shape, stored(name)))
-    b.read(cv.bias, stem + ".bias")
+def read_subsampler(b, s, stems, names = CONVS, channels_last = False):
+    """The five convolutions of a `subsampler` from `stems`. A release slides
+    its 3x3 kernels over frames by bands, `[out, in, kt, kf]` (MLX's
+    `[out, kt, kf, in]`, `channels_last`); the grid is bands by frames, so
+    each is read transposed."""
+    for field, stem in zip(names, stems):
+        cv = getattr(s, field)
+        name = stem + ".weight"
+        out, cols = cv.w.shape
+        k = 1 if field in (names[2], names[4]) else 3
+        ch = cols // (k * k)
+        held = [out, k, k, ch] if channels_last else [out, ch, k, k]
+        axes = [0, 3, 2, 1] if channels_last else [0, 1, 3, 2]
+        read_expr(b, cv.w, name, lambda: src(name).permute(held, axes, stored(name)).transmute(cv.w.shape, stored(name)))
+        b.read(cv.bias, stem + ".bias")
 
 def read_pointwise(b, proj, stem, biased = False):
     """A projection stored as a 1-wide convolution."""

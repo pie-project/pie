@@ -21,7 +21,7 @@ load(
     "conformer_encoder",
     "read_biased",
     "read_conformer_layer",
-    "read_conv",
+    "read_subsampler",
     "subsampler",
 )
 load("./elemwise.poem", "add_bias", "residual_add")
@@ -130,8 +130,7 @@ def decoder(c):
 
 def read_hf(b, s):
     """NeMo's names, as the release stores them."""
-    for f, at in zip(NAMES, [0, 2, 3, 5, 6]):
-        read_conv(b, getattr(s.conv, f), "encoder.pre_encode.conv.{}".format(at))
+    read_subsampler(b, s.conv, ["encoder.pre_encode.conv.{}".format(i) for i in [0, 2, 3, 5, 6]], names = NAMES)
     read_biased(b, s.conv.out, "encoder.pre_encode.out")
     for l, layer in enumerate(s.encoder.layers):
         p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
