@@ -67,19 +67,43 @@ pub fn haru_checkpoint(dir: &Path, c: &Haru, edit: impl FnOnce(&mut Vec<Held>)) 
         put(n("input_layernorm.weight"), vec![H], "BF16");
         put(n("post_attention_layernorm.weight"), vec![H], "BF16");
         if (l + 1) % 4 == 0 {
-            put(n("self_attn.q_proj.weight"), vec![2 * Q_HEADS * HEAD_DIM, H], "BF16");
-            put(n("self_attn.k_proj.weight"), vec![KV_HEADS * HEAD_DIM, H], "BF16");
-            put(n("self_attn.v_proj.weight"), vec![KV_HEADS * HEAD_DIM, H], "BF16");
-            put(n("self_attn.o_proj.weight"), vec![H, Q_HEADS * HEAD_DIM], "BF16");
+            put(
+                n("self_attn.q_proj.weight"),
+                vec![2 * Q_HEADS * HEAD_DIM, H],
+                "BF16",
+            );
+            put(
+                n("self_attn.k_proj.weight"),
+                vec![KV_HEADS * HEAD_DIM, H],
+                "BF16",
+            );
+            put(
+                n("self_attn.v_proj.weight"),
+                vec![KV_HEADS * HEAD_DIM, H],
+                "BF16",
+            );
+            put(
+                n("self_attn.o_proj.weight"),
+                vec![H, Q_HEADS * HEAD_DIM],
+                "BF16",
+            );
             put(n("self_attn.q_norm.weight"), vec![HEAD_DIM], "BF16");
             put(n("self_attn.k_norm.weight"), vec![HEAD_DIM], "BF16");
         } else {
             let (kw, vw) = (K_HEADS * K_DIM, V_HEADS * V_DIM);
-            put(n("linear_attn.in_proj_qkv.weight"), vec![2 * kw + vw, H], "BF16");
+            put(
+                n("linear_attn.in_proj_qkv.weight"),
+                vec![2 * kw + vw, H],
+                "BF16",
+            );
             put(n("linear_attn.in_proj_z.weight"), vec![vw, H], "BF16");
             put(n("linear_attn.in_proj_b.weight"), vec![V_HEADS, H], "BF16");
             put(n("linear_attn.in_proj_a.weight"), vec![V_HEADS, H], "BF16");
-            put(n("linear_attn.conv1d.weight"), vec![2 * kw + vw, 1, CONV], "BF16");
+            put(
+                n("linear_attn.conv1d.weight"),
+                vec![2 * kw + vw, 1, CONV],
+                "BF16",
+            );
             put(n("linear_attn.dt_bias"), vec![V_HEADS], "BF16");
             put(n("linear_attn.A_log"), vec![V_HEADS], "F32");
             put(n("linear_attn.norm.weight"), vec![V_DIM], "F32");
@@ -112,7 +136,11 @@ pub fn haru_checkpoint(dir: &Path, c: &Haru, edit: impl FnOnce(&mut Vec<Held>)) 
     }
     put("head.final.ada.weight".into(), vec![2 * H, H], "BF16");
     put("head.final.proj.weight".into(), vec![LATENT, H], "BF16");
-    let conv = |put: &mut dyn FnMut(String, Vec<u64>, &'static str), stem: String, cin: u64, cout: u64, taps: u64| {
+    let conv = |put: &mut dyn FnMut(String, Vec<u64>, &'static str),
+                stem: String,
+                cin: u64,
+                cout: u64,
+                taps: u64| {
         put(format!("{stem}.weight"), vec![cout, cin, taps], "BF16");
         put(format!("{stem}.bias"), vec![cout], "F32");
     };
@@ -135,9 +163,21 @@ pub fn haru_checkpoint(dir: &Path, c: &Haru, edit: impl FnOnce(&mut Vec<Held>)) 
         }
     }
     for (i, &k) in c.kernels.iter().enumerate() {
-        conv(&mut put, format!("codec.decoder.up.{i}"), dims[i], dims[i + 1], k);
+        conv(
+            &mut put,
+            format!("codec.decoder.up.{i}"),
+            dims[i],
+            dims[i + 1],
+            k,
+        );
     }
-    conv(&mut put, "codec.decoder.head".into(), dims[dims.len() - 1], 1, 7);
+    conv(
+        &mut put,
+        "codec.decoder.head".into(),
+        dims[dims.len() - 1],
+        1,
+        7,
+    );
     let enc: Vec<u64> = dims.iter().rev().copied().collect();
     let enc_kernels: Vec<u64> = c.kernels.iter().rev().copied().collect();
     conv(&mut put, "codec.encoder.stem".into(), 1, enc[0], 7);
@@ -147,9 +187,21 @@ pub fn haru_checkpoint(dir: &Path, c: &Haru, edit: impl FnOnce(&mut Vec<Held>)) 
         }
     }
     for (i, &k) in enc_kernels.iter().enumerate() {
-        conv(&mut put, format!("codec.encoder.down.{i}"), enc[i], enc[i + 1], k);
+        conv(
+            &mut put,
+            format!("codec.encoder.down.{i}"),
+            enc[i],
+            enc[i + 1],
+            k,
+        );
     }
-    conv(&mut put, "codec.encoder.head".into(), enc[enc.len() - 1], LATENT, 7);
+    conv(
+        &mut put,
+        "codec.encoder.head".into(),
+        enc[enc.len() - 1],
+        LATENT,
+        7,
+    );
     edit(&mut tensors);
     sparse_safetensors(&dir.join("model.safetensors"), tensors)
 }

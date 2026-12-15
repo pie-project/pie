@@ -127,8 +127,16 @@ pub fn gigachat4_checkpoint(
     let h = c.hidden;
     let gn = |put: &mut dyn FnMut(String, Vec<u64>, &'static str), stem: String, dim: u64| {
         put(format!("{stem}.weight"), vec![dim], "BF16");
-        put(format!("{stem}.gate_up_projection.weight"), vec![16, dim], "BF16");
-        put(format!("{stem}.gate_down_projection.weight"), vec![dim, 16], "BF16");
+        put(
+            format!("{stem}.gate_up_projection.weight"),
+            vec![16, dim],
+            "BF16",
+        );
+        put(
+            format!("{stem}.gate_down_projection.weight"),
+            vec![dim, 16],
+            "BF16",
+        );
     };
     put("model.embed_tokens.weight".into(), vec![c.vocab, h], "BF16");
     gn(&mut put, "model.norm".into(), h);
@@ -148,8 +156,16 @@ pub fn gigachat4_checkpoint(
             let qk = QK_NOPE + QK_ROPE;
             put(s("q_a_proj.weight"), vec![c.q_lora_rank, h], "BF16");
             gn(&mut put, s("q_a_layernorm"), c.q_lora_rank);
-            put(s("q_b_proj.weight"), vec![c.mla_heads * qk, c.q_lora_rank], "BF16");
-            put(s("kv_a_proj_with_mqa.weight"), vec![KV_LORA_RANK + QK_ROPE, h], "BF16");
+            put(
+                s("q_b_proj.weight"),
+                vec![c.mla_heads * qk, c.q_lora_rank],
+                "BF16",
+            );
+            put(
+                s("kv_a_proj_with_mqa.weight"),
+                vec![KV_LORA_RANK + QK_ROPE, h],
+                "BF16",
+            );
             gn(&mut put, s("kv_a_layernorm"), KV_LORA_RANK);
             put(
                 s("kv_b_proj.weight"),
@@ -158,9 +174,17 @@ pub fn gigachat4_checkpoint(
             );
             put(s("gate_proj.weight"), vec![c.mla_heads * V_HEAD, h], "BF16");
             put(s("o_proj.weight"), vec![h, c.mla_heads * V_HEAD], "BF16");
-            put(s("indexer.wq_b.weight"), vec![c.index_heads * INDEX_HEAD, c.q_lora_rank], "BF16");
+            put(
+                s("indexer.wq_b.weight"),
+                vec![c.index_heads * INDEX_HEAD, c.q_lora_rank],
+                "BF16",
+            );
             put(s("indexer.wk.weight"), vec![INDEX_HEAD, h], "BF16");
-            put(s("indexer.weights_proj.weight"), vec![c.index_heads, h], "BF16");
+            put(
+                s("indexer.weights_proj.weight"),
+                vec![c.index_heads, h],
+                "BF16",
+            );
             put(s("indexer.k_norm.weight"), vec![INDEX_HEAD], "BF16");
         } else {
             let (kw, vw) = (c.k_heads * K_DIM, c.v_heads * V_DIM);
@@ -172,17 +196,22 @@ pub fn gigachat4_checkpoint(
             put(s("norm.weight"), vec![V_DIM], "F32");
             put(s("out_proj.weight"), vec![h, vw], "BF16");
         }
-        let swiglu = |put: &mut dyn FnMut(String, Vec<u64>, &'static str), stem: String, inter: u64| {
-            put(format!("{stem}.gate_proj.weight"), vec![inter, h], "BF16");
-            put(format!("{stem}.up_proj.weight"), vec![inter, h], "BF16");
-            put(format!("{stem}.down_proj.weight"), vec![h, inter], "BF16");
-        };
+        let swiglu =
+            |put: &mut dyn FnMut(String, Vec<u64>, &'static str), stem: String, inter: u64| {
+                put(format!("{stem}.gate_proj.weight"), vec![inter, h], "BF16");
+                put(format!("{stem}.up_proj.weight"), vec![inter, h], "BF16");
+                put(format!("{stem}.down_proj.weight"), vec![h, inter], "BF16");
+            };
         if l < c.dense_layers {
             swiglu(&mut put, n("mlp"), c.dense_inter);
             continue;
         }
         put(n("mlp.gate.weight"), vec![c.experts, h], "BF16");
-        put(n("mlp.gate.e_score_correction_bias"), vec![c.experts], "F32");
+        put(
+            n("mlp.gate.e_score_correction_bias"),
+            vec![c.experts],
+            "F32",
+        );
         for e in 0..c.experts {
             swiglu(&mut put, n(&format!("mlp.experts.{e}")), c.moe_inter);
         }

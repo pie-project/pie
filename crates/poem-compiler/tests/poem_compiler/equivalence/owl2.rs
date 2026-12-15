@@ -68,37 +68,64 @@ pub const OWL2_MINI: Owl2 = Owl2 {
 pub fn owl2_checkpoint(dir: &Path, c: &Owl2, edit: impl FnOnce(&mut Vec<Held>)) -> ztensor::Source {
     let mut tensors: Vec<Held> = Vec::new();
     let mut put = |name: String, shape: Vec<u64>, dtype| tensors.push((name, shape, dtype));
-    let biased = |put: &mut dyn FnMut(String, Vec<u64>, &'static str), stem: String, o: u64, i: u64| {
-        put(format!("{stem}.weight"), vec![o, i], "F32");
-        put(format!("{stem}.bias"), vec![o], "F32");
-    };
-    let layer = |put: &mut dyn FnMut(String, Vec<u64>, &'static str), stem: String, d: u64, inter: u64| {
-        for ln in ["layer_norm1", "layer_norm2"] {
-            put(format!("{stem}.{ln}.weight"), vec![d], "F32");
-            put(format!("{stem}.{ln}.bias"), vec![d], "F32");
-        }
-        for p in ["q_proj", "k_proj", "v_proj", "out_proj"] {
-            put(format!("{stem}.self_attn.{p}.weight"), vec![d, d], "F32");
-            put(format!("{stem}.self_attn.{p}.bias"), vec![d], "F32");
-        }
-        put(format!("{stem}.mlp.fc1.weight"), vec![inter, d], "F32");
-        put(format!("{stem}.mlp.fc1.bias"), vec![inter], "F32");
-        put(format!("{stem}.mlp.fc2.weight"), vec![d, inter], "F32");
-        put(format!("{stem}.mlp.fc2.bias"), vec![d], "F32");
-    };
+    let biased =
+        |put: &mut dyn FnMut(String, Vec<u64>, &'static str), stem: String, o: u64, i: u64| {
+            put(format!("{stem}.weight"), vec![o, i], "F32");
+            put(format!("{stem}.bias"), vec![o], "F32");
+        };
+    let layer =
+        |put: &mut dyn FnMut(String, Vec<u64>, &'static str), stem: String, d: u64, inter: u64| {
+            for ln in ["layer_norm1", "layer_norm2"] {
+                put(format!("{stem}.{ln}.weight"), vec![d], "F32");
+                put(format!("{stem}.{ln}.bias"), vec![d], "F32");
+            }
+            for p in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                put(format!("{stem}.self_attn.{p}.weight"), vec![d, d], "F32");
+                put(format!("{stem}.self_attn.{p}.bias"), vec![d], "F32");
+            }
+            put(format!("{stem}.mlp.fc1.weight"), vec![inter, d], "F32");
+            put(format!("{stem}.mlp.fc1.bias"), vec![inter], "F32");
+            put(format!("{stem}.mlp.fc2.weight"), vec![d, inter], "F32");
+            put(format!("{stem}.mlp.fc2.bias"), vec![d], "F32");
+        };
     let t = "owlv2.text_model.";
-    put(format!("{t}embeddings.token_embedding.weight"), vec![c.vocab, c.t_hidden], "F32");
-    put(format!("{t}embeddings.position_embedding.weight"), vec![c.t_max_pos, c.t_hidden], "F32");
+    put(
+        format!("{t}embeddings.token_embedding.weight"),
+        vec![c.vocab, c.t_hidden],
+        "F32",
+    );
+    put(
+        format!("{t}embeddings.position_embedding.weight"),
+        vec![c.t_max_pos, c.t_hidden],
+        "F32",
+    );
     for l in 0..c.t_layers {
-        layer(&mut put, format!("{t}encoder.layers.{l}"), c.t_hidden, c.t_inter);
+        layer(
+            &mut put,
+            format!("{t}encoder.layers.{l}"),
+            c.t_hidden,
+            c.t_inter,
+        );
     }
-    put(format!("{t}final_layer_norm.weight"), vec![c.t_hidden], "F32");
+    put(
+        format!("{t}final_layer_norm.weight"),
+        vec![c.t_hidden],
+        "F32",
+    );
     put(format!("{t}final_layer_norm.bias"), vec![c.t_hidden], "F32");
-    put("owlv2.text_projection.weight".into(), vec![c.proj_dim, c.t_hidden], "F32");
+    put(
+        "owlv2.text_projection.weight".into(),
+        vec![c.proj_dim, c.t_hidden],
+        "F32",
+    );
     put("owlv2.logit_scale".into(), vec![], "F32");
     let v = "owlv2.vision_model.";
     let vh = c.v_hidden;
-    put(format!("{v}embeddings.patch_embedding.weight"), vec![vh, 3, c.patch, c.patch], "F32");
+    put(
+        format!("{v}embeddings.patch_embedding.weight"),
+        vec![vh, 3, c.patch, c.patch],
+        "F32",
+    );
     put(format!("{v}embeddings.class_embedding"), vec![vh], "F32");
     put(
         format!("{v}embeddings.position_embedding.weight"),
@@ -112,7 +139,11 @@ pub fn owl2_checkpoint(dir: &Path, c: &Owl2, edit: impl FnOnce(&mut Vec<Held>)) 
     for l in 0..c.v_layers {
         layer(&mut put, format!("{v}encoder.layers.{l}"), vh, c.v_inter);
     }
-    put("owlv2.visual_projection.weight".into(), vec![c.proj_dim, vh], "F32");
+    put(
+        "owlv2.visual_projection.weight".into(),
+        vec![c.proj_dim, vh],
+        "F32",
+    );
     put("layer_norm.weight".into(), vec![vh], "F32");
     put("layer_norm.bias".into(), vec![vh], "F32");
     for (stem, o) in [

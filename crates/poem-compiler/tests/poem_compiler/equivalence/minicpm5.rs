@@ -47,7 +47,11 @@ pub fn minicpm5_checkpoint(
 ) -> ztensor::Source {
     let mut tensors: Vec<Held> = Vec::new();
     let mut put = |name: String, shape: Vec<u64>, dtype| tensors.push((name, shape, dtype));
-    put("model.embed_tokens.weight".into(), vec![c.vocab, c.hidden], "BF16");
+    put(
+        "model.embed_tokens.weight".into(),
+        vec![c.vocab, c.hidden],
+        "BF16",
+    );
     put("model.norm.weight".into(), vec![c.hidden], "BF16");
     put("lm_head.weight".into(), vec![c.vocab, c.hidden], "BF16");
     let (q, kv) = (c.q_heads * c.head_dim, c.kv_heads * c.head_dim);
@@ -60,13 +64,29 @@ pub fn minicpm5_checkpoint(
         put(n("self_attn.v_proj.weight"), vec![kv, c.hidden], "BF16");
         put(n("self_attn.o_proj.weight"), vec![c.hidden, q], "BF16");
         if l < c.dense_layers {
-            put(n("mlp.gate_proj.weight"), vec![c.dense_inter, c.hidden], "BF16");
-            put(n("mlp.up_proj.weight"), vec![c.dense_inter, c.hidden], "BF16");
-            put(n("mlp.down_proj.weight"), vec![c.hidden, c.dense_inter], "BF16");
+            put(
+                n("mlp.gate_proj.weight"),
+                vec![c.dense_inter, c.hidden],
+                "BF16",
+            );
+            put(
+                n("mlp.up_proj.weight"),
+                vec![c.dense_inter, c.hidden],
+                "BF16",
+            );
+            put(
+                n("mlp.down_proj.weight"),
+                vec![c.hidden, c.dense_inter],
+                "BF16",
+            );
             continue;
         }
         put(n("mlp.gate.weight"), vec![c.experts, c.hidden], "BF16");
-        put(n("mlp.gate.e_score_correction_bias"), vec![c.experts], "F32");
+        put(
+            n("mlp.gate.e_score_correction_bias"),
+            vec![c.experts],
+            "F32",
+        );
         for e in 0..c.experts {
             let x = |leg: &str| n(&format!("mlp.experts.{e}.{leg}.weight"));
             put(x("gate_proj"), vec![c.moe_inter, c.hidden], "BF16");

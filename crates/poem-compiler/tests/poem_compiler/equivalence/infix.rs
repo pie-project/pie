@@ -81,7 +81,11 @@ pub fn infix_checkpoint(
 ) -> ztensor::Source {
     let mut tensors: Vec<Held> = Vec::new();
     let mut put = |name: String, shape: Vec<u64>, dtype| tensors.push((name, shape, dtype));
-    put("model.embed_tokens.weight".into(), vec![c.vocab, c.hidden], "BF16");
+    put(
+        "model.embed_tokens.weight".into(),
+        vec![c.vocab, c.hidden],
+        "BF16",
+    );
     put("model.norm.weight".into(), vec![c.hidden], "BF16");
     put("lm_head.weight".into(), vec![c.vocab, c.hidden], "BF16");
     for l in 0..c.layers {
@@ -93,25 +97,65 @@ pub fn infix_checkpoint(
         } else {
             (c.swa_q_heads, c.swa_kv_heads, c.swa_qk_dim, c.swa_v_dim)
         };
-        put(n("self_attn.q_proj.weight"), vec![heads * qk, c.hidden], "BF16");
-        put(n("self_attn.k_proj.weight"), vec![kv_heads * qk, c.hidden], "BF16");
-        put(n("self_attn.v_proj.weight"), vec![kv_heads * v, c.hidden], "BF16");
-        put(n("self_attn.o_proj.weight"), vec![c.hidden, heads * v], "BF16");
+        put(
+            n("self_attn.q_proj.weight"),
+            vec![heads * qk, c.hidden],
+            "BF16",
+        );
+        put(
+            n("self_attn.k_proj.weight"),
+            vec![kv_heads * qk, c.hidden],
+            "BF16",
+        );
+        put(
+            n("self_attn.v_proj.weight"),
+            vec![kv_heads * v, c.hidden],
+            "BF16",
+        );
+        put(
+            n("self_attn.o_proj.weight"),
+            vec![c.hidden, heads * v],
+            "BF16",
+        );
         put(n("self_attn.q_norm.weight"), vec![qk], "BF16");
         put(n("self_attn.k_norm.weight"), vec![qk], "BF16");
         put(n("self_attn.softmax_offset"), vec![heads], "BF16");
         if l < c.dense_layers {
-            put(n("mlp.gate_proj.weight"), vec![c.dense_inter, c.hidden], "BF16");
-            put(n("mlp.up_proj.weight"), vec![c.dense_inter, c.hidden], "BF16");
-            put(n("mlp.down_proj.weight"), vec![c.hidden, c.dense_inter], "BF16");
+            put(
+                n("mlp.gate_proj.weight"),
+                vec![c.dense_inter, c.hidden],
+                "BF16",
+            );
+            put(
+                n("mlp.up_proj.weight"),
+                vec![c.dense_inter, c.hidden],
+                "BF16",
+            );
+            put(
+                n("mlp.down_proj.weight"),
+                vec![c.hidden, c.dense_inter],
+                "BF16",
+            );
             continue;
         }
         put(n("moe.gate.weight"), vec![c.experts, c.hidden], "BF16");
         put(n("moe.router_bias"), vec![c.experts], "F32");
         if stacked {
-            put(n("moe.gate_proj.weight"), vec![c.experts, c.moe_inter, c.hidden], "BF16");
-            put(n("moe.up_proj.weight"), vec![c.experts, c.moe_inter, c.hidden], "BF16");
-            put(n("moe.down_proj.weight"), vec![c.experts, c.hidden, c.moe_inter], "BF16");
+            put(
+                n("moe.gate_proj.weight"),
+                vec![c.experts, c.moe_inter, c.hidden],
+                "BF16",
+            );
+            put(
+                n("moe.up_proj.weight"),
+                vec![c.experts, c.moe_inter, c.hidden],
+                "BF16",
+            );
+            put(
+                n("moe.down_proj.weight"),
+                vec![c.experts, c.hidden, c.moe_inter],
+                "BF16",
+            );
         } else {
             for e in 0..c.experts {
                 let x = |leg: &str| n(&format!("mlp.experts.{e}.{leg}.weight"));

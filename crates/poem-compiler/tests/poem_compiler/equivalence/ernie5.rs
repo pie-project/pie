@@ -127,14 +127,26 @@ pub fn ernie5_checkpoint(
     put("lm_head.weight".into(), vec![c.vocab, h], "BF16");
     put("model.lm_head.multimax_ranges".into(), vec![4], "BF16");
     put("model.lm_head.multimax_ts".into(), vec![4], "BF16");
-    put("model.mhc_contract.hc_head_base".into(), vec![STREAMS], "F32");
-    put("model.mhc_contract.hc_head_fn".into(), vec![STREAMS * h, STREAMS], "F32");
+    put(
+        "model.mhc_contract.hc_head_base".into(),
+        vec![STREAMS],
+        "F32",
+    );
+    put(
+        "model.mhc_contract.hc_head_fn".into(),
+        vec![STREAMS * h, STREAMS],
+        "F32",
+    );
     put("model.mhc_contract.hc_head_scale".into(), vec![1], "F32");
     for l in 0..c.layers {
         let n = |leaf: &str| format!("model.layers.{l}.{leaf}");
         for hc in ["self_attention_hyper_connection", "mlp_hyper_connection"] {
             put(n(&format!("{hc}.bias")), vec![mix], "F32");
-            put(n(&format!("{hc}.mapping_proj.weight")), vec![STREAMS * h, mix], "F32");
+            put(
+                n(&format!("{hc}.mapping_proj.weight")),
+                vec![STREAMS * h, mix],
+                "F32",
+            );
             for a in ["alpha_pre", "alpha_post", "alpha_res"] {
                 put(n(&format!("{hc}.{a}")), vec![1], "F32");
             }
@@ -149,8 +161,16 @@ pub fn ernie5_checkpoint(
             let v = c.mla_heads * c.mla_v_dim;
             put(s("q_a_proj.weight"), vec![c.mla_q_lora, h], "BF16");
             put(s("q_a_layernorm.weight"), vec![c.mla_q_lora], "BF16");
-            put(s("q_b_proj.weight"), vec![c.mla_heads * qk, c.mla_q_lora], "BF16");
-            put(s("kv_a_proj_with_mqa.weight"), vec![c.mla_kv_lora + ROPE, h], "BF16");
+            put(
+                s("q_b_proj.weight"),
+                vec![c.mla_heads * qk, c.mla_q_lora],
+                "BF16",
+            );
+            put(
+                s("kv_a_proj_with_mqa.weight"),
+                vec![c.mla_kv_lora + ROPE, h],
+                "BF16",
+            );
             put(s("kv_a_layernorm.weight"), vec![c.mla_kv_lora], "BF16");
             put(
                 s("kv_b_proj.weight"),
@@ -159,9 +179,17 @@ pub fn ernie5_checkpoint(
             );
             put(s("gate_proj.weight"), vec![v, c.mla_q_lora], "BF16");
             put(s("o_proj.weight"), vec![h, v], "BF16");
-            put(s("core_attention.softmax_offset"), vec![c.mla_heads], "BF16");
+            put(
+                s("core_attention.softmax_offset"),
+                vec![c.mla_heads],
+                "BF16",
+            );
             let ix = |leaf: &str| s(&format!("core_attention.indexer.{leaf}"));
-            put(ix("wq_b.weight"), vec![c.index_heads * INDEX_HEAD, c.mla_q_lora], "BF16");
+            put(
+                ix("wq_b.weight"),
+                vec![c.index_heads * INDEX_HEAD, c.mla_q_lora],
+                "BF16",
+            );
             put(ix("wk.weight"), vec![INDEX_HEAD, h], "BF16");
             put(ix("weights_proj.weight"), vec![c.index_heads, h], "BF16");
             put(ix("k_norm.weight"), vec![INDEX_HEAD], "BF16");
@@ -175,7 +203,11 @@ pub fn ernie5_checkpoint(
             put(s("linear_kv_proj.weight"), vec![c.kv_latent, h], "BF16");
             put(s("kv_layernorm.weight"), vec![c.kv_latent], "BF16");
             put(s("gate_proj.weight"), vec![o_out, c.q_lora], "BF16");
-            put(s("linear_o_group_proj"), vec![o_out, q_w / c.o_groups], "BF16");
+            put(
+                s("linear_o_group_proj"),
+                vec![o_out, q_w / c.o_groups],
+                "BF16",
+            );
             put(s("o_proj.weight"), vec![h, o_out], "BF16");
             put(s("core_attention.attn_sink"), vec![c.heads], "F32");
             let cp = |leaf: &str| s(&format!("core_attention.compressor.{leaf}"));
@@ -193,7 +225,11 @@ pub fn ernie5_checkpoint(
         let m = |leaf: &str| n(&format!("block_sparse_moe.{leaf}"));
         put(m("gate.weight"), vec![c.experts, h], "BF16");
         put(m("gate.weight_1"), vec![c.experts, h], "BF16");
-        put(m("gate.routed_scaling_factor_param"), vec![c.experts], "F32");
+        put(
+            m("gate.routed_scaling_factor_param"),
+            vec![c.experts],
+            "F32",
+        );
         put(m("e_score_correction_bias"), vec![c.experts], "F32");
         put(m("fc1_latent_proj.weight"), vec![c.moe_latent, h], "BF16");
         put(m("latent_norm.weight"), vec![c.moe_latent], "BF16");
@@ -207,15 +243,31 @@ pub fn ernie5_checkpoint(
                 let name = m(&format!("experts.{e}.{leg}.weight"));
                 if release {
                     put(name.clone(), vec![rows, cols / 2], "I8");
-                    put(format!("{name}_scale_inv"), vec![rows, cols / 32], "F8_E8M0");
+                    put(
+                        format!("{name}_scale_inv"),
+                        vec![rows, cols / 32],
+                        "F8_E8M0",
+                    );
                 } else {
                     put(name, vec![rows, cols], "BF16");
                 }
             }
         }
-        put(m("shared_experts.w1.weight"), vec![c.shared_inter, h], "BF16");
-        put(m("shared_experts.w3.weight"), vec![c.shared_inter, h], "BF16");
-        put(m("shared_experts.w2.weight"), vec![h, c.shared_inter], "BF16");
+        put(
+            m("shared_experts.w1.weight"),
+            vec![c.shared_inter, h],
+            "BF16",
+        );
+        put(
+            m("shared_experts.w3.weight"),
+            vec![c.shared_inter, h],
+            "BF16",
+        );
+        put(
+            m("shared_experts.w2.weight"),
+            vec![h, c.shared_inter],
+            "BF16",
+        );
     }
     if release {
         tensors = tensors

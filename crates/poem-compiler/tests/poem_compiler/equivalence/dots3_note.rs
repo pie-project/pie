@@ -61,7 +61,11 @@ pub fn dots3_note_checkpoint(
 ) -> ztensor::Source {
     let mut tensors: Vec<Held> = Vec::new();
     let mut put = |name: String, shape: Vec<u64>, dtype| tensors.push((name, shape, dtype));
-    put("model.embed_tokens.weight".into(), vec![VOCAB, HIDDEN], "BF16");
+    put(
+        "model.embed_tokens.weight".into(),
+        vec![VOCAB, HIDDEN],
+        "BF16",
+    );
     put("model.norm.weight".into(), vec![HIDDEN], "BF16");
     put("lm_head.weight".into(), vec![VOCAB, HIDDEN], "BF16");
     let full = full_layers(layers);
@@ -74,24 +78,43 @@ pub fn dots3_note_checkpoint(
         let s = |leaf: &str| n(&format!("self_attn.{leaf}"));
         put(s("q_a_proj.weight"), vec![a.q_lora_rank, HIDDEN], "BF16");
         put(s("q_a_layernorm.weight"), vec![a.q_lora_rank], "BF16");
-        put(s("q_b_proj.weight"), vec![a.heads * qk, a.q_lora_rank], "BF16");
+        put(
+            s("q_b_proj.weight"),
+            vec![a.heads * qk, a.q_lora_rank],
+            "BF16",
+        );
         put(
             s("kv_a_proj_with_mqa.weight"),
             vec![a.kv_lora_rank + a.qk_rope_head_dim, HIDDEN],
             "BF16",
         );
         put(s("kv_a_layernorm.weight"), vec![a.kv_lora_rank], "BF16");
-        put(s("k_rope_only_layernorm.weight"), vec![a.qk_rope_head_dim], "BF16");
+        put(
+            s("k_rope_only_layernorm.weight"),
+            vec![a.qk_rope_head_dim],
+            "BF16",
+        );
         put(
             s("kv_b_proj.weight"),
-            vec![a.heads * (a.qk_nope_head_dim + a.v_head_dim), a.kv_lora_rank],
+            vec![
+                a.heads * (a.qk_nope_head_dim + a.v_head_dim),
+                a.kv_lora_rank,
+            ],
             "BF16",
         );
         put(s("g_proj.weight"), vec![a.heads, HIDDEN], "BF16");
-        put(s("o_proj.weight"), vec![HIDDEN, a.heads * a.v_head_dim], "BF16");
+        put(
+            s("o_proj.weight"),
+            vec![HIDDEN, a.heads * a.v_head_dim],
+            "BF16",
+        );
         if full.contains(&l) {
             let ix = |leaf: &str| s(&format!("indexer.{leaf}"));
-            put(ix("wq_b.weight"), vec![INDEX_HEADS * INDEX_HEAD_DIM, a.q_lora_rank], "BF16");
+            put(
+                ix("wq_b.weight"),
+                vec![INDEX_HEADS * INDEX_HEAD_DIM, a.q_lora_rank],
+                "BF16",
+            );
             put(ix("wk.weight"), vec![INDEX_HEAD_DIM, HIDDEN], "BF16");
             put(ix("weights_proj.weight"), vec![INDEX_HEADS, HIDDEN], "BF16");
             put(ix("k_norm.weight"), vec![INDEX_HEAD_DIM], "BF16");

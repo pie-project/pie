@@ -87,7 +87,11 @@ pub fn inkling_checkpoint(
         put(n("attn.wq_du.weight"), vec![q_w, c.hidden], "BF16");
         put(n("attn.wk_dv.weight"), vec![kv_w, c.hidden], "BF16");
         put(n("attn.wv_dv.weight"), vec![kv_w, c.hidden], "BF16");
-        put(n("attn.wr_du.weight"), vec![c.heads * D_REL, c.hidden], "BF16");
+        put(
+            n("attn.wr_du.weight"),
+            vec![c.heads * D_REL, c.hidden],
+            "BF16",
+        );
         put(n("attn.wo_ud.weight"), vec![c.hidden, q_w], "BF16");
         put(n("attn.q_norm.weight"), vec![HEAD_DIM], "BF16");
         put(n("attn.k_norm.weight"), vec![HEAD_DIM], "BF16");
@@ -97,13 +101,21 @@ pub fn inkling_checkpoint(
         put(n("attn_sconv.weight"), vec![c.hidden, 1, 4], "BF16");
         put(n("mlp_sconv.weight"), vec![c.hidden, 1, 4], "BF16");
         if l < 2 {
-            put(n("mlp.w13_dn.weight"), vec![2 * c.dense_inter, c.hidden], "BF16");
+            put(
+                n("mlp.w13_dn.weight"),
+                vec![2 * c.dense_inter, c.hidden],
+                "BF16",
+            );
             put(n("mlp.w2_md.weight"), vec![c.hidden, c.dense_inter], "BF16");
             put(n("mlp.global_scale"), vec![1], "BF16");
             continue;
         }
         let mi = c.moe_inter;
-        put(n("mlp.gate.weight"), vec![c.experts + SINK, c.hidden], "BF16");
+        put(
+            n("mlp.gate.weight"),
+            vec![c.experts + SINK, c.hidden],
+            "BF16",
+        );
         put(n("mlp.gate.bias"), vec![c.experts], "F32");
         put(n("mlp.gate.global_scale"), vec![1], "F32");
         for (leg, rows, cols) in [
@@ -113,7 +125,11 @@ pub fn inkling_checkpoint(
             let name = n(&format!("mlp.experts.{leg}"));
             if nvfp4 {
                 put(name.clone(), vec![c.experts, rows, cols / 2], "U8");
-                put(format!("{name}.scale"), vec![c.experts, rows, cols / 16], "F8_E4M3");
+                put(
+                    format!("{name}.scale"),
+                    vec![c.experts, rows, cols / 16],
+                    "F8_E4M3",
+                );
                 put(format!("{name}.scale2"), vec![c.experts], "F32");
             } else {
                 put(name, vec![c.experts, rows, cols], "BF16");
@@ -124,7 +140,11 @@ pub fn inkling_checkpoint(
             vec![SINK, 2 * mi, c.hidden],
             "BF16",
         );
-        put(n("mlp.shared_experts.shared_w2_weight"), vec![SINK, c.hidden, mi], "BF16");
+        put(
+            n("mlp.shared_experts.shared_w2_weight"),
+            vec![SINK, c.hidden, mi],
+            "BF16",
+        );
     }
     edit(&mut tensors);
     sparse_safetensors(&dir.join("model.safetensors"), tensors)
