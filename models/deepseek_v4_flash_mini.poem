@@ -1,0 +1,42 @@
+# A miniature of DeepSeek-V4-Flash (`deepseek-ai/DeepSeek-V4-Flash`): five
+# layers, sixteen experts.
+
+load("./lib/deepseek4.poem", "deepseek4")
+
+SIZE = struct(
+    drafters = ["mtp"],
+    layers = 5,
+    vocab = 129280,
+    variant = "v4_flash",
+    hidden = 4096,
+    pool = [None, None, 4, 128, 4],
+    num_hash_layers = 3,
+    heads = 64,
+    head_dim = 512,
+    q_lora = 1024,
+    kv_latent = 512,
+    o_groups = 8,
+    o_lora = 1024,
+    rope_dim = 64,
+    theta = 10000.0,
+    compress_theta = 160000.0,
+    window = 128,
+    index_heads = 64,
+    index_head_dim = 128,
+    index_top_k = 512,
+    streams = 4,
+    gate_eps = 1e-6,
+    alpha = 2.0,
+    sinkhorn = 20,
+    experts = 16,
+    top_k = 6,
+    moe_inter = 2048,
+    shared_inter = 2048,
+    renorm = True,
+    scaling = 1.5,
+    swiglu_limit = 10.0,
+    norm_eps = 1e-6,
+    draft_experts = 256,
+)
+
+MODEL = deepseek4(SIZE)

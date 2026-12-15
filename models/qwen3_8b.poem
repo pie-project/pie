@@ -1,0 +1,20 @@
+# Qwen 3 8B (`Qwen/Qwen3-8B`): its head its own, and an MTP draft head a
+# checkpoint may ship beside it.
+
+load("./lib/qwen3.poem", "qwen3")
+
+QWEN3_8B = struct(
+    layers = 36,
+    vocab = 151936,
+    hidden = 4096,
+    q_heads = 32,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 12288,
+    tied = False,
+    theta = 1000000.0,
+    norm_eps = 1e-6,
+    drafters = ["mtp"],
+)
+
+MODEL = qwen3(QWEN3_8B)

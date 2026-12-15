@@ -1,0 +1,142 @@
+# TRANSITION ONLY: the Qwen 3 MoE family sits under `lib/` (the shared helpers' place) while `../qwen3_moe.poem` still serves its specs; once the serving switch lands, that file goes and this one becomes `models/qwen3_moe.poem`.
+#
+# Qwen 3 MoE as a program: `qwen3_moe(c)` is the model a size's entry binds,
+# `c` its dimensions. Full attention in every layer, its q and k RMS-normed
+# per head, its output projection LoRA-adapted, and a routed MLP of
+# softmax-picked experts with no shared expert. Its weights state no dtype:
+# the deployment's precisions hold them. Read from Transformers' safetensors
+# (each expert apart) as released (bf16), as Qwen releases it in FP8
+# (128-square blocks) or as ModelOpt exports it in NVFP4, or from mlx_lm's
+# conversion (experts stacked under `switch_mlp`). A deployment quantizes the
+# activations of the groups `proj` (the attentions' projections) and
+# `experts` (the routed banks) by its `act` knob, and imports its weights to
+# the dtype its `weights` knob states, each group as `precisions(target)`
+# lays it out. A miniature reads the first `layers` layers and `experts`
+# experts of the whole model's checkpoint.
+
+load("./checkpoints.poem", "read_bank", "read_weight")
+load("./elemwise.poem", "residual_add")
+load("./mlp.poem", "gating", "glu")
+load("./nn.poem", "attention", "rmsnorm")
+load("./qwen3.poem", "TOKENIZER")
+
+# The dtypes a release keeps its planes at, its tables at the compute dtype
+# beside them: Qwen's block FP8 and ModelOpt's NVFP4. A target is a stored
+# dtype (the `act` knob quantizes activations apart).
+RELEASED = [dtype.e4m3tile128, dtype.nvfp4]
+
+def layer(c, n_experts):
+    """Pre-norm layer: GQA with per-head q/k norms, then routed experts."""
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = attention(
+            c.hidden,
+            c.q_heads,
+            c.kv_heads,
+            c.head_dim,
+            None,
+            state([tokens, 2, c.kv_heads, c.head_dim]),
+            c.theta,
+            eps = c.eps,
+            qk_norm = "head",
+            adapted = True,
+            group = "proj",
+        ),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        router = linear(c.hidden, n_experts, group = "router"),
+        gate = expert_bank(n_experts, c.inter, c.hidden, group = "experts"),
+        up = expert_bank(n_experts, c.inter, c.hidden, group = "experts"),
+        down = expert_bank(n_experts, c.hidden, c.inter, group = "experts"),
+    )
+
+    def forward(s, y, inputs, positions):
+        x = s.attn_norm(y)
+        o = s.attn(x, inputs, positions)
+        y = residual_add(o, y)
+        x = s.mlp_norm(y)
+        experts, weights = ops.linear.moe_route(s.router(x), n_experts, c.top_k, routing.softmax())
+        gate = ops.linear.indexed_matmul(x, s.gate, experts, c.top_k)
+        hidden = glu(gate, gating.swiglu(), up = ops.linear.indexed_matmul(x, s.up, experts, c.top_k))
+        return residual_add(
+            ops.linear.weighted_sum(ops.linear.indexed_matmul(hidden, s.down, experts, c.top_k), weights),
+            y,
+        )
+
+    return module(s, forward)
+
+# How a Qwen 3 MoE checkpoint is read: under `model.`, recognized by its
+# per-head q norm and its first expert (Transformers') or its stacked
+# `switch_mlp` (mlx_lm's).
+
+def read_trunk(b, s, n):
+    read_weight(b, s.attn_norm.w, n("input_layernorm.weight"))
+    read_weight(b, s.attn.q, n("self_attn.q_proj.weight"))
+    read_weight(b, s.attn.k, n("self_attn.k_proj.weight"))
+    read_weight(b, s.attn.v, n("self_attn.v_proj.weight"))
+    read_weight(b, s.attn.o, n("self_attn.o_proj.weight"))
+    read_weight(b, s.attn.q_norm.w, n("self_attn.q_norm.weight"))
+    read_weight(b, s.attn.k_norm.w, n("self_attn.k_norm.weight"))
+    read_weight(b, s.mlp_norm.w, n("post_attention_layernorm.weight"))
+    read_weight(b, s.router, n("mlp.gate.weight"))
+
+def read_hf(b, s, mlx):
+    read_weight(b, s.embed, "model.embed_tokens.weight")
+    read_weight(b, s.final_norm.w, "model.norm.weight")
+    read_weight(b, s.head, "lm_head.weight")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
+        read_trunk(b, w, n)
+        if mlx:
+            for leg, name in [(w.gate, "gate_proj"), (w.up, "up_proj"), (w.down, "down_proj")]:
+                b.read(leg, n("mlp.switch_mlp.{}.weight".format(name)))
+        else:
+            e = lambda i, leaf: n("mlp.experts.{}.{}.weight".format(i, leaf))
+            count = w.gate.shape[0]
+            for leg, name in [(w.gate, "gate_proj"), (w.up, "up_proj"), (w.down, "down_proj")]:
+                read_bank(b, leg, [[e(i, name)] for i in range(count)])
+
+def checkpoints(b, s):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("model.layers.0.self_attn.q_norm.weight") and has("model.layers.0.mlp.experts.0.down_proj.weight"),
+            extra = lambda b, s: read_hf(b, s, False),
+        ),
+        checkpoint(
+            "mlx",
+            recognizes = lambda ckpt: has("model.layers.0.self_attn.q_norm.weight") and has("model.layers.0.mlp.switch_mlp.down_proj.weight"),
+            extra = lambda b, s: read_hf(b, s, True),
+        ),
+    ]
+
+def qwen3_moe(c, layers = None, experts = None):
+    """The Qwen 3 MoE model of dimensions `c`, `layers` deep and `experts`
+    experts wide (`c.layers`, `c.experts` if none: a miniature reads its
+    checkpoint's first ones)."""
+    layers = layers or c.layers
+    n_experts = experts or c.experts
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        layers = [layer(c, n_experts) for _ in range(layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        for blk in s.layers:
+            y = blk(y, inputs, positions)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    # Imported to `target`, as the older package lays the family out: the
+    # table and the head at `target`, or at the compute dtype under a
+    # release's own quantization; the router at the compute dtype.
+    def precisions(target):
+        table = compute(target) if target in RELEASED else target
+        return {"table": table, "head": table, "router": compute(target)}
+
+    return model(s, forward, checkpoints = checkpoints, precisions = precisions)

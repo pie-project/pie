@@ -97,7 +97,7 @@ pub(crate) fn layout(builder: &mut GlobalsBuilder) {
             }
             w.values = Some(values.items.iter().map(|v| v.0 as f32).collect());
         }
-        Ok(WeightValue(w))
+        Ok(WeightValue::new(w))
     }
 
     /// Declare a single-request adapter weight bank (`Def::Bank`,
