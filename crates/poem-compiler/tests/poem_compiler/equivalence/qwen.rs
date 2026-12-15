@@ -340,7 +340,7 @@ impl Qwen4 {
     /// The n-gram table's rows: a prime a head from the base vocabulary up,
     /// summed and padded, as the checkpoint's own code derives them.
     fn ple_rows(&self) -> u64 {
-        let is_prime = |v: u64| v >= 2 && (2..).take_while(|d| d * d <= v).all(|d| v % d != 0);
+        let is_prime = |v: u64| v >= 2 && (2..).take_while(|d| d * d <= v).all(|d| !v.is_multiple_of(d));
         let heads = (self.ple_ngram - 1) * self.ple_heads_per_ngram;
         let (mut total, mut prime) = (0, self.ple_base_vocab - 1);
         for _ in 0..heads {
