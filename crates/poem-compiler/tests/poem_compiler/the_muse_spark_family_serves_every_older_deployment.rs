@@ -12,6 +12,7 @@
 use crate::equivalence::diffusion::{
     Faults, each_fault_is_caught, muse_spark_release, serve_every,
 };
+use crate::equivalence::gate_with;
 
 /// Each size's model id and the entry serving it.
 const MOVED: &[(&str, &str)] = &[
@@ -45,4 +46,30 @@ fn each_minimum_fault_is_caught() {
         release: muse_spark_release,
         weight: "model.language_model.layers.0.self_attn.k_proj.weight",
     });
+}
+
+/// The experts' activations quantized where the deployment reads them as
+/// they are, and read as they are where it quantizes them.
+#[test]
+fn activations_quantized_otherwise_than_the_deployment_are_caught() {
+    let entry = "muse_spark_open.poem";
+    let act = poem_ir::ActQuant::Nvfp4;
+    let why = gate_with(
+        "muse-spark-open-bf16-nvfp4a4-kv-bf16",
+        entry,
+        None,
+        None,
+        |k| assert_eq!(k.act.remove("experts"), Some(act)),
+    )
+    .unwrap_err();
+    assert!(why.contains(entry), "{why}");
+    let why = gate_with(
+        "muse-spark-open-bf16-nvfp4-kv-bf16",
+        entry,
+        None,
+        None,
+        |k| assert_eq!(k.act.insert("experts".into(), act), None),
+    )
+    .unwrap_err();
+    assert!(why.contains(entry), "{why}");
 }

@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::equivalence::diffusion::acts_quantized;
 use crate::equivalence::muse::{Glimmer, MuseLayout, glimmer_checkpoint, glimmer_checkpoint_with};
 use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with};
 
@@ -136,9 +137,7 @@ fn a_weight_quantizing_activations_the_deployment_does_not_is_caught() {
         "muse_glimmer_30b.poem",
         None,
         None,
-        |k| {
-            k.act.insert("proj".into(), poem_ir::ActQuant::Nvfp4);
-        },
+        acts_quantized,
     )
     .unwrap_err();
     assert!(why.contains("muse_glimmer_30b.poem"), "{why}");

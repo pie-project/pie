@@ -2769,9 +2769,16 @@ pub fn each_fault_is_caught(f: &Faults) {
         assert!(why.contains(u4_entry), "{why}");
     }
 
-    let why = super::gate_with(deployment, entry, None, None, |k| {
-        k.act.insert("proj".into(), poem_ir::ActQuant::Nvfp4);
-    })
-    .expect_err("activations the deployment keeps are quantized");
+    let why = super::gate_with(deployment, entry, None, None, acts_quantized)
+        .expect_err("activations the deployment keeps are quantized");
     assert!(why.contains(entry), "{why}");
+}
+
+/// Each weight quantizing its activations, stated by the weight: a group's
+/// `act` leaves a bf16 member's as they are.
+pub fn acts_quantized(knobs: &mut poem::star::Knobs) {
+    assert!(!knobs.precisions.is_empty(), "no weight to quantize by");
+    for precision in knobs.precisions.values_mut() {
+        precision.act = Some(poem_ir::ActQuant::Nvfp4);
+    }
 }
