@@ -248,14 +248,9 @@ pub struct Template {
     pub variant: Variant,
     /// The tokens of the thinking block, `None` where the template knows none.
     pub think: Option<(u32, u32)>,
-    system_prefix: Vec<u32>,
-    user_prefix: Vec<u32>,
-    assistant_prefix: Vec<u32>,
     turn_suffix: Vec<u32>,
     generation_header: Vec<u32>,
     quiet_header: Vec<u32>,
-    tool_response_prefix: Vec<u32>,
-    tool_response_suffix: Vec<u32>,
 }
 
 impl Template {
@@ -285,10 +280,6 @@ impl Template {
         };
         let mut turn_suffix = vec![specials.im_end];
         turn_suffix.extend(&newline);
-        let mut tool_response_prefix = encode("<tool_response>");
-        tool_response_prefix.extend(&newline);
-        let mut tool_response_suffix = newline.clone();
-        tool_response_suffix.extend(encode("</tool_response>"));
         let mut generation_header = header("assistant");
         if variant.think_cue {
             generation_header.extend(encode("<think>\n"));
@@ -308,14 +299,9 @@ impl Template {
             specials,
             variant,
             think,
-            system_prefix: header("system"),
-            user_prefix: header("user"),
-            assistant_prefix: header("assistant"),
             turn_suffix,
             generation_header,
             quiet_header,
-            tool_response_prefix,
-            tool_response_suffix,
         })
     }
 
@@ -334,23 +320,32 @@ impl Template {
         if self.variant.trims { msg.trim() } else { msg }
     }
 
-    fn turn(&self, prefix: &[u32], msg: &str) -> Vec<u32> {
-        self.verbatim(prefix, self.outer(msg))
-    }
-
-    fn verbatim(&self, prefix: &[u32], msg: &str) -> Vec<u32> {
-        let mut tokens = prefix.to_vec();
-        tokens.extend(self.encode(msg));
+    /// A turn of `role`, `msg` as it is. A turn's text is encoded whole, as
+    /// the release encodes it: a newline may share a token with what is
+    /// beside it.
+    fn verbatim(&self, role: &str, msg: &str) -> Vec<u32> {
+        let mut tokens = vec![self.specials.im_start];
+        tokens.extend(self.encode(&format!("{role}\n{msg}")));
         tokens.extend(&self.turn_suffix);
         tokens
     }
 
     pub fn system(&self, msg: &str) -> Vec<u32> {
-        self.turn(&self.system_prefix, msg)
+        self.verbatim("system", self.outer(msg))
     }
 
     pub fn user(&self, msg: &str) -> Vec<u32> {
-        self.turn(&self.user_prefix, msg)
+        self.verbatim("user", self.outer(msg))
+    }
+
+    /// A user turn with `pictures`, their tokens, ahead of its text.
+    pub fn user_with(&self, pictures: &[u32], msg: &str) -> Vec<u32> {
+        let mut tokens = vec![self.specials.im_start];
+        tokens.extend(self.encode("user\n"));
+        tokens.extend(pictures);
+        tokens.extend(self.encode(self.outer(msg)));
+        tokens.extend(&self.turn_suffix);
+        tokens
     }
 
     /// Whether a request's cue leaves a thinking block open, so its answer
@@ -389,10 +384,8 @@ impl Template {
         let content = msg.map(|msg| self.outer(msg));
         let skip_empty = self.variant.reasoning_effort;
         match (self.instruction(effort), content) {
-            (Some(i), Some(c)) if !c.is_empty() => {
-                self.turn(&self.system_prefix, &format!("{i}\n\n{c}"))
-            }
-            (Some(i), _) => self.turn(&self.system_prefix, i),
+            (Some(i), Some(c)) if !c.is_empty() => self.system(&format!("{i}\n\n{c}")),
+            (Some(i), _) => self.system(i),
             (None, Some(c)) if !(skip_empty && c.is_empty()) => self.system(c),
             (None, _) => Vec::new(),
         }
@@ -435,7 +428,7 @@ impl Template {
                 None => block,
             }
         };
-        self.verbatim(&self.system_prefix, &text)
+        self.verbatim("system", &text)
     }
 
     /// Consecutive tool results, in one user turn. Qwen3-Coder's ends each
@@ -444,10 +437,10 @@ impl Template {
         if results.is_empty() {
             return Vec::new();
         }
-        let mut tokens = self.user_prefix.clone();
+        let mut text = String::new();
         for (i, value) in results.iter().enumerate() {
             if i > 0 {
-                tokens.extend(self.encode("\n"));
+                text.push('\n');
             }
             // Hermes and Qwen3-Coder write a result as it came; the XML
             // templates trim it.
@@ -456,15 +449,12 @@ impl Template {
             } else {
                 value
             };
-            tokens.extend(&self.tool_response_prefix);
-            tokens.extend(self.encode(value));
-            tokens.extend(&self.tool_response_suffix);
+            text.push_str(&format!("<tool_response>\n{value}\n</tool_response>"));
         }
         if self.variant.tools == ToolSyntax::Coder {
-            tokens.extend(self.encode("\n"));
+            text.push('\n');
         }
-        tokens.extend(&self.turn_suffix);
-        tokens
+        self.verbatim("user", &text)
     }
 
     /// An assistant turn and its calls. Its reasoning is replayed where the
@@ -508,7 +498,7 @@ impl Template {
             body.push_str(gap);
             body.push_str(&self.call_text(name, arguments));
         }
-        self.verbatim(&self.assistant_prefix, &body)
+        self.verbatim("assistant", &body)
     }
 }
 

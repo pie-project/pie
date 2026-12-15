@@ -23,8 +23,10 @@ model on hand:
   argument that spells `</tool_call>` and nested arguments), tokenized, and
   the reasoning and calls the host's own decoders read from each.
 
-`src/golden.rs` checks the driver against them: every prompt token for
-token, and every call exactly (reasoning compared trimmed: the host's
+`src/golden.rs` checks the driver against them: every prompt's text, its
+tokens those of the text encoded whole, as a release encodes it (the host
+encoded a turn in pieces, and split a newline from its neighbour in the four
+recordings `HOST_SPLIT` names), and every call exactly (reasoning compared trimmed: the host's
 decoder keeps the block's newlines). Both need the tokenizer the goldens
 were recorded with, so they are `#[ignore]`d:
 
@@ -52,11 +54,11 @@ functions call it), and records both sets:
 `release.expected.json` is what each Qwen text release's own chat template
 writes for the same requests and for those of `release.scenario.json` (a call's
 arguments as a client sends them, compact, which the host wrote as they came and
-a release's template writes again), read from its public repository and rendered by
+a release's template writes again; texts and results with newlines around them), read from its public repository and rendered by
 `harness/releases.py` (which names every repository and the knobs its programs
 state). `src/golden.rs` holds the driver to it, and lists where the two are
-known to differ. It compares text over Qwen3.5's tokenizer, not each
-release's own.
+known to differ. It compares the tokens of the text over Qwen3.5's tokenizer,
+not each release's own.
 
     pip install jinja2
     python3 harness/releases.py
