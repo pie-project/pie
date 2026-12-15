@@ -11,6 +11,7 @@ load("./checkpoints.poem", "read_expr", "read_tensor")
 load("./elemwise.poem", "residual_add", _snake = "snake")
 load("./mlp.poem", "gating", "glu")
 load("./nn.poem", "conv3d", "layernorm")
+load("./schedules.poem", "exponential_sigmas")
 
 # Submodules: SnakeBeta activation, Oobleck residual unit, Oobleck stereo VAE
 # encoder & decoder (Voxel), Fourier timing conditioners, and DiT transformer
@@ -370,9 +371,11 @@ def stable_audio(c):
     )
 
     def forward(s, inputs):
-        switch("reading", ["dit", "vae.encode", "vae.decode"])
+        switch("reading", ["dit", "vae.encode", "vae.decode", "schedule"])
         switch("stream", ["tokens", "context"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # The release scheduler's exponential sigmas (0.3 to 500), 256 wide.
+        exponential_sigmas(reading("schedule"), 256, 0.3, 500.0)
         s.dit(reading("dit"))
         s.vae_enc(reading("vae.encode"))
         s.vae_dec(reading("vae.decode"))
