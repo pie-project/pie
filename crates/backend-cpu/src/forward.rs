@@ -627,7 +627,16 @@ impl Forward {
             weights[id] = Some(Held::Floats {
                 rows,
                 width: each,
-                v: std::sync::Arc::new(laid(param.layout, v.into_iter().map(bf16).collect())),
+                // (an f32 weight is held as stored: a BatchNorm's statistics or a bias the device
+                // reads at f32 are not rounded through bf16)
+                v: std::sync::Arc::new(laid(
+                    param.layout,
+                    if param.dtype == Dtype::F32 {
+                        v
+                    } else {
+                        v.into_iter().map(bf16).collect()
+                    },
+                )),
             });
         }
         let mut pre_allreduce = vec![false; trace.values.len()];
