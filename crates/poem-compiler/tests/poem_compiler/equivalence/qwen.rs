@@ -142,7 +142,7 @@ pub fn qwen_checkpoint_with(
     }
     let tensors = match layout {
         QwenLayout::Hf | QwenLayout::Mlx => tensors,
-        QwenLayout::BlockFp8 => block_fp8(tensors),
+        QwenLayout::BlockFp8 => block_fp8(tensors, &format!("{p}layers.")),
         QwenLayout::ChannelFp8 => channel_fp8(tensors, p),
         QwenLayout::Nvfp4 => nvfp4(tensors, p),
         QwenLayout::MlxU4 => mlx_quantized(tensors),
@@ -225,7 +225,7 @@ pub fn closure_with(
     let (mut weighed, mut targeted) = (0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == package)
+        .filter(|d| d.package().is_some_and(|p| p.name() == package))
     {
         let id = d.model.id.as_str();
         let entry = moved
