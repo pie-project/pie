@@ -65,7 +65,7 @@ pub fn serve_every(
     let (mut weighed, mut targeted, mut stored) = (0, 0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == package)
+        .filter(|d| d.package().is_some_and(|p| p.name() == package))
     {
         let id = d.model.id.as_str();
         let entry = moved
@@ -131,7 +131,8 @@ pub fn params_of(deployment: &str) -> Params {
         act: None,
     });
     let trace = d
-        .package
+        .package()
+        .expect("an older deployment is its package's")
         .trace(&d.model.id, &dense, &d.name, poem::Platform::Cuda)
         .unwrap_or_else(|e| panic!("`{deployment}` does not trace: {e:#}"));
     trace
