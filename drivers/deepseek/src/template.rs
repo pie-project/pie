@@ -49,7 +49,9 @@ pub struct Specials {
     pub user: u32,
     pub assistant: u32,
     pub end_of_sentence: u32,
-    pub end_of_turn: u32,
+    /// `<|EOT|>`, a second stop, `None` where the tokenizer lacks it (R1's
+    /// Llama distills, R1-0528-Qwen3-8B): turns close on the first alone.
+    pub end_of_turn: Option<u32>,
     /// `<think>` and `</think>`, `None` where the tokenizer has neither
     /// (DeepSeek-V3's): the model then reasons in no block.
     pub think: Option<(u32, u32)>,
@@ -96,6 +98,7 @@ impl Specials {
             });
         // One of the two alone marks no block: refused by the other's name.
         let has_think = id(THINK_OPEN).is_some() || id(THINK_CLOSE).is_some();
+        let end_of_turn = id("<|EOT|>");
         let id = |literal: &str| {
             id(literal).ok_or_else(|| {
                 format!(
@@ -114,7 +117,7 @@ impl Specials {
             user: id("<｜User｜>")?,
             assistant: id("<｜Assistant｜>")?,
             end_of_sentence: id("<｜end▁of▁sentence｜>")?,
-            end_of_turn: id("<|EOT|>")?,
+            end_of_turn,
             think,
             tools,
         })
@@ -125,8 +128,11 @@ impl Specials {
     }
 
     /// The tokens that end the model's turn.
-    pub fn stops(&self) -> [u32; 2] {
-        [self.end_of_sentence, self.end_of_turn]
+    pub fn stops(&self) -> Vec<u32> {
+        [Some(self.end_of_sentence), self.end_of_turn]
+            .into_iter()
+            .flatten()
+            .collect()
     }
 }
 
@@ -684,5 +690,14 @@ mod tests {
         // R1's template writes none after a result; today's cue stays.
         assert_eq!(cue(ThinkCue::Open, true), (vec![], false));
         assert_eq!(cue(ThinkCue::None, true), (vec![assistant], false));
+    }
+
+    #[test]
+    fn a_tokenizer_without_the_second_stop_stops_on_the_first() {
+        let all = find(&V3).unwrap();
+        let literals: Vec<&str> = V3.iter().copied().filter(|l| *l != "<|EOT|>").collect();
+        let without = find(&literals).unwrap();
+        assert_eq!(all.stops().len(), 2);
+        assert_eq!(without.stops(), [without.end_of_sentence]);
     }
 }

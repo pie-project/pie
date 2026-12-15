@@ -132,17 +132,17 @@ enum Guide {
     /// choice.
     Matcher {
         matcher: Matcher,
-        stops: [u32; 2],
+        stops: Vec<u32>,
         ended: bool,
     },
     Trigger(Trigger),
 }
 
 impl Guide {
-    fn whole(matcher: Matcher, stops: [u32; 2]) -> Self {
+    fn whole(matcher: Matcher, stops: &[u32]) -> Self {
         Self::Matcher {
             matcher,
-            stops,
+            stops: stops.to_vec(),
             ended: false,
         }
     }
@@ -182,7 +182,7 @@ impl Guide {
 
 /// The grammar a request holds the output to, live.
 /// `calls` is whether the model calls tools at all.
-fn guide(req: &ChatRequest, stops: [u32; 2], calls: bool) -> Result<Option<Guide>, String> {
+fn guide(req: &ChatRequest, stops: &[u32], calls: bool) -> Result<Option<Guide>, String> {
     let forced = req.forces_tool_call();
     let formatted = req.response_format != ResponseFormat::Text;
     if forced && formatted {
@@ -202,7 +202,7 @@ fn guide(req: &ChatRequest, stops: [u32; 2], calls: bool) -> Result<Option<Guide
             .flatten()
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
         let grammar = Grammar::from_ebnf(&source).map_err(|e| format!("tool grammar: {e:?}"))?;
-        return Ok(Some(Guide::whole(Matcher::new(&grammar, &stops), stops)));
+        return Ok(Some(Guide::whole(Matcher::new(&grammar, stops), stops)));
     }
     let grammar = match &req.response_format {
         ResponseFormat::Text => return Ok(None),
@@ -220,7 +220,7 @@ fn guide(req: &ChatRequest, stops: [u32; 2], calls: bool) -> Result<Option<Guide
             // A grammar could end where the turn could: at a stop token
             // (the host's list named each stop twice, as its stops and its seal).
             let mut ends = stops.to_vec();
-            ends.extend(stops);
+            ends.extend_from_slice(stops);
             let tag = Trigger::new(structures, tag.triggers.clone(), ends);
             return Ok(Some(Guide::Trigger(tag)));
         }
@@ -228,7 +228,7 @@ fn guide(req: &ChatRequest, stops: [u32; 2], calls: bool) -> Result<Option<Guide
         ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
             .map_err(|e| format!("response_format schema: {e:?}"))?,
     };
-    Ok(Some(Guide::whole(Matcher::new(&grammar, &stops), stops)))
+    Ok(Some(Guide::whole(Matcher::new(&grammar, stops), stops)))
 }
 
 /// A choice's generation: plain fires, or a block drafter's rounds.
@@ -350,7 +350,7 @@ async fn generate(
     // the request's mistake, a 400 in its protocol's shape.
     let stops = t.specials.stops();
     let mut matcher = prompt::tools_written(&req, t)
-        .and_then(|()| guide(&req, stops, t.calls_tools()))
+        .and_then(|()| guide(&req, &stops, t.calls_tools()))
         .map_err(|e| emit_error(protocol.invalid(e)))?;
     let mut prompt = prompt::build(&req, t)?;
     let prompt_len = prompt.tokens.len();
