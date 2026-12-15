@@ -1,5 +1,3 @@
-# TRANSITION ONLY: the Muse Spark family sits under `lib/` (the shared helpers' place) while `../muse_spark.poem` still serves its specs; once they move, that file goes and this one becomes `models/muse_spark.poem`.
-#
 # Muse Spark Open as a program: `muse_spark(c)` is the model a size's entry
 # binds, `c` its dimensions; `layers` and `experts`, a miniature's depth and
 # expert count, read the first of each from the whole model's checkpoint.
@@ -230,7 +228,9 @@ def muse_spark(c, layers = None, experts = None):
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
         return [checkpoint(
             "hf",
-            recognizes = lambda checkpoint: has("model.language_model.embed_tokens.weight"),
+            # Its first residual gate: every multimodal release under
+            # `model.language_model.` holds the table.
+            recognizes = lambda checkpoint: has("model.language_model.layers.0.post_attention_residual_gate.gate"),
             extra = lambda b, s: read_spark(b, s, c),
         )]
 

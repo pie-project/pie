@@ -719,6 +719,10 @@ impl Shell {
     /// residency check can price the arena scratch the compile reserves before
     /// it chooses which weights stay resident.
     pub fn prepare(boot: Boot<'_>) -> Result<PreparedLoad<'_>> {
+        // No kernel here runs relative-position attention: refused by name before anything loads.
+        poem_exec::refuse_ops(&boot.trace, |op| {
+            matches!(op, poem_ir::Operation::Attn(poem_ir::Attn::RelPos { .. }))
+        })?;
         // Diffusion and conditioning activations leave the fp16 range.
         let wide_range = boot
             .trace
@@ -1519,6 +1523,21 @@ impl PreparedLoad<'_> {
             })
         });
         let states_mrope = declared_width(&boot.trace, RuntimeInput::MropePositions) > 0;
+
+        // No stage of this backend fills a fire's image marks: a trace that
+        // reads them is refused here, at load, not read as zeros.
+        if boot
+            .trace
+            .values
+            .iter()
+            .any(|decl| matches!(decl.def, poem_ir::Def::Input(RuntimeInput::ImageMarks)))
+        {
+            return Err(Fault::Unbound {
+                what: "each token row's image mark (`inputs.image_marks()`): this backend \
+                       does not stage image marks"
+                    .to_string(),
+            });
+        }
         let patch_fold = patch_fold(&boot.trace);
         let drops_patch_rows = boot
             .trace

@@ -54,12 +54,21 @@ fn template(variant: &str) -> Template {
     Template::new(encode, specials, Variant::of_args(&args).unwrap()).unwrap()
 }
 
+/// Where the host split a newline from the text it shares a token with.
+const HOST_SPLIT: &[&str] = &[
+    "interleaved/tools_empty_system",
+    "interleaved/tool_round_no_text",
+    "next/tools_empty_system",
+    "next/tool_round_no_text",
+];
+
 #[test]
 #[ignore = "needs QWEN35_TOKENIZER: Qwen3.5's tokenizer.json"]
-fn a_prompt_is_the_tokens_the_hosts_template_wrote_in_every_variant() {
+fn a_prompt_is_the_text_the_hosts_template_wrote_in_every_variant() {
     let scenarios = golden("render.scenario.json");
     let expected = golden("render.expected.json");
     assert_eq!(expected.len(), 4 * scenarios.len());
+    let mut split = Vec::new();
     for want in &expected {
         let (variant, name) = (
             want["variant"].as_str().unwrap(),
@@ -71,10 +80,20 @@ fn a_prompt_is_the_tokens_the_hosts_template_wrote_in_every_variant() {
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
             .unwrap_or_else(|e| panic!("{variant}/{name}: {e:?}"));
         let prompt = prompt::build(&req, &t).unwrap();
-        let want_tokens: Vec<u32> = serde_json::from_value(want["tokens"].clone()).unwrap();
+        // The host encoded a turn in pieces; a release encodes its text whole.
+        let host: Vec<u32> = serde_json::from_value(want["tokens"].clone()).unwrap();
+        let text = want["text"].as_str().unwrap();
+        assert_eq!(
+            tokenizer().decode(&host, tokenizer::Specials::Keep),
+            text,
+            "{variant}/{name}"
+        );
+        if host != encode(text) {
+            split.push(format!("{variant}/{name}"));
+        }
         assert_eq!(
             prompt.tokens,
-            want_tokens,
+            encode(text),
             "{variant}/{name}:\n got {:?}\nwant {:?}",
             tokenizer().decode(&prompt.tokens, tokenizer::Specials::Keep),
             want["text"]
@@ -96,6 +115,7 @@ fn a_prompt_is_the_tokens_the_hosts_template_wrote_in_every_variant() {
             "{variant}/{name}: stops"
         );
     }
+    assert_eq!(split, HOST_SPLIT);
 }
 
 #[test]
@@ -171,13 +191,15 @@ const DIFFERS: &[(&str, &[&str])] = &[
     ("bonsai_2p5", &["history_reasoning_inline"]),
 ];
 
-/// Each release's template over the scenarios (`release.expected.json`,
-/// recorded by `harness/releases.py`) is the text of the driver's prompt with
+/// Each release's template over the scenarios, and over those only a release
+/// answers for (`release.scenario.json`): its text (`release.expected.json`,
+/// recorded by `harness/releases.py`) encoded whole is the driver's prompt with
 /// the knobs the release's programs state, except exactly where `DIFFERS` says.
 #[test]
 #[ignore = "needs QWEN35_TOKENIZER: Qwen3.5's tokenizer.json"]
-fn a_prompt_is_the_text_each_releases_template_writes_but_where_known() {
-    let scenarios = golden("render.scenario.json");
+fn a_prompt_is_the_tokens_of_each_releases_template_but_where_known() {
+    let mut scenarios = golden("render.scenario.json");
+    scenarios.extend(golden("release.scenario.json"));
     let specials = Specials::find(|literal| tokenizer().token_to_id(literal)).unwrap();
     let recorded = golden("release.expected.json");
     for (release, differs) in DIFFERS {
@@ -200,13 +222,52 @@ fn a_prompt_is_the_text_each_releases_template_writes_but_where_known() {
             let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
                 .unwrap_or_else(|e| panic!("{release}/{name}: {e:?}"));
             let prompt = prompt::build(&req, &t).unwrap();
-            if tokenizer().decode(&prompt.tokens, tokenizer::Specials::Keep) != text {
+            // The template's text is encoded whole, as the release encodes it.
+            if prompt.tokens != encode(text) {
                 found.push(name);
             }
         }
         assert_eq!(found, *differs, "{release}");
     }
     assert_eq!(recorded.len(), DIFFERS.len() * scenarios.len());
+}
+
+/// A user turn's pictures and texts, in every order a client sends them, as
+/// the picture-reading releases' templates write them
+/// (`picture.expected.json`). A picture here is the span the template marks,
+/// one placeholder long.
+#[test]
+#[ignore = "needs QWEN35_TOKENIZER: Qwen3.5's tokenizer.json"]
+fn a_picture_stands_where_each_releases_template_writes_it() {
+    let scenarios = golden("picture.scenario.json");
+    let specials = Specials::find(|literal| tokenizer().token_to_id(literal)).unwrap();
+    let recorded = golden("picture.expected.json");
+    assert_eq!(recorded.len() % scenarios.len(), 0);
+    assert!(!recorded.is_empty());
+    for want in recorded {
+        let at = format!("{}/{}", want["release"], want["name"]);
+        let variant = Variant::of_args(&want["driver_args"]).unwrap();
+        let t = Template::new(encode, specials, variant).unwrap();
+        let scenario = scenarios
+            .iter()
+            .find(|s| s["name"] == want["name"])
+            .unwrap();
+        let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+        let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
+            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        let prompt = prompt::build_with(&req, &t, |bytes| {
+            let span = encode("<|vision_start|><|image_pad|><|vision_end|>");
+            Ok((span, bytes.to_vec()))
+        })
+        .unwrap();
+        assert_eq!(
+            prompt.tokens,
+            encode(want["text"].as_str().unwrap()),
+            "{at}"
+        );
+        let sent: Vec<&Vec<u8>> = req.messages.iter().flat_map(|m| &m.images).collect();
+        assert_eq!(prompt.images.iter().collect::<Vec<_>>(), sent, "{at}");
+    }
 }
 
 /// Qwen 3.8 writes one instruction for `xhigh`, for `high` and for a
@@ -226,4 +287,47 @@ fn a_high_effort_and_none_stated_read_as_xhigh() {
     assert_eq!(tokens(json!("high")), xhigh);
     assert_eq!(tokens(Value::Null), xhigh);
     assert_ne!(tokens(json!("low")), xhigh);
+}
+
+/// Nanbeige 4.3's template over the 28 and over rows of its own
+/// (`tests/golden/nanbeige`, recorded by `tests/drivers/release_goldens.py`
+/// at a pinned commit), token for token by its own tokenizer.
+#[test]
+#[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
+fn a_prompt_is_the_tokens_of_nanbeiges_template() {
+    static T: OnceLock<tokenizer::Tokenizer> = OnceLock::new();
+    let release = golden("nanbeige/releases.json").remove(0);
+    let dir = std::env::var("RELEASE_DIR").expect("RELEASE_DIR names the releases' directory");
+    let path = format!(
+        "{dir}/{}/{}/tokenizer.json",
+        release["repo"].as_str().unwrap().replace('/', "--"),
+        release["revision"].as_str().unwrap()
+    );
+    let t = T.get_or_init(|| {
+        tokenizer::Tokenizer::from_file(std::path::Path::new(&path)).expect("tokenizer")
+    });
+    let specials = Specials::find(|literal| t.token_to_id(literal)).unwrap();
+    let variant = Variant::of_args(&release["driver_args"]).unwrap();
+    let template = Template::new(|s| T.get().unwrap().encode(s), specials, variant).unwrap();
+    let scenarios = golden("nanbeige/render.scenario.json");
+    let (mut refused, mut differs) = (0, Vec::new());
+    for want in golden("nanbeige/render.expected.json") {
+        let name = &want["name"];
+        let scenario = scenarios.iter().find(|s| s["name"] == *name).unwrap();
+        let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+        let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap();
+        let prompt = prompt::build(&req, &template);
+        if want["refused"].is_string() {
+            assert!(prompt.is_err(), "{name}");
+            refused += 1;
+            continue;
+        }
+        if json!(prompt.unwrap().tokens) != want["tokens"] {
+            differs.push(name.as_str().unwrap().to_string());
+        }
+    }
+    assert!(refused > 0);
+    // The template prints a null text as the word `None`. The driver writes
+    // none: the request does not tell a null text from an empty one.
+    assert_eq!(differs, ["round_null_text"]);
 }

@@ -4,6 +4,7 @@
 //! a grammar holds only what goes between them.
 
 use inferlet::grammar::{Grammar, Matcher};
+use inferlet::guide::Hold;
 
 /// Where a held answer stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,16 +82,17 @@ impl Forced {
             call,
         }
     }
+}
 
-    /// The tokens allowed next as a packed bitmask.
-    pub fn mask(&self) -> Vec<u32> {
+impl Hold for Forced {
+    fn mask(&self) -> Vec<u32> {
         match self.place {
             Place::Inside => self.call.mask(),
             place => packed(&self.tokens.allowed(place), self.words),
         }
     }
 
-    pub fn accept(&mut self, token: u32) -> Result<(), String> {
+    fn accept(&mut self, token: u32) -> Result<(), String> {
         let next = self.tokens.after(self.place, token)?;
         match self.place {
             Place::Inside => self
@@ -105,7 +107,7 @@ impl Forced {
     }
 
     /// A stop token ended the answer.
-    pub fn ended(&self) -> bool {
+    fn ended(&self) -> bool {
         self.place == Place::Ended
     }
 }
@@ -121,6 +123,8 @@ fn packed(ids: &[u32], words: usize) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    use inferlet::guide::{Guide, check_cuts};
+
     use super::*;
 
     fn end(one: bool, tokens: &[u32]) -> Result<Place, String> {
@@ -146,6 +150,44 @@ mod tests {
         assert!(end(true, &[40, 7, 41, 40]).is_err());
         assert!(end(false, &[40, 7, 41, 7]).is_err());
         assert!(end(false, &[40, 41, 1, 40]).is_err());
+    }
+
+    /// The answer's frame by itself: inside a call, whatever it spells.
+    struct Frame(Tokens, Place);
+
+    impl Hold for Frame {
+        fn mask(&self) -> Vec<u32> {
+            match self.1 {
+                Place::Inside => vec![u32::MAX; 2],
+                place => packed(&self.0.allowed(place), 2),
+            }
+        }
+
+        fn accept(&mut self, token: u32) -> Result<(), String> {
+            self.1 = self.0.after(self.1, token)?;
+            Ok(())
+        }
+
+        fn ended(&self) -> bool {
+            self.1 == Place::Ended
+        }
+    }
+
+    #[test]
+    fn a_turn_cut_at_a_calls_token_or_within_it_goes_on_where_it_stood() {
+        const CLOSE: u32 = 50;
+        for (one, turn) in [
+            (true, &[7, 40, CLOSE, 40, 8, 9, 41, 1][..]),
+            (false, &[7, CLOSE, 40, 8, 41, 40, 9, 41, 2]),
+        ] {
+            let held = Tokens {
+                open: 40,
+                close: 41,
+                stops: [1, 2],
+                one,
+            };
+            check_cuts(|| Guide::by(Frame(held, Place::Start)).past(CLOSE), turn);
+        }
     }
 
     #[test]

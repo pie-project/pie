@@ -1,0 +1,56 @@
+[
+ {
+  "source": "MiniMaxAI/MiniMax-H3 tokenizer/tokenizer.json",
+  "entries": [
+   "minimax_h3_fl2va.poem"
+  ],
+  "vocab": 151669,
+  "split": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+  "adds": [],
+  "added": {
+   "<|endoftext|>": 151643,
+   "<|im_start|>": 151644,
+   "<|im_end|>": 151645,
+   "<|vision_start|>": 151652,
+   "<|vision_end|>": 151653,
+   "<|image_pad|>": 151655
+  }
+ },
+ {
+  "source": "MiniMaxAI/MiniMax-H3-Image tokenizer/tokenizer.json",
+  "entries": [
+   "minimax_h3_image.poem"
+  ],
+  "vocab": 151669,
+  "split": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+  "adds": [],
+  "added": {
+   "<|endoftext|>": 151643,
+   "<|im_start|>": 151644,
+   "<|im_end|>": 151645,
+   "<|vision_start|>": 151652,
+   "<|vision_end|>": 151653,
+   "<|image_pad|>": 151655
+  }
+ },
+ {
+  "source": "moonshotai/Kimi-K3 tiktoken.model, with the 256 control ids and the split its tokenization_kimi.py adds",
+  "entries": [
+   "kimi_k3_2p8t.poem"
+  ],
+  "vocab": 163840,
+  "split": "[\\p{Han}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+  "adds": [],
+  "added": {}
+ },
+ {
+  "source": "moonshotai/Kimi-K3.1-Pro tiktoken.model, with the 256 control ids and the split its tokenization_kimi.py adds",
+  "entries": [
+   "kimi_k31_pro.poem"
+  ],
+  "vocab": 163840,
+  "split": "[\\p{Han}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+  "adds": [],
+  "added": {}
+ }
+]

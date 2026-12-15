@@ -16,6 +16,18 @@
 //! what they read and serve ([`served`], [`loads`]) over checkpoints spelled
 //! as its releases spell them, and held by their pinned digests.
 
+pub mod audio;
+pub mod chatterbox;
+pub mod csm;
+pub mod f5_tts;
+pub mod fish_drama3;
+pub mod kokoro;
+pub mod omnivoice;
+pub mod qwen3_tts;
+pub mod stable_audio;
+pub mod voxcpm2;
+pub mod zonos3;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -27,6 +39,8 @@ use poem_compiler::catalog::{Deployment, Refused, one_rank};
 use serde_json::Value;
 
 pub mod altered;
+pub mod closure;
+pub mod conformer;
 pub mod deepseek3;
 pub mod deepseek4;
 pub mod diffusion;
@@ -34,26 +48,59 @@ pub mod dots3_note;
 pub mod encoders;
 pub mod ergo;
 pub mod ernie5;
+pub mod falcon;
+pub mod family;
+pub mod florence2;
+pub mod gemma;
 pub mod gigachat4;
 pub mod glm4;
 pub mod glm5;
 pub mod glm5_next;
+pub mod gpt2;
+pub mod gpt_neox;
+pub mod gpt_oss;
+pub mod granite_docling;
 pub mod haru;
 pub mod hunyuan4;
 pub mod infix;
 pub mod inkling;
+pub mod kimi_k3;
+pub mod lfm2_moe;
+pub mod lfm3;
+pub mod llama4;
+pub mod llama;
+pub mod mimi;
+pub mod mimo2;
 pub mod minicpm5;
+pub mod minimax_h3;
 pub mod minimax_m2;
 pub mod minimax_m3;
+pub mod mistral3;
+pub mod moondream2;
+pub mod moonshine;
 pub mod muse;
 pub mod nanbeige4;
+pub mod nemotron_h;
 pub mod owl2;
+pub mod paddleocr_vl;
+pub mod phi;
+pub mod pi0;
 pub mod quant;
 pub mod qwen;
+pub mod qwen25_vl;
+pub mod qwen3_asr;
+pub mod qwen3_vl;
+pub mod smolvla;
+pub mod unlimited_ocr;
+pub mod vision_encoders;
+pub mod wav2vec2;
+pub mod whisper;
 
 /// What the gate found alike: whether it read a checkpoint's contract, and the parts whose media it compared.
 #[derive(Debug)]
 pub struct Alike {
+    /// The lanes compared, one per pick of a value for every switch.
+    pub lanes: usize,
     pub contract: bool,
     pub media: Vec<String>,
 }
@@ -273,7 +320,7 @@ pub fn gate_with(
 
 /// Where the gate's program takes each weight's precision from.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Precisions {
+pub enum Precisions {
     /// The older deployment's, weight by weight.
     Older,
     /// What the checkpoint stores ([`Program::stored_precisions`]).
@@ -331,10 +378,27 @@ fn gated(
     precisions: Precisions,
     knob: impl FnOnce(&mut Knobs),
 ) -> Result<Alike, String> {
-    let d = poem_compiler::catalog::deployment(deployment)
-        .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
     let program = Program::open(&Source::dir(root()), entry)
         .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
+    gate_program(
+        deployment, entry, &program, checkpoint, ids, precisions, knob,
+    )
+}
+
+/// [`gate`] of a program opened already (one edited in memory, say), named
+/// `entry` in what it reports, its precisions taken as `precisions` says.
+pub fn gate_program(
+    deployment: &str,
+    entry: &str,
+    program: &Program,
+    checkpoint: Option<&ztensor::Source>,
+    ids: Option<&Ids>,
+    precisions: Precisions,
+    knob: impl FnOnce(&mut Knobs),
+) -> Result<Alike, String> {
+    let d = poem_compiler::catalog::repository()
+        .deployment(deployment)
+        .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
     let mut knobs = knobs(d)?;
     // A deployment naming no drafter drafts by itself, where it can: the
     // program's part `self`.
@@ -366,7 +430,7 @@ fn gated(
         }
     }
     knob(&mut knobs);
-    let media = media_difference(d, &program, &knobs, ids)
+    let media = media_difference(d, program, &knobs, ids)
         .map_err(|how| format!("`{entry}` reads media otherwise than `{deployment}`: {how}"))?;
     let platform = Platform::Cuda;
     let old = d
@@ -377,7 +441,8 @@ fn gated(
     let new = program
         .trace(&d.name, platform, &knobs)
         .map_err(|e| format!("`{entry}` does not trace: {e:#}"))?;
-    same_lanes(&old, &new).map_err(|e| format!("`{entry}` against `{deployment}`: {e}"))?;
+    let lanes =
+        same_lanes(&old, &new).map_err(|e| format!("`{entry}` against `{deployment}`: {e}"))?;
     if let Some(how) = poem_ir::canon::difference(&old, &new) {
         return Err(format!(
             "`{entry}` against `{deployment}`: the lanes hash alike, the graphs do not: {how}"
@@ -385,25 +450,55 @@ fn gated(
     }
     let Some(src) = checkpoint else {
         return Ok(Alike {
+            lanes,
             contract: false,
             media,
         });
+    };
+    // Each imported as it stands. A side a plain import cannot read (a
+    // reader taking one plane apart into a join's legs reads only under that
+    // join) is imported again with the joins the compiler makes of its own
+    // trace, as a load imports it. Tiling and cuts lay the planes out
+    // otherwise, and the contract read is not theirs to change; nor are the
+    // joins where a side reads without them, so no gate a plain import
+    // passes or fails turns on them (and a join's materialized legs cost a
+    // full-size fixture its weight in memory).
+    let joined = |lowering: poem::Lowering| poem::Lowering {
+        joins: lowering.joins,
+        ..Default::default()
     };
     let was = d
         .package()
         .unwrap()
         .import(&d.model.id, &d.deploy, src, platform)
+        .or_else(|_| {
+            d.package().unwrap().import_lowered(
+                &d.model.id,
+                &d.deploy,
+                src,
+                platform,
+                &joined(d.lowering(platform)),
+            )
+        })
         .map_err(|e| format!("`{deployment}` does not import the checkpoint: {e}"))?;
     let is = program
         .import(src, platform, &knobs)
+        .or_else(|_| {
+            let lowering = joined(poem_compiler::catalog::lowering_of(&new, d.deploy.tp));
+            program.import_lowered(src, platform, &knobs, &lowering)
+        })
         .map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))?;
     if let Some(how) = contract_difference(&was, &is) {
         return Err(format!(
             "`{entry}` reads the checkpoint otherwise than `{deployment}`: {how}"
         ));
     }
+    // The older contract is done with; a full-size fixture's plan is
+    // as large again.
+    drop(was);
     planned(src, &is).map_err(|e| format!("`{entry}` {e}"))?;
     Ok(Alike {
+        lanes,
         contract: true,
         media,
     })
@@ -490,7 +585,12 @@ fn media_difference(
             let ids = ids.ok_or_else(|| {
                 format!("`{part}`'s markers: the gate is given no ids of the release's tokenizer")
             })?;
-            for marker in [&was.prefix, &was.placeholder, &was.suffix] {
+            // A still framed by no prefix or suffix states the marker empty:
+            // no marker, no id to pin.
+            for marker in [&was.prefix, &was.placeholder, &was.suffix]
+                .into_iter()
+                .filter(|m| !m.is_empty())
+            {
                 let held: Vec<u32> = program
                     .tokenizers()
                     .values()
@@ -1103,7 +1203,7 @@ fn modelopt_quantized(tensors: Vec<Held>) -> Vec<Held> {
 
 /// A safetensors file of `tensors`, each zero: its header written and its
 /// data left a hole, so a model's checkpoint at full size costs its header.
-fn sparse_safetensors(path: &Path, mut tensors: Vec<Held>) -> ztensor::Source {
+pub fn sparse_safetensors(path: &Path, mut tensors: Vec<Held>) -> ztensor::Source {
     tensors.sort_by(|a, b| a.0.cmp(&b.0));
     let mut header = serde_json::Map::new();
     let mut at = 0u64;

@@ -383,6 +383,7 @@ impl Shell {
                     routes: &shot.routes,
                     positions: &shot.positions,
                     token_positions: &[],
+                    marks: &[],
                     grids: &shot.grids,
                 })
             })
@@ -466,5 +467,44 @@ pub(super) fn voxel_block(trace: &poem_ir::Trace) -> [u32; 3] {
         }
         block = [1, block[1].max(chain[0]), block[2].max(chain[1])];
     }
-    block
+    // A convolution padded by its whole kernel makes an extent its stride
+    // does not divide (128 bands to 65, 33, 17), so strides and factors do
+    // not multiply up to what a later unshuffle divides: the first longer
+    // extent of one axis that every rule maps.
+    let maps = |block: &[u32; 3]| crate::voxels::maps_clip(trace, *block);
+    if maps(&block) {
+        return block;
+    }
+    let [_, h, w] = block;
+    (h..=LONGEST_BLOCK)
+        .map(|h| [1, h, w])
+        .find(maps)
+        .or_else(|| (w..=LONGEST_BLOCK).map(|w| [1, h, w]).find(maps))
+        .unwrap_or(block)
+}
+
+/// The longest spatial axis `voxel_block` looks for.
+const LONGEST_BLOCK: u32 = 4096;
+
+#[cfg(test)]
+mod tests {
+    use poem::star::{Knobs, Program, Source};
+
+    /// The blocks the conformer subsamplers arm over: three strides of 2 and
+    /// 16 bands, and Nemotron's, whose padding makes 17 bands of 122 to 129.
+    #[test]
+    fn a_block_is_one_every_grid_rule_maps() {
+        let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        for (entry, block) in [
+            ("parakeet_mini.poem", [1, 128, 8]),
+            ("nemotron35_asr_mini.poem", [1, 122, 1]),
+        ] {
+            let trace = Program::open(&Source::dir(&models), entry)
+                .unwrap()
+                .trace(entry, poem::Platform::Cuda, &Knobs::default())
+                .unwrap();
+            assert_eq!(super::voxel_block(&trace), block, "{entry}");
+            assert!(crate::voxels::maps_clip(&trace, block), "{entry}");
+        }
+    }
 }

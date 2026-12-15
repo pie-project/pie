@@ -21,6 +21,8 @@ pub const TOOL_CALL_CLOSE: &str = "</tool_call>";
 /// Qwen3's (and Qwen3-Next's) Hermes tool description, word for word.
 const HERMES_TOOLS_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
 const HERMES_TOOLS_TAIL: &str = "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
+/// Nanbeige 4.3's, behind the Hermes head.
+const HERMES_XML_TOOLS_TAIL: &str = "\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>";
 /// Qwen3.8's `chat_template.jinja`, word for word; `medium` writes none.
 const EFFORT_XHIGH: &str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
 const EFFORT_LOW: &str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
@@ -37,6 +39,12 @@ pub enum ToolSyntax {
     /// `"coder"`: Qwen3-Coder's own, each tool as nested XML behind the
     /// system message.
     Coder,
+    /// `"hermes_xml"`: each tool as JSON where Hermes puts them, its calls in
+    /// Qwen3-Coder's XML. The template that has it (Nanbeige 4.3's) also runs
+    /// its own system text into the tools with no line between, trims an
+    /// assistant's text and reasoning whatever it keeps of others, and
+    /// refuses a system message past the first.
+    HermesXml,
 }
 
 impl ToolSyntax {
@@ -45,8 +53,10 @@ impl ToolSyntax {
             Some("json") => Ok(Self::Json),
             Some("xml") => Ok(Self::Xml),
             Some("coder") => Ok(Self::Coder),
+            Some("hermes_xml") => Ok(Self::HermesXml),
             _ => Err(format!(
-                "`driver_args.tools` is \"json\", \"xml\" or \"coder\", not {value}"
+                "`driver_args.tools` is \"json\", \"xml\", \"coder\" or \"hermes_xml\", not \
+                 {value}"
             )),
         }
     }
@@ -219,21 +229,31 @@ impl Specials {
     }
 }
 
+/// `text` as the tokens it has behind a special token. A tokenizer that marks
+/// the first word of what it is handed (SentencePiece's space ahead of a
+/// text) marks none there; any other encodes it as it would alone.
+fn within(encode: fn(&str) -> Vec<u32>, im_start: u32, text: &str) -> Vec<u32> {
+    let mut tokens = encode(&format!("<|im_start|>{text}"));
+    if tokens.first() != Some(&im_start) {
+        return encode(text);
+    }
+    tokens.remove(0);
+    tokens
+}
+
 /// The template over a tokenizer's `encode`.
 pub struct Template {
     encode: fn(&str) -> Vec<u32>,
+    /// What the model's tokenizer opens a text on, where its program states
+    /// one (Nanbeige's `<|im_start|>`; Qwen's state none).
+    pub bos: Option<u32>,
     pub specials: Specials,
     pub variant: Variant,
     /// The tokens of the thinking block, `None` where the template knows none.
     pub think: Option<(u32, u32)>,
-    system_prefix: Vec<u32>,
-    user_prefix: Vec<u32>,
-    assistant_prefix: Vec<u32>,
-    turn_suffix: Vec<u32>,
+    pub turn_suffix: Vec<u32>,
     generation_header: Vec<u32>,
     quiet_header: Vec<u32>,
-    tool_response_prefix: Vec<u32>,
-    tool_response_suffix: Vec<u32>,
 }
 
 impl Template {
@@ -252,6 +272,8 @@ impl Template {
                  with; a model whose template knows no thinking states `thinks = False`"
             ));
         }
+        let encode_start = encode;
+        let encode = |text: &str| within(encode_start, specials.im_start, text);
         let newline = encode("\n");
         let header = |role: &str| -> Vec<u32> {
             let mut tokens = vec![specials.im_start];
@@ -261,10 +283,6 @@ impl Template {
         };
         let mut turn_suffix = vec![specials.im_end];
         turn_suffix.extend(&newline);
-        let mut tool_response_prefix = encode("<tool_response>");
-        tool_response_prefix.extend(&newline);
-        let mut tool_response_suffix = newline.clone();
-        tool_response_suffix.extend(encode("</tool_response>"));
         let mut generation_header = header("assistant");
         if variant.think_cue {
             generation_header.extend(encode("<think>\n"));
@@ -280,23 +298,29 @@ impl Template {
             quiet_header.extend(&gap);
         }
         Ok(Self {
-            encode,
+            encode: encode_start,
+            bos: None,
             specials,
             variant,
             think,
-            system_prefix: header("system"),
-            user_prefix: header("user"),
-            assistant_prefix: header("assistant"),
             turn_suffix,
             generation_header,
             quiet_header,
-            tool_response_prefix,
-            tool_response_suffix,
         })
     }
 
+    /// Text of a turn, behind one of its marks.
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        (self.encode)(text)
+        within(self.encode, self.specials.im_start, text)
+    }
+
+    /// A text of its own, a raw prompt: behind the bos, once.
+    pub fn raw(&self, text: &str) -> Vec<u32> {
+        let mut tokens = (self.encode)(text);
+        if let Some(bos) = self.bos.filter(|bos| tokens.first() != Some(bos)) {
+            tokens.insert(0, bos);
+        }
+        tokens
     }
 
     /// A message's text, without its outer spaces where the variant trims.
@@ -304,23 +328,23 @@ impl Template {
         if self.variant.trims { msg.trim() } else { msg }
     }
 
-    fn turn(&self, prefix: &[u32], msg: &str) -> Vec<u32> {
-        self.verbatim(prefix, self.outer(msg))
-    }
-
-    fn verbatim(&self, prefix: &[u32], msg: &str) -> Vec<u32> {
-        let mut tokens = prefix.to_vec();
-        tokens.extend(self.encode(msg));
+    /// A turn of `role`, `msg` as it is. A turn's text is encoded whole, as
+    /// the release encodes it: a newline may share a token with what is
+    /// beside it.
+    fn verbatim(&self, role: &str, msg: &str) -> Vec<u32> {
+        let mut tokens = vec![self.specials.im_start];
+        tokens.extend(self.encode(&format!("{role}\n{msg}")));
         tokens.extend(&self.turn_suffix);
         tokens
     }
 
     pub fn system(&self, msg: &str) -> Vec<u32> {
-        self.turn(&self.system_prefix, msg)
+        self.verbatim("system", self.outer(msg))
     }
 
+    #[cfg(test)]
     pub fn user(&self, msg: &str) -> Vec<u32> {
-        self.turn(&self.user_prefix, msg)
+        self.verbatim("user", self.outer(msg))
     }
 
     /// Whether a request's cue leaves a thinking block open, so its answer
@@ -359,10 +383,8 @@ impl Template {
         let content = msg.map(|msg| self.outer(msg));
         let skip_empty = self.variant.reasoning_effort;
         match (self.instruction(effort), content) {
-            (Some(i), Some(c)) if !c.is_empty() => {
-                self.turn(&self.system_prefix, &format!("{i}\n\n{c}"))
-            }
-            (Some(i), _) => self.turn(&self.system_prefix, i),
+            (Some(i), Some(c)) if !c.is_empty() => self.system(&format!("{i}\n\n{c}")),
+            (Some(i), _) => self.system(i),
             (None, Some(c)) if !(skip_empty && c.is_empty()) => self.system(c),
             (None, _) => Vec::new(),
         }
@@ -379,6 +401,8 @@ impl Template {
         } else {
             &self.variant.default_tools_system
         };
+        // Where the text is the template's own, and no line parts it from the tools.
+        let joined = system.is_none() && self.variant.tools == ToolSyntax::HermesXml;
         let system = system.or(default.as_deref());
         if tools.is_empty() {
             return self.plain_system(system, effort);
@@ -398,11 +422,12 @@ impl Template {
             text
         } else {
             match system {
+                Some(content) if joined => format!("{content}{block}"),
                 Some(content) => format!("{content}\n\n{block}"),
                 None => block,
             }
         };
-        self.verbatim(&self.system_prefix, &text)
+        self.verbatim("system", &text)
     }
 
     /// Consecutive tool results, in one user turn. Qwen3-Coder's ends each
@@ -411,10 +436,10 @@ impl Template {
         if results.is_empty() {
             return Vec::new();
         }
-        let mut tokens = self.user_prefix.clone();
+        let mut text = String::new();
         for (i, value) in results.iter().enumerate() {
             if i > 0 {
-                tokens.extend(self.encode("\n"));
+                text.push('\n');
             }
             // Hermes and Qwen3-Coder write a result as it came; the XML
             // templates trim it.
@@ -423,15 +448,12 @@ impl Template {
             } else {
                 value
             };
-            tokens.extend(&self.tool_response_prefix);
-            tokens.extend(self.encode(value));
-            tokens.extend(&self.tool_response_suffix);
+            text.push_str(&format!("<tool_response>\n{value}\n</tool_response>"));
         }
         if self.variant.tools == ToolSyntax::Coder {
-            tokens.extend(self.encode("\n"));
+            text.push('\n');
         }
-        tokens.extend(&self.turn_suffix);
-        tokens
+        self.verbatim("user", &text)
     }
 
     /// An assistant turn and its calls. Its reasoning is replayed where the
@@ -446,8 +468,9 @@ impl Template {
         current: bool,
     ) -> Vec<u32> {
         let blocks = self.think.is_some();
+        let trims = self.variant.trims || self.variant.tools == ToolSyntax::HermesXml;
         let (reasoning, answer) = if blocks {
-            split_reasoning(msg, self.variant.trims)
+            split_reasoning(msg, trims)
         } else {
             ("", self.outer(msg))
         };
@@ -474,7 +497,7 @@ impl Template {
             body.push_str(gap);
             body.push_str(&self.call_text(name, arguments));
         }
-        self.verbatim(&self.assistant_prefix, &body)
+        self.verbatim("assistant", &body)
     }
 }
 
@@ -507,10 +530,10 @@ impl Template {
     /// writes it.
     fn tools_block(&self, tools: &[String]) -> String {
         let syntax = self.variant.tools;
-        let (head, tail) = if syntax.xml_calls() {
-            (XML_TOOLS_HEAD, XML_TOOLS_TAIL)
-        } else {
-            (HERMES_TOOLS_HEAD, HERMES_TOOLS_TAIL)
+        let (head, tail) = match syntax {
+            ToolSyntax::Xml | ToolSyntax::Coder => (XML_TOOLS_HEAD, XML_TOOLS_TAIL),
+            ToolSyntax::Json => (HERMES_TOOLS_HEAD, HERMES_TOOLS_TAIL),
+            ToolSyntax::HermesXml => (HERMES_TOOLS_HEAD, HERMES_XML_TOOLS_TAIL),
         };
         let mut block = String::from(head);
         for tool in tools {
@@ -524,13 +547,15 @@ impl Template {
         block
     }
 
-    /// One call in the template's syntax.
+    /// One call in the template's syntax, its arguments written as `tojson`
+    /// writes them however the client spaced them.
     fn call_text(&self, name: &str, arguments: &str) -> String {
         match self.variant.tools {
             ToolSyntax::Json => format!(
-                "<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {arguments}}}\n</tool_call>"
+                "<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {}}}\n</tool_call>",
+                retojson(arguments)
             ),
-            ToolSyntax::Xml => xml_call_text(name, arguments, tojson),
+            ToolSyntax::Xml | ToolSyntax::HermesXml => xml_call_text(name, arguments, tojson),
             ToolSyntax::Coder => xml_call_text(name, arguments, coder_value),
         }
     }

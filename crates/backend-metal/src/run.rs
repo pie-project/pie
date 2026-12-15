@@ -2312,6 +2312,10 @@ impl<'c> Run<'c> {
                     ))
                 })?
             }
+            Def::Input(RuntimeInput::ImageMarks) => Err(run_fault(format!(
+                "value {at} reads this fire's image marks, which this backend does not \
+                 stage; its load refuses a trace that reads them"
+            )))?,
             Def::Input(RuntimeInput::PatchRoutes) => self.fire.patch_routes.ok_or_else(|| {
                 run_fault(format!(
                     "value {at} reads where this fire's tower rows land, which no lane \

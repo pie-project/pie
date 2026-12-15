@@ -1,0 +1,44 @@
+# Gemma 4 E2B (`google/gemma-4-E2B-it`): per-layer embeddings, a shared-KV
+# tail of doubled MLPs, and its vision tower.
+
+load("./lib/gemma4.poem", "gemma4")
+
+E2B = struct(
+    layers = 35,
+    vocab = 262144,
+    hidden = 1536,
+    q_heads = 8,
+    kv_heads = 1,
+    global_kv_heads = 1,
+    inter = 6144,
+    window = 512,
+    full_every = 5,
+    shared_tail = 20,
+    ple_dim = 256,
+    wide_tail = True,
+    head_dim = 256,
+    global_head_dim = 512,
+    global_rotary_dim = 128,
+    theta_local = 10000.0,
+    theta_global = 1000000.0,
+    sm_scale = 1.0,
+    softcap = 30.0,
+    norm_eps = 1e-6,
+    vision = struct(
+        depth = 16,
+        hidden = 768,
+        heads = 12,
+        inter = 3072,
+        clipped = True,
+        standardize = False,
+        patch = 16,
+        pool = 3,
+        soft_tokens = 280,
+        positions = 10240,
+        theta = 100.0,
+        norm_eps = 1e-6,
+        sm_scale = 1.0,
+    ),
+)
+
+MODEL = gemma4(E2B)

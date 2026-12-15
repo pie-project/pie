@@ -16,7 +16,8 @@ pub fn altered_gate(
     entry: &str,
     edit: impl FnOnce(String) -> String,
 ) -> Result<usize, String> {
-    let d = poem_compiler::catalog::deployment(deployment)
+    let d = poem_compiler::catalog::repository()
+        .deployment(deployment)
         .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
     let dir = Scratch::new("altered");
     let lib = dir.path().join("lib");
@@ -62,7 +63,8 @@ pub fn acts_set_apart(
     dtype: poem::Dtype,
     act: poem_ir::ActQuant,
 ) -> Result<Option<String>, String> {
-    let d = poem_compiler::catalog::deployment(deployment)
+    let d = poem_compiler::catalog::repository()
+        .deployment(deployment)
         .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
     let program = Program::open(&Source::dir(root()), entry)
         .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;

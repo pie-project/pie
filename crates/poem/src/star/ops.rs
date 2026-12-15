@@ -79,6 +79,7 @@ pub(crate) static OPS: &[Op] = &[
             "bias",
             "extent",
             "log_scaling",
+            "ahead",
         ],
         call: |a, heap| {
             let q: Value = a.next()?;
@@ -98,6 +99,7 @@ pub(crate) static OPS: &[Op] = &[
             let bias: Option<Value> = a.next()?;
             let extent: Option<u32> = a.next()?;
             let log_scaling: Option<(u32, f32)> = a.next()?;
+            let ahead: Option<u32> = a.next()?;
             result(
                 heap,
                 dsl("attn.paged", || {
@@ -119,6 +121,7 @@ pub(crate) static OPS: &[Op] = &[
                         bias.as_ref(),
                         extent,
                         log_scaling,
+                        ahead,
                     )
                 })?,
             )
@@ -724,6 +727,54 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "attn",
+        name: "rel_pos",
+        params: &[
+            "q",
+            "k",
+            "v",
+            "grid",
+            "rel_k",
+            "bias_u",
+            "bias_v",
+            "sm_scale",
+            "chunk",
+            "left_chunks",
+            "base",
+        ],
+        call: |a, heap| {
+            let q: Value = a.next()?;
+            let k: Value = a.next()?;
+            let v: Value = a.next()?;
+            let grid: Value = a.next()?;
+            let rel_k: Weight = a.next()?;
+            let bias_u: Weight = a.next()?;
+            let bias_v: Weight = a.next()?;
+            let sm_scale: f32 = a.next()?;
+            let chunk: Option<u32> = a.next()?;
+            let left_chunks: Option<u32> = a.next()?;
+            let base: Option<f32> = a.next()?;
+            result(
+                heap,
+                dsl("attn.rel_pos", || {
+                    ops::attn::rel_pos(
+                        &q,
+                        &k,
+                        &v,
+                        &grid,
+                        &rel_k,
+                        &bias_u,
+                        &bias_v,
+                        sm_scale,
+                        chunk,
+                        left_chunks,
+                        base,
+                    )
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "attn",
         name: "capture_scores",
         params: &[
             "q", "inputs", "kv", "q_heads", "kv_heads", "head_dim", "sm_scale", "observe",
@@ -919,6 +970,54 @@ pub(crate) static OPS: &[Op] = &[
                 heap,
                 dsl("conv.avg_down", || {
                     ops::conv::avg_down(&x, &grid, factor, group)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "conv",
+        name: "max_down",
+        params: &["x", "grid", "factor"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let grid: Value = a.next()?;
+            let factor: [u32; 3] = a.next()?;
+            result(
+                heap,
+                dsl("conv.max_down", || ops::conv::max_down(&x, &grid, factor))?,
+            )
+        },
+    },
+    Op {
+        module: "conv",
+        name: "windows",
+        params: &["x", "grid", "window", "share"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let grid: Value = a.next()?;
+            let window: [u32; 2] = a.next()?;
+            let share: [u32; 2] = a.next()?;
+            result(
+                heap,
+                dsl("conv.windows", || {
+                    ops::conv::windows(&x, &grid, window, share)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "conv",
+        name: "unwindows",
+        params: &["x", "grid", "window", "share"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let grid: Value = a.next()?;
+            let window: [u32; 2] = a.next()?;
+            let share: [u32; 2] = a.next()?;
+            result(
+                heap,
+                dsl("conv.unwindows", || {
+                    ops::conv::unwindows(&x, &grid, window, share)
                 })?,
             )
         },
@@ -2410,6 +2509,15 @@ pub(crate) static INPUTS: &[Op] = &[
         call: |a, heap| {
             let inputs: Input = a.next()?;
             result(heap, dsl("inputs.patch_routes", || inputs.patch_routes())?)
+        },
+    },
+    Op {
+        module: "inputs",
+        name: "image_marks",
+        params: &["inputs"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            result(heap, dsl("inputs.image_marks", || inputs.image_marks())?)
         },
     },
     Op {

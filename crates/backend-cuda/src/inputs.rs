@@ -996,6 +996,8 @@ pub struct Inputs {
     patch: Option<PatchAt>,
     mrope: Option<u64>,
     mrope_bytes: u64,
+    marks: Option<u64>,
+    marks_bytes: u64,
     seats: Vec<SeatAt>,
     lane_of_row: u64,
     group_of_lane: u64,
@@ -1098,6 +1100,7 @@ impl Inputs {
         runahead: engine::runahead::Runahead,
         patch: Option<PatchSeat>,
         mrope: bool,
+        marks: bool,
         seats: &[Seat],
         selections: usize,
         masked: bool,
@@ -1293,6 +1296,7 @@ impl Inputs {
             seat,
         });
         let mrope = mrope.then(|| take(rows * AXES * 4));
+        let marks = marks.then(|| take(rows * 4));
         let runs = runs.max(1);
         let floats_of = plan_floats(
             budget,
@@ -1371,6 +1375,8 @@ impl Inputs {
             patch,
             mrope,
             mrope_bytes: if mrope.is_some() { rows * AXES * 4 } else { 0 },
+            marks,
+            marks_bytes: if marks.is_some() { rows * 4 } else { 0 },
             seats,
             lane_of_row,
             group_of_lane,
@@ -1960,6 +1966,33 @@ impl Inputs {
             AXES as u32,
             Dtype::I32,
         ))
+    }
+
+    /// Each token row's image mark (`inputs.image_marks()`), `[rows]` i32.
+    pub fn stage_image_marks(
+        &mut self,
+        stream: *mut core::ffi::c_void,
+        marks: &[i32],
+    ) -> Result<Tensor> {
+        let Some(at) = self.marks else {
+            return Err(crate::error::Fault::Ceiling {
+                what: "the image marks, which this load reserved none of",
+                need: marks.len() as u64 * 4,
+                have: 0,
+            });
+        };
+        let have = self.marks_bytes;
+        let need = marks.len() as u64 * 4;
+        if need > have {
+            return Err(crate::error::Fault::Ceiling {
+                what: "bytes of the image marks this load reserved",
+                need,
+                have,
+            });
+        }
+        let base = self.store.ptr();
+        self.store.stage(stream, at, bytes_of(marks))?;
+        Ok(Tensor::new(base + at, marks.len() as u32, 1, Dtype::I32))
     }
 
     #[allow(

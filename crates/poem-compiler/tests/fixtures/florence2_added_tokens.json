@@ -1,0 +1,10 @@
+{
+ "source": "microsoft/Florence-2-base tokenizer.json, its added_tokens",
+ "added": {
+  "<s>": 0,
+  "<pad>": 1,
+  "</s>": 2,
+  "<unk>": 3,
+  "<mask>": 50264
+ }
+}

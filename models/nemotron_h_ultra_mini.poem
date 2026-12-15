@@ -1,0 +1,31 @@
+# Nemotron-3 Ultra as a miniature: its first nine layers at 64 of its
+# experts.
+
+load("./lib/nemotron_h.poem", "nemotron_h")
+
+SIZE = struct(
+    layers = 9,
+    vocab = 131072,
+    pattern = "MEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+    hidden = 8192,
+    heads = 64,
+    kv_heads = 2,
+    head_dim = 128,
+    mamba_heads = 256,
+    mamba_head_dim = 64,
+    groups = 8,
+    state_dim = 128,
+    conv_kernel = 4,
+    experts = 64,
+    top_k = 22,
+    latent = 2048,
+    moe_inter = 5120,
+    shared_inter = 10240,
+    scaling = 5.0,
+    eps = 1e-5,
+    # Its template closes a past turn's reasoning on the last word, and has
+    # one switch for less of it, `medium_effort`.
+    chat = {"tight_reasoning": True, "effort_switch": "medium"},
+)
+
+MODEL = nemotron_h(SIZE)

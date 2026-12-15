@@ -744,6 +744,8 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     window_left = (window_len - 1) if window_len > 0 else -1
     causal_bool = call.attr("causal", True)
     causal = 1 if causal_bool else 0
+    # The keys a row reads past its own, where not causal and bounded there.
+    ahead = call.attr("ahead", -1)
     sm_scale = call.attr("sm_scale", 0.0)
     softcap = call.attr("softcap", 0.0)
     max_lanes = max(call.attr("max_lanes", max(call.bucket_rows, 256)), 1)
@@ -1094,7 +1096,8 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     # 2. PREFILL PATH (and wide-group decode > 16): SM100a tcgen05, then FA2
     # -----------------------------------------------------------------------
     if fa2_hd_ok:
-        if not is_decode:
+        # (SM100's, FA3's and SM90's prefills have no bound ahead of a row)
+        if not is_decode and ahead < 0:
             tc5_pass = _try_prefill_sm100(
                 call, dev, kv_slot, out_slot, sink_slot, lse_slot,
                 hd, qh, kvh, group, window_left, causal_bool, sm_scale, softcap, max_lanes,
@@ -1165,6 +1168,12 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
             need_f32_sink_merge = has_sinks and sink_is_f32
             allow_split = 1 if (split_worthwhile or need_f32_sink_merge) else 0
             force_split = 1 if need_f32_sink_merge else 0
+            if ahead >= 0:
+                # A tile's chunks are counted over the keys behind it alone.
+                if need_f32_sink_merge:
+                    return None
+                split_worthwhile = False
+                allow_split = 0
             padded_batch = max(max_batch_if_split, total_tiles_q) if split_worthwhile else total_tiles_q
             partial_rows_cap = padded_batch * _cdiv(cta_tile_q, group) if allow_split != 0 else 0
             max_rows = max(call.bucket_rows, 1)
@@ -1179,12 +1188,22 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
             else:
                 mask_mode = "kCausal" if causal_bool else "kNone"
                 arm_var = "VariantFullSoftcap" if softcap > 0.0 else "VariantFull"
+            if ahead >= 0:
+                # (a causal tile's bounds, moved `ahead` keys on)
+                mask_mode = mask_mode if has_mask else "kCausal"
+                arm_var = "TwoSided<::pie::attn::fa2::{}, {}>".format(arm_var, ahead)
+            elif window_left >= 0 and not causal_bool:
+                arm_var = "OpenAhead<::pie::attn::fa2::{}>".format(arm_var)
             params_ty = "PrefillParams8" if kv_fp8 else "PrefillParams"
             pages_suffix = (", ::pie::attn::fa2::" + params_ty + ", __nv_fp8_e4m3") if kv_fp8 else ""
 
+            # The planner counts a tile's chunks over its window and itself, which
+            # holds every key of causal rows alone: rows that read the keys ahead
+            # of them are planned over the whole lane (`OpenAhead`, the kernel's).
+            plan_window = window_left if causal_bool else -1
             prep = launch(
                 key = "fa2_pre_w{}_pb{}_ml{}_mr{}_ctq{}_g{}_as{}_fs{}".format(
-                    window_left, padded_batch, max_lanes, max_rows, cta_tile_q, group, allow_split, force_split
+                    plan_window, padded_batch, max_lanes, max_rows, cta_tile_q, group, allow_split, force_split
                 ),
                 source = "fa2.cu",
                 entry = "pie_fa2_prefill_prepare",
@@ -1200,7 +1219,7 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
                     u32_val(max_rows),
                     u32_val(cta_tile_q),
                     u32_val(group),
-                    i32_val(window_left),
+                    i32_val(plan_window),
                     u32_val(allow_split),
                     u32_val(force_split),
                     NULL_PTR,
@@ -1276,13 +1295,13 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     eff_scale = sm_scale if sm_scale > 0.0 else 0.08838835
 
     prep = launch(
-        key = "paged_attn_plan_w{}_c{}".format(window_len, causal),
+        key = "paged_attn_plan_w{}_c{}_a{}".format(window_len, causal, ahead),
         source = "paged.cu",
         entry = "pie_paged_step_prepare",
         grid = [1, 1, 1],
         block = [256, 1, 1],
         plan_bytes = plan_bytes,
-        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, max_splits, NULL_PTR],
+        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, i32_val(ahead), max_splits, NULL_PTR],
     )
     work = launch(
         source = "paged.cu",
@@ -1754,6 +1773,88 @@ kernel(
     attrs = ["seg_frames", "sm_scale", "q_rows", "lanes", "aligned16"],
     variants = [
         variant(when = {"q.dtype": dtype.bf16}, configure = _voxel_attn),
+    ],
+)
+
+# 3b. attn.rel_pos (Transformer-XL relative-position attention over voxel clips)
+def _rel_pos_attn(call, dev):
+    for slot in ["q", "k", "v", "rel_k", "o"]:
+        if call.dtype(slot) != dtype.bf16:
+            return None
+    if call.dtype("bias_u") != dtype.f32 or call.dtype("bias_v") != dtype.f32:
+        return None
+    if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
+        return None
+    heads = call.attr("heads", 0)
+    width = call.cols("q")
+    q_rows = call.attr("q_rows", 0)
+    lanes = call.attr("lanes", 0)
+    if heads <= 0 or width <= 0 or width % heads != 0 or q_rows <= 0 or lanes <= 0:
+        return None
+    head_dim = width // heads
+    if head_dim % 32 != 0 or head_dim > 256:
+        return None
+    for slot in ["k", "v", "o"]:
+        if call.cols(slot) != width or call.rows(slot) != q_rows:
+            return None
+    if call.cols("rel_k") != width or call.rows("rel_k") != width:
+        return None
+    span = 2 * q_rows - 1
+    table_bytes = _align16(span * width * 4)
+    if 2 * table_bytes > 2147483647:
+        return None
+    base = call.attr("base", 10000.0)
+    if base <= 1.0:
+        return None
+    scale_log2 = call.attr("sm_scale", 0.0) * 1.4426950408889634
+    p_pe = launch(
+        source = "cuda/attn/rel_pos.cu",
+        entry = "::pie::attn::rel_pos::sinusoids",
+        grid = [span, 1, 1],
+        block = [128, 1, 1],
+        args = [SCRATCH, i32_val(span), i32_val(width), f32_val(base)],
+    )
+    p_proj = launch(
+        source = "cuda/attn/rel_pos.cu",
+        entry = "::pie::attn::rel_pos::project",
+        grid = [_cdiv(width, 64), _cdiv(span, 64), 1],
+        block = [256, 1, 1],
+        args = [SCRATCH, IN("rel_k", offset = False), SCRATCH_AT(table_bytes), i32_val(span), i32_val(width)],
+    )
+    p_attn = launch(
+        source = "cuda/attn/rel_pos.cu",
+        entry = "::pie::attn::rel_pos::attention<{}>".format(head_dim // 32),
+        grid = [_cdiv(q_rows, 4), heads, 1],
+        block = [128, 1, 1],
+        args = [
+            IN("q", offset = False),
+            IN("k", offset = False),
+            IN("v", offset = False),
+            IN("grid", offset = False),
+            IN("bias_u", offset = False),
+            IN("bias_v", offset = False),
+            SCRATCH_AT(table_bytes),
+            OUT("o", offset = False),
+            i32_val(lanes),
+            i32_val(q_rows),
+            i32_val(heads),
+            i32_val(call.attr("chunk", 0)),
+            i32_val(call.attr("left", 0)),
+            GRID_BASE(0),
+            f32_val(scale_log2),
+        ],
+    )
+    return plan(passes = [p_pe, p_proj, p_attn], scratch_bytes = 2 * table_bytes)
+
+kernel(
+    "attn.rel_pos",
+    target = "cuda",
+    stage = "pre",
+    ins = ["q", "k", "v", "grid", "rel_k", "bias_u", "bias_v"],
+    outs = ["o"],
+    attrs = ["heads", "sm_scale", "base", "chunk", "left", "q_rows", "lanes"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _rel_pos_attn),
     ],
 )
 

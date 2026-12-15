@@ -1,5 +1,3 @@
-# TRANSITION ONLY: the Qwen 3 Embedding & Reranker family sits under `lib/` (the shared helpers' place) while `../qwen3_embed.poem` still serves its specs; once the serving switch lands, that file goes and this one becomes `models/qwen3_embed.poem`.
-#
 # Qwen 3 Embedding & Reranker as a program: `qwen3_embed(c)` is the model a
 # size's entry binds, `c` its dimensions. A causal Qwen 3 dense trunk (per-head
 # q and k RMS norms, full RoPE, a SwiGLU MLP). An embedder (`c.reranker`

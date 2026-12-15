@@ -1,15 +1,16 @@
 //! A checkpoint nothing named an entry for (`identify_entry`): read by the
 //! one entry that finds every weight it needs at the shapes it states. Two
-//! releases stored alike are refused, listed, unless the release's tokenizer
-//! tells them apart; so is a checkpoint no entry reads, the nearest named.
+//! releases stored alike are refused, listed, unless the release's
+//! configuration or tokenizer tells them apart; so is a checkpoint no entry reads, the nearest named.
 
 use std::collections::BTreeMap;
 
-use poem::star::{Program, Shelf};
+use poem::star::{Fit, Program, Shelf};
 use poem_compiler::catalog::{Deployment, entries};
 use poem_compiler::identify::{Unidentified, identify_entry};
 use poem_ir::Platform;
 
+use crate::equivalence::qwen::{Qwen, QwenLayout, qwen_checkpoint};
 use crate::equivalence::{
     Layout, Qwen35, Scratch, added_tokens, models, qwen35_checkpoint, qwen35_checkpoint_with,
 };
@@ -118,9 +119,10 @@ fn releases_stored_alike_are_refused_by_name_unless_a_tokenizer_tells_them_apart
             entries: vec!["qwen36_27b".to_string(), "qwen38_27b".to_string()]
         }
     );
-    let said = why.to_string();
+    let said = why.naming_each(|entry| format!("import --spec {entry}"));
     assert!(
-        said.contains("`qwen36_27b`, `qwen38_27b`") && said.contains("--spec <entry>"),
+        said.contains("`qwen36_27b`, `qwen38_27b`")
+            && said.ends_with("name one:\n  import --spec qwen36_27b\n  import --spec qwen38_27b"),
         "{said}"
     );
     // Qwen 3.6's tokenizer spells none of the audio tokens Qwen 3.8 pins.
@@ -135,6 +137,122 @@ fn releases_stored_alike_are_refused_by_name_unless_a_tokenizer_tells_them_apart
     ));
 }
 
+const QWEN3_4B: Qwen = Qwen {
+    vocab: 151_936,
+    hidden: 2560,
+    layers: 36,
+    q_heads: 32,
+    kv_heads: 8,
+    head_dim: 128,
+    inter: 9728,
+    tied: true,
+    biased: false,
+    qk_norm: true,
+    experts: None,
+    mtp: false,
+    prefix: "model.",
+};
+
+const QWEN3_30B_A3B: Qwen = Qwen {
+    hidden: 2048,
+    layers: 48,
+    kv_heads: 4,
+    inter: 768,
+    tied: false,
+    experts: Some(128),
+    ..QWEN3_4B
+};
+
+const QWEN3_235B_A22B: Qwen = Qwen {
+    hidden: 4096,
+    layers: 94,
+    q_heads: 64,
+    inter: 1536,
+    ..QWEN3_30B_A3B
+};
+
+/// The rope thetas the releases' config.json files state. Qwen3-Coder-30B's
+/// file is 30B-A3B-Instruct-2507's word for word.
+#[test]
+fn releases_stored_alike_are_told_apart_by_the_theta_their_configuration_states() {
+    use ztensor::format::cbor::Value;
+    let map = |key: &str, value| Value::Map(vec![(Value::Text(key.into()), value)]);
+    let a3b_2507: &[&str] = &["qwen3_30b_a3b_2507", "qwen3_coder_30b_a3b"];
+    for (dims, layout, all, told) in [
+        (
+            QWEN3_4B,
+            QwenLayout::Hf,
+            &["qwen3_4b", "qwen3_4b_2507"][..],
+            [
+                (1_000_000, &["qwen3_4b"][..]),
+                (5_000_000, &["qwen3_4b_2507"]),
+            ],
+        ),
+        (
+            QWEN3_30B_A3B,
+            QwenLayout::MlxU4,
+            &["qwen3_30b_a3b", "qwen3_30b_a3b_2507", "qwen3_coder_30b_a3b"],
+            [(1_000_000, &["qwen3_30b_a3b"]), (10_000_000, a3b_2507)],
+        ),
+        (
+            QWEN3_235B_A22B,
+            QwenLayout::Hf,
+            &["qwen3_235b_a22b", "qwen3_235b_a22b_2507"],
+            [
+                (1_000_000, &["qwen3_235b_a22b"]),
+                (5_000_000, &["qwen3_235b_a22b_2507"]),
+            ],
+        ),
+    ] {
+        let dir = Scratch::new(&format!("identify-{}", all[0]));
+        let read_by = |config: Option<Value>| {
+            let src = qwen_checkpoint(dir.path(), &dims, layout);
+            let src = match config {
+                Some(config) => src.with_attribute("config", config),
+                None => src,
+            };
+            match identified(&dir, &src, None) {
+                Ok(served) => vec![served.name],
+                Err(Unidentified::Several { entries }) => entries,
+                Err(none) => panic!("{}: {none}", all[0]),
+            }
+        };
+        assert_eq!(read_by(None), all, "no configuration rules none out");
+        for (theta, entries) in told {
+            let theta = || map("rope_theta", Value::Uint(theta));
+            assert_eq!(read_by(Some(theta())), entries);
+            // As Transformers 5 writes it.
+            assert_eq!(read_by(Some(map("rope_parameters", theta()))), entries);
+        }
+    }
+}
+
+#[test]
+fn an_entry_named_for_its_twin_s_release_is_refused_with_both_thetas() {
+    use ztensor::format::cbor::Value;
+    let dir = Scratch::new("named-twin");
+    let src = qwen_checkpoint(dir.path(), &QWEN3_4B, QwenLayout::Hf).with_attribute(
+        "config",
+        Value::Map(vec![(
+            Value::Text("rope_theta".into()),
+            Value::Uint(5_000_000),
+        )]),
+    );
+    let named = |entry: &str| {
+        crate::equivalence::served(entry, &src)
+            .unwrap_or_else(|e| panic!("{entry}: {}", e.0))
+            .contract(&src, Platform::Cuda)
+            .map(|_| ())
+            .map_err(|why| why.to_string())
+    };
+    assert_eq!(named("qwen3_4b_2507.poem"), Ok(()));
+    let why = named("qwen3_4b.poem").unwrap_err();
+    assert!(
+        why.contains("`rope_theta` as 5000000") && why.contains("built for 1000000"),
+        "{why}"
+    );
+}
+
 #[test]
 fn an_entry_stating_no_tower_is_listed_where_the_checkpoint_holds_one() {
     // Qwen 3.5 35B-A3B's entry states no tower, and its release ships one:
@@ -146,6 +264,295 @@ fn an_entry_stating_no_tower_is_listed_where_the_checkpoint_holds_one() {
             entries: vec!["qwen35_a3b".to_string(), "qwen36_35b_a3b".to_string()]
         }
     );
+}
+
+#[test]
+fn no_other_family_s_format_recognizes_a_qwen_3_5_checkpoint() {
+    let tiny = PINS.iter().find(|p| p.entry == "qwen35_tiny.poem").unwrap();
+    for layout in [Layout::Hf, Layout::Mlx] {
+        let dir = Scratch::new(&format!("recognized-{layout:?}"));
+        let src = qwen35_checkpoint(dir.path(), &tiny.dims, layout);
+        let mut shelf = Shelf::over(poem::star::Source::dir(models()));
+        for stem in entries() {
+            let program = shelf.open(&format!("{stem}.poem")).unwrap();
+            let own = program.files().any(|f| f == "lib/qwen35.poem");
+            let foreign = matches!(program.fits(&src), Fit::Foreign);
+            assert!(foreign || own, "{layout:?}: `{stem}`");
+        }
+    }
+}
+
+/// Names each family's release stores, those other families store too among
+/// them, by the library its entries load.
+const RELEASES: &[(&str, &[&str])] = &[
+    (
+        "muse_glimmer",
+        &[
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+            "model.language_model.layers.0.self_attn.gate_proj.weight",
+            "model.language_model.layers.0.mlp.gate_proj.weight",
+            "lm_head.weight",
+        ],
+    ),
+    (
+        "muse_glimmer",
+        &[
+            "language_model.model.embed_tokens.weight",
+            "language_model.model.layers.0.self_attn.q_proj.weight",
+            "language_model.model.layers.0.self_attn.gate_proj.weight",
+            "language_model.model.layers.0.mlp.gate_proj.weight",
+            "language_model.lm_head.weight",
+        ],
+    ),
+    (
+        "muse_spark",
+        &[
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+            "model.language_model.layers.0.self_attn.gate_proj.weight",
+            "model.language_model.layers.0.post_attention_residual_gate.gate",
+            "model.language_model.layers.0.mlp.gate.weight",
+            "lm_head.weight",
+        ],
+    ),
+    (
+        "z_image",
+        &[
+            "dit.all_x_embedder.2-1.weight",
+            "dit.cap_embedder.0.weight",
+            "dit.layers.0.attention.to_q.weight",
+            "vae.decoder.conv_in.weight",
+        ],
+    ),
+    (
+        "wan2",
+        &[
+            "dit.patch_embedding.weight",
+            "dit.condition_embedder.text_embedder.linear_1.weight",
+            "dit.blocks.0.attn1.to_q.weight",
+            "te.shared.weight",
+            "te.encoder.block.0.layer.0.SelfAttention.q.weight",
+        ],
+    ),
+    (
+        "ltx2",
+        &[
+            "dit.proj_in.weight",
+            "dit.transformer_blocks.0.attn1.to_q.weight",
+            "dit.transformer_blocks.0.audio_to_video_attn.to_q.weight",
+        ],
+    ),
+    (
+        "flux",
+        &[
+            "dit.x_embedder.weight",
+            "dit.context_embedder.weight",
+            "dit.transformer_blocks.0.attn.to_q.weight",
+            "dit.transformer_blocks.0.attn.add_q_proj.weight",
+            "dit.single_transformer_blocks.0.attn.to_q.weight",
+            "te.text_model.embeddings.token_embedding.weight",
+            "te2.shared.weight",
+        ],
+    ),
+    (
+        "flux2",
+        &[
+            "dit.x_embedder.weight",
+            "dit.context_embedder.weight",
+            "dit.double_stream_modulation_img.linear.weight",
+            "dit.transformer_blocks.0.attn.to_q.weight",
+            "dit.transformer_blocks.0.attn.add_q_proj.weight",
+            "dit.single_transformer_blocks.0.attn.to_out.weight",
+        ],
+    ),
+    (
+        "hunyuan_video",
+        &[
+            "dit.x_embedder.proj.weight",
+            "dit.context_embedder.proj_in.weight",
+            "dit.transformer_blocks.0.attn.to_q.weight",
+            "dit.single_transformer_blocks.0.attn.to_q.weight",
+        ],
+    ),
+    (
+        "sd35",
+        &[
+            "dit.pos_embed.proj.weight",
+            "dit.pos_embed.pos_embed",
+            "dit.context_embedder.weight",
+            "dit.transformer_blocks.0.attn.to_q.weight",
+            "dit.transformer_blocks.0.attn.add_q_proj.weight",
+        ],
+    ),
+    (
+        "p_image",
+        &[
+            "dit.transformer_blocks.0.attn.to_q.weight",
+            "dit.transformer_blocks.0.adaln_proj.linear.weight",
+            "dit.norm_out.norm.weight",
+        ],
+    ),
+    (
+        "sdxl",
+        &[
+            "unet.down_blocks.0.resnets.0.conv1.weight",
+            "unet.down_blocks.2.resnets.0.conv1.weight",
+            "unet.add_embedding.linear_1.weight",
+        ],
+    ),
+    (
+        "sd15",
+        &[
+            "unet.down_blocks.0.resnets.0.conv1.weight",
+            "unet.down_blocks.3.resnets.0.conv1.weight",
+        ],
+    ),
+    (
+        "chronos",
+        &[
+            "shared.weight",
+            "input_patch_embedding.hidden_layer.weight",
+            "output_patch_embedding.output_layer.weight",
+            "encoder.block.0.layer.0.SelfAttention.q.weight",
+            "decoder.block.0.layer.1.EncDecAttention.q.weight",
+        ],
+    ),
+    (
+        "gemma2",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.input_layernorm.weight",
+            "model.layers.0.pre_feedforward_layernorm.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+        ],
+    ),
+    (
+        "gemma3",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.input_layernorm.weight",
+            "model.layers.0.pre_feedforward_layernorm.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.q_norm.weight",
+        ],
+    ),
+    (
+        "gemma3",
+        &[
+            "language_model.model.embed_tokens.weight",
+            "language_model.model.layers.0.input_layernorm.weight",
+            "language_model.model.layers.0.pre_feedforward_layernorm.weight",
+            "language_model.model.layers.0.self_attn.q_proj.weight",
+            "language_model.model.layers.0.self_attn.q_norm.weight",
+        ],
+    ),
+    (
+        "gemma4",
+        &[
+            "model.language_model.embed_tokens.weight",
+            "model.language_model.layers.0.input_layernorm.weight",
+            "model.language_model.layers.0.pre_feedforward_layernorm.weight",
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+            "model.language_model.layers.0.self_attn.q_norm.weight",
+            "model.language_model.layers.0.layer_scalar",
+        ],
+    ),
+    (
+        "gemma4",
+        &[
+            "language_model.model.embed_tokens.weight",
+            "language_model.model.layers.0.input_layernorm.weight",
+            "language_model.model.layers.0.pre_feedforward_layernorm.weight",
+            "language_model.model.layers.0.self_attn.q_proj.weight",
+            "language_model.model.layers.0.self_attn.q_norm.weight",
+            "language_model.model.layers.0.layer_scalar",
+        ],
+    ),
+    (
+        "gemma4_diffusion",
+        &[
+            "model.decoder.embed_tokens.weight",
+            "model.decoder.layers.0.input_layernorm.weight",
+            "model.decoder.layers.0.pre_feedforward_layernorm.weight",
+            "model.decoder.layers.0.self_attn.q_proj.weight",
+            "model.decoder.layers.0.self_attn.q_norm.weight",
+            "model.decoder.layers.0.layer_scalar",
+            "model.decoder.self_conditioning.pre_norm.weight",
+        ],
+    ),
+    (
+        "kimi_k3",
+        &[
+            "language_model.model.embed_tokens.weight",
+            "language_model.model.layers.0.self_attn.q_proj.weight",
+            "language_model.model.layers.0.self_attn.f_a_proj.weight",
+            "language_model.model.layers.1.block_sparse_moe.gate.weight",
+        ],
+    ),
+    (
+        "kimi_k3",
+        &[
+            "model.embed_tokens.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.f_a_proj.weight",
+            "model.layers.1.block_sparse_moe.gate.weight",
+        ],
+    ),
+    (
+        "minimax_h3",
+        &[
+            "dit.audio_patch_proj.weight",
+            "dit.video_patch_proj.weight",
+            "dit.blocks.0.attn.qkv.weight",
+        ],
+    ),
+    (
+        "minimax_h3",
+        &[
+            "dit.video_patch_proj.weight",
+            "dit.blocks.0.attn.qkv.weight",
+        ],
+    ),
+];
+
+#[test]
+fn a_format_recognizes_its_own_family_s_release_and_no_other_s() {
+    let mut shelf = Shelf::over(poem::star::Source::dir(models()));
+    let programs: Vec<Program> = entries()
+        .iter()
+        .map(|stem| shelf.open(&format!("{stem}.poem")).unwrap())
+        .collect();
+    let mut wrong = Vec::new();
+    for (family, names) in RELEASES {
+        let dir = Scratch::new(&format!("names-{family}"));
+        let path = dir.path().join("model.zt");
+        let mut writer = ztensor::Writer::create(&path).unwrap();
+        let mut names = names.to_vec();
+        names.sort_unstable();
+        for name in names {
+            let held = vec![1u64, 1];
+            writer
+                .add(name, held, ztensor::Leaf::BF16, &[0, 0])
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        let src = ztensor::Source::open(&path).unwrap();
+        let library = format!("lib/{family}.poem");
+        let mut read = false;
+        for program in &programs {
+            let own = program.files().any(|f| f == library);
+            let recognized = !matches!(program.fits(&src), Fit::Foreign);
+            read |= own && recognized;
+            if recognized && !own {
+                wrong.push(format!("{family}'s is recognized by `{}`", program.entry()));
+            }
+        }
+        if !read {
+            wrong.push(format!("{family}'s is recognized by no entry of its own"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]

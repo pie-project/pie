@@ -1213,6 +1213,7 @@ impl Walk<'_, '_> {
                 self.bias_bytes(source, inputs, outputs.first().copied(), &input, &transform)?
             }
             TileMapKind::Unary => self.unary_bytes(source, inputs, &input, &transform)?,
+            TileMapKind::Sum => self.sum_bytes(source, inputs, &input, &transform)?,
             TileMapKind::Gather => permute(
                 &input,
                 transform
@@ -1255,7 +1256,9 @@ impl Walk<'_, '_> {
         };
         if let Some(dest) = dest {
             let source_stride = source.map(|source| &source.stride).unwrap_or(&dest.stride);
-            if kind == TileMapKind::Cast {
+            if kind == TileMapKind::Cast || kind == TileMapKind::Sum {
+                // A cast re-encodes and a sum reduces: the output is the
+                // destination's size, not the source's.
                 let _ = source_stride;
                 require_cast_output_fits(output.len(), &dest.stride)?;
             } else if transform.scale_blocks.is_empty()
@@ -1494,6 +1497,40 @@ impl Walk<'_, '_> {
                 | RepackLayout::AwqU4Zeros
                 | RepackLayout::GptqU4Codes
                 | RepackLayout::GptqU4Zeros => int4_transposed(bytes, spec.layout, rows, cols),
+                RepackLayout::Bicubic { from } => {
+                    let batch = spec.batch as usize;
+                    let width = if from == DType::F32 { 4 } else { 2 };
+                    if bytes.len() != batch * rows * cols * width {
+                        return Err(invalid(format!(
+                            "Bicubic Repack reads {batch} planes of {rows} x {cols} {from:?} \
+                             from a {}-byte operand",
+                            bytes.len()
+                        )));
+                    }
+                    let values: Vec<f32> = match from {
+                        DType::F32 => (bytes.as_chunks::<4>().0.iter())
+                            .map(|b| f32::from_le_bytes(*b))
+                            .collect(),
+                        DType::Bf16 => (bytes.as_chunks::<2>().0.iter())
+                            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
+                            .collect(),
+                        DType::F16 => (bytes.as_chunks::<2>().0.iter())
+                            .map(|b| half::f16::from_le_bytes(*b).to_f32())
+                            .collect(),
+                        other => {
+                            return Err(invalid(format!(
+                                "Bicubic Repack reads planes of {other:?}, not of a float"
+                            )));
+                        }
+                    };
+                    let out = crate::bicubic::resize(
+                        &values,
+                        batch,
+                        [rows, cols],
+                        [target_rows, target_cols],
+                    );
+                    Ok(out.iter().flat_map(|v| v.to_le_bytes()).collect())
+                }
                 RepackLayout::Transposed => {
                     let count = rows * cols;
                     if count == 0 || !bytes.len().is_multiple_of(count) {
@@ -1602,6 +1639,30 @@ impl Walk<'_, '_> {
             *value = f64::from(op.apply(*value) as f32);
         }
         encode_values(&values, dtype)
+    }
+
+    /// The input summed over the spec's axes, accumulated in f32 in the
+    /// input's row-major order, each summed axis kept at extent 1.
+    fn sum_bytes(
+        &self,
+        source: Option<&SourceExtent>,
+        inputs: &[BufferId],
+        bytes: &[u8],
+        transform: &TransformSpec,
+    ) -> Result<Vec<u8>, Error> {
+        let dtype = if let Some(source) = source {
+            self.source_dtype(source.tensor_id)?
+        } else if let Some(input) = inputs.first() {
+            self.buffer_dtype(*input)?
+        } else {
+            return Err(invalid("host Sum requires a source or input buffer"));
+        };
+        let spec = transform
+            .sum
+            .as_ref()
+            .ok_or_else(|| invalid("a Sum transform names no axes"))?;
+        let values = decode_values(bytes, dtype)?;
+        encode_values(&summed(&values, spec)?, DType::F32)
     }
 
     fn scale_bytes(
@@ -2654,4 +2715,43 @@ fn checked_usize_i64(value: i64) -> Result<usize, Error> {
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::Contract(message.into())
+}
+
+/// `values` (row-major, of `spec.shape`) summed over `spec.axes`, in f32.
+fn summed(values: &[f64], spec: &crate::plan::SumSpec) -> Result<Vec<f64>, Error> {
+    let shape: Vec<usize> = spec
+        .shape
+        .iter()
+        .map(|&d| usize::try_from(d).map_err(|_| invalid("a Sum's shape has a negative extent")))
+        .collect::<Result<_, _>>()?;
+    if shape.iter().product::<usize>() != values.len() {
+        return Err(invalid(format!(
+            "a Sum over {:?} reads {} elements",
+            spec.shape,
+            values.len()
+        )));
+    }
+    let mut out_shape = shape.clone();
+    for &axis in &spec.axes {
+        *out_shape
+            .get_mut(axis as usize)
+            .ok_or_else(|| invalid(format!("a Sum over axis {axis} of {:?}", spec.shape)))? = 1;
+    }
+    let mut sums = vec![0f32; out_shape.iter().product()];
+    let mut index = vec![0usize; shape.len()];
+    for &value in values {
+        let mut at = 0;
+        for (d, &i) in index.iter().enumerate() {
+            at = at * out_shape[d] + if out_shape[d] == 1 { 0 } else { i };
+        }
+        sums[at] += value as f32;
+        for d in (0..shape.len()).rev() {
+            index[d] += 1;
+            if index[d] < shape[d] {
+                break;
+            }
+            index[d] = 0;
+        }
+    }
+    Ok(sums.into_iter().map(f64::from).collect())
 }

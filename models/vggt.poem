@@ -537,11 +537,13 @@ def checkpoints(m):
             reads.read_expr(pr.w, flattened("{}.projects.{}.weight".format(prefix, i), pr.w.shape))
             reads.read(pr.bias, "{}.projects.{}.bias".format(prefix, i))
 
+        # A ConvTranspose2d `[in, out, k, k]` as the linear `[out * k * k, in]`:
+        # channel-major, as `pixel_shuffle` takes its columns.
         u0_w = prefix + ".resize_layers.0.weight"
         c0 = c.dpt_dims[0]
         reads.read_expr(
             head.up0,
-            src(u0_w).permute([c0, c0, 4, 4], [2, 3, 1, 0], stored(u0_w)).transmute([c0 * 16, c0], stored(u0_w)),
+            src(u0_w).permute([c0, c0, 4, 4], [1, 2, 3, 0], stored(u0_w)).transmute([c0 * 16, c0], stored(u0_w)),
         )
         reads.read(head.up0_bias, prefix + ".resize_layers.0.bias")
 
@@ -549,7 +551,7 @@ def checkpoints(m):
         c1 = c.dpt_dims[1]
         reads.read_expr(
             head.up1,
-            src(u1_w).permute([c1, c1, 2, 2], [2, 3, 1, 0], stored(u1_w)).transmute([c1 * 4, c1], stored(u1_w)),
+            src(u1_w).permute([c1, c1, 2, 2], [1, 2, 3, 0], stored(u1_w)).transmute([c1 * 4, c1], stored(u1_w)),
         )
         reads.read(head.up1_bias, prefix + ".resize_layers.1.bias")
 
@@ -596,9 +598,8 @@ def checkpoints(m):
         pw = "aggregator.patch_embed.patch_embed.proj.weight"
         reads.read_expr(
             a.patch_proj.w,
-            src(pw)
-                .permute([c.embed_dim, 3, c.patch_size, c.patch_size], [0, 2, 3, 1], stored(pw))
-                .transmute([c.embed_dim, 3 * c.patch_size * c.patch_size], stored(pw)),
+            # Patchify lays a patch out channel-major, as the conv stores it.
+            src(pw).transmute([c.embed_dim, 3 * c.patch_size * c.patch_size], stored(pw)),
         )
         reads.read(a.patch_proj.bias, "aggregator.patch_embed.patch_embed.proj.bias")
         reads.read_expr(a.cls_token, flattened("aggregator.patch_embed.cls_token", [c.embed_dim]))

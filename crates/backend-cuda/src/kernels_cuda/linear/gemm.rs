@@ -334,6 +334,9 @@ pub fn act_x_wt(
     y: &mut Tensor,
 ) -> Result<(), Error> {
     dtype_dispatch!(op, act.dtype, { Bf16 => () });
+    // The product reads both operands bf16 (`cublas::act_x_wt`): a weight
+    // held at another width is refused by name, never read at this one.
+    dtype_dispatch!(op, w.dtype, { Bf16 => () });
     debug_assert_eq!(
         act.rows, y.rows,
         "the activation's rows are the rows the result lands"

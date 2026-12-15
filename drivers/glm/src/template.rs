@@ -5,7 +5,7 @@
 //! forms that do not vary apart ([`Format`], a model's `driver_args`).
 
 use inferlet::pieces::Pieces;
-use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
+use inferlet_wire::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use serde_json::{Map, Value};
 
 pub const THINK_OPEN: &str = "<think>";
@@ -171,12 +171,13 @@ impl Variant {
                 }
                 Role::User => {
                     p.control("<|user|>").control(line);
-                    if self.reminds() {
-                        for _ in &m.images {
-                            p.control(NO_PICTURES);
-                        }
+                    for part in &m.parts {
+                        match part {
+                            Part::Text(text) => p.data(text),
+                            // Refused above where the release writes no words for one.
+                            Part::Image(_) => p.control(NO_PICTURES),
+                        };
                     }
-                    p.data(&m.content);
                     if self.format == Format::Glm45
                         && req.thinking == Thinking::Disabled
                         && !m.content.ends_with("/nothink")
@@ -557,11 +558,12 @@ mod tests {
     #[test]
     fn a_picture_is_words_where_the_release_writes_them_and_else_refused() {
         let mut m = Message::text(Role::User, "what?");
-        m.images = vec![vec![0]];
+        m.push_image(vec![0]);
+        m.push_text(" and this?");
         let req = ChatRequest::new(vec![m]);
         let blind = variant("glm53").write(&req).unwrap().text();
-        assert!(blind.contains("<|user|><reminder>You are unable to process this image"));
-        assert!(blind.contains("</reminder>what?"));
+        assert!(blind.contains("<|user|>what?<reminder>You are unable to process this image"));
+        assert!(blind.contains("</reminder> and this?"));
         let refused = |v: Variant| v.write(&req).unwrap_err();
         let sees = Variant {
             vision: true,

@@ -547,7 +547,10 @@ fn unnamed_entry(checkpoint: &Path, platform: Option<poem_ir::Platform>) -> Resu
     let metadata = load::checkpoint_metadata(checkpoint)?;
     match runtime::catalog::identify_entry(checkpoint, &source, &metadata, platform) {
         Ok(served) => Ok(Some(served.name)),
-        Err(several @ Unidentified::Several { .. }) => Err(anyhow!("{checkpoint:?}: {several}")),
+        Err(several @ Unidentified::Several { .. }) => Err(anyhow!(
+            "{checkpoint:?}: {}\nor state it in a config, as `[model] spec`",
+            several.naming_each(|entry| format!("pie-server {entry} {checkpoint:?}"))
+        )),
         Err(none) => {
             tracing::info!(?checkpoint, "{none}; trying the catalog's packages");
             Ok(None)

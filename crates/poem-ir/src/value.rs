@@ -294,6 +294,10 @@ pub enum RuntimeInput {
     Patches,
     PatchSegments,
     PatchRoutes,
+    /// `[Tokens]` i32: each token row's image mark, 1 where a row of a
+    /// still's blocks ends, 2 where the still ends, 0 elsewhere (a block's
+    /// row, a text row); what a model fills those rows with is its own.
+    ImageMarks,
     PatchPositions,
     ImageGrids,
     RowPermutation {

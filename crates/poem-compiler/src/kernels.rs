@@ -1032,6 +1032,23 @@ mod tests {
                         call.attrs.insert("r3".into(), BoundAttr::U32(2));
                         call.attrs.insert("group".into(), BoundAttr::U32(4));
                     }
+                    "conv.max_down" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 32);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 32);
+                        set_slot(&mut call, "grid", Dtype::I32, 2, 4);
+                        set_slot(&mut call, "y_grid", Dtype::I32, 2, 4);
+                        call.attrs.insert("r1".into(), BoundAttr::U32(1));
+                        call.attrs.insert("r2".into(), BoundAttr::U32(2));
+                        call.attrs.insert("r3".into(), BoundAttr::U32(2));
+                    }
+                    "conv.windows" | "conv.unwindows" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 32);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 32);
+                        set_slot(&mut call, "indptr", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "grid", Dtype::I32, 2, 4);
+                        call.attrs.insert("wh".into(), BoundAttr::U32(2));
+                        call.attrs.insert("ww".into(), BoundAttr::U32(2));
+                    }
                     "conv.group_norm" => {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
                         set_slot(&mut call, "y", Dtype::Bf16, 16, 128);
@@ -1528,6 +1545,24 @@ mod tests {
                         call.attrs.insert("q_rows".into(), BoundAttr::U32(16));
                         call.attrs.insert("lanes".into(), BoundAttr::U32(2));
                         call.attrs.insert("aligned16".into(), BoundAttr::Bool(true));
+                    }
+                    "attn.rel_pos" => {
+                        // 2 heads of 64 over 16 voxel rows in 2 clips, 4-row chunks.
+                        set_slot(&mut call, "q", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "k", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "v", Dtype::Bf16, 16, 128);
+                        set_slot(&mut call, "grid", Dtype::I32, 2, 4);
+                        set_slot(&mut call, "rel_k", Dtype::Bf16, 128, 128);
+                        set_slot(&mut call, "bias_u", Dtype::F32, 2, 64);
+                        set_slot(&mut call, "bias_v", Dtype::F32, 2, 64);
+                        set_slot(&mut call, "o", Dtype::Bf16, 16, 128);
+                        call.attrs.insert("heads".into(), BoundAttr::U32(2));
+                        call.attrs.insert("sm_scale".into(), BoundAttr::F32(0.125));
+                        call.attrs.insert("base".into(), BoundAttr::F32(10_000.0));
+                        call.attrs.insert("chunk".into(), BoundAttr::U32(4));
+                        call.attrs.insert("left".into(), BoundAttr::U32(1));
+                        call.attrs.insert("q_rows".into(), BoundAttr::U32(16));
+                        call.attrs.insert("lanes".into(), BoundAttr::U32(2));
                     }
                     "attn.replay_floor" => {
                         set_slot(&mut call, "positions", Dtype::I32, 16, 1);

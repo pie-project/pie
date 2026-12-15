@@ -12,7 +12,9 @@ use checkpoint::file::read::{parse_attributes, parse_metadata};
 use checkpoint::file::write::Writer;
 use checkpoint::file::{Attributes, Metadata, RawTensor};
 use checkpoint::plan::{CONVERT_TILE_MAP_MASK, LoadPlan, StorageInstr, StorageTarget};
-use checkpoint::types::{CheckpointFormat, Encoding, FileId, TensorDecl, TensorId, Visibility};
+use checkpoint::types::{
+    CheckpointFormat, DType, Encoding, FileId, TensorDecl, TensorId, Visibility,
+};
 use checkpoint::verify::ContractView;
 use runtime::engine::load::Platform;
 
@@ -108,28 +110,51 @@ fn should_consume_source(args: &ImportOptions) -> bool {
     !args.keep_source && !args.delete_source && args.consume_source
 }
 
-/// A program, by its entry, imported to the target its flags state.
+/// A program, by its entry, imported to the target its flags state, or as
+/// the checkpoint is stored where they state no `weights`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecTarget {
     pub entry: String,
-    pub weights: String,
+    pub weights: Option<String>,
     pub kv: Option<String>,
     pub parts: Vec<String>,
     pub drafter: Option<String>,
 }
 
-/// The program `spec` names imported to its target (`Deployment::of_target`),
-/// served by this process so the import finds it by its name: that name.
-fn serve_spec(spec: &SpecTarget) -> Result<String> {
+/// The kv dtype `spec` states.
+fn kv_of(spec: &SpecTarget) -> Result<Option<poem::Dtype>> {
+    let Some(kv) = &spec.kv else { return Ok(None) };
+    poem::star::dtype_of(kv)
+        .map(Some)
+        .ok_or_else(|| anyhow!("--kv {kv}: no dtype is so spelled"))
+}
+
+/// The program `spec` names reading `opened` as it is stored
+/// (`Deployment::of_program`), as one no flag names is, and served by this
+/// process so the import finds it by its name: that name.
+fn serve_spec_as_stored(spec: &SpecTarget, opened: &ztensor::Source) -> Result<String> {
     let entry = &spec.entry;
-    let weights = poem::star::precision_of(&spec.weights)
-        .ok_or_else(|| anyhow!("--weights {}: no precision is so spelled", spec.weights))?;
-    let kv = match &spec.kv {
-        Some(kv) => {
-            poem::star::dtype_of(kv).ok_or_else(|| anyhow!("--kv {kv}: no dtype is so spelled"))?
-        }
-        None => poem::Dtype::Bf16,
-    };
+    let kv = kv_of(spec)?;
+    let program = runtime::catalog::open_spec(entry).map_err(|why| anyhow!("--spec {}", why.0))?;
+    let stem = Path::new(entry)
+        .file_stem()
+        .map_or(entry.clone(), |stem| stem.to_string_lossy().into_owned());
+    let drafter = spec.drafter.as_deref();
+    let deployment =
+        runtime::catalog::Deployment::of_program(program, &stem, opened, drafter, kv, 1, 1)
+            .map_err(|why| anyhow!("--spec {entry}: {}", why.0))?;
+    runtime::catalog::serve(deployment);
+    Ok(stem)
+}
+
+/// The program `spec` names imported to its target at `weights`
+/// (`Deployment::of_target`), served by this process so the import finds it
+/// by its name: that name.
+fn serve_spec(spec: &SpecTarget, weights: &str) -> Result<String> {
+    let entry = &spec.entry;
+    let weights = poem::star::precision_of(weights)
+        .ok_or_else(|| anyhow!("--weights {weights}: no precision is so spelled"))?;
+    let kv = kv_of(spec)?.unwrap_or(poem::Dtype::Bf16);
     let program = runtime::catalog::open_spec(entry).map_err(|why| anyhow!("--spec {}", why.0))?;
     let deploy = poem::star::Deploy {
         weights: vec![weights],
@@ -148,12 +173,19 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     // The entry as `--spec` names it (a stem or a path), what the import's
     // own check serves the artifact by again.
     let mut spec_entry = None;
+    // One stating no weights is read from the checkpoint, once it is open.
+    let mut as_stored = None;
     if let Some(spec) = args.spec.take() {
         if args.deployment.is_some() {
             bail!("--spec and --deployment each name what to import to: give one");
         }
-        args.deployment = Some(serve_spec(&spec)?);
-        spec_entry = Some(spec.entry);
+        match &spec.weights {
+            Some(weights) => {
+                args.deployment = Some(serve_spec(&spec, weights)?);
+                spec_entry = Some(spec.entry);
+            }
+            None => as_stored = Some(spec),
+        }
     }
     if let Some(name) = args.deployment.as_deref() {
         runtime::engine::load::deployment(name)
@@ -197,6 +229,13 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             .iter()
             .all(|file| file.format == CheckpointFormat::Zt)
     }) {
+        if let Some(spec) = &as_stored {
+            bail!(
+                "--spec {}: a head laid over an artifact is imported to a target: give \
+                 `--weights` too",
+                spec.entry
+            );
+        }
         return overlay_onto_artifact(&args, &source, metadata, overlay, observer);
     }
 
@@ -225,6 +264,10 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     }
     let metadata = metadata;
     let mut closest = None;
+    if let Some(spec) = as_stored {
+        args.deployment = Some(serve_spec_as_stored(&spec, &opened)?);
+        spec_entry = Some(spec.entry);
+    }
     if args.deployment.is_none() {
         match identified(&source, &opened, &metadata, platform)? {
             Ok((name, entry)) => {
@@ -1586,10 +1629,20 @@ fn identified(
             Ok(Ok((name.clone(), name)))
         }
         Err(several @ Unidentified::Several { .. }) => {
-            bail!("{}: {several}", crate::ui::short_path(&source.path))
+            bail!(
+                "{}: {}",
+                crate::ui::short_path(&source.path),
+                several.naming_each(|entry| naming(&source.path, entry, platform))
+            )
         }
         Err(none) => Ok(Err(none)),
     }
+}
+
+/// The command importing `checkpoint` as the entry `entry` for `platform`.
+pub(crate) fn naming(checkpoint: &Path, entry: &str, platform: Platform) -> String {
+    let platform = format!("{platform:?}").to_lowercase();
+    format!("ztensor import {checkpoint:?} --spec {entry} --platform {platform}")
 }
 
 fn choose_deployment(
@@ -1803,6 +1856,7 @@ fn yields<'a>(
             .map(|declared| &declared.encoding),
         Expr::Fill { ty, .. } | Expr::Const { ty, .. } => Some(&ty.encoding),
         Expr::Cast { to, .. } => Some(to),
+        Expr::Sum { .. } => Some(&Encoding::Raw(DType::F32)),
         Expr::Transmute { to, .. } | Expr::Repack { to, .. } => Some(&to.encoding),
         Expr::Slice { src, .. }
         | Expr::Stride { src, .. }
@@ -2958,50 +3012,54 @@ MODEL = model(
         file.extend(std::iter::repeat_n(0u8, 4096));
         std::fs::write(snapshot.join("model.safetensors"), file).expect("weights");
 
-        let artifact = home.path().join("tiny.zt");
-        run(
-            ImportOptions {
-                source: snapshot.to_string_lossy().into_owned(),
-                spec: Some(SpecTarget {
-                    entry: entry.to_string_lossy().into_owned(),
-                    weights: "bf16".to_string(),
-                    kv: None,
-                    parts: Vec::new(),
-                    drafter: None,
-                }),
-                out: Some(artifact.clone()),
-                platform: PlatformChoice::Explicit(Platform::Cuda),
-                ..ImportOptions::default()
-            },
-            &mut NoopObserver,
-        )
-        .unwrap_or_else(|why| panic!("{why:#}"));
+        // To a target, and, none stated, as the checkpoint is stored.
+        for weights in [Some("bf16"), None] {
+            let artifact = home.path().join("tiny.zt");
+            run(
+                ImportOptions {
+                    source: snapshot.to_string_lossy().into_owned(),
+                    spec: Some(SpecTarget {
+                        entry: entry.to_string_lossy().into_owned(),
+                        weights: weights.map(str::to_string),
+                        kv: None,
+                        parts: Vec::new(),
+                        drafter: None,
+                    }),
+                    out: Some(artifact.clone()),
+                    force: true,
+                    platform: PlatformChoice::Explicit(Platform::Cuda),
+                    ..ImportOptions::default()
+                },
+                &mut NoopObserver,
+            )
+            .unwrap_or_else(|why| panic!("{why:#}"));
 
-        let stamp = checkpoint::file::serve::stamp_of(&artifact)
-            .expect("stamp")
-            .expect("a stamp");
-        assert_eq!(stamp.package, "tiny_lm.poem");
-        assert_eq!(stamp.deployment, "");
-        assert_eq!(stamp.package_digest, "");
-        let src = checkpoint::file::snapshot::open(&artifact).expect("open");
-        let formats = poem_compiler::catalog::artifact_formats(&src)
-            .expect("formats")
-            .expect("stated");
-        assert_eq!(
-            formats.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["embed", "head"]
-        );
-        let served = runtime::catalog::serve_program(
-            &entry.to_string_lossy(),
-            &artifact,
-            None,
-            Some(Platform::Cuda),
-        )
-        .unwrap_or_else(|why| panic!("{}", why.0));
-        assert_eq!(
-            served.deploy.weights,
-            vec![poem::Precision::from(poem::Dtype::Bf16)]
-        );
-        runtime::catalog::clear_program();
+            let stamp = checkpoint::file::serve::stamp_of(&artifact)
+                .expect("stamp")
+                .expect("a stamp");
+            assert_eq!(stamp.package, "tiny_lm.poem");
+            assert_eq!(stamp.deployment, "");
+            assert_eq!(stamp.package_digest, "");
+            let src = checkpoint::file::snapshot::open(&artifact).expect("open");
+            let formats = poem_compiler::catalog::artifact_formats(&src)
+                .expect("formats")
+                .expect("stated");
+            assert_eq!(
+                formats.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["embed", "head"]
+            );
+            let served = runtime::catalog::serve_program(
+                &entry.to_string_lossy(),
+                &artifact,
+                None,
+                Some(Platform::Cuda),
+            )
+            .unwrap_or_else(|why| panic!("{}", why.0));
+            assert_eq!(
+                served.deploy.weights,
+                vec![poem::Precision::from(poem::Dtype::Bf16)]
+            );
+            runtime::catalog::clear_program();
+        }
     }
 }

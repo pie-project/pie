@@ -32,6 +32,16 @@ pub struct TokenizerSpec {
     /// ([`crate::contract::roles`]) and answered to a guest by name.
     #[serde(default)]
     pub roles: BTreeMap<String, String>,
+    /// How much higher the model's ids are than the source's: a source
+    /// id `i` is the model's `i + offset`. Each id below it is one of
+    /// `specials`, a token the source does not hold. The kind's ids
+    /// (`unk_id`) are the source's.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: u32,
+}
+
+fn is_zero(offset: &u32) -> bool {
+    *offset == 0
 }
 
 /// The pipeline family and the parameters it needs.
@@ -66,6 +76,11 @@ pub enum Kind {
         split: Option<Split>,
         #[serde(default)]
         unk_id: Option<u32>,
+        /// The token each space of the text is spelled as (`"[SPACE]"`),
+        /// which decodes to a space: what a release that replaces spaces
+        /// before it encodes states outside its tokenizer file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space_as: Option<String>,
     },
     Unigram {
         #[serde(default = "metaspace")]
@@ -94,6 +109,11 @@ pub enum Kind {
         #[serde(default)]
         prepend: Option<Prepend>,
         unk_id: u32,
+        /// Whether a piece of two CJK characters or more encodes as its
+        /// characters' pieces: what a release masking multi-character
+        /// Chinese pieces (VoxCPM's) does after its tokenizer file encodes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        split_cjk: bool,
     },
 }
 
@@ -363,7 +383,7 @@ impl Kind {
     /// characters looked up one by one (a list states no merges), after the
     /// split the spec states, if any.
     pub(crate) fn char_level_pipeline(&self, source: &str) -> Result<Pipeline> {
-        let Self::CharBpe { split, unk_id } = self else {
+        let Self::CharBpe { split, unk_id, .. } = self else {
             bail!(
                 "a {source} is read character by character, and the spec states a `{}` tokenizer",
                 self.name()
@@ -377,6 +397,7 @@ impl Kind {
             join_with_space: !splitters.is_empty(),
             splitters,
             unk_token_id: *unk_id,
+            space_id: None,
         })
     }
 
@@ -414,6 +435,54 @@ impl Kind {
             },
             end_of_word_suffix: end_of_word.clone(),
         })
+    }
+
+    /// `tokenizer` read from a source, with what the spec states beyond
+    /// it: the token a char BPE spells a space as, and whether a
+    /// SentencePiece BPE splits its CJK pieces.
+    fn amend(&self, mut tokenizer: Tokenizer) -> Result<Tokenizer> {
+        if let Self::CharBpe {
+            space_as: Some(space),
+            ..
+        } = self
+        {
+            let id = tokenizer.token_to_id(space).with_context(|| {
+                format!(
+                    "the spec spells a space as {space:?}, and the tokenizer spells no such token"
+                )
+            })?;
+            match &mut tokenizer.pipeline {
+                Pipeline::CharBpe {
+                    space_id,
+                    join_with_space,
+                    ..
+                } => {
+                    *space_id = Some(id);
+                    // The spaces are the release's own tokens, not a join.
+                    *join_with_space = false;
+                }
+                other => bail!(
+                    "the spec spells a space as {space:?}, which a `char_bpe` does, and the \
+                     source is a `{}`",
+                    other.family()
+                ),
+            }
+        }
+        if let Self::SentencePieceBpe {
+            split_cjk: true, ..
+        } = self
+        {
+            match &mut tokenizer.pipeline {
+                Pipeline::ByteFallbackReplace { split_cjk, .. } => *split_cjk = true,
+                other => bail!(
+                    "the spec splits CJK pieces, which a `sentencepiece_bpe` does, and the \
+                     source is a `{}`",
+                    other.family()
+                ),
+            }
+            tokenizer.cjk_splits = crate::cjk_splits(&tokenizer.bpe, &tokenizer.pipeline);
+        }
+        Ok(tokenizer)
     }
 
     /// Whether a pipeline a source stated is the one this kind describes.
@@ -479,7 +548,7 @@ impl Kind {
                 same("end_of_word", end_of_word, end_of_word_suffix)
             }
             (
-                Self::CharBpe { split, unk_id },
+                Self::CharBpe { split, unk_id, .. },
                 Pipeline::CharBpe {
                     splitters,
                     unk_token_id,
@@ -530,6 +599,7 @@ impl Kind {
                     replacement,
                     prepend,
                     unk_id,
+                    ..
                 },
                 Pipeline::ByteFallbackReplace {
                     normalizer_from,
@@ -544,7 +614,9 @@ impl Kind {
                 if let Some(prepend) = prepend {
                     let file_prepend = match dummy_prefix {
                         DummyPrefix::None => Prepend::None,
-                        DummyPrefix::EverySegment => Prepend::Always,
+                        DummyPrefix::EverySegment | DummyPrefix::EveryUnmarkedSegment => {
+                            Prepend::Always
+                        }
                         DummyPrefix::FirstSegment => Prepend::First,
                     };
                     same("prepend", prepend, &file_prepend)?;
@@ -561,6 +633,29 @@ impl Kind {
 }
 
 impl TokenizerSpec {
+    /// The spec as its source states the ids, `offset` below the model's:
+    /// its count less the shift, and only the specials at or past it.
+    fn as_its_source_states(&self) -> Result<TokenizerSpec> {
+        let vocab = self.vocab.checked_sub(self.offset).with_context(|| {
+            format!(
+                "the spec shifts the source's ids by {} past its {}-token vocabulary",
+                self.offset, self.vocab
+            )
+        })?;
+        Ok(TokenizerSpec {
+            kind: self.kind.clone(),
+            vocab,
+            specials: self
+                .specials
+                .iter()
+                .filter(|(_, id)| **id >= self.offset)
+                .map(|(token, id)| (token.clone(), id - self.offset))
+                .collect(),
+            roles: self.roles.clone(),
+            offset: 0,
+        })
+    }
+
     /// The vocabulary count and every pinned special.
     ///
     /// A source may spell more ids than the spec states, but only as added
@@ -605,7 +700,28 @@ impl Tokenizer {
     /// A tokenizer read from `source` the way `spec` states, and verified
     /// against it.
     pub fn from_spec(spec: &TokenizerSpec, source: Source<'_>) -> Result<Self> {
-        let tokenizer = match source {
+        let unshifted;
+        let source_spec = if spec.offset > 0 {
+            unshifted = spec.as_its_source_states()?;
+            &unshifted
+        } else {
+            spec
+        };
+        let tokenizer = Self::from_source(source_spec, source)?;
+        let tokenizer = if spec.offset > 0 {
+            tokenizer.offset_by(spec.offset, &spec.specials)?
+        } else {
+            tokenizer
+        };
+        let tokenizer = spec.kind.amend(tokenizer)?;
+        spec.verify(&tokenizer)?;
+        Ok(tokenizer)
+    }
+
+    /// The tokenizer `source` holds, read with `spec`'s kind and checked
+    /// against the ids it states.
+    fn from_source(spec: &TokenizerSpec, source: Source<'_>) -> Result<Self> {
+        Ok(match source {
             Source::HfJson(json) => {
                 let tokenizer = huggingface::from_slice(json)?;
                 spec.kind.check(&tokenizer.pipeline)?;
@@ -629,9 +745,7 @@ impl Tokenizer {
                 vocab_merges::from_spec(spec, vocab, merges, config)?
             }
             Source::CharMap { file, key } => char_map::from_spec(spec, file, key)?,
-        };
-        spec.verify(&tokenizer)?;
-        Ok(tokenizer)
+        })
     }
 
     /// [`Tokenizer::from_spec`] over a file: a tiktoken rank file (with the
@@ -732,6 +846,7 @@ mod tests {
             vocab: 300,
             specials: BTreeMap::from([("<|end|>".to_string(), 299)]),
             roles: BTreeMap::from([("pad".to_string(), "<|end|>".to_string())]),
+            offset: 0,
         };
         let json = serde_json::to_string(&spec).unwrap();
         assert_eq!(serde_json::from_str::<TokenizerSpec>(&json).unwrap(), spec);

@@ -123,7 +123,8 @@ pub fn bf16_twin(d: &poem_compiler::catalog::Deployment) -> String {
 /// (a quantized deployment's packed planes and their scales are its
 /// import's, not its release's).
 pub fn params_of(deployment: &str) -> Params {
-    let d = poem_compiler::catalog::deployment(deployment)
+    let d = poem_compiler::catalog::repository()
+        .deployment(deployment)
         .unwrap_or_else(|| panic!("the catalog serves no `{deployment}`"));
     let mut dense = d.deploy.clone();
     dense.weights.fill(poem::declare::Precision {

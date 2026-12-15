@@ -1,0 +1,19 @@
+# Moonshine base (`UsefulSensors/moonshine-base`).
+
+load("./lib/moonshine.poem", "moonshine")
+
+SIZE = struct(
+    vocab = 32768,
+    d_model = 416,
+    heads = 8,
+    head_dim = 52,
+    rotary_dim = 32,
+    ffn = 1664,
+    enc_layers = 8,
+    dec_layers = 8,
+    theta = 10000.0,
+    eps = 1e-5,
+    tokenizer_vocab = 32768,
+)
+
+MODEL = moonshine(SIZE)

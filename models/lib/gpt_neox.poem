@@ -1,0 +1,144 @@
+# The GPT-NeoX / Pythia family as a program: `gpt_neox(c)` is the model a
+# size's entry binds (`MODEL = gpt_neox(SIZE)`), `c` its dimensions.
+# Pre-LayerNorm parallel residual blocks (`y + attn(ln1(y)) + mlp(ln2(y))`),
+# partial RoPE, an exact-GELU MLP and an untied head (`embed_out`). Its
+# projections (the group `proj`), its table (`table`) and its head (`head`)
+# state no dtype: the deployment's precisions hold them, or its `weights`
+# knob as `precisions(target)` lays them out. Its norms and biases compute in
+# the deployment's compute dtype; its kv rows are kept at the deployment's kv
+# dtype. Read from Hugging Face safetensors, whose fused QKV is interleaved
+# head by head (`[heads, 3, head_dim]`) and read apart into `[Q | K | V]`.
+
+load("./attn.poem", "attend")
+load("./checkpoints.poem", "read_expr", "read_tensor")
+load("./elemwise.poem", "residual_add")
+load("./nn.poem", "layernorm")
+
+# The GPT-NeoX-20B tokenizer Pythia shares: byte-level BPE over NFC text,
+# 50254 merges' tokens and 23 added runs of spaces after them, its two
+# specials first.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 50277,
+    nfc = True,
+    specials = {"<|endoftext|>": 0, "<|padding|>": 1},
+)
+
+def neox_attention(c):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        qkv = linear(c.hidden, 3 * c.hidden, bias = True, group = "proj"),
+        dense = linear(c.hidden, c.hidden, bias = True, group = "proj"),
+        kv = state([tokens, 2, c.heads, hd]),
+    )
+
+    def forward(s, x, inputs, positions):
+        q, k, v = ops.gather.split_qkv(s.qkv(x), c.hidden, c.hidden)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.partial(c.rotary_dim), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, inputs, s.kv, c.heads, c.heads, hd, sm_scale, mask = True)
+        return s.dense(o)
+
+    return module(s, forward)
+
+def neox_mlp(c):
+    s = struct(
+        dense_h_to_4h = linear(c.hidden, c.inter, bias = True, group = "proj"),
+        dense_4h_to_h = linear(c.inter, c.hidden, bias = True, group = "proj"),
+    )
+
+    def forward(s, x):
+        return s.dense_4h_to_h(ops.elemwise.gelu(s.dense_h_to_4h(x), False))
+
+    return module(s, forward)
+
+def decoder_layer(c):
+    s = struct(
+        input_layernorm = layernorm(c.hidden, eps = c.eps),
+        post_attention_layernorm = layernorm(c.hidden, eps = c.eps),
+        attn = neox_attention(c),
+        mlp = neox_mlp(c),
+    )
+
+    def forward(s, y, inputs, positions):
+        a = s.attn(s.input_layernorm(y), inputs, positions)
+        m = s.mlp(s.post_attention_layernorm(y))
+        return residual_add(m, residual_add(a, y))
+
+    return module(s, forward)
+
+def read_hf(b, s, c):
+    def read_ln(ln, stem):
+        read_tensor(b, ln.w, stem + ".weight")
+        read_tensor(b, ln.bias, stem + ".bias")
+
+    def read_biased(proj, stem):
+        read_tensor(b, proj.w, stem + ".weight")
+        read_tensor(b, proj.bias, stem + ".bias")
+
+    def uninterleaved(name):
+        hd = c.head_dim
+        return concat(0, [src(name).slice(0, (h * 3 + slot) * hd, hd) for slot in range(3) for h in range(c.heads)])
+
+    read_tensor(b, s.embed, "gpt_neox.embed_in.weight")
+    read_ln(s.final_layer_norm, "gpt_neox.final_layer_norm")
+    read_tensor(b, s.head, "embed_out.weight")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "gpt_neox.layers.{}.{}".format(l, leaf)
+        read_ln(w.input_layernorm, n("input_layernorm"))
+        read_ln(w.post_attention_layernorm, n("post_attention_layernorm"))
+        qkv = n("attention.query_key_value")
+        read_expr(b, w.attn.qkv.w, qkv + ".weight", lambda: uninterleaved(qkv + ".weight"))
+        read_expr(b, w.attn.qkv.bias, qkv + ".bias", lambda: uninterleaved(qkv + ".bias"))
+        read_biased(w.attn.dense, n("attention.dense"))
+        read_biased(w.mlp.dense_h_to_4h, n("mlp.dense_h_to_4h"))
+        read_biased(w.mlp.dense_4h_to_h, n("mlp.dense_4h_to_h"))
+
+def checkpoints(b, s, c):
+    """Hugging Face's safetensors under `gpt_neox.`, the head `embed_out`."""
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: (
+                has("gpt_neox.embed_in.weight") and
+                has("gpt_neox.layers.0.attention.query_key_value.weight") and
+                has("embed_out.weight")
+            ),
+            extra = lambda b, s: read_hf(b, s, c),
+        ),
+    ]
+
+def gpt_neox(c, layers = None):
+    """The GPT-NeoX model of dimensions `c`, `layers` deep (`c.layers` if none)."""
+    layers = layers or c.layers
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [decoder_layer(c) for _ in range(layers)],
+        final_layer_norm = layernorm(c.hidden, eps = c.eps),
+        head = linear(c.hidden, c.vocab, group = "head"),
+        tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.final_layer_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.head))
+
+    # Imported to `target`, as the older package lays GPT-NeoX out: its
+    # table and head stay at the compute dtype.
+    def precisions(target):
+        return {"table": compute(target), "head": compute(target)}
+
+    # A base model: no chat template, completions alone.
+    return model(
+        s,
+        forward,
+        checkpoints = lambda b, s: checkpoints(b, s, c),
+        precisions = precisions,
+        driver = "turns",
+        driver_args = {"stop": "<|endoftext|>"},
+    )

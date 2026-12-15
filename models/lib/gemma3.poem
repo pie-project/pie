@@ -1,0 +1,345 @@
+# TRANSITION ONLY: the Gemma 3 family sits under `lib/` (the shared helpers' place) while `../gemma3.poem` still serves its specs; once they move, that file goes and this one becomes `models/gemma3.poem`.
+#
+# The Gemma 3 family as a program: `gemma3(c)` is the model a size's entry
+# binds (`MODEL = gemma3(SIZE)`), `c` its dimensions. 5:1 sliding and global
+# GQA with plus-one per-head q/k RMSNorms scaled by `query_pre_attn_scalar`,
+# the global layers' RoPE linearly scaled where `c.rope_factor` states it,
+# four plus-one RMSNorms a layer, a GeGLU-tanh MLP, tied embeddings scaled by
+# `sqrt(hidden)`; and, where `c.vision` states one, a SigLIP vision tower
+# pooled 4x4 into the trunk (the part `vision`). Its weights state no dtype:
+# the deployment's precisions hold them, the trunk's projections the group
+# `proj`, the table `table`, the tower's `tower` (both at the compute dtype under
+# an import). Its kv rows are kept at the
+# deployment's kv dtype.
+
+load("./attn.poem", "attend")
+load("./checkpoints.poem", "read_expr", "read_tensor")
+load("./elemwise.poem", "residual_add")
+load("./mlp.poem", "gating", "glu")
+load("./nn.poem", "layernorm", "rmsnorm", "rmsnorm_head")
+load("./peft.poem", "residual_lora")
+load("./reads.poem", "flattened")
+
+# Gemma 3's tokenizer: SentencePiece BPE (spaces as `▁`, no dummy prefix,
+# bytes it cannot spell as `<0xNN>`), its 262144 merges' ids then
+# `<image_soft_token>`. A driver finds its markers among these; a still is
+# framed by `<start_of_image>`, its soft tokens and `<end_of_image>`.
+TOKENIZER = tokenizer.sentencepiece_bpe(
+    vocab = 262145,
+    prepend = "none",
+    unk_id = 3,
+    specials = {
+        "<pad>": 0,
+        "<eos>": 1,
+        "<bos>": 2,
+        "<unk>": 3,
+        "<mask>": 4,
+        "<start_of_turn>": 105,
+        "<end_of_turn>": 106,
+        "<start_of_image>": 255999,
+        "<end_of_image>": 256000,
+        "<image_soft_token>": 262144,
+    },
+    # its post-processor puts `<bos>` first
+    roles = {"bos": "<bos>"},
+)
+
+MEAN = [0.5, 0.5, 0.5]
+STD = [0.5, 0.5, 0.5]
+
+def image(t):
+    """How a still is read by the tower `t`: stretched to its square,
+    cut into `t.patch` patches pooled `t.pool` square, placed in sequence."""
+    return media.image(
+        patch = t.patch,
+        block = t.pool,
+        mrope = False,
+        resize = resize.fixed(height = t.image_size, width = t.image_size),
+        mean = MEAN,
+        std = STD,
+        # TRANSITIONAL: the tokens today's host splices a still between and
+        # fills it with; Phase 4 deletes them.
+        markers = ["<start_of_image>", "<image_soft_token>", "<end_of_image>"],
+    )
+
+def geglu(hidden, inter):
+    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`)."""
+    s = struct(
+        gate = linear(hidden, inter, group = "proj"),
+        up = linear(hidden, inter, group = "proj"),
+        down = linear(inter, hidden, group = "proj"),
+    )
+
+    def forward(s, x):
+        return s.down(glu(s.gate(x), gating.geglu_tanh(), up = s.up(x)))
+
+    return module(s, forward)
+
+def attention(c, is_global, kv):
+    """Sliding or global GQA with per-head plus-one QK RMSNorm and
+    `query_pre_attn_scalar` scaling."""
+    hd = c.head_dim
+    q_w = c.q_heads * hd
+    kv_w = c.kv_heads * hd
+    win = None if is_global else c.window
+    theta = c.theta_global if is_global else c.theta_local
+    sm_scale = f32(1.0 / f32(sqrt(c.query_pre_attn_scalar)))
+    s = struct(
+        q = linear(c.hidden, q_w, group = "proj"),
+        k = linear(c.hidden, kv_w, group = "proj"),
+        v = linear(c.hidden, kv_w, group = "proj"),
+        o = linear(q_w, c.hidden, group = "proj"),
+        q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
+        k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions, global_scaling):
+        q = s.q_norm(s.q(x))
+        k = s.k_norm(s.k(x))
+        v = s.v(x)
+        scaling = global_scaling if is_global else None
+        q, k = ops.elemwise.rope(q, positions, hd, theta, rotary.full(), k = k, scaling = scaling)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(
+            q,
+            inputs,
+            s.kv,
+            c.q_heads,
+            c.kv_heads,
+            hd,
+            sm_scale,
+            window = win,
+            mask = True,
+            scores = is_global,
+        )
+        return s.o(o)
+
+    return module(s, forward)
+
+def decoder_layer(c, is_global, kv):
+    """Gemma 3 decoder layer: four plus-one RMSNorms around attention and GeGLU."""
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        attn = attention(c, is_global, kv),
+        post_attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        mlp = geglu(c.hidden, c.inter),
+        post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        lora = residual_lora(c.hidden),
+    )
+
+    def forward(s, y, inputs, positions, global_scaling):
+        normed = s.attn_norm(y)
+        o = s.lora(normed, s.attn(normed, inputs, positions, global_scaling))
+        y = residual_add(s.post_attn_norm(o), y)
+        f = s.mlp(s.pre_ffw_norm(y))
+        return residual_add(s.post_ffw_norm(f), y)
+
+    return module(s, forward)
+
+def vision_block(t):
+    """One SigLIP encoder block: pre-LN dense attention + pre-LN GeLU-tanh MLP."""
+    th, ti = t.hidden, t.inter
+    head_dim = th // t.heads
+    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
+    s = struct(
+        norm1 = layernorm(th, eps = t.norm_eps),
+        q_proj = linear(th, th, bias = True, group = "tower"),
+        k_proj = linear(th, th, bias = True, group = "tower"),
+        v_proj = linear(th, th, bias = True, group = "tower"),
+        out_proj = linear(th, th, bias = True, group = "tower"),
+        norm2 = layernorm(th, eps = t.norm_eps),
+        fc1 = linear(th, ti, bias = True, group = "tower"),
+        fc2 = linear(ti, th, bias = True, group = "tower"),
+    )
+
+    def forward(s, y, segments):
+        n = s.norm1(y)
+        o = ops.attn.dense(s.q_proj(n), s.k_proj(n), s.v_proj(n), segments, head_dim, sm_scale)
+        y = residual_add(s.out_proj(o), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), True)), y)
+
+    return module(s, forward)
+
+def vision_tower(c, t):
+    """Gemma 3's SigLIP vision encoder, 4x4 average pool, plus-one norm, and linear projector."""
+    th = t.hidden
+    patch_width = 3 * t.patch * t.patch
+    grid_side = t.image_size // t.patch
+    positions = grid_side * grid_side
+    s = struct(
+        patch_embed = linear(patch_width, th, bias = True, group = "tower"),
+        pos_embed = weight([positions, th]),
+        blocks = [vision_block(t) for _ in range(t.depth)],
+        post_norm = layernorm(th, eps = t.norm_eps),
+        mm_soft_emb_norm = rmsnorm(th, eps = c.norm_eps, plus_one = True),
+        mm_proj = linear(th, c.hidden, group = "tower"),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(patch_width), MEAN, STD, "chw", 1)
+        segments = inputs.patch_segments()
+        grid = inputs.patch_positions()
+        y = s.patch_embed(x)
+        ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", grid_side)
+        y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), y)
+        for blk in s.blocks:
+            y = blk(y, segments)
+        y = s.post_norm(y)
+        pooled = ops.gather.pool_rows(y, t.pool)
+        return s.mm_proj(s.mm_soft_emb_norm(pooled))
+
+    return module(s, forward)
+
+# How a Gemma 3 checkpoint is laid out: Hugging Face safetensors under
+# `model.` (1B, text only) or `language_model.model.` beside
+# `vision_tower.vision_model.` and `multi_modal_projector.` (4B, 12B, 27B).
+
+def read_tower(b, t):
+    tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
+    v = lambda leaf: "vision_tower.vision_model." + leaf
+    patch = v("embeddings.patch_embedding.weight")
+    read_expr(b, t.patch_embed.w if t != None else None, patch, lambda: flattened(patch, t.patch_embed.w.shape), part = "vision")
+    tensor(t.patch_embed.bias if t != None else None, v("embeddings.patch_embedding.bias"))
+    tensor(t.pos_embed if t != None else None, v("embeddings.position_embedding.weight"))
+    tensor(t.post_norm.w if t != None else None, v("post_layernorm.weight"))
+    tensor(t.post_norm.bias if t != None else None, v("post_layernorm.bias"))
+    tensor(t.mm_soft_emb_norm.w if t != None else None, "multi_modal_projector.mm_soft_emb_norm.weight")
+    mm = "multi_modal_projector.mm_input_projection_weight"
+    read_expr(
+        b,
+        t.mm_proj if t != None else None,
+        mm,
+        lambda: src(mm).permute([t.mm_proj.shape[1], t.mm_proj.shape[0]], [1, 0], stored(mm)),
+        part = "vision",
+    )
+    for l, blk in enumerate(t.blocks if t != None else []):
+        n = lambda leaf: v("encoder.layers.{}.{}".format(l, leaf))
+        for w, name in [
+            (blk.norm1.w, "layer_norm1.weight"),
+            (blk.norm1.bias, "layer_norm1.bias"),
+            (blk.q_proj.w, "self_attn.q_proj.weight"),
+            (blk.q_proj.bias, "self_attn.q_proj.bias"),
+            (blk.k_proj.w, "self_attn.k_proj.weight"),
+            (blk.k_proj.bias, "self_attn.k_proj.bias"),
+            (blk.v_proj.w, "self_attn.v_proj.weight"),
+            (blk.v_proj.bias, "self_attn.v_proj.bias"),
+            (blk.out_proj.w, "self_attn.out_proj.weight"),
+            (blk.out_proj.bias, "self_attn.out_proj.bias"),
+            (blk.norm2.w, "layer_norm2.weight"),
+            (blk.norm2.bias, "layer_norm2.bias"),
+            (blk.fc1.w, "mlp.fc1.weight"),
+            (blk.fc1.bias, "mlp.fc1.bias"),
+            (blk.fc2.w, "mlp.fc2.weight"),
+            (blk.fc2.bias, "mlp.fc2.bias"),
+        ]:
+            tensor(w, n(name))
+
+def read_hf(b, s, trunk, tower):
+    read = lambda w, name: read_tensor(b, w, name)
+    read(s.embed, trunk + "embed_tokens.weight")
+    read(s.final_norm.w, trunk + "norm.weight")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
+        read(w.attn_norm.w, n("input_layernorm.weight"))
+        read(w.post_attn_norm.w, n("post_attention_layernorm.weight"))
+        read(w.pre_ffw_norm.w, n("pre_feedforward_layernorm.weight"))
+        read(w.post_ffw_norm.w, n("post_feedforward_layernorm.weight"))
+        read(w.attn.q_norm.w, n("self_attn.q_norm.weight"))
+        read(w.attn.k_norm.w, n("self_attn.k_norm.weight"))
+        read(w.attn.q, n("self_attn.q_proj.weight"))
+        read(w.attn.k, n("self_attn.k_proj.weight"))
+        read(w.attn.v, n("self_attn.v_proj.weight"))
+        read(w.attn.o, n("self_attn.o_proj.weight"))
+        read(w.mlp.gate, n("mlp.gate_proj.weight"))
+        read(w.mlp.up, n("mlp.up_proj.weight"))
+        read(w.mlp.down, n("mlp.down_proj.weight"))
+
+    # A format with a tower reads it as the part `vision`; the text-only one
+    # serves without it.
+    if tower and hasattr(s, "tower"):
+        read_tower(b, s.tower)
+
+def _ours(trunk):
+    """Whether a checkpoint's `trunk` is Gemma 3's: normed around its
+    feedforward, as Gemma 2 is, and over its queries, as Gemma 2 is not, with
+    no layer scaled, as Gemma 4's are."""
+    n = trunk + "layers.0."
+    return (
+        has(n + "pre_feedforward_layernorm.weight") and
+        has(n + "self_attn.q_norm.weight") and
+        not has(n + "layer_scalar")
+    )
+
+def checkpoints(b, s):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("model.embed_tokens.weight") and _ours("model."),
+            extra = lambda b, s: read_hf(b, s, "model.", False),
+        ),
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and _ours("language_model.model."),
+            extra = lambda b, s: read_hf(b, s, "language_model.model.", True),
+        ),
+    ]
+
+def gemma3(c, layers = None):
+    """The Gemma 3 model of dimensions `c`, `layers` deep (`c.layers` if
+    none: a miniature reads its checkpoint's first layers); with a vision
+    tower where `c.vision` states one."""
+    layers = layers or c.layers
+    t = getattr(c, "vision", None)
+    full_at = lambda l: l % c.full_every == c.full_every - 1
+    kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim])
+    fields = dict(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        layers = [decoder_layer(c, full_at(l), kv()) for l in range(layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
+        tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
+    )
+    if t != None:
+        fields["tower"] = vision_tower(c, t)
+    s = struct(**fields)
+    rope_factor = getattr(c, "rope_factor", None)
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        global_scaling = rope_scaling({
+            "rope_type": "linear",
+            "factor": rope_factor,
+        }) if rope_factor != None else None
+        tower = getattr(s, "tower", None)
+        towered = tower(inputs) if tower != None else None
+        root = f32(sqrt(c.hidden))
+        y = s.embed(inputs.tokens()) * root
+        if towered != None:
+            imaged = y.on(fact.media)
+            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+        for layer in s.layers:
+            y = layer(y, inputs, positions, global_scaling)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.embed))
+
+    # Imported to `target`, as the older package lays the family out: the
+    # projections at the target, the table and the tower at the compute
+    # dtype.
+    def precisions(target):
+        held = {"table": compute(target)}
+        if t != None:
+            held["tower"] = compute(target)
+        return held
+
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+        parts = {"vision": "tower"} if t != None else {},
+        media = {"vision": image(t)} if t != None else {},
+        driver = "gemma",
+        driver_args = {"format": "gemma3"},
+    )

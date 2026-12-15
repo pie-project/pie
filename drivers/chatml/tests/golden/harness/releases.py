@@ -1,7 +1,7 @@
 """Records what each release's own chat template writes for the scenarios.
 
     pip install jinja2
-    python3 harness/releases.py          # reads the Hub, writes release.expected.json
+    python3 harness/releases.py          # reads the Hub, writes release.expected.json, picture.expected.json
 
 The template is read from the release's public repository and rendered as
 transformers renders it. A template several releases ship word for word is
@@ -31,6 +31,12 @@ RELEASES = [
     ("qwen3_coder", CODER, ["Qwen/Qwen3-Coder-%s-Instruct" % s for s in ("30B-A3B", "480B-A35B")]),
     ("qwen38_flash_next", QWEN38, ["Qwen/Qwen3.8-Flash-Next"]),
     ("bonsai_2p5", QWEN38, ["prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit"]),
+]
+
+# The releases that read pictures, over `picture.scenario.json`.
+PICTURES = [
+    ("qwen35", {}, ["Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-27B"]),
+    ("qwen3_vl", QWEN3_2507, ["Qwen/Qwen3-VL-" + s for s in ("2B-Instruct", "4B-Instruct", "8B-Instruct", "30B-A3B-Instruct")]),
 ]
 
 
@@ -105,10 +111,10 @@ def rendered(template, body):
         return {"refused": str(why)}
 
 
-def main():
-    scenarios = json.load(open(f"{GOLDEN}/render.scenario.json"))
+def record(releases, kinds, expected):
+    scenarios = [s for kind in kinds for s in json.load(open(f"{GOLDEN}/{kind}.scenario.json"))]
     rows = []
-    for release, args, repos in RELEASES:
+    for release, args, repos in releases:
         read = {repo: template_of(repo) for repo in repos}
         texts = {text for _, text in read.values()}
         assert len(texts) == 1, f"{release}: its repositories ship {len(texts)} templates"
@@ -118,8 +124,13 @@ def main():
         for s in scenarios:
             rows.append({"release": release, "driver_args": args, "name": s["name"], **rendered(template, s["body"])})
         print(release, name, sha, " ".join(repos))
-    with open(f"{GOLDEN}/release.expected.json", "w") as out:
+    with open(f"{GOLDEN}/{expected}.expected.json", "w") as out:
         out.write("[\n" + ",\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n]\n")
+
+
+def main():
+    record(RELEASES, ["render", "release"], "release")
+    record(PICTURES, ["picture"], "picture")
 
 
 if __name__ == "__main__":

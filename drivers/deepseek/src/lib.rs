@@ -16,9 +16,11 @@ pub mod template;
 use std::cell::RefCell;
 
 use inferlet::eta::Pipeline;
-use inferlet::grammar::{Grammar, Matcher};
+use inferlet::grammar::Grammar;
+use inferlet::guide::Guide;
 use inferlet::holdback::HoldBack;
 use inferlet::step;
+use inferlet::tokenizer::token_id;
 use inferlet::trigger::{self, Trigger};
 use inferlet_wire::{
     ApiError, ChatProtocol, ChatRequest, ChatStream, Envelope, Finish, Finished, Frame, Host,
@@ -89,7 +91,8 @@ async fn main(input: String) -> Result<String, String> {
 
 /// The model's text for one token, as a logprob names it.
 fn token(id: u32) -> Token {
-    Token::new(id, inferlet::model::decode(&[id]).unwrap_or_default())
+    let (text, bytes) = inferlet::tokenizer::token_text(id);
+    Token::new(id, text, bytes)
 }
 
 fn logprob(lp: step::Logprob) -> Logprob {
@@ -122,84 +125,6 @@ fn sampling(req: &ChatRequest) -> step::Sampling {
     }
 }
 
-/// What holds the output, fire by fire: a grammar's matcher, or a grammar
-/// that holds only after a trigger (a structural tag), free stretches and
-/// all, so it goes a fire at a time throughout.
-enum Guide {
-    /// A grammar over the whole answer. It ends at a stop token, which its
-    /// mask allows once the grammar could end: a grammar that could end may
-    /// also go on (`1`, of an integer, to `12`), and which is the model's
-    /// choice.
-    Matcher {
-        matcher: Matcher,
-        stops: Vec<u32>,
-        ended: bool,
-    },
-    Trigger(Trigger),
-    /// A grammar that holds only once the thinking block the cue opened
-    /// closes (on `close`, then `closed`): what is asked for is the answer
-    /// after the reasoning, not the reasoning itself.
-    Held {
-        close: u32,
-        closed: bool,
-        then: Box<Guide>,
-    },
-}
-
-impl Guide {
-    fn whole(matcher: Matcher, stops: &[u32]) -> Self {
-        Self::Matcher {
-            matcher,
-            stops: stops.to_vec(),
-            ended: false,
-        }
-    }
-
-    /// The tokens allowed next as a packed bitmask, empty for any.
-    fn mask(&self) -> Vec<u32> {
-        match self {
-            Self::Matcher { matcher, .. } => matcher.mask(),
-            Self::Trigger(t) => trigger::mask(t),
-            Self::Held {
-                closed: true, then, ..
-            } => then.mask(),
-            Self::Held { .. } => Vec::new(),
-        }
-    }
-
-    fn accept(&mut self, token: u32) -> Result<(), String> {
-        match self {
-            Self::Matcher {
-                matcher,
-                stops,
-                ended,
-            } => matcher
-                .accept_tokens(&[token])
-                .map(|()| *ended = stops.contains(&token))
-                .map_err(|e| format!("token {token} rejected: {e:?}")),
-            Self::Trigger(t) => trigger::accept(t, token),
-            Self::Held {
-                closed: true, then, ..
-            } => return then.accept(token),
-            Self::Held { close, closed, .. } => {
-                *closed = token == *close;
-                Ok(())
-            }
-        }
-        .map_err(|e| format!("advance grammar: {e}"))
-    }
-
-    /// The grammar ended the turn, a stop token accepted: nothing may follow
-    /// it, whatever the request does with stops (a trigger's never does).
-    fn is_terminated(&self) -> bool {
-        match self {
-            Self::Matcher { ended, .. } => *ended,
-            Self::Trigger(_) => false,
-            Self::Held { closed, then, .. } => *closed && then.is_terminated(),
-        }
-    }
-}
-
 /// The grammar a request holds the output to, live.
 /// `calls` is whether the model calls tools at all.
 fn guide(req: &ChatRequest, stops: &[u32], calls: bool) -> Result<Option<Guide>, String> {
@@ -222,7 +147,7 @@ fn guide(req: &ChatRequest, stops: &[u32], calls: bool) -> Result<Option<Guide>,
             .flatten()
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
         let grammar = Grammar::from_ebnf(&source).map_err(|e| format!("tool grammar: {e:?}"))?;
-        return Ok(Some(Guide::whole(Matcher::new(&grammar, stops), stops)));
+        return Ok(Some(Guide::whole(&grammar, stops)));
     }
     let grammar = match &req.response_format {
         ResponseFormat::Text => return Ok(None),
@@ -242,13 +167,13 @@ fn guide(req: &ChatRequest, stops: &[u32], calls: bool) -> Result<Option<Guide>,
             let mut ends = stops.to_vec();
             ends.extend_from_slice(stops);
             let tag = Trigger::new(structures, tag.triggers.clone(), ends);
-            return Ok(Some(Guide::Trigger(tag)));
+            return Ok(Some(Guide::by(tag)));
         }
         ResponseFormat::JsonObject => Grammar::json(),
         ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
             .map_err(|e| format!("response_format schema: {e:?}"))?,
     };
-    Ok(Some(Guide::whole(Matcher::new(&grammar, stops), stops)))
+    Ok(Some(Guide::whole(&grammar, stops)))
 }
 
 /// A choice's generation: plain fires, or a block drafter's rounds.
@@ -311,6 +236,28 @@ impl Output {
             stop_sequence: None,
             stop_token: None,
         }
+    }
+
+    /// The turn's `nth` token, sampled here or continued from where it ran:
+    /// whether it ended the turn.
+    fn token(
+        &mut self,
+        id: u32,
+        nth: usize,
+        req: &ChatRequest,
+        stops: &[u32],
+        demux: &mut Demux,
+        sink: &mut Sink,
+    ) -> bool {
+        let Some((finish, stop_token)) = req.read_token(stops, id, nth, || {
+            let events = demux.feed(id);
+            self.deliver(events, sink)
+        }) else {
+            return false;
+        };
+        self.finish = Some(finish);
+        self.stop_token = stop_token;
+        true
     }
 
     /// `events` out, content through the stop filter: a break once a stop
@@ -386,11 +333,19 @@ async fn generate(
         && prompt.thinking
         && let Some((_, close)) = t.think
     {
-        matcher = matcher.map(|then| Guide::Held {
-            close,
-            closed: false,
-            then: Box::new(then),
-        });
+        matcher = matcher.map(|guide| guide.past(close));
+        // R1 writes two newlines after the block. Kept from them, it opens
+        // its answer with them where the grammar can and runs a bare number
+        // on where it cannot (tests/drivers/README.md). The demux drops
+        // them; a raw prompt's text is kept whole, so it has none.
+        let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
+        if !raw && !req.forces_tool_call() {
+            let lines = [("\n", 1), ("\n\n", 2)]
+                .into_iter()
+                .filter_map(|(text, n)| Some((token_id(text)?, n)))
+                .collect();
+            matcher = matcher.map(|guide| guide.after_lines(lines, 2));
+        }
     }
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {
@@ -403,7 +358,7 @@ async fn generate(
     }
     // A turn continued here goes on after what the client was sent.
     prompt.tokens.extend_from_slice(continued);
-    let mut generated = continued.len();
+    let mut generated = 0;
     let callable = !req.callable_tools().is_empty();
     let mut demux = Demux::new(
         Text::model,
@@ -428,9 +383,15 @@ async fn generate(
         sse_prompt_tokens(s, &prompt_token_ids);
     }
     let mut token_ids: Vec<u32> = Vec::new();
+    // The guide stands where the turn stood, or its grammar would begin again
+    // in the middle of the answer.
+    if let Some(guide) = matcher.as_mut() {
+        guide.replay(continued)?;
+    }
     // What the client was sent passes through the decoders, the stop filter
     // and the stream again, whose frames the client has (the relay drops
     // them), so they all stand where they stood.
+    let mut ended = false;
     for &token in continued {
         if ids {
             token_ids.push(token);
@@ -438,16 +399,30 @@ async fn generate(
                 sse_tokens(s, &[token]);
             }
         }
-        let events = demux.feed(token);
-        out.deliver(events, &mut sink);
+        generated += 1;
+        ended = out.token(token, generated, &req, &stops, &mut demux, &mut sink);
+        if ended {
+            break;
+        }
     }
+    ended |= matcher.as_ref().is_some_and(Guide::is_terminated);
 
     let mut prompt_logprobs = Vec::new();
     let mut logprobs: Vec<(Token, Logprob)> = Vec::new();
     let budget = req.max_tokens.saturating_sub(continued.len());
     let mut sampled = 0usize;
     let ran: Result<(), String> = async {
-        if budget == 0 {
+        // Nothing is left of it: it ends as it would have where it ran.
+        if ended || budget == 0 {
+            // The client has its prompt's scores, whose frame is one of those
+            // the relay drops.
+            if !continued.is_empty()
+                && req.sampling.prompt_logprobs.is_some()
+                && let Some(s) = sink.stream.as_mut()
+            {
+                let frames = sse_prompt_logprobs(s, &[]);
+                sink.send(frames);
+            }
             return Ok(());
         }
         let s = sampling(&req);
@@ -556,29 +531,7 @@ async fn generate(
                     logprobs.push(step);
                 }
                 generated += 1;
-                let ended = 'token: {
-                    if stops.contains(&id) {
-                        if req.ignore_eos || generated <= req.min_tokens {
-                            break 'token false;
-                        }
-                        out.finish = Some(Finish::Stop);
-                        break 'token true;
-                    }
-                    let stop_token = req.stop_token_ids.contains(&id) && generated > req.min_tokens;
-                    if stop_token && !req.include_stop_str_in_output {
-                        out.finish = Some(Finish::StopSequence);
-                        out.stop_token = Some(id);
-                        break 'token true;
-                    }
-                    let events = demux.feed(id);
-                    let hit = out.deliver(events, &mut sink);
-                    if stop_token && !hit {
-                        out.finish = Some(Finish::StopSequence);
-                        out.stop_token = Some(id);
-                        break 'token true;
-                    }
-                    hit
-                };
+                let ended = out.token(id, generated, &req, &stops, &mut demux, &mut sink);
                 // A drafted generation keeps its own count of the budget.
                 let spent = matches!(generation, Generation::Drafted { .. }) && sampled == budget;
                 if ended || spent || matcher.as_ref().is_some_and(Guide::is_terminated) {

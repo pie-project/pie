@@ -1,0 +1,20 @@
+# dinov3-vit-giant-patch16: the release's dimensions.
+
+load("./lib/dino3.poem", "dino3")
+
+SIZE = struct(
+    layers = 40,
+    hidden = 4096,
+    heads = 32,
+    head_dim = 128,
+    inter = 8192,
+    patch = 16,
+    image_size = 256,
+    grid_side = 16,
+    num_register_tokens = 4,
+    use_swiglu = True,
+    rope_theta = 100.0,
+    eps = 1e-5,
+)
+
+MODEL = dino3(SIZE)

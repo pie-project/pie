@@ -1,0 +1,19 @@
+# dinov2-with-registers-giant: the release's dimensions.
+
+load("./lib/dino2.poem", "dino2")
+
+SIZE = struct(
+    layers = 40,
+    hidden = 1536,
+    heads = 24,
+    head_dim = 64,
+    inter = 4096,
+    patch = 14,
+    image_size = 518,
+    grid_side = 37,
+    num_register_tokens = 4,
+    use_swiglu = True,
+    eps = 1e-6,
+)
+
+MODEL = dino2(SIZE)

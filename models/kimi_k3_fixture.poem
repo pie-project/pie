@@ -1,0 +1,41 @@
+# `kimik3`: a small fixture of Kimi-K3's architecture (2048 wide, 64 experts).
+
+load("./lib/kimi_k3.poem", "kimi_k3")
+
+SIZE = struct(
+    layers = 8,
+    vocab = 163840,
+    hidden = 2048,
+    dense_layers = 1,
+    full_attn_every = 4,
+    last_full_layer = None,
+    res_block = 4,
+    attn_res = "at_block_start",
+    gate_floor = 0.0,
+    mla_heads = 16,
+    q_lora_rank = 768,
+    kv_lora_rank = 256,
+    qk_nope_head_dim = 128,
+    qk_rope_head_dim = 64,
+    v_head_dim = 128,
+    kda_heads = 16,
+    kda_head_dim = 128,
+    kda_f_rank = 128,
+    kda_conv_kernel = 4,
+    kda_norm_eps = 1e-5,
+    experts = 64,
+    top_k = 6,
+    routed_scaling = 2.0,
+    moe_inter = 1024,
+    shared_inter = 1024,
+    moe_latent = None,
+    moe_latent_norm = False,
+    moe_bias = False,
+    moe_renorm = False,
+    dense_inter = 5632,
+    situ_beta = 1.0,
+    situ_cap = None,
+    norm_eps = 1e-5,
+)
+
+MODEL = kimi_k3(SIZE)

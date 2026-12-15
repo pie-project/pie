@@ -1,7 +1,7 @@
 //! What the wafer does not run, refused by name at load or submit: one table, so nothing it
 //! cannot serve is silently dropped.
 
-use poem_ir::{BankKind, Dtype, Gather, Operands, Operation, Trace};
+use poem_ir::{Attn, BankKind, Dtype, Gather, Operands, Operation, Trace};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -88,13 +88,25 @@ pub fn admit(trace: &Trace) -> Result<(), Refusal> {
         return Err(Refusal::StreamedBank(bank.name.clone()));
     }
     // (a lane's rows pooled to one: no tile does it, and an alias of another row would read the
-    // wrong one)
-    if let Some(node) = trace
-        .nodes
-        .iter()
-        .find(|n| matches!(n.op, Operation::Gather(Gather::SegmentPool { .. })))
-    {
+    // wrong one; nor does one run relative-position attention, which a plain attention over the
+    // clip would silently stand in for)
+    if let Some(node) = trace.nodes.iter().find(|n| {
+        matches!(
+            n.op,
+            Operation::Gather(Gather::SegmentPool { .. }) | Operation::Attn(Attn::RelPos { .. })
+        )
+    }) {
         return Err(Refusal::Op(node.op.name()));
+    }
+    // (each token row's image mark: no stage fills it, and a zero read in its place would
+    // leave the rows a model fills itself unfilled)
+    if trace.values.iter().any(|decl| {
+        matches!(
+            decl.def,
+            poem_ir::Def::Input(poem_ir::RuntimeInput::ImageMarks)
+        )
+    }) {
+        return Err(Refusal::Op("inputs.image_marks"));
     }
     match trace
         .params
@@ -106,5 +118,45 @@ pub fn admit(trace: &Trace) -> Result<(), Refusal> {
             dtype: p.dtype,
         }),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use poem::{ForwardHybrid, Input, Platform, StateRows, Weight, trace_hybrid};
+    use poem_ir::InputAxis;
+
+    use super::*;
+
+    struct RelPos;
+
+    impl ForwardHybrid for RelPos {
+        fn states(&self) -> StateRows {
+            StateRows::new()
+        }
+        fn forward(&self, inputs: Input) {
+            let grid = inputs.grid();
+            let x = inputs.input("x", Dtype::Bf16, InputAxis::Voxel, 64, None);
+            let o = poem::ops::attn::rel_pos(
+                &x,
+                &x,
+                &x,
+                &grid,
+                &Weight::sym("rel_k", [64, 64], Dtype::Bf16),
+                &Weight::sym("bias_u", [2, 32], Dtype::F32),
+                &Weight::sym("bias_v", [2, 32], Dtype::F32),
+                0.125,
+                None,
+                None,
+                None,
+            );
+            poem::output("o", &o, Some(&grid));
+        }
+    }
+
+    #[test]
+    fn a_relative_position_attention_is_refused_by_name() {
+        let trace = trace_hybrid("rel-pos", &RelPos, Platform::Cerebras);
+        assert_eq!(admit(&trace), Err(Refusal::Op("attn.rel_pos")));
     }
 }

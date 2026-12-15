@@ -518,7 +518,7 @@ fn worker_every_case() {
     a_held_fire_holds_its_pipeline_s_later_ones();
     a_pass_that_only_reorders_lets_the_worker_park();
     a_long_prompt_s_pieces_wait_where_the_end_of_its_process_drops_them();
-    only_a_wide_piece_with_more_behind_it_holds_the_next_frame();
+    only_a_lone_prompt_s_piece_holds_the_next_frame();
 }
 
 /// What a scheduler holds with its engine taking frames and landing none:
@@ -589,8 +589,14 @@ impl Unlanding {
     }
 
     /// A pass of `pid`'s cut into `widths`, its fires enqueued as a submit
-    /// lays them: their frames, and what says more comes behind.
-    fn prompt(&mut self, pid: ProcessId, widths: &[u32]) -> Vec<crate::engine::WorkItemCompletion> {
+    /// lays them, `alone` or beside other processes: their frames, and what
+    /// says more comes behind.
+    fn prompt(
+        &mut self,
+        pid: ProcessId,
+        widths: &[u32],
+        alone: bool,
+    ) -> Vec<crate::engine::WorkItemCompletion> {
         let mut at = 0;
         let cuts: Vec<Vec<Option<(u32, u32)>>> = widths
             .iter()
@@ -606,7 +612,7 @@ impl Unlanding {
             slot: 0,
             fires: 1,
         };
-        let per = crate::pipeline::fire::steps_a_frame(&cuts, 2);
+        let per = crate::pipeline::fire::steps_a_frame(&cuts, alone, 2);
         let mut seq = 0;
         let frames = crate::pipeline::fire::piece_frames(Some(stamp), cuts.len(), per, || {
             seq += 1;
@@ -623,7 +629,7 @@ impl Unlanding {
                 0,
                 vec![1],
             ));
-            request.request.more_behind = crate::pipeline::fire::more_behind(&cuts, piece);
+            request.request.more_behind = crate::pipeline::fire::more_behind(&cuts, piece, alone);
             request.process_id = Some(pid);
             request.pipeline_id = Some(pid);
             request.frame = frame;
@@ -664,12 +670,8 @@ impl Unlanding {
 fn a_long_prompt_s_pieces_wait_where_the_end_of_its_process_drops_them() {
     let mut run = Unlanding::new();
     let pid = ProcessId::from_u128(7);
-    let pieces = run.prompt(pid, &[65_536, 65_536, 65_536, 3_392]);
-    assert_eq!(
-        run.dispatched(),
-        [1],
-        "one wide piece, and nothing behind it"
-    );
+    let pieces = run.prompt(pid, &[4_096, 4_096, 4_096, 106], true);
+    assert_eq!(run.dispatched(), [1], "one piece, and nothing behind it");
     run.item(SchedulerItem::PipelineLeave(
         pid,
         None,
@@ -682,26 +684,34 @@ fn a_long_prompt_s_pieces_wait_where_the_end_of_its_process_drops_them() {
     assert_eq!(run.dispatched(), [0usize; 0], "and goes to no engine");
 }
 
-/// What is not a wide piece with more behind it goes out as it did: two
+/// What is not a lone prompt's piece with more behind it goes out as it did: two
 /// frames ahead, two fires to a frame.
-fn only_a_wide_piece_with_more_behind_it_holds_the_next_frame() {
+fn only_a_lone_prompt_s_piece_holds_the_next_frame() {
     let pid = ProcessId::from_u128(8);
-    for (what, widths, frames) in [
+    for (what, widths, alone, frames) in [
         (
-            "pieces cut beside other lanes",
+            "pieces beside a few lanes",
             &[1_024; 6][..],
+            false,
             &[2, 2][..],
         ),
-        ("a prompt in one piece", &[60_000], &[1]),
-        ("a wide piece, then the prompt's last", &[8_192, 500], &[1]),
+        ("pieces beside 600 lanes", &[4_800; 6], false, &[2, 2]),
+        (
+            "a lone prompt cut under its width",
+            &[1_024; 6],
+            true,
+            &[2, 2],
+        ),
+        ("a prompt in one piece", &[4_096], true, &[1]),
+        ("a piece, then the prompt's last", &[4_096, 500], true, &[1]),
     ] {
         let mut run = Unlanding::new();
-        run.prompt(pid, widths);
+        run.prompt(pid, widths, alone);
         assert_eq!(run.dispatched(), frames, "{what}");
     }
     // Behind a prompt's one piece, or its last, its decode runs ahead.
     let mut run = Unlanding::new();
-    run.prompt(pid, &[60_000]);
+    run.prompt(pid, &[4_096], true);
     let mut decode = refused_request(90);
     decode.process_id = Some(pid);
     decode.pipeline_id = Some(pid);

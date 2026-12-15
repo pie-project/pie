@@ -127,6 +127,8 @@ pub struct Shell {
     budget: Budget,
     patch_seat: Option<crate::inputs::PatchSeat>,
     mrope_seat: bool,
+    /// Whether the trace reads each token row's image mark.
+    marks_seat: bool,
     drops_patch_rows: bool,
     towered: bool,
     patch_fold: u32,
@@ -2110,6 +2112,7 @@ pub struct Prepared<'a> {
     patch_positions: Vec<i32>,
     patch_grids: Vec<i32>,
     mrope_positions: Vec<i32>,
+    image_marks: Vec<i32>,
     packings: Vec<poem_exec::fire::Packed>,
     group_masks: Vec<(
         poem_ir::Selection,

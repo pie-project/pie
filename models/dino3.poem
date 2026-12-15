@@ -300,6 +300,12 @@ def checkpoints(m):
             if has(bp + "mlp.w12.weight"):
                 read_b(reads, b.mlp.fc1, bp + "mlp.w12")
                 read_b(reads, b.mlp.fc2, bp + "mlp.w3")
+            elif has(bp + "mlp.fc1_g.weight"):
+                # timm's own SwiGLU: the gate and the value apart.
+                legs = [bp + "mlp.fc1_g", bp + "mlp.fc1_x"]
+                reads.read_concat(b.mlp.fc1.w, [leg + ".weight" for leg in legs])
+                reads.read_concat(b.mlp.fc1.bias, [leg + ".bias" for leg in legs])
+                read_b(reads, b.mlp.fc2, bp + "mlp.fc2")
             else:
                 read_b(reads, b.mlp.fc1, bp + "mlp.fc1")
                 read_b(reads, b.mlp.fc2, bp + "mlp.fc2")
@@ -309,7 +315,7 @@ def checkpoints(m):
     def matches(chk):
         if not (has("patch_embed.proj.weight") and has("blocks.0.gamma_1") and has("blocks.0.attn.qkv.weight") and has("reg_token")):
             return False
-        swi = has("blocks.0.mlp.w12.weight") or (
+        swi = has("blocks.0.mlp.w12.weight") or has("blocks.0.mlp.fc1_g.weight") or (
             has("blocks.0.mlp.fc1.weight") and shape("blocks.0.mlp.fc1.weight")[0] == 2 * c.inter
         )
         return c.use_swiglu == swi

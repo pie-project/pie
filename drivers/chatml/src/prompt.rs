@@ -1,17 +1,17 @@
 //! A request rendered to tokens: the opening system turn (the system
 //! message and the tools), the conversation, then the generation cue. A
-//! user turn's pictures go just ahead of its text, each as the span its
-//! handle spells.
+//! user turn's pictures stand where the client put them among its texts, each
+//! as the span its handle spells.
 
 use inferlet::media;
-use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
+use inferlet_wire::{ChatRequest, Effort, Message, Part, Role, Thinking};
 
-use crate::template::{THINK_CLOSE, THINK_OPEN, Template};
+use crate::template::{THINK_CLOSE, THINK_OPEN, Template, ToolSyntax};
 
-pub struct Prompt {
+pub struct Prompt<P = media::Image> {
     pub tokens: Vec<u32>,
     /// Each picture, in the order its span sits in `tokens`.
-    pub images: Vec<media::Image>,
+    pub images: Vec<P>,
     /// Where each message ends: the prefill's checkpoints.
     pub ends: Vec<u32>,
     /// It ends inside a thinking block the cue opened.
@@ -31,6 +31,18 @@ fn effort(req: &ChatRequest) -> Option<Effort> {
 }
 
 pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
+    build_with(req, t, |bytes| {
+        let image = media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
+        Ok((image.tokens(), image))
+    })
+}
+
+/// The prompt, each picture read by `see`: its span's tokens and its handle.
+pub fn build_with<P>(
+    req: &ChatRequest,
+    t: &Template,
+    see: impl Fn(&[u8]) -> Result<(Vec<u32>, P), String>,
+) -> Result<Prompt<P>, String> {
     let mut tokens = Vec::new();
     let mut images = Vec::new();
     let mut ends = Vec::new();
@@ -39,11 +51,15 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
         tokens.extend_from_slice(ids);
         ends.push(tokens.len() as u32);
     } else if let Some(raw) = &req.raw_prompt {
-        // ChatML has no prefix ahead of a raw prompt.
-        tokens.extend(t.encode(raw));
+        tokens.extend(t.raw(raw));
         ends.push(tokens.len() as u32);
     } else {
         let messages = &req.messages;
+        if t.variant.tools == ToolSyntax::HermesXml
+            && messages.iter().skip(1).any(|m| m.role == Role::System)
+        {
+            return Err("this model takes a system message only as the first".into());
+        }
         // The template opens on one system turn: the first system message
         // and the tools (described even under `tool_choice: none`, because
         // the conversation may replay calls to them).
@@ -73,16 +89,23 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
             match m.role {
                 Role::System => tokens.extend(t.system(&m.content)),
                 Role::User => {
-                    let turn = t.user(&m.content);
-                    let text_at = text_at(t, &turn, &m.content);
-                    tokens.extend(&turn[..text_at]);
-                    for bytes in &m.images {
-                        let image =
-                            media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
-                        tokens.extend(image.tokens());
-                        images.push(image);
+                    // The template's text and the client's up to a picture are
+                    // encoded as one.
+                    tokens.push(t.specials.im_start);
+                    let mut text = String::from("user\n");
+                    for run in runs(m, t.variant.trims) {
+                        match run {
+                            Run::Text(said) => text.push_str(&said),
+                            Run::Picture(bytes) => {
+                                let (span, image) = see(bytes)?;
+                                tokens.extend(t.encode(&std::mem::take(&mut text)));
+                                tokens.extend(span);
+                                images.push(image);
+                            }
+                        }
                     }
-                    tokens.extend(&turn[text_at..]);
+                    tokens.extend(t.encode(&text));
+                    tokens.extend(&t.turn_suffix);
                 }
                 Role::Assistant => {
                     let calls: Vec<(String, String)> = m
@@ -122,23 +145,33 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
     })
 }
 
-/// Where `text` begins in its rendered `turn`, so pictures sit inside the
-/// turn ahead of it; the turn's start if it cannot be found.
-fn text_at(t: &Template, turn: &[u32], text: &str) -> usize {
-    let find = |turn: &[u32], body: &[u32]| {
-        (!body.is_empty())
-            .then(|| turn.windows(body.len()).position(|w| w == body))
-            .flatten()
-    };
-    if let Some(at) = find(turn, &t.encode(text)) {
-        return at;
+/// What a user turn holds, in order: a picture's bytes, or the text between
+/// two of them, joined as the template joins it.
+enum Run<'a> {
+    Text(String),
+    Picture(&'a [u8]),
+}
+
+/// The runs of `m`, without the outer spaces of the whole where the template
+/// trims a message: those beside a picture stay.
+fn runs(m: &Message, trims: bool) -> Vec<Run<'_>> {
+    let mut runs: Vec<Run> = Vec::new();
+    for part in &m.parts {
+        match (part, runs.last_mut()) {
+            (Part::Text(text), Some(Run::Text(run))) => run.push_str(text),
+            (Part::Text(text), _) => runs.push(Run::Text(text.clone())),
+            (Part::Image(i), _) => runs.push(Run::Picture(&m.images[*i])),
+        }
     }
-    // An empty text: the turn ends with the closing a probe turn has after its text.
-    let probe = t.encode("x");
-    let probed = t.user("x");
-    find(&probed, &probe)
-        .map(|at| turn.len().saturating_sub(probed.len() - at - probe.len()))
-        .unwrap_or(0)
+    if trims {
+        if let Some(Run::Text(first)) = runs.first_mut() {
+            *first = first.trim_start().to_string();
+        }
+        if let Some(Run::Text(last)) = runs.last_mut() {
+            last.truncate(last.trim_end().len());
+        }
+    }
+    runs
 }
 
 /// An assistant turn's text with the reasoning it carried in front, inside
@@ -183,5 +216,28 @@ mod tests {
         let mut tokens = asked();
         tokens.prompt_tokens = Some(vec![1, 2]);
         assert!(!thinking(&tokens), "nor a prompt of tokens");
+    }
+
+    #[test]
+    fn a_raw_prompt_opens_on_a_stated_bos_once() {
+        let specials = Specials {
+            im_start: 1000,
+            im_end: 1001,
+            endoftext: 1002,
+            think: Some((1003, 1004)),
+        };
+        let encode = |text: &str| text.bytes().map(u32::from).collect();
+        let mut t = Template::new(encode, specials, Variant::default()).unwrap();
+        let mut req = ChatRequest::new(Vec::new());
+        req.raw_prompt = Some("ab".into());
+        assert_eq!(build(&req, &t).unwrap().tokens, [97, 98]);
+        t.bos = Some(7);
+        assert_eq!(build(&req, &t).unwrap().tokens, [7, 97, 98]);
+        t.bos = Some(97);
+        assert_eq!(build(&req, &t).unwrap().tokens, [97, 98]);
+        // A prompt of tokens is the client's own.
+        req.prompt_tokens = Some(vec![5]);
+        t.bos = Some(7);
+        assert_eq!(build(&req, &t).unwrap().tokens, [5]);
     }
 }

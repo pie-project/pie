@@ -1,0 +1,23 @@
+# Cohere Transcribe (`CohereLabs/cohere-transcribe-03-2026`).
+
+load("./lib/cohere_transcribe.poem", "cohere_transcribe")
+
+SIZE = struct(
+    vocab = 16384,
+    enc_dim = 1280,
+    enc_heads = 8,
+    enc_ffn = 5120,
+    enc_layers = 48,
+    conv_kernel = 9,
+    conv_ch = 256,
+    sub_bands = 16,
+    dec_dim = 1024,
+    dec_heads = 8,
+    dec_ffn = 4096,
+    dec_layers = 8,
+    max_pos = 1024,
+    eps = 1e-5,
+    tokenizer_vocab = 16384,
+)
+
+MODEL = cohere_transcribe(SIZE)

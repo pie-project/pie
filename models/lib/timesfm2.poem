@@ -1,0 +1,215 @@
+# TimesFM 2.0 and 2.5 as a program: `timesfm2(c)` is the model a size's
+# entry binds (`MODEL = timesfm2(SIZE)`), `c` its dimensions. A patched
+# causal decoder-only time-series Transformer: SiLU residual patch input
+# blocks, per-dimension softplus query scaling, causal paged self-attention,
+# ReLU MLPs and residual forecast heads (2.0: NoPE, a frequency table, a
+# LayerNorm MLP and biased heads; 2.5: RoPE, a packed QKV, per-head QK
+# RMSNorm, pre and post (1 + scale) RMSNorms, point and quantile heads),
+# read from Google's TimesFM safetensors.
+#
+# Its weights state no dtype but the 2.0 MLP norm's and the query scales':
+# the deployment's precisions hold them. The layers' projections are the
+# group `proj`; the residual blocks (`dense`) and the frequency table
+# (`table`) are held at the compute dtype whatever the import's target. Its
+# kv rows are kept at the deployment's kv dtype. The driver hands it
+# patches of the series; it states no media.
+
+load("./attn.poem", "attend")
+load("./elemwise.poem", "relu", "residual_add")
+load("./nn.poem", "layernorm", "rmsnorm", "rmsnorm_head")
+
+def per_dim_scale(q, scaling, head_dim):
+    """Per-head-dimension query scaling `softplus(s) / (ln(2) * sqrt(head_dim))`."""
+    s = fill_like(q, 0.0) + scaling
+    sp = s.max(0.0) + ((-s.abs()).exp() + 1.0).log()
+    factor = sp * (1.4426950408889634 / sqrt(head_dim))
+    return (q.cast(dtype.f32) * factor).cast(q.dtype)
+
+def residual_block(in_dim, hidden_dim, out_dim, bias = True):
+    """TimesFM SiLU residual block `output(silu(hidden(x))) + residual(x)`."""
+    s = struct(
+        hidden_layer = linear(in_dim, hidden_dim, bias = bias, group = "dense"),
+        output_layer = linear(hidden_dim, out_dim, bias = bias, group = "dense"),
+        residual_layer = linear(in_dim, out_dim, bias = bias, group = "dense"),
+    )
+
+    def forward(s, x):
+        h = s.output_layer(ops.elemwise.silu(s.hidden_layer(x)))
+        return residual_add(h, s.residual_layer(x))
+
+    return module(s, forward)
+
+def timesfm_attention(c, kv):
+    hd = c.head_dim
+    fields = dict(
+        o = linear(c.hidden, c.hidden, bias = c.attn_bias, group = "proj"),
+        scaling = weight([hd], dtype.f32),
+        kv = kv,
+    )
+    if c.qkv_packed:
+        fields["qkv"] = linear(c.hidden, 3 * c.hidden, bias = c.attn_bias, group = "proj")
+    else:
+        fields["q"] = linear(c.hidden, c.hidden, bias = c.attn_bias, group = "proj")
+        fields["k"] = linear(c.hidden, c.hidden, bias = c.attn_bias, group = "proj")
+        fields["v"] = linear(c.hidden, c.hidden, bias = c.attn_bias, group = "proj")
+    if c.qk_norm:
+        fields["q_norm"] = rmsnorm_head(hd, eps = c.eps, plus_one = True)
+        fields["k_norm"] = rmsnorm_head(hd, eps = c.eps, plus_one = True)
+    s = struct(**fields)
+
+    def forward(s, x, inputs, positions):
+        if c.qkv_packed:
+            q, k, v = ops.gather.split_qkv(s.qkv(x), c.hidden, c.hidden)
+        else:
+            q, k, v = s.q(x), s.k(x), s.v(x)
+        if c.qk_norm:
+            q, k = s.q_norm(q), s.k_norm(k)
+        if c.rotary:
+            q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        q = per_dim_scale(q, s.scaling, hd)
+        ops.attn.kv_append(k, v, s.kv)
+        a = attend(q, inputs, s.kv, c.heads, c.heads, hd, 1.0, mask = True)
+        return s.o(a)
+
+    return module(s, forward)
+
+def timesfm_layer(c, kv):
+    s = struct(
+        pre_attn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = c.post_norms),
+        attn = timesfm_attention(c, kv),
+        post_attn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True) if c.post_norms else None,
+        pre_ff_norm = (
+            layernorm(c.hidden, dtype.bf16, eps = c.eps)
+            if c.mlp_layernorm
+            else rmsnorm(c.hidden, eps = c.eps, plus_one = c.post_norms)
+        ),
+        fc1 = linear(c.hidden, c.inter, bias = c.mlp_bias, group = "proj"),
+        fc2 = linear(c.inter, c.hidden, bias = c.mlp_bias, group = "proj"),
+        post_ff_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True) if c.post_norms else None,
+    )
+
+    def forward(s, y, inputs, positions):
+        a = s.attn(s.pre_attn_norm(y), inputs, positions)
+        if s.post_attn_norm != None:
+            a = s.post_attn_norm(a)
+        y = residual_add(a, y)
+        h = s.fc2(relu(s.fc1(s.pre_ff_norm(y))))
+        if s.post_ff_norm != None:
+            h = s.post_ff_norm(h)
+        return residual_add(h, y)
+
+    return module(s, forward)
+
+def read_b(b, proj, stem):
+    b.read(proj.w, stem + ".weight")
+    b.read(proj.bias, stem + ".bias")
+
+def read_res_b(b, blk, stem, hidden_leaf):
+    read_b(b, blk.hidden_layer, stem + "." + hidden_leaf)
+    read_b(b, blk.output_layer, stem + ".output_layer")
+    read_b(b, blk.residual_layer, stem + ".residual_layer")
+
+def read_res(b, blk, stem, hidden_leaf):
+    b.read(blk.hidden_layer, stem + "." + hidden_leaf + ".weight")
+    b.read(blk.output_layer, stem + ".output_layer.weight")
+    b.read(blk.residual_layer, stem + ".residual_layer.weight")
+
+def read_v25(b, s):
+    """TimesFM 2.5: `tokenizer`, `stacked_xf.{l}`,
+    `output_projection_{point,quantiles}`."""
+    read_res_b(b, s.input_ff, "tokenizer", "hidden_layer")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "stacked_xf.{}.{}".format(l, leaf)
+        b.read(w.pre_attn_norm.w, n("pre_attn_ln.scale"))
+        b.read(w.attn.qkv, n("attn.qkv_proj.weight"))
+        b.read(w.attn.q_norm.w, n("attn.query_ln.scale"))
+        b.read(w.attn.k_norm.w, n("attn.key_ln.scale"))
+        b.read(w.attn.scaling, n("attn.per_dim_scale.per_dim_scale"))
+        b.read(w.attn.o, n("attn.out.weight"))
+        b.read(w.post_attn_norm.w, n("post_attn_ln.scale"))
+        b.read(w.pre_ff_norm.w, n("pre_ff_ln.scale"))
+        b.read(w.fc1, n("ff0.weight"))
+        b.read(w.fc2, n("ff1.weight"))
+        b.read(w.post_ff_norm.w, n("post_ff_ln.scale"))
+    read_res(b, s.point_head, "output_projection_point", "hidden_layer")
+    if s.quantile_head != None:
+        read_res(b, s.quantile_head, "output_projection_quantiles", "hidden_layer")
+
+def read_v20(b, s):
+    """TimesFM 2.0: `decoder.` (`input_ff_layer`, `freq_emb`, `layers.{l}`)
+    and `horizon_ff_layer`."""
+    if s.freq_embed != None:
+        b.read(s.freq_embed, "decoder.freq_emb.weight")
+    read_res_b(b, s.input_ff, "decoder.input_ff_layer", "input_layer")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "decoder.layers.{}.{}".format(l, leaf)
+        b.read(w.pre_attn_norm.w, n("input_layernorm.weight"))
+        read_b(b, w.attn.q, n("self_attn.q_proj"))
+        read_b(b, w.attn.k, n("self_attn.k_proj"))
+        read_b(b, w.attn.v, n("self_attn.v_proj"))
+        read_b(b, w.attn.o, n("self_attn.o_proj"))
+        b.read(w.attn.scaling, n("self_attn.scaling"))
+        b.read(w.pre_ff_norm.w, n("mlp.layer_norm.weight"))
+        b.read(w.pre_ff_norm.bias, n("mlp.layer_norm.bias"))
+        read_b(b, w.fc1, n("mlp.gate_proj"))
+        read_b(b, w.fc2, n("mlp.down_proj"))
+    read_res_b(b, s.point_head, "horizon_ff_layer", "input_layer")
+
+def timesfm2(c, layers = None):
+    """The TimesFM of dimensions `c`, `layers` deep (`c.layers` if none)."""
+    patch_in = 2 * c.patch_len
+    point_out = c.horizon_len * c.num_quantiles
+    quantile_out = c.quantile_horizon_len * c.num_quantiles
+    kv = lambda: state([tokens, 2, c.heads, c.head_dim])
+    s = struct(
+        input_ff = residual_block(patch_in, c.hidden, c.hidden, bias = True),
+        freq_embed = embed(c.freq_size, c.hidden, group = "table") if c.freq_size > 0 else None,
+        layers = [timesfm_layer(c, kv()) for _ in range(layers or c.layers)],
+        point_head = residual_block(c.hidden, c.hidden, point_out, bias = c.out_bias),
+        quantile_head = (
+            residual_block(c.hidden, c.hidden, quantile_out, bias = c.out_bias)
+            if c.quantile_horizon_len > 0
+            else None
+        ),
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        patches = inputs.input("patches", dtype.bf16, "row", patch_in)
+        y = s.input_ff(patches)
+        if s.freq_embed != None:
+            freq = inputs.input("freq", dtype.i32, "row", 1)
+            y = residual_add(s.freq_embed(freq), y)
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(y, inputs.readout_rows())
+        output("point_forecast", s.point_head(x))
+        if s.quantile_head != None:
+            output("quantile_forecast", s.quantile_head(x))
+
+    def precisions(target):
+        held = {"dense": compute(target)}
+        if c.freq_size > 0:
+            held["table"] = compute(target)
+        return held
+
+    if c.qkv_packed:
+        recognizes = lambda ckpt: (
+            has("stacked_xf.0.attn.qkv_proj.weight")
+            and has("tokenizer.hidden_layer.weight")
+            and has("output_projection_point.output_layer.weight")
+        )
+        read = read_v25
+    else:
+        recognizes = lambda ckpt: (
+            has("decoder.layers.0.self_attn.q_proj.weight")
+            and has("decoder.input_ff_layer.input_layer.weight")
+            and has("horizon_ff_layer.output_layer.weight")
+        )
+        read = read_v20
+    return model(
+        s,
+        forward,
+        checkpoints = lambda b, s: [checkpoint("hf", recognizes = recognizes, extra = read)],
+        precisions = precisions,
+    )
