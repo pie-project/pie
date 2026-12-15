@@ -469,6 +469,7 @@ async fn choice(req: Request, ids: &Ids, as_ids: bool) -> Result<compat::Outcome
 
 pub async fn serve(envelope: Envelope) -> Result<String, String> {
     let (req, include_usage, n, as_ids) = parse(envelope.body)?;
+    compat::check(&req).map_err(|e| invalid(e, None))?;
     let ids = Ids {
         id: format!("chatcmpl-{}", compat::short_id()),
         created: envelope.time,
