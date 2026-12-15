@@ -23,6 +23,8 @@ T5_TOKENIZER = tokenizer.unigram(
     prepend_always = True,
     unk_id = 2,
     specials = {"<pad>": 0, "</s>": 1, "<unk>": 2, "<extra_id_0>": 32099},
+    # The token its release's post-processor ends a text with.
+    roles = {"eos": "</s>"},
 )
 
 # UMT5's: 256000 pieces and 300 sentinels, `<s>` before `<unk>`.
@@ -31,6 +33,8 @@ UMT5_TOKENIZER = tokenizer.unigram(
     prepend_always = True,
     unk_id = 3,
     specials = {"<pad>": 0, "</s>": 1, "<s>": 2, "<unk>": 3, "<extra_id_0>": 256299},
+    # The token its release's post-processor ends a text with.
+    roles = {"eos": "</s>"},
 )
 
 def t5_encoder_layer(c):

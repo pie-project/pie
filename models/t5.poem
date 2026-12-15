@@ -13,11 +13,13 @@ TEMPLATE = template("raw", stop = ["</s>"])
 TOKENIZER = tokenizer(
     markers = [["</s>", "<pad>", "<unk>"]],
     pinned = {"<pad>": 0, "</s>": 1, "<unk>": 2},
+    roles = {"eos": "</s>"},
 )
 # UMT5's vocabulary puts `<s>` at 2, its `<unk>` at 3.
 UMT5_TOKENIZER = tokenizer(
     markers = [["</s>", "<pad>", "<unk>"]],
     pinned = {"<pad>": 0, "</s>": 1, "<unk>": 3},
+    roles = {"eos": "</s>"},
 )
 
 SPECS = [
