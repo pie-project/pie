@@ -694,6 +694,13 @@ impl Shell {
                     have: shot.token_positions.len() as u64,
                 });
             }
+            if !shot.marks.is_empty() && shot.marks.len() as u64 != u64::from(lane_rows[at]) {
+                return Err(Fault::PatchPayload {
+                    lane: shot.lane,
+                    need: u64::from(lane_rows[at]),
+                    have: shot.marks.len() as u64,
+                });
+            }
             let grids_owed = shot.rows.len() as u64 * MROPE_COORDS as u64;
             if shot.grids.len() as u64 != grids_owed {
                 return Err(Fault::PatchPayload {
@@ -1754,6 +1761,24 @@ impl Shell {
             }
             triples
         };
+        // Each token row's image mark: 0 but where a lane's media marks it.
+        let mut image_marks = if !self.marks_seat {
+            Vec::new()
+        } else {
+            let mut marks = vec![0i32; positions.len()];
+            for row in composition.lanes() {
+                let Some(shot) = media_of[row.source as usize] else {
+                    continue;
+                };
+                if shot.marks.is_empty() {
+                    continue;
+                }
+                let at = row.row_offset as usize;
+                let here = shot.marks.len().min(row.rows as usize);
+                marks[at..at + here].copy_from_slice(&shot.marks[..here]);
+            }
+            marks
+        };
         super::btrace::mark("lanes");
         let page_size = u64::from(self.pools.paging().page_size).max(1);
         let kv_less = self.page_tables == 0;
@@ -2681,6 +2706,9 @@ impl Shell {
             if !mrope_positions.is_empty() {
                 mrope_positions.resize(carve_rows as usize * MROPE_COORDS, 0);
             }
+            if !image_marks.is_empty() {
+                image_marks.resize(carve_rows as usize, 0);
+            }
             if any_adapter {
                 pad_adapter_routes(&mut adapter_routes, carve_rows as usize);
             }
@@ -2833,6 +2861,7 @@ impl Shell {
             patch_positions,
             patch_grids,
             mrope_positions,
+            image_marks,
             packings,
             group_masks,
             input_feeds,
