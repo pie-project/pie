@@ -87,8 +87,10 @@ def experts_by_boundary(sigmas, boundary, train_steps):
     (Wan 2.2 A14B's): column `i` holds 0 where step `i`'s timestep is at or
     past `boundary · train_steps` (diffusers' `t >= boundary_timestep`: the
     high-noise expert, reading `denoise`) and 1 below it (the low-noise one,
-    `denoise_2`). The timestep is the `timesteps` row's, `sigma · train_steps`."""
+    `denoise_2`). diffusers' timesteps are whole numbers, so `sigma ·
+    train_steps` is held to the half below the boundary: a step landing on
+    it is the high-noise expert's, however it rounds."""
     steps = float(max(train_steps, 1))
     t = sigmas * steps
     zero = 0.0 * sigmas
-    output("expert", t.lt(boundary * steps).select(zero + 1.0, zero))
+    output("expert", t.lt(boundary * steps - 0.5).select(zero + 1.0, zero))
