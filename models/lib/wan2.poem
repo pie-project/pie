@@ -188,9 +188,7 @@ def denoiser(c):
         for b in s.blocks:
             x = b(x, ctx, proj, vg, cg)
         h = modulate(layernorm_no_scale(x, eps), head_mod, vg.lanes, "scale_shift")
-        velocity = ops.conv.unpatchify(s.proj_out(h), tgrid, patch_dims, grid)
-        output("velocity", velocity)
-        return velocity
+        return struct(rows = s.proj_out(h), tgrid = tgrid, patch = patch_dims, grid = grid)
 
     return module(s, forward)
 
@@ -795,9 +793,13 @@ def wan2(c):
             experts_by_boundary(sigmas, c.boundary, 1000)
         if s.te != None:
             s.te(reading("text"))
-        s.dit(reading("denoise"))
+        # Every expert's token rows, then every expert's voxels: each axis is
+        # one stretch of the script.
+        denoised = [s.dit(reading("denoise"))]
         if s.dit2 != None:
-            s.dit2(reading("denoise_2"))
+            denoised.append(s.dit2(reading("denoise_2")))
+        for d in denoised:
+            output("velocity", ops.conv.unpatchify(d.rows, d.tgrid, d.patch, d.grid))
         if s.vae != None:
             s.vae(reading("vae.decode"), reading("vae.encode"))
 
