@@ -213,6 +213,7 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
                     .map(|(_, name)| name.clone())
             });
             message.tool_name = name;
+            message.tool_call_id = m.tool_call_id;
         }
         messages.push(message);
     }
