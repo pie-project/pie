@@ -496,6 +496,13 @@ struct Mxfp4 {
   }
 };
 
+// Whether a routed select keeps the weight cache's use record (counts each
+// route against its expert, `hits`): stated true only for a select that
+// reads its bank through the cache's slots. A bank read in place keeps no
+// record, and its select carries neither the arguments nor the branch.
+constant bool qmv_fc_counts [[function_constant(12)]];
+constant bool qmv_counts = is_function_constant_defined(qmv_fc_counts) && qmv_fc_counts;
+
 template <typename T, typename Codec, bool BIASED, bool ROUTED, int PPT>
 METAL_FUNC void qmv_codec_impl(
     const device uint32_t* w,
@@ -561,7 +568,7 @@ METAL_FUNC void qmv_codec_impl(
     // The weight cache's use record (`moe_count_routes`'s count, where
     // `hits_n` names its experts): each route once, by its first tile's
     // first thread.
-    if (hits_n != 0 && tid.y == 0 && simd_gid == 0 && simd_lid == 0 &&
+    if (qmv_counts && hits_n != 0 && tid.y == 0 && simd_gid == 0 && simd_lid == 0 &&
         uint(expert_ids[sel]) < hits_n) {
       atomic_fetch_add_explicit(&hits[expert_ids[sel]], 1u, memory_order_relaxed);
     }
@@ -645,8 +652,10 @@ METAL_FUNC void qmv_codec_impl(
       const device ExpertPlaneAt* bias_at   [[buffer(15)]],                    \
       const constant int& pieces     [[buffer(16)]],                           \
       const constant int& piece_rows [[buffer(17)]],                           \
-      device atomic_uint* hits       [[buffer(18)]],                           \
-      const constant uint& hits_n    [[buffer(19)]],                           \
+      device atomic_uint* hits                                                 \
+          [[buffer(18), function_constant(qmv_counts)]],                       \
+      const constant uint& hits_n                                              \
+          [[buffer(19), function_constant(qmv_counts)]],                       \
       uint3 tid       [[threadgroup_position_in_grid]],                        \
       uint simd_gid   [[simdgroup_index_in_threadgroup]],                      \
       uint simd_lid   [[thread_index_in_simdgroup]]) {                         \
@@ -654,7 +663,7 @@ METAL_FUNC void qmv_codec_impl(
         w, scales, biases, x, y, bias, expert_ids, in_vec_size, out_vec_size,  \
         x_slot_stride, x_row_stride, slots_per_row, codes_at, scales_at,       \
         biases_at, bias_at, ROUTED ? pieces : 0, ROUTED ? piece_rows : 0,      \
-        hits, ROUTED ? hits_n : 0u, tid, simd_gid, simd_lid);                  \
+        hits, (ROUTED && qmv_counts) ? hits_n : 0u, tid, simd_gid, simd_lid); \
   }
 
 qmv_codec_kernel(qmv_tail, false, false, 2)

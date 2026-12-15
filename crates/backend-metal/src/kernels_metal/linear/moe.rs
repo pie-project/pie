@@ -1,7 +1,9 @@
 use crate::kernels_metal::error::Error;
 use dtype::Dtype;
 
-use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated};
+use crate::kernels_metal::encode::{
+    Arg, Ctx, Fire, FunctionConst, Grid, dtype_dispatch, nonzero, refuse, stated,
+};
 use crate::kernels_metal::tensor::{Bank, Tensor};
 
 const ROUTER_MAX_EXPERTS: u32 = 1024;
@@ -819,22 +821,38 @@ fn routed_point(op: &'static str, bank: Bank, biased: bool) -> Result<&'static s
     }
 }
 
-/// The use-record arguments of a routed qmv (`hits`, `hits_n`): the
-/// select counts each route against its expert where `hits` is given (as
-/// [`count_routes`] does, in the same launch), none where it is not.
+/// The use-record arguments of a routed qmv (`hits`, `hits_n`) and the
+/// constant stating them (`qmv_fc_counts`): the select counts each route
+/// against its expert where `hits` is given (as [`count_routes`] does, in the
+/// same launch); where it is not (a bank read in place), the kernel is
+/// specialized without the count, its arguments or its branch.
 fn hits_args(
-    ctx: &Ctx<'_>,
     op: &'static str,
     hits: Option<Tensor>,
-) -> Result<[crate::kernels_metal::encode::ArgValue; 2], Error> {
+) -> Result<
+    (
+        &'static [(u32, FunctionConst)],
+        Vec<crate::kernels_metal::encode::ArgValue>,
+    ),
+    Error,
+> {
+    const COUNTS: &[(u32, FunctionConst)] = &[(QMV_FC_COUNTS, FunctionConst::Bool(true))];
+    const NO_COUNTS: &[(u32, FunctionConst)] = &[(QMV_FC_COUNTS, FunctionConst::Bool(false))];
     Ok(match hits {
-        Some(hits) => [
-            hits.arg_mut(),
-            stated(op, hits.rows.saturating_mul(hits.width))?.arg(),
-        ],
-        None => [ctx.absent()?, 0u32.arg()],
+        Some(hits) => (
+            COUNTS,
+            vec![
+                hits.arg_mut(),
+                stated(op, hits.rows.saturating_mul(hits.width))?.arg(),
+            ],
+        ),
+        None => (NO_COUNTS, Vec::new()),
     })
 }
+
+/// `qmv_fc_counts`'s index (`kernels/metal/linear/qmv.metal`), past the kv
+/// layout's (`pie_layout.h`).
+const QMV_FC_COUNTS: u32 = 12;
 
 fn routed_bank(op: &'static str, x: Tensor, bank: Bank) -> Result<(), Error> {
     // A routed kernel steps an expert's rows at the contraction (its `ld`
@@ -882,11 +900,14 @@ pub fn matmul_select_bias(
     );
     let fan = selected(OP, x, routes, y)?;
     routed_bank(OP, x, bank)?;
+    let (counts, hits) = hits_args(OP, hits)?;
     ctx.fire(
-        Fire::at("linear/qmv.metal", entry).apply(Grid::of(
-            routed_qmv_grid(OP, fan.tokens, y.width, fan.top_k)?,
-            QMV_GROUP,
-        )),
+        Fire::at("linear/qmv.metal", entry)
+            .apply(Grid::of(
+                routed_qmv_grid(OP, fan.tokens, y.width, fan.top_k)?,
+                QMV_GROUP,
+            ))
+            .function_constants(counts),
         &[
             bank.codes.arg(),
             bank.scales.arg(),
@@ -903,7 +924,7 @@ pub fn matmul_select_bias(
         ]
         .into_iter()
         .chain(table_args(ctx, OP, experts)?)
-        .chain(hits_args(ctx, OP, hits)?)
+        .chain(hits)
         .collect::<Vec<_>>(),
     )
 }
@@ -922,11 +943,14 @@ pub fn matmul_select_quant(
     let entry = routed_point(OP, bank, false)?;
     let fan = selected(OP, x, routes, y)?;
     routed_bank(OP, x, bank)?;
+    let (counts, hits) = hits_args(OP, hits)?;
     ctx.fire(
-        Fire::at("linear/qmv.metal", entry).apply(Grid::of(
-            routed_qmv_grid(OP, fan.tokens, y.width, fan.top_k)?,
-            QMV_GROUP,
-        )),
+        Fire::at("linear/qmv.metal", entry)
+            .apply(Grid::of(
+                routed_qmv_grid(OP, fan.tokens, y.width, fan.top_k)?,
+                QMV_GROUP,
+            ))
+            .function_constants(counts),
         &[
             bank.codes.arg(),
             bank.scales.arg(),
@@ -943,7 +967,7 @@ pub fn matmul_select_quant(
         ]
         .into_iter()
         .chain(table_args(ctx, OP, experts)?)
-        .chain(hits_args(ctx, OP, hits)?)
+        .chain(hits)
         .collect::<Vec<_>>(),
     )
 }
