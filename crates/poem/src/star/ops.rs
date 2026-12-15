@@ -939,6 +939,40 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "conv",
+        name: "windows",
+        params: &["x", "grid", "window", "share"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let grid: Value = a.next()?;
+            let window: [u32; 2] = a.next()?;
+            let share: [u32; 2] = a.next()?;
+            result(
+                heap,
+                dsl("conv.windows", || {
+                    ops::conv::windows(&x, &grid, window, share)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "conv",
+        name: "unwindows",
+        params: &["x", "grid", "window", "share"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let grid: Value = a.next()?;
+            let window: [u32; 2] = a.next()?;
+            let share: [u32; 2] = a.next()?;
+            result(
+                heap,
+                dsl("conv.unwindows", || {
+                    ops::conv::unwindows(&x, &grid, window, share)
+                })?,
+            )
+        },
+    },
+    Op {
+        module: "conv",
         name: "store_frames",
         params: &["x", "grid", "cache", "frames"],
         call: |a, heap| {

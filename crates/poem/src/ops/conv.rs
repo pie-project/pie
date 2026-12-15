@@ -1,5 +1,5 @@
 use super::*;
-use poem_ir::{Conv, GridRule, ParamLayout, RowAxis, TimePad};
+use poem_ir::{Conv, GridRule, ParamLayout, RowAxis, Tiling, TimePad};
 
 fn grid_ty() -> Ty {
     Ty::Tensor {
@@ -465,6 +465,77 @@ pub fn max_down(x: &Value, grid: &Value, factor: [u32; 3]) -> (Value, Value) {
         &[x, grid, &y_grid],
     );
     (y, y_grid)
+}
+
+fn tiling(what: &str, window: [u32; 2], share: [u32; 2]) -> Tiling {
+    assert!(
+        share[0] > 0 && share[1] > 0,
+        "{what}'s share of {}/{} is empty",
+        share[0],
+        share[1]
+    );
+    Tiling {
+        size: window,
+        share,
+    }
+}
+
+/// `x`'s rows on `grid` laid out window-major, each frame tiled into
+/// `window` windows (rows by columns; an axis of 0 spans the axis) and
+/// padded at its bottom and right with rows of zeros to whole windows, and
+/// the windows' row bounds (`[.., 1]` i32, its tail repeating the last
+/// bound): the segments `attn::dense` or `attn::ragged` attend within. A
+/// padded clip holds at most `share` (`num / den`) of its rows, the share its
+/// rows are carved at; a fire past it is refused.
+#[must_use]
+pub fn windows(x: &Value, grid: &Value, window: [u32; 2], share: [u32; 2]) -> (Value, Value) {
+    expect_voxels("`conv::windows`'s input", x);
+    expect_grid("`conv::windows`'s grid", grid);
+    let tiling = tiling("`conv::windows`", window, share);
+    let rec = x.rec();
+    let rows = scaled(x.rows(), tiling.row_scale());
+    let y = rec.fresh(tensor(rows, x.width(), x.dtype()));
+    // (one bound a window and one past the last: a window is at least a
+    // row, so twice the padded rows hold them)
+    let bounds = scaled(x.rows(), (2 * share[0], share[1]));
+    let indptr = rec.fresh(tensor(bounds, 1u64, Dtype::I32));
+    rec.push(
+        Conv::Windows {
+            x: x.id(),
+            grid: grid.id(),
+            tiling,
+            y: y.id(),
+            indptr: indptr.id(),
+        },
+        &[x, grid],
+    );
+    (y, indptr)
+}
+
+/// [`windows`]'s inverse: `x`'s window-major rows (`windows` of the same
+/// `window` and `share` over `grid`) back on `grid`'s rows, the padding
+/// dropped.
+#[must_use]
+pub fn unwindows(x: &Value, grid: &Value, window: [u32; 2], share: [u32; 2]) -> Value {
+    expect_voxels("`conv::unwindows`'s input", x);
+    expect_grid("`conv::unwindows`'s grid", grid);
+    let tiling = tiling("`conv::unwindows`", window, share);
+    let rec = x.rec();
+    let y = rec.fresh(tensor(
+        scaled(x.rows(), (share[1], share[0])),
+        x.width(),
+        x.dtype(),
+    ));
+    rec.push(
+        Conv::Unwindows {
+            x: x.id(),
+            grid: grid.id(),
+            tiling,
+            y: y.id(),
+        },
+        &[x, grid],
+    );
+    y
 }
 
 #[must_use]

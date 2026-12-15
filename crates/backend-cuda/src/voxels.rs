@@ -394,6 +394,33 @@ pub(crate) fn check_grid_rules(trace: &poem_ir::Trace, fire_grid: &[i32]) -> Res
     use poem_ir::{Conv, Operation};
 
     for node in &trace.nodes {
+        // A tiling pads each clip within the share its window-major rows are
+        // carved at ([`poem_ir::Tiling::admits`]).
+        if let Operation::Conv(
+            Conv::Windows { grid, tiling, .. } | Conv::Unwindows { grid, tiling, .. },
+        ) = &node.op
+        {
+            let Some(table) = host_grid(trace, fire_grid, *grid) else {
+                continue;
+            };
+            for clip in table.as_chunks::<4>().0 {
+                let extent = [clip[0], clip[1], clip[2]].map(|n| u32::try_from(n).unwrap_or(0));
+                if !tiling.admits(extent) {
+                    return Err(Fault::Program {
+                        at: "voxel grid",
+                        why: format!(
+                            "a {}x{}x{} clip pads past the {:?} share {tiling:?} carves its \
+                             windows at (use extents whose padding stays within it)",
+                            extent[0],
+                            extent[1],
+                            extent[2],
+                            tiling.row_scale(),
+                        ),
+                    });
+                }
+            }
+            continue;
+        }
         let Operation::Conv(Conv::Grid { grid, rule, .. }) = &node.op else {
             continue;
         };

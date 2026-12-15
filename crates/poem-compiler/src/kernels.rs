@@ -1041,6 +1041,14 @@ mod tests {
                         call.attrs.insert("r2".into(), BoundAttr::U32(2));
                         call.attrs.insert("r3".into(), BoundAttr::U32(2));
                     }
+                    "conv.windows" | "conv.unwindows" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 32);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 32);
+                        set_slot(&mut call, "indptr", Dtype::I32, 16, 1);
+                        set_slot(&mut call, "grid", Dtype::I32, 2, 4);
+                        call.attrs.insert("wh".into(), BoundAttr::U32(2));
+                        call.attrs.insert("ww".into(), BoundAttr::U32(2));
+                    }
                     "conv.group_norm" => {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
                         set_slot(&mut call, "y", Dtype::Bf16, 16, 128);

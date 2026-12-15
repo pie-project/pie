@@ -37,6 +37,7 @@ PARAMS = {
     "Option<&Weight>": ("Option<Weight>", "{}.as_ref()"),
     "Option<&Predicate>": ("Option<Predicate>", "{}.as_ref()"),
     "Option<(u32, f32)>": ("Option<(u32, f32)>", "{}"),
+    "[u32; 2]": ("[u32; 2]", "{}"),
     "[u32; 3]": ("[u32; 3]", "{}"),
     "Option<poem_ir::RowCount>": ("Option<poem_ir::RowCount>", "{}"),
     "[u32; 4]": ("[u32; 4]", "{}"),

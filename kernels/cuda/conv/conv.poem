@@ -1,8 +1,8 @@
 # CUDA Convolution & Voxel Kernel Manifest (`kernels/cuda/conv/conv.poem`).
 # Direct Tier-1 primitive dispatch for `conv.upsample`, `conv.pixel_shuffle`,
-# `conv.pixel_unshuffle`, `conv.avg_down`, `conv.max_down`, `conv.group_norm`,
-# `conv.cache_store`, `conv.conv3d`, `conv.grid`, `conv.cells`, `conv.patchify`,
-# and `conv.unpatchify`.
+# `conv.pixel_unshuffle`, `conv.avg_down`, `conv.max_down`, `conv.windows`,
+# `conv.unwindows`, `conv.group_norm`, `conv.cache_store`,
+# `conv.conv3d`, `conv.grid`, `conv.cells`, `conv.patchify`, and `conv.unpatchify`.
 
 def _resample_elem(call):
     dt = call.dtype("x")
@@ -338,6 +338,127 @@ kernel(
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _max_down),
         variant(when = {"x.dtype": dtype.f16}, configure = _max_down),
+    ],
+)
+
+# 4c. conv.windows / conv.unwindows
+def _tiling(call):
+    wh = call.attr("wh", -1)
+    ww = call.attr("ww", -1)
+    if wh < 0 or ww < 0:
+        return None
+    if call.dtype("grid") != dtype.i32 or call.cols("grid") != 4:
+        return None
+    lanes = call.rows("grid")
+    if lanes <= 0:
+        return None
+    return (wh, ww, lanes)
+
+def _windows(call, dev):
+    t = _resample_elem(call)
+    tiling = _tiling(call)
+    if t == None or tiling == None:
+        return None
+    wh, ww, lanes = tiling
+    c = call.cols("x")
+    rows = call.rows("y")
+    bounds = call.rows("indptr")
+    if c <= 0 or rows <= 0 or bounds <= 0 or call.cols("y") != c or call.dtype("y") != call.dtype("x"):
+        return None
+    if call.dtype("indptr") != dtype.i32 or call.cols("indptr") != 1:
+        return None
+    if rows > 2147483647 // c:
+        return None
+    total = rows * c
+    return plan(passes = [
+        launch(
+            source = "resample.cu",
+            entry = "::pie::conv::windows<{}>".format(t),
+            grid = [(total + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("x", offset = False),
+                IN("grid", offset = False),
+                OUT("y", offset = False),
+                c,
+                lanes,
+                wh,
+                ww,
+                GRID_BASE(0),
+                u64_val(total),
+            ],
+        ),
+        launch(
+            source = "resample.cu",
+            entry = "::pie::conv::window_bounds",
+            grid = [(bounds + 255) // 256, 1, 1],
+            block = [256, 1, 1],
+            args = [
+                IN("grid", offset = False),
+                OUT("indptr", offset = False),
+                lanes,
+                wh,
+                ww,
+                bounds,
+            ],
+        ),
+    ])
+
+def _unwindows(call, dev):
+    t = _resample_elem(call)
+    tiling = _tiling(call)
+    if t == None or tiling == None:
+        return None
+    wh, ww, lanes = tiling
+    c = call.cols("x")
+    rows = call.rows("y")
+    if c <= 0 or rows <= 0 or call.cols("y") != c or call.dtype("y") != call.dtype("x"):
+        return None
+    if rows > 2147483647 // c:
+        return None
+    total = rows * c
+    return launch(
+        source = "resample.cu",
+        entry = "::pie::conv::unwindows<{}>".format(t),
+        grid = [(total + 255) // 256, 1, 1],
+        block = [256, 1, 1],
+        args = [
+            IN("x", offset = False),
+            IN("grid", offset = False),
+            OUT("y", offset = False),
+            c,
+            lanes,
+            wh,
+            ww,
+            GRID_BASE(1),
+            u64_val(call.rows("x")),
+            u64_val(total),
+        ],
+    )
+
+kernel(
+    "conv.windows",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x", "grid"],
+    outs = ["y", "indptr"],
+    attrs = ["wh", "ww"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _windows),
+        variant(when = {"x.dtype": dtype.f16}, configure = _windows),
+    ],
+)
+
+kernel(
+    "conv.unwindows",
+    target = "cuda",
+    stage = "pre",
+    ins = ["x", "grid"],
+    outs = ["y"],
+    attrs = ["wh", "ww"],
+    variants = [
+        variant(when = {"x.dtype": dtype.bf16}, configure = _unwindows),
+        variant(when = {"x.dtype": dtype.f16}, configure = _unwindows),
     ],
 )
 

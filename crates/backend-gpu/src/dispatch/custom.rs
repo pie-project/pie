@@ -946,7 +946,9 @@ impl<B: GpuApi> Run<'_, B> {
                 )
             }
             Conv::CacheStore { .. }
-            | Conv::MaxDown { .. } => {
+            | Conv::MaxDown { .. }
+            | Conv::Windows { .. }
+            | Conv::Unwindows { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
         }

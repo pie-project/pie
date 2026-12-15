@@ -49,8 +49,8 @@ pub use ops::{
     ActQuant, Attn, BinaryOp, Blocks, Collective, CommId, Conv, ConvOut, Elemwise, Extern,
     ExternOp, GateActivation, Gather, GluAct, GridRule, IndexScore, Linear, MropeForm, NormAxis,
     NormWeight, Operation, PixelOrder, Pooling, RaggedMask, ReduceAxis, ReduceOp, Relative,
-    RopeForm, RopeFreqs, RouteScore, Sampling, Ssm, TapKind, TimePad, Turn, UnaryOp, VoxelSegment,
-    Yarn,
+    RopeForm, RopeFreqs, RouteScore, Sampling, Ssm, TapKind, Tiling, TimePad, Turn, UnaryOp,
+    VoxelSegment, Yarn,
 };
 pub use poem_ir_macros::Op;
 pub use regime::{

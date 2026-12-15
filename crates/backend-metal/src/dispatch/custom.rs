@@ -1277,6 +1277,12 @@ impl Run<'_> {
             Conv::MaxDown { .. } => Err(crate::kernels_metal::Error::Unsupported {
                 op: "conv.max_down",
             }),
+            Conv::Windows { .. } => Err(crate::kernels_metal::Error::Unsupported {
+                op: "conv.windows",
+            }),
+            Conv::Unwindows { .. } => Err(crate::kernels_metal::Error::Unsupported {
+                op: "conv.unwindows",
+            }),
         }
     }
 }
