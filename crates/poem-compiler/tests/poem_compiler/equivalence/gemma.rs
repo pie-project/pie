@@ -594,3 +594,176 @@ pub fn gate_as_stored_with(
         knob,
     )
 }
+
+/// A ggml tensor type a fixture GGUF stores: its id and the bytes of `n`
+/// elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ggml {
+    F32,
+    Bf16,
+    Q8_0,
+}
+
+impl Ggml {
+    fn id(self) -> u32 {
+        match self {
+            Ggml::F32 => 0,
+            Ggml::Q8_0 => 8,
+            Ggml::Bf16 => 30,
+        }
+    }
+
+    fn bytes(self, n: u64) -> u64 {
+        match self {
+            Ggml::F32 => 4 * n,
+            Ggml::Bf16 => 2 * n,
+            Ggml::Q8_0 => n / 32 * 34,
+        }
+    }
+}
+
+/// A Gemma 4 GGUF of dimensions `c` (sliding window `window`) as
+/// llama.cpp's converter spells the release: `blk.N.*` names, every one of
+/// the release's layers, matrices `matrix` and vectors f32, its metadata
+/// the keys an import checks; `edit` changes the tensors (name, logical
+/// shape, type) before it is written. Its values are zero: the file is
+/// sized, not filled.
+pub fn gemma4_gguf(
+    dir: &Path,
+    c: &Gemma4,
+    window: u32,
+    matrix: Ggml,
+    edit: impl FnOnce(&mut Vec<(String, Vec<u64>, Ggml)>),
+) -> ztensor::Source {
+    assert!(
+        c.moe.is_none() && c.vision.is_none() && c.aux.is_none(),
+        "no GGUF spelling of gemma 4's experts, tower or drafters is settled"
+    );
+    let h = c.hidden;
+    let full_at = |l: u64| l % c.full_every == c.full_every - 1;
+    let shared_at = |l: u64| {
+        c.shared_tail
+            .is_some_and(|tail| l >= c.release_layers - tail)
+    };
+    let mut t: Vec<(String, Vec<u64>, Ggml)> = Vec::new();
+    let mut put = |name: String, shape: Vec<u64>| {
+        let ty = if shape.len() > 1 { matrix } else { Ggml::F32 };
+        t.push((name, shape, ty));
+    };
+    put("token_embd.weight".into(), vec![c.vocab, h]);
+    put("output_norm.weight".into(), vec![h]);
+    for l in 0..c.release_layers {
+        let n = |leaf: &str| format!("blk.{l}.{leaf}");
+        for norm in [
+            "attn_norm",
+            "post_attention_norm",
+            "ffn_norm",
+            "post_ffw_norm",
+        ] {
+            put(n(&format!("{norm}.weight")), vec![h]);
+        }
+        let (hd, kv) = if full_at(l) {
+            (GLOBAL_HEAD_DIM, c.global_kv_heads)
+        } else {
+            (HEAD_DIM, c.kv_heads)
+        };
+        put(n("attn_q_norm.weight"), vec![hd]);
+        put(n("attn_q.weight"), vec![c.q_heads * hd, h]);
+        put(n("attn_output.weight"), vec![h, c.q_heads * hd]);
+        if !shared_at(l) {
+            put(n("attn_k_norm.weight"), vec![hd]);
+            put(n("attn_k.weight"), vec![kv * hd, h]);
+            put(n("attn_v.weight"), vec![kv * hd, h]);
+        }
+        let iw = if c.wide_tail && shared_at(l) {
+            2 * c.inter
+        } else {
+            c.inter
+        };
+        put(n("ffn_gate.weight"), vec![iw, h]);
+        put(n("ffn_up.weight"), vec![iw, h]);
+        put(n("ffn_down.weight"), vec![h, iw]);
+        put(n("layer_scalar"), vec![1]);
+        if let Some(ple) = c.ple_dim {
+            put(n("inp_gate.weight"), vec![ple, h]);
+            put(n("proj.weight"), vec![h, ple]);
+            put(n("post_norm.weight"), vec![h]);
+        }
+    }
+    if let Some(ple) = c.ple_dim {
+        put(
+            "per_layer_model_proj.weight".into(),
+            vec![c.release_layers * ple, h],
+        );
+        put("per_layer_proj_norm.weight".into(), vec![ple]);
+        put(
+            "per_layer_token_embd.weight".into(),
+            vec![c.vocab, c.release_layers * ple],
+        );
+    }
+    edit(&mut t);
+    let path = dir.join("model.gguf");
+    write_gguf(
+        &path,
+        &[
+            ("general.architecture", GgufKv::Str("gemma4")),
+            ("gemma4.embedding_length", GgufKv::U32(h as u32)),
+            ("gemma4.block_count", GgufKv::U32(c.release_layers as u32)),
+            ("gemma4.attention.head_count", GgufKv::U32(c.q_heads as u32)),
+            ("gemma4.attention.sliding_window", GgufKv::U32(window)),
+        ],
+        &t,
+    );
+    ztensor_compat::index(&path).expect("a fixture GGUF opens")
+}
+
+enum GgufKv {
+    U32(u32),
+    Str(&'static str),
+}
+
+/// A GGUF (version 3, aligned 32) stating `kvs` and holding `tensors`,
+/// each its logical shape (outermost first; ggml lists dims innermost
+/// first), sized and zero.
+fn write_gguf(path: &Path, kvs: &[(&str, GgufKv)], tensors: &[(String, Vec<u64>, Ggml)]) {
+    fn s(out: &mut Vec<u8>, x: &str) {
+        out.extend_from_slice(&(x.len() as u64).to_le_bytes());
+        out.extend_from_slice(x.as_bytes());
+    }
+    let align = |x: u64| x.div_ceil(32) * 32;
+    let mut out = b"GGUF".to_vec();
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+    for (key, value) in kvs {
+        s(&mut out, key);
+        match value {
+            GgufKv::U32(n) => {
+                out.extend_from_slice(&4u32.to_le_bytes());
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            GgufKv::Str(text) => {
+                out.extend_from_slice(&8u32.to_le_bytes());
+                s(&mut out, text);
+            }
+        }
+    }
+    let mut at = 0u64;
+    for (name, shape, ty) in tensors {
+        s(&mut out, name);
+        out.extend_from_slice(&(shape.len() as u32).to_le_bytes());
+        for d in shape.iter().rev() {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&ty.id().to_le_bytes());
+        out.extend_from_slice(&at.to_le_bytes());
+        at = align(at + ty.bytes(shape.iter().product()));
+    }
+    let data = align(out.len() as u64);
+    std::fs::write(path, &out).expect("a fixture GGUF is written");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_len(data + at))
+        .expect("a fixture GGUF is sized");
+}

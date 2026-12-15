@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use crate::equivalence::gemma::{
-    Aux, Gemma4, Gemma4Layout, gemma4_checkpoint, gemma4_checkpoint_with,
+    Aux, Gemma4, Gemma4Layout, Ggml, gemma4_checkpoint, gemma4_checkpoint_with, gemma4_gguf,
 };
 use crate::equivalence::{
     Scratch, added_tokens, gate, gate_as_stored, gate_by_target, gate_with, models,
@@ -388,4 +388,152 @@ fn a_size_stated_a_width_off_is_caught() {
     )
     .unwrap_err();
     assert!(why.contains("differs"), "{why}");
+}
+
+/// A size's sliding window, as its entry states it: 512 for the
+/// per-layer-embedding sizes, 1024 for the rest.
+fn window(c: &Gemma4) -> u32 {
+    if c.ple_dim.is_some() { 512 } else { 1024 }
+}
+
+/// A size as a GGUF written at its own depth holds it: a miniature's own
+/// layers (its shared tail the part of the release's that falls within
+/// them), for a GGUF's per-layer projection is read whole, not sliced to
+/// the layers a miniature keeps as a safetensors one is; no tower, no
+/// drafter.
+fn at_its_depth(c: Gemma4) -> Gemma4 {
+    let shared_tail = c.shared_tail.and_then(|tail| {
+        let start = c.release_layers - tail;
+        (c.layers > start).then(|| c.layers - start)
+    });
+    Gemma4 {
+        release_layers: c.layers,
+        shared_tail,
+        vision: None,
+        aux: None,
+        ..c
+    }
+}
+
+/// The deployments a GGUF serves: the bf16 ones of a size without routed
+/// experts, serving neither the tower nor a drafter (no GGUF spelling of
+/// those is settled). Each with its entry and its size's dimensions.
+fn gguf_deployments() -> Vec<(String, &'static str, Gemma4)> {
+    let sizes: BTreeMap<&str, (&'static str, Gemma4)> = SIZES
+        .iter()
+        .map(|(id, entry, c)| (*id, (*entry, *c)))
+        .collect();
+    poem_compiler::catalog::repository()
+        .deployments()
+        .filter(|d| d.package.name() == "gemma4")
+        .filter_map(|d| {
+            let (entry, c) = sizes[d.model.id.as_str()];
+            let plain = d.deploy.weights.len() == 1
+                && d.deploy.weights[0].dtype == poem::Dtype::Bf16
+                && d.deploy.parts.is_empty()
+                && d.deploy.drafter.is_none()
+                && c.moe.is_none();
+            plain.then(|| (d.name.clone(), entry, at_its_depth(c)))
+        })
+        .collect()
+}
+
+#[test]
+fn a_gguf_reads_as_the_older_deployments_read_it() {
+    let ids = added_tokens("gemma4_added_tokens");
+    let (mut stored, mut refused) = (0, 0);
+    for (deployment, entry, c) in gguf_deployments() {
+        let dir = Scratch::new("gemma4-gguf");
+        let src = gemma4_gguf(dir.path(), &c, window(&c), Ggml::Bf16, |_| {});
+        let read = gate_as_stored(&deployment, entry, &src, Some(&ids));
+        if c.layers == 1 {
+            // A one-layer GGUF: the program reads it as the older package
+            // does (the contracts compare equal), and that contract's load
+            // is refused alike, its per-layer table cut by a slice covering
+            // the whole axis (the older reader slices it whatever the
+            // depth).
+            let why = read.unwrap_err();
+            assert!(
+                why.contains("does not plan its load")
+                    && why.contains("Slice covers the whole of axis 1"),
+                "{deployment}: {why}"
+            );
+            refused += 1;
+            continue;
+        }
+        let alike = read.unwrap_or_else(|e| panic!("{e}"));
+        assert!(alike.contract, "{deployment}: {alike:?}");
+        stored += 1;
+    }
+    assert_eq!((stored, refused), GGUF_STORED);
+}
+
+/// The bf16 deployments of the sizes without experts, serving no part:
+/// those read as stored, and the one-layer miniature's refused alike.
+const GGUF_STORED: (usize, usize) = (14, 1);
+
+#[test]
+fn a_gguf_projection_quantized_otherwise_than_the_deployment_is_caught() {
+    // `attn_q` stored Q8_0 where the deployment serves the release bf16.
+    let (deployment, entry, c) = gguf_deployments()
+        .into_iter()
+        .find(|(_, entry, _)| *entry == "gemma4_sim.poem")
+        .expect("gemma4-sim serves bf16");
+    let dir = Scratch::new("gemma4-gguf-q8");
+    let src = gemma4_gguf(dir.path(), &c, window(&c), Ggml::Bf16, |t| {
+        t.iter_mut()
+            .find(|t| t.0 == "blk.0.attn_q.weight")
+            .unwrap()
+            .2 = Ggml::Q8_0;
+    });
+    let why = gate_as_stored(&deployment, entry, &src, Some(&ids_of())).unwrap_err();
+    assert!(
+        why.contains("attn_q") || why.contains("layers.0.attn.q"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_gguf_projection_stored_at_the_wrong_extent_is_caught() {
+    let (deployment, entry, c) = gguf_deployments()
+        .into_iter()
+        .find(|(_, entry, _)| *entry == "gemma4_sim.poem")
+        .expect("gemma4-sim serves bf16");
+    let dir = Scratch::new("gemma4-gguf-extent");
+    let src = gemma4_gguf(dir.path(), &c, window(&c), Ggml::Bf16, |t| {
+        t.iter_mut()
+            .find(|t| t.0 == "blk.1.ffn_up.weight")
+            .unwrap()
+            .1 = vec![128, 256];
+    });
+    let why = gate_as_stored(&deployment, entry, &src, Some(&ids_of())).unwrap_err();
+    assert!(
+        why.contains("ffn_up") || why.contains("layers.1.mlp.up"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_routed_size_refuses_a_gguf() {
+    // The 12B's GGUF offered to the routed miniature: no GGUF spelling of
+    // gemma 4's experts is settled, so the program refuses as the older
+    // package did.
+    let d = poem_compiler::catalog::repository()
+        .deployments()
+        .find(|d| d.model.id == "gemma4-26b-a4b-mini-e64")
+        .expect("the routed miniature deploys");
+    let dir = Scratch::new("gemma4-gguf-routed");
+    let src = gemma4_gguf(dir.path(), &D12B, 1024, Ggml::Bf16, |_| {});
+    let why = gate_as_stored(
+        &d.name,
+        "gemma4_26b_a4b_mini_e64.poem",
+        &src,
+        Some(&ids_of()),
+    )
+    .unwrap_err();
+    assert!(why.contains("settled"), "{why}");
+}
+
+fn ids_of() -> crate::equivalence::Ids {
+    added_tokens("gemma4_added_tokens")
 }
