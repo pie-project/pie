@@ -34,7 +34,7 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut targeted, mut stored) = (0, 0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == "minimax_h3")
+        .filter(|d| d.package().is_some_and(|p| p.name() == "minimax_h3"))
     {
         let entry = entry_of(d.model.id.as_str());
         // A miniature's release is its bare transformer, read also as a

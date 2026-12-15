@@ -14,7 +14,8 @@ pub fn params_of(deployment: &str) -> Vec<(String, Vec<u64>, poem::Dtype)> {
     let d = poem_compiler::catalog::deployment(deployment)
         .unwrap_or_else(|| panic!("the catalog serves no `{deployment}`"));
     let trace = d
-        .package
+        .package()
+        .unwrap()
         .trace(&d.model.id, &d.deploy, &d.name, poem::Platform::Cuda)
         .unwrap_or_else(|e| panic!("`{deployment}` does not trace: {e:#}"));
     trace
