@@ -663,14 +663,48 @@ impl Shell {
         if instances.is_empty() {
             return Ok(());
         }
-        let cohort = self.programs.cohort(instances);
         self.reap()?;
+        let fence = self.fence_of(instances, ahead, self.inflight.iter());
+        loop {
+            let Some(seq) = fence.over(&self.programs, self.inflight.iter()) else {
+                return Ok(());
+            };
+            self.harvest_through(seq)?;
+        }
+    }
+
+    /// Whether [`Self::fence_instances`] over `instances` would wait on the
+    /// device: a frame it harvests through has not landed. Those at the
+    /// front that landed it reaps, waiting for nothing; the first of the
+    /// rest has not landed, and any frame it harvests through takes that
+    /// one with it.
+    pub(super) fn fence_waits(&self, instances: &[engine::InstanceId], ahead: bool) -> bool {
+        if instances.is_empty() {
+            return false;
+        }
+        let unlanded = || {
+            self.inflight
+                .iter()
+                .skip_while(|flight| flight.pending.landed())
+        };
+        self.fence_of(instances, ahead, unlanded())
+            .over(&self.programs, unlanded())
+            .is_some()
+    }
+
+    /// What [`Self::fence_instances`] holds `instances` to, `in_flight` the
+    /// frames still in flight once the landed ones are reaped.
+    fn fence_of<'a>(
+        &self,
+        instances: &[engine::InstanceId],
+        ahead: bool,
+        in_flight: impl Iterator<Item = &'a Flight>,
+    ) -> Fence {
+        let cohort = self.programs.cohort(instances);
         // An instance runs ahead only while no sharer of its rings fires in
         // this step or has a frame in flight: its next pass is staged on its
         // own commits, and a sharer's would move the cursors under it.
-        let in_flight: Vec<engine::InstanceId> = self
-            .inflight
-            .iter()
+        let in_flight: Vec<engine::InstanceId> = in_flight
             .flat_map(|flight| flight.attached.iter().map(|(held, _)| *held))
             .collect();
         let alone: BTreeMap<engine::InstanceId, bool> = instances
@@ -683,38 +717,11 @@ impl Shell {
                 (held, !busy)
             })
             .collect();
-        let allowed = |programs: &crate::program::Plane, held: &engine::InstanceId| -> usize {
-            if ahead && !cohort.contains(held) && alone.get(held).copied().unwrap_or(false) {
-                programs.ahead_depth(*held)
-            } else {
-                0
-            }
-        };
-        loop {
-            let mut carried: BTreeMap<engine::InstanceId, usize> = BTreeMap::new();
-            for flight in &self.inflight {
-                for (held, _) in &flight.attached {
-                    if instances.contains(held) || cohort.contains(held) {
-                        *carried.entry(*held).or_insert(0) += 1;
-                    }
-                }
-            }
-            // The oldest frame carrying an instance past what it may keep.
-            let over = self
-                .inflight
-                .iter()
-                .find(|flight| {
-                    flight.attached.iter().any(|(held, _)| {
-                        carried
-                            .get(held)
-                            .is_some_and(|&n| n > allowed(&self.programs, held))
-                    })
-                })
-                .map(|flight| flight.seq);
-            let Some(seq) = over else {
-                return Ok(());
-            };
-            self.harvest_through(seq)?;
+        Fence {
+            instances: instances.to_vec(),
+            cohort,
+            alone,
+            ahead,
         }
     }
 
@@ -3995,4 +4002,58 @@ struct LaneAccum<'i, 'a> {
     beam_folded: Vec<bool>,
     group_folds: Vec<i32>,
     rs_skips: Vec<u32>,
+}
+
+/// The frames a fence over some instances waits out
+/// ([`Shell::fence_instances`]).
+struct Fence {
+    instances: Vec<engine::InstanceId>,
+    /// The instances sharing a ring with them.
+    cohort: Vec<engine::InstanceId>,
+    /// Whether each of them fires alone: no sharer of its rings fires in
+    /// this step or has a frame in flight.
+    alone: BTreeMap<engine::InstanceId, bool>,
+    ahead: bool,
+}
+
+impl Fence {
+    /// Frames of `held` that may stay in flight.
+    fn allowed(&self, programs: &crate::program::Plane, held: engine::InstanceId) -> usize {
+        if self.ahead
+            && !self.cohort.contains(&held)
+            && self.alone.get(&held).copied().unwrap_or(false)
+        {
+            programs.ahead_depth(held)
+        } else {
+            0
+        }
+    }
+
+    /// The oldest of `flights` carrying an instance past what it may keep
+    /// in flight: the fence harvests through it. `None`: the fence is
+    /// through.
+    fn over<'a>(
+        &self,
+        programs: &crate::program::Plane,
+        flights: impl Iterator<Item = &'a Flight> + Clone,
+    ) -> Option<u64> {
+        let mut carried: BTreeMap<engine::InstanceId, usize> = BTreeMap::new();
+        for flight in flights.clone() {
+            for (held, _) in &flight.attached {
+                if self.instances.contains(held) || self.cohort.contains(held) {
+                    *carried.entry(*held).or_insert(0) += 1;
+                }
+            }
+        }
+        flights
+            .filter(|flight| {
+                flight.attached.iter().any(|(held, _)| {
+                    carried
+                        .get(held)
+                        .is_some_and(|&n| n > self.allowed(programs, *held))
+                })
+            })
+            .map(|flight| flight.seq)
+            .next()
+    }
 }

@@ -96,9 +96,11 @@ template <int GH, typename KV = int8_t, int DD = 256>
         break;
 
       const uint physical = kv_page_indices[kv_page_indptr[req] + page];
-      const ulong k_at = pie_page_at(physical, k_page_stride / sizeof(KV), sizeof(KV)) + ulong(kv) * W;
-      const ulong v_at = pie_page_at(physical, v_page_stride / sizeof(KV), sizeof(KV)) + ulong(kv) * W;
-      auto k = tensor(const_cast<device KV *>(kplane) + k_at, dextents<int, 2>{D, N},
+      const device KV *k_at =
+          pie_page(kplane, physical, k_page_stride / sizeof(KV), sizeof(KV)) + ulong(kv) * W;
+      const device KV *v_at =
+          pie_page(vplane, physical, v_page_stride / sizeof(KV), sizeof(KV)) + ulong(kv) * W;
+      auto k = tensor(const_cast<device KV *>(k_at), dextents<int, 2>{D, N},
                       array<int, 2>{1, n_kv_heads * W});
       auto score =
           qkop.template get_destination_cooperative_tensor<decltype(a), decltype(k), float>();
@@ -106,9 +108,9 @@ template <int GH, typename KV = int8_t, int DD = 256>
       score.store(sv);
       if (tid < N) {
         if constexpr (Q8) {
-          kscale[tid] = *reinterpret_cast<const device float *>(kplane + k_at +
+          kscale[tid] = *reinterpret_cast<const device float *>(k_at +
                                                                 ulong(tid) * n_kv_heads * W + D);
-          vscale[tid] = *reinterpret_cast<const device float *>(vplane + v_at +
+          vscale[tid] = *reinterpret_cast<const device float *>(v_at +
                                                                 ulong(tid) * n_kv_heads * W + D);
         } else {
           kscale[tid] = 1.0f;
@@ -162,7 +164,7 @@ template <int GH, typename KV = int8_t, int DD = 256>
       }
 
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      auto v = tensor(const_cast<device KV *>(vplane) + v_at, dextents<int, 2>{D, N},
+      auto v = tensor(const_cast<device KV *>(v_at), dextents<int, 2>{D, N},
                       array<int, 2>{1, n_kv_heads * W});
 
       for (ushort i = 0; i < acc.get_capacity(); ++i)

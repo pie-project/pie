@@ -273,6 +273,11 @@ impl Encode for Sink<'_> {
     }
 
     #[cfg(target_vendor = "apple")]
+    fn waits_each_fire(&self) -> bool {
+        !self.dry && profiling()
+    }
+
+    #[cfg(target_vendor = "apple")]
     fn commit_ahead(&self) -> Result<(), Error> {
         if self.dry {
             return Err(Error::Unsupported {
