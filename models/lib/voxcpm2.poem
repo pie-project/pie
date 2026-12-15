@@ -16,15 +16,21 @@ load("./schedules.poem", "falling_sway_times")
 # VoxCPM2's tokenizer: SentencePiece-style BPE, a word marker before every
 # span between specials, bytes it cannot spell as `<0xNN>` pieces, and each
 # piece of CJK characters encoded as its characters' pieces (the release's
-# `tokenization_voxcpm2.py`); 73440 pieces then its chat markers.
+# `tokenization_voxcpm2.py`); 73440 pieces, the audio markers among them,
+# then its chat markers.
 TOKENIZER = tokenizer.sentencepiece_bpe(
     vocab = 73448,
     prepend = "always",
     unk_id = 0,
     split_cjk = True,
+    roles = {"bos": "<s>"},
     specials = {
         "<s>": 1,
         "</s>": 2,
+        "<|audio_start|>": 101,
+        "<|audio_end|>": 102,
+        "<|ref_audio_start|>": 103,
+        "<|ref_audio_end|>": 104,
         "<|im_end|>": 73440,
         "<|im_start|>": 73441,
     },
