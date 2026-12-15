@@ -56,6 +56,12 @@ pub struct Diagnostics {
     pub prefault: bool,
     pub keepalive_iters: Option<u32>,
     pub window_ceiling: Option<u64>,
+    /// `pool-part-ceiling=<bytes>`: each buffer of the pool binds at most
+    /// this many bytes (below the device's `maxBufferLength`), so a load
+    /// lays its range over more buffers than it needs: what puts kv pages
+    /// and state records in buffers past the first on a machine whose
+    /// pool fits one.
+    pub pool_part_ceiling: Option<u64>,
     pub streamed_groups: Option<u32>,
     pub streamed_repeat: usize,
     pub streamed_repeat_kind: Option<StreamedKind>,
@@ -85,6 +91,7 @@ impl Default for Diagnostics {
             prefault: true,
             keepalive_iters: None,
             window_ceiling: None,
+            pool_part_ceiling: None,
             streamed_groups: None,
             streamed_repeat: 1,
             streamed_repeat_kind: None,
@@ -122,7 +129,7 @@ const WORDS: &str = "`tier-trace`, `rs-trace`, `fire-trace`, `alloc-trace`, \
      `nan-check`, `nan-limit=<float>`, `kernel-dump=<dir>`, \
      `keepalive=off`, `host-rows`, `prefault`, \
      `keepalive-iters=<n>`, \
-     `window-ceiling=<bytes>`, `streamed-groups=<n>`, `streamed-repeat=<n>`, \
+     `window-ceiling=<bytes>`, `pool-part-ceiling=<bytes>`, `streamed-groups=<n>`, `streamed-repeat=<n>`, \
      `streamed-repeat-kind=<wide|partial|single|reduce|argmax>`, \
      `streamed-limit=<n>`, `streamed-nop=<n>`";
 
@@ -204,6 +211,17 @@ impl std::str::FromStr for Diagnostics {
                         );
                     }
                     diag.window_ceiling = Some(bytes);
+                }
+                "pool-part-ceiling" => {
+                    let bytes: u64 = number(word, value)?;
+                    if bytes == 0 {
+                        return Err(
+                            "`pool-part-ceiling` must be > 0; omit it for the device's own \
+                             `maxBufferLength`"
+                                .to_string(),
+                        );
+                    }
+                    diag.pool_part_ceiling = Some(bytes);
                 }
                 "streamed-groups" => {
                     let groups: u32 = number(word, value)?;

@@ -48,6 +48,7 @@ mod a_refused_lane_is_refused_alone;
 mod a_scattered_pool_serves_the_same_logits;
 mod a_shifted_hc_pre_mix_serves_the_per_op_logits;
 mod a_sorted_routed_prompt_answers_its_decodes;
+mod a_take_waits_for_its_own_pass_alone;
 mod a_tensor_parallel_rank_lands_its_share;
 mod a_ternary_bank_serves_every_row_count;
 mod a_ternary_decode_in_dot_answers_the_host_decoder;

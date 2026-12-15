@@ -49,23 +49,24 @@ template <typename T, typename K>
   const size_t hist = size_t(conv_width);
   const pie_state_column piece =
       pie_state_inner(map, slots + size_t(r) * pie_state_pieces(map), uint(c), uint(channels));
-  const size_t slab = piece.base;
+  const auto state_in = pie_state_at(conv_state, piece);
+  const auto state_out = pie_state_at(new_conv_state, piece);
   const size_t pitch = piece.pitch;
   const size_t pcol = piece.col;
 
   const float fresh = float(x[size_t(r) * chans + size_t(c)]);
   float acc = 0.0f;
   for (int k = 0; k + 1 < conv_width; ++k) {
-    acc += conv_state[slab + size_t(k + 1) * pitch + pcol] *
+    acc += state_in[size_t(k + 1) * pitch + pcol] *
            short_conv_tap(weight, coeff, groups, channels, conv_width, r, c, k);
   }
   acc += fresh * short_conv_tap(weight, coeff, groups, channels, conv_width, r, c, conv_width - 1);
   y[size_t(r) * chans + size_t(c)] = T(acc + fresh);
 
   for (size_t k = 0; k + 1 < hist; ++k) {
-    new_conv_state[slab + k * pitch + pcol] = conv_state[slab + (k + 1) * pitch + pcol];
+    state_out[k * pitch + pcol] = state_in[(k + 1) * pitch + pcol];
   }
-  new_conv_state[slab + (hist - 1) * pitch + pcol] = fresh;
+  state_out[(hist - 1) * pitch + pcol] = fresh;
 }
 
 // A lane's rows in runs of at least `run_rows`, one thread a channel, a lane
@@ -102,7 +103,8 @@ template <typename T, typename K>
   const size_t col = size_t(c);
   const pie_state_column piece =
       pie_state_inner(map, slots + size_t(begin) * pie_state_pieces(map), uint(c), uint(channels));
-  const size_t slab = piece.base;
+  const auto state_in = pie_state_at(conv_state, piece);
+  const auto state_out = pie_state_at(new_conv_state, piece);
   const size_t pitch = piece.pitch;
   const size_t pcol = piece.col;
 
@@ -116,7 +118,7 @@ template <typename T, typename K>
     float acc = 0.0f;
     for (int k = 0; k < width; ++k) {
       const int src = t - (width - 1 - k);
-      const float tap = (src < 0) ? conv_state[slab + size_t(hist + src) * pitch + pcol]
+      const float tap = (src < 0) ? state_in[size_t(hist + src) * pitch + pcol]
                                   : float(x[size_t(begin + src) * chans + col]);
       acc += tap * short_conv_tap(weight, coeff, groups, channels, width, begin + t, c, k);
     }
@@ -129,22 +131,22 @@ template <typename T, typename K>
     const device int* snap =
         snaps + size_t(snap_lane0 + r) * pie_state_snap_row(map) * PIE_RS_SNAPSHOTS;
     for (int i = 0; i < PIE_RS_SNAPSHOTS && snap[i] > 0; ++i) {
-      const size_t into =
+      const auto into = pie_state_at(
+          new_conv_state,
           pie_state_inner(map, snap + PIE_RS_SNAPSHOTS + i * int(pie_state_pieces(map)), uint(c),
-                          uint(channels))
-              .base;
+                          uint(channels)));
       for (int s = 0; s < hist; ++s) {
         const int src = snap[i] - hist + s;
-        new_conv_state[into + size_t(s) * pitch + pcol] =
-            (src < 0) ? conv_state[slab + size_t(hist + src) * pitch + pcol]
+        into[size_t(s) * pitch + pcol] =
+            (src < 0) ? state_in[size_t(hist + src) * pitch + pcol]
                       : float(x[size_t(begin + src) * chans + col]);
       }
     }
   }
   for (int s = 0; s < hist; ++s) {
     const int src = span - hist + s;
-    new_conv_state[slab + size_t(s) * pitch + pcol] =
-        (src < 0) ? conv_state[slab + size_t(hist + src) * pitch + pcol]
+    state_out[size_t(s) * pitch + pcol] =
+        (src < 0) ? state_in[size_t(hist + src) * pitch + pcol]
                   : float(x[size_t(begin + src) * chans + col]);
   }
 }

@@ -5,15 +5,17 @@ using namespace metal;
 #include "../prim/kv_page.h"
 #include "../prim/state_map.h"
 
-// The first element of position `pos` of request `req` in a paged plane
-// whose pages are `page_elems` apart and whose rows are `row` wide, its
-// elements `unit` bytes.
-inline size_t pool_paged_cell(
+// The first element of position `pos` of request `req` in the paged plane
+// `plane`, whose pages are `page_elems` apart and whose rows are `row`
+// wide, its elements `unit` bytes.
+template <typename P>
+inline P pool_paged_row(
+    P plane,
     const device uint* page_indices,
     const device uint* page_indptr,
     int req, int pos, int page_size, size_t page_elems, size_t row, size_t unit) {
   const uint page = page_indices[page_indptr[req] + uint(pos / page_size)];
-  return pie_page_at(page, page_elems, unit) + size_t(pos % page_size) * row;
+  return pie_page(plane, page, page_elems, unit) + size_t(pos % page_size) * row;
 }
 
 
@@ -84,10 +86,10 @@ template <typename T>
   if (d >= width) return;
   const size_t in_page = size_t(w_off[i]) * size_t(state_pitch) + size_t(d);
   const size_t src = size_t(i) * size_t(width) + size_t(d);
-  pie_kv_plane(state_kv, k_offset)[pie_page_at(w_page[i], k_page_stride / sizeof(T), sizeof(T)) + in_page] =
+  pie_page(pie_kv_plane(state_kv, k_offset), w_page[i], k_page_stride / sizeof(T), sizeof(T))[in_page] =
       kv[src];
-  pie_kv_plane(state_score, v_offset)[pie_page_at(w_page[i], v_page_stride / sizeof(T), sizeof(T)) +
-                                      in_page] = score[src];
+  pie_page(pie_kv_plane(state_score, v_offset), w_page[i], v_page_stride / sizeof(T), sizeof(T))[in_page] =
+      score[src];
 }
 
 #define instantiate_pool_state_write(name, itype)                        \
@@ -147,9 +149,8 @@ template <typename T>
     const int pos = bpos + i - (window - 1);
     if (pos < 0) continue;
     const int col = ((i >= ratio) ? head_dim : 0) + d;
-    const size_t vcell =
-        pool_paged_cell(page_indices, page_indptr, req, pos, page_size, v_page, pitch, sizeof(T));
-    float sc = float(scores[vcell + size_t(col)]);
+    float sc = float(pool_paged_row(scores, page_indices, page_indptr, req, pos, page_size, v_page,
+                                    pitch, sizeof(T))[col]);
     if (has_ape != 0) {
       sc += ape[size_t(pos % ratio) * size_t(width) + size_t(col)];
     }
@@ -166,17 +167,15 @@ template <typename T>
     const int pos = bpos + i - (window - 1);
     if (pos < 0) continue;
     const int col = ((i >= ratio) ? head_dim : 0) + d;
-    const size_t vcell =
-        pool_paged_cell(page_indices, page_indptr, req, pos, page_size, v_page, pitch, sizeof(T));
-    float sc = float(scores[vcell + size_t(col)]);
+    float sc = float(pool_paged_row(scores, page_indices, page_indptr, req, pos, page_size, v_page,
+                                    pitch, sizeof(T))[col]);
     if (has_ape != 0) {
       sc += ape[size_t(pos % ratio) * size_t(width) + size_t(col)];
     }
     const float e = precise::exp(sc - max_s);
     sum_e += e;
-    const size_t kcell =
-        pool_paged_cell(page_indices, page_indptr, req, pos, page_size, k_page, pitch, sizeof(T));
-    acc += e * float(kvs[kcell + size_t(col)]);
+    acc += e * float(pool_paged_row(kvs, page_indices, page_indptr, req, pos, page_size, k_page,
+                                    pitch, sizeof(T))[col]);
   }
   out[size_t(c) * size_t(head_dim) + size_t(d)] =
       T(sum_e > 0.0f ? acc / sum_e : 0.0f);
@@ -217,10 +216,9 @@ template <typename T>
   // A compact pool (`pitch` a position, `head_dim / pitch` positions an
   // entry) holds an entry from its block's first position on.
   const int div = head_dim / pitch;
-  const size_t cell = pool_paged_cell(
-      page_indices, page_indptr, boundary_req[c], boundary_pos[c] - (div - 1), page_size,
-      k_page_stride / sizeof(T), size_t(pitch), sizeof(T));
-  pie_kv_plane(comp_kv_pages, k_offset)[cell + size_t(d)] =
+  pool_paged_row(pie_kv_plane(comp_kv_pages, k_offset), page_indices, page_indptr, boundary_req[c],
+                 boundary_pos[c] - (div - 1), page_size, k_page_stride / sizeof(T), size_t(pitch),
+                 sizeof(T))[d] =
       entries[size_t(c) * size_t(head_dim) + size_t(d)];
 }
 
@@ -264,9 +262,9 @@ template <typename T>
   for (int i = 0; i < ratio; ++i) {
     const int pos = bpos + i - (ratio - 1);
     if (pos < 0) continue;
-    const size_t cell = pool_paged_cell(page_indices, page_indptr, req, pos, page_size,
-                                        k_page_stride / sizeof(T), size_t(head_dim), sizeof(T));
-    acc += float(pie_kv_plane(key_pages, k_offset)[cell + size_t(d)]);
+    acc += float(pool_paged_row(pie_kv_plane(key_pages, k_offset), page_indices, page_indptr, req,
+                                pos, page_size, k_page_stride / sizeof(T), size_t(head_dim),
+                                sizeof(T))[d]);
   }
   out[size_t(c) * size_t(head_dim) + size_t(d)] = T(acc / float(ratio));
 }
@@ -346,9 +344,9 @@ constant int POOL_SELECTED_BLOCK = 256;
   float local_max = -INFINITY;
   for (int c = tid; c < num_visible; c += POOL_ATTN_BLOCK) {
     const device bfloat* k_row =
-        pie_kv_plane(comp_kv_pages, k_offset) +
-        pool_paged_cell(page_indices, page_indptr, req, (c + 1) * ratio - head_dim / pitch,
-                        page_size, k_page_stride / sizeof(bfloat), size_t(pitch), sizeof(bfloat));
+        pool_paged_row(pie_kv_plane(comp_kv_pages, k_offset), page_indices, page_indptr, req,
+                       (c + 1) * ratio - head_dim / pitch, page_size,
+                       k_page_stride / sizeof(bfloat), size_t(pitch), sizeof(bfloat));
     float dot = 0.0f;
     for (int d = 0; d < head_dim; ++d) {
       dot += q_smem[d] * float(k_row[d]);
@@ -375,9 +373,9 @@ constant int POOL_SELECTED_BLOCK = 256;
 
   for (int c = 0; c < num_visible; ++c) {
     const device bfloat* k_row =
-        pie_kv_plane(comp_kv_pages, k_offset) +
-        pool_paged_cell(page_indices, page_indptr, req, (c + 1) * ratio - head_dim / pitch,
-                        page_size, k_page_stride / sizeof(bfloat), size_t(pitch), sizeof(bfloat));
+        pool_paged_row(pie_kv_plane(comp_kv_pages, k_offset), page_indices, page_indptr, req,
+                       (c + 1) * ratio - head_dim / pitch, page_size,
+                       k_page_stride / sizeof(bfloat), size_t(pitch), sizeof(bfloat));
     float dot = 0.0f;
     for (int d = tid; d < head_dim; d += POOL_ATTN_BLOCK) {
       dot += q_smem[d] * float(k_row[d]);
@@ -507,10 +505,10 @@ constant int POOL_SELECTED_BLOCK = 256;
     const bool use0 = c0 < num_visible;
     const bool use1 = c1 < num_visible;
     if (!use0 && !use1) continue;
-    const device bfloat* k0 = plane + pool_paged_cell(page_indices, page_indptr, req,
+    const device bfloat* k0 = pool_paged_row(plane, page_indices, page_indptr, req,
         (use0 ? c0 + 1 : c1 + 1) * ratio - head_dim / pitch, page_size, page_elems,
         size_t(pitch), sizeof(bfloat));
-    const device bfloat* k1 = plane + pool_paged_cell(page_indices, page_indptr, req,
+    const device bfloat* k1 = pool_paged_row(plane, page_indices, page_indptr, req,
         (use1 ? c1 + 1 : c0 + 1) * ratio - head_dim / pitch, page_size, page_elems,
         size_t(pitch), sizeof(bfloat));
     float kv0[DIMS_PER_LANE];
@@ -603,7 +601,7 @@ constant int POOL_SELECTED_BLOCK = 256;
   if (mark == 0) {
     if (int(t) >= rows) return;
     const int slot = slots[t];
-    floors[t] = slot >= 0 ? state[pie_state_slot(map, uint(slot))] : 0;
+    floors[t] = slot >= 0 ? *pie_state_slot(state, map, uint(slot)) : 0;
     return;
   }
   if (int(t) >= lanes) return;
@@ -613,5 +611,5 @@ constant int POOL_SELECTED_BLOCK = 256;
   const int floor = positions[t0 + n - 1] + 1;
   for (int i = 0; i < n; ++i) floors[t0 + i] = floor;
   const int slot = slots[t0];
-  if (slot >= 0) state[pie_state_slot(map, uint(slot))] = floor;
+  if (slot >= 0) *pie_state_slot(state, map, uint(slot)) = floor;
 }

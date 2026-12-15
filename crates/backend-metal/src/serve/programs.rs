@@ -171,13 +171,17 @@ impl Shell {
     }
 
     /// The session the host takes from `channel` of: the frames that landed
-    /// harvested (their commits in), and, where the instance runs ahead and
-    /// its program never takes from that channel, its passes still in
-    /// flight left flying ([`crate::program::Plane::takes_ahead`]): what it
-    /// takes is a committed cell, which a pass in flight does not touch
-    /// (it puts past it, and its commit moves the tail). The runtime takes
-    /// on each landing; waiting out the next pass there held a lane to one
-    /// frame in flight. Any other access waits out every pass of it.
+    /// harvested (their commits in), and, where its program never takes
+    /// from that channel and the ring is its own (or it runs ahead), the
+    /// passes still in flight left flying, its own and its ring sharers'
+    /// ([`crate::program::Plane::takes_ahead`]): what it takes is a
+    /// committed cell, which a pass in flight does not touch (it puts past
+    /// it, and its commit moves the tail). A cell its pass in flight puts
+    /// is taken at that pass's landing. The runtime takes on each landing;
+    /// waiting out the next frame there (a sharer's decode staged behind a
+    /// prompt pass) told the prompt's first token a step late, and a take
+    /// right after a submit held the lane thread for the whole frame. Any
+    /// other access waits out every pass of it.
     pub fn program_instance_taking(
         &mut self,
         instance_id: engine::InstanceId,
@@ -188,6 +192,13 @@ impl Shell {
             return Ok(self.programs.instance_mut(instance_id));
         }
         self.program_instance(instance_id)
+    }
+
+    /// Whether instance `id` keeps two passes in flight (tests: which
+    /// instances a take may leave flying).
+    #[must_use]
+    pub fn programs_runs_ahead(&self, id: engine::InstanceId) -> bool {
+        self.programs.runs_ahead(id)
     }
 
     /// Frames in flight carrying instance `id` (tests: what a take left

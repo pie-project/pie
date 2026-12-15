@@ -256,8 +256,8 @@ template <typename T>
   const uint f = (row - uint(base)) / uint(plane);
   const ulong frame = ulong(plane) * ulong(channels);
   cache[at_out] =
-      slab[pie_state_atom(map, slot_ids + size_t(found) * pie_state_pieces(map), f, frame) +
-           (local - ulong(f) * frame)];
+      pie_state_atom(slab, map, slot_ids + size_t(found) * pie_state_pieces(map), f,
+                     frame)[local - ulong(f) * frame];
 }
 
 template <typename T>
@@ -313,8 +313,8 @@ template <typename T>
                   + size_t(col)];
   }
   const ulong frame = ulong(plane) * ulong(channels);
-  slab[pie_state_atom(map, slot_ids + size_t(found) * pie_state_pieces(map), uint(f), frame) +
-       (local - ulong(f) * frame)] = value;
+  pie_state_atom(slab, map, slot_ids + size_t(found) * pie_state_pieces(map), uint(f),
+                 frame)[local - ulong(f) * frame] = value;
 }
 
 #define instantiate_cache_gather(name, itype)                              \

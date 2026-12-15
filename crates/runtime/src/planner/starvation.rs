@@ -133,31 +133,26 @@ impl ResidencyPlanner {
             %room,
             "planner: tiers_full census: the victim's move against each tier's room"
         );
-        let Some((victim, head, signal, notify)) = self.with_inner(|inner| {
-            let head = inner.unmet_head().map(|(_, head)| head.pid);
-            let lowest = |resident: bool| {
-                inner
-                    .procs
-                    .iter()
-                    .filter(|(pid, proc)| {
-                        Some(**pid) != head
-                            && proc.admitted
-                            && holding.contains(*pid)
-                            && !inner.killing.contains(*pid)
-                            && (proc.state == Residency::Resident) == resident
-                    })
-                    .max_by_key(|(pid, proc)| (proc.rank(), proc.seq, **pid))
-                    .map(|(pid, _)| *pid)
-            };
-            let _ = lowest;
+        let head = self.with_inner(|inner| inner.unmet_head().map(|(_, head)| head.pid));
+        if !self.end_process(victim, tiers) {
+            return false;
+        }
+        tracing::warn!(pid = %victim, head = ?head, reason = %tiers.lead(format!("planner: {tiers}")), "planner: a process fails: every tier is full");
+        true
+    }
+
+    /// Fails `victim` with `error`: each of its waits ends with it (an
+    /// allocation's outcome, a bind's or a restore's wait gone from the
+    /// queue), and the process is terminated with the error's text, which
+    /// its client reads. Whether it failed now (not one failing already).
+    pub(super) fn end_process(self: &Arc<Self>, victim: ProcessId, error: PlannerError) -> bool {
+        let Some((signal, notify)) = self.with_inner(|inner| {
             if inner.killing.contains(&victim) {
                 return None;
             }
             inner.killing.insert(victim);
-            inner.failed.insert(victim, tiers);
-            inner.handed.insert(victim, tiers);
-            // Each of its waits ends with the failure: an allocation's
-            // outcome, a bind's or a restore's wait gone from the queue.
+            inner.failed.insert(victim, error);
+            inner.handed.insert(victim, error);
             let mut notify = Vec::new();
             let keys: Vec<EntryKey> = inner
                 .queue
@@ -175,7 +170,7 @@ impl ResidencyPlanner {
                         notify: wake,
                         ..
                     } if outcome.is_none() => {
-                        *outcome = Some(Err(tiers));
+                        *outcome = Some(Err(error));
                         notify.push(wake.clone());
                     }
                     WaitKind::BindRoom { notify: wake, .. } => {
@@ -189,12 +184,11 @@ impl ResidencyPlanner {
                 }
             }
             let signal = inner.procs.get(&victim).map(|proc| proc.signal.clone());
-            Some((victim, head, signal, notify))
+            Some((signal, notify))
         }) else {
             return false;
         };
-        let reason = tiers.lead(format!("planner: {tiers}"));
-        tracing::warn!(pid = %victim, head = ?head, %reason, "planner: a process fails: every tier is full");
+        let reason = error.lead(format!("planner: {error}"));
         self.stats.starvations.fetch_add(1, Ordering::Relaxed);
         crate::scheduler::worker::notify_process_resume(victim);
         if let Some(signal) = signal {
@@ -417,8 +411,30 @@ impl ResidencyPlanner {
     }
 
     pub(super) fn check_starvation(self: &Arc<Self>, cause: StarveCause) {
-        if !self.is_wedged() || self.waits_on_policy() {
+        if !self.is_wedged() {
             return;
+        }
+        // The policy's answer the planner gives itself: idle cache and
+        // checkpoints go now, for what the head lacks, and that is a step
+        // (its room plans again). Found none, it waits on no answer.
+        if self.waits_on_policy() {
+            let kv_pages = self
+                .with_inner(|inner| inner.unmet_head().map(|(_, head)| head.kv_need()))
+                .unwrap_or(0)
+                .max(self.port.chunks_as_pages(1))
+                .max(1);
+            let short = super::pool::IdleShort {
+                kv_pages,
+                rs: true,
+                chunks: 0,
+            };
+            if self.reclaim_idle_once(short) != super::residency_planner::IdleOutcome::Nothing {
+                self.poke();
+                return;
+            }
+            if self.waits_on_policy() {
+                return;
+            }
         }
         // Idle cache on its way to the host is neither dropped nor swept
         // while it moves, and frees its device pages when it lands (which
@@ -576,6 +592,37 @@ impl ResidencyPlanner {
                 held_page_count(other, model, engine) == 0
                     && held_rs_units(other, model, engine).is_zero()
                     && !self.port.holds_device_room(other)
+            })
+    }
+
+    /// `pid` alone holds room on the device: every other process holds
+    /// none there (moved off it whole, or holding nothing), none is on its
+    /// way anywhere, and no idle cache could go. What [`Self::sole_holder`]
+    /// reads, past state a move took off the device: room only `pid`'s own
+    /// end gives back.
+    pub(super) fn alone_on_device(&self, pid: ProcessId) -> bool {
+        let (model, engine) = self.port.locus();
+        let Some(others) = self.with_inner(|inner| {
+            inner.evicting.is_empty().then(|| {
+                inner
+                    .procs
+                    .iter()
+                    .filter(|(other, _)| **other != pid)
+                    .map(|(other, proc)| (*other, proc.state))
+                    .collect::<Vec<_>>()
+            })
+        }) else {
+            return false;
+        };
+        self.port.reclaimable_idle() == 0
+            && others.into_iter().all(|(other, state)| {
+                let off = state == Residency::Evicted
+                    || (held_page_count(other, model, engine)
+                        <= super::holdings::swapped_page_count(other, model, engine)
+                        && held_rs_units(other, model, engine)
+                            .sub(super::holdings::swapped_rs_units(other, model, engine))
+                            .is_zero());
+                off && !self.port.holds_device_room(other)
             })
     }
 

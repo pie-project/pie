@@ -32,7 +32,7 @@ METAL_FUNC void mamba2_walk(
   const int g = h / (heads / groups);
   const size_t head = size_t(M2_P) * size_t(M2_N);
   const size_t cell = size_t(p) * M2_N + size_t(q) * M2_PER;
-  device float* state = rstate + pie_state_atom(map, ids, uint(h), ulong(head)) + cell;
+  device float* state = pie_state_atom(rstate, map, ids, uint(h), ulong(head)) + cell;
   float s[M2_PER];
   for (int i = 0; i < M2_PER; ++i) s[i] = state[i];
   const float neg_a = -metal::exp(a_log[h]);
@@ -69,8 +69,7 @@ METAL_FUNC void mamba2_walk(
     // The state as of a snapshot row lands in a slot of its own.
     if (t + 1 == snap_at) {
       device float* landed =
-          rstate +
-          pie_state_atom(map, snap + PIE_RS_SNAPSHOTS + snapped * int(pie_state_pieces(map)),
+          pie_state_atom(rstate, map, snap + PIE_RS_SNAPSHOTS + snapped * int(pie_state_pieces(map)),
                          uint(h), ulong(head)) +
           cell;
       for (int i = 0; i < M2_PER; ++i) landed[i] = s[i];

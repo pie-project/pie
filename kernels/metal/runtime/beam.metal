@@ -490,9 +490,9 @@ kernel void copy_rs_rows(
             if (tid == 0u) atomic_fetch_max_explicit(fault, PIE_PAGES_COPY_BOUNDS, memory_order_relaxed);
             return;
         }
-        const device uchar* from = slab + pie_page_at(uint(bases[fe]), r.page_bytes, 1) + plane.offset
+        const device uchar* from = pie_page(slab, uint(bases[fe]), r.page_bytes, 1) + plane.offset
                                    + ((from_slot - r.base) % T) * plane.cell;
-        device uchar* to = slab + pie_page_at(uint(bases[te]), r.page_bytes, 1) + plane.offset
+        device uchar* to = pie_page(slab, uint(bases[te]), r.page_bytes, 1) + plane.offset
                            + ((to_slot - r.base) % T) * plane.cell;
         for (ulong b = tid; b < plane.cell; b += threads_in) to[b] = from[b];
     }

@@ -191,8 +191,8 @@ inline void sdpa_paged_decode_body(
   const bool masked = mask_word != 0;
 
   auto absorb = [&](uint page, uint off, int kp) {
-    const size_t kcell = pie_page_at(page, k_page, kv_unit) + (off * k_row);
-    const size_t vcell = pie_page_at(page, v_page, kv_unit) + (off * v_row);
+    const size_t kcell = off * k_row;
+    const size_t vcell = off * v_row;
     if constexpr (PACKED) {
       // Byte-index the lane's slice of the packed 130-byte block: read the K and
       // V per-block fp16 scales once, then dequantize this lane's own elements
@@ -203,19 +203,19 @@ inline void sdpa_paged_decode_body(
           "the packed 4-bit KV decode reads whole even-width heads (block == head_dim)");
       constexpr uint nib = uint(D) / 2u;
       constexpr uint blk_bytes = sdpa_kv_u4_bytes<D>();
-      const device uchar* kblk =
-          (const device uchar*)k_pages + kcell + size_t(kv_head_idx) * blk_bytes;
-      const device uchar* vblk =
-          (const device uchar*)v_pages + vcell + size_t(kv_head_idx) * blk_bytes;
+      const device uchar* kblk = pie_page((const device uchar*)k_pages, page, k_page, kv_unit) +
+                                 kcell + size_t(kv_head_idx) * blk_bytes;
+      const device uchar* vblk = pie_page((const device uchar*)v_pages, page, v_page, kv_unit) +
+                                 vcell + size_t(kv_head_idx) * blk_bytes;
       sdpa_kv_u4_lane(kblk, simd_lid * qk_per_thread, qk_per_thread,
                       sdpa_kv_u4_scale(kblk, nib), k);
       sdpa_kv_u4_lane(vblk, simd_lid * v_per_thread, v_per_thread,
                       sdpa_kv_u4_scale(vblk, nib), v);
     } else {
-      const device T* kptr =
-          k_pages + kcell + size_t(kv_head_idx) * D + simd_lid * qk_per_thread;
-      const device T* vptr =
-          v_pages + vcell + size_t(kv_head_idx) * D + simd_lid * v_per_thread;
+      const device T* kptr = pie_page(k_pages, page, k_page, kv_unit) + kcell +
+                             size_t(kv_head_idx) * D + simd_lid * qk_per_thread;
+      const device T* vptr = pie_page(v_pages, page, v_page, kv_unit) + vcell +
+                             size_t(kv_head_idx) * D + simd_lid * v_per_thread;
       for (int j = 0; j < qk_per_thread; j++) k[j] = kptr[j];
       for (int j = 0; j < v_per_thread; j++) v[j] = static_cast<U>(vptr[j]);
     }
@@ -823,10 +823,15 @@ inline void sdpa_paged_tiled_body(
         const int kp = base + int(lid);
         const uint page = uint(kv_page_indices[page_base + kp / page_size]);
         const ulong off = ulong(kp % page_size);
-        cells[lid] = pie_page_at(page, k_page, kv_unit) + off * k_row +
-                     ulong(kv_head) * kv_head_width;
-        cells[KT + lid] = pie_page_at(page, v_page, kv_unit) + off * v_row +
-                          ulong(kv_head) * kv_head_width;
+        const ulong k_at = off * k_row + ulong(kv_head) * kv_head_width;
+        const ulong v_at = off * v_row + ulong(kv_head) * kv_head_width;
+        if constexpr (PACKED) {
+          cells[lid] = pie_page_word((const device uchar*)k_pages, page, k_page, kv_unit, k_at);
+          cells[KT + lid] = pie_page_word((const device uchar*)v_pages, page, v_page, kv_unit, v_at);
+        } else {
+          cells[lid] = pie_page_word(k_pages, page, k_page, kv_unit, k_at);
+          cells[KT + lid] = pie_page_word(v_pages, page, v_page, kv_unit, v_at);
+        }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       for (int e = int(lid); e < cnt * D; e += 1024) {
@@ -847,16 +852,16 @@ inline void sdpa_paged_tiled_body(
               "the packed 4-bit KV tiled read stages whole even-width heads (block == head_dim)");
           constexpr uint nib = uint(D) / 2u;
           constexpr uint blk_bytes = sdpa_kv_u4_bytes<D>();
-          const device uchar* kblk = (const device uchar*)k_pages + kcell;
-          const device uchar* vblk = (const device uchar*)v_pages + vcell;
+          const device uchar* kblk = pie_page_word_at((const device uchar*)k_pages, kcell);
+          const device uchar* vblk = pie_page_word_at((const device uchar*)v_pages, vcell);
           float kdq, vdq;
           sdpa_kv_u4_lane(kblk, uint(d), 1, sdpa_kv_u4_scale(kblk, nib), &kdq);
           sdpa_kv_u4_lane(vblk, uint(d), 1, sdpa_kv_u4_scale(vblk, nib), &vdq);
           ktile[kk * kstride + d] = static_cast<T>(kdq);
           vtile[e] = static_cast<T>(vdq);
         } else {
-          ktile[kk * kstride + d] = k_pages[kcell + d];
-          vtile[e] = v_pages[vcell + d];
+          ktile[kk * kstride + d] = pie_page_word_at(k_pages, kcell)[d];
+          vtile[e] = pie_page_word_at(v_pages, vcell)[d];
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);

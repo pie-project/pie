@@ -31,15 +31,13 @@ template <typename T>
   const uint page = w_page[i];
   const size_t row_stride = size_t(n_kv_heads) * size_t(head_dim);
   const size_t in_row = size_t(w_off[i]) * row_stride + size_t(h) * size_t(head_dim) + size_t(d);
-  const size_t k_dst = pie_page_at(page, k_page_stride / sizeof(T), sizeof(T)) + in_row;
-  const size_t v_dst = pie_page_at(page, v_page_stride / sizeof(T), sizeof(T)) + in_row;
-  k_pages = pie_kv_plane(k_pages, k_offset);
-  v_pages = pie_kv_plane(v_pages, v_offset);
+  k_pages = pie_page(pie_kv_plane(k_pages, k_offset), page, k_page_stride / sizeof(T), sizeof(T));
+  v_pages = pie_page(pie_kv_plane(v_pages, v_offset), page, v_page_stride / sizeof(T), sizeof(T));
   const size_t src_row = src_row_stride > 0 ? size_t(src_row_stride) : row_stride;
   const size_t src = size_t(i) * src_row + size_t(h) * size_t(head_dim) + size_t(d);
 
-  k_pages[k_dst] = k_new[src];
-  v_pages[v_dst] = v_new[src];
+  k_pages[in_row] = k_new[src];
+  v_pages[in_row] = v_new[src];
 }
 
 #define instantiate_kv_append_paged(name, itype)                  \
@@ -139,8 +137,8 @@ template <typename T, uint N>
   // Destination: one N/2+2-byte block per (slot, head); a slot's heads are
   // contiguous, so the whole slot is n_kv_heads * (N/2+2) bytes.
   const size_t in_page = (size_t(w_off[i]) * uint(n_kv_heads) + h) * BYTES;
-  device uchar* kb = pie_kv_plane(k_pages, k_offset) + pie_page_at(w_page[i], k_page_stride, 1) + in_page;
-  device uchar* vb = pie_kv_plane(v_pages, v_offset) + pie_page_at(w_page[i], v_page_stride, 1) + in_page;
+  device uchar* kb = pie_page(pie_kv_plane(k_pages, k_offset), w_page[i], k_page_stride, 1) + in_page;
+  device uchar* vb = pie_page(pie_kv_plane(v_pages, v_offset), w_page[i], v_page_stride, 1) + in_page;
   if (d < NIB_BYTES) {
     kb[d] = uchar((uint(nk[2 * d + 1]) << 4) | uint(nk[2 * d]));
     vb[d] = uchar((uint(nv[2 * d + 1]) << 4) | uint(nv[2 * d]));

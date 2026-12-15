@@ -1664,6 +1664,26 @@ pub fn release_held_frame() {
     }
 }
 
+/// Lets the frame [`hold_next_frame`] held run `after` from now, from a
+/// thread of its own: a test whose own thread may wait on the device meanwhile
+/// (a wait it means to show does not happen) is let go there, not hung.
+#[cfg(all(target_vendor = "apple", feature = "fault-injection"))]
+pub fn release_held_frame_after(after: std::time::Duration) -> std::thread::JoinHandle<()> {
+    struct Held(Option<Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>>);
+    // SAFETY: a shared event's signalled value is set from any thread; it is
+    // what an event shared with the host is for.
+    unsafe impl Send for Held {}
+    let held = Held(HELD.with(|held| held.borrow_mut().take()));
+    std::thread::spawn(move || {
+        use objc2_metal::MTLSharedEvent as _;
+        let held = held;
+        std::thread::sleep(after);
+        if let Some(event) = held.0.as_ref() {
+            event.setSignaledValue(1);
+        }
+    })
+}
+
 // SAFETY: what a `Pending` does to its command buffer is `status`, `error`
 // and `waitUntilCompleted`, all documented safe from any thread; encoding —
 // the part that is not — is over before one exists.

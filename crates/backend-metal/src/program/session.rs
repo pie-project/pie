@@ -611,6 +611,13 @@ impl Session {
         self.shapes.get(channel as usize).copied()
     }
 
+    /// Whether channel `channel`'s ring is this instance's own: one it
+    /// carries and shares with no other instance.
+    #[must_use]
+    pub fn owns_ring(&self, channel: u32) -> bool {
+        (channel as usize) < self.shapes.len() && self.rings.shared(channel as usize).is_none()
+    }
+
     #[must_use]
     pub fn cursor(&self, channel: u32) -> Option<Cursor> {
         let channel = channel as usize;

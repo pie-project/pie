@@ -7,8 +7,46 @@ impl SlotPool {
     /// Committed chunks neither held nor set aside for activation, and
     /// below the ceiling ([`Self::set_ceiling`]): a committed chunk the
     /// engine binds none of yet is no room, so the walker commits ahead
-    /// of a waiter rather than count it.
+    /// of a waiter rather than count it. No more than the device budget
+    /// leaves ([`Self::budget_room`]): the one bound every take and every
+    /// read of the room (the planner's included) goes by.
     pub fn headroom(&self) -> u32 {
+        self.committed_headroom().min(self.budget_room())
+    }
+
+    /// The chunks the device budget leaves for state past what is held
+    /// ([`Self::set_budget`]); `u32::MAX` with no budget stated.
+    #[must_use]
+    pub fn budget_room(&self) -> u32 {
+        self.budget
+            .as_ref()
+            .and_then(StateBudget::chunks)
+            .map_or(u32::MAX, |chunks| chunks.saturating_sub(self.held))
+    }
+
+    /// Binds the pool's room to `budget` from now on. A pool bound already
+    /// keeps its budget: whether this one took.
+    pub fn set_budget(&mut self, budget: StateBudget) -> bool {
+        if self.budget.is_some() {
+            return false;
+        }
+        self.budget = Some(budget);
+        true
+    }
+
+    /// The budget moved: the room it leaves moved with it, told as room
+    /// given back is (a count, the waiters' wake, the room signal), so a
+    /// head short under the old budget is planned on the new one and no
+    /// reader of the room needs the budget's own figure.
+    pub fn budget_moved(&self) {
+        self.given.give();
+        self.slots_freed();
+    }
+
+    /// [`Self::headroom`] short of the budget: what the committed segments
+    /// hold, which a commit ahead reads (the budget is no reason to back
+    /// more segments).
+    pub(super) fn committed_headroom(&self) -> u32 {
         let all = self
             .committed_chunks()
             .saturating_sub(self.reserved + self.held + self.act);

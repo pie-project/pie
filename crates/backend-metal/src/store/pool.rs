@@ -38,7 +38,7 @@ pub const SEGMENT_BYTES: u64 = 64 << 20;
 /// The bits of a page id under its buffer index where the range spans
 /// `parts` buffers: the buffer takes the bits that count them under the
 /// sign bit, so every id stays a non-negative `int`, as the page tables
-/// kernels read hold it (`kv_page.h`'s `pie_page_at` decodes the same split
+/// kernels read hold it (`kv_page.h`'s `pie_page` decodes the same split
 /// with this as a load constant).
 #[must_use]
 pub const fn part_shift(parts: u32) -> u32 {
@@ -60,12 +60,18 @@ pub fn cap_parts(bytes: u64) {
 }
 
 /// The bytes one buffer of a pool holds at most on `device`: its
-/// `maxBufferLength`, or less where a test caps it ([`cap_parts`]).
+/// `maxBufferLength`, or less where a test caps it ([`cap_parts`]) or the
+/// load's diagnostics state a `pool-part-ceiling`.
 #[must_use]
 pub fn part_cap(device: &Context) -> u64 {
+    let device_cap = crate::diag::on()
+        .pool_part_ceiling
+        .map_or(device.max_buffer(), |stated| {
+            stated.min(device.max_buffer())
+        });
     match PART_CAP.with(std::cell::Cell::get) {
-        0 => device.max_buffer(),
-        cap => cap.min(device.max_buffer()),
+        0 => device_cap,
+        cap => cap.min(device_cap),
     }
 }
 
@@ -132,7 +138,7 @@ const fn bits_for(n: u32) -> u32 {
 }
 
 /// How a page id names a slot, as kernels resolve it (`kv_page.h`'s
-/// `pie_page_at`) and the host does ([`PageIds::place`]): its buffer in the
+/// `pie_page`) and the host does ([`PageIds::place`]): its buffer in the
 /// bits over `part_shift` ([`part_shift`]); under them its slot in that
 /// buffer, or, where a
 /// paged shape's slots do not tile a chunk, the chunk in the buffer over
@@ -465,15 +471,13 @@ impl Pool {
             .map_or(u32::MAX, |part| (part.first + chunk) * per + index)
     }
 
-    /// Each buffer's address less the first's, in bytes (wrapping): what a
-    /// kernel adds to an address in the first to reach the same place in
-    /// another.
+    /// Each buffer's GPU address, lowest chunks first: what a kernel reaches
+    /// a page in that buffer through (`kv_page.h`'s `pie_page`).
     #[must_use]
-    pub fn deltas(&self) -> Vec<u64> {
-        let base = crate::device::alloc::slab_address(self.parts[0].view.slab());
+    pub fn addresses(&self) -> Vec<u64> {
         self.parts
             .iter()
-            .map(|part| crate::device::alloc::slab_address(part.view.slab()).wrapping_sub(base))
+            .map(|part| crate::device::alloc::slab_address(part.view.slab()))
             .collect()
     }
 

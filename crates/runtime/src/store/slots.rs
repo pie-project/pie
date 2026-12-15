@@ -719,6 +719,30 @@ pub struct SlotPool {
     /// ([`Self::with_claim`]) until its unpark and bind land.
     held_for: BTreeMap<u64, BTreeSet<u32>>,
     next_ticket: u64,
+    /// The device budget a flexible memory mode states
+    /// ([`Self::set_budget`]): no more chunks are held for state than it
+    /// covers. `None`: no budget, the committed segments alone bound.
+    budget: Option<StateBudget>,
+}
+
+/// The device budget the shard states for state, read where it is kept
+/// ([`crate::store::vm::VmTracker::target_capacity_pages`], in kv pages)
+/// and counted in chunks of `per_chunk` pages: the one figure every take of
+/// the pool and every read of its room ([`SlotPool::headroom`]) is bound
+/// by, so what the planner reads as room is what the stores hand out.
+#[derive(Clone, Debug)]
+pub struct StateBudget {
+    pub tracker: std::sync::Arc<crate::store::vm::VmTracker>,
+    pub per_chunk: u32,
+}
+
+impl StateBudget {
+    /// The chunks the budget covers now; `None` while none is stated.
+    #[must_use]
+    pub fn chunks(&self) -> Option<u32> {
+        let pages = self.tracker.target_capacity_pages();
+        (pages > 0).then(|| pages / self.per_chunk.max(1))
+    }
 }
 
 /// Room given back: a chunk opened for state, by a slot's release, a fence
@@ -874,6 +898,7 @@ impl SlotPool {
             changes: 0,
             held_for: BTreeMap::new(),
             next_ticket: 0,
+            budget: None,
             #[cfg(feature = "test-slot-fill")]
             poison: PoisonTap::default(),
         };

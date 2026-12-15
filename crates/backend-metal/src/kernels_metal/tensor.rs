@@ -148,7 +148,10 @@ pub struct StateMap {
     pub piece_atoms: u32,
     /// Pieces one record is cut into.
     pub pieces: u32,
-    /// Each segment's first element, from the bank's origin.
+    /// Each segment's first element in its own buffer, from the bank's
+    /// place there: the first segment is the bank's own buffer, one past it
+    /// lies in a buffer a kernel reaches through that buffer's address
+    /// (`state_map.h`'s `pie_state_bank`).
     pub bases: Vec<u64>,
 }
 
@@ -209,7 +212,8 @@ impl StateMap {
         self.words().iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
-    /// The first element of the slot `id` names, as the kernels find it.
+    /// The first element of the slot `id` names in its segment's buffer,
+    /// as the kernels find it ([`StateMap::segment`] names the buffer).
     #[must_use]
     pub fn slot(&self, id: u32) -> u64 {
         let chunk = id / self.chunk_slots;
@@ -217,6 +221,12 @@ impl StateMap {
         self.bases[seg]
             + u64::from(chunk % self.seg_chunks) * self.chunk_stride
             + u64::from(id % self.chunk_slots) * self.slot_stride
+    }
+
+    /// The segment, a buffer of the pool, the slot `id` names lies in.
+    #[must_use]
+    pub fn segment(&self, id: u32) -> usize {
+        (id / self.chunk_slots / self.seg_chunks) as usize
     }
 
     /// The first element of atom `atom` (atoms outermost, `atom_elems`

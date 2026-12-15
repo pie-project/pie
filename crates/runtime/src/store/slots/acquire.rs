@@ -415,6 +415,7 @@ impl SlotPool {
             changes: 0,
             held_for: self.held_for.clone(),
             next_ticket: self.next_ticket,
+            budget: self.budget.clone(),
             // A placement's scratch gives nothing back for real.
             #[cfg(feature = "test-slot-fill")]
             poison: PoisonTap::default(),

@@ -38,7 +38,7 @@ fn shape(id: EngineShape, kind: SlotKind, slot_bytes: u64) -> Facts {
 
 /// 64 chunks of 16 MiB in segments of 8, the lowest two committed; the
 /// largest rung's 12 chunks put segments 6 and 7 under activation.
-pub(super) fn facts() -> ChunkFacts {
+pub(crate) fn facts() -> ChunkFacts {
     let facts = ChunkFacts {
         chunk_bytes: CHUNK,
         total_chunks: TOTAL,
