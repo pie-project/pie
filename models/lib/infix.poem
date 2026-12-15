@@ -19,9 +19,14 @@ load("./peft.poem", "residual_lora")
 
 # InfiX-V1's tokenizer: byte-level BPE, its 128000 merges' vocabulary then
 # 1280 added tokens, each pinned where the release spells it (800 numbered
-# placeholders and 415 numbered span placeholders among them). Its release
-# pre-tokenizes in three splits (digits by threes, CJK runs, then words),
-# which one stated regex cannot say: the split is the release file's own.
+# placeholders and 415 numbered span placeholders among them). It
+# pre-tokenizes in three splits: digits by threes, CJK runs, then words.
+SPLIT = [
+    "\\p{N}{1,3}",
+    "[一-龥぀-ゟ゠-ヿ]+",
+    "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
+]
+
 SPECIALS = dict(
     {
         "<｜begin▁of▁sentence｜>": 0,
@@ -101,6 +106,7 @@ SPECIALS = dict(
 
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 129280,
+    split = SPLIT,
     specials = SPECIALS,
 )
 
