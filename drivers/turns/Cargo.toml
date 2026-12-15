@@ -13,4 +13,5 @@ inferlet-wire = { path = "../../crates/inferlet-wire" }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 
 [dev-dependencies]
+golden = { path = "../golden" }
 tokenizer = { path = "../../crates/tokenizer" }

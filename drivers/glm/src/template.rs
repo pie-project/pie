@@ -8,6 +8,8 @@ use inferlet::pieces::Pieces;
 use inferlet_wire::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use serde_json::{Map, Value};
 
+/// What a user writes to turn thinking off, a token of its own.
+const NO_THINK: &str = "/nothink";
 pub const THINK_OPEN: &str = "<think>";
 pub const THINK_CLOSE: &str = "</think>";
 pub const TOOL_CALL_OPEN: &str = "<tool_call>";
@@ -177,7 +179,7 @@ impl Variant {
                     for part in &m.parts {
                         match part {
                             Part::Text(text) => {
-                                p.data(text);
+                                p.user(text, &[NO_THINK]);
                             }
                             Part::Image(_) if self.vision => {
                                 let span = seen.next().ok_or("a picture came with no tokens")?;
@@ -191,9 +193,9 @@ impl Variant {
                     }
                     if self.format == Format::Glm45
                         && req.thinking == Thinking::Disabled
-                        && !m.content.ends_with("/nothink")
+                        && !m.content.ends_with(NO_THINK)
                     {
-                        p.control("/nothink");
+                        p.control(NO_THINK);
                     }
                 }
                 Role::Assistant => {
@@ -581,7 +583,7 @@ mod tests {
         };
         let seen = sees.write(&req, &[vec![vec![901, 902]]]).unwrap();
         assert!(!seen.text().contains("reminder"));
-        let tokens = seen.encode(|t| t.bytes().map(u32::from).collect()).tokens;
+        let tokens = seen.encode(golden::bytes).tokens;
         let at = tokens.iter().position(|&t| t == 901).unwrap();
         assert_eq!(
             tokens[at - 1..at + 3],

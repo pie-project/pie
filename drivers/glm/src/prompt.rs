@@ -16,7 +16,6 @@ pub struct Prompt {
 }
 
 pub fn build(req: &ChatRequest, v: &Variant) -> Result<Prompt, String> {
-    let encode = inferlet::model::encode;
     let mut images = Vec::new();
     let pieces = if let Some(ids) = &req.prompt_tokens {
         let mut pieces = Pieces::new();
@@ -25,7 +24,7 @@ pub fn build(req: &ChatRequest, v: &Variant) -> Result<Prompt, String> {
     } else if let Some(raw) = &req.raw_prompt {
         // The releases' tokenizers put nothing ahead of a text.
         let mut pieces = Pieces::new();
-        pieces.data(raw).close();
+        pieces.control(raw).close();
         pieces
     } else {
         let mut spans = Vec::new();
@@ -40,7 +39,7 @@ pub fn build(req: &ChatRequest, v: &Variant) -> Result<Prompt, String> {
         }
         v.write(req, &spans)?
     };
-    let mut encoded = pieces.encode(encode);
+    let mut encoded = pieces.encode(inferlet::pieces::encode_marked);
     // The prefill needs at least one token.
     if encoded.tokens.is_empty() {
         encoded.tokens.push(0);

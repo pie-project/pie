@@ -2,8 +2,6 @@
 //! recorded by `tests/drivers/release_goldens.py`): the text of every
 //! prompt, and its tokens where the releases' tokenizers are on hand.
 
-use std::sync::RwLock;
-
 use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
 use serde_json::{Value, json};
 
@@ -74,11 +72,8 @@ fn a_prompt_is_the_text_the_releases_template_writes() {
 #[test]
 #[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
 fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
-    static TOKENIZER: RwLock<Option<tokenizer::Tokenizer>> = RwLock::new(None);
-    fn encode(text: &str) -> Vec<u32> {
-        TOKENIZER.read().unwrap().as_ref().unwrap().encode(text)
-    }
-    let dir = std::env::var("RELEASE_DIR").expect("RELEASE_DIR names the releases' directory");
+    let mut goldens = golden::Goldens::of(env!("CARGO_MANIFEST_DIR"));
+    let mut held = None;
     let mut loaded = Value::Null;
     for row in rows() {
         let Row {
@@ -91,29 +86,21 @@ fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
             continue;
         }
         if loaded != release["name"] {
-            let path = format!(
-                "{dir}/{}/{}/tokenizer.json",
-                release["repo"].as_str().unwrap().replace('/', "--"),
-                release["revision"].as_str().unwrap()
-            );
-            let t = tokenizer::Tokenizer::from_file(std::path::Path::new(&path)).expect(&path);
+            let t = golden::tokenizer_of(&release);
             for stop in STOPS {
                 assert!(t.token_to_id(stop).is_some(), "{}: {stop}", release["name"]);
             }
-            *TOKENIZER.write().unwrap() = Some(t);
+            held = Some(t);
             loaded = release["name"].clone();
         }
-        let prompt = template::write(&req, time).unwrap().encode(encode);
-        assert_eq!(
-            json!(prompt.tokens),
-            want["tokens"],
-            "{}/{}: {}",
-            want["release"],
-            want["name"],
-            want["text"]
-        );
-        assert!(!prompt.ends.is_empty());
+        let pieces = template::write(&req, time).unwrap();
+        goldens.check(held.as_ref().unwrap(), &want, &want["tokens"], |encode| {
+            let prompt = pieces.encode(encode);
+            assert!(!prompt.ends.is_empty());
+            prompt.tokens
+        });
     }
+    goldens.finish();
 }
 
 /// The driver's own golden, written by hand: the template drops every call

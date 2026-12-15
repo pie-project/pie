@@ -90,6 +90,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 name = "ergo"
 version = "0.1.0"
 dependencies = [
+ "golden",
  "grammar",
  "inferlet",
  "inferlet-wire",
@@ -189,6 +190,7 @@ dependencies = [
 name = "gemma"
 version = "0.1.0"
 dependencies = [
+ "golden",
  "grammar",
  "inferlet",
  "inferlet-wire",
@@ -200,9 +202,19 @@ dependencies = [
 name = "glm"
 version = "0.1.0"
 dependencies = [
+ "golden",
  "grammar",
  "inferlet",
  "inferlet-wire",
+ "serde_json",
+ "tokenizer",
+]
+
+[[package]]
+name = "golden"
+version = "0.1.0"
+dependencies = [
+ "inferlet",
  "serde_json",
  "tokenizer",
 ]
@@ -223,6 +235,7 @@ dependencies = [
 name = "harmony"
 version = "0.1.0"
 dependencies = [
+ "golden",
  "grammar",
  "inferlet",
  "inferlet-wire",
@@ -249,6 +262,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 name = "hunyuan"
 version = "0.1.0"
 dependencies = [
+ "golden",
  "grammar",
  "inferlet",
  "inferlet-wire",
@@ -305,6 +319,7 @@ dependencies = [
 name = "inkling"
 version = "0.1.0"
 dependencies = [
+ "golden",
  "grammar",
  "inferlet",
  "inferlet-wire",
@@ -316,6 +331,7 @@ dependencies = [
 name = "inst"
 version = "0.1.0"
 dependencies = [
+ "golden",
  "grammar",
  "inferlet",
  "inferlet-wire",
@@ -327,6 +343,7 @@ dependencies = [
 name = "invoke"
 version = "0.1.0"
 dependencies = [
+ "golden",
  "grammar",
  "inferlet",
  "inferlet-wire",
@@ -370,6 +387,7 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 name = "lfm"
 version = "0.1.0"
 dependencies = [
+ "golden",
  "grammar",
  "inferlet",
  "inferlet-wire",
@@ -393,6 +411,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 name = "llama"
 version = "0.1.0"
 dependencies = [
+ "golden",
  "grammar",
  "inferlet",
  "inferlet-wire",
@@ -436,6 +455,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 name = "mimo"
 version = "0.1.0"
 dependencies = [
+ "golden",
  "grammar",
  "inferlet",
  "inferlet-wire",
@@ -453,6 +473,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 name = "minimax"
 version = "0.1.0"
 dependencies = [
+ "golden",
  "grammar",
  "inferlet",
  "inferlet-wire",
@@ -464,6 +485,7 @@ dependencies = [
 name = "nemotron"
 version = "0.1.0"
 dependencies = [
+ "golden",
  "grammar",
  "inferlet",
  "inferlet-wire",
@@ -694,6 +716,7 @@ dependencies = [
 name = "turns"
 version = "0.1.0"
 dependencies = [
+ "golden",
  "inferlet",
  "inferlet-wire",
  "serde_json",

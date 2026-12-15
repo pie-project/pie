@@ -200,7 +200,7 @@ fn assistant(p: &mut Pieces, m: &Message, off: bool) -> Result<(), String> {
     }
     p.control("</think>");
     if !m.content.is_empty() {
-        p.control("\n\n").data(&m.content);
+        p.control("\n\n").answer(&m.content, "<think>", "</think>");
     }
     if m.tool_calls.is_empty() {
         return Ok(());

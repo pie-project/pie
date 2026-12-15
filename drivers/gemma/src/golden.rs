@@ -2,7 +2,7 @@
 //! recorded by `tests/drivers/release_goldens.py`): the text of every
 //! prompt, and its tokens where the releases' tokenizers are on hand.
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use inferlet::stand_in::{CHARS, StandIns};
 use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
@@ -46,17 +46,6 @@ fn rows() -> Vec<Row> {
         .collect()
 }
 
-/// The releases' tokenizer, where `release_goldens.py` keeps it.
-fn tokenizer_of(release: &Value) -> Tokenizer {
-    let dir = std::env::var("RELEASE_DIR").expect("RELEASE_DIR names the releases' directory");
-    let path = format!(
-        "{dir}/{}/{}/tokenizer.json",
-        release["repo"].as_str().unwrap().replace('/', "--"),
-        release["revision"].as_str().unwrap()
-    );
-    Tokenizer::from_file(std::path::Path::new(&path)).expect(&path)
-}
-
 /// How a release's template marks a picture, whose tokens its processor
 /// writes there, and what stands around them.
 fn picture(variant: &Variant) -> (&'static str, String) {
@@ -88,7 +77,7 @@ fn a_prompt_is_the_text_the_releases_template_writes() {
         match variant.write(&req, &spans) {
             Ok((pieces, thinking)) => {
                 // A byte a token, so that a picture's are read back in place.
-                let tokens = pieces.encode(|text| text.bytes().map(u32::from).collect());
+                let tokens = pieces.encode(golden::bytes);
                 let text = tokens.tokens.iter().map(|&b| b as u8).collect();
                 let text = String::from_utf8(text).unwrap();
                 let release = want["text"].as_str().expect(&at);
@@ -105,36 +94,37 @@ fn a_prompt_is_the_text_the_releases_template_writes() {
 #[test]
 #[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
 fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
-    static TOKENIZER: RwLock<Option<Tokenizer>> = RwLock::new(None);
-    fn encode(text: &str) -> Vec<u32> {
-        TOKENIZER.read().unwrap().as_ref().unwrap().encode(text)
-    }
+    let mut goldens = golden::Goldens::of(env!("CARGO_MANIFEST_DIR"));
+    let mut held = None;
     let mut loaded = Value::Null;
     for Row { release, req, want } in rows() {
         let variant = Variant::of_args(&release["driver_args"]).unwrap();
         if loaded != release["name"] {
-            let t = tokenizer_of(&release);
+            let t = golden::tokenizer_of(&release);
             for stop in variant.stops() {
                 assert!(t.token_to_id(stop).is_some(), "{}: {stop}", release["name"]);
             }
-            *TOKENIZER.write().unwrap() = Some(t);
+            held = Some(t);
             loaded = release["name"].clone();
         }
+        let t = held.as_ref().unwrap();
         let (mark, written) = picture(&variant);
-        let Ok((pieces, _)) = variant.write(&req, &spans(&req, &encode(mark))) else {
+        let Ok((pieces, _)) = variant.write(&req, &spans(&req, &t.encode(mark))) else {
             continue;
         };
-        let prompt = pieces.encode(encode);
         let text = want["text"].as_str().unwrap();
         let tokens = if text.contains(mark) && written != mark {
-            json!(encode(&text.replace(mark, &written)))
+            json!(t.encode(&text.replace(mark, &written)))
         } else {
             want["tokens"].clone()
         };
-        let at = format!("{}/{}: {text}", want["release"], want["name"]);
-        assert_eq!(json!(prompt.tokens), tokens, "{at}");
-        assert!(!prompt.ends.is_empty());
+        goldens.check(t, &want, &tokens, |encode| {
+            let prompt = pieces.encode(encode);
+            assert!(!prompt.ends.is_empty());
+            prompt.tokens
+        });
     }
+    goldens.finish();
 }
 
 /// Walks `tokens` under `grammar` as a driver does, through `stand_ins`:
@@ -217,7 +207,7 @@ fn a_forced_call_is_allowed_in_the_releases_tokens() {
             continue;
         };
         let at = release["name"].as_str().unwrap();
-        let t = Arc::new(tokenizer_of(&release));
+        let t = Arc::new(golden::tokenizer_of(&release));
         let id = |literal: &str| t.token_to_id(literal).unwrap();
         let stand_ins = stand_ins(&t, &Variant::stood_in().map(id));
         let ends: Vec<u32> = variant.stops().iter().map(|stop| id(stop)).collect();
