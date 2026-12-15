@@ -20,6 +20,7 @@ use inferlet::grammar::Grammar;
 use inferlet::guide::Guide;
 use inferlet::holdback::HoldBack;
 use inferlet::step;
+use inferlet::tokenizer::token_id;
 use inferlet::trigger::{self, Trigger};
 use inferlet_wire::{
     ApiError, ChatProtocol, ChatRequest, ChatStream, Envelope, Finish, Finished, Frame, Host,
@@ -236,6 +237,28 @@ impl Output {
         }
     }
 
+    /// The turn's `nth` token, sampled here or continued from where it ran:
+    /// whether it ended the turn.
+    fn token(
+        &mut self,
+        id: u32,
+        nth: usize,
+        req: &ChatRequest,
+        stops: &[u32],
+        demux: &mut Demux,
+        sink: &mut Sink,
+    ) -> bool {
+        let Some((finish, stop_token)) = req.read_token(stops, id, nth, || {
+            let events = demux.feed(id);
+            self.deliver(events, sink)
+        }) else {
+            return false;
+        };
+        self.finish = Some(finish);
+        self.stop_token = stop_token;
+        true
+    }
+
     /// `events` out, content through the stop filter: a break once a stop
     /// sequence ended the content.
     fn deliver(&mut self, events: Vec<Event>, sink: &mut Sink) -> bool {
@@ -310,6 +333,18 @@ async fn generate(
         && let Some((_, close)) = t.think
     {
         matcher = matcher.map(|guide| guide.past(close));
+        // R1 writes two newlines after the block. Kept from them, it opens
+        // its answer with them where the grammar can and runs a bare number
+        // on where it cannot (tests/drivers/README.md). The demux drops
+        // them; a raw prompt's text is kept whole, so it has none.
+        let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
+        if !raw && !req.forces_tool_call() {
+            let lines = [("\n", 1), ("\n\n", 2)]
+                .into_iter()
+                .filter_map(|(text, n)| Some((token_id(text)?, n)))
+                .collect();
+            matcher = matcher.map(|guide| guide.after_lines(lines, 2));
+        }
     }
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {
@@ -322,7 +357,7 @@ async fn generate(
     }
     // A turn continued here goes on after what the client was sent.
     prompt.tokens.extend_from_slice(continued);
-    let mut generated = continued.len();
+    let mut generated = 0;
     let callable = !req.callable_tools().is_empty();
     let mut demux = Demux::new(
         Text::model,
@@ -355,6 +390,7 @@ async fn generate(
     // What the client was sent passes through the decoders, the stop filter
     // and the stream again, whose frames the client has (the relay drops
     // them), so they all stand where they stood.
+    let mut ended = false;
     for &token in continued {
         if ids {
             token_ids.push(token);
@@ -362,16 +398,30 @@ async fn generate(
                 sse_tokens(s, &[token]);
             }
         }
-        let events = demux.feed(token);
-        out.deliver(events, &mut sink);
+        generated += 1;
+        ended = out.token(token, generated, &req, &stops, &mut demux, &mut sink);
+        if ended {
+            break;
+        }
     }
+    ended |= matcher.as_ref().is_some_and(Guide::is_terminated);
 
     let mut prompt_logprobs = Vec::new();
     let mut logprobs: Vec<(Token, Logprob)> = Vec::new();
     let budget = req.max_tokens.saturating_sub(continued.len());
     let mut sampled = 0usize;
     let ran: Result<(), String> = async {
-        if budget == 0 || matcher.as_ref().is_some_and(Guide::is_terminated) {
+        // Nothing is left of it: it ends as it would have where it ran.
+        if ended || budget == 0 {
+            // The client has its prompt's scores, whose frame is one of those
+            // the relay drops.
+            if !continued.is_empty()
+                && req.sampling.prompt_logprobs.is_some()
+                && let Some(s) = sink.stream.as_mut()
+            {
+                let frames = sse_prompt_logprobs(s, &[]);
+                sink.send(frames);
+            }
             return Ok(());
         }
         let s = sampling(&req);
@@ -480,29 +530,7 @@ async fn generate(
                     logprobs.push(step);
                 }
                 generated += 1;
-                let ended = 'token: {
-                    if stops.contains(&id) {
-                        if req.ignore_eos || generated <= req.min_tokens {
-                            break 'token false;
-                        }
-                        out.finish = Some(Finish::Stop);
-                        break 'token true;
-                    }
-                    let stop_token = req.stop_token_ids.contains(&id) && generated > req.min_tokens;
-                    if stop_token && !req.include_stop_str_in_output {
-                        out.finish = Some(Finish::StopSequence);
-                        out.stop_token = Some(id);
-                        break 'token true;
-                    }
-                    let events = demux.feed(id);
-                    let hit = out.deliver(events, &mut sink);
-                    if stop_token && !hit {
-                        out.finish = Some(Finish::StopSequence);
-                        out.stop_token = Some(id);
-                        break 'token true;
-                    }
-                    hit
-                };
+                let ended = out.token(id, generated, &req, &stops, &mut demux, &mut sink);
                 // A drafted generation keeps its own count of the budget.
                 let spent = matches!(generation, Generation::Drafted { .. }) && sampled == budget;
                 if ended || spent || matcher.as_ref().is_some_and(Guide::is_terminated) {

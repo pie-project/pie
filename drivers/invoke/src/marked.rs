@@ -113,6 +113,8 @@ data ::= ([^\]] | "]" [^\]] | "]" "]"+ [^>\]])*"#
 
 #[cfg(test)]
 mod tests {
+    use inferlet::guide::{Guide, Hold, check_cuts};
+
     use super::*;
 
     const T: Tags = Tags {
@@ -143,6 +145,44 @@ mod tests {
                 assert_eq!(m.need(), Need::Text { what, until });
             }
             m.take(9).unwrap();
+        }
+    }
+
+    /// The calls' frame by itself, what it needs its mask.
+    struct Frame(Marked, bool);
+
+    impl Hold for Frame {
+        fn mask(&self) -> Vec<u32> {
+            match self.0.need() {
+                Need::Tokens(allowed) => allowed,
+                Need::Text { what, until } => [&[100 + what as u32], &until[..]].concat(),
+            }
+        }
+
+        fn accept(&mut self, token: u32) -> Result<(), String> {
+            if matches!(self.0.need(), Need::Text { until, .. } if !until.contains(&token)) {
+                return Ok(());
+            }
+            self.1 = token == 9;
+            self.0.take(token)
+        }
+
+        fn ended(&self) -> bool {
+            self.1
+        }
+    }
+
+    #[test]
+    fn a_turn_cut_at_a_tag_or_between_two_goes_on_where_it_stood() {
+        const CLOSE: u32 = 5;
+        // A name, two arguments, and the call's end.
+        let call = [1, 20, 3, 21, 22, 4, 3, 23, 4, 2];
+        for (one, turn) in [
+            (true, [&[20, 1, CLOSE][..], &call, &[9]].concat()),
+            (false, [&[CLOSE][..], &call, &[24], &call, &[9]].concat()),
+        ] {
+            let frame = || Frame(Marked::new(T, vec![9], one), false);
+            check_cuts(|| Guide::by(frame()).past(CLOSE), &turn);
         }
     }
 }
