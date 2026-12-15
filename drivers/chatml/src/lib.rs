@@ -64,9 +64,10 @@ async fn main(input: String) -> Result<String, String> {
     };
     let relay = RefCell::new(Relay::new(continuable, continues.as_ref(), short_id));
     // The deployment's variant of the template: its config, never the model.
-    let template = Variant::of_args(&envelope.driver_args)
+    let mut template = Variant::of_args(&envelope.driver_args)
         .and_then(|variant| Template::new(inferlet::model::encode, Specials::of_model()?, variant))
         .map_err(|e| emit_error(ApiError::openai_server(e)))?;
+    template.bos = inferlet::model::role("bos");
     let continued = continues.map(|c| c.tokens).unwrap_or_default();
 
     let outcomes = join_all((0..n).map(|index| {
@@ -286,12 +287,13 @@ async fn generate(
     continued: &[u32],
 ) -> Result<Finished, String> {
     let streaming = protocol.streams(&req);
-    // Ahead of the stream's first frame: a grammar that cannot be built is
-    // the request's mistake, a 400 in its protocol's shape.
+    // Ahead of the stream's first frame: a grammar that cannot be built and
+    // a conversation the template refuses are the request's mistakes, a
+    // 400 in its protocol's shape.
+    let invalid = |e: String| emit_error(protocol.invalid(e));
     let stops = t.specials.stops();
-    let mut matcher = guide(&req, stops, t.variant.tools.xml_calls())
-        .map_err(|e| emit_error(protocol.invalid(e)))?;
-    let mut prompt = prompt::build(&req, t)?;
+    let mut matcher = guide(&req, stops, t.variant.tools.xml_calls()).map_err(invalid)?;
+    let mut prompt = prompt::build(&req, t).map_err(invalid)?;
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {
         stream: streaming.then(|| ChatStream::new(protocol, &req, host)),
