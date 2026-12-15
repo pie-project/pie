@@ -21,7 +21,8 @@ pub fn params_of(deployment: &str) -> Vec<(String, Vec<u64>, poem::Dtype)> {
         act: None,
     });
     let trace = d
-        .package
+        .package()
+        .unwrap()
         .trace(&d.model.id, &dense, &d.name, poem::Platform::Cuda)
         .unwrap_or_else(|e| panic!("`{deployment}` does not trace: {e:#}"));
     trace
