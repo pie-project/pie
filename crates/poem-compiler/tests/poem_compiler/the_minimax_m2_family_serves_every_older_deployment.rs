@@ -41,7 +41,7 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut targeted) = (0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
-        .filter(|d| d.package.name() == "minimax_m2")
+        .filter(|d| d.package().is_some_and(|p| p.name() == "minimax_m2"))
     {
         let id = d.model.id.as_str();
         let entry = moved

@@ -70,8 +70,8 @@ fn each_size_states_its_release_s_tokenizer() {
             };
             // DeepSeek's file splits in several steps, so its own are taken.
             assert_eq!(
-                split.as_deref(),
-                release["split"].as_str(),
+                split.as_ref().map(tokenizer::Split::steps),
+                release["split"].as_str().map(|one| vec![one]),
                 "{entry}: the split"
             );
             assert_eq!(Some(*nfc), release["nfc"].as_bool(), "{entry}: NFC");
