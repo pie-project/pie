@@ -66,6 +66,9 @@ pub(crate) struct ModelGen<V> {
     pub(crate) driver: V,
     /// The knobs the driver reads (`{"xml_tools": True}`), or `None`.
     pub(crate) driver_args: V,
+    /// The latent space the model denoises in (`latent_space(...)`), or
+    /// `None` for a model that denoises nothing.
+    pub(crate) latent: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModelGen<V> {
@@ -89,6 +92,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             acts: self.acts.freeze(freezer)?,
             driver: self.driver.freeze(freezer)?,
             driver_args: self.driver_args.freeze(freezer)?,
+            latent: self.latent.freeze(freezer)?,
         })
     }
 }
@@ -113,6 +117,7 @@ where
             "acts" => Some(self.acts.to_value()),
             "driver" => Some(self.driver.to_value()),
             "driver_args" => Some(self.driver_args.to_value()),
+            "latent" => Some(self.latent.to_value()),
             _ => None,
         }
     }
@@ -126,6 +131,7 @@ where
             "exclusive".into(),
             "forward".into(),
             "kv".into(),
+            "latent".into(),
             "media".into(),
             "parts".into(),
             "precisions".into(),
@@ -149,8 +155,9 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// a product over block-FP8 codes reads e4m3 activations in 1x128
     /// blocks), which a checkpoint served as stored takes; `driver`, the
     /// driver a host runs its turns by (`"chatml"`), and `driver_args`, the
-    /// knobs it reads, each a bool, an int or a string. A program's entry
-    /// binds one as `MODEL`.
+    /// knobs it reads, each a bool, an int or a string; `latent`, the latent
+    /// space it denoises in (`latent_space(...)`), for a diffusion model. A
+    /// program's entry binds one as `MODEL`.
     fn model<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
@@ -163,6 +170,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] acts: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] driver: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] driver_args: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] latent: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         let parts = parts
@@ -252,6 +260,15 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             }
             args_of(driver_args)?;
         }
+        let latent = latent.into_option().unwrap_or_else(Value::new_none);
+        if !latent.is_none() {
+            crate::star::generative::latent_of(latent).map_err(|_| {
+                anyhow::anyhow!(
+                    "`model(..., latent = ...)`: `latent` is a `latent_space(...)`, not {}",
+                    latent.get_type()
+                )
+            })?;
+        }
         Ok(heap.alloc(Model {
             state,
             forward,
@@ -264,6 +281,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             acts,
             driver,
             driver_args,
+            latent,
         }))
     }
 
@@ -1174,6 +1192,17 @@ impl Program {
         Some((driver, serde_json::Value::Object(args)))
     }
 
+    /// The latent space the model denoises in (`model(..., latent = ...)`),
+    /// if it states one: what a driver sizes its latents by.
+    #[must_use]
+    pub fn latent(&self) -> Option<crate::generative::LatentSpace> {
+        let latent = self.frozen_model().latent.to_value();
+        if latent.is_none() {
+            return None;
+        }
+        crate::star::generative::latent_of(latent).ok()
+    }
+
     /// The kv dtype the model prefers (`model(..., kv = ...)`), if it states one.
     #[must_use]
     pub fn kv(&self) -> Option<Dtype> {
@@ -1551,8 +1580,12 @@ impl Program {
     /// reading `src` reads it. A weight reading
     /// none of the tensors `src` holds is left out; one whose legs are
     /// stored at two dtypes is refused, and one stating its own dtype, which
-    /// it holds whatever is stored, is left out. What [`Knobs::precisions`] states
-    /// for a deployment serving the checkpoint as it is stored.
+    /// it holds whatever is stored, is left out. A weight stored f32 or f16
+    /// is left out too: the kernels compute at one float dtype, so a
+    /// release's wide tensors are read over to it at load, as a stated
+    /// weight's are, rather than served at their own width beside it. What
+    /// [`Knobs::precisions`] states for a deployment serving the checkpoint
+    /// as it is stored.
     pub fn stored_precisions(
         &self,
         src: &ztensor::Source,
@@ -1580,6 +1613,11 @@ impl Program {
                 }
                 continue;
             }
+            // A weight stored at a plain float wider than the compute dtype
+            // (a release's f32 or f16 tensors) is left out, and so held at
+            // the compute dtype, read over at load as a stated weight's is:
+            // the kernels compute at one float dtype, and a plan mixing a
+            // wide plane into them reads its bytes at theirs.
             let mut first: Option<(String, Dtype)> = None;
             for leg in names.iter().filter(|n| src.get(n).is_some()) {
                 let dtype = crate::import::stored_dtype(src, &w, leg)
@@ -1594,7 +1632,9 @@ impl Program {
                     Some(_) => {}
                 }
             }
-            if let Some((_, dtype)) = first {
+            if let Some((_, dtype)) = first
+                && !matches!(dtype, Dtype::F32 | Dtype::F16)
+            {
                 held.insert(name, crate::Precision::of(dtype));
             }
         }

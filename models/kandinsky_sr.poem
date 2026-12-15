@@ -4,6 +4,7 @@
 load("//lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add")
 load("//lib/nn.poem", "conv3d", "rmsnorm_head")
 load("//lib/norm.poem", "layernorm_no_scale")
+load("//lib/schedules.poem", "shifted_flow_sigmas")
 
 TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
@@ -274,8 +275,10 @@ def model(c, deploy):
     )
 
     def forward(s, inputs):
-        switch("reading", ["denoise", "vae.decode", "vae.encode"])
+        switch("reading", ["denoise", "vae.decode", "vae.encode", "schedule"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # Ahead of the towers, as FLUX.2's: the flow schedule at no shift.
+        shifted_flow_sigmas(reading("schedule"), 64, 1.0, 1000)
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 

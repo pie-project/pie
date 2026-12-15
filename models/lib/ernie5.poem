@@ -552,4 +552,12 @@ def ernie5(c):
             return {"dense": held, "experts": dtype.mxfp4}
         return {"dense": held}
 
-    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
+    chats = s.tokenizer != None
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        precisions = precisions,
+        driver = "invoke" if chats else None,
+        driver_args = {"format": "ernie"} if chats else None,
+    )

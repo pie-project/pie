@@ -91,7 +91,11 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
                 .all(|w| w.dtype == poem::Dtype::Bf16)
             {
                 gate_as_stored(&d.name, entry, &bf16, None).unwrap_or_else(|e| panic!("{e}"));
-                gate_as_stored(&d.name, entry, &src, None).unwrap_err();
+                // The release's own f32, served as stored, is this bf16
+                // deployment too: a weight stored wider than the deployment
+                // computes is read over to it at load, as a weight stating
+                // its own dtype is.
+                gate_as_stored(&d.name, entry, &src, None).unwrap_or_else(|e| panic!("{e}"));
                 stored += 1;
             }
             served += 1;

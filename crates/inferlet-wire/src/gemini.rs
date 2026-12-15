@@ -39,11 +39,11 @@ fn field<'a>(object: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
     object.get(camel).or_else(|| object.get(snake))
 }
 
-fn parts_text(content: &Value, what: &str) -> Result<String, ApiError> {
+/// Appends the text parts of `content` (or a bare string) to `message`.
+fn push_texts(message: &mut Message, content: &Value, what: &str) -> Result<(), ApiError> {
     match content {
-        Value::String(s) => Ok(s.clone()),
+        Value::String(s) => message.push_text(s.as_str()),
         Value::Object(_) => {
-            let mut text = String::new();
             for part in content
                 .get("parts")
                 .and_then(Value::as_array)
@@ -51,17 +51,17 @@ fn parts_text(content: &Value, what: &str) -> Result<String, ApiError> {
                 .flatten()
             {
                 if let Some(t) = part.get("text").and_then(Value::as_str) {
-                    text.push_str(t);
+                    message.push_text(t);
                 } else {
                     return Err(invalid(format!(
                         "{what}: only text parts are supported here"
                     )));
                 }
             }
-            Ok(text)
         }
-        _ => Err(invalid(format!("{what}: expected content with parts"))),
+        _ => return Err(invalid(format!("{what}: expected content with parts"))),
     }
+    Ok(())
 }
 
 /// Gemini's `responseSchema` spells types in upper case (`OBJECT`); JSON
@@ -89,9 +89,10 @@ pub(crate) fn parse(body: &Value) -> Result<ChatRequest, ApiError> {
     };
     let mut messages = Vec::new();
     if let Some(system) = field(body, "systemInstruction", "system_instruction") {
-        let text = parts_text(system, "systemInstruction")?;
-        if !text.is_empty() {
-            messages.push(Message::text(Role::System, text));
+        let mut message = Message::new(Role::System);
+        push_texts(&mut message, system, "systemInstruction")?;
+        if !message.content.is_empty() {
+            messages.push(message);
         }
     }
     let contents = object
@@ -105,8 +106,7 @@ pub(crate) fn parse(body: &Value) -> Result<ChatRequest, ApiError> {
             Some("model") => Role::Assistant,
             Some(other) => return Err(invalid(format!("{what}: unknown role `{other}`"))),
         };
-        let mut text = String::new();
-        let mut calls = Vec::new();
+        let mut message = Message::new(role);
         for part in content
             .get("parts")
             .and_then(Value::as_array)
@@ -117,9 +117,9 @@ pub(crate) fn parse(body: &Value) -> Result<ChatRequest, ApiError> {
                 continue;
             }
             if let Some(t) = part.get("text").and_then(Value::as_str) {
-                text.push_str(t);
+                message.push_text(t);
             } else if let Some(call) = field(part, "functionCall", "function_call") {
-                calls.push(ToolCall {
+                message.tool_calls.push(ToolCall {
                     id: String::new(),
                     name: call
                         .get("name")
@@ -148,10 +148,8 @@ pub(crate) fn parse(body: &Value) -> Result<ChatRequest, ApiError> {
                 )));
             }
         }
-        if !text.is_empty() || !calls.is_empty() {
-            let mut m = Message::text(role, text);
-            m.tool_calls = calls;
-            messages.push(m);
+        if !message.content.is_empty() || !message.tool_calls.is_empty() {
+            messages.push(message);
         }
     }
     if messages.is_empty() {

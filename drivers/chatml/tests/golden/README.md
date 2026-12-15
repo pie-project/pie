@@ -70,3 +70,14 @@ longer integer becomes a float (Python keeps its digits), and a float written
 with an exponent is spelled otherwise (`1e-7` for `1e-07`, `1e16` for
 `1e+16`). serde_json's `arbitrary_precision` keeps the first but also leaves
 `1.50` and `1E5` as they came, which `tojson` writes `1.5` and `100000.0`.
+
+`nanbeige/` is the same for Nanbeige 4.3, at a pinned commit and over its own
+tokenizer, with rows of its own past the 28: a later system message (its
+template refuses one, and so does the driver), the trimming it does of an
+assistant's turn alone, results out of order, reasoning inside the text. Its
+template prints a call turn's null text as the word `None`; the driver writes
+none, the one row where the two differ. The
+shared tool records it, from the repo's root:
+
+    RELEASE_DIR=DIR uv run --with jinja2 --with tokenizers tests/drivers/release_goldens.py drivers/chatml/tests/golden/nanbeige
+    RELEASE_DIR=DIR cargo test -p chatml --target x86_64-unknown-linux-gnu -- --include-ignored nanbeige

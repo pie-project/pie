@@ -25,13 +25,14 @@ use super::HandleError;
 use super::held::{Held, Parts};
 use crate::inferlet::ProcessId;
 use crate::inferlet::host::working_set::Cursor;
+use crate::planner::{self, Demand};
 use crate::scheduler::{self, TierKind, TierMove};
 use crate::store::kv::hash::Hash256;
 use crate::store::kv::page_table::{ExportedPage, ExportedSet, HostKvSlotId, KvPageBacking};
 use crate::store::kv::working_set::KvWorkingSet;
 use crate::store::registry as store_registry;
 use crate::store::rs::working_set::RsWorkingSet;
-use crate::store::rs::{RsExport, RsGeometry, RsSlotId};
+use crate::store::rs::{RsExport, RsGeometry, RsSlotId, RsUnits};
 
 pub(crate) mod maintenance;
 
@@ -1364,19 +1365,35 @@ async fn load_on_shards(
         .ok_or_else(|| HandleError::invalid("its shards' digests are not digests"))?;
     let count = manifest.pages.len();
     let geom = manifest.state.as_ref().map(state_geometry).transpose()?;
-    let pages = store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
-        kv.reserve_device_pages(count)
-    })
-    .ok_or_else(|| HandleError::quota(format!("the device has no room for {count} kv pages")))?;
-    let give_pages = |pages: Vec<_>| {
-        store_registry::with_kv_lock(&stores.kv, "snapshot-load", |kv| {
-            kv.release_device_reservation(pages)
+    let rs = manifest
+        .state
+        .as_ref()
+        .map_or(RsUnits::default(), |saved| RsUnits {
+            slots: u32::from(saved.folded),
+            pages: saved
+                .buffer
+                .iter()
+                .chain(&saved.window_buffer)
+                .filter(|&&page| page)
+                .count() as u32,
+            wbuf: saved.window_buffer.iter().filter(|&&page| page).count() as u32,
         });
-    };
+    let kv_pages =
+        u32::try_from(count).map_err(|_| HandleError::invalid("too many snapshot pages"))?;
+    let planner = planner::planner_for(0, engine)
+        .ok_or_else(|| HandleError::invalid("no device planner for the snapshot"))?;
+    let mut load = planner
+        .acquire_snapshot(ProcessId::new_v4(), Demand { kv_pages, rs })
+        .await
+        .ok_or_else(|| {
+            HandleError::quota(format!(
+                "the device has no room for {count} kv pages and recurrent state ({rs})"
+            ))
+        })?;
+    let grant = &mut load.0;
     let Some(lids) =
-        store_registry::with_kv_lock(&stores.kv, "snapshot-vm", |kv| kv.vm_lids(&pages))
+        store_registry::with_kv_lock(&stores.kv, "snapshot-vm", |kv| kv.vm_lids(grant.lend_kv()))
     else {
-        give_pages(pages);
         return Err(HandleError::invalid(
             "a snapshot its shards keep, loaded where the shards do not keep memory",
         ));
@@ -1384,34 +1401,17 @@ async fn load_on_shards(
     let mut units = vec![(::engine::wire::PageKind::Kv, lids)];
     let state = match &manifest.state {
         Some(saved) => {
-            let need = crate::store::rs::RsUnits {
-                slots: u32::from(saved.folded),
-                pages: (saved.buffer.iter().chain(&saved.window_buffer))
-                    .filter(|&&page| page)
-                    .count() as u32,
-                wbuf: saved.window_buffer.iter().filter(|&&page| page).count() as u32,
-            };
-            let mut store = stores.rs.lock().unwrap();
-            let Some(grant) = store.reserve(need) else {
-                drop(store);
-                give_pages(pages);
-                return Err(HandleError::quota(format!(
-                    "the device has no room for this recurrent state ({need})"
-                )));
-            };
-            let set = state_set(saved, &grant);
+            let store = stores.rs.lock().unwrap();
+            let set = state_set(saved, grant.lend_rs());
             match store.vm_units(&set) {
                 Some(more) => units.extend(more),
                 None => {
-                    store.release_reservation(grant);
-                    drop(store);
-                    give_pages(pages);
                     return Err(HandleError::invalid(
                         "a recurrent state the shards do not name",
                     ));
                 }
             }
-            Some((grant, set))
+            Some(set)
         }
         None => None,
     };
@@ -1422,27 +1422,22 @@ async fn load_on_shards(
         token_hashes(&hashes, n)
             .ok_or_else(|| std::io::Error::other("its token hashes are cut short"))
     })
-    .await;
-    let written = match hashes {
-        Ok(hashes) => scheduler::load_slots(engine, shards, shares.id.clone(), units, digests)
+    .await?;
+    let snapshot = shares.id.clone();
+    // A queued shard write can outlive its caller.
+    let mut load = crate::rt::spawn(async move {
+        scheduler::load_slots(engine, shards, snapshot, units, digests)
             .await
-            .map(|()| hashes)
-            .map_err(|error| failed("writing the snapshot from its shards", error)),
-        Err(error) => Err(error),
-    };
-    let hashes = match written {
-        Ok(hashes) => hashes,
-        Err(error) => {
-            if let Some((grant, _)) = state {
-                stores.rs.lock().unwrap().release_reservation(grant);
-            }
-            give_pages(pages);
-            return Err(error);
-        }
-    };
-    let rs = state.map(|(_, set)| {
+            .map(|()| load)
+    })
+    .await
+    .map_err(|error| failed("waiting for the snapshot load", error))?
+    .map_err(|error| failed("writing the snapshot from its shards", error))?;
+    let pages = std::mem::take(load.0.lend_kv());
+    let rs = state.map(|set| {
         let geom = geom.expect("a state's geometry, checked above");
         let id = stores.rs.lock().unwrap().import(geom, set);
+        *load.0.lend_rs() = Default::default();
         RsWorkingSet::new(0, engine, id, geom)
     });
     let Manifest {

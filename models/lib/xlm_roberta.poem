@@ -213,4 +213,8 @@ def xlm_roberta(c, layers = None):
         checkpoints = lambda b, s: checkpoints(b, s, c),
         parts = {p: p for p in heads},
         precisions = precisions,
+        # An embedder pools each lane to one normalized vector, which is what
+        # `/v1/embeddings` asks; a classifier reads out a score instead, and
+        # no API route of this build serves it.
+        driver = None if labels != None else "embed",
     )

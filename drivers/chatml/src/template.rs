@@ -21,6 +21,8 @@ pub const TOOL_CALL_CLOSE: &str = "</tool_call>";
 /// Qwen3's (and Qwen3-Next's) Hermes tool description, word for word.
 const HERMES_TOOLS_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
 const HERMES_TOOLS_TAIL: &str = "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
+/// Nanbeige 4.3's, behind the Hermes head.
+const HERMES_XML_TOOLS_TAIL: &str = "\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>";
 /// Qwen3.8's `chat_template.jinja`, word for word; `medium` writes none.
 const EFFORT_XHIGH: &str = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
 const EFFORT_LOW: &str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
@@ -37,6 +39,12 @@ pub enum ToolSyntax {
     /// `"coder"`: Qwen3-Coder's own, each tool as nested XML behind the
     /// system message.
     Coder,
+    /// `"hermes_xml"`: each tool as JSON where Hermes puts them, its calls in
+    /// Qwen3-Coder's XML. The template that has it (Nanbeige 4.3's) also runs
+    /// its own system text into the tools with no line between, trims an
+    /// assistant's text and reasoning whatever it keeps of others, and
+    /// refuses a system message past the first.
+    HermesXml,
 }
 
 impl ToolSyntax {
@@ -45,8 +53,10 @@ impl ToolSyntax {
             Some("json") => Ok(Self::Json),
             Some("xml") => Ok(Self::Xml),
             Some("coder") => Ok(Self::Coder),
+            Some("hermes_xml") => Ok(Self::HermesXml),
             _ => Err(format!(
-                "`driver_args.tools` is \"json\", \"xml\" or \"coder\", not {value}"
+                "`driver_args.tools` is \"json\", \"xml\", \"coder\" or \"hermes_xml\", not \
+                 {value}"
             )),
         }
     }
@@ -219,6 +229,18 @@ impl Specials {
     }
 }
 
+/// `text` as the tokens it has behind a special token. A tokenizer that marks
+/// the first word of what it is handed (SentencePiece's space ahead of a
+/// text) marks none there; any other encodes it as it would alone.
+fn within(encode: fn(&str) -> Vec<u32>, im_start: u32, text: &str) -> Vec<u32> {
+    let mut tokens = encode(&format!("<|im_start|>{text}"));
+    if tokens.first() != Some(&im_start) {
+        return encode(text);
+    }
+    tokens.remove(0);
+    tokens
+}
+
 /// The template over a tokenizer's `encode`.
 pub struct Template {
     encode: fn(&str) -> Vec<u32>,
@@ -247,6 +269,8 @@ impl Template {
                  with; a model whose template knows no thinking states `thinks = False`"
             ));
         }
+        let encode_start = encode;
+        let encode = |text: &str| within(encode_start, specials.im_start, text);
         let newline = encode("\n");
         let header = |role: &str| -> Vec<u32> {
             let mut tokens = vec![specials.im_start];
@@ -271,7 +295,7 @@ impl Template {
             quiet_header.extend(&gap);
         }
         Ok(Self {
-            encode,
+            encode: encode_start,
             specials,
             variant,
             think,
@@ -281,7 +305,13 @@ impl Template {
         })
     }
 
+    /// Text of a turn, behind one of its marks.
     pub fn encode(&self, text: &str) -> Vec<u32> {
+        within(self.encode, self.specials.im_start, text)
+    }
+
+    /// A text of its own: a raw prompt.
+    pub fn raw(&self, text: &str) -> Vec<u32> {
         (self.encode)(text)
     }
 
@@ -372,6 +402,8 @@ impl Template {
         } else {
             &self.variant.default_tools_system
         };
+        // Where the text is the template's own, and no line parts it from the tools.
+        let joined = system.is_none() && self.variant.tools == ToolSyntax::HermesXml;
         let system = system.or(default.as_deref());
         if tools.is_empty() {
             return self.plain_system(system, effort);
@@ -391,6 +423,7 @@ impl Template {
             text
         } else {
             match system {
+                Some(content) if joined => format!("{content}{block}"),
                 Some(content) => format!("{content}\n\n{block}"),
                 None => block,
             }
@@ -436,8 +469,9 @@ impl Template {
         current: bool,
     ) -> Vec<u32> {
         let blocks = self.think.is_some();
+        let trims = self.variant.trims || self.variant.tools == ToolSyntax::HermesXml;
         let (reasoning, answer) = if blocks {
-            split_reasoning(msg, self.variant.trims)
+            split_reasoning(msg, trims)
         } else {
             ("", self.outer(msg))
         };
@@ -497,10 +531,10 @@ impl Template {
     /// writes it.
     fn tools_block(&self, tools: &[String]) -> String {
         let syntax = self.variant.tools;
-        let (head, tail) = if syntax.xml_calls() {
-            (XML_TOOLS_HEAD, XML_TOOLS_TAIL)
-        } else {
-            (HERMES_TOOLS_HEAD, HERMES_TOOLS_TAIL)
+        let (head, tail) = match syntax {
+            ToolSyntax::Xml | ToolSyntax::Coder => (XML_TOOLS_HEAD, XML_TOOLS_TAIL),
+            ToolSyntax::Json => (HERMES_TOOLS_HEAD, HERMES_TOOLS_TAIL),
+            ToolSyntax::HermesXml => (HERMES_TOOLS_HEAD, HERMES_XML_TOOLS_TAIL),
         };
         let mut block = String::from(head);
         for tool in tools {
@@ -522,7 +556,7 @@ impl Template {
                 "<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {}}}\n</tool_call>",
                 retojson(arguments)
             ),
-            ToolSyntax::Xml => xml_call_text(name, arguments, tojson),
+            ToolSyntax::Xml | ToolSyntax::HermesXml => xml_call_text(name, arguments, tojson),
             ToolSyntax::Coder => xml_call_text(name, arguments, coder_value),
         }
     }

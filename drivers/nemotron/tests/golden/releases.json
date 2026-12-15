@@ -1,0 +1,63 @@
+[
+ {
+  "name": "nemotron3_super",
+  "repo": "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16",
+  "revision": "2dc98e2afe4face0e4ce40972a915c45368bd34a",
+  "driver_args": {
+   "effort_switch": "low"
+  },
+  "efforts": {
+   "low": {
+    "low_effort": true
+   }
+  }
+ },
+ {
+  "name": "nemotron3_super_nvfp4",
+  "repo": "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4",
+  "revision": "ff433f5493e25d631c9f12b5d55c674229923d02",
+  "driver_args": {
+   "effort_switch": "low"
+  },
+  "efforts": {
+   "low": {
+    "low_effort": true
+   }
+  }
+ },
+ {
+  "name": "nemotron3_ultra",
+  "repo": "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16",
+  "revision": "77df655d5e9f8362164ed14dd8b48f8bce657498",
+  "driver_args": {
+   "tight_reasoning": true,
+   "effort_switch": "medium"
+  },
+  "efforts": {
+   "low": {
+    "medium_effort": true
+   },
+   "medium": {
+    "medium_effort": true
+   }
+  }
+ },
+ {
+  "name": "nemotron3_nano",
+  "repo": "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
+  "revision": "bf77c3174f68ad409e1c2aa60daeb46e32d1c606",
+  "driver_args": {}
+ },
+ {
+  "name": "nemotron3_nano_nvfp4",
+  "repo": "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-NVFP4",
+  "revision": "6efb4a2a1c1fa277ce7b3df7a1416255011b1c99",
+  "driver_args": {}
+ },
+ {
+  "name": "nemotron3_nano_4b",
+  "repo": "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
+  "revision": "dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f",
+  "driver_args": {}
+ }
+]

@@ -1,0 +1,30 @@
+# MiMo-V2.6 Flash's first six layers at full width, every expert kept.
+
+load("./lib/mimo2.poem", "mimo2")
+
+SIZE = struct(
+    layers = 6,
+    vocab = 152576,
+    hidden = 4096,
+    full = [0, 5],
+    dense = [0],
+    q_heads = 64,
+    full_kv_heads = 4,
+    window_kv_heads = 8,
+    qk_head_dim = 192,
+    v_head_dim = 128,
+    padded_head_dim = 256,
+    rotary_dim = 64,
+    full_theta = 10000000.0,
+    window_theta = 10000.0,
+    window = 128,
+    value_scale = 0.707,
+    experts = 256,
+    top_k = 8,
+    inter = 2048,
+    dense_inter = 16384,
+    norm_eps = 1e-6,
+    shards = 4,
+)
+
+MODEL = mimo2(SIZE)

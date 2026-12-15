@@ -2,7 +2,8 @@
 //! is served by the program of its size, gated weight by weight (`gate`) and
 //! imported to its one dtype (`gate_by_target`) over a fixture of its
 //! release (f32, as each ships), and served as stored (`gate_as_stored`, its
-//! bf16 deployments) over the release re-saved at bf16.
+//! bf16 deployments) over the release re-saved at bf16 and over the
+//! release's own f32, whose wide tensors a load reads over.
 
 use crate::equivalence::encoders::{Protein, esm_c_checkpoint, esm_c_checkpoint_with};
 use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target};
@@ -60,7 +61,11 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
                 .all(|w| w.dtype == poem::Dtype::Bf16)
             {
                 gate_as_stored(&d.name, entry, &bf16, None).unwrap_or_else(|e| panic!("{e}"));
-                gate_as_stored(&d.name, entry, &src, None).unwrap_err();
+                // The release's own f32, served as stored, is this bf16
+                // deployment too: a weight stored wider than the deployment
+                // computes is read over to it at load, as a weight stating
+                // its own dtype is.
+                gate_as_stored(&d.name, entry, &src, None).unwrap_or_else(|e| panic!("{e}"));
                 stored += 1;
             }
             served += 1;

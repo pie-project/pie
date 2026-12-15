@@ -1,0 +1,25 @@
+# Nemotron-3 Nano 4B as a miniature: six layers of its mixers, the attention
+# last (not the release's first six, whose sixth is an MLP).
+
+load("./lib/nemotron_h.poem", "nemotron_h")
+
+SIZE = struct(
+    layers = 6,
+    vocab = 131072,
+    pattern = "M-M-M*",
+    hidden = 3136,
+    heads = 40,
+    kv_heads = 8,
+    head_dim = 128,
+    mamba_heads = 96,
+    mamba_head_dim = 80,
+    groups = 8,
+    state_dim = 128,
+    conv_kernel = 4,
+    experts = 0,
+    top_k = 0,
+    inter = 12544,
+    eps = 1e-5,
+)
+
+MODEL = nemotron_h(SIZE)

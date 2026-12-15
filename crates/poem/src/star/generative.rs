@@ -50,7 +50,7 @@ macro_rules! fact_of {
     };
 }
 
-fact_of!(latent_of, Latent, LatentSpace, "a latent space");
+fact_of!(pub(crate) latent_of, Latent, LatentSpace, "a latent space");
 fact_of!(schedule_of, Schedule, ScheduleFact, "a schedule");
 fact_of!(pub(crate) generative_of, Generative, Generative, "a generative model's facts");
 

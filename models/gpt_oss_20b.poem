@@ -1,0 +1,40 @@
+# gpt-oss 20B (openai/gpt-oss-20b), and z-lab's DFlash block drafter for it
+# (z-lab/gpt-oss-20b-DFlash, merged in under `aux.`): the part `dflash`.
+
+load("./lib/gpt_oss.poem", "gpt_oss")
+
+SIZE = struct(
+    layers = 24,
+    experts = 32,
+    vocab = 201088,
+    hidden = 2880,
+    q_heads = 64,
+    kv_heads = 8,
+    head_dim = 64,
+    theta = 150000.0,
+    yarn_factor = 32.0,
+    yarn_beta_fast = 32.0,
+    yarn_beta_slow = 1.0,
+    yarn_attention_factor = 1.3465736,
+    yarn_original_max_position = 4096,
+    window = 128,
+    top_k = 4,
+    inter = 2880,
+    swiglu_limit = 7.0,
+    swiglu_alpha = 1.702,
+    norm_eps = 1e-5,
+    dflash = struct(
+        taps = [1, 6, 11, 16, 21],
+        blocks = 8,
+        q_heads = 64,
+        kv_heads = 8,
+        head_dim = 64,
+        inter = 7680,
+        theta = 150000.0,
+        block = 8,
+        mask_token = 200000,
+        proposals_from = 1,
+    ),
+)
+
+MODEL = gpt_oss(SIZE)

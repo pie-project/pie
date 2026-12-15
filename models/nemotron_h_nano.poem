@@ -1,0 +1,26 @@
+# Nemotron-3 Nano: the same mixers, its experts on the residual itself.
+
+load("./lib/nemotron_h.poem", "nemotron_h")
+
+SIZE = struct(
+    layers = 52,
+    vocab = 131072,
+    pattern = "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME",
+    hidden = 2688,
+    heads = 32,
+    kv_heads = 2,
+    head_dim = 128,
+    mamba_heads = 64,
+    mamba_head_dim = 64,
+    groups = 8,
+    state_dim = 128,
+    conv_kernel = 4,
+    experts = 128,
+    top_k = 6,
+    moe_inter = 1856,
+    shared_inter = 3712,
+    scaling = 2.5,
+    eps = 1e-5,
+)
+
+MODEL = nemotron_h(SIZE)

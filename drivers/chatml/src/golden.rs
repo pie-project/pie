@@ -250,3 +250,46 @@ fn a_high_effort_and_none_stated_read_as_xhigh() {
     assert_eq!(tokens(Value::Null), xhigh);
     assert_ne!(tokens(json!("low")), xhigh);
 }
+
+/// Nanbeige 4.3's template over the 28 and over rows of its own
+/// (`tests/golden/nanbeige`, recorded by `tests/drivers/release_goldens.py`
+/// at a pinned commit), token for token by its own tokenizer.
+#[test]
+#[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
+fn a_prompt_is_the_tokens_of_nanbeiges_template() {
+    static T: OnceLock<tokenizer::Tokenizer> = OnceLock::new();
+    let release = golden("nanbeige/releases.json").remove(0);
+    let dir = std::env::var("RELEASE_DIR").expect("RELEASE_DIR names the releases' directory");
+    let path = format!(
+        "{dir}/{}/{}/tokenizer.json",
+        release["repo"].as_str().unwrap().replace('/', "--"),
+        release["revision"].as_str().unwrap()
+    );
+    let t = T.get_or_init(|| {
+        tokenizer::Tokenizer::from_file(std::path::Path::new(&path)).expect("tokenizer")
+    });
+    let specials = Specials::find(|literal| t.token_to_id(literal)).unwrap();
+    let variant = Variant::of_args(&release["driver_args"]).unwrap();
+    let template = Template::new(|s| T.get().unwrap().encode(s), specials, variant).unwrap();
+    let scenarios = golden("nanbeige/render.scenario.json");
+    let (mut refused, mut differs) = (0, Vec::new());
+    for want in golden("nanbeige/render.expected.json") {
+        let name = &want["name"];
+        let scenario = scenarios.iter().find(|s| s["name"] == *name).unwrap();
+        let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+        let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap();
+        let prompt = prompt::build(&req, &template);
+        if want["refused"].is_string() {
+            assert!(prompt.is_err(), "{name}");
+            refused += 1;
+            continue;
+        }
+        if json!(prompt.unwrap().tokens) != want["tokens"] {
+            differs.push(name.as_str().unwrap().to_string());
+        }
+    }
+    assert!(refused > 0);
+    // The template prints a null text as the word `None`. The driver writes
+    // none: the request does not tell a null text from an empty one.
+    assert_eq!(differs, ["round_null_text"]);
+}

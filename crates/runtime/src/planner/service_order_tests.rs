@@ -38,6 +38,7 @@ fn park_allocation(inner: &mut Inner, pid: ProcessId, kv_pages: u32) -> EntryKey
             outcome: None,
             yielded: false,
             rise: false,
+            snapshot: false,
         },
     )
 }

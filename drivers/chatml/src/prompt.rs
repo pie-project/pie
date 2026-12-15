@@ -6,7 +6,7 @@
 use inferlet::media;
 use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
 
-use crate::template::{THINK_CLOSE, THINK_OPEN, Template};
+use crate::template::{THINK_CLOSE, THINK_OPEN, Template, ToolSyntax};
 
 pub struct Prompt {
     pub tokens: Vec<u32>,
@@ -40,10 +40,15 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
         ends.push(tokens.len() as u32);
     } else if let Some(raw) = &req.raw_prompt {
         // ChatML has no prefix ahead of a raw prompt.
-        tokens.extend(t.encode(raw));
+        tokens.extend(t.raw(raw));
         ends.push(tokens.len() as u32);
     } else {
         let messages = &req.messages;
+        if t.variant.tools == ToolSyntax::HermesXml
+            && messages.iter().skip(1).any(|m| m.role == Role::System)
+        {
+            return Err("this model takes a system message only as the first".into());
+        }
         // The template opens on one system turn: the first system message
         // and the tools (described even under `tool_choice: none`, because
         // the conversation may replay calls to them).

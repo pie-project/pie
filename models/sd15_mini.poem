@@ -1,0 +1,34 @@
+# Stable Diffusion 1.5's miniature: a narrow UNet, text encoder and VAE.
+
+load("./lib/sd15.poem", "sd15")
+
+SD15_MINI = struct(
+    layers = 2,
+    vocab = 0,
+    dim = 128,
+    latent_ch = 4,
+    channels = [64, 64, 128, 128],
+    layers_per_block = 1,
+    transformer_depths = [1, 1, 1, 0],
+    mid_transformer_depth = 1,
+    unet_heads = [1, 1, 2, 2],
+    context_dim = 64,
+    time_dim = 128,
+    unet_groups = 8,
+    unet_eps = 1e-5,
+    te_vocab = 1024,
+    te_hidden = 64,
+    te_heads = 1,
+    te_head_dim = 64,
+    te_inter = 128,
+    te_layers = 2,
+    te_max_pos = 77,
+    te_eps = 1e-5,
+    vae_blocks = [32, 32, 32, 32],
+    vae_layers_per_block = 1,
+    vae_groups = 8,
+    vae_eps = 1e-6,
+    vae_scale = 0.18215,
+)
+
+MODEL = sd15(SD15_MINI)
