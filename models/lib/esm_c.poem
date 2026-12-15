@@ -5,8 +5,9 @@
 # encoder: packed QKV under full-width bias-free Q/K LayerNorms, NeoX rotary
 # positions, attention unmasked over each lane's rows kept at the
 # deployment's kv dtype, a packed `[gate | up]` SwiGLU FFN and a bias-free
-# final LayerNorm, under its untied sequence head (`dense -> GELU ->
-# LayerNorm -> linear`). It emits the head's `"logits"` and the final hidden
+# final LayerNorm, each residual divided by the release's
+# `residue_scaling_factor` (`RESIDUE_DEPTH`), under its untied sequence head
+# (`dense -> GELU -> LayerNorm -> linear`). It emits the head's `"logits"` and the final hidden
 # `"embeddings"` at the rows read out.
 #
 # Its weights state no dtype: the deployment's precisions hold them. The group
@@ -64,15 +65,27 @@ def swiglu_packed(c):
 
     return module(s, forward)
 
+# The depth ESM-C's residual scaling is stated against
+# (`ESMplusplusConfig`'s `residue_scaling_factor = sqrt(n_layers / 36)`): a
+# 36-layer model scales by one, a shallower one by more.
+RESIDUE_DEPTH = 36
+
 def encoder_layer(c):
+    # Each residual divided by the release's `residue_scaling_factor`, of its
+    # own depth whatever depth a deployment runs.
+    scale = sqrt(float(RESIDUE_DEPTH) / float(c.layers))
     s = struct(
         attn = bidirectional_attention(c),
         ffn = swiglu_packed(c),
     )
 
+    def add(x, y):
+        """`y + x / residue_scaling_factor`, the release's residual sum."""
+        return residual_add((x.cast(dtype.f32) * scale).cast(x.dtype) if scale != 1.0 else x, y)
+
     def forward(s, y, inputs, positions):
-        y = residual_add(s.attn(y, inputs, positions), y)
-        return residual_add(s.ffn(y), y)
+        y = add(s.attn(y, inputs, positions), y)
+        return add(s.ffn(y), y)
 
     return module(s, forward)
 
