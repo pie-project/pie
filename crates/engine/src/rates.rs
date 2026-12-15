@@ -1419,11 +1419,35 @@ pub fn resolve_at_load(
     Ok(chip.with_tuned(tuned))
 }
 
+/// Each `[rates]` key of `wrote` that `read`, the file it was written to read
+/// back, holds fewer entries of: `(key, written, read)`. A user's file skips
+/// a list that does not read and reads the rest, so its parse alone says
+/// nothing of one.
+fn lost(
+    wrote: &profile::rates::Rates,
+    read: &profile::rates::Rates,
+) -> Vec<(&'static str, usize, usize)> {
+    let held = |rates: &profile::rates::Rates, key: &str| match key {
+        "product_ns" => rates.product_ns.as_ref().map_or(0, Vec::len),
+        profile::rates::KERNEL_CURVES => rates.kernel_curves.as_ref().map_or(0, Vec::len),
+        profile::rates::DENSE_SETTLED => rates.dense_settled.len(),
+        key => usize::from(rates.states(key)),
+    };
+    profile::rates::KEYED
+        .into_iter()
+        .chain([profile::rates::KERNEL_CURVES, profile::rates::DENSE_SETTLED])
+        .map(|key| (key, held(wrote, key), held(read, key)))
+        .filter(|(_, wrote, read)| read < wrote)
+        .collect()
+}
+
 /// `measured` written into the user's file `save` names, as a load saves
 /// what it measured: the file keeps every section and key this pie still
 /// reads (a person's own decisions), drops each it no longer reads (said, by
 /// name), gains `measured` (each key it states replacing the file's) and how
-/// it was measured. The file must read back; its path, said.
+/// it was measured. The file must read back; a key that comes back short is
+/// said (`lost`) and the file saved all the same, since a load measures what
+/// it lacks. Its path, said.
 pub fn save_rates(save: &SaveTo<'_>, measured: &profile::rates::Rates) -> Result<String, String> {
     let existing = std::fs::read_to_string(&save.path).ok().map(|text| {
         let (kept, dropped) = save.registry.prune(&text);
@@ -1440,12 +1464,20 @@ pub fn save_rates(save: &SaveTo<'_>, measured: &profile::rates::Rates) -> Result
     let check = save
         .registry
         .parse(&text, "the measured rates", profile::Strict::User);
-    check.map_err(|why| {
+    let read = check.map_err(|why| {
         format!(
             "{}: the measured rates would not read back: {why}",
             save.path.display()
         )
     })?;
+    for (key, wrote, back) in lost(measured, &read.tuned.rates) {
+        tracing::error!(
+            profile = %save.path.display(),
+            "`[rates] {key}`: {wrote} entries written, {back} read back: the next load measures \
+             it again ({})",
+            read.skipped_rates.join(", ")
+        );
+    }
     if let Some(dir) = save.path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -1571,6 +1603,34 @@ mod tests {
     /// 1024 x 1024 matmul over 384 fresh planes read about 5 or about 30
     /// TFLOP/s run to run, by whether its timed fires fell on planes read
     /// before.)
+    #[test]
+    fn a_list_that_does_not_read_back_is_named_with_its_counts() {
+        let time = |kernel| profile::rates::ProductTime {
+            kind: 0,
+            rows: 512,
+            k: 2560,
+            m: 32,
+            kernel,
+            ns: 1.0,
+            spread: 0.0,
+        };
+        let round = |kernels: &[u32]| {
+            let wrote = profile::rates::Rates {
+                launch_ns: Some(700),
+                product_ns: Some(kernels.iter().copied().map(time).collect()),
+                ..profile::rates::Rates::default()
+            };
+            let text = saved_text(None, &wrote, &("product_ns", "\"a test\"".into()));
+            let read = profile::Registry::new("rates", &[], &[])
+                .parse(&text, "the test's", profile::Strict::User)
+                .expect("a user's file reads past a list that does not");
+            lost(&wrote, &read.tuned.rates)
+        };
+        assert_eq!(round(&[1, 2]), []);
+        // One kernel of a shape stated twice: the list is skipped whole.
+        assert_eq!(round(&[1, 2, 2]), [("product_ns", 3, 0)]);
+    }
+
     #[test]
     fn a_set_is_touched_once_by_the_first_point_that_rotates_it() {
         const SETS: usize = 384;
