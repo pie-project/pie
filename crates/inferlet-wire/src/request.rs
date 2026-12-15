@@ -1,5 +1,7 @@
 //! The normalized chat request every protocol parses its wire format into.
 
+use crate::reply::Finish;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     System,
@@ -293,6 +295,28 @@ impl ChatRequest {
         }
     }
 
+    /// Whether the turn's `nth` token (from 1), `id`, ends it: how, and the
+    /// stop token the request asked for if that did. `stops` are the model's
+    /// own; `read` reads the token's text and answers whether a stop
+    /// sequence was in it. A turn continued from elsewhere passes its tokens
+    /// so far here as it did the first time: one of them may have ended it.
+    pub fn read_token(
+        &self,
+        stops: &[u32],
+        id: u32,
+        nth: usize,
+        read: impl FnOnce() -> bool,
+    ) -> Option<(Finish, Option<u32>)> {
+        if stops.contains(&id) {
+            return (!self.ignore_eos && nth > self.min_tokens).then_some((Finish::Stop, None));
+        }
+        let asked = self.stop_token_ids.contains(&id) && nth > self.min_tokens;
+        if (!asked || self.include_stop_str_in_output) && read() {
+            return Some((Finish::StopSequence, None));
+        }
+        asked.then_some((Finish::StopSequence, Some(id)))
+    }
+
     /// The request of the `index`-th choice: its own random stream. The
     /// prompt is the same for every choice, so unstreamed only the first
     /// scores it and the reply gives its scores to all. A request with no
@@ -513,6 +537,58 @@ mod tests {
             ..Sampling::default()
         };
         assert!(sampling.validate().is_err());
+    }
+
+    #[test]
+    fn a_turn_ends_at_the_models_stop_the_one_asked_for_or_a_stop_sequence() {
+        const STOP: u32 = 2;
+        const ASKED: u32 = 7;
+        let mut req = ChatRequest::new(vec![]);
+        req.stop_token_ids = vec![ASKED];
+        let unread = || panic!("no part of the content");
+        assert_eq!(
+            req.read_token(&[STOP], STOP, 1, unread),
+            Some((Finish::Stop, None))
+        );
+        assert_eq!(
+            req.read_token(&[STOP], ASKED, 1, unread),
+            Some((Finish::StopSequence, Some(ASKED)))
+        );
+        assert_eq!(req.read_token(&[STOP], 5, 1, || false), None);
+        assert_eq!(
+            req.read_token(&[STOP], 5, 1, || true),
+            Some((Finish::StopSequence, None))
+        );
+
+        // Asked to be in the output, it is read first.
+        req.include_stop_str_in_output = true;
+        let mut read = 0;
+        let ended = req.read_token(&[STOP], ASKED, 1, || {
+            read += 1;
+            false
+        });
+        assert_eq!(
+            (ended, read),
+            (Some((Finish::StopSequence, Some(ASKED))), 1)
+        );
+    }
+
+    #[test]
+    fn a_stop_token_ends_nothing_short_of_the_tokens_asked_for() {
+        let mut req = ChatRequest::new(vec![]);
+        req.stop_token_ids = vec![7];
+        req.min_tokens = 3;
+        for nth in 1..=3 {
+            assert_eq!(
+                req.read_token(&[2], 2, nth, || panic!("a stop's text")),
+                None
+            );
+            assert_eq!(req.read_token(&[2], 7, nth, || false), None);
+        }
+        assert!(req.read_token(&[2], 2, 4, || false).is_some());
+        assert!(req.read_token(&[2], 7, 4, || false).is_some());
+        req.ignore_eos = true;
+        assert_eq!(req.read_token(&[2], 2, 4, || false), None);
     }
 
     #[test]
