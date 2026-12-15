@@ -31,21 +31,25 @@ pub struct Demux {
 }
 
 impl Demux {
+    /// `think` is the block's opening and closing tokens, `None` where the
+    /// template knows none and every token is content or a call's;
     /// `inside` is whether the prompt's cue left a thinking block open;
     /// `tools` whether the request's tools can be called; `xml` whether
     /// calls are Qwen3-Coder's XML, not Hermes JSON.
     pub fn new(
         text: fn() -> Text,
-        think: (u32, u32),
+        think: Option<(u32, u32)>,
         inside: bool,
         short_id: String,
         choice: u32,
         tools: bool,
         xml: bool,
     ) -> Self {
+        // With no token to open a block, none is ever closed either.
+        let (think_open, think_close) = think.map_or((Vec::new(), 0), |(o, c)| (vec![o], c));
         let protocol = Protocol {
-            think_open: vec![think.0],
-            think_close: think.1,
+            think_open,
+            think_close,
             starts_inside: inside,
             call_open: TOOL_CALL_OPEN.into(),
             call_close: TOOL_CALL_CLOSE.into(),
@@ -129,7 +133,7 @@ mod tests {
     fn a_call_is_named_by_the_short_id() {
         let mut d = Demux::new(
             || Text::new(bytes),
-            (1, 2),
+            Some((1, 2)),
             true,
             "abc".into(),
             0,

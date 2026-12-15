@@ -51,7 +51,7 @@ fn template(variant: &str) -> Template {
         .map(|r| r["driver_args"].clone())
         .unwrap_or_else(|| panic!("no variant {variant}"));
     let specials = Specials::find(|literal| tokenizer().token_to_id(literal)).unwrap();
-    Template::new(encode, specials, Variant::of_args(&args).unwrap())
+    Template::new(encode, specials, Variant::of_args(&args).unwrap()).unwrap()
 }
 
 #[test]
@@ -111,7 +111,7 @@ fn an_output_reads_as_the_hosts_decoders_read_it_in_every_variant() {
         assert_eq!(t.cue_opens(true), inside, "{variant}/{name}");
         let mut demux = Demux::new(
             || Text::new(bytes),
-            (t.specials.think_open, t.specials.think_close),
+            t.think,
             inside,
             "SHORTID00000".into(),
             0,

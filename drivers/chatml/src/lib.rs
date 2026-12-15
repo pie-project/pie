@@ -63,9 +63,9 @@ async fn main(input: String) -> Result<String, String> {
     };
     let relay = RefCell::new(Relay::new(continuable, continues.as_ref(), short_id));
     // The deployment's variant of the template: its config, never the model.
-    let variant = Variant::of_args(&envelope.driver_args)
+    let template = Variant::of_args(&envelope.driver_args)
+        .and_then(|variant| Template::new(inferlet::model::encode, Specials::of_model()?, variant))
         .map_err(|e| emit_error(ApiError::openai_server(e)))?;
-    let template = Template::new(inferlet::model::encode, Specials::of_model()?, variant);
     let continued = continues.map(|c| c.tokens).unwrap_or_default();
 
     let outcomes = join_all((0..n).map(|index| {
@@ -391,16 +391,19 @@ async fn generate(
             req.response_format,
             ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
         );
-    if whole && t.cue_opens(thinking) {
+    if whole
+        && t.cue_opens(thinking)
+        && let Some((_, close)) = t.think
+    {
         matcher = matcher.map(|then| Guide::Held {
-            close: t.specials.think_close,
+            close,
             then: Box::new(then),
         });
     }
     let callable = !req.callable_tools().is_empty();
     let mut demux = Demux::new(
         Text::model,
-        (t.specials.think_open, t.specials.think_close),
+        t.think,
         t.cue_opens(thinking),
         host.short_id.clone(),
         req.choice,

@@ -26,7 +26,7 @@ const EFFORT_XHIGH: &str = "Reasoning effort is set to xhigh. Please think caref
 const EFFORT_LOW: &str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
 
 /// Where the ChatML releases differ, as a deployment's `driver_args` state
-/// it: `{ preserve_thinking, xml_tools, reasoning_effort, think_cue }`.
+/// it: `{ preserve_thinking, xml_tools, reasoning_effort, think_cue, thinks }`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// Every past assistant turn is replayed with its reasoning (Qwen 3.6's
@@ -42,6 +42,11 @@ pub struct Variant {
     /// A thinking request's cue ends inside an open `<think>\n`; without it
     /// (Qwen3-Next) the model opens its own block.
     pub think_cue: bool,
+    /// The template knows thinking blocks. Where it does not (Qwen 2.5, whose
+    /// tokenizer has no tokens for one; Qwen 3's 2507 Instructs and
+    /// Qwen3-Coder, whose templates never write them), none is cued, replayed
+    /// or read, and one spelled in a message is its text.
+    pub thinks: bool,
 }
 
 impl Default for Variant {
@@ -52,14 +57,22 @@ impl Default for Variant {
             xml_tools: true,
             reasoning_effort: false,
             think_cue: true,
+            thinks: true,
         }
     }
 }
 
+/// `driver_args.{key}`, a boolean.
+fn flag(key: &str, value: &Value) -> Result<bool, String> {
+    value
+        .as_bool()
+        .ok_or_else(|| format!("`driver_args.{key}` is a boolean, not {value}"))
+}
+
 impl Variant {
-    /// The variant `driver_args` states: `{}` is Qwen 3.5's; a key this
-    /// driver does not read, or a value that is not a boolean, is refused
-    /// by name.
+    /// The variant `driver_args` states: `{}` is Qwen 3.5's. Refused by name:
+    /// a key this driver does not read, a value of another type, and a block
+    /// cued or preserved by a template that knows none.
     pub fn of_args(args: &Value) -> Result<Self, String> {
         let mut variant = Self::default();
         let Some(args) = args.as_object() else {
@@ -72,21 +85,32 @@ impl Variant {
             };
         };
         for (key, value) in args {
-            let slot = match key.as_str() {
-                "preserve_thinking" => &mut variant.preserve_thinking,
-                "xml_tools" => &mut variant.xml_tools,
-                "reasoning_effort" => &mut variant.reasoning_effort,
-                "think_cue" => &mut variant.think_cue,
+            match key.as_str() {
+                "preserve_thinking" => variant.preserve_thinking = flag(key, value)?,
+                "xml_tools" => variant.xml_tools = flag(key, value)?,
+                "reasoning_effort" => variant.reasoning_effort = flag(key, value)?,
+                "think_cue" => variant.think_cue = flag(key, value)?,
+                "thinks" => variant.thinks = flag(key, value)?,
                 other => {
                     return Err(format!(
                         "the ChatML driver reads `preserve_thinking`, `xml_tools`, \
-                         `reasoning_effort` and `think_cue` from `driver_args`, not `{other}`"
+                         `reasoning_effort`, `think_cue` and `thinks` from `driver_args`, not \
+                         `{other}`"
                     ));
                 }
-            };
-            *slot = value
-                .as_bool()
-                .ok_or_else(|| format!("`driver_args.{key}` is a boolean, not {value}"))?;
+            }
+        }
+        if !variant.thinks {
+            for key in ["think_cue", "preserve_thinking"] {
+                if args.get(key) == Some(&Value::Bool(true)) {
+                    return Err(format!(
+                        "`driver_args.{key}` is of a thinking block, and `thinks` is false: the \
+                         template knows none"
+                    ));
+                }
+            }
+            // Unstated: no block to cue.
+            variant.think_cue = false;
         }
         Ok(variant)
     }
@@ -102,8 +126,9 @@ pub struct Specials {
     pub im_start: u32,
     pub im_end: u32,
     pub endoftext: u32,
-    pub think_open: u32,
-    pub think_close: u32,
+    /// `<think>` and `</think>`, `None` where the tokenizer has neither (Qwen
+    /// 2.5's).
+    pub think: Option<(u32, u32)>,
 }
 
 impl Specials {
@@ -114,6 +139,8 @@ impl Specials {
 
     /// Found by their literals through `id` (the model's: [`Specials::of_model`]).
     pub fn find(id: impl Fn(&str) -> Option<u32>) -> Result<Self, String> {
+        // One of the two alone marks no block: refused by the other's name.
+        let has_think = id(THINK_OPEN).is_some() || id(THINK_CLOSE).is_some();
         let id = |literal: &str| {
             id(literal).ok_or_else(|| {
                 format!(
@@ -126,8 +153,9 @@ impl Specials {
             im_start: id("<|im_start|>")?,
             im_end: id("<|im_end|>")?,
             endoftext: id("<|endoftext|>")?,
-            think_open: id(THINK_OPEN)?,
-            think_close: id(THINK_CLOSE)?,
+            think: has_think
+                .then(|| Ok::<_, String>((id(THINK_OPEN)?, id(THINK_CLOSE)?)))
+                .transpose()?,
         })
     }
 
@@ -142,6 +170,8 @@ pub struct Template {
     encode: fn(&str) -> Vec<u32>,
     pub specials: Specials,
     pub variant: Variant,
+    /// The tokens of the thinking block, `None` where the template knows none.
+    pub think: Option<(u32, u32)>,
     system_prefix: Vec<u32>,
     user_prefix: Vec<u32>,
     assistant_prefix: Vec<u32>,
@@ -153,7 +183,21 @@ pub struct Template {
 }
 
 impl Template {
-    pub fn new(encode: fn(&str) -> Vec<u32>, specials: Specials, variant: Variant) -> Self {
+    /// Refused where `variant` knows thinking blocks and the tokenizer has no
+    /// tokens for one.
+    pub fn new(
+        encode: fn(&str) -> Vec<u32>,
+        specials: Specials,
+        variant: Variant,
+    ) -> Result<Self, String> {
+        // The block's tokens, where the template writes and reads one.
+        let think = specials.think.filter(|_| variant.thinks);
+        if variant.thinks && think.is_none() {
+            return Err(format!(
+                "this tokenizer has no `{THINK_OPEN}`, which the ChatML driver marks reasoning \
+                 with; a model whose template knows no thinking states `thinks = False`"
+            ));
+        }
         let newline = encode("\n");
         let header = |role: &str| -> Vec<u32> {
             let mut tokens = vec![specials.im_start];
@@ -172,17 +216,20 @@ impl Template {
             generation_header.extend(encode("<think>\n"));
         }
         // An empty thinking block, as the reference template writes for
-        // `enable_thinking: false`.
-        let gap = encode("\n\n");
+        // `enable_thinking: false`; none where there is no block to write.
         let mut quiet_header = header("assistant");
-        quiet_header.push(specials.think_open);
-        quiet_header.extend(&gap);
-        quiet_header.push(specials.think_close);
-        quiet_header.extend(&gap);
-        Self {
+        if let Some((open, close)) = think {
+            let gap = encode("\n\n");
+            quiet_header.push(open);
+            quiet_header.extend(&gap);
+            quiet_header.push(close);
+            quiet_header.extend(&gap);
+        }
+        Ok(Self {
             encode,
             specials,
             variant,
+            think,
             system_prefix: header("system"),
             user_prefix: header("user"),
             assistant_prefix: header("assistant"),
@@ -191,7 +238,7 @@ impl Template {
             quiet_header,
             tool_response_prefix,
             tool_response_suffix,
-        }
+        })
     }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
@@ -320,16 +367,23 @@ impl Template {
     /// An assistant turn and its calls. Its reasoning is replayed where the
     /// variant preserves thinking, or for a turn after the last user query
     /// (`current`, the current tool loop): always there in the XML
-    /// templates, and in Hermes only when the turn has reasoning to replay.
+    /// templates, and in Hermes only when the turn has reasoning to replay. A
+    /// template that knows no thinking is replayed the text alone.
     pub fn assistant_calls(
         &self,
         msg: &str,
         calls: &[(String, String)],
         current: bool,
     ) -> Vec<u32> {
-        let (reasoning, answer) = split_reasoning(msg);
+        let blocks = self.think.is_some();
+        let (reasoning, answer) = if blocks {
+            split_reasoning(msg)
+        } else {
+            ("", msg.trim())
+        };
         let v = self.variant;
-        let keep = v.preserve_thinking || (current && (v.xml_tools || !reasoning.is_empty()));
+        let keep =
+            blocks && (v.preserve_thinking || (current && (v.xml_tools || !reasoning.is_empty())));
         let mut body = if keep {
             format!("{THINK_OPEN}\n{reasoning}\n{THINK_CLOSE}\n\n{answer}")
         } else {
@@ -623,5 +677,80 @@ mod tests {
             assert_eq!(root(false), r#"root ::= tool-call ("\n" tool-call)*"#);
             assert_eq!(root(true), "root ::= tool-call");
         }
+    }
+
+    /// The tokens of Qwen 2.5's tokenizer this driver asks for, which has no
+    /// think tokens.
+    const QWEN25: [&str; 3] = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"];
+
+    fn find(literals: &[&str]) -> Result<Specials, String> {
+        Specials::find(|l| {
+            literals
+                .iter()
+                .position(|x| *x == l)
+                .map(|i| 1000 + i as u32)
+        })
+    }
+
+    /// The template `args` state over `specials`, a text's tokens its bytes.
+    fn stated(specials: Specials, args: Value) -> Result<Template, String> {
+        Template::new(
+            |text| text.bytes().map(u32::from).collect(),
+            specials,
+            Variant::of_args(&args)?,
+        )
+    }
+
+    /// What `tokens` spell, over [`stated`]'s bytes.
+    fn spelled(tokens: &[u32]) -> String {
+        let all = [&QWEN25[..], &[THINK_OPEN, THINK_CLOSE]].concat();
+        let bytes = tokens.iter().flat_map(|&t| match t.checked_sub(1000) {
+            Some(at) => all[at as usize].as_bytes().to_vec(),
+            None => vec![t as u8],
+        });
+        String::from_utf8(bytes.collect()).unwrap()
+    }
+
+    #[test]
+    fn a_template_that_knows_no_thinking_writes_and_reads_none() {
+        let no = || serde_json::json!({"thinks": false});
+        let qwen25 = find(&QWEN25).unwrap();
+        // Qwen3-Coder's tokenizer has the tokens, its template no use of them.
+        let coder = find(&[&QWEN25[..], &[THINK_OPEN, THINK_CLOSE]].concat()).unwrap();
+        for specials in [qwen25, coder] {
+            let t = stated(specials, no()).unwrap();
+            assert_eq!(t.think, None);
+            assert!(!t.cue_opens(true));
+            for thinking in [true, false] {
+                assert_eq!(spelled(t.cue(thinking)), "<|im_start|>assistant\n");
+            }
+            let past = "<think>\none\n</think>\n\nthree";
+            assert_eq!(
+                spelled(&t.assistant_calls(past, &[], true)),
+                format!("<|im_start|>assistant\n{past}<|im_end|>\n")
+            );
+        }
+        let why = stated(qwen25, Value::Null).err().unwrap();
+        assert!(why.contains("`thinks = False`"), "{why}");
+        for key in ["think_cue", "preserve_thinking"] {
+            let mut args = no();
+            args[key] = true.into();
+            let why = stated(coder, args).err().unwrap();
+            assert!(why.contains(key), "{why}");
+        }
+    }
+
+    #[test]
+    fn one_think_token_without_the_other_is_refused_by_name() {
+        for (held, missing) in [(THINK_OPEN, THINK_CLOSE), (THINK_CLOSE, THINK_OPEN)] {
+            let why = find(&[&QWEN25[..], &[held]].concat()).unwrap_err();
+            assert!(why.contains(&format!("`{missing}`")), "{why}");
+        }
+        assert!(
+            find(&[&QWEN25[..], &[THINK_OPEN, THINK_CLOSE]].concat())
+                .unwrap()
+                .think
+                .is_some()
+        );
     }
 }
