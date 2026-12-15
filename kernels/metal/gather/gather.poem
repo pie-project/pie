@@ -732,3 +732,50 @@ kernel(
         variant(when = {"y.dtype": dtype.f32}, configure = _metal_group_rows),
     ],
 )
+
+# 15. gather.segment_pool
+def _metal_segment_pool(call, dev):
+    dt = call.dtype("x")
+    if dt == dtype.bf16:
+        entry = "segment_pool_bfloat16"
+    elif dt == dtype.f32:
+        entry = "segment_pool_float32"
+    else:
+        return None
+    if call.dtype("csr") != dtype.i32 or call.dtype("y") != dtype.f32:
+        return None
+    width = call.cols("x")
+    lanes = call.rows("y")
+    pooling = call.attr("pooling", 0)
+    if width <= 0 or call.cols("y") != width or lanes <= 0 or call.rows("csr") != lanes + 1:
+        return None
+    if pooling < 0 or pooling > 2:
+        return None
+    g, b = _cols_bounded(width, lanes)
+    return launch(
+        source = "fold.metal",
+        entry = entry,
+        grid = g,
+        block = b,
+        args = [
+            IN("x"),
+            IN("csr"),
+            OUT("y"),
+            i32_val(width),
+            i32_val(call.rows("x")),
+            i32_val(lanes),
+            i32_val(pooling),
+        ],
+    )
+
+kernel(
+    "gather.segment_pool",
+    target = "metal",
+    stage = "pre",
+    ins = ["x", "csr"],
+    outs = ["y"],
+    attrs = ["pooling"],
+    variants = [
+        variant(when = {"y.dtype": dtype.f32}, configure = _metal_segment_pool),
+    ],
+)

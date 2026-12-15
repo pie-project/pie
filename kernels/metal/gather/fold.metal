@@ -27,6 +27,49 @@ template <typename T>
 
 instantiate_pool_rows(bfloat16, bfloat)
 
+// One f32 row a lane of `x`'s rows, the segments `csr` bounds: the first
+// (pooling 0), the last (1) or the mean (2); zeros for a lane of none.
+template <typename T>
+[[kernel]] void segment_pool(
+    const device T* x           [[buffer(0)]],
+    const device int* csr       [[buffer(1)]],
+    device float* y             [[buffer(2)]],
+    const constant int& width   [[buffer(3)]],
+    const constant int& x_rows  [[buffer(4)]],
+    const constant int& lanes   [[buffer(5)]],
+    const constant int& pooling [[buffer(6)]],
+    uint2 tid [[thread_position_in_grid]]) {
+  const int c = int(tid.x);
+  const int lane = int(tid.y);
+  if (c >= width || lane >= lanes) return;
+  const int lo = min(max(csr[lane], 0), x_rows);
+  const int hi = min(max(csr[lane + 1], 0), x_rows);
+  float v = 0.0f;
+  if (hi > lo) {
+    if (pooling == 0) {
+      v = float(x[size_t(lo) * size_t(width) + size_t(c)]);
+    } else if (pooling == 1) {
+      v = float(x[size_t(hi - 1) * size_t(width) + size_t(c)]);
+    } else {
+      for (int r = lo; r < hi; ++r) {
+        v += float(x[size_t(r) * size_t(width) + size_t(c)]);
+      }
+      v /= float(hi - lo);
+    }
+  }
+  y[size_t(lane) * size_t(width) + size_t(c)] = v;
+}
+
+#define instantiate_segment_pool(name, itype)                         \
+  template [[host_name("segment_pool_" #name)]]                       \
+  [[kernel]] void segment_pool<itype>(                                \
+      const device itype*, const device int*, device float*,          \
+      const constant int&, const constant int&, const constant int&,  \
+      const constant int&, uint2);
+
+instantiate_segment_pool(bfloat16, bfloat)
+instantiate_segment_pool(float32, float)
+
 template <typename T>
 [[kernel]] void merge_rows(
     const device T* x          [[buffer(0)]],

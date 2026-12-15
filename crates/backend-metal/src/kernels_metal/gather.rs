@@ -710,6 +710,73 @@ pub fn unpack_rows(ctx: &Ctx<'_>, x: Tensor, perm: Tensor, o: Tensor) -> Result<
     permute_rows(ctx, OP, entry, x, perm, o, [x, o], x.rows)
 }
 
+/// One f32 row a lane of `x`'s rows, the segments `csr` bounds (a
+/// `[lanes + 1]` i32 indptr): its first row, its last, or the mean of them,
+/// and zeros for a lane of none.
+pub fn segment_pool(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    csr: Tensor,
+    pooling: poem_ir::Pooling,
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "gather.segment_pool";
+    let entry = dtype_dispatch!(OP, x.dtype, {
+        Bf16 => "segment_pool_bfloat16",
+        F32 => "segment_pool_float32",
+    });
+    if csr.dtype != Dtype::I32 || y.dtype != Dtype::F32 {
+        return Err(refuse(
+            OP,
+            format!(
+                "the segments are a {:?} indptr and the pooled rows {:?}; this pool walks an i32 \
+                 indptr and lands f32",
+                csr.dtype, y.dtype
+            ),
+        ));
+    }
+    if y.width != x.width {
+        return Err(refuse(
+            OP,
+            format!(
+                "the rows pooled are {} wide and the pooled row {}; a pool folds rows and never a \
+                 row",
+                x.width, y.width
+            ),
+        ));
+    }
+    if csr.rows * csr.width < y.rows + 1 {
+        return Err(refuse(
+            OP,
+            format!(
+                "{} pooled rows take a {}-entry indptr, and this one holds {}",
+                y.rows,
+                y.rows + 1,
+                csr.rows * csr.width
+            ),
+        ));
+    }
+    if y.rows == 0 {
+        return Ok(());
+    }
+    let width = nonzero(OP, "the width of a row this pool folds", x.width)?;
+    ctx.fire(
+        Fire::at("gather/fold.metal", entry).apply(Grid::of(
+            elementwise_rows(OP, width, y.rows)?,
+            [256.min(width), 1, 1],
+        )),
+        &[
+            x.arg(),
+            csr.arg(),
+            y.arg_mut(),
+            stated(OP, width)?.arg(),
+            stated(OP, x.rows)?.arg(),
+            stated(OP, y.rows)?.arg(),
+            stated(OP, pooling.code())?.arg(),
+        ],
+    )
+}
+
 fn fold_extent(op: &'static str, x: Tensor, side: u32) -> Result<(u32, u32), Error> {
     nonzero(op, "the folding square's side", side)?;
     nonzero(op, "the folded row's width", x.width)?;

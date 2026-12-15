@@ -46,6 +46,7 @@ mod a_q8_pool_takes_every_route_and_matches_fp64;
 mod a_recurrent_load_walks_on_the_segments_its_load_backs;
 mod a_refused_lane_is_refused_alone;
 mod a_scattered_pool_serves_the_same_logits;
+mod a_segment_pool_answers_the_reference;
 mod a_shifted_hc_pre_mix_serves_the_per_op_logits;
 mod a_sorted_routed_prompt_answers_its_decodes;
 mod a_tensor_parallel_rank_lands_its_share;

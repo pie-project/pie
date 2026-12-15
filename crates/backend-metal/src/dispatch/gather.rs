@@ -664,10 +664,22 @@ impl Run<'_> {
             }
             // The forms no builder makes.
             Gather::Embed { .. } => Err(crate::kernels_metal::Error::Unsupported { op: op.name() }),
-            // No Metal kernel pools a lane's rows yet: refused by name, not
-            // read as some other row.
-            Gather::SegmentPool { .. } => {
-                Err(crate::kernels_metal::Error::Unsupported { op: op.name() })
+            Gather::SegmentPool { x, csr, pooling, y } => {
+                if self.try_gather_primitive(
+                    "gather.segment_pool",
+                    vec![Some(*x), Some(*csr)],
+                    vec![Some(*y)],
+                    vec![poem_ir::BoundAttr::U32(pooling.code())],
+                )? {
+                    return Ok(());
+                }
+                gather::segment_pool(
+                    self.ctx(),
+                    self.tensor(*x)?,
+                    self.tensor(*csr)?,
+                    *pooling,
+                    self.tensor(*y)?,
+                )
             }
             Gather::PackRows { x, perm, y } => {
                 if self.try_gather_primitive(
