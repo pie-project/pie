@@ -52,9 +52,8 @@ async fn main(input: String) -> Result<String, String> {
     // The deployment's template: its config, never the model.
     let template = Template::of_args(&envelope.driver_args)
         .map_err(|e| emit_error(ApiError::openai_server(e)))?;
-    if let Some(why) = template.refuses(&req) {
-        return Err(emit_error(protocol.invalid(why)));
-    }
+    // Ahead of the stream's first frame: nothing is sent yet.
+    admit(&template, &protocol, &req)?;
     let model = Model {
         stops: template
             .stop_ids(inferlet::tokenizer::token_id)
@@ -96,6 +95,15 @@ async fn main(input: String) -> Result<String, String> {
         return Ok(String::new());
     }
     Ok(emit_json(&protocol, &req, &host, &outcomes))
+}
+
+/// What the template cannot hold is the request's mistake: a 400 in its
+/// protocol's shape, with the reason.
+fn admit(template: &Template, protocol: &ChatProtocol, req: &ChatRequest) -> Result<(), String> {
+    match template.refuses(req) {
+        Some(why) => Err(emit_error(protocol.invalid(why))),
+        None => Ok(()),
+    }
 }
 
 /// What the template says of the loaded model.
@@ -619,3 +627,52 @@ async fn join_all<F: std::future::Future>(futures: impl IntoIterator<Item = F>) 
 
 #[cfg(test)]
 mod golden;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// The answer to `body` at `path`, under `driver_args`: the error's
+    /// status and message, or none.
+    fn answer(driver_args: &Value, path: &str, body: Value) -> Option<(u64, String)> {
+        let envelope = Envelope::parse(&json!({"path": path, "body": body}).to_string()).unwrap();
+        let (protocol, req) = parse_chat(&envelope).unwrap();
+        let template = Template::of_args(driver_args).unwrap();
+        let error = admit(&template, &protocol, &req).err()?;
+        let error: Value = serde_json::from_str(&error).unwrap();
+        let message = error["body"]["error"]["message"].as_str().unwrap();
+        Some((error["status"].as_u64().unwrap(), message.into()))
+    }
+
+    #[test]
+    fn what_the_template_cannot_hold_is_a_400_with_the_reason() {
+        let base = json!({"stop": "</s>"});
+        let chat = json!({"stop": "</s>", "user": "U {}", "assistant": "A {}", "cue": "A"});
+        let say = json!([{"role": "user", "content": "hi"}]);
+        for stream in [false, true] {
+            for (path, body) in [
+                (
+                    "/v1/chat/completions",
+                    json!({"messages": say, "stream": stream}),
+                ),
+                (
+                    "/v1/messages",
+                    json!({"messages": say, "max_tokens": 4, "stream": stream}),
+                ),
+            ] {
+                let (status, why) = answer(&base, path, body.clone()).unwrap();
+                assert_eq!(status, 400, "{path}");
+                assert!(why.contains("no chat template"), "{path}: {why}");
+                assert_eq!(answer(&chat, path, body), None, "{path}");
+            }
+            let tools = json!([{"type": "function", "function": {"name": "f"}}]);
+            let body = json!({"messages": say, "tools": tools, "stream": stream});
+            let (status, why) = answer(&chat, "/v1/chat/completions", body).unwrap();
+            assert_eq!(status, 400);
+            assert!(why.contains("`tools`"), "{why}");
+            let body = json!({"prompt": "hi", "stream": stream});
+            assert_eq!(answer(&base, "/v1/completions", body), None);
+        }
+    }
+}
