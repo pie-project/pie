@@ -16,7 +16,7 @@ driver is held to the release and not to what pie served before it.
 
 GLM-4.5, 4.5-Air and 4.6 ship one template; 4.7's and 5's write the same for
 every scenario, and so do 5.3's and 5.3-Flash's, which part over pictures
-alone (held by a unit test).
+alone.
 
 - `releases.json`: the repos, their commits and the `driver_args` of each.
 - `render.scenario.json`: OpenAI chat requests: the ChatML driver's 28, then
@@ -42,8 +42,13 @@ tests alone.
 
 - The request's efforts are four and GLM-5.3's are three: `low` and `high`
   are written as such, and any other as `Max`, as the template does.
-- GLM-5.3 has no way to ask for no thinking: a request for none is answered
-  with thinking.
+- **Thinking cannot be turned off on GLM-5.3 or 5.3-Flash**: their template
+  has no form for it, so a request for none is answered with thinking.
+- GLM-5.3-Flash takes pictures, and the driver refuses them with a 400 for
+  now. The release's processor rounds each side up to 28 pixels, scales the
+  picture to fit and pads the rest; the host rounds to nearest and stretches.
+  A 480 x 640 picture is 414 tokens to the release and 391 to the host. GLM-5.3
+  reads the template's words in a picture's place.
 - GLM-4.5's cue opens no thinking block (the model does), so a grammar there
   holds from the first token, and a forced call has no reasoning before it.
 - A call's values are bare text: the driver reads each by its tool's schema,

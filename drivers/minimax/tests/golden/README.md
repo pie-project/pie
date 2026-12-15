@@ -38,8 +38,9 @@ tests alone.
 
 - M2's and M3's templates write no system message past the first, and the
   driver drops it as they do. M3.1's writes it as a `developer` turn.
-- M2 always thinks, and M3.1 decides for itself: what a request says of
-  thinking changes neither's prompt. M3 is told which of the two it is asked
+- **Thinking cannot be turned off on M2, M2.5, M2.7 or M3.1-Flash**: their
+  templates have no form for it. M2 always thinks and M3.1 decides for
+  itself, so what a request says of thinking does not turn it off. M3 is told which of the two it is asked
   for, and is left to decide where the request does not say.
 - M3.1's effort is written only where the request states one.
 - M3's cue opens no thinking block unless thinking is asked for, so
