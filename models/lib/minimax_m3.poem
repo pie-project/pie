@@ -123,16 +123,19 @@ def attention(c, kv, ratio = None):
     return module(s, forward)
 
 def decoder_layer(l, c, experts):
-    """Pre-norm decoder layer: dense GQA + SwiGLU-OAI on the first layers,
-    block-indexed sparse attention + routed MoE on the rest."""
+    """Pre-norm decoder layer: a SwiGLU-OAI MLP on the first layers, routed
+    MoE on the rest; block-indexed sparse attention from the layer
+    `c.index_from` (the release's `sparse_attention_freq`: M3's from its
+    first routed layer, M3.1-Flash's on every layer), dense GQA before."""
     sparse = l >= c.dense_layers
+    indexed = l >= getattr(c, "index_from", c.dense_layers)
     kv = state([tokens, 2, c.kv_heads, c.head_dim])
     # An indexer's one raw key a token, bf16 at any kv, as its kernels read them.
-    index_keys = state([tokens, c.index_head_dim], dtype.bf16) if sparse else None
+    index_keys = state([tokens, c.index_head_dim], dtype.bf16) if indexed else None
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        attn = attention(c, kv, ratio = c.index_block if sparse else None),
-        indexer = indexer(c, index_keys) if sparse else None,
+        attn = attention(c, kv, ratio = c.index_block if indexed else None),
+        indexer = indexer(c, index_keys) if indexed else None,
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         mlp = (
             moe(

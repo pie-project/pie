@@ -7,6 +7,12 @@
 //! The older `minimax-m3` spec serves M3.1-Flash's mixed release (MXFP8
 //! projections, NVFP4 experts) as a deployment of M3 turning its rope at
 //! M3.1-Flash's 1e7: it is M3.1-Flash's program that serves it.
+//!
+//! M3.1-Flash ranks its key blocks on every layer, as its release's
+//! `sparse_attention_freq` states (all 1), its three dense layers too; the
+//! older package ranks from layer 3 as M3 does. Its program diverges there
+//! by intent: each older deployment it serves is gated to differ, and the
+//! program reads the release (indexers on every layer) as stored.
 
 use poem_ir::ActQuant;
 
@@ -33,14 +39,29 @@ fn entry(id: &str, name: &str) -> &'static str {
     }
 }
 
+/// Whether `entry` is M3.1-Flash's, which ranks on every layer where the
+/// older package ranks from layer 3: an intended divergence.
+fn ranks_every_layer(entry: &str) -> bool {
+    entry.starts_with("minimax_m31_flash")
+}
+
 #[test]
 fn every_older_deployment_is_served_by_its_size_s_program() {
-    let (mut weighed, mut targeted) = (0, 0);
+    let (mut weighed, mut targeted, mut diverged) = (0, 0, 0);
     for d in poem_compiler::catalog::repository()
         .deployments()
         .filter(|d| d.package.name() == "minimax_m3")
     {
         let entry = entry(&d.model.id, &d.name);
+        if ranks_every_layer(entry) {
+            let why = gate(&d.name, entry, None, None).expect_err(&d.name);
+            assert!(why.contains(entry), "{why}");
+            if d.deploy.weights.len() == 1 {
+                gate_by_target(&d.name, entry, None, None).expect_err(&d.name);
+            }
+            diverged += 1;
+            continue;
+        }
         gate(&d.name, entry, None, None).unwrap_or_else(|e| panic!("{e}"));
         weighed += 1;
         if d.deploy.weights.len() == 1 {
@@ -48,9 +69,9 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
             targeted += 1;
         }
     }
-    // The mixed release, deployed twice, is served as stored, not by a
-    // target.
-    assert_eq!((weighed, targeted), (10, 8));
+    // M3's six; M3.1-Flash's two and the two of M3's spec serving its
+    // mixed release diverge.
+    assert_eq!((weighed, targeted, diverged), (6, 6, 4));
 }
 
 #[test]
@@ -88,13 +109,16 @@ fn the_miniatures_read_their_releases_as_their_older_deployments_do() {
     let dir = Scratch::new("minimax-m3-flash");
     let src = minimax_m3_checkpoint(dir.path(), &M3_MINI, MinimaxM3Layout::Flash);
     let mixed = "minimax-m3-mini-mxfp8a8g32-nvfp4a4-kv-bf16";
-    for alike in [
+    for why in [
         gate(mixed, FLASH_MINI, Some(&src), None),
         gate_as_stored(mixed, FLASH_MINI, &src, None),
     ] {
-        let alike = alike.unwrap_or_else(|e| panic!("{e}"));
-        assert!(alike.contract, "{mixed}: {alike:?}");
+        // The older package ranks from layer 3: the intended divergence.
+        let why = why.expect_err(mixed);
+        assert!(why.contains(FLASH_MINI), "{why}");
     }
+    // The program reads the release as stored, its indexers on every layer.
+    flash_imports_as_stored(&src).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -111,6 +135,8 @@ fn the_releases_tell_their_precisions() {
     // experts compressed-tensors NVFP4.
     assert_eq!(stored["layers.0.attn.q_proj"].dtype, poem::Dtype::Mxfp8);
     assert_eq!(stored["layers.3.indexer.k_proj"].dtype, poem::Dtype::Mxfp8);
+    // Its dense layers rank too.
+    assert_eq!(stored["layers.0.indexer.k_proj"].dtype, poem::Dtype::Mxfp8);
     assert_eq!(stored["layers.3.mlp.gate"].dtype, poem::Dtype::Nvfp4);
     assert_eq!(stored["layers.3.mlp.router"].dtype, poem::Dtype::Bf16);
 }
@@ -164,8 +190,8 @@ fn a_width_stated_otherwise_is_caught_naming_the_tensor() {
 #[test]
 fn activations_quantized_otherwise_than_the_deployment_are_caught() {
     let why = gate_with(
-        "minimax-m3-mini-mxfp8a8g32-nvfp4a4-kv-bf16",
-        FLASH_MINI,
+        "minimax-m3-mini-mxfp8a8g32-kv-bf16",
+        MINI,
         None,
         None,
         |knobs| {
@@ -173,7 +199,7 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
         },
     )
     .unwrap_err();
-    assert!(why.contains(FLASH_MINI), "{why}");
+    assert!(why.contains(MINI), "{why}");
     let why = gate_with("minimax-m3-mini-bf16-kv-bf16", MINI, None, None, |knobs| {
         knobs.act.insert("proj".to_string(), ActQuant::Nvfp4);
     })
@@ -199,26 +225,65 @@ fn a_quantized_plane_stored_at_other_extents_is_caught() {
             format!("{p}.4.block_sparse_moe.experts.2.w2.weight_scale_inv"),
             vec![6144, 48],
         ),
-        (
-            MinimaxM3Layout::Flash,
-            "minimax-m3-mini-mxfp8a8g32-nvfp4a4-kv-bf16",
-            FLASH_MINI,
-            format!("{p}.4.block_sparse_moe.experts.2.w1.weight_scale"),
-            vec![3072, 192],
-        ),
-        (
-            MinimaxM3Layout::Flash,
-            "minimax-m3-mini-mxfp8a8g32-nvfp4a4-kv-bf16",
-            FLASH_MINI,
-            format!("{p}.4.block_sparse_moe.experts.2.w1.weight_packed"),
-            vec![3072, 6144],
-        ),
     ] {
         let dir = Scratch::new("minimax-m3-misshapen-q");
         let src = minimax_m3_checkpoint_with(dir.path(), &M3_MINI, layout, |t| {
             t.iter_mut().find(|t| t.0 == name).unwrap().1 = shape.clone();
         });
         let why = gate(deployment, entry, Some(&src), None).expect_err(&name);
+        assert!(
+            why.contains("does not import") || why.contains("does not plan"),
+            "{name}: {why}"
+        );
+    }
+}
+
+/// M3.1-Flash's miniature imports `src` as stored and plans its load (the
+/// older package, which ranks from layer 3, gates none of its deployments).
+fn flash_imports_as_stored(src: &ztensor::Source) -> Result<(), String> {
+    let program = poem::star::Program::open(
+        &poem::star::Source::dir(crate::equivalence::models()),
+        FLASH_MINI,
+    )
+    .map_err(|e| format!("{e:#}"))?;
+    let knobs = poem::star::Knobs {
+        precisions: program
+            .stored_precisions(src)
+            .map_err(|e| format!("{e:#}"))?,
+        ..poem::star::Knobs::default()
+    };
+    let is = program
+        .import(src, poem::Platform::Cuda, &knobs)
+        .map_err(|e| format!("does not import: {e:#}"))?;
+    // Typed over the checkpoint, as the gate's plan types it.
+    let held = checkpoint::file::zt::describe(src).map_err(|e| format!("{e}"))?;
+    checkpoint::plan::build::build(&held, &is, checkpoint::plan::StorageTarget::default())
+        .map_err(|e| format!("does not plan: {e:#}"))?;
+    Ok(())
+}
+
+#[test]
+fn a_flash_plane_stored_at_other_extents_is_refused() {
+    let p = "language_model.model.layers";
+    for (name, shape) in [
+        (
+            format!("{p}.4.block_sparse_moe.experts.2.w1.weight_scale"),
+            vec![3072, 192],
+        ),
+        (
+            format!("{p}.4.block_sparse_moe.experts.2.w1.weight_packed"),
+            vec![3072, 6144],
+        ),
+        (
+            format!("{p}.0.self_attn.index_k_proj.weight_scale_inv"),
+            vec![128, 96],
+        ),
+    ] {
+        let dir = Scratch::new("minimax-m3-flash-misshapen-q");
+        let src = minimax_m3_checkpoint_with(dir.path(), &M3_MINI, MinimaxM3Layout::Flash, |t| {
+            t.iter_mut().find(|t| t.0 == name).unwrap().1 = shape.clone();
+        });
+        let why = flash_imports_as_stored(&src).expect_err(&name);
         assert!(
             why.contains("does not import") || why.contains("does not plan"),
             "{name}: {why}"

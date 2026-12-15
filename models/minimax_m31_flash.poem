@@ -25,6 +25,9 @@ SIZE = struct(
     index_head_dim = 128,
     index_block = 128,
     index_top_k = 16,
+    # Every layer ranks its key blocks (the release's `sparse_attention_freq`
+    # all 1), its first three dense ones too.
+    index_from = 0,
     norm_eps = 1e-6,
 )
 

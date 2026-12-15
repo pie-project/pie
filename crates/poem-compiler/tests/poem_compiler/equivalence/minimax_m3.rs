@@ -94,18 +94,22 @@ pub fn minimax_m3_checkpoint_with(
             out.push((format!("{at}.up_proj.weight"), vec![inter, c.hidden]));
             out.push((format!("{at}.down_proj.weight"), vec![c.hidden, inter]));
         };
+        // M3 ranks from its first routed layer; M3.1-Flash on every layer
+        // (its `sparse_attention_freq` all 1).
+        if layout == MinimaxM3Layout::Flash || l >= c.dense_layers {
+            let ihd = c.index_head_dim;
+            projections.push((
+                n("self_attn.index_q_proj.weight"),
+                vec![c.index_heads * ihd, c.hidden],
+            ));
+            projections.push((n("self_attn.index_k_proj.weight"), vec![ihd, c.hidden]));
+            put(n("self_attn.index_q_norm.weight"), vec![ihd]);
+            put(n("self_attn.index_k_norm.weight"), vec![ihd]);
+        }
         if l < c.dense_layers {
             mlp(&mut projections, n("mlp"), c.dense_inter);
             continue;
         }
-        let ihd = c.index_head_dim;
-        projections.push((
-            n("self_attn.index_q_proj.weight"),
-            vec![c.index_heads * ihd, c.hidden],
-        ));
-        projections.push((n("self_attn.index_k_proj.weight"), vec![ihd, c.hidden]));
-        put(n("self_attn.index_q_norm.weight"), vec![ihd]);
-        put(n("self_attn.index_k_norm.weight"), vec![ihd]);
         put(n("block_sparse_moe.gate.weight"), vec![c.experts, c.hidden]);
         f32s.push((
             n("block_sparse_moe.e_score_correction_bias"),
