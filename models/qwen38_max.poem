@@ -1,8 +1,9 @@
 # Qwen 3.8 Max: routed experts, text only, over Qwen 3.8's tokenizer.
 
-load("./lib/qwen35.poem", "qwen35", "QWEN38_TOKENIZER")
+load("./lib/qwen35.poem", "qwen35", "CHAT_INTERLEAVED", "QWEN38_TOKENIZER")
 
 MAX = struct(
+    chat = CHAT_INTERLEAVED,
     layers = 92,
     vocab = 248320,
     hidden = 8192,

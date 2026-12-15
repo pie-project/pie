@@ -59,6 +59,7 @@ mod every_models_lib_helper_anchors_to_its_cover;
 mod every_older_deployment_is_served_from_the_checkpoint_it_stores;
 mod every_out_seam_holds_one_row_per_readout;
 mod every_qwen35_entry_is_served_as_pinned;
+mod every_qwen35_entry_states_its_chat_template;
 mod every_retired_op_is_served_on_every_backend;
 mod every_row_is_a_deployment_its_model_checks;
 mod legs_join_into_what_a_package_once_packed;
