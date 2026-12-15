@@ -47,7 +47,7 @@ async def main(input: dict) -> str:
 
     vocab = model.output_vocab_size()
     ws = WorkingSet()
-    constraint = grammar.Matcher(grammar.Grammar.from_json_schema(schema))
+    constraint = grammar.Matcher(grammar.Grammar.from_json_schema(schema), chat.stop_tokens())
 
     prompt = chat.system_user(
         "Generate only the requested JSON value, with no markdown or explanation.", prompt_text

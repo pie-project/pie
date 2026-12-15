@@ -87,7 +87,7 @@ fn constraint(req: &Request) -> Result<Option<Box<dyn Guide>>, String> {
         // A model with no tool-call syntax cannot be held to one.
         let grammar = tools::format(&callable)
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
-        return Ok(Some(Box::new(Matcher::new(&grammar))));
+        return Ok(Some(Box::new(Matcher::new(&grammar, &chat::stop_tokens()))));
     }
     let grammar = match &req.response_format {
         ResponseFormat::Text => return Ok(None),
@@ -100,7 +100,7 @@ fn constraint(req: &Request) -> Result<Option<Box<dyn Guide>>, String> {
         ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
             .map_err(|e| format!("response_format schema: {e:?}"))?,
     };
-    Ok(Some(Box::new(Matcher::new(&grammar))))
+    Ok(Some(Box::new(Matcher::new(&grammar, &chat::stop_tokens()))))
 }
 
 /// Content on its way to the sink passes the stop-sequence filter; what the

@@ -541,7 +541,10 @@ impl Client {
     }
 
     /// A new matcher at the start of `grammar`, which compiles where a process
-    /// binds it.
+    /// binds it. It ends at the stop tokens the model's template states; a
+    /// model served by a program states none, so its guest must check that
+    /// the matcher is terminated before asking for a mask, which traps once
+    /// nothing more may come.
     pub async fn new_matcher(&self, grammar: GrammarSource) -> Result<HandleName> {
         let name = self.next_handle.fetch_add(1, Ordering::Relaxed);
         self.handle_op(HandleOp::New {

@@ -80,6 +80,11 @@ impl CompiledGrammar {
         &self.grammar
     }
 
+    /// The tokens a matcher's mask covers: its tokenizer's vocabulary.
+    pub fn vocab_size(&self) -> usize {
+        self.tokenizer.vocab_size()
+    }
+
     #[inline(always)]
     pub(crate) fn action(&self, rule_id: u16, dfa_state: u16) -> &StateAction {
         &self.state_actions

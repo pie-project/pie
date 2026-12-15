@@ -31,9 +31,19 @@ export class Grammar {
 
 export class Matcher {
   /**
-  * Create a new matcher from a grammar.
+  * Create a new matcher from a grammar. `stop-tokens` are the tokens
+  * that end the output: `mask` allows them exactly where the grammar
+  * could end, and accepting one there ends the match. The host gives
+  * no token that meaning itself; a caller states its model's, as
+  * `chat.stop-tokens` answers them or as its own template has them.
+  * 
+  * With an empty list nothing ends the output in-grammar: the mask
+  * never allows an end, and the caller watches `is-terminated` (see
+  * `mask` for one that does not). An id past the tokenizer's
+  * vocabulary, which is what a mask covers, traps with an error
+  * naming it.
   */
-  constructor(grammar: Grammar)
+  constructor(grammar: Grammar, stopTokens: Uint32Array)
   /**
   * Accept one or more decoded tokens, advancing the matcher state.
   * Returns an error if any token violates the grammar.
@@ -46,10 +56,19 @@ export class Matcher {
   * by the sampler's `mask-apply` op (the de-hardwired grammar mask
   * channel); multiple constraints compose by word-wise bitwise-AND
   * host-side. Replaces the removed BRLE `next-token-logit-mask`.
+  * 
+  * Traps where the matcher has no stop tokens and nothing may come
+  * next, as after a complete JSON object: the mask would allow no
+  * token, and a sampler under it answers an arbitrary one. A caller
+  * with no stop tokens checks `is-terminated` first. With stop tokens
+  * a complete grammar allows those, and once one is accepted the
+  * mask is all zeros.
   */
   mask(): Uint32Array;
   /**
-  * Check whether the matcher has reached a terminal state.
+  * Whether the output could end here: what was accepted is complete.
+  * Not whether it must: the grammar may still go on, as a JSON number
+  * does after its first digit.
   */
   isTerminated(): boolean;
   /**

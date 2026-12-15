@@ -175,7 +175,7 @@ fn guide(req: &ChatRequest, stops: [u32; 2], calls: bool) -> Result<Option<Guide
             .flatten()
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
         let grammar = Grammar::from_ebnf(&source).map_err(|e| format!("tool grammar: {e:?}"))?;
-        return Ok(Some(Guide::Matcher(Matcher::new(&grammar))));
+        return Ok(Some(Guide::Matcher(Matcher::new(&grammar, &stops))));
     }
     let grammar = match &req.response_format {
         ResponseFormat::Text => return Ok(None),
@@ -201,7 +201,7 @@ fn guide(req: &ChatRequest, stops: [u32; 2], calls: bool) -> Result<Option<Guide
         ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
             .map_err(|e| format!("response_format schema: {e:?}"))?,
     };
-    Ok(Some(Guide::Matcher(Matcher::new(&grammar))))
+    Ok(Some(Guide::Matcher(Matcher::new(&grammar, &stops))))
 }
 
 /// A choice's generation: plain fires, or a block drafter's rounds.
