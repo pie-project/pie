@@ -57,6 +57,9 @@ def image(t):
         resize = resize.fixed(height = t.image_size, width = t.image_size),
         mean = MEAN,
         std = STD,
+        # TRANSITIONAL: the tokens today's host splices a still between and
+        # fills it with; Phase 4 deletes them.
+        markers = ["<start_of_image>", "<image_soft_token>", "<end_of_image>"],
     )
 
 def geglu(hidden, inter):
