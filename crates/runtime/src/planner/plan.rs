@@ -965,7 +965,6 @@ impl ResidencyPlanner {
                     }
                     return Step::Done("no unmet head");
                 };
-                waiter.rs_wait.set(false);
                 if let WaitKind::BindRoom {
                     run,
                     pieces,
@@ -1023,7 +1022,6 @@ impl ResidencyPlanner {
                 let seated = need.add(inner.seating_reserve(pid, rs_growth, need, rs_total));
                 let chunks = self.port.rs_short_chunks(seated);
                 if !rs_free.covers(seated) || chunks > 0 {
-                    waiter.rs_wait.set(true);
                     return Step::ShortRs {
                         pages: self.port.rs_as_pages(seated.sub(rs_free))
                             .max(self.port.chunks_as_pages(chunks)),

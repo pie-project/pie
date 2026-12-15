@@ -363,7 +363,7 @@ impl ResidencyPlanner {
             return;
         };
         let (free, total) = self.port.rs_stats();
-        if self.port.rs_fits(free, need) {
+        if free.covers(need) {
             self.poke();
             return;
         }

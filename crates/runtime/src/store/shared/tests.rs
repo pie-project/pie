@@ -436,7 +436,7 @@ fn beam_lanes_leave_their_rows_unfolded_in_rs_list_slots() {
 mod programs;
 mod span;
 mod tiers;
-mod windowed;
+pub(crate) mod windowed;
 
 /// What a grow waiter is short of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
