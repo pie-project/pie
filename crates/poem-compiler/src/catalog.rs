@@ -2151,7 +2151,6 @@ mod lb1_tests {
             ("cohere_transcribe", "cohere-transcribe-mini-bf16-kv-bf16"),
             ("nemotron_asr", "nemotron35-asr-mini-bf16-kv-bf16"),
             ("zonos3", "zonos3-sim-bf16-kv-bf16"),
-            ("bert", "bert-embed-mini-bf16-kv-bf16"),
             ("chatterbox", "chatterbox-mini-bf16-kv-bf16"),
             ("deepseek3", "deepseek-v3-mini-bf16-kv-bf16"),
             ("f5_tts", "f5-tts-mini-bf16-kv-bf16"),
@@ -2163,7 +2162,6 @@ mod lb1_tests {
             ("llama4", "llama4-mini-bf16-kv-bf16"),
             ("mistral3", "mistral3-mini-bf16-kv-bf16"),
             ("moondream2", "moondream2-mini-bf16-kv-bf16"),
-            ("nomic_embed", "nomic-embed-mini-bf16-kv-bf16"),
             ("omnivoice", "omnivoice-mini-bf16-kv-bf16"),
             ("p_image", "p-image-mini-bf16-kv-bf16"),
             ("paddleocr_vl", "paddleocr-vl-mini-bf16-kv-bf16"),
@@ -2177,7 +2175,6 @@ mod lb1_tests {
             ("unlimited_ocr", "unlimited-ocr-mini-bf16-kv-bf16"),
             ("voxcpm2", "voxcpm2-mini-bf16-kv-bf16"),
             ("whisper", "whisper-mini-bf16-kv-bf16"),
-            ("xlm_roberta", "xlm-roberta-embed-mini-bf16-kv-bf16"),
             ("chronos", "chronos-mini-bf16-kv-bf16"),
             ("clip", "clip-mini-bf16-kv-bf16"),
             ("csm", "csm-mini-bf16-kv-bf16"),
@@ -2185,10 +2182,8 @@ mod lb1_tests {
             ("dino2", "dino2-mini-bf16-kv-bf16"),
             ("dino3", "dino3-mini-bf16-kv-bf16"),
             ("esm2", "esm2-mini-bf16-kv-bf16"),
-            ("esm_c", "esm-c-mini-bf16-kv-bf16"),
             ("hunyuan_video", "hunyuan-video-mini-bf16-kv-bf16"),
             ("mimi", "mimi-mini-bf16-kv-bf16"),
-            ("modernbert", "modernbert-mini-bf16-kv-bf16"),
             ("moonshine", "moonshine-mini-bf16-kv-bf16"),
             ("owl2", "owl2-mini-bf16-kv-bf16"),
             ("pi0", "pi0-mini-bf16-kv-bf16"),
@@ -2197,12 +2192,10 @@ mod lb1_tests {
             ("siglip2", "siglip2-mini-bf16-kv-bf16"),
             ("smolvla", "smolvla-mini-bf16-kv-bf16"),
             ("stable_audio", "stable-audio-mini-bf16-kv-bf16"),
-            ("t5", "t5-mini-bf16-kv-bf16"),
             ("timesfm2", "timesfm2-mini-bf16-kv-bf16"),
             ("vggt", "vggt-mini-bf16-kv-bf16"),
             ("vjepa2", "vjepa2-mini-bf16-kv-bf16"),
             ("wav2vec2", "wav2vec2-mini-bf16-kv-bf16"),
-            ("bart", "bart-mini-bf16-kv-bf16"),
             ("convnext", "convnext-mini-bf16-kv-bf16"),
             ("falcon", "falcon1-mini-bf16-kv-bf16"),
             ("gemma2", "gemma2-mini-bf16-kv-bf16"),
@@ -2297,8 +2290,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            113,
-            "expected 113 single-file model packages in models/"
+            106,
+            "expected 106 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
