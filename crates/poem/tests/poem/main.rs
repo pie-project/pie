@@ -29,6 +29,7 @@ mod a_program_serves_the_parts_its_checkpoint_holds;
 mod a_program_traces_what_its_older_package_does;
 mod a_ragged_attention_joins_two_arms;
 mod a_read_laying_its_planes_anew_states_the_dtype_it_yields;
+mod a_read_resizes_a_table_as_torch_does;
 mod a_row_permutation_keeps_the_row_space;
 mod a_still_s_markers_are_tokens_its_tokenizer_pins;
 mod a_switch_whose_arms_one_step_reads_together_is_no_lane;
