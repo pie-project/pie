@@ -270,3 +270,86 @@ fn roberta_encoder(
         t.norm(&n("output.LayerNorm"), h, true);
     }
 }
+
+/// Which release a modern embedder's checkpoint spells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Embedder {
+    /// `NomicBertModel`: `emb_ln`, packed bias-free `Wqkv`, SwiGLU
+    /// `fc11`/`fc12`/`fc2`, no positions table.
+    Nomic,
+    /// Alibaba's `GteModel` under `new.`: packed QKV with bias, packed
+    /// `up_gate_proj`, one token type, no positions table.
+    Gte,
+    /// Arctic-Embed's `XLMRobertaModel`.
+    XlmRoberta,
+}
+
+/// A modern embedder's dimensions.
+#[derive(Clone, Copy, Debug)]
+pub struct ModernEmbedder {
+    pub kind: Embedder,
+    pub vocab: u64,
+    pub hidden: u64,
+    pub layers: u64,
+    pub inter: u64,
+    pub max_pos: u64,
+}
+
+/// A modern embedder's checkpoint of dimensions `c` stored at `dtype`, as
+/// its release spells it.
+pub fn modern_embedder_checkpoint(
+    dir: &Path,
+    c: &ModernEmbedder,
+    dtype: Stored,
+) -> ztensor::Source {
+    modern_embedder_checkpoint_with(dir, c, dtype, |_| {})
+}
+
+/// [`modern_embedder_checkpoint`], its tensors edited by `edit` before it
+/// is written.
+pub fn modern_embedder_checkpoint_with(
+    dir: &Path,
+    c: &ModernEmbedder,
+    dtype: Stored,
+    edit: impl FnOnce(&mut Vec<Held>),
+) -> ztensor::Source {
+    let h = c.hidden;
+    let mut t = Tensors::new(dtype);
+    match c.kind {
+        Embedder::Nomic => {
+            t.put("embeddings.word_embeddings.weight", &[c.vocab, h]);
+            t.put("embeddings.token_type_embeddings.weight", &[2, h]);
+            t.norm("emb_ln", h, true);
+            for l in 0..c.layers {
+                let n = |leaf: &str| format!("encoder.layers.{l}.{leaf}");
+                t.linear(&n("attn.Wqkv"), 3 * h, h, false);
+                t.linear(&n("attn.out_proj"), h, h, false);
+                t.norm(&n("norm1"), h, true);
+                t.linear(&n("mlp.fc11"), c.inter, h, false);
+                t.linear(&n("mlp.fc12"), c.inter, h, false);
+                t.linear(&n("mlp.fc2"), h, c.inter, false);
+                t.norm(&n("norm2"), h, true);
+            }
+        }
+        Embedder::Gte => {
+            t.put("new.embeddings.word_embeddings.weight", &[c.vocab, h]);
+            t.put("new.embeddings.token_type_embeddings.weight", &[1, h]);
+            t.norm("new.embeddings.LayerNorm", h, true);
+            for l in 0..c.layers {
+                let n = |leaf: &str| format!("new.encoder.layer.{l}.{leaf}");
+                t.linear(&n("attention.qkv_proj"), 3 * h, h, true);
+                t.linear(&n("attention.o_proj"), h, h, true);
+                t.norm(&n("attn_ln"), h, true);
+                t.linear(&n("mlp.up_gate_proj"), 2 * c.inter, h, false);
+                t.linear(&n("mlp.down_proj"), h, c.inter, true);
+                t.norm(&n("mlp_ln"), h, true);
+            }
+            t.linear("classifier", 1, h, true);
+        }
+        Embedder::XlmRoberta => {
+            roberta_encoder(&mut t, "", c.vocab, h, c.layers, c.inter, c.max_pos);
+            t.linear("pooler.dense", h, h, true);
+        }
+    }
+    t.written(dir, edit)
+}
