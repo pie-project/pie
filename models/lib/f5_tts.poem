@@ -13,6 +13,7 @@ load("./checkpoints.poem", "read_tensor")
 load("./elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./nn.poem", "conv3d", "layernorm")
 load("./norm.poem", "layernorm_no_scale")
+load("./schedules.poem", "epss_sway_times")
 
 # F5-TTS's tokenizer, its `vocab.txt` read by character (`list_str_to_idx`):
 # each character of the text the line it is on, a space the first line, a
@@ -250,8 +251,10 @@ def f5_tts(c):
     )
 
     def forward(s, inputs):
-        switch("reading", ["text_embed", "conv_pos", "dit"])
+        switch("reading", ["text_embed", "conv_pos", "dit", "schedule"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # The sampling times, F5-TTS's EPSS and sway, 64 wide.
+        epss_sway_times(reading("schedule"), 64)
         s.dit(reading("dit"))
         s.text(reading("text_embed"))
         s.in_emb(reading("conv_pos"))
