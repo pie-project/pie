@@ -97,7 +97,7 @@ fn the_masked_axis_every_row() {
 const MASKLESS_RIG: &str = "glm5-a12b-bf16-kv-bf16";
 
 fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) {
-    const DECLARE: [&str; 27] = [
+    const DECLARE: [&str; 25] = [
         "gemma4-",
         "diffusiongemma-",
         "glm45-",
@@ -115,9 +115,7 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
         "muse-glimmer-",
         "muse-spark-",
         "nemotron3-",
-        "ornith15-",
         "qwen3-",
-        "qwen35-",
         "qwen36-",
         "qwen38-",
         // The programs, by their entries.

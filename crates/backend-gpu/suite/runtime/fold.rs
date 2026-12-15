@@ -8,7 +8,7 @@
 //! settles off the submit, and before `submit` returns on one that settles
 //! inside it (one frame in flight). And under a stated submit bound, a step
 //! of hybrid prompts past it is cut and serves what it served whole.
-//! qwen35-tiny (recurrent layers); the fold count rides a decode-envelope
+//! qwen35_tiny (recurrent layers); the fold count rides a decode-envelope
 //! program's `fold` port.
 
 use std::sync::{Arc, Mutex, mpsc};
@@ -568,7 +568,7 @@ fn a_device_fold_replays_what_a_host_fold_replays() {
 }
 
 /// Under a stated submit bound small enough that one layer of a step of two
-/// 256-row qwen35-tiny prompts (attention and gated-delta layers) is past
+/// 256-row qwen35_tiny prompts (attention and gated-delta layers) is past
 /// it, the step is cut lane by lane, then by rows (`backend_gpu::submit::
 /// next_cut`), each lane's recurrent state carried in its own record: both
 /// prompts' logits, and a decode of both after, are what the step served

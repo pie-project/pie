@@ -3994,7 +3994,7 @@ fn bf16_apart(a: &[u8], b: &[u8]) -> f64 {
 /// (Qwen4, Qwen3.8-Flash-Next) commits as it runs, the partial state holds
 /// that conv's row as the whole window left it, and so stands nearer the
 /// whole fold than the kept one. `PIE_GOLDEN_PARTIAL` names the model
-/// (`qwen38-flash-next-micro` by default; `qwen35-tiny` for GDN alone).
+/// (`qwen38-flash-next-micro` by default; `qwen35_tiny` for GDN alone).
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_partial_fold_keeps_its_rows() {

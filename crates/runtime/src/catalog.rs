@@ -304,6 +304,22 @@ pub fn entries() -> &'static [&'static str] {
     &ENTRIES
 }
 
+/// The embedded entry that replaced the older package's deployment `older`
+/// (`qwen35-d0.8b-u4g64-kv-bf16`), where its size is one: an entry spells an
+/// older model id with `_` for `-` and `p` for `.`.
+pub fn entry_replacing(older: &str) -> Option<&'static str> {
+    let spelled = older.replace('-', "_").replace('.', "p");
+    entries()
+        .iter()
+        .copied()
+        .filter(|stem| {
+            spelled
+                .strip_prefix(stem)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+        })
+        .max_by_key(|stem| stem.len())
+}
+
 /// The entry that reads the checkpoint at `checkpoint` (a directory or a
 /// GGUF, `source` opened and `metadata` described), serving it as stored, of
 /// those this build embeds: told by its tensors' names and shapes, and, among
@@ -482,8 +498,32 @@ mod tests {
         let tree = embedded_tree();
         assert!(tree.packages.iter().any(|(n, _)| n == "qwen35_tiny"));
         let catalog = embedded();
-        assert!(catalog.package("qwen35").is_some());
+        assert!(catalog.package("qwen4").is_some());
         assert!(catalog.package("qwen35_tiny").is_none());
+    }
+
+    #[test]
+    fn an_older_deployment_is_replaced_by_the_entry_of_its_size() {
+        for (older, entry) in [
+            ("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", Some("qwen35_d0p8b")),
+            ("qwen36-35b-a3b-u4g64-kv-bf16", Some("qwen36_35b_a3b")),
+            (
+                "qwen36-35b-a3b-mini-u4g64-kv-bf16",
+                Some("qwen36_35b_a3b_mini"),
+            ),
+            (
+                "qwen36-35b-a3b-mini64-u4g64-kv-bf16",
+                Some("qwen36_35b_a3b_mini64"),
+            ),
+            (
+                "qwen3-next-80b-a3b-bf16-kv-bf16-tp2",
+                Some("qwen3_next_80b_a3b"),
+            ),
+            ("qwen35-d7b-bf16-kv-bf16", None),
+            ("", None),
+        ] {
+            assert_eq!(entry_replacing(older), entry, "{older}");
+        }
     }
 
     #[test]
@@ -491,7 +531,7 @@ mod tests {
         let entry = "MODEL = model(struct(), lambda s, inputs: None)\n";
         let catalog = overlaid([("glm5.poem".to_string(), entry.to_string())]).unwrap();
         assert!(catalog.package("glm5").is_none());
-        assert!(catalog.package("qwen35").is_some());
+        assert!(catalog.package("qwen4").is_some());
     }
 
     #[test]
@@ -500,13 +540,13 @@ mod tests {
         let tree = embedded
             .clone()
             .overlay([
-                ("qwen35.poem".to_string(), "# edited\n".to_string()),
+                ("qwen4.poem".to_string(), "# edited\n".to_string()),
                 ("yours/model.poem".to_string(), "# mine\n".to_string()),
                 ("lib/mine.poem".to_string(), "# shared\n".to_string()),
             ])
             .unwrap();
         let files = |name: &str| &tree.packages.iter().find(|(n, _)| n == name).unwrap().1;
-        assert_eq!(files("qwen35")[0].1, "# edited\n");
+        assert_eq!(files("qwen4")[0].1, "# edited\n");
         assert_eq!(files("yours")[0].0, "model.poem");
         assert!(tree.library.iter().any(|(f, _)| f == "//lib/mine.poem"));
         assert_eq!(tree.packages.len(), embedded.packages.len() + 1);
@@ -519,11 +559,11 @@ mod tests {
         let (_, files) = embedded
             .packages
             .iter()
-            .find(|(n, _)| n == "qwen35")
+            .find(|(n, _)| n == "qwen4")
             .unwrap();
         let edited = format!("# edited\n{}", files[0].1);
-        let catalog = overlaid([("qwen35.poem".to_string(), edited)]).unwrap();
-        assert!(catalog.package("qwen35").is_some());
+        let catalog = overlaid([("qwen4.poem".to_string(), edited)]).unwrap();
+        assert!(catalog.package("qwen4").is_some());
     }
 
     #[test]
@@ -536,8 +576,8 @@ mod tests {
 
     #[test]
     fn an_overlay_refuses_a_package_that_does_not_load() {
-        let broken = overlaid([("qwen35.poem".to_string(), "def (\n".to_string())]);
-        assert!(broken.err().unwrap().0.contains("qwen35"));
+        let broken = overlaid([("qwen4.poem".to_string(), "def (\n".to_string())]);
+        assert!(broken.err().unwrap().0.contains("qwen4"));
     }
 
     #[test]
@@ -547,15 +587,15 @@ mod tests {
         let (_, files) = embedded
             .packages
             .iter()
-            .find(|(n, _)| n == "qwen35")
+            .find(|(n, _)| n == "qwen4")
             .unwrap();
         std::fs::write(
-            tmp.path().join("qwen35.poem"),
+            tmp.path().join("qwen4.poem"),
             format!("# custom\n{}", files[0].1),
         )
         .unwrap();
         let loaded = overlaid(on_disk(tmp.path()).unwrap()).unwrap();
-        assert!(loaded.package("qwen35").is_some());
+        assert!(loaded.package("qwen4").is_some());
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 }

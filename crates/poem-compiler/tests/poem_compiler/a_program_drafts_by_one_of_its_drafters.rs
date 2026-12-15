@@ -1,9 +1,10 @@
 //! Qwen 3.5 9B as a program: drafting by itself, by its MTP head, or by
-//! z-lab's DFlash block drafter merged in under `aux.`, one at most, as its
-//! older deployments draft.
+//! z-lab's DFlash block drafter merged in under `aux.`, one at most.
+
+use poem::Dtype;
 
 use crate::equivalence::{
-    Dflash, Layout, Qwen35, Scratch, added_tokens, gate, gate_with, qwen35_checkpoint,
+    Dflash, Layout, Qwen35, Scratch, imported, loads, program, qwen35_checkpoint,
 };
 
 const ENTRY: &str = "qwen35_d9b.poem";
@@ -39,17 +40,8 @@ pub(crate) const D9B: Qwen35 = Qwen35 {
     }),
 };
 
-fn program() -> poem::star::Program {
-    poem::star::Program::open(
-        &poem::star::Source::dir(crate::equivalence::models()),
-        ENTRY,
-    )
-    .unwrap()
-}
-
 #[test]
-fn qwen35_9b_drafts_as_its_older_deployments_do() {
-    let ids = added_tokens("qwen35_added_tokens");
+fn qwen35_9b_reads_the_one_drafter_it_serves() {
     // The release, its MTP head under `mtp.`.
     let dir = Scratch::new("qwen35-d9b-mtp");
     let released = Qwen35 {
@@ -57,37 +49,43 @@ fn qwen35_9b_drafts_as_its_older_deployments_do() {
         ..D9B
     };
     let src = qwen35_checkpoint(dir.path(), &released, Layout::Hf);
-    for deployment in [
-        "qwen35-d9b-u4g64-kv-bf16",
-        "qwen35-d9b-vision-u4g64-kv-bf16",
-        "qwen35-d9b-vision-bf16-kv-bf16",
-        "qwen35-d9b-mtp-bf16-kv-bf16",
-        "qwen35-d9b-vision-mtp-bf16-kv-bf16",
-        "qwen35-d9b-bf16-kv-bf16",
+    for (weights, parts, drafter) in [
+        (Dtype::U4g64, &[][..], None),
+        (Dtype::U4g64, &["vision"], None),
+        (Dtype::Bf16, &["vision"], None),
+        (Dtype::Bf16, &[], Some("mtp")),
+        (Dtype::Bf16, &["vision"], Some("mtp")),
+        (Dtype::Bf16, &[], None),
     ] {
-        let alike =
-            gate(deployment, ENTRY, Some(&src), Some(&ids)).unwrap_or_else(|e| panic!("{e}"));
-        assert!(alike.contract, "{deployment}: {alike:?}");
+        reads(&src, weights, parts, drafter);
     }
-    // A target with the DFlash head merged in under `aux.`, as the older
-    // package reads one: holding no MTP head beside it, which it would read
-    // from `aux.` too.
+    // A target with the DFlash head merged in under `aux.`.
     let dir = Scratch::new("qwen35-d9b-dflash");
     let merged = Qwen35 { mtp: false, ..D9B };
     let src = qwen35_checkpoint(dir.path(), &merged, Layout::Hf);
-    for deployment in [
-        "qwen35-d9b-dflash-u4g64-kv-bf16",
-        "qwen35-d9b-u4g64-kv-bf16",
-    ] {
-        let alike =
-            gate(deployment, ENTRY, Some(&src), Some(&ids)).unwrap_or_else(|e| panic!("{e}"));
-        assert!(alike.contract, "{deployment}: {alike:?}");
+    reads(&src, Dtype::U4g64, &[], Some("dflash"));
+    reads(&src, Dtype::U4g64, &[], None);
+}
+
+/// The 9B at `weights` with `parts`, drafting by `drafter`, reads `src` and
+/// of the heads, that one's planes alone.
+fn reads(src: &ztensor::Source, weights: Dtype, parts: &[&str], drafter: Option<&str>) {
+    let asked = format!("{weights:?} {parts:?} {drafter:?}");
+    let d =
+        imported(ENTRY, weights.into(), parts, drafter).unwrap_or_else(|e| panic!("{asked}: {e}"));
+    let contract = loads(&d, src).unwrap_or_else(|e| panic!("{asked}: {e}"));
+    for head in ["mtp", "dflash"] {
+        assert_eq!(
+            (contract.tensors.iter()).any(|t| t.name.starts_with(&format!("{head}."))),
+            drafter == Some(head),
+            "{asked}: `{head}`"
+        );
     }
 }
 
 #[test]
 fn a_block_drafter_joins_the_drafters_one_of_which_is_served() {
-    let program = program();
+    let program = program(ENTRY);
     assert_eq!(program.exclusive(), [vec!["mtp", "dflash", "self"]]);
     let dir = Scratch::new("qwen35-d9b-parts");
     let src = qwen35_checkpoint(dir.path(), &D9B, Layout::Hf);
@@ -121,8 +119,8 @@ fn a_block_drafter_served_beside_the_tower_is_refused() {
         parts: Some(["dflash".to_string(), "vision".to_string()].into()),
         ..poem::star::Knobs::default()
     };
-    let why = program()
-        .trace("qwen35-d9b", poem::Platform::Cuda, &knobs)
+    let why = program(ENTRY)
+        .trace("qwen35_d9b", poem::Platform::Cuda, &knobs)
         .unwrap_err();
     assert!(
         format!("{why:#}").contains("drafts over text alone"),
@@ -131,18 +129,16 @@ fn a_block_drafter_served_beside_the_tower_is_refused() {
 }
 
 #[test]
-fn a_program_drafting_by_mtp_where_its_deployment_drafts_a_block_is_caught() {
-    let why = gate_with(
-        "qwen35-d9b-dflash-u4g64-kv-bf16",
-        ENTRY,
-        None,
-        None,
-        |knobs| {
-            let parts = knobs.parts.get_or_insert_with(Default::default);
-            parts.remove("dflash");
-            parts.insert("mtp".to_string());
-        },
-    )
-    .unwrap_err();
-    assert!(why.contains(ENTRY), "{why}");
+fn a_size_whose_mtp_head_drafts_over_text_alone_refuses_vision_beside_it() {
+    let knobs = poem::star::Knobs {
+        parts: Some(["vision", "mtp"].map(str::to_string).into_iter().collect()),
+        ..poem::star::Knobs::default()
+    };
+    let why = program("qwen36_35b_a3b.poem")
+        .trace("m", poem::Platform::Cuda, &knobs)
+        .expect_err("vision beside MTP is refused");
+    assert!(
+        format!("{why:#}").contains("drafts over text alone"),
+        "{why:#}"
+    );
 }

@@ -8,7 +8,7 @@
 //! package, `poem_compiler::rs::Feeds::Alone`), whose state a buffered fire
 //! would otherwise advance past rows a partial fold never takes, and the
 //! PLE's n-gram id window. qwen38-flash-next-micro (gated delta and the PLE)
-//! and qwen35-tiny (gated delta alone), each over its seeded checkpoint.
+//! and qwen35_tiny (gated delta alone), each over its seeded checkpoint.
 //!
 //! A state is the fold it must be when its distance from it is under a
 //! tenth of the distance between two different folds of the window (Metal's
@@ -26,7 +26,7 @@
 //! kernels of other rungs accumulate in other orders, so the same rows
 //! folded in one fire of nine and in fires of six, one and two answer apart
 //! by what those orders carry through the layers (a few hundredths of a
-//! logit on qwen35-tiny), however the junk row is handled. A claim whose
+//! logit on qwen35_tiny), however the junk row is handled. A claim whose
 //! fold fires its rows one way only states no such spread.
 
 use backend_gpu::store::layout::FIXED;

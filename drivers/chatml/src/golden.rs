@@ -1,5 +1,5 @@
 //! The driver against the host's ChatML template, for each variant
-//! `models/qwen35.poem` states (`tests/golden`, made by
+//! `models/lib/qwen35.poem` states (`tests/golden`, made by
 //! `tests/golden/harness`: compat's prompt over the host's
 //! `chat_template::chatml::ChatMLInstruct`, and the host's own decoders).
 //!

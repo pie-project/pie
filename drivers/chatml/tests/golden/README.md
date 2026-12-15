@@ -1,6 +1,6 @@
 # ChatML goldens
 
-What the host did for each ChatML template `models/qwen35.poem` states,
+What the host did for each ChatML template `models/lib/qwen35.poem` states,
 recorded so the driver can be held to it, variant by variant, with no
 model on hand:
 
@@ -41,7 +41,7 @@ text to the host's over one.
 `harness/` compiles compat's `prompt.rs` as it is (the repo's compat crates
 are never touched), its host boundary served by the host's own
 `chat_template::chatml::ChatMLInstruct` with each variant's knobs as
-`qwen35.poem` states them (`harness/inferlet`, as the runtime's host
+`lib/qwen35.poem` states them (`harness/inferlet`, as the runtime's host
 functions call it), and records both sets:
 
     cd harness

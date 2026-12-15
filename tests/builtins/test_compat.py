@@ -1003,8 +1003,8 @@ def test_chat_token_ids(http: Http):
 def test_speculative_image_tokens_match(http: Http):
     status, text = http.get("/v1/models")
     assert status == 200, text
-    if not any("qwen38-27b-vision-dflash2" in model["id"] for model in json.loads(text)["data"]):
-        raise Skip("requires the Qwen3.8-27B vision DFlash2 deployment")
+    if not any("qwen38_27b" in model["id"] for model in json.loads(text)["data"]):
+        raise Skip("requires Qwen3.8-27B drafting by DFlash2 beside its tower")
     red = (
         "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQ"
         "d1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"

@@ -1212,7 +1212,7 @@ fn a_record_in_pieces_serves_the_same_logits() {
         .map_or(64 << 10, |bytes| bytes.parse().expect("the chunk is bytes"));
     let pieces = scattered_at("qwen35_tiny", Some(chunk));
     same(
-        "qwen35-tiny: a record in pieces against one whole",
+        "qwen35_tiny: a record in pieces against one whole",
         &pieces,
         &whole,
     );
