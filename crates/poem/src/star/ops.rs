@@ -925,6 +925,20 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "conv",
+        name: "max_down",
+        params: &["x", "grid", "factor"],
+        call: |a, heap| {
+            let x: Value = a.next()?;
+            let grid: Value = a.next()?;
+            let factor: [u32; 3] = a.next()?;
+            result(
+                heap,
+                dsl("conv.max_down", || ops::conv::max_down(&x, &grid, factor))?,
+            )
+        },
+    },
+    Op {
+        module: "conv",
         name: "store_frames",
         params: &["x", "grid", "cache", "frames"],
         call: |a, heap| {

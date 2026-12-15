@@ -295,6 +295,20 @@ pub enum Conv {
         #[output]
         y: ValueId,
     },
+    /// Each channel's largest value over each `factor` block, the channels
+    /// kept: [`GridRule::AvgDown`]'s box. A clip's time axis is padded at its
+    /// front to whole blocks, and a padded frame holds nothing the max reads.
+    MaxDown {
+        #[input]
+        x: ValueId,
+        #[input(I32)]
+        grid: ValueId,
+        factor: [u32; 3],
+        #[input(I32)]
+        y_grid: ValueId,
+        #[output]
+        y: ValueId,
+    },
     /// The last `frames` frames of each clip, kept for the next fire.
     CacheStore {
         #[input]

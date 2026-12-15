@@ -61,6 +61,7 @@ mod a_k4_consensus_and_overlay_fallback_gate;
 mod a_lane_reads_no_slot_its_set_has_not_written;
 mod a_lane_sampler_draws_what_the_interpreter_draws;
 mod a_masked_beam_beside_plain_decodes_answers_as_each_alone;
+mod a_max_pool_keeps_each_blocks_largest;
 mod a_missing_or_misshapen_input_feed_is_refused_by_name;
 mod a_mixed_fires_last_rows_are_each_lanes_own;
 #[cfg(feature = "cuda")]

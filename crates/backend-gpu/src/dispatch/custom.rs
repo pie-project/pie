@@ -945,7 +945,8 @@ impl<B: GpuApi> Run<'_, B> {
                     self.grid_base(*tgrid, *y),
                 )
             }
-            Conv::CacheStore { .. } => {
+            Conv::CacheStore { .. }
+            | Conv::MaxDown { .. } => {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
         }

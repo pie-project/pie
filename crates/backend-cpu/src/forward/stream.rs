@@ -1504,6 +1504,72 @@ impl Run<'_> {
                 }
                 self.put(y, rows, out)
             }
+            // each block's mean (`group` of its widened channels at a time) or, a max-down, each
+            // channel's largest value over it; a clip's time axis padded at its front to whole
+            // blocks, the padded frames read as nothing
+            Conv::AvgDown {
+                x,
+                grid,
+                factor,
+                group: _,
+                y_grid,
+                y,
+            }
+            | Conv::MaxDown {
+                x,
+                grid,
+                factor,
+                y_grid,
+                y,
+            } => {
+                let max = matches!(op, Conv::MaxDown { .. });
+                let group = match *op {
+                    Conv::AvgDown { group, .. } => group.max(1) as usize,
+                    _ => 1,
+                };
+                let xs = self.floats(x)?;
+                let (ig, og) = (clips(self.ints(grid)?.v), clips(self.ints(y_grid)?.v));
+                let [r1, r2, r3] = factor.map(|v| v.max(1) as usize);
+                let rr = r1 * r2 * r3;
+                let c = xs.width;
+                let c_out = if max { c } else { c * rr / group };
+                let rows = total(&og);
+                let mut out = vec![0.0f32; rows * c_out];
+                let tap = |block: usize| (block / (r2 * r3), (block / r3) % r2, block % r3);
+                for (l, o) in og.iter().enumerate() {
+                    let i = ig[l];
+                    let pad_t = (r1 - i.t % r1) % r1;
+                    let at = |t: usize, h: usize, w: usize, block: usize| {
+                        let (i1, i2, i3) = tap(block);
+                        (t * r1 + i1)
+                            .checked_sub(pad_t)
+                            .map(|ti| i.ravel(ti, h * r2 + i2, w * r3 + i3))
+                    };
+                    for row in 0..o.rows() {
+                        let (t, h, w) = o.unravel(row);
+                        let dst = &mut out[(o.off + row) * c_out..(o.off + row + 1) * c_out];
+                        if max {
+                            for (cin, d) in dst.iter_mut().enumerate() {
+                                *d = (0..rr)
+                                    .filter_map(|block| at(t, h, w, block))
+                                    .map(|src| xs.v[src * c + cin])
+                                    .fold(f32::NEG_INFINITY, f32::max);
+                            }
+                            continue;
+                        }
+                        for (n, d) in dst.iter_mut().enumerate() {
+                            let sum: f32 = (0..group)
+                                .filter_map(|j| {
+                                    let q = n * group + j;
+                                    at(t, h, w, q % rr).map(|src| xs.v[src * c + q / rr])
+                                })
+                                .sum();
+                            *d = sum / group as f32;
+                        }
+                    }
+                }
+                self.put(y, rows, out)
+            }
             Conv::Patchify {
                 x,
                 grid,

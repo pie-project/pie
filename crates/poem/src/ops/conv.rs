@@ -435,6 +435,38 @@ pub fn avg_down(x: &Value, grid: &Value, factor: [u32; 3], group: u32) -> (Value
     (y, y_grid)
 }
 
+/// Each channel's largest value over each `factor` block of `x`'s rows on
+/// `grid`, the channels kept: [`avg_down`]'s box, a max in place of its mean
+/// and no fold of the block into channels.
+#[must_use]
+pub fn max_down(x: &Value, grid: &Value, factor: [u32; 3]) -> (Value, Value) {
+    expect_voxels("`conv::max_down`'s input", x);
+    expect_grid("`conv::max_down`'s grid", grid);
+    assert!(
+        volume(factor) > 0,
+        "a max-down block of {factor:?} is empty"
+    );
+    let rule = GridRule::AvgDown { factor };
+    let rec = x.rec();
+    let y_grid = self::grid(grid, rule);
+    let y = rec.fresh(tensor(
+        scaled(x.rows(), rule.row_scale()),
+        x.width(),
+        x.dtype(),
+    ));
+    rec.push(
+        Conv::MaxDown {
+            x: x.id(),
+            grid: grid.id(),
+            factor,
+            y_grid: y_grid.id(),
+            y: y.id(),
+        },
+        &[x, grid, &y_grid],
+    );
+    (y, y_grid)
+}
+
 #[must_use]
 pub fn store_frames(x: &Value, grid: &Value, cache: ValueId, frames: u32) -> Value {
     expect_voxels("`conv::store_frames`'s input", x);

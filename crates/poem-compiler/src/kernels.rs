@@ -1032,6 +1032,15 @@ mod tests {
                         call.attrs.insert("r3".into(), BoundAttr::U32(2));
                         call.attrs.insert("group".into(), BoundAttr::U32(4));
                     }
+                    "conv.max_down" => {
+                        set_slot(&mut call, "x", Dtype::Bf16, 16, 32);
+                        set_slot(&mut call, "y", Dtype::Bf16, 16, 32);
+                        set_slot(&mut call, "grid", Dtype::I32, 2, 4);
+                        set_slot(&mut call, "y_grid", Dtype::I32, 2, 4);
+                        call.attrs.insert("r1".into(), BoundAttr::U32(1));
+                        call.attrs.insert("r2".into(), BoundAttr::U32(2));
+                        call.attrs.insert("r3".into(), BoundAttr::U32(2));
+                    }
                     "conv.group_norm" => {
                         set_slot(&mut call, "x", Dtype::Bf16, 16, 128);
                         set_slot(&mut call, "y", Dtype::Bf16, 16, 128);

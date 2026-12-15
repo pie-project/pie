@@ -47,6 +47,39 @@ fn rule(rule: GridRule) -> crate::kernels_cuda::elemwise::posenc::GridRule {
 }
 
 impl Run<'_> {
+    /// `call`, a voxel op with no device path but its kernel pack's, run
+    /// there; refused by name where no pack states it or its configure
+    /// declines.
+    fn voxel_primitive(
+        &mut self,
+        call: &poem_ir::BoundCall,
+        bases: [u32; 2],
+        op: &'static str,
+    ) -> Result<(), crate::kernels_cuda::Error> {
+        let Some(packs) = self.loaded_packs() else {
+            return Err(crate::kernels_cuda::Error::Unsupported { op });
+        };
+        if !packs.has_primitive(op) {
+            return Err(crate::kernels_cuda::Error::Unsupported { op });
+        }
+        match packs.try_dispatch_primitive(
+            self,
+            call,
+            crate::plugins::PrimitiveMeta {
+                grid_bases: bases,
+                unwindowed: true,
+                ..Default::default()
+            },
+        ) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(crate::kernels_cuda::Error::Unsupported { op }),
+            Err(e) => Err(crate::kernels_cuda::Error::Backend {
+                op,
+                detail: format!("{e}"),
+            }),
+        }
+    }
+
     fn conv(&mut self, op: &Conv) -> Result<(), crate::kernels_cuda::Error> {
         match op {
             Conv::Grid { grid, rule: how, y } => {
@@ -649,6 +682,34 @@ impl Run<'_> {
                         op: "conv.avg_down",
                     })
                 }
+            }
+            Conv::MaxDown {
+                x,
+                grid,
+                factor,
+                y_grid,
+                y,
+            } => {
+                if self.tensor(*grid).rows == 0
+                    || self.tensor(*y_grid).rows == 0
+                    || self.tensor(*y).rows == 0
+                {
+                    return Ok(());
+                }
+                let bases = [self.grid_base(*grid, *x), self.grid_base(*y_grid, *y)];
+                let call = poem_ir::BoundCall {
+                    symbol: "conv.max_down".to_owned(),
+                    alt: 0,
+                    ins: vec![Some(*x), Some(*grid), Some(*y_grid)].into(),
+                    outs: vec![Some(*y)].into(),
+                    attrs: vec![
+                        poem_ir::BoundAttr::U32(factor[0]),
+                        poem_ir::BoundAttr::U32(factor[1]),
+                        poem_ir::BoundAttr::U32(factor[2]),
+                    ]
+                    .into(),
+                };
+                self.voxel_primitive(&call, bases, "conv.max_down")
             }
             Conv::CacheStore {
                 x,
