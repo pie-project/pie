@@ -2347,3 +2347,16 @@ fn pick_adapter_id_or_lru_victim(
     }
     AdapterSlotPick::Full
 }
+
+/// The extended rows up to which a recurrent replay lays its short body
+/// and takes the serial gated-delta scan (`RsBody::ReplaysShort`). ROCm
+/// has no chunked gated-delta kernel to set the bound against: none.
+pub(crate) fn gdn_scan_until(tuning: crate::kernels_cuda::tuning::Tuning) -> u32 {
+    #[cfg(feature = "rocm")]
+    {
+        let _ = tuning;
+        0
+    }
+    #[cfg(not(feature = "rocm"))]
+    tuning.ssm_gdn_scan_until()
+}

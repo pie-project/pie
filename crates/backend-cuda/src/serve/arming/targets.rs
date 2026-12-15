@@ -821,7 +821,7 @@ impl Shell {
             bodies.push(record::RsBody::Splits);
         }
         if prompts {
-            if bucket <= self.device.ctx().tuning().ssm_gdn_scan_until() {
+            if bucket <= crate::serve::gdn_scan_until(self.device.ctx().tuning()) {
                 bodies.push(record::RsBody::ReplaysShort);
             }
             bodies.push(record::RsBody::Replays);
