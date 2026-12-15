@@ -4326,33 +4326,6 @@ impl VmPool {
         Ok(())
     }
 
-    fn grow_saved_records(
-        &mut self,
-        engine: &mut dyn DeviceDriver,
-        widths: impl Iterator<Item = ((PageKind, u32), usize)>,
-        events: &mut Vec<ShardEvent>,
-    ) -> Result<()> {
-        let Some((ring, _)) = self.ring else {
-            return Ok(());
-        };
-        let fixed: usize = self
-            .record_shapes
-            .iter()
-            .filter(|s| s.id != ring)
-            .map(|s| s.pieces as usize)
-            .sum();
-        let capacity = self.shapes_by_id[&ring].pieces as usize;
-        for ((kind, id), width) in widths {
-            if kind == PageKind::Record
-                && let Some(pieces) = width.checked_sub(fixed)
-                && (1..=capacity).contains(&pieces)
-            {
-                self.grow_record(engine, id, pieces as u32, events)?;
-            }
-        }
-        Ok(())
-    }
-
     /// The device slots of each unit of `slots` (a page, or a whole
     /// record's pieces), pinned for the caller's read or write: each unit
     /// not pinned already is pinned here (from a swapped tier where it lies
@@ -4363,7 +4336,7 @@ impl VmPool {
         &mut self,
         engine: &mut dyn DeviceDriver,
         slots: &[(PageKind, Vec<u32>)],
-        saved_widths: impl Iterator<Item = usize>,
+        saved: &[Vec<Vec<u8>>],
         events: &mut Vec<ShardEvent>,
     ) -> Result<(Vec<Vec<(ShapeId, u32)>>, Vec<(PageKind, Vec<u32>)>)> {
         if !self.initialized {
@@ -4400,7 +4373,18 @@ impl VmPool {
             .iter()
             .flat_map(|(kind, lids)| lids.iter().map(move |&lid| (*kind, lid)));
         // Growth can pack KV pages, so resolve their slots only afterward.
-        if let Err(error) = self.grow_saved_records(engine, ids.clone().zip(saved_widths), events) {
+        let grown = ids.clone().zip(saved).try_for_each(|((kind, id), unit)| {
+            if kind == PageKind::Record
+                && let Some(RecordState::Pinned { pieces }) = self.records.get(&id)
+                && let Some(ring) = self.ring_len(pieces)
+            {
+                let have: usize = pieces.iter().map(|(_, slots)| slots.len()).sum();
+                let missing = u32::try_from(unit.len().saturating_sub(have)).unwrap_or(u32::MAX);
+                self.grow_record(engine, id, ring.saturating_add(missing), events)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = grown {
             let _ = self.release_units(engine, &pinned, events);
             return Err(error);
         }
@@ -4546,6 +4530,7 @@ mod tests {
     struct MockPoolEngine {
         table: ChunkTable,
         fail_commit: bool,
+        bytes: BTreeMap<(ShapeId, u32), Vec<u8>>,
         fail_copy: bool,
         fail_kv_copy: bool,
         kv_copies: Vec<KvCopy>,
@@ -4558,6 +4543,7 @@ mod tests {
             Self {
                 table: ChunkTable::identity(n),
                 fail_commit: false,
+                bytes: BTreeMap::new(),
                 fail_copy: false,
                 fail_kv_copy: false,
                 kv_copies: Vec::new(),
@@ -4582,14 +4568,11 @@ mod tests {
             Ok(self.table.clone())
         }
         fn read_slots(&mut self, slots: &[(ShapeId, u32)]) -> Result<Vec<Vec<u8>>> {
-            Ok((0..slots.len() as u8).map(|index| vec![index]).collect())
+            Ok(slots.iter().map(|slot| self.bytes[slot].clone()).collect())
         }
         fn write_slots(&mut self, slots: &[(ShapeId, u32)], bytes: &[Vec<u8>]) -> Result<()> {
-            let ring = &slots[..slots.len() - 2];
-            let refs: Vec<_> = ring.iter().map(|&(_, id)| id).collect();
-            assert_eq!(refs, [2, 3, 6, 7, 8, 9][..ring.len()]);
-            assert_eq!(self.read_slots(slots)?, bytes);
-            assert_eq!(slots[slots.len() - 2..], [(ShapeId(2), 4), (ShapeId(2), 5)]);
+            self.bytes
+                .extend(slots.iter().copied().zip(bytes.iter().cloned()));
             Ok(())
         }
         fn commit_segments(&mut self, _: u32) -> Result<()> {
