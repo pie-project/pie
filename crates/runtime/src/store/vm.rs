@@ -563,11 +563,8 @@ impl VmTracker {
         if pages.is_empty() {
             return;
         }
-        let handler = {
-            let mut s = self.state.lock().unwrap();
-            self.remove_idle(&mut s, kind, &pages);
-            s.eviction_handler.clone()
-        };
+        // A lookup racing invalidation still needs to pin until final release.
+        let handler = self.state.lock().unwrap().eviction_handler.clone();
         if let Some(cb) = handler {
             cb(kind, &pages);
         }
@@ -1238,8 +1235,21 @@ mod tests {
         let kv = Arc::new(Mutex::new(KvStore::new(16, [7u8; 32])));
         let tracker = Arc::new(VmTracker::new(64));
         let kv_cb = Arc::clone(&kv);
+        let callback_tracker = Arc::downgrade(&tracker);
         tracker.set_eviction_handler(Arc::new(move |kind, pages| {
             if kind == PageKind::Kv {
+                let pin = ShardMutation::PinPages {
+                    kind,
+                    pages: pages.to_vec(),
+                };
+                assert_eq!(
+                    callback_tracker
+                        .upgrade()
+                        .unwrap()
+                        .try_repin_local_or_build_ops(kind, pages),
+                    [pin],
+                    "a lookup during invalidation must still pin the evicted page"
+                );
                 kv_cb.lock().unwrap().on_vm_evicted_pages(pages);
             }
         }));
@@ -1272,8 +1282,23 @@ mod tests {
         let (mut engine, reject, seen) = open_mock_vm_group(true);
         tracker.note_alloc(kind, &[page]);
         tracker.note_unpin(kind, &[page], UnpinMode::Droppable);
+        tracker.flush_pending_ops(&mut engine).unwrap();
         tracker.on_evicted(kind, vec![page]);
         assert!(kv.lock().unwrap().cached_run(&keys).is_empty());
+        assert_eq!(tracker.try_repin_local_or_build_ops(kind, &[page]).len(), 1);
+        tracker.note_free(kind, &[page]);
+        assert!(
+            tracker
+                .try_repin_local_or_build_ops(kind, &[page])
+                .is_empty()
+        );
+        tracker.note_alloc(kind, &[page]);
+        assert!(
+            tracker
+                .try_repin_local_or_build_ops(kind, &[page])
+                .is_empty()
+        );
+        tracker.flush_pending_ops(&mut engine).unwrap();
 
         let retry_page = 99;
         tracker.note_alloc(kind, &[retry_page]);
