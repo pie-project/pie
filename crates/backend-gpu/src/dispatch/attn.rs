@@ -495,6 +495,7 @@ impl<B: GpuApi> Run<'_, B> {
                 Ok(())
             }
             Attn::Paged {
+                ahead: None,
                 mask,
                 q,
                 plan,
@@ -516,6 +517,7 @@ impl<B: GpuApi> Run<'_, B> {
             ),
 
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 cache,
@@ -568,6 +570,7 @@ impl<B: GpuApi> Run<'_, B> {
                 Err(crate::kernels_slang::Error::Unsupported { op: op.name() })
             }
             Attn::Paged {
+                ahead: None,
                 mask,
                 q,
                 plan,
@@ -601,6 +604,7 @@ impl<B: GpuApi> Run<'_, B> {
                 *o,
             ),
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 selection: Some(selection),
@@ -766,6 +770,7 @@ impl<B: GpuApi> Run<'_, B> {
                 ..
             } => Err(crate::kernels_slang::Error::Unsupported { op: op.name() }),
             Attn::Paged {
+                ahead: None,
                 mask,
                 q,
                 plan,
@@ -794,6 +799,7 @@ impl<B: GpuApi> Run<'_, B> {
                 Some(*lse),
             ),
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 cache,

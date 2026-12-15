@@ -744,6 +744,8 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     window_left = (window_len - 1) if window_len > 0 else -1
     causal_bool = call.attr("causal", True)
     causal = 1 if causal_bool else 0
+    # The keys a row reads past its own, where not causal and bounded there.
+    ahead = call.attr("ahead", -1)
     sm_scale = call.attr("sm_scale", 0.0)
     softcap = call.attr("softcap", 0.0)
     max_lanes = max(call.attr("max_lanes", max(call.bucket_rows, 256)), 1)
@@ -1094,7 +1096,8 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     # 2. PREFILL PATH (and wide-group decode > 16): SM100a tcgen05, then FA2
     # -----------------------------------------------------------------------
     if fa2_hd_ok:
-        if not is_decode:
+        # (SM100's, FA3's and SM90's prefills have no bound ahead of a row)
+        if not is_decode and ahead < 0:
             tc5_pass = _try_prefill_sm100(
                 call, dev, kv_slot, out_slot, sink_slot, lse_slot,
                 hd, qh, kvh, group, window_left, causal_bool, sm_scale, softcap, max_lanes,
@@ -1165,6 +1168,12 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
             need_f32_sink_merge = has_sinks and sink_is_f32
             allow_split = 1 if (split_worthwhile or need_f32_sink_merge) else 0
             force_split = 1 if need_f32_sink_merge else 0
+            if ahead >= 0:
+                # A tile's chunks are counted over the keys behind it alone.
+                if need_f32_sink_merge:
+                    return None
+                split_worthwhile = False
+                allow_split = 0
             padded_batch = max(max_batch_if_split, total_tiles_q) if split_worthwhile else total_tiles_q
             partial_rows_cap = padded_batch * _cdiv(cta_tile_q, group) if allow_split != 0 else 0
             max_rows = max(call.bucket_rows, 1)
@@ -1179,6 +1188,10 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
             else:
                 mask_mode = "kCausal" if causal_bool else "kNone"
                 arm_var = "VariantFullSoftcap" if softcap > 0.0 else "VariantFull"
+            if ahead >= 0:
+                # (a causal tile's bounds, moved `ahead` keys on)
+                mask_mode = mask_mode if has_mask else "kCausal"
+                arm_var = "TwoSided<::pie::attn::fa2::{}, {}>".format(arm_var, ahead)
             params_ty = "PrefillParams8" if kv_fp8 else "PrefillParams"
             pages_suffix = (", ::pie::attn::fa2::" + params_ty + ", __nv_fp8_e4m3") if kv_fp8 else ""
 
@@ -1276,13 +1289,13 @@ def _cuda_paged_attn_common(call, dev, kv_slot, out_slot, sink_slot, lse_slot):
     eff_scale = sm_scale if sm_scale > 0.0 else 0.08838835
 
     prep = launch(
-        key = "paged_attn_plan_w{}_c{}".format(window_len, causal),
+        key = "paged_attn_plan_w{}_c{}_a{}".format(window_len, causal, ahead),
         source = "paged.cu",
         entry = "pie_paged_step_prepare",
         grid = [1, 1, 1],
         block = [256, 1, 1],
         plan_bytes = plan_bytes,
-        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, max_splits, NULL_PTR],
+        args = [SEQ_KV_META, STEP_PLAN, WINDOW, max_work_items, window_len, causal, i32_val(ahead), max_splits, NULL_PTR],
     )
     work = launch(
         source = "paged.cu",
