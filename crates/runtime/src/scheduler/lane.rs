@@ -1628,6 +1628,8 @@ impl Lane {
             // submit itself where the engine settles inside it, else from
             // here to its first step's landing.
             match &submit_result {
+                // A ticket of no step lands nothing.
+                Ok(ticket) if asynchronous && ticket.steps.is_empty() => {}
                 Ok(ticket) if asynchronous => {
                     SUBMITTED_AT
                         .lock()
@@ -1758,7 +1760,7 @@ impl Lane {
                 if rest.is_empty() {
                     break;
                 }
-                if !asynchronous || fired == 0 {
+                if !asynchronous {
                     return Err(format!(
                         "the engine fired {fired} of a frame's {} steps and named no lane it \
                          refused",
@@ -1770,9 +1772,17 @@ impl Lane {
                 // landed meanwhile are told their guests now, and the rest
                 // of the frame goes again. Waited inside the submit, a
                 // step's token would reach its guest only with the next
-                // step's. Steps of this frame land after its books are
+                // step's, and a prompt pass's first token only once the
+                // decode staged behind it was encoded. With no step fired,
+                // the lane waits here for the landing the engine would have
+                // waited on. Steps of this frame land after its books are
                 // kept, below.
-                while let Ok(request) = queues.landed.try_recv() {
+                let mut first = if fired == 0 {
+                    Self::await_landing(&queues.landed)
+                } else {
+                    None
+                };
+                while let Some(request) = first.take().or_else(|| queues.landed.try_recv().ok()) {
                     let LaneRequest::Landed {
                         frame: at_frame,
                         step,
@@ -1850,6 +1860,16 @@ impl Lane {
             );
         }
         Ok(completion)
+    }
+
+    /// The next landing, waited for: the engine stopped a frame before its
+    /// first step, which would have waited on the device for a step in
+    /// flight to land. The wait is the engine's own, moved here so the
+    /// landing reaches its guest before the next frame is encoded. The step
+    /// it waits on is one the engine tells landed on this queue
+    /// (`engine::Engine::submit`), so the wait ends with it.
+    fn await_landing(landed: &crate::rt::channel::Receiver<LaneRequest>) -> Option<LaneRequest> {
+        landed.recv().ok()
     }
 
     /// Step `landing.step` of engine frame `landing.frame` landed: its

@@ -2017,6 +2017,163 @@ fn a_step_settles_its_fires_before_the_next_step_lands() {
     let _ = lane.shutdown();
 }
 
+/// An asynchronous engine with room for `room` steps in flight that, with
+/// none for a frame's first step, stops the frame before it: a ticket of no
+/// step (`engine::Engine::submit`), as Metal does where the step would wait
+/// for a prompt pass to land. Its device, a thread of the test's, lands the
+/// oldest step in flight a while later. Each step it fires notes whether
+/// the watched fire had settled by then.
+struct FirstStopEngine {
+    room: usize,
+    next: u64,
+    flights: Arc<std::sync::Mutex<Flights>>,
+    watch: crate::engine::WorkItemCompletion,
+    staged: Arc<std::sync::Mutex<Vec<(::engine::StepDone, bool)>>>,
+    /// Submits asked, fired or not.
+    asked: Arc<AtomicUsize>,
+}
+
+impl ::engine::Engine for FirstStopEngine {
+    fn committed_covers(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn measured_at_load(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn skips_measuring(&self) -> bool {
+        false
+    }
+
+    fn kind(&self) -> &'static str {
+        "first-stop"
+    }
+
+    fn load(&mut self, _request: engine::LoadRequest) -> engine::Result<engine::Loaded> {
+        Err(engine::Error::Load("no model".into()))
+    }
+
+    fn submit(&mut self, frame: &engine::FrameSubmission) -> engine::Result<engine::FrameTicket> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let id = ::engine::FrameId(self.next);
+        self.next += 1;
+        let mut fired = Vec::new();
+        for step in 0..frame.steps.len() {
+            let mut flights = self.flights.lock().unwrap();
+            if flights.flying.len() >= self.room {
+                break;
+            }
+            let done = ::engine::StepDone {
+                frame: id,
+                step: step as u32,
+            };
+            flights.flying.push_back(done);
+            self.staged
+                .lock()
+                .unwrap()
+                .push((done, self.watch.is_settled()));
+            fired.push(Default::default());
+        }
+        Ok(engine::FrameTicket {
+            id,
+            steps: fired,
+            ..Default::default()
+        })
+    }
+
+    fn settle_frame(&mut self, _ticket: &mut ::engine::FrameTicket) -> ::engine::Result<()> {
+        Ok(())
+    }
+
+    fn completion(&mut self) -> Option<&mut dyn ::engine::Completion> {
+        Some(self)
+    }
+}
+
+impl ::engine::Completion for FirstStopEngine {
+    fn on_complete(&mut self, sink: ::engine::CompletionSink) {
+        self.flights.lock().unwrap().sink = Some(sink);
+    }
+
+    fn asynchronous(&self) -> bool {
+        true
+    }
+}
+
+/// A frame whose first step finds no room on an engine that stops it
+/// there, with no step fired, goes again once the step in flight lands:
+/// the lane waits for that landing, settles its fire, and only then has
+/// the frame staged. Its first step is staged after the prompt pass's
+/// token reached its guest, not before.
+#[test]
+fn a_frame_stopped_before_its_first_step_goes_once_the_step_in_flight_lands() {
+    let (first, first_fires) = frame_of(&[&[(100, false)]]);
+    let (second, second_fires) = frame_of(&[&[(101, false)]]);
+    let flights = Arc::new(std::sync::Mutex::new(Flights::default()));
+    let staged = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut lane = Lane::spawn(
+        0,
+        Some(crate::engine::backend::wrap_test_engine(FirstStopEngine {
+            room: 1,
+            next: 0,
+            flights: Arc::clone(&flights),
+            watch: first_fires[0][0].clone(),
+            staged: Arc::clone(&staged),
+            asked: Arc::clone(&asked),
+        })),
+        Arc::new(SchedulerStats::default()),
+    );
+    // The device: the oldest step in flight lands now and then, once the
+    // second frame was asked for and found no room.
+    let stop = Arc::new(AtomicBool::new(false));
+    let device = {
+        let (flights, stop, watch, asked) = (
+            Arc::clone(&flights),
+            Arc::clone(&stop),
+            first_fires[0][0].clone(),
+            Arc::clone(&asked),
+        );
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(30));
+                if asked.load(std::sync::atomic::Ordering::Acquire) >= 2 {
+                    RoomEngine::land_oldest(&flights, &watch);
+                }
+            }
+        })
+    };
+    let first = within("the first launch is answered", lane.fire(first, false))
+        .expect("the first launch is answered");
+    let second = within("the second launch is answered", lane.fire(second, false))
+        .expect("the second launch is answered");
+    for (what, frame) in [("the first frame", first), ("the second frame", second)] {
+        let Ok(frame) = frame else {
+            panic!("{what} is taken");
+        };
+        let landed = within(what, frame);
+        assert!(landed.is_ok(), "{what} lands: {landed:?}");
+    }
+    for fire in first_fires.iter().chain(&second_fires).flatten() {
+        let settled = within("a fire settles", fire.clone());
+        assert!(settled.is_ok(), "every fire commits: {settled:?}");
+    }
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    device.join().expect("the device thread ends");
+    let staged = staged.lock().unwrap().clone();
+    assert_eq!(staged.len(), 2, "each frame's one step is staged once: {staged:?}");
+    assert!(
+        asked.load(std::sync::atomic::Ordering::Acquire) > 2,
+        "the second frame was stopped before its first step at least once"
+    );
+    assert!(
+        !staged[0].1 && staged[1].1,
+        "the second frame's step is staged after the first's fire settled: {staged:?}"
+    );
+    let _ = lane.shutdown();
+}
+
 /// A launch split into two engine frames whose second lands before its
 /// first is refused by name: every fire of the launch fails, none on
 /// another frame's tokens.

@@ -3356,6 +3356,27 @@ impl Shell {
                 .is_some_and(|flight| flight.pending.landed())
     }
 
+    /// Whether a step attaching `instances` stages now without waiting on
+    /// the device: an arm is free ([`Self::stages_without_waiting`]), and
+    /// no frame its fence waits out (its instances' own past what each may
+    /// keep in flight, and those of the instances sharing their rings) is
+    /// still to land.
+    #[must_use]
+    pub fn step_stages_without_waiting(&self, instances: &[engine::InstanceId]) -> bool {
+        self.stages_without_waiting() && !self.fence_waits(instances, true)
+    }
+
+    /// Whether this shard serves its frames alone: no tensor-parallel peer
+    /// and no pipeline stage beside it whose frames step with its own.
+    #[must_use]
+    pub fn serves_alone(&self) -> bool {
+        #[cfg(target_vendor = "apple")]
+        if self.tp.is_some() {
+            return false;
+        }
+        self.host_comm.is_none()
+    }
+
     #[must_use]
     pub fn weights_warm(&self) -> bool {
         self.weights.warm()

@@ -631,17 +631,29 @@ impl Metal {
         let mut pending = Vec::with_capacity(frame.steps.len());
         let mut refused = None;
         for (index, step) in frame.steps.iter().enumerate() {
-            // Past its first step, an asynchronous frame stops where the next
-            // step would wait on the device for an arm: waiting here would
-            // hold the caller, and with it the landing of the step it waits
-            // on, until this submit returned, a step later. The caller lands
-            // what landed and submits the rest (`engine::FrameTicket`).
-            if index > 0
-                && engine::Completion::asynchronous(self)
-                && self
-                    .shell
-                    .as_ref()
-                    .is_some_and(|shell| !shell.stages_without_waiting())
+            // An asynchronous frame stops where its next step would wait on
+            // the device, for an arm or for a frame its fence waits out (a
+            // pass of its own instances, or of one sharing their rings, still
+            // to land): waiting here would hold the caller, and with it the
+            // landing of the step it waits on, until this submit returned,
+            // the next frame encoded. The caller lands what lands meanwhile
+            // and submits the rest (`engine::FrameTicket`). A shard serving
+            // alone stops so before its first step too, a ticket of none: a
+            // prompt pass's first token reaches its guest before the decode
+            // staged behind it is encoded. Past its first step, any shard
+            // stops where no arm is free. Every step in flight was fired
+            // with the completion sink, which tells its landing: the caller
+            // waits for that landing as this submit would have.
+            if engine::Completion::asynchronous(self)
+                && self.shell.as_ref().is_some_and(|shell| {
+                    if shell.serves_alone() && self.sink.is_some() {
+                        let instances: Vec<InstanceId> =
+                            step.attachments.iter().map(|a| a.instance).collect();
+                        !shell.step_stages_without_waiting(&instances)
+                    } else {
+                        index > 0 && !shell.stages_without_waiting()
+                    }
+                })
             {
                 break;
             }
