@@ -228,7 +228,7 @@ const ROWS: [&str; 11] = [
     "minimax-m3-mini-bf16-kv-bf16",
     "nemotron3-nano-mini-bf16-kv-bf16",
     "qwen3-30b-a3b-mini-bf16-kv-bf16",
-    "qwen35-d0.8b-bf16-kv-bf16",
+    "qwen35_d0p8b-bf16-kv-bf16",
     "dots3-note-mini-bf16-kv-bf16",
     "inkling-mini-l7-e8-bf16-kv-bf16",
 ];

@@ -28,7 +28,7 @@ fn an_unfolded_decode_is_the_folded_one() {
     if !backend_metal::device::present() {
         return;
     }
-    let fixture = fixture_of("qwen35-tiny", None);
+    let fixture = fixture_of("qwen35_tiny", None);
     let mut shell = load_with(&fixture, 1024);
     assert!(shell.serves_rs_verbs(), "a hybrid model");
     let word = |n: u32| fixture.trace.facts.word(&Request::new(n, false));

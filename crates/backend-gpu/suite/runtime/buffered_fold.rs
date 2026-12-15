@@ -348,8 +348,8 @@ fn assert_answers(got: &[f32], want: &[f32], other: &[f32], what: &str) {
 /// The same contract over a gated-delta model with no PLE (Qwen3.5).
 #[test]
 fn a_gdn_buffered_fold_is_the_fold_it_replaces() {
-    if let Some(model) = Model::load("qwen35-tiny") {
-        holds_the_contract(model, "qwen35-tiny");
+    if let Some(model) = Model::load("qwen35_tiny") {
+        holds_the_contract(model, "qwen35_tiny");
     }
 }
 

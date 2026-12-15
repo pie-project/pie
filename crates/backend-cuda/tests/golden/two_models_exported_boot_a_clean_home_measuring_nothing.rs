@@ -65,7 +65,7 @@ fn two_models_exported_boot_a_clean_home_measuring_nothing() {
     let fixtures = cache_dir();
     let models = [
         fixture("qwen3-micro-text", &fixtures),
-        fixture("qwen35-tiny", &fixtures),
+        fixture("qwen35_tiny", &fixtures),
     ];
     for fixture in &models {
         let timed = load(fixture, &measured).measured_at_load().to_vec();

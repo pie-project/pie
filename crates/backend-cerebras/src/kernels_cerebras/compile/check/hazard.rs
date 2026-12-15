@@ -1313,8 +1313,7 @@ mod tests {
     /// attention's keys are a hub loop and its norms none; as emitted (async sends), none.
     #[test]
     fn kleins_attention_keys_are_a_hub_loop_unless_sent_async() {
-        let t = poem_compiler::catalog::repository()
-            .parse("flux2-klein-4b-bf16-kv-bf16")
+        let t = poem_compiler::catalog::parse("flux2-klein-4b-bf16-kv-bf16")
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
         let p = crate::kernels_cerebras::compile::stream::tiled::program_upto(
@@ -1353,8 +1352,7 @@ mod tests {
             taps: Vec::new(),
             anneal: Default::default(),
         };
-        let t = poem_compiler::catalog::repository()
-            .parse("flux2-mini-bf16-kv-bf16")
+        let t = poem_compiler::catalog::parse("flux2-mini-bf16-kv-bf16")
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
         let l = crate::kernels_cerebras::compile::stream::gemm::lower(&t, &o, &[])

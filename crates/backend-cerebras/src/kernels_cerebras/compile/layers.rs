@@ -255,8 +255,8 @@ mod tests {
     #[test]
     fn a_shape_states_its_traces_layer_program() {
         for name in [
-            "qwen35-d9b-bf16-kv-bf16",
-            "qwen35-d0.8b-bf16-kv-bf16",
+            "qwen35_d9b-bf16-kv-bf16",
+            "qwen35_d0p8b-bf16-kv-bf16",
             "qwen3-8b-bf16-kv-bf16",
             "llama31-8b-bf16-kv-bf16",
             "gemma4-e2b-bf16-kv-bf16",
@@ -265,8 +265,7 @@ mod tests {
             "gptoss-20b-bf16-mxfp4-kv-bf16",
             "qwen3-30b-a3b-mini-bf16-kv-bf16",
         ] {
-            let t = poem_compiler::catalog::repository()
-                .parse(name)
+            let t = poem_compiler::catalog::parse(name)
                 .unwrap_or_else(|| panic!("{name} parses"))
                 .trace(poem_ir::Platform::Cerebras);
             let a = poem_compiler::analysis::analyze(&t).unwrap();

@@ -1431,8 +1431,7 @@ mod tests {
     use crate::kernels_cerebras::compile::floor::Coord;
 
     fn trace() -> Trace {
-        poem_compiler::catalog::repository()
-            .parse("flux2-mini-bf16-kv-bf16")
+        poem_compiler::catalog::parse("flux2-mini-bf16-kv-bf16")
             .expect("flux2-mini parses")
             .trace(poem_ir::Platform::Cerebras)
     }

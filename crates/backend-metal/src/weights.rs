@@ -2068,7 +2068,7 @@ mod tests {
     }
 
     fn the_store_is_laid_out_aligned_disjoint_and_in_plan_order() {
-        let trace = poem_compiler::catalog::deployment("qwen35-d0.8b-bf16-kv-bf16")
+        let trace = poem_compiler::catalog::deployment("qwen35_d0p8b-bf16-kv-bf16")
             .expect("the catalog ships the deployment")
             .trace(Platform::Metal);
         let places = places(&trace).expect("every param of a bf16 deployment has an element size");

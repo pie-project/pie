@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn ane_mlp_weights_are_found_and_excluded_from_plain_projections() {
         let catalog = super::catalog();
-        let row = poem_compiler::catalog::deployment("qwen35-d0.8b-u4g64-kv-bf16")
+        let row = poem_compiler::catalog::deployment("qwen35_d0p8b-u4g64-kv-bf16")
             .expect("qwen35-d0.8b-u4g64-kv-bf16 in catalog");
         let covered = poem_compiler::fuse::select::annotate_specs(
             row.trace(poem_ir::Platform::Metal),

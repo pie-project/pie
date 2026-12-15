@@ -258,8 +258,7 @@ mod tests {
             crate::kernels_cerebras::compile::target::searched("gemma4-e4b-mini-l24-bf16-kv-bf16")
                 .plan;
         crate::kernels_cerebras::compile::program::Program::of(p).unwrap();
-        let t = poem_compiler::catalog::repository()
-            .parse("gemma4-e4b-mini-l1-bf16-kv-bf16")
+        let t = poem_compiler::catalog::parse("gemma4-e4b-mini-l1-bf16-kv-bf16")
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
         let e = crate::kernels_cerebras::compile::target::plan(
@@ -273,8 +272,7 @@ mod tests {
     /// KV) on six units of seven would mix them (the chip hung on that pick); seven of six plan.
     #[test]
     fn units_of_mixed_layer_kinds_are_refused() {
-        let t = poem_compiler::catalog::repository()
-            .parse("gemma4-e4b-bf16-kv-bf16")
+        let t = poem_compiler::catalog::parse("gemma4-e4b-bf16-kv-bf16")
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
         let s = crate::kernels_cerebras::compile::target::shape(&t).unwrap();

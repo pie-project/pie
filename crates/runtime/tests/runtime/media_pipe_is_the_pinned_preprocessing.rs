@@ -134,7 +134,7 @@ mod png {
 mod qwen {
     use super::*;
 
-    const DEPLOYMENT: &str = "qwen35-d0.8b-vision-u4g64-kv-bf16";
+    const DEPLOYMENT: &str = "qwen35_d0p8b-vision-u4g64-kv-bf16";
 
     #[test]
     fn media_pipe_is_the_pinned_preprocessing_every_case() {
