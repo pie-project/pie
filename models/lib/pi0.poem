@@ -17,9 +17,11 @@ load("./reads.poem", "flattened")
 
 # PaliGemma's tokenizer: Gemma's SentencePiece BPE with PaliGemma's location
 # and segmentation tokens, its ends and image placeholder pinned where
-# PaliGemma's processor spells them.
+# PaliGemma's processor spells them, `<bos>` before a text as it adds it.
+# `lerobot/pi0_base` ships no tokenizer: PaliGemma's `tokenizer.json` is set
+# beside its weights.
 TOKENIZER = tokenizer.sentencepiece_bpe(
-    vocab = 257152,
+    vocab = 257153,
     prepend = "none",
     unk_id = 3,
     specials = {
@@ -29,6 +31,7 @@ TOKENIZER = tokenizer.sentencepiece_bpe(
         "<unk>": 3,
         "<image>": 257152,
     },
+    roles = {"bos": "<bos>"},
 )
 
 MEAN = [0.5, 0.5, 0.5]

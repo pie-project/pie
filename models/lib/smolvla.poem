@@ -17,7 +17,9 @@ load("./reads.poem", "flattened")
 
 # SmolVLM2's tokenizer: byte-level BPE (individual digits split apart; its
 # split left unchecked), its ends and image markers pinned where the release
-# spells them.
+# spells them. `lerobot/smolvla_base` ships no tokenizer: its `config.json`
+# names `HuggingFaceTB/SmolVLM2-500M-Video-Instruct`, whose `tokenizer.json`
+# is set beside its weights.
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 49280,
     specials = {

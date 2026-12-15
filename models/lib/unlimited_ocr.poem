@@ -33,7 +33,8 @@ load("./reads.poem", "flattened")
 # Unlimited-OCR's and Unlimited-SVG's tokenizer: DeepSeek-V3's byte-level
 # BPE (its split left unchecked), its ends and image placeholder pinned
 # where both releases spell them. Unlimited-SVG adds its own tokens past
-# these; both files hold 128,827 ids.
+# these; both files hold 128,827 ids, and both start a text with the same
+# token.
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 128827,
     specials = {
@@ -44,6 +45,7 @@ TOKENIZER = tokenizer.byte_bpe(
         "<|User|>": 128825,
         "<|Assistant|>": 128826,
     },
+    roles = {"bos": "<｜begin▁of▁sentence｜>"},
 )
 
 def image(v):

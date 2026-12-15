@@ -16,7 +16,8 @@ load("./nn.poem", "layernorm")
 load("./reads.poem", "flattened")
 
 # BART's tokenizer as Florence-2 ships it: byte-level BPE (GPT-2's split),
-# its ends pinned where the release spells them. Florence-2's processor
+# its ends pinned where the release spells them, `<s>` before a text and
+# `</s>` after it as its post-processor adds them. Florence-2's processor
 # adds its location and task tokens past these at run time.
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 50265,
@@ -27,6 +28,7 @@ TOKENIZER = tokenizer.byte_bpe(
         "<unk>": 3,
         "<mask>": 50264,
     },
+    roles = {"bos": "<s>", "eos": "</s>"},
 )
 
 MEAN = [0.485, 0.456, 0.406]

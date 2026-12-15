@@ -17,7 +17,9 @@ load("./peft.poem", "residual_lora")
 load("./reads.poem", "flattened")
 
 # GPT-2's tokenizer as Moondream 2 ships it: byte-level BPE, its end pinned
-# where the release spells it.
+# where the release spells it. The releases through 2025-04-14 speak it. The
+# 2025-06-21 release (the repository's `main`) speaks
+# `moondream/starmie-v1`, its end at 0, though it still carries this file.
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 50295,
     specials = {"<|endoftext|>": 50256},
