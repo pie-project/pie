@@ -49,6 +49,7 @@ use futures::{Stream, StreamExt};
 use ids::TenantId;
 use serde_json::{Value, json};
 
+use super::multipart::{self, Unread};
 use crate::GatewayState;
 use crate::ingress::identity::REQUEST_ID_HEADER;
 use crate::session::{Identity, Resume, SessionError, SessionHandle, TokenRx, TurnInput};
@@ -67,22 +68,31 @@ pub fn route(inferlet: &'static str) -> MethodRouter<GatewayState> {
               body: Result<Bytes, BytesRejection>| async move {
             match body {
                 Ok(body) => relay(state, inferlet, uri, query, headers, body).await,
-                Err(why) => unread(inferlet, &why),
+                Err(why) if why.status() == StatusCode::PAYLOAD_TOO_LARGE => too_large(
+                    inferlet,
+                    multipart::boundary(&headers).map(|_| multipart::largest_file()),
+                ),
+                Err(why) => refused(inferlet, why.status(), &why.body_text()),
             }
         },
     )
 }
 
-/// A body that was not read, for its size or otherwise, in the error shape of
-/// the API `inferlet` speaks.
-fn unread(inferlet: &str, why: &BytesRejection) -> Response {
-    let status = why.status();
+/// A body past the limit: as it came, or, where it is a form, as the JSON it
+/// is read into, which a file of at most `largest` bytes fits.
+fn too_large(inferlet: &str, largest: Option<usize>) -> Response {
+    let mut message = format!("request too large: the limit is {MAX_CLIENT_FRAME_BYTES} bytes");
+    if let Some(largest) = largest {
+        message += &format!(
+            " as JSON, its files in base64; the largest file that fits is {largest} bytes"
+        );
+    }
+    refused(inferlet, StatusCode::PAYLOAD_TOO_LARGE, &message)
+}
+
+/// A body that was not read, in the error shape of the API `inferlet` speaks.
+fn refused(inferlet: &str, status: StatusCode, message: &str) -> Response {
     let large = status == StatusCode::PAYLOAD_TOO_LARGE;
-    let message = if large {
-        format!("request too large: the limit is {MAX_CLIENT_FRAME_BYTES} bytes")
-    } else {
-        why.body_text()
-    };
     let body = match inferlet {
         "compat-anthropic" => {
             let kind = if large {
@@ -548,7 +558,20 @@ async fn relay(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let body: Value = if body.is_empty() {
+    let body: Value = if let Some(boundary) = multipart::boundary(&headers) {
+        let read = match boundary {
+            Ok(boundary) => multipart::object(body, boundary).await,
+            Err(why) => Err(why),
+        };
+        match read {
+            Ok(object) => object,
+            Err(Unread::TooLarge { largest }) => return too_large(inferlet, Some(largest)),
+            Err(Unread::Malformed(why)) => {
+                let message = format!("body is not a form: {why}");
+                return refused(inferlet, StatusCode::BAD_REQUEST, &message);
+            }
+        }
+    } else if body.is_empty() {
         Value::Object(Default::default())
     } else {
         match serde_json::from_slice(&body) {
@@ -1104,10 +1127,9 @@ mod tests {
                 Bytes::from_request(request, &()).await
             };
             assert!(read(MAX_CLIENT_FRAME_BYTES).await.is_ok());
-            let response = unread(
-                inferlet,
-                &read(MAX_CLIENT_FRAME_BYTES + 1).await.unwrap_err(),
-            );
+            let why = read(MAX_CLIENT_FRAME_BYTES + 1).await.unwrap_err();
+            assert_eq!(why.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+            let response = too_large(inferlet, None);
             assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
             let body = axum::body::to_bytes(response.into_body(), 4096)
                 .await
