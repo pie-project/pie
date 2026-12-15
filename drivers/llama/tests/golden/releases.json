@@ -1,0 +1,7 @@
+[
+  {"name": "llama31_8b", "repo": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8", "revision": "5bbe28ab517619a8766527ab71c5df1f6f162f1d", "driver_args": {}},
+  {"name": "llama32_1b", "repo": "RedHatAI/Llama-3.2-1B-Instruct-FP8", "revision": "de3479af8d9baea18038526a9e826d520d8edf11", "driver_args": {"date": "today"}},
+  {"name": "llama33_70b", "repo": "RedHatAI/Llama-3.3-70B-Instruct-FP8-dynamic", "revision": "88d60ad033328d4c9d951ffa2cc8dd91cf36b70b", "driver_args": {}},
+  {"name": "llama4_scout", "repo": "RedHatAI/Llama-4-Scout-17B-16E-Instruct-FP8-dynamic", "revision": "af0bc64f9ffb8cad161b06c9a0d104b8a2c613e8", "driver_args": {"headers": "header_start", "date": "", "pythonic_tools": true}},
+  {"name": "llama4_maverick", "repo": "RedHatAI/Llama-4-Maverick-17B-128E-Instruct-FP8", "revision": "2d711ab90b3c085135df9c666bd72d3731d1eb89", "driver_args": {"headers": "header_start", "date": "", "pythonic_tools": true}}
+]
