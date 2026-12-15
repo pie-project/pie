@@ -499,3 +499,56 @@ pub fn t5_checkpoint_with(
     }
     t.written(dir, edit)
 }
+
+/// A BART encoder-decoder's dimensions.
+#[derive(Clone, Copy, Debug)]
+pub struct Bart {
+    pub vocab: u64,
+    pub d_model: u64,
+    pub ffn: u64,
+    pub layers: u64,
+    pub max_pos: u64,
+}
+
+/// A BART checkpoint of dimensions `c` stored at `dtype`: bare `BartModel`'s
+/// names as the releases' safetensors spell them or, with `prefixed`,
+/// `BartForConditionalGeneration`'s under `model.`.
+pub fn bart_checkpoint(dir: &Path, c: &Bart, dtype: Stored, prefixed: bool) -> ztensor::Source {
+    bart_checkpoint_with(dir, c, dtype, prefixed, |_| {})
+}
+
+/// [`bart_checkpoint`], its tensors edited by `edit` before it is written.
+pub fn bart_checkpoint_with(
+    dir: &Path,
+    c: &Bart,
+    dtype: Stored,
+    prefixed: bool,
+    edit: impl FnOnce(&mut Vec<Held>),
+) -> ztensor::Source {
+    let p = if prefixed { "model." } else { "" };
+    let d = c.d_model;
+    let mut t = Tensors::new(dtype);
+    t.put(format!("{p}shared.weight"), &[c.vocab, d]);
+    for side in ["encoder", "decoder"] {
+        let s = |leaf: &str| format!("{p}{side}.{leaf}");
+        t.put(s("embed_positions.weight"), &[c.max_pos + 2, d]);
+        t.norm(&s("layernorm_embedding"), d, true);
+        for l in 0..c.layers {
+            let n = |leaf: &str| s(&format!("layers.{l}.{leaf}"));
+            let mut attns = vec!["self_attn"];
+            if side == "decoder" {
+                attns.push("encoder_attn");
+            }
+            for a in attns {
+                for x in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                    t.linear(&n(&format!("{a}.{x}")), d, d, true);
+                }
+                t.norm(&n(&format!("{a}_layer_norm")), d, true);
+            }
+            t.linear(&n("fc1"), c.ffn, d, true);
+            t.linear(&n("fc2"), d, c.ffn, true);
+            t.norm(&n("final_layer_norm"), d, true);
+        }
+    }
+    t.written(dir, edit)
+}
