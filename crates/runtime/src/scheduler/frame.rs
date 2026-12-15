@@ -60,9 +60,6 @@ const STRICT_WATCHDOG_US: u64 = 1_000_000;
 
 const GATHER_POLL_US: u64 = 500;
 const JOIN_HOLD_US: u64 = 2_000;
-/// How long past its admission a process that has not fired yet holds a
-/// frame with the device idle ([`FramePolicy::with_arrival_hold`]).
-const ARRIVAL_HOLD_US: u64 = 4_000;
 
 struct ArrivedFire {
     slot: u32,
@@ -163,6 +160,16 @@ struct SealedFrame {
     widest: usize,
     /// Its members whose fires in it are a prompt's.
     prompts: BTreeSet<ProcessId>,
+    /// The tokens its fires carry, all waves.
+    tokens: usize,
+}
+
+/// A prompt frame as it ran: the tokens it carried and how long it took
+/// from its post to its landing.
+#[derive(Clone, Copy, Debug)]
+struct PromptPass {
+    tokens: usize,
+    span: Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -271,9 +278,18 @@ pub(crate) struct FramePolicy {
     /// ([`Self::with_arrival_hold`]).
     arrival_hold: bool,
     /// Processes admitted to execute that have not fired yet, as of their
-    /// admission: each holds a frame with the device idle for
-    /// [`ARRIVAL_HOLD_US`] at most, until its first fire.
+    /// admission: each holds a frame with the device idle until its first
+    /// fire, while the hold pays ([`Self::arrivals_until`]).
     arriving: BTreeMap<ProcessId, Instant>,
+    /// The tokens of the frame last handed out to post
+    /// ([`FramePlan::Dispatch`]).
+    dispatched_tokens: usize,
+    /// When the prompt frame last posted went to the engine, and its tokens.
+    prompt_posted: Option<(Instant, usize)>,
+    /// The last prompt frame that landed, and the last before it that
+    /// carried another number of tokens: the two points of the line a
+    /// prompt frame's cost is read off ([`Self::pass_cost`]).
+    passes: [Option<PromptPass>; 2],
     gather_seq: u64,
     quiesce_mark: Option<u64>,
     /// The lanes with a fire in a posted frame, exactly
@@ -341,10 +357,11 @@ impl FramePolicy {
     }
 
     /// A frame with the device idle waits for processes just admitted that
-    /// have not fired yet, each for [`ARRIVAL_HOLD_US`] past its admission at
-    /// most ([`::engine::Capabilities::hold_for_arrivals`]): on an engine
-    /// whose frames run long, lanes arriving together start in one frame
-    /// rather than the later ones waiting out the first one's.
+    /// have not fired yet, as long as the wait costs the frames ready less
+    /// than a prompt pass costs the arrivals ([`Self::arrivals_until`],
+    /// [`::engine::Capabilities::hold_for_arrivals`]): on an engine whose
+    /// frames run long, lanes arriving together start in one frame rather
+    /// than the later ones waiting out the first one's.
     pub fn with_arrival_hold(mut self, hold: bool) -> Self {
         self.arrival_hold = hold;
         self
@@ -454,6 +471,10 @@ impl FramePolicy {
     /// output until it retires ([`Self::on_frame_retired`]).
     pub fn on_frame_posted(&mut self, lanes: impl IntoIterator<Item = ProcessId>, now: Instant) {
         let prompts = std::mem::take(&mut self.dispatched_prompts);
+        let tokens = std::mem::take(&mut self.dispatched_tokens);
+        if !prompts.is_empty() {
+            self.prompt_posted = Some((now, tokens));
+        }
         for lane in lanes {
             self.in_flight_lanes.insert(lane);
             self.in_flight_since.entry(lane).or_insert(now);
@@ -499,6 +520,9 @@ impl FramePolicy {
             join_hold: None,
             arrival_hold: false,
             arriving: BTreeMap::new(),
+            dispatched_tokens: 0,
+            prompt_posted: None,
+            passes: [None, None],
             gather_seq: 0,
             quiesce_mark: None,
             in_flight_lanes: BTreeSet::new(),
@@ -719,7 +743,18 @@ impl FramePolicy {
         for lane in lanes {
             self.in_flight_lanes.remove(&lane);
             self.in_flight_since.remove(&lane);
-            self.prompts_executing.remove(&lane);
+            if self.prompts_executing.remove(&lane)
+                && let Some((posted, tokens)) = self.prompt_posted.take()
+            {
+                let pass = PromptPass {
+                    tokens,
+                    span: now.saturating_duration_since(posted),
+                };
+                match self.passes[0] {
+                    Some(last) if last.tokens == tokens => self.passes[0] = Some(pass),
+                    last => self.passes = [Some(pass), last.or(self.passes[1])],
+                }
+            }
             if let Some(state) = self.lanes.get_mut(&lane) {
                 state.retired_at = Some(now);
             }
@@ -781,6 +816,20 @@ impl FramePolicy {
         }
     }
 
+    /// A process just started, its instance and its first fire still to
+    /// come: under the arrival hold a frame with the device idle waits for
+    /// it while that pays ([`Self::arrivals_until`]), so requests arriving together
+    /// prefill in one fire rather than the later ones waiting out the
+    /// first one's (one frame of prompts goes at a time). The execution
+    /// gate's grant says the same where a concurrency limit is set
+    /// ([`Self::on_execution_slot_consumed`]); with none, this is the only
+    /// word of an arrival.
+    pub fn on_process_arrived(&mut self, pid: ProcessId) {
+        if self.arrival_hold && !self.lanes.values().any(|lane| lane.owner == Some(pid)) {
+            self.arriving.entry(pid).or_insert_with(Instant::now);
+        }
+    }
+
     pub fn on_admission_queued(&mut self, pid: ProcessId) {
         if !self.admission_queue.contains(&pid) {
             self.admission_queue.push_back(pid);
@@ -797,14 +846,74 @@ impl FramePolicy {
         }
     }
 
+    /// What a prompt frame of `tokens` costs from post to landing, in
+    /// seconds, on the line through the two passes measured last
+    /// ([`Self::passes`]): a fixed cost per pass and one per token. `None`
+    /// until two passes of different sizes landed, or where the larger cost
+    /// less (no line to read).
+    fn pass_cost(&self) -> Option<impl Fn(f64) -> f64 + use<>> {
+        let [Some(last), Some(other)] = self.passes else {
+            return None;
+        };
+        let per_token = (last.span.as_secs_f64() - other.span.as_secs_f64())
+            / (last.tokens as f64 - other.tokens as f64);
+        if per_token.is_nan() || per_token < 0.0 {
+            return None;
+        }
+        let fixed = last.span.as_secs_f64() - per_token * last.tokens as f64;
+        Some(move |tokens: f64| fixed + per_token * tokens)
+    }
+
     /// Until when a frame with the device idle waits for the processes
-    /// admitted in the last [`ARRIVAL_HOLD_US`] that have not fired yet;
-    /// `None` where none is.
+    /// that arrived and have not fired yet; `None` where it goes now.
+    ///
+    /// One prompt frame goes at a time. Held for them, the frames ready and
+    /// the arrivals land together, after one pass of all their tokens.
+    /// Sealed now, the ready land after a pass of theirs, and the arrivals
+    /// after another of their own behind it. Each arrival is taken to carry
+    /// what a ready lane carries on average. The hold pays by what the
+    /// second schedule's first tokens, summed, land later than the first's
+    /// ([`Self::pass_cost`]); the frame waits while the waits it has cost
+    /// the frames ready, summed, are short of that. Where a pass costs its
+    /// tokens alone, the sum is never shorter held, and nothing waits; the
+    /// more of a pass is fixed, the longer the hold pays. An arrival older
+    /// than the ready frame's pass gains nothing from it: had the frame gone
+    /// when it arrived, the pass would be over. With no cost measured,
+    /// nothing is weighed and nothing waits.
     fn arrivals_until(&mut self, now: Instant) -> Option<Instant> {
-        let hold = Duration::from_micros(ARRIVAL_HOLD_US);
+        let cost = self.pass_cost()?;
+        let ready: Vec<(Instant, usize)> = self
+            .lanes
+            .values()
+            .filter_map(|lane| lane.frames.front())
+            .filter(|frame| frame.is_complete())
+            .filter_map(|frame| {
+                let tokens = frame.fires.iter().map(|fire| fire.tokens).sum();
+                frame.complete_at.map(|at| (at, tokens))
+            })
+            .collect();
+        if ready.is_empty() {
+            return None;
+        }
+        let ready_count = ready.len() as f64;
+        let ready_tokens = ready.iter().map(|&(_, tokens)| tokens as f64).sum::<f64>();
+        let pass = Duration::try_from_secs_f64(cost(ready_tokens)).unwrap_or(Duration::ZERO);
         self.arriving
-            .retain(|_, at| now.saturating_duration_since(*at) < hold);
-        self.arriving.values().max().map(|&at| at + hold)
+            .retain(|_, at| now.saturating_duration_since(*at) < pass);
+        if self.arriving.is_empty() {
+            return None;
+        }
+        let arriving_count = self.arriving.len() as f64;
+        let arriving_tokens = arriving_count * ready_tokens / ready_count;
+        let held = (ready_count + arriving_count) * cost(ready_tokens + arriving_tokens);
+        let gone = ready_count * cost(ready_tokens)
+            + arriving_count * (cost(ready_tokens) + cost(arriving_tokens));
+        let waited = ready
+            .iter()
+            .map(|&(at, _)| now.saturating_duration_since(at).as_secs_f64())
+            .sum::<f64>();
+        let left = gone - held - waited;
+        (left > 0.0).then(|| now + Duration::from_secs_f64(left / ready_count))
     }
 
     pub fn has_pending_binds(&self) -> bool {

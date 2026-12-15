@@ -32,6 +32,11 @@ pub type VmEvictionHandler = Arc<dyn Fn(PageKind, &[u32]) + Send + Sync>;
 /// Callback invoked whenever `pinned_pages > target_capacity_pages` (active-pin debt).
 pub type VmDebtHandler = Arc<dyn Fn(u32, CapacityUpdate) + Send + Sync>;
 
+/// Callback invoked whenever the shard's stated `target_capacity_pages`
+/// moves: the room the shared pool leaves under it moved with it
+/// ([`crate::store::slots::SlotPool::budget_moved`]).
+pub type VmCapacityListener = Arc<dyn Fn(CapacityUpdate) + Send + Sync>;
+
 /// Compact dense bitset for logical KV page IDs (`O(1)` lookup/insert/remove,
 /// zero per-element hashing or allocation).
 #[derive(Default)]
@@ -97,6 +102,7 @@ struct VmState {
     last_applied_budget: Option<(Option<u64>, f32)>,
     eviction_handler: Option<VmEvictionHandler>,
     debt_handler: Option<VmDebtHandler>,
+    capacity_listeners: Vec<VmCapacityListener>,
     alloc_ops: u64,
     unpin_ops: u64,
     pin_ops: u64,
@@ -289,6 +295,12 @@ impl VmTracker {
     /// Registers a handler notified when `pinned_pages > target_capacity_pages` (Worker PLEX preemption).
     pub fn set_debt_handler(&self, handler: VmDebtHandler) {
         self.state.lock().unwrap().debt_handler = Some(handler);
+    }
+
+    /// Adds a listener told each time the stated target moves (a shared
+    /// pool bound by it: its room moved, [`crate::store::slots::SlotPool::budget_moved`]).
+    pub fn add_capacity_listener(&self, listener: VmCapacityListener) {
+        self.state.lock().unwrap().capacity_listeners.push(listener);
     }
 
     /// The kv pages the shard last stated it can hand out (`0`: none stated).
@@ -589,8 +601,9 @@ impl VmTracker {
     }
 
     pub fn on_capacity(&self, update: CapacityUpdate) {
-        self.target_capacity_pages
-            .store(update.target_capacity_pages, Ordering::Release);
+        let before = self
+            .target_capacity_pages
+            .swap(update.target_capacity_pages, Ordering::AcqRel);
         self.pinned_pages
             .store(update.pinned_pages, Ordering::Release);
         if update.max_fire_tokens > 0 {
@@ -608,6 +621,14 @@ impl VmTracker {
             let handler = self.state.lock().unwrap().debt_handler.clone();
             if let Some(cb) = handler {
                 cb(debt, update);
+            }
+        }
+        // The target moved: the room the pools bound by it leave moved
+        // with it, and no take or give of theirs tells that.
+        if before != update.target_capacity_pages {
+            let listeners = self.state.lock().unwrap().capacity_listeners.clone();
+            for listener in listeners {
+                listener(update);
             }
         }
     }

@@ -631,6 +631,20 @@ impl Metal {
         let mut pending = Vec::with_capacity(frame.steps.len());
         let mut refused = None;
         for (index, step) in frame.steps.iter().enumerate() {
+            // Past its first step, an asynchronous frame stops where the next
+            // step would wait on the device for an arm: waiting here would
+            // hold the caller, and with it the landing of the step it waits
+            // on, until this submit returned, a step later. The caller lands
+            // what landed and submits the rest (`engine::FrameTicket`).
+            if index > 0
+                && engine::Completion::asynchronous(self)
+                && self
+                    .shell
+                    .as_ref()
+                    .is_some_and(|shell| !shell.stages_without_waiting())
+            {
+                break;
+            }
             if let Some(next) = frame.steps.get(index + 1) {
                 engine::Completion::expect_fire(self, next);
             }
@@ -1180,7 +1194,11 @@ impl Engine for Metal {
             },
             has_lora: true,
             pages_per_lane: false,
-            hold_for_arrivals: false,
+            // A short prompt's fire costs its weights' read whatever its
+            // rows (every expert's, on a MoE): requests arriving together
+            // prefill in one fire, the later ones not waiting out the
+            // first one's (one frame of prompts goes at a time).
+            hold_for_arrivals: true,
             has_attn_page_mask: false,
             draft_block: shell.trace().drafter.map_or(0, |d| d.rows),
             draft_mask_token: shell.trace().drafter.map_or(0, |d| d.mask_token),

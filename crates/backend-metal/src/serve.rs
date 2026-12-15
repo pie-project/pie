@@ -2242,9 +2242,9 @@ impl PreparedLoad<'_> {
             device.reach_indirectly(pools.part_slabs());
             if crate::diag::on().tier_trace {
                 eprintln!(
-                    "residency: the range spans {} buffers, each's address less the first's {:?}",
+                    "residency: the range spans {} buffers, at GPU addresses {:x?}",
                     pools.parts(),
-                    pools.deltas().iter().map(|&d| d as i64).collect::<Vec<_>>()
+                    pools.addresses()
                 );
             }
         }
@@ -2398,7 +2398,7 @@ impl PreparedLoad<'_> {
             keepalive,
             pipelines: {
                 let pipelines = Pipelines::new();
-                pipelines.set_pool(pools.delta_table(), pools.page_ids());
+                pipelines.set_pool(pools.part_reach(), pools.page_ids());
                 pipelines
             },
             handles,
@@ -3342,6 +3342,18 @@ impl Shell {
     #[must_use]
     pub fn airborne_steps(&self) -> usize {
         self.inflight.len()
+    }
+
+    /// Whether a step stages now without waiting on the device: an arm is
+    /// free, or the oldest step in flight has landed and its harvest frees
+    /// one.
+    #[must_use]
+    pub fn stages_without_waiting(&self) -> bool {
+        self.inflight.len() < self.arms.depth()
+            || self
+                .inflight
+                .front()
+                .is_some_and(|flight| flight.pending.landed())
     }
 
     #[must_use]

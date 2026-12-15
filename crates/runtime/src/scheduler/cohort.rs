@@ -525,6 +525,7 @@ forward_all!(
     cap_fires(rows: usize),
     on_execution_slot_released(pid: ProcessId),
     on_execution_slot_consumed(pid: ProcessId),
+    on_process_arrived(pid: ProcessId),
     on_admission_queued(pid: ProcessId),
     on_admission_dequeued(pid: ProcessId),
     on_slotted_terminate(pid: ProcessId),

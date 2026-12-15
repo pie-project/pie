@@ -32,13 +32,29 @@ moe.tile_rows = [
         false,
     );
     // (experts, tokens, fan-out, K, N): row tiles of 16, 64 (which an affine bank runs
-    // at 32), 32 and 8.
+    // at 32), 32 and 8; the last two hold 16-row tiles whose last 8 rows are padding (5 routes
+    // an expert) beside full ones (10 routes an expert), which the half multiply must keep
+    // apart.
     let cases = [
         (6u32, 40u32, 2u32, 128u32, 128u32),
+        (16, 40, 2, 128, 128),
+        (12, 60, 2, 256, 128),
         (4, 200, 2, 256, 256),
         (6, 120, 2, 128, 128),
         (16, 12, 1, 128, 64),
     ];
+    // The routes an expert of a case, as the test routes them.
+    let counts = |experts: u32, tokens: u32, top_k: u32| {
+        let mut counts = vec![0u32; experts as usize];
+        for token in 0..tokens {
+            for slot in 0..top_k {
+                counts[((token * 3 + slot * 5 + token / 7) % experts) as usize] += 1;
+            }
+        }
+        counts
+    };
+    assert!(counts(16, 40, 2).iter().all(|&c| c <= 8), "half tiles");
+    assert!(counts(12, 60, 2).iter().all(|&c| c > 8 && c < 16), "tiles past their first half");
     for exact in [true, false] {
         for &(experts, tokens, top_k, k, n) in &cases {
             let (groups, pairs) = (k / 64, tokens * top_k);

@@ -1946,6 +1946,32 @@ impl Run<'_> {
             U32,
         );
         let ended = self.ctx().watch_open()?;
+        let fill = crate::run::PendingFill {
+            fence: (fence_at, fence_value),
+            landed: (landed_at, landed_value),
+            routes: (staged_at, bytes),
+            param,
+            held,
+            ended,
+        };
+        if self.ctx().waits_each_fire() {
+            // An encode that runs each dispatch as it fires (the kernel
+            // profile) would wait on the await at once, and only this thread
+            // lands it: the await spins until it gives up, which fails every
+            // fire after it. The fill lands first, once the fence has run
+            // (committed here, where it is not yet), and the await then
+            // finds it landed.
+            self.hold_fill(fill);
+            self.ctx().commit_ahead()?;
+            self.drain_fills(true)?;
+            return self.fire_fill_await(
+                seated,
+                t,
+                Tensor::new(fence_word, 1, 1, U32),
+                landed,
+                landed_value,
+            );
+        }
         self.fire_fill_await(
             seated,
             t,
@@ -1953,14 +1979,7 @@ impl Run<'_> {
             landed,
             landed_value,
         )?;
-        self.hold_fill(crate::run::PendingFill {
-            fence: (fence_at, fence_value),
-            landed: (landed_at, landed_value),
-            routes: (staged_at, bytes),
-            param,
-            held,
-            ended,
-        });
+        self.hold_fill(fill);
         self.ctx().commit_ahead()
     }
 
