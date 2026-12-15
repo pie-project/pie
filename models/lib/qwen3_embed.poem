@@ -18,6 +18,7 @@ load("./elemwise.poem", "residual_add")
 load("./nn.poem", "attention", "rmsnorm", "swiglu")
 load("./peft.poem", "residual_lora")
 load("./pool.poem", "pooled", "pooled_embedding")
+load("./qwen25.poem", QWEN25_SPECIALS = "SPECIALS")
 load("./qwen3.poem", "SPECIALS", "TOKENIZER")
 load("./rope.poem", _yarn = "yarn")
 load("./tokenizers.poem", "QWEN2_SPLIT_REGEX")
@@ -32,6 +33,16 @@ EMBED_TOKENIZER = tokenizer.byte_bpe(
     split = QWEN2_SPLIT_REGEX,
     nfc = True,
     specials = SPECIALS,
+    roles = {"eos": "<|endoftext|>"},
+)
+
+# The 4B and 8B embedders': the same over Qwen 2.5's 22 added tokens, the rows
+# their tables hold.
+EMBED_TOKENIZER_151665 = tokenizer.byte_bpe(
+    vocab = 151665,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = QWEN25_SPECIALS,
     roles = {"eos": "<|endoftext|>"},
 )
 

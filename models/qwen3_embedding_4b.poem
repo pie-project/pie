@@ -1,6 +1,6 @@
 # Qwen3-Embedding-4B (`Qwen/Qwen3-Embedding-4B`): last-token pooled.
 
-load("./lib/qwen3_embed.poem", "qwen3_embed")
+load("./lib/qwen3_embed.poem", "EMBED_TOKENIZER_151665", "qwen3_embed")
 
 QWEN3_EMBEDDING_4B = struct(
     layers = 36,
@@ -15,6 +15,7 @@ QWEN3_EMBEDDING_4B = struct(
     pooling = "last",
     theta = 1000000.0,
     norm_eps = 1e-6,
+    tokenizer = EMBED_TOKENIZER_151665,
 )
 
 MODEL = qwen3_embed(QWEN3_EMBEDDING_4B)
