@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use poem::star::{Program, Shelf};
+use poem::star::{Fit, Program, Shelf};
 use poem_compiler::catalog::{Deployment, entries};
 use poem_compiler::identify::{Unidentified, identify_entry};
 use poem_ir::Platform;
@@ -146,6 +146,22 @@ fn an_entry_stating_no_tower_is_listed_where_the_checkpoint_holds_one() {
             entries: vec!["qwen35_a3b".to_string(), "qwen36_35b_a3b".to_string()]
         }
     );
+}
+
+#[test]
+fn no_other_family_s_format_recognizes_a_qwen_3_5_checkpoint() {
+    let tiny = PINS.iter().find(|p| p.entry == "qwen35_tiny.poem").unwrap();
+    for layout in [Layout::Hf, Layout::Mlx] {
+        let dir = Scratch::new(&format!("recognized-{layout:?}"));
+        let src = qwen35_checkpoint(dir.path(), &tiny.dims, layout);
+        let mut shelf = Shelf::over(poem::star::Source::dir(models()));
+        for stem in entries() {
+            let program = shelf.open(&format!("{stem}.poem")).unwrap();
+            let own = program.files().any(|f| f == "lib/qwen35.poem");
+            let foreign = matches!(program.fits(&src), Fit::Foreign);
+            assert!(foreign || own, "{layout:?}: `{stem}`");
+        }
+    }
 }
 
 #[test]

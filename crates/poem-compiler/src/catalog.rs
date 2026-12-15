@@ -1679,12 +1679,25 @@ pub fn repository() -> &'static Catalog {
     &REPOSITORY_CATALOG
 }
 
+/// The deployment `name` names. One both a program's target and an older
+/// package's row is the target: the two are held equal until the package
+/// goes. A row alone is [`repository`]'s.
 #[must_use]
 pub fn deployment(name: &str) -> Option<&'static Deployment> {
-    repository()
-        .deployment(name)
+    target_spelled(name)
+        .or_else(|| repository().deployment(name))
         .or_else(|| FIXTURE_CATALOG.deployment(name))
         .or_else(|| spelled(name))
+}
+
+/// The target `name` spells, where its stem is an entry ([`entries`]) whose
+/// program admits it: an older package's model may share the entry's name and
+/// be stored in ways no one target is.
+fn target_spelled(name: &str) -> Option<&'static Deployment> {
+    let (stem, rest) = name.split_once('-')?;
+    entries().iter().find(|entry| *entry == stem)?;
+    let deploy = spelled_deploy(stem, rest)?;
+    spelled_target(name, stem, deploy).ok()
 }
 
 static SPELLED: LazyLock<std::sync::Mutex<std::collections::HashMap<String, &'static Deployment>>> =
@@ -1949,7 +1962,10 @@ pub fn package_of(id: &str) -> Option<&'static Arc<Package>> {
 /// the test spelling of a program's target ([`deployment`]).
 #[must_use]
 pub fn parse(name: &str) -> Option<Deployment> {
-    repository().parse(name).or_else(|| spelled(name).cloned())
+    target_spelled(name)
+        .cloned()
+        .or_else(|| repository().parse(name))
+        .or_else(|| spelled(name).cloned())
 }
 
 /// `model` deployed as `deploy`, traced as recorded under `name`: a
