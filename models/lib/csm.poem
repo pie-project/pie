@@ -16,14 +16,18 @@ load("./nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "swiglu")
 LLAMA3_SPLIT_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 
 # CSM's tokenizer, Llama 3.2's: byte-level BPE, its 128000 merges'
-# vocabulary then 256 added tokens.
+# vocabulary then 256 added tokens. The release wraps each text in its
+# begin and end tokens.
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 128256,
     split = LLAMA3_SPLIT_REGEX,
     prefer_whole_token = True,
+    roles = {"bos": "<|begin_of_text|>", "eos": "<|end_of_text|>"},
     specials = {
         "<|begin_of_text|>": 128000,
         "<|end_of_text|>": 128001,
+        "<|AUDIO|>": 128002,
+        "<|audio_eos|>": 128003,
         "<|start_header_id|>": 128006,
         "<|end_header_id|>": 128007,
         "<|eot_id|>": 128009,
