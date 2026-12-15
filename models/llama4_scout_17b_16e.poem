@@ -1,0 +1,45 @@
+# Llama 4 Scout (`meta-llama/Llama-4-Scout-17B-16E-Instruct`): sixteen
+# experts in every layer, one a row; its RoPE layers' queries and keys
+# L2-normed, its rotation llama3-scaled; and its ViT, the part `vision`.
+
+load("./lib/llama4.poem", "llama4")
+
+SCOUT = struct(
+    layers = 48,
+    vocab = 202048,
+    hidden = 5120,
+    q_heads = 40,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 16384,
+    moe_inter = 8192,
+    shared_inter = 8192,
+    experts = 16,
+    top_k = 1,
+    moe_step = 1,
+    no_rope_every = 4,
+    use_qk_norm = True,
+    chunk_size = 8192,
+    attn_scale = 0.1,
+    floor_scale = 8192.0,
+    theta = 500000.0,
+    rope_factor = 16.0,
+    rope_low_freq_factor = 1.0,
+    rope_high_freq_factor = 1.0,
+    rope_original_max_position = 8192,
+    norm_eps = 1e-5,
+    vision = struct(
+        depth = 34,
+        hidden = 1408,
+        heads = 16,
+        inter = 5632,
+        patch = 14,
+        image_size = 336,
+        merge = 2,
+        adapter_dim = 4096,
+        theta = 10000.0,
+        norm_eps = 1e-5,
+    ),
+)
+
+MODEL = llama4(SCOUT)
