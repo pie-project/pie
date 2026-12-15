@@ -578,11 +578,8 @@ impl VmTracker {
         if pages.is_empty() {
             return;
         }
-        let handler = {
-            let mut s = self.state.lock().unwrap();
-            self.remove_idle(&mut s, kind, &pages);
-            s.eviction_handler.clone()
-        };
+        // A lookup racing invalidation still needs to pin until final release.
+        let handler = self.state.lock().unwrap().eviction_handler.clone();
         if let Some(cb) = handler {
             cb(kind, &pages);
         }
@@ -1240,6 +1237,47 @@ mod tests {
         };
         let _ = group.load(req).expect("open mock vm group");
         (group, reject, seen)
+    }
+
+    #[test]
+    fn evicted_page_requires_a_pin_until_final_release() {
+        let tracker = Arc::new(VmTracker::new(64));
+        let (mut engine, _, _) = open_mock_vm_group(false);
+        let callback_tracker = Arc::downgrade(&tracker);
+        tracker.set_eviction_handler(Arc::new(move |kind, pages| {
+            let tracker = callback_tracker.upgrade().unwrap();
+            assert!(
+                matches!(
+                    tracker.try_repin_local_or_build_ops(kind, pages).as_slice(),
+                    [ShardMutation::PinPages { kind: PageKind::Kv, pages: ids }] if ids == pages
+                ),
+                "a lookup before store invalidation must still pin the evicted page"
+            );
+        }));
+
+        tracker.note_alloc(PageKind::Kv, &[1]);
+        tracker.note_unpin(PageKind::Kv, &[1], UnpinMode::Droppable);
+        tracker.flush_pending_ops(&mut engine).unwrap();
+        tracker.on_evicted(PageKind::Kv, vec![1]);
+        assert_eq!(
+            tracker
+                .try_repin_local_or_build_ops(PageKind::Kv, &[1])
+                .len(),
+            1
+        );
+
+        tracker.note_free(PageKind::Kv, &[1]);
+        assert!(
+            tracker
+                .try_repin_local_or_build_ops(PageKind::Kv, &[1])
+                .is_empty()
+        );
+        tracker.note_alloc(PageKind::Kv, &[1]);
+        assert!(
+            tracker
+                .try_repin_local_or_build_ops(PageKind::Kv, &[1])
+                .is_empty()
+        );
     }
 
     #[test]
