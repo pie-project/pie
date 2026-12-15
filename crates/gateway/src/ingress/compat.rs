@@ -35,7 +35,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::{
     Json,
     body::Bytes,
-    extract::{Query, State},
+    extract::{Query, State, rejection::BytesRejection},
     http::{HeaderMap, StatusCode, Uri, header},
     response::{
         IntoResponse, Response,
@@ -52,6 +52,7 @@ use serde_json::{Value, json};
 use crate::GatewayState;
 use crate::ingress::identity::REQUEST_ID_HEADER;
 use crate::session::{Identity, Resume, SessionError, SessionHandle, TokenRx, TurnInput};
+use crate::worker::MAX_CLIENT_FRAME_BYTES;
 
 /// Route → the built-in inferlet that serves it.
 pub use client::COMPAT_ROUTES as ROUTES;
@@ -63,8 +64,47 @@ pub fn route(inferlet: &'static str) -> MethodRouter<GatewayState> {
               uri: Uri,
               Query(query): Query<HashMap<String, String>>,
               headers: HeaderMap,
-              body: Bytes| relay(state, inferlet, uri, query, headers, body),
+              body: Result<Bytes, BytesRejection>| async move {
+            match body {
+                Ok(body) => relay(state, inferlet, uri, query, headers, body).await,
+                Err(why) => unread(inferlet, &why),
+            }
+        },
     )
+}
+
+/// A body that was not read, for its size or otherwise, in the error shape of
+/// the API `inferlet` speaks.
+fn unread(inferlet: &str, why: &BytesRejection) -> Response {
+    let status = why.status();
+    let large = status == StatusCode::PAYLOAD_TOO_LARGE;
+    let message = if large {
+        format!("request too large: the limit is {MAX_CLIENT_FRAME_BYTES} bytes")
+    } else {
+        why.body_text()
+    };
+    let body = match inferlet {
+        "compat-anthropic" => {
+            let kind = if large {
+                "request_too_large"
+            } else {
+                "invalid_request_error"
+            };
+            json!({"type": "error", "error": {"type": kind, "message": message}})
+        }
+        "compat-gemini" => json!({"error": {
+            "code": status.as_u16(),
+            "message": message,
+            "status": "INVALID_ARGUMENT",
+        }}),
+        _ => json!({"error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "param": null,
+            "code": large.then_some("request_too_large"),
+        }}),
+    };
+    (status, Json(body)).into_response()
 }
 
 pub fn tenant(headers: &HeaderMap) -> String {
@@ -278,6 +318,10 @@ const OVERSIZE: &str = "-byte message limit";
 
 /// A whole reply too large to relay (ten pictures of 2048x2048, say) is the
 /// client's to ask for in parts: a 400, whose limit a retry does not move.
+///
+/// This comes only once the reply is computed. A driver that can bound its
+/// reply beforehand (the latent driver by its count and size) would better
+/// refuse the request up front.
 fn oversize(message: &str) -> Option<Response> {
     message.contains(OVERSIZE).then(|| {
         (
@@ -1045,6 +1089,43 @@ mod tests {
         for (path, inferlet) in ROUTES {
             assert!(path.starts_with("/v1"), "{path}");
             assert!(!inferlet.is_empty());
+        }
+    }
+
+    /// The body limit is the socket's, and a body past it is refused in the
+    /// error shape its API's clients read.
+    #[tokio::test]
+    async fn a_body_past_the_limit_is_a_413_in_its_apis_shape() {
+        use axum::extract::{DefaultBodyLimit, FromRequest, Request};
+        for (path, inferlet) in ROUTES {
+            let read = async |len: usize| {
+                let mut request = Request::new(axum::body::Body::from(vec![b' '; len]));
+                DefaultBodyLimit::max(MAX_CLIENT_FRAME_BYTES).apply(&mut request);
+                Bytes::from_request(request, &()).await
+            };
+            assert!(read(MAX_CLIENT_FRAME_BYTES).await.is_ok());
+            let response = unread(
+                inferlet,
+                &read(MAX_CLIENT_FRAME_BYTES + 1).await.unwrap_err(),
+            );
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let error = &body["error"];
+            assert!(
+                error["message"].as_str().unwrap().contains("7340032"),
+                "{body}"
+            );
+            match *path {
+                "/v1/messages" => {
+                    assert_eq!(body["type"], "error");
+                    assert_eq!(error["type"], "request_too_large");
+                }
+                "/v1beta/models/{model}" => assert_eq!(error["code"], 413),
+                _ => assert_eq!(error["code"], "request_too_large"),
+            }
         }
     }
 
