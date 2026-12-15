@@ -5,6 +5,7 @@ load("//lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "resid
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("//lib/norm.poem", "layernorm_no_scale", "standardize")
+load("//lib/schedules.poem", "empirically_shifted_flow_sigmas")
 
 TEMPLATE = template("chatml", thinking = True, generation_suffix = "<think>\n\n</think>\n\n", stop = ["<|im_end|>", "<|endoftext|>"])
 TEMPLATE_MISTRAL = template("raw", stop = ["</s>"])
@@ -704,33 +705,6 @@ def vae(c):
 
     return module(s, forward)
 
-def flow_sigmas(arm, width, patch):
-    """BFL's FLUX.2 schedule (`sampling.get_schedule`) as one row of `width`.
-
-    A lane binds one row: `steps`, the step count `n`, and `latent_cells`,
-    the latent's cell count, which this model packs `patch` cells a token.
-    Column `i` holds `e^mu / (e^mu + 1/t_i - 1)` on `t_i = 1 - i/n`
-    (`linspace(1, 1/n, n)`), and 0 from `i = n` on, so a schedule of up to
-    `width - 1` steps reads whole from the first `n + 1` columns. `mu` is
-    the empirical shift of the token count and the step count: the line
-    between the 10- and 200-step fits, the 200-step fit alone past 4300
-    tokens.
-    """
-    a1, b1 = 8.73809524e-5, 1.89833333
-    a2, b2 = 0.00016927, 0.45666666
-    n = arm.input("steps", dtype.f32, "row", 1)
-    seq = arm.input("latent_cells", dtype.f32, "row", 1) * (1.0 / float(patch))
-    m_200 = seq * a2 + b2
-    m_10 = seq * a1 + b1
-    a = (m_200 - m_10) * (1.0 / 190.0)
-    b = m_200 - a * 200.0
-    mu = seq.gt(4300.0).select(m_200, a * n + b)
-    shift = mu.exp()
-    i = iota_like(n, width)
-    t = (i / n) * -1.0 + 1.0
-    sigma = shift / (shift + t.recip() - 1.0)
-    output("sigmas", i.lt(n).select(sigma, 0.0 * i))
-
 # Root model: FLUX.2 denoiser, Qwen3 text encoder, and 2D VAE.
 
 def model(c, deploy):
@@ -750,7 +724,7 @@ def model(c, deploy):
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # Ahead of the towers: stated after the VAE, its nodes split the
         # text tower's capture unit and the plan refused to compile.
-        flow_sigmas(reading("schedule"), 64, 4)  # 64 wide; the denoiser's 2×2 patch
+        empirically_shifted_flow_sigmas(reading("schedule"), 64, 4, 1000)  # a token a 2×2 patch
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
