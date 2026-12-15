@@ -79,11 +79,16 @@ def template(release, time):
 
 def messages(body):
     """The body's messages as transformers is handed them: a call's
-    arguments an object, not its JSON text."""
+    arguments an object, not its JSON text, and a picture an `image` part."""
     out = json.loads(json.dumps(body["messages"]))
     for message in out:
         for call in message.get("tool_calls") or []:
             call["function"]["arguments"] = json.loads(call["function"]["arguments"])
+        if isinstance(message.get("content"), list):
+            message["content"] = [
+                {"type": "image"} if part["type"] == "image_url" else part
+                for part in message["content"]
+            ]
     return out
 
 
