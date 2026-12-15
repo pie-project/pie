@@ -495,9 +495,12 @@ pub fn windows(x: &Value, grid: &Value, window: [u32; 2], share: [u32; 2]) -> (V
     let rec = x.rec();
     let rows = scaled(x.rows(), tiling.row_scale());
     let y = rec.fresh(tensor(rows, x.width(), x.dtype()));
-    // (one bound a window and one past the last: a window is at least a
-    // row, so twice the padded rows hold them)
-    let bounds = scaled(x.rows(), (2 * share[0], share[1]));
+    // One bound a window and one past the last: twice the windows hold them.
+    // The padded rows hold a window each `window`'s area (an axis of 0 spans
+    // at least a row), so queries pooled 2 x 2 and tiled at half the window
+    // take as many bounds as the keys they attend.
+    let area = window[0].max(1) * window[1].max(1);
+    let bounds = scaled(x.rows(), (2 * share[0], share[1] * area));
     let indptr = rec.fresh(tensor(bounds, 1u64, Dtype::I32));
     rec.push(
         Conv::Windows {
