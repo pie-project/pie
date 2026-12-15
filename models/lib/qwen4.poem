@@ -21,7 +21,7 @@ load("./hyper.poem", "hc_expand", "hc_inject", "hc_mix")
 load("./mlp.poem", "gelu_tanh")
 load("./nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./norm.poem", "rmsnorm_gated", "rmsnorm_grouped_plus_one")
-load("./qwen35.poem", "IMAGE", "QWEN38_SPECIALS", "QWEN38_TOKENIZER", "at")
+load("./qwen35.poem", "CHAT_QWEN38", "IMAGE", "QWEN38_SPECIALS", "QWEN38_TOKENIZER", "at")
 load("./reads.poem", "flattened", "product", "squeezed")
 load("./rope.poem", _yarn = "yarn")
 load("./ssm.poem", "gdn_gates")
@@ -885,6 +885,7 @@ def qwen4(c, layers = None, experts = None, yarn = None):
             "mtp_fc": dense,
         }
 
+    driver = getattr(c, "driver", "chatml")
     return model(
         s,
         forward,
@@ -892,4 +893,7 @@ def qwen4(c, layers = None, experts = None, yarn = None):
         parts = {"mtp": "mtp", "vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
+        # Qwen 3.8 Flash Next ships Qwen 3.8's chat template.
+        driver = driver,
+        driver_args = CHAT_QWEN38 if driver == "chatml" else None,
     )

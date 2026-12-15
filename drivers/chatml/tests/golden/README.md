@@ -7,9 +7,9 @@ model on hand:
 | variant       | `driver_args`                                       | release                  |
 |---------------|-----------------------------------------------------|--------------------------|
 | `chatml`      | `{}`                                                | Qwen 3.5 / 3.6           |
-| `interleaved` | `{ preserve_thinking = true, xml_tools = false }`   | Qwen 3.6 27B, 35B-A3B    |
+| `interleaved` | `{ preserve_thinking = true, tools = "json" }`      | Qwen 3.6 27B, 35B-A3B    |
 | `qwen38`      | `{ preserve_thinking = true, reasoning_effort = true }` | Qwen 3.8             |
-| `next`        | `{ xml_tools = false, think_cue = false }`          | Qwen3-Next               |
+| `next`        | `{ tools = "json", think_cue = false }`             | Qwen3-Next               |
 
 - `render.*.json`: OpenAI chat requests (system messages empty, padded and
   several, reasoning in history inline and as `reasoning_content`, thinking
@@ -46,3 +46,15 @@ functions call it), and records both sets:
 
     cd harness
     cargo run --target x86_64-unknown-linux-gnu -- DIR/tokenizer.json ..
+
+## Releases
+
+`release.expected.json` is what each Qwen text release's own chat template
+writes for the same requests, read from its public repository and rendered by
+`harness/releases.py` (which names every repository and the knobs its programs
+state). `src/golden.rs` holds the driver to it, and lists where the two are
+known to differ. It compares text over Qwen3.5's tokenizer, not each
+release's own.
+
+    pip install jinja2
+    python3 harness/releases.py

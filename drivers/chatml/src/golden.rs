@@ -51,7 +51,7 @@ fn template(variant: &str) -> Template {
         .map(|r| r["driver_args"].clone())
         .unwrap_or_else(|| panic!("no variant {variant}"));
     let specials = Specials::find(|literal| tokenizer().token_to_id(literal)).unwrap();
-    Template::new(encode, specials, Variant::of_args(&args).unwrap())
+    Template::new(encode, specials, Variant::of_args(&args).unwrap()).unwrap()
 }
 
 #[test]
@@ -111,12 +111,12 @@ fn an_output_reads_as_the_hosts_decoders_read_it_in_every_variant() {
         assert_eq!(t.cue_opens(true), inside, "{variant}/{name}");
         let mut demux = Demux::new(
             || Text::new(bytes),
-            (t.specials.think_open, t.specials.think_close),
+            t.think,
             inside,
             "SHORTID00000".into(),
             0,
             true,
-            t.variant.xml_tools,
+            t.variant.tools.xml_calls(),
         );
         let tokens: Vec<u32> = serde_json::from_value(want["tokens"].clone()).unwrap();
         let mut events: Vec<Event> = tokens.iter().flat_map(|&t| demux.feed(t)).collect();
@@ -155,4 +155,75 @@ fn an_output_reads_as_the_hosts_decoders_read_it_in_every_variant() {
             .collect();
         assert!(!text.contains("<tool_call>"), "{variant}/{name}: {text:?}");
     }
+}
+
+/// Where the driver writes a prompt otherwise than a release's own chat
+/// template, by the release: no knob covers these.
+const DIFFERS: &[(&str, &[&str])] = &[
+    ("qwen25", &[]),
+    ("qwen3", &[]),
+    ("qwen3_2507", &[]),
+    ("qwen3_coder", &[]),
+    // Reasoning is read from `reasoning_content` alone: spelled inline, it stays
+    // in the content behind an empty block.
+    ("qwen38_flash_next", &["history_reasoning_inline"]),
+    // As Qwen 3.8 Flash Next's.
+    ("bonsai_2p5", &["history_reasoning_inline"]),
+];
+
+/// Each release's template over the scenarios (`release.expected.json`,
+/// recorded by `harness/releases.py`) is the text of the driver's prompt with
+/// the knobs the release's programs state, except exactly where `DIFFERS` says.
+#[test]
+#[ignore = "needs QWEN35_TOKENIZER: Qwen3.5's tokenizer.json"]
+fn a_prompt_is_the_text_each_releases_template_writes_but_where_known() {
+    let scenarios = golden("render.scenario.json");
+    let specials = Specials::find(|literal| tokenizer().token_to_id(literal)).unwrap();
+    let recorded = golden("release.expected.json");
+    for (release, differs) in DIFFERS {
+        let rows: Vec<&Value> = recorded
+            .iter()
+            .filter(|r| r["release"] == *release)
+            .collect();
+        assert_eq!(rows.len(), scenarios.len(), "{release}");
+        let mut found = Vec::new();
+        for want in rows {
+            // A conversation the template refuses has no text to compare.
+            let Some(text) = want["text"].as_str() else {
+                continue;
+            };
+            let name = want["name"].as_str().unwrap();
+            let variant = Variant::of_args(&want["driver_args"]).unwrap();
+            let t = Template::new(encode, specials, variant).unwrap();
+            let scenario = scenarios.iter().find(|s| s["name"] == name).unwrap();
+            let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+            let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
+                .unwrap_or_else(|e| panic!("{release}/{name}: {e:?}"));
+            let prompt = prompt::build(&req, &t).unwrap();
+            if tokenizer().decode(&prompt.tokens, tokenizer::Specials::Keep) != text {
+                found.push(name);
+            }
+        }
+        assert_eq!(found, *differs, "{release}");
+    }
+    assert_eq!(recorded.len(), DIFFERS.len() * scenarios.len());
+}
+
+/// Qwen 3.8 writes one instruction for `xhigh`, for `high` and for a
+/// request that states no effort.
+#[test]
+#[ignore = "needs QWEN35_TOKENIZER: Qwen3.5's tokenizer.json"]
+fn a_high_effort_and_none_stated_read_as_xhigh() {
+    let t = template("qwen38");
+    let tokens = |effort: Value| {
+        let body = json!({"model": "m", "reasoning_effort": effort,
+            "messages": [{"role": "user", "content": "Hi"}]});
+        let envelope = Envelope::parse(&json!({ "body": body }).to_string()).unwrap();
+        let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap();
+        prompt::build(&req, &t).unwrap().tokens
+    };
+    let xhigh = tokens(json!("xhigh"));
+    assert_eq!(tokens(json!("high")), xhigh);
+    assert_eq!(tokens(Value::Null), xhigh);
+    assert_ne!(tokens(json!("low")), xhigh);
 }
