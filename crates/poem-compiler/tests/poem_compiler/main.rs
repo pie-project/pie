@@ -58,6 +58,7 @@ mod every_retired_op_is_served_on_every_backend;
 mod every_row_is_a_deployment_its_model_checks;
 mod legs_join_into_what_a_package_once_packed;
 mod qwen3_next_reads_its_fused_recurrences;
+mod the_bart_family_serves_every_older_deployment;
 mod the_bert_family_serves_every_older_deployment;
 mod the_block_drafters_state_their_facts;
 mod the_bonsai_forward_wires_the_hadamard_rotation;
