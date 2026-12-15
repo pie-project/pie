@@ -214,9 +214,9 @@ fn a_program_imported_to_a_target_lays_its_groups_out_as_its_model_says() {
     // Its projections and its table at the target, as the family states.
     assert_eq!(dtype_of(&d, "layers.3.attn.o_proj"), Dtype::U4g64);
     assert_eq!(dtype_of(&d, "embed"), Dtype::U4g64);
-    // Naming no drafter or part: drafting by itself, no tower.
+    // Naming no drafter or part: drafting by none, no tower.
     let parts = d.program().unwrap().knobs.parts.clone().unwrap();
-    assert_eq!(parts.into_iter().collect::<Vec<_>>(), ["self"]);
+    assert!(parts.is_empty());
     assert!(d.deploy.parts.is_empty() && d.deploy.drafter.is_none());
 
     // Its tower and MTP head, named.
@@ -287,10 +287,10 @@ fn a_target_the_program_cannot_lay_out_is_refused_by_name() {
     refused(
         "qwen35_d0p8b.poem",
         poem::star::Deploy {
-            layers: Some(2),
+            yarn: Some(2),
             ..bf16()
         },
-        "a layer count",
+        "a rope stretch",
     );
     refused(
         "qwen35_d0p8b.poem",

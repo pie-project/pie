@@ -121,17 +121,17 @@ impl Deployment {
     /// The program `program` imported to `deploy`'s target, its one dtype
     /// (each group laid out as the model's `precisions(target)` states, its
     /// activations as the model computes over them): its parts and drafter
-    /// `deploy`'s, else, naming no drafter, drafting by itself where it can;
+    /// `deploy`'s, a weightless one (`self`) by name, none if it names none;
     /// its kv and ranks `deploy`'s; under its entry's stem. What
     /// `ztensor import --spec` stamps. A part, precision or kv the program
-    /// cannot lay out is refused by name, never defaulted.
+    /// cannot lay out is refused by name, never defaulted. Its layers, if
+    /// stated, cut the model short: fewer than its depth.
     pub fn of_target(program: Program, deploy: Deploy) -> Result<Deployment, Refused> {
         let entry = program.entry().to_string();
         let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
         for (stated, what) in [
             (deploy.yarn.is_some(), "a rope stretch"),
             (deploy.tap.is_some(), "a tap"),
-            (deploy.layers.is_some(), "a layer count"),
             (deploy.experts.is_some(), "an expert count"),
         ] {
             if stated {
@@ -147,7 +147,6 @@ impl Deployment {
             )));
         };
         let declared: BTreeSet<&str> = program.parts().collect();
-        let weightless = program.weightless().clone();
         let drafters: Vec<String> = program.exclusive().iter().flatten().cloned().collect();
         let mut parts: BTreeSet<String> = BTreeSet::new();
         for part in &deploy.parts {
@@ -156,18 +155,26 @@ impl Deployment {
             }
             parts.insert(part.clone());
         }
-        match &deploy.drafter {
-            Some(d) if drafters.contains(d) && !weightless.contains(d) => {
-                parts.insert(d.clone());
+        // Naming none, it drafts by none, as its spelling says.
+        if let Some(d) = &deploy.drafter {
+            if !drafters.contains(d) {
+                return Err(said(&format!("the model has no drafter `{d}`")));
             }
-            Some(d) => return Err(said(&format!("the model has no drafter `{d}`"))),
-            // Naming none, it drafts by itself where it can.
-            None => parts.extend(drafters.iter().filter(|d| weightless.contains(*d)).cloned()),
+            parts.insert(d.clone());
+        }
+        if let Some(layers) = deploy.layers {
+            let depth = program.depth().unwrap_or(0);
+            if layers == 0 || layers >= depth {
+                return Err(said(&format!(
+                    "a cut to {layers} layers of a model {depth} deep: a cut keeps fewer, and one"
+                )));
+            }
         }
         let knobs = Knobs {
             kv: Some(deploy.kv),
             weights: Some(target.dtype),
             parts: Some(parts),
+            layers: deploy.layers,
             ..Knobs::default()
         };
         let digest = program.digest().map_err(|e| said(&e))?;
@@ -270,7 +277,7 @@ impl Deployment {
                 parts: marked,
             },
             arch: id,
-            layers: program.depth().unwrap_or(0),
+            layers: knobs.layers.or(program.depth()).unwrap_or(0),
             vocab,
             configs: Vec::new(),
             spec_config: None,
@@ -1449,6 +1456,78 @@ pub fn deployment(name: &str) -> Option<&'static Deployment> {
     repository()
         .deployment(name)
         .or_else(|| FIXTURE_CATALOG.deployment(name))
+        .or_else(|| spelled(name))
+}
+
+/// The test spelling of a target, not a slug: `{entry stem}-{deploy}`, the
+/// repository's program `models/{entry stem}.poem` imported to the
+/// [`Deploy`] its [`Display`](std::fmt::Display) spells
+/// ([`Deployment::of_target`]), under that name. For a caller naming a
+/// traced model by a string; a server serves a bare entry, never this.
+fn spelled(name: &str) -> Option<&'static Deployment> {
+    static SPELLED: LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, &'static Deployment>>,
+    > = LazyLock::new(Default::default);
+    if let Some(d) = SPELLED
+        .lock()
+        .expect("the spellings' lock is poisoned")
+        .get(name)
+    {
+        return Some(d);
+    }
+    let (stem, rest) = name.split_once('-')?;
+    let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
+    if !Path::new(&dir).join(format!("{stem}.poem")).is_file() {
+        return None;
+    }
+    let deploy = spelled_deploy(stem, rest)?;
+    let d = target(stem, deploy)
+        .unwrap_or_else(|why| panic!("`{name}` spells a target its program refuses: {}", why.0));
+    let d: &'static Deployment = Box::leak(Box::new(Deployment {
+        name: name.to_string(),
+        ..d.clone()
+    }));
+    Some(
+        SPELLED
+            .lock()
+            .expect("the spellings' lock is poisoned")
+            .entry(name.to_string())
+            .or_insert(d),
+    )
+}
+
+/// The [`Deploy`] `rest` spells of the program `stem`, by its model's parts
+/// and drafters.
+pub fn spelled_deploy(stem: &str, rest: &str) -> Option<Deploy> {
+    let plain = target(stem, one_rank(Dtype::Bf16, Dtype::Bf16)).ok()?;
+    plain.model.parse(rest)
+}
+
+/// The repository's program `models/<entry>.poem` imported to `deploy`
+/// ([`Deployment::of_target`]), once a process: a model traced at a stated
+/// precision, its parts and its kv, with no checkpoint.
+pub fn target(entry: &str, deploy: Deploy) -> Result<&'static Deployment, Refused> {
+    type Targets = std::collections::HashMap<(String, Deploy), &'static Deployment>;
+    static TARGETS: LazyLock<std::sync::Mutex<Targets>> = LazyLock::new(Default::default);
+    let key = (entry.to_string(), deploy);
+    if let Some(d) = TARGETS
+        .lock()
+        .expect("the targets' lock is poisoned")
+        .get(&key)
+    {
+        return Ok(d);
+    }
+    let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
+    let file = format!("{entry}.poem");
+    let program = Program::open(&poem::star::Source::dir(Path::new(&dir)), &file)
+        .map_err(|e| Refused(format!("`{file}` does not open: {e:#}")))?;
+    let d: &'static Deployment =
+        Box::leak(Box::new(Deployment::of_target(program, key.1.clone())?));
+    Ok(*TARGETS
+        .lock()
+        .expect("the targets' lock is poisoned")
+        .entry(key)
+        .or_insert(d))
 }
 
 pub fn deployments() -> impl Iterator<Item = &'static Deployment> {

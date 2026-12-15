@@ -241,6 +241,17 @@ static PROGRAM: RwLock<Option<Deployment>> = RwLock::new(None);
 /// else an entry's stem, `<exe>/../share/pie/models/<stem>.poem`, or, in a
 /// workspace build, `<exe>/../../models/<stem>.poem`.
 pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
+    // An entry is served bare: `{entry}-{deploy}` is the catalog's test
+    // spelling of a target, not a name a server serves.
+    if !spec.contains('/')
+        && !spec.ends_with(".poem")
+        && let Some((entry, _)) = spec.split_once('-')
+    {
+        return Err(Refused(format!(
+            "`{spec}` spells a deployment, the catalog's test spelling of a target: serve the \
+             bare entry `{entry}` with the checkpoint it serves"
+        )));
+    }
     let path = if spec.contains('/') || spec.ends_with(".poem") {
         PathBuf::from(spec)
     } else {

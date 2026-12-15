@@ -155,3 +155,12 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     };
     assert!(why.0.contains("names no model entry"), "{}", why.0);
 }
+
+#[test]
+fn a_server_serves_a_bare_entry_and_refuses_a_target_s_test_spelling() {
+    let Err(why) = runtime::catalog::open_spec("qwen35_d0p8b-vision-bf16-kv-bf16") else {
+        panic!("a server serves the catalog's test spelling of a target")
+    };
+    assert!(why.0.contains("test spelling"), "{}", why.0);
+    assert!(why.0.contains("`qwen35_d0p8b`"), "{}", why.0);
+}

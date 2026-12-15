@@ -372,45 +372,21 @@ impl Model {
     /// the order the model states them.
     #[must_use]
     pub fn name(&self, deploy: &Deploy) -> String {
-        let mut name = self.id.clone();
-        for part in self.parts.iter().filter(|p| deploy.parts.contains(p)) {
-            name.push('-');
-            name.push_str(part);
-        }
-        if let Some(drafter) = &deploy.drafter {
-            name.push('-');
-            name.push_str(drafter);
-        }
-        for stated in &deploy.weights {
-            name.push('-');
-            name.push_str(&precision_word(*stated));
-        }
-        name.push_str("-kv-");
-        name.push_str(&word(deploy.kv));
-        if let Some(layers) = deploy.layers {
-            name.push_str(&format!("-l{layers}"));
-        }
-        if let Some(experts) = deploy.experts {
-            name.push_str(&format!("-e{experts}"));
-        }
-        if let Some(factor) = deploy.yarn {
-            name.push_str(&format!("-yarn{factor}"));
-        }
-        if let Some(tap) = &deploy.tap {
-            name.push_str(&format!("-tap.{tap}"));
-        }
-        if deploy.tp > 1 {
-            name.push_str(&format!("-tp{}", deploy.tp));
-        }
-        if deploy.ep > 1 {
-            name.push_str(&format!("-ep{}", deploy.ep));
-        }
-        name
+        let ordered = Deploy {
+            parts: self
+                .parts
+                .iter()
+                .filter(|p| deploy.parts.contains(p))
+                .cloned()
+                .collect(),
+            ..deploy.clone()
+        };
+        format!("{}-{ordered}", self.id)
     }
 
     /// The deployment `rest` names, `rest` being a name with this model's id
     /// and its dash taken off the front.
-    fn parse(&self, rest: &str) -> Option<Deploy> {
+    pub fn parse(&self, rest: &str) -> Option<Deploy> {
         let mut words = rest.split('-').peekable();
         let mut parts = Vec::new();
         while let Some(part) = words.peek().filter(|w| self.parts.iter().any(|p| p == *w)) {
@@ -485,6 +461,44 @@ impl Model {
             layers,
             experts,
         })
+    }
+}
+
+/// A deployment's spelling past its model's id, the grammar
+/// [`Model::name`] and [`Model::parse`] share:
+/// `[{part}-…][{drafter}-]{weights-…}-kv-{kv}[-l{n}][-e{n}][-yarn{f}][-tap.{key}][-tp{n}][-ep{n}]`,
+/// its parts in the order given.
+impl std::fmt::Display for Deploy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for part in &self.parts {
+            write!(f, "{part}-")?;
+        }
+        if let Some(drafter) = &self.drafter {
+            write!(f, "{drafter}-")?;
+        }
+        for stated in &self.weights {
+            write!(f, "{}-", precision_word(*stated))?;
+        }
+        write!(f, "kv-{}", word(self.kv))?;
+        if let Some(layers) = self.layers {
+            write!(f, "-l{layers}")?;
+        }
+        if let Some(experts) = self.experts {
+            write!(f, "-e{experts}")?;
+        }
+        if let Some(factor) = self.yarn {
+            write!(f, "-yarn{factor}")?;
+        }
+        if let Some(tap) = &self.tap {
+            write!(f, "-tap.{tap}")?;
+        }
+        if self.tp > 1 {
+            write!(f, "-tp{}", self.tp)?;
+        }
+        if self.ep > 1 {
+            write!(f, "-ep{}", self.ep)?;
+        }
+        Ok(())
     }
 }
 

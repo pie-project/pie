@@ -57,6 +57,7 @@ pub fn knobs(d: &Deployment) -> Result<Knobs, String> {
         parts: Some(parts),
         act: BTreeMap::new(),
         weights: None,
+        layers: None,
     })
 }
 

@@ -853,6 +853,7 @@ impl Program {
             let model = heap.access_owned_frozen_value(&model);
             let (state, forward) = parts_of(model);
             let state = without(picked(state, &served, heap)?, &dead, heap)?;
+            let state = cut(state, knobs.layers, heap)?;
             let root = heap.alloc(crate::star::module::Module {
                 state,
                 forward,
@@ -946,6 +947,7 @@ impl Program {
             let (state, forward) = parts_of(model);
             let state = picked(state, &served, heap)
                 .and_then(|state| without(state, &dead, heap))
+                .and_then(|state| cut(state, knobs.layers, heap))
                 .map_err(|e| illegible(format!("{e:#}")))?;
             let checkpoints = checkpoints_of(model);
             if checkpoints.is_none() {
@@ -1954,6 +1956,40 @@ fn cleared<'v>(value: Value<'v>, path: &[String], heap: Heap<'v>) -> anyhow::Res
     Ok(heap.alloc(starlark::values::structs::AllocStruct(fields)))
 }
 
+/// `state` with its `layers` cut to the first `layers`, fewer than it
+/// holds; as it is given none.
+fn cut<'v>(state: Value<'v>, layers: Option<u32>, heap: Heap<'v>) -> anyhow::Result<Value<'v>> {
+    let Some(keep) = layers else {
+        return Ok(state);
+    };
+    let s = starlark::values::structs::StructRef::from_value(state)
+        .ok_or_else(|| anyhow::anyhow!("a cut to {keep} layers of a state with no `layers`"))?;
+    let mut found = false;
+    let fields = s
+        .iter()
+        .map(|(k, v)| {
+            if k.as_str() != "layers" {
+                return Ok((k.as_str().to_string(), v));
+            }
+            found = true;
+            let all = ListRef::from_value(v)
+                .ok_or_else(|| anyhow::anyhow!("the state's `layers` is no list"))?;
+            let depth = all.len();
+            if keep == 0 || keep as usize >= depth {
+                anyhow::bail!(
+                    "a cut to {keep} layers of a model {depth} deep: a cut keeps fewer, and one"
+                );
+            }
+            let kept: Vec<Value<'v>> = all.iter().take(keep as usize).collect();
+            Ok(("layers".to_string(), heap.alloc(kept)))
+        })
+        .collect::<anyhow::Result<Vec<(String, Value<'v>)>>>()?;
+    if !found {
+        anyhow::bail!("a cut to {keep} layers of a state with no `layers`");
+    }
+    Ok(heap.alloc(starlark::values::structs::AllocStruct(fields)))
+}
+
 /// `state` with each of its `by_part` fields the value of the part of it
 /// `served` names, or `None` where none is served.
 fn picked<'v>(
@@ -2016,6 +2052,9 @@ pub struct Knobs {
     /// quantizes its activations to; a group not named reads them as they
     /// are. Every group named is one the model declares.
     pub act: BTreeMap<String, poem_ir::ActQuant>,
+    /// The model cut to its first so many layers: its state's `layers`
+    /// that many long, fewer than the model's depth.
+    pub layers: Option<u32>,
 }
 
 /// The activations' quantization a model states of what it stores, set
