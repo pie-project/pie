@@ -6,7 +6,7 @@ pub use inferlet::demux::Text;
 use inferlet::demux::{self, Protocol};
 use inferlet_wire::{ToolCall, call_id};
 
-use crate::template::{TOOL_CALL_CLOSE, TOOL_CALL_OPEN, parse_call};
+use crate::template::{TOOL_CALL_CLOSE, TOOL_CALL_OPEN, parse_call, parse_json_call};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -32,7 +32,8 @@ pub struct Demux {
 
 impl Demux {
     /// `inside` is whether the prompt's cue left a thinking block open;
-    /// `tools` whether the request's tools can be called.
+    /// `tools` whether the request's tools can be called; `xml` whether
+    /// calls are Qwen3-Coder's XML, not Hermes JSON.
     pub fn new(
         text: fn() -> Text,
         think: (u32, u32),
@@ -40,6 +41,7 @@ impl Demux {
         short_id: String,
         choice: u32,
         tools: bool,
+        xml: bool,
     ) -> Self {
         let protocol = Protocol {
             think_open: vec![think.0],
@@ -47,8 +49,14 @@ impl Demux {
             starts_inside: inside,
             call_open: TOOL_CALL_OPEN.into(),
             call_close: TOOL_CALL_CLOSE.into(),
-            // An XML call's values are bare text, where a quote opens no string.
-            parse: |span| parse_call(span.trim()),
+            // An XML call's values are bare text, where a quote opens no
+            // string; a Hermes call's are JSON.
+            quoted: !xml,
+            parse: if xml {
+                |span| parse_call(span.trim())
+            } else {
+                parse_json_call
+            },
             hold: vec![TOOL_CALL_OPEN.into()],
         };
         Self {
@@ -119,7 +127,15 @@ mod tests {
 
     #[test]
     fn a_call_is_named_by_the_short_id() {
-        let mut d = Demux::new(|| Text::new(bytes), (1, 2), true, "abc".into(), 0, true);
+        let mut d = Demux::new(
+            || Text::new(bytes),
+            (1, 2),
+            true,
+            "abc".into(),
+            0,
+            true,
+            true,
+        );
         let mut events: Vec<Event> = [3, 2, 4, 5, 6, 7].iter().flat_map(|&t| d.feed(t)).collect();
         events.extend(d.finish());
         events.retain(|e| *e != Event::Text(String::new()));

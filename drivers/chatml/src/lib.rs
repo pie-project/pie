@@ -1,5 +1,6 @@
-//! The ChatML driver: Qwen 3.5 / 3.6 chat over the OpenAI, Anthropic and
-//! Gemini APIs.
+//! The ChatML driver: Qwen 3.5–3.8 and Qwen3-Next chat over the OpenAI,
+//! Anthropic and Gemini APIs. Where those releases' templates differ, the
+//! deployment's `driver_args` name the variant ([`template::Variant`]).
 //!
 //! `main` reads the gateway's envelope into a request ([`inferlet_wire`]),
 //! renders its prompt with the ChatML template ([`template`], [`prompt`]),
@@ -29,7 +30,7 @@ use inferlet_wire::{
 
 use crate::demux::{Demux, Event, Text};
 use crate::relay::Relay;
-use crate::template::{Specials, Template, tool_call_grammar};
+use crate::template::{Specials, Template, Variant, tool_call_grammar};
 
 /// How a fire refused because the host stopped the process reads: this,
 /// then the reason. The runtime's `policy::STOPPED`.
@@ -61,7 +62,10 @@ async fn main(input: String) -> Result<String, String> {
         (envelope.continuable, envelope.continuation.clone())
     };
     let relay = RefCell::new(Relay::new(continuable, continues.as_ref(), short_id));
-    let template = Template::new(inferlet::model::encode, Specials::of_model()?);
+    // The deployment's variant of the template: its config, never the model.
+    let variant = Variant::of_args(&envelope.driver_args)
+        .map_err(|e| emit_error(ApiError::openai_server(e)))?;
+    let template = Template::new(inferlet::model::encode, Specials::of_model()?, variant);
     let continued = continues.map(|c| c.tokens).unwrap_or_default();
 
     let outcomes = join_all((0..n).map(|index| {
@@ -155,7 +159,7 @@ impl Guide {
 }
 
 /// The grammar a request holds the output to, live.
-fn guide(req: &ChatRequest, stops: [u32; 2]) -> Result<Option<Guide>, String> {
+fn guide(req: &ChatRequest, stops: [u32; 2], xml: bool) -> Result<Option<Guide>, String> {
     let forced = req.forces_tool_call();
     let formatted = req.response_format != ResponseFormat::Text;
     if forced && formatted {
@@ -168,7 +172,7 @@ fn guide(req: &ChatRequest, stops: [u32; 2]) -> Result<Option<Guide>, String> {
         if callable.is_empty() {
             return Err("tool_choice names a tool that is not in `tools`".into());
         }
-        let source = tool_call_grammar(&callable)
+        let source = tool_call_grammar(&callable, xml)
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
         let grammar = Grammar::from_ebnf(&source).map_err(|e| format!("tool grammar: {e:?}"))?;
         return Ok(Some(Guide::Matcher(Matcher::new(&grammar, &stops))));
@@ -329,16 +333,17 @@ async fn generate(
     prompt.tokens.extend_from_slice(continued);
     let mut generated = continued.len();
     let stops = t.specials.stops();
-    let mut matcher = guide(&req, stops)?;
+    let mut matcher = guide(&req, stops, t.variant.xml_tools)?;
     let thinking = prompt::thinks(&req);
     let callable = !req.callable_tools().is_empty();
     let mut demux = Demux::new(
         Text::model,
         (t.specials.think_open, t.specials.think_close),
-        thinking,
+        t.cue_opens(thinking),
         host.short_id.clone(),
         req.choice,
         callable,
+        t.variant.xml_tools,
     );
     if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {
         demux.verbatim();
@@ -588,3 +593,6 @@ async fn join_all<F: std::future::Future>(futures: impl IntoIterator<Item = F>) 
     .await;
     outputs.into_iter().flatten().collect()
 }
+
+#[cfg(test)]
+mod golden;

@@ -1,0 +1,11 @@
+[package]
+name = "harness"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+inferlet = { path = "../inferlet" }
+client = { package = "pie-client", path = "../../../../../../crates/client", default-features = false }
+inferlet-wire = { path = "../../../../../../crates/inferlet-wire" }
+chat-template = { path = "../../../../../../crates/chat-template" }
+tokenizer = { path = "../../../../../../crates/tokenizer" }
+serde_json = { version = "1", features = ["preserve_order"] }

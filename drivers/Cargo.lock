@@ -51,6 +51,7 @@ dependencies = [
  "inferlet",
  "inferlet-wire",
  "serde_json",
+ "tokenizer",
 ]
 
 [[package]]
