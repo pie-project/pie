@@ -11,6 +11,7 @@ load("./checkpoints.poem", "read_expr", "read_tensor")
 load("./attn.poem", "attend")
 load("./elemwise.poem", "residual_add", "sinusoid")
 load("./nn.poem", "rmsnorm", "swiglu")
+load("./schedules.poem", "falling_sway_times")
 
 # VoxCPM2's tokenizer: SentencePiece-style BPE, a word marker before every
 # span between specials, bytes it cannot spell as `<0xNN>` pieces, and each
@@ -277,9 +278,11 @@ def voxcpm2(c):
     )
 
     def forward(s, inputs):
-        switch("reading", ["base_lm", "residual_lm", "feat_encode", "feat_decode"])
+        switch("reading", ["base_lm", "residual_lm", "feat_encode", "feat_decode", "schedule"])
         switch("stream", ["text", "audio", "cls"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # The feature decoder's CFM times, swayed, 64 wide.
+        falling_sway_times(reading("schedule"), 64)
         s.base(reading("base_lm"))
         s.res(reading("residual_lm"))
         s.enc(reading("feat_encode"))
