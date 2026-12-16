@@ -193,11 +193,11 @@ def latent(c):
     (its latent alone, where it rotates none); on an e4m3 kv as vLLM's
     standard fp8 rows (a byte a dim, one plane)."""
     widths = [c.kv_lora_rank, c.qk_rope_head_dim] if c.qk_rope_head_dim else [c.kv_lora_rank]
-    return state([tokens, widths], by_kv = {dtype.e4m3: kv_rows.fp8})
+    return state([tokens, widths], kv_rows.fp8 if getattr(c, "kv", None) == dtype.e4m3 else None)
 
 def index_keys(c):
     """An indexer's keys: at the kv dtype, bf16 on an e4m3 kv."""
-    return state([tokens, c.index_head_dim], by_kv = {dtype.e4m3: dtype.bf16})
+    return state([tokens, c.index_head_dim], dtype.bf16 if getattr(c, "kv", None) == dtype.e4m3 else None)
 
 def mla_mixer(c):
     """DSA absorbed latent attention over the keys picked by `s.indexer`."""
@@ -664,11 +664,19 @@ def released():
     their block factors, not mlx's codes beside `.scales`."""
     return has("model.language_model.layers.0.mlp.gate_proj.weight_scale_inv")
 
-def glm5_next(c):
+def kept_at(c, kv_dtype):
+    """`c`, stating `kv` the dtype `kv_dtype` names (`"e4m3"`), or None where
+    it names none: the deployment's."""
+    fields = {k: getattr(c, k) for k in dir(c)}
+    fields["kv"] = getattr(dtype, kv_dtype) if kv_dtype != None else None
+    return struct(**fields)
+
+def glm5_next(c, kv_dtype = None):
     """The GLM-5.3-Flash model of dimensions `c`: `c.layers` deep and
     `c.experts` routed experts wide (a miniature reads its checkpoint's
     first layers and experts); its tower where `c.vision` states one, its
     draft head where `c.drafters` names `mtp`."""
+    c = kept_at(c, kv_dtype)
     sees = getattr(c, "vision", False)
     drafts = "mtp" in getattr(c, "drafters", [])
     fields = dict(
