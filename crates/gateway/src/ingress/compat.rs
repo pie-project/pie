@@ -9,6 +9,11 @@
 //!   every message `{"event"?: name, "data": value}` is one SSE frame (a
 //!   string `data` goes out as-is, anything else as JSON).
 //! - `return` — one JSON body, status 200.
+//! - a file (`session.send-file`, `send-pcm`, `send-frames`) — the body is the
+//!   file's bytes, sent as they come, its content type told by the extension
+//!   of its name. The bytes of every later file follow them. A turn that
+//!   fails after that aborts the connection, so a cut-off body is never taken
+//!   for a whole one.
 //! - `error` — `{"status": n, "body": …}` becomes exactly that response;
 //!   any other error text is a 500.
 //!
@@ -653,7 +658,15 @@ async fn relay(
                     _ => continue, // stdout / stderr: the inferlet's own noise
                 }
             }
-            Some(Tokens::Chunk(ServerMessage::File { .. })) => continue,
+            Some(Tokens::Chunk(ServerMessage::File {
+                name, chunk_data, ..
+            })) => {
+                let rest = futures::stream::unfold((rx, handle), |(mut rx, handle)| async move {
+                    let token = rx.recv().await?;
+                    Some((token, (rx, handle)))
+                });
+                return file_response(name.as_deref(), chunk_data, rest);
+            }
             Some(Tokens::Eos) => {
                 return error_body(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -678,6 +691,65 @@ async fn relay(
             }
         };
     }
+}
+
+/// A file's content type, by the extension of the name it was sent under.
+fn content_type(name: Option<&str>) -> &'static str {
+    let extension = name
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, extension)| extension.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("wav") => "audio/wav",
+        Some("pcm") => "audio/pcm",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("mp4") => "video/mp4",
+        Some("json") => "application/json",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The reply a file opens: `first`, its first bytes, then those of every file
+/// in `rest` as they come, until the turn returns. A turn that ends any other
+/// way ends the body in an error, which aborts the connection: the status is
+/// sent by then, and nothing else can say the body is not whole.
+fn file_response(
+    name: Option<&str>,
+    first: Vec<u8>,
+    rest: impl Stream<Item = Tokens> + Send + 'static,
+) -> Response {
+    let rest = futures::stream::unfold(Some(Box::pin(rest)), |rest| async move {
+        let mut rest = rest?;
+        loop {
+            let why = match rest.next().await {
+                Some(Tokens::Chunk(ServerMessage::File { chunk_data, .. })) => {
+                    return Some((Ok(Bytes::from(chunk_data)), Some(rest)));
+                }
+                Some(Tokens::Chunk(ServerMessage::ProcessEvent { event, value, .. })) => {
+                    match event.as_str() {
+                        "return" => return None,
+                        "error" => value,
+                        _ => continue, // stdout, stderr and messages are no file's
+                    }
+                }
+                Some(Tokens::Chunk(ServerMessage::Response {
+                    ok: false, result, ..
+                })) => result,
+                Some(Tokens::Chunk(_)) => continue,
+                Some(Tokens::Eos) | None => "the turn ended without returning".to_string(),
+            };
+            tracing::warn!(error = %why, "a reply failed after its first bytes were sent");
+            return Some((Err(std::io::Error::other(why)), None));
+        }
+    });
+    let body = futures::stream::once(async move { Ok(Bytes::from(first)) }).chain(rest);
+    (
+        [(header::CONTENT_TYPE, content_type(name))],
+        axum::body::Body::from_stream(body),
+    )
+        .into_response()
 }
 
 fn body_response(value: &str) -> Response {
@@ -947,6 +1019,81 @@ mod tests {
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["error"]["code"], code, "{body}");
         }
+    }
+
+    fn file(name: &str, bytes: &[u8]) -> Tokens {
+        Tokens::Chunk(ServerMessage::File {
+            process_id: "p".into(),
+            file_hash: String::new(),
+            chunk_index: 0,
+            total_chunks: 1,
+            chunk_data: bytes.to_vec(),
+            name: Some(name.into()),
+        })
+    }
+
+    fn event(event: &str, value: &str) -> Tokens {
+        Tokens::Chunk(ServerMessage::ProcessEvent {
+            process_id: "p".into(),
+            event: event.into(),
+            value: value.into(),
+        })
+    }
+
+    /// The bytes of every file a turn sends are one body, whatever it prints
+    /// between them.
+    #[tokio::test]
+    async fn the_files_a_turn_sends_are_its_reply() {
+        let rest = vec![
+            event("stdout", "decoding"),
+            file("speech.pcm", b"cd"),
+            file("speech.pcm", b"ef"),
+            event("return", ""),
+            file("speech.pcm", b"late"),
+        ];
+        let response = file_response(
+            Some("speech.pcm"),
+            b"ab".to_vec(),
+            futures::stream::iter(rest),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/pcm");
+        let body = axum::body::to_bytes(response.into_body(), 64).await;
+        assert_eq!(&body.unwrap()[..], b"abcdef");
+    }
+
+    /// A body cut off by a failure never ends as a whole one does.
+    #[tokio::test]
+    async fn a_reply_that_fails_after_its_first_bytes_is_aborted() {
+        let refused = Tokens::Chunk(ServerMessage::Response {
+            corr_id: CORR,
+            ok: false,
+            result: "gone".into(),
+        });
+        for end in [
+            Some(event("error", "the codec failed")),
+            Some(refused),
+            Some(Tokens::Eos),
+            None,
+        ] {
+            let said = format!("{end:?}");
+            let rest = [file("a.wav", b"cd")].into_iter().chain(end);
+            let response = file_response(
+                Some("a.wav"),
+                b"ab".to_vec(),
+                futures::stream::iter(rest.collect::<Vec<_>>()),
+            );
+            let body = axum::body::to_bytes(response.into_body(), 64).await;
+            assert!(body.is_err(), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_file_s_content_type_is_its_extension_s() {
+        assert_eq!(content_type(Some("speech.wav")), "audio/wav");
+        assert_eq!(content_type(Some("CLIP.MP4")), "video/mp4");
+        assert_eq!(content_type(Some("file")), "application/octet-stream");
+        assert_eq!(content_type(None), "application/octet-stream");
     }
 
     #[test]
