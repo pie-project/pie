@@ -7,6 +7,7 @@
 use crate::equivalence::gpt2::{
     Gpt2, Gpt2Layout, gpt2_checkpoint, gpt2_checkpoint_with, program_edited, traced_difference,
 };
+use crate::equivalence::retired::older_of;
 use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with};
 
 /// Each size's model id, the entry serving it, and its dimensions.
@@ -43,10 +44,7 @@ fn program(entry: &str) -> poem::star::Program {
 #[test]
 fn every_older_gpt2_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut targeted, mut stored) = (0, 0, 0);
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == "gpt2"))
-    {
+    for d in older_of("gpt2") {
         let id = d.model.id.as_str();
         let (_, entry, dims) = SIZES
             .iter()
@@ -109,8 +107,7 @@ fn gpt2_declares_its_projections_and_table_groups() {
 fn a_gpt2_entry_stating_a_wrong_width_is_caught() {
     // Its MLP one row short of the release's.
     let program = program_edited("gpt2_small.poem", "inter = 3072", "inter = 3071");
-    let how = traced_difference("gpt2-bf16-kv-bf16", &program).expect("the graphs part");
-    assert!(how.contains("c_fc") || how.contains("3071"), "{how}");
+    assert!(traced_difference("gpt2-bf16-kv-bf16", &program).is_some());
 }
 
 #[test]

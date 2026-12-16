@@ -8,7 +8,8 @@ use std::path::Path;
 
 use poem::star::{Program, Source, same_lanes};
 
-use super::{Ids, Scratch, acts_by_group, gate, gate_as_stored, gate_by_target, knobs, models};
+use super::retired::{older, older_of};
+use super::{Ids, Scratch, acts_by_group, gate, gate_as_stored, gate_by_target, models};
 
 /// How many deployments passed each gate: `gate`, `gate_by_target` (every
 /// deployment of one dtype) and `gate_as_stored` (every deployment whose
@@ -42,10 +43,7 @@ pub fn gate_family<L: Copy + Ord + Debug>(
     };
     let mut failed = Vec::new();
     let mut fixtures: BTreeMap<(String, L), (Scratch, ztensor::Source)> = BTreeMap::new();
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| packages.contains(&p.name())))
-    {
+    for d in packages.iter().flat_map(|package| older_of(package)) {
         let id = d.model.id.as_str();
         let entry = entries
             .get(id)
@@ -90,10 +88,9 @@ pub fn gate_family<L: Copy + Ord + Debug>(
 /// trace otherwise with it than without. (A dtype that forms none, bf16 or
 /// u4g64, reads its activations as they are whatever its group states.)
 pub fn acts_reach(deployment: &str, entry: &str, group: &str) -> Result<(), String> {
-    let d = poem_compiler::catalog::deployment(deployment)
-        .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
+    let d = older(deployment)?;
     let program = Program::open(&Source::dir(models()), entry).map_err(|e| format!("{e:#}"))?;
-    let mut knobs = knobs(d)?;
+    let mut knobs = d.knobs()?;
     acts_by_group(&mut knobs, program.groups())?;
     for (name, precision) in &mut knobs.precisions {
         if program.groups().get(name).is_some_and(|g| g == group) {

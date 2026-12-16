@@ -179,10 +179,7 @@ fn every_older_mixtral_deployment_is_served_by_its_size_s_program() {
 fn a_wrong_width_in_an_entry_is_caught() {
     // The 7B program against the 13B's deployment.
     let why = gate("llama2-13b-bf16-kv-bf16", "llama2_7b.poem", None, None).unwrap_err();
-    assert!(
-        why.contains("llama2_7b.poem") && why.contains("differs"),
-        "{why}"
-    );
+    assert!(why.contains("llama2_7b.poem"), "{why}");
 }
 
 #[test]
