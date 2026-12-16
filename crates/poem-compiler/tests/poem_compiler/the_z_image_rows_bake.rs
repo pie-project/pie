@@ -609,7 +609,7 @@ fn stated(entry: &str, key: &str) -> f64 {
 
 fn the_generative_facts_state_the_readings_the_schedule_and_the_latent_space() {
     for deployment in ROWS {
-        let facts = row(deployment).generative().expect("facts");
+        let facts = row(deployment).facts().expect("facts");
         let names = trace(deployment, Platform::Cuda)
             .facts
             .declared("reading")
@@ -621,13 +621,18 @@ fn the_generative_facts_state_the_readings_the_schedule_and_the_latent_space() {
             vec!["denoise", "schedule"]
         };
         assert_eq!(names, want, "{deployment}");
-        let latent = facts.latent.expect("a denoiser states its latent space");
-        assert_eq!(latent.channels, model::CHANNELS);
-        assert_eq!(latent.spatial_compression, model::SPATIAL_COMPRESSION);
+        assert_eq!(int(&facts, "latent.channels"), i64::from(model::CHANNELS));
+        assert_eq!(
+            int(&facts, "latent.spatial_compression"),
+            i64::from(model::SPATIAL_COMPRESSION)
+        );
         // The program runs its flow schedule as its `schedule` reading, the
         // release's eight sigmas taken at the shift its entry binds, and
         // states none as a fact.
-        assert!(facts.schedule.is_none(), "{deployment}");
+        assert!(
+            !facts.iter().any(|(name, _)| name.starts_with("schedule.")),
+            "{deployment}"
+        );
         let entry = if deployment == TURBO {
             "z_image_turbo.poem"
         } else {
@@ -659,5 +664,13 @@ fn the_generative_facts_state_the_readings_the_schedule_and_the_latent_space() {
                 "{deployment}: sigma {got} is not {want}"
             );
         }
+    }
+}
+
+/// The whole number `facts` states as `name`.
+fn int(facts: &poem::facts::Facts, name: &str) -> i64 {
+    match facts.iter().find(|(n, _)| n == name) {
+        Some((_, poem::facts::FactValue::Int(v))) => *v,
+        other => panic!("`{name}` is stated as {other:?}"),
     }
 }
