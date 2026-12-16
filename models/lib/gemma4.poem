@@ -344,7 +344,9 @@ def vision_tower(c, t):
         pooled = ops.gather.pool_rows(y, t.pool) * pool_scale
         if s.std != None:
             pooled = _standardize(pooled, s.std.bias, s.std.scale)
-        return s.projection(pooled)
+        # The release's embedder norms each row, with no gain, before it
+        # projects it: a pooled row is some thousand times a token's size.
+        return s.projection(rmsnorm_no_scale(pooled, None, t.norm_eps))
 
     return module(s, forward)
 

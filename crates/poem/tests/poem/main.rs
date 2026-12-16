@@ -40,4 +40,5 @@ mod a_switch_whose_arms_one_step_reads_together_is_no_lane;
 mod a_value_is_held_unless_its_part_is_served;
 mod an_in_place_fold_is_the_last_read_of_its_operand;
 mod every_row_permutation_runs_in_every_class_its_guard_admits;
+mod gemma_4_s_tower_norms_a_row_before_it_projects_it;
 mod the_axis_rope_states_its_axes_once;
