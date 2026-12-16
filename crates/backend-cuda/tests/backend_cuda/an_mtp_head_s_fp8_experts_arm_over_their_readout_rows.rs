@@ -1,10 +1,11 @@
-//! Qwen 4's MTP head routes its drafted rows through block-FP8 experts over
-//! e4m3 activations, as its FP8 release states: a select whose quantized
-//! activations no fused GLU takes, then the GLU on its own over the head's
-//! readout rows. Those rows are the fire's readouts, not its token window,
-//! so the GLU's fan is the eight picks its plane states, not its rows over
-//! the window's: armed at any ceiling, the load sizes and fires every
-//! prompt width.
+//! An MTP head routes its drafted rows through block-FP8 experts over e4m3
+//! activations, as an FP8 release states (Qwen 4's; GLM-5.3's, its whole
+//! trunk block FP8 and its head over latent attention): a select whose
+//! quantized activations no fused GLU takes, then the GLU on its own over
+//! the head's readout rows. Those rows are the fire's readouts, not its
+//! token window, so the GLU's fan is the eight picks its plane states, not
+//! its rows over the window's: armed at any ceiling, the load sizes and
+//! fires every prompt width.
 
 use std::path::{Path, PathBuf};
 
@@ -15,10 +16,15 @@ use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::Trace;
 
-/// Qwen 4's miniature with its MTP head, served bf16 but for its routed
-/// experts, held as its FP8 release stores them and computed over as it
-/// states: block FP8, eight picks a token, e4m3 activations a 1x128 block.
-const ROW: &str = "qwen4_35b_a3b_mini-mtp-bf16-e4m3tile128a8-kv-bf16";
+/// Each miniature with its MTP head, held as its FP8 release stores it and
+/// computed over as it states: block FP8, eight picks a token, e4m3
+/// activations a 1x128 block. Qwen 4's is bf16 but for its routed experts;
+/// GLM-5.3's is block FP8 throughout (the head's routed banks too), cut to
+/// its three dense layers and one routed one.
+const ROWS: [&str; 2] = [
+    "qwen4_35b_a3b_mini-mtp-bf16-e4m3tile128a8-kv-bf16",
+    "glm53_mini-mtp-e4m3tile128a8-kv-bf16-l4",
+];
 /// Lanes and tokens a fire, each a load: their windows' rows divide no
 /// readout plane's.
 const SHAPES: [(u32, u32); 2] = [(4, 4096), (16, 2048)];
@@ -172,11 +178,10 @@ fn loads(artifact: &Path, trace: &Trace, lanes: u32, ceiling: u32) -> Result<(),
     })
 }
 
-/// [`ROW`]'s trace, lowered: the program's bf16 target with its MTP head,
-/// its `experts` group held at block FP8 over e4m3 activations, a mix no one
-/// target spells (`poem_compiler::testing` reads it from its tests' mixes).
-fn traced() -> Trace {
-    poem_compiler::testing::deployment(ROW).trace(Platform::Cuda)
+/// `row`'s trace, lowered (a mix no one target spells is read from the
+/// tests' mixes by `poem_compiler::testing`).
+fn traced(row: &str) -> Trace {
+    poem_compiler::testing::deployment(row).trace(Platform::Cuda)
 }
 
 #[test]
@@ -185,32 +190,35 @@ fn an_mtp_head_s_fp8_experts_arm_over_their_readout_rows() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
-    let trace = traced();
-    assert!(
-        trace.params.iter().any(|param| param.dtype == Dtype::E4m3),
-        "{ROW} holds block-FP8 experts"
-    );
-    let dir = std::env::temp_dir().join(format!("pie-mtp-fp8-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("the scratch directory is made");
-    let scratch = Scratch(dir);
-    let floats = scratch.0.join("floats.zt");
-    write_planes(&floats, &trace);
-    let artifact = scratch.0.join("serving.zt");
-    checkpoint::testkit::artifact::import(
-        &floats,
-        &contract_of(&floats, &trace),
-        &checkpoint::serving::Stamp::of("cuda", ROW),
-        &[],
-        &artifact,
-    )
-    .unwrap_or_else(|why| panic!("{ROW} imports: {why}"));
-    let refused: Vec<(u32, u32, String)> = SHAPES
-        .iter()
-        .filter_map(|&(lanes, ceiling)| {
-            loads(&artifact, &trace, lanes, ceiling)
-                .err()
-                .map(|why| (lanes, ceiling, why))
-        })
-        .collect();
-    assert!(refused.is_empty(), "refused: {refused:#?}");
+    for row in ROWS {
+        let trace = traced(row);
+        assert!(
+            trace.params.iter().any(|param| param.dtype == Dtype::E4m3),
+            "{row} holds block-FP8 experts"
+        );
+        let dir = std::env::temp_dir().join(format!("pie-mtp-fp8-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the scratch directory is made");
+        let scratch = Scratch(dir);
+        let floats = scratch.0.join("floats.zt");
+        write_planes(&floats, &trace);
+        let artifact = scratch.0.join("serving.zt");
+        checkpoint::testkit::artifact::import(
+            &floats,
+            &contract_of(&floats, &trace),
+            &checkpoint::serving::Stamp::of("cuda", row),
+            &[],
+            &artifact,
+        )
+        .unwrap_or_else(|why| panic!("{row} imports: {why}"));
+        drop(std::fs::remove_file(&floats));
+        let refused: Vec<(u32, u32, String)> = SHAPES
+            .iter()
+            .filter_map(|&(lanes, ceiling)| {
+                loads(&artifact, &trace, lanes, ceiling)
+                    .err()
+                    .map(|why| (lanes, ceiling, why))
+            })
+            .collect();
+        assert!(refused.is_empty(), "{row} refused: {refused:#?}");
+    }
 }
