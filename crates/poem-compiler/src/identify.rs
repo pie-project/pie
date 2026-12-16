@@ -145,7 +145,9 @@ pub fn identify_entry<'a>(
     }
     match found.len() {
         0 => Err(Unidentified::None {
-            closest: refused.or_else(|| nearest(&unfit, source)),
+            closest: refused
+                .or_else(|| nearest(&unfit, source))
+                .or_else(|| refusing(&unfit, source)),
         }),
         1 => Ok(Identified {
             served: found.remove(0),
@@ -175,6 +177,15 @@ fn nearest(programs: &[(&str, Program)], source: &ztensor::Source) -> Option<(St
         }
     }
     nearest.map(|(_, entry, missed)| (entry, missed))
+}
+
+/// The first of `programs` whose format recognizes `source` and refuses it,
+/// and why.
+fn refusing(programs: &[(&str, Program)], source: &ztensor::Source) -> Option<(String, String)> {
+    programs.iter().find_map(|(entry, program)| {
+        let why = program.held_of(source).err()?;
+        Some(((*entry).to_string(), format!("{why:#}")))
+    })
 }
 
 /// The entry `entry` over `source` as an import reads it, every plane of it
