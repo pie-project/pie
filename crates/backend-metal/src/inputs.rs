@@ -921,8 +921,10 @@ impl Inputs {
             let lists_cap = lanes * page_tables.len().max(1) as u64;
             let planes_cap = 1024u64;
             let pages_cap = pages + lanes * 16 + 64;
-            // A set's rs entries: at most 16 rs pages a kv page (T >= S / 16).
-            let rs_entries_cap = pages_cap * 16;
+            // A set's rs entries: at most 16 rs pages a kv page (T >= S / 16);
+            // none where the load buffers no rs row (`rs::page_ints` 0), as
+            // its fires stage no rs page table (`rs::page_table`).
+            let rs_entries_cap = if rs_page_ints == 0 { 0 } else { pages_cap * 16 };
             BeamAt {
                 groups: take(lanes * std::mem::size_of::<BeamStepRun>() as u64),
                 lists: take(lists_cap * std::mem::size_of::<BeamListRun>() as u64),
