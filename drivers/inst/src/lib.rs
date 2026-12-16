@@ -2,7 +2,7 @@
 //! OpenAI, Anthropic and Gemini APIs. Which of their templates a model's is,
 //! the deployment's `driver_args` say ([`template::Variant`]).
 //!
-//! Its model is a [`Family`] to [`chat::serve`], which serves each request:
+//! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
 //! by [`inferlet::demux`].
 
@@ -11,7 +11,7 @@ pub mod prompt;
 use compat::formats::inst as template;
 pub use compat::formats::inst::system;
 
-use compat::turn::{Family, Named, Opened};
+use compat::turn::{Named, Opened};
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::guide::Guide;
 use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
@@ -20,7 +20,15 @@ use crate::template::{BOS, Variant};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    compat::turn::main::<Model>(input).await
+    let (call, model) = match compat::turn::open(&input, false, Model::load)? {
+        compat::turn::Opening::Answered(answer) => return Ok(answer),
+        compat::turn::Opening::Request(call, model) => (call, model),
+    };
+    let prefix = model.prefix_tokens(&call.req);
+    compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    })
+    .await
 }
 
 /// What the template says of the loaded model.
@@ -77,9 +85,7 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     })
 }
 
-impl Family for Model {
-    type Read = Named;
-
+impl Model {
     fn load(envelope: &Envelope) -> Result<Self, String> {
         // The deployment's variant of the template: its config, never the model.
         Self::of(&envelope.driver_args, envelope.time)
@@ -87,10 +93,6 @@ impl Family for Model {
 
     fn prefix_tokens(&self, req: &ChatRequest) -> usize {
         prefix_tokens(req, self)
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
     }
 
     fn open(

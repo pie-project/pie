@@ -2,14 +2,14 @@
 //! APIs. The releases' templates are four forms, and the deployment's
 //! `driver_args` say which ([`template::Variant`]).
 //!
-//! Its model is a [`Family`] to [`chat::serve`], which serves each request:
+//! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
 //! by [`inferlet::demux`].
 
 pub mod prompt;
 pub use compat::formats::glm as template;
 
-use compat::turn::{Family, Held, Named, Opened, past_thinking};
+use compat::turn::{Held, Named, Opened, past_thinking};
 
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::guide::Guide;
@@ -19,7 +19,15 @@ use crate::template::{self as form, STOPS, Variant};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    compat::turn::main::<Model>(input).await
+    let (call, model) = match compat::turn::open(&input, true, Model::load)? {
+        compat::turn::Opening::Answered(answer) => return Ok(answer),
+        compat::turn::Opening::Request(call, model) => (call, model),
+    };
+    let prefix = 0;
+    compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    })
+    .await
 }
 
 /// What the template says of the loaded model.
@@ -72,18 +80,10 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     })
 }
 
-impl Family for Model {
-    type Read = Named<Demux, Held>;
-
-    const PICTURED: bool = true;
-
+impl Model {
     fn load(envelope: &Envelope) -> Result<Self, String> {
         // The release's form of the template: its model's fact, never the request's.
         Self::of(&envelope.driver_args)
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
     }
 
     fn open(

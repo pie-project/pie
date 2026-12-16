@@ -1,7 +1,7 @@
 //! The harmony driver: gpt-oss chat over the OpenAI, Anthropic and Gemini
 //! APIs.
 //!
-//! Its model is a [`Family`] to [`chat::serve`], which serves each request:
+//! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
 //! by the message each token is in ([`demux`]).
 
@@ -11,7 +11,7 @@ pub mod prompt;
 pub mod template;
 
 use compat::guide::Format;
-use compat::turn::{Family, Named, Opened};
+use compat::turn::{Named, Opened};
 use inferlet::guide::Guide;
 use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 
@@ -21,7 +21,15 @@ use crate::template::STOPS;
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    compat::turn::main::<Model>(input).await
+    let (call, model) = match compat::turn::open(&input, false, Model::load)? {
+        compat::turn::Opening::Answered(answer) => return Ok(answer),
+        compat::turn::Opening::Request(call, model) => (call, model),
+    };
+    let prefix = 0;
+    compat::turn::serve(call, prefix, &model.tokens.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    })
+    .await
 }
 
 /// What the template says of the loaded model.
@@ -92,15 +100,9 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     Ok(Some(Guide::by(held)))
 }
 
-impl Family for Model {
-    type Read = Named<Demux>;
-
+impl Model {
     fn load(envelope: &Envelope) -> Result<Self, String> {
         Self::of(envelope)
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.tokens.stops
     }
 
     fn open(

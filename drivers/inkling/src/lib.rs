@@ -3,7 +3,7 @@
 //! its own, framed by special tokens ([`template`]); the deployment's
 //! `driver_args` say which of two forms the release writes.
 //!
-//! Its model is a [`Family`] to [`chat::serve`], which serves each request:
+//! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
 //! by its [`demux`].
 
@@ -12,7 +12,7 @@ pub mod frame;
 pub mod prompt;
 pub use compat::formats::inkling as template;
 
-use compat::turn::{Family, Named, Opened};
+use compat::turn::{Named, Opened};
 
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::guide::{Guide, Hold};
@@ -25,7 +25,15 @@ use crate::template::{Format, STOPS};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    compat::turn::main::<Model>(input).await
+    let (call, model) = match compat::turn::open(&input, false, Model::load)? {
+        compat::turn::Opening::Answered(answer) => return Ok(answer),
+        compat::turn::Opening::Request(call, model) => (call, model),
+    };
+    let prefix = 0;
+    compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    })
+    .await
 }
 
 /// What the template says of the loaded model.
@@ -193,16 +201,10 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     Ok(Some(Guide::whole(&grammar, stops)))
 }
 
-impl Family for Model {
-    type Read = Named<Demux>;
-
+impl Model {
     fn load(envelope: &Envelope) -> Result<Self, String> {
         // The release's form of the template: its model's fact, never the request's.
         Self::of(&envelope.driver_args)
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
     }
 
     fn open(

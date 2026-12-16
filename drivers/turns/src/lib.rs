@@ -4,7 +4,7 @@
 //! which state no pattern and serve completions. Over the OpenAI, Anthropic
 //! and Gemini APIs.
 //!
-//! Its model is a [`Family`] to [`chat::serve`], which serves each request:
+//! Its `main` reads each request and serves it by [`compat::turn`]:
 //! what the template cannot hold (tools, above all) is refused, the prompt
 //! is the template's ([`prompt`]), and every token of the answer is
 //! content.
@@ -12,7 +12,7 @@
 pub mod prompt;
 pub use compat::formats::turns as template;
 
-use compat::turn::{Event, Family, Opened, Read};
+use compat::turn::{Event, Opened, Read};
 
 use inferlet::guide::Guide;
 use inferlet::tokenizer::TextDecoder;
@@ -22,7 +22,16 @@ use crate::template::Template;
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    compat::turn::main::<Model>(input).await
+    let (call, model) = match compat::turn::open(&input, false, Model::load)? {
+        compat::turn::Opening::Answered(answer) => return Ok(answer),
+        compat::turn::Opening::Request(call, model) => (call, model),
+    };
+    model.admit(&call.protocol, &call.req)?;
+    let prefix = model.prefix_tokens(&call.req);
+    compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    })
+    .await
 }
 
 /// What the template says of the loaded model.
@@ -56,9 +65,7 @@ fn admit(template: &Template, protocol: &ChatProtocol, req: &ChatRequest) -> Res
     }
 }
 
-impl Family for Model {
-    type Read = Plain;
-
+impl Model {
     fn load(envelope: &Envelope) -> Result<Self, String> {
         // The deployment's template: its config, never the model.
         let template = Template::of_args(&envelope.driver_args)?;
@@ -75,10 +82,6 @@ impl Family for Model {
 
     fn prefix_tokens(&self, req: &ChatRequest) -> usize {
         prefix_tokens(req, self)
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
     }
 
     fn open(

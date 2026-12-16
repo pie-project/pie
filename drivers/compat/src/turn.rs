@@ -1,11 +1,11 @@
-//! A text driver's `main` and its generation loop, once: a family says how
-//! its model is loaded from the deployment's `driver_args` ([`Family::load`]),
-//! what a request's prompt and grammar are and how its answer reads
-//! ([`Family::open`]), and the loop does the rest. It reads the gateway's
-//! envelope into a request ([`inferlet_wire`]) and generates each choice in
-//! one flat loop over [`inferlet::step`]: fire, take a token, read it, stop
-//! where the turn ends, and send the frames the wire's stream functions
-//! answer.
+//! A chat request served, in leaf functions a driver's `main` calls in
+//! turn: [`open`] reads the gateway's input into the request and the
+//! deployment's model (answering the host's start check on the way), and
+//! [`serve`] generates each choice in one flat loop over [`inferlet::step`]
+//! (fire, take a token, read it, stop where the turn ends, send the frames
+//! the stream functions answer) and sends the reply. What is a family's own
+//! comes in as plain values: the model it loads, the tokens that end its
+//! turn, and the function that opens a choice ([`Opened`]).
 
 use std::cell::RefCell;
 
@@ -29,43 +29,6 @@ use join::join_all;
 use relay::Relay;
 use sampling::{logprob, sampling, token};
 
-/// What a family's model is to the loop.
-pub trait Family: Sized {
-    /// How its answer reads.
-    type Read: Read;
-
-    /// The model as the deployment's `driver_args` (and the request's
-    /// time) state it: what the host's start check reads too.
-    fn load(envelope: &Envelope) -> Result<Self, String>;
-
-    /// Whether its requests' pictures are read ([`parse_chat_pictured`]).
-    const PICTURED: bool = false;
-
-    /// A refusal of `req` before anything is generated, in its protocol's
-    /// shape ([`emit_error`]).
-    fn admit(&self, _protocol: &ChatProtocol, _req: &ChatRequest) -> Result<(), String> {
-        Ok(())
-    }
-
-    /// How many tokens its prompt puts ahead of a completion's text, which
-    /// a completion's echo does not spell.
-    fn prefix_tokens(&self, _req: &ChatRequest) -> usize {
-        0
-    }
-
-    /// The tokens that end its turn.
-    fn stops(&self) -> &[u32];
-
-    /// One choice's prompt, the grammar its answer is held to, and how its
-    /// answer reads; or its refusal, in its protocol's shape ([`emit_error`]).
-    fn open(
-        &self,
-        protocol: &ChatProtocol,
-        req: &ChatRequest,
-        host: &Host,
-    ) -> Result<Opened<Self::Read>, String>;
-}
-
 /// A choice as its family opens it.
 pub struct Opened<R> {
     pub prompt: Prompt,
@@ -73,15 +36,38 @@ pub struct Opened<R> {
     pub read: R,
 }
 
-/// A driver's `main`: the envelope read, each choice generated, the reply
-/// out in the request's protocol.
-pub async fn main<F: Family>(input: String) -> Result<String, String> {
-    let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
+/// A request read, ahead of its generation.
+pub struct Call {
+    pub envelope: Envelope,
+    pub protocol: ChatProtocol,
+    pub req: ChatRequest,
+    /// The response's id: the continued turn's, or this instance's.
+    pub short_id: String,
+}
+
+/// What [`open`] reads of an input.
+pub enum Opening<M> {
+    /// The host's start check, answered: what `main` returns.
+    Answered(String),
+    /// A request to serve, and the model it is served by.
+    Request(Call, M),
+}
+
+/// The gateway's input read: the host's start check answered by whether
+/// `load` takes the deployment's `driver_args`, or the request (its
+/// pictures read where `pictured`) and the model `load` makes of the
+/// deployment, its refusal a server error in the request's protocol.
+pub fn open<M>(
+    input: &str,
+    pictured: bool,
+    load: impl Fn(&Envelope) -> Result<M, String>,
+) -> Result<Opening<M>, String> {
+    let envelope = Envelope::parse(input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
     // The host's start check: the args read as a request reads them.
-    if let Some(answer) = envelope.checked(|_| F::load(&envelope).map(drop)) {
-        return Ok(answer);
+    if let Some(answer) = envelope.checked(|_| load(&envelope).map(drop)) {
+        return Ok(Opening::Answered(answer));
     }
-    let parse = if F::PICTURED {
+    let parse = if pictured {
         parse_chat_pictured
     } else {
         parse_chat
@@ -96,14 +82,37 @@ pub async fn main<F: Family>(input: String) -> Result<String, String> {
             .collect(),
     };
     // The deployment's model: its config, never the request.
-    let family = F::load(&envelope).map_err(|e| emit_error(ApiError::openai_server(e)))?;
-    // Ahead of the stream's first frame: nothing is sent yet.
-    family.admit(&protocol, &req)?;
+    let model = load(&envelope).map_err(|e| emit_error(ApiError::openai_server(e)))?;
+    let call = Call {
+        envelope,
+        protocol,
+        req,
+        short_id,
+    };
+    Ok(Opening::Request(call, model))
+}
+
+/// `call` served: each choice opened by `open` and generated until a token
+/// of `stops` (or the request's own ends), the reply out in the request's
+/// protocol. `prefix_tokens` is how many tokens the prompt puts ahead of a
+/// completion's text, which a completion's echo does not spell.
+pub async fn serve<R: Read>(
+    call: Call,
+    prefix_tokens: usize,
+    stops: &[u32],
+    open: impl Fn(&ChatProtocol, &ChatRequest, &Host) -> Result<Opened<R>, String>,
+) -> Result<String, String> {
+    let Call {
+        envelope,
+        protocol,
+        req,
+        short_id,
+    } = call;
     let host = Host {
         short_id: short_id.clone(),
         created: envelope.time,
         model: inferlet::model::name(),
-        prefix_tokens: family.prefix_tokens(&req),
+        prefix_tokens,
     };
     let n = req.options.n;
     // Several choices generate side by side: their frames go out plain.
@@ -117,9 +126,15 @@ pub async fn main<F: Family>(input: String) -> Result<String, String> {
 
     let outcomes = join_all((0..n).map(|index| {
         let choice = req.choice_request(index);
-        let (protocol, host, family, relay) = (&protocol, &host, &family, &relay);
+        let (protocol, host, open, relay) = (&protocol, &host, &open, &relay);
         let continued = &continued;
-        async move { generate(protocol, choice, host, family, relay, continued).await }
+        async move {
+            // Ahead of the stream's first frame: a grammar that cannot be
+            // built and a conversation the template refuses are the
+            // request's mistakes.
+            let opened = open(protocol, &choice, host)?;
+            generate(protocol, choice, host, opened, stops, relay, continued).await
+        }
     }))
     .await
     .into_iter()
@@ -303,23 +318,21 @@ impl<R: Read> Output<R> {
 
 /// One choice, start to finish: its prompt, its generation a token at a
 /// time, and the frames it streams on the way.
-async fn generate<F: Family>(
+async fn generate<R: Read>(
     protocol: &ChatProtocol,
     req: ChatRequest,
     host: &Host,
-    family: &F,
+    opened: Opened<R>,
+    stops: &[u32],
     relay: &RefCell<Relay>,
     continued: &[u32],
 ) -> Result<Finished, String> {
     let streaming = protocol.streams(&req);
-    // Ahead of the stream's first frame: a grammar that cannot be built and
-    // a conversation the template refuses are the request's mistakes.
     let Opened {
         mut prompt,
         guide: mut matcher,
         read,
-    } = family.open(protocol, &req, host)?;
-    let stops = family.stops();
+    } = opened;
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {
         stream: streaming.then(|| ChatStream::new(protocol, &req, host)),

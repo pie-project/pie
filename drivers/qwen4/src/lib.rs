@@ -2,7 +2,7 @@
 //! Anthropic and Gemini APIs. The protocol is the release's
 //! `encoding_qwen4.py`, and it has no variants: `driver_args` states nothing.
 //!
-//! Its model is a [`Family`] to [`chat::serve`], which serves each request:
+//! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is written as the release's encoder writes it ([`template`],
 //! [`prompt`]), the answer read by its [`demux`].
 
@@ -11,7 +11,7 @@ pub mod forced;
 pub mod prompt;
 pub mod template;
 
-use compat::turn::{Family, Opened, past_thinking};
+use compat::turn::{Opened, past_thinking};
 
 use inferlet::guide::Guide;
 use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
@@ -23,7 +23,15 @@ use crate::template::{TOOL_CALL_CLOSE, TOOL_CALL_OPEN, call_grammar};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    compat::turn::main::<Model>(input).await
+    let (call, model) = match compat::turn::open(&input, false, Model::load)? {
+        compat::turn::Opening::Answered(answer) => return Ok(answer),
+        compat::turn::Opening::Request(call, model) => (call, model),
+    };
+    let prefix = 0;
+    compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    })
+    .await
 }
 
 /// Refuses `driver_args` that state anything: this driver reads none.
@@ -99,9 +107,7 @@ struct Model {
     stops: Vec<u32>,
 }
 
-impl Family for Model {
-    type Read = Demux;
-
+impl Model {
     fn load(envelope: &Envelope) -> Result<Self, String> {
         no_args(&envelope.driver_args)?;
         let specials = Specials::of_model()?;
@@ -109,10 +115,6 @@ impl Family for Model {
             stops: specials.stops().to_vec(),
             specials,
         })
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
     }
 
     fn open(

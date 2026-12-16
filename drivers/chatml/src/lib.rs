@@ -2,15 +2,15 @@
 //! Anthropic and Gemini APIs. Where those releases' templates differ, the
 //! deployment's `driver_args` name the variant ([`template::Variant`]).
 //!
-//! Its template is a [`Family`] to [`chat::serve`], which serves each
-//! request: the prompt is the ChatML template's ([`template`], [`prompt`]),
+//! Its `main` reads each request and serves it by [`compat::turn`]:
+//! the prompt is the ChatML template's ([`template`], [`prompt`]),
 //! the answer read by its [`demux`].
 
 pub mod demux;
 pub use compat::formats::chatml as template;
 pub use compat::formats::chatml::prompt;
 
-use compat::turn::{Family, Opened, past_thinking};
+use compat::turn::{Opened, past_thinking};
 use inferlet::guide::Guide;
 use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 
@@ -19,7 +19,15 @@ use crate::template::{Specials, Template, ToolSyntax, Variant, tool_call_grammar
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    compat::turn::main::<Model>(input).await
+    let (call, model) = match compat::turn::open(&input, false, Model::load)? {
+        compat::turn::Opening::Answered(answer) => return Ok(answer),
+        compat::turn::Opening::Request(call, model) => (call, model),
+    };
+    let prefix = 0;
+    compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    })
+    .await
 }
 
 /// The grammar a request holds the output to, live.
@@ -38,9 +46,7 @@ struct Model {
     stops: [u32; 2],
 }
 
-impl Family for Model {
-    type Read = Demux;
-
+impl Model {
     fn load(envelope: &Envelope) -> Result<Self, String> {
         // The deployment's variant of the template: its config, never the model.
         let mut t = Variant::of_args(&envelope.driver_args).and_then(|variant| {
@@ -53,10 +59,6 @@ impl Family for Model {
         t.bos = inferlet::model::role("bos");
         let stops = t.specials.stops();
         Ok(Self { t, stops })
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
     }
 
     fn open(

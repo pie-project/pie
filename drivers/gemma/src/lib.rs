@@ -2,7 +2,7 @@
 //! Gemini APIs. Which of their templates a model's is, the deployment's
 //! `driver_args` say ([`template::Variant`]).
 //!
-//! Its model is a [`Family`] to [`chat::serve`], which serves each request:
+//! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
 //! by its [`demux`].
 
@@ -11,7 +11,7 @@ pub use compat::formats::gemma::notation;
 pub mod prompt;
 pub use compat::formats::gemma as template;
 
-use compat::turn::{Family, Opened, past_thinking};
+use compat::turn::{Opened, past_thinking};
 use inferlet::guide::Guide;
 use inferlet::stand_in::StandIns;
 use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
@@ -21,7 +21,15 @@ use crate::template::{BOS, CHANNEL_CLOSE, CHANNEL_OPEN, Variant};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    compat::turn::main::<Model>(input).await
+    let (call, model) = match compat::turn::open(&input, false, Model::load)? {
+        compat::turn::Opening::Answered(answer) => return Ok(answer),
+        compat::turn::Opening::Request(call, model) => (call, model),
+    };
+    let prefix = model.prefix_tokens(&call.req);
+    compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    })
+    .await
 }
 
 /// What the template says of the loaded model.
@@ -91,9 +99,7 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     })
 }
 
-impl Family for Model {
-    type Read = Demux;
-
+impl Model {
     fn load(envelope: &Envelope) -> Result<Self, String> {
         // The release's form of the template: its model's fact, never the request's.
         Self::of(&envelope.driver_args)
@@ -101,10 +107,6 @@ impl Family for Model {
 
     fn prefix_tokens(&self, req: &ChatRequest) -> usize {
         prefix_tokens(req, self)
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
     }
 
     fn open(

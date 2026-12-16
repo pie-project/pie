@@ -1,15 +1,15 @@
 //! The DeepSeek driver: chat in DeepSeek's turn protocol (R1 and its
 //! distills) over the OpenAI, Anthropic and Gemini APIs.
 //!
-//! Its template is a [`Family`] to [`chat::serve`], which serves each
-//! request: the prompt is the DeepSeek template's ([`template`], [`prompt`]),
+//! Its `main` reads each request and serves it by [`compat::turn`]:
+//! the prompt is the DeepSeek template's ([`template`], [`prompt`]),
 //! the answer read by its [`demux`].
 
 pub mod demux;
 pub use compat::formats::deepseek as template;
 pub use compat::formats::deepseek::prompt;
 
-use compat::turn::{Family, Opened};
+use compat::turn::{Opened};
 use inferlet::guide::Guide;
 use inferlet::tokenizer::token_id;
 use compat::{ChatProtocol, ChatRequest, Envelope, Host, ResponseFormat, emit_error};
@@ -19,7 +19,15 @@ use crate::template::{Specials, Template, Variant, tool_call_grammar};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    compat::turn::main::<Model>(input).await
+    let (call, model) = match compat::turn::open(&input, false, Model::load)? {
+        compat::turn::Opening::Answered(answer) => return Ok(answer),
+        compat::turn::Opening::Request(call, model) => (call, model),
+    };
+    let prefix = model.prefix_tokens(&call.req);
+    compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    })
+    .await
 }
 
 /// The grammar a request holds the output to, live.
@@ -41,9 +49,7 @@ struct Model {
     stops: Vec<u32>,
 }
 
-impl Family for Model {
-    type Read = Demux;
-
+impl Model {
     fn load(envelope: &Envelope) -> Result<Self, String> {
         // The release's form of the template: its model's fact, never the request's.
         let t = Variant::of_args(&envelope.driver_args).and_then(|variant| {
@@ -56,10 +62,6 @@ impl Family for Model {
     /// The BOS a raw prompt opens on.
     fn prefix_tokens(&self, _req: &ChatRequest) -> usize {
         self.t.prefix().len()
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
     }
 
     fn open(
