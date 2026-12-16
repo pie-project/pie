@@ -2218,7 +2218,6 @@ mod lb1_tests {
                 "gemma4_diffusion",
                 "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16",
             ),
-            ("flux2", "flux2-mini-bf16-kv-bf16"),
             ("gemma4", "gemma4-sim-bf16-kv-bf16"),
             ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16"),
             ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
@@ -2344,8 +2343,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            71,
-            "expected 71 single-file model packages in models/"
+            70,
+            "expected 70 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
