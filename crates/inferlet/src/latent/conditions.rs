@@ -545,6 +545,42 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_is_cut_and_padded_as_flux1_s_pipeline_hands_its_encoders() {
+        // diffusers 0.43.0's FluxPipeline over the CLIP-L and T5 v1.1 tokenizers
+        // FLUX.1 ships: the ids each encoder was handed, and CLIP's pooled row.
+        let (clip_eos, t5_eos, t5_pad) = (Some(49407), Some(1), Some(0));
+        // "A red fox in the snow": padded, CLIP-L by its end of text, T5 by `<pad>`.
+        let clip = vec![49406, 320, 736, 3240, 530, 518, 2583, 49407];
+        let t5 = vec![71, 1131, 3, 20400, 16, 8, 2983, 1];
+        let mut want = clip.clone();
+        want.resize(77, 49407);
+        assert_eq!(fitted(clip, 77, clip_eos, clip_eos), Ok((want, 7)));
+        for n in [256, 512] {
+            let mut want = t5.clone();
+            want.resize(n as usize, 0);
+            assert_eq!(fitted(t5.clone(), n, t5_eos, t5_pad), Ok((want, 7)));
+        }
+        // 78 CLIP-L ids, cut to 77 keeping the end of text, where it pools.
+        let long = vec![
+            49406, 320, 736, 3240, 267, 43734, 10749, 530, 2975, 9674, 2583, 16850, 7771, 3144,
+            20338, 536, 874, 1395, 267, 902, 9576, 30807, 530, 518, 3153, 1922, 267, 3773, 3360,
+            6244, 4348, 18949, 5873, 267, 25276, 840, 539, 3630, 2500, 518, 1203, 3767, 267, 5591,
+            7579, 539, 320, 18464, 3833, 1520, 1095, 518, 4682, 267, 320, 8507, 3322, 70, 1254,
+            694, 267, 537, 2384, 1520, 320, 14178, 593, 6664, 5448, 633, 902, 26821, 1798, 320,
+            7557, 2541, 2390, 49407,
+        ];
+        let handed = vec![
+            49406, 320, 736, 3240, 267, 43734, 10749, 530, 2975, 9674, 2583, 16850, 7771, 3144,
+            20338, 536, 874, 1395, 267, 902, 9576, 30807, 530, 518, 3153, 1922, 267, 3773, 3360,
+            6244, 4348, 18949, 5873, 267, 25276, 840, 539, 3630, 2500, 518, 1203, 3767, 267, 5591,
+            7579, 539, 320, 18464, 3833, 1520, 1095, 518, 4682, 267, 320, 8507, 3322, 70, 1254,
+            694, 267, 537, 2384, 1520, 320, 14178, 593, 6664, 5448, 633, 902, 26821, 1798, 320,
+            7557, 2541, 49407,
+        ];
+        assert_eq!(fitted(long, 77, clip_eos, clip_eos), Ok((handed, 76)));
+    }
+
+    #[test]
     fn blocks_go_one_after_another_and_encodings_side_by_side() {
         // SD 3.5's context: two CLIPs side by side padded to T5's width, then T5's rows.
         let condition = Condition {
