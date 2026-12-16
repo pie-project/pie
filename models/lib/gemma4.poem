@@ -67,21 +67,14 @@ MEAN = [0.5, 0.5, 0.5]
 STD = [0.5, 0.5, 0.5]
 
 def image(t):
-    """How a still is read by the tower `t`: its aspect kept within
-    `t.soft_tokens` pooled blocks, each side a multiple of a block's,
-    cut into `t.patch` patches pooled `t.pool` square, placed in sequence."""
+    """How a still is cut for the tower `t`: into `t.patch` patches pooled
+    `t.pool` square, placed in sequence."""
     return media.image(
         patch = t.patch,
         block = t.pool,
         mrope = False,
-        resize = resize.budget(
-            factor = t.pool * t.patch,
-            max_pixels = t.soft_tokens * t.pool * t.pool * t.patch * t.patch,
-        ),
         mean = MEAN,
         std = STD,
-        # The tokens the host splices a still between and fills it with.
-        markers = ["<|image>", "<|image|>", "<image|>"],
     )
 
 def geglu(hidden, inter, group):
