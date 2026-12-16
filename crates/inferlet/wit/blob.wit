@@ -1,0 +1,16 @@
+interface blob {
+    use types.{error};
+
+    /// Bytes the host holds: a request's body, an encoded picture, a clip.
+    /// A guest reads them only when it asks, and a slice copies nothing.
+    resource blob {
+        from-bytes: static func(data: list<u8>, content-type: string) -> blob;
+        len: func() -> u64;
+        content-type: func() -> string;
+        /// `len` bytes from `offset`, the same bytes, not a copy.
+        slice: func(offset: u64, len: u64, content-type: string) -> result<blob, error>;
+        /// At most `max-len` bytes from `offset`; fewer at the end.
+        read: func(offset: u64, max-len: u32) -> list<u8>;
+        bytes: func() -> list<u8>;
+    }
+}
