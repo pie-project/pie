@@ -2257,7 +2257,6 @@ mod lb1_tests {
             ("phi4", "phi4-mini-sim-bf16-kv-bf16"),
             ("qwen25_vl", "qwen25-vl-mini-bf16-kv-bf16"),
             ("qwen3_vl", "qwen3-vl-mini-bf16-kv-bf16"),
-            ("qwen25", "qwen25-mini-bf16-kv-bf16"),
             ("unlimited_ocr", "unlimited-ocr-mini-bf16-kv-bf16"),
             ("voxcpm2", "voxcpm2-mini-bf16-kv-bf16"),
             ("whisper", "whisper-mini-bf16-kv-bf16"),
@@ -2347,8 +2346,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            74,
-            "expected 74 single-file model packages in models/"
+            73,
+            "expected 73 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
