@@ -786,7 +786,7 @@ fn reading(get: &HashMap<String, String>) -> Result<bool, String> {
         .filter(|(_, l)| l.clip.is_some())
         .map(|(c, _)| c.rows)
         .sum::<u32>();
-    let d = Denoise::of(&reading.model, steps, Some(image_rows))?;
+    let d = Denoise::of(&trace, steps, image_rows)?;
     let platform = match get.get("cmaddr") {
         Some(c) => Platform::System { cmaddr: c.clone() },
         None => Platform::Simulator(Simulator::new(Target::Wse3, 8)),

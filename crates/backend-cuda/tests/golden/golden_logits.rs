@@ -284,7 +284,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
 
 /// The same planes as a serving artifact: the file a deployed model loads
 /// from, whose planes lie in it as the trace reads them.
-fn write_serving(path: &Path, trace: &Trace, model: &str) {
+fn write_serving(path: &Path, trace: &Trace, _model: &str) {
     use checkpoint::file::emit::{self, Object};
     let planes = seeded_planes(trace);
     let objects: Vec<Object<'_>> = planes

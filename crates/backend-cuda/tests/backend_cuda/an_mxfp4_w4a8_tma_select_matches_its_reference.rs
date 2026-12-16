@@ -118,7 +118,7 @@ impl ForwardHybrid for MoeW4a8 {
     }
 }
 
-fn write_serving_artifact(path: &Path, trace: &Trace, model_name: &str) {
+fn write_serving_artifact(path: &Path, trace: &Trace, _model_name: &str) {
     let floats = path.with_extension("floats.zt");
     let mut writer = ztensor::Writer::create(&floats).expect("floats checkpoint opens");
     let mut planes: Vec<_> = trace.params.iter().collect();

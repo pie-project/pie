@@ -6,8 +6,10 @@
 
 use crate::schedule::Schedule;
 
-/// (latent cells, steps, (index, diffusers' sigma)).
-const CASES: &[(u32, u32, &[(usize, f64)])] = &[
+/// A case: latent cells, steps, and (index, diffusers' sigma) pairs.
+type Case = (u32, u32, &'static [(usize, f64)]);
+
+const CASES: &[Case] = &[
     // 256 tokens, 2 steps: mu 1.9805219 (the fit below 4300 tokens, between its 10- and
     // 200-step lines).
     (4 * 256, 2, &[(0, 1.0), (1, 0.878_736_8)]),
