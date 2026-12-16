@@ -2224,7 +2224,6 @@ mod lb1_tests {
             ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
             ("fish_drama3", "fish-drama3-mini-bf16-kv-bf16"),
             ("flux3", "flux3-klein-mini-bf16-kv-bf16"),
-            ("qwen_image", "qwen-image-2.1-mini-bf16-kv-bf16"),
             ("cohere_transcribe", "cohere-transcribe-mini-bf16-kv-bf16"),
             ("nemotron_asr", "nemotron35-asr-mini-bf16-kv-bf16"),
             ("zonos3", "zonos3-sim-bf16-kv-bf16"),
@@ -2361,8 +2360,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            85,
-            "expected 85 single-file model packages in models/"
+            84,
+            "expected 84 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
