@@ -154,9 +154,14 @@ pub fn e8m0(e: u8) -> f32 {
     2f32.powi(i32::from(e) - 127)
 }
 
-/// The import of `deployment` (one dtype, its first `layers` layers) of the
-/// program `entry` over the checkpoint in `dir`, run: the planes it lands.
-pub fn imported(entry: &str, weights: poem::Dtype, layers: u32, dir: &Path) -> MemorySink {
+/// The plan of the import of `entry` (one dtype, its first `layers` layers)
+/// over the checkpoint in `dir`, or why it has none.
+pub fn planned(
+    entry: &str,
+    weights: poem::Dtype,
+    layers: u32,
+    dir: &Path,
+) -> Result<checkpoint::plan::LoadPlan, String> {
     let files: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap()
         .map(|f| f.unwrap().path())
@@ -176,12 +181,64 @@ pub fn imported(entry: &str, weights: poem::Dtype, layers: u32, dir: &Path) -> M
         .contract(&src, poem::Platform::Cuda)
         .unwrap_or_else(|e| panic!("{e}"));
     let held = checkpoint::file::zt::describe(&src).unwrap();
-    let plan = checkpoint::plan::compile_streaming(
+    checkpoint::plan::compile_streaming(
         &held,
         &contract,
         checkpoint::plan::StorageTarget::default(),
     )
-    .unwrap_or_else(|e| panic!("{e:#}"));
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// The plan of the import of `entry` (its first `layers` layers) over the
+/// checkpoint in `dir`, each group kept at the precision the checkpoint
+/// stores it at (`ztensor import` naming none), or why it has none.
+pub fn planned_as_stored(
+    entry: &str,
+    layers: u32,
+    dir: &Path,
+) -> Result<checkpoint::plan::LoadPlan, String> {
+    let files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "safetensors"))
+        .collect();
+    let src = ztensor_compat::index_all(&files).unwrap();
+    let program = crate::programs::program(entry);
+    let knobs = poem::star::Knobs {
+        precisions: program
+            .stored_precisions(&src)
+            .unwrap_or_else(|e| panic!("{e:#}")),
+        layers: Some(layers),
+        ..poem::star::Knobs::default()
+    };
+    let contract = program
+        .import(&src, poem::Platform::Cuda, &knobs)
+        .map_err(|e| format!("{e}"))?;
+    let held = checkpoint::file::zt::describe(&src).unwrap();
+    checkpoint::plan::compile_streaming(
+        &held,
+        &contract,
+        checkpoint::plan::StorageTarget::default(),
+    )
+    .map_err(|e| format!("{e:#}"))
+}
+
+/// [`imported`] with each group kept as the checkpoint stores it.
+pub fn imported_as_stored(entry: &str, layers: u32, dir: &Path) -> MemorySink {
+    let plan = planned_as_stored(entry, layers, dir).unwrap_or_else(|e| panic!("{e}"));
+    let mut sink = MemorySink::default();
+    checkpoint::executor::Execution::new(&plan, dir)
+        .streaming()
+        .sink(&mut sink)
+        .run()
+        .unwrap_or_else(|e| panic!("the import runs: {e}"));
+    sink
+}
+
+/// The import of `entry` (one dtype, its first `layers` layers) over the
+/// checkpoint in `dir`, run: the planes it lands.
+pub fn imported(entry: &str, weights: poem::Dtype, layers: u32, dir: &Path) -> MemorySink {
+    let plan = planned(entry, weights, layers, dir).unwrap_or_else(|e| panic!("{e}"));
     let mut sink = MemorySink::default();
     checkpoint::executor::Execution::new(&plan, dir)
         .streaming()
