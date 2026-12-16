@@ -339,7 +339,9 @@ async fn generate(
     // Ahead of the stream's first frame: a grammar that cannot be built is
     // the request's mistake, a 400 in its protocol's shape.
     let mut matcher = guide(&req, &model.stops).map_err(|e| emit_error(protocol.invalid(e)))?;
-    let mut prompt = prompt::build(&req, &model.template, model.bos, inferlet::model::encode);
+    // So is a picture that cannot be read.
+    let mut prompt = prompt::build(&req, &model.template, model.bos, inferlet::model::encode)
+        .map_err(|e| emit_error(protocol.invalid(e)))?;
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {
         stream: streaming.then(|| ChatStream::new(protocol, &req, host)),
@@ -438,7 +440,7 @@ async fn generate(
                     pipe,
                     step::Prompt {
                         tokens: &prompt.tokens,
-                        images: &[],
+                        images: &prompt.images,
                         ends: &prompt.ends,
                     },
                     s,

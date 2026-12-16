@@ -1,6 +1,6 @@
 # TRANSITION ONLY: the PaddleOCR-VL family sits under `lib/` (the shared helpers' place) while `../paddleocr_vl.poem` still serves its specs; once the serving switch lands, that file goes and this one becomes `models/paddleocr_vl.poem`.
 #
-# PaddleOCR-VL (`PaddlePaddle/PaddleOCR-VL`) as a program: `paddleocr_vl(c)`
+# PaddleOCR-VL (`PaddlePaddle/PaddleOCR-VL-1.8`) as a program: `paddleocr_vl(c)`
 # is the model a size's entry binds, `c` its dimensions. A 27-layer
 # NaViT-style SigLIP vision encoder with 2D RoPE and bilinear position
 # embeddings and a 2x2 `mlp_AR` projector (the part `vision`) feeds an
@@ -20,7 +20,7 @@ load("./reads.poem", "flattened")
 # bytes it cannot spell as `<0xNN>` pieces; the markers a driver frames text
 # and stills with pinned where the release spells them.
 TOKENIZER = tokenizer.sentencepiece_bpe(
-    vocab = 101314,
+    vocab = 101316,
     prepend = "none",
     unk_id = 0,
     specials = {
@@ -28,12 +28,15 @@ TOKENIZER = tokenizer.sentencepiece_bpe(
         "<s>": 1,
         "</s>": 2,
         "<|end_of_sentence|>": 100272,
+        "<|begin_of_sentence|>": 100273,
         "<|IMAGE_PLACEHOLDER|>": 100295,
         "<|IMAGE_SEP|>": 101303,
         "<|image_pad|>": 101304,
         "<|IMAGE_START|>": 101305,
         "<|IMAGE_END|>": 101306,
         "<|video_pad|>": 101307,
+        "<|TEXT_START|>": 101314,
+        "<|TEXT_END|>": 101315,
     },
 )
 
@@ -42,15 +45,30 @@ MERGE = 2
 MEAN = [0.5, 0.5, 0.5]
 STD = [0.5, 0.5, 0.5]
 
+# The turns driver's patterns, as the release's chat template has them: a
+# turn's pictures ahead of all its text.
+CHAT = {
+    "open": "<|begin_of_sentence|>",
+    "system": "{}\n",
+    "user": "User: {}\n",
+    "assistant": "Assistant:\n{}</s>",
+    "cue": "Assistant:\n",
+    "stop": "</s>",
+    "pictures": "first",
+}
+
 # How a still is read: framed by the processor's resize, cut into 14x14
 # patches in 2x2 merge blocks, its tokens placed by M-RoPE.
 IMAGE = media.image(
     patch = PATCH,
     block = MERGE,
     mrope = True,
-    resize = resize.smart(factor = PATCH * MERGE, min_pixels = 112896, max_pixels = 1003520),
+    resize = resize.smart(factor = PATCH * MERGE, min_pixels = 112896, max_pixels = 1003520, min_side = 28),
     mean = MEAN,
     std = STD,
+    # The tokens the host splices a still between and fills it with, until a
+    # driver assembles a still's tokens itself.
+    markers = ["<|IMAGE_START|>", "<|IMAGE_PLACEHOLDER|>", "<|IMAGE_END|>"],
 )
 
 def vision_block(th, ti, heads, eps):
@@ -252,4 +270,6 @@ def paddleocr_vl(c, layers = None):
         parts = {"vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
+        driver = "turns",
+        driver_args = CHAT,
     )

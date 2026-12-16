@@ -68,6 +68,7 @@ mod every_qwen35_entry_states_its_chat_template;
 mod every_qwen_text_and_deepseek4_entry_states_its_driver;
 mod every_retired_op_is_served_on_every_backend;
 mod every_row_is_a_deployment_its_model_checks;
+mod every_vision_language_entry_states_its_driver;
 mod flux_2_dims;
 mod hunyuan_image_3_dims;
 mod legs_join_into_what_a_package_once_packed;

@@ -551,10 +551,24 @@ fn media_difference(
                 return Err(format!("`{part}`: (patch, block, mrope) {a:?} vs {b:?}"));
             }
             for (h, w) in FRAMED {
+                // Where the program widens a still to a least side before it
+                // frames it and the older package does not, the older frame of
+                // the still so widened is the one to agree with.
+                let (oh, ow) = match is.resize {
+                    poem::star::Resize::Smart {
+                        min_side: Some(least),
+                        ..
+                    } if h.min(w) < least => {
+                        let by =
+                            |n: u32| (u64::from(n) * u64::from(least) / u64::from(h.min(w))) as u32;
+                        (by(h), by(w))
+                    }
+                    _ => (h, w),
+                };
                 let old = d
                     .package()
                     .unwrap()
-                    .frame(&d.model.id, &d.deploy, h, w, "still")
+                    .frame(&d.model.id, &d.deploy, oh, ow, "still")
                     .map_err(|e| format!("{e:#}"));
                 let new = is.resize.frame(h, w).map_err(|e| format!("{e:#}"));
                 if old.is_ok() != new.is_ok() || (old.is_ok() && old != new) {
