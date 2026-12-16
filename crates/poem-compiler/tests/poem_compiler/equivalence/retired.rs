@@ -24,6 +24,8 @@ use poem::{Platform, Precision};
 use poem_compiler::catalog::{Deployment, one_rank};
 use serde_json::{Value, json};
 
+use super::diffusion::Tensors;
+
 /// An older deployment, from its package or from the pins it left.
 pub struct Older {
     pub name: String,
@@ -145,6 +147,11 @@ impl Older {
             package: package.to_string(),
             held: Held::Pins(pin.clone()),
         }
+    }
+
+    /// The package it was a deployment of.
+    pub fn package(&self) -> &str {
+        &self.package
     }
 
     fn pins(&self) -> &Value {
@@ -518,6 +525,59 @@ fn precision(word: &str) -> Precision {
     poem::star::precision_of(word).unwrap_or_else(|| panic!("no precision is spelled `{word}`"))
 }
 
+/// The tensors of the release `deployment` serves, as the list taken of them
+/// (`pins/releases/<deployment>.json`) holds them, whose `from` says what it
+/// was taken of: the release's own headers, or, for a release that is not
+/// public and a miniature that has none, the older package's trace. `spelled`
+/// spells them from that trace; `PIE_RETIRE=record` writes a list so where
+/// there is none, and never over one.
+pub fn listed(deployment: &str, spelled: impl FnOnce() -> Tensors) -> Tensors {
+    static LIST: Mutex<()> = Mutex::new(());
+    let _one = LIST.lock().expect("the releases' lock is poisoned");
+    let file = dir().with_file_name("releases");
+    let file = file.join(format!("{deployment}.json"));
+    if !file.exists() {
+        let tensors = spelled();
+        if mode() == Mode::Record {
+            let words = (tensors.0.iter())
+                .map(|(name, shape, dtype)| {
+                    let shape: Vec<String> = shape.iter().map(u64::to_string).collect();
+                    (name.clone(), format!("{dtype} {}", shape.join(",")))
+                })
+                .collect();
+            let held = by_runs(&words);
+            let lines: Vec<String> = (held.as_object().expect("words").iter())
+                .map(|(word, names)| format!("{}: {names}", json!(word)))
+                .collect();
+            let from = "the older package's trace, its names spelled by hand";
+            let text = format!(
+                "{{\"from\": {},\n\"tensors\": {{\n{}\n}}}}\n",
+                json!(from),
+                lines.join(",\n")
+            );
+            std::fs::create_dir_all(file.parent().expect("a directory"))
+                .and_then(|()| std::fs::write(&file, text))
+                .expect("the release's list is written");
+        }
+        return tensors;
+    }
+    let text = std::fs::read_to_string(&file).expect("the release's list is read");
+    let list: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("{} does not parse: {e}", file.display()));
+    let mut tensors = Tensors::default();
+    for (name, word) in named(&list["tensors"]) {
+        let (dtype, shape) = word.split_once(' ').expect("a dtype and a shape");
+        let dtype = *(["BF16", "F16", "F32", "I64"].iter())
+            .find(|d| **d == dtype)
+            .unwrap_or_else(|| panic!("`{name}` is stored as {dtype}"));
+        let shape: Vec<u64> = (shape.split(',').filter(|n| !n.is_empty()))
+            .map(|n| n.parse().expect("an extent"))
+            .collect();
+        tensors.put_as(name, &shape, dtype);
+    }
+    tensors
+}
+
 /// `name` with each of its numbers taken out, and the numbers.
 fn numbered(name: &str) -> (String, Vec<u32>) {
     let (mut shape, mut numbers) = (String::new(), Vec::new());
@@ -540,14 +600,19 @@ fn numbered(name: &str) -> (String, Vec<u32>) {
 /// written once: `{precision: {"layers.#.mlp.up": [["3-61"]]}}`, each list a
 /// run of every number the name holds.
 fn folded(precisions: &BTreeMap<String, Precision>) -> Value {
+    by_runs(&(precisions.iter().map(|(name, p)| (name.clone(), word(*p)))).collect())
+}
+
+/// Each name's word, as [`folded`] writes a weight's precision.
+fn by_runs(words: &BTreeMap<String, String>) -> Value {
     let mut by_shape: BTreeMap<(String, String), BTreeSet<Vec<u32>>> = BTreeMap::new();
-    for (name, precision) in precisions {
+    for (name, word) in words {
         let (shape, numbers) = numbered(name);
-        let at = by_shape.entry((word(*precision), shape)).or_default();
+        let at = by_shape.entry((word.clone(), shape)).or_default();
         at.insert(numbers);
     }
     let mut out: BTreeMap<String, BTreeMap<String, Vec<Vec<String>>>> = BTreeMap::new();
-    for ((precision, shape), numbers) in by_shape {
+    for ((word, shape), numbers) in by_shape {
         let mut runs: Vec<Vec<(u32, u32)>> = numbers
             .into_iter()
             .map(|n| n.into_iter().map(|n| (n, n)).collect())
@@ -583,20 +648,26 @@ fn folded(precisions: &BTreeMap<String, Precision>) -> Value {
             .into_iter()
             .map(|run| run.into_iter().map(spelled).collect())
             .collect();
-        out.entry(precision).or_default().insert(shape, runs);
+        out.entry(word).or_default().insert(shape, runs);
     }
     let out = json!(out);
-    assert_eq!(&unfolded(&out), precisions, "the precisions read back");
+    assert_eq!(&named(&out), words, "the names read back");
     out
 }
 
 /// The precisions [`folded`] wrote.
 fn unfolded(folded: &Value) -> BTreeMap<String, Precision> {
+    (named(folded).into_iter())
+        .map(|(name, word)| (name, precision(&word)))
+        .collect()
+}
+
+/// The word of each name [`by_runs`] wrote.
+fn named(folded: &Value) -> BTreeMap<String, String> {
     let held: BTreeMap<String, BTreeMap<String, Vec<Vec<String>>>> =
-        serde_json::from_value(folded.clone()).expect("the pinned precisions");
+        serde_json::from_value(folded.clone()).expect("names by their runs");
     let mut out = BTreeMap::new();
     for (word, shapes) in held {
-        let precision = precision(&word);
         for (shape, runs) in shapes {
             for run in runs {
                 let mut names = vec![String::new()];
@@ -618,7 +689,7 @@ fn unfolded(folded: &Value) -> BTreeMap<String, Precision> {
                         .collect();
                 }
                 for name in names {
-                    out.insert(name, precision);
+                    out.insert(name, word.clone());
                 }
             }
         }

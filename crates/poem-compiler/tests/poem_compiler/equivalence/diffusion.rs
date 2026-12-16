@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use super::retired::{Older, listed, older_of};
 use super::{Held, sparse_safetensors};
 
 /// A fixture's tensors as they are put, each at its dtype.
@@ -60,13 +61,10 @@ pub type Served = (usize, usize, usize);
 pub fn serve_every(
     package: &str,
     moved: &[(&str, &str)],
-    fixture: impl Fn(&poem_compiler::catalog::Deployment, &Path) -> Option<ztensor::Source>,
+    fixture: impl Fn(&Older, &Path) -> Option<ztensor::Source>,
 ) -> Served {
     let (mut weighed, mut targeted, mut stored) = (0, 0, 0);
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == package))
-    {
+    for d in older_of(package) {
         let id = d.model.id.as_str();
         let entry = moved
             .iter()
@@ -74,7 +72,7 @@ pub fn serve_every(
             .map(|(_, e)| *e)
             .unwrap_or_else(|| panic!("`{}`: no program serves `{id}`", d.name));
         let dir = super::Scratch::new(package);
-        let src = fixture(d, dir.path());
+        let src = fixture(&d, dir.path());
         super::gate(&d.name, entry, src.as_ref(), None).unwrap_or_else(|e| panic!("{e}"));
         weighed += 1;
         if d.deploy.weights.len() == 1 {
@@ -105,9 +103,8 @@ pub type Params = std::collections::BTreeMap<String, (Vec<u64>, poem::Dtype)>;
 /// The name of the deployment of `d`'s model storing bf16 alone (or, a
 /// model with none, `d`'s own): whose weights a fixture of its release is
 /// spelled from.
-pub fn bf16_twin(d: &poem_compiler::catalog::Deployment) -> String {
-    poem_compiler::catalog::repository()
-        .deployments()
+pub fn bf16_twin(d: &Older) -> String {
+    (older_of(d.package()).iter())
         .find(|t| {
             t.model.id == d.model.id
                 && t.deploy
@@ -1202,6 +1199,10 @@ pub fn flux3_release(deployment: &str) -> Tensors {
 /// outputs one tensor, as the text encoder's projections into the context
 /// are, its taps side by side.
 pub fn flux2_release(deployment: &str) -> Tensors {
+    listed(deployment, || flux2_spelled(deployment))
+}
+
+fn flux2_spelled(deployment: &str) -> Tensors {
     let params = params_of(deployment);
     let mut exact: Vec<(String, String)> = [
         ("dit.reference_shift", ""),
@@ -1920,6 +1921,10 @@ pub fn p_image_release(deployment: &str) -> Tensors {
 /// each pad token one `[1, dim]` row, the encoder's `conv_out` storing the
 /// mean and log-variance rows both.
 pub fn z_image_release(deployment: &str) -> Tensors {
+    listed(deployment, || z_image_spelled(deployment))
+}
+
+fn z_image_spelled(deployment: &str) -> Tensors {
     let params = params_of(deployment);
     let mut exact: Vec<(String, String)> = [
         ("dit.one", ""),
