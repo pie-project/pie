@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::wan_2_dims::{self as model, Dims};
-use poem::generative::ScheduleKind;
 use poem::{
     Attn, CacheRow, Def, Dim, Dtype, Elemwise, GeomKind, Operation, Platform, RaggedMask, Request,
     RopeForm, RuntimeInput, Selection, Trace, Ty, ValueId,
@@ -10,9 +9,9 @@ use poem_ir::{Conv, InputAxis};
 
 type RopeRow = ([u32; 4], [f32; 4], RopeForm, u32, u32);
 
-const TI2V: &str = "wan22-ti2v-5b-bf16-kv-bf16";
-const D128: &str = "wan22-mini-d128-bf16-kv-bf16";
-const NANO: &str = "wan22-mini-nano-bf16-kv-bf16";
+const TI2V: &str = "wan22_ti2v_5b-bf16-kv-bf16";
+const D128: &str = "wan22_mini_d128-bf16-kv-bf16";
+const NANO: &str = "wan22_mini_nano-bf16-kv-bf16";
 const ROWS: [&str; 3] = [TI2V, D128, NANO];
 
 const PLATFORMS: [Platform; 4] = [
@@ -424,9 +423,17 @@ fn every_rope_turns_the_rows_three_axis_split_of_the_whole_head_interleaved() {
     }
 }
 
+/// The whole number the deployment's facts state under `name`.
+fn fact(facts: &poem::facts::Facts, name: &str) -> i64 {
+    match facts.iter().find(|(n, _)| n == name) {
+        Some((_, poem::facts::FactValue::Int(v))) => *v,
+        other => panic!("`{name}` is no stated whole number: {other:?}"),
+    }
+}
+
 fn the_generative_facts_state_the_readings_the_latent_and_the_schedule() {
     for deployment in ROWS {
-        let facts = row(deployment).generative().expect("facts");
+        let facts = row(deployment).facts().expect("facts");
         let d = dims(deployment);
         let names = readings(&trace(deployment, Platform::Cuda));
         if is_flagship(deployment) {
@@ -437,18 +444,55 @@ fn the_generative_facts_state_the_readings_the_latent_and_the_schedule() {
         } else {
             assert_eq!(names, vec!["denoise", "schedule"]);
         }
-        let latent = facts.latent.expect("a latent space");
-        assert_eq!(latent.channels, d.in_channels);
         assert_eq!(
-            (latent.spatial_compression, latent.temporal_compression),
+            fact(&facts, "latent.channels"),
+            i64::from(d.in_channels),
+            "{deployment}"
+        );
+        assert_eq!(
+            (
+                fact(&facts, "latent.spatial_compression"),
+                fact(&facts, "latent.temporal_compression")
+            ),
             (16, 4)
         );
-        let schedule = facts.schedule.as_ref().expect("a schedule");
-        assert_eq!(schedule.kind, ScheduleKind::Flow);
-        assert_eq!(schedule.shift, model::SHIFT_TI2V);
-        assert_eq!(schedule.train_steps, model::TRAIN_STEPS);
-        assert!(schedule.pinned_sigmas.is_empty(), "nothing is pinned");
+        // The program runs its flow schedule as its `schedule` reading,
+        // shifted by the constant its entry binds, and states none as a fact.
+        assert!(
+            !facts.iter().any(|(n, _)| n.starts_with("schedule.")),
+            "{deployment}"
+        );
+        let (stem, _) = deployment.split_once('-').expect("an entry's target");
+        assert_eq!(
+            stated(&format!("{stem}.poem"), "shift"),
+            f64::from(model::SHIFT_TI2V),
+            "{deployment}"
+        );
     }
+    let lib = std::fs::read_to_string(poem_compiler::catalog::models_dir().join("lib/wan2.poem"))
+        .expect("the library reads");
+    let schedule = format!("c.shift, {})", model::TRAIN_STEPS);
+    assert!(
+        lib.lines()
+            .any(|line| line.contains("shifted_flow_sigmas(") && line.contains(&schedule)),
+        "the schedule reading shifts the flow over {} steps",
+        model::TRAIN_STEPS
+    );
+}
+
+/// The number `entry` binds `key` to (`key = 5.0,`).
+fn stated(entry: &str, key: &str) -> f64 {
+    let path = poem_compiler::catalog::models_dir().join(entry);
+    let text = std::fs::read_to_string(&path).expect("the entry reads");
+    (text.lines())
+        .find_map(|line| {
+            let (k, v) = line.trim().split_once('=')?;
+            (k.trim() == key)
+                .then(|| v.trim().trim_end_matches(','))?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("{entry} binds no `{key}`"))
 }
 
 fn the_modulation_is_a_per_lane_f32_pair_over_a_bf16_trunk() {

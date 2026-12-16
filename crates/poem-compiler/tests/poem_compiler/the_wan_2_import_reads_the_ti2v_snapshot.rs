@@ -9,9 +9,9 @@ use poem::Platform;
 use ztensor::Leaf;
 use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 
-const TI2V: &str = "wan22-ti2v-5b-bf16-kv-bf16";
-const D128: &str = "wan22-mini-d128-bf16-kv-bf16";
-const NANO: &str = "wan22-mini-nano-bf16-kv-bf16";
+const TI2V: &str = "wan22_ti2v_5b-bf16-kv-bf16";
+const D128: &str = "wan22_mini_d128-bf16-kv-bf16";
+const NANO: &str = "wan22_mini_nano-bf16-kv-bf16";
 
 type Named = (String, Vec<u64>, Leaf);
 
