@@ -2276,7 +2276,6 @@ mod lb1_tests {
             ("vjepa2", "vjepa2-mini-bf16-kv-bf16"),
             ("wav2vec2", "wav2vec2-mini-bf16-kv-bf16"),
             ("convnext", "convnext-mini-bf16-kv-bf16"),
-            ("falcon", "falcon1-mini-bf16-kv-bf16"),
             ("gemma2", "gemma2-mini-bf16-kv-bf16"),
             ("gpt2", "gpt2-mini-bf16-kv-bf16"),
             ("gpt_neox", "gpt-neox-mini-bf16-kv-bf16"),
@@ -2338,8 +2337,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            65,
-            "expected 65 single-file model packages in models/"
+            64,
+            "expected 64 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
