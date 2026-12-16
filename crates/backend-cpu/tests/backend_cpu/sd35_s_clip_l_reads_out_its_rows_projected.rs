@@ -1,6 +1,6 @@
 //! SD 3.5's CLIP-L reads out its final rows projected by the release's
 //! `text_projection`, as diffusers' `CLIPTextModelWithProjection` pools
-//! them (`text_embeds`), after its penultimate layer's rows.
+//! them (`text_embeds`), beside its penultimate layer's rows.
 //!
 //! The miniature runs its `text` reading on the host with every weight zero
 //! but the final norm's bias and the projection: each final row is then the
@@ -64,21 +64,17 @@ fn sd35_s_clip_l_reads_out_its_rows_projected() {
     };
     let mut forward = Forward::new(trace.clone(), None, &plane).expect("sd35-mini loads");
     let outs = forward.stream(&step).expect("the text reading runs");
-    // Its rows read out joined: the penultimate layer's, then the final
-    // rows projected.
-    let projected: Vec<f32> = match outs.iter().find(|o| o.name == "hidden") {
+    let projected = match outs.iter().find(|o| o.name == "projected") {
         Some(Output {
             values: Values::F32(v),
             rows,
             width,
             ..
         }) => {
-            assert_eq!((*rows, *width), (TOKENS, 2 * HIDDEN));
-            v.chunks(2 * HIDDEN)
-                .flat_map(|r| r[HIDDEN..].to_vec())
-                .collect()
+            assert_eq!((*rows, *width), (TOKENS, HIDDEN));
+            v.clone()
         }
-        _ => panic!("CLIP-L reads out no rows"),
+        _ => panic!("CLIP-L reads out no projected rows"),
     };
     let want: Vec<f32> = (0..HIDDEN)
         .map(|o| {

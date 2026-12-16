@@ -249,7 +249,8 @@ def clip_layer(hidden, heads, head_dim, inter, eps, quick_gelu, kv):
     return module(s, forward)
 
 def clip_encoder(vocab, hidden, heads, head_dim, inter, layers, max_pos, eps, quick_gelu, with_proj, kv):
-    """CLIP text encoder emitting `[penultimate | pooled_or_final]` hidden rows."""
+    """CLIP text encoder: its penultimate layer's rows, and its final rows
+    projected (unprojected where it has no projection)."""
     s = struct(
         embed = embed(vocab, hidden, group = "proj"),
         pos_embed = weight([max_pos, hidden], dtype.bf16),
@@ -272,9 +273,10 @@ def clip_encoder(vocab, hidden, heads, head_dim, inter, layers, max_pos, eps, qu
                 penult = y
         normed = s.final_norm(y)
         proj = s.text_proj(normed) if s.text_proj != None else normed
-        out = ops.gather.concat_cols([penult, proj]) if penult != None else proj
-        output("hidden", out)
-        return out
+        if penult != None:
+            output("penultimate", penult)
+        output("projected", proj)
+        return proj
 
     return module(s, forward)
 
@@ -810,6 +812,28 @@ def sd35(c):
             b.read_tokenizer(s.tokenizer_3, ["tokenizer_3/tokenizer.json"])
         return checkpoints_of(c)
 
+    # A prompt is the two CLIPs' penultimate rows side by side, padded to
+    # T5's width, then T5's rows; and the two CLIPs' projected rows at their
+    # end of text, side by side. Each is read in its own tokenizer, so a
+    # miniature, which has none, states none.
+    clip = lambda reading, tokenizer, output, rows: encoded(
+        reading,
+        tokenizer = tokenizer,
+        tokens = c.clip1_max_pos,
+        output = output,
+        rows = rows,
+    )
+    reads_text = s.tokenizer != None and s.tokenizer_2 != None and s.tokenizer_3 != None
+    conditions = {
+        "context": condition(
+            [
+                [clip("text", "tokenizer", "penultimate", "all"), clip("text_2", "tokenizer_2", "penultimate", "all")],
+                [encoded("text_3", tokenizer = "tokenizer_3", tokens = c.prompt_tokens)],
+            ],
+            width = c.context_in,
+        ),
+        "pooled": condition([[clip("text", "tokenizer", "projected", "end"), clip("text_2", "tokenizer_2", "projected", "end")]]),
+    }
     return model(
         s,
         forward,
@@ -820,4 +844,5 @@ def sd35(c):
             "latent.temporal_compression": 1,
             "latent.first_frames": 1,
         },
+        conditions = conditions if reads_text else None,
     )

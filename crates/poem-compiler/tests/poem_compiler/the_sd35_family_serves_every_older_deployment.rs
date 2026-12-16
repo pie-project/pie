@@ -26,7 +26,8 @@ const MOVED: &[(&str, &str)] = &[
 const AFTER_THE_RELEASE: &str = "the program follows the release where the older package did not: \
     the denoiser's output rows are read in its unpatchify's order (a patch's channels last), \
     a patch's position is its row of the table with its grid centred, \
-    and CLIP-L pools its projected end-of-text row (`te1.text_proj`)";
+    CLIP-L pools its projected end-of-text row (`te1.text_proj`), \
+    and each CLIP reads out its penultimate and projected rows apart, for the prompt's conditions";
 
 #[test]
 fn every_older_deployment_is_served_by_its_size_s_program() {
