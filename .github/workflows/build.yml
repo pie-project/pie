@@ -85,8 +85,8 @@ jobs:
           cache-key: build-${{ matrix.target.label }}
       - shell: bash
         run: |
-          cargo build --profile dist --target ${{ matrix.target.triple }} -p pie-server -p pie-worker -p pie-tune -p pie-doctor --features ${{ matrix.target.features }}
-          cargo build --profile dist --target ${{ matrix.target.triple }} -p pie -p pie-controller -p pie-gateway -p pie-pool -p ztensor-cli
+          cargo build --profile dist --config "$(python3 scripts/build-path-audit.py --cargo-config)" --target ${{ matrix.target.triple }} -p pie-server -p pie-worker -p pie-tune -p pie-doctor --features ${{ matrix.target.features }}
+          cargo build --profile dist --config "$(python3 scripts/build-path-audit.py --cargo-config)" --target ${{ matrix.target.triple }} -p pie -p pie-controller -p pie-gateway -p pie-pool -p ztensor-cli
       - name: Package and upload
         shell: bash
         env:
@@ -96,11 +96,7 @@ jobs:
           bin="${CARGO_TARGET_DIR:-target}/${{ matrix.target.triple }}/dist"
           # The stock policies, drivers and models: the installers put
           # `share/` beside `bin/`, where pie loads them.
-          rm -rf "$bin/share"
-          bash scripts/build-policies.sh "$bin/share/pie/policies"
-          bash scripts/build-drivers.sh "$bin/share/pie/drivers"
-          cp -R models "$bin/share/pie/models"
-          rm "$bin/share/pie/models/README.md"
+          bash scripts/build-share.sh "$bin/share/pie"
           if [[ "$RUNNER_OS" == Windows ]]; then
             asset="pie-${{ matrix.target.label }}.zip"
             7z a "$asset" \
@@ -115,6 +111,7 @@ jobs:
               ztensor pie-tune pie-doctor share
           fi
           ls -la "$asset"
+          python3 scripts/build-path-audit.py "$asset"
           bash scripts/ci/release.sh upload "${{ inputs.tag }}" "$asset"
 
   # Pure wasm: one asset per language serves every platform. install.sh

@@ -1,5 +1,5 @@
 //! The catalog: model packages and every deployment they list, each under
-//! the name it is served by. A build embeds its packages; the tests read the
+//! the name it is served by. Pie ships its packages beside it; the tests read the
 //! repository's through [`repository`]. Nothing here names a model.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1651,19 +1651,50 @@ impl std::fmt::Display for Unmatched {
 
 impl std::error::Error for Unmatched {}
 
-pub const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
-const TEST_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+/// The `models/` the tests and the tuners read: the directory
+/// `PIE_MODELS_DIR` names (a binary run away from any), else what pie finds as
+/// `share/pie/models` (`daemon::paths::share_dirs`), else that of the checkout
+/// the working directory is in, as cargo runs a test of any profile.
+///
+/// # Panics
+///
+/// There is none, the places looked named.
+#[must_use]
+pub fn models_dir() -> &'static Path {
+    static DIR: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
+        if let Some(dir) = std::env::var_os("PIE_MODELS_DIR") {
+            return dir.into();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut looked = daemon::paths::share_dirs("models");
+        #[cfg(target_arch = "wasm32")]
+        let mut looked: Vec<std::path::PathBuf> = Vec::new();
+        looked.extend(std::env::current_dir().ok().and_then(|dir| {
+            dir.ancestors()
+                .find(|dir| dir.join(FIXTURES).is_dir())
+                .map(|checkout| checkout.join("models"))
+        }));
+        match looked.iter().find(|dir| dir.is_dir()) {
+            Some(dir) => dir.clone(),
+            None => panic!(
+                "no models: none of {looked:?} is a directory, and PIE_MODELS_DIR names none"
+            ),
+        }
+    });
+    &DIR
+}
+
+/// The tests' own packages, in a checkout.
+const FIXTURES: &str = "crates/poem-compiler/tests/fixtures";
 
 static REPOSITORY_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
-    // `PIE_MODELS_DIR` names a copy of `models/` for a binary run away from
-    // the tree it was built in (a remote worker).
-    let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
-    Catalog::from_dir(Path::new(&dir))
-        .unwrap_or_else(|why| panic!("the repository's packages under {dir}: {why}"))
+    let dir = models_dir();
+    Catalog::from_dir(dir).unwrap_or_else(|why| panic!("the packages under {dir:?}: {why}"))
 });
 
 static FIXTURE_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
-    let fixtures_dir = Path::new(TEST_FIXTURES);
+    let models_dir = models_dir();
+    let fixtures_dir = &models_dir.join("..").join(FIXTURES);
     if !fixtures_dir.is_dir() {
         return Catalog::from_tree(&Tree {
             packages: Vec::new(),
@@ -1671,9 +1702,8 @@ static FIXTURE_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
         })
         .expect("empty fixture catalog");
     }
-    let models_dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
     let mut library = Vec::new();
-    let lib_dir = Path::new(&models_dir).join("lib");
+    let lib_dir = models_dir.join("lib");
     if lib_dir.is_dir() {
         walk(&lib_dir, LIBRARY, &mut library)
             .unwrap_or_else(|why| panic!("fixture library under {lib_dir:?}: {why}"));
@@ -1729,8 +1759,7 @@ fn spelled(name: &str) -> Option<&'static Deployment> {
         return Some(d);
     }
     let (stem, rest) = name.split_once('-')?;
-    let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
-    if !Path::new(&dir).join(format!("{stem}.poem")).is_file() {
+    if !models_dir().join(format!("{stem}.poem")).is_file() {
         return None;
     }
     let deploy = spelled_deploy(stem, rest)?;
@@ -1766,9 +1795,9 @@ fn spelled_target(name: &str, stem: &str, deploy: Deploy) -> Result<&'static Dep
 /// file at its top that binds a `MODEL`.
 pub fn entries() -> &'static [String] {
     static ENTRIES: LazyLock<Vec<String>> = LazyLock::new(|| {
-        let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
-        let tree = Tree::read(Path::new(&dir))
-            .unwrap_or_else(|why| panic!("the models under {dir}: {}", why.0));
+        let dir = models_dir();
+        let tree =
+            Tree::read(dir).unwrap_or_else(|why| panic!("the models under {dir:?}: {}", why.0));
         tree.packages
             .into_iter()
             .filter(|(_, files)| is_program(files))
@@ -1847,9 +1876,8 @@ pub fn target(entry: &str, deploy: Deploy) -> Result<&'static Deployment, Refuse
     {
         return Ok(d);
     }
-    let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
     let file = format!("{entry}.poem");
-    let program = Program::open(&poem::star::Source::dir(Path::new(&dir)), &file)
+    let program = Program::open(&poem::star::Source::dir(models_dir()), &file)
         .map_err(|e| Refused(format!("`{file}` does not open: {e:#}")))?;
     let d: &'static Deployment =
         Box::leak(Box::new(Deployment::of_target(program, key.1.clone())?));

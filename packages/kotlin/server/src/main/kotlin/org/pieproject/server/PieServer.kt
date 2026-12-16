@@ -60,7 +60,7 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
          * was imported with `ztensor import --spec`; null serves an artifact by its stamp.
          */
         @SerialName("spec") public var spec: String? = null
-        /** The `share/pie` the runtime loads its policies from: [unpackShare]'s. */
+        /** The `share/pie` the runtime loads its policies, drivers and models from: [unpackShare]'s. */
         @SerialName("share_dir") internal var shareDir: String? = null
     }
 

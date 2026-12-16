@@ -1,5 +1,6 @@
 import init, * as bindings from "../pkg/pie_browser.js";
 import * as platform from "../pkg/platform.mjs";
+import models from "../pkg/models.mjs";
 
 globalThis.__pieHost = {
   fetchRange(offset, len, request) {
@@ -163,7 +164,7 @@ export const host = {
     const t0 = performance.now();
     let summary;
     try {
-      summary = JSON.parse(await driven(bindings.pie_boot_lazy(config, url.split("/").pop(), size, packages)));
+      summary = JSON.parse(await driven(bindings.pie_boot_lazy(config, url.split("/").pop(), size, JSON.stringify(models), packages)));
     } finally {
       globalThis.__pieHost.fetchRange = refuse;
       console.log(`pie: lazy boot served ${requests} range request(s), ${(served / 1048576).toFixed(0)} MiB from ${from}, in ${(performance.now() - t0).toFixed(0)} ms`);

@@ -35,7 +35,7 @@ public final class PieServer: Sendable {
         /// where it was imported with `ztensor import --spec`; nil serves an
         /// artifact by its stamp.
         public var spec: String? = nil
-        /// The `share/pie` the runtime loads its policies from: the package's.
+        /// The `share/pie` the runtime loads its policies, drivers and models from: the package's.
         var shareDirectory: URL? = nil
 
         public init() {}

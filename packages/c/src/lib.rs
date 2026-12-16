@@ -141,7 +141,7 @@ fn share_dir() -> Result<Option<PathBuf>, Failure> {
     Err(Failure(
         pie_status::PIE_ERR_FAILED,
         format!(
-            "no share/pie, which holds the policies pie runs by: none of {} has any. An app that \
+            "no share/pie, which holds the policies, drivers and models pie runs by: none of {} has any. An app that \
              links libpie statically, or copies the library without the share/pie installed \
              beside it, must state where that is as `share_dir` in the config",
             looked.join(", ")

@@ -1,5 +1,6 @@
 //! An app's executable has no `share/pie` beside it: its package ships one and
-//! states where (`Settings::share_dir`), and the boot's policy is read there.
+//! states where (`Settings::share_dir`), and the boot's policy and the model's
+//! package are read there.
 
 use anyhow::Result;
 use checkpoint::{file::write::Writer, serving::Stamp};
@@ -10,6 +11,7 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     let home = tempfile::tempdir()?;
     let artifact = home.path().join("model.zt");
     let package = runtime::catalog::package("vit").unwrap();
+    let tree = runtime::catalog::shipped_tree();
     let mut writer = Writer::create_serving(
         &artifact,
         &Default::default(),
@@ -25,7 +27,27 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
         home.path().join("cache")
     ))?;
 
-    // The stated directory alone is looked in, though this checkout's holds one.
+    // The stated directory alone is looked in, though this checkout's holds
+    // one; and the binary holds no model: the boot names the place.
+    let Err(why) = Server::embed(&artifact, &settings) else {
+        panic!("a share with no models booted");
+    };
+    let why = format!("{why:#}");
+    let models = share.join("models");
+    assert!(why.contains(&models.display().to_string()), "{why}");
+
+    std::fs::create_dir(&models)?;
+    let (_, vit) = tree
+        .packages
+        .iter()
+        .find(|(name, _)| name == "vit")
+        .unwrap();
+    for (file, text) in vit.iter().chain(&tree.library) {
+        let path = models.join(file.trim_start_matches("//"));
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, text)?;
+    }
+    // Nor a policy.
     let Err(why) = Server::embed(&artifact, &settings) else {
         panic!("a share with no policy booted");
     };

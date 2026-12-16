@@ -28,6 +28,9 @@ blake3 = "1.8"
 serde = "1.0"
 thiserror = "2.0"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+daemon = { path = "../daemon", default-features = false }
+
 [build-dependencies]
 blake3 = "1.8"
 poem = { package = "pie-poem", path = "../poem", features = ["star"] }

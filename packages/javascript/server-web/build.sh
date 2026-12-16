@@ -12,7 +12,8 @@ case "$profile" in
 esac
 
 echo "== host (wasm32-unknown-unknown, $profile)"
-CARGO_TARGET_DIR=target-wasm cargo build --target wasm32-unknown-unknown -p pie-browser $flag
+CARGO_TARGET_DIR=target-wasm cargo build --target wasm32-unknown-unknown -p pie-browser $flag \
+  --config "$(CARGO_TARGET_DIR=target-wasm python3 scripts/build-path-audit.py --cargo-config)"
 
 echo "== wasm-bindgen"
 rm -rf packages/javascript/server-web/pkg
@@ -27,8 +28,23 @@ rm packages/javascript/server-web/pkg/pie_browser.js.orig
 echo "glue: $n out-pointer stores made unsigned"
 ls -la packages/javascript/server-web/pkg/pie_browser_bg.wasm
 
+echo "== models"
+node - models packages/javascript/server-web/pkg/models.mjs <<'JS'
+// Every poem file of models/, by its path there: what the page serves from.
+const fs = require("node:fs");
+const [root, out] = process.argv.slice(2);
+const files = fs.readdirSync(root, { recursive: true })
+  .map((file) => file.replaceAll("\\", "/"))
+  .filter((file) => file.endsWith(".poem"))
+  .sort();
+const models = Object.fromEntries(files.map((file) => [file, fs.readFileSync(`${root}/${file}`, "utf8")]));
+fs.writeFileSync(out, `export default ${JSON.stringify(models)};\n`);
+console.log(`${files.length} files`);
+JS
+
 echo "== bundle"
 [ -x packages/javascript/node_modules/.bin/esbuild ] || npm --prefix packages/javascript install --include=dev --no-audit --no-fund
 npm --prefix packages/javascript/server-web run -s bundle
 ls -la packages/javascript/server-web/dist/
+[ "$profile" = dev ] || python3 scripts/build-path-audit.py packages/javascript/server-web/dist
 echo "== done"

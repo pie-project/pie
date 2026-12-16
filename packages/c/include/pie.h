@@ -60,9 +60,10 @@ const char *pie_version(void);
    ("qwen35_d0p8b"); null serves it by its stamp.
 
    `share_dir` is the `share/pie` directory installed with the library, which
-   holds the policies pie runs by. NULL takes `../share/pie` from the directory
-   the library was loaded from, else from the executable's: an app that links
-   libpie statically, or copies the library without that directory, states it.
+   holds the policies, drivers and models pie runs by. NULL takes
+   `../share/pie` from the directory the library was loaded from, else from
+   the executable's: an app that links libpie statically, or copies the
+   library without that directory, states it.
 
    One server at a time per process: the next, of any model, starts once this
    one is shut down. */
