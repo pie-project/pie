@@ -2281,7 +2281,6 @@ mod lb1_tests {
             ("gemma2", "gemma2-mini-bf16-kv-bf16"),
             ("gpt2", "gpt2-mini-bf16-kv-bf16"),
             ("gpt_neox", "gpt-neox-mini-bf16-kv-bf16"),
-            ("phi2", "phi2-mini-bf16-kv-bf16"),
             ("vit", "vit-mini-bf16-kv-bf16"),
         ];
         let tmp_zt = std::env::temp_dir().join("pie_n2_empty_ckpt.zt");
@@ -2340,8 +2339,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            67,
-            "expected 67 single-file model packages in models/"
+            66,
+            "expected 66 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
