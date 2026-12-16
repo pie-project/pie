@@ -76,7 +76,7 @@ pub fn v4_flash_mini() -> Ds4 {
         shared_inter: 2048,
         pool: vec![None, None, Some(4), Some(128), Some(4)],
         num_hash_layers: 3,
-        draft_experts: 256,
+        draft_experts: 16,
         v41: None,
     }
 }
@@ -86,6 +86,7 @@ pub fn v4_flash() -> Ds4 {
     Ds4 {
         layers: 43,
         experts: 256,
+        draft_experts: 256,
         pool: (0..43)
             .map(|l| match l {
                 0 | 1 => None,
