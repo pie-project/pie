@@ -350,10 +350,11 @@ pub fn is_entry(text: &str) -> bool {
 }
 
 /// The files of the models directory `models` an entry may load: every file
-/// under its `lib/`, keyed `lib/<name>`, and every file at its top that is
-/// neither an entry (binds no `MODEL`) nor an older package (binds no
-/// `SPECS`), keyed by its name: a family's code, wherever it lives. For a test
-/// that opens an entry, its text edited, beside them.
+/// under its `lib/`, keyed `lib/<name>`, and every file at its top that
+/// binds neither `MODEL` nor `SPECS` (an older package), keyed by its name: a
+/// family's code, wherever it lives, a family's `def model(...)` entry among
+/// them, since another entry may load it. For a test that opens an entry,
+/// its text edited, beside them.
 ///
 /// # Errors
 ///
