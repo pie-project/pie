@@ -173,9 +173,10 @@ fn a_quantized_plane_stored_at_other_extents_is_caught() {
         ),
         ("lm_head.weight_scale".to_string(), vec![248320, 64]),
         // A projection's FP8 codes, half its columns, and its scale, 512
-        // values not one.
+        // values not one, at extents no block reads: one factor a 128-square
+        // block ([16, 32]) is compressed-tensors' block FP8, and read.
         (format!("{p}.3.self_attn.o_proj.weight"), vec![2048, 2048]),
-        (format!("{p}.3.self_attn.o_proj.weight_scale"), vec![16, 32]),
+        (format!("{p}.3.self_attn.o_proj.weight_scale"), vec![32, 16]),
     ] {
         let dir = Scratch::new("a3b-mini-misshapen");
         let src = misshapen(&dir, &name, &shape);
