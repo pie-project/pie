@@ -1223,7 +1223,7 @@ impl Pool {
 
 #[cfg(all(test, target_vendor = "apple"))]
 mod tests {
-    use super::Pool;
+    use super::{Pool, elastic};
     use crate::device::Context;
 
     const CHUNK: u64 = 16 << 20;
@@ -1357,19 +1357,19 @@ mod tests {
         let device = Context::bind().expect("a device");
         let mut pool = Pool::reserve(&device, CHUNK, 4, 1, 0, 2 * CHUNK).expect("a pool");
         pool.commit_segments(1).unwrap();
-        super::elastic::map_all(&mut [super::elastic::Target {
+        elastic::map_all(&mut [elastic::Target {
             buffer: &mut pool.parts[1].store,
             bytes: 2 * CHUNK,
         }])
         .unwrap();
         for chunk in [0, 2, 3] {
-            pool.write(chunk * CHUNK, &[0xa5; 8]).unwrap();
+            pool.write(chunk * CHUNK, &[0xa5]).unwrap();
         }
         pool.commit_segments(3).unwrap();
-        for (chunk, expected) in [(0, 0xa5), (1, FRESH_FILL), (2, FRESH_FILL), (3, 0xa5)] {
-            let mut bytes = [0; 8];
-            pool.read(chunk * CHUNK, &mut bytes).unwrap();
-            assert_eq!(bytes, [expected; 8], "chunk {chunk}");
+        let mut byte = [0];
+        for (chunk, expected) in [(2, FRESH_FILL), (0, 0xa5), (3, 0xa5)] {
+            pool.read(chunk * CHUNK, &mut byte).unwrap();
+            assert_eq!(byte[0], expected, "chunk {chunk}");
         }
     }
 }

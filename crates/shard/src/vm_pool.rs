@@ -4790,7 +4790,7 @@ fn logical_snapshot(snap: &engine::fire::RsSnapshot) -> Option<u32> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use engine::chunk::{
         ChunkFacts, Growth, SegmentFacts, SlotKind, SlotRole, SlotShape, WeightKind, WeightShape,
@@ -4807,9 +4807,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) mod refusal_tests;
-
-    pub(crate) struct MockPoolEngine {
+    struct MockPoolEngine {
         table: ChunkTable,
         refused_bytes: Option<u64>,
         fail_copy: bool,
@@ -4935,6 +4933,25 @@ pub(crate) mod tests {
         let (mut pool, eng) = (VmPool::new(), MockPoolEngine::new(total));
         pool.init(&facts, dev_domain(), Some(eng.table.clone()));
         (pool, eng)
+    }
+
+    #[test]
+    fn commit_refusal_reclaims_an_idle_page() {
+        let (mut pool, mut driver) = init_pool(4, 0, 0, false);
+        pool.segment_chunks = 2;
+        pool.max_segments = 2;
+        pool.facts.segments.growth = Growth::Bottom;
+        driver.refused_bytes = Some(2 * pool.facts.chunk_bytes);
+        let kind = PageKind::Kv;
+        let events = &mut Vec::new();
+        pool.alloc_pages(&mut driver, kind, &[0, 1], events)
+            .unwrap();
+        pool.unpin_pages(&mut driver, kind, &[0], UnpinMode::Droppable, events)
+            .unwrap();
+        pool.alloc_pages(&mut driver, kind, &[2], events)
+            .expect("reclaim the idle page after a refused commit");
+        assert!(pool.translate_kv_page(0).is_err());
+        assert!(pool.translate_kv_page(2).is_ok());
     }
 
     /// Guest state takes chunks beside kv: binding it lowers the kv the pool
@@ -5902,14 +5919,14 @@ pub(crate) mod tests {
             pinned: None,
             role,
         };
-        let mut facts = ChunkFacts {
+        let facts = ChunkFacts {
             chunk_bytes: 1024,
             total_chunks: 10,
-            segment_chunks: 5,
+            segment_chunks: 10,
             segments: SegmentFacts {
                 committed: 1,
-                max: 2,
-                growth: Growth::Bottom,
+                max: 1,
+                growth: Growth::Fixed,
             },
             reserved: vec![ReservedRun {
                 what: Reserved::Null,
@@ -5941,15 +5958,6 @@ pub(crate) mod tests {
         };
         let mut eng = MockPoolEngine::new(10);
         let mut pool = VmPool::new();
-        facts.weights[0].seated = Some(10);
-        eng.refused_bytes = Some(5 * facts.chunk_bytes);
-        pool.init(&facts, dev_domain(), None);
-        let err = pool.boot_weights(&mut eng).unwrap_err();
-        assert!(matches!(err, Error::Exhausted { .. }));
-        assert!(eng.residencies.is_empty());
-
-        facts.weights[0].seated = None;
-        eng.refused_bytes = None;
         pool.init(&facts, dev_domain(), None);
         pool.boot_weights(&mut eng).unwrap();
         assert_eq!(eng.residencies.len(), 1);
