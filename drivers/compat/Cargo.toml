@@ -1,0 +1,7 @@
+[package]
+name = "compat"
+version = "0.1.0"
+edition = "2024"
+description = "The drivers' shared vendor codecs and leaf helpers."
+
+[dependencies]

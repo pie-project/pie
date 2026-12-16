@@ -74,6 +74,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "compat"
+version = "0.1.0"
+
+[[package]]
 name = "deepseek"
 version = "0.1.0"
 dependencies = [
