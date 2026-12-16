@@ -87,6 +87,12 @@ fn checkout_dirs(kind: &str) -> Vec<PathBuf> {
         "models" => "models",
         _ => return Vec::new(),
     };
+    checkouts().map(|root| root.join(built)).collect()
+}
+
+/// The checkouts [`share_dirs`] knows of: the one the executable lies under,
+/// and, in a debug build, the one it was built from.
+fn checkouts() -> impl Iterator<Item = PathBuf> {
     let above = std::env::current_exe()
         .ok()
         .and_then(|exe| checkout_above(&exe).map(Path::to_path_buf));
@@ -94,11 +100,20 @@ fn checkout_dirs(kind: &str) -> Vec<PathBuf> {
     let own = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
     #[cfg(not(debug_assertions))]
     let own = None;
-    above
+    above.into_iter().chain(own)
+}
+
+/// The drivers' README, whose table lists the driver and the `driver_args`
+/// each model entry takes: `share/pie/drivers/README.md` (beside the
+/// drivers, as `scripts/build-drivers.sh` places it), else a checkout's
+/// `drivers/README.md`. `None` where there is none.
+#[must_use]
+pub fn drivers_readme() -> Option<PathBuf> {
+    share_dirs("drivers")
         .into_iter()
-        .chain(own)
-        .map(|root| root.join(built))
-        .collect()
+        .map(|dir| dir.join("README.md"))
+        .chain(checkouts().map(|root| root.join("drivers/README.md")))
+        .find(|path| path.is_file())
 }
 
 /// The checkout of pie `exe` lies under, told by this crate in it.
@@ -218,6 +233,8 @@ mod tests {
                 .iter()
                 .any(|dir| dir.join("lib/codec.poem").is_file())
         );
+        #[cfg(debug_assertions)]
+        assert!(drivers_readme().is_some_and(|readme| readme.ends_with("README.md")));
         let why = driver_component("no-such-driver").unwrap_err().to_string();
         assert!(why.contains("no driver `no-such-driver`"), "{why}");
         assert!(why.contains("scripts/build-drivers.sh"), "{why}");

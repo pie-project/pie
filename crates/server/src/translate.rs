@@ -190,11 +190,20 @@ fn runtime_config(
     // model a program describes.
     let served = runtime::catalog::served_program();
     let program = served.as_ref().is_some_and(|d| d.program().is_some());
-    if driver.is_none() && program {
-        tracing::info!(
-            "no `[model] driver` is configured: the HTTP API routes answer 404; \
-             drivers/README.md lists each model's"
+    let mut driver_hint = None;
+    if let Some(served) = served.as_ref().filter(|_| driver.is_none() && program) {
+        let entry = Path::new(served.origin_name()).file_stem().map_or_else(
+            || served.origin_name().into(),
+            |stem| stem.to_string_lossy(),
         );
+        let (hint, readme) = unbound_hint(&entry);
+        let readme = readme.map(|path| path.display().to_string());
+        tracing::warn!(
+            readme,
+            "{}: the HTTP API routes answer 404. {hint}",
+            client::NO_DRIVER
+        );
+        driver_hint = Some(hint);
     }
     let builtin_programs =
         runtime::inferlet::driver::route(builtin_programs, driver.as_ref(), program);
@@ -224,6 +233,7 @@ fn runtime_config(
             .map(|dir| (dir.clone(), user.runtime.snapshot_budget.as_bytes())),
         builtin_programs,
         driver_args,
+        driver_hint,
         verbose: user.server.verbose,
         log_dir: None,
         telemetry: runtime::bootstrap::TelemetryConfig {
@@ -253,6 +263,59 @@ fn runtime_config(
         max_concurrent_processes: user.runtime.max_concurrent_processes,
         policy,
     })
+}
+
+/// What a server with no driver says of the one model entry `entry` takes,
+/// and the drivers' README it read that from: the README's table is read as
+/// data ([`listed`]), so a model is named nowhere here.
+#[cfg(not(target_arch = "wasm32"))]
+fn unbound_hint(entry: &str) -> (String, Option<std::path::PathBuf>) {
+    let readme = daemon::paths::drivers_readme();
+    let text = readme
+        .as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    (hint(entry, text.as_deref()), readme)
+}
+
+/// The browser's page installs its driver: it has no README to read.
+#[cfg(target_arch = "wasm32")]
+fn unbound_hint(entry: &str) -> (String, Option<std::path::PathBuf>) {
+    (hint(entry, None), None)
+}
+
+/// What the drivers' README (`readme`, where there is one) lists for
+/// `entry`, said as the configuration states it.
+fn hint(entry: &str, readme: Option<&str>) -> String {
+    match readme.map(|text| listed(text, entry)) {
+        Some(Some(lines)) => format!(
+            "drivers/README.md lists {} under `[model]` for `{entry}`",
+            lines
+                .iter()
+                .map(|line| format!("`{line}`"))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ),
+        Some(None) => {
+            format!("drivers/README.md lists no driver for `{entry}`; its table names each model's")
+        }
+        None => "drivers/README.md lists each model's".into(),
+    }
+}
+
+/// The lines `readme`'s table gives `entry` (`driver = "…"`, and
+/// `driver_args = { … }` where it takes any), where it has a row.
+fn listed(readme: &str, entry: &str) -> Option<Vec<String>> {
+    let head = format!("| `{entry}` |");
+    let row = readme.lines().find(|line| line.starts_with(&head))?;
+    let lines: Vec<String> = row
+        .trim()
+        .trim_matches('|')
+        .split(" | ")
+        .skip(1)
+        .map(|cell| cell.trim().trim_matches('`').replace("\\|", "|"))
+        .filter(|cell| !cell.is_empty())
+        .collect();
+    (!lines.is_empty()).then_some(lines)
 }
 
 /// The runtime's scheduler knobs; `engine_depth`: the engine's preferred dispatch depth (0: none).
@@ -401,6 +464,47 @@ mod tests {
 
     fn bound(model: &str) -> Result<Option<Driver>> {
         configured_driver(&config(model).model)
+    }
+
+    #[test]
+    fn a_server_with_no_driver_names_the_one_the_readme_lists() {
+        let readme = "| Model | | |\n|---|---|---|\n\
+            | `big` | `driver = \"invoke\"` | `driver_args = { format = \"gigachat\" }` |\n\
+            | `base` | `driver = \"turns\"` | `driver_args = { stop = \"<\\|end\\|>\" }` |\n\
+            | `plain` | `driver = \"embed\"` | |\n";
+        assert_eq!(
+            hint("big", Some(readme)),
+            "drivers/README.md lists `driver = \"invoke\"` and \
+             `driver_args = { format = \"gigachat\" }` under `[model]` for `big`"
+        );
+        assert_eq!(
+            listed(readme, "base").unwrap()[1],
+            "driver_args = { stop = \"<|end|>\" }"
+        );
+        assert_eq!(listed(readme, "plain").unwrap(), ["driver = \"embed\""]);
+        // A prefix of a model's name is no row of it.
+        assert!(listed(readme, "bi").is_none());
+        assert!(hint("other", Some(readme)).contains("lists no driver for `other`"));
+        assert!(hint("other", None).contains("lists each model's"));
+    }
+
+    #[test]
+    fn the_shipped_readme_s_rows_read_as_configuration() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../drivers/README.md");
+        let readme = std::fs::read_to_string(path).unwrap();
+        let entries: Vec<&str> = readme
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `")?.split('`').next())
+            .collect();
+        assert!(!entries.is_empty());
+        for entry in entries {
+            let lines = listed(&readme, entry).expect("a row lists its lines");
+            assert!(lines[0].starts_with("driver = \""), "{entry}: {lines:?}");
+            assert!(
+                lines[1..].iter().all(|l| l.starts_with("driver_args = {")),
+                "{entry}"
+            );
+        }
     }
 
     #[test]
