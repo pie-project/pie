@@ -1662,28 +1662,33 @@ impl std::fmt::Display for Unmatched {
 impl std::error::Error for Unmatched {}
 
 /// The `models/` the tests and the tuners read: the directory
-/// `PIE_MODELS_DIR` names (a binary run away from any), else what pie finds as
-/// `share/pie/models` (`daemon::paths::share_dirs`), else that of the checkout
-/// the working directory is in, as cargo runs a test of any profile.
+/// `PIE_MODELS_DIR` names (a binary run away from any), else that of the
+/// checkout the working directory is in, as cargo runs a test of any profile,
+/// else what pie finds as `share/pie/models` (`daemon::paths::share_dirs`).
+/// The checkout comes before an installed share: an edit to its
+/// `models/*.poem` is what its tests check.
 ///
 /// # Panics
 ///
-/// There is none, the places looked named.
+/// When `PIE_MODELS_DIR` is unset and neither a checkout around the working
+/// directory nor any of the share directories holds a `models/`: the message
+/// names each place looked.
 #[must_use]
 pub fn models_dir() -> &'static Path {
     static DIR: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
         if let Some(dir) = std::env::var_os("PIE_MODELS_DIR") {
             return dir.into();
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut looked = daemon::paths::share_dirs("models");
-        #[cfg(target_arch = "wasm32")]
-        let mut looked: Vec<std::path::PathBuf> = Vec::new();
-        looked.extend(std::env::current_dir().ok().and_then(|dir| {
+        let checkout = std::env::current_dir().ok().and_then(|dir| {
             dir.ancestors()
                 .find(|dir| dir.join(FIXTURES).is_dir())
                 .map(|checkout| checkout.join("models"))
-        }));
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let shared = daemon::paths::share_dirs("models");
+        #[cfg(target_arch = "wasm32")]
+        let shared = Vec::new();
+        let looked: Vec<std::path::PathBuf> = checkout.into_iter().chain(shared).collect();
         match looked.iter().find(|dir| dir.is_dir()) {
             Some(dir) => dir.clone(),
             None => panic!(
