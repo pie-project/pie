@@ -552,13 +552,14 @@ enum Unnamed {
 fn unnamed_entry(checkpoint: &Path, platform: Option<poem_ir::Platform>) -> Result<Unnamed> {
     use runtime::catalog::Unidentified;
     use runtime::engine::load;
+    runtime::catalog::require().map_err(|why| anyhow!("{why}"))?;
     if let Some(stamp) = checkpoint::file::serve::stamp_of(checkpoint)? {
-        // An entry this build embeds. Another's (a path's) is the config's
+        // An entry pie ships. Another's (a path's) is the config's
         // to name: the load says so.
         let entry = stamp
             .package
             .strip_suffix(".poem")
-            .filter(|stem| runtime::catalog::entries().contains(stem));
+            .filter(|stem| runtime::catalog::entries().iter().any(|held| held == stem));
         return Ok(match entry {
             Some(entry) => Unnamed::Entry(entry.to_string(), "named by the artifact's stamp"),
             None => Unnamed::Package(format!(

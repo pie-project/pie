@@ -10,6 +10,8 @@
 //! each picture back as a PNG. With `trace: true` the reply carries what
 //! was handed the host ([`Trace`]), recorded as text-to-media records it.
 
+use std::collections::BTreeMap;
+
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
 use inferlet_wire::{ApiError, Envelope, emit_error, images, is_emitted};
@@ -170,17 +172,21 @@ async fn generate(
     let mut trace = req.trace.then(Trace::default);
     let pipe = Pipeline::new();
     let texts: Vec<&str> = vec![req.prompt.as_str(); images];
-    let conds = encode(
-        &pipe,
-        context_in,
-        &texts,
-        |prompt| {
+    // What each picture's prompt makes of the denoiser's inputs, by name: as
+    // the model states, else its `text` reading's rows as `context`.
+    let stated = model::conditions();
+    let conds: Vec<BTreeMap<String, Channel>> = if stated.is_empty() {
+        let read = |prompt: &str| {
             let roles = (model::role("bos"), model::role("eos"));
             template.tokens(prompt, roles, inferlet::pieces::encode_marked)
-        },
-        template.drop,
-        &mut trace,
-    )?;
+        };
+        (encode(&pipe, context_in, &texts, read, template.drop, &mut trace)?.into_iter())
+            .map(|(ctx, len)| BTreeMap::from([("context".into(), ctx), ("length".into(), len)]))
+            .collect()
+    } else {
+        let inputs: Vec<&model::InputDecl> = context.inputs.iter().chain(&latents.inputs).collect();
+        conditioned(&pipe, &stated, &inputs, template, &texts, &mut trace)?
+    };
 
     let xs: Vec<Channel> = (0..images)
         .map(|_| Channel::new(lat, dtype::f32).queued())
@@ -232,7 +238,7 @@ async fn generate(
     let denoise = |reading: &str, first: bool| -> Result<ForwardPass> {
         let pass = ForwardPass::new();
         // each picture its group: a context lane and a latents lane
-        for (g, ((ctx, len), x)) in conds.iter().zip(&xs).enumerate() {
+        for (g, (made, x)) in conds.iter().zip(&xs).enumerate() {
             for (s, (stream, lane)) in [("context", &context), ("latents", &latents)]
                 .into_iter()
                 .enumerate()
@@ -246,8 +252,7 @@ async fn generate(
                         ("timestep", _) => &t,
                         ("target_timestep", Some(lands)) => lands,
                         ("guidance", _) => &guidance_ch,
-                        ("context", _) => ctx,
-                        ("length", _) => len,
+                        (other, _) if made.contains_key(other) => &made[other],
                         (other, _) => {
                             return Err(format!(
                                 "`denoise` reads `{other}`, which this sampler does not bind"

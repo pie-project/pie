@@ -36,6 +36,7 @@ from .tokenizer import (  # noqa: F401 — re-exported, as the Rust `model` modu
     vocabs,
     split_regex,
     special_tokens,
+    role,
     token_bytes,
     tokens_with_prefix,
 )

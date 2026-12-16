@@ -10,7 +10,7 @@ import type { BlockDrafter, LaneDecl, LatentSpace, ScheduleFact, SwitchDecl } fr
 // The tokenizer surface lives in the sibling `tokenizer` module and is
 // re-exported here, so `model.encode`/`model.decode` read off `model` the way
 // they do in the Rust `inferlet` crate.
-export { decode, encode, specialTokens, splitRegex, tokenBytes, tokensWithPrefix, vocabs } from './tokenizer.js';
+export { decode, encode, role, specialTokens, splitRegex, tokenBytes, tokensWithPrefix, vocabs } from './tokenizer.js';
 
 /** Name of the bound model. */
 export function name(): string {

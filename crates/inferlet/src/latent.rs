@@ -6,10 +6,13 @@ use crate::model::{ScheduleFact, ScheduleKind};
 use crate::pieces::{Mark, Pieces};
 use eta_dsl::Tensor;
 
+mod conditions;
+pub use conditions::conditioned;
+
 pub mod prelude {
     pub use super::{
         DenoiseLoop, Dpm2m, Dpm2mChannels, FlowMatchEuler, PromptTemplate, ReadSchedule, Trace,
-        apg, at, cfg_combine, dynamic_shift, euler_step, noise, rng_state,
+        apg, at, cfg_combine, conditioned, dynamic_shift, euler_step, noise, rng_state,
     };
     pub use crate::eta::prelude::*;
 }

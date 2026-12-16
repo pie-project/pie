@@ -1,6 +1,8 @@
 //! A model-agnostic text-to-image/video sampler: rectified-flow Euler over the
 //! model's latent, by the standard reading, stream and input names.
 
+use std::collections::BTreeMap;
+
 use inferlet::frames::{Frames, ImageFormat};
 use inferlet::latent::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -246,7 +248,11 @@ async fn main(input: Input) -> Result<Output> {
     if template.is_none() && input.drop > 0 {
         return Err("`drop` counts the rows of a `template`: pass one".into());
     }
-    let tokens = reader(template)?;
+    // A model stating what a prompt makes of its inputs reads one in each of
+    // its tokenizers, by `template` or as the text alone.
+    let stated = model::conditions();
+    let made_by = template.clone().unwrap_or_default();
+    let tokens = (stated.is_empty()).then(|| reader(template)).transpose()?;
     let space = model::latent().ok_or("this model states no latent space")?;
     let (sc, tc, first, c) = (
         space.spatial_compression,
@@ -355,9 +361,19 @@ async fn main(input: Input) -> Result<Output> {
     if let Some(neg) = negative.as_deref().filter(|_| cfg) {
         texts.push(neg);
     }
-    let mut encoded = encode(&pipe, context_in, &texts, &tokens, input.drop, &mut trace)?;
+    let mut encoded: Vec<BTreeMap<String, Channel>> = match &tokens {
+        Some(tokens) => (encode(&pipe, context_in, &texts, tokens, input.drop, &mut trace)?)
+            .into_iter()
+            .map(|(ctx, len)| BTreeMap::from([("context".into(), ctx), ("length".into(), len)]))
+            .collect(),
+        None => {
+            let inputs: Vec<&model::InputDecl> =
+                context.inputs.iter().chain(&latents.inputs).collect();
+            conditioned(&pipe, &stated, &inputs, &made_by, &texts, &mut trace)?
+        }
+    };
     let uncond = cfg.then(|| encoded.pop()).flatten();
-    let conds: Vec<_> = encoded.into_iter().map(|c| (c, uncond)).collect();
+    let conds: Vec<_> = encoded.into_iter().map(|c| (c, uncond.clone())).collect();
 
     let start = init
         .map(|init| -> Result<Channel> {
@@ -466,7 +482,7 @@ async fn main(input: Input) -> Result<Output> {
                 .into_iter()
                 .flatten()
         });
-        for (g, ((ctx, len), x)) in groups.enumerate() {
+        for (g, (made, x)) in groups.enumerate() {
             for (s, (stream, lane)) in [("context", &context), ("latents", &latents)]
                 .into_iter()
                 .enumerate()
@@ -479,8 +495,7 @@ async fn main(input: Input) -> Result<Output> {
                         "latents" => x,
                         "timestep" => &t,
                         "guidance" => &guidance_ch,
-                        "context" => ctx,
-                        "length" => len,
+                        other if made.contains_key(other) => &made[other],
                         other => {
                             return Err(format!(
                                 "`denoise` reads `{other}`, which this sampler does not bind"

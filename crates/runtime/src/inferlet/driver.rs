@@ -22,21 +22,43 @@ pub struct Driver {
     pub args: Value,
 }
 
-/// The knobs of the driver bound, where one is.
-static BOUND: RwLock<Option<Value>> = RwLock::new(None);
-
-/// Binds the driver whose knobs are `args` to the API routes, or none.
-pub(crate) fn bind(args: Option<Value>) {
-    *BOUND.write().unwrap() = args;
+/// What the boot bound: the knobs a launched driver is given, and whether
+/// the host itself runs a program under the API routes.
+#[derive(Debug, Clone)]
+struct Bound {
+    args: Option<Value>,
+    routed: bool,
 }
 
-/// The knobs of the driver bound, where one is.
+static BOUND: RwLock<Bound> = RwLock::new(Bound {
+    args: None,
+    routed: false,
+});
+
+impl Bound {
+    fn of(args: Option<Value>, builtins: &[BuiltinProgram]) -> Self {
+        Self {
+            args,
+            routed: builtins.iter().any(|program| serves_a_route(program.name)),
+        }
+    }
+}
+
+/// Binds the knobs `args`, and whichever of `builtins` run the API routes.
+/// Knobs alone bind no program: a browser's page installs its own, after the
+/// boot.
+pub(crate) fn bind(args: Option<Value>, builtins: &[BuiltinProgram]) {
+    *BOUND.write().unwrap() = Bound::of(args, builtins);
+}
+
+/// The knobs a launched driver is given, where any are bound.
 pub(crate) fn args() -> Option<Value> {
-    BOUND.read().unwrap().clone()
+    BOUND.read().unwrap().args.clone()
 }
 
+/// Whether the host itself gave the API routes a program to run.
 pub(crate) fn is_bound() -> bool {
-    BOUND.read().unwrap().is_some()
+    BOUND.read().unwrap().routed
 }
 
 /// Whether `name` is one the API routes run.
@@ -134,6 +156,22 @@ mod tests {
         let bare = route(builtins(), None, true);
         assert_eq!(runs(&bare), [("prefill", &b"prefill"[..])]);
         assert_eq!(runs(&route(builtins(), None, false)), runs(&builtins()));
+    }
+
+    #[test]
+    fn knobs_alone_bind_no_program() {
+        let args = Some(serde_json::json!({"format": "a"}));
+        let alone = Bound::of(args.clone(), &route(builtins(), None, true));
+        assert!(!alone.routed);
+        assert_eq!(alone.args, args);
+        let latent = Driver {
+            name: "latent".into(),
+            component: b"latent",
+            source: "latent",
+            args: Value::Null,
+        };
+        assert!(Bound::of(args, &route(builtins(), Some(&latent), true)).routed);
+        assert!(!Bound::of(None, &[]).routed);
     }
 
     #[test]

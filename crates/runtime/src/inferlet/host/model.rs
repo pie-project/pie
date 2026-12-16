@@ -123,6 +123,30 @@ impl pie::inferlet::model::Host for ProcessCtx {
         }))
     }
 
+    async fn conditions(&mut self) -> Result<Vec<pie::inferlet::model::Condition>> {
+        use pie::inferlet::model::{Condition, Encoding};
+        let stated = model::model().generative().map(|g| g.conditions.clone());
+        Ok((stated.unwrap_or_default().into_iter())
+            .map(|(input, condition)| Condition {
+                input,
+                blocks: (condition.blocks.into_iter())
+                    .map(|block| {
+                        (block.into_iter())
+                            .map(|encoding| Encoding {
+                                reading: encoding.reading,
+                                tokenizer: encoding.tokenizer,
+                                output: encoding.output,
+                                tokens: encoding.tokens,
+                                end_row: encoding.rows == poem::generative::Rows::End,
+                            })
+                            .collect()
+                    })
+                    .collect(),
+                width: condition.width,
+            })
+            .collect())
+    }
+
     async fn schedule(&mut self) -> Result<Option<pie::inferlet::model::ScheduleFact>> {
         use pie::inferlet::model::ScheduleKind;
         Ok(model::model()

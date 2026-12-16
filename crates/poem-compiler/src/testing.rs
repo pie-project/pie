@@ -3,7 +3,6 @@
 //! precisions, which no one target is. A server reads a mix from the
 //! checkpoint that stores it; a test without one names it here.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use poem::Precision;
@@ -104,9 +103,11 @@ pub fn mixed(name: &str) -> Option<Deployment> {
 /// The repository's program `entry` served as `deploy` states under `name`,
 /// each of `groups` held at its precision.
 fn of_groups(name: &str, entry: &str, deploy: Deploy, groups: &[(&str, &str)]) -> Deployment {
-    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let program = Program::open(&Source::dir(&models), &format!("{entry}.poem"))
-        .unwrap_or_else(|why| panic!("`{entry}` does not open: {why:#}"));
+    let program = Program::open(
+        &Source::dir(catalog::models_dir()),
+        &format!("{entry}.poem"),
+    )
+    .unwrap_or_else(|why| panic!("`{entry}` does not open: {why:#}"));
     let mut knobs = Knobs {
         kv: Some(deploy.kv),
         compute: Some(Dtype::Bf16),
