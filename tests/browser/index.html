@@ -92,8 +92,12 @@
 
   function configToml() {
     const lines = $("config").value.split(",").map((s) => s.trim()).filter(Boolean);
-    // `spec`: the model entry serving an artifact a program's target was imported to.
-    if (params.get("spec")) lines.push(`spec = ${JSON.stringify(params.get("spec"))}`);
+    // `arch` and `args` (JSON): the architecture the artifact was imported for.
+    if (params.get("arch")) lines.push(`arch = ${JSON.stringify(params.get("arch"))}`);
+    if (params.get("args")) {
+      const args = Object.entries(JSON.parse(params.get("args")));
+      lines.push(`args = { ${args.map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join(", ")} }`);
+    }
     return lines.join("\n") + "\n";
   }
 

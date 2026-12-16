@@ -31,12 +31,14 @@ public final class PieServer: Sendable {
         public var maxConcurrentProcesses: Int? = 4
         /// Optional derived-cache directory override; nil uses the OS cache directory.
         public var cacheDirectory: URL? = nil
-        /// The model entry (`qwen35`) serving the artifact as stored,
-        /// where it was imported with `ztensor import --spec`; nil serves an
-        /// artifact by its stamp.
-        public var spec: String? = nil
-        /// The driver that serves the API requests' program (`driver`): a
-        /// name (`chatml`, shipped in the package's `drivers`) or a path.
+        /// The architecture serving the artifact (`qwen35.poem`), as it was
+        /// imported with `ztensor import --arch`.
+        public var arch: String? = nil
+        /// The architecture's arguments (`["size": "0.8b"]`), each as `-a`
+        /// states it in text.
+        public var args: [String: String]? = nil
+        /// The driver mounted at `/`: a name (`chatml`, shipped in the
+        /// package's `drivers`) or a path.
         public var driver: String? = nil
         /// The `share/pie` the runtime loads its policies, drivers and models from: the package's.
         var shareDirectory: URL? = nil
@@ -49,7 +51,8 @@ public final class PieServer: Sendable {
             case sandboxMemoryMB = "sandbox_memory_mb"
             case maxConcurrentProcesses = "max_concurrent_processes"
             case cacheDirectory = "cache_dir"
-            case spec
+            case arch
+            case args
             case shareDirectory = "share_dir"
             case driver
         }
@@ -61,7 +64,8 @@ public final class PieServer: Sendable {
             try c.encode(sandboxMemoryMB, forKey: .sandboxMemoryMB)
             try c.encodeIfPresent(maxConcurrentProcesses, forKey: .maxConcurrentProcesses)
             try c.encodeIfPresent(cacheDirectory?.path(percentEncoded: false), forKey: .cacheDirectory)
-            try c.encodeIfPresent(spec, forKey: .spec)
+            try c.encodeIfPresent(arch, forKey: .arch)
+            try c.encodeIfPresent(args, forKey: .args)
             try c.encodeIfPresent(shareDirectory?.path(percentEncoded: false), forKey: .shareDirectory)
             try c.encodeIfPresent(driver, forKey: .driver)
         }

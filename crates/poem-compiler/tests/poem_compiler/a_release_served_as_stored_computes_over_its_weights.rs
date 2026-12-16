@@ -1,5 +1,5 @@
 //! A release stored f32 or f16, served as it is stored
-//! (`Deployment::of_program`, as `[model] spec` serves a checkpoint nobody
+//! (`Deployment::of_program`, as `[model] arch` serves a checkpoint nobody
 //! imported): its weights are held at the dtype the deployment computes in,
 //! read over at load as a weight stating its own dtype is, not served wide
 //! beside bf16 activations.

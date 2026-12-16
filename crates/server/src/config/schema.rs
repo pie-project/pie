@@ -197,7 +197,7 @@ fn walk(
 
 fn default_values(engine: EngineKind) -> toml::Value {
     let minimal = format!(
-        "[model]\nname = \"x\"\nsource = \"x\"\n\
+        "[model]\nname = \"x\"\nweights = \"x\"\n\
          [engine]\ntype = \"{}\"\ndevice = [\"{}:0\"]\n",
         engine.as_str(),
         device_family(engine),

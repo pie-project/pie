@@ -9,26 +9,26 @@ use checkpoint::file::meta::META_PREFIX;
 
 pub use checkpoint::file::meta::CONFIG_OBJECT;
 
+/// The `.zt` artifact a model's weights are, as `ztensor import` wrote it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Model {
-    Artifact(PathBuf),
-    Snapshot(PathBuf),
+pub struct Model {
+    path: PathBuf,
 }
 
 impl Model {
+    /// The artifact at `path`.
+    #[must_use]
+    pub fn artifact(path: PathBuf) -> Model {
+        Model { path }
+    }
+
+    #[must_use]
     pub fn path(&self) -> &Path {
-        match self {
-            Model::Artifact(path) | Model::Snapshot(path) => path,
-        }
+        &self.path
     }
 
     pub fn metadata(&self) -> Result<ModelMetadata> {
-        let Model::Artifact(path) = self else {
-            return Ok(ModelMetadata {
-                tokenizer: None,
-                config: lift_snapshot_config(self.path())?,
-            });
-        };
+        let path = &self.path;
         let checkpoint =
             parse_metadata(path).map_err(|err| anyhow!("cannot read {}: {err}", path.display()))?;
 
@@ -202,80 +202,11 @@ fn whole(context: f64) -> Option<u32> {
     (context.is_finite() && context >= 1.0).then(|| context.min(f64::from(u32::MAX)) as u32)
 }
 
-/// The config.json a model at `path` (an artifact, or a snapshot directory
-/// or file) carries.
+/// The config.json the artifact at `path` carries.
 pub fn config_of(path: &Path) -> Result<Vec<u8>> {
-    if is_file(path) && is_artifact_path(path) {
-        Model::Artifact(path.to_path_buf())
-            .metadata()
-            .map(|m| m.config)
-    } else {
-        lift_snapshot_config(path)
-    }
-}
-
-fn lift_snapshot_config(path: &Path) -> Result<Vec<u8>> {
-    let dir = if path.is_dir() {
-        path
-    } else {
-        path.parent().ok_or_else(|| {
-            anyhow!(
-                "checkpoint {} has no directory to read config.json from",
-                path.display()
-            )
-        })?
-    };
-    let config = dir.join("config.json");
-    let raw = std::fs::read_to_string(&config).map_err(|err| {
-        anyhow!(
-            "cannot read {}: {err}; a snapshot must carry the config.json its \
-             encoding is read from (`ztensor import` writes an artifact \
-             that carries it already)",
-            config.display(),
-        )
-    })?;
-    serde_json::from_str::<serde_json::Value>(&raw)
-        .map_err(|err| anyhow!("cannot parse {}: {err}", config.display()))?;
-    Ok(raw.into_bytes())
-}
-
-/// The file `ztensor import` names an artifact of `spec` for `backend`:
-/// `<entry>.<backend>.zt`, an entry by its file's stem.
-#[must_use]
-pub fn artifact_named(spec: &str, backend: &str) -> String {
-    let entry = Path::new(spec)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or(spec);
-    format!("{entry}.{backend}.zt")
-}
-
-/// The artifact of `found`, a directory's `.zt` files, that serves: the
-/// only one, or the one `named`.
-fn one_of(dir: &Path, found: Vec<PathBuf>, named: Option<&str>) -> Result<Option<PathBuf>> {
-    if found.len() <= 1 {
-        return Ok(found.into_iter().next());
-    }
-    if let Some(path) = named.and_then(|named| {
-        found
-            .iter()
-            .find(|path| path.file_name().is_some_and(|name| name == named))
-    }) {
-        return Ok(Some(path.clone()));
-    }
-    let candidates = found
-        .iter()
-        .filter_map(|path| path.file_name())
-        .map(|name| format!("`{}`", name.to_string_lossy()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let none = named.map_or(String::new(), |named| format!(", none of them `{named}`"));
-    bail!(
-        "{} holds {} `.zt` artifacts{none}. Name the file to serve in `[model] source`: \
-         {candidates}.",
-        dir.display(),
-        found.len(),
-    )
+    Model::artifact(path.to_path_buf())
+        .metadata()
+        .map(|m| m.config)
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -288,41 +219,58 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// The weights `model` names: a `.zt` artifact, a checkpoint file, or a
-/// directory. A directory with a `config.json` is a checkpoint; else the one
-/// `.zt` artifact it holds, or of several the one `named` (`<entry>.<backend>.zt`,
-/// as `ztensor import` names it), and no other is picked.
+/// The `.zt` artifact `weights` names, the one form a boot serves. A
+/// checkpoint directory or a GGUF is refused with the `ztensor import` that
+/// converts it for `arch`.
 ///
 /// # Errors
 ///
-/// An empty or missing path, or a directory of several artifacts none of
-/// which is `named`.
-pub fn resolve(model: &str, named: Option<&str>) -> Result<Model> {
-    let trimmed = model.trim();
+/// An empty or missing path, or one that is no `.zt` file.
+pub fn resolve(weights: &str, arch: Option<&runtime::arch::Arch>) -> Result<Model> {
+    let trimmed = weights.trim();
     if trimmed.is_empty() {
-        bail!(
-            "[model].source is empty; set it to a path to a `.zt` artifact or checkpoint directory"
-        );
+        bail!("[model].weights is empty; set it to a path to a `.zt` artifact");
     }
     let path = expand_tilde(trimmed);
-    if is_file(&path) {
-        return Ok(if is_artifact_path(&path) {
-            Model::Artifact(path)
-        } else {
-            Model::Snapshot(path)
-        });
+    if is_file(&path) && is_artifact_path(&path) {
+        return Ok(Model::artifact(path));
     }
-    if path.is_dir() {
-        if !path.join("config.json").is_file() {
-            let zts = checkpoint::file::read::discover_zt_files(&path);
-            if let Some(picked) = one_of(&path, zts, named)? {
-                return Ok(Model::Artifact(picked));
-            }
-        }
-        return Ok(Model::Snapshot(path));
+    if !is_file(&path) && !path.is_dir() {
+        bail!(
+            "model weights {trimmed:?} do not exist: {}",
+            import_hint(&path, arch)
+        );
     }
+    let what = if path.is_dir() {
+        "a checkpoint directory"
+    } else {
+        "a checkpoint file"
+    };
     bail!(
-        "model path {trimmed:?} does not exist (pack a local checkpoint into `.zt` with `ztensor import <checkpoint_dir> -o <model.zt>`)"
+        "model weights {trimmed:?} are {what}, and pie serves `.zt` artifacts alone: {}",
+        import_hint(&path, arch)
+    )
+}
+
+/// The `ztensor import` that writes the artifact of the checkpoint at
+/// `path` for `arch`, beside it.
+fn import_hint(path: &Path, arch: Option<&runtime::arch::Arch>) -> String {
+    let (file, args) = arch.map_or_else(
+        || ("<family>.poem".to_string(), String::new()),
+        |arch| (arch.file.clone(), arch.flags()),
+    );
+    // A directory's name is its whole (`Qwen3.5-4B`); a file's, its stem.
+    let name = if path.is_dir() {
+        path.file_name()
+    } else {
+        path.file_stem()
+    };
+    let stem = name.map_or_else(|| "model".into(), |stem| stem.to_string_lossy());
+    let out = path.with_file_name(format!("{stem}.zt"));
+    format!(
+        "convert it with `ztensor import --arch {file}{args} {} -o {}` and serve that",
+        path.display(),
+        out.display()
     )
 }
 
@@ -574,11 +522,8 @@ mod tests {
     #[test]
     fn weights_every_case() {
         an_artifact_path_resolves_to_itself();
-        a_directory_of_one_artifact_resolves_to_it();
-        a_directory_of_several_artifacts_serves_the_one_named();
+        a_checkpoint_is_refused_with_the_import_that_converts_it();
         an_artifact_hands_over_its_compiled_metadata();
-        every_model_form_produces_the_checkpoints_config();
-        a_snapshot_without_a_config_says_so();
     }
 
     fn an_artifact_path_resolves_to_itself() {
@@ -587,54 +532,46 @@ mod tests {
         std::fs::write(&artifact, b"stand-in for an artifact").unwrap();
         assert_eq!(
             resolve(artifact.to_str().unwrap(), None).unwrap(),
-            Model::Artifact(artifact)
+            Model::artifact(artifact)
         );
     }
 
-    fn a_directory_of_one_artifact_resolves_to_it() {
+    fn a_checkpoint_is_refused_with_the_import_that_converts_it() {
         let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("deepseek");
-        std::fs::create_dir_all(&model).unwrap();
-        let only = model.join("deepseek_v4.metal.zt");
-        std::fs::write(&only, b"stand-in").unwrap();
-        assert_eq!(
-            resolve(model.to_str().unwrap(), Some("deepseek_v4.cuda.zt")).unwrap(),
-            Model::Artifact(only),
-            "the one artifact a directory holds is the one it serves",
+        let snapshot = dir.path().join("Qwen3.5-4B");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("config.json"), b"{}").unwrap();
+        let gguf = dir.path().join("qwen35-4b.gguf");
+        std::fs::write(&gguf, b"GGUF").unwrap();
+        let arch = runtime::arch::Arch::new(
+            "qwen35.poem",
+            runtime::arch::parse_args(&["size=4b"]).unwrap(),
         );
-    }
-
-    fn a_directory_of_several_artifacts_serves_the_one_named() {
-        let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("glm");
-        std::fs::create_dir_all(&model).unwrap();
-        let cuda = model.join("glm53.cuda.zt");
-        let vulkan = model.join("glm53.vulkan.zt");
-        std::fs::write(&cuda, b"stand-in").unwrap();
-        std::fs::write(&vulkan, b"stand-in").unwrap();
-
-        for (named, expected) in [("glm53.cuda.zt", &cuda), ("glm53.vulkan.zt", &vulkan)] {
-            assert_eq!(
-                resolve(model.to_str().unwrap(), Some(named)).unwrap(),
-                Model::Artifact(expected.clone()),
-            );
-        }
-        for named in [Some("glm53.metal.zt"), None] {
-            let why = resolve(model.to_str().unwrap(), named)
-                .unwrap_err()
-                .to_string();
-            assert!(why.contains("`glm53.cuda.zt`"), "{why}");
-            assert!(why.contains("`glm53.vulkan.zt`"), "{why}");
-            assert!(
-                why.contains("Name the file to serve in `[model] source`"),
-                "{why}"
-            );
-        }
-        assert_eq!(
-            resolve(vulkan.to_str().unwrap(), Some("glm53.cuda.zt")).unwrap(),
-            Model::Artifact(vulkan),
-            "a `.zt` file named in the source is the one served"
+        let why = resolve(snapshot.to_str().unwrap(), Some(&arch))
+            .unwrap_err()
+            .to_string();
+        let command = format!(
+            "`ztensor import --arch qwen35.poem -a size=4b {} -o {}`",
+            snapshot.display(),
+            dir.path().join("Qwen3.5-4B.zt").display()
         );
+        assert!(why.contains("checkpoint directory"), "{why}");
+        assert!(why.contains(&command), "{why}");
+        let why = resolve(gguf.to_str().unwrap(), Some(&arch))
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("checkpoint file"), "{why}");
+        assert!(
+            why.contains(&format!(
+                "-o {}`",
+                dir.path().join("qwen35-4b.zt").display()
+            )),
+            "{why}"
+        );
+        let why = resolve(dir.path().join("nowhere.zt").to_str().unwrap(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("--arch <family>.poem"), "{why}");
     }
 
     fn artifact(dir: &Path, config: &[u8], whole_tokenizer: bool) -> Model {
@@ -667,7 +604,7 @@ mod tests {
             )
             .unwrap();
         writer.finish().unwrap();
-        Model::Artifact(path)
+        Model::artifact(path)
     }
 
     fn an_artifact_hands_over_its_compiled_metadata() {
@@ -695,51 +632,5 @@ mod tests {
         let lifted = artifact(dir.path(), config, false).metadata().unwrap();
         assert!(rebuilt(&lifted, "tokenizer").is_none());
         assert!(rebuilt(&lifted, "tokenizer_2").is_some());
-    }
-
-    fn every_model_form_produces_the_checkpoints_config() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let compiled = br#"{"model_type":"llama","vocab_size":7,"num_hidden_layers":4}"#;
-        let model = artifact(dir.path(), compiled, true);
-        assert_eq!(model.metadata().unwrap().config, compiled);
-
-        let snap = dir.path().join("snapshot");
-        std::fs::create_dir(&snap).unwrap();
-        std::fs::write(
-            snap.join("config.json"),
-            br#"{"architectures":["LlamaForCausalLM"],"model_type":"llama",
-                 "hidden_size":64,"num_hidden_layers":2,
-                 "num_attention_heads":4,"num_key_value_heads":4,
-                 "intermediate_size":128,"vocab_size":32,"max_position_embeddings":128,
-                 "rms_norm_eps":1e-5,"rope_theta":10000.0}"#,
-        )
-        .unwrap();
-        let lifted = Model::Snapshot(snap.clone()).metadata().unwrap();
-        assert!(lifted.tokenizer.is_none());
-        let doc: serde_json::Value = serde_json::from_slice(&lifted.config).unwrap();
-        assert_eq!(doc["num_hidden_layers"], 2);
-        assert_eq!(doc["vocab_size"], 32);
-        assert_eq!(doc["model_type"], "llama");
-        assert!(
-            doc.get("quantization_config").is_none() && doc.get("quantization").is_none(),
-            "an unquantized snapshot declares nothing"
-        );
-
-        let gguf = snap.join("model.gguf");
-        std::fs::write(&gguf, b"x").unwrap();
-        assert_eq!(
-            Model::Snapshot(gguf).metadata().unwrap().config,
-            lifted.config
-        );
-    }
-
-    fn a_snapshot_without_a_config_says_so() {
-        let dir = tempfile::tempdir().unwrap();
-        let err = Model::Snapshot(dir.path().to_path_buf())
-            .metadata()
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("config.json"), "{err}");
     }
 }

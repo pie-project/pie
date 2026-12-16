@@ -3,5 +3,6 @@
 //! checkpoint is read by, and the tokenizers its program states
 //! ([`tokenizers`]). The host, `ztensor` and the tools read them here.
 
+pub mod arch;
 pub mod catalog;
 pub mod tokenizers;

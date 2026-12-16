@@ -147,7 +147,7 @@ pub fn dimensions_fit(asked: Option<u32>, width: u32, shorter: &Widths) -> Resul
             return Err(invalid(
                 format!(
                     "this model's vectors are {width} wide, not {asked}, and no shorter width is \
-                     configured for it (`format` in `[model] driver_args`)"
+                     configured for it (`format` in the route's `args`)"
                 ),
                 "dimensions",
             ));
@@ -281,7 +281,7 @@ mod tests {
         for (asked, shorter, why) in [
             (None, &whole, None),
             (Some(384), &whole, None),
-            (Some(256), &whole, Some("`format` in `[model] driver_args`")),
+            (Some(256), &whole, Some("`format` in the route's `args`")),
             (Some(32), &from, None),
             (Some(383), &from, None),
             (Some(31), &from, Some("is 32 to 384, not 31")),

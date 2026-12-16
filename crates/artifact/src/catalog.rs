@@ -337,15 +337,26 @@ pub fn deployments() -> Vec<Deployment> {
 }
 
 /// The deployment a program serves, where the boot names one (`[model]
-/// spec`): what every lookup of a deployment by its name finds first.
+/// arch`): what every lookup of a deployment by its name finds first.
 static PROGRAM: RwLock<Option<Deployment>> = RwLock::new(None);
 
-/// The program `spec` names, as `[model] spec` (or the CLI's `<spec>`)
-/// states it: a path where it holds a `/` or ends `.poem`, opened as it is;
-/// else the stem of an entry shipped with pie (`share/pie/models/<stem>.poem`),
-/// its arguments after it where it takes any (`qwen35(size=d4b)`). Under an
-/// overlay a stem is the overlaid files' first.
+/// The program the entry `spec` names: a path where it holds a `/` or ends
+/// `.poem`, opened as it is; else the stem of an entry shipped with pie
+/// (`share/pie/models/<stem>.poem`).
+/// Under an overlay a stem is the overlaid files' first.
 pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
+    // An installed entry may be spelled with its arguments: `qwen35(size=d4b)`.
+    if !spec.contains('/')
+        && !spec.ends_with(".poem")
+        && let Some((stem, args)) = poem_compiler::catalog::spelled_program(spec)
+    {
+        return open_entry(stem, &args);
+    }
+    open_entry(spec, &poem::Args::new())
+}
+
+/// [`open_spec`], its entry's `def model(...)` called with `args`.
+pub fn open_entry(spec: &str, args: &poem::Args) -> Result<poem::star::Program, Refused> {
     // An entry is served bare: `{entry}-{deploy}` is the catalog's test
     // spelling of a target, not a name a server serves.
     if !spec.contains('/')
@@ -358,7 +369,7 @@ pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
         )));
     }
     if !spec.contains('/') && !spec.ends_with(".poem") {
-        return held_entry(spec).unwrap_or_else(|| {
+        return held_entry(spec, args).unwrap_or_else(|| {
             require()?;
             Err(Refused(match shipped().dir.as_deref() {
                 Some(dir) => format!(
@@ -375,7 +386,7 @@ pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
         .file_name()
         .and_then(|f| f.to_str())
         .ok_or_else(|| Refused(format!("`{spec}` names no file")))?;
-    poem::star::Program::open(&poem::star::Source::dir(root), entry)
+    poem::star::Program::open_with_args(&poem::star::Source::dir(root), entry, args)
         .map_err(|e| Refused(format!("`{spec}` ({path:?}): {e:#}")))
 }
 
@@ -502,8 +513,7 @@ fn held_source() -> Source {
 /// The entry `stem` the overlay holds or pie ships (`models/<stem>.poem`),
 /// opened over the libraries of both; none where neither holds a file so
 /// named.
-fn held_entry(spelling: &str) -> Option<Result<poem::star::Program, Refused>> {
-    let (stem, args) = poem_compiler::catalog::spelled_program(spelling)?;
+fn held_entry(stem: &str, args: &poem::Args) -> Option<Result<poem::star::Program, Refused>> {
     let file = format!("{stem}.poem");
     let shipped = shipped();
     let ships =
@@ -514,44 +524,46 @@ fn held_entry(spelling: &str) -> Option<Result<poem::star::Program, Refused>> {
         return None;
     }
     Some(
-        poem::star::Program::open_with_args(&held_source(), &file, &args)
-            .map_err(|e| Refused(format!("`{spelling}`: {e:#}"))),
+        poem::star::Program::open_with_args(&held_source(), &file, args)
+            .map_err(|e| Refused(format!("`{stem}`: {e:#}"))),
     )
 }
 
-/// Serves the program `spec` names over the checkpoint at `checkpoint`
-/// (a directory, a GGUF, or an artifact a program's target was imported
-/// to), as the checkpoint stores it, its kv at `kv`, else the model's own:
+/// Serves the architecture `arch` names under its arguments over the
+/// checkpoint at `checkpoint` (an artifact `ztensor import` wrote), as the
+/// checkpoint stores it, its kv at `args.kv_dtype`, else the model's own:
 /// the deployment every lookup by its name finds from now on. An artifact
 /// is lowered for `platform`, else the backend its layout states; one
-/// imported for another program's entry is refused by name, and one
-/// imported from an edited program serves with a warning.
+/// imported for another architecture or other arguments is refused by
+/// name, and one imported from an edited program serves with a warning.
 pub fn serve_program(
-    spec: &str,
+    arch: &crate::arch::Arch,
     checkpoint: &Path,
-    kv: Option<poem::Dtype>,
     platform: Option<poem::Platform>,
 ) -> Result<Deployment, Refused> {
+    let said = &arch.file;
     let layout = checkpoint::file::serve::layout_of(checkpoint)
-        .map_err(|e| Refused(format!("`{spec}`: {e}")))?;
+        .map_err(|e| Refused(format!("`{said}`: {e}")))?;
     let source = checkpoint::file::serve::source_of(checkpoint)
-        .map_err(|e| Refused(format!("`{spec}`: {e}")))?;
+        .map_err(|e| Refused(format!("`{said}`: {e}")))?;
     if layout.is_some() && source.is_none() {
         return Err(Refused(format!(
-            "{checkpoint:?} states no program entry it was imported for; import it again \
-             with `ztensor import --spec {spec}`"
+            "{checkpoint:?} states no architecture it was imported for; import it again \
+             with `ztensor import --arch {said}`"
         )));
     }
-    let program = open_spec(spec)?;
+    let kv = arch.kv()?;
+    let program = arch.open()?;
     // Named by its entry and its arguments, as an import spells it.
     let stem = Path::new(program.entry())
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or(spec);
+        .unwrap_or("model");
     let name = poem_compiler::catalog::program_spelling(stem, program.args());
+    let recorded = arch.recorded_args();
     if let Some(source) = &source {
         source
-            .check(&name, "")
+            .check(arch.file_name(), &recorded, "")
             .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
     }
     let src = checkpoint::file::snapshot::open(checkpoint)
@@ -585,7 +597,7 @@ pub fn serve_program(
         None => Deployment::of_program(program, &name, &src, None, kv, 1, 1)?,
     };
     if let Some(source) = &source
-        && let Ok(Some(warning)) = source.check(&name, &deployment.digest())
+        && let Ok(Some(warning)) = source.check(arch.file_name(), &recorded, &deployment.digest())
     {
         tracing::warn!(?checkpoint, "{warning}");
     }

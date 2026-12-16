@@ -27,31 +27,48 @@ pub fn pie_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pie-worker")
 }
 
-/// The program entry the artifact at `zt` was imported for: what a worker
-/// serves it by (`pie-worker <entry> <zt>`).
-pub fn entry_of(zt: &Path) -> String {
-    checkpoint::file::serve::source_of(zt)
+/// The architecture the artifact at `zt` was imported for: what a worker
+/// serves it by.
+pub fn arch_of(zt: &Path) -> runtime::arch::Arch {
+    let source = checkpoint::file::serve::source_of(zt)
         .unwrap_or_else(|why| panic!("{}: {why}", zt.display()))
         .unwrap_or_else(|| {
             panic!(
-                "{} states no program entry it was imported for: import it again with \
-                 `ztensor import --spec <entry>`",
+                "{} records no architecture it was imported for: import it again with \
+                 `ztensor import --arch <family>.poem`",
                 zt.display()
             )
-        })
-        .entry
+        });
+    runtime::arch::Arch::recorded(&source)
 }
 
-/// A worker's arguments with each artifact among them preceded by the entry
-/// it was imported for, the program that serves it.
+/// A worker's arguments serving the artifact at `zt`: `--arch`, each `-a`,
+/// and `--weights`.
+pub fn served_by(zt: &Path) -> Vec<String> {
+    let arch = arch_of(zt);
+    let mut args = vec!["--arch".to_string(), arch.file.clone()];
+    for (key, value) in arch.args.iter() {
+        args.push("-a".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    args.push("--weights".to_string());
+    args.push(zt.display().to_string());
+    args
+}
+
+/// A worker's arguments with each artifact among them served by the
+/// architecture it was imported for ([`served_by`]), where they state no
+/// `--weights` of their own.
 pub fn with_entries(args: &[&str]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len() + 1);
+    let stated = args.contains(&"--weights");
     for &arg in args {
         let path = Path::new(arg);
-        if path.extension().is_some_and(|ext| ext == "zt") && path.is_file() {
-            out.push(entry_of(path));
+        if !stated && path.extension().is_some_and(|ext| ext == "zt") && path.is_file() {
+            out.extend(served_by(path));
+        } else {
+            out.push(arg.to_string());
         }
-        out.push(arg.to_string());
     }
     out
 }
@@ -791,9 +808,9 @@ pub fn build_load_req(
     tp: Option<u32>,
     frames_in_flight: u8,
 ) -> engine::load::LoadRequest {
-    // The artifact's program serves it, as `[model] spec` would name it.
+    // The artifact's architecture serves it, as `[model] arch` would name it.
     runtime::catalog::clear_program();
-    runtime::catalog::serve_program(&entry_of(ckpt), ckpt, None, Some(platform))
+    runtime::catalog::serve_program(&arch_of(ckpt), ckpt, Some(platform))
         .unwrap_or_else(|why| panic!("{}: {}", ckpt.display(), why.0));
     let overrides = runtime::engine::load::Overrides {
         tp,
@@ -1106,9 +1123,9 @@ pub fn write_user_profile_override(
 
 /// Imports a local Safetensors/GGUF snapshot directory into a serving `.zt`
 /// for the program `entry` (a model entry's stem, or its path), in-process
-/// as `ztensor import --spec <entry>` does: the program serves the snapshot
-/// as stored, and the artifact states its layout and the entry it was
-/// imported for.
+/// as `ztensor import --arch <entry>.poem` does: the program serves the
+/// snapshot as stored, and the artifact states its layout and the
+/// architecture it was imported for.
 pub fn pack_snapshot_to_zt(
     snap_dir: &Path,
     entry: &str,
@@ -1146,7 +1163,18 @@ pub fn pack_snapshot_to_zt(
     let row = runtime::engine::load::deployment(&deployment).expect("deployment row");
     let trace = runtime::engine::load::trace(&deployment, platform).expect("trace");
     let backend_word = format!("{platform:?}").to_lowercase();
-    let records = checkpoint::layout::Records::of(&backend_word).with_source(&stem, &row.digest());
+    // The entry as `--arch` names it: its path, or an installed one's file.
+    let file = if entry.ends_with(".poem") {
+        entry.to_string()
+    } else {
+        format!("{stem}.poem")
+    };
+    let arch = runtime::arch::Arch::new(&file, poem::Args::new());
+    let records = checkpoint::layout::Records::of(&backend_word).with_source(
+        arch.file_name(),
+        &arch.recorded_args(),
+        &row.digest(),
+    );
     let mut writer = checkpoint::file::write::Writer::create_serving(
         out_zt,
         &std::collections::BTreeMap::new(),
@@ -1172,6 +1200,42 @@ pub fn pack_snapshot_to_zt(
             param.name == object && param.dtype == checkpoint::types::DType::U4g64tiled
         });
         writer.group(object, planes, tiled).expect("group planes");
+    }
+    // Each plane's format and role, as `ztensor import` states them: what
+    // serves the artifact as stored reads its planes by.
+    for param in &trace.params {
+        use ztensor::format::plane_of::{PlaneOf, Role};
+        let of = |role| PlaneOf {
+            format: param.weight_format().spelling().to_string(),
+            role,
+        };
+        for (name, role) in [
+            (poem::scales_name(&param.name), Role::Scales),
+            (poem::biases_name(&param.name), Role::Biases),
+            (poem::global_scales_name(&param.name), Role::GlobalScales),
+            (poem::input_scales_name(&param.name), Role::InputScales),
+        ] {
+            writer.plane_of(name, of(role));
+        }
+    }
+    for param in &trace.params {
+        if !trace.params.iter().any(|other| {
+            [
+                poem::scales_name(&other.name),
+                poem::biases_name(&other.name),
+                poem::global_scales_name(&other.name),
+                poem::input_scales_name(&other.name),
+            ]
+            .contains(&param.name)
+        }) {
+            writer.plane_of(
+                param.name.clone(),
+                ztensor::format::plane_of::PlaneOf {
+                    format: param.weight_format().spelling().to_string(),
+                    role: ztensor::format::plane_of::Role::Codes,
+                },
+            );
+        }
     }
 
     let cfg_bytes = std::fs::read(snap_dir.join("config.json")).unwrap_or_else(|_| b"{}".to_vec());
@@ -1205,4 +1269,10 @@ pub fn pack_snapshot_to_zt(
         .expect("open packed zt")
         .check(&backend_word)
         .expect("packed zt is laid out for its backend");
+    // The architecture it was imported for serves it as stored, as a worker
+    // will.
+    runtime::catalog::clear_program();
+    runtime::catalog::serve_program(&arch, out_zt, Some(platform))
+        .unwrap_or_else(|why| panic!("the packed {}: {}", out_zt.display(), why.0));
+    runtime::catalog::clear_program();
 }

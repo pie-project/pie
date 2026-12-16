@@ -8,18 +8,23 @@ use clap::Args;
 
 #[derive(Args, Debug)]
 pub struct LogitsArgs {
-    /// Path to a `.zt` serving artifact or a directory containing `.zt` file(s).
+    /// The `.zt` artifact served, as `[model] weights`.
     #[arg(long)]
-    pub model: PathBuf,
+    pub weights: PathBuf,
 
     /// Comma-separated token IDs to teacher-force (e.g. `151644,872,198,9707`).
     #[arg(long, value_delimiter = ',', num_args = 1..)]
     pub tokens: Vec<u32>,
 
-    /// The program that serves the artifact: an entry's name or a path to
-    /// one, as `[model] spec` names it.
-    #[arg(long)]
-    pub spec: String,
+    /// The architecture serving the artifact (`qwen35.poem`), as `[model]
+    /// arch`; else the one the artifact records it was imported for.
+    #[arg(long, value_name = "FILE|PATH")]
+    pub arch: Option<String>,
+
+    /// One of the architecture's arguments (`-a size=0.8b`), as `[model]
+    /// args`. Repeatable.
+    #[arg(short = 'a', long = "arg", value_name = "KEY=VAL")]
+    pub args: Vec<String>,
 
     /// Number of leading tokens to run as one prefill step before single-token
     /// teacher-forced decode (default: 1, teacher-forcing every position).
@@ -51,18 +56,28 @@ pub struct LogitsArgs {
     pub dump_logits: Option<PathBuf>,
 }
 
-/// The CUDA artifact `model` names, and the deployment `spec` serves it as.
-fn resolve_artifact_and_deployment(model: &Path, spec: &str) -> Result<(PathBuf, String)> {
-    let named = server::weights::artifact_named(spec, "cuda");
-    let artifact = match server::weights::resolve(&model.to_string_lossy(), Some(&named))? {
-        server::weights::Model::Artifact(path) => path,
-        server::weights::Model::Snapshot(path) => bail!(
-            "`{}` is a checkpoint, not a `.zt` artifact (pack it first with \
-             `ztensor import <dir> --spec {spec} -o {named}`)",
-            path.display()
-        ),
-    };
-    let deployment = tune::served_as(&artifact, Some(spec)).map_err(|why| anyhow!("{why}"))?;
+/// The artifact `weights` names, and the deployment `arch` (else the one
+/// it records) serves it as.
+fn resolve_artifact_and_deployment(
+    weights: &Path,
+    arch: Option<&str>,
+    args: &[String],
+) -> Result<(PathBuf, String)> {
+    let arch = arch
+        .map(|file| {
+            runtime::arch::parse_args(args)
+                .map(|args| runtime::arch::Arch::new(file, args))
+                .map_err(|why| anyhow!(why))
+        })
+        .transpose()?;
+    anyhow::ensure!(
+        arch.is_some() || args.is_empty(),
+        "`-a` states arguments of no `--arch`"
+    );
+    let artifact = server::weights::resolve(&weights.to_string_lossy(), arch.as_ref())?
+        .path()
+        .to_path_buf();
+    let deployment = tune::served_as(&artifact, arch.as_ref()).map_err(|why| anyhow!("{why}"))?;
     Ok((artifact, deployment))
 }
 
@@ -109,7 +124,8 @@ pub fn run(
         poem_compiler::kernels::set_kernel_overlay_dir(Some(PathBuf::from(dir)));
     }
 
-    let (artifact, deployment) = resolve_artifact_and_deployment(&args.model, &args.spec)?;
+    let (artifact, deployment) =
+        resolve_artifact_and_deployment(&args.weights, args.arch.as_deref(), &args.args)?;
 
     let cfg_profile = cfg_doc
         .as_ref()

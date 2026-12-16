@@ -289,7 +289,7 @@ impl Deployment {
     /// activations as the model computes over them): its parts and drafter
     /// `deploy`'s, else, naming no drafter, drafting by itself where it can;
     /// its kv and ranks `deploy`'s; under its entry's stem. What
-    /// `ztensor import --spec` stamps. A part, precision or kv the program
+    /// `ztensor import --arch` stamps. A part, precision or kv the program
     /// cannot lay out is refused by name, never defaulted. Its layers, if
     /// stated, cut the model short: fewer than its depth.
     pub fn of_target(

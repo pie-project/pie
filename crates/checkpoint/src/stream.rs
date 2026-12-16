@@ -1132,7 +1132,9 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let canonical = tmp.path().join("canonical.serving.zt");
-        let records = crate::layout::Records::of("cuda").with_source("qwen3", "sha256:abc123");
+        let args = crate::layout::Args::from([("size".to_string(), "\"0.6b\"".to_string())]);
+        let records =
+            crate::layout::Records::of("cuda").with_source("qwen3.poem", &args, "sha256:abc123");
         let meta_cfg = br#"{"architectures":["Qwen3ForCausalLM"]}"#;
         let layer_w = vec![0x3cu8; 4096];
         let mut provenance = BTreeMap::new();
@@ -1199,7 +1201,8 @@ mod tests {
         let source = crate::file::serve::source_of(&mat.path)
             .expect("decode source")
             .expect("a streamed .zt carries its source record");
-        assert_eq!(source.entry, "qwen3");
+        assert_eq!(source.arch, "qwen3.poem");
+        assert_eq!(source.args, args);
         assert_eq!(source.digest, "sha256:abc123");
 
         // 2. Opens as `Artifact` with block digests, intact `__meta__/config.json`, and zero tiling faults.

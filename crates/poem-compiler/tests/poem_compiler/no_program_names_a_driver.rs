@@ -1,6 +1,6 @@
 //! A program states the model's math and its tokenizer, nothing of what
 //! serves it: no `.poem` file names a driver, not even in a comment. Which
-//! one serves a model is its configuration's (`[model] driver`).
+//! one serves a model is its configuration's (`[routes]`).
 
 use std::path::Path;
 

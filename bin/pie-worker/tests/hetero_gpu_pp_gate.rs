@@ -88,8 +88,6 @@ fn hetero_gpu_pp2_cuda_stage0_vulkan_stage1_real_serving_gate() {
     base_cmd.args([
         "-c",
         &cfg_path.display().to_string(),
-        &common::entry_of(&cuda_zt),
-        &cuda_zt.display().to_string(),
         "--engine",
         "cuda",
         "--device",
@@ -102,6 +100,7 @@ fn hetero_gpu_pp2_cuda_stage0_vulkan_stage1_real_serving_gate() {
         "--controller",
         &base_cluster.controller_addr.to_string(),
     ]);
+    base_cmd.args(common::served_by(&cuda_zt));
     let mut base_proc = ProcessGuard::spawn_and_wait(
         &mut base_cmd,
         "Cluster runtime ready",
@@ -146,8 +145,6 @@ fn hetero_gpu_pp2_cuda_stage0_vulkan_stage1_real_serving_gate() {
     pp_cmd.args([
         "-c",
         &cfg_path.display().to_string(),
-        &common::entry_of(&cuda_zt),
-        &cuda_zt.display().to_string(),
         "--engine",
         "cuda",
         "--device",
@@ -166,6 +163,7 @@ fn hetero_gpu_pp2_cuda_stage0_vulkan_stage1_real_serving_gate() {
         "--controller",
         &pp_cluster.controller_addr.to_string(),
     ]);
+    pp_cmd.args(common::served_by(&cuda_zt));
     let mut pp_proc = ProcessGuard::spawn_and_wait(
         &mut pp_cmd,
         "Cluster runtime ready",
