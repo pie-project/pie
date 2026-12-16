@@ -179,14 +179,12 @@ pub struct PoolDemand {
 }
 
 impl PoolDemand {
-    /// `trace`'s held state at `paging`'s page size and slots, beside
-    /// `rs`'s recurrent-state buffers; `paging`'s page count is not read.
-    pub fn of(trace: &Trace, paging: Paging, rs: Option<&crate::rs::Layout>) -> Result<PoolDemand> {
+    /// `trace`'s held state at `paging`'s page size and slots.
+    pub fn of(trace: &Trace, paging: Paging) -> Result<PoolDemand> {
         let (token, state, side) = Rows::estimate(trace, paging.page_size)?;
-        let buffers = rs.map_or(0, |layout| crate::rs::Buffers::demand(layout, paging));
         Ok(PoolDemand {
             per_page: token * u64::from(paging.page_size) + side,
-            fixed: buffers + state * u64::from(paging.slots),
+            fixed: state * u64::from(paging.slots),
         })
     }
 
@@ -228,7 +226,7 @@ fn compressed_rows(trace: &Trace) -> Vec<(u32, u64)> {
 
 /// Test-only full-history estimate of `trace`'s KV and state at `paging`.
 pub fn pool_demand(trace: &Trace, paging: Paging) -> Result<u64> {
-    Ok(PoolDemand::of(trace, paging, None)?.bytes(paging.pages()))
+    Ok(PoolDemand::of(trace, paging)?.bytes(paging.pages()))
 }
 
 struct Widths {
