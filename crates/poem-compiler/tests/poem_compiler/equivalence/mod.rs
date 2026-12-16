@@ -639,16 +639,19 @@ pub fn gate_program(
         });
     };
     let is = d.same_contract(src, entry, || {
-        program
-            .import(src, Platform::Cuda, &knobs)
-            .or_else(|first| {
-                if !retired::reads_joined(deployment) {
-                    return Err(first);
-                }
-                let lowering = poem_compiler::catalog::lowering_of(&new, d.deploy.tp);
-                program.import_lowered(src, Platform::Cuda, &knobs, &retired::joined(lowering))
-            })
-            .map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))
+        // A deployment the older package reads under its joins is read
+        // under the program's own, as a load reads it (a reader may take
+        // the joined plane apart into its legs too, where nothing joins).
+        let plain = || program.import(src, Platform::Cuda, &knobs);
+        if retired::reads_joined(deployment) {
+            let lowering = poem_compiler::catalog::lowering_of(&new, d.deploy.tp);
+            program
+                .import_lowered(src, Platform::Cuda, &knobs, &retired::joined(lowering))
+                .or_else(|_| plain())
+        } else {
+            plain()
+        }
+        .map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))
     })?;
     planned(src, &is).map_err(|e| format!("`{entry}` {e}"))?;
     Ok(Alike {

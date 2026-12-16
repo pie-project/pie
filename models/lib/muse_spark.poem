@@ -190,8 +190,33 @@ def read_spark(b, s, c):
             read_fused(b, [f.gate, f.up], gate_up, axis = 1)
             read_tensor(b, f.down, down)
         else:
-            read_stacked_bank(b, join([f.gate, f.up], joined(f.gate.name).name, axis = 1), gate_up, legs = 2)
+            j = joined(f.gate.name)
+            if j != None:
+                read_stacked_bank(b, join([f.gate, f.up], j.name, axis = 1), gate_up, legs = 2)
+            else:
+                # Not joined (an import naming no deployment): each leg its
+                # rows of the stack.
+                nvfp4_leg(b, f.gate, gate_up, 0)
+                nvfp4_leg(b, f.up, gate_up, 1)
             read_stacked_bank(b, f.down, down)
+
+def nvfp4_leg(b, w, stem, leg):
+    """The routed bank `w`, the `leg`th of the two (gate, up) unsloth's
+    NVFP4 release stacks under `stem` (`[experts, 2 * rows, cols / 2]` e2m1
+    pairs): its rows of the codes and of the e4m3 scales a 16, its column of
+    the `[experts, 2]` tensor scales landed once a row, and the expert's
+    input scale (its first leg's, as both legs read one activation)."""
+    if w.dtype not in [dtype.nvfp4, dtype.nvfp4a4]:
+        fail("`{}`: this checkpoint's experts are NVFP4, and this deployment reads them as {}; import the deployment that keeps them NVFP4".format(w.name, w.dtype))
+    count, rows = w.shape[0], w.shape[1]
+    f32 = raw(dtype.f32)
+    b.extend([
+        tensor(w.name + ".pairs", src(stem).slice(1, leg * rows, rows), raw(dtype.u8), internal = True),
+        tensor(w.name, out(w.name + ".pairs").transmute(w.shape, grouped(w)), grouped(w)),
+        tensor(scales_name(w.name), src(stem + "_weight_scale").slice(1, leg * rows, rows), raw(dtype.e4m3), shape = scales_shape(w), scaling = w),
+        tensor(global_scales_name(w.name), src(stem + "_weight_scale_2").slice(1, leg, 1).gather(1, [0] * rows), f32, shape = [count, rows], tensor_scaling = w),
+        tensor(input_scales_name(w.name), src(stem + "_input_scale").slice(1, 0, 1).transmute([count], f32), f32, shape = [count]),
+    ])
 
 def muse_spark(c, layers = None, experts = None):
     """The Muse Spark model of dimensions `c`, `layers` deep and `experts`
