@@ -153,13 +153,10 @@ impl Need {
         outside: u64,
         caches: bool,
     ) -> Result<Need> {
-        let (weights, _) =
-            crate::api::weight_demand(trace, &crate::api::ceiling_budgets(), caches)?;
-        let pool = crate::api::sequence_demand(
-            trace,
-            crate::api::PAGE_SIZE,
-            context.max(crate::api::PAGE_SIZE),
-        )?;
+        let budgets = crate::api::ceiling_budgets();
+        let (weights, _) = crate::api::weight_demand(trace, &budgets, caches)?;
+        let rows = crate::api::sequence_rows(trace, &budgets)?;
+        let pool = crate::api::sequence_demand(&rows, budgets.page_size, context)?;
         Ok(Need::within(working_set, outside, weights, pool))
     }
 

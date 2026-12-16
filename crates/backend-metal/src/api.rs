@@ -391,14 +391,28 @@ pub(crate) fn weight_demand(
     ))
 }
 
+/// The slot geometry the load uses to price a sequence before placing weights.
+pub(crate) fn sequence_rows(
+    trace: &Trace,
+    budgets: &LoadBudgets,
+) -> crate::error::Result<crate::store::Rows> {
+    let recipe = crate::chunks::recipe(
+        trace,
+        &poem_compiler::Budgets::of(bake_budgets(budgets, trace)),
+    )?;
+    let facts = crate::store::kv::probe(trace)?;
+    let rs = crate::rs::Layout::read(trace)?;
+    crate::store::Rows::plan(trace, &recipe, &facts, rs.as_ref())
+}
+
 /// What one sequence of `context` tokens takes of the pool.
 pub(crate) fn sequence_demand(
-    trace: &Trace,
+    rows: &crate::store::Rows,
     page_size: u32,
     context: u32,
 ) -> crate::error::Result<u64> {
-    let paging = crate::store::kv::Paging::of(page_size, context, 1, 1)?;
-    Ok(crate::store::PoolDemand::of(trace, paging, None)?.bytes(u64::from(paging.pages_per_slot)))
+    let paging = crate::store::kv::Paging::of(rows.page_size(page_size), context, 1, 1)?;
+    Ok(rows.chunk_bytes * u64::from(rows.sequence_chunks(paging)))
 }
 
 /// The load's budgets: its logit readouts sized to what `trace` reads, not a
@@ -916,8 +930,9 @@ impl Engine for Metal {
         // cache while no sequence needs it.
         let fits = budgets.context_from == engine::load::ContextFrom::Declared
             && residency.device_kv_budget.is_none();
-        let (declared, page_size) = (budgets.max_context, budgets.page_size);
-        let demand = |context: u32| sequence_demand(&trace, page_size, context);
+        let rows = sequence_rows(&trace, &budgets).map_err(fault)?;
+        let (declared, page_size) = (budgets.max_context, rows.page_size(budgets.page_size));
+        let demand = |context: u32| sequence_demand(&rows, page_size, context);
         // The pool the weights must leave room for: the stated budget,
         // or one sequence when the pool fills what is left.
         let kv_pool = std::cell::Cell::new(match residency.device_kv_budget {
