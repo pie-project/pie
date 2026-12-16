@@ -26,6 +26,13 @@ pub fn thinks(req: &ChatRequest) -> bool {
 /// nothing, and a refusal where the two conflict or Qwen 4 has no such
 /// effort.
 fn effort(req: &ChatRequest) -> Result<&'static str, String> {
+    if thinks(req) && req.effort_none {
+        return Err(
+            "thinking is asked for, and the reasoning effort is `none`: Qwen 4 takes one or the \
+             other"
+                .into(),
+        );
+    }
     match (thinks(req), req.effort) {
         (false, None) => Ok("off"),
         (false, Some(_)) => Err(
@@ -76,6 +83,13 @@ pub fn build_with<P>(
     } else {
         out.push(&template::open(effort(req)?, &req.tools), encode);
         out.end();
+        // Told not to preserve thinking, the encoder drops the reasoning of
+        // every turn before the last user's.
+        let forgets = match req.preserve_thinking {
+            Some(false) => req.messages.iter().rposition(|m| m.role == Role::User),
+            _ => None,
+        }
+        .map_or(&[][..], |user| &req.messages[..user]);
         for m in in_call_order(&req.messages) {
             match m.role {
                 Role::System => out.push(&template::system(texts(m)), encode),
@@ -100,7 +114,12 @@ pub fn build_with<P>(
                         .iter()
                         .map(|c| (c.name.as_str(), c.arguments.as_str()))
                         .collect();
-                    let turn = template::assistant(&m.reasoning, texts(m), &calls)?;
+                    let reasoning = if forgets.iter().any(|f| std::ptr::eq(f, m)) {
+                        ""
+                    } else {
+                        &m.reasoning
+                    };
+                    let turn = template::assistant(reasoning, texts(m), &calls)?;
                     out.push(&turn, encode);
                 }
                 Role::Tool => out.push(&template::result(texts(m)), encode),

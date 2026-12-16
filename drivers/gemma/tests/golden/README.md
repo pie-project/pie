@@ -67,7 +67,8 @@ Gemma 4 without tools or thinking is otherwise unchanged.
 - A result that follows no call is dropped, as Gemma 4's template drops it.
 - Gemma 3's template takes the first part alone of a system message of several.
   The driver writes them all.
-- The template's `preserve_thinking` is not read: past thoughts are written
-  only after the last user message.
+- Past thoughts are written only after the last user message; with
+  `chat_template_kwargs.preserve_thinking`, a turn that made calls keeps its
+  own too, as Gemma 4's template does.
 
 DiffusionGemma is not this driver's: it draws a block at a time.

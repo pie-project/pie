@@ -1999,5 +1999,273 @@
 {"name": "spaces_beside_outer_pictures", "body": {"model": "m", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}, {"type": "text", "text": "  which?  "}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}]}]}},
 {"name": "an_earlier_picture", "body": {"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}]}, {"role": "assistant", "content": "A cat."}, {"role": "user", "content": [{"type": "text", "text": "And this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}]}]}},
 {"name": "split_system_and_answer", "body": {"model": "m", "messages": [{"role": "system", "content": [{"type": "text", "text": "You are ter"}, {"type": "text", "text": "se."}]}, {"role": "user", "content": [{"type": "text", "text": "What is this an"}, {"type": "text", "text": "swer?"}]}, {"role": "assistant", "content": [{"type": "text", "text": "  "}, {"type": "text", "text": " It is fo"}, {"type": "text", "text": "ur. "}, {"type": "text", "text": "\n"}]}, {"role": "user", "content": "Go"}]}},
-{"name": "split_tool_result", "body": {"model": "m", "messages": [{"role": "user", "content": "Weather?"}, {"role": "assistant", "content": null, "tool_calls": [{"id": "a", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}]}, {"role": "tool", "tool_call_id": "a", "content": [{"type": "text", "text": "sun"}, {"type": "text", "text": "ny"}]}], "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}}]}}
+{"name": "split_tool_result", "body": {"model": "m", "messages": [{"role": "user", "content": "Weather?"}, {"role": "assistant", "content": null, "tool_calls": [{"id": "a", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}]}, {"role": "tool", "tool_call_id": "a", "content": [{"type": "text", "text": "sun"}, {"type": "text", "text": "ny"}]}], "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}}]}},
+ {
+  "name": "thinking_preserved",
+  "body": {
+   "model": "qwen4",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Oslo?"
+    },
+    {
+     "role": "assistant",
+     "content": "Looking.",
+     "reasoning_content": "Ask for Oslo.",
+     "tool_calls": [
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "3 C"
+    },
+    {
+     "role": "assistant",
+     "content": "3 C.",
+     "reasoning_content": "It is cold."
+    },
+    {
+     "role": "user",
+     "content": "Rome?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Ask for Rome.",
+     "tool_calls": [
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Rome\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b",
+     "content": "20 C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "chat_template_kwargs": {
+    "preserve_thinking": true
+   }
+  }
+ },
+ {
+  "name": "thinking_not_preserved",
+  "body": {
+   "model": "qwen4",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Oslo?"
+    },
+    {
+     "role": "assistant",
+     "content": "Looking.",
+     "reasoning_content": "Ask for Oslo.",
+     "tool_calls": [
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "3 C"
+    },
+    {
+     "role": "assistant",
+     "content": "3 C.",
+     "reasoning_content": "It is cold."
+    },
+    {
+     "role": "user",
+     "content": "Rome?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Ask for Rome.",
+     "tool_calls": [
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Rome\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b",
+     "content": "20 C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "chat_template_kwargs": {
+    "preserve_thinking": false
+   }
+  }
+ },
+ {
+  "name": "preserve_thinking_null",
+  "body": {
+   "model": "qwen4",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Oslo?"
+    },
+    {
+     "role": "assistant",
+     "content": "Looking.",
+     "reasoning_content": "Ask for Oslo.",
+     "tool_calls": [
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Oslo\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a",
+     "content": "3 C"
+    },
+    {
+     "role": "assistant",
+     "content": "3 C.",
+     "reasoning_content": "It is cold."
+    },
+    {
+     "role": "user",
+     "content": "Rome?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Ask for Rome.",
+     "tool_calls": [
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Rome\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b",
+     "content": "20 C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "chat_template_kwargs": {
+    "preserve_thinking": null
+   }
+  }
+ },
+ {
+  "name": "effort_none_thinking_on",
+  "body": {
+   "model": "qwen4",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "none",
+   "chat_template_kwargs": {
+    "enable_thinking": true
+   }
+  }
+ }
 ]

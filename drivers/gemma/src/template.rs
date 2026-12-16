@@ -209,7 +209,8 @@ impl Variant {
             if !(model && previous == Some(Role::Assistant)) {
                 p.control("<|turn>").control(role(m)).control("\n");
             }
-            if !m.reasoning.is_empty() && last_user.is_none_or(|user| at > user) {
+            let preserved = req.preserve_thinking == Some(true) && !m.tool_calls.is_empty();
+            if !m.reasoning.is_empty() && (preserved || last_user.is_none_or(|user| at > user)) {
                 p.control(CHANNEL_OPEN)
                     .control("thought\n")
                     .data(&m.reasoning)

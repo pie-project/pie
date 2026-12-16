@@ -150,12 +150,17 @@ def options(body, asks=None, efforts=None):
     effort = body.get("reasoning_effort")
     thinks = None if effort is None else effort != "none"
     thinks = (body.get("chat_template_kwargs") or {}).get("enable_thinking", thinks)
+    said = {
+        key: value
+        for key, value in (body.get("chat_template_kwargs") or {}).items()
+        if key == "preserve_thinking"
+    }
     asked = {False: "off", True: "on", None: None}[thinks]
     if thinks and effort is not None:
         asked = effort
     if asked in (asks or {}):
-        return asks[asked]
-    out = {}
+        return said | asks[asked]
+    out = said
     if thinks is not None:
         out["enable_thinking"] = thinks
         out["thinking_mode"] = "enabled" if thinks else "disabled"
