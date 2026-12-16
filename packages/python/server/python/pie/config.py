@@ -148,7 +148,6 @@ class ModelConfig:
     kv_dtype: Optional[str] = None
     skip_parts: list[str] = field(default_factory=list)
     drafter: Optional[str] = None
-    weight_dtype: Optional[str] = None
     rope_scaling: Optional[RopeScalingConfig | dict] = None
 
     def __post_init__(self) -> None:
@@ -211,7 +210,7 @@ class Config:
 
         m = self.model
         model: dict = {"name": m.name, "source": os.fspath(m.source)}
-        for name in ("spec", "weight_precision", "kv_dtype", "drafter", "weight_dtype", "rope_scaling",
+        for name in ("spec", "weight_precision", "kv_dtype", "drafter", "rope_scaling",
                      "driver", "driver_args"):
             put(model, name, getattr(m, name))
         memory = _block(self.engine.memory)

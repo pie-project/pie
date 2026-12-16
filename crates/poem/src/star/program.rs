@@ -14,6 +14,7 @@ use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
 use starlark::coerce::Coerce;
 use starlark::environment::{FrozenModule, GlobalsBuilder};
+use starlark::values::float::StarlarkFloat;
 use starlark::values::none::NoneOr;
 use starlark::values::{
     Freeze, FreezeResult, Freezer, FrozenValue, Heap, NoSerialize, OwnedFrozenValue, StarlarkValue,
@@ -63,9 +64,9 @@ pub(crate) struct ModelGen<V> {
     /// precisions (`dtype.e4m3tile128a8`), each a stored dtype and the
     /// quantization of the activations a product over it reads.
     pub(crate) acts: V,
-    /// The latent space the model denoises in (`latent_space(...)`), or
-    /// `None` for a model that denoises nothing.
-    pub(crate) latent: V,
+    /// The facts it states by name for its guests (`{"latent.channels":
+    /// 32}`), a dict, empty where it states none.
+    pub(crate) facts: V,
     /// Each denoiser input a prompt makes (`{"pooled": condition(...)}`), or
     /// `None`.
     pub(crate) conditions: V,
@@ -90,7 +91,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             exclusive: self.exclusive.freeze(freezer)?,
             precisions: self.precisions.freeze(freezer)?,
             acts: self.acts.freeze(freezer)?,
-            latent: self.latent.freeze(freezer)?,
+            facts: self.facts.freeze(freezer)?,
             conditions: self.conditions.freeze(freezer)?,
         })
     }
@@ -114,7 +115,7 @@ where
             "exclusive" => Some(self.exclusive.to_value()),
             "precisions" => Some(self.precisions.to_value()),
             "acts" => Some(self.acts.to_value()),
-            "latent" => Some(self.latent.to_value()),
+            "facts" => Some(self.facts.to_value()),
             "conditions" => Some(self.conditions.to_value()),
             _ => None,
         }
@@ -126,9 +127,9 @@ where
             "checkpoints".into(),
             "conditions".into(),
             "exclusive".into(),
+            "facts".into(),
             "forward".into(),
             "kv".into(),
-            "latent".into(),
             "media".into(),
             "parts".into(),
             "precisions".into(),
@@ -150,11 +151,13 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// media.image(...)}`); `acts`,
     /// how it computes over the dtypes it stores (`[dtype.e4m3tile128a8]`:
     /// a product over block-FP8 codes reads e4m3 activations in 1x128
-    /// blocks), which a checkpoint served as stored takes; `latent`, the
-    /// latent space it denoises in (`latent_space(...)`), for a diffusion
-    /// model, and `conditions`, each denoiser input a prompt makes, by its
-    /// name (`{"pooled": condition([[encoded("clip", ...)]])}`). A program's
-    /// entry binds one as `MODEL`.
+    /// blocks), which a checkpoint served as stored takes; `facts`, what it
+    /// states of itself by name for its guests to read (`{"latent.channels":
+    /// 32}`), each a bool, an int, a float, a string, or a list of ints or of
+    /// numbers, which the host passes through unread; and `conditions`, each
+    /// denoiser input a prompt makes, by its name (`{"pooled":
+    /// condition([[encoded("clip", ...)]])}`). A program's entry binds one as
+    /// `MODEL`.
     fn model<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
@@ -165,7 +168,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] exclusive: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] precisions: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] acts: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] latent: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] facts: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] conditions: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
@@ -240,21 +243,16 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
         acts_of(acts)?;
-        let latent = latent.into_option().unwrap_or_else(Value::new_none);
-        if !latent.is_none() {
-            crate::star::generative::latent_of(latent).map_err(|_| {
-                anyhow::anyhow!(
-                    "`model(..., latent = ...)`: `latent` is a `latent_space(...)`, not {}",
-                    latent.get_type()
-                )
-            })?;
-        }
+        let facts = facts
+            .into_option()
+            .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
+        let stated = facts_of(facts)?;
         let conditions = conditions.into_option().unwrap_or_else(Value::new_none);
         if !conditions.is_none() {
-            if latent.is_none() {
+            if !stated.iter().any(|(name, _)| name.starts_with("latent.")) {
                 anyhow::bail!(
                     "`model(..., conditions = ...)`: what a prompt makes is a denoiser's; state \
-                     `latent`"
+                     its latent space (`facts = {{\"latent.channels\": ...}}`)"
                 );
             }
             conditions_of(conditions)?;
@@ -269,7 +267,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             exclusive,
             precisions,
             acts,
-            latent,
+            facts,
             conditions,
         }))
     }
@@ -1183,15 +1181,11 @@ impl Program {
         Ok(stated)
     }
 
-    /// The latent space the model denoises in (`model(..., latent = ...)`),
-    /// if it states one: what a driver sizes its latents by.
+    /// The facts the model states by name for its guests (`model(...,
+    /// facts = ...)`), in name order: empty where it states none.
     #[must_use]
-    pub fn latent(&self) -> Option<crate::generative::LatentSpace> {
-        let latent = self.frozen_model().latent.to_value();
-        if latent.is_none() {
-            return None;
-        }
-        crate::star::generative::latent_of(latent).ok()
+    pub fn stated_facts(&self) -> crate::facts::Facts {
+        facts_of(self.frozen_model().facts.to_value()).expect("checked when the model was made")
     }
 
     /// Each denoiser input a prompt makes (`model(..., conditions = ...)`),
@@ -3036,4 +3030,78 @@ fn affine_group(dtype: Dtype) -> Option<u64> {
         Dtype::U2g128 => Some(128),
         _ => None,
     }
+}
+
+/// A model's named facts (`model(..., facts = ...)`): a dict of names to a
+/// bool, an int, a float, a string, or a list of ints or of numbers.
+fn facts_of(v: Value<'_>) -> anyhow::Result<crate::facts::Facts> {
+    use crate::facts::FactValue;
+    use starlark::values::UnpackValue;
+    let entries = dict_entries(v).ok_or_else(|| {
+        anyhow::anyhow!(
+            "`model(..., facts = ...)` maps each fact's name to its value, not {}",
+            v.get_type()
+        )
+    })?;
+    let int = |value: Value<'_>| {
+        (i64::unpack_value(value).ok().flatten()).filter(|_| value_is_int(value))
+    };
+    let float = |value: Value<'_>| value.downcast_ref::<StarlarkFloat>().map(|f| f.0);
+    let mut facts = BTreeMap::new();
+    for (key, value) in entries {
+        let name = (key.unpack_str())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("`model(..., facts = ...)`: a fact is named, not {key}")
+            })?;
+        let stated = if let Some(flag) = value.unpack_bool() {
+            Some(FactValue::Flag(flag))
+        } else if let Some(i) = int(value) {
+            Some(FactValue::Int(i))
+        } else if let Some(f) = float(value) {
+            Some(FactValue::Float(f))
+        } else if let Some(text) = value.unpack_str() {
+            Some(FactValue::Text(text.to_string()))
+        } else if let Some(list) = ListRef::from_value(value) {
+            let items: Vec<Value<'_>> = list.iter().collect();
+            if items.iter().all(|&item| int(item).is_some()) {
+                Some(FactValue::Ints(items.into_iter().filter_map(int).collect()))
+            } else {
+                (items.iter())
+                    .map(|&item| float(item).or_else(|| int(item).map(|i| i as f64)))
+                    .collect::<Option<Vec<f64>>>()
+                    .map(FactValue::Floats)
+            }
+        } else {
+            None
+        };
+        let stated = stated.ok_or_else(|| {
+            anyhow::anyhow!(
+                "`model(..., facts = ...)`: the fact `{name}` is a bool, an int, a float, a \
+                 string, or a list of ints or of numbers, not {}",
+                value.get_type()
+            )
+        })?;
+        if let FactValue::Float(f) = stated
+            && !f.is_finite()
+        {
+            anyhow::bail!(
+                "`model(..., facts = ...)`: the fact `{name}` is a finite float, not {f}"
+            );
+        }
+        if let FactValue::Floats(fs) = &stated
+            && let Some(f) = fs.iter().find(|f| !f.is_finite())
+        {
+            anyhow::bail!(
+                "`model(..., facts = ...)`: the fact `{name}` holds {f}, no finite float"
+            );
+        }
+        facts.insert(name.to_string(), stated);
+    }
+    Ok(facts.into_iter().collect())
+}
+
+/// Whether `value` is a Starlark int (a bool is not).
+fn value_is_int(value: Value<'_>) -> bool {
+    value.get_type() == "int"
 }

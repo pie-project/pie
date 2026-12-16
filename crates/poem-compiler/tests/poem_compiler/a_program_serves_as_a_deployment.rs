@@ -48,6 +48,10 @@ fn a_program_serves_its_checkpoint_as_it_is_stored() {
         "a driver assembles a program's turns"
     );
     assert!(served.try_generative().unwrap().is_none());
+    assert!(
+        served.facts().unwrap().is_empty(),
+        "a text model states no fact"
+    );
     assert!(served.image().unwrap().is_none());
 
     // Its stamp names its entry and a digest of every file it reads.

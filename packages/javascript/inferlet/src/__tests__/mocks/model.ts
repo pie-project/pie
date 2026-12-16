@@ -5,5 +5,7 @@ export const {
   name, architecture,
   outputVocabSize, kvPageSize, frameSize, channelCapacity,
   rsStateSize,
-  runAheadWindow, draftBlock, draftDepth, switches, lane,
+  runAheadWindow, draftDepth, switches, lane,
 } = modelStub;
+// Read through, so a test may state the model's facts.
+export const facts = () => modelStub.facts();

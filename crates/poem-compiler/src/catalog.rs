@@ -695,19 +695,38 @@ impl Deployment {
         }
     }
 
-    /// What it states of itself as a generative model: a program, the latent
-    /// space it denoises in and what a prompt makes of its inputs, its
-    /// schedule a reading and no fact.
+    /// What an older package states of itself as a generative model
+    /// (`generation(...)`); none for a program, which states its facts by
+    /// name ([`Deployment::facts`]).
     pub fn try_generative(&self) -> Result<Option<Generative>, Refused> {
         match &self.origin {
             Origin::Package(p) => p
                 .generative(&self.model.id, &self.deploy)
                 .map_err(|why| Refused(format!("{why:#}"))),
-            Origin::Program(p) => Ok(p.program.latent().map(|latent| Generative {
-                latent: Some(latent),
-                schedule: None,
-                conditions: p.program.conditions(),
-            })),
+            Origin::Program(_) => Ok(None),
+        }
+    }
+
+    /// Each denoiser input a prompt makes, by the input's name: a program's
+    /// `model(..., conditions = ...)`; none for an older package.
+    #[must_use]
+    pub fn conditions(&self) -> Vec<(String, poem::generative::Condition)> {
+        match &self.origin {
+            Origin::Package(_) => Vec::new(),
+            Origin::Program(p) => p.program.conditions(),
+        }
+    }
+
+    /// The facts it states by name for its guests, in name order: a
+    /// program's `model(..., facts = ...)`, an older package's generative
+    /// facts by the names a program states them by.
+    pub fn facts(&self) -> Result<poem::facts::Facts, Refused> {
+        match &self.origin {
+            Origin::Package(_) => Ok(self
+                .try_generative()?
+                .map(|g| g.facts())
+                .unwrap_or_default()),
+            Origin::Program(p) => Ok(p.program.stated_facts()),
         }
     }
 

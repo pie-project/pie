@@ -4,7 +4,7 @@
 // The container bytes the `eta` port encodes are pinned to the Rust
 // encoder's by `eta_goldens.test.ts`.
 
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as model from '../model.js';
 import * as tokenizer from '../tokenizer.js';
@@ -13,7 +13,7 @@ import * as chat from '../chat.js';
 import * as reasoning from '../reasoning.js';
 import * as inferlet from '../index.js';
 import { Channel, ForwardPass, Pipeline, Port, WorkingSet, dtype } from '../eta/index.js';
-import { ForwardPassStub, chatScript, reasoningScript, sessionSpy } from './stubs.js';
+import { ForwardPassStub, chatScript, modelStub, reasoningScript, sessionSpy } from './stubs.js';
 
 describe('package surface', () => {
   it('exports only the live modules', () => {
@@ -64,7 +64,44 @@ describe('model', () => {
   it('exposes diffusion and drafting facts', () => {
     expect(model.lane([['mode', 'denoise']]).inputs.map((i) => i.name)).toEqual(['self_cond_ids']);
     expect(model.draftBlock()).toBeUndefined();
+    expect(model.latent()).toBeUndefined();
+    expect(model.schedule()).toBeUndefined();
     expect(model.runAheadWindow()).toBe(4);
+  });
+
+  it('reads the stated facts as what they state', () => {
+    const int = (val: number) => ({ tag: 'int', val: BigInt(val) });
+    const float = (val: number) => ({ tag: 'float', val });
+    const stated = [
+      { name: 'draft.mask_token', value: int(7) },
+      { name: 'draft.proposals_from', value: int(1) },
+      { name: 'draft.rows', value: int(16) },
+      { name: 'latent.channels', value: int(32) },
+      { name: 'latent.first_frames', value: int(1) },
+      { name: 'latent.spatial_compression', value: int(8) },
+      { name: 'latent.temporal_compression', value: int(1) },
+      { name: 'schedule.boundary', value: float(0.875) },
+      { name: 'schedule.kind', value: { tag: 'text', val: 'flow' } },
+      { name: 'schedule.pinned_sigmas', value: { tag: 'floats', val: Float64Array.from([1, 0.5]) } },
+      { name: 'schedule.shift', value: float(3) },
+      { name: 'schedule.stream_shift.video', value: float(12) },
+      { name: 'schedule.train_steps', value: int(1000) },
+    ];
+    const facts = vi.spyOn(modelStub, 'facts').mockReturnValue(stated);
+    try {
+      expect(model.draftBlock()).toEqual({ rows: 16, maskToken: 7, proposalsFrom: 1 });
+      expect(model.latent()).toEqual({ channels: 32, spatialCompression: 8, temporalCompression: 1, firstFrames: 1 });
+      expect(model.schedule()).toEqual({
+        kind: 'flow',
+        shift: 3,
+        trainSteps: 1000,
+        boundary: 0.875,
+        pinnedSigmas: Float32Array.from([1, 0.5]),
+        streamShifts: [{ lane: 'video', shift: 12 }],
+      });
+    } finally {
+      facts.mockRestore();
+    }
   });
 
   it('reports an output vocab that may exceed the tokenizer vocab', () => {
