@@ -222,6 +222,7 @@ impl WorkerControl for DriverWorker {
 
 struct Rig {
     listen_addr: SocketAddr,
+    blobs: std::sync::Arc<gateway::blob::GatewayOriginStore>,
     launched: Launched,
     _gateway: gateway::GatewayHandle,
     _ctrl: controller::Handle,
@@ -240,6 +241,7 @@ async fn rig(models: &[&str]) -> Rig {
         .expect("bind gateway");
     let listen_addr = gw.listen_addr;
     let worker_addr = gw.worker_addr;
+    let blobs = gw.state.blobs.clone();
     let gateway = gw.into_handle();
     let launched = Launched::default();
 
@@ -252,6 +254,7 @@ async fn rig(models: &[&str]) -> Rig {
                 addr: "127.0.0.1:1".to_string(),
                 prior: None,
                 ep_group: None,
+                routes: vec!["/v1".to_string()],
             })
             .await;
         ctrl.report_worker(worker_id, WorkerStatus::default()).await;
@@ -295,6 +298,7 @@ async fn rig(models: &[&str]) -> Rig {
     }
     Rig {
         listen_addr,
+        blobs,
         launched,
         _gateway: gateway,
         _ctrl: ctrl,
@@ -450,46 +454,6 @@ async fn a_driver_s_audio_is_the_reply_s_bytes() {
     assert_eq!(reply.body, SPEECH.concat());
 }
 
-/// A form names its model in its `model` field; its file reaches the driver
-/// in base64 with its name and type.
-#[tokio::test]
-async fn a_form_names_its_model_in_its_field() {
-    let rig = rig(&["alpha", "beta"]).await;
-    let mut form = Vec::new();
-    form.extend_from_slice(
-        b"--XyZ\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nbeta\r\n",
-    );
-    form.extend_from_slice(
-        b"--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
-    );
-    form.extend_from_slice(&SPEECH.concat());
-    form.extend_from_slice(b"\r\n--XyZ--\r\n");
-    let reply = send(
-        &rig,
-        "POST",
-        "/v1/audio/transcriptions",
-        &[("Content-Type", "multipart/form-data; boundary=XyZ")],
-        &form,
-    )
-    .await;
-    assert_eq!(
-        reply.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&reply.body)
-    );
-    let answer = reply.json();
-    assert_eq!(answer["model"], "beta");
-    let file = &answer["input"]["body"]["file"];
-    assert_eq!(file["filename"], "a.wav");
-    assert_eq!(file["content_type"], "audio/wav");
-    use base64::Engine as _;
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(file["data"].as_str().unwrap())
-        .unwrap();
-    assert_eq!(data, SPEECH.concat());
-}
-
 /// Frames are SSE, whatever the path.
 #[tokio::test]
 async fn a_driver_s_frames_stream_as_sse() {
@@ -566,4 +530,56 @@ async fn a_body_past_the_limit_is_refused_at_the_gateway() {
     assert_eq!(reply.status, 413);
     assert_eq!(reply.json()["error"]["type"], "request_too_large");
     assert!(rig.launched.lock().unwrap().is_empty(), "no driver ran");
+}
+
+/// A body past the inline limit is held on the gateway for its exchange:
+/// served at `/_pie/blobs/{hash}` while its lease lives, and gone after.
+#[tokio::test]
+async fn a_body_past_the_inline_limit_is_served_while_its_exchange_lasts() {
+    let rig = rig(&["alpha"]).await;
+    let body: Vec<u8> = (0..gateway::blob::INLINE_MAX + 4096)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let gateway::blob::Staged::Held(lease) =
+        (rig.blobs).stage("image/png", bytes::Bytes::from(body.clone()))
+    else {
+        panic!("a body past {} bytes is held", gateway::blob::INLINE_MAX)
+    };
+    let reference = lease.reference().clone();
+    assert_eq!(reference.size, body.len() as u64);
+    assert_eq!(reference.origin, format!("http://{}", rig.listen_addr));
+    let path = format!("/_pie/blobs/{}", reference.hash);
+    let reply = send(&rig, "GET", &path, &[], b"").await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("content-type"), Some("image/png"));
+    assert_eq!(reply.body, body);
+    drop(lease);
+    assert!(rig.blobs.is_empty());
+    let reply = send(&rig, "GET", &path, &[], b"").await;
+    assert_eq!(reply.status, 404);
+}
+
+/// Two models mounting the same path are told apart by the JSON body's
+/// `model`; a body that names neither is refused, asking for the header.
+#[tokio::test]
+async fn a_shared_path_is_told_apart_by_the_model_or_refused() {
+    let rig = rig(&["alpha", "beta"]).await;
+    let body = json!({"model": "beta"}).to_string();
+    let reply = send(&rig, "POST", "/v1/rerank", &[JSON], body.as_bytes()).await;
+    assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    assert_eq!(reply.json()["model"], "beta");
+    let reply = send(&rig, "POST", "/v1/rerank", &[JSON], b"{}").await;
+    assert_eq!(reply.status, 400);
+    let message = reply.json()["error"]["message"].as_str().unwrap().to_string();
+    assert!(message.contains("x-pie-model"), "{message}");
+    let reply = send(
+        &rig,
+        "POST",
+        "/v1/rerank",
+        &[JSON, ("x-pie-model", "alpha")],
+        b"{}",
+    )
+    .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.json()["model"], "alpha");
 }

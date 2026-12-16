@@ -152,6 +152,7 @@ async fn run_child_worker_process() {
                 addr: format!("127.0.0.1:{}", std::process::id()),
                 prior: None,
                 ep_group,
+                routes: Vec::new(),
             };
             async move { c.register_worker(ctx, info).await }
         })

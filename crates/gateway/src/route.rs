@@ -8,6 +8,8 @@ use tokio::sync::watch;
 
 use crate::admission::{AdmissionDecision, admit};
 
+pub mod model;
+
 pub trait WorkerDispatch {
     type Err: std::fmt::Display;
 
@@ -253,6 +255,7 @@ mod tests {
                 ..WorkerStatus::default()
             },
             ep_group: None,
+            routes: Vec::new(),
         }
     }
 

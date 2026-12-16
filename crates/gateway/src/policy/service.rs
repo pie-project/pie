@@ -732,6 +732,7 @@ mod tests {
                         draining: false,
                     },
                     ep_group: None,
+                    routes: Vec::new(),
                 },
                 RoutableWorker {
                     id: WorkerId(2),
@@ -750,6 +751,7 @@ mod tests {
                         draining: false,
                     },
                     ep_group: None,
+                    routes: Vec::new(),
                 },
             ],
         }

@@ -117,6 +117,7 @@ impl Actor {
         if let Some(worker) = self.cluster.workers.get_mut(&id) {
             worker.engine = info.engine;
             worker.ep_group = info.ep_group;
+            worker.routes = info.routes;
         }
         self.cluster.worker_epoch += 1;
         self.replan_and_publish();
@@ -213,6 +214,7 @@ mod tests {
             addr: "worker".into(),
             prior: None,
             ep_group: None,
+            routes: Vec::new(),
         }
     }
 

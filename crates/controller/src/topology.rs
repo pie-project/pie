@@ -65,6 +65,7 @@ pub fn routing_table(cluster: &Cluster) -> RoutingTable {
                 health,
                 coarse_load: w.load,
                 ep_group: w.ep_group,
+                routes: w.routes.clone(),
             }
         })
         .collect();

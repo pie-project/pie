@@ -124,6 +124,8 @@ pub async fn run_mesh(
         addr: cfg.server.listen.to_string(),
         prior: None,
         ep_group: cfg.cluster.ep_group,
+        // The prefixes `[routes]` mounts, once it is read.
+        routes: Vec::new(),
     };
     let reg_info = info.clone();
     let worker_id = controller

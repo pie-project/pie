@@ -51,6 +51,7 @@ fault-injection = ["backend-cuda?/fault-injection"]
 [dependencies]
 comm = { path = "../comm" }
 units = { path = "../units" }
+bytes = "1"
 runtime = { path = "../runtime" }
 media = { path = "../media", optional = true }
 backend-cuda = { path = "../backend-cuda", optional = true, default-features = false }
