@@ -8,8 +8,9 @@ use crate::equivalence::quant::{block_fp8, nvfp4, one_by_one, spelled_as};
 use crate::equivalence::qwen::{Qwen4, closure_with, qwen4_hf};
 use crate::equivalence::{
     Held, Scratch, added_tokens, gate, gate_as_stored, gate_by_target, gate_with,
-    imports_as_stored, retired, serves_release,
+    imports_as_stored, program, retired, serves_release,
 };
+use poem::star::precision_of;
 
 /// Each size's model id and the entry serving it.
 const MOVED: [(&str, &str); 4] = [
@@ -254,7 +255,8 @@ fn a_release_s_nvfp4_experts_are_served_as_stored() {
 }
 
 /// No older deployment reads an FP8 release, so what each weight is held at
-/// is stated here.
+/// is stated here, and that the program computes over its experts' e4m3 in
+/// e4m3 activations a 1x128 block, as the release's config states.
 fn holds_its_fp8(src: &ztensor::Source, entry: &str) {
     let told = imports_as_stored(src, entry).unwrap_or_else(|e| panic!("{e}"));
     for (name, dtype) in &told {
@@ -268,6 +270,18 @@ fn holds_its_fp8(src: &ztensor::Source, entry: &str) {
         assert_eq!(*dtype, want, "{entry}: {name}");
     }
     assert!(told.contains_key("ple.table") && told.contains_key("layers.0.mlp.gate"));
+    let held = (told.iter())
+        .map(|(name, dtype)| (name.clone(), poem::Precision::of(*dtype)))
+        .collect();
+    let acts = (program(entry).stored_acts(&held)).unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+    let act = precision_of("e4m3tile128a8").and_then(|p| p.act);
+    assert_eq!(
+        acts,
+        act.map(|act| ("experts".to_string(), act))
+            .into_iter()
+            .collect(),
+        "{entry}"
+    );
 }
 
 #[test]
