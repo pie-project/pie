@@ -10,7 +10,11 @@
 //! message's, cut where the encoder cuts it, so a piece's tokens are the
 //! encoder's.
 
+use inferlet::pieces::Mark;
 use serde_json::Value;
+
+/// Encodes a run of text, its marks kept ([`inferlet::pieces::encode_marked`]).
+pub type Encode = fn(&[(Mark, &str)]) -> Vec<u32>;
 
 pub const TOOL_CALL_OPEN: &str = "<tool_call>";
 pub const TOOL_CALL_CLOSE: &str = "</tool_call>";
@@ -26,8 +30,7 @@ pub enum Piece {
     /// The protocol's own: the control tokens it spells are meant.
     Control(String),
     /// A message's, a tool's or a call's: a control token it spells is
-    /// text. (A guest's `encode` reads one as the token all the same; it
-    /// has no way yet to be asked not to.)
+    /// text.
     Data(String),
 }
 
@@ -39,10 +42,11 @@ impl Piece {
     }
 
     /// The piece's tokens, by the model's `encode`.
-    pub fn encode(&self, encode: fn(&str) -> Vec<u32>) -> Vec<u32> {
+    pub fn encode(&self, encode: Encode) -> Vec<u32> {
         match self {
             Self::Control(text) | Self::Data(text) if text.is_empty() => Vec::new(),
-            Self::Control(text) | Self::Data(text) => encode(text),
+            Self::Control(text) => encode(&[(Mark::Control, text)]),
+            Self::Data(text) => encode(&[(Mark::Data, text)]),
         }
     }
 }
