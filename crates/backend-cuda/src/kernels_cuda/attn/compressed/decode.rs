@@ -141,10 +141,10 @@ fn entry_row(pool: &KvPool) -> i64 {
     rows_packed(pool).map_or(i64::from(HEAD_DIM), |(rows, _)| i64::from(rows.bytes()))
 }
 
-/// Whether `pool` holds DeepSeek's quantized rows of any format, a row a
-/// position or compact.
+/// Whether `pool` holds quantized MLA rows (a `KvRows` format) of any
+/// format, a row a position or compact.
 #[must_use]
-pub fn ds_rows(pool: &KvPool) -> bool {
+pub fn quantized_rows(pool: &KvPool) -> bool {
     rows_packed(pool).is_some()
 }
 
@@ -190,10 +190,10 @@ fn formats(window: &KvPool, pooled: Option<&Pooled<'_>>) -> Option<(Rows, Rows)>
 }
 
 fn shaped(heads: u32, head_dim: u32, window: &KvPool, pooled: Option<&Pooled<'_>>) -> bool {
-    let fp8 = ds_rows(window);
+    let fp8 = quantized_rows(window);
     let alike = |p: &KvPool| {
         if fp8 {
-            ds_rows(p) && p.page_size % 2 == 0
+            quantized_rows(p) && p.page_size % 2 == 0
         } else {
             plain_bf16(p)
         }

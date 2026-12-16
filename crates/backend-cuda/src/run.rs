@@ -3553,7 +3553,7 @@ impl<'c> Run<'c> {
             .map(|(_, slabs)| *slabs)
             .unwrap_or_else(|| {
                 panic!(
-                    "this fire binds no dsv4 compressor slabs for cache row {row}, which \
+                    "this fire binds no compressor slabs for cache row {row}, which \
                      `attention.pool_gather` reads beside the pool"
                 )
             })

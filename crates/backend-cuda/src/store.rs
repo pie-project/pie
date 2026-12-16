@@ -562,10 +562,10 @@ impl Pools {
                     let restated = facts.row(index);
                     if let Some(seat) = restated.filter(|seat| seat.kv_heads != 0) {
                         let heads = u64::from(seat.kv_heads) * u64::from(seat.head_dim);
-                        // DeepSeek's quantized rows hold a 512-wide head in
+                        // Quantized MLA rows hold a 512-wide head in
                         // a u8 plane of the format the trace declares: its
                         // width (a compact pool's share of it) the format's.
-                        let ds_row = *dtype == Dtype::U8
+                        let quantized_row = *dtype == Dtype::U8
                             && heads == 512
                             && quantized.is_some_and(|f| {
                                 matches!(
@@ -577,7 +577,7 @@ impl Pools {
                                     && f.bytes() % keys_width == 0
                             })
                             && values_width == keys_width;
-                        if !ds_row && (heads != keys_width || heads != values_width) {
+                        if !quantized_row && (heads != keys_width || heads != values_width) {
                             return Err(Fault::Unbound {
                                 what: format!(
                                     "cache `{name}`, which declares the planes {planes:?} while \
