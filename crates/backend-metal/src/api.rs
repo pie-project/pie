@@ -976,31 +976,29 @@ impl Engine for Metal {
         // (nothing narrows while serving). What was cut and why is told once.
         let asked = budgets.max_tokens;
         let mut cut: Option<engine::chunk::FitShort> = None;
-        // A declared context whose one sequence the budget does not hold
-        // beside the weights even with no fire: no fire's scratch admits,
-        // so the fire narrows to its least (the context comes first) and
-        // the context then shortens. Straight to that least, not one
-        // prepared load a halving.
-        if fits && !admits(0) {
-            let mut least = budgets.max_tokens;
-            loop {
-                let narrower = (least / 2).max(MIN_FITTED_FORWARD_TOKENS);
-                if narrower >= least {
-                    break;
-                }
-                least = narrower;
+        // A declared context shortens beside the widest fire (`fit_context`
+        // below), so it never narrows the fire: what does is real memory, the
+        // fire's scratch beside the weights and the least sequence, one
+        // page's. A stated kv budget is held whole, so the fire narrows to
+        // leave it room.
+        let least_sequence = demand(page_size.max(1)).map_err(fault)?;
+        let fire_admits = |scratch: u64| {
+            if fits {
+                crate::store::accounting::Accounting::of(
+                    working_set,
+                    outside,
+                    residency.device.budget,
+                    weights,
+                    scratch,
+                    least_sequence,
+                )
+                .with_streamable(streamable)
+                .admit()
+                .is_ok()
+            } else {
+                admits(scratch)
             }
-            if least < budgets.max_tokens {
-                tracing::warn!(
-                    "one sequence of the declared {declared}-token context does not fit beside \
-                     the resident weights on this device: fires narrowed from {} to {least} \
-                     forward tokens before the context shortens",
-                    budgets.max_tokens,
-                );
-                budgets.max_tokens = least;
-                budgets.buckets.retain(|&rows| rows <= least);
-            }
-        }
+        };
         let mut shell = loop {
             let mut prepared = loop {
                 let room = accounting(weights, 0).pool.saturating_sub(kv_pool.get()) / 2;
@@ -1052,10 +1050,10 @@ impl Engine for Metal {
                 })
                 .map_err(fault)?;
                 let narrower = (budgets.max_tokens / 2).max(MIN_FITTED_FORWARD_TOKENS);
-                // The context comes first: the fire narrows to its least
-                // before a fitted context shortens.
+                // A stated budget no fire's scratch admits beside is refused
+                // by the admission below, at any width.
                 if narrower >= budgets.max_tokens
-                    || admits(prepared.arena_bytes())
+                    || fire_admits(prepared.arena_bytes())
                     || (!fits && !admits(0))
                 {
                     break prepared;

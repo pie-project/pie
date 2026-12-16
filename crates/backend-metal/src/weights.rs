@@ -163,7 +163,7 @@ impl Weights {
             .enumerate()
             .map(|(at, param)| (param.name.as_str(), at))
             .collect();
-        let pairings = pairings(&landing, &index)?;
+        let pairings = pairings(trace, &landing, &index)?;
         // A warm load keeps each streamable weight out of the mapped
         // windows, read out of the serving file through a window of its own
         // that only a miss opens: a held set seats it in the pool, a
@@ -263,6 +263,7 @@ impl Weights {
             weight_table.push(Some(match pairings.get(trace.params[at].name.as_str()) {
                 Some(pairing) => WeightRow::Planes(crate::kernels_metal::Bank {
                     mpp_codes: None,
+                    gains: pairing.gains.map(dense).transpose()?,
                     codes: dense(at)?,
                     scales: dense(pairing.scales)?,
                     biases: pairing.biases.map(dense).transpose()?,
@@ -285,6 +286,7 @@ impl Weights {
                         group: 128,
                         bits: 2,
                         mpp_codes: None,
+                        gains: None,
                         ld: place.width,
                     })
                 }
@@ -1010,11 +1012,14 @@ impl Weights {
 struct Pairing {
     scales: usize,
     biases: Option<usize>,
+    /// An NVFP4 bank's tensor scales, one f32 a row.
+    gains: Option<usize>,
     group: u32,
     bits: u32,
 }
 
 fn pairings<'a>(
+    trace: &'a Trace,
     landing: &'a LoadPlan,
     index: &BTreeMap<&str, usize>,
 ) -> Result<BTreeMap<&'a str, Pairing>> {
@@ -1043,7 +1048,7 @@ fn pairings<'a>(
                 })
         };
         let bits = match attachment.scale_form {
-            ScaleForm::RawE8M0 => 4,
+            ScaleForm::RawE8M0 | ScaleForm::E4m3TensorScaled => 4,
             ScaleForm::Bf16AffineFactors => match landing.affine_point_of(name) {
                 Some((_, bits)) => bits,
                 None => {
@@ -1062,13 +1067,6 @@ fn pairings<'a>(
                           point this shell stamps reads them in the width they are stored",
                 });
             }
-            ScaleForm::E4m3TensorScaled => {
-                return Err(Fault::Param {
-                    name: (*name).to_string(),
-                    why: "is an NVFP4 bank (e4m3 scales under per-row tensor scales), and \
-                          no point this shell stamps reads one; it serves on cuda",
-                });
-            }
             ScaleForm::F32Tensor => {
                 return Err(Fault::Param {
                     name: (*name).to_string(),
@@ -1077,7 +1075,25 @@ fn pairings<'a>(
                 });
             }
         };
+        // An NVFP4 bank's second companion is its tensor scales, not zero
+        // points.
+        let gains = match (attachment.scale_form, attachment.zero_point_tensor) {
+            (ScaleForm::E4m3TensorScaled, Some(id)) => Some(row(
+                id,
+                "is an NVFP4 bank whose tensor scales this plan does not publish as a \
+                 param of their own",
+            )?),
+            (ScaleForm::E4m3TensorScaled, None) => {
+                return Err(Fault::Param {
+                    name: (*name).to_string(),
+                    why: "is an NVFP4 bank whose attachment names no tensor scales; its e4m3 \
+                          scales are half of each weight",
+                });
+            }
+            _ => None,
+        };
         let biases = match (attachment.scale_form, attachment.zero_point_tensor) {
+            (ScaleForm::E4m3TensorScaled, _) => None,
             (_, Some(id)) => Some(row(
                 id,
                 "is an affine bank whose zero points this plan does not publish as a \
@@ -1102,12 +1118,45 @@ fn pairings<'a>(
                      param of their own",
                 )?,
                 biases,
+                gains,
                 group: attachment.group_size,
                 bits,
             },
         );
     }
+    out.extend(mxfp8_banks(trace, index));
     Ok(out)
+}
+
+/// The MXFP8 banks of `trace`: raw e4m3 codes `[.., n, k]` beside raw e8m0
+/// exponents `[.., n, k / block]` under the codes' scales name, which a bank
+/// stated plane by plane pairs by name (no load attachment names the
+/// exponents as the codes' scales). A routed bank: three axes or more.
+fn mxfp8_banks<'a>(trace: &'a Trace, index: &BTreeMap<&str, usize>) -> Vec<(&'a str, Pairing)> {
+    trace
+        .params
+        .iter()
+        .filter(|param| param.dtype == Dtype::E4m3 && param.shape.len() >= 3)
+        .filter_map(|param| {
+            let scales = *index.get(format!("{}{}", param.name, poem_ir::SCALES).as_str())?;
+            let exponents = &trace.params[scales];
+            let (&k, lead) = param.shape.split_last()?;
+            let (&blocks, exponent_lead) = exponents.shape.split_last()?;
+            let group = k.checked_div(blocks)?;
+            let paired = exponents.dtype == Dtype::E8m0 && lead == exponent_lead;
+            (paired && group * blocks == k).then_some(())?;
+            Some((
+                param.name.as_str(),
+                Pairing {
+                    scales,
+                    biases: None,
+                    gains: None,
+                    group: u32::try_from(group).ok()?,
+                    bits: 8,
+                },
+            ))
+        })
+        .collect()
 }
 
 pub(crate) fn readable_plane_orders(trace: &Trace) -> Result<()> {
@@ -1166,7 +1215,7 @@ pub(crate) fn plane_bytes(trace: &Trace) -> Result<Vec<u64>> {
             let (rows, width) = rectangle(&param.shape);
             Ok(match param.dtype {
                 Dtype::Mxfp4 => rows.saturating_mul(width),
-                Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled => {
+                Dtype::Nvfp4 | Dtype::U4g64 | Dtype::U4g32 | Dtype::U4g64tiled => {
                     rows.saturating_mul(width).div_ceil(2)
                 }
                 Dtype::U2g32 | Dtype::U2g64 | Dtype::U2g128 => {
@@ -1841,6 +1890,7 @@ fn warm(
                 let codes = row(index)?;
                 WeightRow::Planes(crate::kernels_metal::Bank {
                     mpp_codes: None,
+                    gains: pairing.gains.map(row).transpose()?,
                     ld: codes.width,
                     codes,
                     scales: row(pairing.scales)?,
@@ -1866,6 +1916,7 @@ fn warm(
                     group: 128,
                     bits: 2,
                     mpp_codes: None,
+                    gains: None,
                 })
             }
             None => WeightRow::Dense(row(index)?),
