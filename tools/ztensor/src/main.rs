@@ -5,6 +5,7 @@ use daemon::ui;
 mod check;
 mod facts;
 mod import;
+mod importer;
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
