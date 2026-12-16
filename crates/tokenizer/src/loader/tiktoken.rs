@@ -5,12 +5,12 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
 use crate::bpe::BpeTable;
+use crate::loader::QWEN_SPLIT_REGEX;
 use crate::{AddedToken, BpeMode, Pipeline, Splitter, Tokenizer};
 
 const KIMI_TIKTOKEN_REGEX: &str = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const KIMI_RESERVED_SPECIAL_TOKENS: u32 = 256;
 
-const QWEN4_TIKTOKEN_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN4_RESERVED_SPECIAL_TOKENS: u32 = 276;
 
 #[derive(Clone, Copy)]
@@ -25,7 +25,7 @@ const KIMI_PROFILE: TiktokenProfile = TiktokenProfile {
 };
 
 const QWEN4_PROFILE: TiktokenProfile = TiktokenProfile {
-    split_regex: QWEN4_TIKTOKEN_REGEX,
+    split_regex: QWEN_SPLIT_REGEX,
     reserved_special_tokens: QWEN4_RESERVED_SPECIAL_TOKENS,
 };
 
@@ -345,7 +345,7 @@ mod tests {
         .unwrap();
 
         let tokenizer = from_file(&model_path).unwrap();
-        assert_eq!(tokenizer.split_regex(), Some(QWEN4_TIKTOKEN_REGEX));
+        assert_eq!(tokenizer.split_regex(), Some(QWEN_SPLIT_REGEX));
         assert_eq!(
             tokenizer.vocab_size(),
             (base_vocab_size + QWEN4_RESERVED_SPECIAL_TOKENS) as usize

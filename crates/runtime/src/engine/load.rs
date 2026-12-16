@@ -117,7 +117,7 @@ fn scales_its_rotation(trace: &Trace) -> bool {
 /// The config.json an artifact carries, if any.
 fn carried_config(artifact: &Path) -> Option<Vec<u8>> {
     let metadata = parse_metadata(artifact).ok()?;
-    checkpoint::file::read::read_meta(&metadata, "model/config")
+    checkpoint::file::read::read_meta(&metadata, checkpoint::file::meta::CONFIG_OBJECT)
         .ok()
         .flatten()
 }

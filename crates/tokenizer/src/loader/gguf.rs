@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use anyhow::{Result, bail, ensure};
 
 use crate::bpe::BpeTable;
+use crate::loader::{QWEN_SPLIT_REGEX, QWEN2_SPLIT_REGEX};
 use crate::{AddedToken, BpeMode, Pipeline, Splitter, Tokenizer};
 
 const NORMAL: i64 = 1;
@@ -98,14 +99,8 @@ pub fn from_tables(tables: &Tables) -> Result<Tokenizer> {
 fn pipeline_named(pre: Option<&str>) -> Result<Pipeline> {
     let pre = pre.unwrap_or_default();
     let (pattern, nfc) = match pre {
-        "qwen2" => (
-            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-            true,
-        ),
-        "qwen35" => (
-            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-            true,
-        ),
+        "qwen2" => (QWEN2_SPLIT_REGEX, true),
+        "qwen35" => (QWEN_SPLIT_REGEX, true),
         "" => bail!(
             "this GGUF names no tokenizer.ggml.pre, so its pre-tokenizer is \
              not recoverable -- llama.cpp writes the name of a hard-coded \
