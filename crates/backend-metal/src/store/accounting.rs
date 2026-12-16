@@ -122,7 +122,6 @@ impl Accounting {
 /// ([`crate::api::weight_demand`]), one sequence at the context, and the
 /// driver's floor, against the working set less what the device holds for
 /// this process already. No `[engine.memory] budget_device` is read.
-/// [`Need::estimate`] includes the load's narrowest arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Need {
     /// `recommendedMaxWorkingSetSize`.
