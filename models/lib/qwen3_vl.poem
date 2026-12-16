@@ -65,18 +65,14 @@ MERGE = 2
 MEAN = [0.5, 0.5, 0.5]
 STD = [0.5, 0.5, 0.5]
 
-# How a still is read: framed by the processor's resize, cut into 16x16
-# patches in 2x2 merge blocks, its tokens placed by M-RoPE.
+# How a still is cut: into 16x16 patches in 2x2 merge blocks, its tokens
+# placed by M-RoPE.
 IMAGE = media.image(
     patch = PATCH,
     block = MERGE,
     mrope = True,
-    resize = resize.smart(factor = PATCH * MERGE, min_pixels = 65536, max_pixels = 16777216),
     mean = MEAN,
     std = STD,
-    # The tokens the host splices a still between and fills it with, until a
-    # still's tokens are assembled apart from the host.
-    markers = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"],
 )
 
 def vision_block(th, ti, heads, eps):

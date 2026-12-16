@@ -45,13 +45,12 @@ TOKENIZER = tokenizer.byte_bpe(
 )
 
 def image(t):
-    """A still stretched to the tower's square, cut into `t.patch`-pixel
-    patches merged `t.merge` x `t.merge`."""
+    """How a still is cut: into `t.patch`-pixel patches merged `t.merge` x
+    `t.merge`."""
     return media.image(
         patch = t.patch,
         block = t.merge,
         mrope = False,
-        resize = resize.fixed(height = t.image_size, width = t.image_size),
         mean = [0.5, 0.5, 0.5],
         std = [0.5, 0.5, 0.5],
     )

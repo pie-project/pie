@@ -35,14 +35,11 @@ MEAN = [0.485, 0.456, 0.406]
 STD = [0.229, 0.224, 0.225]
 
 def image(v):
-    """How a still is read: stretched to the tower's square, cut into
-    `v.patch`-pixel patches, a token each."""
-    side = (v.image_size // v.patch) * v.patch
+    """How a still is cut: into `v.patch`-pixel patches, a token each."""
     return media.image(
         patch = v.patch,
         block = 1,
         mrope = False,
-        resize = resize.fixed(height = side, width = side),
         mean = MEAN,
         std = STD,
     )
