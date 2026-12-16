@@ -416,9 +416,6 @@ fn check_models(overlay_dir: Option<&Path>, kernels_dir: Option<&Path>) -> Check
     for why in runtime::catalog::shipped_faults() {
         out.push(("shipped".to_string(), why.to_string(), Status::Fail));
     }
-    for why in runtime::catalog::template_faults(&runtime::catalog::shipped_catalog()) {
-        out.push(("template".to_string(), why.to_string(), Status::Fail));
-    }
     if let Some(dir) = overlay_dir {
         let short = crate::ui::short_path(dir);
         match runtime::catalog::overlay_dir(dir) {

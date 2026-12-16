@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 
-use chat_template::Instruct;
 use tokenizer::Tokenizer;
 
 static MODEL: crate::slot::Slot<Arc<Model>> = crate::slot::Slot::new();
@@ -120,7 +119,7 @@ pub fn register(
     // A program states how each of its tokenizers is read; an older package
     // reads the one file it is handed.
     let program = (deployment.program()).filter(|served| !served.program.tokenizers().is_empty());
-    let (read, instruct) = match program {
+    let read = match program {
         Some(served) => {
             let read = tokenizers::stated(
                 &served.program,
@@ -131,9 +130,7 @@ pub fn register(
             for why in read.missing.values() {
                 tracing::warn!("`{model_id}` serves token ids alone: {why}");
             }
-            // It states no template, a driver assembling its turns: the host
-            // builds none.
-            (read, None)
+            read
         }
         None => packaged(&deployment, model_id, metadata, &tokenizer_path)?,
     };
@@ -152,7 +149,6 @@ pub fn register(
             anyhow!("`{model_id}` states a still front end this runtime refuses: {why:#}")
         })?,
         deployment: deployment.clone(),
-        instruct,
         facts,
         inputs,
         classes,
@@ -241,13 +237,13 @@ fn one_input_a_name_a_reading(model: &Model) -> std::result::Result<(), String> 
 }
 
 /// The tokenizer of a model that states none, the artifact's or the one its
-/// checkpoint holds, and the template the package states over it.
+/// checkpoint holds.
 fn packaged(
     deployment: &crate::catalog::Deployment,
     model_id: &str,
     metadata: &ModelMetadata,
     tokenizer_path: &Path,
-) -> Result<(tokenizers::Stated, Option<Arc<dyn Instruct>>)> {
+) -> Result<tokenizers::Stated> {
     let (tokenizer, identity) = match compiled_tokenizer(metadata) {
         Some(compiled) => (Some(compiled?), Vec::new()),
         None => {
@@ -285,34 +281,20 @@ fn packaged(
         .map_err(|fault| anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}"))?;
         BTreeMap::from([("tokenizer".to_string(), Arc::new(named))])
     };
-    let build = |spec: chat_template::Spec| {
-        chat_template::build(&spec, tokenizer.clone())
-            .map_err(|why| anyhow!("`{model_id}` states a template this runtime refuses: {why}"))
-    };
-    let template = template_of(&deployment.model);
-    let instruct = match template {
-        Some(mut raw) if placeholder => {
-            raw.format = "raw".into();
-            raw.stop = vec!["</s>".into()];
-            Some(build(raw)?)
-        }
-        template => {
-            let contract = tokenizer::contract::Contract {
-                markers: deployment.markers(),
-                pinned: deployment.model.tokenizer.pinned.clone(),
-            };
-            contract.verify(&tokenizer).map_err(|fault| {
-                anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}")
-            })?;
-            template.map(build).transpose()?
-        }
-    };
-    let read = tokenizers::Stated {
+    if !placeholder {
+        let contract = tokenizer::contract::Contract {
+            markers: deployment.markers(),
+            pinned: deployment.model.tokenizer.pinned.clone(),
+        };
+        contract
+            .verify(&tokenizer)
+            .map_err(|fault| anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}"))?;
+    }
+    Ok(tokenizers::Stated {
         named,
         missing: BTreeMap::new(),
         identity,
-    };
-    Ok((read, instruct))
+    })
 }
 
 /// What the model is, apart from how this worker serves it. `weights` is the
@@ -345,40 +327,6 @@ fn identity_of(
         weights: deployment.model.id.clone(),
         tokenizer: hasher.finalize().to_hex().to_string(),
     }
-}
-
-/// The template a model's package states, as the template crate reads it.
-/// The template `model` states, as the host builds it; none where a driver
-/// assembles its turns (a program's).
-pub(crate) fn template_of(model: &poem::star::Model) -> Option<chat_template::Spec> {
-    let t = model.template.as_ref()?;
-    Some(chat_template::Spec {
-        format: t.format.clone(),
-        thinking: t.thinking,
-        preserve_thinking: t.preserve_thinking,
-        reasoning_effort: t.reasoning_effort,
-        tools: t.tools,
-        xml_tools: t.xml_tools,
-        generation_suffix: t.generation_suffix.clone(),
-        quiet_suffix: t.quiet_suffix.clone(),
-        identity: t.identity.clone(),
-        stop: t.stop.clone(),
-        bos: t.bos.clone(),
-        eos: t.eos.clone(),
-    })
-}
-
-/// Whether `deployment` states the template the host's chat, tools and
-/// reasoning interfaces speak: a program's does not, a driver assembling its
-/// turns.
-pub fn templated(deployment: &crate::catalog::Deployment) -> Result<()> {
-    if deployment.model.template.is_none() {
-        anyhow::bail!(
-            "`{}` states no template (a program serves it); serve it with a driver",
-            deployment.model.id
-        );
-    }
-    Ok(())
 }
 
 pub fn model() -> Arc<Model> {
@@ -431,8 +379,6 @@ pub struct Model {
     name: String,
     deployment: crate::catalog::Deployment,
     image: Option<poem::star::ImageSpec>,
-    /// Its template as the host builds it; none where it states none.
-    instruct: Option<Arc<dyn Instruct>>,
     facts: poem_ir::Facts,
     inputs: Vec<poem_ir::InputDecl>,
     classes: poem_ir::LaneClasses,
@@ -573,24 +519,6 @@ impl Model {
     /// How a `h` × `w` still is laid out before the tower reads it.
     pub fn laid(&self, h: u32, w: u32, budget: &str) -> Result<poem::star::Laid> {
         Ok(self.deployment.laid(h, w, budget)?)
-    }
-
-    /// Its template as the host builds it, where it states one.
-    pub fn instruct(&self) -> Option<&dyn Instruct> {
-        self.instruct.as_deref()
-    }
-
-    /// The model's template, as the host's chat, tools and reasoning
-    /// interfaces speak it. A program states none: a driver assembles its
-    /// turns, and a model a program serves is refused here.
-    pub fn templated(&self) -> Result<&dyn Instruct> {
-        templated(&self.deployment)?;
-        self.instruct().ok_or_else(|| {
-            anyhow!(
-                "`{}` states no template the host builds",
-                self.deployment.model.id
-            )
-        })
     }
 
     /// The names the model gives its tokenizers, those it was started without

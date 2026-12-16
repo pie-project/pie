@@ -1,7 +1,7 @@
 //! The driver against the host's ChatML template, for each variant
 //! `models/lib/qwen35.poem` states (`tests/golden`, made by
-//! `tests/golden/harness`: compat's prompt over the host's
-//! `chat_template::chatml::ChatMLInstruct`, and the host's own decoders).
+//! compat's prompt over the host's ChatML template, and the host's own
+//! decoders, both since removed: a frozen record).
 //!
 //! Both need the tokenizer the goldens were recorded with, Qwen3.5's
 //! `tokenizer.json`, named by `QWEN35_TOKENIZER` (`cargo test --

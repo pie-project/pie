@@ -40,14 +40,11 @@ text to the host's over one.
 
 ## Recording
 
-`harness/` compiles compat's `prompt.rs` as it is (the repo's compat crates
-are never touched), its host boundary served by the host's own
-`chat_template::chatml::ChatMLInstruct` with each variant's knobs as
-`lib/qwen35.poem` states them (`harness/inferlet`, as the runtime's host
-functions call it), and records both sets:
-
-    cd harness
-    cargo run --target x86_64-unknown-linux-gnu -- DIR/tokenizer.json ..
+The render and parse sets were recorded from compat's `prompt.rs` over the
+host's own ChatML template (`chat-template`'s `ChatMLInstruct`), with each
+variant's knobs as `lib/qwen35.poem` stated them. Both are gone from pie, so
+the two sets are a frozen record: a new case is written from a reviewed run
+of the driver.
 
 ## Releases
 

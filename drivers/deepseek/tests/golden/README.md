@@ -43,15 +43,10 @@ What is not the release's, under "switch":
 
 ## Recording
 
-`harness/` builds compat natively in a work directory outside the repo
-(the repo's compat crates are never touched), its host boundary served by
-the host's own DeepSeek template (`dsh.rs`), and runs `golden.rs` in it:
-
-    python3 harness/scenarios.py          # writes *.scenario.json
-    python3 harness/setup.py WORK_DIR
-    cd WORK_DIR/compat-openai
-    DEEPSEEK_TOKENIZER=DIR/tokenizer.json GOLDEN_DIR=<this directory> \
-        cargo test --target x86_64-unknown-linux-gnu golden
+The render and parse sets were recorded by building compat natively, its
+host boundary served by the host's own DeepSeek template, over the requests
+`harness/scenarios.py` writes. Both are gone from pie, so the two sets are a
+frozen record: a new case is written from a reviewed run of the driver.
 
 What compat did that the driver keeps:
 
