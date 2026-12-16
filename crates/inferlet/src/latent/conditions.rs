@@ -525,26 +525,6 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_is_cut_and_padded_as_flux1_s_pipeline_does() {
-        // CLIP-L's end of text and padding the same id, T5's `</s>` and `<pad>`.
-        let goldens: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../drivers/latent/tests/golden/flux1.json"
-        ))
-        .expect("JSON");
-        let ids =
-            |v: &serde_json::Value| -> Vec<u32> { serde_json::from_value(v.clone()).expect("ids") };
-        for case in goldens["flux1"].as_array().expect("cases") {
-            let (clip, end) = fitted(ids(&case["clip"]), 77, Some(49407), Some(49407)).unwrap();
-            assert_eq!(clip, ids(&case["clip_77"]), "{}", case["prompt"]);
-            assert_eq!(u64::from(end), case["clip_end"].as_u64().unwrap());
-            for n in [256, 512] {
-                let (t5, _) = fitted(ids(&case["t5"]), n, Some(1), Some(0)).unwrap();
-                assert_eq!(t5, ids(&case[format!("t5_{n}")]), "{}", case["prompt"]);
-            }
-        }
-    }
-
-    #[test]
     fn a_prompt_is_cut_and_padded_as_flux1_s_pipeline_hands_its_encoders() {
         // diffusers 0.43.0's FluxPipeline over the CLIP-L and T5 v1.1 tokenizers
         // FLUX.1 ships: the ids each encoder was handed, and CLIP's pooled row.

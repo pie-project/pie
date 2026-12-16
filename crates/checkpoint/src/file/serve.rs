@@ -333,6 +333,30 @@ pub fn stamp_of(path: &Path) -> Result<Option<Stamp>, Error> {
     Stamp::decode(attributes).map(Some)
 }
 
+/// The layout the file at `path` states: `None` for a file that is no
+/// serving artifact (no manifest, or attributes stating no record), a
+/// refusal naming the path for a record this build does not read.
+pub fn layout_of(path: &Path) -> Result<Option<crate::layout::Layout>, Error> {
+    let Ok(Some(manifest)) = ztensor::read::manifest_of(path) else {
+        return Ok(None);
+    };
+    let Some(attributes) = manifest.attributes.as_ref() else {
+        return Ok(None);
+    };
+    crate::layout::Layout::decode(attributes).map_err(|why| refuse(path, why))
+}
+
+/// The provenance the file at `path` states, if any.
+pub fn source_of(path: &Path) -> Result<Option<crate::layout::Source>, Error> {
+    let Ok(Some(manifest)) = ztensor::read::manifest_of(path) else {
+        return Ok(None);
+    };
+    let Some(attributes) = manifest.attributes.as_ref() else {
+        return Ok(None);
+    };
+    crate::layout::Source::decode(attributes).map_err(|why| refuse(path, why))
+}
+
 pub fn read_head(path: &Path) -> Result<(Stamp, Manifest), Error> {
     let manifest = ztensor::read::manifest_of(path)
         .map_err(Error::from)?

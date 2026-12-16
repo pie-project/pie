@@ -1958,7 +1958,7 @@ mod tests {
                         call.attrs
                             .insert("prev_gate_eps".into(), BoundAttr::F32(1e-6));
                     }
-                    "fused.pool_attention" => {
+                    "fused.pool_attention" | "fused.pool_attention_floored" => {
                         call.bucket_rows = 16;
                         set_slot(&mut call, "q", Dtype::Bf16, 16, 64 * 512);
                         set_slot(&mut call, "positions", Dtype::I32, 16, 1);

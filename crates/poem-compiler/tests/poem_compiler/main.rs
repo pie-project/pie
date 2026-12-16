@@ -9,6 +9,7 @@ mod a_draft_head_states_its_chain;
 mod a_fold_and_the_next_pre_mix_land_as_one_op;
 mod a_fused_kernel_replaces_what_its_pattern_matches;
 mod a_grouped_norm_binds_each_groups_own_gain;
+mod a_grouped_target_holds_whole_groups;
 mod a_kv_head_is_held_by_a_group_of_ranks;
 mod a_matmul_and_its_epilogue_fold_into_one_anchored_region;
 mod a_miniature_cut_short_of_its_shared_tail_traces;

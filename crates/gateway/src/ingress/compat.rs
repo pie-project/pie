@@ -1493,6 +1493,28 @@ mod tests {
         assert!(oversize("`return` trapped").is_none());
     }
 
+    /// The workers' start check is no route: every path the gateway routes,
+    /// the relay's included, lies under `/v1` or `/v1beta`, so a client
+    /// asking for the check's is an ordinary 404, and no relayed request
+    /// carries its path.
+    #[test]
+    fn the_start_check_is_no_route() {
+        let ingress = include_str!("../ingress.rs");
+        let routed: Vec<&str> = ingress
+            .split(".route(")
+            .skip(1)
+            .filter_map(|call| call.trim_start().strip_prefix('"')?.split('"').next())
+            .collect();
+        assert!(routed.len() > 5, "{routed:?}");
+        for path in routed {
+            assert!(
+                path.starts_with("/v1/") || path.starts_with("/v1beta/"),
+                "{path}"
+            );
+        }
+        assert!(!client::DRIVER_CHECK.starts_with("/v1"));
+    }
+
     #[test]
     fn a_route_with_no_driver_configured_is_not_found() {
         let said = format!("{}, so nothing answers this route", client::NO_DRIVER);

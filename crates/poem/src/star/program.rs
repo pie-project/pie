@@ -2003,6 +2003,73 @@ impl Program {
         })
     }
 
+    /// The first weight `knobs`' target holds that contracts over no whole
+    /// number of the target's groups, named with its contracted extent: a
+    /// leaf of a served part stating no dtype, held neither by
+    /// `knobs.precisions` nor by the model's `precisions(target)` at another
+    /// dtype. `None` where every one is whole, or no target is grouped.
+    pub fn ungrouped(&self, knobs: &Knobs) -> anyhow::Result<Option<String>> {
+        let Some(target) = knobs.weights else {
+            return Ok(None);
+        };
+        // (a target of no groups, which the model's policy lays out as is)
+        let stated = self
+            .model
+            .value()
+            .downcast_ref::<FrozenModel>()
+            .expect("a program's `MODEL` is a model")
+            .precisions
+            .to_value();
+        if affine_group(target).is_none() && stated.is_none() {
+            return Ok(None);
+        }
+        let knobs = self.resolved(knobs);
+        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs, &mut Evaluated::default())?;
+        let policy = self.policy(&model, &knobs)?;
+        let unserved: Vec<&String> = self
+            .declared
+            .parts
+            .iter()
+            .filter(|(part, _)| knobs.parts.as_ref().is_some_and(|p| !p.contains(*part)))
+            .flat_map(|(_, place)| &place.fields)
+            .collect();
+        let state = model
+            .value()
+            .downcast_ref::<FrozenModel>()
+            .expect("a program's `MODEL` is a model")
+            .state
+            .to_value();
+        let mut found = Vec::new();
+        leaves(state, "", &mut found);
+        for (path, leaf) in found {
+            let under = |field: &&String| path == **field || path.starts_with(&format!("{field}."));
+            if leaf.dtype.is_some()
+                || knobs.precisions.contains_key(&path)
+                || unserved.iter().any(under)
+            {
+                continue;
+            }
+            let dtype = leaf
+                .group
+                .as_ref()
+                .and_then(|g| policy.get(g))
+                .map_or(target, |p| p.dtype);
+            let Some(group) = affine_group(dtype) else {
+                continue;
+            };
+            let shape = leaf.kind.shape();
+            if let Some(&k) = shape.last()
+                && !k.is_multiple_of(group)
+            {
+                return Ok(Some(format!(
+                    "`{path}` contracts over {k}, which is not a whole number of the \
+                     {group}-code groups {dtype:?} holds it in"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     /// `knobs` with the kv dtype resolved: the knob's, else the model's, else bf16.
     /// The activations' quantization the model states of what `knobs`
     /// holds as stored, group by group: none where the knob `act` is given.
@@ -3026,4 +3093,15 @@ fn facts_of(v: Value<'_>) -> anyhow::Result<crate::facts::Facts> {
 /// Whether `value` is a Starlark int (a bool is not).
 fn value_is_int(value: Value<'_>) -> bool {
     value.get_type() == "int"
+}
+
+/// The codes each group of an affine bank stored as `dtype` holds
+/// (`declare`'s planes), `None` for a dtype stored by no such groups.
+fn affine_group(dtype: Dtype) -> Option<u64> {
+    match dtype {
+        Dtype::U4g32 | Dtype::U2g32 => Some(32),
+        Dtype::U4g64 | Dtype::U8g64 | Dtype::U2g64 => Some(64),
+        Dtype::U2g128 => Some(128),
+        _ => None,
+    }
 }

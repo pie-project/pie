@@ -368,6 +368,11 @@ impl Deployment {
                 knobs = by_itself;
             }
         }
+        // A grouped target holds every weight it quantizes in whole groups:
+        // one with a weight contracting over less is no target of the program.
+        if let Some(why) = program.ungrouped(&knobs).map_err(|e| said(&e))? {
+            return Err(said(&format!("no {:?} target: {why}", target.dtype)));
+        }
         let digest = program.digest().map_err(|e| said(&e))?;
         let served =
             Deployment::of_served(program, &name, knobs, deploy, digest).map_err(|e| said(&e.0))?;

@@ -126,6 +126,12 @@ pub fn route(
     builtins
 }
 
+/// Whether `input` is an Envelope asking for the start check
+/// ([`client::DRIVER_CHECK`]), which the worker alone launches.
+pub(crate) fn asks_for_the_check(input: &str) -> bool {
+    input_path(input).trim_end_matches('/') == client::DRIVER_CHECK
+}
+
 /// What an API request is told with no driver bound and nothing installed
 /// under [`client::DRIVER`]. The gateway answers it as a 404 by its first
 /// words ([`client::NO_DRIVER`]).
@@ -225,6 +231,21 @@ mod tests {
         };
         assert!(Bound::of(args, &route(builtins(), Some(&latent), true)).routed);
         assert!(!Bound::of(None, &[]).routed);
+    }
+
+    #[test]
+    fn only_the_check_s_path_asks_for_it() {
+        let input = |path: &str| serde_json::json!({"path": path, "body": {}}).to_string();
+        assert!(asks_for_the_check(&input("/driver/check")));
+        assert!(asks_for_the_check(&input("/driver/check/")));
+        for other in [
+            input("/v1/chat/completions"),
+            input(""),
+            "/driver/check".into(),
+            "[]".into(),
+        ] {
+            assert!(!asks_for_the_check(&other), "{other}");
+        }
     }
 
     #[test]

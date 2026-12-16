@@ -7,7 +7,7 @@ use inferlet::media;
 use inferlet::pieces::Pieces;
 use inferlet_wire::{ChatRequest, Effort, Message, Part, Role, Thinking};
 
-use crate::template::{Template, ToolSyntax};
+use super::{Template, ToolSyntax};
 
 pub struct Prompt<P = media::Image> {
     pub tokens: Vec<u32>,
@@ -170,9 +170,9 @@ fn runs(m: &Message, trims: bool) -> Vec<Run<'_>> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::encode;
+    use super::super::{Specials, Variant};
     use super::*;
-    use crate::template::{Specials, Variant};
-    use crate::typed_markers::encode;
 
     #[test]
     fn a_raw_prompt_ends_inside_no_thinking_block() {

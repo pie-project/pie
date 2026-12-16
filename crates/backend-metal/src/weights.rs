@@ -12,7 +12,7 @@ use checkpoint::file::serve::Artifact;
 use checkpoint::file::zt;
 use checkpoint::overwrite::{Held, Overwrite};
 use checkpoint::plan::{LoadPlan, StorageTarget, compile_streaming};
-use checkpoint::serving::{self, Stamp};
+use checkpoint::serving;
 use checkpoint::types::{BackendKind, ScaleForm, TensorId};
 use poem_ir::{Dtype, Trace};
 
@@ -140,7 +140,7 @@ impl Weights {
     ) -> Result<Weights> {
         readable_plane_orders(trace)?;
 
-        serves_this_deployment(path, trace.platform.backend(), &trace.name)?;
+        serves_this_deployment(path, trace.platform.backend())?;
 
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
@@ -481,7 +481,7 @@ impl Weights {
         if let Some(why) = self.unreloadable() {
             return Err(Fault::Load(LoadError::Unsupported(why.to_string())));
         }
-        serves_this_deployment(path, trace.platform.backend(), &trace.name)?;
+        serves_this_deployment(path, trace.platform.backend())?;
         let held: Vec<Option<Held<'_>>> = trace
             .params
             .iter()
@@ -1132,18 +1132,17 @@ pub(crate) fn readable_plane_orders(trace: &Trace) -> Result<()> {
     }
 }
 
-pub(crate) fn serves_this_deployment(path: &Path, backend: &str, deployment: &str) -> Result<()> {
+pub(crate) fn serves_this_deployment(path: &Path, backend: &str) -> Result<()> {
     if path.is_dir() {
         return Ok(());
     }
-    let artifact = match serve::stamp_of(path) {
+    let layout = match serve::layout_of(path) {
         Ok(None) => return Ok(()),
-        Ok(Some(stamp)) => stamp,
+        Ok(Some(layout)) => layout,
         Err(why) => return Err(Fault::Recipe(format!("checkpoint: {why}"))),
     };
-    let wanted = Stamp::of(backend, deployment);
-    artifact
-        .check(&wanted)
+    layout
+        .check(backend)
         .map_err(|mismatch| Fault::Recipe(mismatch.refuse(&path.display().to_string())))
 }
 

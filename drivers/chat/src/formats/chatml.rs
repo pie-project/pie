@@ -11,6 +11,8 @@
 //! turn at a time: the marks the template writes are its tokens, and one a
 //! message, a tool or a call spells is text.
 
+pub mod prompt;
+
 use inferlet::pieces::{Encoded, Mark, Pieces};
 use inferlet_wire::args::Args;
 use inferlet_wire::{Effort, Message};
@@ -946,7 +948,7 @@ mod tests {
 
     /// A tokenizer of bytes that takes an added token only where the whole of
     /// its literal is control, as [`inferlet::pieces::encode_marked`] does.
-    fn encode(run: &[(Mark, &str)]) -> Vec<u32> {
+    pub(super) fn encode(run: &[(Mark, &str)]) -> Vec<u32> {
         let text: String = run.iter().map(|(_, text)| *text).collect();
         let control: Vec<bool> = run
             .iter()
