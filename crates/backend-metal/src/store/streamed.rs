@@ -256,6 +256,24 @@ fn tabled_codes(dtype: poem_ir::Dtype) -> bool {
 /// (scales, zero points) and its select's expert bias.
 #[must_use]
 pub fn streamed_experts(trace: &Trace) -> Vec<usize> {
+    expert_banks(trace, |dtype, plain| {
+        tabled_codes(dtype) || (dtype == poem_ir::Dtype::Bf16 && plain)
+    })
+}
+
+/// Every routed bank of `trace`, whatever its codes: the planes read only
+/// at the `bank` port of a routed select of no `quant` scheme, with each
+/// quantized bank's companions and its select's expert bias. A fire reads
+/// and multiplies these an expert at a time whether or not this engine
+/// streams them ([`streamed_experts`] names the ones it does).
+#[must_use]
+pub fn routed_banks(trace: &Trace) -> Vec<usize> {
+    expert_banks(trace, |_, _| true)
+}
+
+/// The expert banks `admit` keeps of their dtype and whether their select
+/// is plain (no expert bias, not quantized).
+fn expert_banks(trace: &Trace, admit: impl Fn(poem_ir::Dtype, bool) -> bool) -> Vec<usize> {
     use poem_ir::Linear;
     use poem_ir::residency::{Residency, leads, residency};
     let classes = residency(trace);
@@ -271,7 +289,6 @@ pub fn streamed_experts(trace: &Trace) -> Vec<usize> {
         .filter(|&at| {
             let dtype = trace.params[at].dtype;
             expert(at)
-                && (dtype == poem_ir::Dtype::Bf16 || tabled_codes(dtype))
                 && read_only_by(trace, at, |op| match op {
                     Operation::Linear(Linear::IndexedMatmul {
                         bank,
@@ -279,9 +296,7 @@ pub fn streamed_experts(trace: &Trace) -> Vec<usize> {
                         quantized,
                         quant: None,
                         ..
-                    }) if weight(bank, at) => {
-                        tabled_codes(dtype) || (bias.is_none() && !*quantized)
-                    }
+                    }) if weight(bank, at) => admit(dtype, bias.is_none() && !*quantized),
                     _ => false,
                 })
         })
@@ -290,7 +305,7 @@ pub fn streamed_experts(trace: &Trace) -> Vec<usize> {
     let quantized: Vec<usize> = banks
         .iter()
         .copied()
-        .filter(|&at| tabled_codes(trace.params[at].dtype))
+        .filter(|&at| trace.params[at].dtype != poem_ir::Dtype::Bf16)
         .collect();
     let lead = leads(trace);
     for (at, &plane) in lead.iter().enumerate() {
