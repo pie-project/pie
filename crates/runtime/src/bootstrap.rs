@@ -143,6 +143,10 @@ pub struct Config {
     /// The knobs of the driver that serves the API routes, carried to it in
     /// each request's Envelope (`[model] driver_args`), where any are stated.
     pub driver_args: Option<serde_json::Value>,
+    /// What an API request is told of the driver to bind where none serves
+    /// the API routes (the drivers' README's line for the model), where
+    /// known.
+    pub driver_hint: Option<String>,
     pub verbose: bool,
     pub log_dir: Option<PathBuf>,
     pub telemetry: TelemetryConfig,
@@ -668,7 +672,11 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     // (`sandbox_pool`), so what those hold is already out of it.
     let wasm_engine = init_wasmtime(&config.runtime)?;
 
-    crate::inferlet::driver::bind(config.driver_args.clone(), &config.builtin_programs);
+    crate::inferlet::driver::bind(
+        config.driver_args.clone(),
+        config.driver_hint.clone(),
+        &config.builtin_programs,
+    );
     program::spawn(
         &wasm_engine,
         config.inferlets_dir.clone(),

@@ -23,17 +23,20 @@ pub struct Driver {
     pub args: Value,
 }
 
-/// What the boot bound: the knobs a launched driver is given, and whether
-/// the host itself runs a program under the API routes.
+/// What the boot bound: the knobs a launched driver is given, whether the
+/// host itself runs a program under the API routes, and, where it runs none,
+/// what a request is told of the driver to bind.
 #[derive(Debug, Clone)]
 struct Bound {
     args: Option<Value>,
     routed: bool,
+    hint: Option<String>,
 }
 
 static BOUND: RwLock<Bound> = RwLock::new(Bound {
     args: None,
     routed: false,
+    hint: None,
 });
 
 impl Bound {
@@ -41,15 +44,19 @@ impl Bound {
         Self {
             args,
             routed: builtins.iter().any(|program| serves_a_route(program.name)),
+            hint: None,
         }
     }
 }
 
-/// Binds the knobs `args`, and whichever of `builtins` run the API routes.
-/// Knobs alone bind no program: a browser's page installs its own, after the
-/// boot.
-pub(crate) fn bind(args: Option<Value>, builtins: &[BuiltinProgram]) {
-    *BOUND.write().unwrap() = Bound::of(args, builtins);
+/// Binds the knobs `args`, whichever of `builtins` run the API routes, and
+/// the `hint` a request is given where none does. Knobs alone bind no
+/// program: a browser's page installs its own, after the boot.
+pub(crate) fn bind(args: Option<Value>, hint: Option<String>, builtins: &[BuiltinProgram]) {
+    *BOUND.write().unwrap() = Bound {
+        hint,
+        ..Bound::of(args, builtins)
+    };
 }
 
 /// The knobs a launched driver is given, where any are bound.
@@ -133,13 +140,19 @@ pub(crate) fn asks_for_the_check(input: &str) -> bool {
 }
 
 /// What an API request is told with no driver bound and nothing installed
-/// under [`client::DRIVER`]. The gateway answers it as a 404 by its first
-/// words ([`client::NO_DRIVER`]).
+/// under [`client::DRIVER`], with the boot's hint of the one to bind. The
+/// gateway answers it as a 404 by its first words ([`client::NO_DRIVER`]).
 pub(crate) fn refusal() -> String {
+    refused(BOUND.read().unwrap().hint.as_deref())
+}
+
+/// [`refusal`], with `hint`, where there is one, in place of the README's
+/// name alone.
+fn refused(hint: Option<&str>) -> String {
+    let listed = hint.unwrap_or("drivers/README.md lists each model's");
     format!(
         "{}, so nothing answers this route. Bind one in the configuration (`driver = \"<name>\"` \
-         under `[model]`) or with `--driver <name>`: drivers/README.md lists each model's. `pie \
-         run` needs none",
+         under `[model]`) or with `--driver <name>`: {listed}. `pie run` needs none",
         client::NO_DRIVER
     )
 }
@@ -252,5 +265,8 @@ mod tests {
     fn a_route_with_no_driver_bound_is_told_so_by_its_first_words() {
         assert!(refusal().starts_with(client::NO_DRIVER));
         assert!(refusal().contains("--driver") && refusal().contains("drivers/README.md"));
+        let hint = "drivers/README.md lists `driver = \"llama\"` for `llama32_1b`";
+        assert!(refused(Some(hint)).starts_with(client::NO_DRIVER));
+        assert!(refused(Some(hint)).contains(hint));
     }
 }
