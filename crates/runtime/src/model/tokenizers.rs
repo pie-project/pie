@@ -751,6 +751,49 @@ mod tests {
         }
     }
 
+    /// Texts and the ids transformers' `CLIPTokenizer` (5.27.1) spells them
+    /// at (`add_special_tokens = False`) over SDXL's `tokenizer_2`.
+    const CLIP_G_IDS: &[(&str, &[u32])] = &[
+        ("Hello, world!", &[3306, 267, 1002, 0]),
+        ("!!", &[0, 0]),
+        ("wow !! ok", &[2781, 0, 0, 2481]),
+        ("a!b", &[320, 0, 321]),
+        ("what?!", &[768, 286, 0]),
+        ("?!?", &[286, 0, 286]),
+        ("...!", &[678, 0]),
+        ("hi!\n", &[1883, 0]),
+        ("  !  x", &[0, 343]),
+        (
+            "Hello World!!! 안녕!",
+            &[3306, 1002, 0, 0, 0, 16071, 230, 167, 227, 499, 0],
+        ),
+        ("!'s", &[0, 568]),
+        ("no marks", &[871, 5466]),
+    ];
+
+    #[test]
+    #[ignore = "reads SDXL base 1.0's tokenizer folders from the directory SDXL_DIR names"]
+    fn clip_g_spells_its_padding_where_a_prompt_says_it() {
+        let dir = std::env::var("SDXL_DIR").expect("SDXL_DIR names the release");
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        for entry in ["sdxl_base_1p0.poem", "sd35_medium.poem"] {
+            let source = poem::star::Source::dir(&models);
+            let program =
+                poem::star::Program::open(&source, entry).unwrap_or_else(|e| panic!("{e:#}"));
+            let (spec, candidates) = &program.tokenizers()["tokenizer_2"];
+            let released = read(spec, candidates, Path::new(&dir)).unwrap();
+            // As an artifact carries it, too.
+            let baked = Tokenizer::from_canonical(&released.to_canonical().unwrap()).unwrap();
+            for tokenizer in [&released, &baked] {
+                for (text, ids) in CLIP_G_IDS {
+                    assert_eq!(tokenizer.encode(text), *ids, "{entry}: {text:?}");
+                    let said = tokenizer.encode_marked(&[(tokenizer::Mark::Data, *text)]);
+                    assert_eq!(said, *ids, "{entry}, as a prompt: {text:?}");
+                }
+            }
+        }
+    }
+
     /// A few hundred texts: prose in many scripts, code, whitespace runs,
     /// numbers, chat markup, and their combinations.
     fn released_texts() -> Vec<String> {

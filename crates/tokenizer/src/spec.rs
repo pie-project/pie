@@ -35,7 +35,8 @@ pub struct TokenizerSpec {
     /// The added tokens that are ordinary text to the release (`"<b>"`,
     /// `"python"`), so a request's text spells them as its tokenizer does.
     /// One not stated is a marker, which only a template spells
-    /// ([`crate::Mark`]); whitespace needs no stating.
+    /// ([`crate::Mark`]); whitespace needs no stating. No token of a role
+    /// may be, but `pad`'s.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub text: BTreeSet<String>,
     /// How much higher the model's ids are than the source's: a source

@@ -1297,6 +1297,9 @@ fn a_token_stated_as_text_is_matched_in_data_and_a_marker_is_not() {
     // An artifact keeps it.
     let baked = Tokenizer::from_canonical(&t.to_canonical().unwrap()).unwrap();
     assert_eq!(data(&baked, "<b><think>"), data(&t, "<b><think>"));
+    // What a release pads with may be a word a request says.
+    let t = read(&stated(&["<|special|>"], &[("pad", "<|special|>")]), &json).unwrap();
+    assert_eq!(data(&t, "<|special|>"), [260]);
     // Nothing stated, nothing matched.
     let t = read(&stated(&[], &[]), &json).unwrap();
     assert_eq!(data(&t, "<b>"), plain("<b>"));
@@ -1307,6 +1310,10 @@ fn a_token_stated_as_text_is_matched_in_data_and_a_marker_is_not() {
         (stated(&["<|special|>"], &[]), "flags it special"),
         (
             stated(&["<b>"], &[("eos", "<b>")]),
+            "gives it the role \"eos\"",
+        ),
+        (
+            stated(&["<b>"], &[("eos", "<b>"), ("pad", "<b>")]),
             "gives it the role \"eos\"",
         ),
     ] {

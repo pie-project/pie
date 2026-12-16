@@ -111,7 +111,7 @@ UMT5_TOKENIZER = tokenizer.unigram(
 # digit, runs of anything else but spaces.
 CLIP_SPLIT_REGEX = r"<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+"
 
-def clip_tokenizer(pad):
+def clip_tokenizer(pad, specials = {}, text = []):
     """CLIP's, padded with `pad`: byte-level BPE over lowercased text, a
     word's last piece spelled with `</w>`."""
     return tokenizer.byte_bpe(
@@ -121,14 +121,15 @@ def clip_tokenizer(pad):
         collapse_whitespace = True,
         lowercase = True,
         end_of_word = "</w>",
-        specials = {"<|startoftext|>": 49406, "<|endoftext|>": 49407},
+        specials = {"<|startoftext|>": 49406, "<|endoftext|>": 49407} | specials,
         roles = {"bos": "<|startoftext|>", "eos": "<|endoftext|>", "pad": pad},
+        text = text,
     )
 
 # CLIP-L's, and OpenCLIP bigG's (SDXL's and SD 3.5's second encoder): the
-# same files, padded with `!`.
+# same files, padded with `!`, so each `!` a prompt says is the padding's id.
 CLIP_L_TOKENIZER = clip_tokenizer("<|endoftext|>")
-CLIP_G_TOKENIZER = clip_tokenizer("!")
+CLIP_G_TOKENIZER = clip_tokenizer("!", specials = {"!": 0}, text = ["!"])
 
 # Muse's split: letters apart by case, each with its contraction, digits
 # three at a time, a slash kept with the punctuation before it.

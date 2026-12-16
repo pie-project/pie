@@ -348,7 +348,9 @@ impl Tokenizer {
 
     /// State the added tokens `contents` spell to be ordinary text. Each is
     /// an added token its release flags no special, and not a token of
-    /// `roles`.
+    /// `roles`. The role `pad` alone is excepted, flagged or not: it fills
+    /// and marks nothing, and a release may pad with a word of its
+    /// vocabulary (OpenCLIP bigG's, with `!`).
     pub fn with_text(
         mut self,
         contents: &std::collections::BTreeSet<String>,
@@ -358,7 +360,9 @@ impl Tokenizer {
             return Ok(self);
         }
         for content in contents {
-            if let Some((role, _)) = roles.iter().find(|(_, token)| *token == content) {
+            if let Some((role, _)) =
+                (roles.iter()).find(|(role, token)| *token == content && *role != "pad")
+            {
                 anyhow::bail!(
                     "the spec states {content:?} as text and gives it the role {role:?}; a \
                      token of a role marks something"
@@ -373,7 +377,7 @@ impl Tokenizer {
                     )
                 })?;
             anyhow::ensure!(
-                !token.special,
+                !token.special || roles.get("pad") == Some(content),
                 "the spec states {content:?} as text and the tokenizer flags it special"
             );
             token.text = true;
