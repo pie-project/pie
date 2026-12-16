@@ -156,7 +156,7 @@ fn parse_as(
         ChatProtocol::OpenAiCompletions => openai::completions::parse(body),
         ChatProtocol::OpenAiResponses => openai::responses::parse(body, pictures),
         ChatProtocol::Anthropic => anthropic::parse(body, pictures),
-        ChatProtocol::Gemini { .. } => gemini::parse(&envelope.body),
+        ChatProtocol::Gemini { .. } => gemini::parse(&envelope.body, pictures),
     }
 }
 

@@ -282,7 +282,7 @@ for i, (path, body) in enumerate([
         (GEN, {}),
         (GEN, {"contents": []}),
         (GEN, {"contents": [{"role": "tool", "parts": [{"text": "x"}]}]}),
-        (GEN, {"contents": [{"parts": [{"inlineData": {"mimeType": "image/png", "data": "aGk="}}]}]}),
+        (GEN, {"contents": [{"parts": [{"inlineData": {"mimeType": "audio/wav", "data": "aGk="}}]}]}),
         (GEN, {"contents": contents, "tools": [{"googleSearch": {}}]}),
         (GEN, {"contents": contents, "toolConfig": {"functionCallingConfig": {"mode": "ANY"}}}),
         (GEN, {"contents": contents, "toolConfig": {"functionCallingConfig": {"mode": "SOMETIMES"}}}),

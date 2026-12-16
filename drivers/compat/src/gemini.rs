@@ -7,8 +7,9 @@
 //! frame. Without `alt=sse` a stream is the JSON array of its chunks, as
 //! the API defines it, returned whole.
 //!
-//! Supported: `contents` with `text`, `functionCall` and `functionResponse`
-//! parts, `systemInstruction`, `tools[].functionDeclarations`,
+//! Supported: `contents` with `text`, `inlineData` (an image's base64
+//! bytes and its `mimeType`, on a user turn), `functionCall` and
+//! `functionResponse` parts, `systemInstruction`, `tools[].functionDeclarations`,
 //! `toolConfig.functionCallingConfig` (`AUTO`/`ANY`/`NONE` and
 //! `allowedFunctionNames`), and in `generationConfig`: `temperature`,
 //! `topP`, `topK`, `maxOutputTokens`, `stopSequences`, `seed`,
@@ -17,10 +18,13 @@
 //! (`thinkingBudget: 0` switches thinking off, `includeThoughts` returns
 //! it).
 //!
-//! Refused with 400: media parts, built-in tools, and `candidateCount > 1`.
+//! Refused with 400: an image on a model turn, media that is no image,
+//! `fileData` (a file the server would fetch), built-in tools, and
+//! `candidateCount > 1`.
 
 use serde_json::{Value, json};
 
+use crate::chat::Pictures;
 use crate::error::ApiError;
 use crate::frame::Frame;
 use crate::reply::{Finish, Finished, Host};
@@ -64,6 +68,27 @@ fn push_texts(message: &mut Message, content: &Value, what: &str) -> Result<(), 
     Ok(())
 }
 
+/// The bytes of an `inlineData` part, an image's, on a turn of `role`.
+fn image_of(data: &Value, role: Role, pictures: Pictures, what: &str) -> Result<Vec<u8>, ApiError> {
+    let mime = field(data, "mimeType", "mime_type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !mime.starts_with("image/") {
+        return Err(invalid(format!(
+            "{what}: inline data of type `{mime}` is not supported; only images are"
+        )));
+    }
+    if let Some(why) = pictures.refuse(role) {
+        return Err(invalid(format!("{what}: {why}")));
+    }
+    let payload = data
+        .get("data")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid(format!("{what}: inline data needs its base64 `data`")))?;
+    crate::image::base64(payload)
+        .map_err(|_| invalid(format!("{what}: the inline data is not valid base64")))
+}
+
 /// Gemini's `responseSchema` spells types in upper case (`OBJECT`); JSON
 /// Schema wants them lower.
 fn lower_types(value: &mut Value) {
@@ -83,7 +108,7 @@ fn lower_types(value: &mut Value) {
 
 /// The normalized request; whether thoughts are returned
 /// (`thinkingConfig.includeThoughts`) is in [`ChatRequest::options`].
-pub(crate) fn parse(body: &Value) -> Result<ChatRequest, ApiError> {
+pub(crate) fn parse(body: &Value, pictures: Pictures) -> Result<ChatRequest, ApiError> {
     let Some(object) = body.as_object() else {
         return Err(invalid("request body must be a JSON object"));
     };
@@ -118,6 +143,12 @@ pub(crate) fn parse(body: &Value) -> Result<ChatRequest, ApiError> {
             }
             if let Some(t) = part.get("text").and_then(Value::as_str) {
                 message.push_text(t);
+            } else if let Some(data) = field(part, "inlineData", "inline_data") {
+                message.push_image(image_of(data, role, pictures, &what)?);
+            } else if field(part, "fileData", "file_data").is_some() {
+                return Err(invalid(format!(
+                    "{what}: `fileData` is not supported; send the file's bytes as `inlineData`"
+                )));
             } else if let Some(call) = field(part, "functionCall", "function_call") {
                 message.tool_calls.push(ToolCall {
                     id: String::new(),
@@ -144,11 +175,14 @@ pub(crate) fn parse(body: &Value) -> Result<ChatRequest, ApiError> {
                 messages.push(m);
             } else {
                 return Err(invalid(format!(
-                    "{what}: only text, functionCall and functionResponse parts are supported"
+                    "{what}: only text, inlineData, functionCall and functionResponse parts are supported"
                 )));
             }
         }
-        if !message.content.is_empty() || !message.tool_calls.is_empty() {
+        if !message.content.is_empty()
+            || !message.images.is_empty()
+            || !message.tool_calls.is_empty()
+        {
             messages.push(message);
         }
     }
@@ -458,5 +492,68 @@ pub(crate) fn body(
         json!([response]).to_string()
     } else {
         response.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request::Part;
+
+    fn contents(contents: Value, pictures: Pictures) -> Result<ChatRequest, ApiError> {
+        parse(&json!({ "contents": contents }), pictures)
+    }
+
+    fn refused(why: &ApiError, says: &str) {
+        assert_eq!(why.status, 400);
+        assert!(why.body.to_string().contains(says), "{}", why.body);
+    }
+
+    #[test]
+    fn an_inline_image_lands_its_bytes_on_the_user_turn() {
+        let req = contents(
+            json!([{"parts": [
+                {"inlineData": {"mimeType": "image/png", "data": "aGVsbG8="}},
+                {"text": "What is this?"},
+            ]}]),
+            Pictures::User,
+        )
+        .expect("an inline image parses");
+        let user = req.messages.last().expect("a user turn");
+        assert_eq!(user.images, vec![b"hello".to_vec()]);
+        assert_eq!(
+            user.parts,
+            [Part::Image(0), Part::Text("What is this?".into())]
+        );
+
+        let alone = contents(
+            json!([{"role": "user", "parts": [{"inline_data": {"mime_type": "image/jpeg", "data": "aGk="}}]}]),
+            Pictures::User,
+        )
+        .expect("an image alone is a turn");
+        assert_eq!(alone.messages.last().unwrap().images, vec![b"hi".to_vec()]);
+    }
+
+    #[test]
+    fn inline_data_that_no_turn_may_carry_is_refused() {
+        let image = json!({"inlineData": {"mimeType": "image/png", "data": "aGk="}});
+        let model = json!([{"role": "user", "parts": [{"text": "hi"}]}, {"role": "model", "parts": [image]}]);
+        refused(
+            &contents(model.clone(), Pictures::User).unwrap_err(),
+            "only user messages may carry images",
+        );
+        refused(
+            &contents(model, Pictures::AllButAssistant).unwrap_err(),
+            "an assistant message may carry no images",
+        );
+        let audio = json!([{"parts": [{"inlineData": {"mimeType": "audio/wav", "data": "aGk="}}]}]);
+        refused(
+            &contents(audio, Pictures::User).unwrap_err(),
+            "`audio/wav` is not supported",
+        );
+        let bad = json!([{"parts": [{"inlineData": {"mimeType": "image/png", "data": "*"}}]}]);
+        refused(&contents(bad, Pictures::User).unwrap_err(), "not valid base64");
+        let file = json!([{"parts": [{"fileData": {"mimeType": "image/png", "fileUri": "gs://a/b.png"}}]}]);
+        refused(&contents(file, Pictures::User).unwrap_err(), "`fileData`");
     }
 }
