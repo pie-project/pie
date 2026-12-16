@@ -691,7 +691,8 @@ impl Deployment {
     }
 
     /// What it states of itself as a generative model: a program, the latent
-    /// space it denoises in, its schedule a reading and no fact.
+    /// space it denoises in and what a prompt makes of its inputs, its
+    /// schedule a reading and no fact.
     pub fn try_generative(&self) -> Result<Option<Generative>, Refused> {
         match &self.origin {
             Origin::Package(p) => p
@@ -700,6 +701,7 @@ impl Deployment {
             Origin::Program(p) => Ok(p.program.latent().map(|latent| Generative {
                 latent: Some(latent),
                 schedule: None,
+                conditions: p.program.conditions(),
             })),
         }
     }
