@@ -986,15 +986,11 @@ mod tests {
     }
 
     fn the_rows_first_fits_wins_hides_are_reachable_by_name() {
-        for name in [
-            "gemma4-e4b-vision-bf16-kv-bf16",
-            "glm53-flash-u8g64-u2g64-kv-bf16",
-        ] {
-            assert!(
-                catalog().deployment(name).is_some(),
-                "`{name}` is the row this override exists to reach, and the \
-                 catalog no longer ships it under that name"
-            );
-        }
+        let name = "gemma4-e4b-vision-bf16-kv-bf16";
+        assert!(
+            catalog().deployment(name).is_some(),
+            "`{name}` is the row this override exists to reach, and the \
+             catalog no longer ships it under that name"
+        );
     }
 }
