@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 
 use poem::star::{Fit, Program, Shelf, Source};
 
+use crate::equivalence::altered::altered_models;
 use crate::equivalence::deepseek4::{
     Experts, ds4_base_hf, ds4_release, released_fp8, v4_flash, v4_flash_mini, v41_flash_mini,
 };
@@ -427,5 +428,62 @@ fn the_mixes_tests_name_are_the_older_deployments() {
         older(&format!("{was}-{rest}"))
             .and_then(|d| d.same_graph(&trace, entry))
             .unwrap_or_else(|why| panic!("{why}"));
+    }
+}
+
+/// The intended divergence over a release at a target other than MXFP4: its
+/// routed experts widened by their exponents, where the library before
+/// stacked their packed codes as stored (which the load then refused). This
+/// edit takes the widening out; its values are checked by
+/// `deepseek4_s_mxfp4_experts_at_bf16_widen_each_block_by_its_exponent`.
+const WIDENED: [(&str, &str, &str); 1] = [(
+    "lib/deepseek4.poem",
+    "    elif has(stem_of(parts[0]) + \".scale\")",
+    "    elif False and has(stem_of(parts[0]) + \".scale\")",
+)];
+
+/// The bf16 miniatures of V4 and V4.1 over their releases, which no older
+/// deployment was pinned over: as committed each reads its release
+/// otherwise than with [`WIDENED`] taken out in the routed banks alone (and
+/// the planes their widening reads through), every other tensor alike.
+#[test]
+fn over_their_releases_the_bf16_miniatures_differ_by_the_widening_alone() {
+    let older = altered_models(&[V4_MINI, V41_MINI, "lib/deepseek4.poem"], &WIDENED);
+    for (entry, c) in [(V4_MINI, v4_flash_mini()), (V41_MINI, v41_flash_mini())] {
+        let dir = Scratch::new("deepseek4-release-widened");
+        let src = ds4_release(dir.path(), &c, Experts::Mxfp4, false, |_| {});
+        let contract = |models: &std::path::Path| {
+            let program = Program::open(&Source::dir(models), entry).unwrap();
+            let c = poem_compiler::catalog::Deployment::of_target(
+                program,
+                poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16),
+            )
+            .unwrap_or_else(|e| panic!("{entry}: {e}"))
+            .contract(&src, poem::Platform::Cuda)
+            .unwrap_or_else(|e| panic!("{entry}: {e}"));
+            let tensors = serde_json::to_value(&c).unwrap()["tensors"]
+                .as_array()
+                .unwrap()
+                .clone();
+            (tensors.into_iter())
+                .map(|t| (t["name"].as_str().unwrap().to_string(), t))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let (now, was) = (contract(&models()), contract(older.path()));
+        let differ: BTreeSet<&String> = (now.keys().chain(was.keys()))
+            .filter(|n| now.get(*n) != was.get(*n))
+            .collect();
+        assert!(!differ.is_empty(), "{entry}");
+        for name in differ {
+            let bank = name.contains(".mlp.")
+                && [".gate", ".up", ".down", ".gate_up"]
+                    .iter()
+                    .any(|s| name.ends_with(s));
+            let widening = name.contains(".ffn.experts.")
+                && [".e8m0", ".exps", ".bf16"]
+                    .iter()
+                    .any(|s| name.ends_with(s));
+            assert!(bank || widening, "{entry}: `{name}` is read otherwise");
+        }
     }
 }

@@ -35,6 +35,7 @@
 
 load("./attn.poem", "merge_lse", "sink")
 load("./checkpoints.poem", "read_expr", "read_tensor")
+load("./codec.poem", landed = "land")
 load("./elemwise.poem", "ple_gate", "residual_add")
 load(
     "./hyper.poem",
@@ -1231,12 +1232,28 @@ def deepseek4(c):
 
 AFFINE = [dtype.u4g64, dtype.u8g64, dtype.u4g32, dtype.u2g32, dtype.u2g64, dtype.u2g128]
 
+def mxfp4_widened(b, name, scale):
+    """The MXFP4 codes `name` (e2m1 pairs, a byte each) as bf16: each code
+    times two to its block's e8m0 exponent (`scale`, one a 32 of each row)."""
+    rows, cols = shape(name)[0], 2 * shape(name)[1]
+    e = src(scale)
+    if stored(scale) != raw(dtype.e8m0):
+        e = e.transmute([rows, cols // 32], raw(dtype.e8m0))
+    b.extend([
+        tensor(name + ".e8m0", e, raw(dtype.e8m0), internal = True),
+        tensor(name + ".exps", out(name + ".e8m0").cast(raw(dtype.f32)), raw(dtype.f32), internal = True),
+        tensor(name + ".bf16", src(name).transmute([rows, cols], encoding(dtype.mxfp4)).scale_by(out(name + ".exps")), raw(dtype.bf16), internal = True),
+    ])
+    return out(name + ".bf16")
+
 def mxfp4_bank(b, w, parts):
     """A routed bank `[experts, rows, cols]` from one plane per expert, at
     whatever representation the file stores them: bf16 rows are stacked,
     MLX affine trios by the affine reader, and MXFP4 codes (`w.weight` nibble
-    pairs beside `w.scale` e8m0 exponents) with their exponents."""
+    pairs beside `w.scale` e8m0 exponents) with their exponents, kept or,
+    where the bank holds another dtype, each code widened by its exponent."""
     rows, cols = w.shape[1], w.shape[2]
+    stem_of = lambda part: part[:-len(".weight")] if part.endswith(".weight") else part
     if w.dtype == dtype.mxfp4:
         codes = []
         scales = []
@@ -1253,6 +1270,8 @@ def mxfp4_bank(b, w, parts):
         ])
     elif w.dtype in AFFINE:
         b.read_stack(w, [[part] for part in parts])
+    elif has(stem_of(parts[0]) + ".scale") and stored(parts[0]) in [raw(dtype.i8), raw(dtype.u8)]:
+        landed(b, w, concat(0, [mxfp4_widened(b, part, stem_of(part) + ".scale").transmute([1, rows, cols], raw(dtype.bf16)) for part in parts]))
     else:
         b.read_expr(w, concat(0, [src(part).transmute([1, rows, cols], encoding(w.dtype)) for part in parts]))
 
