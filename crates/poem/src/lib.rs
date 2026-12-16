@@ -1,5 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
+pub mod args;
 pub mod declare;
 pub mod fact;
 pub mod facts;
@@ -18,6 +19,7 @@ pub mod rope;
 )]
 pub mod star;
 
+pub use args::{Arg, Args};
 pub use declare::*;
 pub use fact::Predicate;
 pub use forward::*;

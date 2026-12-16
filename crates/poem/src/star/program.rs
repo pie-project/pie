@@ -34,6 +34,7 @@ use crate::star::package::{Evaluated, top_level_bindings};
 use crate::star::source::Source;
 use crate::star::tokenizers::SpecValue;
 use crate::star::values::DtypeValue;
+use crate::{Arg, Args};
 use crate::{Dtype, Platform, Trace as Recorded};
 use checkpoint::contract::ModelContract;
 use starlark::environment::Module;
@@ -138,6 +139,18 @@ where
     }
 }
 
+/// `program`: `model` by another name, for an entry whose own `def model(...)`
+/// hides the builtin from its file.
+pub(crate) fn aliases(builder: &mut GlobalsBuilder) {
+    let own = GlobalsBuilder::new().with(globals).build();
+    let model = own
+        .iter()
+        .find_map(|(name, value)| (name == "model").then_some(value))
+        .expect("`model` is a builtin");
+    builder.frozen_heap().add_reference(own.heap());
+    builder.set("program", model);
+}
+
 #[starlark_module]
 pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// A program's model: declared state `state`, the `forward(s, inputs)` it
@@ -156,8 +169,9 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// 32}`), each a bool, an int, a float, a string, or a list of ints or of
     /// numbers, which the host passes through unread; and `conditions`, each
     /// denoiser input a prompt makes, by its name (`{"pooled":
-    /// condition([[encoded("clip", ...)]])}`). A program's entry binds one as
-    /// `MODEL`.
+    /// condition([[encoded("clip", ...)]])}`). A program's entry returns one
+    /// from its `def model(...)`, or binds one as `MODEL`; `program` is this
+    /// builtin by another name, for a file whose own `model` hides it.
     fn model<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
@@ -770,6 +784,8 @@ impl Declared {
 pub struct Program {
     source: Source,
     entry: String,
+    /// The arguments its entry's `model(...)` is called with.
+    args: Args,
     modules: BTreeMap<String, FrozenModule>,
     order: Vec<String>,
     model: OwnedFrozenValue,
@@ -842,25 +858,41 @@ impl Shelf {
 
     /// [`Program::open`].
     pub fn open(&mut self, entry: &str) -> anyhow::Result<Program> {
-        Program::opened(&self.source, entry, &mut self.library)
+        self.open_with_args(entry, &Args::new())
+    }
+
+    /// [`Program::open_with_args`].
+    pub fn open_with_args(&mut self, entry: &str, args: &Args) -> anyhow::Result<Program> {
+        Program::opened(&self.source, entry, args, &mut self.library)
     }
 }
 
 impl Program {
-    /// The program whose entry is the file at `entry` under `source`.
+    /// The program whose entry is the file at `entry` under `source`, opened
+    /// with no arguments.
     pub fn open(source: &Source, entry: &str) -> anyhow::Result<Program> {
+        Program::open_with_args(source, entry, &Args::new())
+    }
+
+    /// The program whose entry is the file at `entry` under `source`, its
+    /// `def model(...)` called with `args` as keyword arguments: a config's
+    /// `[model] args`, a command line's `-a key=value`. An entry binding
+    /// `MODEL` takes none.
+    pub fn open_with_args(source: &Source, entry: &str, args: &Args) -> anyhow::Result<Program> {
         Program::opened(
             source,
             entry,
+            args,
             &mut crate::star::package::Evaluated::default(),
         )
     }
 
-    /// [`Program::open`], the library files `library` holds evaluated already
-    /// not evaluated again, and those it lacks left in it.
+    /// [`Program::open_with_args`], the library files `library` holds
+    /// evaluated already not evaluated again, and those it lacks left in it.
     fn opened(
         source: &Source,
         entry: &str,
+        args: &Args,
         library: &mut crate::star::package::Evaluated,
     ) -> anyhow::Result<Program> {
         // An in-memory source without the importer's codecs is read with the
@@ -890,12 +922,25 @@ impl Program {
                  not a program's entry"
             );
         }
-        if !bound.contains("MODEL") {
-            anyhow::bail!("`{key}` binds no `MODEL`: a program's entry binds `MODEL = model(...)`");
+        let called = crate::star::package::entry_parameters(&ast).is_some();
+        match (bound.contains("MODEL"), called) {
+            (false, false) => anyhow::bail!(
+                "`{key}` binds no `MODEL` and defines no `model` its arguments call: a \
+                 program's entry defines `def model(...)`, each parameter with a default, or \
+                 binds `MODEL = model(...)`"
+            ),
+            (true, true) => anyhow::bail!(
+                "`{key}` binds `MODEL` and defines `model`: a program's entry does one"
+            ),
+            (true, false) if !args.is_empty() => anyhow::bail!(
+                "`{key}` binds `MODEL`, which takes no arguments, and is given `{args}`; an \
+                 entry taking arguments defines `def model(...)`"
+            ),
+            _ => {}
         }
         // Read once to check it and name its tokenizers, the dtypes a
         // deployment states not known yet: a trace reads it again with them.
-        let (modules, order, model) = evaluate(source, &key, &Knobs::default(), library)?;
+        let (modules, order, model) = evaluate(source, &key, args, &Knobs::default(), library)?;
         let (tokenizers, read) = stated_of(&key, &model, None)?;
         let mut parts = PartReads::new();
         let declared = declared_parts(&model);
@@ -1034,6 +1079,7 @@ impl Program {
         Ok(Program {
             source,
             entry: key,
+            args: args.clone(),
             modules,
             order,
             model,
@@ -1054,6 +1100,23 @@ impl Program {
         &self.entry
     }
 
+    /// The arguments the entry's `model(...)` was called with.
+    #[must_use]
+    pub fn args(&self) -> &Args {
+        &self.args
+    }
+
+    /// What names the program: its entry, and its arguments where it has
+    /// any (`qwen35.poem size=4b layers=2`).
+    #[must_use]
+    pub fn identity(&self) -> String {
+        if self.args.is_empty() {
+            self.entry.clone()
+        } else {
+            format!("{} {}", self.entry, self.args)
+        }
+    }
+
     /// Every file of the program, by its path under the root, as each was
     /// evaluated: once each, the entry last.
     pub fn files(&self) -> impl Iterator<Item = &str> {
@@ -1061,7 +1124,8 @@ impl Program {
     }
 
     /// A digest of every file of the program (the files it loads among
-    /// them), each by its path: what an artifact records of what serves it.
+    /// them), each by its path, and of its arguments where it has any: what
+    /// an artifact records of what serves it.
     pub fn digest(&self) -> anyhow::Result<String> {
         let mut hasher = blake3::Hasher::new();
         for file in &self.order {
@@ -1069,6 +1133,10 @@ impl Program {
             hasher.update(file.as_bytes());
             hasher.update(&[0]);
             hasher.update(self.source.read(file)?.as_bytes());
+        }
+        if !self.args.is_empty() {
+            hasher.update(&[1]);
+            hasher.update(self.args.to_string().as_bytes());
         }
         Ok(hasher.finalize().to_hex().to_string())
     }
@@ -1218,7 +1286,13 @@ impl Program {
         self.acted(&knobs)?;
         let dead = self.dead(&knobs)?;
         let served = self.served(&knobs)?;
-        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs, &mut Evaluated::default())?;
+        let (_, _, model) = evaluate(
+            &self.source,
+            &self.entry,
+            &self.args,
+            &knobs,
+            &mut Evaluated::default(),
+        )?;
         let policy = self.policy(&model, &knobs)?;
         let _facts = Facts::set(self.facts(&knobs, &policy)?);
         let _held = Held::with(&knobs, policy);
@@ -1292,8 +1366,14 @@ impl Program {
         let served = self
             .served(&knobs)
             .map_err(|e| illegible(format!("{e:#}")))?;
-        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs, &mut Evaluated::default())
-            .map_err(|e| illegible(format!("{e:#}")))?;
+        let (_, _, model) = evaluate(
+            &self.source,
+            &self.entry,
+            &self.args,
+            &knobs,
+            &mut Evaluated::default(),
+        )
+        .map_err(|e| illegible(format!("{e:#}")))?;
         let policy = self
             .policy(&model, &knobs)
             .map_err(|e| illegible(format!("{e:#}")))?;
@@ -2024,7 +2104,13 @@ impl Program {
             return Ok(None);
         }
         let knobs = self.resolved(knobs);
-        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs, &mut Evaluated::default())?;
+        let (_, _, model) = evaluate(
+            &self.source,
+            &self.entry,
+            &self.args,
+            &knobs,
+            &mut Evaluated::default(),
+        )?;
         let policy = self.policy(&model, &knobs)?;
         let unserved: Vec<&String> = self
             .declared
@@ -2082,7 +2168,13 @@ impl Program {
         knobs: &Knobs,
     ) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
         let knobs = self.resolved(knobs);
-        let (_, _, model) = evaluate(&self.source, &self.entry, &knobs, &mut Evaluated::default())?;
+        let (_, _, model) = evaluate(
+            &self.source,
+            &self.entry,
+            &self.args,
+            &knobs,
+            &mut Evaluated::default(),
+        )?;
         let policy = self.policy(&model, &knobs)?;
         self.facts(&knobs, &policy)
     }
@@ -2873,6 +2965,7 @@ impl Drop for Held {
 fn evaluate(
     source: &Source,
     key: &str,
+    args: &Args,
     knobs: &Knobs,
     library: &mut Evaluated,
 ) -> anyhow::Result<(
@@ -2890,9 +2983,7 @@ fn evaluate(
     library
         .modules
         .retain(|file, _| crate::star::package::is_library(file));
-    let model = modules[key]
-        .get("MODEL")
-        .map_err(|e| anyhow::anyhow!("`{key}`: {e}"))?;
+    let model = entry_model(&modules[key], key, args)?;
     if model.value().downcast_ref::<FrozenModel>().is_none() {
         anyhow::bail!(
             "`{key}` binds `MODEL` to {}, not `model(state, forward, ...)`",
@@ -2900,6 +2991,53 @@ fn evaluate(
         );
     }
     Ok((modules, order, model))
+}
+
+/// The name of the function an entry defines, which is called with the
+/// program's arguments.
+const ENTRY: &str = "model";
+
+/// The model the entry `entry` (at `key`) makes of `args`: what its
+/// `def model(...)` returns, called with them as keyword arguments, or the
+/// `MODEL` it binds.
+fn entry_model(entry: &FrozenModule, key: &str, args: &Args) -> anyhow::Result<OwnedFrozenValue> {
+    if entry.names().any(|n| n.as_str() == "MODEL") {
+        return entry
+            .get("MODEL")
+            .map_err(|e| anyhow::anyhow!("`{key}`: {e}"));
+    }
+    let function = entry
+        .get(ENTRY)
+        .map_err(|e| anyhow::anyhow!("`{key}`: {e}"))?;
+    Module::with_temp_heap(|module| -> anyhow::Result<OwnedFrozenValue> {
+        {
+            let heap = module.heap();
+            let function = heap.access_owned_frozen_value(&function);
+            let named: Vec<(&str, Value<'_>)> = args
+                .iter()
+                .map(|(name, arg)| {
+                    let value = match arg {
+                        Arg::Bool(b) => Value::new_bool(*b),
+                        Arg::Int(i) => heap.alloc(*i),
+                        Arg::Float(f) => heap.alloc(StarlarkFloat(*f)),
+                        Arg::Str(s) => heap.alloc(s.as_str()),
+                    };
+                    (name, value)
+                })
+                .collect();
+            let _stage = crate::star::module::StageGuard::enter(Stage::Declare);
+            let mut eval = Evaluator::new(&module);
+            let model = eval
+                .eval_function(function, &[], &named)
+                .map_err(|e| anyhow::anyhow!("`{key}`: `model({args})`: {e}"))?;
+            module.set("MODEL", model);
+        }
+        module
+            .freeze()
+            .map_err(|e| anyhow::anyhow!("`{key}`: {e:?}"))?
+            .get("MODEL")
+            .map_err(|e| anyhow::anyhow!("`{key}`: {e}"))
+    })
 }
 
 /// The state and forward of `model`, a model value on a heap.

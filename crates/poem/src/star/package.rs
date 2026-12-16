@@ -33,6 +33,7 @@ pub(crate) fn globals() -> &'static Globals {
             .with(crate::star::forward::ops)
             .with(crate::star::formats::formats)
             .with(crate::star::program::globals)
+            .with(crate::star::program::aliases)
             .with(crate::star::media::globals)
             .with(crate::star::tokenizers::globals)
             .build()
@@ -335,16 +336,17 @@ pub(crate) fn is_library(key: &str) -> bool {
     key.starts_with("lib/")
 }
 
-/// Whether `text` is a program's entry: a file that binds `MODEL` at its top
-/// and binds no `SPECS` (a package's file, in the older style, may bind the
-/// first only beside the second).
+/// Whether `text` is a program's entry: a file that defines `model` taking
+/// the program's arguments ([`entry_parameters`]) or binds `MODEL` at its top, and binds no
+/// `SPECS` (a package's file, in the older style, may define the first only
+/// beside the second).
 #[must_use]
 pub fn is_entry(text: &str) -> bool {
     let Ok(ast) = AstModule::parse("entry", text.to_string(), &Dialect::Extended) else {
         return false;
     };
     let bound = top_level_bindings(&ast);
-    bound.contains("MODEL") && !bound.contains("SPECS")
+    (bound.contains("MODEL") || entry_parameters(&ast).is_some()) && !bound.contains("SPECS")
 }
 
 /// The files of the models directory `models` an entry may load: every file
@@ -429,6 +431,35 @@ pub(crate) fn top_level_bindings(ast: &AstModule) -> BTreeSet<String> {
         out.extend(load.symbols.keys().map(|local| (*local).to_string()));
     }
     out
+}
+
+/// The parameters of the `def model(...)` at the top of `ast`, where it
+/// defines one an entry's arguments call: each parameter has a default (or
+/// is `*args` or `**kwargs`), the call passing keywords alone. The older
+/// packages' `def model(c, deploy)` is none.
+pub(crate) fn entry_parameters(ast: &AstModule) -> Option<Vec<String>> {
+    use starlark::syntax::ast::{ParameterP, StmtP};
+    fn find(
+        stmt: &starlark::syntax::ast::AstStmt,
+    ) -> Option<&starlark::syntax::ast::DefP<starlark::syntax::ast::AstNoPayload>> {
+        match &stmt.node {
+            StmtP::Statements(stmts) => stmts.iter().find_map(find),
+            StmtP::Def(def) if def.name.node.ident == "model" => Some(def),
+            _ => None,
+        }
+    }
+    let def = find(ast.statement())?;
+    let mut names = Vec::new();
+    for param in &def.params {
+        match &param.node {
+            ParameterP::Normal(_, _, None) => return None,
+            ParameterP::Normal(name, _, Some(_))
+            | ParameterP::Args(name, _)
+            | ParameterP::KwArgs(name, _) => names.push(name.node.ident.clone()),
+            ParameterP::Slash | ParameterP::NoArgs => {}
+        }
+    }
+    Some(names)
 }
 
 /// Where the importer's codecs sit under a root, and the name a package's
