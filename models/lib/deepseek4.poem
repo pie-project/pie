@@ -283,7 +283,7 @@ def attention(
         o_down = linear(o_in, o_out, w_dt, group = w_group),
         o_up = linear(o_out, c.hidden, q_dt, group = q_group),
         sink = weight([c.heads], norm_dt),
-        kv = state([tokens, kv_width], None, by_kv = WINDOW),
+        kv = state([tokens, kv_width], WINDOW.get(getattr(c, "kv", None))),
         pool = pool_mod,
         indexer = indexer_mod,
     )
@@ -869,7 +869,7 @@ def base_layers(c):
     def base_layer(l):
         ratio = c.pool[l]
         pool_mod = (
-            kv_pool(state([tokens // ratio, c.head_dim], None, by_kv = POOL), None, ratio, c.head_dim)
+            kv_pool(state([tokens // ratio, c.head_dim], POOL.get(getattr(c, "kv", None))), None, ratio, c.head_dim)
             if ratio != None
             else None
         )
@@ -912,7 +912,7 @@ def flash_layers(c):
         if ratio != None:
             entries = 2 * c.kv_latent if has_indexer else c.kv_latent
             pool_mod = kv_pool(
-                state([tokens // ratio, c.head_dim], None, by_kv = POOL),
+                state([tokens // ratio, c.head_dim], POOL.get(getattr(c, "kv", None))),
                 pool_compressor(
                     c.hidden,
                     entries,
@@ -930,7 +930,7 @@ def flash_layers(c):
             pool_indexer(
                 c,
                 w_group = "dense",
-                keys = state([tokens // ratio, c.index_head_dim], None, by_kv = KEYS),
+                keys = state([tokens // ratio, c.index_head_dim], KEYS.get(getattr(c, "kv", None))),
                 ratio = ratio,
                 owner = True,
                 has_compressor = True,
@@ -971,8 +971,8 @@ def v41_layers(c):
 
     # Each KV source's pool, an entry every `ratio` positions, and its index
     # keys: the layers after it up to the next source read them.
-    pools = {src_l: state([tokens // c.ratios[src_l], c.head_dim], None, by_kv = POOL) for src_l in c.kv_sources if src_l < c.layers}
-    index_keys = {src_l: state([tokens // c.ratios[src_l], c.index_head_dim], None, by_kv = KEYS) for src_l in c.kv_sources if src_l < c.layers}
+    pools = {src_l: state([tokens // c.ratios[src_l], c.head_dim], POOL.get(getattr(c, "kv", None))) for src_l in c.kv_sources if src_l < c.layers}
+    index_keys = {src_l: state([tokens // c.ratios[src_l], c.index_head_dim], KEYS.get(getattr(c, "kv", None))) for src_l in c.kv_sources if src_l < c.layers}
 
     def v41_layer(l):
         ratio = c.ratios[l]
@@ -1051,8 +1051,16 @@ def v41_layers(c):
 
     return [v41_layer(l) for l in range(c.layers)]
 
-def deepseek4(c):
+def kept_at(c, kv_dtype):
+    """`c`, stating `kv` the dtype `kv_dtype` names (`"e4m3"`), or None where
+    it names none: the deployment's."""
+    fields = {k: getattr(c, k) for k in dir(c)}
+    fields["kv"] = getattr(dtype, kv_dtype) if kv_dtype != None else None
+    return struct(**fields)
+
+def deepseek4(c, kv_dtype = None):
     """The DeepSeek-V4 model of dimensions `c`."""
+    c = kept_at(c, kv_dtype)
     single_pass = c.variant == "v41"
     drafters = getattr(c, "drafters", [])
     decoder = c.decoder if single_pass else None

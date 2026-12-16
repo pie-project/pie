@@ -33,4 +33,5 @@ SIZE = struct(
     norm_eps = 1e-5,
 )
 
-MODEL = deepseek4(SIZE)
+def model(kv_dtype = None):
+    return deepseek4(SIZE, kv_dtype = kv_dtype)
