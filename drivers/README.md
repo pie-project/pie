@@ -19,7 +19,8 @@ component of your own (one with a `/`); `--driver chatml.wasm` mounts one at
 A route's `args` are its driver's own, handed to it with each request. A driver that writes more than one release's
 template is told which by `format`, and refuses a request where it is missing or
 unknown, listing those it has. Any other key changes one thing the format says,
-for a fine-tune whose template differs there.
+for a fine-tune whose template differs there. A chat route's `model` is
+the id `GET /v1/models` lists (unstated, the deployment's name).
 
 `stop` in place of a `format` is a base model's: `turns` completes text up to that
 token and refuses a chat.

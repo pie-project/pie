@@ -19,14 +19,15 @@ mod join;
 pub mod sampling;
 
 pub use crate::demux::{Calls, Event, Held, Named, Read, Unnamed, past_thinking};
+use crate::error::{refusal, reply};
+use crate::models;
 use crate::prompt::Prompt;
 use crate::{
-    ApiError, ChatProtocol, ChatRequest, ChatStream, Finish, Finished, SseEvent, Host, Incoming,
-    Logprob, Token, ToolCall, emit_json, parse_chat, parse_chat_pictured, sse_content,
-    sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs, sse_prompt_tokens, sse_reasoning,
+    ApiError, ChatProtocol, ChatRequest, ChatStream, Finish, Finished, Host, Incoming, Logprob,
+    SseEvent, Token, ToolCall, emit_json, parse_chat, parse_chat_pictured, sse_content, sse_done,
+    sse_finish, sse_logprobs, sse_prompt_logprobs, sse_prompt_tokens, sse_reasoning,
     sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
 };
-use crate::error::{refusal, reply};
 use join::join_all;
 use sampling::{logprob, sampling, token};
 
@@ -47,9 +48,11 @@ pub struct Call {
 }
 
 /// The route's request read (its pictures read where `pictured`), and the
-/// model `load` makes of the route's `args` at the request's arrival time;
-/// or the response that refuses it: the request's mistake in its
-/// protocol's shape, or `load`'s refusal as a server error.
+/// model `load` makes of the route's `args` (all but the `model` the list
+/// names) at the request's arrival time;
+/// or the response that already answers it: the model list a
+/// `GET /v1/models` asks for, the request's mistake in its protocol's
+/// shape, or `load`'s refusal as a server error.
 pub fn open<M>(
     req: &Request,
     args: &Value,
@@ -57,6 +60,10 @@ pub fn open<M>(
     load: impl FnOnce(&Value, u64) -> Result<M, String>,
 ) -> Result<(Call, M), Response> {
     let incoming = Incoming::of(req)?;
+    if models::asked(&incoming) {
+        let id = models::id(args, &inferlet::model::name());
+        return Err(reply(&models::list(&id, incoming.time).to_string()));
+    }
     let parse = if pictured {
         parse_chat_pictured
     } else {
@@ -68,8 +75,13 @@ pub fn open<M>(
         .filter(|c| c.is_ascii_alphanumeric())
         .take(12)
         .collect();
-    // The deployment's model: its config, never the request.
-    let model = load(args, incoming.time).map_err(ApiError::openai_server)?;
+    // The deployment's model: its config, never the request. The route's
+    // `model` is the id the list gives, no family's to read.
+    let mut family = args.clone();
+    if let Some(table) = family.as_object_mut() {
+        table.remove("model");
+    }
+    let model = load(&family, incoming.time).map_err(ApiError::openai_server)?;
     let call = Call {
         incoming,
         protocol,
