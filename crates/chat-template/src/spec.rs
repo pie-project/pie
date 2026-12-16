@@ -11,6 +11,7 @@ use crate::chatml::{ChatML, ChatMLInstruct};
 
 pub const FORMATS: &[&str] = &[
     "chatml",
+    "minicpm",
     "harmony",
     "gemma",
     "gigachat",
@@ -32,6 +33,7 @@ pub const FORMATS: &[&str] = &[
     "llama",
     "qwen3_coder",
     "lines",
+    "phi",
     "raw",
 ];
 
@@ -106,7 +108,7 @@ impl Spec {
 
     pub fn check(&self) -> Result<(), String> {
         let reads: &[&str] = match self.format.as_str() {
-            "chatml" => &[
+            "chatml" | "minicpm" => &[
                 "thinking",
                 "preserve_thinking",
                 "reasoning_effort",
@@ -122,7 +124,7 @@ impl Spec {
             "raw" => &["stop"],
             "harmony" | "deepseek" | "dots" | "ergo" | "glm" | "glm47" | "glm45" | "kimi"
             | "kimi3" | "inkling" | "atem" | "atem_open" | "mimo" | "minimax" | "llama"
-            | "qwen3_coder" | "gigachat" => &[],
+            | "qwen3_coder" | "gigachat" | "phi" => &[],
             other => {
                 return Err(format!(
                     "`{other}` names no template format; this build ships {}",
@@ -137,7 +139,7 @@ impl Spec {
             ));
         }
         match self.format.as_str() {
-            "chatml" | "raw" if self.stop.is_empty() => Err(format!(
+            "chatml" | "minicpm" | "raw" if self.stop.is_empty() => Err(format!(
                 "the `{}` format needs its stop tokens",
                 self.format
             )),
@@ -155,7 +157,7 @@ impl Spec {
 pub fn build(spec: &Spec, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn Instruct>, String> {
     spec.check()?;
     Ok(match spec.format.as_str() {
-        "chatml" => Arc::new(ChatMLInstruct::try_new(
+        "chatml" | "minicpm" => Arc::new(ChatMLInstruct::try_new(
             tokenizer,
             ChatML {
                 thinking: spec.thinking,
@@ -163,6 +165,7 @@ pub fn build(spec: &Spec, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn Instruct>
                 reasoning_effort: spec.reasoning_effort,
                 tools: spec.tools,
                 xml_tools: spec.xml_tools,
+                function_tags: spec.format == "minicpm",
                 generation_suffix: spec.generation_suffix.clone(),
                 quiet_suffix: spec.quiet_suffix.clone(),
                 stop_tokens: spec.stop.clone(),
@@ -203,6 +206,7 @@ pub fn build(spec: &Spec, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn Instruct>
             spec.eos.as_deref().unwrap_or_default(),
             &spec.stop,
         )?),
+        "phi" => Arc::new(crate::phi::Phi::try_new(tokenizer)?),
         "raw" => Arc::new(crate::raw::Raw::new(tokenizer, &spec.stop)),
         _ => unreachable!("checked above"),
     })

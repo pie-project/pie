@@ -23,6 +23,7 @@ pub struct ChatML {
     /// (`<function=NAME><parameter=K>V</parameter></function>`), as Qwen 3.5
     /// and later write them; otherwise in Hermes JSON.
     pub xml_tools: bool,
+    pub function_tags: bool,
     pub generation_suffix: String,
     /// What follows the assistant header when thinking is off, where the
     /// reference template writes other than `<think>\n\n</think>\n\n`
@@ -35,6 +36,8 @@ const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 const TOOL_CALL_OPEN: &str = "<tool_call>";
 const TOOL_CALL_CLOSE: &str = "</tool_call>";
+const FUNCTION_TAG_OPEN: &str = "<function name=\"";
+const FUNCTION_TAG_CLOSE: &str = "</function>";
 
 pub struct ChatMLInstruct {
     tokenizer: Arc<Tokenizer>,
@@ -199,7 +202,9 @@ impl ChatMLInstruct {
     /// The template's tool description, each tool written as `tojson`
     /// writes it.
     fn tools_block(&self, tools: &[String]) -> String {
-        let (head, tail) = if self.config.xml_tools {
+        let (head, tail) = if self.config.function_tags {
+            (FUNCTION_TAG_TOOLS_HEAD, FUNCTION_TAG_TOOLS_TAIL)
+        } else if self.config.xml_tools {
             (XML_TOOLS_HEAD, XML_TOOLS_TAIL)
         } else {
             (HERMES_TOOLS_HEAD, HERMES_TOOLS_TAIL)
@@ -215,6 +220,25 @@ impl ChatMLInstruct {
 
     /// One call in the template's syntax.
     fn call_text(&self, name: &str, arguments: &str) -> String {
+        if self.config.function_tags {
+            let mut text = format!("{FUNCTION_TAG_OPEN}{name}\">");
+            if let Ok(serde_json::Value::Object(arguments)) = serde_json::from_str(arguments) {
+                for (key, value) in arguments {
+                    let value = match value {
+                        serde_json::Value::String(s) => s,
+                        other => tojson(&other),
+                    };
+                    let value = if value.contains(['<', '&', '\n']) {
+                        format!("<![CDATA[{value}]]>")
+                    } else {
+                        value
+                    };
+                    text.push_str(&format!("<param name=\"{key}\">{value}</param>"));
+                }
+            }
+            text.push_str(FUNCTION_TAG_CLOSE);
+            return text;
+        }
         if !self.config.xml_tools {
             return format!(
                 "<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {arguments}}}\n</tool_call>"
@@ -238,6 +262,8 @@ impl ChatMLInstruct {
 const HERMES_TOOLS_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
 const HERMES_TOOLS_TAIL: &str = "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
 /// Qwen 3.5–3.8's `chat_template.jinja`, word for word.
+const FUNCTION_TAG_TOOLS_HEAD: &str = "# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+const FUNCTION_TAG_TOOLS_TAIL: &str = "\n</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>";
 const XML_TOOLS_HEAD: &str = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
 const XML_TOOLS_TAIL: &str = "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
 
@@ -445,6 +471,13 @@ impl Instruct for ChatMLInstruct {
         if !self.config.tools {
             return Box::new(NoopToolDecoder);
         }
+        if self.config.function_tags {
+            return Box::new(FunctionTagToolDecoder {
+                decoder: self.tokenizer.decoder(Specials::Keep),
+                accumulated: String::new(),
+                inside: false,
+            });
+        }
         Box::new(ChatMLToolDecoder {
             decoder: self.tokenizer.decoder(Specials::Keep),
             accumulated: String::new(),
@@ -458,6 +491,17 @@ impl Instruct for ChatMLInstruct {
             return None;
         }
         let alternatives = tool_names(tools)?;
+        if self.config.function_tags {
+            let source = format!(
+                r#"root ::= tool-call ("\n" tool-call)*
+tool-call ::= "<function name=\"" tool-name "\">" parameter* "</function>"
+parameter ::= "<param name=\"" parameter-name "\">" parameter-value "</param>"
+parameter-name ::= [A-Za-z0-9_.-]+
+parameter-value ::= ([^<] | "<" [^/])*
+tool-name ::= {alternatives}"#
+            );
+            return Some(ToolGrammar { source });
+        }
         if self.config.xml_tools {
             let source = format!(
                 r#"root ::= tool-call ("\n" tool-call)*
@@ -605,6 +649,76 @@ impl ToolDecoder for ChatMLToolDecoder {
     }
 }
 
+struct FunctionTagToolDecoder {
+    decoder: TokenizerDecoder,
+    accumulated: String,
+    inside: bool,
+}
+
+fn function_tag_call(span: &str) -> Option<(String, String)> {
+    let quote = span.find('"')?;
+    let name = span[..quote].trim().to_string();
+    let mut body = &span[quote..];
+    let mut arguments = serde_json::Map::new();
+    while let Some(at) = body.find("<param name=\"") {
+        let rest = &body[at + "<param name=\"".len()..];
+        let quote = rest.find('"')?;
+        let key = rest[..quote].to_string();
+        let rest = &rest[quote + rest[quote..].find('>')? + 1..];
+        let (text, rest) = match rest.strip_prefix("<![CDATA[") {
+            Some(data) => {
+                let end = data.find("]]>")?;
+                (&data[..end], &data[end + 3..])
+            }
+            None => {
+                let end = rest.find("</param>")?;
+                (&rest[..end], &rest[end..])
+            }
+        };
+        let value = match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(value) if !value.is_string() => value,
+            _ => serde_json::Value::String(text.to_string()),
+        };
+        arguments.insert(key, value);
+        body = &rest[rest.find("</param>")? + "</param>".len()..];
+    }
+    Some((name, serde_json::Value::Object(arguments).to_string()))
+}
+
+impl ToolDecoder for FunctionTagToolDecoder {
+    fn feed(&mut self, tokens: &[u32]) -> Vec<ToolEvent> {
+        let text = self.decoder.feed(tokens);
+        self.accumulated.push_str(&text);
+        let mut events = Vec::new();
+        loop {
+            if self.inside {
+                let Some(at) = self.accumulated.find(FUNCTION_TAG_CLOSE) else {
+                    return events;
+                };
+                let call = self.accumulated[..at].to_string();
+                self.accumulated = self.accumulated[at + FUNCTION_TAG_CLOSE.len()..].to_string();
+                self.inside = false;
+                if let Some((name, arguments)) = function_tag_call(&call) {
+                    events.push(ToolEvent::Call(name, arguments));
+                }
+            } else {
+                let Some(at) = self.accumulated.find(FUNCTION_TAG_OPEN) else {
+                    return events;
+                };
+                self.accumulated = self.accumulated[at + FUNCTION_TAG_OPEN.len()..].to_string();
+                self.inside = true;
+                events.push(ToolEvent::Start);
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+        self.accumulated.clear();
+        self.inside = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,6 +732,7 @@ mod tests {
             reasoning_effort: false,
             tools: true,
             xml_tools: false,
+            function_tags: false,
             generation_suffix: String::new(),
             quiet_suffix: String::new(),
             stop_tokens: vec!["<|im_end|>".to_string()],

@@ -12,7 +12,7 @@ load("//pie/codec.poem", read_fused = "fused")
 TEMPLATE_PHI4 = template("chatml", stop = ["<|im_end|>", "<|endoftext|>"])
 TOKENIZER_PHI4 = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
 
-TEMPLATE_PHI4_MINI = template("lines", bos = "<|endoftext|>", eos = "<|end|>", stop = ["<|end|>", "<|endoftext|>"])
+TEMPLATE_PHI4_MINI = template("phi")
 TOKENIZER_PHI4_MINI = tokenizer(markers = [["<|end|>", "<|endoftext|>"]])
 
 SPECS = [
