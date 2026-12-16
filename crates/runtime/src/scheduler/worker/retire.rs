@@ -259,12 +259,22 @@ impl BatchScheduler {
                         std::mem::take(&mut retired.unfired),
                     );
                     let mut again = Vec::with_capacity(retired.requests.len());
-                    for (request, back) in retired.requests.into_iter().zip(restored) {
+                    let planner = crate::planner::planner_for(0, engine_id);
+                    for (mut request, back) in retired.requests.into_iter().zip(restored) {
                         if back {
                             // Nothing of it ran: it has not posted, and it
                             // goes again ahead of what its pipeline queued.
                             if let Some(pipeline) = request.pipeline_id {
                                 frame_policy.unpost(pipeline, request.logical_fire_id);
+                            }
+                            // Its process is no victim until it lands: an
+                            // eviction would wait on it, and it on the room
+                            // the eviction was to give.
+                            if request.room_held.is_none()
+                                && let (Some(planner), Some(pid)) =
+                                    (planner.as_ref(), request.process_id)
+                            {
+                                request.room_held = Some(planner.fire_held_for_room(pid));
                             }
                             again.push(request);
                         } else if !request.completion.is_settled() {

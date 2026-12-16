@@ -44,13 +44,6 @@ pub enum PlannerError {
         need: u32,
         room: crate::store::shared::PoolRoom,
     },
-    /// A process's end (the declared context, in kv pages: it states none
-    /// of its own) past what the device holds alone: as the finisher it
-    /// would grow there and never finish ([`super::inner::CapacityGate`]).
-    EndPastDevice {
-        end: u32,
-        room: crate::store::shared::PoolRoom,
-    },
     Hog {
         need: u32,
         held: u32,
@@ -136,6 +129,13 @@ impl PlannerError {
             PlannerError::AdmissionRefused { .. } => Some(ADMISSION_REFUSED),
             PlannerError::TiersFull { .. } => Some(TIERS_FULL),
             PlannerError::Starved { .. } => Some(STARVED),
+            PlannerError::Impossible { .. }
+            | PlannerError::PastPool { .. }
+            | PlannerError::Hog { .. }
+            | PlannerError::RsHog { .. }
+            | PlannerError::RunPastPool { .. }
+            | PlannerError::PastDevice { .. }
+            | PlannerError::PastRung { .. } => Some(NEVER_FITS),
             _ => None,
         }
     }
@@ -148,8 +148,8 @@ impl PlannerError {
     #[must_use]
     pub fn lead(&self, text: String) -> String {
         match self.code() {
-            Some(code) if !text.starts_with(&format!("[{code}] ")) => format!("[{code}] {text}"),
-            _ => text,
+            Some(code) => lead_code(code, text),
+            None => text,
         }
     }
 }
@@ -160,6 +160,24 @@ pub const ADMISSION_REFUSED: &str = "admission_refused";
 pub const TIERS_FULL: &str = "tiers_full";
 /// [`PlannerError::code`] of a starved allocation.
 pub const STARVED: &str = "starved";
+/// [`PlannerError::code`] of a need that can never fit, whatever else
+/// moves: past the device alone, a pool, a segment's longest run or the
+/// activation's rung. The request's to shrink: no wait or retry lands it.
+pub const NEVER_FITS: &str = "never_fits";
+/// The code of a fire that would grow its sequence past the context one
+/// sequence holds on the engine (`[engine] max_context`): the request's
+/// to shorten.
+pub const CONTEXT_EXCEEDED: &str = "context_length_exceeded";
+
+/// `text` led by `code` (`[code] text`), once.
+#[must_use]
+pub fn lead_code(code: &str, text: String) -> String {
+    if text.starts_with(&format!("[{code}] ")) {
+        text
+    } else {
+        format!("[{code}] {text}")
+    }
+}
 
 impl std::fmt::Display for PlannerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -172,12 +190,6 @@ impl std::fmt::Display for PlannerError {
                 f,
                 "allocation of {need} kv pages can never fit: {}",
                 room.describe(*need)
-            ),
-            PlannerError::EndPastDevice { end, room } => write!(
-                f,
-                "a process may grow to the declared context, {end} kv pages, and it states no \
-                 end of its own: that never fits the device alone, so it could never finish: {}",
-                room.describe(*end)
             ),
             PlannerError::Hog { need, held, total } => write!(
                 f,

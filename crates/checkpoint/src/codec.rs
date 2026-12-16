@@ -1,7 +1,6 @@
 pub mod cast;
 pub mod e8m0;
 pub mod fp8;
-pub mod int4;
 pub mod mlx;
 pub mod mxfp4;
 pub mod nvfp4;
