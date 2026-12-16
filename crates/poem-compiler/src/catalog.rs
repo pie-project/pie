@@ -2184,7 +2184,6 @@ mod lb1_tests {
             ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
             ("llama3", "llama33-70b-mini-l4-bf16-kv-bf16"),
             ("mimo2", "mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16"),
-            ("minimax_h3", "minimax-h3-fl2va-bf16-kv-bf16"),
             ("muse_glimmer", "muse-glimmer-30b-mini-l24-bf16-kv-bf16"),
             ("muse_spark", "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-bf16"),
             ("qwen3_asr", "qwen3-asr-0.6b-bf16-kv-bf16"),
@@ -2196,14 +2195,12 @@ mod lb1_tests {
             ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
             ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
             ("fish_drama3", "fish-drama3-mini-bf16-kv-bf16"),
-            ("flux3", "flux3-klein-mini-bf16-kv-bf16"),
             ("cohere_transcribe", "cohere-transcribe-mini-bf16-kv-bf16"),
             ("nemotron_asr", "nemotron35-asr-mini-bf16-kv-bf16"),
             ("zonos3", "zonos3-sim-bf16-kv-bf16"),
             ("chatterbox", "chatterbox-mini-bf16-kv-bf16"),
             ("f5_tts", "f5-tts-mini-bf16-kv-bf16"),
             ("florence2", "florence2-mini-bf16-kv-bf16"),
-            ("flux", "flux1-mini-bf16-kv-bf16"),
             ("gemma3", "gemma3-mini-bf16-kv-bf16"),
             ("kokoro", "kokoro-mini-bf16-kv-bf16"),
             ("llama4", "llama4-mini-bf16-kv-bf16"),
@@ -2304,8 +2301,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            70,
-            "expected 70 single-file model packages in models/"
+            67,
+            "expected 67 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();

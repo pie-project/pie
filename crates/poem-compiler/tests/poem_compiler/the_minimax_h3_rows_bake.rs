@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use poem::generative::ScheduleKind;
 use poem::{
     Attn, Def, Dim, Dtype, Elemwise, Operation, Platform, RaggedMask, Request, RopeForm,
     RuntimeInput, Trace, Ty,
@@ -9,9 +8,11 @@ use poem_ir::InputAxis;
 
 use crate::minimax_h3_dims::{self as model, Dims};
 
-const FLAGSHIP: &str = "minimax-h3-fl2va-bf16-kv-bf16";
-const MINI: &str = "minimax-h3-mini-bf16-kv-bf16";
+const FLAGSHIP: &str = "minimax_h3_fl2va-bf16-kv-bf16";
+const MINI: &str = "minimax_h3_mini-bf16-kv-bf16";
 const ROWS: [&str; 2] = [FLAGSHIP, MINI];
+const IMAGE: &str = "minimax_h3_image-bf16-kv-bf16";
+const IMAGE_MINI: &str = "minimax_h3_image_mini-bf16-kv-bf16";
 
 const PLATFORMS: [Platform; 4] = [
     Platform::Cuda,
@@ -20,13 +21,8 @@ const PLATFORMS: [Platform; 4] = [
     Platform::Vulkan,
 ];
 
-fn row(deployment: &str) -> &'static poem_compiler::catalog::Deployment {
-    poem_compiler::catalog::deployment(deployment).unwrap_or_else(|| {
-        let names: Vec<&str> = poem_compiler::catalog::deployments()
-            .map(|row| row.name.as_str())
-            .collect();
-        panic!("this build ships no `{deployment}`; rows are {names:#?}")
-    })
+fn row(deployment: &str) -> poem_compiler::catalog::Deployment {
+    poem_compiler::testing::deployment(deployment)
 }
 
 fn trace(deployment: &str, platform: Platform) -> Trace {
@@ -364,7 +360,7 @@ fn budget() -> poem_compiler::Budget {
 
 fn the_sharded_worlds_trace_and_bake() {
     for tp in [2u32, 4] {
-        let deployment = format!("minimax-h3-fl2va-bf16-kv-bf16-tp{tp}");
+        let deployment = format!("minimax_h3_fl2va-bf16-kv-bf16-tp{tp}");
         let d = Dims::h3();
         let plan = trace(&deployment, Platform::Cuda);
         assert_eq!(
@@ -398,7 +394,7 @@ fn the_sharded_worlds_trace_and_bake() {
 
 fn the_generative_facts_state_the_readings_the_latent_and_two_shifts() {
     for deployment in ROWS {
-        let facts = row(deployment).generative().expect("facts");
+        let facts = row(deployment).facts().expect("facts");
         let names = trace(deployment, Platform::Cuda)
             .facts
             .declared("reading")
@@ -413,38 +409,100 @@ fn the_generative_facts_state_the_readings_the_latent_and_two_shifts() {
             },
             "`{deployment}`: the readings a guest may name"
         );
-        let latent = facts.latent.expect("a latent space");
         assert_eq!(
             (
-                latent.channels,
-                latent.spatial_compression,
-                latent.temporal_compression
+                int(&facts, "latent.channels"),
+                int(&facts, "latent.spatial_compression"),
+                int(&facts, "latent.temporal_compression")
             ),
             (24, 16, 4),
             "`{deployment}`: the f16 t4 c24 latent"
         );
-        let schedule = facts.schedule.as_ref().expect("a schedule");
-        assert_eq!(schedule.kind, ScheduleKind::Flow);
-        assert_eq!(schedule.shift, model::VIDEO_SHIFT);
+        // The program runs its flow schedule as its `schedule` reading, at
+        // the shifts its entry binds, and states none as a fact.
+        assert!(
+            !facts.iter().any(|(name, _)| name.starts_with("schedule.")),
+            "`{deployment}`"
+        );
+        let entry = entry_of(deployment);
         assert_eq!(
-            schedule.stream_shifts.iter().find(|(s, _)| s == "latents"),
-            Some(&("latents".to_string(), model::VIDEO_SHIFT)),
-            "`{deployment}`: the video grid's shift"
+            stated(entry, "video_shift"),
+            f64::from(model::VIDEO_SHIFT),
+            "`{entry}`: the video grid's shift"
         );
         assert_eq!(
-            schedule.stream_shifts.iter().find(|(s, _)| s == "audio"),
-            Some(&("audio".to_string(), model::AUDIO_SHIFT)),
-            "`{deployment}`: the audio grid's shift, run in the same evaluation"
+            stated(entry, "audio_shift"),
+            f64::from(model::AUDIO_SHIFT),
+            "`{entry}`: the audio grid's shift, run in the same evaluation"
         );
+        let sigmas = release_sigmas(deployment);
         assert_eq!(
-            schedule.pinned_sigmas.len(),
+            sigmas.len(),
             model::STEPS as usize - 1,
             "`{deployment}`: fifty grid points make forty-nine evaluations"
         );
         assert!(
-            schedule.pinned_sigmas.windows(2).all(|w| w[0] > w[1]),
+            sigmas.windows(2).all(|w| w[0] > w[1]),
             "`{deployment}`: the sigma grid descends"
         );
+    }
+}
+
+/// The entry serving `deployment`.
+fn entry_of(deployment: &str) -> &'static str {
+    match deployment {
+        FLAGSHIP => "minimax_h3_fl2va.poem",
+        MINI => "minimax_h3_mini.poem",
+        IMAGE => "minimax_h3_image.poem",
+        IMAGE_MINI => "minimax_h3_image_mini.poem",
+        other => panic!("no entry for `{other}`"),
+    }
+}
+
+/// The release's sigma grid for `deployment`: Image's, as its scheduler
+/// pins it; otherwise the video shift over fifty grid points, of which the
+/// last is not evaluated.
+fn release_sigmas(deployment: &str) -> Vec<f32> {
+    if matches!(deployment, IMAGE | IMAGE_MINI) {
+        return vec![
+            1.0,
+            0.967_523_7,
+            0.887_548_5,
+            0.75,
+            0.532_773_9,
+            0.232_008_87,
+        ];
+    }
+    let shift = f64::from(model::VIDEO_SHIFT);
+    let n = model::STEPS;
+    (0..n - 1)
+        .map(|i| {
+            let base = 1.0 - f64::from(i) / f64::from(n - 1);
+            (shift * base / (1.0 + (shift - 1.0) * base)) as f32
+        })
+        .collect()
+}
+
+/// The number `entry` binds `key` to (`key = 3.0,`).
+fn stated(entry: &str, key: &str) -> f64 {
+    let path = poem_compiler::catalog::models_dir().join(entry);
+    let text = std::fs::read_to_string(&path).expect("the entry reads");
+    (text.lines())
+        .find_map(|line| {
+            let (k, v) = line.trim().split_once('=')?;
+            (k.trim() == key)
+                .then(|| v.trim().trim_end_matches(','))?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("{entry} binds no `{key}`"))
+}
+
+/// The whole number `facts` states as `name`.
+fn int(facts: &poem::facts::Facts, name: &str) -> i64 {
+    match facts.iter().find(|(n, _)| n == name) {
+        Some((_, poem::facts::FactValue::Int(v))) => *v,
+        other => panic!("`{name}` is stated as {other:?}"),
     }
 }
 
@@ -703,16 +761,11 @@ fn the_schedule_reading_reads_out_each_stream_s_grid() {
     for (deployment, steps, streams) in [
         (FLAGSHIP, 49, &[("audio", 3.0), ("reference", 1.0)][..]),
         (MINI, 49, &[("audio", 3.0), ("reference", 1.0)]),
-        ("minimax-h3-image-bf16-kv-bf16", 6, &[("reference", 1.0)]),
-        (
-            "minimax-h3-image-mini-bf16-kv-bf16",
-            6,
-            &[("reference", 1.0)],
-        ),
+        (IMAGE, 6, &[("reference", 1.0)]),
+        (IMAGE_MINI, 6, &[("reference", 1.0)]),
     ] {
         let plan = trace(deployment, Platform::Cuda);
-        let facts = row(deployment).generative().expect("facts");
-        let pinned = facts.schedule.expect("a schedule").pinned_sigmas;
+        let pinned = release_sigmas(deployment);
         assert_eq!(pinned.len(), steps);
         let alike = |name: &str, want: &[f32]| {
             let got = scheduled(&plan, name, steps as u32);

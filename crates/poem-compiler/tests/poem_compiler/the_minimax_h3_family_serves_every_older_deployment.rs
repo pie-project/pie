@@ -9,7 +9,8 @@
 
 use crate::equivalence::family::edited;
 use crate::equivalence::minimax_h3::{h3_checkpoint, h3_checkpoint_with};
-use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, knobs};
+use crate::equivalence::retired::older_of;
+use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target};
 use poem::star::same_lanes;
 
 /// Each size's model id and the entry serving it.
@@ -34,10 +35,7 @@ fn entry_of(id: &str) -> &'static str {
 #[test]
 fn every_older_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut targeted, mut stored) = (0, 0, 0);
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == "minimax_h3"))
-    {
+    for d in older_of("minimax_h3") {
         let entry = entry_of(d.model.id.as_str());
         // A miniature's release is its bare transformer, read also as a
         // pipeline's `dit.`; a full size's is its pipeline.
@@ -110,11 +108,11 @@ fn activations_quantized_otherwise_are_other_lanes() {
         "minimax_h3_mini.poem",
     )
     .unwrap();
-    let d = poem_compiler::catalog::deployment(MINI).unwrap();
-    let mut plain = knobs(d).unwrap();
-    for (name, p) in &mut plain.precisions {
-        if program.groups().get(name).is_some_and(|g| g == "proj") {
-            *p = poem::Precision::of(poem::Dtype::Nvfp4);
+    let d = poem_compiler::testing::deployment("minimax_h3_mini-bf16-kv-bf16");
+    let mut plain = d.program().expect("a program serves it").knobs.clone();
+    for (name, group) in program.groups() {
+        if group == "proj" {
+            (plain.precisions).insert(name.clone(), poem::Precision::of(poem::Dtype::Nvfp4));
         }
     }
     let mut acted = plain.clone();
