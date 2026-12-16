@@ -8,11 +8,37 @@
 //! bf16 fixture stores them, the MXFP8 ones as the FP8 one does
 //! (`gate_as_stored`).
 
-use crate::equivalence::altered::altered_gate;
+use crate::equivalence::altered::{altered_gate, altered_models};
 use crate::equivalence::hunyuan4::{HY4_MINI, HY4_PREVIEW, hunyuan4_checkpoint};
-use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with};
+use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with, within};
 
 const MINI: &str = "hy4_mini.poem";
+const LIB: &str = "lib/hunyuan4.poem";
+
+/// The intended divergence from the older package: a weight the FP8 release
+/// stores MXFP8 (e4m3 under byte exponents), imported to a target other than
+/// MXFP8, is widened by its exponents, where the older package let the
+/// importer read its codes alone and dropped them. These edits take the
+/// widening out of the library; its values are checked by
+/// `hunyuan4_s_fp8_release_at_bf16_widens_each_block_by_its_exponent`.
+const WIDENED: [(&str, &str, &str); 2] = [
+    (
+        LIB,
+        "    if not b.reads_weights or kept(w) or not has(scale):",
+        "    if True:",
+    ),
+    (
+        LIB,
+        "        elif b.reads_weights and has(name + \"_scale\"):",
+        "        elif False:",
+    ),
+];
+
+/// A models directory whose Hy4 library drops the exponents of the MXFP8
+/// weights it widens, as the older package did.
+fn older() -> Scratch {
+    altered_models(&[MINI, "hy4_preview.poem", LIB], &WIDENED)
+}
 
 #[test]
 fn every_older_deployment_is_served_by_its_size_s_program() {
@@ -36,18 +62,28 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
             }
             let dir = Scratch::new("hunyuan4");
             let src = hunyuan4_checkpoint(dir.path(), &c, fp8, |_| {});
-            let alike = gate(&d.name, entry, Some(&src), None)
+            // Over the FP8 release, a target other than MXFP8 widens its
+            // weights by their exponents, which the older package dropped
+            // ([`WIDENED`]): gated with the widening taken out.
+            let widens = fp8 && target != poem::Dtype::Mxfp8;
+            let older = older();
+            let gated_as = |f: &dyn Fn() -> Result<crate::equivalence::Alike, String>| {
+                if widens { within(older.path(), f) } else { f() }
+            };
+            let alike = gated_as(&|| gate(&d.name, entry, Some(&src), None))
                 .unwrap_or_else(|e| panic!("{} (fp8 {fp8}): {e}", d.name));
             assert!(alike.contract, "{}: {alike:?}", d.name);
             gated.0 += 1;
-            let alike = if d.deploy.weights.len() == 1 {
-                gate_by_target(&d.name, entry, Some(&src), None)
-            } else {
-                gate_with(&d.name, entry, Some(&src), None, |knobs| {
-                    knobs.precisions.clear();
-                    knobs.weights = Some(target);
-                })
-            }
+            let alike = gated_as(&|| {
+                if d.deploy.weights.len() == 1 {
+                    gate_by_target(&d.name, entry, Some(&src), None)
+                } else {
+                    gate_with(&d.name, entry, Some(&src), None, |knobs| {
+                        knobs.precisions.clear();
+                        knobs.weights = Some(target);
+                    })
+                }
+            })
             .unwrap_or_else(|e| panic!("{} (fp8 {fp8}) by target: {e}", d.name));
             assert!(alike.contract, "{}: {alike:?}", d.name);
             gated.1 += 1;
@@ -192,4 +228,20 @@ fn an_mxfp8_checkpoint_served_as_bf16_is_caught() {
     let src = hunyuan4_checkpoint(dir.path(), &HY4_MINI, true, |_| {});
     let why = gate_as_stored("hy4-mini-bf16-kv-bf16", MINI, &src, None).unwrap_err();
     assert!(why.contains(MINI), "{why}");
+}
+
+/// [`WIDENED`] alone sets the program apart from the older bf16 deployment
+/// over the FP8 release: as committed, it reads that checkpoint otherwise.
+#[test]
+fn the_intended_divergence_is_the_widening() {
+    let dir = Scratch::new("hunyuan4-widening");
+    let src = hunyuan4_checkpoint(dir.path(), &HY4_MINI, true, |_| {});
+    let why = gate("hy4-mini-bf16-kv-bf16", MINI, Some(&src), None).unwrap_err();
+    assert!(why.contains(MINI) && why.contains("contract"), "{why}");
+    let older = older();
+    let alike = within(older.path(), || {
+        gate("hy4-mini-bf16-kv-bf16", MINI, Some(&src), None)
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(alike.contract, "{alike:?}");
 }

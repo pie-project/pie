@@ -74,6 +74,7 @@ mod every_qwen35_entry_is_served_as_pinned;
 mod every_retired_op_is_served_on_every_backend;
 mod every_row_is_a_deployment_its_model_checks;
 mod flux_2_dims;
+mod hunyuan4_s_fp8_release_at_bf16_widens_each_block_by_its_exponent;
 mod hunyuan_image_3_dims;
 mod legs_join_into_what_a_package_once_packed;
 mod ltx_2_dims;
