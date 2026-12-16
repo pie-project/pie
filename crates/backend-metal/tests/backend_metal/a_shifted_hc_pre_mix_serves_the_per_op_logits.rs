@@ -14,10 +14,10 @@ use std::collections::BTreeMap;
 
 use backend_metal::serve::Seated;
 use backend_metal::{Lane, Shell};
-use poem_ir::{Dtype, Platform, Trace};
+use poem_ir::Trace;
 
 use super::a_scattered_pool_serves_the_same_logits::{
-    Fixture, Profiles, argmax, deployed_fixture_of, load_stored, same, word,
+    Fixture, Profiles, argmax, deployed_fixture, load_stored, same, word,
 };
 
 const CONTEXT: u32 = 256;
@@ -98,17 +98,7 @@ fn a_shifted_hc_pre_mix_serves_the_per_op_logits() {
     }
     // The miniature's first layer, its dense planes bf16 and its experts
     // MXFP4.
-    let model = "dsv41-flash-mini";
-    let deploy = poem::star::Deploy {
-        weights: vec![Dtype::Bf16.into(), Dtype::Mxfp4.into()],
-        layers: Some(1),
-        ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
-    };
-    let trace = poem_compiler::catalog::package_of(model)
-        .expect("the model is listed")
-        .trace(model, &deploy, model, Platform::Metal)
-        .unwrap_or_else(|why| panic!("`{model}` traces one layer: {why:#}"));
-    let fixture = deployed_fixture_of(trace, "dsv41-flash-mini-l1-bf16-mxfp4");
+    let fixture = deployed_fixture("deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16-l1");
 
     let profiles = Profiles::new("shifted-hc-pre-mix");
     let mut shell = load_stored(&fixture, CONTEXT, None, &profiles);

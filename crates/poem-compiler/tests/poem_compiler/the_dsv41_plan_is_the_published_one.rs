@@ -9,8 +9,7 @@ use poem_ir::{Attn, Builtin, CacheRow, Fact, Operands, Operation, Platform, Samp
 
 #[test]
 fn the_dsv41_plan_is_the_published_one() {
-    let row = poem_compiler::catalog::deployment("dsv41-flash-bf16-mxfp4-kv-bf16")
-        .expect("the V4.1 row ships");
+    let row = poem_compiler::testing::deployment("deepseek_v41_flash-bf16-mxfp4-kv-bf16");
     let trace = row.trace(Platform::Cuda);
     let rows_of = |name: &str| {
         trace
@@ -167,17 +166,9 @@ fn the_dsv41_plan_is_the_published_one() {
 /// target layers' inputs, and the Markov head walking the block's readouts.
 #[test]
 fn the_dsv41_dspark_head_drafts_through_its_stages() {
-    let row = poem_compiler::catalog::deployments()
-        .find(|d| d.name.starts_with("dsv41-flash-mini") && d.name.contains("dspark"))
-        .unwrap_or_else(|| {
-            panic!(
-                "no V4.1 DSpark row in {:?}",
-                poem_compiler::catalog::deployments()
-                    .map(|d| d.name.as_str())
-                    .filter(|n| n.starts_with("dsv41"))
-                    .collect::<Vec<_>>()
-            )
-        });
+    let row = poem_compiler::testing::deployment(
+        "deepseek_v41_flash_mini-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4",
+    );
     let trace = row.trace(Platform::Cuda);
     let kv_rows: Vec<&str> = trace
         .caches

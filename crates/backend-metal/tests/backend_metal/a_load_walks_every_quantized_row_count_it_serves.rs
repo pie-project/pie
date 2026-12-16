@@ -11,9 +11,8 @@
 
 use backend_metal::serve::Seated;
 use backend_metal::{Lane, Shell};
-use poem_ir::{Dtype, Platform};
 
-use super::a_scattered_pool_serves_the_same_logits::{Load, deployed_fixture_of, word};
+use super::a_scattered_pool_serves_the_same_logits::{Load, deployed_fixture, word};
 
 const CONTEXT: u32 = 256;
 /// Past the MPP tile's tiers (8 / 16 / 24 / 32 rows) and its split rows.
@@ -28,17 +27,7 @@ fn a_load_walks_every_quantized_row_count_it_serves() {
     }
     // DeepSeek-V4.1-Flash's miniature, its first layer: u4g64 dense
     // projections and MXFP4 experts, as the release serves them.
-    let model = "dsv41-flash-mini";
-    let deploy = poem::star::Deploy {
-        weights: vec![Dtype::U4g64.into(), Dtype::Mxfp4.into()],
-        layers: Some(1),
-        ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
-    };
-    let trace = poem_compiler::catalog::package_of(model)
-        .expect("the model is listed")
-        .trace(model, &deploy, model, Platform::Metal)
-        .unwrap_or_else(|why| panic!("`{model}` traces one layer: {why:#}"));
-    let fixture = deployed_fixture_of(trace, "dsv41-flash-mini-l1-u4g64-mxfp4");
+    let fixture = deployed_fixture("deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16-l1");
     // Timing nothing: the route is the device profile's.
     let mut shell: Shell = Load {
         context: CONTEXT,

@@ -123,7 +123,7 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
         "qwen36_",
         "qwen38_",
     ];
-    const GAPPED: [&str; 3] = ["dsv4-", "glm5_a12b-", "kimik3-"];
+    const GAPPED: [&str; 3] = ["deepseek_v4_", "glm5_a12b-", "kimik3-"];
 
     let rows: Vec<_> = rows.collect();
     let swept =

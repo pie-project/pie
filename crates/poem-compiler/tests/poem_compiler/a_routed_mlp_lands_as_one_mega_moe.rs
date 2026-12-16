@@ -62,19 +62,17 @@ fn a_routed_mlp_lands_as_one_mega_moe() {
     ]);
     for (deployment, fold) in [
         (
-            "dsv4-flash-fp8b128a8-mxfp4a8-kv-bf16",
+            "deepseek_v4_flash-fp8b128a8-mxfp4a8-kv-bf16",
             Fold::First { shared: true },
         ),
         (
-            "dsv4-flash-mini-fp8b128a8-mxfp4a8-kv-e4m3",
+            "deepseek_v4_flash_mini-fp8b128a8-mxfp4a8-kv-e4m3",
             Fold::First { shared: true },
         ),
-        ("dsv4-flash-bf16-kv-bf16", Fold::Weighted),
+        ("deepseek_v4_flash-bf16-kv-bf16", Fold::Weighted),
         ("glm47-bf16-kv-bf16", Fold::Weighted),
     ] {
-        let row = poem_compiler::catalog::deployment(deployment)
-            .unwrap_or_else(|| panic!("the catalog states {deployment}"));
-        let trace = row.trace(Platform::Cuda);
+        let trace = poem_compiler::testing::deployment(deployment).trace(Platform::Cuda);
         let layers = trace
             .nodes
             .iter()
@@ -100,12 +98,12 @@ fn a_routed_mlp_lands_as_one_mega_moe() {
 fn a_bank_the_mega_moe_does_not_take_stays_with_the_grouped_experts() {
     let catalog =
         poem_compiler::kernels::catalog_for_symbols(&["fused.moe_mega", "fused.moe_experts"]);
-    for (deployment, entry) in [
-        ("dsv4-flash-bf16-mxfp4-kv-bf16", "deepseek_v4_flash.poem"),
-        ("glm47-bf16-nvfp4a4-nvfp4-kv-bf16", "glm47.poem"),
+    for deployment in [
+        "deepseek_v4_flash-bf16-mxfp4-kv-bf16",
+        "glm47-bf16-nvfp4a4-nvfp4-kv-bf16",
     ] {
         let fused = poem_compiler::fuse::select::annotate_specs(
-            crate::equivalence::retired::traced(deployment, entry),
+            poem_compiler::testing::deployment(deployment).trace(Platform::Cuda),
             &catalog,
             &BTreeMap::new(),
         );

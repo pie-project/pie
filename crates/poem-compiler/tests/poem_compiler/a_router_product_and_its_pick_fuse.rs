@@ -49,9 +49,25 @@ fn a_router_product_and_its_pick_fuse() {
     let catalog = poem_compiler::kernels::catalog_for_symbols(&["fused.matmul_moe_route"]);
     let mut hashed_kept = 0;
     let mut widest = 0;
-    for package in ["deepseek4", "qwen3_moe", "kimi_k3"] {
+    let v4 = [
+        "deepseek_v4_flash-bf16-mxfp4-kv-bf16",
+        "deepseek_v4_pro-bf16-mxfp4-kv-bf16",
+        "deepseek_v41_flash-u4g64-mxfp4-kv-bf16",
+    ]
+    .map(poem_compiler::testing::deployment);
+    let of = |package: &str| {
+        poem_compiler::catalog::deployments()
+            .filter(move |d| d.origin_name() == package)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for (package, deployments) in [
+        ("DeepSeek-V4", v4.to_vec()),
+        ("qwen3_moe", of("qwen3_moe")),
+        ("kimi_k3", of("kimi_k3")),
+    ] {
         let mut rows = 0;
-        for d in poem_compiler::catalog::deployments().filter(|d| d.origin_name() == package) {
+        for d in deployments {
             let Ok(trace) = d.try_trace(Platform::Cuda) else {
                 continue;
             };
