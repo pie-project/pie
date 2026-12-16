@@ -285,3 +285,103 @@ async fn a_pool_with_no_tier_below_the_device_serves() {
         "granted on the device alone"
     );
 }
+
+/// A process whose declared context the device never holds alone (it
+/// states no end of its own), asking a page that fits: the same ask meets
+/// the same answer whatever else holds the pool. Idle, it is granted;
+/// asked again with the pool held by others, it waits for room and is
+/// granted once room comes back. Never refused for an end it may never reach (the
+/// "435 kv pages … states no end" 500 a chat met only under load, the
+/// same chat passing idle): what it asks past the device is refused by
+/// the ask itself ([`PlannerError::PastPool`]), the same idle or loaded.
+#[tokio::test(flavor = "current_thread")]
+async fn an_ask_that_fits_meets_the_same_answer_idle_and_loaded_whatever_the_context() {
+    use crate::store::{registry, shared};
+
+    let _schedule = crate::policy::schedule::TEST_LOCK.write().await;
+    let pool = shared::tests::pool();
+    let list = pool.list().unwrap();
+    let total = pool.room().list_slots;
+    let shared = Arc::new(std::sync::Mutex::new(pool));
+    let engines = [registry::EngineStores {
+        shared: Some(shared.clone()),
+        // Ten times the device's kv pages, in tokens.
+        max_context: 10 * total as usize * 16,
+        ..Default::default()
+    }];
+    let model = registry::register_model_with_chunks(16, &engines);
+    let port = Arc::new(RegistryPool::new(model, 0, true));
+    assert!(
+        crate::store::registry::get(model, 0).context_pages > 9 * u64::from(total),
+        "its context is past the device"
+    );
+    let planner = Arc::new(ResidencyPlanner::new(port));
+    let page = Demand {
+        kv_pages: 1,
+        rs: RsUnits::default(),
+    };
+    let ask = |planner: &Arc<ResidencyPlanner>| {
+        let pid = ProcessId::new_v4();
+        planner.register(pid);
+        planner.note_admitted(pid);
+        (pid, planner.fire_in_flight(pid))
+    };
+
+    let (idle, _fire) = ask(&planner);
+    let granted = planner.acquire(idle, idle, page).now_or_never();
+    assert!(
+        matches!(granted, Some(Ok(super::Acquired::Granted(_)))),
+        "idle: granted: {:?}",
+        granted.map(|r| r.err())
+    );
+
+    // Loaded: every free list slot held by others.
+    let free =
+        u64::from(shared.lock().unwrap().pool().free_chunks()) * u64::from(list.slots_per_chunk);
+    let held = shared.lock().unwrap().take_refs(list.pool, free).unwrap();
+    // The same process asks again, mid-stream, with the pool held by
+    // others (a newcomer would be the admission's to refuse, and retried).
+    let loaded = idle;
+    let pages = planner.port.reserve_device_up_to(u32::MAX);
+    assert_eq!(planner.port.device_stats().0, 0, "nothing free");
+    let mut request = std::pin::pin!(planner.acquire(loaded, loaded, page));
+    let first = request.as_mut().now_or_never();
+    assert!(
+        first.is_none(),
+        "loaded: it waits for room, not refused: {:?}",
+        first.map(|r| r.err())
+    );
+    planner.port.release_device(pages);
+    shared.lock().unwrap().give_refs(list.pool, &held);
+    planner.pages_freed();
+    let mut answer = None;
+    for _ in 0..50 {
+        crate::rt::yield_now().await;
+        if let Some(found) = request.as_mut().now_or_never() {
+            answer = Some(found);
+            break;
+        }
+    }
+    assert!(
+        matches!(answer, Some(Ok(super::Acquired::Granted(_)))),
+        "loaded: granted once room comes back, as idle: {:?}",
+        answer.map(|r| r.err())
+    );
+
+    // Past the device: the ask itself is refused, by name.
+    let refused = planner
+        .acquire(
+            idle,
+            idle,
+            Demand {
+                kv_pages: total + 1,
+                rs: RsUnits::default(),
+            },
+        )
+        .now_or_never();
+    assert!(
+        matches!(refused, Some(Err(PlannerError::PastPool { .. }))),
+        "an ask past the device is refused by the ask: {:?}",
+        refused.map(|r| r.err())
+    );
+}

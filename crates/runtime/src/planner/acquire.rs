@@ -265,17 +265,13 @@ impl ResidencyPlanner {
             return Ok(Acquired::Granted(grant));
         }
         let (_, kv_total) = self.port.device_stats();
-        // The finisher grows on the device alone: an end past the device
-        // never finishes, and is refused by name at its first ask, the
-        // bound named (the declared context: a process states no end).
-        if !rise
-            && !snapshot
-            && let Some(end) = self.port.context_pages()
-            && end > self.device_pages_most()
-            && let Some(room) = self.port.room()
-        {
-            return Err(PlannerError::EndPastDevice { end, room });
-        }
+        // What a process may grow to (its declared context, or its prompt
+        // and output limit) refuses nothing here: only what it asks does,
+        // past the device alone, below. An end past the device was refused
+        // only where this ask was not granted at once, so the same request
+        // passed idle and failed under load; the capacity gate that kept a
+        // finisher growing on the device alone is gone, and a process that
+        // outgrows the room is the planner's to move, as every other is.
         if demand.kv_pages > kv_total && !rise {
             if let Some(room) = self.port.room() {
                 return Err(PlannerError::PastPool {
