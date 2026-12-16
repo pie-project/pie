@@ -316,5 +316,10 @@ def kandinsky_sr(c):
         s,
         forward,
         checkpoints = checkpoints,
-        latent = latent_space(channels = 16, spatial_compression = 8, temporal_compression = 1, first_frames = 1),
+        facts = {
+            "latent.channels": 16,
+            "latent.spatial_compression": 8,
+            "latent.temporal_compression": 1,
+            "latent.first_frames": 1,
+        },
     )

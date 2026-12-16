@@ -68,9 +68,9 @@ pub(crate) struct ModelGen<V> {
     pub(crate) driver: V,
     /// The knobs the driver reads (`{"xml_tools": True}`), or `None`.
     pub(crate) driver_args: V,
-    /// The latent space the model denoises in (`latent_space(...)`), or
-    /// `None` for a model that denoises nothing.
-    pub(crate) latent: V,
+    /// The facts it states by name for its guests (`{"latent.channels":
+    /// 32}`), a dict, empty where it states none.
+    pub(crate) facts: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModelGen<V> {
@@ -94,7 +94,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             acts: self.acts.freeze(freezer)?,
             driver: self.driver.freeze(freezer)?,
             driver_args: self.driver_args.freeze(freezer)?,
-            latent: self.latent.freeze(freezer)?,
+            facts: self.facts.freeze(freezer)?,
         })
     }
 }
@@ -119,7 +119,7 @@ where
             "acts" => Some(self.acts.to_value()),
             "driver" => Some(self.driver.to_value()),
             "driver_args" => Some(self.driver_args.to_value()),
-            "latent" => Some(self.latent.to_value()),
+            "facts" => Some(self.facts.to_value()),
             _ => None,
         }
     }
@@ -131,9 +131,9 @@ where
             "driver".into(),
             "driver_args".into(),
             "exclusive".into(),
+            "facts".into(),
             "forward".into(),
             "kv".into(),
-            "latent".into(),
             "media".into(),
             "parts".into(),
             "precisions".into(),
@@ -157,9 +157,11 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// a product over block-FP8 codes reads e4m3 activations in 1x128
     /// blocks), which a checkpoint served as stored takes; `driver`, the
     /// driver a host runs its turns by (`"chatml"`), and `driver_args`, the
-    /// knobs it reads, plain data that may nest; `latent`, the latent
-    /// space it denoises in (`latent_space(...)`), for a diffusion model. A
-    /// program's entry binds one as `MODEL`.
+    /// knobs it reads, plain data that may nest; `facts`, what it states
+    /// of itself by name for its guests to read (`{"latent.channels": 32}`),
+    /// each a bool, an int, a float, a string, or a list of ints or of
+    /// numbers, which the host passes through unread. A program's entry
+    /// binds one as `MODEL`.
     fn model<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
@@ -172,7 +174,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] acts: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] driver: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] driver_args: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] latent: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] facts: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         let parts = parts
@@ -262,15 +264,10 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             }
             args_of(driver_args)?;
         }
-        let latent = latent.into_option().unwrap_or_else(Value::new_none);
-        if !latent.is_none() {
-            crate::star::generative::latent_of(latent).map_err(|_| {
-                anyhow::anyhow!(
-                    "`model(..., latent = ...)`: `latent` is a `latent_space(...)`, not {}",
-                    latent.get_type()
-                )
-            })?;
-        }
+        let facts = facts
+            .into_option()
+            .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
+        facts_of(facts)?;
         Ok(heap.alloc(Model {
             state,
             forward,
@@ -283,7 +280,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             acts,
             driver,
             driver_args,
-            latent,
+            facts,
         }))
     }
 
@@ -1212,15 +1209,11 @@ impl Program {
         Some((driver, serde_json::Value::Object(args)))
     }
 
-    /// The latent space the model denoises in (`model(..., latent = ...)`),
-    /// if it states one: what a driver sizes its latents by.
+    /// The facts the model states by name for its guests (`model(...,
+    /// facts = ...)`), in name order: empty where it states none.
     #[must_use]
-    pub fn latent(&self) -> Option<crate::generative::LatentSpace> {
-        let latent = self.frozen_model().latent.to_value();
-        if latent.is_none() {
-            return None;
-        }
-        crate::star::generative::latent_of(latent).ok()
+    pub fn stated_facts(&self) -> crate::facts::Facts {
+        facts_of(self.frozen_model().facts.to_value()).expect("checked when the model was made")
     }
 
     /// The kv dtype the model prefers (`model(..., kv = ...)`), if it states one.
@@ -2954,6 +2947,80 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
         }
     }
     Ok(picks.len())
+}
+
+/// A model's named facts (`model(..., facts = ...)`): a dict of names to a
+/// bool, an int, a float, a string, or a list of ints or of numbers.
+fn facts_of(v: Value<'_>) -> anyhow::Result<crate::facts::Facts> {
+    use crate::facts::FactValue;
+    use starlark::values::UnpackValue;
+    let entries = dict_entries(v).ok_or_else(|| {
+        anyhow::anyhow!(
+            "`model(..., facts = ...)` maps each fact's name to its value, not {}",
+            v.get_type()
+        )
+    })?;
+    let int = |value: Value<'_>| {
+        (i64::unpack_value(value).ok().flatten()).filter(|_| value_is_int(value))
+    };
+    let float = |value: Value<'_>| value.downcast_ref::<StarlarkFloat>().map(|f| f.0);
+    let mut facts = BTreeMap::new();
+    for (key, value) in entries {
+        let name = (key.unpack_str())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("`model(..., facts = ...)`: a fact is named, not {key}")
+            })?;
+        let stated = if let Some(flag) = value.unpack_bool() {
+            Some(FactValue::Flag(flag))
+        } else if let Some(i) = int(value) {
+            Some(FactValue::Int(i))
+        } else if let Some(f) = float(value) {
+            Some(FactValue::Float(f))
+        } else if let Some(text) = value.unpack_str() {
+            Some(FactValue::Text(text.to_string()))
+        } else if let Some(list) = ListRef::from_value(value) {
+            let items: Vec<Value<'_>> = list.iter().collect();
+            if items.iter().all(|&item| int(item).is_some()) {
+                Some(FactValue::Ints(items.into_iter().filter_map(int).collect()))
+            } else {
+                (items.iter())
+                    .map(|&item| float(item).or_else(|| int(item).map(|i| i as f64)))
+                    .collect::<Option<Vec<f64>>>()
+                    .map(FactValue::Floats)
+            }
+        } else {
+            None
+        };
+        let stated = stated.ok_or_else(|| {
+            anyhow::anyhow!(
+                "`model(..., facts = ...)`: the fact `{name}` is a bool, an int, a float, a \
+                 string, or a list of ints or of numbers, not {}",
+                value.get_type()
+            )
+        })?;
+        if let FactValue::Float(f) = stated
+            && !f.is_finite()
+        {
+            anyhow::bail!(
+                "`model(..., facts = ...)`: the fact `{name}` is a finite float, not {f}"
+            );
+        }
+        if let FactValue::Floats(fs) = &stated
+            && let Some(f) = fs.iter().find(|f| !f.is_finite())
+        {
+            anyhow::bail!(
+                "`model(..., facts = ...)`: the fact `{name}` holds {f}, no finite float"
+            );
+        }
+        facts.insert(name.to_string(), stated);
+    }
+    Ok(facts.into_iter().collect())
+}
+
+/// Whether `value` is a Starlark int (a bool is not).
+fn value_is_int(value: Value<'_>) -> bool {
+    value.get_type() == "int"
 }
 
 /// The deepest a driver's knobs nest: what holds itself is refused.

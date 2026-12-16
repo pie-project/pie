@@ -161,5 +161,11 @@ fn the_projections_are_one_group_and_the_rope_constants_none() {
         assert_eq!(groups[grouped], "proj", "{grouped}");
     }
     assert!(!groups.contains_key("dit.rope.four"), "{groups:?}");
-    assert!(program.latent().is_some());
+    assert!(
+        program
+            .stated_facts()
+            .iter()
+            .any(|(name, _)| name == "latent.channels"),
+        "it states its latent space"
+    );
 }

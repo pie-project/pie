@@ -663,5 +663,10 @@ def sd15(c):
         s,
         forward,
         checkpoints = checkpoints,
-        latent = latent_space(channels = c.latent_ch, spatial_compression = 8, temporal_compression = 1, first_frames = 1),
+        facts = {
+            "latent.channels": c.latent_ch,
+            "latent.spatial_compression": 8,
+            "latent.temporal_compression": 1,
+            "latent.first_frames": 1,
+        },
     )

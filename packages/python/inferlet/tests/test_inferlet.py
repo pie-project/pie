@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 import os
 import sys
 
@@ -471,7 +472,42 @@ class TestDiffusionSurface:
 
         assert [i.name for i in model.lane([("mode", "denoise")]).inputs] == ["self_cond_ids"]
         assert model.draft_block() is None
+        assert model.latent() is None
+        assert model.schedule() is None
         assert model.run_ahead_window() == 4
+
+    def test_the_stated_facts_read_as_what_they_state(self, monkeypatch):
+        import wit_world.imports.model as wit
+        from conftest import FactStub
+        from inferlet import model
+
+        @dataclass
+        class V:
+            value: object
+
+        stated = [
+            FactStub("draft.mask_token", V(7)),
+            FactStub("draft.proposals_from", V(1)),
+            FactStub("draft.rows", V(16)),
+            FactStub("latent.channels", V(32)),
+            FactStub("latent.first_frames", V(1)),
+            FactStub("latent.spatial_compression", V(8)),
+            FactStub("latent.temporal_compression", V(1)),
+            FactStub("schedule.boundary", V(0.875)),
+            FactStub("schedule.kind", V("flow")),
+            FactStub("schedule.pinned_sigmas", V([1.0, 0.5])),
+            FactStub("schedule.shift", V(3.0)),
+            FactStub("schedule.stream_shift.video", V(12.0)),
+            FactStub("schedule.train_steps", V(1000)),
+        ]
+        monkeypatch.setattr(wit, "facts", lambda: stated)
+        assert model.draft_block() == model.BlockDrafter(16, 7, 1)
+        assert model.latent() == model.LatentSpace(32, 8, 1, 1)
+        assert model.schedule() == model.ScheduleFact(
+            model.ScheduleKind.FLOW, 3.0, 1000, 0.875, [1.0, 0.5], [model.StreamShift("video", 12.0)]
+        )
+        assert model.fact("latent.channels") == 32
+        assert model.fact("nothing") is None
 
     def test_pass_sets_a_model_switch(self):
         from inferlet.eta import ForwardPass

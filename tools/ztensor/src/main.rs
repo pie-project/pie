@@ -301,6 +301,9 @@ impl ui::Report for ArtifactInfo {
                 row("schedule", schedule.line());
                 row("train steps", schedule.train_steps.to_string());
             }
+            if !generative.facts.is_empty() {
+                row("facts", generative.facts.join("; "));
+            }
             if !generative.inputs.is_empty() {
                 row("inputs", generative.inputs.join(", "));
             }

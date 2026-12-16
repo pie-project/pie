@@ -1,17 +1,17 @@
-//! A diffusion program states the latent space it denoises in
-//! (`model(..., latent = latent_space(...))`): what a driver sizes its
-//! latents by, passed through, not known by the host.
+//! A program states facts of its model by name (`model(..., facts = {...})`):
+//! what a guest reads, a diffusion driver its latent space by, passed
+//! through, not known by the host.
 
-use poem::generative::LatentSpace;
+use poem::facts::FactValue;
 use poem::star::{Program, Source};
 
-fn entry(latent: &str) -> String {
+fn entry(facts: &str) -> String {
     format!(
         r#"
 def forward(s, inputs):
     output("velocity", s.proj(inputs.input("latents", dtype.bf16, "row", 64)))
 
-MODEL = model(struct(proj = linear(64, 64)), forward{latent})
+MODEL = model(struct(proj = linear(64, 64)), forward{facts})
 "#
     )
 }
@@ -21,30 +21,51 @@ fn open(text: &str) -> anyhow::Result<Program> {
 }
 
 #[test]
-fn a_stated_latent_space_is_the_program_s() {
+fn the_stated_facts_are_the_program_s_by_name_in_name_order() {
     let program = open(&entry(
-        ", latent = latent_space(channels = 16, spatial_compression = 8, \
-         temporal_compression = 4, first_frames = 1)",
+        r#", facts = {
+            "latent.spatial_compression": 8,
+            "latent.channels": 16,
+            "schedule.shift": 3.0,
+            "schedule.kind": "flow",
+            "schedule.pinned_sigmas": [1, 0.5],
+            "draft.rows": [16, 8],
+            "thinks": True,
+        }"#,
     ))
     .unwrap();
     assert_eq!(
-        program.latent(),
-        Some(LatentSpace {
-            channels: 16,
-            spatial_compression: 8,
-            temporal_compression: 4,
-            first_frames: 1,
-        })
+        program.stated_facts(),
+        vec![
+            ("draft.rows".to_string(), FactValue::Ints(vec![16, 8])),
+            ("latent.channels".to_string(), FactValue::Int(16)),
+            ("latent.spatial_compression".to_string(), FactValue::Int(8)),
+            ("schedule.kind".to_string(), FactValue::Text("flow".into())),
+            (
+                "schedule.pinned_sigmas".to_string(),
+                FactValue::Floats(vec![1.0, 0.5])
+            ),
+            ("schedule.shift".to_string(), FactValue::Float(3.0)),
+            ("thinks".to_string(), FactValue::Flag(true)),
+        ]
     );
 }
 
 #[test]
-fn a_model_stating_none_denoises_in_none() {
-    assert_eq!(open(&entry("")).unwrap().latent(), None);
+fn a_model_stating_none_states_no_fact() {
+    assert!(open(&entry("")).unwrap().stated_facts().is_empty());
 }
 
 #[test]
-fn a_latent_that_is_no_latent_space_is_refused() {
-    let why = open(&entry(", latent = 16")).unwrap_err();
-    assert!(format!("{why:#}").contains("latent_space"), "{why:#}");
+fn facts_that_are_no_dict_of_plain_values_are_refused() {
+    for (facts, says) in [
+        (", facts = 16", "maps each fact's name"),
+        (", facts = {1: 2}", "a fact is named"),
+        (r#", facts = {"a": {"b": 1}}"#, "the fact `a` is a bool"),
+        (r#", facts = {"a": [1, "b"]}"#, "the fact `a` is a bool"),
+        (r#", facts = {"a": float("inf")}"#, "finite float"),
+    ] {
+        let why = open(&entry(facts)).unwrap_err();
+        assert!(format!("{why:#}").contains(says), "{facts}: {why:#}");
+    }
 }

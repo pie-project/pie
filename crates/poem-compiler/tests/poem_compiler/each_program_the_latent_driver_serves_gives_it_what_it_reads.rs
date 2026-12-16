@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 
+use poem::facts::FactValue;
 use poem::star::{Knobs, Program, Source};
 use poem_ir::Platform;
 
@@ -121,8 +122,21 @@ fn a_program_stating_the_latent_driver_gives_it_what_it_reads() {
     for entry in SERVED {
         let program = opened(entry);
         template(entry, &program);
-        let latent = (program.latent()).unwrap_or_else(|| panic!("{entry}: no latent space"));
-        assert_eq!(latent.temporal_compression, 1, "{entry} draws pictures");
+        let facts = program.stated_facts();
+        for fact in ["channels", "spatial_compression", "first_frames"] {
+            let name = format!("latent.{fact}");
+            assert!(
+                matches!(
+                    facts.iter().find(|(n, _)| *n == name),
+                    Some((_, FactValue::Int(1..)))
+                ),
+                "{entry}: no `{name}`"
+            );
+        }
+        assert!(
+            facts.contains(&("latent.temporal_compression".into(), FactValue::Int(1))),
+            "{entry} draws pictures"
+        );
         assert_eq!(program.tokenizers().len(), 1, "{entry}: one tokenizer");
         let trace = program
             .trace(entry, Platform::Cuda, &Knobs::default())

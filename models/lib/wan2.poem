@@ -814,5 +814,10 @@ def wan2(c):
         s,
         forward,
         checkpoints = checkpoints,
-        latent = latent_space(channels = c.channels, spatial_compression = c.spatial_compression, temporal_compression = 4, first_frames = 1),
+        facts = {
+            "latent.channels": c.channels,
+            "latent.spatial_compression": c.spatial_compression,
+            "latent.temporal_compression": 4,
+            "latent.first_frames": 1,
+        },
     )

@@ -134,9 +134,8 @@ pub fn register(
         identity,
     } = read;
     let identity = identity_of(&deployment, metadata, &identity);
-    let generative = deployment.try_generative().map_err(|why| {
-        anyhow!("`{model_id}` states generative facts this runtime refuses: {why}")
-    })?;
+    let stated_facts = facts_of(&deployment, &eta)
+        .map_err(|why| anyhow!("`{model_id}` states facts this runtime refuses: {why}"))?;
 
     let model = Arc::new(Model {
         name,
@@ -155,7 +154,7 @@ pub fn register(
         missing_tokenizers,
         vocab_size: deployment.model.vocab,
         num_layers: deployment.deploy.layers.unwrap_or(deployment.model.layers),
-        generative,
+        stated_facts,
         identity,
     });
     one_input_a_name_a_reading(&model)
@@ -164,6 +163,40 @@ pub fn register(
         anyhow!("a model is already registered; the runtime serves exactly one model")
     })?;
     Ok(())
+}
+
+/// The facts `deployment` states, and those of the block drafter `eta`'s
+/// engines seed ([`poem::facts::of_drafter`]).
+fn facts_of(
+    deployment: &crate::catalog::Deployment,
+    eta: &EtaCaps,
+) -> std::result::Result<poem::facts::Facts, String> {
+    let drafter = (eta.draft_block > 0).then_some(poem_ir::BlockDrafter {
+        rows: eta.draft_block,
+        mask_token: eta.draft_mask_token,
+        proposals_from: eta.draft_proposals_from,
+    });
+    with_drafter(deployment.facts().map_err(|why| why.0)?, drafter)
+}
+
+/// `facts`, and those of `drafter`, where the engines seed one.
+fn with_drafter(
+    mut facts: poem::facts::Facts,
+    drafter: Option<poem_ir::BlockDrafter>,
+) -> std::result::Result<poem::facts::Facts, String> {
+    let Some(drafter) = drafter else {
+        return Ok(facts);
+    };
+    for (name, value) in poem::facts::of_drafter(drafter) {
+        if facts.iter().any(|(stated, _)| *stated == name) {
+            return Err(format!(
+                "`{name}` is its block drafter's (`block_drafter(...)`), which the host states"
+            ));
+        }
+        facts.push((name, value));
+    }
+    facts.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(facts)
 }
 
 fn one_input_a_name_a_reading(model: &Model) -> std::result::Result<(), String> {
@@ -401,7 +434,8 @@ pub struct Model {
     missing_tokenizers: BTreeMap<String, String>,
     vocab_size: u32,
     num_layers: u32,
-    generative: Option<poem::generative::Generative>,
+    /// What it states by name for its guests, in name order.
+    stated_facts: poem::facts::Facts,
     identity: state::ModelIdentity,
 }
 
@@ -716,8 +750,11 @@ impl Model {
             .find(|decl| decl.name == name)
     }
 
-    pub fn generative(&self) -> Option<&poem::generative::Generative> {
-        self.generative.as_ref()
+    /// The facts it states by name for its guests, in name order: its
+    /// program's (an older package's generative facts by the same names),
+    /// and the block drafter its engines seed (`draft.*`).
+    pub fn stated_facts(&self) -> &[(String, poem::facts::FactValue)] {
+        &self.stated_facts
     }
 
     pub fn kv_page_size(&self) -> u32 {
@@ -734,6 +771,43 @@ impl Model {
 
     pub fn eta_caps(&self) -> EtaCaps {
         self.eta_caps
+    }
+}
+
+#[cfg(test)]
+mod facts_tests {
+    use super::*;
+    use poem::facts::FactValue::{Int, Text};
+
+    #[test]
+    fn a_seeded_block_drafter_joins_the_stated_facts_in_name_order() {
+        let stated = vec![
+            ("latent.channels".to_string(), Int(16)),
+            ("schedule.kind".to_string(), Text("flow".into())),
+        ];
+        let drafter = poem_ir::BlockDrafter {
+            rows: 16,
+            mask_token: 7,
+            proposals_from: 1,
+        };
+        assert_eq!(with_drafter(stated.clone(), None).unwrap(), stated);
+        let names: Vec<String> = (with_drafter(stated.clone(), Some(drafter)).unwrap())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "draft.mask_token",
+                "draft.proposals_from",
+                "draft.rows",
+                "latent.channels",
+                "schedule.kind"
+            ]
+        );
+        let clash = vec![("draft.rows".to_string(), Int(4))];
+        let why = with_drafter(clash, Some(drafter)).unwrap_err();
+        assert!(why.contains("draft.rows"), "{why}");
     }
 }
 
