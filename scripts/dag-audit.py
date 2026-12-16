@@ -13,17 +13,19 @@ Checks:
    - `engine` has zero direct or transitive dependency on `shard`, `runtime`, `poem-compiler`, `engine-*`, `backend-*`, or `kernels-*`.
 4. Wire purity on `crates/engine/src/wire.rs`: zero `dyn Any`, `dyn Fn`/`FnOnce`/`FnMut`,
    `&'static` borrows, or raw pointers (`*const`/`*mut`) inside any serialized `pub struct`/`pub enum`.
-5. The v2 invariants (REDESIGN v2), report-only until their tracks land (`--v2-strict`
-   fails on them):
-   - zero vendor names (`openai`, `anthropic`, `gemini`, any case) in any file under `crates/`;
+5. Zero vendor names (`openai`, `anthropic`, `gemini`, any case) in any file under
+   `crates/` but the working files a PR does not carry (`SCRUBBED`), always enforced.
+6. The v2 invariants, report-only until their tracks land (`--v2-strict` fails on them):
    - zero `driver`, `driver_args` or `ROUTES` in any `.poem`;
    - zero checkpoint mapping (`checkpoints`) in `models/**/*.poem`;
    - no `.poem` under `models/` but parameterized families (`models/<family>.poem` defining
      `def model(`) and `models/lib/`.
 
-`--v2-only` runs the v2 invariants alone (no `cargo`), and prints their tally.
+`--v2-only` runs the vendor-name gate and the v2 invariants alone (no `cargo`), and
+prints their tally.
 """
 
+import fnmatch
 import json
 import re
 import subprocess
@@ -450,10 +452,46 @@ V2_CHECKPOINTS = re.compile(r"\bcheckpoints\b")
 V2_FAMILY = re.compile(r"^def\s+model\s*\(", re.MULTILINE)
 
 
-def check_v2_vendor_names():
+# The working files a PR does not carry (the scrub before it goes): recorded
+# goldens and fixtures, the equivalence suites, and the tests that read them.
+SCRUBBED = [
+    "*/harness/*",
+    "crates/poem-compiler/tests/fixtures/*",
+    "crates/poem-compiler/tests/poem_compiler/equivalence/*",
+    "crates/poem-compiler/tests/poem_compiler/pins/*",
+    "crates/poem-compiler/tests/poem_compiler/every_encoder_family_serves_its_older_deployments/*",
+    "crates/poem-compiler/tests/poem_compiler/*older_deployment*.rs",
+    "crates/poem-compiler/tests/poem_compiler/*as_pinned.rs",
+    "crates/backend-cpu/tests/backend_cpu/*.f32",
+    "crates/backend-cpu/tests/backend_cpu/*.py",
+    "crates/runtime/tests/fixtures/stills*",
+    "crates/poem/tests/fixtures/smart_resize/*",
+]
+SCRUBBED_READER = re.compile(r"\bequivalence::|fixtures/(stills|smart_resize)|stills_paddleocr")
+
+
+def scrubbed(rel, files):
+    """Whether `rel` is a working file, or a test reading one (`files`, by name)."""
+    if any(fnmatch.fnmatch(rel, g) for g in SCRUBBED):
+        return True
+    if not rel.endswith(".rs") or "/tests/" not in rel:
+        return False
+    text = "\n".join(text_lines(rel))
+    return bool(SCRUBBED_READER.search(text)) or any(name in text for name in files)
+
+
+def check_vendor_names():
     """Each file under `crates/` naming a vendor API, with its line count."""
     problems = []
-    for rel in tracked("crates"):
+    rels = tracked("crates")
+    files = {
+        Path(r).name
+        for r in rels
+        if any(fnmatch.fnmatch(r, g) for g in SCRUBBED) and not r.endswith((".rs", ".md"))
+    }
+    for rel in rels:
+        if scrubbed(rel, files):
+            continue
         hits = [n for n, line in enumerate(text_lines(rel), 1) if V2_VENDORS.search(line)]
         if hits:
             problems.append(
@@ -504,7 +542,6 @@ def check_v2_models_layout():
 
 
 V2_CHECKS = [
-    ("vendor-names", "vendor-name files in crates/", check_v2_vendor_names),
     ("poem-drivers", "driver/driver_args/ROUTES lines in .poem", check_v2_poem_drivers),
     ("poem-checkpoints", "models/ .poem with checkpoint mapping", check_v2_poem_checkpoints),
     ("models-layout", "models/ .poem neither a family nor in models/lib", check_v2_models_layout),
@@ -531,13 +568,17 @@ def main() -> int:
         print(f"dag-audit: unknown argument(s) {sorted(unknown)}", file=sys.stderr)
         return 2
     strict = "--v2-strict" in args
+    vendors = check_vendor_names()
+    for p in vendors:
+        print(f"dag-audit: {p}", file=sys.stderr)
+    print(f"dag-audit: {len(vendors)} vendor-name files in crates/")
     v2 = run_v2()
     if v2 and not strict:
         print("dag-audit v2: report-only (`--v2-strict` fails on these)")
     if "--v2-only" in args:
-        return 1 if strict and v2 else 0
+        return 1 if vendors or (strict and v2) else 0
     graph, pkgs = load_workspace_graph()
-    problems = []
+    problems = list(vendors)
     problems.extend(check_cycles(graph))
     problems.extend(check_tiers_and_seams(graph, pkgs))
     problems.extend(check_workspace_layout(pkgs))
