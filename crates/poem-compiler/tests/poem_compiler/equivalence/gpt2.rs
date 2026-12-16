@@ -86,23 +86,14 @@ pub fn program_edited(entry: &str, from: &str, to: &str) -> poem::star::Program 
     poem::star::Program::open(&source, entry).unwrap_or_else(|e| panic!("{e:#}"))
 }
 
-/// Whether `program` traces, for the catalog's deployment `deployment`, the
+/// Whether `program` traces, for the older deployment `deployment`, the
 /// graph that deployment does: the first difference, if not.
 pub fn traced_difference(deployment: &str, program: &poem::star::Program) -> Option<String> {
-    let d = poem_compiler::catalog::deployment(deployment).expect("the catalog serves it");
-    let knobs = super::knobs(d).expect("the deployment's knobs");
-    let platform = poem::Platform::Cuda;
-    let old = d
-        .package()
-        .unwrap()
-        .trace(&d.model.id, &d.deploy, &d.name, platform)
-        .expect("the deployment traces");
-    let new = match program.trace(&d.name, platform, &knobs) {
+    let d = super::retired::older(deployment).expect("an older deployment");
+    let knobs = d.knobs().expect("the deployment's knobs");
+    let new = match program.trace(&d.name, poem::Platform::Cuda, &knobs) {
         Ok(t) => t,
         Err(e) => return Some(format!("{e:#}")),
     };
-    if let Err(e) = poem::star::same_lanes(&old, &new) {
-        return Some(e.to_string());
-    }
-    poem_ir::canon::difference(&old, &new)
+    d.same_graph(&new, "the program").err()
 }

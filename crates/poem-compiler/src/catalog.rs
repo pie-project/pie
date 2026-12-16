@@ -2182,7 +2182,6 @@ mod lb1_tests {
             ("gemma4", "gemma4-sim-bf16-kv-bf16"),
             ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16"),
             ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
-            ("llama3", "llama33-70b-mini-l4-bf16-kv-bf16"),
             ("mimo2", "mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16"),
             ("muse_glimmer", "muse-glimmer-30b-mini-l24-bf16-kv-bf16"),
             ("muse_spark", "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-bf16"),
@@ -2203,13 +2202,10 @@ mod lb1_tests {
             ("florence2", "florence2-mini-bf16-kv-bf16"),
             ("gemma3", "gemma3-mini-bf16-kv-bf16"),
             ("kokoro", "kokoro-mini-bf16-kv-bf16"),
-            ("llama4", "llama4-mini-bf16-kv-bf16"),
-            ("mistral3", "mistral3-mini-bf16-kv-bf16"),
             ("moondream2", "moondream2-mini-bf16-kv-bf16"),
             ("omnivoice", "omnivoice-mini-bf16-kv-bf16"),
             ("paddleocr_vl", "paddleocr-vl-mini-bf16-kv-bf16"),
             ("parakeet", "parakeet-mini-bf16-kv-bf16"),
-            ("phi4", "phi4-mini-sim-bf16-kv-bf16"),
             ("qwen25_vl", "qwen25-vl-mini-bf16-kv-bf16"),
             ("qwen3_vl", "qwen3-vl-mini-bf16-kv-bf16"),
             ("unlimited_ocr", "unlimited-ocr-mini-bf16-kv-bf16"),
@@ -2234,15 +2230,7 @@ mod lb1_tests {
             ("vjepa2", "vjepa2-mini-bf16-kv-bf16"),
             ("wav2vec2", "wav2vec2-mini-bf16-kv-bf16"),
             ("convnext", "convnext-mini-bf16-kv-bf16"),
-            ("falcon", "falcon1-mini-bf16-kv-bf16"),
             ("gemma2", "gemma2-mini-bf16-kv-bf16"),
-            ("gpt2", "gpt2-mini-bf16-kv-bf16"),
-            ("gpt_neox", "gpt-neox-mini-bf16-kv-bf16"),
-            ("llama", "llama1-mini-bf16-kv-bf16"),
-            ("llama2", "llama2-mini-bf16-kv-bf16"),
-            ("mistral", "mistral1-mini-bf16-kv-bf16"),
-            ("mixtral", "mixtral-mini-bf16-kv-bf16"),
-            ("phi2", "phi2-mini-bf16-kv-bf16"),
             ("vit", "vit-mini-bf16-kv-bf16"),
         ];
         let tmp_zt = std::env::temp_dir().join("pie_n2_empty_ckpt.zt");
@@ -2301,8 +2289,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            67,
-            "expected 67 single-file model packages in models/"
+            55,
+            "expected 55 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();

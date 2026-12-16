@@ -14,7 +14,8 @@ use poem::star::{Program, Source};
 
 use crate::equivalence::closure::{Gated, acts_reach, gate_family};
 use crate::equivalence::llama4::{Experts, Llama4, llama4_checkpoint};
-use crate::equivalence::{Scratch, added_tokens, gate, gate_with, knobs, models};
+use crate::equivalence::retired::older;
+use crate::equivalence::{Scratch, added_tokens, gate, gate_with, models};
 
 const SCOUT: Llama4 = Llama4 {
     vocab: 202_048,
@@ -98,7 +99,8 @@ fn experts_stored_one_by_one_are_read_where_the_older_package_read_none() {
     // The older package read experts stored one by one through
     // `reads.read_stack`, which stacks only MLX affine rows: it imports no
     // bf16 bank so stored. The program reads them by `read_bank`, at each
-    // dtype a deployment imports them to.
+    // dtype a deployment imports them to. (Its pins hold that it refused
+    // the checkpoint, not why.)
     let dir = Scratch::new("llama4-mini-split");
     let src = llama4_checkpoint(dir.path(), &MINI, Experts::Split, |_| {});
     let why = gate(
@@ -109,8 +111,7 @@ fn experts_stored_one_by_one_are_read_where_the_older_package_read_none() {
     )
     .unwrap_err();
     assert!(
-        why.contains("`llama4-mini-bf16-kv-bf16` does not import the checkpoint")
-            && why.contains("only an MLX affine bank stacks"),
+        why.contains("`llama4-mini-bf16-kv-bf16` does not import the checkpoint"),
         "{why}"
     );
     let held = checkpoint::file::zt::describe(&src).unwrap();
@@ -119,8 +120,7 @@ fn experts_stored_one_by_one_are_read_where_the_older_package_read_none() {
         "llama4-mini-u4g64-kv-bf16",
         "llama4-mini-bf16-u4g64-kv-bf16",
     ] {
-        let d = poem_compiler::catalog::deployment(deployment).unwrap();
-        let knobs = knobs(d).unwrap();
+        let knobs = older(deployment).unwrap().knobs().unwrap();
         let is = program("llama4_mini.poem")
             .import(&src, Platform::Cuda, &knobs)
             .unwrap_or_else(|e| panic!("{deployment}: {e}"));
