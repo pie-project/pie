@@ -428,7 +428,8 @@ fn overlay_files() -> Vec<(String, String)> {
 }
 
 /// The entries and libraries this build embeds, the overlay's files over
-/// them, as one directory.
+/// them, as one directory: an entry may load another (a chat tune, its base's
+/// dimensions).
 fn embedded_source() -> Source {
     let mut files: BTreeMap<String, String> = embedded::PACKAGES
         .iter()
@@ -450,7 +451,10 @@ fn embedded_source() -> Source {
 fn embedded_entry(stem: &str) -> Option<Result<poem::star::Program, Refused>> {
     let file = format!("{stem}.poem");
     let overlaid = overlay_files().iter().any(|(path, _)| *path == file);
-    if !overlaid && !embedded::PACKAGES.iter().any(|(name, _)| *name == stem) {
+    let embeds = |(name, files): &(&str, &[(&str, &str)])| {
+        *name == stem && files.len() == 1 && files[0].0 == file
+    };
+    if !overlaid && !embedded::PACKAGES.iter().any(embeds) {
         return None;
     }
     let opened = poem::star::Program::open(&embedded_source(), &file)
@@ -568,6 +572,29 @@ mod tests {
         let catalog = embedded();
         assert!(catalog.package("qwen4").is_some());
         assert!(catalog.package("qwen35_tiny").is_none());
+    }
+
+    #[test]
+    fn every_embedded_entry_opens_by_its_name() {
+        // As a server with no models beside it opens one: each alone, over
+        // what this build embeds.
+        assert!(
+            beside_this("qwen35_tiny").iter().all(|path| !path.exists()),
+            "models lie beside this test"
+        );
+        let shut: Vec<String> = entries()
+            .iter()
+            .filter_map(|stem| open_spec(stem).err().map(|why| why.0))
+            .collect();
+        assert!(shut.is_empty(), "{}", shut.join("\n"));
+        // An older package is no entry.
+        let package = embedded::PACKAGES
+            .iter()
+            .find(|(_, files)| files.len() > 1)
+            .map(|(name, _)| *name);
+        if let Some(name) = package {
+            assert!(embedded_entry(name).is_none(), "{name}");
+        }
     }
 
     #[test]
