@@ -9,7 +9,9 @@
 
 use crate::equivalence::altered::altered_gate;
 use crate::equivalence::inkling::{inkling, inkling_checkpoint, inkling_small};
-use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with};
+use crate::equivalence::{
+    Scratch, gate, gate_as_stored, gate_by_target, gate_with, untold, widens_release,
+};
 
 fn entry(model: &str) -> &'static str {
     match model {
@@ -159,5 +161,29 @@ fn a_checkpoint_stored_at_other_extents_is_caught() {
             why.contains("does not import") || why.contains("does not plan"),
             "{name}: {why}"
         );
+    }
+}
+
+/// The NVFP4 releases as they are published, imported to bf16 as the older
+/// package imports them. Neither tells what to serve it as: its routed
+/// experts are NVFP4 beside shared ones in bf16, one weight here, and the
+/// program is refused by name rather than held at either.
+#[test]
+fn the_nvfp4_releases_are_widened_as_the_older_package_widens_them() {
+    for (release, entry, deployments) in [
+        (
+            "inkling-nvfp4",
+            "inkling_l66.poem",
+            &["inkling-bf16-kv-bf16", "inkling-bf16-kv-e4m3"][..],
+        ),
+        (
+            "inkling-small-nvfp4",
+            "inkling_small.poem",
+            &["inkling-small-bf16-kv-bf16"][..],
+        ),
+    ] {
+        widens_release(release, entry, deployments);
+        let why = untold(release, entry);
+        assert!(why.contains("mlp.experts.w2_weight"), "{release}: {why}");
     }
 }

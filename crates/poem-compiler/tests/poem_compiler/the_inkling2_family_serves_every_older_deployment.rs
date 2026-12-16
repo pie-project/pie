@@ -8,7 +8,9 @@
 //! keeps its experts as codes the deployments widen to bf16.
 
 use crate::equivalence::altered::altered_gate;
-use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with};
+use crate::equivalence::{
+    Scratch, gate, gate_as_stored, gate_by_target, gate_with, untold, widens_release,
+};
 use crate::the_inkling_2_import_reads_the_release::{mlx_release, release, synthetic};
 
 const MINI: &str = "inkling2_mini_l12_e16.poem";
@@ -106,4 +108,15 @@ fn a_four_bit_conversion_served_as_bf16_is_caught() {
     let src = synthetic(dir.path(), &mlx_release());
     let why = gate_as_stored("inkling2-mini-l12-e16-bf16-kv-bf16", MINI, &src, None).unwrap_err();
     assert!(why.contains(MINI), "{why}");
+}
+
+/// The release as it is published, imported to bf16 as the older package
+/// imports it. Its experts are NVFP4 and MXFP8 codes under scales no dtype
+/// here holds, so none is served as stored: refused, naming them.
+#[test]
+fn the_release_is_widened_as_the_older_package_widens_it() {
+    let entry = "inkling2_mini.poem";
+    widens_release("inkling2-mini", entry, &["inkling2-mini-bf16-kv-bf16"]);
+    let why = untold("inkling2-mini", entry);
+    assert!(why.contains("mlp.experts.w2_weight"), "{why}");
 }
