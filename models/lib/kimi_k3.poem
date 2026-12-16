@@ -13,11 +13,10 @@
 # package refused any other. Its latent rows and indexer keys are kept at
 # the deployment's kv dtype.
 #
-# Read from transformers' names under `language_model.` or `model.`, or
-# llama.cpp's GGUF names (a model without an indexer).
+# Read from transformers' names under `language_model.` or `model.`. A GGUF
+# is refused by name: llama.cpp's spelling of it is not read.
 
 load("./attn.poem", "attend_mla", "mla_latents")
-load("./checkpoints.poem", "read_fused")
 load("./elemwise.poem", "gate_sigmoid_mul", "residual_add", _res_blend = "res_blend")
 load("./mlp.poem", "gating", "glu")
 load("./nn.poem", "causal_conv", "layernorm", "rmsnorm")
@@ -298,13 +297,7 @@ def decoder_layer(l, c, is_mla, num_experts, top_k):
     return module(s, forward)
 
 # How a Kimi-K3 checkpoint is laid out: transformers' names under
-# `language_model.`, or under `model.` as a text-only cut flattens them, or
-# llama.cpp's GGUF names (a model without a DSA indexer).
-
-GGUF_EMBED = "token_embd.weight"
-
-def _blk(l, leaf):
-    return "blk.{}.{}".format(l, leaf)
+# `language_model.`, or under `model.` as a text-only cut flattens them.
 
 def _lifted(w):
     """`w`'s shape, its cut axis left for the stack to fill."""
@@ -463,50 +456,13 @@ def _huggingface(r, c, m, trunk, head):
         r.read(o.norm, trunk + "output_attn_res_norm.weight")
         r.read(o.proj, trunk + "output_attn_res_proj.weight")
 
-def _gguf(b, r, m):
-    r.read(m.embed, GGUF_EMBED)
-    r.read(m.final_norm.w, "output_norm.weight")
-    r.read(m.head, "output.weight")
-    for l, w in enumerate(m.layers):
-        r.read(w.mixer_norm.w, _blk(l, "attn_norm.weight"))
-        r.read(w.mlp_norm.w, _blk(l, "ffn_norm.weight"))
-        if w.res_blend != None:
-            r.read(w.res_blend.norm, _blk(l, "attn_res_norm.weight"))
-            r.read(w.res_blend.proj, _blk(l, "attn_res_proj.weight"))
-        a = w.mixer
-        if hasattr(a, "q_a_proj"):
-            r.read(a.q_a_proj, _blk(l, "attn_q_a.weight"))
-            r.read(a.q_a_norm.w, _blk(l, "attn_q_a_norm.weight"))
-            r.read(a.q_b_proj, _blk(l, "attn_q_b.weight"))
-            r.read(a.kv_a_proj, _blk(l, "attn_kv_a_mqa.weight"))
-            r.read(a.kv_a_norm.w, _blk(l, "attn_kv_a_norm.weight"))
-            r.read(a.kv_b_proj, _blk(l, "attn_kv_b.weight"))
-            r.read(a.gate, _blk(l, "attn_gate.weight"))
-            r.read(a.o_proj, _blk(l, "attn_output.weight"))
-        else:
-            read_fused(b, [a.q, a.k, a.v], _blk(l, "ssm_in.weight"))
-            r.read(a.conv.w, _blk(l, "ssm_conv1d.weight"))
-            r.read(a.f_a, _blk(l, "ssm_f_a.weight"))
-            r.read(a.f_b, _blk(l, "ssm_f_b.weight"))
-            r.read(a.b, _blk(l, "ssm_beta.weight"))
-            r.read(a.dt_bias, _blk(l, "ssm_dt.bias"))
-            r.read(a.a_log, _blk(l, "ssm_a"))
-            r.read(a.gate, _blk(l, "ssm_gate.weight"))
-            r.read(a.o_norm, _blk(l, "ssm_norm.weight"))
-            r.read(a.o_proj, _blk(l, "ssm_out.weight"))
-        f = w.mlp
-        if not hasattr(f, "router"):
-            r.read(f.gate, _blk(l, "ffn_gate.weight"))
-            r.read(f.up, _blk(l, "ffn_up.weight"))
-            r.read(f.down, _blk(l, "ffn_down.weight"))
-            continue
-        r.read(f.router, _blk(l, "ffn_gate_inp.weight"))
-        r.read(f.gate, _blk(l, "ffn_gate_exps.weight"))
-        r.read(f.up, _blk(l, "ffn_up_exps.weight"))
-        r.read(f.down, _blk(l, "ffn_down_exps.weight"))
-        r.read(f.shared.gate, _blk(l, "ffn_gate_shexp.weight"))
-        r.read(f.shared.up, _blk(l, "ffn_up_shexp.weight"))
-        r.read(f.shared.down, _blk(l, "ffn_down_shexp.weight"))
+def unsupported_gguf():
+    """llama.cpp's GGUF of K3: recognized, to be refused by name."""
+    return checkpoint(
+        "gguf",
+        recognizes = lambda ckpt: text_attribute("general.architecture") == "kimi-k3",
+        extra = lambda b, s: fail("Kimi-K3's GGUF format is not supported; import it from the safetensors release"),
+    )
 
 def checkpoints_of(c):
     has_dsa = getattr(c, "index_heads", None) != None
@@ -524,11 +480,7 @@ def checkpoints_of(c):
             recognizes = lambda chk: has("model." + kda) and (has("model." + first_mla_ix) == has_dsa),
             extra = lambda b, s: _huggingface(reads(b), c, s, "model.", "lm_head.weight"),
         ),
-        checkpoint(
-            "gguf",
-            recognizes = lambda chk: has("blk.0.ssm_f_a.weight") and not has_dsa,
-            extra = lambda b, s: _gguf(b, reads(b), s),
-        ),
+        unsupported_gguf(),
     ]
 
 # Root model: KDA linear attention with an MLA layer every fourth (and at the
@@ -577,7 +529,7 @@ def kimi_k3(c, layers = None, experts = None):
 
     def checkpoints(b, s):
         if s.tokenizer != None:
-            b.read_tokenizer(s.tokenizer, ["tiktoken.model", "gguf:tokenizer.ggml"])
+            b.read_tokenizer(s.tokenizer, ["tiktoken.model"])
         return checkpoints_of(c)
 
     return model(

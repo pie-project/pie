@@ -11,6 +11,7 @@ use poem_compiler::identify::{Unidentified, identify_entry};
 use poem_ir::Platform;
 
 use crate::equivalence::deepseek3::{Deepseek3Layout, V32_MINI, deepseek3_checkpoint};
+use crate::equivalence::gemma::{GgufKv, listed_gguf, write_gguf};
 use crate::equivalence::glm5::{GLM53_MINI, Glm5Layout, glm5_checkpoint};
 use crate::equivalence::nanbeige4::{nanbeige4_checkpoint, nanbeige43_3b};
 use crate::equivalence::qwen::{Qwen, QwenLayout, qwen_checkpoint};
@@ -1099,4 +1100,36 @@ fn a_checkpoint_no_entry_reads_names_the_nearest_and_what_it_misses() {
     };
     assert_eq!(entry, "qwen35_tiny");
     assert!(miss.contains("mlp"), "{miss}");
+}
+
+#[test]
+fn kimi_k3_s_published_gguf_is_refused_by_name_and_read_by_no_family() {
+    // `releases/kimi_k3_gguf.txt` is its header's: the names and shapes.
+    let dir = Scratch::new("identify-kimi-gguf");
+    let path = dir.path().join("model.gguf");
+    write_gguf(
+        &path,
+        &[("general.architecture", GgufKv::Str("kimi-k3"))],
+        &listed_gguf("kimi_k3_gguf"),
+    );
+    let src = ztensor_compat::index(&path).unwrap();
+    let refusal = "Kimi-K3's GGUF format is not supported";
+    let mut shelf = Shelf::over(poem::star::Source::dir(models()));
+    let mut refusing = 0;
+    for stem in entries() {
+        let program = shelf.open(&format!("{stem}.poem")).unwrap();
+        let fit = program.fits(&src);
+        if program.files().any(|f| f == "lib/kimi_k3.poem") {
+            let Fit::Misfit(why) = fit else {
+                panic!("`{stem}` takes the GGUF for its own");
+            };
+            assert!(why.contains(refusal), "`{stem}`: {why}");
+            refusing += 1;
+        } else {
+            assert!(matches!(fit, Fit::Foreign), "`{stem}` recognizes it");
+        }
+    }
+    assert_eq!(refusing, 7);
+    let why = identified(&dir, &src, None).map(|d| d.name).unwrap_err();
+    assert!(why.to_string().contains(refusal), "{why}");
 }

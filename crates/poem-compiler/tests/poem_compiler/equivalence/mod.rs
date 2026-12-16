@@ -90,6 +90,7 @@ pub mod qwen;
 pub mod qwen25_vl;
 pub mod qwen3_asr;
 pub mod qwen3_vl;
+pub mod releases;
 pub mod retired;
 pub mod smolvla;
 pub mod unlimited_ocr;

@@ -8,10 +8,11 @@
 use std::collections::BTreeMap;
 
 use crate::equivalence::gemma::{
-    Aux, Gemma4, Gemma4Layout, Ggml, gemma4_checkpoint, gemma4_checkpoint_with, gemma4_gguf,
+    Aux, Gemma4, Gemma4Layout, Ggml, GgufKv, gemma4_checkpoint, gemma4_checkpoint_with,
+    gemma4_gguf, gemma4_published_gguf, listed_gguf, write_gguf,
 };
 use crate::equivalence::{
-    Scratch, added_tokens, gate, gate_as_stored, gate_by_target, gate_with, models,
+    Scratch, added_tokens, gate, gate_as_stored, gate_by_target, gate_with, imported, loads, models,
 };
 
 const BIG_TOWER: Option<(u64, u64, u64, u64, u64, bool, bool)> =
@@ -471,6 +472,59 @@ fn a_gguf_reads_as_the_older_deployments_read_it() {
 /// The bf16 deployments of the sizes without experts, serving no part:
 /// those read as stored, and the one-layer miniature's refused alike.
 const GGUF_STORED: (usize, usize) = (14, 1);
+
+/// The sizes with no routed experts whose GGUF is published, each with the
+/// list of that file's tensors (as `unsloth/gemma-4-*-GGUF` stores it bf16).
+const PUBLISHED_GGUFS: [(&str, &str); 4] = [
+    ("gemma4_e2b.poem", "gemma4_e2b_gguf"),
+    ("gemma4_e4b.poem", "gemma4_e4b_gguf"),
+    ("gemma4_12b.poem", "gemma4_12b_gguf"),
+    ("gemma4_31b.poem", "gemma4_31b_gguf"),
+];
+
+#[test]
+fn the_published_ggufs_are_read() {
+    let ids = added_tokens("gemma4_added_tokens");
+    let deployments = gguf_deployments();
+    for (entry, list) in PUBLISHED_GGUFS {
+        let (deployment, _, c) = deployments
+            .iter()
+            .find(|(_, e, _)| *e == entry)
+            .unwrap_or_else(|| panic!("no bf16 deployment of `{entry}`"));
+        let dir = Scratch::new("gemma4-published-gguf");
+        let src = gemma4_published_gguf(dir.path(), c, window(c), list);
+        let alike = gate_as_stored(deployment, entry, &src, Some(&ids))
+            .unwrap_or_else(|e| panic!("{list}: {e}"));
+        assert!(alike.contract, "{list}: {alike:?}");
+    }
+}
+
+#[test]
+fn a_published_gguf_whose_per_layer_table_is_quantized_is_refused_naming_it() {
+    // E2B's and E4B's published Q8_0 files store it so, whose names and
+    // shapes are their bf16 files'.
+    for (entry, list) in &PUBLISHED_GGUFS[..2] {
+        let mut tensors = listed_gguf(list);
+        let table = "per_layer_token_embd.weight";
+        tensors.iter_mut().find(|t| t.0 == table).unwrap().2 = Ggml::Q8_0;
+        let dir = Scratch::new("gemma4-published-q8");
+        let path = dir.path().join("model.gguf");
+        write_gguf(
+            &path,
+            &[("general.architecture", GgufKv::Str("gemma4"))],
+            &tensors,
+        );
+        let src = ztensor_compat::index(&path).unwrap();
+        for weights in [poem::Dtype::Bf16, poem::Dtype::U4g64] {
+            let why =
+                loads(&imported(entry, weights.into(), &[], None).unwrap(), &src).unwrap_err();
+            assert!(
+                why.contains("`per_layer_token_embd.weight` is stored quantized"),
+                "{list}: {why}"
+            );
+        }
+    }
+}
 
 #[test]
 fn a_gguf_projection_quantized_otherwise_than_the_deployment_is_caught() {

@@ -760,6 +760,9 @@ def read_gguf(b, s, c):
     for w in s.layers:
         if w.moe != None:
             fail("this model routes its feedforward through experts and no GGUF spelling of gemma 4's `experts.switch_glu.*` or `router.*` is settled; import it from the safetensors checkpoint")
+    table = "per_layer_token_embd.weight"
+    if s.ple != None and b.reads_weights and has(table) and stored(table).raw == None:
+        fail("`{}` is stored quantized, and each layer's columns are cut from it as plain values alone; import a bf16 GGUF or the safetensors release".format(table))
     read(s.embed, "token_embd.weight")
     read(s.final_norm.w, "output_norm.weight")
     for l, w in enumerate(s.layers):
@@ -773,24 +776,29 @@ def read_gguf(b, s, c):
         if hasattr(w.attn, "k"):
             read(w.attn.k_norm.w, blk("attn_k_norm.weight"))
             read(w.attn.k, blk("attn_k.weight"))
-            read(w.attn.v, blk("attn_v.weight"))
+            # A layer whose values are its keys stores no `attn_v`.
+            v = blk("attn_v.weight")
+            probing = not b.reads_weights
+            if probing or has(v):
+                read(w.attn.v, v)
+            if probing or not has(v):
+                read(w.attn.v, blk("attn_k.weight"))
         read(w.attn.o, blk("attn_output.weight"))
         read(w.mlp.gate, blk("ffn_gate.weight"))
         read(w.mlp.up, blk("ffn_up.weight"))
         read(w.mlp.down, blk("ffn_down.weight"))
         if w.scalar != None:
-            read(w.scalar, blk("layer_scalar"))
+            read(w.scalar, blk("layer_output_scale.weight"))
     if s.ple != None:
         ple = s.ple
         read(ple.model_proj, "per_layer_model_proj.weight")
         read(ple.model_norm.w, "per_layer_proj_norm.weight")
         for l, p in enumerate(ple.per_layer):
-            table = "per_layer_token_embd.weight"
             read_expr(b, p.table, table, lambda: src(table).slice(1, l * c.ple_dim, c.ple_dim))
             read(p.gate, "blk.{}.inp_gate.weight".format(l))
             read(p.proj, "blk.{}.proj.weight".format(l))
             read(p.norm.w, "blk.{}.post_norm.weight".format(l))
-            read(p.scalar, "blk.{}.layer_scalar".format(l))
+            read(p.scalar, "blk.{}.layer_output_scale.weight".format(l))
 
 def checkpoints(b, s, c):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json", "gguf:tokenizer.ggml"])
