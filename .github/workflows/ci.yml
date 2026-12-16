@@ -216,6 +216,15 @@ jobs:
         working-directory: examples
         env:
           RUSTFLAGS: -D warnings
+      # The guest SDK and the drivers build for a browser's host too.
+      - name: cargo clippy (inferlet, wasm32-unknown-unknown)
+        run: cargo clippy --no-deps --all-targets --target wasm32-unknown-unknown -p inferlet -- -D warnings
+      - name: cargo clippy (drivers, wasm32-wasip3)
+        run: cargo clippy --no-deps --workspace --target wasm32-wasip3 -- -D warnings
+        working-directory: drivers
+      - name: cargo clippy (drivers, wasm32-unknown-unknown)
+        run: cargo clippy --no-deps --workspace --target wasm32-unknown-unknown -- -D warnings
+        working-directory: drivers
 
   packages:
     name: "packages: python + javascript"
