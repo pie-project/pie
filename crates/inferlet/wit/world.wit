@@ -9,9 +9,6 @@ world inferlet {
     import channel;
     import forward;
     import grammar;
-    import chat;
-    import tools;
-    import reasoning;
     import media;
     import frames;              // pixel / sample output, encoded host-side
     import session;

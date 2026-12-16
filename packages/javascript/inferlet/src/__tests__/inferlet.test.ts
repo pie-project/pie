@@ -10,10 +10,9 @@ import * as model from '../model.js';
 import * as tokenizer from '../tokenizer.js';
 import * as session from '../session.js';
 import * as chat from '../chat.js';
-import * as reasoning from '../reasoning.js';
 import * as inferlet from '../index.js';
 import { Channel, ForwardPass, Pipeline, Port, WorkingSet, dtype } from '../eta/index.js';
-import { ForwardPassStub, modelStub, reasoningScript, sessionSpy, tokenIds, tokenizers } from './stubs.js';
+import { ForwardPassStub, modelStub, sessionSpy, tokenIds, tokenizers } from './stubs.js';
 
 describe('package surface', () => {
   it('exports only the live modules', () => {
@@ -25,10 +24,8 @@ describe('package surface', () => {
       'mask',
       'media',
       'model',
-      'reasoning',
       'session',
       'tokenizer',
-      'tools',
     ]);
   });
 
@@ -243,35 +240,6 @@ describe('chat formats', () => {
   it('refuses what the template refuses', () => {
     expect(() => chat.Format.named('gemma/gemma2').prompt('s', 'u')).toThrow('System role not supported');
     expect(chat.Format.named('gemma/gemma2').prompt(undefined, 'u').length).toBeGreaterThan(0);
-  });
-});
-
-describe('reasoning decoder', () => {
-  beforeEach(() => {
-    reasoningScript.events = [];
-  });
-
-  const decoder = (events: { tag: string; val?: unknown }[]) => {
-    reasoningScript.events = events;
-    return new reasoning.Decoder();
-  };
-
-  it('maps start, delta and complete', () => {
-    const d = decoder([
-      { tag: 'start' },
-      { tag: 'delta', val: 'think' },
-      { tag: 'complete', val: 'think' },
-    ]);
-    expect(d.feed(Uint32Array.from([1]))).toEqual(reasoning.Event.Start());
-    expect(d.feed(Uint32Array.from([2]))).toEqual(reasoning.Event.Delta('think'));
-    // The WIT case is `complete`; the inferlet library calls it `End`. The rename is the
-    // reason this mapping is worth pinning.
-    expect(d.feed(Uint32Array.from([3]))).toEqual(reasoning.Event.End('think'));
-  });
-
-  it('turns an empty delta into idle', () => {
-    const d = decoder([{ tag: 'delta', val: '' }]);
-    expect(d.feed(Uint32Array.from([1]))).toEqual(reasoning.Event.Idle());
   });
 });
 

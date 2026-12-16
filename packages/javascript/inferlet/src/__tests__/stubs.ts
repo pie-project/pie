@@ -210,81 +210,7 @@ export const forwardStub = {
   park: () => {},
 };
 
-// ── pie:inferlet/chat and pie:inferlet/reasoning ────────────────────────────
-//
-// jco lowers a WIT variant to `{ tag, val }`, and both decoders switch on
-// `tag` -- so the stub has to keep that shape exactly.
-
-export interface Variant {
-  tag: string;
-  val?: unknown;
-}
-
-class ScriptedDecoder {
-  static script: Variant[] = [];
-  fed: number[][] = [];
-  resets = 0;
-  #queue: Variant[];
-
-  constructor(script: Variant[]) {
-    this.#queue = [...script];
-  }
-
-  feed(tokens: Uint32Array): Variant {
-    this.fed.push(Array.from(tokens));
-    const next = this.#queue.shift();
-    // WIT declares `feed: func(...) -> result<event, error>`, which jco lowers
-    // to "returns an event or throws". There is no empty return, so a test
-    // that runs off the end of its script is a test bug, not an idle event.
-    if (next === undefined) {
-      throw new Error('decoder stub: script exhausted');
-    }
-    return next;
-  }
-
-  reset(): void {
-    this.resets += 1;
-  }
-}
-
-export const chatScript: { events: Variant[]; last?: ScriptedDecoder } = {
-  events: [],
-};
-
-export const chatStub = {
-  prefix: () => Uint32Array.from([0]),
-  system: (m: string) => Uint32Array.from([1, ...[...m].map((c) => c.charCodeAt(0))]),
-  firstUser: (m: string) => Uint32Array.from([2, ...[...m].map((c) => c.charCodeAt(0))]),
-  user: (m: string) => Uint32Array.from([3, ...[...m].map((c) => c.charCodeAt(0))]),
-  open: (s: string | undefined, tools: string[], effort?: string) =>
-    Uint32Array.from([1, ...[...(s ?? '')].map((c) => c.charCodeAt(0)), tools.length, effort ? 1 : 0]),
-  assistant: (m: string) => Uint32Array.from([5, ...[...m].map((c) => c.charCodeAt(0))]),
-  cue: () => Uint32Array.from([6]),
-  seal: () => Uint32Array.from([7]),
-  stopTokens: () => Uint32Array.from([8, 9]),
-  Decoder: class extends ScriptedDecoder {
-    constructor() {
-      super(chatScript.events);
-      chatScript.last = this;
-    }
-  },
-};
-
-export const reasoningScript: { events: Variant[]; last?: ScriptedDecoder } = {
-  events: [],
-};
-
-export const reasoningStub = {
-  Decoder: class extends ScriptedDecoder {
-    constructor() {
-      super(reasoningScript.events);
-      reasoningScript.last = this;
-    }
-  },
-};
-
-
-// ── pie:inferlet/grammar, tools, media ──────────────────────────────────────
+// ── pie:inferlet/grammar, media ─────────────────────────────────────────────
 //
 // Enough for the wrappers to import and marshal; a grammar "matches"
 // everything and terminates after 3 tokens.
@@ -341,25 +267,6 @@ export class MatcherStub {
 }
 
 export const grammarStub = { Grammar: GrammarStub, Matcher: MatcherStub };
-
-export const toolsStub = {
-  answers: (results: Array<[string, string]>) =>
-    Uint32Array.from([11, ...results.map(([n, v]) => n.length + v.length)]),
-  assistantCalls: (_m: string, calls: unknown[], current: boolean) =>
-    Uint32Array.from([12, calls.length, current ? 1 : 0]),
-  format: (tools: string[]) => (tools.length ? new GrammarStub('tools') : undefined),
-  Decoder: class {
-    n = 0;
-    feed() {
-      this.n += 1;
-      if (this.n === 1) return { tag: 'start' };
-      return { tag: 'call', val: { name: 'lookup', argumentsJson: '{"q": 1}' } };
-    }
-    reset() {
-      this.n = 0;
-    }
-  },
-};
 
 class ImageStub {
   static fromBytes(data: Uint8Array) {

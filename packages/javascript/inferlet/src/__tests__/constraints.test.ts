@@ -1,4 +1,4 @@
-// The grammar / mask / tools / media wrappers, against the stubs.
+// The grammar / mask / media wrappers, against the stubs.
 
 import { describe, expect, it } from 'vitest';
 
@@ -6,7 +6,6 @@ import * as grammar from '../grammar.js';
 import * as mask from '../mask.js';
 import * as media from '../media.js';
 import { ForwardPass } from '../eta/bridge.js';
-import * as tools from '../tools.js';
 
 describe('mask', () => {
   it('indexes word and bit', () => {
@@ -64,21 +63,6 @@ describe('grammar', () => {
     expect(() => grammar.Grammar.fromJsonSchema('bad')).toThrow(grammar.GrammarError);
     const m = new grammar.Matcher(grammar.Grammar.json(), []);
     expect(() => m.acceptTokens([999])).toThrow(/999/);
-  });
-});
-
-describe('tools', () => {
-  it('answers, replays calls, formats', () => {
-    expect(Array.from(tools.answers([['f', 'xyz'], ['g', '']]))).toEqual([11, 4, 1]);
-    expect(Array.from(tools.assistantCalls('', [{ name: 'f', argumentsJson: '{}' }], true))).toEqual([12, 1, 1]);
-    expect(tools.format([])).toBeUndefined();
-    expect(tools.format(['a'])!.toString()).toBe('tools');
-  });
-
-  it('decodes events', () => {
-    const d = new tools.Decoder();
-    expect(d.feed(Uint32Array.from([1]))).toEqual({ type: 'start' });
-    expect(d.feed(Uint32Array.from([2]))).toEqual({ type: 'call', call: { name: 'lookup', argumentsJson: '{"q": 1}' } });
   });
 });
 
