@@ -209,7 +209,7 @@ impl Variant {
                         .data(&m.reasoning)
                         .control(THINK_CLOSE);
                 }
-                p.data(&m.content);
+                p.answer(&m.content, THINK_OPEN, THINK_CLOSE);
             }
             Format::Lfm25 => {
                 p.data(&after(&m.content));

@@ -48,7 +48,7 @@ pub fn build(req: &ChatRequest, v: &Variant, bos: u32) -> Result<Prompt, String>
         thinking = opens;
         pieces
     };
-    let mut encoded = pieces.encode(encode);
+    let mut encoded = pieces.encode(inferlet::pieces::encode_marked);
     // The prefill needs at least one token.
     if encoded.tokens.is_empty() {
         encoded.tokens.push(0);

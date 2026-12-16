@@ -893,29 +893,26 @@ mod tests {
     }
 
     #[test]
-    fn a_deeper_checkpoint_is_not_read_as_a_shallower_deployment_of_its_width() {
-        for (layers, expected) in [(12, "bge-small-en-v1.5"), (6, "all-minilm-l6-v2")] {
+    fn a_deeper_checkpoint_is_not_read_as_a_shallower_entry_of_its_width() {
+        for (layers, expected) in [(12, "bge_small_en_v1p5"), (6, "all_minilm_l6_v2")] {
             let dir = tempfile::tempdir().expect("a scratch directory");
             a_bert_snapshot(dir.path(), layers);
             let source = open_source(dir.path()).expect("open the snapshot");
             let metadata = checkpoint_metadata(dir.path()).expect("read the snapshot");
 
-            let (name, contract) = conversion_contract(&source, &metadata, Platform::Cuda)
-                .expect("a BERT encoder of a shipped geometry is claimed");
-            assert!(
-                name.starts_with(expected),
-                "{layers} layers convert as `{name}`, not as {expected}"
-            );
+            let served =
+                crate::catalog::identify_entry(dir.path(), &source, &metadata, Platform::Cuda)
+                    .unwrap_or_else(|why| {
+                        panic!("{layers} layers are read by no one entry: {why}")
+                    });
+            assert_eq!(served.model.id, expected, "{layers} layers");
+            let contract = served
+                .contract(&source, Platform::Cuda)
+                .expect("the entry reads the snapshot");
             assert_eq!(
                 unread(&metadata, &contract),
                 2,
-                "`{name}` leaves only the pooler unread"
-            );
-
-            let served = identify(dir.path(), Platform::Cuda).expect("and served as stored");
-            assert!(
-                served.starts_with(expected),
-                "{layers} layers serve as `{served}`, not as {expected}"
+                "`{expected}` leaves only the pooler unread"
             );
         }
     }

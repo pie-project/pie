@@ -1,0 +1,55 @@
+{
+ "release": "Qwen/Qwen3-TTS-12Hz-0.6B-Base and -1.7B-Base, encoded by Transformers' Qwen2Tokenizer (4.46.3), add_special_tokens=False",
+ "encoded": {
+  "Hello, world! How's it going?": [
+   9707,
+   11,
+   1879,
+   0,
+   2585,
+   594,
+   432,
+   2087,
+   30
+  ],
+  "<|im_start|>user\nSpeak this.<|im_end|>": [
+   151644,
+   872,
+   198,
+   95845,
+   419,
+   13,
+   151645
+  ],
+  "<tts_text_bos>数字 12345 and café<tts_text_eod>": [
+   151672,
+   82587,
+   220,
+   16,
+   17,
+   18,
+   19,
+   20,
+   323,
+   51950,
+   151673
+  ],
+  "  spaces\tand\nlines  ": [
+   220,
+   12621,
+   52477,
+   198,
+   7969,
+   256
+  ],
+  "emoji 🌍 ok<tts_pad><|audio_pad|>": [
+   37523,
+   11162,
+   234,
+   235,
+   5394,
+   151671,
+   151675
+  ]
+ }
+}

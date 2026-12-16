@@ -1,0 +1,10 @@
+[package]
+name = "chat"
+version = "0.1.0"
+edition = "2024"
+description = "What the chat drivers share between inferlet::step and the HTTP wire formats. A library: no driver of its own."
+
+[dependencies]
+inferlet = { path = "../../crates/inferlet" }
+inferlet-wire = { path = "../../crates/inferlet-wire" }
+serde_json = { version = "1.0", features = ["preserve_order"] }

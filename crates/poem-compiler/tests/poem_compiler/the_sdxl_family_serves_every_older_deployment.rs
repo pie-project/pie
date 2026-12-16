@@ -24,7 +24,7 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
 }
 
 /// The release of an SD XL deployment.
-fn sdxl_release(deployment: &str) -> Tensors {
+pub fn sdxl_release(deployment: &str) -> Tensors {
     unet_release(deployment, true)
 }
 

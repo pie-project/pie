@@ -8,6 +8,7 @@ description = "The Kimi driver: Kimi K3 and K3.1 chat in their XTML turns, with 
 crate-type = ["cdylib"]
 
 [dependencies]
+chat = { path = "../chat" }
 inferlet = { path = "../../crates/inferlet" }
 inferlet-wire = { path = "../../crates/inferlet-wire" }
 serde_json = { version = "1.0", features = ["preserve_order"] }

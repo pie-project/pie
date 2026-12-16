@@ -78,21 +78,20 @@ fn a_checkpoint_of_another_width_is_caught_naming_the_tensor() {
 }
 
 #[test]
-fn a_projection_stored_at_another_dtype_is_caught_as_stored() {
+fn a_projection_stored_wider_is_read_over_as_stored() {
     let dir = Scratch::new("moonshine-f32");
     let src = moonshine_checkpoint_with(dir.path(), &TINY, |t| {
         edit_tensor(t, "model.encoder.layers.0.self_attn.q_proj.weight", |t| {
             t.2 = "F32";
         });
     });
-    let why = gate_as_stored(
+    gate_as_stored(
         "moonshine-tiny-bf16-kv-bf16",
         "moonshine_tiny.poem",
         &src,
         None,
     )
-    .unwrap_err();
-    assert!(why.contains("moonshine_tiny.poem"), "{why}");
+    .unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]

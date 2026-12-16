@@ -2,8 +2,6 @@
 //! recorded by `tests/drivers/release_goldens.py`): the text of every
 //! prompt, and its tokens where the releases' tokenizers are on hand.
 
-use std::sync::OnceLock;
-
 use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
 use serde_json::{Value, json};
 
@@ -54,35 +52,21 @@ fn a_prompt_is_the_text_the_releases_template_writes() {
 #[test]
 #[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
 fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
-    static TOKENIZER: OnceLock<std::sync::Mutex<tokenizer::Tokenizer>> = OnceLock::new();
-    let dir = std::env::var("RELEASE_DIR").expect("RELEASE_DIR names the releases' directory");
+    let mut goldens = golden::Goldens::of(env!("CARGO_MANIFEST_DIR"));
+    let mut held = None;
     let mut loaded = Value::Null;
     for (release, req, row) in rows() {
         if loaded != release["name"] {
-            let path = format!(
-                "{dir}/{}/{}/tokenizer.json",
-                release["repo"].as_str().unwrap().replace('/', "--"),
-                release["revision"].as_str().unwrap()
-            );
-            let t = tokenizer::Tokenizer::from_file(std::path::Path::new(&path)).expect(&path);
-            match TOKENIZER.get() {
-                Some(held) => *held.lock().unwrap() = t,
-                None => _ = TOKENIZER.set(std::sync::Mutex::new(t)),
-            }
+            let t = golden::tokenizer_of(&release);
+            held = Some(t);
             loaded = release["name"].clone();
         }
         let t = Template::of_args(&release["driver_args"]).unwrap();
-        t.stop_ids(|s| TOKENIZER.get().unwrap().lock().unwrap().token_to_id(s))
-            .unwrap();
-        let encode = |text: &str| TOKENIZER.get().unwrap().lock().unwrap().encode(text);
-        let prompt = prompt::build(&req, &t, None, encode);
-        assert_eq!(
-            json!(prompt.tokens),
-            row["tokens"],
-            "{}/{}: {}",
-            row["release"],
-            row["name"],
-            row["text"]
-        );
+        let tokenizer = held.as_ref().unwrap();
+        t.stop_ids(|s| tokenizer.token_to_id(s)).unwrap();
+        goldens.check(tokenizer, &row, &row["tokens"], |encode| {
+            prompt::build(&req, &t, None, encode).tokens
+        });
     }
+    goldens.finish();
 }

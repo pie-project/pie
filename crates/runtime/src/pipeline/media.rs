@@ -183,8 +183,25 @@ pub fn lane_media(matched: &[MatchedRun], lane_rows: &[u32], lane_base: &[u32]) 
                 .into_iter()
                 .map(|n| i32::try_from(n).unwrap_or(i32::MAX)),
         );
-        for k in 0..run.rows {
-            m.routes.push((run.anchor + k) as i32);
+        // Each block the tower hands on lands at its token row: past the
+        // rows a span marks (a row of blocks' end, the still's), which the
+        // model fills itself (`inputs.image_marks()`).
+        let blocks = if span.is_marked() {
+            span.blocks().min(run.rows)
+        } else {
+            run.rows
+        };
+        for k in 0..blocks {
+            m.routes.push((run.anchor + span.block_row(k)) as i32);
+        }
+        if span.is_marked() {
+            let rows = lane_rows.get(m.lane as usize).copied().unwrap_or(0) as usize;
+            m.marks.resize(rows, 0);
+            for (k, mark) in span.marks().into_iter().enumerate() {
+                if let Some(row) = m.marks.get_mut(run.anchor as usize + k) {
+                    *row = mark;
+                }
+            }
         }
         let owed = 2 * span.rows as usize;
         if span.positions.len() == owed {
@@ -273,6 +290,8 @@ mod tests {
             prefix: vec![1],
             placeholder: PAD,
             suffix: vec![2],
+            row_end: 0,
+            end: 0,
         })
     }
 
@@ -286,6 +305,70 @@ mod tests {
         a_span_with_no_run_anywhere_is_an_orphan_by_name();
         a_run_with_no_span_is_an_orphan_by_name();
         a_run_in_the_second_lane_is_found_and_stays_lane_relative();
+        a_still_s_blocks_route_past_its_marked_rows();
+        a_span_marking_nothing_leaves_the_lane_unmarked();
+    }
+
+    fn marked_span() -> Arc<EncodedSpan> {
+        // Unlimited-OCR's base view: 16 x 16 blocks of 4 x 4 patches, each
+        // row of blocks closed by a newline and the still by a separator.
+        let image = media::front::Image {
+            patch: 1,
+            block: 4,
+            mrope: false,
+            row_end: 1,
+            end: 1,
+        };
+        let rgb = media::front::Rgb8::new(64, 64, vec![0; 64 * 64 * 3]).expect("a frame");
+        let mut span = image
+            .encode(&rgb, (64, 64), |s, _, _| s.clone())
+            .expect("encodes");
+        span.spell_with(vec![1], PAD, vec![2]);
+        Arc::new(span)
+    }
+
+    fn a_still_s_blocks_route_past_its_marked_rows() {
+        let s = marked_span();
+        assert_eq!(s.token_count, 16 * (16 + 1) + 1);
+        let toks: Vec<u32> = [&[10][..], &s.tokens(), &[12][..]].concat();
+        let matched = scan(&[&toks], &[Arc::clone(&s)]).expect("matches");
+        assert_eq!((matched[0].anchor, matched[0].rows), (2, 273));
+        let lane_rows = toks.len() as u32;
+        let media = lane_media(&matched, &[lane_rows], &[0]);
+        let m = &media[0];
+        // 256 blocks land on token rows, the 4096 - 256 patch rows past them
+        // are dropped.
+        assert_eq!(m.routes.len(), 64 * 64);
+        let landed: Vec<i32> = m.routes.iter().copied().filter(|&r| r >= 0).collect();
+        assert_eq!(landed.len(), 256);
+        assert_eq!(&landed[14..18], &[16, 17, 19, 20]);
+        assert_eq!(*landed.last().unwrap(), 2 + 270);
+        // One mark per lane row: the newline after each 16 blocks, the
+        // separator last, nothing on the text around the run.
+        assert_eq!(m.marks.len(), lane_rows as usize);
+        for (row, &mark) in m.marks.iter().enumerate() {
+            let k = row as i32 - 2;
+            let want = if k == 272 {
+                media::front::MARK_END
+            } else if (0..272).contains(&k) && k % 17 == 16 {
+                media::front::MARK_ROW_END
+            } else {
+                0
+            };
+            assert_eq!(mark, want, "row {row}");
+        }
+        assert!(landed.iter().all(|&r| m.marks[r as usize] == 0));
+        m.validate(lane_rows)
+            .expect("the marks are one per lane row");
+    }
+
+    fn a_span_marking_nothing_leaves_the_lane_unmarked() {
+        let s = span(3);
+        let toks: Vec<u32> = [&[10, 11][..], &s.tokens(), &[12][..]].concat();
+        let matched = scan(&[&toks], &[Arc::clone(&s)]).expect("matches");
+        let media = lane_media(&matched, &[toks.len() as u32], &[0]);
+        assert!(media[0].marks.is_empty());
+        assert_eq!(media[0].routes, vec![3, 4, 5]);
     }
 
     fn a_matching_submission_scans_to_its_runs() {

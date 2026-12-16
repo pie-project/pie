@@ -5,9 +5,10 @@
 //! and opened from there.
 
 use poem::Platform;
-use poem::star::{Program, Source, same_lanes};
+use poem::star::{Program, Source};
 
-use super::{Scratch, acts_by_group, knobs, models, root};
+use super::retired::older;
+use super::{Scratch, acts_by_group, models, root};
 
 /// Whether the entry `entry`, its text edited by `edit`, serves what the
 /// catalog's deployment `deployment` does: its lanes, then its whole graph.
@@ -16,9 +17,7 @@ pub fn altered_gate(
     entry: &str,
     edit: impl FnOnce(String) -> String,
 ) -> Result<usize, String> {
-    let d = poem_compiler::catalog::repository()
-        .deployment(deployment)
-        .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
+    let d = older(deployment)?;
     let dir = Scratch::new("altered");
     let lib = dir.path().join("lib");
     std::fs::create_dir_all(&lib).expect("a scratch lib is made");
@@ -30,7 +29,7 @@ pub fn altered_gate(
     std::fs::write(dir.path().join(entry), edit(text)).expect("the altered entry is written");
     let program = Program::open(&Source::dir(dir.path()), entry)
         .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
-    let mut knobs = knobs(d)?;
+    let mut knobs = d.knobs()?;
     if d.deploy.drafter.is_none() && program.parts().any(|p| p == "self") {
         knobs
             .parts
@@ -38,19 +37,10 @@ pub fn altered_gate(
             .insert("self".to_string());
     }
     acts_by_group(&mut knobs, program.groups())?;
-    let old = d
-        .package()
-        .unwrap()
-        .trace(&d.model.id, &d.deploy, &d.name, Platform::Cuda)
-        .map_err(|e| format!("`{deployment}` does not trace: {e:#}"))?;
     let new = program
         .trace(&d.name, Platform::Cuda, &knobs)
         .map_err(|e| format!("`{entry}` does not trace: {e:#}"))?;
-    let lanes = same_lanes(&old, &new).map_err(|e| format!("`{entry}`: {e}"))?;
-    if let Some(how) = poem_ir::canon::difference(&old, &new) {
-        return Err(format!("`{entry}`: the graphs differ: {how}"));
-    }
-    Ok(lanes)
+    d.same_graph(&new, entry)
 }
 
 /// How `entry`'s graph under `deployment`'s knobs, the weights of `group`
@@ -63,12 +53,10 @@ pub fn acts_set_apart(
     dtype: poem::Dtype,
     act: poem_ir::ActQuant,
 ) -> Result<Option<String>, String> {
-    let d = poem_compiler::catalog::repository()
-        .deployment(deployment)
-        .ok_or_else(|| format!("the catalog serves no `{deployment}`"))?;
+    let d = older(deployment)?;
     let program = Program::open(&Source::dir(root()), entry)
         .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
-    let mut knobs = knobs(d)?;
+    let mut knobs = d.knobs()?;
     acts_by_group(&mut knobs, program.groups())?;
     for (name, _) in program.groups().iter().filter(|(_, g)| *g == group) {
         (knobs.precisions).insert(name.clone(), poem::Precision::of(dtype));

@@ -85,7 +85,8 @@ fn lse_of(q: &Value, head_dim: u32, lse: bool) -> Option<Value> {
 }
 
 /// Unified paged attention: each row's query against its lane's paged keys,
-/// causal where `causal`, masked by `mask`, bounded below by `floor`, with
+/// causal where `causal` (else reading `ahead` keys past its own, every one
+/// its lane holds where None), masked by `mask`, bounded below by `floor`, with
 /// optional block `selection`, relative `bias`, and per-row `lse`.
 #[allow(clippy::too_many_arguments)]
 pub fn paged(
@@ -106,7 +107,12 @@ pub fn paged(
     bias: Option<&Value>,
     extent: Option<u32>,
     log_scaling: Option<(u32, f32)>,
+    ahead: Option<u32>,
 ) -> (Value, Option<Value>) {
+    assert!(
+        !(causal && ahead.is_some()),
+        "a causal row reads no key ahead of its own, so it states no `ahead`"
+    );
     let selected = blocks(selection, ratio, per_head);
     let rel = relative(bias, extent, log_scaling);
     let r = q.rec();
@@ -130,6 +136,7 @@ pub fn paged(
             head_dim,
             kv_heads,
             causal,
+            ahead,
             sm_scale,
             selected,
             rel,

@@ -1,0 +1,42 @@
+# Unlimited-OCR (`baidu/Unlimited-OCR`), its DeepEncoder a part a deployment may serve without.
+
+load("./lib/unlimited_ocr.poem", "unlimited_ocr")
+
+SIZE = struct(
+    vocab = 129280,
+    hidden = 1280,
+    layers = 12,
+    q_heads = 10,
+    kv_heads = 10,
+    head_dim = 128,
+    dense_layers = 1,
+    dense_inter = 6848,
+    experts = 64,
+    top_k = 6,
+    moe_inter = 896,
+    shared_inter = 1792,
+    theta = 10000.0,
+    eps = 1e-6,
+    adapter = "residual",
+    vision = struct(
+        patch = 16,
+        grid = 64,
+        block = 4,
+        sam_hidden = 768,
+        sam_inter = 3072,
+        sam_heads = 12,
+        sam_depth = 12,
+        sam_window = 14,
+        sam_global = [2, 5, 8, 11],
+        sam_neck = 256,
+        sam_down = [512, 1024],
+        sam_eps = 1e-6,
+        clip_hidden = 1024,
+        clip_inter = 4096,
+        clip_heads = 16,
+        clip_depth = 24,
+        clip_eps = 1e-5,
+    ),
+)
+
+MODEL = unlimited_ocr(SIZE)

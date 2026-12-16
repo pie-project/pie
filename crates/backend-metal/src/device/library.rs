@@ -23,17 +23,18 @@ pub(crate) type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>
 #[cfg(not(target_vendor = "apple"))]
 pub(crate) type Pipeline = ();
 
-/// A pipeline's file, entrypoint, stamp and page-stride specialization.
-type PipelineKey = (&'static str, &'static str, &'static str, Option<[u64; 2]>);
-
-/// Internal cache key including `.poem` `[[function_constant(n)]]` specializations.
-type InternalPipelineKey = (
+/// A pipeline's file, entrypoint, stamp, page-stride specialization and
+/// `[[function_constant(n)]]` specializations (a kernel's own, or `.poem`
+/// `configure`'s).
+type PipelineKey = (
     &'static str,
     &'static str,
     &'static str,
     Option<[u64; 2]>,
     &'static [(u32, crate::kernels_metal::encode::FunctionConst)],
 );
+
+type InternalPipelineKey = PipelineKey;
 
 #[derive(Default)]
 pub struct Pipelines {
@@ -53,16 +54,41 @@ pub struct Pipelines {
     /// pipeline build: the driver's share of them, measured (an `outside`
     /// line of the ledger).
     built: std::cell::Cell<u64>,
-    /// The device address of the pool's buffer delta table and the bits of
-    /// a page id under its buffer (`kv_page.h`'s `pie_fc_part_table` and
-    /// `pie_fc_part_shift`); none where the pool is one buffer. Fixed
-    /// before the first pipeline is built.
-    pool: std::cell::Cell<Option<(u64, u32)>>,
+    /// How kernels reach the pool's buffers past the first
+    /// ([`PoolParts`]); none where the pool is one buffer. Fixed before the
+    /// first pipeline is built.
+    pool: std::cell::Cell<Option<PoolParts>>,
     /// How a page id splits its slot in its buffer (`kv_page.h`'s
     /// `pie_fc_slot_shift` and `pie_fc_chunk_bytes`): the bits of a slot's
     /// index in its chunk and a chunk's bytes, where a paged shape's slots
     /// do not tile a chunk; none where they do.
     slots: std::cell::Cell<Option<(u32, u64)>>,
+}
+
+/// How a kernel reaches a page in each buffer of a pool that spans more
+/// than one (`kv_page.h`'s `pie_page`): through the plane it binds in the
+/// first, or a buffer's own GPU address at the plane's place in it. Load
+/// constants, so a pool of one buffer compiles as it always has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolParts {
+    /// The device address of the table of every buffer's GPU address
+    /// (`pie_fc_part_table`) where the pool spans more than
+    /// [`PoolParts::NAMED`] buffers; 0 for fewer, which compiles the
+    /// table's read away.
+    pub table: u64,
+    /// The bits of a page id under its buffer (`pie_fc_part_shift`).
+    pub shift: u32,
+    /// The first buffer's GPU address (`pie_fc_part_base`).
+    pub first: u64,
+    /// The GPU addresses of buffers 1 to 3 (`pie_fc_part_1` ..
+    /// `pie_fc_part_3`), 0 past the pool's last.
+    pub next: [u64; 3],
+}
+
+impl PoolParts {
+    /// The buffers a kernel reaches through constants alone; a pool of
+    /// more reads the rest's addresses from the table.
+    pub const NAMED: usize = 4;
 }
 
 // SAFETY: `MTLLibrary` and `MTLComputePipelineState` are documented
@@ -85,11 +111,11 @@ impl Pipelines {
         Pipelines::default()
     }
 
-    /// States the pool's buffer delta table (`table`, its device address,
-    /// where the range spans more than one buffer) and how a page id names
-    /// its slot (`ids`) for every pipeline built from now on.
-    pub fn set_pool(&self, table: Option<u64>, ids: crate::store::pool::PageIds) {
-        self.pool.set(table.map(|at| (at, ids.part_shift)));
+    /// States how kernels reach the pool's buffers (`parts`, where the range
+    /// spans more than one) and how a page id names its slot (`ids`) for
+    /// every pipeline built from now on.
+    pub fn set_pool(&self, parts: Option<PoolParts>, ids: crate::store::pool::PageIds) {
+        self.pool.set(parts);
         self.slots
             .set(ids.shift.map(|shift| (shift, ids.chunk_bytes)));
     }
@@ -121,12 +147,7 @@ impl Pipelines {
     /// before ready without walking.
     #[must_use]
     pub fn keys(&self) -> Vec<PipelineKey> {
-        let mut keys: Vec<PipelineKey> = self
-            .pipelines
-            .borrow()
-            .keys()
-            .map(|&(f, e, s, ps, _)| (f, e, s, ps))
-            .collect();
+        let mut keys: Vec<PipelineKey> = self.pipelines.borrow().keys().copied().collect();
         keys.sort();
         keys.dedup();
         keys
@@ -212,17 +233,31 @@ impl Pipelines {
             }
         }
         // The pool's buffers (`kv_page.h`): split where there is more than
-        // one, each past the first at its address less the first's.
-        // The pool's buffers (`kv_page.h`): split where there is more than
-        // one, each reached through the delta table at its device address,
-        // a page id's buffer in the bits over the part shift.
-        let (split, table, part_shift) = match self.pool.get() {
-            Some((table, shift)) => (true, table, shift),
-            None => (false, 0u64, 31u32),
+        // one, a page id's buffer in the bits over the part shift, a page in
+        // a buffer past the first reached through that buffer's address.
+        let (split, table, part_shift, first, next) = match self.pool.get() {
+            Some(parts) => (true, parts.table, parts.shift, parts.first, parts.next),
+            None => (false, 0u64, 31u32, 0u64, [0u64; 3]),
         };
-        // SAFETY: a bool at index 2, a uint at 3 and a ulong at 4, each read
-        // from a live value of its type.
+        // SAFETY: a bool at index 2, a uint at 3 and ulongs at 4, 5 and 9
+        // to 11, each read from a live value of its type.
         unsafe {
+            constants.setConstantValue_type_atIndex(
+                std::ptr::NonNull::from(&first).cast(),
+                objc2_metal::MTLDataType::ULong,
+                crate::layout_abi::PIE_METAL_FC_PART_BASE as usize,
+            );
+            for (address, index) in next.iter().zip([
+                crate::layout_abi::PIE_METAL_FC_PART_1,
+                crate::layout_abi::PIE_METAL_FC_PART_2,
+                crate::layout_abi::PIE_METAL_FC_PART_3,
+            ]) {
+                constants.setConstantValue_type_atIndex(
+                    std::ptr::NonNull::from(address).cast(),
+                    objc2_metal::MTLDataType::ULong,
+                    index as usize,
+                );
+            }
             constants.setConstantValue_type_atIndex(
                 std::ptr::NonNull::from(&split).cast(),
                 objc2_metal::MTLDataType::Bool,

@@ -1,5 +1,3 @@
-# TRANSITION ONLY: the FLUX.1 family sits under `lib/` (the shared helpers' place) while `../flux.poem` still serves its specs; once they move, that file goes and this one becomes `models/flux.poem`.
-#
 # FLUX.1 as a program: `flux(c)` is the model a size's entry binds, `c` its
 # dimensions. Black Forest Labs' rectified-flow image DiT ([dev], [schnell]):
 # double-stream then single-stream MMDiT blocks, CLIP-L and T5-XXL text
@@ -428,17 +426,7 @@ def checkpoints_of(c):
         reads.read_over(proj.bias, stem + ".bias", lambda e: e.slice(0, start, length))
 
     def slice_col(reads, w, name, start, length):
-        if reads.note(w, name):
-            return
-        held = stored(name)
-        want = encoding(w.dtype)
-        sliced = src(name).slice(1, start, length)
-        if held == want:
-            reads.read_expr(w, sliced)
-            return
-        staged = w.name + ".read"
-        reads.push(tensor(staged, sliced, held, shape = w.shape, internal = True))
-        reads.push(tensor(w.name, out(staged).cast(want), want, shape = w.shape))
+        reads.read_over(w, name, lambda e: e.slice(1, start, length))
 
     def read_conv(reads, cv, stem):
         name = stem + ".weight"
@@ -651,10 +639,13 @@ def checkpoints_of(c):
         read_dit_bfl(reads, m.dit, p)
         read_extras(reads, m)
 
+    # Its single-stream blocks beside a linear context embedder: SD3.5 and
+    # P-Image hold the same double-stream names, HunyuanVideo both streams'.
+    diffusers = lambda p: has(p + "single_transformer_blocks.0.attn.to_q.weight") and has(p + "context_embedder.weight")
     return [
         checkpoint(
             "hf",
-            recognizes = lambda chk: has("dit.transformer_blocks.0.attn.to_q.weight") or has("transformer_blocks.0.attn.to_q.weight"),
+            recognizes = lambda chk: diffusers("dit.") or diffusers(""),
             extra = via(read_diffusers),
         ),
         checkpoint(

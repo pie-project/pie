@@ -58,9 +58,13 @@ extern "C" __global__ void pie_paged_step_prepare(
     uint32_t max_work_items,
     uint32_t window_len,
     uint32_t causal,
+    int32_t ahead,  // a row that is not causal: the keys past its own it reads (-1: every one)
     uint32_t max_splits_cap,
     uint32_t* __restrict__ prepare_counter
 ) {
+    // The most keys a row reads (0: every one its lane holds).
+    const uint32_t reach = causal != 0u ? window_len
+        : (window_len > 0u && ahead >= 0 ? window_len + static_cast<uint32_t>(ahead) : 0u);
     __shared__ uint32_t s_max_kv;
     __shared__ uint32_t s_reduce[256];
 
@@ -92,7 +96,7 @@ extern "C" __global__ void pie_paged_step_prepare(
         const uint32_t lane = lane_off + s;
         const uint32_t p_cnt = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
         const uint32_t kv_len = (p_cnt == 0u) ? 0u : ((p_cnt - 1u) * page_size + kv_last_page_lens[lane]);
-        const uint32_t eff = (window_len > 0u && kv_len > window_len) ? window_len : kv_len;
+        const uint32_t eff = (reach > 0u && kv_len > reach) ? reach : kv_len;
         if (eff > local_max_kv) local_max_kv = eff;
     }
     s_reduce[tid] = local_max_kv;
@@ -120,7 +124,7 @@ extern "C" __global__ void pie_paged_step_prepare(
             const uint32_t q_len = qo_indptr[lane + 1u] - qo_indptr[lane];
             const uint32_t p_cnt = kv_page_indptr[lane + 1u] - kv_page_indptr[lane];
             const uint32_t kv_len = (p_cnt == 0u) ? 0u : ((p_cnt - 1u) * page_size + kv_last_page_lens[lane]);
-            const uint32_t eff = (window_len > 0u && kv_len > window_len) ? window_len : kv_len;
+            const uint32_t eff = (reach > 0u && kv_len > reach) ? reach : kv_len;
             const uint32_t splits = (eff == 0u) ? 1u : ((eff + mid - 1u) / mid);
             local_sum += q_len * splits;
         }
@@ -159,6 +163,7 @@ extern "C" __global__ void pie_paged_step_prepare(
                 const uint32_t q_row = q_start + qi;
                 const uint32_t q_abs = (kv_len >= q_len) ? (kv_len - q_len + qi) : qi;
                 uint32_t k_hi_all = eff_causal ? (q_abs + 1u) : kv_len;
+                if (causal == 0u && ahead >= 0) k_hi_all = q_abs + 1u + static_cast<uint32_t>(ahead);
                 if (k_hi_all > kv_len) k_hi_all = kv_len;
                 const uint32_t win_ref = q_abs + 1u;
                 const uint32_t k_lo_all =
@@ -481,7 +486,7 @@ __global__ __launch_bounds__(256) void pie_paged_merge_partials(
     );
 }
 
-template <int D, bool HND, bool CAUSAL, bool MASK>
+template <int D, bool HND, bool CAUSAL, bool MASK, int FRONT = -1>
 __global__ __launch_bounds__(512) void pie_paged_prefill_mfma(
     const bf16* __restrict__ q,
     const bf16* __restrict__ k_pages,
@@ -538,10 +543,10 @@ __global__ __launch_bounds__(512) void pie_paged_prefill_mfma(
         pm.indptr = reinterpret_cast<const i64*>(meta->mask_indptr);
         pm.origin = reinterpret_cast<const u32*>(meta->mask_origin);
     }
-    paged_prefill_body<D, HND, CAUSAL, false, MASK, false>(p, PrefillSel{}, pm);
+    paged_prefill_body<D, HND, CAUSAL, false, MASK, false>(p, PrefillSel{}, pm, FRONT);
 }
 
-template <int D, bool HND, bool CAUSAL, bool MASK>
+template <int D, bool HND, bool CAUSAL, bool MASK, int FRONT = -1>
 __global__ __launch_bounds__(512) void pie_paged_prefill_wide_mfma(
     const bf16* __restrict__ q,
     const bf16* __restrict__ k_pages,
@@ -598,7 +603,7 @@ __global__ __launch_bounds__(512) void pie_paged_prefill_wide_mfma(
         pm.indptr = reinterpret_cast<const i64*>(meta->mask_indptr);
         pm.origin = reinterpret_cast<const u32*>(meta->mask_origin);
     }
-    paged_prefill_wide_body<D, HND, CAUSAL, MASK, false>(p, pm);
+    paged_prefill_wide_body<D, HND, CAUSAL, MASK, false>(p, pm, FRONT);
 }
 
 }  // namespace pie::attn

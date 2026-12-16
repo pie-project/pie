@@ -174,7 +174,7 @@ fn qwen38_dflash2_subtracts_one_from_aux_norms_on_hf_and_mlx_targets() {
     use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 
     fn recorded_reads(trunk: &str, head: &str, weights: Dtype, parts: &[&str]) -> Vec<String> {
-        let program = crate::equivalence::program("qwen38_27b.poem");
+        let program = crate::programs::program("qwen38_27b.poem");
         let mut parts: std::collections::BTreeSet<String> =
             parts.iter().map(|part| (*part).into()).collect();
         parts.insert("dflash2".into());

@@ -1,0 +1,23 @@
+# Qwen3-VL 30B-A3B (`Qwen/Qwen3-VL-30B-A3B-Instruct`), its MLPs 128 routed experts, 8 a token, its vision tower a part a deployment may serve without.
+
+load("./lib/qwen3_vl.poem", "qwen3_vl")
+
+SIZE = struct(
+    vocab = 151936,
+    hidden = 2048,
+    layers = 48,
+    q_heads = 32,
+    kv_heads = 4,
+    head_dim = 128,
+    inter = 768,
+    tied = False,
+    routed = True,
+    experts = 128,
+    top_k = 8,
+    theta = 5000000.0,
+    eps = 1e-6,
+    mrope_sections = [24, 20, 20],
+    vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304, grid_side = 48, deepstack = [8, 16, 24], eps = 1e-6),
+)
+
+MODEL = qwen3_vl(SIZE)

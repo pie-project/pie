@@ -136,6 +136,8 @@ enum PipelineDescriptor {
         unk_token_id: Option<u32>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         join_with_space: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space_id: Option<u32>,
     },
     ByteFallbackReplace {
         normalizer_from: String,
@@ -151,6 +153,8 @@ enum PipelineDescriptor {
         normalizers: Vec<crate::normalize::StepDescriptor>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         split_markers: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        split_cjk: bool,
     },
     Unigram {
         replacement: String,
@@ -189,6 +193,10 @@ struct AddedTokenDescriptor {
     lstrip: bool,
     #[serde(default)]
     rstrip: bool,
+    /// Whether the model states it as text; an artifact baked before it was
+    /// kept states none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    text: bool,
 }
 
 impl Tokenizer {
@@ -271,6 +279,7 @@ impl Tokenizer {
                 special: self.special_token_ids.binary_search(&token.id).is_ok(),
                 lstrip: token.lstrip,
                 rstrip: token.rstrip,
+                text: token.text,
             })
             .collect()
     }
@@ -343,10 +352,12 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
             splitters,
             unk_token_id,
             join_with_space,
+            space_id,
         } => PipelineDescriptor::CharBpe {
             splitters: describe_splitters(splitters),
             unk_token_id: *unk_token_id,
             join_with_space: *join_with_space,
+            space_id: *space_id,
         },
         Pipeline::ByteFallbackReplace {
             normalizer_from,
@@ -356,6 +367,7 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
             strip_decoder_marker,
             normalizers,
             split_markers,
+            split_cjk,
         } => PipelineDescriptor::ByteFallbackReplace {
             normalizer_from: normalizer_from.clone(),
             normalizer_to: normalizer_to.clone(),
@@ -372,6 +384,7 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
                 .map(crate::normalize::Step::describe)
                 .collect(),
             split_markers: *split_markers,
+            split_cjk: *split_cjk,
         },
         Pipeline::RawChar => PipelineDescriptor::RawChar,
     }
@@ -455,6 +468,7 @@ impl Tokenizer {
                 special: token.special,
                 lstrip: token.lstrip,
                 rstrip: token.rstrip,
+                text: token.text,
             })
             .collect();
         Tokenizer::new(bpe, pipeline, added_tokens)?
@@ -552,10 +566,12 @@ fn rebuild_pipeline(
             splitters,
             unk_token_id,
             join_with_space,
+            space_id,
         } => Pipeline::CharBpe {
             splitters: rebuild_splitters(&splitters)?,
             unk_token_id,
             join_with_space,
+            space_id,
         },
         PipelineDescriptor::ByteFallbackReplace {
             normalizer_from,
@@ -565,6 +581,7 @@ fn rebuild_pipeline(
             strip_decoder_marker,
             normalizers,
             split_markers,
+            split_cjk,
         } => Pipeline::ByteFallbackReplace {
             normalizer_from,
             normalizer_to,
@@ -581,6 +598,7 @@ fn rebuild_pipeline(
                 .map(crate::normalize::Step::rebuild)
                 .collect::<Result<Vec<_>>>()?,
             split_markers,
+            split_cjk,
         },
         PipelineDescriptor::WordPiece {
             prefix,

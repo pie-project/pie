@@ -7,6 +7,7 @@
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add", "sinusoid")
 load("//lib/nn.poem", "rmsnorm", "swiglu")
+load("//lib/audio_schedules.poem", "falling_sway_times")
 
 TEMPLATE = template("chatml", stop = ["<|im_end|>", "</s>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "</s>"]])
@@ -256,9 +257,11 @@ def model(c, deploy):
     )
 
     def forward(s, inputs):
-        switch("reading", ["base_lm", "residual_lm", "feat_encode", "feat_decode"])
+        switch("reading", ["base_lm", "residual_lm", "feat_encode", "feat_decode", "schedule"])
         switch("stream", ["text", "audio", "cls"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # The feature decoder's CFM times, swayed, 64 wide.
+        falling_sway_times(reading("schedule"), 64)
         s.base(reading("base_lm"))
         s.res(reading("residual_lm"))
         s.enc(reading("feat_encode"))

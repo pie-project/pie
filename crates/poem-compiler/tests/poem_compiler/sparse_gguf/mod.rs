@@ -14,7 +14,7 @@ pub enum Kv {
 
 /// Writes a GGUF at `path` stating `kvs`, naming each of `names` as a
 /// one-value f32 tensor.
-fn write(path: &Path, kvs: &[(&str, Kv)], names: &[String]) {
+pub fn write(path: &Path, kvs: &[(&str, Kv)], names: &[String]) {
     fn s(out: &mut Vec<u8>, x: &str) {
         out.extend_from_slice(&(x.len() as u64).to_le_bytes());
         out.extend_from_slice(x.as_bytes());
@@ -66,44 +66,6 @@ fn write(path: &Path, kvs: &[(&str, Kv)], names: &[String]) {
         .unwrap()
         .set_len(len)
         .unwrap();
-}
-
-/// Writes a GGUF at `path` holding `tensors` (name, shape slowest axis
-/// first, whether bf16 or f32) as a hole: a checkpoint read by its names,
-/// shapes and types, its bytes never read.
-pub fn sized(path: &Path, tensors: &[(String, Vec<u64>, bool)]) -> ztensor::Source {
-    fn s(out: &mut Vec<u8>, x: &str) {
-        out.extend_from_slice(&(x.len() as u64).to_le_bytes());
-        out.extend_from_slice(x.as_bytes());
-    }
-    let mut out = b"GGUF".to_vec();
-    out.extend_from_slice(&3u32.to_le_bytes());
-    out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
-    out.extend_from_slice(&0u64.to_le_bytes());
-    let mut at = 0u64;
-    for (name, shape, bf16) in tensors {
-        s(&mut out, name);
-        out.extend_from_slice(&(shape.len() as u32).to_le_bytes());
-        for n in shape.iter().rev() {
-            out.extend_from_slice(&n.to_le_bytes());
-        }
-        let (kind, width) = if *bf16 { (30u32, 2) } else { (0, 4) };
-        out.extend_from_slice(&kind.to_le_bytes());
-        out.extend_from_slice(&at.to_le_bytes());
-        at += (shape.iter().product::<u64>() * width).next_multiple_of(32);
-    }
-    while !out.len().is_multiple_of(32) {
-        out.push(0);
-    }
-    let len = out.len() as u64 + at;
-    std::fs::write(path, &out).unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_len(len)
-        .unwrap();
-    ztensor_compat::index(path).unwrap()
 }
 
 /// A scratch directory, removed when dropped.

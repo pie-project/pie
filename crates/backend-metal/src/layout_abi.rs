@@ -11,9 +11,13 @@ pub const PIE_METAL_FC_V_PAGE: u32 = 1;
 pub const PIE_METAL_FC_POOL_SPLIT: u32 = 2;
 pub const PIE_METAL_FC_PART_SHIFT: u32 = 3;
 pub const PIE_METAL_FC_PART_TABLE: u32 = 4;
+pub const PIE_METAL_FC_PART_BASE: u32 = 5;
 pub const PIE_METAL_FC_SLOT_SPLIT: u32 = 6;
 pub const PIE_METAL_FC_SLOT_SHIFT: u32 = 7;
 pub const PIE_METAL_FC_CHUNK_BYTES: u32 = 8;
+pub const PIE_METAL_FC_PART_1: u32 = 9;
+pub const PIE_METAL_FC_PART_2: u32 = 10;
+pub const PIE_METAL_FC_PART_3: u32 = 11;
 
 /// Metal q8 KV page quantization group size.
 pub const PIE_METAL_KV_Q8_GROUP: u32 = 32;

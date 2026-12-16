@@ -1,0 +1,12 @@
+{
+ "source": "HuggingFaceTB/SmolVLM2-500M-Video-Instruct tokenizer.json (SmolVLA's backbone), the added tokens its markers are",
+ "added": {
+  "<|endoftext|>": 0,
+  "<|im_start|>": 1,
+  "<|im_end|>": 2,
+  "<global-img>": 49152,
+  "<fake_token_around_image>": 49189,
+  "<image>": 49190,
+  "<end_of_utterance>": 49279
+ }
+}

@@ -18,10 +18,7 @@ const MINI: &str = "gigachat4_mini.poem";
 fn every_older_deployment_is_served_by_its_size_s_program() {
     let mut gated = (0, 0, 0);
     for fp8 in [false, true] {
-        for d in poem_compiler::catalog::repository()
-            .deployments()
-            .filter(|d| d.package().is_some_and(|p| p.name() == "gigachat4"))
-        {
+        for d in crate::equivalence::retired::older_of("gigachat4") {
             let (entry, c) = match d.model.id.as_str() {
                 "gigachat4-37b-a4b" => ("gigachat4_37b_a4b.poem", GIGACHAT4_37B),
                 "gigachat4-708b-a41b" => ("gigachat4_708b_a41b.poem", GIGACHAT4_708B),

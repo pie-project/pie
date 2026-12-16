@@ -251,7 +251,7 @@ pub struct Template {
     pub variant: Variant,
     /// The tokens of the thinking block, `None` where the template knows none.
     pub think: Option<(u32, u32)>,
-    turn_suffix: Vec<u32>,
+    pub turn_suffix: Vec<u32>,
     generation_header: Vec<u32>,
     quiet_header: Vec<u32>,
 }
@@ -342,18 +342,9 @@ impl Template {
         self.verbatim("system", self.outer(msg))
     }
 
+    #[cfg(test)]
     pub fn user(&self, msg: &str) -> Vec<u32> {
         self.verbatim("user", self.outer(msg))
-    }
-
-    /// A user turn with `pictures`, their tokens, ahead of its text.
-    pub fn user_with(&self, pictures: &[u32], msg: &str) -> Vec<u32> {
-        let mut tokens = vec![self.specials.im_start];
-        tokens.extend(self.encode("user\n"));
-        tokens.extend(pictures);
-        tokens.extend(self.encode(self.outer(msg)));
-        tokens.extend(&self.turn_suffix);
-        tokens
     }
 
     /// Whether a request's cue leaves a thinking block open, so its answer

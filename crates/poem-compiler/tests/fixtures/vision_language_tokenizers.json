@@ -1,0 +1,268 @@
+[
+ {
+  "source": "Qwen/Qwen2.5-VL-3B-Instruct, Qwen/Qwen2.5-VL-7B-Instruct, Qwen/Qwen2.5-VL-72B-Instruct, Qwen/Qwen2.5-VL-32B-Instruct tokenizer.json",
+  "entries": [
+   "qwen25_vl_3b.poem",
+   "qwen25_vl_7b.poem",
+   "qwen25_vl_72b.poem",
+   "qwen25_vl_32b.poem"
+  ],
+  "vocab": 151665,
+  "kind": "byte_bpe",
+  "nfc": true,
+  "prefer_whole_token": false,
+  "roles": {},
+  "media": [
+   "<|vision_start|>",
+   "<|vision_end|>",
+   "<|image_pad|>",
+   "<|video_pad|>"
+  ],
+  "pinned": {
+   "<|endoftext|>": 151643,
+   "<|im_start|>": 151644,
+   "<|im_end|>": 151645,
+   "<|object_ref_start|>": 151646,
+   "<|object_ref_end|>": 151647,
+   "<|box_start|>": 151648,
+   "<|box_end|>": 151649,
+   "<|quad_start|>": 151650,
+   "<|quad_end|>": 151651,
+   "<|vision_start|>": 151652,
+   "<|vision_end|>": 151653,
+   "<|vision_pad|>": 151654,
+   "<|image_pad|>": 151655,
+   "<|video_pad|>": 151656,
+   "<tool_call>": 151657,
+   "</tool_call>": 151658,
+   "<|fim_prefix|>": 151659,
+   "<|fim_middle|>": 151660,
+   "<|fim_suffix|>": 151661,
+   "<|fim_pad|>": 151662,
+   "<|repo_name|>": 151663,
+   "<|file_sep|>": 151664
+  },
+  "split": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+ },
+ {
+  "source": "Qwen/Qwen3-VL-2B-Instruct, Qwen/Qwen3-VL-4B-Instruct, Qwen/Qwen3-VL-8B-Instruct, Qwen/Qwen3-VL-30B-A3B-Instruct tokenizer.json",
+  "entries": [
+   "qwen3_vl_2b.poem",
+   "qwen3_vl_4b.poem",
+   "qwen3_vl_8b.poem",
+   "qwen3_vl_30b_a3b.poem"
+  ],
+  "vocab": 151669,
+  "kind": "byte_bpe",
+  "nfc": true,
+  "prefer_whole_token": false,
+  "roles": {},
+  "media": [
+   "<|vision_start|>",
+   "<|vision_end|>",
+   "<|image_pad|>",
+   "<|video_pad|>"
+  ],
+  "pinned": {
+   "<|endoftext|>": 151643,
+   "<|im_start|>": 151644,
+   "<|im_end|>": 151645,
+   "<|object_ref_start|>": 151646,
+   "<|object_ref_end|>": 151647,
+   "<|box_start|>": 151648,
+   "<|box_end|>": 151649,
+   "<|quad_start|>": 151650,
+   "<|quad_end|>": 151651,
+   "<|vision_start|>": 151652,
+   "<|vision_end|>": 151653,
+   "<|vision_pad|>": 151654,
+   "<|image_pad|>": 151655,
+   "<|video_pad|>": 151656,
+   "<tool_call>": 151657,
+   "</tool_call>": 151658,
+   "<|fim_prefix|>": 151659,
+   "<|fim_middle|>": 151660,
+   "<|fim_suffix|>": 151661,
+   "<|fim_pad|>": 151662,
+   "<|repo_name|>": 151663,
+   "<|file_sep|>": 151664,
+   "<tool_response>": 151665,
+   "</tool_response>": 151666,
+   "<think>": 151667,
+   "</think>": 151668
+  },
+  "split": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+ },
+ {
+  "source": "PaddlePaddle/PaddleOCR-VL tokenizer.json",
+  "entries": [
+   "paddleocr_vl_1p8.poem"
+  ],
+  "vocab": 101314,
+  "kind": "sentencepiece_bpe",
+  "roles": {},
+  "media": [
+   "<|IMAGE_START|>",
+   "<|IMAGE_PLACEHOLDER|>",
+   "<|IMAGE_END|>",
+   "<|video_pad|>"
+  ],
+  "pinned": {
+   "<unk>": 0,
+   "<s>": 1,
+   "</s>": 2,
+   "<|end_of_sentence|>": 100272,
+   "<|IMAGE_PLACEHOLDER|>": 100295,
+   "<|IMAGE_SEP|>": 101303,
+   "<|image_pad|>": 101304,
+   "<|IMAGE_START|>": 101305,
+   "<|IMAGE_END|>": 101306,
+   "<|video_pad|>": 101307
+  },
+  "unk": 0,
+  "prepend": "none"
+ },
+ {
+  "source": "ibm-granite/granite-docling-v2-2b tokenizer.json",
+  "entries": [
+   "granite_docling_2b.poem"
+  ],
+  "vocab": 133800,
+  "kind": "byte_bpe",
+  "nfc": false,
+  "prefer_whole_token": false,
+  "roles": {},
+  "media": [
+   "<fake_token_around_image>",
+   "<global-img>",
+   "<image>"
+  ],
+  "pinned": {
+   "<|pad|>": 100256,
+   "<|end_of_text|>": 100257,
+   "<|start_of_role|>": 100264,
+   "<|end_of_role|>": 100265,
+   "<fake_token_around_image>": 100328,
+   "<global-img>": 100333,
+   "<image>": 100337,
+   "<end_of_utterance>": 101279
+  }
+ },
+ {
+  "source": "microsoft/Florence-2-base, microsoft/Florence-2-large tokenizer.json",
+  "entries": [
+   "florence2_base.poem",
+   "florence2_large.poem"
+  ],
+  "vocab": 50265,
+  "kind": "byte_bpe",
+  "nfc": false,
+  "prefer_whole_token": false,
+  "roles": {
+   "bos": "<s>",
+   "eos": "</s>"
+  },
+  "media": [],
+  "pinned": {
+   "<s>": 0,
+   "<pad>": 1,
+   "</s>": 2,
+   "<unk>": 3,
+   "<mask>": 50264
+  }
+ },
+ {
+  "source": "moondream/starmie-v1 tokenizer.json, which vikhyatk/moondream2's moondream.py loads",
+  "entries": [
+   "moondream2_2b.poem"
+  ],
+  "vocab": 51200,
+  "kind": "byte_bpe",
+  "nfc": false,
+  "prefer_whole_token": false,
+  "roles": {},
+  "media": [],
+  "pinned": {
+   "<|endoftext|>": 0,
+   "<|md_reserved_0|>": 1,
+   "<|md_reserved_1|>": 2,
+   "<|md_reserved_2|>": 3,
+   "<|md_reserved_3|>": 4,
+   "<|md_reserved_4|>": 5,
+   "<|md_reserved_5|>": 6
+  }
+ },
+ {
+  "source": "HuggingFaceTB/SmolVLM2-500M-Video-Instruct tokenizer.json, the one lerobot/smolvla_base's config.json names",
+  "entries": [
+   "smolvla_base.poem"
+  ],
+  "vocab": 49280,
+  "kind": "byte_bpe",
+  "nfc": false,
+  "prefer_whole_token": false,
+  "roles": {},
+  "media": [
+   "<fake_token_around_image>",
+   "<global-img>",
+   "<image>"
+  ],
+  "pinned": {
+   "<|endoftext|>": 0,
+   "<|im_start|>": 1,
+   "<|im_end|>": 2,
+   "<global-img>": 49152,
+   "<fake_token_around_image>": 49189,
+   "<image>": 49190,
+   "<end_of_utterance>": 49279
+  }
+ },
+ {
+  "source": "leo009/paligemma-3b-pt-224 tokenizer.json, byte for byte google/paligemma-3b-pt-224's (its LFS pointer's blob is 419d3c8c)",
+  "entries": [
+   "pi0_base.poem"
+  ],
+  "vocab": 257153,
+  "kind": "sentencepiece_bpe",
+  "roles": {
+   "bos": "<bos>"
+  },
+  "media": [
+   "<image>"
+  ],
+  "pinned": {
+   "<pad>": 0,
+   "<eos>": 1,
+   "<bos>": 2,
+   "<unk>": 3,
+   "<image>": 257152
+  },
+  "unk": 3,
+  "prepend": "none"
+ },
+ {
+  "source": "baidu/Unlimited-OCR, baidu/Unlimited-SVG tokenizer.json",
+  "entries": [
+   "unlimited_ocr_3b.poem",
+   "unlimited_svg_3b.poem"
+  ],
+  "vocab": 128827,
+  "kind": "byte_bpe",
+  "nfc": false,
+  "prefer_whole_token": false,
+  "roles": {
+   "bos": "<｜begin▁of▁sentence｜>"
+  },
+  "media": [
+   "<image>"
+  ],
+  "pinned": {
+   "<｜begin▁of▁sentence｜>": 0,
+   "<｜end▁of▁sentence｜>": 1,
+   "<｜▁pad▁｜>": 2,
+   "<image>": 128815,
+   "<|User|>": 128825,
+   "<|Assistant|>": 128826
+  }
+ }
+]

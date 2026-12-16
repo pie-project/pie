@@ -24,9 +24,6 @@ const DIFFERS: &[&str] = &[
     // guest's `encode` reads it as the token.
     "history_reasoning_inline",
     "control_tokens_in_text",
-    // Two text parts in one message: the encoder encodes each on its own,
-    // and the wire hands the driver one text.
-    "content_parts",
 ];
 
 fn golden(name: &str) -> Vec<Value> {
@@ -80,7 +77,10 @@ fn a_prompt_is_the_tokens_the_releases_encoder_writes() {
         let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let prompt = prompt::build(&req, encode);
+        let prompt = prompt::build_with(&req, encode, |_| {
+            let span = encode("<|vision_start|><|image_pad|><|vision_end|>");
+            Ok((span, ()))
+        });
         if let Some(why) = want["refused"].as_str() {
             assert!(prompt.is_err(), "{name}: the encoder refuses it: {why}");
             continue;
@@ -158,7 +158,7 @@ fn a_forced_call_is_held_to_the_protocols_syntax() {
     let grammar = Arc::new(Grammar::from_ebnf(&source, "root").unwrap());
     let s = specials();
     let takes = |name: &str, arguments: &str, cut: usize| {
-        let turn = template::assistant("", "", &[(name, arguments)]).unwrap();
+        let turn = template::assistant("", [].into_iter(), &[(name, arguments)]).unwrap();
         let tokens: Vec<u32> = turn.iter().flat_map(|piece| piece.encode(encode)).collect();
         let at = |token: u32| tokens.iter().position(|&t| t == token).unwrap();
         let body = &tokens[at(s.call_open) + 1..at(s.call_close) - cut];

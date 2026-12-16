@@ -1,0 +1,19 @@
+# Moondream 2's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
+
+load("./lib/moondream2.poem", "moondream2")
+
+SIZE = struct(
+    vocab = 16384,
+    hidden = 512,
+    layers = 4,
+    q_heads = 8,
+    kv_heads = 8,
+    head_dim = 64,
+    rotary_dim = 32,
+    inter = 1024,
+    theta = 10000.0,
+    eps = 1e-5,
+    vision = struct(depth = 2, hidden = 256, heads = 4, inter = 512, patch = 14, grid_side = 16, proj_inner = 512, eps = 1e-5),
+)
+
+MODEL = moondream2(SIZE)

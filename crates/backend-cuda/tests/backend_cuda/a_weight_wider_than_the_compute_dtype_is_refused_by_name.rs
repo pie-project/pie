@@ -1,8 +1,8 @@
 #![cfg(all(feature = "device", feature = "cuda"))]
 
 //! A plan that holds a dense weight wider than the dtype it computes in —
-//! f32 projections under bf16 activations, which a release's own f32 served
-//! as stored once asked for — is refused by name, as `gather.embed` already
+//! f32 projections under bf16 activations, which the knobs here ask for
+//! directly — is refused by name, as `gather.embed` already
 //! refuses an f32 table. The dense product reads both operands bf16
 //! (`cublas::act_x_wt`), so f32 bytes read at bf16 are halves of other
 //! numbers: every value of the fire came back NaN, and nothing said so.
@@ -42,8 +42,9 @@ fn models() -> PathBuf {
 
 /// The program traced as an import to `weights` holds it, or — `wide` — as
 /// its projections alone are held at `weights`, its table and norms at the
-/// compute dtype, which is what a program pinning its table to the compute
-/// dtype asked of an f32 release served as stored.
+/// compute dtype. No deployment lays a release out so: one served as stored
+/// is read over to the compute dtype. These knobs ask for it by hand, as the
+/// layout that reaches `act_x_wt` past `gather.embed`'s own refusal.
 fn trace_at(weights: Dtype, wide: bool) -> Trace {
     let program = Program::open(&Source::dir(models()), ENTRY).expect("the entry opens");
     let mut knobs = StarKnobs {

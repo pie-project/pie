@@ -516,10 +516,11 @@ mod tests {
             Message::text(Role::User, " what? "),
         ]);
         let spans = [vec![], vec![vec![901, 902]]];
-        let encoded = llama4()
-            .write(&req, 0, &spans)
-            .unwrap()
-            .encode(|text| text.bytes().map(u32::from).collect());
+        let encoded = llama4().write(&req, 0, &spans).unwrap().encode(|run| {
+            run.iter()
+                .flat_map(|(_, text)| text.bytes().map(u32::from))
+                .collect()
+        });
         let at = encoded.tokens.iter().position(|&t| t == 901).unwrap();
         assert_eq!(encoded.tokens[at + 1], 902);
         let text: Vec<u32> = "what?<|eot|>".bytes().map(u32::from).collect();

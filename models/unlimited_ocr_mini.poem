@@ -1,0 +1,42 @@
+# Unlimited-OCR's miniature: its shape at small widths, for tests and smoke runs, its DeepEncoder a part a deployment may serve without.
+
+load("./lib/unlimited_ocr.poem", "unlimited_ocr")
+
+SIZE = struct(
+    vocab = 32768,
+    hidden = 1280,
+    layers = 4,
+    q_heads = 10,
+    kv_heads = 10,
+    head_dim = 128,
+    dense_layers = 1,
+    dense_inter = 2048,
+    experts = 16,
+    top_k = 6,
+    moe_inter = 896,
+    shared_inter = 1792,
+    theta = 10000.0,
+    eps = 1e-6,
+    adapter = "residual",
+    vision = struct(
+        patch = 16,
+        grid = 64,
+        block = 4,
+        sam_hidden = 768,
+        sam_inter = 1536,
+        sam_heads = 12,
+        sam_depth = 2,
+        sam_window = 14,
+        sam_global = [1],
+        sam_neck = 256,
+        sam_down = [512, 1024],
+        sam_eps = 1e-6,
+        clip_hidden = 1024,
+        clip_inter = 2048,
+        clip_heads = 16,
+        clip_depth = 2,
+        clip_eps = 1e-5,
+    ),
+)
+
+MODEL = unlimited_ocr(SIZE)

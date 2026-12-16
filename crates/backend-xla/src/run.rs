@@ -906,6 +906,10 @@ impl<'c> Run<'c> {
                     )
                 })
             }
+            Def::Input(RuntimeInput::ImageMarks) => panic!(
+                "value {at} reads this fire's image marks, which this backend does not stage; \
+                 its load refuses a trace that reads them"
+            ),
             Def::Input(
                 which @ (RuntimeInput::Patches
                 | RuntimeInput::PatchSegments

@@ -265,6 +265,7 @@ fn the_tower_reads_pixels_as_the_host_cut_them() {
         patch: 16,
         block: 2,
         mrope: true,
+        ..Image::default()
     }
     .encode(&src, (h, w), |s, _, _| s.clone())
     .expect("cut");
@@ -296,6 +297,7 @@ fn the_tower_reads_pixels_as_the_host_cut_them() {
         patch: 16,
         block: 3,
         mrope: false,
+        ..Image::default()
     }
     .encode(&src, (h, w), |s, _, _| s.clone())
     .expect("cut");

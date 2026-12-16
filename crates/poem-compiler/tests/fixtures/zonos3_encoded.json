@@ -1,0 +1,66 @@
+{
+ "release": "Zyphra/ZONOS3-Mini (lm/zonos3_mini/tokenizer/superbpe8192.json), encoded by the tokenizers library, each id shifted by the release's offset 4",
+ "encoded": {
+  "Hello world.": [
+   45,
+   1158,
+   84,
+   1837,
+   19
+  ],
+  "The quick brown fox, jumps over the lazy dog!": [
+   1142,
+   3481,
+   968,
+   909,
+   1125,
+   93,
+   7376,
+   511,
+   1579,
+   7454,
+   524,
+   1957,
+   4833,
+   6
+  ],
+  "It costs 12345 dollars -- really?!": [
+   1764,
+   4760,
+   88,
+   226,
+   3586,
+   24,
+   25,
+   26,
+   5110,
+   1822,
+   226,
+   18,
+   18,
+   779,
+   36,
+   6
+  ],
+  "  two  spaces\nand a line": [
+   226,
+   1215,
+   226,
+   663,
+   4708,
+   204,
+   480,
+   264,
+   3579
+  ],
+  "naïve café": [
+   930,
+   133,
+   113,
+   340,
+   1872,
+   75,
+   390
+  ]
+ }
+}

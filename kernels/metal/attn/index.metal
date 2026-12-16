@@ -242,7 +242,7 @@ inline void index_rope_pair(device bfloat* row, int i, int rope_dim, int pos,
         // Two bf16 a word: `dpl` is even and the row is D-aligned, so the
         // slice starts on a 4-byte boundary.
         const device uint* kw = (const device uint*)(
-            key_pages + pie_page_at(page, k_page, sizeof(bfloat)) + size_t(off) * size_t(pitch) +
+            pie_page(key_pages, page, k_page, sizeof(bfloat)) + size_t(off) * size_t(pitch) +
             size_t(sub * dpl));
         for (int i = 0; i < kSlice; i += 2) {
           if (i < dpl) {
@@ -284,7 +284,7 @@ inline void index_rope_pair(device bfloat* row, int i, int rope_dim, int pos,
         const uint page = kv_page_indices[pages_first + cell / page_size];
         const int off = cell % page_size;
         const device bfloat* kj =
-            key_pages + pie_page_at(page, k_page, sizeof(bfloat)) + size_t(off) * size_t(pitch);
+            pie_page(key_pages, page, k_page, sizeof(bfloat)) + size_t(off) * size_t(pitch);
         for (int h = hh; h < H; h += kLanesPerKey) {
           const device bfloat* qh = qi + size_t(h) * size_t(D);
           float dot = 0.0f;
@@ -470,8 +470,8 @@ constant constexpr int kBlockMaxPer = 8;
     const int hi = min(lo + block, abs_q + 1);
     for (int j = lo; j < hi; ++j) {
       const uint page = kv_page_indices[pages_first + j / page_size];
-      const device bfloat* kj = pie_kv_plane(key_pages, k_offset) +
-                                pie_page_at(page, k_page_stride / sizeof(bfloat), sizeof(bfloat)) +
+      const device bfloat* kj = pie_page(pie_kv_plane(key_pages, k_offset), page,
+                                         k_page_stride / sizeof(bfloat), sizeof(bfloat)) +
                                 size_t(j % page_size) * size_t(D);
       float kv[kBlockMaxPer];
       for (int i = 0; i < per; ++i) kv[i] = float(kj[lane + i * 32]);

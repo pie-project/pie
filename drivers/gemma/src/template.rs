@@ -187,9 +187,9 @@ impl Variant {
             }
             p.data(&system.unwrap_or_default());
             for tool in &req.tools {
-                p.control("<|tool>")
-                    .data(&notation::declaration(tool)?)
-                    .control("<tool|>");
+                p.control("<|tool>");
+                notation::declaration(&mut p, tool)?;
+                p.control("<tool|>");
             }
             p.control("<turn|>\n").close();
         }
@@ -217,9 +217,9 @@ impl Variant {
                     .control(CHANNEL_CLOSE);
             }
             for call in &m.tool_calls {
-                p.control(CALL_OPEN)
-                    .data(&notation::call(&call.name, &call.arguments)?)
-                    .control(CALL_CLOSE);
+                p.control(CALL_OPEN);
+                notation::call(&mut p, &call.name, &call.arguments)?;
+                p.control(CALL_CLOSE);
             }
             called = !m.tool_calls.is_empty();
             let results = if called {
@@ -425,7 +425,11 @@ mod tests {
             ("gemma4", "<|turn>user\nsee", "what?<turn|>"),
         ] {
             let (pieces, _) = variant(format).write(&req, &spans).unwrap();
-            let encoded = pieces.encode(|text| text.bytes().map(u32::from).collect());
+            let encoded = pieces.encode(|run| {
+                run.iter()
+                    .flat_map(|(_, text)| text.bytes().map(u32::from))
+                    .collect()
+            });
             let at = encoded.tokens.iter().position(|&t| t == 901).unwrap();
             let bytes = |text: &str| text.bytes().map(u32::from).collect::<Vec<_>>();
             assert!(encoded.tokens[..at].ends_with(&bytes(before)), "{format}");

@@ -136,4 +136,7 @@ pub struct Media<'a> {
     pub positions: &'a [i32],
     pub grids: &'a [i32],
     pub token_positions: &'a [i32],
+    /// Each token row of the lane, its image mark; empty where no row is
+    /// marked.
+    pub marks: &'a [i32],
 }

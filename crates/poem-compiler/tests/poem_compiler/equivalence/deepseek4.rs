@@ -469,44 +469,6 @@ pub fn released_fp8(tensors: &mut Vec<Held>, block: u64) {
     }
 }
 
-/// The small V4 base's tensors by their GGUF names, each whether it is bf16
-/// (else f32): a routed bank one tensor.
-pub fn ds4_base_gguf() -> Vec<(String, Vec<u64>, bool)> {
-    let mut t = vec![
-        ("token_embd.weight".to_string(), vec![129_280, 2048], true),
-        ("output_norm.weight".to_string(), vec![2048], true),
-    ];
-    for l in 0..6u64 {
-        let mut put = |leaf: &str, shape: Vec<u64>, bf16: bool| {
-            t.push((format!("blk.{l}.{leaf}"), shape, bf16));
-        };
-        for tag in ["attn", "mlp"] {
-            put(&format!("hc_{tag}_scale.weight"), vec![3], false);
-            put(&format!("hc_{tag}_base.weight"), vec![24], false);
-        }
-        put("attn_q_a.weight", vec![768, 2048], true);
-        put("attn_q_a_norm.weight", vec![768], true);
-        put("attn_q_b.weight", vec![2048, 768], true);
-        put("attn_kv_a_mqa.weight", vec![2048, 2048], true);
-        put("attn_kv_a_norm.weight", vec![2048], true);
-        put("attn_o_a.weight", vec![512, 2048], true);
-        put("attn_o_b.weight", vec![2048, 512], true);
-        put("attn_sinks", vec![16], true);
-        if l == 0 {
-            put("ffn_gate.weight", vec![5632, 2048], true);
-            put("ffn_up.weight", vec![5632, 2048], true);
-            put("ffn_down.weight", vec![2048, 5632], true);
-            continue;
-        }
-        put("ffn_gate_inp.weight", vec![64, 2048], true);
-        put("exp_probs_b.bias", vec![64], true);
-        put("ffn_gate_exps.weight", vec![64, 1024, 2048], true);
-        put("ffn_up_exps.weight", vec![64, 1024, 2048], true);
-        put("ffn_down_exps.weight", vec![64, 2048, 1024], true);
-    }
-    t
-}
-
 /// The small V4 base (`dsv4-base`) in transformers' deepseek-v3 names,
 /// bf16, then edited by `edit`.
 pub fn ds4_base_hf(dir: &Path, edit: impl FnOnce(&mut Vec<Held>)) -> ztensor::Source {

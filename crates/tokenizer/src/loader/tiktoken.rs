@@ -176,6 +176,7 @@ impl TiktokenTokenizerConfig {
                 special,
                 lstrip: false,
                 rstrip: false,
+                text: false,
             });
         }
         Ok(tokens)
@@ -184,7 +185,7 @@ impl TiktokenTokenizerConfig {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
     use crate::Specials;
@@ -226,6 +227,8 @@ mod tests {
                 .map(|(token, id)| (token.to_string(), *id))
                 .collect::<BTreeMap<_, _>>(),
             roles: BTreeMap::new(),
+            text: BTreeSet::new(),
+            offset: 0,
         }
     }
 

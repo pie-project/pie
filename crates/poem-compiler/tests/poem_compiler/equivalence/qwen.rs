@@ -223,10 +223,7 @@ pub fn closure_with(
 ) -> (usize, usize) {
     let moved: std::collections::BTreeMap<&str, &str> = moved.iter().copied().collect();
     let (mut weighed, mut targeted) = (0, 0);
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == package))
-    {
+    for d in crate::equivalence::retired::older_of(package) {
         let id = d.model.id.as_str();
         let entry = moved
             .get(id)

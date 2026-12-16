@@ -7,6 +7,8 @@ use inferlet_wire::{ChatRequest, Message, Role, Thinking};
 
 use crate::calls::{CDATA, CDATA_END, Shape, arguments, definition, spelled};
 
+/// What a user writes to turn thinking on or off, tokens of their own.
+const SWITCHES: [&str; 2] = ["/think", "/no_think"];
 pub const CALLS: &str = FUNCTION;
 pub const SHAPE: Shape = Shape {
     call: "<function name=\"",
@@ -65,12 +67,11 @@ pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
     for (at, m) in rest.iter().enumerate() {
         match m.role {
             Role::System | Role::User => {
-                p.control(if m.role == Role::User {
-                    "<|im_start|>user\n"
+                if m.role == Role::User {
+                    p.control("<|im_start|>user\n").user(&m.content, &SWITCHES);
                 } else {
-                    "<|im_start|>system\n"
-                })
-                .data(&m.content);
+                    p.control("<|im_start|>system\n").data(&m.content);
+                }
             }
             Role::Assistant => assistant(&mut p, m)?,
             Role::Tool => {

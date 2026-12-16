@@ -419,6 +419,7 @@ fn deepseeks_window_pool_merge_and_sinks_land_as_one_op() {
                 None,
                 None,
                 None,
+                None,
             ));
             let (o, lse) = if pooled {
                 let positions = p.indices("positions");
@@ -485,7 +486,7 @@ fn a_sink_folds_onto_the_attention_whose_log_sum_exp_it_reads() {
             let plan = p.value("plan", poem_ir::Ty::Struct(poem_ir::StructKind::AttnPlan));
             let (o, lse) = both(attn::paged(
                 &q, &plan, cache, window, 64, 8, 0.125, true, None, true, None, None, None, false,
-                None, None, None,
+                None, None, None, None,
             ));
             let out = attn::sink(&o, &lse, &p.weight("sinks", [8]), 64);
             elemwise::silu(&out);
@@ -909,6 +910,7 @@ fn deepseeks_attention_lands_its_output_turned_back() {
             None,
             None,
             false,
+            None,
             None,
             None,
             None,

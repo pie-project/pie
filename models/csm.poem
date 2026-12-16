@@ -463,6 +463,11 @@ def model(c, deploy):
 
     return module(s, forward)
 
+def cast_to(expr, held, want):
+    """`expr`, held as `held`, read as `want`: cast only where they differ (a
+    cast to the encoding it is held in plans as no load)."""
+    return expr if held == want else expr.cast(want)
+
 def checkpoints(m):
     c = m.spec
 
@@ -543,7 +548,7 @@ def checkpoints(m):
             reads.push(tensor(code_name, src(stem + ".embed_sum").scale_by(out(inv_name)), stored(usage), shape = [c.codec_codebook_size, c.codec_codebook_dim], internal = True))
             parts.append(out(code_name))
         want = encoding(cm.quantizer.codes.dtype)
-        reads.push(tensor(cm.quantizer.codes.name, concat(0, parts).cast(want), want, shape = cm.quantizer.codes.shape))
+        reads.push(tensor(cm.quantizer.codes.name, cast_to(concat(0, parts), stored(books[0] + ".cluster_usage"), want), want, shape = cm.quantizer.codes.shape))
 
         up_w = cp + "upsample.conv.weight"
         r = c.codec_down_stride

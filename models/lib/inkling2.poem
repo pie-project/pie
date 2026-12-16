@@ -1,5 +1,3 @@
-# TRANSITION ONLY: the Inkling 2 family sits under `lib/` (the shared helpers' place) while `../inkling2.poem` still serves its specs; once they move, that file goes and this one becomes `models/inkling2.poem`.
-#
 # Inkling 2 as a program: `inkling2(c)` is the model a size's entry binds
 # (`MODEL = inkling2(SIZE)`), `c` its dimensions. The text tower: a looped
 # transformer whose middle layers run `c.passes` passes over shared

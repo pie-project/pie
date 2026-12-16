@@ -603,14 +603,11 @@ impl ResidencyPlanner {
             if owed > 0 && crate::store::shared::fire_cap(engine) >= owed {
                 return None;
             }
-            // Found again: counted each time, said once a head and room.
+            // Found again: counted each time, said once a head and room
+            // (`say` below), and read each time: the pass it forces, then
+            // its end ([`Self::end_stall`]), go by passes, not by when it
+            // was said.
             self.stats.stuck_settles.fetch_add(1, Ordering::Relaxed);
-            if let Some((at, seen, said)) = inner.stall_dumped
-                && (at, seen) == (key, gives)
-                && said.elapsed() < STALL_SAYS_AGAIN
-            {
-                return None;
-            }
             let (pid, kind) = (waiter.pid, waiter.kind_name());
             let pids: Vec<ProcessId> = inner.procs.keys().copied().collect();
             // What its last unpark refusal said, and what was recorded as
@@ -831,6 +828,7 @@ impl ResidencyPlanner {
             again
         });
         if forced_here {
+            self.end_stall(pid, kv_missing);
             return;
         }
         self.with_inner(|inner| {
@@ -844,6 +842,68 @@ impl ResidencyPlanner {
         if let Some(notify) = self.returns.drain.get() {
             notify.notify_one();
         }
+    }
+
+    /// The head is unserved with nothing in flight, and the pass forced on
+    /// this same room found no step either. Where its own process alone
+    /// holds the room (no other process holds any, no idle cache is left)
+    /// and holds some of it, no event but its own end gives that room
+    /// back: a wait on it has no bound. What the planner may let go itself
+    /// goes first, idle cache and checkpoints (the policy's answer,
+    /// [`Self::reclaim_idle_once`]), and that is progress: its room plans
+    /// again. With none left the head's process fails by name
+    /// ([`super::PlannerError::Starved`], [`super::StarveCause::SoleHolder`]:
+    /// its client reads it). Room held outside every process (a store's
+    /// own, a reader's) comes back as its holder lets it go, an event: the
+    /// head waits on that, said as a stall.
+    fn end_stall(self: &Arc<Self>, pid: ProcessId, kv_missing: u32) {
+        let short = IdleShort {
+            kv_pages: kv_missing.max(self.port.chunks_as_pages(1)).max(1),
+            rs: true,
+            chunks: 0,
+        };
+        let (model, engine) = self.port.locus();
+        let holds = super::holdings::held_page_count(pid, model, engine) > 0
+            || !super::holdings::held_rs_units(pid, model, engine).is_zero()
+            || self.port.holds_device_room(pid);
+        if !holds || !self.alone_on_device(pid) {
+            return;
+        }
+        if self.reclaim_idle_once(short) != IdleOutcome::Nothing {
+            self.poke();
+            return;
+        }
+        let (free, total) = self.port.device_stats();
+        let (rs_free, rs_total) = self.port.rs_stats();
+        let (need, rs) = self
+            .with_inner(|inner| {
+                inner
+                    .queue
+                    .values()
+                    .find(|waiter| waiter.pid == pid && waiter.is_unmet())
+                    .map(|waiter| (waiter.kv_need(), waiter.rs_need()))
+            })
+            .unwrap_or_default();
+        let cause = super::StarveCause::SoleHolder;
+        let error = super::PlannerError::Starved {
+            need,
+            free,
+            total,
+            cause,
+            state: (!rs_free.covers(rs)).then_some((rs, rs_free, rs_total)),
+        };
+        tracing::warn!(
+            %pid,
+            ?cause,
+            need,
+            %rs,
+            free,
+            total,
+            %rs_free,
+            "planner: the head is unserved with nothing in flight and no step: its process \
+             fails by name, never left waiting"
+        );
+        self.end_process(pid, error);
     }
 
     /// The governor's target rose past what the pool maps: a commit can

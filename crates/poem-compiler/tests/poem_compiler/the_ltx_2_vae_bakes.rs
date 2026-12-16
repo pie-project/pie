@@ -9,7 +9,8 @@ const FLAGSHIP: &str = "ltx25-bf16-kv-bf16";
 const MINI: &str = "ltx25-mini-bf16-kv-bf16";
 
 fn row(deployment: &str) -> &'static poem_compiler::catalog::Deployment {
-    poem_compiler::catalog::deployment(deployment)
+    poem_compiler::catalog::repository()
+        .deployment(deployment)
         .unwrap_or_else(|| panic!("this build ships no `{deployment}`"))
 }
 

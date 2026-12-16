@@ -708,6 +708,7 @@ pub(crate) mod attn {
                 None,
                 None,
                 None,
+                None,
             );
             arms.push(match lse {
                 Some(lse) => sunk((o, lse)),
@@ -736,6 +737,7 @@ pub(crate) mod attn {
                 sel.as_ref(),
                 ratio,
                 per_head && sel.is_some(),
+                None,
                 None,
                 None,
                 None,

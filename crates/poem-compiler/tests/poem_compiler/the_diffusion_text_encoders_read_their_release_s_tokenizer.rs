@@ -12,7 +12,7 @@ use tokenizer::{Candidate, Tokenizer, TokenizerSpec};
 
 /// Each entry, the tokenizer's field, the folder its program reads it from
 /// (none where the release ships it beside its weights), and the cached folder that holds the release's files.
-const RELEASED: [(&str, &str, &str, &str); 23] = [
+const RELEASED: [(&str, &str, &str, &str); 26] = [
     (
         "z_image_turbo.poem",
         "tokenizer",
@@ -50,6 +50,26 @@ const RELEASED: [(&str, &str, &str, &str); 23] = [
         "tokenizer",
         "tokenizer",
         "google--gemma-4-12B-it",
+    ),
+    (
+        "flux2_klein_4b.poem",
+        "tokenizer",
+        "tokenizer",
+        "black-forest-labs--FLUX.2-klein-4B/tokenizer",
+    ),
+    // [klein] 9B's and [dev]'s releases are gated: the one ships 4B's file,
+    // the other Mistral Small 3.1's, each by its sha256.
+    (
+        "flux2_klein_9b.poem",
+        "tokenizer",
+        "tokenizer",
+        "black-forest-labs--FLUX.2-klein-4B/tokenizer",
+    ),
+    (
+        "flux2_dev.poem",
+        "tokenizer",
+        "tokenizer",
+        "mistralai--Mistral-Small-3.1-24B-Instruct-2503",
     ),
     // FLUX.3 [klein]'s and Krea-2's releases are gated; their encoder is
     // Qwen3-VL's, whose own release ships the same file.

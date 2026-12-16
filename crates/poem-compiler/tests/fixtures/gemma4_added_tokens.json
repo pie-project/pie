@@ -1,0 +1,29 @@
+{
+ "source": "google/gemma-4-E2B-it tokenizer.json, its added_tokens",
+ "added": {
+  "<pad>": 0,
+  "<eos>": 1,
+  "<bos>": 2,
+  "<unk>": 3,
+  "<mask>": 4,
+  "<|tool>": 46,
+  "<tool|>": 47,
+  "<|tool_call>": 48,
+  "<tool_call|>": 49,
+  "<|tool_response>": 50,
+  "<tool_response|>": 51,
+  "<|\"|>": 52,
+  "<|think|>": 98,
+  "<|channel>": 100,
+  "<channel|>": 101,
+  "<|turn>": 105,
+  "<turn|>": 106,
+  "<|image>": 255999,
+  "<|audio>": 256000,
+  "<|image|>": 258880,
+  "<|audio|>": 258881,
+  "<image|>": 258882,
+  "<audio|>": 258883,
+  "<|video|>": 258884
+ }
+}

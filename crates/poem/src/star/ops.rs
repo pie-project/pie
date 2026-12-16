@@ -79,6 +79,7 @@ pub(crate) static OPS: &[Op] = &[
             "bias",
             "extent",
             "log_scaling",
+            "ahead",
         ],
         call: |a, heap| {
             let q: Value = a.next()?;
@@ -98,6 +99,7 @@ pub(crate) static OPS: &[Op] = &[
             let bias: Option<Value> = a.next()?;
             let extent: Option<u32> = a.next()?;
             let log_scaling: Option<(u32, f32)> = a.next()?;
+            let ahead: Option<u32> = a.next()?;
             result(
                 heap,
                 dsl("attn.paged", || {
@@ -119,6 +121,7 @@ pub(crate) static OPS: &[Op] = &[
                         bias.as_ref(),
                         extent,
                         log_scaling,
+                        ahead,
                     )
                 })?,
             )
@@ -2506,6 +2509,15 @@ pub(crate) static INPUTS: &[Op] = &[
         call: |a, heap| {
             let inputs: Input = a.next()?;
             result(heap, dsl("inputs.patch_routes", || inputs.patch_routes())?)
+        },
+    },
+    Op {
+        module: "inputs",
+        name: "image_marks",
+        params: &["inputs"],
+        call: |a, heap| {
+            let inputs: Input = a.next()?;
+            result(heap, dsl("inputs.image_marks", || inputs.image_marks())?)
         },
     },
     Op {

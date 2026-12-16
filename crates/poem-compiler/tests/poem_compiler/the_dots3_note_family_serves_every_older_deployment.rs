@@ -19,10 +19,7 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
     let mini = Scratch::new("dots3-note-mini");
     let mini_src = dots3_note_checkpoint(mini.path(), 6, 16, |_| {});
     let mut gated = (0, 0, 0);
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == "dots3_note"))
-    {
+    for d in crate::equivalence::retired::older_of("dots3_note") {
         let (entry, src) = match d.model.id.as_str() {
             "dots3-note" => (ENTRY, &src),
             "dots3-note-mini" => (MINI, &mini_src),

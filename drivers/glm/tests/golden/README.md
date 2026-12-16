@@ -25,6 +25,10 @@ alone.
   tools with `strict` and `defer_loading`, a message that spells a marker.
 - `render.expected.json`: for each, the text the release's template renders
   and the tokens its tokenizer encodes that to, or the template's refusal.
+- `marked.json`: the rows whose messages spell a marker. The release makes
+  that marker of them and the driver does not: each row names the markers
+  and holds the driver's tokens, the release's staying beside them in
+  `render.expected.json`. `GOLDEN_WRITE=1` writes it anew.
 
 `src/golden.rs` checks all three. The text needs nothing on hand; the tokens
 need the releases' tokenizers:
@@ -44,11 +48,10 @@ tests alone.
   are written as such, and any other as `Max`, as the template does.
 - **Thinking cannot be turned off on GLM-5.3 or 5.3-Flash**: their template
   has no form for it, so a request for none is answered with thinking.
-- GLM-5.3-Flash takes pictures, and the driver refuses them with a 400 for
-  now. The release's processor rounds each side up to 28 pixels, scales the
-  picture to fit and pads the rest; the host rounds to nearest and stretches.
-  A 480 x 640 picture is 414 tokens to the release and 391 to the host. GLM-5.3
-  reads the template's words in a picture's place.
+- GLM-5.3-Flash's pictures stand where the client put them, in a user's, a
+  system's or a tool's message, the host spelling each one's tokens. GLM-5.3
+  reads the template's words in a picture's place, and the releases before
+  it refuse one. An assistant message's is refused by all of them.
 - GLM-4.5's cue opens no thinking block (the model does), so a grammar there
   holds from the first token, and a forced call has no reasoning before it.
 - A call's values are bare text: the driver reads each by its tool's schema,

@@ -519,6 +519,12 @@ mod tests {
                 "qwen3-next-80b-a3b-bf16-kv-bf16-tp2",
                 Some("qwen3_next_80b_a3b"),
             ),
+            ("bge-small-en-v1.5-u8g64-kv-bf16", Some("bge_small_en_v1p5")),
+            ("modernbert-base-mlm-bf16-kv-bf16", Some("modernbert_base")),
+            (
+                "snowflake-arctic-embed-l-v2.0-bf16-kv-bf16",
+                Some("snowflake_arctic_embed_l_v2p0"),
+            ),
             ("qwen35-d7b-bf16-kv-bf16", None),
             ("", None),
         ] {

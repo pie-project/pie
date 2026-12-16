@@ -89,6 +89,7 @@ fn read(tables: &Tables, pipeline: Pipeline) -> Result<Tokenizer> {
                 special: *kind == CONTROL,
                 lstrip: false,
                 rstrip: false,
+                text: false,
             }),
             other => bail!(
                 "token {id} ({token:?}) has ggml token type {other}, which \

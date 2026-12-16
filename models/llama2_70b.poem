@@ -1,0 +1,17 @@
+# Llama 2 70B (`meta-llama/Llama-2-70b-hf`): 64 query heads over 8 kv heads.
+
+load("./lib/llama.poem", "llama")
+
+LLAMA2_70B = struct(
+    layers = 80,
+    vocab = 32000,
+    hidden = 8192,
+    q_heads = 64,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 28672,
+    theta = 10000.0,
+    eps = 1e-5,
+)
+
+MODEL = llama(LLAMA2_70B)

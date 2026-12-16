@@ -1,0 +1,10 @@
+[package]
+name = "golden"
+version = "0.1.0"
+edition = "2024"
+description = "What the drivers' golden tests share: a release's tokenizer, and a prompt's tokens beside the release's. A dev-dependency only."
+
+[dependencies]
+inferlet = { path = "../../crates/inferlet" }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tokenizer = { path = "../../crates/tokenizer" }

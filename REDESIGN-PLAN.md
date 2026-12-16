@@ -579,4 +579,11 @@ that behavior.
 - Checkpoint exprs gain `.sum(axes)` (keepdim, f32 accumulation) for weight-norm (wav2vec2, HiFi-GAN vocoders).
 - Pre-existing fidelity bugs get fixed after the family commit and are checked against HF; the old gate rows are marked intended divergences.
 - Machine rules: no pattern kills; full-release tests run under /root/pie-targets/bigmem.lock (shared 50 GB cgroup).
-- Open: the guest compiler types every f32 output flagged `readout` as `SampledRows` rows (`symbolic_output_type`, eta-compiler `plan/compile/symbolic.rs`), the whole pass's readout count, whatever the program reads of it. Failing shape: a pass of 8 lanes reading out one row a lane, its epilogue reading `output_rows(i, name, 1)` for each lane `i`; on CUDA lane 1 is refused ("is read 8 rows, and the fire seated 7 of the lane's own"). It ends in a refusal, not a wrong value. A model avoids it by pooling one row a lane (`lib/pool.poem`), which makes its output a lane's. A fix reaches the Metal and WGSL codegen, which take the same type for their logits plane.
+- Open, left as it is: Llama 1's raw prompts that spell a marker beside a word. Its normalizer
+  also prepends `▁`, so Hugging Face reads `</s>` in `a</s>b` as text, and in `a </s><s>b` reads
+  `</s>` as the token and `<s>` as text; ours reads each as its token. A raw prompt's spelled
+  marker means the token. Chat text is the marked encode's (control against data), where a typed
+  `</s>` stays text.
+- **Open: two window differences from the references, left as they are.**
+  - DFlash: SGLang keeps the keys at a distance `<= W` behind a row; ours keeps `<= W - 1`.
+  - DiffusionGemma: in Transformers every canvas row reads the same last `W - 1` cached keys and the whole canvas; in ours the window slides with each row.

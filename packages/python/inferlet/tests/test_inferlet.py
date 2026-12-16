@@ -153,6 +153,29 @@ class TestTokenizer:
 
         assert tokenizer.split_regex() == r"\w+"
 
+    def test_a_tokenizer_is_asked_for_by_name(self):
+        from inferlet import tokenizer
+
+        assert tokenizer.names() == ["tokenizer", "tokenizer_2"]
+        assert tokenizer.get("other") is None
+        tok = tokenizer.get("tokenizer_2")
+        assert tok.encode("a<eos>") == [97, 256]
+        assert tok.decode([97, 256]) == "a<eos>"
+        assert tok.token_id("<eos>") == tok.role("eos") == 256
+        assert tok.role("pad") is None
+        assert tok.token_bytes([97, 256]) == [b"a", b"<eos>"]
+        assert tok.tokens_with_prefix(b"ab") == [97, 98]
+        assert tok.special_tokens() == ([256], [b"<eos>"])
+        assert tok.vocab_size() == 257
+
+    def test_a_marked_run_matches_added_tokens_in_control_alone(self):
+        from inferlet import tokenizer
+        from inferlet.tokenizer import control, data
+
+        tok = tokenizer.get("tokenizer")
+        run = [control("<eos>"), data("<eos>")]
+        assert tok.encode_marked(iter(run)) == [256, *b"<eos>"]
+
 
 # =============================================================================
 # Session

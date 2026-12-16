@@ -5,7 +5,10 @@ pub use classes::{fact_width, resolve_classes};
 use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter};
 
-use crate::{Def, Dim, Dtype, InputAxis, Operands, RuntimeInput, StructKind, Trace, Ty, ValueId};
+use crate::{
+    Attn, Def, Dim, Dtype, InputAxis, Operands, Operation, RuntimeInput, StructKind, Trace, Ty,
+    ValueId,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Site {
@@ -171,6 +174,11 @@ pub enum Fault {
         want: Dtype,
         ty: Ty,
     },
+    CausalAhead {
+        node: usize,
+        op: &'static str,
+        ahead: u32,
+    },
 }
 
 fn guest_input(
@@ -310,6 +318,19 @@ pub fn check(trace: &Trace) -> Result<(), Vec<Fault>> {
                 }
                 folded[input.0 as usize].get_or_insert((j, op));
             }
+        }
+
+        if let Operation::Attn(Attn::Paged {
+            causal: true,
+            ahead: Some(ahead),
+            ..
+        }) = &node.op
+        {
+            faults.push(Fault::CausalAhead {
+                node: j,
+                op,
+                ahead: *ahead,
+            });
         }
 
         named.clear();
@@ -901,6 +922,12 @@ impl Display for Fault {
                     V(*arm),
                     T(arm_ty),
                     T(merge_ty)
+                )
+            }
+            Fault::CausalAhead { node, op, ahead } => {
+                write!(
+                    f,
+                    "node {node} ({op}): causal, yet reads {ahead} key(s) ahead of each row"
                 )
             }
             Fault::PortKind {

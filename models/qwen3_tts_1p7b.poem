@@ -1,0 +1,46 @@
+# Qwen3-TTS 1.7B (12 Hz): the talker, its code predictor and the codec decoder.
+
+load("./lib/qwen3_tts.poem", "qwen3_tts")
+
+QWEN3_TTS_1P7B = struct(
+    layers = 28,
+    vocab = 151936,
+    text_width = 2048,
+    hidden = 2048,
+    q_heads = 16,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 6144,
+    theta = 1000000.0,
+    eps = 1e-6,
+    pred_hidden = 1024,
+    pred_q_heads = 16,
+    pred_kv_heads = 8,
+    pred_head_dim = 128,
+    pred_inter = 3072,
+    pred_theta = 1000000.0,
+    pred_eps = 1e-6,
+    pred_layers = 5,
+    talker_codes = 3072,
+    pred_books = 15,
+    book_size = 2048,
+    pred_heads = 16,
+    codec_books = 16,
+    codec_book = 2048,
+    codec_dim = 256,
+    codec_latent = 512,
+    codec_pre = 1024,
+    codec_hidden = 512,
+    codec_heads = 16,
+    codec_head_dim = 64,
+    codec_inter = 1024,
+    codec_layers = 8,
+    codec_window = 72,
+    codec_theta = 10000.0,
+    codec_eps = 1e-5,
+    codec_up = [2, 2],
+    codec_width = 1536,
+    codec_rates = [8, 5, 4, 3],
+)
+
+MODEL = qwen3_tts(QWEN3_TTS_1P7B)

@@ -1,0 +1,23 @@
+# Granite-Docling-v2 2B (`ibm-granite/granite-docling-v2-2b`), its vision tower and its MTP draft head parts a deployment may serve without.
+
+load("./lib/granite_docling.poem", "granite_docling")
+
+SIZE = struct(
+    vocab = 133800,
+    hidden = 2048,
+    layers = 24,
+    q_heads = 16,
+    kv_heads = 4,
+    head_dim = 128,
+    inter = 8192,
+    theta = 10000000.0,
+    eps = 1e-5,
+    embed_scale = 12.0,
+    residual_scale = 0.22,
+    attn_scale = 0.0078125,
+    logits_scaling = 8.0,
+    mtp_layers = 3,
+    vision = struct(hidden = 1152, inter = 4304, heads = 16, depth = 27, grid_side = 32, deepstack = [8, 16, 24], eps = 1e-6),
+)
+
+MODEL = granite_docling(SIZE)

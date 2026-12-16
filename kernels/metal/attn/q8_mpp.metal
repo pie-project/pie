@@ -94,16 +94,16 @@ q8_mpp(const device bfloat *q [[buffer(0)]], const device KV *keys [[buffer(1)]]
     for (int base = (first / N) * N; base <= last; base += N) {
       // The tile's pages: a half wholly past the last key read takes the first page's
       // address, so no lane reads a page the request does not hold (its keys are masked).
-      ulong k_at[T], v_at[T];
+      const device KV *k_at[T], *v_at[T];
 #pragma unroll
       for (int t = 0; t < T; ++t) {
         const bool held = t == 0 || base + t * P <= last;
         const uint physical = pages[ptr[req] + base / P + (held ? t : 0)];
-        k_at[t] = pie_page_at(physical, k_page_stride / sizeof(KV), sizeof(KV)) + ulong(kv) * W;
-        v_at[t] = pie_page_at(physical, v_page_stride / sizeof(KV), sizeof(KV)) + ulong(kv) * W;
+        k_at[t] = pie_page(kplane, physical, k_page_stride / sizeof(KV), sizeof(KV)) + ulong(kv) * W;
+        v_at[t] = pie_page(vplane, physical, v_page_stride / sizeof(KV), sizeof(KV)) + ulong(kv) * W;
       }
       if constexpr (T == 1) {
-        auto b = tensor(const_cast<device KV *>(kplane) + k_at[0], dextents<int, 2>{D, N},
+        auto b = tensor(const_cast<device KV *>(k_at[0]), dextents<int, 2>{D, N},
                         array<int, 2>{1, kv_heads * W});
         auto score =
             qkop.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
@@ -112,7 +112,7 @@ q8_mpp(const device bfloat *q [[buffer(0)]], const device KV *keys [[buffer(1)]]
       } else {
 #pragma unroll
         for (int t = 0; t < T; ++t) {
-          auto b = tensor(const_cast<device KV *>(kplane) + k_at[t], dextents<int, 2>{D, P},
+          auto b = tensor(const_cast<device KV *>(k_at[t]), dextents<int, 2>{D, P},
                           array<int, 2>{1, kv_heads * W});
           auto half_view = tensor(scores + t * P, extents<int, P, M>{}, array<int, 2>{1, N});
           auto score =
@@ -131,8 +131,8 @@ q8_mpp(const device bfloat *q [[buffer(0)]], const device KV *keys [[buffer(1)]]
         const ulong cell = ulong(lane % P) * kv_heads * W;
         float ks = 1, vs = 1;
         if constexpr (Q8) {
-          ks = *reinterpret_cast<const device float *>(kplane + k_at[lane / P] + cell + D);
-          vs = *reinterpret_cast<const device float *>(vplane + v_at[lane / P] + cell + D);
+          ks = *reinterpret_cast<const device float *>(k_at[lane / P] + cell + D);
+          vs = *reinterpret_cast<const device float *>(v_at[lane / P] + cell + D);
         }
         const float s = keep ? scores[r * N + lane] * scale * ks : -1e30f;
         const float newmax = max(maxima[r], simd_max(s));
@@ -157,7 +157,7 @@ q8_mpp(const device bfloat *q [[buffer(0)]], const device KV *keys [[buffer(1)]]
       // (`serve::load`), so none reaches it there; a caller that passes a wide row to a
       // causal op over pages with unwritten tails would read them.
       const int held = min(N, last + 1 - base);
-      auto v = tensor(const_cast<device KV *>(vplane) + v_at[0], dextents<int, 2>{D, held},
+      auto v = tensor(const_cast<device KV *>(v_at[0]), dextents<int, 2>{D, held},
                       array<int, 2>{1, kv_heads * W});
       auto partial =
           pvop.template get_destination_cooperative_tensor<decltype(p), decltype(v), float>();
@@ -166,9 +166,9 @@ q8_mpp(const device bfloat *q [[buffer(0)]], const device KV *keys [[buffer(1)]]
       } else {
         auto p0 = tensor(probs, extents<int, P, M>{}, array<int, 2>{1, N});
         auto p1 = tensor(probs + P, extents<int, P, M>{}, array<int, 2>{1, N});
-        auto v0h = tensor(const_cast<device KV *>(vplane) + v_at[0],
+        auto v0h = tensor(const_cast<device KV *>(v_at[0]),
                           dextents<int, 2>{D, min(P, held)}, array<int, 2>{1, kv_heads * W});
-        auto v1h = tensor(const_cast<device KV *>(vplane) + v_at[1],
+        auto v1h = tensor(const_cast<device KV *>(v_at[1]),
                           dextents<int, 2>{D, clamp(held - P, 1, P)}, array<int, 2>{1, kv_heads * W});
         pvhop.run(p0, v0h, partial);
         pvhaccop.run(p1, v1h, partial);

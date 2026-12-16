@@ -190,6 +190,8 @@ fn synthetic_media_span(
         prefix: vec![1],
         placeholder: 151_655,
         suffix: vec![2],
+        row_end: 0,
+        end: 0,
     })
 }
 
