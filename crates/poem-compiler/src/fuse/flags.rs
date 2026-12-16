@@ -85,6 +85,7 @@ flags! {
     Sink = "fuse.sink" => "fused.sink",
     SinkRows = "fuse.sink_rows" => "fused.sink_rows",
     PoolAttention = "fuse.pool_attention" => "fused.pool_attention",
+    PoolAttentionFloored = "fuse.pool_attention_floored" => "fused.pool_attention_floored",
     MlaPrefillExpanded = "fuse.mla_prefill_expanded" => "fused.mla_prefill_expanded",
     HcPrenormProject = "fuse.hc_prenorm_project" => "fused.hc_prenorm_project",
     HcGatesNorm = "fuse.hc_gates_norm" => "fused.hc_gates_norm",
