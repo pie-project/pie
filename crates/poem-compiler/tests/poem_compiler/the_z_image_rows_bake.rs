@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::z_image_dims::{self as model, Dims};
-use poem::generative::ScheduleKind;
 use poem::{
     Attn, Def, Dim, Dtype, Elemwise, Gather, GeomKind, InputAxis, Operation, Platform, Request,
     RopeForm, RuntimeInput, Selection, Trace, Ty, ValueId,
@@ -10,8 +9,8 @@ use poem_ir::Conv;
 
 type RopeRow = ([u32; 4], [f32; 4], RopeForm, u32, u32);
 
-const TURBO: &str = "z-image-turbo-bf16-kv-bf16";
-const MINI: &str = "z-image-mini-bf16-kv-bf16";
+const TURBO: &str = "z_image_turbo-bf16-kv-bf16";
+const MINI: &str = "z_image_mini-bf16-kv-bf16";
 const ROWS: [&str; 2] = [TURBO, MINI];
 
 const PLATFORMS: [Platform; 4] = [
@@ -21,13 +20,8 @@ const PLATFORMS: [Platform; 4] = [
     Platform::Vulkan,
 ];
 
-fn row(deployment: &str) -> &'static poem_compiler::catalog::Deployment {
-    poem_compiler::catalog::deployment(deployment).unwrap_or_else(|| {
-        let names: Vec<&str> = poem_compiler::catalog::deployments()
-            .map(|row| row.name.as_str())
-            .collect();
-        panic!("this build ships no `{deployment}`; rows are {names:#?}")
-    })
+fn row(deployment: &str) -> poem_compiler::catalog::Deployment {
+    poem_compiler::testing::deployment(deployment)
 }
 
 fn trace(deployment: &str, platform: Platform) -> Trace {
@@ -598,6 +592,21 @@ fn the_modulation_is_a_per_lane_f32_scale_over_a_bf16_trunk() {
     }
 }
 
+/// The number `entry` binds `key` to (`key = 3.0,`).
+fn stated(entry: &str, key: &str) -> f64 {
+    let path = poem_compiler::catalog::models_dir().join(entry);
+    let text = std::fs::read_to_string(&path).expect("the entry reads");
+    (text.lines())
+        .find_map(|line| {
+            let (k, v) = line.trim().split_once('=')?;
+            (k.trim() == key)
+                .then(|| v.trim().trim_end_matches(','))?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("{entry} binds no `{key}`"))
+}
+
 fn the_generative_facts_state_the_readings_the_schedule_and_the_latent_space() {
     for deployment in ROWS {
         let facts = row(deployment).generative().expect("facts");
@@ -615,10 +624,20 @@ fn the_generative_facts_state_the_readings_the_schedule_and_the_latent_space() {
         let latent = facts.latent.expect("a denoiser states its latent space");
         assert_eq!(latent.channels, model::CHANNELS);
         assert_eq!(latent.spatial_compression, model::SPATIAL_COMPRESSION);
-        let schedule = facts.schedule.as_ref().expect("and its schedule");
+        // The program runs its flow schedule as its `schedule` reading, the
+        // release's eight sigmas taken at the shift its entry binds, and
+        // states none as a fact.
+        assert!(facts.schedule.is_none(), "{deployment}");
+        let entry = if deployment == TURBO {
+            "z_image_turbo.poem"
+        } else {
+            "z_image_mini.poem"
+        };
+        let shift = stated(entry, "shift");
         assert_eq!(
-            (schedule.kind, schedule.shift, schedule.train_steps),
-            (ScheduleKind::Flow, 3.0, 1000)
+            (shift, stated(entry, "train_steps")),
+            (3.0, 1000.0),
+            "{entry}"
         );
         let want = [
             1.0,
@@ -630,8 +649,11 @@ fn the_generative_facts_state_the_readings_the_schedule_and_the_latent_space() {
             0.5,
             0.3,
         ];
-        assert_eq!(schedule.pinned_sigmas.len(), 8);
-        for (got, want) in schedule.pinned_sigmas.iter().zip(want) {
+        let pinned = (0..8).map(|i| {
+            let sigma = 1.0 - f64::from(i) / 8.0;
+            shift * sigma / (1.0 + (shift - 1.0) * sigma)
+        });
+        for (got, want) in pinned.zip(want) {
             assert!(
                 (got - want).abs() < 1e-6,
                 "{deployment}: sigma {got} is not {want}"

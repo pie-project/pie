@@ -2,12 +2,11 @@ use crate::z_image_dims::{self as model, vae};
 use poem::{Def, Dim, Dtype, Operation, Platform, Trace, Ty};
 use poem_ir::{Attn, Conv, GridRule, InputAxis, Output, ParamLayout};
 
-const TURBO: &str = "z-image-turbo-bf16-kv-bf16";
-const MINI: &str = "z-image-mini-bf16-kv-bf16";
+const TURBO: &str = "z_image_turbo-bf16-kv-bf16";
+const MINI: &str = "z_image_mini-bf16-kv-bf16";
 
-fn row(deployment: &str) -> &'static poem_compiler::catalog::Deployment {
-    poem_compiler::catalog::deployment(deployment)
-        .unwrap_or_else(|| panic!("this build ships no `{deployment}`"))
+fn row(deployment: &str) -> poem_compiler::catalog::Deployment {
+    poem_compiler::testing::deployment(deployment)
 }
 
 fn trace(deployment: &str) -> Trace {

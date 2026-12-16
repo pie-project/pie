@@ -2220,8 +2220,6 @@ mod lb1_tests {
             ),
             ("flux2", "flux2-mini-bf16-kv-bf16"),
             ("gemma4", "gemma4-sim-bf16-kv-bf16"),
-            ("glm5_next", "glm53-flash-mini-u4g64-u4g64-kv-bf16"),
-            ("hunyuan3_image", "hunyuanimage3-mini-bf16-kv-bf16"),
             ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16"),
             ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
             ("llama3", "llama33-70b-mini-l4-bf16-kv-bf16"),
@@ -2236,7 +2234,6 @@ mod lb1_tests {
             ("qwen3_tts", "qwen3-tts-0.6b-bf16-kv-bf16"),
             ("qwen4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
             ("wan2", "wan22-mini-d128-bf16-kv-bf16"),
-            ("z_image", "z-image-mini-bf16-kv-bf16"),
             ("lfm3", "lfm3-1.7b-mini-bf16-kv-bf16"),
             ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
             ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
@@ -2350,8 +2347,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            77,
-            "expected 77 single-file model packages in models/"
+            74,
+            "expected 74 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
