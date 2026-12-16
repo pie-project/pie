@@ -130,9 +130,12 @@ fn a_bank_the_mega_moe_does_not_take_stays_with_the_grouped_experts() {
                     .insert(name.clone(), Precision::of(experts));
             }
         }
-        knobs
-            .act
-            .extend(act.map(|act| ("experts".to_string(), act)));
+        // Exactly the mix's activations, not the model's statement.
+        knobs.act = Some(
+            act.map(|act| ("experts".to_string(), act))
+                .into_iter()
+                .collect(),
+        );
         let trace = served
             .program
             .trace(deployment, Platform::Cuda, &knobs)
