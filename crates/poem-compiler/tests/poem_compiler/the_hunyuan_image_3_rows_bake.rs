@@ -1,15 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use poem::generative::ScheduleKind;
 use poem::{Attn, Elemwise, Linear, Operation, Platform, Request, RopeForm, Trace};
 
 type RopeRow = ([u32; 4], [f32; 4], RopeForm, u32, u32);
 
 use crate::hunyuan_image_3_dims::{self as model, Dims};
-const TP1: &str = "hunyuanimage3-80b-a13b-bf16-u8g64-kv-bf16";
-const TP4: &str = "hunyuanimage3-80b-a13b-bf16-u8g64-kv-bf16-tp4";
-const TP4_U4: &str = "hunyuanimage3-80b-a13b-bf16-u4g64-kv-bf16-tp4";
-const MINI: &str = "hunyuanimage3-mini-bf16-kv-bf16";
+const TP1: &str = "hunyuanimage3_80b_a13b-u8g64-kv-bf16";
+const TP4: &str = "hunyuanimage3_80b_a13b-u8g64-kv-bf16-tp4";
+const TP4_U4: &str = "hunyuanimage3_80b_a13b-u4g64-kv-bf16-tp4";
+const MINI: &str = "hunyuanimage3_mini-bf16-kv-bf16";
 const ROWS: [&str; 4] = [TP1, TP4, TP4_U4, MINI];
 
 const PLATFORMS: [Platform; 4] = [
@@ -19,13 +18,8 @@ const PLATFORMS: [Platform; 4] = [
     Platform::Vulkan,
 ];
 
-fn row(deployment: &str) -> &'static poem_compiler::catalog::Deployment {
-    poem_compiler::catalog::deployment(deployment).unwrap_or_else(|| {
-        let names: Vec<&str> = poem_compiler::catalog::deployments()
-            .map(|row| row.name.as_str())
-            .collect();
-        panic!("this build ships no `{deployment}`; rows are {names:#?}")
-    })
+fn row(deployment: &str) -> poem_compiler::catalog::Deployment {
+    poem_compiler::testing::deployment(deployment)
 }
 
 fn trace(deployment: &str, platform: Platform) -> Trace {
@@ -303,7 +297,8 @@ fn the_mixture_is_a_renormalised_top_k_over_the_whole_bank_beside_a_shared_exper
             2 * d.layers as usize,
             "{deployment}: gate_up and down"
         );
-        let quantized = row(deployment).deploy.weights.len() > 1;
+        let quantized =
+            (row(deployment).deploy.weights.iter()).any(|w| w.dtype != poem::Dtype::Bf16);
         assert_eq!(
             quant > 0,
             quantized,
@@ -362,15 +357,41 @@ fn both_fact_columns_state_what_the_trace_does() {
             ),
             (model::LATENT_CHANNELS, model::SPATIAL_COMPRESSION, 1)
         );
-        let schedule = facts.schedule.as_ref().expect("a schedule");
-        assert_eq!(schedule.kind, ScheduleKind::Flow);
-        assert_eq!(schedule.shift, model::FLOW_SHIFT);
-        assert_eq!(schedule.train_steps, model::TRAIN_STEPS);
-        assert!(
-            schedule.pinned_sigmas.is_empty(),
-            "{deployment}: nothing is pinned"
+        // The program runs its flow schedule as its `schedule` reading, its
+        // sigmas shifted by the constants its entry binds, and states none
+        // as a fact.
+        assert!(facts.schedule.is_none(), "{deployment}");
+        let entry = if deployment == MINI {
+            "hunyuanimage3_mini.poem"
+        } else {
+            "hunyuanimage3_80b_a13b.poem"
+        };
+        assert_eq!(
+            stated(entry, "flow_shift"),
+            f64::from(model::FLOW_SHIFT),
+            "{entry}"
+        );
+        assert_eq!(
+            stated(entry, "train_steps"),
+            f64::from(model::TRAIN_STEPS),
+            "{entry}"
         );
     }
+}
+
+/// The number `entry` binds `key` to (`key = 3.0,`).
+fn stated(entry: &str, key: &str) -> f64 {
+    let path = poem_compiler::catalog::models_dir().join(entry);
+    let text = std::fs::read_to_string(&path).expect("the entry reads");
+    (text.lines())
+        .find_map(|line| {
+            let (k, v) = line.trim().split_once('=')?;
+            (k.trim() == key)
+                .then(|| v.trim().trim_end_matches(','))?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("{entry} binds no `{key}`"))
 }
 
 /// The timestep embedders, each a two-layer mlp the ranks cut.
