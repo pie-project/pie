@@ -45,9 +45,11 @@ pub fn set_share_dir(dir: impl Into<PathBuf>) {
 /// 2. `<exe_dir>/../share/pie/<kind>` (of the executable as invoked, then
 ///    with its links resolved): an install's, and what a checkout's scripts
 ///    fill beside `target/<profile>/` for the binaries they run;
-/// 3. in a build with debug assertions alone (`cargo build`, `cargo test`),
-///    where the checkout this crate was built in keeps them. No optimized
-///    build names that path, so none distributed does.
+/// 3. where a checkout of pie keeps them, for an executable under one
+///    (`target/release/pie-server`), and, in a build with debug assertions
+///    alone, whose target directory may be anywhere, for the checkout this
+///    crate was built in. No optimized build names that path, so none
+///    distributed does.
 #[must_use]
 pub fn share_dirs(kind: &str) -> Vec<PathBuf> {
     let stated = SHARE_DIR.read().unwrap_or_else(PoisonError::into_inner);
@@ -66,14 +68,12 @@ pub fn share_dirs(kind: &str) -> Vec<PathBuf> {
             }
         }
     }
-    #[cfg(debug_assertions)]
-    dirs.extend(checkout_dir(kind));
+    dirs.extend(checkout_dirs(kind));
     dirs
 }
 
-/// Where the checkout this crate was built in keeps `share/pie/<kind>`.
-#[cfg(debug_assertions)]
-fn checkout_dir(kind: &str) -> Option<PathBuf> {
+/// Where the checkouts [`share_dirs`] knows of keep `share/pie/<kind>`.
+fn checkout_dirs(kind: &str) -> Vec<PathBuf> {
     let built = match kind {
         // Filled by `scripts/build-policies.sh`, and by any build of
         // `builtins` with `test-policies` (the policy hosts' tests).
@@ -81,10 +81,27 @@ fn checkout_dir(kind: &str) -> Option<PathBuf> {
         // Filled by `scripts/build-drivers.sh`, and by any build of `builtins`.
         "drivers" => "drivers/target/wasm32-wasip3/release",
         "models" => "models",
-        _ => return None,
+        _ => return Vec::new(),
     };
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    Some(root.join(built))
+    let above = std::env::current_exe()
+        .ok()
+        .and_then(|exe| checkout_above(&exe).map(Path::to_path_buf));
+    #[cfg(debug_assertions)]
+    let own = Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    #[cfg(not(debug_assertions))]
+    let own = None;
+    above
+        .into_iter()
+        .chain(own)
+        .map(|root| root.join(built))
+        .collect()
+}
+
+/// The checkout of pie `exe` lies under, told by this crate in it.
+fn checkout_above(exe: &Path) -> Option<&Path> {
+    exe.ancestors()
+        .skip(1)
+        .find(|dir| dir.join("crates/daemon/Cargo.toml").is_file())
 }
 
 /// Where an optional language runtime component (`python.wasm`,
@@ -200,6 +217,18 @@ mod tests {
         let why = driver_component("no-such-driver").unwrap_err().to_string();
         assert!(why.contains("no driver `no-such-driver`"), "{why}");
         assert!(why.contains("scripts/build-drivers.sh"), "{why}");
+    }
+
+    #[test]
+    fn an_executable_under_a_checkout_finds_it_and_an_installed_one_none() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("pie");
+        std::fs::create_dir_all(checkout.join("crates/daemon")).unwrap();
+        std::fs::write(checkout.join("crates/daemon/Cargo.toml"), "").unwrap();
+        for exe in ["target/release/pie-server", "target/x/dist/pie-server"] {
+            assert_eq!(checkout_above(&checkout.join(exe)), Some(&*checkout));
+        }
+        assert_eq!(checkout_above(&root.path().join("bin/pie-server")), None);
     }
 
     #[test]

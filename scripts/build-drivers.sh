@@ -7,8 +7,9 @@
 #     OUT_DIR   where the `<name>.wasm` go (default:
 #               drivers/target/wasm32-wasip3/release, where a debug build of
 #               this checkout finds them, and where they are built in any case).
-#               A release build run from a checkout looks as an install does:
-#               give it <target>/share/pie/drivers.
+#               A release build under this checkout finds them there too; for
+#               one in a target directory elsewhere, give
+#               <target>/share/pie/drivers.
 #
 # Environment:
 #   PIE_BUILTINS_TARGET_DIR   the cargo target directory they build in, as

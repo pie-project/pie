@@ -27,8 +27,7 @@ python3 scripts/tiny_qwen35.py "$work/snapshot" "${tok[@]}"
 echo "== pie daemons + thin client + ztensor ($engine engine)"
 cargo build --release -p pie -p pie-controller -p pie-gateway -p ztensor-cli
 cargo build --release -p pie-worker --features "$engine"
-# Beside target/release, as an install's: a release build looks in no checkout.
-bash scripts/build-policies.sh target/share/pie/policies
+bash scripts/build-policies.sh  # the worker and controller load them from policies/target/components
 controller=./target/release/pie-controller
 gateway=./target/release/pie-gateway
 worker=./target/release/pie-worker

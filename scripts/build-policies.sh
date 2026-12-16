@@ -5,9 +5,10 @@
 #
 #   scripts/build-policies.sh [OUT_DIR]
 #     OUT_DIR   where the `<name>.wasm` go (default: policies/target/components,
-#               where a debug build of this checkout finds them, and where they
-#               are built in any case). A release build run from a checkout looks
-#               as an install does: give it <target>/share/pie/policies.
+#               where they are built in any case, and where a debug build of
+#               this checkout finds them, and a release build under it. For a
+#               release build in a target directory elsewhere, give
+#               <target>/share/pie/policies).
 #
 # The build is `builtins`' build script with `test-policies` (the one the
 # policy hosts' tests take): it builds the policies workspace for

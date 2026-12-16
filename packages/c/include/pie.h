@@ -59,10 +59,10 @@ const char *pie_version(void);
    `spec` names the model entry that serves the artifact as stored
    ("qwen35_d0p8b"); null serves it by its stamp.
 
-   `share_dir` is the `share/pie` directory shipped with the library: it must
-   hold `policies/default.wasm` (scripts/build-policies.sh builds them). NULL
-   looks for it as a pie install lays it out, `../share/pie` from the directory
-   of the process's executable.
+   `share_dir` is the `share/pie` directory installed with the library, which
+   holds the policies pie runs by. NULL takes `../share/pie` from the directory
+   the library was loaded from, else from the executable's: an app that links
+   libpie statically, or copies the library without that directory, states it.
 
    One server at a time per process: the next, of any model, starts once this
    one is shut down. */

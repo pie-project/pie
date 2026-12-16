@@ -7,8 +7,7 @@ In-process C ABI (`include/pie.h`) wrapping `worker::Server`.
 
 pie_server *server = NULL;
 char *error = NULL;
-const char *config = "{\"share_dir\": \"/opt/myapp/share/pie\"}";
-if (pie_server_start("qwen.vulkan.zt", config, &server, &error) != PIE_OK) {
+if (pie_server_start("qwen.vulkan.zt", NULL, &server, &error) != PIE_OK) {
     fprintf(stderr, "%s\n", error);
     pie_string_free(error);
     return 1;
@@ -26,7 +25,18 @@ pie_server_free(server);
 ```bash
 cargo build --release -p pie-c                    # macOS/iOS (Metal), Android (Vulkan)
 cargo build --release -p pie-c --features vulkan  # Linux, Windows (or cuda, wgpu)
-scripts/build-policies.sh /opt/myapp/share/pie/policies
 ```
 
-Ship `share/pie/` with the library and name it in the config's `share_dir`: the runtime loads its scheduling policies from it, and does not boot without `policies/default.wasm`.
+## Install
+
+The library loads its policies from `share/pie`, and does not boot without them. Laid out under one prefix, it finds them from where it was loaded:
+
+```bash
+prefix=/usr/local
+mkdir -p "$prefix/lib" "$prefix/include"
+cp target/release/libpie.so "$prefix/lib/"   # libpie.dylib on macOS; pie.dll into bin/ on Windows
+cp packages/c/include/pie.h "$prefix/include/"
+scripts/build-policies.sh "$prefix/share/pie/policies"
+```
+
+An app that links `libpie.a`, or copies the library out of that layout, ships `share/pie` itself and names it in the config: `{"share_dir": "/opt/myapp/share/pie"}`.
