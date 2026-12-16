@@ -159,7 +159,7 @@ fn projections_quantizing_no_activations_where_the_deployment_does_are_caught() 
         "llama32_1b.poem",
         Some(&src),
         None,
-        |knobs| knobs.act.clear(),
+        |knobs| knobs.act.get_or_insert_default().clear(),
     )
     .unwrap_err();
     assert!(why.contains("llama32_1b.poem"), "{why}");

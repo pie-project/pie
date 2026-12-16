@@ -4385,6 +4385,7 @@ dependencies = [
  "checkpoint",
  "daemon",
  "pie-poem",
+ "pie-poem-compiler",
  "pie-poem-ir",
  "pie-profile",
  "poem-loop",

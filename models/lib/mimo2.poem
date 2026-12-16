@@ -287,5 +287,8 @@ def mimo2(c):
         s,
         forward,
         checkpoints = lambda b, s: checkpoints(b, s, c),
+        # Over the release's FP8 and its MXFP4 experts, e4m3 activations, as its
+        # config states (`activation_scheme: dynamic`).
+        acts = [dtype.e4m3g128a8, dtype.mxfp4a8],
         driver = "mimo",
     )

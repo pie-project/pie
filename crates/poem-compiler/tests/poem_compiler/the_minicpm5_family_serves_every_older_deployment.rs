@@ -28,10 +28,7 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
     let mini = Scratch::new("minicpm5-mini");
     let mini_src = minicpm5_checkpoint(mini.path(), &minicpm5_15b(4, 16), |_| {});
     let mut gated = (0, 0, 0);
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == "minicpm5"))
-    {
+    for d in crate::equivalence::retired::older_of("minicpm5") {
         // The miniature is its own (synthetic) checkpoint's, its routers
         // as wide as its experts.
         let (entry, src) = match d.model.id.as_str() {

@@ -118,10 +118,7 @@ fn every_older_deployment_gated() {
     // The tower's markers, as the release's tokenizer spells them.
     let ids = added_tokens("glm5_added_tokens");
     let mut weighed = 0;
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == "glm5_next"))
-    {
+    for d in crate::equivalence::retired::older_of("glm5_next") {
         let entry = match d.model.id.as_str() {
             "glm53-flash" => FLASH,
             "glm53-flash-mini" => MINI,
@@ -328,7 +325,7 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
         ),
     ] {
         let why = gate_with(deployment, MINI, None, None, |knobs| {
-            knobs.act.remove(group);
+            knobs.act.get_or_insert_default().remove(group);
         })
         .unwrap_err();
         assert!(why.contains(MINI), "{deployment}: {why}");

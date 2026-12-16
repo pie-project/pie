@@ -899,6 +899,9 @@ def qwen4(c, layers = None, experts = None, yarn = None):
         parts = {"mtp": "mtp", "vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
+        # Over an NVFP4 export's routed experts, NVFP4 activations, as its config
+        # states.
+        acts = {"experts": dtype.nvfp4a4},
         # Qwen 3.8 Flash Next ships Qwen 3.8's chat template.
         driver = driver,
         driver_args = CHAT_QWEN38 if driver == "chatml" else None,

@@ -99,7 +99,10 @@ impl Deployment {
         let mut stored: Vec<poem::Precision> = precisions
             .iter()
             .map(|(name, p)| poem::Precision {
-                act: groups.get(name).and_then(|g| act.get(g).copied()),
+                act: groups
+                    .get(name)
+                    .and_then(|g| act.get(g).copied())
+                    .filter(|a| poem::Precision::pairs(p.dtype, *a)),
                 ..*p
             })
             .collect();
@@ -206,7 +209,10 @@ impl Deployment {
             let mut stored: Vec<poem::Precision> = precisions
                 .iter()
                 .map(|(weight, p)| poem::Precision {
-                    act: groups.get(weight).and_then(|g| act.get(g).copied()),
+                    act: groups
+                        .get(weight)
+                        .and_then(|g| act.get(g).copied())
+                        .filter(|a| poem::Precision::pairs(p.dtype, *a)),
                     ..*p
                 })
                 .collect();
@@ -285,7 +291,11 @@ impl Deployment {
     /// `ztensor import --spec` stamps. A part, precision or kv the program
     /// cannot lay out is refused by name, never defaulted. Its layers, if
     /// stated, cut the model short: fewer than its depth.
-    pub fn of_target(program: Program, deploy: Deploy) -> Result<Deployment, Refused> {
+    pub fn of_target(
+        program: impl Into<Arc<Program>>,
+        deploy: Deploy,
+    ) -> Result<Deployment, Refused> {
+        let program: Arc<Program> = program.into();
         let entry = program.entry().to_string();
         let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
         for (stated, what) in [
@@ -359,8 +369,8 @@ impl Deployment {
             }
         }
         let digest = program.digest().map_err(|e| said(&e))?;
-        let served = Deployment::of_served(Arc::new(program), &name, knobs, deploy, digest)
-            .map_err(|e| said(&e.0))?;
+        let served =
+            Deployment::of_served(program, &name, knobs, deploy, digest).map_err(|e| said(&e.0))?;
         // Its activations as the target states them: the model's to state.
         if let Some(act) = target.act {
             let s = served.program().expect("served by a program");
@@ -383,7 +393,7 @@ impl Deployment {
 
     /// The program `program` served under `name` by `knobs`, deployed as
     /// `deploy`: its model's facts the program's.
-    fn of_served(
+    pub(crate) fn of_served(
         program: Arc<Program>,
         name: &str,
         knobs: Knobs,
@@ -1876,16 +1886,47 @@ pub fn target(entry: &str, deploy: Deploy) -> Result<&'static Deployment, Refuse
     {
         return Ok(d);
     }
-    let file = format!("{entry}.poem");
-    let program = Program::open(&poem::star::Source::dir(models_dir()), &file)
-        .map_err(|e| Refused(format!("`{file}` does not open: {e:#}")))?;
-    let d: &'static Deployment =
-        Box::leak(Box::new(Deployment::of_target(program, key.1.clone())?));
+    let d: &'static Deployment = Box::leak(Box::new(Deployment::of_target(
+        opened(entry)?,
+        key.1.clone(),
+    )?));
     Ok(*TARGETS
         .lock()
         .expect("the targets' lock is poisoned")
         .entry(key)
         .or_insert(d))
+}
+
+/// The program `<entry>.poem` of [`models_dir`], read once a process: its
+/// targets share it, each tracing it at knobs of its own, and every program
+/// shares the library files it loads.
+fn opened(entry: &str) -> Result<Arc<Program>, Refused> {
+    static PROGRAMS: LazyLock<std::sync::Mutex<BTreeMap<String, Arc<Program>>>> =
+        LazyLock::new(Default::default);
+    // The library files the programs load are evaluated once for them all.
+    static SHELF: LazyLock<std::sync::Mutex<poem::star::Shelf>> = LazyLock::new(|| {
+        let source = poem::star::Source::dir(models_dir());
+        std::sync::Mutex::new(poem::star::Shelf::over(source))
+    });
+    if let Some(program) = PROGRAMS
+        .lock()
+        .expect("the programs' lock is poisoned")
+        .get(entry)
+    {
+        return Ok(program.clone());
+    }
+    let file = format!("{entry}.poem");
+    let program = SHELF
+        .lock()
+        .expect("the shelf's lock is poisoned")
+        .open(&file)
+        .map_err(|e| Refused(format!("`{file}` does not open: {e:#}")))?;
+    Ok(PROGRAMS
+        .lock()
+        .expect("the programs' lock is poisoned")
+        .entry(entry.to_string())
+        .or_insert_with(|| Arc::new(program))
+        .clone())
 }
 
 /// The programs' targets `names` spell ([`deployment`]): a sweep's rows past
@@ -2105,9 +2146,12 @@ mod lb1_tests {
             Platform::Xla,
             Platform::Cuda,
         ] {
-            for dep in deployments().filter(|d| {
-                d.name.starts_with("dsv4-flash-mini-") || d.name.starts_with("glm53-flash-mini-")
-            }) {
+            let v4 = ["bf16", "bf16-mxfp4", "fp8b128a8-mxfp4a8"].map(|w| {
+                crate::testing::deployment(&format!("deepseek_v4_flash_mini-{w}-kv-bf16"))
+            });
+            let glm5 = ["bf16", "u4g64"]
+                .map(|w| crate::testing::deployment(&format!("glm53_flash_mini-{w}-kv-bf16")));
+            for dep in v4.into_iter().chain(glm5) {
                 let trace = dep.trace(platform);
                 let hinted = trace
                     .nodes
@@ -2132,7 +2176,7 @@ mod lb1_tests {
         }
         assert!(
             checked >= 8,
-            "expected both deepseek4 and glm5_next mini deployments across 4 platforms, got {checked}"
+            "expected both DeepSeek-V4 and glm5_next mini deployments across 4 platforms, got {checked}"
         );
     }
 

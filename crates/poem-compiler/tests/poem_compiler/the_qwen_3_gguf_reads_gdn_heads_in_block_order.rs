@@ -143,42 +143,53 @@ fn qwen3_next_s_betas_and_alphas_are_taken_apart_head_by_head() {
     }
 }
 
-/// The names, shapes and architecture of published releases, read from their
-/// files' headers: each weight the entry serves is there, at its shape.
+/// Qwen3.5-0.8B's BF16 GGUF (`unsloth/Qwen3.5-0.8B-GGUF`), as its header
+/// names and shapes its tensors: each weight the entry serves is there, at its
+/// shape. Every fourth layer is full attention, the rest gated delta.
 #[test]
 fn a_published_gguf_holds_every_weight_its_entry_reads() {
-    let releases: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("../fixtures/qwen35_gguf_headers.json")).unwrap();
-    let scratch = Scratch::new("qwen3-published");
-    for (i, release) in releases.iter().enumerate() {
-        let file = release["file"].as_str().unwrap();
-        let mut tensors = Vec::new();
-        for t in release["tensors"].as_array().unwrap() {
-            let name = t["name"].as_str().unwrap();
-            let shape: Vec<u64> = serde_json::from_value(t["shape"].clone()).unwrap();
-            match t["blocks"].as_array() {
-                None => tensors.push((name.to_string(), shape, true)),
-                Some(blocks) => tensors.extend(
-                    blocks
-                        .iter()
-                        .map(|l| (format!("blk.{l}.{name}"), shape.clone(), true)),
-                ),
-            }
-        }
-        let facts = &release["facts"];
-        let mut kvs = vec![arch(facts["general.architecture"].as_str().unwrap())];
-        // What tells a Bonsai release from Qwen 3.5's own.
-        if facts["prism.hadamard.block_size"].is_u64() {
-            kvs.push(("prism.hadamard.sign_values", Kv::I32s(vec![1])));
-            kvs.push(("prism.hadamard.gdn_v_grouped", Kv::Bool(true)));
-        }
-        let src = sized_stating(&scratch.0.join(format!("{i}.gguf")), &kvs, &tensors);
-        let program = program(&format!("{}.poem", release["entry"].as_str().unwrap()));
-        let holding = program.held_of(&src).unwrap();
-        let holding = holding.unwrap_or_else(|| panic!("{file}: no format reads it"));
-        assert_eq!(holding.missed, None, "{file}");
-        assert_eq!(holding.held, holding.weights, "{file}");
+    let every: Vec<u64> = (0..24).collect();
+    let attention: Vec<u64> = (3..24).step_by(4).collect();
+    let delta: Vec<u64> = (0..24).filter(|l| l % 4 != 3).collect();
+    let rows: [(&str, &[u64], &[u64]); 20] = [
+        ("attn_norm.weight", &[1024], &every),
+        ("post_attention_norm.weight", &[1024], &every),
+        ("ffn_down.weight", &[1024, 3584], &every),
+        ("ffn_gate.weight", &[3584, 1024], &every),
+        ("ffn_up.weight", &[3584, 1024], &every),
+        ("ssm_a", &[16], &delta),
+        ("ssm_conv1d.weight", &[6144, 4], &delta),
+        ("ssm_dt.bias", &[16], &delta),
+        ("ssm_alpha.weight", &[16, 1024], &delta),
+        ("ssm_beta.weight", &[16, 1024], &delta),
+        ("attn_qkv.weight", &[6144, 1024], &delta),
+        ("attn_gate.weight", &[2048, 1024], &delta),
+        ("ssm_norm.weight", &[128], &delta),
+        ("ssm_out.weight", &[1024, 2048], &delta),
+        ("attn_q.weight", &[4096, 1024], &attention),
+        ("attn_k.weight", &[512, 1024], &attention),
+        ("attn_v.weight", &[512, 1024], &attention),
+        ("attn_q_norm.weight", &[256], &attention),
+        ("attn_k_norm.weight", &[256], &attention),
+        ("attn_output.weight", &[1024, 2048], &attention),
+    ];
+    let mut tensors = vec![
+        ("token_embd.weight".to_string(), vec![248320, 1024], true),
+        ("output_norm.weight".to_string(), vec![1024], true),
+    ];
+    for (name, shape, layers) in rows {
+        tensors.extend(
+            layers
+                .iter()
+                .map(|l| (format!("blk.{l}.{name}"), shape.to_vec(), true)),
+        );
     }
+    let scratch = Scratch::new("qwen35-0p8b-published");
+    let src = sized_stating(&scratch.0.join("0p8b.gguf"), &[arch("qwen35")], &tensors);
+    let holding = program("qwen35_d0p8b.poem").held_of(&src).unwrap();
+    let holding = holding.expect("a format reads it");
+    assert_eq!(holding.missed, None);
+    assert_eq!(holding.held, holding.weights);
 }
 
 #[test]

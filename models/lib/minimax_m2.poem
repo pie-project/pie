@@ -212,6 +212,9 @@ def minimax_m2(c, layers = None, experts = None):
         checkpoints = checkpoints,
         precisions = precisions,
         kv = dtype.e4m3,
+        # Over the release's block FP8, e4m3 activations in 1x128 blocks; over an
+        # NVFP4 export's experts, NVFP4 ones, as its config states.
+        acts = {"proj": dtype.e4m3tile128a8, "experts": [dtype.e4m3tile128a8, dtype.nvfp4a4]},
         driver = "minimax",
         driver_args = c.chat,
     )

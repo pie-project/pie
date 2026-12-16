@@ -46,7 +46,8 @@ pub fn difference(a: &Trace, b: &Trace) -> Option<String> {
 }
 
 /// What [`difference`] compares, as one text: two traces it finds no
-/// difference between have one `normal`, and two it finds one between, two.
+/// difference between have one `normal`, and two it finds one between, two,
+/// but for the format a plane states of its weight, which is not written.
 #[must_use]
 pub fn normal(t: &Trace) -> String {
     let mut k = Keys::of(t);

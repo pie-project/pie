@@ -1139,43 +1139,59 @@ impl Program {
     }
 
     /// The quantization of the activations each group of weights reads,
-    /// served as `precisions` (as stored) holds them: where every weight of
-    /// the group `precisions` names is held at one dtype the model states
-    /// it computes over (`model(..., acts = ...)`), for every group or for
-    /// that one. A deployment's `act` knob, where given, is that instead.
+    /// served as `precisions` (as stored) holds them: that of the dtypes the
+    /// model states it computes over (`model(..., acts = ...)`), for every
+    /// group or for that one, where a weight of the group is held at one. A
+    /// member whose dtype forms no acted pair with it (a release's bf16
+    /// projection beside FP8 ones) reads its activations as they are, as a
+    /// group's `act` knob leaves it. Refused where the group's weights tell
+    /// no one quantization: two dtypes stated over different ones, or a
+    /// dtype the model does not state that would take the group's too. A
+    /// deployment's `act` knob, where given, is that instead.
     pub fn stored_acts(
         &self,
         precisions: &BTreeMap<String, crate::Precision>,
     ) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
         let acts = acts_of(self.frozen_model().acts.to_value())?;
-        let mut by_group: BTreeMap<&str, Vec<Dtype>> = BTreeMap::new();
+        // Each group's dtypes, and one weight held at each.
+        let mut by_group: BTreeMap<&str, Vec<(Dtype, &str)>> = BTreeMap::new();
         for (name, group) in &self.groups {
             if let Some(p) = precisions.get(name) {
                 let dtypes = by_group.entry(group).or_default();
-                if !dtypes.contains(&p.dtype) {
-                    dtypes.push(p.dtype);
+                if dtypes.iter().all(|(d, _)| *d != p.dtype) {
+                    dtypes.push((p.dtype, name));
                 }
             }
         }
         let mut stated = BTreeMap::new();
         for (group, dtypes) in by_group {
-            let acted: Vec<&(Dtype, poem_ir::ActQuant)> = acts
-                .of(group)
-                .iter()
-                .filter(|(d, _)| dtypes.contains(d))
-                .collect();
-            match (acted.as_slice(), dtypes.len()) {
-                ([], _) => {}
-                ([(_, act)], 1) => {
-                    stated.insert(group.to_string(), *act);
-                }
-                _ => anyhow::bail!(
-                    "`{}`: the group `{group}` is stored at {dtypes:?}, and reads its \
-                     activations one way: the model states how it computes over {:?}",
+            let of = |dtype: Dtype| {
+                acts.of(group)
+                    .iter()
+                    .find_map(|(d, act)| (*d == dtype).then_some(*act))
+            };
+            let Some((first, act)) = dtypes.iter().find_map(|(d, _)| of(*d).map(|act| (*d, act)))
+            else {
+                continue;
+            };
+            let apart = dtypes.iter().find(|(d, _)| match of(*d) {
+                Some(other) => other != act,
+                None => crate::Precision::pairs(*d, act),
+            });
+            if let Some((other, _)) = apart {
+                let held: Vec<String> = dtypes
+                    .iter()
+                    .map(|(d, name)| format!("`{name}` {d:?}"))
+                    .collect();
+                anyhow::bail!(
+                    "`{}`: the group `{group}` holds {}, and quantizes its activations one way: \
+                     the model states {act:?} over {first:?}, and {} over {other:?}",
                     self.entry,
-                    acted.iter().map(|(d, _)| d).collect::<Vec<_>>()
-                ),
+                    held.join(", "),
+                    of(*other).map_or("nothing".to_string(), |act| format!("{act:?}")),
+                );
             }
+            stated.insert(group.to_string(), act);
         }
         Ok(stated)
     }
@@ -1850,7 +1866,12 @@ impl Program {
     /// Whether every group `knobs`' `act` names is one the model declares.
     fn acted(&self, knobs: &Knobs) -> anyhow::Result<()> {
         let declared: BTreeSet<&String> = self.groups.values().collect();
-        if let Some(unknown) = knobs.act.keys().find(|g| !declared.contains(g)) {
+        if let Some(unknown) = knobs
+            .act
+            .iter()
+            .flat_map(BTreeMap::keys)
+            .find(|g| !declared.contains(g))
+        {
             anyhow::bail!(
                 "`{}`: the knob `act` names the group `{unknown}`, and the model declares \
                  {declared:?}",
@@ -2031,7 +2052,7 @@ impl Program {
         knobs: &Knobs,
         policy: &BTreeMap<String, crate::Precision>,
     ) -> anyhow::Result<BTreeMap<String, poem_ir::ActQuant>> {
-        if !knobs.act.is_empty() {
+        if knobs.act.is_some() {
             return Ok(BTreeMap::new());
         }
         let mut held = knobs.precisions.clone();
@@ -2698,8 +2719,9 @@ pub struct Knobs {
     pub weights: Option<Dtype>,
     /// The precision each group of weights (`linear(..., group = ...)`)
     /// quantizes its activations to; a group not named reads them as they
-    /// are. Every group named is one the model declares.
-    pub act: BTreeMap<String, poem_ir::ActQuant>,
+    /// are, so none named quantizes none. `None` leaves it to the model
+    /// (`model(..., acts = ...)`). Every group named is one the model declares.
+    pub act: Option<BTreeMap<String, poem_ir::ActQuant>>,
     /// The model cut to its first so many layers: its state's `layers`
     /// that many long, fewer than the model's depth.
     pub layers: Option<u32>,
@@ -2756,7 +2778,8 @@ impl Held {
             kv: crate::star::layout::KV.with(|c| c.replace(Some(kv))),
             precisions: crate::star::layout::PRECISIONS
                 .with(|p| p.replace(knobs.precisions.clone())),
-            act: crate::star::layout::ACT.with(|a| a.replace(knobs.act.clone())),
+            act: crate::star::layout::ACT
+                .with(|a| a.replace(knobs.act.clone().unwrap_or_default())),
             target: crate::star::layout::TARGET.with(|t| t.replace(knobs.weights)),
             policy: crate::star::layout::POLICY.with(|p| p.replace(policy)),
             stretch: crate::star::layout::STRETCH.with(|s| s.replace(knobs.yarn)),

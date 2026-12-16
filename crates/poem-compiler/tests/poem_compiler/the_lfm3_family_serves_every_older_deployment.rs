@@ -106,6 +106,7 @@ fn lfm3_activations_pair_with_none_of_its_dtypes() {
         |knobs| {
             knobs
                 .act
+                .get_or_insert_default()
                 .insert("proj".to_string(), ActQuant::E4m3 { gran: 128 });
         },
     )

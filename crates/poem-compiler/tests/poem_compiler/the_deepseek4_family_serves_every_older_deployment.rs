@@ -223,7 +223,7 @@ fn a_program_drafting_or_quantizing_otherwise_is_caught() {
         None,
         None,
         |knobs| {
-            knobs.act.remove("experts");
+            knobs.act.get_or_insert_default().remove("experts");
         },
     )
     .unwrap_err();
@@ -391,5 +391,41 @@ fn a_published_gguf_is_refused_by_name_and_read_by_no_family() {
         for (_, entry) in MOVED {
             assert!(refusing.contains(entry), "{arch}: {entry}");
         }
+    }
+}
+
+/// The mixes the other tests name ([`poem_compiler::testing`]) are the older
+/// deployments', graph for graph.
+#[test]
+fn the_mixes_tests_name_are_the_older_deployments() {
+    use crate::equivalence::retired::{older, older_of};
+
+    let mut mixed = 0;
+    for d in older_of("deepseek4") {
+        let id = d.model.id.as_str();
+        let (_, entry) = MOVED.iter().find(|(model, _)| *model == id).unwrap();
+        let stem = entry.trim_end_matches(".poem");
+        let rest = d.name.strip_prefix(id).unwrap();
+        // A drafter's block holds a precision of its own, in no group.
+        if rest.starts_with("-mtp") {
+            continue;
+        }
+        let Some(is) = poem_compiler::testing::mixed(&format!("{stem}{rest}")) else {
+            continue;
+        };
+        let trace = is.recorded(poem::Platform::Cuda).unwrap();
+        d.same_graph(&trace, entry)
+            .unwrap_or_else(|why| panic!("{}: {why}", is.name));
+        assert_eq!(is.deploy.weights, d.deploy.weights, "{}", is.name);
+        mixed += 1;
+    }
+    assert_eq!(mixed, 22);
+    let rest = "bf16-nvfp4a4-nvfp4-kv-bf16";
+    for (was, entry) in [("glm47", "glm47"), ("glm47-mini", "glm47_mini")] {
+        let is = poem_compiler::testing::deployment(&format!("{entry}-{rest}"));
+        let trace = is.recorded(poem::Platform::Cuda).unwrap();
+        older(&format!("{was}-{rest}"))
+            .and_then(|d| d.same_graph(&trace, entry))
+            .unwrap_or_else(|why| panic!("{why}"));
     }
 }

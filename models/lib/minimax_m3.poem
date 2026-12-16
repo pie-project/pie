@@ -306,6 +306,9 @@ def minimax_m3(c, layers = None, experts = None):
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
+        # Over MXFP8, e4m3 activations in blocks of 32; over M3.1-Flash's NVFP4
+        # experts, NVFP4 ones, as the releases' configs state.
+        acts = {"proj": dtype.mxfp8a8g32, "index": dtype.mxfp8a8g32, "experts": [dtype.mxfp8a8g32, dtype.nvfp4a4]},
         driver = "minimax",
         driver_args = c.chat,
     )

@@ -433,15 +433,11 @@ fn a_host_table_is_cut_by_its_rows_and_the_indexer_runs_whole() {
 #[test]
 fn deepseek_v4_splits_its_weighted_experts_dspark_and_kv_norm() {
     for row in [
-        "dsv41-flash-mini-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4",
-        "dsv4-base-bf16-kv-bf16",
+        "deepseek_v41_flash_mini-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4",
+        "deepseek_v4_base-bf16-kv-bf16",
     ] {
-        let whole = crate::catalog::deployment(row)
-            .expect("the one-rank row")
-            .trace(Platform::Cuda);
-        let split = crate::catalog::deployment(&format!("{row}-tp2"))
-            .expect("the row splits two ways")
-            .trace(Platform::Cuda);
+        let whole = crate::testing::deployment(row).trace(Platform::Cuda);
+        let split = crate::testing::deployment(&format!("{row}-tp2")).trace(Platform::Cuda);
         let ops = |trace: &poem_ir::Trace| {
             let mut names: Vec<&str> = (trace.nodes.iter())
                 .map(|node| poem_ir::Operands::name(&node.op))
@@ -464,7 +460,7 @@ fn deepseek_v4_splits_its_weighted_experts_dspark_and_kv_norm() {
             cut("layers.1.attn.q_up"),
             "{row}: q's up projection by its heads"
         );
-        if row.starts_with("dsv41") {
+        if row.starts_with("deepseek_v41") {
             assert!(cut("dspark.stages.0.attn.q_up"), "a DSpark stage's heads");
             assert!(
                 cut("layers.1.attn.o_down"),
@@ -626,14 +622,10 @@ fn a_product_of_two_routes_reads_them_reduced() {
 fn deepseek_v4_cut_by_its_experts_reduces_each_moe_once() {
     use super::infer::Experts;
     use crate::project::{MeshPlan, project_all_stages};
-    const ROW: &str = "dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16";
-    let dep = crate::catalog::deployment(ROW).expect("the catalog ships the row");
+    const ROW: &str = "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16";
+    let dep = crate::testing::deployment(ROW);
     for platform in [Platform::Metal, Platform::Cuda] {
-        let whole = dep
-            .package()
-            .unwrap()
-            .trace(&dep.model.id, &dep.deploy, &dep.name, platform)
-            .expect("traces");
+        let whole = (dep.recorded(platform)).unwrap_or_else(|why| panic!("{}", why.0));
         let project = |mesh: MeshPlan| {
             project_all_stages(&whole, &mesh)
                 .unwrap_or_else(|why| panic!("{ROW} on {platform:?} projects: {why}"))
@@ -732,9 +724,7 @@ fn heads_the_ranks_cannot_split_leave_their_attention_whole() {
     use super::infer::Experts;
     use crate::project::{MeshPlan, project_all_stages};
     use poem_ir::{Split, Trace};
-    let deployment = crate::catalog::deployments()
-        .find(|d| d.name == "dsv41-flash-dspark-u4g64-mxfp4-kv-bf16")
-        .expect("the dsv41 dspark deployment");
+    let deployment = crate::testing::deployment("deepseek_v41_flash-dspark-u4g64-mxfp4-kv-bf16");
     let mut whole = deployment.trace(poem_ir::Platform::Metal);
     for param in &mut whole.params {
         param.shard = Split::Inferred;
@@ -773,13 +763,10 @@ fn heads_the_ranks_cannot_split_leave_their_attention_whole() {
 fn a_dspark_head_is_cut_by_its_vocabulary() {
     use super::infer::Experts;
     use crate::project::{MeshPlan, project_all_stages};
-    const ROW: &str = "dsv41-flash-mini-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4";
-    let dep = crate::catalog::deployment(ROW).expect("the catalog ships the row");
-    let whole = dep
-        .package()
-        .unwrap()
-        .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Metal)
-        .expect("traces");
+    const ROW: &str = "deepseek_v41_flash_mini-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4";
+    let whole = crate::testing::deployment(ROW)
+        .recorded(Platform::Metal)
+        .unwrap_or_else(|why| panic!("{}", why.0));
     let split = project_all_stages(
         &whole,
         &MeshPlan::new(1, 2, 1).with_experts_per_stage(vec![Experts::Cut]),

@@ -67,7 +67,10 @@ pub fn acts_set_apart(
             .map_err(|e| format!("`{entry}` does not trace: {e:#}"))
     };
     let plain = traced(&knobs)?;
-    knobs.act.insert(group.to_string(), act);
+    knobs
+        .act
+        .get_or_insert_default()
+        .insert(group.to_string(), act);
     Ok(poem_ir::canon::difference(&plain, &traced(&knobs)?))
 }
 

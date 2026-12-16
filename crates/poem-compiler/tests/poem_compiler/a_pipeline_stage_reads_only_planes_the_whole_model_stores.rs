@@ -57,15 +57,10 @@ fn a_pipeline_stage_reads_only_planes_the_whole_model_stores() {
 fn a_pipeline_stage_holds_its_affine_weights_planes() {
     use poem_compiler::project::StageCut;
 
-    let catalog = poem_compiler::catalog::repository();
-    let dep = catalog
-        .deployment("dsv41-flash-mini-u4g64-mxfp4-kv-bf16")
-        .expect("the DeepSeek-V4.1-Flash miniature in the catalog");
+    let dep = poem_compiler::testing::deployment("deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16");
     let whole = dep
-        .package()
-        .unwrap()
-        .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Metal)
-        .expect("trace the miniature");
+        .recorded(Platform::Metal)
+        .unwrap_or_else(|why| panic!("trace the miniature: {}", why.0));
     let lowered = poem_compiler::catalog::lowered(whole.clone(), &dep.deploy).expect("lower");
     let mesh = MeshPlan::new(2, 1, 1).with_stage_cuts(StageCut::Explicit(vec![(0, 4), (4, 8)]));
     let stages = project_all_stages(&whole, &mesh).expect("pp=2 projects");

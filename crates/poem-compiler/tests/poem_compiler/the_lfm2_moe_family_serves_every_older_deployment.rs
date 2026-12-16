@@ -129,6 +129,7 @@ fn lfm2_moe_activations_pair_with_none_of_its_dtypes() {
         let alike = gate_with(deployment, entry, None, None, |knobs| {
             knobs
                 .act
+                .get_or_insert_default()
                 .insert("experts".to_string(), ActQuant::E4m3 { gran: 128 });
         })
         .unwrap_or_else(|e| panic!("{e}"));

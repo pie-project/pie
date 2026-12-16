@@ -224,13 +224,20 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
     const MX: &str = "minimax-m3-mini-mxfp8a8g32-kv-bf16";
     for group in ["experts", "proj"] {
         let why = gate_with(MX, MINI, None, None, |knobs| {
-            knobs.act.remove(group).expect(group);
+            knobs
+                .act
+                .get_or_insert_default()
+                .remove(group)
+                .expect(group);
         })
         .unwrap_err();
         assert!(why.contains(MINI), "{group}: {why}");
         // Quantized as no product of its MXFP8 weights is.
         let why = gate_with(MX, MINI, None, None, |knobs| {
-            knobs.act.insert(group.to_string(), ActQuant::Nvfp4);
+            knobs
+                .act
+                .get_or_insert_default()
+                .insert(group.to_string(), ActQuant::Nvfp4);
         })
         .unwrap_err();
         assert!(why.contains(MINI), "{group}: {why}");

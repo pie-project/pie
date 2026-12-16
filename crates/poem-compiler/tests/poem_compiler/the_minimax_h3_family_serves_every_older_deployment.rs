@@ -115,7 +115,10 @@ fn activations_quantized_otherwise_are_other_lanes() {
         }
     }
     let mut acted = plain.clone();
-    acted.act.insert("proj".into(), poem_ir::ActQuant::Nvfp4);
+    acted
+        .act
+        .get_or_insert_default()
+        .insert("proj".into(), poem_ir::ActQuant::Nvfp4);
     let traced = |knobs| {
         program
             .trace("m", poem::Platform::Cuda, knobs)

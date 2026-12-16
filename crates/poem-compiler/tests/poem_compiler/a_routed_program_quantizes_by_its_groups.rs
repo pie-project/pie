@@ -94,7 +94,7 @@ fn mixed(act: &[(&str, ActQuant)]) -> Knobs {
     Knobs {
         compute: Some(Dtype::Bf16),
         precisions: program(ENTRY).stored_precisions(&src).unwrap(),
-        act: act.iter().map(|(g, a)| ((*g).to_string(), *a)).collect(),
+        act: Some(act.iter().map(|(g, a)| ((*g).to_string(), *a)).collect()),
         ..Knobs::default()
     }
 }

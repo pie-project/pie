@@ -152,5 +152,7 @@ def qwen3_embed(c, layers = None, yarn = None):
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
+        # Over FP8, e4m3 activations in 1x128 blocks.
+        acts = [dtype.e4m3g128a8],
         driver = None if c.reranker else "embed",
     )

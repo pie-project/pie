@@ -1,0 +1,17 @@
+{"from": "the older package's trace, its names spelled by hand",
+"tensors": {
+"BF16 128": {"dit.blocks.#.ffn.net.#.proj.bias":[["0-1","0"]]},
+"BF16 128,48": {"dit.blocks.#.ffn.net.#.proj.weight":[["0-1","0"]]},
+"BF16 288": {"dit.condition_embedder.time_proj.bias":[[]]},
+"BF16 288,48": {"dit.condition_embedder.time_proj.weight":[[]]},
+"BF16 48": {"dit.blocks.#.attn1.norm_k.weight":[["0-1"]],"dit.blocks.#.attn1.norm_q.weight":[["0-1"]],"dit.blocks.#.attn1.to_k.bias":[["0-1"]],"dit.blocks.#.attn1.to_out.#.bias":[["0-1","0"]],"dit.blocks.#.attn1.to_q.bias":[["0-1"]],"dit.blocks.#.attn1.to_v.bias":[["0-1"]],"dit.blocks.#.attn2.norm_k.weight":[["0-1"]],"dit.blocks.#.attn2.norm_q.weight":[["0-1"]],"dit.blocks.#.attn2.to_k.bias":[["0-1"]],"dit.blocks.#.attn2.to_out.#.bias":[["0-1","0"]],"dit.blocks.#.attn2.to_q.bias":[["0-1"]],"dit.blocks.#.attn2.to_v.bias":[["0-1"]],"dit.blocks.#.ffn.net.#.bias":[["0-1","2"]],"dit.blocks.#.norm2.bias":[["0-1"]],"dit.blocks.#.norm2.weight":[["0-1"]],"dit.condition_embedder.text_embedder.linear_1.bias":[[]],"dit.condition_embedder.text_embedder.linear_2.bias":[[]],"dit.condition_embedder.time_embedder.linear_1.bias":[[]],"dit.condition_embedder.time_embedder.linear_2.bias":[[]],"dit.patch_embedding.bias":[[]]},
+"BF16 48,128": {"dit.blocks.#.ffn.net.#.weight":[["0-1","2"]]},
+"BF16 48,16,1,2,2": {"dit.patch_embedding.weight":[[]]},
+"BF16 48,32": {"dit.condition_embedder.time_embedder.linear_1.weight":[[]]},
+"BF16 48,48": {"dit.blocks.#.attn1.to_k.weight":[["0-1"]],"dit.blocks.#.attn1.to_out.#.weight":[["0-1","0"]],"dit.blocks.#.attn1.to_q.weight":[["0-1"]],"dit.blocks.#.attn1.to_v.weight":[["0-1"]],"dit.blocks.#.attn2.to_k.weight":[["0-1"]],"dit.blocks.#.attn2.to_out.#.weight":[["0-1","0"]],"dit.blocks.#.attn2.to_q.weight":[["0-1"]],"dit.blocks.#.attn2.to_v.weight":[["0-1"]],"dit.condition_embedder.text_embedder.linear_2.weight":[[]],"dit.condition_embedder.time_embedder.linear_2.weight":[[]]},
+"BF16 48,64": {"dit.condition_embedder.text_embedder.linear_1.weight":[[]]},
+"BF16 64": {"dit.proj_out.bias":[[]]},
+"BF16 64,48": {"dit.proj_out.weight":[[]]},
+"F32 1,2,48": {"dit.scale_shift_table":[[]]},
+"F32 1,6,48": {"dit.blocks.#.scale_shift_table":[["0-1"]]}
+}}
