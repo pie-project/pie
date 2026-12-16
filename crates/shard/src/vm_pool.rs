@@ -3204,9 +3204,12 @@ impl VmPool {
         );
         let host_room = engine.host_room().and_then(|r| r().ok());
         if let Some(room) = host_room {
-            let committed_bytes = u64::from(self.committed_segments)
-                .saturating_mul(u64::from(self.segment_chunks))
-                .saturating_mul(chunk_bytes);
+            let committed_chunks = self
+                .committed_segments
+                .saturating_mul(self.segment_chunks)
+                .saturating_add(self.max_reserved_top_chunks())
+                .min(max_chunks);
+            let committed_bytes = u64::from(committed_chunks).saturating_mul(chunk_bytes);
             let room_cap = if room < 0 {
                 committed_bytes.saturating_sub(room.unsigned_abs())
             } else {
@@ -4810,6 +4813,7 @@ mod tests {
     struct MockPoolEngine {
         table: ChunkTable,
         refused_bytes: Option<u64>,
+        host_room_bytes: Option<i64>,
         fail_copy: bool,
         fail_kv_copy: bool,
         kv_copies: Vec<KvCopy>,
@@ -4822,6 +4826,7 @@ mod tests {
             Self {
                 table: ChunkTable::identity(n),
                 refused_bytes: None,
+                host_room_bytes: None,
                 fail_copy: false,
                 fail_kv_copy: false,
                 kv_copies: Vec::new(),
@@ -4835,6 +4840,10 @@ mod tests {
     impl DeviceDriver for MockPoolEngine {
         fn kind(&self) -> &'static str {
             "mock"
+        }
+        fn host_room(&self) -> Option<engine::HostRoom> {
+            let bytes = self.host_room_bytes?;
+            Some(std::sync::Arc::new(move || Ok(bytes)))
         }
         fn load(&mut self, _: LoadRequest) -> Result<DriverLoaded> {
             Err(Error::unsupported("mock", "load"))
@@ -6169,6 +6178,47 @@ mod tests {
             pool.page_get(PageKind::Kv, 11),
             Some(PageState::Pinned { .. })
         ));
+    }
+
+    #[test]
+    fn host_room_counts_backed_activation_span_once() {
+        const CHUNK_BYTES: i64 = 2048;
+        let mut facts = ChunkFacts {
+            chunk_bytes: CHUNK_BYTES as u64,
+            total_chunks: 20,
+            segment_chunks: 2,
+            segments: SegmentFacts {
+                committed: 0,
+                max: 10,
+                growth: Growth::TwoEnded,
+            },
+            act_chunks: vec![(64, 3)],
+            act_span_chunks: Some(4),
+            shapes: vec![SlotShape {
+                id: ShapeId(0),
+                kind: SlotKind::List {
+                    tokens: 16,
+                    rate: 1,
+                    window: None,
+                },
+                slot_bytes: CHUNK_BYTES as u64,
+                slots_per_chunk: 1,
+                sets_per_working_set: 1,
+                rows: Vec::new(),
+                pinned: None,
+                role: SlotRole::State,
+            }],
+            ..ChunkFacts::default()
+        };
+        for (case, committed, room_chunks) in [("gap", 4, 4), ("no gap", 10, -4)] {
+            facts.segments.committed = committed;
+            let (mut pool, mut eng) = (VmPool::new(), MockPoolEngine::new(facts.total_chunks));
+            eng.host_room_bytes = Some(room_chunks * CHUNK_BYTES);
+            pool.init(&facts, dev_domain(), None);
+            pool.update_budget(&mut eng, None, 0.0, &mut Vec::new())
+                .unwrap();
+            assert_eq!(pool.target_kv_capacity_pages(), 11, "{case}");
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
