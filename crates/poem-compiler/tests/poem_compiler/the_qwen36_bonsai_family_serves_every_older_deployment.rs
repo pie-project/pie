@@ -7,7 +7,8 @@
 //! caught.
 
 use crate::equivalence::qwen::{Bonsai, bonsai_mlx, closure};
-use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, knobs, models};
+use crate::equivalence::retired::{self, Reads};
+use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, models};
 use crate::sparse_gguf::{self, Kv};
 use poem::star::{Program, Source};
 
@@ -87,9 +88,9 @@ fn prism(widths: &[u32]) -> Vec<(&'static str, Kv)> {
 /// What the program `entry` reads of a GGUF stating `kvs` as the
 /// deployment `deployment` imports.
 fn program_reads(tag: &str, entry: &str, deployment: &str, kvs: &[(&str, Kv)]) -> Vec<String> {
-    let d = poem_compiler::catalog::deployment(deployment).unwrap();
+    let older = retired::older(deployment).unwrap_or_else(|why| panic!("{why}"));
     let program = Program::open(&Source::dir(models()), entry).unwrap();
-    let mut knobs = knobs(d).unwrap();
+    let mut knobs = older.knobs().unwrap_or_else(|why| panic!("{why}"));
     crate::equivalence::acts_by_group(&mut knobs, program.groups()).unwrap();
     let scratch = sparse_gguf::Scratch::new(tag);
     sparse_gguf::reads_by(&scratch.0, tag, kvs, |src| {
@@ -97,24 +98,30 @@ fn program_reads(tag: &str, entry: &str, deployment: &str, kvs: &[(&str, Kv)]) -
     })
 }
 
+/// The older package's reads of the GGUF, pinned by their count and digest,
+/// are the program's.
 #[test]
 fn a_prism_gguf_reads_as_the_older_package_reads_it() {
+    const DEPLOYMENT: &str = "qwen36-27b-bonsai-2.5-ptq1_0-kv-bf16";
     let kvs = prism(&[5120, 6144, 17408]);
-    let scratch = sparse_gguf::Scratch::new("bonsai-gguf-old");
-    let old = sparse_gguf::reads(
-        &scratch.0,
-        "qwen36-27b-bonsai-2.5",
-        poem::Dtype::Ptq1_0,
-        &kvs,
-    );
+    let older = retired::older(DEPLOYMENT).unwrap_or_else(|why| panic!("{why}"));
+    let old = older.reads("prism-gguf", || {
+        let scratch = sparse_gguf::Scratch::new("bonsai-gguf-old");
+        sparse_gguf::reads(
+            &scratch.0,
+            "qwen36-27b-bonsai-2.5",
+            poem::Dtype::Ptq1_0,
+            &kvs,
+        )
+    });
     let new = program_reads(
         "bonsai-gguf-new",
         "qwen36_27b_bonsai_2p5.poem",
-        "qwen36-27b-bonsai-2.5-ptq1_0-kv-bf16",
+        DEPLOYMENT,
         &kvs,
     );
-    assert!(old.len() > 600, "{} reads", old.len());
-    assert_eq!(old, new, "the program reads the GGUF otherwise");
+    assert!(old.count > 600, "{} reads", old.count);
+    assert_eq!(old, Reads::of(&new), "the program reads the GGUF otherwise");
 }
 
 #[test]

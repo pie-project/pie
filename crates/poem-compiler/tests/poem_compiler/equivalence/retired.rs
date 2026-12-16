@@ -215,6 +215,28 @@ impl Older {
             .expect("the pins are written");
     }
 
+    /// The reads the older package asks of a checkpoint (`read`, named
+    /// `what`): read while the package is here, and pinned by their count
+    /// and digest, which are read after it.
+    pub fn reads(&self, what: &str, read: impl FnOnce() -> Vec<String>) -> Reads {
+        if let Held::Pins(pin) = &self.held {
+            let held = &pin["reads"][what];
+            let count = (held["count"].as_u64())
+                .unwrap_or_else(|| panic!("`{}`: no reads of {what} are pinned", self.name));
+            let digest = held["digest"].as_str().expect("a pinned digest");
+            return Reads {
+                count: count as usize,
+                digest: digest.to_string(),
+            };
+        }
+        let reads = Reads::of(&read());
+        self.record(|| {
+            let held = json!({"count": reads.count, "digest": reads.digest});
+            vec![(format!("reads/{what}"), held)]
+        });
+        reads
+    }
+
     /// The knobs the deployment stated, each weight's activations'
     /// quantization beside its dtype.
     pub fn knobs(&self) -> Result<Knobs, String> {
@@ -469,6 +491,27 @@ pub fn older_of(package: &str) -> Vec<Older> {
             .unwrap_or_else(pinned),
         Mode::Record => live(),
         Mode::Pins => pinned(),
+    }
+}
+
+/// A list of reads, as it is pinned: how many, and their digest in order.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reads {
+    pub count: usize,
+    pub digest: String,
+}
+
+impl Reads {
+    pub fn of(reads: &[String]) -> Reads {
+        let mut hasher = blake3::Hasher::new();
+        for read in reads {
+            hasher.update(read.as_bytes());
+            hasher.update(b"\n");
+        }
+        Reads {
+            count: reads.len(),
+            digest: hex(hasher.finalize()),
+        }
     }
 }
 
