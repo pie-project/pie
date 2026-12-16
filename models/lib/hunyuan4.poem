@@ -438,11 +438,19 @@ def read_mtp(b, mtp, c):
 
 # The weights and forward of Hy4.
 
-def hunyuan4(c):
+def kept_at(c, kv_dtype):
+    """`c`, stating `kv` the dtype `kv_dtype` names (`"e4m3"`), or None where
+    it names none: the deployment's."""
+    fields = {k: getattr(c, k) for k in dir(c)}
+    fields["kv"] = getattr(dtype, kv_dtype) if kv_dtype != None else None
+    return struct(**fields)
+
+def hunyuan4(c, kv_dtype = None):
     """The Hy4 model of dimensions `c`; with its MTP draft head (the part
     `mtp`) where `c.drafters` names it."""
-    latent = lambda: state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], None, by_kv = {dtype.e4m3: kv_rows.fp8})
-    index_keys = lambda: state([tokens, c.index_head_dim], by_kv = {dtype.e4m3: dtype.bf16})
+    c = kept_at(c, kv_dtype)
+    latent = lambda: state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], kv_rows.fp8 if getattr(c, "kv", None) == dtype.e4m3 else None)
+    index_keys = lambda: state([tokens, c.index_head_dim], dtype.bf16 if getattr(c, "kv", None) == dtype.e4m3 else None)
 
     # Whether layer `l` ranks its own keys ("full") or reads the last
     # ranking ("shared"): the first, then every fourth from the second.
