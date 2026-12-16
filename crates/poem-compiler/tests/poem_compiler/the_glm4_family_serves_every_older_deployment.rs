@@ -169,7 +169,7 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
         None,
         None,
         |knobs| {
-            knobs.act.remove("experts");
+            knobs.act.get_or_insert_default().remove("experts");
         },
     )
     .unwrap_err();
@@ -180,7 +180,10 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
         None,
         None,
         |knobs| {
-            knobs.act.insert("mlp".to_string(), ActQuant::Nvfp4);
+            knobs
+                .act
+                .get_or_insert_default()
+                .insert("mlp".to_string(), ActQuant::Nvfp4);
         },
     )
     .unwrap_err();

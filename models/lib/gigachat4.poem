@@ -382,6 +382,9 @@ def gigachat4(c):
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
+        # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
+        # config states (`activation_scheme: dynamic`).
+        acts = [dtype.e4m3tile128a8],
         driver = "invoke" if chats else None,
         driver_args = {"format": "gigachat"} if chats else None,
     )

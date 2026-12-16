@@ -211,7 +211,7 @@ fn a_qwen3_vl_program_quantizing_otherwise_than_its_deployment_is_caught() {
         None,
         Some(&ids()),
         |knobs| {
-            knobs.act.clear();
+            knobs.act.get_or_insert_default().clear();
         },
     )
     .unwrap_err();

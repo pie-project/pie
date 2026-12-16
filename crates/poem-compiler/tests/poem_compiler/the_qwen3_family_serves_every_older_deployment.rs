@@ -214,7 +214,7 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
         None,
         None,
         |knobs| {
-            knobs.act.remove("proj");
+            knobs.act.get_or_insert_default().remove("proj");
         },
     )
     .unwrap_err();
@@ -222,6 +222,7 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
     let why = gate_with("qwen3-8b-nvfp4-kv-e4m3", ENTRY_8B, None, None, |knobs| {
         knobs
             .act
+            .get_or_insert_default()
             .insert("proj".to_string(), poem_ir::ActQuant::Nvfp4);
     })
     .unwrap_err();

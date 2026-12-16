@@ -236,6 +236,7 @@ fn gpt_oss_activations_quantized_otherwise_than_its_deployment_are_caught() {
         |knobs| {
             knobs
                 .act
+                .get_or_insert_default()
                 .insert("experts".to_string(), ActQuant::E4m3 { gran: 128 });
         },
     )

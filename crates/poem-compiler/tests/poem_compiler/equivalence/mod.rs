@@ -187,7 +187,7 @@ pub fn knobs(d: &Deployment) -> Result<Knobs, String> {
             .and_then(|stated| poem::compute_dtype(stated.dtype)),
         precisions,
         parts: Some(parts),
-        act: BTreeMap::new(),
+        act: None,
         weights: None,
         layers: None,
         yarn: d.deploy.yarn,
@@ -230,11 +230,7 @@ pub fn acts_by_group(knobs: &mut Knobs, groups: &BTreeMap<String, String>) -> Re
         let Some((first, act)) = groups.get(&name).and_then(|g| by_group.get(g)) else {
             continue;
         };
-        let paired = poem::Precision {
-            dtype,
-            act: Some(*act),
-        };
-        if poem::Precision::ACTED.contains(&paired) {
+        if poem::Precision::pairs(dtype, *act) {
             return Err(format!(
                 "the group `{}` quantizes `{first}`'s activations as {act:?} and reads \
                  `{name}`'s ({dtype:?}) as they are",
@@ -242,11 +238,135 @@ pub fn acts_by_group(knobs: &mut Knobs, groups: &BTreeMap<String, String>) -> Re
             ));
         }
     }
-    knobs.act = by_group
-        .into_iter()
-        .map(|(group, (_, act))| (group, act))
-        .collect();
+    knobs.act = Some(
+        by_group
+            .into_iter()
+            .map(|(group, (_, act))| (group, act))
+            .collect(),
+    );
     Ok(())
+}
+
+/// The older deployments a size's entry does not serve as by itself: one
+/// stored dtype was served with its activations quantized and without, and
+/// the entry states what its release's checkpoint prescribes. The other is
+/// the `act` knob's to ask for. Why, then the deployments.
+const ACTS_OTHERWISE: &[(&str, &[&str])] = &[
+    (
+        "The NVFP4 export's config quantizes its experts' activations, and it holds an input scale beside each expert.",
+        &[
+            "glm46-bf16-nvfp4-nvfp4-kv-bf16",
+            "glm47-bf16-nvfp4-nvfp4-kv-bf16",
+            "glm47-mini-bf16-nvfp4-nvfp4-kv-bf16",
+            "glm53-bf16-nvfp4-e4m3tile128a8-kv-bf16",
+            "glm53-bf16-nvfp4-kv-bf16",
+            "glm53-mini-bf16-nvfp4-e4m3tile128a8-kv-bf16",
+            "glm53-mini-bf16-nvfp4-kv-bf16",
+            "minimax-m25-bf16-nvfp4-kv-bf16",
+            "minimax-m25-mini-bf16-nvfp4-kv-bf16",
+            "minimax-m27-bf16-nvfp4-kv-bf16",
+            "gemma4-26b-a4b-bf16-nvfp4-kv-e4m3",
+            "qwen3-30b-a3b-nvfp4-nvfp4-kv-bf16",
+            "qwen3-30b-a3b-mini-nvfp4-nvfp4-kv-bf16",
+            "qwen38-flash-next-bf16-nvfp4-kv-bf16",
+            "qwen38-flash-next-mini-bf16-nvfp4-kv-bf16",
+            "qwen4-35b-a3b-bf16-nvfp4-kv-bf16",
+            "qwen4-35b-a3b-mini-bf16-nvfp4-kv-bf16",
+        ],
+    ),
+    (
+        "The NVFP4 export holds an input scale beside each expert, where its config says nothing or was not read.",
+        &[
+            "qwen3-235b-a22b-nvfp4-nvfp4-kv-bf16",
+            "qwen3-235b-a22b-2507-nvfp4-nvfp4-kv-bf16",
+            "qwen3-235b-a22b-2507-mini-nvfp4-nvfp4-kv-bf16",
+            "qwen3-coder-480b-a35b-nvfp4-nvfp4-kv-bf16",
+            "qwen3-coder-480b-a35b-mini-nvfp4-nvfp4-kv-bf16",
+        ],
+    ),
+    (
+        "The NVFP4 export's config quantizes its experts' activations; its tensors were not read.",
+        &[
+            "glm45-air-bf16-nvfp4-nvfp4-kv-bf16",
+            "glm45-air-mini-bf16-nvfp4-nvfp4-kv-bf16",
+        ],
+    ),
+    (
+        "No NVFP4 export of this size was found: served as the exports of its family's other sizes are.",
+        &[
+            "glm45-bf16-nvfp4-nvfp4-kv-bf16",
+            "qwen3-30b-a3b-2507-nvfp4-nvfp4-kv-bf16",
+            "qwen3-coder-30b-a3b-nvfp4-nvfp4-kv-bf16",
+        ],
+    ),
+    (
+        "The copies of the NVFP4 export read hold an input scale beside each expert; they were not compared with the maker's own files.",
+        &[
+            "muse-spark-open-bf16-nvfp4-kv-bf16",
+            "muse-spark-open-mini-l8-bf16-nvfp4-kv-bf16",
+        ],
+    ),
+    (
+        "The release's config quantizes its activations (`activation_scheme: dynamic`).",
+        &[
+            "ernie55-flash-bf16-mxfp4-kv-bf16",
+            "ernie55-flash-e4m3tile128a8-mxfp4-kv-bf16",
+            "ernie55-flash-mini-bf16-mxfp4-kv-bf16",
+            "glm53-mini-e4m3tile128-kv-bf16",
+            "dsv41-flash-bf16-mxfp4-kv-bf16",
+            "dsv41-flash-u4g64-mxfp4-kv-bf16",
+            "dsv41-flash-dspark-u4g64-mxfp4-kv-bf16",
+            "dsv41-flash-trunc8-u4g64-mxfp4-kv-bf16",
+            "dsv41-flash-mini-bf16-mxfp4-kv-bf16",
+            "dsv41-flash-mini-u4g64-mxfp4-kv-bf16",
+            "dsv4-flash-mtp-bf16-mxfp4-kv-bf16",
+            "dsv4-flash-bf16-mxfp4-kv-bf16",
+            "dsv4-flash-mini-bf16-mxfp4-kv-bf16",
+            "dsv4-flash-mini-e4m3tile128-mxfp4-kv-bf16",
+            "dsv4-pro-bf16-mxfp4-kv-bf16",
+            "dsv4-pro-mini-bf16-mxfp4-kv-bf16",
+            "mimo26-flash-bf16-mxfp4-kv-bf16",
+            "mimo26-flash-mini-bf16-mxfp4-kv-bf16",
+            "mimo26-flash-l6-bf16-mxfp4-kv-bf16",
+            "mimo26-pro-bf16-mxfp4-kv-bf16",
+            "mimo26-pro-mini-bf16-mxfp4-kv-bf16",
+        ],
+    ),
+    (
+        "The release's config quantizes its weights alone.",
+        &[
+            "kimik3-mini-bf16-mxfp4a8-kv-bf16",
+            "kimik3-l4-bf16-mxfp4a8-kv-bf16",
+        ],
+    ),
+];
+
+/// Whether the model itself, given no `act` knob, quantizes the activations
+/// of what `knobs` holds as the older deployment `deployment` did (`knobs`'
+/// own, by group); for one [`ACTS_OTHERWISE`] names, that it does not.
+fn states_the_acts(
+    deployment: &str,
+    entry: &str,
+    program: &Program,
+    knobs: &Knobs,
+) -> Result<(), String> {
+    let stated = program
+        .stored_acts(&knobs.precisions)
+        .map_err(|e| format!("`{entry}` against `{deployment}`: {e:#}"))?;
+    let apart = ACTS_OTHERWISE
+        .iter()
+        .find(|(_, names)| names.contains(&deployment));
+    match (Some(&stated) == knobs.act.as_ref(), apart) {
+        (true, None) | (false, Some(_)) => Ok(()),
+        (false, None) => Err(format!(
+            "`{entry}` states it quantizes the activations of {stated:?}, and `{deployment}` \
+             those of {:?}",
+            knobs.act
+        )),
+        (true, Some((why, _))) => Err(format!(
+            "`{entry}` quantizes its activations as `{deployment}` did, which is set apart: {why}"
+        )),
+    }
 }
 
 thread_local! {
@@ -402,6 +522,7 @@ pub fn gate_program(
     }
     acts_by_group(&mut knobs, program.groups())
         .map_err(|why| format!("`{entry}` against `{deployment}`: {why}"))?;
+    states_the_acts(&d.name, entry, program, &knobs)?;
     match precisions {
         Precisions::Older => {}
         Precisions::Stored => {
@@ -422,6 +543,17 @@ pub fn gate_program(
         }
     }
     knob(&mut knobs);
+    // Served by the entry itself, with no `act` knob, where that is the same.
+    let own = Knobs {
+        act: None,
+        ..knobs.clone()
+    };
+    let acts = program
+        .target_acts(&own)
+        .map_err(|e| format!("`{entry}` against `{deployment}`: {e:#}"))?;
+    if knobs.act.as_ref() == Some(&acts) {
+        knobs = own;
+    }
     let media = media_difference(&d, program, &knobs, ids)
         .map_err(|how| format!("`{entry}` reads media otherwise than `{deployment}`: {how}"))?;
     let new = program

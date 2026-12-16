@@ -59,7 +59,7 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
         entry,
         None,
         None,
-        |k| assert_eq!(k.act.remove("experts"), Some(act)),
+        |k| assert_eq!(k.act.get_or_insert_default().remove("experts"), Some(act)),
     )
     .unwrap_err();
     assert!(why.contains(entry), "{why}");
@@ -68,7 +68,12 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
         entry,
         None,
         None,
-        |k| assert_eq!(k.act.insert("experts".into(), act), None),
+        |k| {
+            assert_eq!(
+                k.act.get_or_insert_default().insert("experts".into(), act),
+                None
+            )
+        },
     )
     .unwrap_err();
     assert!(why.contains(entry), "{why}");

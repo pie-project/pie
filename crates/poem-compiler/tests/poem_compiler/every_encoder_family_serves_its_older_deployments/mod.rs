@@ -181,6 +181,7 @@ pub fn negatives(n: &Negatives) {
     let mut acted = plain.clone();
     acted
         .act
+        .get_or_insert_default()
         .insert("proj".to_string(), poem_ir::ActQuant::Nvfp4);
     let program = Program::open(&Source::dir(models()), n.entry).expect("the entry opens");
     let traced = |knobs: &Knobs| {

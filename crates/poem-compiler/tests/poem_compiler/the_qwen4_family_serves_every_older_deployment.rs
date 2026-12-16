@@ -197,7 +197,7 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
         None,
         None,
         |knobs| {
-            knobs.act.remove("experts");
+            knobs.act.get_or_insert_default().remove("experts");
         },
     )
     .unwrap_err();

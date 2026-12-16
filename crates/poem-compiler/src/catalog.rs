@@ -99,7 +99,10 @@ impl Deployment {
         let mut stored: Vec<poem::Precision> = precisions
             .iter()
             .map(|(name, p)| poem::Precision {
-                act: groups.get(name).and_then(|g| act.get(g).copied()),
+                act: groups
+                    .get(name)
+                    .and_then(|g| act.get(g).copied())
+                    .filter(|a| poem::Precision::pairs(p.dtype, *a)),
                 ..*p
             })
             .collect();
@@ -206,7 +209,10 @@ impl Deployment {
             let mut stored: Vec<poem::Precision> = precisions
                 .iter()
                 .map(|(weight, p)| poem::Precision {
-                    act: groups.get(weight).and_then(|g| act.get(g).copied()),
+                    act: groups
+                        .get(weight)
+                        .and_then(|g| act.get(g).copied())
+                        .filter(|a| poem::Precision::pairs(p.dtype, *a)),
                     ..*p
                 })
                 .collect();

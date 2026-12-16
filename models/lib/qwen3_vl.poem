@@ -376,4 +376,7 @@ def qwen3_vl(c, layers = None, experts = None):
         parts = {"vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
+        # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
+        # config states (`activation_scheme: dynamic`).
+        acts = [dtype.e4m3tile128a8],
     )

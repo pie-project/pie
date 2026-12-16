@@ -95,7 +95,7 @@ fn a_knob_given_states_the_activations_instead() {
     let p = program(ENTRY).unwrap();
     let knobs = Knobs {
         precisions: stored(),
-        act: [("proj".to_string(), ActQuant::Nvfp4)].into(),
+        act: Some([("proj".to_string(), ActQuant::Nvfp4)].into()),
         ..Knobs::default()
     };
     let trace = p
@@ -109,10 +109,19 @@ fn a_knob_given_states_the_activations_instead() {
         ]
         .into()
     );
+    // One naming no group quantizes none.
+    let knobs = Knobs {
+        act: Some(BTreeMap::new()),
+        ..knobs
+    };
+    let trace = p
+        .trace("m", Platform::Cuda, &knobs)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(quantized(&trace).values().all(Option::is_none));
     // A head the knob quantizes is refused, as ever.
     let knobs = Knobs {
         precisions: stored(),
-        act: [("head".to_string(), ActQuant::Nvfp4)].into(),
+        act: Some([("head".to_string(), ActQuant::Nvfp4)].into()),
         ..Knobs::default()
     };
     let why = format!("{:#}", p.trace("m", Platform::Cuda, &knobs).unwrap_err());
@@ -136,17 +145,77 @@ fn a_group_held_at_other_dtypes_or_none_it_computes_over_reads_as_it_is() {
     assert!(plain.stored_acts(&stored()).unwrap().is_empty());
 }
 
+/// [`ENTRY`] with `a` and `b` one group, stating `acts`.
+fn one_group(acts: &str) -> Program {
+    let entry = ENTRY
+        .replace(
+            "b = linear(64, 64, group = \"mid\")",
+            "b = linear(64, 64, group = \"proj\")",
+        )
+        .replace("[dtype.nvfp4a4]", acts);
+    program(&entry).unwrap_or_else(|e| panic!("{e:#}"))
+}
+
+/// `a` held at one dtype and `b` at another.
+fn held(a: Dtype, b: Dtype) -> BTreeMap<String, Precision> {
+    [("a", a), ("b", b)]
+        .map(|(w, dtype)| (w.to_string(), Precision::of(dtype)))
+        .into()
+}
+
 #[test]
-fn a_group_stored_at_two_dtypes_one_of_which_it_computes_over_is_refused() {
-    let entry = ENTRY.replace(
-        "b = linear(64, 64, group = \"mid\")",
-        "b = linear(64, 64, group = \"proj\")",
+fn a_bf16_member_reads_as_it_is_beside_ones_its_group_quantizes() {
+    let p = one_group("[dtype.e4m3tile128a8]");
+    let precisions = held(Dtype::E4m3tile128, Dtype::Bf16);
+    let act = ActQuant::E4m3 { gran: 128 };
+    assert_eq!(
+        p.stored_acts(&precisions).unwrap(),
+        [("proj".to_string(), act)].into()
     );
-    let p = program(&entry).unwrap();
-    let mut mixed = stored();
-    mixed.insert("b".to_string(), Precision::of(Dtype::Bf16));
-    let why = format!("{:#}", p.stored_acts(&mixed).unwrap_err());
-    assert!(why.contains("the group `proj`"), "{why}");
+    let knobs = Knobs {
+        precisions,
+        ..Knobs::default()
+    };
+    let trace = p
+        .trace("m", Platform::Cuda, &knobs)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(
+        quantized(&trace),
+        [("a".to_string(), Some(act)), ("b".to_string(), None)].into()
+    );
+}
+
+#[test]
+fn a_group_whose_weights_tell_no_one_quantization_is_refused() {
+    for (acts, a, b) in [
+        // Two dtypes, each stated over its own.
+        (
+            "[dtype.e4m3tile128a8, dtype.nvfp4a4]",
+            Dtype::E4m3tile128,
+            Dtype::Nvfp4,
+        ),
+        // One stated, and one that would take its quantization unstated.
+        ("[dtype.e4m3tile128a8]", Dtype::E4m3tile128, Dtype::E4m3g128),
+    ] {
+        let why = format!(
+            "{:#}",
+            one_group(acts).stored_acts(&held(a, b)).unwrap_err()
+        );
+        for says in [
+            "the group `proj`".to_string(),
+            format!("`a` {a:?}"),
+            format!("`b` {b:?}"),
+        ] {
+            assert!(why.contains(&says), "{acts}: no {says} in {why}");
+        }
+    }
+    // Two dtypes stated over one quantization tell it.
+    assert_eq!(
+        one_group("[dtype.e4m3tile128a8, dtype.e4m3g128a8]")
+            .stored_acts(&held(Dtype::E4m3tile128, Dtype::E4m3g128))
+            .unwrap(),
+        [("proj".to_string(), ActQuant::E4m3 { gran: 128 })].into()
+    );
 }
 
 #[test]

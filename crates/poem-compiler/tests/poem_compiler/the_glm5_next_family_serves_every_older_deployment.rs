@@ -328,7 +328,7 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
         ),
     ] {
         let why = gate_with(deployment, MINI, None, None, |knobs| {
-            knobs.act.remove(group);
+            knobs.act.get_or_insert_default().remove(group);
         })
         .unwrap_err();
         assert!(why.contains(MINI), "{deployment}: {why}");

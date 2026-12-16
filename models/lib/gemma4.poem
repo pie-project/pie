@@ -1039,6 +1039,9 @@ def gemma4(c):
         media = media,
         exclusive = [drafters] if len(drafters) > 1 else [],
         precisions = precisions,
+        # Over an NVFP4 export's routed experts, NVFP4 activations, as its config
+        # states; over its MLP, bf16.
+        acts = {"experts": dtype.nvfp4a4} if moe_ != None else {},
         driver = "gemma",
         driver_args = chat,
     )

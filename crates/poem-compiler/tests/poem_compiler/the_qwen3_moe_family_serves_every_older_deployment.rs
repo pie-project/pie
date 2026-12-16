@@ -142,13 +142,16 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
     // NVFP4 experts read against bf16 activations where the deployment
     // quantizes them to NVFP4.
     let why = gate_with(NVFP4[0], ENTRY, None, None, |knobs| {
-        knobs.act.remove("experts");
+        knobs.act.get_or_insert_default().remove("experts");
     })
     .unwrap_err();
     assert!(why.contains(ENTRY), "{why}");
     // And quantized where it reads them as they are.
     let why = gate_with(NVFP4[2], ENTRY, None, None, |knobs| {
-        knobs.act.insert("experts".to_string(), ActQuant::Nvfp4);
+        knobs
+            .act
+            .get_or_insert_default()
+            .insert("experts".to_string(), ActQuant::Nvfp4);
     })
     .unwrap_err();
     assert!(why.contains(ENTRY), "{why}");
