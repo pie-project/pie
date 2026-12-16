@@ -9,7 +9,7 @@
 
 use crate::equivalence::minimax_h3::{h3_checkpoint, h3_checkpoint_with};
 use crate::equivalence::retired::older_of;
-use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, knobs};
+use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target};
 use poem::star::same_lanes;
 
 /// Each size's model id and the entry serving it.
@@ -105,11 +105,11 @@ fn activations_quantized_otherwise_are_other_lanes() {
         "minimax_h3_mini.poem",
     )
     .unwrap();
-    let d = poem_compiler::catalog::deployment(MINI).unwrap();
-    let mut plain = knobs(d).unwrap();
-    for (name, p) in &mut plain.precisions {
-        if program.groups().get(name).is_some_and(|g| g == "proj") {
-            *p = poem::Precision::of(poem::Dtype::Nvfp4);
+    let d = poem_compiler::testing::deployment("minimax_h3_mini-bf16-kv-bf16");
+    let mut plain = d.program().expect("a program serves it").knobs.clone();
+    for (name, group) in program.groups() {
+        if group == "proj" {
+            (plain.precisions).insert(name.clone(), poem::Precision::of(poem::Dtype::Nvfp4));
         }
     }
     let mut acted = plain.clone();

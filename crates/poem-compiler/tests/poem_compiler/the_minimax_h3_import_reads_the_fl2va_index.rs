@@ -9,8 +9,8 @@ use poem::Platform;
 use ztensor::Leaf;
 use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 
-const FLAGSHIP: &str = "minimax-h3-fl2va-bf16-kv-bf16";
-const MINI: &str = "minimax-h3-mini-bf16-kv-bf16";
+const FLAGSHIP: &str = "minimax_h3_fl2va-bf16-kv-bf16";
+const MINI: &str = "minimax_h3_mini-bf16-kv-bf16";
 
 type Named = (String, Vec<u64>, Leaf);
 
@@ -328,7 +328,7 @@ fn the_flagship_reads_a_synthetic_partition_at_the_counts_its_cuts_imply() {
     tensors.extend(prefixed("te.", text_encoder(model::TE_DEPTH)));
     let src = synthetic(&dir, &tensors);
 
-    let row = poem_compiler::catalog::deployment(FLAGSHIP).expect("the catalog ships the flagship");
+    let row = poem_compiler::testing::deployment(FLAGSHIP);
     let contract = row
         .contract(&src, Platform::Cuda)
         .unwrap_or_else(|why| panic!("the flagship does not read a synthetic partition: {why}"));
@@ -365,12 +365,12 @@ fn the_flagship_reads_a_synthetic_partition_at_the_counts_its_cuts_imply() {
 fn the_flagship_refuses_a_bare_transformer() {
     let dir = scratch();
     let src = synthetic(&dir, &transformer(&Dims::mini()));
-    let row = poem_compiler::catalog::deployment(FLAGSHIP).expect("the catalog ships the flagship");
+    let row = poem_compiler::testing::deployment(FLAGSHIP);
     assert!(
         row.contract(&src, Platform::Cuda).is_err(),
         "the flagship read a bare 128-wide transformer with no encoder"
     );
-    let mini = poem_compiler::catalog::deployment(MINI).expect("the catalog ships the miniature");
+    let mini = poem_compiler::testing::deployment(MINI);
     let contract = mini
         .contract(&src, Platform::Cuda)
         .unwrap_or_else(|why| panic!("the miniature does not read its own state_dict: {why}"));
