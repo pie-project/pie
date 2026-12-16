@@ -510,6 +510,13 @@ mod tests {
     use inferlet::pieces::Mark;
     use serde_json::json;
 
+    /// One token per byte of each run's text, whatever its mark.
+    fn bytes(run: &[(Mark, &str)]) -> Vec<u32> {
+        run.iter()
+            .flat_map(|(_, text)| text.bytes().map(u32::from))
+            .collect()
+    }
+
     fn variant(format: &str) -> Variant {
         Variant::of_args(&json!({ "format": format })).unwrap()
     }
@@ -588,7 +595,7 @@ mod tests {
         };
         let seen = sees.write(&req, &mut { see }).unwrap();
         assert!(!seen.text().contains("reminder"));
-        let tokens = seen.encode(golden::bytes).tokens;
+        let tokens = seen.encode(bytes).tokens;
         // Between the texts it was sent between.
         let between = [chars("what?"), vec![901], chars(" and this?")].concat();
         assert!(tokens.windows(between.len()).any(|w| w == between));
@@ -666,7 +673,7 @@ mod tests {
                 Ok(vec![900 + u32::from(bytes[0])])
             })
             .unwrap();
-        let tokens = written.encode(golden::bytes).tokens;
+        let tokens = written.encode(bytes).tokens;
         let placed: Vec<u32> = tokens.into_iter().filter(|&t| t > 900).collect();
         assert_eq!((placed, asked), (vec![901, 902], vec![901, 902]));
     }
