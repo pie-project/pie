@@ -991,6 +991,9 @@ pub struct Inputs {
     readout_live: u64,
     mask_bits: u64,
     mask_bytes: u64,
+    /// The mask bits the lanes stating masks stage a fire, summed, that the
+    /// runtime holds a step to (0: no bound but the slab's).
+    mask_stated: u64,
     mask_indptr: u64,
     mask_origin: u64,
     patch: Option<PatchAt>,
@@ -1130,6 +1133,60 @@ impl PageCaps {
     }
 }
 
+/// The pinned bytes a staging slot gives the masks one fire's lanes state
+/// (`Lane::mask`), summed: a fire stating more is cut by the runtime to
+/// fit, its prompt taking more fires. A slot a fire in flight holds them,
+/// and a dense plane at every row by the context would be the fire's rows
+/// by its context in bits, most of a gigabyte a slot at 262144 tokens.
+pub const MASK_ALLOWANCE: u64 = 64 << 20;
+
+/// The mask bits a fire stages ([`MaskSeat::of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaskSeat {
+    /// What the lanes stating masks stage, summed: the most the runtime
+    /// steps together ([`engine::FireLimits::mask_bits`]); 0, no bound
+    /// stated.
+    pub stated: u64,
+    /// The bits laid a fire: the stated ones and a row a lane of a mask
+    /// the device resolves (one row a lane, over at most the context).
+    pub staged: u64,
+}
+
+impl MaskSeat {
+    /// The masks of a fire of `rows` rows and `lanes` lanes over a context
+    /// of `context` keys. A lane's plane is `rows x (buffer + rows)` bits,
+    /// at most its rows by the context; the lanes stating masks hold to
+    /// the rows `allowance` bytes give at the full context, `N`, a whole
+    /// number of `page` rows (a page at least, the fire's rows at most). A
+    /// lane whose mask the device resolves carries one row. `allowance`
+    /// `None` (a load whose wide classes stage planes for lanes stating
+    /// none): every row by the context, as no bound is stated.
+    #[must_use]
+    pub fn of(allowance: Option<u64>, rows: u64, lanes: u64, context: u64, page: u32) -> MaskSeat {
+        let whole = rows * context;
+        let Some(allowance) = allowance else {
+            return MaskSeat {
+                stated: 0,
+                staged: whole,
+            };
+        };
+        let page = u64::from(page.max(1));
+        let n = (allowance.saturating_mul(8) / context.max(1)) / page * page;
+        let n = n.max(page).min(rows).max(1);
+        let stated = n * context;
+        MaskSeat {
+            stated,
+            staged: (stated + lanes * context).min(whole),
+        }
+    }
+
+    /// The rows a fire's stated masks take at the full context, `N`.
+    #[must_use]
+    pub fn rows(self, context: u64) -> u64 {
+        self.stated / context.max(1)
+    }
+}
+
 /// The threads that fault a staging slot's pages in before it is pinned.
 const STAGING_FAULTERS: usize = 16;
 
@@ -1161,6 +1218,7 @@ impl Inputs {
         rs_planes: usize,
         group_mask_feeds: usize,
         seatable: crate::store::SeatablePages,
+        mask_allowance: Option<u64>,
     ) -> Result<Inputs> {
         let rows = u64::from(budget.max_tokens);
         let lanes = u64::from(crate::window::lane_capacity(budget.max_lanes));
@@ -1197,8 +1255,22 @@ impl Inputs {
         let readout_rows = take(rows * 4);
         let readout_live = take(4);
         let context = u64::from(paging.pages_per_slot) * u64::from(paging.page_size);
+        let mask_seat = if masked {
+            MaskSeat::of(
+                mask_allowance,
+                rows,
+                u64::from(budget.max_lanes),
+                context,
+                paging.page_size,
+            )
+        } else {
+            MaskSeat {
+                stated: 0,
+                staged: 0,
+            }
+        };
         let mask_bytes = if masked {
-            (rows * context).div_ceil(8) + lanes
+            mask_seat.staged.div_ceil(8) + lanes
         } else {
             0
         };
@@ -1392,10 +1464,13 @@ impl Inputs {
         let slot_bytes = usize::try_from(stage_bytes).unwrap_or(usize::MAX);
         tracing::info!(
             "inputs: {depth} staging slot(s) of {} KiB pinned, a {} KiB slab; a fire's beam \
-             work names {} pages at most",
+             work names {} pages at most, and its stated masks {} bits ({} rows at the \
+             context; 0, unbounded)",
             stage_bytes >> 10,
             total >> 10,
-            pages_at.bases_cap
+            pages_at.bases_cap,
+            mask_seat.stated,
+            mask_seat.rows(context)
         );
         let mut staging = Vec::with_capacity(depth);
         // A slot spans the widest fire's every staged table (a dense mask
@@ -1424,6 +1499,7 @@ impl Inputs {
             readout_live,
             mask_bits,
             mask_bytes,
+            mask_stated: mask_seat.stated,
             mask_indptr,
             mask_origin,
             patch,
@@ -1468,6 +1544,13 @@ impl Inputs {
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.store.bytes() as u64
+    }
+
+    /// The mask bits the lanes stating masks stage a fire, summed, that a
+    /// step is held to ([`engine::FireLimits::mask_bits`]; 0: no bound).
+    #[must_use]
+    pub fn mask_stated(&self) -> u64 {
+        self.mask_stated
     }
 
     /// The pinned host bytes the staging slots hold, every slot's.
@@ -2576,5 +2659,36 @@ mod page_caps_tests {
         );
         let dense = PageCaps::of(4, paging, None, false, seatable);
         assert_eq!(dense.bases, dense.trans);
+    }
+}
+
+#[cfg(test)]
+mod mask_seat_tests {
+    use super::MaskSeat;
+
+    /// Qwen3.5-0.8B under a 16 GB budget: 23171 rows and 1024 lanes over
+    /// 262144 keys. Its stated masks hold to 2048 rows at the context, 64
+    /// MiB, and a mask the device resolves a lane's row beside them; a
+    /// short context keeps every row; a load stating no bound lays every
+    /// row by the context.
+    #[test]
+    fn a_fires_masks_hold_to_the_allowance_at_a_long_context() {
+        let context = 262_144;
+        let seat = MaskSeat::of(Some(64 << 20), 23_171, 1024, context, 16);
+        assert_eq!(seat.rows(context), 2048);
+        assert_eq!(seat.stated, 2048 * context);
+        assert_eq!(seat.staged, (2048 + 1024) * context);
+        assert!(seat.staged / 8 < 23_171 * context / 8 / 7);
+        let short = MaskSeat::of(Some(64 << 20), 8192, 64, 4096, 16);
+        assert_eq!(short.stated, 8192 * 4096);
+        assert_eq!(short.staged, 8192 * 4096);
+        let unbounded = MaskSeat::of(None, 23_171, 1024, context, 16);
+        assert_eq!(unbounded.stated, 0);
+        assert_eq!(unbounded.staged, 23_171 * context);
+        // A context past the allowance at a page of rows keeps a page.
+        assert_eq!(
+            MaskSeat::of(Some(1 << 16), 4096, 8, context, 16).rows(context),
+            16
+        );
     }
 }

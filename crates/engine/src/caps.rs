@@ -72,6 +72,14 @@ pub struct FireLimits {
     /// Stated from the engine's voxel seat.
     #[serde(default)]
     pub max_voxel_rows: u32,
+    /// The most attention-mask bits one fire's lanes stage, summed: a lane
+    /// stating a mask stages `rows x (held - folded + rows)` of them
+    /// ([`crate::fire::Lane::mask`]). The runtime steps no more than this
+    /// together, a member that would carry more going in a step after, and
+    /// cuts a lone masked lane's pass to it (0: no bound past `max_tokens`
+    /// rows over `max_context` keys).
+    #[serde(default)]
+    pub mask_bits: u64,
 }
 
 /// What a load states beside its chunk pool ([`ChunkFacts`], which holds
@@ -370,6 +378,7 @@ mod mixed_lanes {
                 max_patch_rows: 0,
                 max_clips: 0,
                 max_voxel_rows: 0,
+                mask_bits: 0,
             },
         )
     }

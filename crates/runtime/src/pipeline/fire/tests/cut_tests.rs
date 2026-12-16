@@ -364,6 +364,7 @@ fn admission_refuses_indivisible_spans_and_media_limits_by_name() {
         max_patch_rows: 4096,
         max_clips: 4,
         max_voxel_rows: 1024,
+        max_mask_bits: 0,
         shapes: None,
     };
 
