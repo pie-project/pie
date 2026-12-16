@@ -78,13 +78,18 @@ impl Image {
 /// How a still's size is chosen before it is cut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resize {
-    /// Each side rounded to a multiple of `factor`, the area then scaled,
-    /// aspect kept, into `min_pixels..=max_pixels` (Qwen's processors'
-    /// `smart_resize`).
+    /// Each side rounded to a multiple of `factor` (halfway, to the even
+    /// one), the area then scaled, aspect kept, into
+    /// `min_pixels..=max_pixels` (Qwen's processors' `smart_resize`). With
+    /// `min_side`, a still with a side under it is first taken as one scaled
+    /// up, aspect kept, to that side, its other side rounded to a pixel
+    /// (PaddleOCR-VL's processor). Sizes alone: the still itself is resized
+    /// once, to the frame.
     Smart {
         factor: u32,
         min_pixels: u64,
         max_pixels: u64,
+        min_side: Option<u32>,
     },
     /// The aspect kept, scaled to fill `max_pixels`, each side then cut down
     /// to a multiple of `factor`; a side cut to nothing is one `factor`, the
@@ -111,7 +116,11 @@ impl Resize {
                 factor,
                 min_pixels,
                 max_pixels,
-            } => smart(h, w, factor, min_pixels, max_pixels),
+                min_side,
+            } => {
+                let (h, w) = min_side.map_or((h, w), |side| widened(h, w, side));
+                smart(h, w, factor, min_pixels, max_pixels)
+            }
             Resize::Budget { factor, max_pixels } => budget(h, w, factor, max_pixels),
             Resize::Fixed { height, width } => {
                 if h == 0 || w == 0 {
@@ -135,6 +144,27 @@ impl Resize {
     }
 }
 
+/// `h` by `w` scaled up to `side` where one is under it, as PaddleOCR-VL's
+/// processor rounds the other. An empty still stays empty.
+fn widened(h: u32, w: u32, side: u32) -> (u32, u32) {
+    if h == 0 || w == 0 {
+        return (h, w);
+    }
+    let scaled = |long: u32, short: u32| {
+        (f64::from(long) * f64::from(side) / f64::from(short)).round_ties_even() as u32
+    };
+    let (h, w) = if h < side {
+        (side, scaled(w, h))
+    } else {
+        (h, w)
+    };
+    if w < side {
+        (scaled(h, w), side)
+    } else {
+        (h, w)
+    }
+}
+
 fn smart(
     h: u32,
     w: u32,
@@ -149,7 +179,7 @@ fn smart(
     let f = f64::from(factor);
     // As the processors compute it, in floats, each quotient truncated.
     let whole = |x: f64| (x / f).trunc();
-    let round = |x: f64| (x / f + 0.5).trunc() * f;
+    let round = |x: f64| (x / f).round_ties_even() * f;
     let floor = |x: f64| whole(x) * f;
     let ceil = |x: f64| (whole(x) + if x > whole(x) * f { 1.0 } else { 0.0 }) * f;
     let (hf, wf) = (f64::from(h), f64::from(w));
@@ -223,7 +253,14 @@ impl fmt::Display for ResizeValue {
                 factor,
                 min_pixels,
                 max_pixels,
-            } => write!(f, "resize.smart({factor}, {min_pixels}, {max_pixels})"),
+                min_side,
+            } => {
+                write!(f, "resize.smart({factor}, {min_pixels}, {max_pixels}")?;
+                if let Some(side) = min_side {
+                    write!(f, ", min_side = {side}")?;
+                }
+                write!(f, ")")
+            }
             Resize::Budget { factor, max_pixels } => {
                 write!(f, "resize.budget({factor}, {max_pixels})")
             }
@@ -296,13 +333,19 @@ fn media_namespace(builder: &mut GlobalsBuilder) {
 
 #[starlark_module]
 fn resize_namespace(builder: &mut GlobalsBuilder) {
-    /// Each side rounded to a multiple of `factor`, the area then scaled,
-    /// aspect kept, into `min_pixels..=max_pixels`.
+    /// Each side rounded to a multiple of `factor` (halfway, to the even
+    /// one), the area then scaled, aspect kept, into `min_pixels..=max_pixels`.
+    /// A still with a side under `min_side` is sized as one scaled up to it.
     fn smart(
         #[starlark(require = named)] factor: u32,
         #[starlark(require = named)] min_pixels: u64,
         #[starlark(require = named)] max_pixels: u64,
+        #[starlark(require = named, default = NoneOr::None)] min_side: NoneOr<u32>,
     ) -> anyhow::Result<ResizeValue> {
+        let min_side = min_side.into_option();
+        if min_side == Some(0) {
+            anyhow::bail!("`resize.smart`: `min_side` is above zero");
+        }
         if factor == 0 || min_pixels > max_pixels {
             anyhow::bail!(
                 "`resize.smart`: `factor` is above zero and `min_pixels` at most `max_pixels`"
@@ -312,6 +355,7 @@ fn resize_namespace(builder: &mut GlobalsBuilder) {
             factor,
             min_pixels,
             max_pixels,
+            min_side,
         }))
     }
 
@@ -370,6 +414,7 @@ mod tests {
         factor: 32,
         min_pixels: 65536,
         max_pixels: 16_777_216,
+        min_side: None,
     };
 
     #[test]
