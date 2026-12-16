@@ -968,7 +968,19 @@ pub(super) async fn evict(planner: Arc<ResidencyPlanner>, pid: ProcessId) {
         "planner: an eviction waits for its sets' fires"
     );
     for handle in fence.handles.iter() {
-        handle.quiesce().await;
+        // A fire of its held short of device room lands only once room
+        // comes, which this eviction is to give: waited on, neither would
+        // ever end. The eviction is taken back instead, its sets unfenced,
+        // and the process is no victim while that fire is held.
+        if !planner.quiesce_unless_held(pid, handle.quiesce()).await {
+            tracing::debug!(
+                %pid,
+                "planner: an eviction is taken back: a fire of its waits for device room"
+            );
+            drop(fence);
+            planner.eviction_failed(pid);
+            return;
+        }
     }
     tracing::debug!(%pid, "planner: an eviction waits for its state's device folds");
     let stores = crate::store::registry::get(model, engine);

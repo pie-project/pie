@@ -958,6 +958,11 @@ pub enum WireError {
         wanted: u64,
         available: u64,
     },
+    GuestShort {
+        runs: Vec<(u32, u32)>,
+        singles: u32,
+        free: u32,
+    },
     Impossible(String),
     Placement {
         chunks: Vec<u32>,
@@ -1001,6 +1006,15 @@ impl From<&Error> for WireError {
                 resource: (*resource).into(),
                 wanted: *wanted,
                 available: *available,
+            },
+            Error::GuestShort {
+                runs,
+                singles,
+                free,
+            } => Self::GuestShort {
+                runs: runs.clone(),
+                singles: *singles,
+                free: *free,
             },
             Error::Impossible(s) => Self::Impossible(s.clone()),
             Error::Placement { chunks, reason } => Self::Placement {
@@ -1118,6 +1132,15 @@ impl WireError {
                 resource: intern(KNOWN_RESOURCES, &resource, "shard_resource"),
                 wanted,
                 available,
+            },
+            Self::GuestShort {
+                runs,
+                singles,
+                free,
+            } => Error::GuestShort {
+                runs,
+                singles,
+                free,
             },
             Self::Impossible(s) => Error::Impossible(s),
             Self::Placement { chunks, reason } => Error::Placement { chunks, reason },

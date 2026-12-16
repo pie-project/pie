@@ -21,14 +21,19 @@ pub(super) fn prepare_host_kv_reserved(
 ) -> Result<kv::CopiedBeforeWrite, ReservedError> {
     if stores.context_pages != 0 && written.end > stores.context_pages {
         let page = u64::from(stores.kv_page_size);
-        return Err(ReservedError::Fatal(format!(
-            "pipeline: this fire would grow its sequence to {} KV page(s) (up to {} tokens), \
-             past the {} tokens ({} page(s)) one sequence holds on this engine; raise \
-             `[engine] max_context` or send fewer tokens",
-            written.end,
-            written.end.saturating_mul(page),
-            stores.context_pages.saturating_mul(page),
-            stores.context_pages,
+        // Led by its code: the client reads by machine that the request
+        // is its own to shorten, however the text is wrapped on the way.
+        return Err(ReservedError::Fatal(crate::planner::lead_code(
+            crate::planner::CONTEXT_EXCEEDED,
+            format!(
+                "pipeline: this fire would grow its sequence to {} KV page(s) (up to {} tokens), \
+                 past the {} tokens ({} page(s)) one sequence holds on this engine; raise \
+                 `[engine] max_context` or send fewer tokens",
+                written.end,
+                written.end.saturating_mul(page),
+                stores.context_pages.saturating_mul(page),
+                stores.context_pages,
+            ),
         )));
     }
     crate::store::registry::with_kv_lock(&stores.kv, "host-other", |store| {

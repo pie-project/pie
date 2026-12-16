@@ -245,60 +245,62 @@ fn media_limit(message: &str) -> Option<Response> {
     })
 }
 
-/// What the runtime says when one request can never fit: past the context one
-/// sequence holds, more KV pages than the pool has, or fire limits a single
-/// request cannot satisfy.
-const OVERFLOW: &[&str] = &[
-    "one sequence holds on this engine",
-    "KV pool exhausted by this process alone",
-    "can never fit",
-    "exceeding engine limit",
-    "and cannot be cut further",
-];
-
-/// A turn that failed because its prompt and budget do not fit is the
-/// client's to shorten: a 400, as the OpenAI servers answer it.
-fn overflow(message: &str) -> Option<Response> {
-    OVERFLOW.iter().any(|m| message.contains(m)).then(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": {
-                "message": format!("the prompt and max_tokens do not fit this model's context: {message}"),
-                "type": "invalid_request_error",
-                "param": "messages",
-                "code": "context_length_exceeded",
-            }})),
-        )
-            .into_response()
-    })
-}
-
 /// The runtime's stable error codes, carried at the head of a failed
-/// process's result as `[code] ...` (`runtime::planner::PlannerError::code`)
-/// through the worker's reply unchanged: the client reads `code` by machine.
-/// An admission refusal is retried (503); every tier full fails the process
-/// for good (503 too, its own code).
-const CODED: &[(&str, &str)] = &[
-    ("[admission_refused]", "admission_refused"),
-    ("[tiers_full]", "tiers_full"),
-    ("[starved]", "starved"),
+/// process's result as `[code] ...` (`runtime::planner::PlannerError::code`,
+/// `runtime::planner::lead_code`) through the worker's reply unchanged: set
+/// by the error's kind where it is made, read here by that code alone,
+/// never by the wording around it. Each code's status and the code the
+/// client reads by machine. An admission refusal is retried (503); every
+/// tier full and a starved allocation fail the process (503 too, each its
+/// own code). A need that can never fit (`never_fits`: past the device
+/// alone, a pool, a fire's rows) and a sequence past the context one
+/// sequence holds (`context_length_exceeded`) are the client's to shorten:
+/// a 400, as the OpenAI servers answer a prompt and budget too long.
+const CODED: &[(&str, StatusCode, &str)] = &[
+    (
+        "[admission_refused]",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "admission_refused",
+    ),
+    (
+        "[tiers_full]",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "tiers_full",
+    ),
+    ("[starved]", StatusCode::SERVICE_UNAVAILABLE, "starved"),
+    (
+        "[never_fits]",
+        StatusCode::BAD_REQUEST,
+        "context_length_exceeded",
+    ),
+    (
+        "[context_length_exceeded]",
+        StatusCode::BAD_REQUEST,
+        "context_length_exceeded",
+    ),
 ];
 
 /// A failure the runtime coded, with its code in the error body.
 fn coded(message: &str) -> Option<Response> {
     CODED
         .iter()
-        .find(|(tag, _)| message.contains(tag))
-        .map(|&(_, code)| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": {
+        .find(|(tag, _, _)| message.contains(tag))
+        .map(|&(_, status, code)| {
+            let body = if status == StatusCode::BAD_REQUEST {
+                json!({"error": {
+                    "message": format!("the prompt and max_tokens do not fit this model's context: {message}"),
+                    "type": "invalid_request_error",
+                    "param": "messages",
+                    "code": code,
+                }})
+            } else {
+                json!({"error": {
                     "message": message,
                     "type": "server_error",
                     "code": code,
-                }})),
-            )
-                .into_response()
+                }})
+            };
+            (status, Json(body)).into_response()
         })
 }
 
@@ -516,7 +518,7 @@ async fn relay(
         match rx.recv().await {
             Some(Tokens::Chunk(ServerMessage::Response { ok, result, .. })) => {
                 if !ok {
-                    if let Some(response) = coded(&result).or_else(|| overflow(&result)) {
+                    if let Some(response) = coded(&result).or_else(|| media_limit(&result)) {
                         return response;
                     }
                     let status = if result.contains("not installed")
@@ -601,10 +603,7 @@ fn error_response(value: &str) -> Response {
     {
         return (status, Json(body.clone())).into_response();
     }
-    if let Some(response) = coded(value)
-        .or_else(|| media_limit(value))
-        .or_else(|| overflow(value))
-    {
+    if let Some(response) = coded(value).or_else(|| media_limit(value)) {
         return response;
     }
     error_body(StatusCode::INTERNAL_SERVER_ERROR, value)
@@ -884,17 +883,34 @@ mod tests {
             (status, body)
         };
 
-        let hog = "prefill submit @0: KV pool exhausted by this process alone: it holds 3 pages and asks 9000 more of a 4096-page pool";
+        // Read by the code the runtime leads the result with, set by the
+        // error's kind (`PlannerError::code`, `lead_code`), however the
+        // guest wrapped the text.
+        let hog = "[never_fits] prefill submit @0: KV pool exhausted by this process alone: it holds 3 pages and asks 9000 more of a 4096-page pool";
         let (st, body) = read_json(error_response(hog)).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"]["code"], "context_length_exceeded");
 
         let (st, body) = read_json(error_response(
-            "pipeline: this fire would grow its sequence to 9 KV page(s) (up to 144 tokens), past the 128 tokens (8 page(s)) one sequence holds on this engine",
+            "prefill submit: [context_length_exceeded] pipeline: this fire would grow its sequence to 9 KV page(s) (up to 144 tokens), past the 128 tokens (8 page(s)) one sequence holds on this engine",
         ))
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"]["code"], "context_length_exceeded");
+
+        // A bind past the device, its planner error led by its code.
+        let (st, body) = read_json(error_response(
+            "[never_fits] prefill submit: pipeline: register+bind: device memory can never hold this need: 900 pages past the whole 816-page device pool",
+        ))
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "context_length_exceeded");
+        // The same words with no code are no kind the runtime named: no
+        // wording is read for one.
+        assert_eq!(
+            error_response("device memory can never hold this need").status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
 
         for msg in [
             "pipeline: indivisible media span of 1024 token rows exceeds the 512 tokens a fire holds — this request can never fit on this engine",
@@ -915,7 +931,7 @@ mod tests {
         }
 
         assert_eq!(
-            error_response("pipeline: a pass of 1143 rows would run 1143 in one fire, past the 512 a fire holds, and cannot be cut further: its rows read one another").status(),
+            error_response("[never_fits] pipeline: a pass of 1143 rows would run 1143 in one fire, past the 512 a fire holds, and cannot be cut further: its rows read one another").status(),
             StatusCode::BAD_REQUEST
         );
         assert_eq!(

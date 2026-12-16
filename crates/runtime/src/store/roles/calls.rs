@@ -236,6 +236,34 @@ pub fn bind_taken(
     }
 }
 
+/// `error` as a bind short of room where it is the engine's refusal of its
+/// own takes for the bind's guest state ([`::engine::Error::GuestShort`]:
+/// the shard's pool lays a bind's tables, rings, adapter and scratch
+/// itself, at the bind): [`RolesError::EngineShort`], in the shape the
+/// takes lay it, waited for as any bind short of room is
+/// ([`RolesError::BindShort`]). Any other error as it is.
+#[must_use]
+pub fn engine_short(error: anyhow::Error) -> anyhow::Error {
+    let short = error
+        .chain()
+        .find_map(|cause| match cause.downcast_ref::<::engine::Error>() {
+            Some(::engine::Error::GuestShort {
+                runs,
+                singles,
+                free,
+            }) => Some(RolesError::EngineShort {
+                runs: runs.clone(),
+                singles: *singles,
+                free: *free,
+            }),
+            _ => None,
+        });
+    match short {
+        Some(short) => RolesError::BindShort(Box::new(short)).into(),
+        None => error,
+    }
+}
+
 /// Runs `bind`, a register+bind of process `pid`'s, until it lands or is
 /// refused by name. Refused because a channel it binds is parked with
 /// `pid` (suspended, its rings with it), it waits by `resident`, the wait a
@@ -272,6 +300,11 @@ pub fn bind_taken(
 /// that is out ([`crate::planner::BindRoomWait::IdleOut`]).
 /// A wait for room its own eviction withdrew
 /// ([`crate::planner::BindRoomWait::Withdrawn`]) waits for its restore.
+///
+/// The engine's own takes for the bind's guest state refused short of
+/// room ([`engine_short`]) are short of room the same way: the bind waits
+/// for the room they take, in the shape they lay it, and is never failed
+/// for it.
 #[allow(clippy::too_many_arguments)]
 pub async fn bind_when_resident<T, E, B, W, G, I, P, S>(
     pid: Holder,
@@ -329,7 +362,7 @@ where
         waiting(false);
         let error = match bind().await {
             Ok(bound) => return Ok(bound),
-            Err(error) => error,
+            Err(error) => engine_short(error),
         };
         // Every way on from here waits, but a refusal: what the process
         // has in flight lands and gives its leases back first.

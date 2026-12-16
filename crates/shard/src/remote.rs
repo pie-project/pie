@@ -1065,6 +1065,96 @@ mod tests {
         let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), srv_task).await });
     }
 
+    /// States a new kv target from inside every apply, as a pool does when
+    /// a guest take lowers it.
+    struct StatesTargetOnApply {
+        sink: Option<EventSink>,
+    }
+    impl Backend for StatesTargetOnApply {
+        fn kind(&self) -> &str {
+            "cpu"
+        }
+        fn open(&mut self, _plan: ShardLoadPlan) -> Result<ShardFacts> {
+            Err(Error::unsupported("cpu", "dummy_open"))
+        }
+        fn set_event_sink(&mut self, sink: EventSink) {
+            self.sink = Some(sink);
+        }
+        fn apply(&mut self, mutations: Vec<ShardMutation>) -> Result<ApplyAck> {
+            if let Some(sink) = &self.sink {
+                sink(ShardEvent::CapacityChanged {
+                    target_capacity_pages: 287,
+                    pinned_pages: 0,
+                    max_fire_tokens: 0,
+                    pressure: 0.0,
+                    host_room: None,
+                });
+            }
+            Ok(ApplyAck {
+                results: vec![engine::wire::ApplyResult::Unit; mutations.len()],
+            })
+        }
+        fn fire(&mut self, p: FramePacket) -> Result<FrameAck> {
+            Ok(FrameAck {
+                frame_id: p.frame_id,
+                steps: vec![FireTicket::default(); p.steps.len()],
+                refused: Vec::new(),
+                live_tallies: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_remote_apply_returns_after_the_target_it_states_is_told() {
+        // The runtime's guest take (`runtime::store::vm::guest_take`) lets
+        // pages be taken again once the take's apply returns: the target
+        // the take leaves must be told by then, over the wire as in process.
+        // The shard writes the event ahead of the reply on the one stream,
+        // and the client's reader tells it before it hands the reply over.
+        let rt = shared_remote_runtime().unwrap();
+        let (s_io, c_io) = tokio::io::duplex(64 * 1024);
+        let srv_task = rt.spawn(serve_connected_shard(
+            s_io,
+            "leader".into(),
+            Box::new(StatesTargetOnApply { sink: None }),
+            DEFAULT_ABORT_GRACE,
+            false,
+        ));
+        let mut client = RemoteClient::from_stream(
+            c_io,
+            ConnectedShardMeta {
+                peer_label: "follower".into(),
+                backend_kind: "cpu".into(),
+                data_port: None,
+                comm_advertise: Vec::new(),
+                fire_ceiling: None,
+            },
+        )
+        .unwrap();
+        let told = Arc::new(Mutex::new(None));
+        let sink_told = Arc::clone(&told);
+        client.set_event_sink(Arc::new(move |ev| {
+            if let ShardEvent::CapacityChanged {
+                target_capacity_pages,
+                ..
+            } = ev
+            {
+                // A slow listener: the reply still waits on it.
+                std::thread::sleep(Duration::from_millis(30));
+                *sink_told.lock().unwrap() = Some(target_capacity_pages);
+            }
+        }));
+        for _ in 0..8 {
+            *told.lock().unwrap() = None;
+            client
+                .apply(vec![ShardMutation::EnsureFireTokens(1)])
+                .unwrap();
+            assert_eq!(*told.lock().unwrap(), Some(287));
+        }
+        drop(client);
+        let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), srv_task).await });
+    }
+
     #[test]
     fn remote_client_drop_is_bounded_on_wedged_peer() {
         let (a, _b) = tokio::io::duplex(16 * 1024);

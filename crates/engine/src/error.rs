@@ -28,6 +28,19 @@ pub enum Error {
         available: u64,
     },
 
+    /// A bind's guest state (its tables, rings, adapter and scratch, laid
+    /// by the shard's pool at the bind) found no room. What its takes open
+    /// at most, in the shape they lay it: `runs`, each `(run, pieces)`,
+    /// `pieces` runs of `run` adjacent chunks, and `singles` chunks of
+    /// their own; `free` chunks stood free. Nothing of it was taken: the
+    /// runtime waits for that room and binds again.
+    #[error("{}", guest_short(runs, *singles, *free))]
+    GuestShort {
+        runs: Vec<(u32, u32)>,
+        singles: u32,
+        free: u32,
+    },
+
     #[error("impossible submission: {0}")]
     Impossible(String),
 
@@ -86,6 +99,21 @@ pub enum Error {
     Claimed(crate::guest_claims::Refusal),
 }
 
+fn guest_short(runs: &[(u32, u32)], singles: u32, free: u32) -> String {
+    let mut need: Vec<String> = runs
+        .iter()
+        .filter(|&&(_, pieces)| pieces > 0)
+        .map(|&(run, pieces)| format!("{pieces} runs of {run} adjacent chunks"))
+        .collect();
+    if singles > 0 || need.is_empty() {
+        need.push(format!("{singles} single chunks"));
+    }
+    format!(
+        "a bind's guest state needs {} and {free} chunks stand free",
+        need.join(" and ")
+    )
+}
+
 fn refused_lanes(lanes: &[crate::LaneFault]) -> String {
     let named: Vec<String> = lanes
         .iter()
@@ -136,7 +164,7 @@ impl Error {
 
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
-        matches!(self, Error::Exhausted { .. })
+        matches!(self, Error::Exhausted { .. } | Error::GuestShort { .. })
     }
 }
 
