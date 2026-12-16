@@ -10,10 +10,10 @@ pub mod forced;
 pub mod prompt;
 pub mod template;
 
-use chat::guide::Format;
-use chat::serve::{Family, Named, Opened};
+use compat::guide::Format;
+use compat::turn::{Family, Named, Opened};
 use inferlet::guide::Guide;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 
 use crate::demux::{Demux, Marks};
 use crate::forced::{Forced, Tokens};
@@ -21,7 +21,7 @@ use crate::template::STOPS;
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+    compat::turn::main::<Model>(input).await
 }
 
 /// What the template says of the loaded model.
@@ -72,16 +72,16 @@ impl Model {
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.tokens.stops.as_slice();
-    if let Some(call) = chat::guide::forced(req)? {
+    if let Some(call) = compat::guide::forced(req)? {
         // `<|call|>` ends the turn, so a forced answer is one call.
         let held = Forced::call(model.tokens.clone(), &forced::callable(call.tools()?)?)?;
         return Ok(Some(Guide::by(held)));
     }
-    let grammar = match chat::guide::format(req)? {
+    let grammar = match compat::guide::format(req)? {
         Format::Text => return Ok(None),
         // A grammar could end where the turn could: at a stop token (the
         // host's list named each stop twice, as its stops and its seal).
-        Format::Tag(tag) => return Ok(Some(chat::guide::tag(tag, [stops, stops].concat()))),
+        Format::Tag(tag) => return Ok(Some(compat::guide::tag(tag, [stops, stops].concat()))),
         Format::Document(grammar) => grammar,
     };
     // A completion's text is the document; a chat's final message is.
@@ -135,12 +135,12 @@ mod tests {
 
     #[test]
     fn a_turn_that_ends_on_a_call_makes_it() {
-        use chat::serve::{Event, Read};
-        use inferlet_wire::Finish;
+        use compat::turn::{Event, Read};
+        use compat::Finish;
 
         let read = |finish| {
             let demux = Demux::new(demux::tests::bytes, demux::tests::MARKS, true, false);
-            let host = inferlet_wire::Host {
+            let host = compat::Host {
                 short_id: "x".into(),
                 created: 0,
                 model: String::new(),

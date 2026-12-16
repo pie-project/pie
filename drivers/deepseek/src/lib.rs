@@ -6,31 +6,31 @@
 //! the answer read by its [`demux`].
 
 pub mod demux;
-pub use chat::formats::deepseek as template;
-pub use chat::formats::deepseek::prompt;
+pub use compat::formats::deepseek as template;
+pub use compat::formats::deepseek::prompt;
 
-use chat::serve::{Family, Opened};
+use compat::turn::{Family, Opened};
 use inferlet::guide::Guide;
 use inferlet::tokenizer::token_id;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, ResponseFormat, emit_error};
+use compat::{ChatProtocol, ChatRequest, Envelope, Host, ResponseFormat, emit_error};
 
 use crate::demux::{Demux, Text};
 use crate::template::{Specials, Template, Variant, tool_call_grammar};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+    compat::turn::main::<Model>(input).await
 }
 
 /// The grammar a request holds the output to, live.
 /// `calls` is whether the model calls tools at all.
 fn guide(req: &ChatRequest, stops: &[u32], calls: bool) -> Result<Option<Guide>, String> {
-    chat::guide::guide(req, stops, |callable, one| {
+    compat::guide::guide(req, stops, |callable, one| {
         let source = calls
             .then(|| tool_call_grammar(callable, one))
             .flatten()
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
-        let grammar = chat::guide::calls(&source)?;
+        let grammar = compat::guide::calls(&source)?;
         Ok(Guide::whole(&grammar, stops))
     })
 }
@@ -115,7 +115,7 @@ impl Family for Model {
             demux.verbatim();
         }
         Ok(Opened {
-            prompt: chat::prompt::Prompt {
+            prompt: compat::prompt::Prompt {
                 tokens: prompt.tokens,
                 images: prompt.images,
                 ends: prompt.ends,

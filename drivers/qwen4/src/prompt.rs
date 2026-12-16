@@ -4,7 +4,7 @@
 
 use inferlet::media;
 use inferlet::pieces::Mark;
-use inferlet_wire::{ChatRequest, Effort, Message, Part, Role, Thinking};
+use compat::{ChatRequest, Effort, Message, Part, Role, Thinking};
 
 use crate::template::{self, Encode, Piece};
 

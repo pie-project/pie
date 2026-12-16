@@ -7,27 +7,27 @@
 //! the answer read by its [`demux`].
 
 pub mod demux;
-pub use chat::formats::chatml as template;
-pub use chat::formats::chatml::prompt;
+pub use compat::formats::chatml as template;
+pub use compat::formats::chatml::prompt;
 
-use chat::serve::{Family, Opened, past_thinking};
+use compat::turn::{Family, Opened, past_thinking};
 use inferlet::guide::Guide;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 
 use crate::demux::{Demux, Text};
 use crate::template::{Specials, Template, ToolSyntax, Variant, tool_call_grammar};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+    compat::turn::main::<Model>(input).await
 }
 
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, stops: [u32; 2], xml: bool) -> Result<Option<Guide>, String> {
-    chat::guide::guide(req, &stops, |callable, one| {
+    compat::guide::guide(req, &stops, |callable, one| {
         let source = tool_call_grammar(callable, xml, one)
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
-        let grammar = chat::guide::calls(&source)?;
+        let grammar = compat::guide::calls(&source)?;
         Ok(Guide::whole(&grammar, &stops))
     })
 }
@@ -89,7 +89,7 @@ impl Family for Model {
             demux.verbatim();
         }
         Ok(Opened {
-            prompt: chat::prompt::Prompt {
+            prompt: compat::prompt::Prompt {
                 tokens: prompt.tokens,
                 images: prompt.images,
                 ends: prompt.ends,

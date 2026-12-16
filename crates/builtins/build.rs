@@ -28,9 +28,6 @@ const GUEST_CRATES: &[&str] = &[
     "crates/eta-dsl/src",
 ];
 
-/// What the drivers are built on beside them.
-const WIRE: &[&str] = &["crates/inferlet-wire/src"];
-
 struct Builtin {
     name: String,
     dir: PathBuf,
@@ -49,10 +46,10 @@ fn main() {
     for dep in ["Cargo.toml", "Cargo.lock"] {
         println!("cargo:rerun-if-changed={}", inferlets.join(dep).display());
     }
-    for dep in ["chat", "Cargo.toml", "Cargo.lock"] {
+    for dep in ["compat", "Cargo.toml", "Cargo.lock"] {
         println!("cargo:rerun-if-changed={}", drivers.join(dep).display());
     }
-    for dep in GUEST_CRATES.iter().chain(WIRE) {
+    for dep in GUEST_CRATES {
         println!("cargo:rerun-if-changed={}", root.join(dep).display());
     }
 

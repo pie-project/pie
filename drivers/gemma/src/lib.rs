@@ -7,21 +7,21 @@
 //! by its [`demux`].
 
 pub mod demux;
-pub use chat::formats::gemma::notation;
+pub use compat::formats::gemma::notation;
 pub mod prompt;
-pub use chat::formats::gemma as template;
+pub use compat::formats::gemma as template;
 
-use chat::serve::{Family, Opened, past_thinking};
+use compat::turn::{Family, Opened, past_thinking};
 use inferlet::guide::Guide;
 use inferlet::stand_in::StandIns;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 
 use crate::demux::{Demux, Text};
 use crate::template::{BOS, CHANNEL_CLOSE, CHANNEL_OPEN, Variant};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+    compat::turn::main::<Model>(input).await
 }
 
 /// What the template says of the loaded model.
@@ -81,12 +81,12 @@ fn prefix_tokens(req: &ChatRequest, model: &Model) -> usize {
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.stops.as_slice();
-    chat::guide::guide(req, stops, |callable, one| {
+    compat::guide::guide(req, stops, |callable, one| {
         let source = model
             .variant
             .tool_call_grammar(callable, one)?
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
-        let grammar = chat::guide::calls(&source)?;
+        let grammar = compat::guide::calls(&source)?;
         Ok(Guide::standing_in(&grammar, stops, model.stand_ins.clone()))
     })
 }
@@ -135,7 +135,7 @@ impl Family for Model {
             demux.verbatim();
         }
         Ok(Opened {
-            prompt: chat::prompt::Prompt {
+            prompt: compat::prompt::Prompt {
                 tokens: prompt.tokens,
                 images: prompt.images,
                 ends: prompt.ends,

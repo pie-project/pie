@@ -10,19 +10,19 @@
 //! content.
 
 pub mod prompt;
-pub use chat::formats::turns as template;
+pub use compat::formats::turns as template;
 
-use chat::serve::{Event, Family, Opened, Read};
+use compat::turn::{Event, Family, Opened, Read};
 
 use inferlet::guide::Guide;
 use inferlet::tokenizer::TextDecoder;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Finish, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Envelope, Finish, Host, emit_error};
 
 use crate::template::Template;
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+    compat::turn::main::<Model>(input).await
 }
 
 /// What the template says of the loaded model.
@@ -44,7 +44,7 @@ fn prefix_tokens(req: &ChatRequest, model: &Model) -> usize {
 
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, stops: &[u32]) -> Result<Option<Guide>, String> {
-    chat::guide::formatted(req, stops)
+    compat::guide::formatted(req, stops)
 }
 
 /// What the template cannot hold is the request's mistake: a 400 in its
@@ -167,7 +167,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use super::*;
-    use inferlet_wire::{Message, Role, parse_chat};
+    use compat::{Message, Role, parse_chat};
     use serde_json::{Value, json};
     use tokenizer::{Specials, Tokenizer};
 
@@ -248,7 +248,7 @@ mod tests {
         static T: LazyLock<Tokenizer> = LazyLock::new(llama2);
         let content = |req: &ChatRequest, ids: &[u32]| {
             let read = |_: &Host| Plain::new(req, |id| T.id_to_text(id).unwrap().into_owned());
-            chat::serve::answer(req, read, ids.iter().copied(), None).content
+            compat::turn::answer(req, read, ids.iter().copied(), None).content
         };
         let byte = |b: u8| 1 + u32::from(b);
         let ids = [257, 258, 259, byte(0xC3), byte(0xA9)];

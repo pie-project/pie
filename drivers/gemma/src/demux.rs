@@ -6,12 +6,12 @@
 
 pub use inferlet::demux::Text;
 use inferlet::demux::{self, Protocol};
-use inferlet_wire::{ToolCall, call_id};
+use compat::{ToolCall, call_id};
 
 use crate::notation::parse_call;
 use crate::template::{CALL_CLOSE, CALL_OPEN, THOUGHT};
 
-pub use chat::serve::Event;
+pub use compat::turn::Event;
 
 pub struct Demux {
     inner: demux::Demux,
@@ -123,14 +123,14 @@ impl Demux {
     }
 }
 
-impl chat::serve::Read for Demux {
+impl compat::turn::Read for Demux {
     fn feed(&mut self, token: u32) -> Vec<Event> {
         Demux::feed(self, token)
     }
 
     /// What was held: read whether it goes out or not, so the calls and the
     /// reasoning are the whole answer's.
-    fn finish(&mut self, _cut: bool, _finish: Option<inferlet_wire::Finish>) -> Vec<Event> {
+    fn finish(&mut self, _cut: bool, _finish: Option<compat::Finish>) -> Vec<Event> {
         Demux::finish(self)
     }
 

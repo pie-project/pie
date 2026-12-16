@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use inferlet_wire::{ChatProtocol, Envelope, parse_chat_as};
+use compat::{ChatProtocol, Envelope, parse_chat_as};
 use serde_json::{Value, json};
 
 use crate::demux::{Demux, Event, Text};
@@ -199,7 +199,7 @@ fn spelled(held: usize, args: &Value) -> Template {
     Template::new(encode, specials, Variant::of_args(args).unwrap()).unwrap()
 }
 
-fn request(body: &Value) -> inferlet_wire::ChatRequest {
+fn request(body: &Value) -> compat::ChatRequest {
     let envelope = Envelope::parse(&body.to_string()).unwrap();
     parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap()
 }

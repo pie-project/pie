@@ -4,7 +4,7 @@
 //! working set, append distinct text, and are each forked again into two leaves.
 //! Generation then continues independently from all four shared-prefix leaves.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::Deserialize;
 

@@ -10,7 +10,7 @@
 use std::sync::OnceLock;
 
 use inferlet::pieces::Mark;
-use inferlet_wire::{ChatProtocol, Envelope, parse_chat_as};
+use compat::{ChatProtocol, Envelope, parse_chat_as};
 use serde_json::{Value, json};
 
 use crate::demux::{Demux, Event, Text};

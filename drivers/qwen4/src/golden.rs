@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use grammar::grammar::Grammar;
 use grammar::matcher::GrammarMatcher;
 use inferlet::pieces::Mark;
-use inferlet_wire::{ChatProtocol, Envelope, parse_chat_as};
+use compat::{ChatProtocol, Envelope, parse_chat_as};
 use serde_json::{Value, json};
 use tokenizer::{Tokenizer, TokenizerSpec};
 

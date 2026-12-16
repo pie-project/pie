@@ -6,7 +6,7 @@
 
 use inferlet::date::ymd;
 use inferlet::pieces::Pieces;
-use inferlet_wire::{ChatRequest, Effort, Message, Role, ToolCall};
+use compat::{ChatRequest, Effort, Message, Role, ToolCall};
 use serde_json::Value;
 
 /// The tokens that end a turn, the one that calls a tool among them.

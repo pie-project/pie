@@ -3,7 +3,7 @@
 //! writes.
 
 use inferlet::pieces::Mark;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Role, parse_chat_as};
+use compat::{ChatProtocol, ChatRequest, Envelope, Role, parse_chat_as};
 use serde_json::{Value, json};
 
 use crate::prompt;

@@ -6,21 +6,21 @@
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
 //! by [`inferlet::demux`].
 
-pub use chat::formats::inst::ids;
+pub use compat::formats::inst::ids;
 pub mod prompt;
-use chat::formats::inst as template;
-pub use chat::formats::inst::system;
+use compat::formats::inst as template;
+pub use compat::formats::inst::system;
 
-use chat::serve::{Family, Named, Opened};
+use compat::turn::{Family, Named, Opened};
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::guide::Guide;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 
 use crate::template::{BOS, Variant};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+    compat::turn::main::<Model>(input).await
 }
 
 /// What the template says of the loaded model.
@@ -67,12 +67,12 @@ fn prefix_tokens(req: &ChatRequest, model: &Model) -> usize {
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.stops.as_slice();
-    chat::guide::guide(req, stops, |callable, one| {
+    compat::guide::guide(req, stops, |callable, one| {
         let source = model
             .variant
             .tool_call_grammar(callable, one)
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
-        let grammar = chat::guide::calls(&source)?;
+        let grammar = compat::guide::calls(&source)?;
         Ok(Guide::whole(&grammar, stops).opening(model.calls))
     })
 }

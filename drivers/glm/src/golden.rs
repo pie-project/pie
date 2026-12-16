@@ -3,7 +3,7 @@
 //! prompt, and its tokens where the releases' tokenizers are on hand.
 
 use inferlet::pieces::Mark;
-use inferlet_wire::{ChatRequest, Envelope, parse_chat_pictured};
+use compat::{ChatRequest, Envelope, parse_chat_pictured};
 use serde_json::{Value, json};
 
 use crate::template::{STOPS, Variant};

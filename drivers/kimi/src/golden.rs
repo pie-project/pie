@@ -5,7 +5,7 @@
 use std::sync::{Arc, RwLock};
 
 use inferlet::stand_in::{CHARS, StandIns};
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
+use compat::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
 use serde_json::{Value, json};
 use tokenizer::Tokenizer;
 

@@ -2,7 +2,7 @@
 //! gives the prompt a plain word there gives.
 
 use inferlet::pieces::Mark;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
+use compat::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
 use serde_json::{Value, json};
 
 use crate::prompt;

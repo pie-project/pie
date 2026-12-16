@@ -2,7 +2,7 @@
 //! recorded by `tests/drivers/release_goldens.py`): the text of every
 //! prompt, and its tokens where the releases' tokenizers are on hand.
 
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
+use compat::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
 use serde_json::{Value, json};
 
 use crate::template::{STOPS, Variant};

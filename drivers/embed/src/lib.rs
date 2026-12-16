@@ -1,7 +1,7 @@
 //! The embed driver: OpenAI's `/v1/embeddings` over a model whose graph
 //! pools each lane to one vector (`"embeddings"`, one row a lane).
 //!
-//! `main` reads the request ([`inferlet_wire::embeddings`]), encodes each
+//! `main` reads the request ([`compat::embeddings`]), encodes each
 //! text (after the request's `prefix`, if any) and wraps it in the tokens
 //! the model gives the roles `bos` and `eos`, each only where the model
 //! states it; ids a request sends are taken as they are. Each input is a
@@ -11,8 +11,8 @@
 //! its `driver_args`).
 
 use inferlet::eta::prelude::*;
-use inferlet_wire::embeddings::{self, EmbeddingRequest, Input, Widths};
-use inferlet_wire::{ApiError, Envelope, emit_error, is_emitted};
+use compat::embeddings::{self, EmbeddingRequest, Input, Widths};
+use compat::{ApiError, Envelope, emit_error, is_emitted};
 use serde_json::Value;
 
 #[inferlet::main]

@@ -7,20 +7,20 @@
 //! by [`inferlet::demux`].
 
 pub mod prompt;
-pub use chat::formats::lfm as template;
-pub use chat::formats::lfm::pythonic;
+pub use compat::formats::lfm as template;
+pub use compat::formats::lfm::pythonic;
 
-use chat::serve::{Family, Held, Named, Opened, past_thinking};
+use compat::turn::{Family, Held, Named, Opened, past_thinking};
 
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::guide::Guide;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 
 use crate::template::{STOPS, Variant};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+    compat::turn::main::<Model>(input).await
 }
 
 /// How many tokens [`prompt::build`] puts ahead of a completion's text.
@@ -80,12 +80,12 @@ impl Model {
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.stops.as_slice();
-    chat::guide::guide(req, stops, |callable, one| {
+    compat::guide::guide(req, stops, |callable, one| {
         let source = model
             .variant
             .tool_call_grammar(callable, one)
             .ok_or("tool_choice forces a call, but no tool in `tools` has a name")?;
-        let grammar = chat::guide::calls(&source)?;
+        let grammar = compat::guide::calls(&source)?;
         Ok(Guide::whole(&grammar, stops))
     })
 }
@@ -201,7 +201,7 @@ mod tests {
             for token in answer {
                 tokens.push(token);
             }
-            let out = chat::serve::answer(
+            let out = compat::turn::answer(
                 &req,
                 |host| reader(demux, variant, host, &req),
                 tokens,

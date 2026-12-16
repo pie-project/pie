@@ -168,7 +168,7 @@ impl Demux {
     }
 }
 
-impl chat::serve::Unnamed for Demux {
+impl compat::turn::Unnamed for Demux {
     fn feed(&mut self, token: u32) -> Vec<Event> {
         Demux::feed(self, token)
     }

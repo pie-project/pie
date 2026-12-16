@@ -11,10 +11,10 @@ pub mod forced;
 pub mod prompt;
 pub mod template;
 
-use chat::serve::{Family, Opened, past_thinking};
+use compat::turn::{Family, Opened, past_thinking};
 
 use inferlet::guide::Guide;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 use serde_json::Value;
 
 use crate::demux::{Demux, Text};
@@ -23,7 +23,7 @@ use crate::template::{TOOL_CALL_CLOSE, TOOL_CALL_OPEN, call_grammar};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+    compat::turn::main::<Model>(input).await
 }
 
 /// Refuses `driver_args` that state anything: this driver reads none.
@@ -79,10 +79,10 @@ impl Specials {
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, specials: Specials) -> Result<Option<Guide>, String> {
     let stops = specials.stops();
-    chat::guide::guide(req, &stops, |callable, one| {
+    compat::guide::guide(req, &stops, |callable, one| {
         let source = call_grammar(callable)
             .ok_or("tool_choice forces a call, but no tool in `tools` has a name")?;
-        let grammar = chat::guide::calls(&source)?;
+        let grammar = compat::guide::calls(&source)?;
         let tokens = forced::Tokens {
             open: specials.call_open,
             close: specials.call_close,
@@ -143,7 +143,7 @@ impl Family for Model {
             demux.verbatim();
         }
         Ok(Opened {
-            prompt: chat::prompt::Prompt {
+            prompt: compat::prompt::Prompt {
                 tokens: prompt.tokens,
                 images: prompt.images,
                 ends: prompt.ends,

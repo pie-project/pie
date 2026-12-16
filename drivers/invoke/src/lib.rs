@@ -8,29 +8,29 @@
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
 //! by [`inferlet::demux`].
 
-pub use chat::formats::invoke::calls;
-pub use chat::formats::invoke::dots;
-pub use chat::formats::invoke::ernie;
-pub use chat::formats::invoke::gigachat;
-pub use chat::formats::invoke::marked;
-pub use chat::formats::invoke::minicpm;
+pub use compat::formats::invoke::calls;
+pub use compat::formats::invoke::dots;
+pub use compat::formats::invoke::ernie;
+pub use compat::formats::invoke::gigachat;
+pub use compat::formats::invoke::marked;
+pub use compat::formats::invoke::minicpm;
 pub mod prompt;
-pub use chat::formats::invoke as template;
-pub use chat::formats::invoke::typescript;
+pub use compat::formats::invoke as template;
+pub use compat::formats::invoke::typescript;
 
-use chat::serve::{Family, Held, Named, Opened, past_thinking};
+use compat::turn::{Family, Held, Named, Opened, past_thinking};
 
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::guide::{Guide, Hold};
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 
 use crate::marked::{Marked, Need, Tags};
 use crate::template::{Forced, Format};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+    compat::turn::main::<Model>(input).await
 }
 
 /// What the template says of the loaded model.
@@ -103,7 +103,7 @@ impl MarkedCalls {
     fn new(sources: &[String], tags: Tags, stops: &[u32], one: bool) -> Result<Self, String> {
         let grammars = sources
             .iter()
-            .map(|source| chat::guide::calls(source))
+            .map(|source| compat::guide::calls(source))
             .collect::<Result<Vec<_>, _>>()?;
         let mut calls = Self {
             marked: Marked::new(tags, stops.to_vec(), one),
@@ -169,7 +169,7 @@ fn only(ids: &[u32], words: usize) -> Vec<u32> {
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.stops.as_slice();
-    chat::guide::guide(req, stops, |callable, one| {
+    compat::guide::guide(req, stops, |callable, one| {
         let forced = model
             .format
             .forced(callable, one)
@@ -184,7 +184,7 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
                 return Err("this model's calls have no tokens to hold them by".into());
             }
         };
-        let grammar = chat::guide::calls(&source)?;
+        let grammar = compat::guide::calls(&source)?;
         Ok(Guide::whole(&grammar, stops))
     })
 }
@@ -277,7 +277,7 @@ mod tests {
 
     /// An answer read: the model's tokens by number, its text single bytes
     /// past 256.
-    fn read(format: Format, thinking: bool, answer: &[(u32, &str)]) -> chat::serve::Answer {
+    fn read(format: Format, thinking: bool, answer: &[(u32, &str)]) -> compat::turn::Answer {
         let mut req = ChatRequest::new(Vec::new());
         req.tools = vec![
             json!({"function": {"name": "f", "parameters": {
@@ -295,7 +295,7 @@ mod tests {
                 tokens.push(256 + u32::from(byte));
             }
         }
-        chat::serve::answer(&req, |host| reader(demux, format, host, &req), tokens, None)
+        compat::turn::answer(&req, |host| reader(demux, format, host, &req), tokens, None)
     }
 
     #[test]

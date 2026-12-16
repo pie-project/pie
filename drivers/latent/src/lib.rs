@@ -3,7 +3,7 @@
 //! fact where it has none. Its text encoder reads a prompt as the model's
 //! `driver_args` write it ([`template`]).
 //!
-//! `main` reads the request ([`inferlet_wire::images`]) and runs one flat
+//! `main` reads the request ([`compat::images`]) and runs one flat
 //! sampler, the text-to-image path of `examples/text-to-media`: one text
 //! pass for every picture's prompt rows, rectified-flow Euler over each
 //! picture's latent (picture `i` seeded `seed + i`), the VAE's decode, and
@@ -14,9 +14,9 @@ use std::collections::BTreeMap;
 
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
-use inferlet_wire::{ApiError, Envelope, emit_error, images, is_emitted};
+use compat::{ApiError, Envelope, emit_error, images, is_emitted};
 
-use chat::formats::latent as template;
+use compat::formats::latent as template;
 
 fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
     model::lane_of(&[("reading", reading), ("stream", stream)])

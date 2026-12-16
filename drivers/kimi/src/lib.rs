@@ -10,12 +10,12 @@ pub mod prompt;
 pub mod segments;
 pub mod template;
 
-use chat::serve::{Family, Opened};
+use compat::turn::{Family, Opened};
 
-use chat::guide::Format;
+use compat::guide::Format;
 use inferlet::guide::Guide;
 use inferlet::stand_in::StandIns;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 
 use crate::demux::{Controls, Demux};
 use crate::segments::Vocabulary;
@@ -23,7 +23,7 @@ use crate::template::{CLOSE, OPEN, SEP, STOOD_IN, STOPS};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+    compat::turn::main::<Model>(input).await
 }
 
 /// What the template says of the loaded model.
@@ -77,18 +77,18 @@ impl Model {
 /// The grammar a request holds the output to, live. `opens` is the element
 /// the cue opened, none after a raw prompt: whether it is `think`.
 fn guide(req: &ChatRequest, model: &Model, opens: Option<bool>) -> Result<Option<Guide>, String> {
-    let forced = chat::guide::forced(req)?;
+    let forced = compat::guide::forced(req)?;
     let calls = forced.is_some();
     let (grammar, stops, stand_ins) = if let Some(forced) = forced {
         let source = template::tool_call_grammar(forced.tools()?, forced.one)?
             .ok_or("tool_choice forces a call, but no tool has a name")?;
-        let grammar = chat::guide::calls(&source)?;
+        let grammar = compat::guide::calls(&source)?;
         (grammar, model.stops.clone(), model.stand_ins.clone())
     } else {
-        let grammar = match chat::guide::format(req)? {
+        let grammar = match compat::guide::format(req)? {
             Format::Text => return Ok(None),
             // A grammar could end where the turn could: at a stop token.
-            Format::Tag(tag) => return Ok(Some(chat::guide::tag(tag, model.stops.clone()))),
+            Format::Tag(tag) => return Ok(Some(compat::guide::tag(tag, model.stops.clone()))),
             Format::Document(grammar) => grammar,
         };
         // The document ends where the element it stands in closes; a raw
@@ -156,7 +156,7 @@ impl Family for Model {
             demux.verbatim();
         }
         Ok(Opened {
-            prompt: chat::prompt::Prompt {
+            prompt: compat::prompt::Prompt {
                 tokens: prompt.tokens,
                 images: Vec::new(),
                 ends: prompt.ends,

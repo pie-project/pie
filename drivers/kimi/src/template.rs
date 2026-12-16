@@ -5,7 +5,7 @@
 //! it makes in `tools`. K3 and K3.1 write the same.
 
 use inferlet::stand_in::{CHARS, literal};
-use inferlet_wire::{ChatRequest, Effort, Message, ResponseFormat, Role, Thinking, ToolChoice};
+use compat::{ChatRequest, Effort, Message, ResponseFormat, Role, Thinking, ToolChoice};
 use serde_json::{Map, Value};
 
 use crate::segments::Segments;
@@ -298,7 +298,7 @@ fn assistant(s: &mut Segments, m: &Message, thinks: bool) {
 /// call's name; as they came where one answers none of `calls`.
 fn in_call_order<'a>(
     run: &'a [Message],
-    calls: &'a [inferlet_wire::ToolCall],
+    calls: &'a [compat::ToolCall],
 ) -> Vec<(&'a Message, Option<&'a str>)> {
     let place = |m: &Message| {
         let id = m.tool_call_id.as_ref()?;

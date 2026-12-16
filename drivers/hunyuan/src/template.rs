@@ -6,7 +6,7 @@
 
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::Pieces;
-use inferlet_wire::{ChatRequest, Message, Role, Thinking, ToolCall};
+use compat::{ChatRequest, Message, Role, Thinking, ToolCall};
 use serde_json::{Map, Value};
 
 /// The literals of the tokens that end the model's turn (the release's

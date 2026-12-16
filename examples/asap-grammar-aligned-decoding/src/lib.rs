@@ -59,7 +59,7 @@
 //! `Vec<Vec<u32>>` of approximations, which is the same recurrence with
 //! different storage.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::mask::unpack_mask;

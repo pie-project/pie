@@ -10,14 +10,14 @@
 pub mod demux;
 pub mod frame;
 pub mod prompt;
-pub use chat::formats::inkling as template;
+pub use compat::formats::inkling as template;
 
-use chat::serve::{Family, Named, Opened};
+use compat::turn::{Family, Named, Opened};
 
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::guide::{Guide, Hold};
 use inferlet::tokenizer::token_id;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 
 use crate::demux::{Demux, Marks};
 use crate::frame::{Framing, Held, Kind, Need};
@@ -25,7 +25,7 @@ use crate::template::{Format, STOPS};
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+    compat::turn::main::<Model>(input).await
 }
 
 /// What the template says of the loaded model.
@@ -151,14 +151,14 @@ fn only(ids: &[u32], words: usize) -> Vec<u32> {
 
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
-    use chat::guide::Format as Answer;
+    use compat::guide::Format as Answer;
     let stops = model.stops.as_slice();
     let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
     let framed = |kind, grammars| {
         let frame = Framing::new(model.marks, kind, model.format.cues());
         Framed::new(frame, grammars, model.marks.end).map(|framed| Some(Guide::by(framed)))
     };
-    if let Some(forced) = chat::guide::forced(req)? {
+    if let Some(forced) = compat::guide::forced(req)? {
         let names: Vec<String> = forced
             .callable
             .iter()
@@ -173,17 +173,17 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
         }
         let grammars = std::iter::once(frame::names_grammar(&names))
             .chain(names.iter().map(|name| frame::call_grammar(name)))
-            .map(|source| chat::guide::calls(&source))
+            .map(|source| compat::guide::calls(&source))
             .collect::<Result<_, _>>()?;
         let one = forced.one;
         return framed(Kind::Calls { names, one }, grammars);
     }
-    let grammar = match chat::guide::format(req)? {
+    let grammar = match compat::guide::format(req)? {
         Answer::Text => return Ok(None),
         // A grammar could end where a message or the turn could.
         Answer::Tag(tag) => {
             let ends = [stops, &[model.marks.end]].concat();
-            return Ok(Some(chat::guide::tag(tag, ends)));
+            return Ok(Some(compat::guide::tag(tag, ends)));
         }
         Answer::Document(grammar) => grammar,
     };
@@ -236,7 +236,7 @@ mod tests {
     use super::*;
     use crate::demux::tests::{MARKS, bytes, tokens};
     use inferlet::demux::Event;
-    use inferlet_wire::{ChatStream, sse_content, sse_reasoning};
+    use compat::{ChatStream, sse_content, sse_reasoning};
     use serde_json::json;
 
     /// The request a reply over an answer answers: one that can call `f`.
@@ -248,10 +248,10 @@ mod tests {
     }
 
     /// A reply over `answer`, whole: its content, reasoning and calls.
-    fn reply(answer: &[u32]) -> chat::serve::Answer {
+    fn reply(answer: &[u32]) -> compat::turn::Answer {
         let req = request(false);
         let read = |host: &Host| Named::new(Demux::new(MARKS, bytes, true, false), host, &req);
-        chat::serve::answer(&req, read, answer.iter().copied(), None)
+        compat::turn::answer(&req, read, answer.iter().copied(), None)
     }
 
     /// The frames a streamed reply over `answer` sends of its text.

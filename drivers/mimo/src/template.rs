@@ -4,7 +4,7 @@
 //! line, each result a `tool` turn.
 
 use inferlet::pieces::Pieces;
-use inferlet_wire::{ChatRequest, Role, Thinking};
+use compat::{ChatRequest, Role, Thinking};
 use serde_json::{Map, Value};
 
 pub const THINK_OPEN: &str = "<think>";
