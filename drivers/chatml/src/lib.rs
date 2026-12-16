@@ -6,7 +6,7 @@
 //! the prompt is the ChatML template's ([`template`], [`prompt`]),
 //! the answer read by its [`demux`].
 
-pub mod demux;
+pub use compat::formats::chatml::demux;
 pub use compat::formats::chatml as template;
 pub use compat::formats::chatml::prompt;
 

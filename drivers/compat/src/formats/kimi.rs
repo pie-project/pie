@@ -4,11 +4,15 @@
 //! holds a `think` element (with thinking on), a `response`, and the calls
 //! it makes in `tools`. K3 and K3.1 write the same.
 
+
+pub mod demux;
+pub mod segments;
+
 use inferlet::stand_in::{CHARS, literal};
-use compat::{ChatRequest, Effort, Message, ResponseFormat, Role, Thinking, ToolChoice};
+use crate::{ChatRequest, Effort, Message, ResponseFormat, Role, Thinking, ToolChoice};
 use serde_json::{Map, Value};
 
-use crate::segments::Segments;
+use crate::formats::kimi::segments::Segments;
 
 pub const OPEN: &str = "<|open|>";
 pub const CLOSE: &str = "<|close|>";
@@ -298,7 +302,7 @@ fn assistant(s: &mut Segments, m: &Message, thinks: bool) {
 /// call's name; as they came where one answers none of `calls`.
 fn in_call_order<'a>(
     run: &'a [Message],
-    calls: &'a [compat::ToolCall],
+    calls: &'a [crate::ToolCall],
 ) -> Vec<(&'a Message, Option<&'a str>)> {
     let place = |m: &Message| {
         let id = m.tool_call_id.as_ref()?;

@@ -5,7 +5,7 @@
 //! the prompt is the DeepSeek template's ([`template`], [`prompt`]),
 //! the answer read by its [`demux`].
 
-pub mod demux;
+pub use compat::formats::deepseek::demux;
 pub use compat::formats::deepseek as template;
 pub use compat::formats::deepseek::prompt;
 

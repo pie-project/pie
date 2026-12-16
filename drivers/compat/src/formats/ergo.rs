@@ -7,7 +7,7 @@
 
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::Pieces;
-use compat::{ChatRequest, Message, Role, Thinking};
+use crate::{ChatRequest, Message, Role, Thinking};
 use serde_json::{Map, Value, json};
 
 /// The literals of the tokens that end the model's turn (the release's
@@ -409,7 +409,7 @@ mod tests {
         let mut picture = Message::text(Role::User, "what?");
         picture.images = vec![vec![0]];
         let mut listed = Message::text(Role::Assistant, "");
-        listed.tool_calls.push(compat::ToolCall {
+        listed.tool_calls.push(crate::ToolCall {
             id: String::new(),
             name: "f".into(),
             arguments: "[1]".into(),

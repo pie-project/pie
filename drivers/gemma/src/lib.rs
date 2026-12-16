@@ -6,7 +6,7 @@
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
 //! by its [`demux`].
 
-pub mod demux;
+pub use compat::formats::gemma::demux;
 pub use compat::formats::gemma::notation;
 pub mod prompt;
 pub use compat::formats::gemma as template;

@@ -4,9 +4,13 @@
 //! a TypeScript namespace; then the turns, each `<|start|>` who `<|message|>`
 //! text `<|end|>`, an assistant's on the channel it was written to.
 
+
+pub mod demux;
+pub mod forced;
+
 use inferlet::date::ymd;
 use inferlet::pieces::Pieces;
-use compat::{ChatRequest, Effort, Message, Role, ToolCall};
+use crate::{ChatRequest, Effort, Message, Role, ToolCall};
 use serde_json::Value;
 
 /// The tokens that end a turn, the one that calls a tool among them.
@@ -436,8 +440,8 @@ mod tests {
     /// it; the reader takes both (`demux::tests`).
     #[test]
     fn a_replayed_call_reads_back_as_the_call_it_was() {
-        use crate::demux::tests::{MARKS, bytes, tokens};
-        use crate::demux::{Demux, Event};
+        use crate::formats::harmony::demux::tests::{MARKS, bytes, tokens};
+        use crate::formats::harmony::demux::{Demux, Event};
 
         let mut second = calling("", "", r#"{"q":"x, }"}"#);
         second.tool_calls[0].name = "g".into();

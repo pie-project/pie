@@ -14,6 +14,9 @@
 //! Its text goes through the model's own `encode`, as the host's template
 //! did, so a prompt is the same tokens it was.
 
+
+pub mod demux;
+
 pub mod prompt;
 
 use crate::args::Args;

@@ -7,8 +7,8 @@
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
 //! by its [`demux`].
 
-pub mod demux;
-pub mod frame;
+pub use compat::formats::inkling::demux;
+pub use compat::formats::inkling::frame;
 pub mod prompt;
 pub use compat::formats::inkling as template;
 

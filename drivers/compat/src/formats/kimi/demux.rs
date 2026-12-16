@@ -4,12 +4,12 @@
 //! call made is named here, by the response's short id.
 
 use inferlet::tokenizer::TextDecoder;
-use compat::{ToolCall, call_id};
+use crate::{ToolCall, call_id};
 use serde_json::Value;
 
-use crate::template::{CLOSE, OPEN, SEP};
+use crate::formats::kimi::{CLOSE, OPEN, SEP};
 
-pub use compat::turn::Event;
+pub use crate::turn::Event;
 
 /// The ids of the tokens a tag is written with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,14 +251,14 @@ fn object(arguments: &[(String, String, String)]) -> String {
     format!("{{{}}}", items.join(","))
 }
 
-impl compat::turn::Read for Demux {
+impl crate::turn::Read for Demux {
     fn feed(&mut self, token: u32) -> Vec<Event> {
         Demux::feed(self, token)
     }
 
     /// What was held: read whether it goes out or not, so the calls and the
     /// reasoning are the whole answer's.
-    fn finish(&mut self, _cut: bool, _finish: Option<compat::Finish>) -> Vec<Event> {
+    fn finish(&mut self, _cut: bool, _finish: Option<crate::Finish>) -> Vec<Event> {
         Demux::finish(self)
     }
 

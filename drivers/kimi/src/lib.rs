@@ -5,10 +5,10 @@
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
 //! by its [`demux`].
 
-pub mod demux;
+pub use compat::formats::kimi::demux;
 pub mod prompt;
-pub mod segments;
-pub mod template;
+pub use compat::formats::kimi::segments;
+pub use compat::formats::kimi as template;
 
 use compat::turn::{Opened};
 

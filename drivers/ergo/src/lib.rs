@@ -6,7 +6,7 @@
 //! by [`inferlet::demux`].
 
 pub mod prompt;
-pub mod template;
+pub use compat::formats::ergo as template;
 
 use compat::turn::{Named, Opened, past_thinking};
 

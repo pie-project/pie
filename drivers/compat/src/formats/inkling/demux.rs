@@ -7,7 +7,7 @@
 use inferlet::demux::Event;
 use inferlet::tokenizer::TextDecoder;
 
-use crate::template::{self, parse_call};
+use crate::formats::inkling::{self as template, parse_call};
 
 /// The tokens a turn is framed with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,7 +149,7 @@ impl Demux {
     }
 }
 
-impl compat::turn::Unnamed for Demux {
+impl crate::turn::Unnamed for Demux {
     fn feed(&mut self, token: u32) -> Vec<Event> {
         Demux::feed(self, token)
     }
@@ -163,7 +163,7 @@ impl compat::turn::Unnamed for Demux {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub mod tests {
     use super::*;
 

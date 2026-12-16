@@ -4,9 +4,9 @@
 
 use inferlet::media;
 use inferlet::pieces::Mark;
-use compat::{ChatRequest, Effort, Message, Part, Role, Thinking};
+use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 
-use crate::template::{self, Encode, Piece};
+use crate::formats::qwen4::{self as template, Encode, Piece};
 
 pub struct Prompt<P = media::Image> {
     pub tokens: Vec<u32>,

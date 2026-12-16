@@ -6,7 +6,7 @@
 //! by [`inferlet::demux`].
 
 pub mod prompt;
-pub mod template;
+pub use compat::formats::hunyuan as template;
 
 use compat::turn::{Held, Named, Opened, past_thinking};
 

@@ -10,13 +10,13 @@
 
 pub use inferlet::demux::Text;
 use inferlet::demux::{self, Protocol};
-use compat::{ToolCall, call_id};
+use crate::{ToolCall, call_id};
 
-use crate::template::{TOOL_CALL_BEGIN, TOOL_CALL_END, parse_call};
+use crate::formats::deepseek::{TOOL_CALL_BEGIN, TOOL_CALL_END, parse_call};
 
 const HOLD: &str = "<tool_call>";
 
-pub use compat::turn::Event;
+pub use crate::turn::Event;
 
 pub struct Demux {
     inner: demux::Demux,
@@ -103,14 +103,14 @@ impl Demux {
     }
 }
 
-impl compat::turn::Read for Demux {
+impl crate::turn::Read for Demux {
     fn feed(&mut self, token: u32) -> Vec<Event> {
         Demux::feed(self, token)
     }
 
     /// What was held: read whether it goes out or not, so the calls and the
     /// reasoning are the whole answer's.
-    fn finish(&mut self, _cut: bool, _finish: Option<compat::Finish>) -> Vec<Event> {
+    fn finish(&mut self, _cut: bool, _finish: Option<crate::Finish>) -> Vec<Event> {
         Demux::finish(self)
     }
 

@@ -10,6 +10,11 @@
 //! message's, cut where the encoder cuts it, so a piece's tokens are the
 //! encoder's.
 
+
+pub mod demux;
+pub mod forced;
+pub mod prompt;
+
 use inferlet::pieces::Mark;
 use serde_json::Value;
 

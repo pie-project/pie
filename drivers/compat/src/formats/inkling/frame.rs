@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 
-use crate::demux::Marks;
+use crate::formats::inkling::demux::Marks;
 
 /// What may come next.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,7 +161,7 @@ mod tests {
     use inferlet::guide::{Guide, Hold, check_cuts};
 
     use super::*;
-    use crate::demux::tests::MARKS as M;
+    use crate::formats::inkling::demux::tests::MARKS as M;
 
     fn calls(one: bool, opened: bool) -> Framing {
         let names = vec!["f".into(), "g".into()];

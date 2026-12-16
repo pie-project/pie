@@ -3,6 +3,9 @@
 //! 3), or between `<|turn>` and `<turn|>` with a thought channel and tools
 //! (Gemma 4). The model's role is `model`.
 
+
+pub mod demux;
+
 pub mod notation;
 
 use inferlet::pieces::Pieces;

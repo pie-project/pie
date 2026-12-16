@@ -10,8 +10,8 @@
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::guide::Hold;
 
-use crate::demux::Marks;
-use crate::template::{NAMESPACE, signatures};
+use crate::formats::harmony::demux::Marks;
+use crate::formats::harmony::{NAMESPACE, signatures};
 
 /// The ids the frame is held by.
 #[derive(Clone, Debug)]
@@ -284,7 +284,7 @@ mod tests {
     use inferlet::guide::{Guide, check_cuts};
 
     use super::*;
-    use crate::demux::tests::{MARKS, bytes, tokens};
+    use crate::formats::harmony::demux::tests::{MARKS, bytes, tokens};
 
     fn walk(names: &[&str]) -> Walk {
         let held = Tokens {

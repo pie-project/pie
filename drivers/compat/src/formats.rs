@@ -6,15 +6,21 @@
 
 pub mod chatml;
 pub mod deepseek;
+pub mod ergo;
 pub mod gemma;
 pub mod glm;
+pub mod harmony;
+pub mod hunyuan;
 pub mod inkling;
 pub mod inst;
 pub mod invoke;
+pub mod kimi;
 pub mod latent;
 pub mod lfm;
 pub mod llama;
+pub mod mimo;
 pub mod minimax;
 pub mod named;
 pub mod nemotron;
+pub mod qwen4;
 pub mod turns;

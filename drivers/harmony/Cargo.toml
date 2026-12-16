@@ -13,6 +13,7 @@ inferlet = { path = "../../crates/inferlet" }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 
 [dev-dependencies]
+compat = { path = "../compat", features = ["testing"] }
 golden = { path = "../golden" }
 grammar = { path = "../../crates/grammar" }
 tokenizer = { path = "../../crates/tokenizer" }

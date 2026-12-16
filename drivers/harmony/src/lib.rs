@@ -5,10 +5,10 @@
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
 //! by the message each token is in ([`demux`]).
 
-pub mod demux;
-pub mod forced;
+pub use compat::formats::harmony::demux;
+pub use compat::formats::harmony::forced;
 pub mod prompt;
-pub mod template;
+pub use compat::formats::harmony as template;
 
 use compat::guide::Format;
 use compat::turn::{Named, Opened};

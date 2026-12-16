@@ -11,6 +11,9 @@
 //! turn at a time: the marks the template writes are its tokens, and one a
 //! message, a tool or a call spells is text.
 
+
+pub mod demux;
+
 pub mod prompt;
 
 use inferlet::pieces::{Encoded, Mark, Pieces};

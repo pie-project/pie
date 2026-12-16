@@ -6,10 +6,10 @@
 //! the prompt is written as the release's encoder writes it ([`template`],
 //! [`prompt`]), the answer read by its [`demux`].
 
-pub mod demux;
-pub mod forced;
-pub mod prompt;
-pub mod template;
+pub use compat::formats::qwen4::demux;
+pub use compat::formats::qwen4::forced;
+pub use compat::formats::qwen4::prompt;
+pub use compat::formats::qwen4 as template;
 
 use compat::turn::{Opened, past_thinking};
 
