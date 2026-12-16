@@ -15,6 +15,8 @@ use engine::wire::{
 };
 use engine::{StepDone, StepOutcome};
 
+use crate::vm_pool::GuestNeed;
+
 /// Backs the activation span at boot where the driver backs it on demand,
 /// and leaves the driver at its first (narrowest) activation rung: fires
 /// raise it through `EnsureFireTokens` to the rung that holds them, as the
@@ -232,10 +234,10 @@ impl<D: DeviceDriver> ShardCore<D> {
         push_event(&self.sink, &self.events, event);
     }
 
-    /// [`crate::vm_pool::VmPool::channel_chunks_most`] and
-    /// [`crate::vm_pool::VmPool::instance_chunks_most`] over `mutations`:
-    /// the chunks its guest takes open at most.
-    fn guest_chunks_most(&mut self, mutations: &[ShardMutation]) -> Result<u32> {
+    /// [`crate::vm_pool::VmPool::channel_need`] and
+    /// [`crate::vm_pool::VmPool::instance_need`] over `mutations`: what its
+    /// guest takes open at most, in the shape they lay it.
+    fn guest_need(&mut self, mutations: &[ShardMutation]) -> Result<GuestNeed> {
         let opening: Vec<engine::ChannelId> = mutations
             .iter()
             .filter_map(|m| match m {
@@ -243,21 +245,21 @@ impl<D: DeviceDriver> ShardCore<D> {
                 _ => None,
             })
             .collect();
-        let mut chunks = 0u32;
+        let mut need = GuestNeed::default();
         for m in mutations {
-            let more = match m {
+            match m {
                 ShardMutation::OpenChannel(reg) => {
-                    self.vm_pool.channel_chunks_most(&mut self.driver, reg)?
+                    self.vm_pool
+                        .channel_need(&mut self.driver, reg, &mut need)?;
                 }
                 ShardMutation::BindInstance(binding) => {
                     self.vm_pool
-                        .instance_chunks_most(&mut self.driver, binding, &opening)?
+                        .instance_need(&mut self.driver, binding, &opening, &mut need)?;
                 }
-                _ => 0,
-            };
-            chunks = chunks.saturating_add(more);
+                _ => {}
+            }
         }
-        Ok(chunks)
+        Ok(need)
     }
 
     fn run_vm<T>(
@@ -1102,18 +1104,19 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
             }
         }
         // What the batch's guest takes (rings of the channels it opens, an
-        // instance it binds) open at most, read before any is taken: a take
-        // refused short of chunks is refused for all of them
+        // instance it binds) open at most, in the shape they lay it, read
+        // before any is taken: a take refused short of room is refused for
+        // all of it
         // ([`guest_short`]). Where it cannot be read yet (a program
         // the batch registers first), the take's own refusal stands.
-        let guest_most = if self.vm_pool.is_initialized()
+        let guest_need_read = if self.vm_pool.is_initialized()
             && mutations.iter().any(|m| {
                 matches!(
                     m,
                     ShardMutation::OpenChannel(_) | ShardMutation::BindInstance(_)
                 )
             }) {
-            self.guest_chunks_most(&mutations).ok()
+            self.guest_need(&mutations).ok()
         } else {
             None
         };
@@ -1138,10 +1141,7 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                         other,
                         ShardMutation::OpenChannel(_) | ShardMutation::BindInstance(_)
                     );
-                    let result = self.apply_one(other).map_err(|err| match guest_most {
-                        Some(most) if takes_guest => guest_short(err, most),
-                        _ => err,
-                    });
+                    let result = self.apply_one(other);
                     match result {
                         Ok(res) => results.push(res),
                         Err(err) => {
@@ -1157,7 +1157,12 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                             if let Some(event) = self.vm_pool.capacity_event_if_changed() {
                                 self.emit(event);
                             }
-                            return Err(err);
+                            return Err(match &guest_need_read {
+                                Some(need) if takes_guest => {
+                                    guest_short(err, need, self.vm_pool.free_chunks_below_limit())
+                                }
+                                _ => err,
+                            });
                         }
                     }
                 }
@@ -1253,22 +1258,27 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
     fn set_piggyback_channels(&mut self, _enabled: bool) {}
 }
 
-/// A guest take refused short of chunks (`Exhausted` of "chunks") is
-/// refused for `most`, every chunk its batch's guest takes open at most,
-/// not the part it stopped at: the parts taken before that went back
-/// with the refusal, and the runtime waits for room for the whole bind
-/// before it sends it again. Room for the part alone stands at once and
-/// is short again at the next part. Any other refusal stands as it is.
-fn guest_short(err: Error, most: u32) -> Error {
+/// A guest take refused short of room (`Exhausted` of "chunks", or of a
+/// run of them) is refused for `need`, all its batch's guest takes open at
+/// most in the shape they lay it ([`Error::GuestShort`]), not the part it
+/// stopped at: the parts taken before that went back with the refusal, and
+/// the runtime waits for the whole bind's room before it sends it again.
+/// Room for the part alone stands at once and is short again at the next
+/// part; room counted in single chunks stands where a run does not. `free`:
+/// the chunks free after the refusal. Any other refusal stands as it is.
+fn guest_short(err: Error, need: &GuestNeed, free: u32) -> Error {
     match err {
         Error::Exhausted {
-            resource: "chunks",
-            wanted,
-            available,
-        } => Error::Exhausted {
-            resource: "chunks",
-            wanted: wanted.max(u64::from(most)),
-            available,
+            resource: "chunks" | "contiguous_chunks",
+            ..
+        } if !need.is_empty() => Error::GuestShort {
+            runs: need
+                .runs
+                .iter()
+                .map(|(&run, &pieces)| (run, pieces))
+                .collect(),
+            singles: need.singles,
+            free,
         },
         err => err,
     }
@@ -1676,41 +1686,44 @@ mod tests {
         assert_eq!(live.tallied(engine::live::Tally::FiresFolds), 1);
     }
 
-    /// A batch's guest take refused short of chunks is refused for every
-    /// chunk the batch's takes open: the bind waits for that, not for the
-    /// part it stopped at. Any other refusal stands.
+    /// A batch's guest take refused short of chunks is refused for all the
+    /// batch's takes open, in the shape they lay it: the bind waits for
+    /// that, not for the part it stopped at. Any other refusal stands.
     #[test]
     fn a_guest_take_short_of_chunks_is_refused_for_the_whole_batch() {
-        let short = |wanted| Error::Exhausted {
-            resource: "chunks",
-            wanted,
+        let short = |resource| Error::Exhausted {
+            resource,
+            wanted: 1,
             available: 0,
         };
+        let need = GuestNeed {
+            runs: [(3, 2)].into_iter().collect(),
+            singles: 2,
+        };
+        for resource in ["chunks", "contiguous_chunks"] {
+            let Error::GuestShort {
+                runs,
+                singles,
+                free,
+            } = super::guest_short(short(resource), &need, 4)
+            else {
+                panic!("a guest refusal of {resource}");
+            };
+            assert_eq!((runs, singles, free), (vec![(3, 2)], 2, 4));
+        }
         assert!(matches!(
-            super::guest_short(short(1), 5),
+            super::guest_short(short("kv_pages"), &need, 4),
             Error::Exhausted {
-                resource: "chunks",
-                wanted: 5,
-                available: 0,
+                resource: "kv_pages",
+                ..
             }
         ));
         assert!(matches!(
-            super::guest_short(short(7), 5),
-            Error::Exhausted { wanted: 7, .. }
+            super::guest_short(short("chunks"), &GuestNeed::default(), 4),
+            Error::Exhausted { .. }
         ));
         assert!(matches!(
-            super::guest_short(
-                Error::Exhausted {
-                    resource: "kv_pages",
-                    wanted: 1,
-                    available: 0,
-                },
-                5
-            ),
-            Error::Exhausted { wanted: 1, .. }
-        ));
-        assert!(matches!(
-            super::guest_short(Error::Invalid("no".into()), 5),
+            super::guest_short(Error::Invalid("no".into()), &need, 4),
             Error::Invalid(_)
         ));
     }

@@ -1991,21 +1991,21 @@ async fn a_bind_suspended_once_for_room_waits_parked_when_short_again() {
 }
 
 /// The engine's own takes for a bind's guest state (the shard's pool lays
-/// them at the bind, past the roles) refused short of chunks: the bind
-/// waits in the planner for every chunk they open, and binds once that
-/// room is made, never failed for it (Qwen3-30B-A3B on Metal under a 2 GiB
-/// budget: "register+bind: chunks exhausted: wanted 1, 0 available", a 500
-/// while fires short of room waited). A need the device never holds is
-/// the planner's refusal by name.
+/// them at the bind, past the roles) refused short of room: the bind waits
+/// in the planner for the room they take, in the shape they lay it, and
+/// binds once that room is made, never failed for it (Qwen3-30B-A3B on
+/// Metal under a 2 GiB budget: "register+bind: chunks exhausted: wanted 1,
+/// 0 available", a 500 while fires short of room waited). A need the
+/// device never holds is the planner's refusal by name.
 #[tokio::test(flavor = "current_thread")]
-async fn a_bind_the_engine_refuses_short_of_chunks_waits_for_them() {
+async fn a_bind_the_engine_refuses_short_of_room_waits_for_it() {
     use crate::planner::BindRoomWait;
     use std::cell::{Cell, RefCell};
-    let exhausted = || {
-        anyhow::Error::from(::engine::Error::Exhausted {
-            resource: "chunks",
-            wanted: 3,
-            available: 0,
+    let short = || {
+        anyhow::Error::from(::engine::Error::GuestShort {
+            runs: vec![(2, 1), (3, 2)],
+            singles: 2,
+            free: 0,
         })
     };
     let binds = Cell::new(0u32);
@@ -2015,7 +2015,7 @@ async fn a_bind_the_engine_refuses_short_of_chunks_waits_for_them() {
         || {
             binds.set(binds.get() + 1);
             std::future::ready(if binds.get() == 1 {
-                Err(exhausted())
+                Err(short())
             } else {
                 Ok(())
             })
@@ -2039,13 +2039,13 @@ async fn a_bind_the_engine_refuses_short_of_chunks_waits_for_them() {
     assert_eq!(binds.get(), 2, "sent again once its room is made");
     assert_eq!(
         asked.into_inner(),
-        [(1, 3, 0)],
-        "the planner is asked for every chunk the takes open"
+        [(3, 3, 2)],
+        "three runs as long as the longest, and the single chunks beside"
     );
 
     let never = super::bind_when_resident(
         holder(8),
-        || std::future::ready(Err::<(), _>(exhausted())),
+        || std::future::ready(Err::<(), _>(short())),
         || std::future::ready(Ok::<(), String>(())),
         |_, _| std::future::ready(Ok::<(), String>(())),
         || None,
@@ -2068,6 +2068,88 @@ async fn a_bind_the_engine_refuses_short_of_chunks_waits_for_them() {
         text.contains("can never hold this need"),
         "refused by the planner's name: {text}"
     );
+}
+
+/// The engine refuses a bind for a run of 3 adjacent chunks where the pool
+/// is fragmented: more than 3 chunks free, none beside another. Room
+/// counted in single chunks stands; the run's does not. The bind waits,
+/// asked again of no one, until a run stands, and is sent once then.
+/// Asked for as single chunks, its room stood at once and it was sent
+/// again into the same refusal, a spin.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bind_short_of_a_run_waits_in_a_fragmented_pool_and_is_not_sent_again() {
+    use crate::planner::BindRoomWait;
+    use futures::FutureExt;
+    use std::cell::Cell;
+    let Pools { device, roles } = pools_of(facts_in(64, 8));
+    let kept = scatter(&roles, &device);
+    let free = device.lock().unwrap().pool().free_chunks();
+    assert!(free >= 3, "{free} single chunks free");
+    assert!(!roles.lock().unwrap().room_free(3, 1, 0), "no run of 3");
+    let binds = Cell::new(0u32);
+    let planned = Cell::new(0u32);
+    // The engine lands the bind only where a run of 3 stands in the pool.
+    let landed = || roles.lock().unwrap().room_free(3, 1, 0);
+    let waiting = super::bind_when_resident(
+        holder(7),
+        || {
+            binds.set(binds.get() + 1);
+            // Sent again and again into the same refusal (a spin), it is let
+            // land so the test ends and names it.
+            std::future::ready(if landed() || binds.get() > 3 {
+                Ok(())
+            } else {
+                Err(anyhow::Error::from(::engine::Error::GuestShort {
+                    runs: vec![(3, 1)],
+                    singles: 0,
+                    free,
+                }))
+            })
+        },
+        || std::future::ready(Ok::<(), String>(())),
+        |_, _| std::future::ready(Ok::<(), String>(())),
+        || Some(roles.lock().unwrap().room_watch()),
+        |run, pieces, singles| roles.lock().unwrap().room_free(run, pieces, singles),
+        |_, _, _| std::future::ready(Ok(BindRoomWait::IdleOut)),
+        |_, _, _| false,
+        // The planner serves the wait once the room it was asked for
+        // stands, as `Step::BindRoom` does; until then it waits.
+        |run, pieces, singles| {
+            planned.set(planned.get() + 1);
+            let stands = roles.lock().unwrap().room_free(run, pieces, singles);
+            async move {
+                if !stands {
+                    std::future::pending::<()>().await;
+                }
+                Ok::<_, String>(BindRoomWait::Served)
+            }
+        },
+        || {},
+        |_| {},
+        || std::future::ready(()),
+    );
+    futures::pin_mut!(waiting);
+    assert!(
+        waiting.as_mut().now_or_never().is_none(),
+        "it waits for its run"
+    );
+    assert_eq!(binds.get(), 1, "never sent again while no run stands");
+    assert_eq!(planned.get(), 1, "asked of the planner once, for its run");
+
+    // Room given back as single chunks apart: still no run, still no send.
+    roles.lock().unwrap().close_instance(kept[0]);
+    if !roles.lock().unwrap().room_free(3, 1, 0) {
+        assert!(waiting.as_mut().now_or_never().is_none());
+        assert_eq!(binds.get(), 1, "a give that opens no run sends nothing");
+    }
+    // Everything closed: a run stands, and the bind is sent and lands.
+    for id in kept {
+        roles.lock().unwrap().close_instance(id);
+    }
+    assert!(roles.lock().unwrap().room_free(3, 1, 0));
+    let bound = waiting.await;
+    assert!(bound.is_ok(), "{bound:?}");
+    assert_eq!(binds.get(), 2, "sent once more, into its run");
 }
 
 /// Shape E's stall (Metal, unified, every segment committed to kv early):

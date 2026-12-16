@@ -237,32 +237,31 @@ pub fn bind_taken(
 }
 
 /// `error` as a bind short of room where it is the engine's refusal of its
-/// own takes for the bind's guest state short of chunks (`Exhausted` of
-/// "chunks": the shard's pool lays a bind's tables, rings, adapter and
-/// scratch itself, at the bind): [`RolesError::EngineShort`], waited for as
-/// any bind short of room is ([`RolesError::BindShort`]). Any other error
-/// as it is.
+/// own takes for the bind's guest state ([`::engine::Error::GuestShort`]:
+/// the shard's pool lays a bind's tables, rings, adapter and scratch
+/// itself, at the bind): [`RolesError::EngineShort`], in the shape the
+/// takes lay it, waited for as any bind short of room is
+/// ([`RolesError::BindShort`]). Any other error as it is.
 #[must_use]
 pub fn engine_short(error: anyhow::Error) -> anyhow::Error {
     let short = error
         .chain()
         .find_map(|cause| match cause.downcast_ref::<::engine::Error>() {
-            Some(::engine::Error::Exhausted {
-                resource: "chunks",
-                wanted,
-                available,
-            }) => Some((*wanted, *available)),
+            Some(::engine::Error::GuestShort {
+                runs,
+                singles,
+                free,
+            }) => Some(RolesError::EngineShort {
+                runs: runs.clone(),
+                singles: *singles,
+                free: *free,
+            }),
             _ => None,
         });
-    let Some((wanted, available)) = short else {
-        return error;
-    };
-    let chunks = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
-    RolesError::BindShort(Box::new(RolesError::EngineShort {
-        chunks: chunks(wanted.max(1)),
-        free: chunks(available),
-    }))
-    .into()
+    match short {
+        Some(short) => RolesError::BindShort(Box::new(short)).into(),
+        None => error,
+    }
 }
 
 /// Runs `bind`, a register+bind of process `pid`'s, until it lands or is
@@ -303,8 +302,9 @@ pub fn engine_short(error: anyhow::Error) -> anyhow::Error {
 /// ([`crate::planner::BindRoomWait::Withdrawn`]) waits for its restore.
 ///
 /// The engine's own takes for the bind's guest state refused short of
-/// chunks ([`engine_short`]) are short of room the same way: the bind
-/// waits for the chunks they open, and is never failed for them.
+/// room ([`engine_short`]) are short of room the same way: the bind waits
+/// for the room they take, in the shape they lay it, and is never failed
+/// for it.
 #[allow(clippy::too_many_arguments)]
 pub async fn bind_when_resident<T, E, B, W, G, I, P, S>(
     pid: Holder,

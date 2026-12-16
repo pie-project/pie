@@ -3755,6 +3755,79 @@ impl VmPool {
         blockers
     }
 
+    /// Opens a run of `run` adjacent chunks below `limit` where enough
+    /// chunks are free but none lie together: the open chunks in a window
+    /// of `run` are moved onto free chunks outside it (an evacuation: the
+    /// engine copies them, and their slots keep their logical ids), the
+    /// window with the fewest to move. A chunk of another run stays where
+    /// it is, and so does all of it where kv pages may not move now
+    /// ([`Self::kv_pages_may_move`]). Whether a run now stands free.
+    fn open_run_by_moving(
+        &mut self,
+        engine: &mut dyn DeviceDriver,
+        run: u32,
+        limit: u32,
+    ) -> Result<bool> {
+        if !self.supports_pool || !self.kv_pages_may_move() || run == 0 {
+            return Ok(false);
+        }
+        let free: BTreeSet<u32> = self
+            .free_logical
+            .iter()
+            .filter_map(|&logical| self.table.physical(logical))
+            .filter(|&phys| phys < limit)
+            .collect();
+        if (free.len() as u64) < u64::from(run) {
+            return Ok(false);
+        }
+        let mut best: Option<(u32, Vec<u32>)> = None;
+        for start in 0..=limit.saturating_sub(run) {
+            if start % self.segment_chunks > self.segment_chunks.saturating_sub(run) {
+                continue;
+            }
+            let window = start..start + run;
+            let mut movers = Vec::new();
+            let clear = window.clone().all(|phys| {
+                let Some(logical) = self.table.logical(phys) else {
+                    return false;
+                };
+                if self.free_logical.contains(&logical) || self.lent.contains_key(&logical) {
+                    return true;
+                }
+                match self.open_chunks.get(&logical) {
+                    Some(chunk) if chunk.pinned_run.is_none() => {
+                        movers.push(logical);
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            let outside = free.iter().filter(|phys| !window.contains(phys)).count();
+            if clear
+                && movers.len() <= outside
+                && best
+                    .as_ref()
+                    .is_none_or(|(_, old)| movers.len() < old.len())
+            {
+                best = Some((start, movers));
+            }
+        }
+        let Some((start, movers)) = best else {
+            return Ok(false);
+        };
+        let window = start..start + run;
+        let moves: Vec<(u32, u32)> = movers
+            .into_iter()
+            .zip(free.iter().copied().filter(|phys| !window.contains(phys)))
+            .collect();
+        if !moves.is_empty() {
+            let evacuation = Evacuation { moves };
+            engine.evacuate(&evacuation)?;
+            self.table.apply(&evacuation)?;
+        }
+        Ok(true)
+    }
+
     fn alloc_contiguous_chunk_run(
         &mut self,
         engine: &mut dyn DeviceDriver,
@@ -3784,9 +3857,21 @@ impl VmPool {
             if matches!(window, Some((_, _, (0, 0, 0))))
                 || !self.try_commit_more_segments(engine)?
             {
-                break window
-                    .or_else(|| self.find_chunk_run(run, limit, &self.chunk_reclaim_actions()))
-                    .ok_or_else(|| exhausted(self))?;
+                let window = window
+                    .or_else(|| self.find_chunk_run(run, limit, &self.chunk_reclaim_actions()));
+                // Free chunks enough, lying apart: the chunks in the way are
+                // moved out into free ones, and the run stands where they
+                // were. The runtime counts the pool's room in chunks, not
+                // where they lie, so room it counts for a run is there only
+                // once the run is opened.
+                let window = match window {
+                    Some(window) => window,
+                    None if self.open_run_by_moving(engine, run, limit)? => self
+                        .find_chunk_run(run, limit, &HashMap::new())
+                        .ok_or_else(|| exhausted(self))?,
+                    None => return Err(exhausted(self)),
+                };
+                break window;
             }
         };
         // Settle preserved data before discarding any page or returning a loan.
@@ -3884,39 +3969,52 @@ impl VmPool {
         })
     }
 
-    /// The most chunks [`Self::prepare_channel`] opens for `reg`: its ring
-    /// laid in chunks of its own, none in room an open chunk has left.
-    pub fn channel_chunks_most(
+    /// What [`Self::prepare_channel`] opens for `reg` at most, in the shape
+    /// it lays it: its ring in chunks of its own, none in room an open
+    /// chunk has left.
+    pub fn channel_need(
         &self,
         engine: &mut dyn DeviceDriver,
         reg: &ChannelRegistration,
-    ) -> Result<u32> {
+        need: &mut GuestNeed,
+    ) -> Result<()> {
         if !self.initialized || !reg.slots.is_empty() || reg.chunks.is_some() {
-            return Ok(0);
+            return Ok(());
         }
         let Some(meta) = self.channel_shape else {
-            return Ok(0);
+            return Ok(());
         };
-        Ok(engine
-            .ring_facts(reg)?
-            .map_or(0, |facts| footprint_chunks(meta, facts.footprint)))
+        let Some(facts) = engine.ring_facts(reg)? else {
+            return Ok(());
+        };
+        if facts.footprint.contiguous && facts.footprint.slots > meta.slots_per_chunk {
+            need.run(
+                facts.footprint.slots.div_ceil(meta.slots_per_chunk.max(1)),
+                1,
+            );
+        } else {
+            need.footprint(meta, facts.footprint);
+        }
+        Ok(())
     }
 
-    /// The most chunks [`Self::prepare_instance`] opens for `binding`: each
-    /// part it takes (tables, rings, adapter, scratch, the pair's state)
-    /// laid in chunks of its own, none in room an open chunk has left. A
-    /// bind refused short of chunks waits for this many: what one of its
-    /// parts lacked when the take stopped is not what the bind needs, for
-    /// the parts taken before it went back with the refusal. A ring of a
-    /// channel `opening` names is that channel's, opened beside the bind.
-    pub fn instance_chunks_most(
+    /// What [`Self::prepare_instance`] opens for `binding` at most, in the
+    /// shape it lays it: each part it takes (tables, rings, adapter,
+    /// scratch, the pair's state) in chunks of its own, none in room an
+    /// open chunk has left, a run of adjacent chunks where the part lies in
+    /// one. A bind refused short of room waits for all of it: what one of
+    /// its parts lacked when the take stopped is not what the bind needs,
+    /// for the parts taken before it went back with the refusal. A ring of
+    /// a channel `opening` names is that channel's, opened beside the bind.
+    pub fn instance_need(
         &mut self,
         engine: &mut dyn DeviceDriver,
         binding: &InstanceBinding,
         opening: &[ChannelId],
-    ) -> Result<u32> {
+        need: &mut GuestNeed,
+    ) -> Result<()> {
         if !self.initialized {
-            return Ok(0);
+            return Ok(());
         }
         let pfacts = if let Some(cached) = self.program_facts_cache.get(&binding.program) {
             cached.clone()
@@ -3935,11 +4033,10 @@ impl VmPool {
             self.guest_state_cache.insert(state_key, fetched);
             fetched
         };
-        let mut chunks = 0u32;
         if binding.instance_slots.is_empty()
             && let Some(meta) = self.instance_shape
         {
-            chunks = chunks.saturating_add(footprint_chunks(meta, pfacts.instance));
+            need.footprint(meta, pfacts.instance);
         }
         if binding.ring_slots.is_empty()
             && let Some(meta) = self.channel_shape
@@ -3954,7 +4051,7 @@ impl VmPool {
                             || self.guest_channel_runs.contains_key(id)
                     });
                 if !held {
-                    chunks = chunks.saturating_add(footprint_chunks(meta, ring.footprint));
+                    need.footprint(meta, ring.footprint);
                 }
             }
         }
@@ -3973,41 +4070,51 @@ impl VmPool {
                     .shared_adapters
                     .contains_key(&(adapter_channels, pfacts.adapter.slots));
             if !shared {
-                chunks = chunks.saturating_add(footprint_chunks(meta, pfacts.adapter));
+                need.footprint(meta, pfacts.adapter);
             }
         }
         if matches!(binding.scratch, ScratchPlace::None) {
-            chunks = chunks.saturating_add(
-                self.scratch_chunks(gstate.instance_bytes(), gstate.chunks_a_piece()),
-            );
+            self.scratch_need(gstate.instance_bytes(), gstate.chunks_a_piece(), need);
         }
         if matches!(binding.pair, ScratchPlace::None)
             && !self
                 .guest_pairs
                 .contains_key(&(binding.program, binding.extents, binding.geometry))
         {
-            chunks = chunks
-                .saturating_add(self.scratch_chunks(gstate.per_pair, gstate.chunks_a_piece()));
+            self.scratch_need(gstate.per_pair, gstate.chunks_a_piece(), need);
         }
-        Ok(chunks)
+        Ok(())
     }
 
-    /// The chunks [`Self::alloc_scratch_place`] opens for `bytes` laid in
-    /// runs of `run_chunks`: one where a chunk's slots hold it, else its
-    /// pieces' runs.
-    fn scratch_chunks(&self, bytes: u64, run_chunks: u32) -> u32 {
+    /// What [`Self::alloc_scratch_place`] opens for `bytes` laid in runs of
+    /// `run_chunks`: a chunk where a chunk's slots hold it, else its
+    /// pieces, each a run of `run_chunks` adjacent chunks.
+    fn scratch_need(&self, bytes: u64, run_chunks: u32, need: &mut GuestNeed) {
         let Some(meta) = self.instance_shape.filter(|_| bytes > 0) else {
-            return 0;
+            return;
         };
         if run_chunks <= 1
             && meta.slot_bytes > 0
             && bytes.div_ceil(meta.slot_bytes) <= u64::from(meta.slots_per_chunk)
         {
-            return 1;
+            need.singles = need.singles.saturating_add(1);
+            return;
         }
         let run = run_chunks.max(1);
         let pieces = bytes.div_ceil(u64::from(run).saturating_mul(self.facts.chunk_bytes.max(1)));
-        u32::try_from(pieces.saturating_mul(u64::from(run))).unwrap_or(u32::MAX)
+        need.run(run, u32::try_from(pieces).unwrap_or(u32::MAX));
+    }
+
+    /// The chunks free below the committed limit now.
+    #[must_use]
+    pub fn free_chunks_below_limit(&self) -> u32 {
+        let limit = self.committed_phys_limit();
+        let free = self
+            .free_logical
+            .iter()
+            .filter(|&&logical| self.table.physical(logical).is_some_and(|p| p < limit))
+            .count();
+        u32::try_from(free).unwrap_or(u32::MAX)
     }
 
     pub fn track_channel(&mut self, id: ChannelId, alloc: ChannelAlloc) {
@@ -4560,15 +4667,59 @@ impl VmPool {
 /// Splits `spare` chunks across caches that want `(chunks, bytes)` each: in
 /// proportion to their bytes, none past its chunks, what a capped one leaves
 /// shared again among the rest.
-/// The chunks a guest part of footprint `fp` opens in shape `meta` at
-/// most: its slots laid from fresh chunks (one where they lie in one run of
-/// a chunk, the run of chunks where they lie past one, a chunk for each
-/// chunk's worth of single slots).
-fn footprint_chunks(meta: ShapeMeta, fp: Footprint) -> u32 {
-    if fp.slots == 0 {
-        return 0;
+/// What a bind's guest takes open at most, in the shape they lay it:
+/// `runs` maps a run's length to the runs of that many adjacent chunks,
+/// `singles` the chunks that lie on their own
+/// ([`VmPool::instance_need`], [`VmPool::channel_need`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GuestNeed {
+    pub runs: BTreeMap<u32, u32>,
+    pub singles: u32,
+}
+
+impl GuestNeed {
+    /// `pieces` runs of `run` adjacent chunks; a run of one is a single.
+    fn run(&mut self, run: u32, pieces: u32) {
+        if pieces == 0 {
+            return;
+        }
+        if run <= 1 {
+            self.singles = self.singles.saturating_add(pieces);
+        } else {
+            let at = self.runs.entry(run).or_default();
+            *at = at.saturating_add(pieces);
+        }
     }
-    fp.slots.div_ceil(meta.slots_per_chunk.max(1))
+
+    /// A part of footprint `fp` in shape `meta`: slots in one run of a
+    /// chunk lie in one chunk, single slots take a chunk for each chunk's
+    /// worth of them.
+    fn footprint(&mut self, meta: ShapeMeta, fp: Footprint) {
+        if fp.slots == 0 {
+            return;
+        }
+        let chunks = if fp.contiguous {
+            1
+        } else {
+            fp.slots.div_ceil(meta.slots_per_chunk.max(1))
+        };
+        self.singles = self.singles.saturating_add(chunks);
+    }
+
+    /// Whether nothing is needed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.singles == 0 && self.runs.values().all(|&pieces| pieces == 0)
+    }
+
+    /// Every chunk of it.
+    #[must_use]
+    pub fn chunks(&self) -> u32 {
+        self.runs
+            .iter()
+            .map(|(&run, &pieces)| run.saturating_mul(pieces))
+            .fold(self.singles, u32::saturating_add)
+    }
 }
 
 fn split_lend(spare: u32, wants: &[(u32, u128)]) -> Vec<u32> {
@@ -4901,8 +5052,21 @@ mod tests {
                 ..Default::default()
             },
         );
-        let most = pool.instance_chunks_most(&mut eng, &binding, &[]).unwrap();
-        assert_eq!(most, 5, "a chunk of tables and two runs of two");
+        let need = |pool: &mut VmPool, eng: &mut MockPoolEngine| {
+            let mut need = GuestNeed::default();
+            pool.instance_need(eng, &binding, &[], &mut need).unwrap();
+            need
+        };
+        let whole = need(&mut pool, &mut eng);
+        assert_eq!(
+            whole,
+            GuestNeed {
+                runs: [(2, 2)].into_iter().collect(),
+                singles: 1,
+            },
+            "a chunk of tables and two runs of two"
+        );
+        assert_eq!(whole.chunks(), 5);
         let refused = pool.prepare_instance(&mut eng, &mut binding.clone(), &mut events);
         let Err(Error::Exhausted {
             resource: "chunks",
@@ -4913,8 +5077,8 @@ mod tests {
             panic!("short of chunks: {:?}", refused.err());
         };
         assert!(
-            u64::from(most) > wanted,
-            "the part it stopped at ({wanted}) is not the bind's need ({most})"
+            u64::from(whole.chunks()) > wanted,
+            "the part it stopped at ({wanted}) is not the bind's need ({whole:?})"
         );
         assert!(
             pool.open_chunks
@@ -4922,10 +5086,68 @@ mod tests {
                 .all(|(_, chunk)| { Some(chunk.shape) == pool.kv_shape.map(|kv| kv.id) })
         );
         assert_eq!(
-            pool.instance_chunks_most(&mut eng, &binding, &[]).unwrap(),
-            most,
+            need(&mut pool, &mut eng),
+            whole,
             "the parts went back: the need stands"
         );
+    }
+
+    /// Free chunks enough for a run, none adjacent: the chunks in the way
+    /// are moved out (an evacuation) and the run lands, so room the runtime
+    /// counts in chunks is room the run takes. Where the free chunks are
+    /// fewer than the run, nothing moves and the run is refused.
+    #[test]
+    fn a_run_lands_in_free_chunks_that_lie_apart() {
+        let (mut pool, mut eng) = init_pool(8, 0, 0, false);
+        let mut events = Vec::new();
+        // Kv in chunks 1 to 7 (two pages a chunk), then every other chunk's
+        // pages freed: chunks 2, 4 and 6 free, none adjacent.
+        let pages: Vec<u32> = (1..=14).collect();
+        pool.alloc_pages(&mut eng, PageKind::Kv, &pages, &mut events)
+            .unwrap();
+        let chunk_of = |pool: &VmPool, page: u32| match pool.page_get(PageKind::Kv, page) {
+            Some(PageState::Pinned { device_slot }) => {
+                pool.table.physical(device_slot / 2).unwrap()
+            }
+            other => panic!("page {page}: {other:?}"),
+        };
+        let freed: Vec<u32> = pages
+            .iter()
+            .copied()
+            .filter(|&page| chunk_of(&pool, page) % 2 == 0)
+            .collect();
+        pool.free_pages(PageKind::Kv, &freed).unwrap();
+        let limit = pool.committed_phys_limit();
+        assert_eq!(pool.free_chunks_below_limit(), 3);
+        assert!(
+            pool.find_chunk_run(3, limit, &HashMap::new()).is_none(),
+            "no run of three lies free"
+        );
+        let meta = pool.instance_shape.unwrap();
+        let first = pool
+            .alloc_contiguous_chunk_run(&mut eng, meta, 3, &mut events)
+            .expect("the chunks in the way move out");
+        let start = pool.table.physical(first).unwrap();
+        for off in 0..3 {
+            let logical = pool.table.logical(start + off).unwrap();
+            assert_eq!(pool.open_chunks[&logical].pinned_run, Some((first, 3)));
+        }
+        // Every kv page kept at its slot, its chunk moved whole.
+        for page in pages.iter().copied().filter(|page| !freed.contains(page)) {
+            assert!(matches!(
+                pool.page_get(PageKind::Kv, page),
+                Some(PageState::Pinned { .. })
+            ));
+        }
+        assert_eq!(pool.free_chunks_below_limit(), 0);
+        assert!(matches!(
+            pool.alloc_contiguous_chunk_run(&mut eng, meta, 2, &mut events),
+            Err(Error::Exhausted {
+                resource: "chunks",
+                wanted: 2,
+                available: 0,
+            })
+        ));
     }
 
     #[test]
