@@ -1503,8 +1503,12 @@ impl VmPool {
             .committed_segments
             .saturating_add(segments)
             .min(max_segs);
-        engine.commit_segments(target)?;
-        self.committed_segments = target;
+        match engine.commit_segments(target) {
+            Ok(()) => self.committed_segments = target,
+            // The batch can still make room when its frees run.
+            Err(Error::Exhausted { .. }) => {}
+            Err(err) => return Err(err),
+        }
         Ok(())
     }
 
@@ -1751,11 +1755,17 @@ impl VmPool {
         if let Some(slot) = self.try_alloc_slot_below(meta, limit) {
             return Ok(slot);
         }
-        if self.try_commit_more_segments(engine)?
-            && let Some(slot) = self.try_alloc_slot_below(meta, self.committed_phys_limit())
-        {
-            return Ok(slot);
-        }
+        let refusal = match self.try_commit_more_segments(engine) {
+            Ok(true) => {
+                if let Some(slot) = self.try_alloc_slot_below(meta, self.committed_phys_limit()) {
+                    return Ok(slot);
+                }
+                None
+            }
+            Ok(false) => None,
+            Err(err @ Error::Exhausted { .. }) => Some(err),
+            Err(err) => return Err(err),
+        };
         if self.reclaim_until(
             engine,
             Some(meta.id),
@@ -1783,8 +1793,14 @@ impl VmPool {
         let hard = self.hard_budget_chunks();
         if hard > trimmed {
             self.budget_chunks = hard;
+            // A higher limit can expose slots in segments already backed.
             let mut slot = self.try_alloc_slot_below(meta, self.committed_phys_limit());
-            while slot.is_none() && self.try_commit_more_segments(engine)? {
+            while slot.is_none()
+                && refusal.is_none()
+                && self
+                    .try_commit_more_segments(engine)
+                    .inspect_err(|_| self.budget_chunks = trimmed)?
+            {
                 slot = self.try_alloc_slot_below(meta, self.committed_phys_limit());
             }
             self.budget_chunks = trimmed;
@@ -1794,11 +1810,11 @@ impl VmPool {
             }
         }
         self.log_exhausted(meta);
-        Err(Error::Exhausted {
+        Err(refusal.unwrap_or(Error::Exhausted {
             resource: "kv_pages",
             wanted: 1,
             available: 0,
-        })
+        }))
     }
 
     /// Says, now and then, how the pool stood when a slot could not be had.
@@ -4811,6 +4827,7 @@ mod tests {
 
     struct MockPoolEngine {
         table: ChunkTable,
+        refused_bytes: Option<u64>,
         fail_copy: bool,
         fail_kv_copy: bool,
         kv_copies: Vec<KvCopy>,
@@ -4822,6 +4839,7 @@ mod tests {
         fn new(n: u32) -> Self {
             Self {
                 table: ChunkTable::identity(n),
+                refused_bytes: None,
                 fail_copy: false,
                 fail_kv_copy: false,
                 kv_copies: Vec::new(),
@@ -4846,6 +4864,13 @@ mod tests {
             Ok(self.table.clone())
         }
         fn commit_segments(&mut self, _: u32) -> Result<()> {
+            if let Some(bytes) = self.refused_bytes {
+                return Err(Error::Exhausted {
+                    resource: "device memory",
+                    wanted: bytes,
+                    available: 0,
+                });
+            }
             Ok(())
         }
         fn release_segments(&mut self, target: u32) -> Result<()> {
@@ -4959,6 +4984,25 @@ mod tests {
         assert_eq!(units[0].len(), 2);
         pool.release_units(&mut driver, &pinned, events).unwrap();
         assert!(pool.resolve_pinned_record(1).is_err());
+    }
+
+    #[test]
+    fn commit_refusal_reclaims_an_idle_page() {
+        let (mut pool, mut driver) = init_pool(4, 0, 0, false);
+        pool.segment_chunks = 2;
+        pool.max_segments = 2;
+        pool.facts.segments.growth = Growth::Bottom;
+        driver.refused_bytes = Some(2 * pool.facts.chunk_bytes);
+        let kind = PageKind::Kv;
+        let events = &mut Vec::new();
+        pool.alloc_pages(&mut driver, kind, &[0, 1], events)
+            .unwrap();
+        pool.unpin_pages(&mut driver, kind, &[0], UnpinMode::Droppable, events)
+            .unwrap();
+        pool.alloc_pages(&mut driver, kind, &[2], events)
+            .expect("reclaim the idle page after a refused commit");
+        assert!(pool.translate_kv_page(0).is_err());
+        assert!(pool.translate_kv_page(2).is_ok());
     }
 
     /// Guest state takes chunks beside kv: binding it lowers the kv the pool

@@ -241,7 +241,7 @@ pub struct VmTracker {
     budget_ops: AtomicU64,
     last_budget_gen: AtomicU64,
     state: Mutex<VmState>,
-    /// Shared by every take of pages ([`Self::kv_take`]), held alone across
+    /// Shared by every take of pages ([`take_pages`]), held alone across
     /// a guest take ([`guest_take`]): see there.
     take_gate: RwLock<()>,
 }
@@ -1001,6 +1001,13 @@ pub fn tracker(engine_idx: usize) -> Option<Arc<VmTracker>> {
     trackers().read().unwrap().get(&engine_idx).cloned()
 }
 
+/// Takes the read gate before the allocation takes any store lock.
+pub(crate) fn take_pages<T>(engine_idx: usize, allocate: impl FnOnce() -> T) -> T {
+    let tracker = tracker(engine_idx);
+    let _taking = tracker.as_deref().map(VmTracker::kv_take);
+    allocate()
+}
+
 /// The runtime's shared pool as it stands, for a refusal's diagnosis.
 fn shared_line() -> String {
     // Model 0's engine 0: on a multi-engine host the line describes that engine.
@@ -1053,7 +1060,7 @@ pub fn flush_before_fire(
 /// the guest took it, the target fell under what the runtime had handed
 /// out, and the fires holding those pages were refused room with no one
 /// left to give it (the 2 GiB Qwen3-30B-A3B stall). So takes of pages wait
-/// here ([`VmTracker::kv_take`]), what is pending goes to the shard first
+/// here ([`take_pages`]), what is pending goes to the shard first
 /// (frees and unpins alone when the rest is refused), and the target the
 /// take leaves is stated before a page is taken against it again: a shard
 /// tells its capacity events from inside the apply, and a remote one writes
@@ -1618,4 +1625,5 @@ mod tests {
         );
         assert!(tracker.take_gate.try_read().is_ok());
     }
+    mod guest_take;
 }
