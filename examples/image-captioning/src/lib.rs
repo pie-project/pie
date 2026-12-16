@@ -34,13 +34,18 @@
 
 mod png;
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use inferlet::media;
+use inferlet::tokenizer::TextDecoder;
+use inferlet_wire::{ChatRequest, Message, Role};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     /// Which colour the synthesized square is filled with.
     #[serde(default = "default_color")]
     color: String,
@@ -135,6 +140,7 @@ fn sample_token() -> Tensor {
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
+    let template = Format::asked(input.format.as_deref())?;
     let rgb = if input.image_b64.is_some() {
         [0, 0, 0]
     } else {
@@ -161,16 +167,23 @@ async fn main(input: Input) -> Result<Output> {
         .collect::<Result<_>>()?;
     let img = images.first().ok_or("no picture")?;
 
-    // ── THE LEDGER (media-door §0/§1). Text, then each span's own spelling,
-    //    then text. This is the whole of the guest's model-specific knowledge:
-    //    none. `tokens()` answered the bound checkpoint's delimiter and pad
-    //    ids, so nothing here counts a run or names a special.
-    let mut prompt_tokens = chat::system(&input.system);
-    for image in &images {
-        prompt_tokens.extend(image.tokens());
+    // ── THE LEDGER (media-door §0/§1). The user's turn holds the pictures,
+    //    then the question; the format's template writes the turns, and each
+    //    picture stands as its own spelling. `tokens()` answered the bound
+    //    checkpoint's delimiter and pad ids, so nothing here counts a run or
+    //    names a special.
+    let mut user = Message::new(Role::User);
+    for bytes in &pictures {
+        user.push_image(bytes.clone());
     }
-    prompt_tokens.extend(chat::user(&input.question));
-    prompt_tokens.extend(chat::cue());
+    user.push_text(input.question.clone());
+    let req = ChatRequest::new(vec![Message::text(Role::System, &input.system), user]);
+    let mut spans = images.iter().map(media::Image::tokens);
+    let prompt_tokens = template.render(&req, |_| {
+        spans
+            .next()
+            .ok_or_else(|| "a picture past those read".to_string())
+    })?;
     let n = prompt_tokens.len() as u32;
 
     let soft_tokens: u32 = images.iter().map(media::Image::token_count).sum();
@@ -205,18 +218,11 @@ async fn main(input: Input) -> Result<Output> {
     fwd_p.submit(&pipe).context("prefill submit")?;
     let g0 = g0_ch.take_host::<i32>().await?;
 
-    let chat_dec = chat::Decoder::new();
+    let mut chat_dec = TextDecoder::new();
     let mut text = String::new();
-    let mut done = chat::is_stop(g0 as u32);
+    let done = template.is_stop(g0 as u32);
     if !done {
-        match chat_dec.feed(&[g0 as u32])? {
-            chat::Event::Delta(s) => text.push_str(&s),
-            chat::Event::Done(s) => {
-                text = s;
-                done = true;
-            }
-            _ => {}
-        }
+        text.push_str(&chat_dec.feed(&[g0 as u32]));
     }
 
     // ───────────────── 2. THE DECODE LOOP (TEXT ONLY, 1-WIDE) ───────────────
@@ -247,17 +253,10 @@ async fn main(input: Input) -> Result<Output> {
     run_ahead(&pipe, &fwd, budget, async || {
         let t = out.take_host::<Vec<i32>>().await?;
         let token = *t.first().unwrap_or(&0) as u32;
-        if chat::is_stop(token) {
+        if template.is_stop(token) {
             return Ok(ControlFlow::Break(()));
         }
-        match chat_dec.feed(&[token])? {
-            chat::Event::Delta(s) => text.push_str(&s),
-            chat::Event::Done(s) => {
-                text = s;
-                return Ok(ControlFlow::Break(()));
-            }
-            _ => {}
-        }
+        text.push_str(&chat_dec.feed(&[token]));
         Ok(ControlFlow::Continue(()))
     })
     .await?;

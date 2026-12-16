@@ -19,6 +19,7 @@
 //! every canvas reads zeros (no signal), as the reference does.
 //! Multi-canvas speculation is not attempted.
 
+use chat::formats::named::Format;
 use inferlet::eta::diffusion::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +28,9 @@ const CANVAS: u32 = 256;
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     #[serde(default)]
@@ -107,6 +111,7 @@ fn check_schedule(input: &Input) -> Result<()> {
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
+    let template = Format::asked(input.format.as_deref())?;
     check_schedule(&input)?;
     if !model::switch("mode").is_some_and(|mode| mode.values.iter().any(|v| v == "denoise")) {
         return Err(
@@ -139,8 +144,7 @@ async fn main(input: Input) -> Result<Output> {
     }
     let canvases = (max_tokens as u32).div_ceil(length);
 
-    let mut prompt = inferlet::chat::system_user("You are a helpful assistant.", &input.prompt);
-    prompt.extend(inferlet::chat::cue());
+    let mut prompt = template.prompt(Some("You are a helpful assistant."), &input.prompt, None)?;
     if prompt.is_empty() {
         prompt.push(0);
     }
@@ -328,7 +332,7 @@ async fn main(input: Input) -> Result<Output> {
         let mut finished = false;
         for &id in &argmax_canvas {
             let id = id as u32;
-            if inferlet::chat::is_stop(id) {
+            if template.is_stop(id) {
                 finished = true;
                 break;
             }

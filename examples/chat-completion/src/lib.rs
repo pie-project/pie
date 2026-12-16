@@ -7,12 +7,16 @@
 //! The host reads each sampled token for streaming detokenization and stop-token
 //! handling; the sampled token itself remains device-carried into the next pass.
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
+use inferlet::tokenizer::TextDecoder;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     /// The user prompt to complete.
     prompt: String,
     /// Maximum number of tokens to generate.
@@ -57,6 +61,7 @@ fn sample_token(r: &Tensor, temperature: f32, top_p: f32) -> Tensor {
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<String> {
+    let template = Format::asked(input.format.as_deref())?;
     if !(0.0..=1.0).contains(&input.top_p) || input.top_p == 0.0 {
         return Err("top_p must be greater than 0 and at most 1".into());
     }
@@ -71,17 +76,9 @@ async fn main(input: Input) -> Result<String> {
         return Ok(String::new());
     }
 
-    // Chat-template the system and user messages, then add the assistant cue.
-    // `cue` asks for a thinking answer, so the conversation opens as the
-    // template writes it for a thinking request (Qwen3.8 opens with its
-    // reasoning-effort instruction).
-    let mut prompt_tokens =
-        chat::open(Some(&input.system), &[], Some(chat::ReasoningEffort::Xhigh));
-    prompt_tokens.extend(chat::user(&input.prompt));
-    prompt_tokens.extend(chat::cue());
-    if prompt_tokens.is_empty() {
-        prompt_tokens.push(0);
-    }
+    // The system and user messages, then the assistant cue, as the format's
+    // template writes them for a request that leaves thinking to the model.
+    let prompt_tokens = template.prompt(Some(&input.system), &input.prompt, None)?;
     let n = prompt_tokens.len() as u32;
 
     // A conversation's turns reuse its earlier ones within its session.
@@ -112,21 +109,13 @@ async fn main(input: Input) -> Result<String> {
         g0_ch.take_host::<i32>().await?
     };
 
-    let chat_dec = chat::Decoder::new();
+    let mut chat_dec = TextDecoder::new();
     let mut text = String::new();
-    let mut done = chat::is_stop(g0 as u32);
-    if !chat::is_stop(g0 as u32) {
-        match chat_dec.feed(&[g0 as u32])? {
-            chat::Event::Delta(s) => {
-                print!("{s}");
-                text.push_str(&s);
-            }
-            chat::Event::Done(s) => {
-                text = s;
-                done = true;
-            }
-            _ => {}
-        }
+    let done = template.is_stop(g0 as u32);
+    if !done {
+        let s = chat_dec.feed(&[g0 as u32]);
+        print!("{s}");
+        text.push_str(&s);
     }
 
     // ───────────────────────── 2. DECODE LOOP (1-wide) ──────────────────────
@@ -159,20 +148,12 @@ async fn main(input: Input) -> Result<String> {
     run_ahead(&pipe, &fwd, budget, async || {
         let t = out.take_host::<Vec<i32>>().await?;
         let token = *t.first().unwrap_or(&0) as u32;
-        if chat::is_stop(token) {
+        if template.is_stop(token) {
             return Ok(ControlFlow::Break(()));
         }
-        match chat_dec.feed(&[token])? {
-            chat::Event::Delta(s) => {
-                print!("{s}");
-                text.push_str(&s);
-            }
-            chat::Event::Done(s) => {
-                text = s;
-                return Ok(ControlFlow::Break(()));
-            }
-            _ => {}
-        }
+        let s = chat_dec.feed(&[token]);
+        print!("{s}");
+        text.push_str(&s);
         Ok(ControlFlow::Continue(()))
     })
     .await?;

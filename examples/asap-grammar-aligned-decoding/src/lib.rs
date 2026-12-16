@@ -59,7 +59,7 @@
 //! `Vec<Vec<u32>>` of approximations, which is the same recurrence with
 //! different storage.
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::mask::unpack_mask;
@@ -68,6 +68,9 @@ use std::collections::HashMap;
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     #[serde(default = "default_schema")]
@@ -204,6 +207,7 @@ impl Trie {
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
+    let template = Format::asked(input.format.as_deref())?;
     if input.max_tokens == 0 {
         return Err("max_tokens must be at least 1".into());
     }
@@ -215,11 +219,11 @@ async fn main(input: Input) -> Result<Output> {
     // Exact, not truncated: a node gains at most one explored child per round.
     let pairs = input.rounds;
 
-    let mut prompt = chat::system_user(
-        "Generate only the requested JSON value, with no markdown or explanation.",
+    let mut prompt = template.prompt(
+        Some("Generate only the requested JSON value, with no markdown or explanation."),
         &input.prompt,
-    );
-    prompt.extend(chat::cue_without_thinking());
+        Some(false),
+    )?;
     if prompt.is_empty() {
         prompt.push(0);
     }
@@ -235,7 +239,7 @@ async fn main(input: Input) -> Result<Output> {
         let root_alpha_before = trie.alpha[0];
         let constraint = Matcher::new(
             &Grammar::from_json_schema(&input.schema)?,
-            &chat::stop_tokens(),
+            &template.stop_tokens()?,
         );
 
         // A fresh state per round: ASAp resamples the whole string, and a
