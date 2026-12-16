@@ -998,12 +998,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
                 .lock()
                 .unwrap()
                 .attach_vm_tracker(std::sync::Arc::clone(tracker));
-            // Lock ordering invariant (deadlock-free proof):
-            //   EngineLane thread (holds NO store locks) -> VmTracker::on_evicted
-            //   -> drops VmTracker::state mutex BEFORE invoking this callback
-            //   -> acquires stores.kv or stores.rs -> may call tracker.note_free (acquires VmTracker::state).
-            // Runtime tasks acquire stores.kv / stores.rs -> VmTracker::state and NEVER
-            // await EngineLane RPCs while holding stores.kv or stores.rs, so no AB-BA cycle exists.
+            // Page reservations and guest takes lock the take gate before
+            // either store. This callback enters with tracker state unlocked
+            // and may take it under the store lock when it calls note_free.
             let kv_ref = std::sync::Arc::clone(&stores.kv);
             let rs_ref = std::sync::Arc::clone(&stores.rs);
             tracker.set_eviction_handler(std::sync::Arc::new(move |kind, pages| {

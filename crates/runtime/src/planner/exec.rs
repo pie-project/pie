@@ -208,8 +208,10 @@ async fn compact_lists(
         }
     }
     let stores = crate::store::registry::get(model, engine);
-    let prepared = crate::store::registry::with_kv_lock(&stores.kv, "planner-compact", |kv| {
-        kv.prepare_relocate(plan, &fenced)
+    let prepared = crate::store::vm::take_pages(engine, || {
+        crate::store::registry::with_kv_lock(&stores.kv, "planner-compact", |kv| {
+            kv.prepare_relocate(plan, &fenced)
+        })
     });
     let Some(txn) = prepared else {
         return Err("no chunk of the plan empties now".into());
