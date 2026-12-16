@@ -217,12 +217,17 @@ fn arguments(name: &str, arguments: &str) -> Result<Value, String> {
     }
 }
 
-/// A call's name and arguments from the body of its message.
+/// A call's name and arguments from the body of its message: `args` as the
+/// template writes them, or `arguments` where the model names them so; a
+/// call that gives neither takes none.
 pub fn parse_call(body: &str) -> Option<(String, String)> {
     let call: Value = serde_json::from_str(body).ok()?;
     let name = call["name"].as_str()?.to_string();
-    let arguments = call.get("args").filter(|args| args.is_object())?;
-    Some((name, arguments.to_string()))
+    let arguments = match call.get("args").or_else(|| call.get("arguments")) {
+        Some(arguments) => arguments.as_object().cloned()?,
+        None => Map::new(),
+    };
+    Some((name, Value::Object(arguments).to_string()))
 }
 
 #[cfg(test)]
@@ -267,13 +272,68 @@ mod tests {
             parse_call(r#"{"name":"f","args":{"b":"</x>","a":[1]}}"#),
             Some(("f".into(), r#"{"b":"</x>","a":[1]}"#.into()))
         );
+        // As main's `chat-template` Inkling decoder reads one too.
+        assert_eq!(
+            parse_call(r#"{"name":"f","arguments":{"a":1}}"#),
+            Some(("f".into(), r#"{"a":1}"#.into()))
+        );
+        assert_eq!(
+            parse_call(r#"{"name":"f"}"#),
+            Some(("f".into(), "{}".into()))
+        );
         for none in [
             "",
             "{}",
             r#"{"name":"f","args":[]}"#,
+            r#"{"name":"f","arguments":"{}"}"#,
             r#"{"name":"f","args":{"#,
         ] {
             assert_eq!(parse_call(none), None, "{none}");
         }
+    }
+
+    /// Main's `chat-template` Inkling 2 (`inkling::tests`, `Inkling::open`
+    /// and `assistant_calls`) and this driver write the same text: the tools
+    /// declared ahead of everything, their specs one JSON list with its keys
+    /// sorted, and a call as a model message of its own, named, then the
+    /// end of sampling.
+    #[test]
+    fn tools_and_a_call_are_the_text_the_chat_template_crate_writes() {
+        let tool = r#"{"type":"function","function":{"name":"read","description":"Read a file.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}"#;
+        assert_eq!(
+            declared(&[tool.to_string()]),
+            r#"[{"description":"Read a file.","name":"read","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},"type":"function"}]"#
+        );
+
+        let mut called = Message::new(Role::Assistant);
+        called.content = "On it.".into();
+        called.tool_calls = vec![inferlet_wire::ToolCall {
+            id: "call_0".into(),
+            name: "read".into(),
+            arguments: r#"{"path":"a.rs","all":true}"#.into(),
+        }];
+        let mut req = ChatRequest::new(vec![Message::text(Role::User, "q"), called]);
+        req.tools = vec![tool.to_string()];
+        let text = Format::Inkling2.write(&req).unwrap().text();
+        let declare = format!(
+            "<|message_system|>tool_declare<|content_xml|>{}<|end_message|>",
+            declared(&req.tools)
+        );
+        assert!(text.starts_with(&declare), "{text}");
+        assert!(
+            text.ends_with(
+                "<|message_model|><|content_text|>On it.<|end_message|>\
+                 <|message_model|>read<|content_invoke_tool_json|>\
+                 {\"name\":\"read\",\"args\":{\"all\":true,\"path\":\"a.rs\"}}<|end_message|>\
+                 <|content_model_end_sampling|>"
+            ),
+            "{text}"
+        );
+        // The call written reads back as it was made.
+        let body = r#"{"name":"read","args":{"all":true,"path":"a.rs"}}"#;
+        assert_eq!(
+            parse_call(body),
+            Some(("read".into(), r#"{"all":true,"path":"a.rs"}"#.into()))
+        );
     }
 }
