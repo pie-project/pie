@@ -2191,10 +2191,6 @@ mod lb1_tests {
     fn n2_n4_all_31_packages_trace_desugar_and_check_clean() {
         let deployments_list: &[(&str, &str)] = &[
             (
-                "deepseek4",
-                "dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",
-            ),
-            (
                 "gemma4_diffusion",
                 "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16",
             ),
@@ -2372,8 +2368,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            93,
-            "expected 93 single-file model packages in models/"
+            92,
+            "expected 92 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
