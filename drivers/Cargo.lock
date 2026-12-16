@@ -64,6 +64,7 @@ name = "chatml"
 version = "0.1.0"
 dependencies = [
  "chat",
+ "golden",
  "inferlet",
  "inferlet-wire",
  "serde_json",
@@ -585,6 +586,7 @@ name = "qwen4"
 version = "0.1.0"
 dependencies = [
  "chat",
+ "golden",
  "grammar",
  "inferlet",
  "inferlet-wire",
