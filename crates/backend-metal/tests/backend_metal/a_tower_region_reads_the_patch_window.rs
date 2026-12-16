@@ -371,10 +371,14 @@ fn a_narrow_text_fire_fits_its_image_patches() {
 
     // Leave room for the declared context beside the weights, but force a narrower fire.
     let asked = 4096;
-    let (tokens, patches) = load(asked, None, 344 << 20, 16 << 10);
+    let device_budget = 344 << 20;
+    let (tokens, patches) = load(asked, None, device_budget, 16 << 10);
+    assert!(
+        tokens < 1024,
+        "expected fewer than 1024 served tokens with a {device_budget}-byte device budget \
+         (requested {asked}, served {tokens}, patch rows {patches})"
+    );
     assert_eq!(patches, 4 * tokens, "patch rows follow the served fire");
-    assert!(tokens < asked, "device memory must narrow the fire");
-    assert!(patches < 4096, "the patch window must stay below the cap");
 
     let served = [(512, None), (512, Some(1024))]
         .map(|(tokens, patches)| load(tokens, patches, 512 << 20, 1 << 20));
