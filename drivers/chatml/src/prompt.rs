@@ -60,6 +60,14 @@ pub fn build_with<P>(
         {
             return Err("this model takes a system message only as the first".into());
         }
+        if t.variant.tools == ToolSyntax::None
+            && (!req.tools.is_empty()
+                || messages
+                    .iter()
+                    .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty()))
+        {
+            return Err("this model's template writes no tools, calls or results".into());
+        }
         // The template opens on one system turn: the first system message
         // and the tools (described even under `tool_choice: none`, because
         // the conversation may replay calls to them).
@@ -75,7 +83,8 @@ pub fn build_with<P>(
         if !tokens.is_empty() {
             ends.push(tokens.len() as u32);
         }
-        for m in messages.iter().take(lead).skip(1) {
+        let later = if t.variant.later_systems { lead } else { 1 };
+        for m in messages.iter().take(later).skip(1) {
             tokens.extend(t.system(&m.content));
             ends.push(tokens.len() as u32);
         }
@@ -87,6 +96,7 @@ pub fn build_with<P>(
         while at < messages.len() {
             let m = &messages[at];
             match m.role {
+                Role::System if !t.variant.later_systems => {}
                 Role::System => tokens.extend(t.system(&m.content)),
                 Role::User => {
                     // The template's text and the client's up to a picture are
@@ -244,5 +254,85 @@ mod tests {
         req.prompt_tokens = Some(vec![5]);
         t.bos = Some(7);
         assert_eq!(build(&req, &t).unwrap().tokens, [5]);
+    }
+    /// A template over the bytes of a text, its knobs `args`.
+    fn stated(args: serde_json::Value) -> Template {
+        Template::new(
+            |text| text.bytes().map(u32::from).collect(),
+            Specials {
+                im_start: 1000,
+                im_end: 1001,
+                endoftext: 1002,
+                think: None,
+            },
+            Variant::of_args(&args).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// What `tokens` spell, over [`stated`]'s bytes.
+    fn spelled(tokens: &[u32]) -> String {
+        tokens
+            .iter()
+            .map(|&t| match t {
+                1000 => "<|im_start|>".into(),
+                1001 => "<|im_end|>".into(),
+                9000.. => format!("[{}]", t - 9000),
+                t => char::from(t as u8).to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_picture_stands_where_the_client_put_it() {
+        let t = stated(serde_json::json!({"thinks": false, "trims": false}));
+        let mut m = Message::text(Role::User, "a ");
+        m.push_image(vec![7]);
+        m.push_text(" b");
+        m.push_image(vec![8]);
+        let req = ChatRequest::new(vec![m]);
+        let see = |bytes: &[u8]| Ok((vec![9000 + u32::from(bytes[0])], bytes[0]));
+        let prompt = build_with(&req, &t, see).unwrap();
+        assert_eq!(prompt.images, [7, 8]);
+        let text = spelled(&prompt.tokens);
+        assert!(
+            text.contains("<|im_start|>user\na [7] b[8]<|im_end|>"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_template_that_writes_one_system_message_drops_the_rest() {
+        let req = ChatRequest::new(vec![
+            Message::text(Role::System, "one"),
+            Message::text(Role::System, "two"),
+            Message::text(Role::User, "hi"),
+            Message::text(Role::System, "three"),
+            Message::text(Role::User, "you"),
+        ]);
+        let written = |later: bool| {
+            let t = stated(serde_json::json!({"thinks": false, "later_systems": later}));
+            spelled(&build(&req, &t).unwrap().tokens)
+        };
+        let all = written(true);
+        assert!(all.contains("two") && all.contains("three"), "{all}");
+        let first = written(false);
+        assert!(first.contains("one") && first.contains("you"), "{first}");
+        assert!(
+            !first.contains("two") && !first.contains("three"),
+            "{first}"
+        );
+    }
+
+    #[test]
+    fn a_template_of_no_tools_refuses_tools_and_results() {
+        let t = stated(serde_json::json!({"thinks": false, "tools": "none"}));
+        let mut req = ChatRequest::new(vec![Message::text(Role::User, "hi")]);
+        assert!(build(&req, &t).is_ok());
+        req.tools = vec![r#"{"type":"function","function":{"name":"f"}}"#.into()];
+        assert!(build(&req, &t).is_err());
+        req.tools.clear();
+        req.messages.push(Message::text(Role::Tool, "7"));
+        assert!(build(&req, &t).is_err());
     }
 }

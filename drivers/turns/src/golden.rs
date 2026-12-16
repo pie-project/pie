@@ -2,6 +2,7 @@
 //! recorded by `tests/drivers/release_goldens.py`): the text of every
 //! prompt, and its tokens where the releases' tokenizers are on hand.
 
+use inferlet::pieces::Mark;
 use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
 use serde_json::{Value, json};
 
@@ -18,8 +19,21 @@ fn named<'a>(rows: &'a [Value], name: &Value) -> &'a Value {
     rows.iter().find(|r| &r["name"] == name).unwrap()
 }
 
-/// Each row: the release, the request its scenario makes, the row.
+/// Each row: the release, the request its scenario makes, the row. A release
+/// that reads pictures has its own scenarios, every content a list of parts:
+/// its template writes nothing for a string.
 fn rows() -> Vec<(Value, ChatRequest, Value)> {
+    let mut rows = rows_of("");
+    rows.extend(rows_of("paddleocr_vl/"));
+    rows
+}
+
+/// A picture as the release's template writes it, before its processor
+/// lays its placeholder out to the picture's size.
+const PICTURE: &str = "<|IMAGE_START|><|IMAGE_PLACEHOLDER|><|IMAGE_END|>";
+
+fn rows_of(dir: &str) -> Vec<(Value, ChatRequest, Value)> {
+    let golden = |name: &str| golden(&format!("{dir}{name}"));
     let (releases, scenarios) = (golden("releases.json"), golden("render.scenario.json"));
     let rows = golden("render.expected.json");
     assert_eq!(rows.len(), releases.len() * scenarios.len());
@@ -38,7 +52,11 @@ fn a_prompt_is_the_text_the_releases_template_writes() {
     for (release, req, row) in rows() {
         let t = Template::of_args(&release["driver_args"]).unwrap();
         assert_eq!(t.refuses(&req), None);
-        let text = t.chat.unwrap().write(&req).text();
+        let pictured = t.chat.unwrap().write(&req, |p, _| {
+            p.control(PICTURE);
+            Ok(())
+        });
+        let text = pictured.unwrap().text();
         assert_eq!(
             json!(text),
             row["text"],
@@ -65,7 +83,10 @@ fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
         let tokenizer = held.as_ref().unwrap();
         t.stop_ids(|s| tokenizer.token_to_id(s)).unwrap();
         goldens.check(tokenizer, &row, &row["tokens"], |encode| {
-            prompt::build(&req, &t, None, encode).tokens
+            let see = |_: &[u8]| Ok((encode(&[(Mark::Control, PICTURE)]), ()));
+            prompt::build_with(&req, &t, None, encode, see)
+                .unwrap()
+                .tokens
         });
     }
     goldens.finish();

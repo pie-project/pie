@@ -1019,7 +1019,9 @@ impl Program {
         // each one token of the model's tokenizer, pinned at its id.
         for (part, Media::Image(image)) in &media {
             let Some(m) = &image.markers else { continue };
-            for marker in [&m.prefix, &m.placeholder, &m.suffix] {
+            // A release that marks no start or end states an empty one.
+            let around = [&m.prefix, &m.suffix].into_iter().filter(|s| !s.is_empty());
+            for marker in around.chain([&m.placeholder]) {
                 if !tokenizers
                     .values()
                     .any(|(spec, _)| spec.specials.contains_key(marker))

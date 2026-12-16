@@ -544,7 +544,6 @@ fn media_difference(
     knobs: &Knobs,
     ids: Option<&Ids>,
 ) -> Result<Vec<String>, String> {
-    let was = d.stills(&FRAMED)?;
     let is = program.media(knobs);
     let image = is
         .iter()
@@ -552,6 +551,25 @@ fn media_difference(
             poem::star::Media::Image(i) => (part.clone(), i),
         })
         .next();
+    // Where the program widens a still to a least side before it frames it and
+    // the older package does not, the older frame of the still so widened is
+    // the one to agree with.
+    let least = match &image {
+        Some((_, i)) => match i.resize {
+            poem::star::Resize::Smart { min_side, .. } => min_side.unwrap_or(0),
+            _ => 0,
+        },
+        None => 0,
+    };
+    let widened = FRAMED.map(|(h, w)| {
+        let by = |n: u32| (u64::from(n) * u64::from(least) / u64::from(h.min(w))) as u32;
+        if h.min(w) < least {
+            (by(h), by(w))
+        } else {
+            (h, w)
+        }
+    });
+    let was = d.stills(&widened)?;
     match (was, image) {
         (None, None) => Ok(Vec::new()),
         (Some(_), None) => Err("the deployment reads stills and the program none".into()),

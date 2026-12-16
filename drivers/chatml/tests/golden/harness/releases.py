@@ -23,11 +23,17 @@ QWEN3 = {"preserve_thinking": False, "tools": "json", "reasoning_effort": False,
 QWEN3_2507 = {"thinks": False, "tools": "json", "reasoning_effort": False, "trims": False}
 QWEN25 = dict(QWEN3_2507, default_system=SYSTEM, default_tools_system=SYSTEM)
 CODER = dict(QWEN3_2507, tools="coder", default_tools_system=CODING)
+QWEN3_VL = dict(QWEN3_2507, later_systems=False)
+QWEN25_VL = dict(QWEN3_2507, tools="none", default_system="You are a helpful assistant.")
 QWEN38 = {"preserve_thinking": True, "tools": "xml", "reasoning_effort": True, "think_cue": True}
+VL3 = ("2B-Instruct", "4B-Instruct", "8B-Instruct", "30B-A3B-Instruct")
+VL25 = ("3B", "7B", "32B", "72B")
 RELEASES = [
     ("qwen25", QWEN25, ["Qwen/Qwen2.5-%s-Instruct" % s for s in ("0.5B", "1.5B", "3B", "7B", "14B", "32B", "72B")]),
     ("qwen3", QWEN3, ["Qwen/Qwen3-" + s for s in ("0.6B", "1.7B", "4B", "8B", "14B", "32B", "30B-A3B", "235B-A22B")]),
     ("qwen3_2507", QWEN3_2507, ["Qwen/Qwen3-%s-Instruct-2507" % s for s in ("4B", "30B-A3B", "235B-A22B")]),
+    ("qwen3_vl", QWEN3_VL, ["Qwen/Qwen3-VL-" + s for s in VL3]),
+    ("qwen25_vl", QWEN25_VL, ["Qwen/Qwen2.5-VL-%s-Instruct" % s for s in VL25]),
     ("qwen3_coder", CODER, ["Qwen/Qwen3-Coder-%s-Instruct" % s for s in ("30B-A3B", "480B-A35B")]),
     ("qwen38_flash_next", QWEN38, ["Qwen/Qwen3.8-Flash-Next"]),
     ("bonsai_2p5", QWEN38, ["prism-ml/Ternary-Bonsai-2.5-27B-mlx-2bit"]),
@@ -36,7 +42,8 @@ RELEASES = [
 # The releases that read pictures, over `picture.scenario.json`.
 PICTURES = [
     ("qwen35", {}, ["Qwen/Qwen3.5-9B", "Qwen/Qwen3.5-27B"]),
-    ("qwen3_vl", QWEN3_2507, ["Qwen/Qwen3-VL-" + s for s in ("2B-Instruct", "4B-Instruct", "8B-Instruct", "30B-A3B-Instruct")]),
+    ("qwen3_vl", QWEN3_VL, ["Qwen/Qwen3-VL-" + s for s in VL3]),
+    ("qwen25_vl", QWEN25_VL, ["Qwen/Qwen2.5-VL-%s-Instruct" % s for s in VL25]),
 ]
 
 

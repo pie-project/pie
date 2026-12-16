@@ -7,10 +7,11 @@
 //! nothing: these templates write neither.
 
 use inferlet::pieces::Pieces;
-use inferlet_wire::{ChatRequest, Role, ToolChoice};
+use inferlet_wire::{ChatRequest, Message, Part, Role, ToolChoice};
 use serde_json::Value;
 
-const KNOBS: &str = "`system`, `user`, `assistant`, `cue`, `stop`, `end`, `strip` and `squeeze`";
+const KNOBS: &str = "`open`, `system`, `user`, `assistant`, `cue`, `stop`, `end`, `strip`, `squeeze` \
+                     and `pictures`";
 
 /// What a pattern writes before and after its message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +38,8 @@ impl Pattern {
 /// How a chat is written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chat {
+    /// What opens the conversation, ahead of its first message.
+    pub open: String,
     /// `None` refuses a system message.
     pub system: Option<Pattern>,
     pub user: Pattern,
@@ -48,6 +51,9 @@ pub struct Chat {
     /// Each two newlines of a user's or an assistant's message are written
     /// one, where a blank line separates turns.
     pub squeeze: bool,
+    /// A user's pictures are written ahead of all the turn's text, wherever
+    /// the client put them (`pictures = "first"`); otherwise they are refused.
+    pub pictures: bool,
 }
 
 /// The template as `driver_args` state it.
@@ -77,6 +83,7 @@ impl Template {
         let (mut system, mut user, mut assistant) = (None, None, None);
         let (mut cue, mut stop, mut end) = (None, None, None);
         let (mut strip, mut squeeze) = (None, None);
+        let (mut open, mut pictures) = (None, None);
         for (key, value) in args {
             let text = || {
                 value
@@ -89,6 +96,7 @@ impl Template {
                     .ok_or_else(|| format!("`driver_args.{key}` is a boolean, not {value}"))
             };
             match key.as_str() {
+                "open" => open = Some(text()?.to_string()),
                 "system" => system = Some(Pattern::of(key, text()?)?),
                 "user" => user = Some(Pattern::of(key, text()?)?),
                 "assistant" => assistant = Some(Pattern::of(key, text()?)?),
@@ -97,6 +105,10 @@ impl Template {
                 "end" => end = Some(text()?.to_string()),
                 "strip" => strip = Some(flag()?),
                 "squeeze" => squeeze = Some(flag()?),
+                "pictures" if value == "first" => pictures = Some(true),
+                "pictures" => {
+                    return Err(format!("`driver_args.pictures` is \"first\", not {value}"));
+                }
                 other => {
                     return Err(format!(
                         "the turns driver reads {KNOBS} from `driver_args`, not `{other}`"
@@ -108,14 +120,24 @@ impl Template {
             stop.ok_or("the turns driver needs `driver_args.stop`: the token that ends a turn")?;
         let chat = match (user, assistant, cue) {
             (Some(user), Some(assistant), Some(cue)) => Some(Chat {
+                open: open.unwrap_or_default(),
                 system,
                 user,
                 assistant,
                 cue,
                 strip: strip.unwrap_or(false),
                 squeeze: squeeze.unwrap_or(false),
+                pictures: pictures.unwrap_or(false),
             }),
-            (None, None, None) if system.is_none() && strip.is_none() && squeeze.is_none() => None,
+            (None, None, None)
+                if open.is_none()
+                    && system.is_none()
+                    && strip.is_none()
+                    && squeeze.is_none()
+                    && pictures.is_none() =>
+            {
+                None
+            }
             _ => {
                 return Err(
                     "the turns driver writes a chat by `driver_args`' `user`, `assistant` and \
@@ -166,7 +188,7 @@ impl Template {
                 Some("this model's template writes no tool calls or results".to_string())
             } else if m.role == Role::System && chat.system.is_none() {
                 Some("this model's template writes no system message".to_string())
-            } else if !m.images.is_empty() {
+            } else if !m.images.is_empty() && !(chat.pictures && m.role == Role::User) {
                 Some("this model's template writes no pictures".to_string())
             } else {
                 None
@@ -176,10 +198,15 @@ impl Template {
 }
 
 impl Chat {
-    /// The conversation and the cue. A turn may open on plain text, so no
-    /// message's end is marked ([`Pieces::close`]).
-    pub fn write(&self, req: &ChatRequest) -> Pieces {
+    /// The conversation and the cue, each picture by `picture`. A turn may
+    /// open on plain text, so no message's end is marked ([`Pieces::close`]).
+    pub fn write(
+        &self,
+        req: &ChatRequest,
+        mut picture: impl FnMut(&mut Pieces, &[u8]) -> Result<(), String>,
+    ) -> Result<Pieces, String> {
         let mut pieces = Pieces::new();
+        pieces.control(&self.open);
         for m in &req.messages {
             let (pattern, squeeze) = match m.role {
                 Role::System => (self.system.as_ref(), false),
@@ -189,12 +216,12 @@ impl Chat {
             };
             // A role with no pattern was refused ([`Template::refuses`]).
             let Some(pattern) = pattern else { continue };
-            let text = if self.strip {
-                m.content.trim()
-            } else {
-                &m.content
-            };
+            let said = text(m);
+            let text = if self.strip { said.trim() } else { &said };
             pieces.control(&pattern.before);
+            for bytes in &m.images {
+                picture(&mut pieces, bytes)?;
+            }
             if squeeze {
                 pieces.data(&text.replace("\n\n", "\n"));
             } else {
@@ -203,8 +230,20 @@ impl Chat {
             pieces.control(&pattern.after);
         }
         pieces.control(&self.cue);
-        pieces
+        Ok(pieces)
     }
+}
+
+/// A message's text, its parts one after another with nothing between, as
+/// the templates write them.
+fn text(m: &Message) -> String {
+    m.parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text(text) => Some(text.as_str()),
+            Part::Image(_) => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -233,7 +272,7 @@ mod tests {
         ]);
         assert_eq!(t.refuses(&req), None);
         assert_eq!(
-            t.chat.unwrap().write(&req).text(),
+            t.chat.unwrap().write(&req, |_, _| Ok(())).unwrap().text(),
             "Be\n\nbrief.\n\nUser: a\nb\n\nc {}\n\nAssistant: ok\n\nUser: d\n\nAssistant:"
         );
     }
@@ -270,6 +309,26 @@ mod tests {
     }
 
     #[test]
+    fn pictures_lead_a_turn_where_the_template_writes_them_and_else_are_refused() {
+        let mut m = Message::text(Role::User, "a");
+        m.push_image(vec![7]);
+        m.push_text("b");
+        let req = ChatRequest::new(vec![m]);
+        let mut args = falcon();
+        let blind = Template::of_args(&args).unwrap();
+        assert!(blind.refuses(&req).unwrap().contains("pictures"));
+        args["pictures"] = json!("first");
+        args["open"] = json!("<s>");
+        let t = Template::of_args(&args).unwrap();
+        assert_eq!(t.refuses(&req), None);
+        let written = t.chat.unwrap().write(&req, |p, bytes| {
+            p.control(&format!("[{}]", bytes[0]));
+            Ok(())
+        });
+        assert_eq!(written.unwrap().text(), "<s>\n\nUser: [7]ab\n\nAssistant:");
+    }
+
+    #[test]
     fn driver_args_are_refused_by_name() {
         let refused = |args: Value| Template::of_args(&args).unwrap_err();
         assert!(refused(json!({})).contains("driver_args.stop"));
@@ -279,6 +338,8 @@ mod tests {
         assert!(refused(json!({"stop": "s", "user": "{}"})).contains("all three"));
         assert!(refused(json!({"stop": "s", "user": "{} {}"})).contains("driver_args.user"));
         assert!(refused(json!({"stop": "s", "user": "x"})).contains("driver_args.user"));
+        assert!(refused(json!({"stop": "s", "open": "x"})).contains("all three"));
+        assert!(refused(json!({"stop": "s", "pictures": true})).contains("driver_args.pictures"));
         assert!(refused(json!([1])).contains("table"));
         let t = Template::of_args(&json!({"stop": "a", "end": "b"})).unwrap();
         assert_eq!(t.stop_ids(|s| (s == "a").then_some(1)), {
