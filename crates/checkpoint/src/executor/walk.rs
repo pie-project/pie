@@ -1777,11 +1777,13 @@ impl Walk<'_, '_> {
                         n if n == total * 4 => 4,
                         n if n == total * 8 => 8,
                         n if n == total * 6 => 6,
+                        n if n == total * 5 => 5,
+                        n if n == total * 3 => 3,
                         n if n == total * 2 => 2,
                         _ => {
                             return Err(invalid(format!(
                                 "{} bytes of MLX affine codes fill {total} elements at \
-                                 neither two, four, six nor eight bits",
+                                 neither two, three, four, five, six nor eight bits",
                                 bytes.len()
                             )));
                         }

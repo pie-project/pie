@@ -211,9 +211,10 @@ fn lift_snapshot_config(path: &Path) -> Result<Vec<u8>> {
             config.display(),
         )
     })?;
-    serde_json::from_str::<serde_json::Value>(&raw)
+    let spelled = checkpoint::file::snapshot::python_literals(&raw);
+    serde_json::from_str::<serde_json::Value>(&spelled)
         .map_err(|err| anyhow!("cannot parse {}: {err}", config.display()))?;
-    Ok(raw.into_bytes())
+    Ok(spelled.into_bytes())
 }
 
 #[derive(Debug, Default, Clone, Copy)]

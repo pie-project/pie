@@ -133,7 +133,9 @@ pub fn expected_layers(checkpoint: &Path, deployment_name: &str) -> Option<u32> 
         carried_config(checkpoint)
     };
     if let Some(bytes) = config_bytes
-        && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Ok(doc) = serde_json::from_str::<serde_json::Value>(
+            &checkpoint::file::snapshot::python_literals(&String::from_utf8_lossy(&bytes)),
+        )
         && let Some(n) = doc
             .get("num_hidden_layers")
             .or_else(|| {
