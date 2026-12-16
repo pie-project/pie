@@ -573,44 +573,6 @@ fn line_of(text: &str, table: &str, field: &str) -> Option<usize> {
     None
 }
 
-/// `[model] rope_scaling`: the YaRN a deployment stretches its model's
-/// native context by.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RopeScalingConfig {
-    pub rope_type: String,
-    pub factor: f64,
-    #[serde(default)]
-    pub original_max_position_embeddings: Option<u32>,
-}
-
-impl RopeScalingConfig {
-    /// The whole YaRN factor this states.
-    ///
-    /// # Errors
-    ///
-    /// A type other than YaRN, or a factor not a whole number past one.
-    pub fn yarn(&self) -> Result<u32> {
-        ensure!(
-            self.rope_type == "yarn",
-            "model.rope_scaling: pie stretches a served context by YaRN, not {:?}; other \
-             scalings are what a model's own package states",
-            self.rope_type
-        );
-        ensure!(
-            self.factor > 1.0 && self.factor.fract() == 0.0 && self.factor < 1024.0,
-            "model.rope_scaling.factor is a whole number past 1, not {}",
-            self.factor
-        );
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "checked whole and in range above"
-        )]
-        Ok(self.factor as u32)
-    }
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelConfig {
@@ -631,34 +593,9 @@ pub struct ModelConfig {
     /// and shapes, else by a package of the catalog.
     #[serde(default)]
     pub spec: Option<String>,
-    /// The weight precision to serve (`bf16`, `u4g64`, or a mixed recipe's
-    /// banks joined with `+`, as `u4g64+u2g64`). The checkpoint stores its own
-    /// and is served at it; stating one picks between artifacts of one model
-    /// and refuses a checkpoint stored at another. Omit to serve what is
-    /// stored.
-    #[serde(default)]
-    pub weight_precision: Option<String>,
     /// The dtype the kv cache is kept at. Omit for the model's default.
     #[serde(default)]
     pub kv_dtype: Option<String>,
-    /// Parts of the checkpoint to leave unloaded (`vision`, `selfcond`).
-    #[serde(default)]
-    pub skip_parts: Vec<String>,
-    /// The drafter to serve with (`mtp`, `dflash`, `dflash2`, `dspark`,
-    /// `eagle`), or `none` to serve without the checkpoint's. The artifact
-    /// must carry it — `ztensor import <target-dir> --aux <head-dir> --deployment <name>`
-    /// overlays an auxiliary head. Omit to serve with whatever the checkpoint
-    /// carries.
-    #[serde(default)]
-    pub drafter: Option<String>,
-    /// A rope scaling to serve the model past its native context, as
-    /// config.json (or vLLM's `--hf-overrides`) spells one: `{ rope_type =
-    /// "yarn", factor = 4 }`, the factor whole, its
-    /// `original_max_position_embeddings` the package's native context.
-    /// Unstated, a YaRN the checkpoint's config.json states is served where
-    /// the model's package does not turn one on its own.
-    #[serde(default)]
-    pub rope_scaling: Option<RopeScalingConfig>,
     /// The driver that serves the HTTP API routes: its name (`chatml`, the
     /// `share/pie/drivers/chatml.wasm` of an install), or a path to a
     /// component of your own (one with a `/`, or ending `.wasm`);
@@ -675,65 +612,22 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
-    /// What this config changes about the deployment its checkpoint states.
+    /// What this config changes about the deployment its checkpoint states:
+    /// the kv dtype alone.
     ///
     /// # Errors
     ///
-    /// A precision or kv dtype word this build does not know; a part or
-    /// drafter word is checked against the model when the deployment is
-    /// composed.
+    /// A kv dtype word this build does not know.
     pub fn overrides(&self) -> Result<runtime::engine::load::Overrides> {
-        let dtype = |word: &str, field: &str| {
-            poem::star::dtype_of(word.trim())
-                .ok_or_else(|| anyhow::anyhow!("model.{field} = {word:?} names no dtype"))
-        };
-        let precision = self
-            .weight_precision
-            .as_deref()
-            .map(|words| {
-                words
-                    .split('+')
-                    .map(|w| {
-                        poem::star::precision_of(w.trim()).ok_or_else(|| {
-                            anyhow::anyhow!("model.weight_precision = {w:?} names no dtype")
-                        })
-                    })
-                    .collect()
+        let kv = (self.kv_dtype.as_deref())
+            .map(|word| {
+                poem::star::dtype_of(word.trim())
+                    .ok_or_else(|| anyhow::anyhow!("model.kv_dtype = {word:?} names no dtype"))
             })
             .transpose()?;
-        let kv = self
-            .kv_dtype
-            .as_deref()
-            .map(|w| dtype(w, "kv_dtype"))
-            .transpose()?;
-        let off = self
-            .skip_parts
-            .iter()
-            .map(|word| word.trim().to_string())
-            .collect();
-        let drafter = match self.drafter.as_deref().map(str::trim) {
-            None => None,
-            Some("none") => Some(None),
-            Some(word) => Some(Some(word.to_string())),
-        };
         Ok(runtime::engine::load::Overrides {
-            precision,
             kv,
-            off,
-            drafter,
-            tp: None,
-            ep: None,
-            rank: None,
-            expert_replicas: None,
-            yarn: self
-                .rope_scaling
-                .as_ref()
-                .map(RopeScalingConfig::yarn)
-                .transpose()?,
-            yarn_original: self
-                .rope_scaling
-                .as_ref()
-                .and_then(|r| r.original_max_position_embeddings),
+            ..Default::default()
         })
     }
 
@@ -795,27 +689,8 @@ impl ModelConfig {
                 !spec.trim().is_empty(),
                 "model.spec must name an entry or a path"
             );
-            self.refuse_unserved_keys(spec)?;
         }
         self.overrides()?;
-        Ok(())
-    }
-
-    /// Refuses the keys a program, `spec`, has no use for: it serves its
-    /// checkpoint as stored, and what these pick, the checkpoint states.
-    pub(crate) fn refuse_unserved_keys(&self, spec: &str) -> Result<()> {
-        for (stated, key) in [
-            (self.weight_precision.is_some(), "weight_precision"),
-            (!self.skip_parts.is_empty(), "skip_parts"),
-            (self.drafter.is_some(), "drafter"),
-            (self.rope_scaling.is_some(), "rope_scaling"),
-        ] {
-            ensure!(
-                !stated,
-                "model.{key} does not apply to a program (`model.spec = {spec:?}`), which \
-                 serves the checkpoint as it is stored: delete it"
-            );
-        }
         Ok(())
     }
 }
@@ -1408,7 +1283,8 @@ device = ["metal:0"]
     /// disk tier, a positive budget is its size, and a disk path or
     /// persistence beside a stated 0 is refused by name.
     /// A program (`[model] spec`) serves `weights` as stored: of the keys
-    /// that pick a deployment, `kv_dtype` alone applies.
+    /// that picked an older package's deployment, `kv_dtype` alone is left,
+    /// and the others are unknown keys.
     #[test]
     fn a_program_serves_its_weights_as_stored() {
         let program = MINIMAL_METAL.replace(
@@ -1418,16 +1294,19 @@ device = ["metal:0"]
         let cfg = Config::parse_file(&program, None).expect("a program's config");
         assert_eq!(cfg.model.spec.as_deref(), Some("qwen35_d0p8b"));
         assert_eq!(cfg.model.source, "./Qwen3.5-0.8B");
-        for key in [
-            "weight_precision = \"bf16\"",
-            "skip_parts = [\"vision\"]",
-            "drafter = \"mtp\"",
-            "rope_scaling = { rope_type = \"yarn\", factor = 4 }",
+        for (key, line) in [
+            ("weight_precision", "weight_precision = \"bf16\""),
+            ("skip_parts", "skip_parts = [\"vision\"]"),
+            ("drafter", "drafter = \"mtp\""),
+            (
+                "rope_scaling",
+                "rope_scaling = { rope_type = \"yarn\", factor = 4 }",
+            ),
         ] {
-            let stated = program.replace("kv_dtype = \"e4m3\"", key);
+            let stated = program.replace("kv_dtype = \"e4m3\"", line);
             let why = Config::parse_file(&stated, None).unwrap_err();
             assert!(
-                format!("{why:#}").contains("does not apply to a program"),
+                format!("{why:#}").contains(&format!("unknown key `model.{key}`")),
                 "{key}: {why:#}"
             );
         }

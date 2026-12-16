@@ -506,10 +506,7 @@ fn served_program(
     let (spec, picked) = match &m.spec {
         Some(spec) => (spec.clone(), "named by `[model] spec`"),
         None => match unnamed_entry(checkpoint, platform).map_err(|why| said(&why))? {
-            Unnamed::Entry(entry, picked) => {
-                m.refuse_unserved_keys(&entry)?;
-                (entry, picked)
-            }
+            Unnamed::Entry(entry, picked) => (entry, picked),
             Unnamed::Package(picked) => {
                 tracing::info!(
                     model = m.name,
