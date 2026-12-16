@@ -15,7 +15,7 @@
 
 load("./attn.poem", "attend")
 load("./checkpoints.poem", "read_weight")
-load("./codec.poem", "bank", "kept", "land", "nvfp4_packed_bank", "nvfp4_packed_widened")
+load("./codec.poem", "bank", "kept", "land", "mx_widened", "nvfp4_packed_bank", "nvfp4_packed_widened")
 load("./elemwise.poem", "residual_add")
 load("./minimax_m2.poem", "MINIMAX_SPECIALS", "MINIMAX_SPLIT_REGEX")
 load("./mlp.poem", "gating", "glu")
@@ -177,8 +177,9 @@ def lifted(w):
 def read_experts(b, w, stems):
     """The routed bank `w` from each expert's leg `stems[e]`: compressed-tensors
     NVFP4 (M3.1-Flash's) where `w` keeps NVFP4; the release's MXFP8 where it
-    keeps that; NVFP4 legs widened where it keeps neither; else the stored
-    planes stacked as they are."""
+    keeps that; NVFP4 or MXFP8 legs widened where it keeps neither (an MXFP8
+    code times its block's exponent); else the stored planes stacked as
+    they are."""
     if not b.reads_weights:
         b.reads_leaf(w, [stem + ".weight" for stem in stems] + [stem + ".weight_packed" for stem in stems])
         return
@@ -188,6 +189,8 @@ def read_experts(b, w, stems):
         bank(b, w, [[stem + ".weight"] for stem in stems])
     elif has(stems[0] + ".weight_packed"):
         land(b, w, concat(0, [nvfp4_packed_widened(b, stem).transmute([1] + w.shape[1:], raw(dtype.bf16)) for stem in stems]))
+    elif has(stems[0] + ".weight_scale_inv"):
+        land(b, w, concat(0, [mx_widened(b, stem + ".weight").transmute([1] + w.shape[1:], raw(dtype.bf16)) for stem in stems]))
     else:
         names = [stem + ".weight" for stem in stems]
         read = logical(stored(names[0]))

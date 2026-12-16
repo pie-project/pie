@@ -288,3 +288,61 @@ fn a_release_served_as_bf16_is_caught() {
         assert!(why.contains(MINI), "{why}");
     });
 }
+
+/// The intended divergence over the release at a target other than MXFP4:
+/// its routed experts widened by their exponents, where the library before
+/// stacked their packed codes as they are stored. This edit takes the
+/// widening out; its values are checked by
+/// `ernie5_s_mxfp4_experts_at_bf16_widen_each_block_by_its_exponent`.
+const WIDENED: [(&str, &str, &str); 1] = [(
+    "lib/ernie5.poem",
+    "    elif has(sc_names[0]):",
+    "    elif False:",
+)];
+
+/// The bf16 miniature over the release, which no older deployment was
+/// pinned over: as committed it reads the release otherwise than with
+/// [`WIDENED`] taken out in the routed banks alone (and the planes their
+/// widening reads through), every other tensor read alike.
+#[test]
+fn over_the_release_the_bf16_miniature_differs_by_the_widening_alone() {
+    let dir = Scratch::new("ernie5-release-widened");
+    let src = ernie5_checkpoint(dir.path(), &ernie55_flash_mini(), true, |_| {});
+    let contract = |models: &std::path::Path| {
+        let program = Program::open(&Source::dir(models), MINI).unwrap();
+        let c = poem_compiler::catalog::Deployment::of_target(
+            program,
+            poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16),
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .contract(&src, Platform::Cuda)
+        .unwrap_or_else(|e| panic!("{e}"));
+        let tensors = serde_json::to_value(&c).unwrap()["tensors"]
+            .as_array()
+            .unwrap()
+            .clone();
+        (tensors.into_iter())
+            .map(|t| (t["name"].as_str().unwrap().to_string(), t))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let older = altered_models(&[MINI, "lib/ernie5.poem"], &WIDENED);
+    let (now, was) = (
+        contract(&crate::equivalence::models()),
+        contract(older.path()),
+    );
+    let differ: std::collections::BTreeSet<&String> = (now.keys().chain(was.keys()))
+        .filter(|n| now.get(*n) != was.get(*n))
+        .collect();
+    assert!(!differ.is_empty());
+    for name in differ {
+        let bank = name.starts_with("layers.")
+            && [".mlp.gate", ".mlp.up", ".mlp.down"]
+                .iter()
+                .any(|s| name.ends_with(s));
+        let widening = name.contains(".block_sparse_moe.experts.")
+            && [".e8m0", ".exps", ".bf16"]
+                .iter()
+                .any(|s| name.ends_with(s));
+        assert!(bank || widening, "`{name}` is read otherwise");
+    }
+}
