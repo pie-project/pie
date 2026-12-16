@@ -5,7 +5,7 @@
 # `chat` is no driver: the library the chat drivers share.
 [workspace]
 resolver = "2"
-members = ["asr", "chat", "chatml", "compat", "deepseek", "embed", "ergo", "gemma", "glm", "golden", "harmony", "hunyuan", "inkling", "inst", "invoke", "kimi", "latent", "lfm", "llama", "mimo", "minimax", "nemotron", "qwen4", "turns"]
+members = ["asr", "chat", "chatml", "compat", "deepseek", "embed", "ergo", "gemma", "glm", "golden", "harmony", "hunyuan", "inkling", "inst", "invoke", "kimi", "latent", "lfm", "llama", "mimo", "minimax", "nemotron", "qwen4", "tts", "turns"]
 
 [profile.release]
 lto = true
