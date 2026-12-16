@@ -217,6 +217,7 @@ pub fn rows_of(handles: &Handles, bank: &Bank, start: u32, rows: u32) -> Result<
     Ok(Bank {
         codes: plane(bank.codes, bank.bits)?,
         mpp_codes: None,
+        gains: None,
         scales: plane(bank.scales, 16)?,
         biases: bank.biases.map(|b| plane(b, 16)).transpose()?,
         group: bank.group,
@@ -234,6 +235,7 @@ pub fn columns_of(bank: &Bank, cols: u32) -> Bank {
     Bank {
         codes: narrow(bank.codes, cols),
         mpp_codes: bank.mpp_codes,
+        gains: None,
         scales: narrow(bank.scales, groups),
         biases: bank.biases.map(|b| narrow(b, groups)),
         group: bank.group,
