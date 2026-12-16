@@ -1,6 +1,6 @@
 # The tokenizers of the diffusion families' text encoders, and of Muse's and
 # HunyuanImage 3's language models, as their releases ship them (`tokenizer.json`): each the vocabulary it spells, the added
-# tokens a driver frames a prompt with pinned at their ids, and the
+# tokens a prompt is framed with pinned at their ids, and the
 # normalization its file must state. CLIP's pipelines ship `vocab.json` and
 # `merges.txt` in its place. The roles `bos` and `eos` are stated where the
 # release's own tokenizer wraps a text with them, and only there: Qwen's

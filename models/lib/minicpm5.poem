@@ -209,6 +209,4 @@ def minicpm5(c):
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
-        driver = "invoke",
-        driver_args = {"format": "minicpm"},
     )

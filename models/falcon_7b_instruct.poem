@@ -4,14 +4,4 @@
 load("./falcon_7b.poem", "D7B")
 load("./lib/falcon.poem", "falcon")
 
-CHAT = {
-    "system": "{}",
-    "user": "\n\nUser: {}",
-    "assistant": "\n\nAssistant: {}",
-    "cue": "\n\nAssistant:",
-    "stop": "<|endoftext|>",
-    "strip": True,
-    "squeeze": True,
-}
-
-MODEL = falcon(D7B, driver = "turns", driver_args = CHAT)
+MODEL = falcon(D7B)

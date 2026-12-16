@@ -5,11 +5,11 @@ driver is held to the release and not to what pie served before it.
 
 | release | repo | `driver_args` |
 |---|---|---|
-| `minimax_m2` | `MiniMaxAI/MiniMax-M2` | `{"format": "m2", "identity": "..."}` |
-| `minimax_m2p5` | `MiniMaxAI/MiniMax-M2.5` | `{"format": "m2", "identity": "..."}` |
-| `minimax_m2p7` | `MiniMaxAI/MiniMax-M2.7` | `{"format": "m2", "identity": "..."}` |
-| `minimax_m3` | `MiniMaxAI/MiniMax-M3` | `{"format": "m3", "identity": "..."}` |
-| `minimax_m3p1_flash` | `MiniMaxAI/MiniMax-M3.1-Flash` | `{"format": "m3p1", "identity": "..."}` |
+| `minimax_m2` | `MiniMaxAI/MiniMax-M2` | `{"format": "m25", "identity": "..."}` |
+| `minimax_m2p5` | `MiniMaxAI/MiniMax-M2.5` | `{"format": "m25"}` |
+| `minimax_m2p7` | `MiniMaxAI/MiniMax-M2.7` | `{"format": "m27"}` |
+| `minimax_m3` | `MiniMaxAI/MiniMax-M3` | `{"format": "m3"}` |
+| `minimax_m3p1_flash` | `MiniMaxAI/MiniMax-M3.1-Flash` | `{"format": "m3p1"}` |
 
 `identity` is what the template tells the model it is. MiniMax-M2, M2.5 and
 M2.7 write the same for every scenario but for that.

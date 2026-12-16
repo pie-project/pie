@@ -5,8 +5,9 @@
 
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::Pieces;
+use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Message, Role, Thinking};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::{calls, dots, ernie, gigachat, marked, minicpm};
 
@@ -23,40 +24,22 @@ pub enum Format {
     MiniCpm,
 }
 
-const FORMATS: &str = "\"dots\", \"ernie\", \"gigachat\" or \"minicpm\"";
+/// What `driver_args.format` names.
+const FORMATS: &[(&str, Format)] = &[
+    ("dots", Format::Dots),
+    ("ernie", Format::Ernie),
+    ("gigachat", Format::GigaChat),
+    ("minicpm", Format::MiniCpm),
+];
 
 impl Format {
-    /// The form `driver_args.format` states. It has no default: one
-    /// release's template is wrong for another's model. A key this driver
-    /// does not read, or a value it cannot, is refused by name.
+    /// The form `driver_args.format` names; what this driver does not read is
+    /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
-        let empty = Map::new();
-        let args = match args {
-            Value::Null => &empty,
-            Value::Object(args) => args,
-            other => {
-                return Err(format!(
-                    "the invoke driver's `driver_args` is a table, not {other}"
-                ));
-            }
-        };
-        if let Some(other) = args.keys().find(|key| *key != "format") {
-            return Err(format!(
-                "the invoke driver reads `format` from `driver_args`, not `{other}`"
-            ));
-        }
-        let Some(format) = args.get("format") else {
-            return Err(format!(
-                "the invoke driver needs `driver_args.format`: {FORMATS}"
-            ));
-        };
-        match format.as_str() {
-            Some("dots") => Ok(Self::Dots),
-            Some("ernie") => Ok(Self::Ernie),
-            Some("gigachat") => Ok(Self::GigaChat),
-            Some("minicpm") => Ok(Self::MiniCpm),
-            _ => Err(format!("`driver_args.format` is {FORMATS}, not {format}")),
-        }
+        let mut args = Args::of("invoke", args)?;
+        let format = args.format(FORMATS)?;
+        args.finish()?;
+        Ok(format)
     }
 
     /// The literals of the tokens that end the model's turn (each release's
@@ -222,7 +205,11 @@ mod tests {
             assert!(of(none).unwrap_err().contains("needs `driver_args.format`"));
         }
         assert!(of(json!({"format": "m2"})).unwrap_err().contains("\"m2\""));
-        assert!(of(json!({"think": 1})).unwrap_err().contains("`think`"));
+        assert!(
+            of(json!({"format": "dots", "think": 1}))
+                .unwrap_err()
+                .contains("`think`")
+        );
         assert!(of(json!([1])).unwrap_err().contains("table"));
     }
 

@@ -35,7 +35,11 @@ pub fn spawn(
     let mut repository = Repository::from_dir(programs_dir);
     for builtin in builtins {
         check_name(builtin.name).context("a built-in inferlet's name")?;
-        repository.add_builtin(builtin.name, builtin.component);
+        if super::driver::is_bound() && super::driver::serves_a_route(builtin.name) {
+            repository.bind(builtin.name, builtin.component);
+        } else {
+            repository.add_builtin(builtin.name, builtin.component);
+        }
     }
 
     SERVICE

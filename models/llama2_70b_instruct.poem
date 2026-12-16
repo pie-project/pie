@@ -4,4 +4,4 @@
 load("./llama2_70b.poem", "LLAMA2_70B")
 load("./lib/llama.poem", "llama")
 
-MODEL = llama(LLAMA2_70B, driver = "inst", driver_args = {"format": "sys"})
+MODEL = llama(LLAMA2_70B)

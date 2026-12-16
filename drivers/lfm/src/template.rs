@@ -5,6 +5,7 @@
 
 use inferlet::demux::CallList;
 use inferlet::pieces::Pieces;
+use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Message, Role, Thinking};
 use serde_json::{Map, Value};
 
@@ -42,38 +43,36 @@ pub struct Variant {
     pub format: Format,
 }
 
+/// What `driver_args.format` names.
+const FORMATS: &[(&str, Variant)] = &[
+    (
+        "lfm2",
+        Variant {
+            format: Format::Lfm2,
+        },
+    ),
+    (
+        "lfm25",
+        Variant {
+            format: Format::Lfm25,
+        },
+    ),
+    (
+        "lfm3",
+        Variant {
+            format: Format::Lfm3,
+        },
+    ),
+];
+
 impl Variant {
-    /// The variant `driver_args` states. `format` has no default: one
-    /// release's template is wrong for another's model. A key this driver
-    /// does not read, or a value it cannot, is refused by name.
+    /// The form `driver_args.format` names; what this driver does not read is
+    /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
-        let empty = Map::new();
-        let args = match args {
-            Value::Null => &empty,
-            Value::Object(args) => args,
-            other => {
-                return Err(format!(
-                    "the LFM driver's `driver_args` is a table, not {other}"
-                ));
-            }
-        };
-        if let Some(other) = args.keys().find(|key| *key != "format") {
-            return Err(format!(
-                "the LFM driver reads `format` from `driver_args`, not `{other}`"
-            ));
-        }
-        let format = match args.get("format").map(|format| (format, format.as_str())) {
-            Some((_, Some("lfm2"))) => Format::Lfm2,
-            Some((_, Some("lfm25"))) => Format::Lfm25,
-            Some((_, Some("lfm3"))) => Format::Lfm3,
-            Some((other, _)) => {
-                return Err(format!(
-                    "`driver_args.format` is \"lfm2\", \"lfm25\" or \"lfm3\", not {other}"
-                ));
-            }
-            None => return Err("the LFM driver needs `driver_args.format`".into()),
-        };
-        Ok(Self { format })
+        let mut args = Args::of("LFM", args)?;
+        let variant = args.format(FORMATS)?;
+        args.finish()?;
+        Ok(variant)
     }
 
     /// The model reasons between `<think>` and `</think>`.

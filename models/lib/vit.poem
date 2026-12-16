@@ -7,7 +7,7 @@
 # Its weights state no dtype but the stem's: the deployment's precisions hold
 # them. The encoder's projections are the group `proj`; the classifier is
 # the group `head`, held at the compute dtype whatever the import's target.
-# The driver hands it pixels (`pixels`, voxels of 3 channels): it states no
+# It is given pixels (`pixels`, voxels of 3 channels): it states no
 # media.
 
 load("./elemwise.poem", "residual_add")

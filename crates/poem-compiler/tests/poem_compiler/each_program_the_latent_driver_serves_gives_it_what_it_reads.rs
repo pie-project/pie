@@ -1,6 +1,6 @@
-//! A program stating the latent driver gives it what it runs on: a latent space, the
-//! `schedule` reading, a prompt one tokenizer's `text` rows or what its conditions make of it,
-//! and a denoiser that reads nothing the driver does not bind (`drivers/latent`).
+//! A program the latent driver serves (`drivers/README.md`) gives it what it runs on: a latent
+//! space, the `schedule` reading, a prompt one tokenizer's `text` rows or what its conditions
+//! make of it, and a denoiser that reads nothing the driver does not bind (`drivers/latent`).
 
 use std::collections::BTreeSet;
 
@@ -21,7 +21,7 @@ const BOUND: [&str; 6] = [
 /// the `given` positions' and a `reference` picture's.
 const ELSEWHERE: [&str; 5] = ["steps", "latent_cells", "pixels", "positions", "reference"];
 
-/// The programs of the diffusion families that state the driver.
+/// The programs of the diffusion families the driver serves.
 const SERVED: [&str; 14] = [
     "flux1_dev.poem",
     "flux1_schnell.poem",
@@ -75,7 +75,7 @@ const GOLDENS: [(&str, &str, &str); 7] = [
     ),
 ];
 
-/// Those that state none: a prompt read under tokenizers no condition states, a conditioning the
+/// Those it cannot: a prompt read under tokenizers no condition states, a conditioning the
 /// driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
 /// encoder or tokenizer, or a canvas in the language model's own lane.
 const APART: [&str; 20] = [
@@ -120,10 +120,9 @@ fn unbound(entry: &str, program: &Program) -> BTreeSet<String> {
 }
 
 #[test]
-fn a_program_stating_the_latent_driver_gives_it_what_it_reads() {
+fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
     for entry in SERVED {
         let program = opened(entry);
-        template(entry, &program);
         let latent = (program.latent()).unwrap_or_else(|| panic!("{entry}: no latent space"));
         assert_eq!(latent.temporal_compression, 1, "{entry} draws pictures");
         let trace = program
@@ -199,9 +198,9 @@ fn each_program_stating_conditions_names_what_it_has() {
 }
 
 #[test]
-fn a_program_the_latent_driver_cannot_serve_states_none() {
+fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
     for entry in APART {
-        assert_eq!(opened(entry).driver(), None, "{entry}");
+        opened(entry);
     }
     // FLUX.1's miniature reads no text: its `pooled` is made of a prompt
     // only where its conditions say how.
@@ -211,52 +210,10 @@ fn a_program_the_latent_driver_cannot_serve_states_none() {
     assert!(unbound(flux1, &program).contains("pooled"));
 }
 
-/// What `entry` states the driver writes before a prompt and after it, and
-/// how many of the encoder's leading rows it cuts.
-fn template(entry: &str, program: &Program) -> (String, String, u64) {
-    let (driver, args) = (program.driver()).unwrap_or_else(|| panic!("{entry} states none"));
-    assert_eq!(driver, "latent", "{entry}");
-    let args = args.as_object().expect("a table");
-    for key in args.keys() {
-        assert!(["prompt", "drop"].contains(&key.as_str()), "{entry}: {key}");
-    }
-    // None stated: the prompt alone.
-    let prompt = args
-        .get("prompt")
-        .map_or("{}", |p| p.as_str().expect("a pattern"));
-    let (before, after) = prompt.split_once("{}").expect("a place for the prompt");
-    assert!(!after.contains("{}"), "{entry}: one place");
-    let drop = args.get("drop").map_or(0, |n| n.as_u64().expect("a count"));
-    (before.into(), after.into(), drop)
-}
-
 fn goldens() -> serde_json::Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../drivers/latent/tests/golden/prompts.json");
     serde_json::from_str(&std::fs::read_to_string(path).expect("the goldens")).expect("JSON")
-}
-
-#[test]
-fn each_program_writes_a_prompt_as_its_release_s_pipeline_does() {
-    let goldens = goldens();
-    for (entry, name, _) in GOLDENS {
-        let program = opened(entry);
-        let (before, after, drop) = template(entry, &program);
-        // A `bos` the tokenizer states is the driver's to put first.
-        let spec = &program.tokenizers()["tokenizer"].0;
-        let bos = spec.roles.get("bos").cloned().unwrap_or_default();
-        let cases = goldens[name].as_array().expect("cases");
-        assert!(cases.len() >= 3, "{name}");
-        for case in cases {
-            let prompt = case["prompt"].as_str().expect("a prompt");
-            assert_eq!(
-                format!("{bos}{before}{prompt}{after}"),
-                case["text"].as_str().expect("its text"),
-                "{entry}"
-            );
-            assert_eq!(drop, case["drop"].as_u64().expect("a count"), "{entry}");
-        }
-    }
 }
 
 #[test]

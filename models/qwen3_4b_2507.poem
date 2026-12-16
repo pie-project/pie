@@ -1,10 +1,9 @@
 # Qwen 3 4B's 2507 releases (`Qwen/Qwen3-4B-Instruct-2507`): 4B's widths
 # turning at theta 5e6.
 #
-# The chat knobs are the Instruct's. The Thinking release shares this
-# configuration, and its template opens a thinking block these do not.
+# The Thinking release shares this configuration.
 
-load("./lib/qwen3.poem", "CHAT_2507", "qwen3")
+load("./lib/qwen3.poem", "qwen3")
 
 QWEN3_4B_2507 = struct(
     layers = 36,
@@ -17,7 +16,6 @@ QWEN3_4B_2507 = struct(
     tied = True,
     theta = 5000000.0,
     norm_eps = 1e-6,
-    chat = CHAT_2507,
 )
 
 MODEL = qwen3(QWEN3_4B_2507)

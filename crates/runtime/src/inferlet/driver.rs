@@ -100,7 +100,8 @@ pub fn route(
 pub(crate) fn refusal() -> String {
     format!(
         "{}, so nothing answers this route. Bind one in the configuration (`driver = \"<name>\"` \
-         under `[model]`) or with `--driver <name>`; `pie run` needs none",
+         under `[model]`) or with `--driver <name>`: drivers/README.md lists each model's. `pie \
+         run` needs none",
         client::NO_DRIVER
     )
 }
@@ -177,6 +178,6 @@ mod tests {
     #[test]
     fn a_route_with_no_driver_bound_is_told_so_by_its_first_words() {
         assert!(refusal().starts_with(client::NO_DRIVER));
-        assert!(refusal().contains("--driver"));
+        assert!(refusal().contains("--driver") && refusal().contains("drivers/README.md"));
     }
 }

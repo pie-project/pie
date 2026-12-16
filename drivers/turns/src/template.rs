@@ -7,11 +7,9 @@
 //! nothing: these templates write neither.
 
 use inferlet::pieces::Pieces;
+use inferlet_wire::args::{Args, TABLE, one_of};
 use inferlet_wire::{ChatRequest, Message, Part, Role, ToolChoice};
-use serde_json::Value;
-
-const KNOBS: &str = "`open`, `system`, `user`, `assistant`, `cue`, `stop`, `end`, `strip`, `squeeze` \
-                     and `pictures`";
+use serde_json::{Value, json};
 
 /// What a pattern writes before and after its message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,59 +63,97 @@ pub struct Template {
     pub stops: Vec<String>,
 }
 
+/// A format's name, and what it reads as.
+type Named = (&'static str, fn() -> Value);
+
+/// What `driver_args.format` names: the knobs a chat release states.
+const FORMATS: &[Named] = &[
+    ("phi4", || {
+        json!({
+            "system": "<|im_start|>system<|im_sep|>{}<|im_end|>",
+            "user": "<|im_start|>user<|im_sep|>{}<|im_end|>",
+            "assistant": "<|im_start|>assistant<|im_sep|>{}<|im_end|>",
+            "cue": "<|im_start|>assistant<|im_sep|>",
+            "stop": "<|im_end|>",
+            "end": "<|endoftext|>",
+        })
+    }),
+    ("phi4_mini", || {
+        json!({
+            "system": "<|system|>{}<|end|>",
+            "user": "<|user|>{}<|end|>",
+            "assistant": "<|assistant|>{}<|end|>",
+            "cue": "<|assistant|>",
+            "stop": "<|end|>",
+            "end": "<|endoftext|>",
+        })
+    }),
+    ("falcon", || {
+        json!({
+            "system": "{}",
+            "user": "\n\nUser: {}",
+            "assistant": "\n\nAssistant: {}",
+            "cue": "\n\nAssistant:",
+            "stop": "<|endoftext|>",
+            "strip": true,
+            "squeeze": true,
+        })
+    }),
+    ("paddleocr_vl", || {
+        json!({
+            "open": "<|begin_of_sentence|>",
+            "system": "{}\n",
+            "user": "User: {}\n",
+            "assistant": "Assistant:\n{}</s>",
+            "cue": "Assistant:\n",
+            "stop": "</s>",
+            "pictures": "first",
+        })
+    }),
+];
+
 impl Template {
-    /// `user`, `assistant` and `cue` are stated together or not at all; a
-    /// key this driver does not read, or a value of another type, is
-    /// refused by name.
+    /// The knobs of the `format` stated, if any, each under the one stated
+    /// for itself. `user`, `assistant` and `cue` are stated together or not
+    /// at all; what this driver does not read is refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
-        let empty = serde_json::Map::new();
-        let args = match args {
-            Value::Null => &empty,
-            Value::Object(args) => args,
-            other => {
-                return Err(format!(
-                    "the turns driver's `driver_args` is a table, not {other}"
-                ));
+        let mut args = Args::of("turns", args)?;
+        let format = args.stated_format(FORMATS)?.map(|format| format());
+        let mut knob = |key: &'static str| {
+            let of_format = || format.as_ref()?.get(key).cloned();
+            args.take(key).or_else(of_format)
+        };
+        let mut text = |key| match knob(key) {
+            None => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text)),
+            Some(value) => Err(format!("`driver_args.{key}` is a string, not {value}")),
+        };
+        let (open, cue) = (text("open")?, text("cue")?);
+        let (stop, end) = (text("stop")?, text("end")?);
+        let mut pattern = |key| text(key)?.map(|text| Pattern::of(key, &text)).transpose();
+        let (system, user) = (pattern("system")?, pattern("user")?);
+        let assistant = pattern("assistant")?;
+        let mut flag = |key| match knob(key) {
+            None => Ok(None),
+            Some(Value::Bool(flag)) => Ok(Some(flag)),
+            Some(value) => Err(format!("`driver_args.{key}` is a boolean, not {value}")),
+        };
+        let (strip, squeeze) = (flag("strip")?, flag("squeeze")?);
+        let pictures = match knob("pictures") {
+            None => None,
+            Some(value) if value == "first" => Some(true),
+            Some(value) => {
+                return Err(format!("`driver_args.pictures` is \"first\", not {value}"));
             }
         };
-        let (mut system, mut user, mut assistant) = (None, None, None);
-        let (mut cue, mut stop, mut end) = (None, None, None);
-        let (mut strip, mut squeeze) = (None, None);
-        let (mut open, mut pictures) = (None, None);
-        for (key, value) in args {
-            let text = || {
-                value
-                    .as_str()
-                    .ok_or_else(|| format!("`driver_args.{key}` is a string, not {value}"))
-            };
-            let flag = || {
-                value
-                    .as_bool()
-                    .ok_or_else(|| format!("`driver_args.{key}` is a boolean, not {value}"))
-            };
-            match key.as_str() {
-                "open" => open = Some(text()?.to_string()),
-                "system" => system = Some(Pattern::of(key, text()?)?),
-                "user" => user = Some(Pattern::of(key, text()?)?),
-                "assistant" => assistant = Some(Pattern::of(key, text()?)?),
-                "cue" => cue = Some(text()?.to_string()),
-                "stop" => stop = Some(text()?.to_string()),
-                "end" => end = Some(text()?.to_string()),
-                "strip" => strip = Some(flag()?),
-                "squeeze" => squeeze = Some(flag()?),
-                "pictures" if value == "first" => pictures = Some(true),
-                "pictures" => {
-                    return Err(format!("`driver_args.pictures` is \"first\", not {value}"));
-                }
-                other => {
-                    return Err(format!(
-                        "the turns driver reads {KNOBS} from `driver_args`, not `{other}`"
-                    ));
-                }
-            }
-        }
-        let stop =
-            stop.ok_or("the turns driver needs `driver_args.stop`: the token that ends a turn")?;
+        args.finish()?;
+        let stop = stop.ok_or_else(|| {
+            format!(
+                "the turns driver needs `driver_args.format`, {}, or for a model with no chat \
+                 template `driver_args.stop`, the token that ends its text; {TABLE}",
+                one_of(FORMATS)
+            )
+        })?;
         let chat = match (user, assistant, cue) {
             (Some(user), Some(assistant), Some(cue)) => Some(Chat {
                 open: open.unwrap_or_default(),

@@ -14,7 +14,7 @@ held to it with no DeepSeek model on hand:
 - `cue.expected.json`: not compat's but the releases' own. Conversations with
   thinking asked for, refused and unsaid, as the chat templates of V3, R1, an
   R1 distill, R1-0528, V3.1 and V3.2-Exp and the encoders of V3.2 and V4
-  write them, beside the `driver_args` their models state. `harness/cue.py` renders them, at pinned revisions. One
+  write them, beside the `driver_args` each is served with. `harness/cue.py` renders them, at pinned revisions. One
   test spells the driver's tokens back, so it needs no tokenizer; another
   compares them over R1's tokenizer, not each release's own.
 

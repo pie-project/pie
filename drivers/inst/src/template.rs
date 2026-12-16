@@ -6,10 +6,12 @@
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::Pieces;
+use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Message, Role, ToolCall, ToolChoice};
 use serde_json::{Value, json};
 
 use crate::ids::Ids;
+use crate::system;
 
 pub const BOS: &str = "<s>";
 const EOS: &str = "</s>";
@@ -80,64 +82,50 @@ struct Turn<'a> {
     message: &'a Message,
 }
 
+/// A format's name, and what it reads as.
+type Named = (&'static str, fn() -> Variant);
+
+/// What `driver_args.format` names.
+const FORMATS: &[Named] = &[
+    ("sys", || Variant::of(Format::Sys)),
+    ("v1", || Variant::of(Format::V1)),
+    ("v3", || Variant::of(Format::V3)),
+    ("v3_tight", || Variant::of(Format::V3Tight)),
+    ("v7", || Variant::of(Format::V7)),
+    ("devstral", || Variant {
+        default_system: system::DEVSTRAL.into(),
+        tools: false,
+        ..Variant::of(Format::V7)
+    }),
+    ("mistral_small_3p1", || Variant {
+        default_system: system::MISTRAL_SMALL_3P1.into(),
+        ..Variant::of(Format::V7)
+    }),
+];
+
 impl Variant {
-    /// `format` must be stated; a key this driver does not read, or a value
-    /// it cannot, is refused by name.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let Some(args) = args.as_object() else {
-            return Err(format!(
-                "the `[INST]` driver's `driver_args` is a table that states `format`, not {args}"
-            ));
-        };
-        let (mut format, mut default_system, mut tools) = (None, String::new(), None);
-        for (key, value) in args {
-            match key.as_str() {
-                "format" => {
-                    format = Some(match value.as_str() {
-                        Some("sys") => Format::Sys,
-                        Some("v1") => Format::V1,
-                        Some("v3") => Format::V3,
-                        Some("v3_tight") => Format::V3Tight,
-                        Some("v7") => Format::V7,
-                        _ => {
-                            return Err(format!(
-                                "`driver_args.format` is \"sys\", \"v1\", \"v3\", \"v3_tight\" or \
-                                 \"v7\", not {value}"
-                            ));
-                        }
-                    });
-                }
-                "default_system" => {
-                    default_system = value
-                        .as_str()
-                        .ok_or_else(|| {
-                            format!("`driver_args.default_system` is a string, not {value}")
-                        })?
-                        .into();
-                }
-                "tools" => {
-                    tools =
-                        Some(value.as_bool().ok_or_else(|| {
-                            format!("`driver_args.tools` is a boolean, not {value}")
-                        })?);
-                }
-                other => {
-                    return Err(format!(
-                        "the `[INST]` driver reads `format`, `default_system` and `tools` from \
-                         `driver_args`, not `{other}`"
-                    ));
-                }
-            }
+    fn of(format: Format) -> Self {
+        Self {
+            format,
+            default_system: String::new(),
+            tools: format.calls_tools(),
         }
-        let format = format.ok_or("the `[INST]` driver needs `driver_args.format`")?;
-        if tools == Some(true) && !format.calls_tools() {
+    }
+
+    /// The variant `driver_args` states; what this driver does not read is
+    /// refused by name.
+    pub fn of_args(args: &Value) -> Result<Self, String> {
+        let mut args = Args::of("`[INST]`", args)?;
+        let mut variant = args.format(FORMATS)?();
+        if let Some(text) = args.text("default_system")? {
+            variant.default_system = text;
+        }
+        args.flag("tools", &mut variant.tools)?;
+        args.finish()?;
+        if variant.tools && !variant.format.calls_tools() {
             return Err("`driver_args.tools`: this `format` writes no tools".into());
         }
-        Ok(Self {
-            format,
-            default_system,
-            tools: tools.unwrap_or(format.calls_tools()),
-        })
+        Ok(variant)
     }
 
     /// The literals of the tokens that end the model's turn.
@@ -597,7 +585,7 @@ mod tests {
         assert!(!variant("v1").tools);
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
         assert!(refused(json!({})).contains("driver_args.format"));
-        assert!(refused(Value::Null).contains("`format`"));
+        assert!(refused(Value::Null).contains("driver_args.format"));
         assert!(refused(json!({"format": "v2"})).contains("driver_args.format"));
         assert!(refused(json!({"format": "v1", "tools": true})).contains("driver_args.tools"));
         assert!(refused(json!({"format": "v7", "tools": 1})).contains("driver_args.tools"));

@@ -10,7 +10,8 @@
 
 pub mod ids;
 pub mod prompt;
-pub mod template;
+pub mod system;
+mod template;
 
 use std::cell::RefCell;
 

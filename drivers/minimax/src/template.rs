@@ -7,6 +7,7 @@
 
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::Pieces;
+use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
 use serde_json::{Map, Value};
 
@@ -55,60 +56,48 @@ pub struct Variant {
     pub identity: String,
 }
 
+/// A format's name, and what it reads as.
+type Named = (&'static str, fn() -> Variant);
+
+/// What `driver_args.format` names.
+const FORMATS: &[Named] = &[
+    ("m25", || m2("MiniMax-M2.5")),
+    ("m27", || m2("MiniMax-M2.7")),
+    ("m3", || m3(Format::M3, "MiniMax-M3")),
+    ("m3p1", || m3(Format::M3p1, "MiniMax-M3.1")),
+];
+
+fn m2(name: &str) -> Variant {
+    Variant {
+        format: Format::M2,
+        identity: format!(
+            "You are a helpful assistant. Your name is {name} and is built by MiniMax."
+        ),
+    }
+}
+
+fn m3(format: Format, name: &str) -> Variant {
+    Variant {
+        format,
+        identity: format!(
+            "Your model version is {name}, developed by MiniMax. Knowledge cutoff: January 2026. \
+             Founded in early 2022, MiniMax is a global AI foundation model company committed to \
+             advancing the frontiers of AI towards AGI."
+        ),
+    }
+}
+
 impl Variant {
-    /// The variant `driver_args` states. Neither has a default: one release's
-    /// is wrong for another's model. A key this driver does not read, or a
-    /// value it cannot, is refused by name.
+    /// The variant `driver_args` states; what this driver does not read is
+    /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
-        let empty = Map::new();
-        let args = match args {
-            Value::Null => &empty,
-            Value::Object(args) => args,
-            other => {
-                return Err(format!(
-                    "the MiniMax driver's `driver_args` is a table, not {other}"
-                ));
-            }
-        };
-        let (mut format, mut identity) = (None, None);
-        for (key, value) in args {
-            match key.as_str() {
-                "format" => {
-                    format = Some(match value.as_str() {
-                        Some("m2") => Format::M2,
-                        Some("m3") => Format::M3,
-                        Some("m3p1") => Format::M3p1,
-                        _ => {
-                            return Err(format!(
-                                "`driver_args.format` is \"m2\", \"m3\" or \"m3p1\", not {value}"
-                            ));
-                        }
-                    });
-                }
-                "identity" => {
-                    identity = Some(value.as_str().ok_or_else(|| {
-                        format!("`driver_args.identity` is a string, not {value}")
-                    })?);
-                }
-                other => {
-                    return Err(format!(
-                        "the MiniMax driver reads `format` and `identity` from `driver_args`, not \
-                         `{other}`"
-                    ));
-                }
-            }
+        let mut args = Args::of("MiniMax", args)?;
+        let mut variant = args.format(FORMATS)?();
+        if let Some(identity) = args.text("identity")? {
+            variant.identity = identity;
         }
-        Ok(Self {
-            format: format.ok_or(
-                "the MiniMax driver needs `driver_args.format`: \"m2\", \"m3\" or \"m3p1\"",
-            )?,
-            identity: identity
-                .ok_or(
-                    "the MiniMax driver needs `driver_args.identity`: what the release's template \
-                     tells the model it is",
-                )?
-                .into(),
-        })
+        args.finish()?;
+        Ok(variant)
     }
 
     /// What opens and closes a thinking block.
@@ -607,10 +596,9 @@ mod tests {
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
         assert!(refused(json!({})).contains("needs `driver_args.format`"));
         assert!(refused(Value::Null).contains("needs `driver_args.format`"));
-        assert!(refused(json!({"format": "m2"})).contains("needs `driver_args.identity`"));
         assert!(refused(json!({"format": "m4"})).contains("driver_args.format"));
-        assert!(refused(json!({"identity": 1})).contains("driver_args.identity"));
-        assert!(refused(json!({"format": "m2", "think": 1})).contains("`think`"));
+        assert!(refused(json!({"format": "m25", "identity": 1})).contains("driver_args.identity"));
+        assert!(refused(json!({"format": "m25", "think": 1})).contains("`think`"));
         assert!(refused(json!([1])).contains("table"));
     }
 
@@ -632,7 +620,7 @@ mod tests {
     fn a_call_reads_back_as_it_was_written() {
         let arguments =
             r#"{"zip":"02139","n":3,"on":["1","b"],"at":{"no":"7","x":true},"x":"a b"}"#;
-        for format in ["m2", "m3", "m3p1"] {
+        for format in ["m25", "m3", "m3p1"] {
             let v = variant(format);
             let mut m = Message::text(Role::Assistant, "Sure.");
             for _ in 0..2 {

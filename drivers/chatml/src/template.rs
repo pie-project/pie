@@ -12,6 +12,7 @@
 //! message, a tool or a call spells is text.
 
 use inferlet::pieces::{Encoded, Mark, Pieces};
+use inferlet_wire::args::Args;
 use inferlet_wire::{Effort, Message};
 use serde_json::Value;
 
@@ -74,7 +75,7 @@ impl ToolSyntax {
 }
 
 /// Where the ChatML releases differ, as a deployment's `driver_args` state
-/// it: `{ preserve_thinking, tools, reasoning_effort, think_cue, thinks,
+/// it: `{ format, preserve_thinking, tools, reasoning_effort, think_cue, thinks,
 /// default_system, default_tools_system, trims, later_systems }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
@@ -106,87 +107,133 @@ pub struct Variant {
     pub later_systems: bool,
 }
 
-impl Default for Variant {
-    /// Qwen 3.5's template.
-    fn default() -> Self {
-        Self {
-            preserve_thinking: false,
-            tools: ToolSyntax::Xml,
-            reasoning_effort: false,
-            think_cue: true,
-            thinks: true,
-            default_system: None,
-            default_tools_system: None,
-            trims: true,
-            later_systems: true,
-        }
+const QWEN: &str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+const QWEN_CODER: &str =
+    "You are Qwen, a helpful AI assistant that can interact with a computer to solve tasks.";
+const NANBEIGE: &str = "你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。";
+const NANBEIGE_TOOLS: &str = "你是一位工具函数调用专家，你会得到一个问题和一组可能的工具函数。根据问题，你需要进行一个或多个函数/工具调用以实现目的，请尽量尝试探索通过工具解决问题。\n如果没有一个函数可以使用，请直接使用自然语言回复用户。\n如果给定的问题缺少函数所需的参数，请使用自然语言进行提问，向用户询问必要信息。\n如果调用结果已经足够回答用户问题，请对历史结果进行总结，使用自然语言回复用户。";
+
+/// A format's name, and what it reads as.
+type Named = (&'static str, fn() -> Variant);
+
+/// What `driver_args.format` names.
+const FORMATS: &[Named] = &[
+    ("qwen25", || Variant {
+        default_system: Some(QWEN.into()),
+        default_tools_system: Some(QWEN.into()),
+        ..qwen3_instruct()
+    }),
+    ("qwen25_vl", || Variant {
+        tools: ToolSyntax::None,
+        default_system: Some("You are a helpful assistant.".into()),
+        ..qwen3_instruct()
+    }),
+    ("qwen3", || Variant {
+        trims: false,
+        ..qwen3_next()
+    }),
+    ("qwen3_instruct", qwen3_instruct),
+    ("qwen3_coder", || Variant {
+        tools: ToolSyntax::Coder,
+        default_tools_system: Some(QWEN_CODER.into()),
+        ..qwen3_instruct()
+    }),
+    ("qwen3_vl", || Variant {
+        later_systems: false,
+        ..qwen3_instruct()
+    }),
+    ("qwen3_next", qwen3_next),
+    // Qwen 3.6's too.
+    ("qwen35", qwen35),
+    // Qwen3.8's 27B and Flash, and the Bonsai over Qwen 3.6's 27B.
+    ("qwen38", || Variant {
+        preserve_thinking: true,
+        reasoning_effort: true,
+        ..qwen35()
+    }),
+    // Ornith 1.5's too.
+    ("qwen38_max", || Variant {
+        preserve_thinking: true,
+        tools: ToolSyntax::Json,
+        ..qwen35()
+    }),
+    ("nanbeige43", || Variant {
+        preserve_thinking: true,
+        tools: ToolSyntax::HermesXml,
+        default_system: Some(NANBEIGE.into()),
+        default_tools_system: Some(NANBEIGE_TOOLS.into()),
+        trims: false,
+        ..qwen35()
+    }),
+];
+
+fn qwen35() -> Variant {
+    Variant {
+        preserve_thinking: false,
+        tools: ToolSyntax::Xml,
+        reasoning_effort: false,
+        think_cue: true,
+        thinks: true,
+        default_system: None,
+        default_tools_system: None,
+        trims: true,
+        later_systems: true,
     }
 }
 
-/// `driver_args.{key}`, a boolean.
-fn flag(key: &str, value: &Value) -> Result<bool, String> {
-    value
-        .as_bool()
-        .ok_or_else(|| format!("`driver_args.{key}` is a boolean, not {value}"))
+fn qwen3_next() -> Variant {
+    Variant {
+        tools: ToolSyntax::Json,
+        think_cue: false,
+        ..qwen35()
+    }
 }
 
-/// `driver_args.{key}`, a string.
-fn text(key: &str, value: &Value) -> Result<String, String> {
-    value
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| format!("`driver_args.{key}` is a string, not {value}"))
+/// Qwen 3's 2507 Instructs.
+fn qwen3_instruct() -> Variant {
+    Variant {
+        thinks: false,
+        trims: false,
+        ..qwen3_next()
+    }
 }
 
 impl Variant {
-    /// The variant `driver_args` states: `{}` is Qwen 3.5's. Refused by name:
-    /// a key this driver does not read, a value of another type, and a block
-    /// cued or preserved by a template that knows none.
+    /// The variant `driver_args` states. Refused by name: what this driver
+    /// does not read, and a block cued or preserved by a template that knows
+    /// none.
     pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut variant = Self::default();
-        let Some(args) = args.as_object() else {
-            return if args.is_null() {
-                Ok(variant)
-            } else {
-                Err(format!(
-                    "the ChatML driver's `driver_args` is a table, not {args}"
-                ))
-            };
-        };
-        for (key, value) in args {
-            match key.as_str() {
-                "preserve_thinking" => variant.preserve_thinking = flag(key, value)?,
-                "tools" => variant.tools = ToolSyntax::of_arg(value)?,
-                "reasoning_effort" => variant.reasoning_effort = flag(key, value)?,
-                "think_cue" => variant.think_cue = flag(key, value)?,
-                "thinks" => variant.thinks = flag(key, value)?,
-                "trims" => variant.trims = flag(key, value)?,
-                "later_systems" => variant.later_systems = flag(key, value)?,
-                "default_system" => variant.default_system = Some(text(key, value)?),
-                "default_tools_system" => {
-                    variant.default_tools_system = Some(text(key, value)?);
-                }
-                other => {
-                    return Err(format!(
-                        "the ChatML driver reads `preserve_thinking`, `tools`, \
-                         `reasoning_effort`, `think_cue`, `thinks`, `default_system`, \
-                         `default_tools_system`, `trims` and `later_systems` from `driver_args`, \
-                         not `{other}`"
-                    ));
-                }
-            }
+        let mut args = Args::of("ChatML", args)?;
+        let mut variant = args.format(FORMATS)?();
+        if let Some(tools) = args.take("tools") {
+            variant.tools = ToolSyntax::of_arg(&tools)?;
         }
+        args.flag("thinks", &mut variant.thinks)?;
         if !variant.thinks {
-            for key in ["think_cue", "preserve_thinking"] {
-                if args.get(key) == Some(&Value::Bool(true)) {
-                    return Err(format!(
-                        "`driver_args.{key}` is of a thinking block, and `thinks` is false: the \
-                         template knows none"
-                    ));
-                }
+            (variant.think_cue, variant.preserve_thinking) = (false, false);
+        }
+        args.flag("think_cue", &mut variant.think_cue)?;
+        args.flag("preserve_thinking", &mut variant.preserve_thinking)?;
+        args.flag("reasoning_effort", &mut variant.reasoning_effort)?;
+        args.flag("trims", &mut variant.trims)?;
+        args.flag("later_systems", &mut variant.later_systems)?;
+        if let Some(text) = args.text("default_system")? {
+            variant.default_system = Some(text);
+        }
+        if let Some(text) = args.text("default_tools_system")? {
+            variant.default_tools_system = Some(text);
+        }
+        args.finish()?;
+        for (key, stated) in [
+            ("think_cue", variant.think_cue),
+            ("preserve_thinking", variant.preserve_thinking),
+        ] {
+            if stated && !variant.thinks {
+                return Err(format!(
+                    "`driver_args.{key}` is of a thinking block, and `thinks` is false: the \
+                     template knows none"
+                ));
             }
-            // Unstated: no block to cue.
-            variant.think_cue = false;
         }
         Ok(variant)
     }
@@ -891,33 +938,29 @@ mod tests {
 
     #[test]
     fn a_variant_is_read_from_driver_args_and_refused_by_name() {
+        use serde_json::json;
+        assert_eq!(Variant::of_args(&json!({"format": "qwen35"})), Ok(qwen35()));
+        let over =
+            json!({"format": "qwen38", "tools": "json", "reasoning_effort": false, "trims": true});
         assert_eq!(
-            Variant::of_args(&serde_json::json!({})),
-            Ok(Variant::default())
+            Variant::of_args(&over),
+            Variant::of_args(&json!({"format": "qwen38_max"}))
         );
-        assert_eq!(Variant::of_args(&Value::Null), Ok(Variant::default()));
-        assert_eq!(
-            Variant::of_args(&serde_json::json!({"tools": "json", "think_cue": false})),
-            Ok(Variant {
-                tools: ToolSyntax::Json,
-                think_cue: false,
-                ..Variant::default()
-            })
-        );
-        assert_eq!(
-            Variant::of_args(&serde_json::json!({"tools": "none", "later_systems": false})),
-            Ok(Variant {
-                tools: ToolSyntax::None,
-                later_systems: false,
-                ..Variant::default()
-            })
-        );
-        let unknown = Variant::of_args(&serde_json::json!({"interleaved": true})).unwrap_err();
-        assert!(unknown.contains("`interleaved`"), "{unknown}");
-        let typed = Variant::of_args(&serde_json::json!({"think_cue": "no"})).unwrap_err();
-        assert!(typed.contains("driver_args.think_cue"), "{typed}");
+        // A template told it knows no block cues and keeps none.
+        let none = Variant::of_args(&json!({"format": "qwen38", "thinks": false})).unwrap();
+        assert!(!none.think_cue && !none.preserve_thinking);
+        for args in [Value::Null, json!({}), json!({"tools": "json"})] {
+            let why = Variant::of_args(&args).unwrap_err();
+            assert!(why.contains("needs `driver_args.format`"), "{why}");
+        }
+        for (key, value) in [("interleaved", json!(true)), ("think_cue", json!("no"))] {
+            let mut args = json!({"format": "qwen35"});
+            args[key] = value;
+            let why = Variant::of_args(&args).unwrap_err();
+            assert!(why.contains(key), "{why}");
+        }
         for tools in [serde_json::json!("yaml"), true.into()] {
-            let why = Variant::of_args(&serde_json::json!({"tools": tools})).unwrap_err();
+            let why = Variant::of_args(&json!({"format": "qwen35", "tools": tools})).unwrap_err();
             assert!(
                 why.contains("driver_args.tools") && why.contains("coder"),
                 "{why}"
@@ -1002,7 +1045,9 @@ mod tests {
         })
     }
 
-    fn stated(specials: Specials, args: Value) -> Result<Template, String> {
+    /// Qwen 3.5's template but for `args`.
+    fn stated(specials: Specials, mut args: Value) -> Result<Template, String> {
+        args["format"] = "qwen35".into();
         Template::new(encode, specials, Variant::of_args(&args)?)
     }
 

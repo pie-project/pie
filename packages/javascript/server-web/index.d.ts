@@ -52,8 +52,8 @@ export interface StartOptions extends LoadOptions {
    * The boot config: an object, or TOML text. `driver` names the driver that
    * runs the API routes' programs (`compat-openai`, ...) and `driver_args`
    * carries its knobs, as `[model] driver` and `driver_args` do for
-   * `pie serve`; with none named, the one the model's entry states. The
-   * drivers lie beside the bundle (`drivers/<name>.wasm`), and only the one
+   * `pie serve` (drivers/README.md gives each model's); with none named,
+   * the API routes answer 404. The drivers lie beside the bundle (`drivers/<name>.wasm`), and only the one
    * bound is fetched; a name of none of them is refused with their list.
    */
   config?: Record<string, unknown> | string;
