@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use grammar::grammar::Grammar;
 use grammar::matcher::GrammarMatcher;
 use inferlet::pieces::Mark;
-use inferlet_wire::{ChatProtocol, Envelope, parse_chat_as};
+use compat::{ChatProtocol, Incoming, parse_chat_as};
 use serde_json::{Value, json};
 use tokenizer::{Tokenizer, TokenizerSpec};
 
@@ -72,7 +72,7 @@ fn a_prompt_is_the_tokens_the_releases_encoder_writes() {
     for (scenario, want) in scenarios.iter().zip(&expected) {
         assert_eq!(scenario["name"], want["name"]);
         let name = want["name"].as_str().unwrap();
-        let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+        let envelope = Incoming::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let prompt = prompt::build_with(&req, marked, |_| {

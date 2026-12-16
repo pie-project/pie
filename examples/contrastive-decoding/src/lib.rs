@@ -6,7 +6,7 @@
 //! `log p_expert - lambda * log p_amateur`, restricted to tokens whose expert
 //! probability is at least `alpha` times the expert's maximum probability.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::Deserialize;
 

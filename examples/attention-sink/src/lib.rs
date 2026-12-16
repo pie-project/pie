@@ -16,7 +16,7 @@
 //! decode past the largest activation rung's tokens is refused by name there
 //! until a fold can commit some rows and drop others.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 

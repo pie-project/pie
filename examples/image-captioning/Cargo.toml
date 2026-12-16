@@ -7,7 +7,6 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-chat = { path = "../../drivers/chat" }
-inferlet-wire = { path = "../../crates/inferlet-wire" }
+compat = { path = "../../drivers/compat" }
 inferlet = { path = "../../crates/inferlet" }
 serde = { version = "1.0", features = ["derive"] }

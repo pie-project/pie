@@ -19,7 +19,7 @@
 //! every canvas reads zeros (no signal), as the reference does.
 //! Multi-canvas speculation is not attempted.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::diffusion::prelude::*;
 use serde::{Deserialize, Serialize};
 

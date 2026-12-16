@@ -27,7 +27,7 @@
 //! argument as classifier-free guidance: the difference is a per-stream
 //! constant that cancels in the softmax.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::Deserialize;
 

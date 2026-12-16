@@ -34,11 +34,11 @@
 
 mod png;
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use inferlet::media;
 use inferlet::tokenizer::TextDecoder;
-use inferlet_wire::{ChatRequest, Message, Role};
+use compat::{ChatRequest, Message, Role};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]

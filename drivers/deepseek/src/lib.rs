@@ -1,36 +1,44 @@
 //! The DeepSeek driver: chat in DeepSeek's turn protocol (R1 and its
 //! distills) over the OpenAI, Anthropic and Gemini APIs.
 //!
-//! Its template is a [`Family`] to [`chat::serve`], which serves each
-//! request: the prompt is the DeepSeek template's ([`template`], [`prompt`]),
+//! Its `main` reads each request and serves it by [`compat::turn`]:
+//! the prompt is the DeepSeek template's ([`template`], [`prompt`]),
 //! the answer read by its [`demux`].
 
-pub mod demux;
-pub use chat::formats::deepseek as template;
-pub use chat::formats::deepseek::prompt;
+pub use compat::formats::deepseek::demux;
+pub use compat::formats::deepseek as template;
+pub use compat::formats::deepseek::prompt;
 
-use chat::serve::{Family, Opened};
+use compat::turn::{Opened};
 use inferlet::guide::Guide;
 use inferlet::tokenizer::token_id;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, ResponseFormat, emit_error};
+use compat::{ChatProtocol, ChatRequest, Host, ResponseFormat, emit_error};
 
 use crate::demux::{Demux, Text};
 use crate::template::{Specials, Template, Variant, tool_call_grammar};
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> Result<inferlet::Response, inferlet::Response> {
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
+    let prefix = model.prefix_tokens(&call.req);
+    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    });
+    Ok(reply.await)
 }
 
 /// The grammar a request holds the output to, live.
 /// `calls` is whether the model calls tools at all.
 fn guide(req: &ChatRequest, stops: &[u32], calls: bool) -> Result<Option<Guide>, String> {
-    chat::guide::guide(req, stops, |callable, one| {
+    compat::guide::guide(req, stops, |callable, one| {
         let source = calls
             .then(|| tool_call_grammar(callable, one))
             .flatten()
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
-        let grammar = chat::guide::calls(&source)?;
+        let grammar = compat::guide::calls(&source)?;
         Ok(Guide::whole(&grammar, stops))
     })
 }
@@ -41,12 +49,10 @@ struct Model {
     stops: Vec<u32>,
 }
 
-impl Family for Model {
-    type Read = Demux;
-
-    fn load(envelope: &Envelope) -> Result<Self, String> {
+impl Model {
+    fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
         // The release's form of the template: its model's fact, never the request's.
-        let t = Variant::of_args(&envelope.driver_args).and_then(|variant| {
+        let t = Variant::of_args(args).and_then(|variant| {
             Template::new(inferlet::model::encode, Specials::of_model()?, variant)
         })?;
         let stops = t.specials.stops();
@@ -56,10 +62,6 @@ impl Family for Model {
     /// The BOS a raw prompt opens on.
     fn prefix_tokens(&self, _req: &ChatRequest) -> usize {
         self.t.prefix().len()
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
     }
 
     fn open(
@@ -115,7 +117,7 @@ impl Family for Model {
             demux.verbatim();
         }
         Ok(Opened {
-            prompt: chat::prompt::Prompt {
+            prompt: compat::prompt::Prompt {
                 tokens: prompt.tokens,
                 images: prompt.images,
                 ends: prompt.ends,

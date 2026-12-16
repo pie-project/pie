@@ -16,7 +16,7 @@ fn golden(name: &str) -> Vec<Value> {
 fn an_input_is_the_ids_its_releases_tokenizer_makes() {
     let dir = std::env::var("RELEASE_DIR").expect("RELEASE_DIR names the releases' directory");
     let texts = golden("texts.json");
-    let req = inferlet_wire::embeddings::parse(&json!({"model": "m", "input": texts})).unwrap();
+    let req = compat::embeddings::parse(&json!({"model": "m", "input": texts})).unwrap();
     let expected = golden("expected.json");
     let releases = golden("releases.json");
     assert_eq!(expected.len(), releases.len());

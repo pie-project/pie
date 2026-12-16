@@ -10,7 +10,7 @@
 use std::sync::OnceLock;
 
 use inferlet::pieces::Mark;
-use inferlet_wire::{ChatProtocol, Envelope, parse_chat_as};
+use compat::{ChatProtocol, Incoming, parse_chat_as};
 use serde_json::{Value, json};
 
 use crate::demux::{Demux, Event, Text};
@@ -82,7 +82,7 @@ fn a_prompt_is_the_text_the_hosts_template_wrote_in_every_variant() {
         );
         let t = template(variant);
         let scenario = scenarios.iter().find(|s| s["name"] == name).unwrap();
-        let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+        let envelope = Incoming::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
             .unwrap_or_else(|e| panic!("{variant}/{name}: {e:?}"));
         let prompt = prompt::build(&req, &t).unwrap();
@@ -261,7 +261,7 @@ fn a_prompt_is_the_tokens_of_each_releases_template_but_where_known() {
             let variant = Variant::of_args(&want["driver_args"]).unwrap();
             let t = Template::new(marked, specials, variant).unwrap();
             let scenario = scenarios.iter().find(|s| s["name"] == name).unwrap();
-            let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+            let envelope = Incoming::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
             let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
                 .unwrap_or_else(|e| panic!("{release}/{name}: {e:?}"));
             let Ok(prompt) = prompt::build(&req, &t) else {
@@ -306,7 +306,7 @@ fn a_picture_stands_where_each_releases_template_writes_it() {
             .iter()
             .find(|s| s["name"] == want["name"])
             .unwrap();
-        let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+        let envelope = Incoming::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
             .unwrap_or_else(|e| panic!("{at}: {e:?}"));
         let prompt = prompt::build_with(&req, &t, |bytes| {
@@ -333,7 +333,7 @@ fn a_high_effort_and_none_stated_read_as_xhigh() {
     let tokens = |effort: Value| {
         let body = json!({"model": "m", "reasoning_effort": effort,
             "messages": [{"role": "user", "content": "Hi"}]});
-        let envelope = Envelope::parse(&json!({ "body": body }).to_string()).unwrap();
+        let envelope = Incoming::parse(&json!({ "body": body }).to_string()).unwrap();
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap();
         prompt::build(&req, &t).unwrap().tokens
     };
@@ -373,7 +373,7 @@ fn a_prompt_is_the_tokens_of_nanbeiges_template() {
     for want in recorded("nanbeige/render.expected.json") {
         let name = &want["name"];
         let scenario = scenarios.iter().find(|s| s["name"] == *name).unwrap();
-        let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+        let envelope = Incoming::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap();
         let prompt = prompt::build(&req, &template);
         if want["refused"].is_string() {

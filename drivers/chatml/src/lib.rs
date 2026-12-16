@@ -2,32 +2,40 @@
 //! Anthropic and Gemini APIs. Where those releases' templates differ, the
 //! deployment's `driver_args` name the variant ([`template::Variant`]).
 //!
-//! Its template is a [`Family`] to [`chat::serve`], which serves each
-//! request: the prompt is the ChatML template's ([`template`], [`prompt`]),
+//! Its `main` reads each request and serves it by [`compat::turn`]:
+//! the prompt is the ChatML template's ([`template`], [`prompt`]),
 //! the answer read by its [`demux`].
 
-pub mod demux;
-pub use chat::formats::chatml as template;
-pub use chat::formats::chatml::prompt;
+pub use compat::formats::chatml::demux;
+pub use compat::formats::chatml as template;
+pub use compat::formats::chatml::prompt;
 
-use chat::serve::{Family, Opened, past_thinking};
+use compat::turn::{Opened, past_thinking};
 use inferlet::guide::Guide;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 
 use crate::demux::{Demux, Text};
 use crate::template::{Specials, Template, ToolSyntax, Variant, tool_call_grammar};
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> Result<inferlet::Response, inferlet::Response> {
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
+    let prefix = 0;
+    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    });
+    Ok(reply.await)
 }
 
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, stops: [u32; 2], xml: bool) -> Result<Option<Guide>, String> {
-    chat::guide::guide(req, &stops, |callable, one| {
+    compat::guide::guide(req, &stops, |callable, one| {
         let source = tool_call_grammar(callable, xml, one)
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
-        let grammar = chat::guide::calls(&source)?;
+        let grammar = compat::guide::calls(&source)?;
         Ok(Guide::whole(&grammar, &stops))
     })
 }
@@ -38,12 +46,10 @@ struct Model {
     stops: [u32; 2],
 }
 
-impl Family for Model {
-    type Read = Demux;
-
-    fn load(envelope: &Envelope) -> Result<Self, String> {
+impl Model {
+    fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
         // The deployment's variant of the template: its config, never the model.
-        let mut t = Variant::of_args(&envelope.driver_args).and_then(|variant| {
+        let mut t = Variant::of_args(args).and_then(|variant| {
             Template::new(
                 inferlet::pieces::encode_marked,
                 Specials::of_model()?,
@@ -53,10 +59,6 @@ impl Family for Model {
         t.bos = inferlet::model::role("bos");
         let stops = t.specials.stops();
         Ok(Self { t, stops })
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
     }
 
     fn open(
@@ -89,7 +91,7 @@ impl Family for Model {
             demux.verbatim();
         }
         Ok(Opened {
-            prompt: chat::prompt::Prompt {
+            prompt: compat::prompt::Prompt {
                 tokens: prompt.tokens,
                 images: prompt.images,
                 ends: prompt.ends,

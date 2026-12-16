@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use inferlet_wire::{ChatProtocol, Envelope, parse_chat_as};
+use compat::{ChatProtocol, Incoming, parse_chat_as};
 use serde_json::{Value, json};
 
 use crate::demux::{Demux, Event, Text};
@@ -144,7 +144,7 @@ fn a_prompt_is_the_text_the_hosts_template_wrote() {
     let mut split = Vec::new();
     for (scenario, want) in scenarios.iter().zip(&expected) {
         let name = want["name"].as_str().unwrap();
-        let envelope = Envelope::parse(&scenario["body"].to_string()).unwrap();
+        let envelope = Incoming::parse(&scenario["body"].to_string()).unwrap();
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let prompt = prompt::build(&req, &t).unwrap();
@@ -199,8 +199,8 @@ fn spelled(held: usize, args: &Value) -> Template {
     Template::new(encode, specials, Variant::of_args(args).unwrap()).unwrap()
 }
 
-fn request(body: &Value) -> inferlet_wire::ChatRequest {
-    let envelope = Envelope::parse(&body.to_string()).unwrap();
+fn request(body: &Value) -> compat::ChatRequest {
+    let envelope = Incoming::parse(&body.to_string()).unwrap();
     parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap()
 }
 

@@ -45,7 +45,7 @@
 //! on newline and EOS tokens, which needs a tokenizer-specific token-ID table
 //! this inferlet does not carry.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 

@@ -2,24 +2,32 @@
 //! Anthropic and Gemini APIs. Where those releases' templates differ, the
 //! deployment's `driver_args` say how ([`template::Variant`]).
 //!
-//! Its model is a [`Family`] to [`chat::serve`], which serves each request:
+//! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
 //! by [`inferlet::demux`].
 
 pub mod prompt;
-pub use chat::formats::llama as template;
-pub use chat::formats::llama::pythonic;
+pub use compat::formats::llama as template;
+pub use compat::formats::llama::pythonic;
 
-use chat::serve::{Family, Named, Opened};
+use compat::turn::{Named, Opened};
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::guide::Guide;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 
 use crate::template::{BOS, Variant};
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> Result<inferlet::Response, inferlet::Response> {
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
+    let prefix = model.prefix_tokens(&call.req);
+    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    });
+    Ok(reply.await)
 }
 
 /// What the template says of the loaded model.
@@ -63,30 +71,24 @@ fn prefix_tokens(req: &ChatRequest, model: &Model) -> usize {
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.stops.as_slice();
-    chat::guide::guide(req, stops, |callable, one| {
+    compat::guide::guide(req, stops, |callable, one| {
         let source = model
             .variant
             .tool_call_grammar(callable, one)
             .ok_or("tool_choice forces a call, but this model has no tool-call format")?;
-        let grammar = chat::guide::calls(&source)?;
+        let grammar = compat::guide::calls(&source)?;
         Ok(Guide::whole(&grammar, stops))
     })
 }
 
-impl Family for Model {
-    type Read = Named;
-
-    fn load(envelope: &Envelope) -> Result<Self, String> {
+impl Model {
+    fn load(args: &serde_json::Value, time: u64) -> Result<Self, String> {
         // The deployment's variant of the template: its config, never the model.
-        Self::of(&envelope.driver_args, envelope.time)
+        Self::of(args, time)
     }
 
     fn prefix_tokens(&self, req: &ChatRequest) -> usize {
         prefix_tokens(req, self)
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
     }
 
     fn open(

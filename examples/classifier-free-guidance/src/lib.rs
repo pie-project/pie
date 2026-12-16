@@ -25,7 +25,7 @@
 //! shifts every entry of the blended vector by the same amount and cancels in
 //! the softmax.
 
-use chat::formats::named::Format;
+use compat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 

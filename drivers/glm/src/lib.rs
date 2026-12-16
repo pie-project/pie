@@ -2,24 +2,32 @@
 //! APIs. The releases' templates are four forms, and the deployment's
 //! `driver_args` say which ([`template::Variant`]).
 //!
-//! Its model is a [`Family`] to [`chat::serve`], which serves each request:
+//! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
 //! by [`inferlet::demux`].
 
 pub mod prompt;
-pub use chat::formats::glm as template;
+pub use compat::formats::glm as template;
 
-use chat::serve::{Family, Held, Named, Opened, past_thinking};
+use compat::turn::{Held, Named, Opened, past_thinking};
 
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::guide::Guide;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 
 use crate::template::{self as form, STOPS, Variant};
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> Result<inferlet::Response, inferlet::Response> {
+    let (call, model) = compat::turn::open(&req, &args, true, Model::load)?;
+    let prefix = 0;
+    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    });
+    Ok(reply.await)
 }
 
 /// What the template says of the loaded model.
@@ -62,28 +70,20 @@ impl Model {
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.stops.as_slice();
-    chat::guide::guide(req, stops, |callable, one| {
+    compat::guide::guide(req, stops, |callable, one| {
         let source = model
             .variant
             .tool_call_grammar(callable, one)
             .ok_or("tool_choice forces a call, but no tool in `tools` has a name")?;
-        let grammar = chat::guide::calls(&source)?;
+        let grammar = compat::guide::calls(&source)?;
         Ok(Guide::whole(&grammar, stops))
     })
 }
 
-impl Family for Model {
-    type Read = Named<Demux, Held>;
-
-    const PICTURED: bool = true;
-
-    fn load(envelope: &Envelope) -> Result<Self, String> {
+impl Model {
+    fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
         // The release's form of the template: its model's fact, never the request's.
-        Self::of(&envelope.driver_args)
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
+        Self::of(args)
     }
 
     fn open(
@@ -151,7 +151,7 @@ mod tests {
     /// The model's tokens; an answer's text is single bytes past 256.
     const THINK: (u32, u32) = (1, 2);
 
-    fn read(format: &str, thinking: bool, answer: &[(u32, &str)]) -> chat::serve::Answer {
+    fn read(format: &str, thinking: bool, answer: &[(u32, &str)]) -> compat::turn::Answer {
         let model = Model {
             variant: Variant::of_args(&json!({ "format": format })).unwrap(),
             stops: vec![3],
@@ -174,7 +174,7 @@ mod tests {
                 tokens.push(256 + u32::from(byte));
             }
         }
-        chat::serve::answer(&req, |host| reader(demux, host, &req), tokens, None)
+        compat::turn::answer(&req, |host| reader(demux, host, &req), tokens, None)
     }
 
     #[test]

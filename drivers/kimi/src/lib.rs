@@ -1,29 +1,37 @@
 //! The Kimi driver: Kimi K3 and K3.1 chat over the OpenAI, Anthropic and
 //! Gemini APIs.
 //!
-//! Its model is a [`Family`] to [`chat::serve`], which serves each request:
+//! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
 //! by its [`demux`].
 
-pub mod demux;
+pub use compat::formats::kimi::demux;
 pub mod prompt;
-pub mod segments;
-pub mod template;
+pub use compat::formats::kimi::segments;
+pub use compat::formats::kimi as template;
 
-use chat::serve::{Family, Opened};
+use compat::turn::{Opened};
 
-use chat::guide::Format;
+use compat::guide::Format;
 use inferlet::guide::Guide;
 use inferlet::stand_in::StandIns;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 
 use crate::demux::{Controls, Demux};
 use crate::segments::Vocabulary;
 use crate::template::{CLOSE, OPEN, SEP, STOOD_IN, STOPS};
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> Result<inferlet::Response, inferlet::Response> {
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
+    let prefix = 0;
+    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    });
+    Ok(reply.await)
 }
 
 /// What the template says of the loaded model.
@@ -77,18 +85,18 @@ impl Model {
 /// The grammar a request holds the output to, live. `opens` is the element
 /// the cue opened, none after a raw prompt: whether it is `think`.
 fn guide(req: &ChatRequest, model: &Model, opens: Option<bool>) -> Result<Option<Guide>, String> {
-    let forced = chat::guide::forced(req)?;
+    let forced = compat::guide::forced(req)?;
     let calls = forced.is_some();
     let (grammar, stops, stand_ins) = if let Some(forced) = forced {
         let source = template::tool_call_grammar(forced.tools()?, forced.one)?
             .ok_or("tool_choice forces a call, but no tool has a name")?;
-        let grammar = chat::guide::calls(&source)?;
+        let grammar = compat::guide::calls(&source)?;
         (grammar, model.stops.clone(), model.stand_ins.clone())
     } else {
-        let grammar = match chat::guide::format(req)? {
+        let grammar = match compat::guide::format(req)? {
             Format::Text => return Ok(None),
             // A grammar could end where the turn could: at a stop token.
-            Format::Tag(tag) => return Ok(Some(chat::guide::tag(tag, model.stops.clone()))),
+            Format::Tag(tag) => return Ok(Some(compat::guide::tag(tag, model.stops.clone()))),
             Format::Document(grammar) => grammar,
         };
         // The document ends where the element it stands in closes; a raw
@@ -118,16 +126,10 @@ fn guide(req: &ChatRequest, model: &Model, opens: Option<bool>) -> Result<Option
     }))
 }
 
-impl Family for Model {
-    type Read = Demux;
-
-    fn load(envelope: &Envelope) -> Result<Self, String> {
+impl Model {
+    fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
         // The release's form of the template: its model's fact, never the request's.
-        Self::of(&envelope.driver_args)
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
+        Self::of(args)
     }
 
     fn open(
@@ -156,7 +158,7 @@ impl Family for Model {
             demux.verbatim();
         }
         Ok(Opened {
-            prompt: chat::prompt::Prompt {
+            prompt: compat::prompt::Prompt {
                 tokens: prompt.tokens,
                 images: Vec::new(),
                 ends: prompt.ends,

@@ -215,7 +215,7 @@ fn template_of(input: &Input) -> Result<Option<PromptTemplate>> {
             if input.drop > 0 {
                 args["drop"] = input.drop.into();
             }
-            Ok(Some(chat::formats::latent::of_args(&args)?))
+            Ok(Some(compat::formats::latent::of_args(&args)?))
         }
         (None, None) if input.drop > 0 => {
             Err("`drop` counts the rows of a `template`: pass one".into())

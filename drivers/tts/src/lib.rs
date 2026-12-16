@@ -18,11 +18,10 @@
 //!   default 100, and 4 a character).
 
 pub mod encode;
-pub mod error;
 pub mod qwen3;
 pub mod request;
 
-use error::ApiError;
+use compat::OpenAiError;
 use inferlet::serve::{BodyStream, Method};
 use inferlet::{Request, Response};
 use request::SpeechRequest;
@@ -46,9 +45,9 @@ const OPENAI_VOICES: &[&str] = &[
 
 /// The speaker `voice` names, by the route's map, the model's own names,
 /// or (for one of OpenAI's) the route's default.
-pub fn voice(voice: &str, args: &Args) -> Result<(u32, Option<u32>), ApiError> {
+pub fn voice(voice: &str, args: &Args) -> Result<(u32, Option<u32>), OpenAiError> {
     let unknown = |name: &str| {
-        ApiError::invalid(
+        OpenAiError::invalid(
             format!(
                 "this model has no voice `{name}`: it speaks as {}",
                 qwen3::SPEAKERS
@@ -73,10 +72,10 @@ pub fn voice(voice: &str, args: &Args) -> Result<(u32, Option<u32>), ApiError> {
 
 /// The language token the request says, `Some(None)` for the model to find,
 /// and whether it is Chinese (or found).
-pub fn language(ask: &SpeechRequest) -> Result<(Option<u32>, bool), ApiError> {
+pub fn language(ask: &SpeechRequest) -> Result<(Option<u32>, bool), OpenAiError> {
     let name = ask.language.as_deref().unwrap_or("auto");
     let token = qwen3::language(name).ok_or_else(|| {
-        ApiError::invalid(
+        OpenAiError::invalid(
             format!("this model is not told the language `{name}`"),
             Some("language"),
         )
@@ -91,16 +90,16 @@ pub fn max_frames(args: &Args, input: &str) -> usize {
 }
 
 #[inferlet::driver]
-async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
+async fn serve(req: Request, args: Args) -> Result<Response, OpenAiError> {
     if !matches!(req.method, Method::Post) {
-        return Err(ApiError {
+        return Err(OpenAiError {
             status: 405,
             message: "speech is a POST".into(),
             param: None,
         });
     }
     if !req.path.trim_end_matches('/').ends_with("/audio/speech") {
-        return Err(ApiError {
+        return Err(OpenAiError {
             status: 404,
             message: format!(
                 "`{}` is not served here: the tts driver serves /v1/audio/speech",
@@ -113,7 +112,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     let speaker = voice(&ask.voice, &args)?;
     let (language, chinese) = language(&ask)?;
     let program = qwen3::Qwen3Tts::bind().map_err(|why| {
-        ApiError::server(format!(
+        OpenAiError::server(format!(
             "this model has no speech program the tts driver reads (Qwen3-TTS's): {why}"
         ))
     })?;
@@ -149,7 +148,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     program
         .speak(&speech, &mut sink)
         .await
-        .map_err(ApiError::server)?;
+        .map_err(OpenAiError::server)?;
     Ok(match stream {
         Some(body) => BodyStream::finish(body),
         // Nothing was said: a whole, empty clip.

@@ -3,7 +3,7 @@
 //! writes.
 
 use inferlet::pieces::Mark;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Role, parse_chat_as};
+use compat::{ChatProtocol, ChatRequest, Incoming, Role, parse_chat_as};
 use serde_json::{Value, json};
 
 use crate::prompt;
@@ -91,7 +91,7 @@ fn template(format: &str) -> Template {
 }
 
 fn request(body: &Value) -> ChatRequest {
-    let envelope = Envelope::parse(&json!({ "body": body }).to_string()).unwrap();
+    let envelope = Incoming::parse(&json!({ "body": body }).to_string()).unwrap();
     parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap()
 }
 

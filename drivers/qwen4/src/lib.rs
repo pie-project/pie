@@ -2,28 +2,36 @@
 //! Anthropic and Gemini APIs. The protocol is the release's
 //! `encoding_qwen4.py`, and it has no variants: `driver_args` states nothing.
 //!
-//! Its model is a [`Family`] to [`chat::serve`], which serves each request:
+//! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is written as the release's encoder writes it ([`template`],
 //! [`prompt`]), the answer read by its [`demux`].
 
-pub mod demux;
-pub mod forced;
-pub mod prompt;
-pub mod template;
+pub use compat::formats::qwen4::demux;
+pub use compat::formats::qwen4::forced;
+pub use compat::formats::qwen4::prompt;
+pub use compat::formats::qwen4 as template;
 
-use chat::serve::{Family, Opened, past_thinking};
+use compat::turn::{Opened, past_thinking};
 
 use inferlet::guide::Guide;
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 use serde_json::Value;
 
 use crate::demux::{Demux, Text};
 use crate::forced::Forced;
 use crate::template::{TOOL_CALL_CLOSE, TOOL_CALL_OPEN, call_grammar};
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> Result<inferlet::Response, inferlet::Response> {
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
+    let prefix = 0;
+    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    });
+    Ok(reply.await)
 }
 
 /// Refuses `driver_args` that state anything: this driver reads none.
@@ -79,10 +87,10 @@ impl Specials {
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, specials: Specials) -> Result<Option<Guide>, String> {
     let stops = specials.stops();
-    chat::guide::guide(req, &stops, |callable, one| {
+    compat::guide::guide(req, &stops, |callable, one| {
         let source = call_grammar(callable)
             .ok_or("tool_choice forces a call, but no tool in `tools` has a name")?;
-        let grammar = chat::guide::calls(&source)?;
+        let grammar = compat::guide::calls(&source)?;
         let tokens = forced::Tokens {
             open: specials.call_open,
             close: specials.call_close,
@@ -99,20 +107,14 @@ struct Model {
     stops: Vec<u32>,
 }
 
-impl Family for Model {
-    type Read = Demux;
-
-    fn load(envelope: &Envelope) -> Result<Self, String> {
-        no_args(&envelope.driver_args)?;
+impl Model {
+    fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
+        no_args(args)?;
         let specials = Specials::of_model()?;
         Ok(Self {
             stops: specials.stops().to_vec(),
             specials,
         })
-    }
-
-    fn stops(&self) -> &[u32] {
-        &self.stops
     }
 
     fn open(
@@ -143,7 +145,7 @@ impl Family for Model {
             demux.verbatim();
         }
         Ok(Opened {
-            prompt: chat::prompt::Prompt {
+            prompt: compat::prompt::Prompt {
                 tokens: prompt.tokens,
                 images: prompt.images,
                 ends: prompt.ends,

@@ -2,7 +2,7 @@
 //! bos, or a chat by the template, each picture the span its handle spells.
 
 use inferlet::media;
-use inferlet_wire::ChatRequest;
+use compat::ChatRequest;
 
 use crate::template::Variant;
 
@@ -18,9 +18,9 @@ pub struct Prompt {
 
 pub fn build(req: &ChatRequest, v: &Variant, bos: u32) -> Result<Prompt, String> {
     let mut thinking = false;
-    let text = |raw: &str| chat::prompt::after_bos(raw, Some(bos), inferlet::model::encode);
-    let prompt = chat::prompt::build(req, text, |images| {
-        let (pieces, opens) = v.write(req, &chat::prompt::pictures(req, images)?)?;
+    let text = |raw: &str| compat::prompt::after_bos(raw, Some(bos), inferlet::model::encode);
+    let prompt = compat::prompt::build(req, text, |images| {
+        let (pieces, opens) = v.write(req, &compat::prompt::pictures(req, images)?)?;
         thinking = opens;
         Ok(pieces)
     })?;

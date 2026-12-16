@@ -4,7 +4,7 @@
 //! `timestamp_granularities[]` and `stream`. A field OpenAI documents and
 //! this driver cannot honour is refused by name, never ignored.
 
-use crate::error::ApiError;
+use compat::OpenAiError;
 use compat::multipart::Form;
 
 /// What the audio is turned into.
@@ -36,7 +36,7 @@ pub enum Format {
 }
 
 impl Format {
-    fn of(name: &str) -> Result<Format, ApiError> {
+    fn of(name: &str) -> Result<Format, OpenAiError> {
         Ok(match name {
             "json" => Format::Json,
             "text" => Format::Text,
@@ -44,7 +44,7 @@ impl Format {
             "vtt" => Format::Vtt,
             "verbose_json" => Format::VerboseJson,
             other => {
-                return Err(ApiError::invalid(
+                return Err(OpenAiError::invalid(
                     format!(
                         "`{other}` is no response_format: it is one of json, text, srt, vtt and verbose_json"
                     ),
@@ -77,12 +77,12 @@ pub fn parse<'a>(
     task: Task,
     content_type: &str,
     body: &'a [u8],
-) -> Result<Transcription<'a>, ApiError> {
+) -> Result<Transcription<'a>, OpenAiError> {
     let form = Form::parse(content_type, body)?;
-    let text = |name: &'static str| -> Result<Option<String>, ApiError> {
+    let text = |name: &'static str| -> Result<Option<String>, OpenAiError> {
         Ok(form
             .text(name)
-            .map_err(|e| ApiError::invalid(e.0, Some(name)))?
+            .map_err(|e| OpenAiError::invalid(e.0, Some(name)))?
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(str::to_string))
@@ -90,9 +90,9 @@ pub fn parse<'a>(
 
     let file = form
         .part("file")
-        .ok_or_else(|| ApiError::invalid("the form sends no `file`", Some("file")))?;
+        .ok_or_else(|| OpenAiError::invalid("the form sends no `file`", Some("file")))?;
     if file.data.is_empty() {
-        return Err(ApiError::invalid("the `file` is empty", Some("file")));
+        return Err(OpenAiError::invalid("the `file` is empty", Some("file")));
     }
     let format = match text("response_format")? {
         Some(name) => Format::of(&name)?,
@@ -103,7 +103,7 @@ pub fn parse<'a>(
         Some(t) => match t.parse::<f32>() {
             Ok(t) if (0.0..=1.0).contains(&t) => t,
             _ => {
-                return Err(ApiError::invalid(
+                return Err(OpenAiError::invalid(
                     format!("temperature `{t}` is not a number from 0 to 1"),
                     Some("temperature"),
                 ));
@@ -114,14 +114,14 @@ pub fn parse<'a>(
         None | Some("false") => false,
         Some("true") => true,
         Some(other) => {
-            return Err(ApiError::invalid(
+            return Err(OpenAiError::invalid(
                 format!("stream `{other}` is neither true nor false"),
                 Some("stream"),
             ));
         }
     };
     if stream && !matches!(format, Format::Json | Format::Text) {
-        return Err(ApiError::invalid(
+        return Err(OpenAiError::invalid(
             "a stream is sent as json or text deltas: srt, vtt and verbose_json are whole files",
             Some("stream"),
         ));
@@ -132,24 +132,24 @@ pub fn parse<'a>(
     {
         let name = granularity
             .text()
-            .map_err(|e| ApiError::invalid(e.0, Some("timestamp_granularities")))?
+            .map_err(|e| OpenAiError::invalid(e.0, Some("timestamp_granularities")))?
             .trim();
         match name {
             "segment" if format == Format::VerboseJson => {}
             "segment" | "word" if format != Format::VerboseJson => {
-                return Err(ApiError::invalid(
+                return Err(OpenAiError::invalid(
                     "timestamp_granularities asks for response_format verbose_json",
                     Some("timestamp_granularities"),
                 ));
             }
             "word" => {
-                return Err(ApiError::invalid(
+                return Err(OpenAiError::invalid(
                     "word timestamps are not read here: only segment",
                     Some("timestamp_granularities"),
                 ));
             }
             other => {
-                return Err(ApiError::invalid(
+                return Err(OpenAiError::invalid(
                     format!("`{other}` is no timestamp granularity: it is word or segment"),
                     Some("timestamp_granularities"),
                 ));

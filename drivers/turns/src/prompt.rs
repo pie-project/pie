@@ -3,11 +3,11 @@
 
 use inferlet::media;
 use inferlet::pieces::{Mark, Pieces};
-use inferlet_wire::ChatRequest;
+use compat::ChatRequest;
 
 use crate::template::Template;
 
-pub use chat::prompt::Prompt;
+pub use compat::prompt::Prompt;
 
 /// `bos` is the token the model's tokenizer opens a text on, where it opens
 /// one on any: a completion's prompt opens on it unless it already does. A
@@ -33,8 +33,8 @@ pub fn build_with<P>(
     see: impl Fn(&[u8]) -> Result<(Vec<u32>, P), String>,
 ) -> Result<Prompt<P>, String> {
     let mut images = Vec::new();
-    let text = |raw: &str| chat::prompt::after_bos(raw, bos, |raw| encode(&[(Mark::Control, raw)]));
-    let pieces = match chat::prompt::completion(req, text) {
+    let text = |raw: &str| compat::prompt::after_bos(raw, bos, |raw| encode(&[(Mark::Control, raw)]));
+    let pieces = match compat::prompt::completion(req, text) {
         Some(pieces) => pieces,
         None => match &t.chat {
             Some(chat) => chat.write(req, |pieces, bytes| {
@@ -46,7 +46,7 @@ pub fn build_with<P>(
             None => Pieces::new(),
         },
     };
-    let prompt = chat::prompt::encoded(&pieces, encode);
+    let prompt = compat::prompt::encoded(&pieces, encode);
     Ok(Prompt {
         tokens: prompt.tokens,
         images,

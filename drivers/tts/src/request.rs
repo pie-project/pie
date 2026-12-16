@@ -4,7 +4,7 @@
 //! where the model is told one). A field OpenAI documents and this driver
 //! cannot honour is refused by name, never ignored.
 
-use crate::error::ApiError;
+use compat::OpenAiError;
 use serde::Deserialize;
 
 /// The encoding the audio is sent in.
@@ -42,16 +42,16 @@ struct Wire {
 }
 
 /// The request in `body`.
-pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
+pub fn parse(body: &[u8]) -> Result<SpeechRequest, OpenAiError> {
     let wire: Wire = serde_json::from_slice(body).map_err(|why| {
-        ApiError::invalid(format!("the body is not a speech request: {why}"), None)
+        OpenAiError::invalid(format!("the body is not a speech request: {why}"), None)
     })?;
     let input = wire
         .input
         .filter(|i| !i.trim().is_empty())
-        .ok_or_else(|| ApiError::invalid("the request says no `input`", Some("input")))?;
+        .ok_or_else(|| OpenAiError::invalid("the request says no `input`", Some("input")))?;
     if input.chars().count() > MAX_INPUT {
-        return Err(ApiError::invalid(
+        return Err(OpenAiError::invalid(
             format!("`input` is longer than {MAX_INPUT} characters"),
             Some("input"),
         ));
@@ -59,13 +59,13 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
     let voice = match wire.voice {
         Some(serde_json::Value::String(v)) if !v.trim().is_empty() => v.trim().to_string(),
         Some(serde_json::Value::Object(_)) => {
-            return Err(ApiError::invalid(
+            return Err(OpenAiError::invalid(
                 "a custom voice is not read here: name one of the model's",
                 Some("voice"),
             ));
         }
         _ => {
-            return Err(ApiError::invalid(
+            return Err(OpenAiError::invalid(
                 "the request names no `voice`",
                 Some("voice"),
             ));
@@ -76,13 +76,13 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
         None | Some("wav") => Encoding::Wav,
         Some("pcm") => Encoding::Pcm,
         Some(other @ ("mp3" | "opus" | "aac" | "flac")) => {
-            return Err(ApiError::invalid(
+            return Err(OpenAiError::invalid(
                 format!("`{other}` is not encoded here: ask for wav or pcm"),
                 Some("response_format"),
             ));
         }
         Some(other) => {
-            return Err(ApiError::invalid(
+            return Err(OpenAiError::invalid(
                 format!(
                     "`{other}` is no response_format: it is one of mp3, opus, aac, flac, wav and pcm"
                 ),
@@ -94,13 +94,13 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
         None => {}
         Some(1.0) => {}
         Some(s) if (0.25..=4.0).contains(&s) => {
-            return Err(ApiError::invalid(
+            return Err(OpenAiError::invalid(
                 format!("speed {s} is not spoken here: only 1"),
                 Some("speed"),
             ));
         }
         Some(s) => {
-            return Err(ApiError::invalid(
+            return Err(OpenAiError::invalid(
                 format!("speed {s} is not from 0.25 to 4"),
                 Some("speed"),
             ));
@@ -111,7 +111,7 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
         .as_deref()
         .is_some_and(|i| !i.trim().is_empty())
     {
-        return Err(ApiError::invalid(
+        return Err(OpenAiError::invalid(
             "instructions are not read by this model",
             Some("instructions"),
         ));
@@ -119,13 +119,13 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
     match wire.stream_format.as_deref() {
         None | Some("audio") => {}
         Some("sse") => {
-            return Err(ApiError::invalid(
+            return Err(OpenAiError::invalid(
                 "the audio is streamed as itself: stream_format sse is not sent here",
                 Some("stream_format"),
             ));
         }
         Some(other) => {
-            return Err(ApiError::invalid(
+            return Err(OpenAiError::invalid(
                 format!("`{other}` is no stream_format: it is audio or sse"),
                 Some("stream_format"),
             ));
@@ -144,7 +144,7 @@ pub fn parse(body: &[u8]) -> Result<SpeechRequest, ApiError> {
 mod tests {
     use super::*;
 
-    fn parsed(body: &str) -> Result<SpeechRequest, ApiError> {
+    fn parsed(body: &str) -> Result<SpeechRequest, OpenAiError> {
         parse(body.as_bytes())
     }
 

@@ -2,7 +2,7 @@
 //! recorded by `tests/drivers/release_goldens.py`): the text of every
 //! prompt, and its tokens where the releases' tokenizers are on hand.
 
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
+use compat::{ChatProtocol, ChatRequest, Incoming, parse_chat_as};
 use serde_json::{Value, json};
 
 use crate::template::{self, STOPS};
@@ -32,7 +32,7 @@ fn rows() -> Vec<Row> {
     rows.into_iter()
         .map(|want| {
             let scenario = named(&scenarios, &want["name"]);
-            let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+            let envelope = Incoming::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
             Row {
                 release: named(&releases, &want["release"]).clone(),
                 req: parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap(),
@@ -108,7 +108,7 @@ fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
 #[test]
 fn a_message_of_several_calls_keeps_them_all() {
     for row in golden("calls.json") {
-        let envelope = Envelope::parse(&json!({"body": row["body"]}).to_string()).unwrap();
+        let envelope = Incoming::parse(&json!({"body": row["body"]}).to_string()).unwrap();
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap();
         let written = template::write(&req, 0).unwrap();
         assert_eq!(json!(written.text()), row["text"], "{}", row["name"]);

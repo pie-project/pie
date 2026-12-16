@@ -26,48 +26,59 @@ token and refuses a chat.
 
 ## A text driver
 
-Each chat driver is one model family, and `chat::serve` serves it: the
-envelope read, the start check, each choice generated (sampling, drafting,
-logprobs, stop tokens and stop sequences, a continued turn, the stream's
-frames) and the reply sent. A driver's `main` names its model and nothing
-else:
+Each chat driver is one model family over `compat`, the library every driver
+shares: the HTTP API codecs (OpenAI's chat completions, completions and
+responses, Anthropic's messages, Gemini's `generateContent`), each family's
+chat formats (`compat::formats`), and the leaf functions a turn is made of
+(`compat::turn`). A driver's `serve` reads the request, loads its model from
+the route's `args`, and serves it:
 
 ```rust
-#[inferlet::main]
-async fn main(input: String) -> Result<String, String> {
-    chat::serve::main::<Model>(input).await
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> Result<inferlet::Response, inferlet::Response> {
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
+    let prefix = model.prefix_tokens(&call.req);
+    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+        model.open(protocol, req, host)
+    });
+    Ok(reply.await)
 }
 ```
 
-Its model implements `chat::serve::Family`, which says only what is the
-family's own:
+`turn::open` reads the request (its pictures too, where the third argument
+says the family places them) and the model `load` makes of the `args`; a
+request it refuses is answered in its protocol's shape, and arguments `load`
+refuses are a server error. `turn::serve` generates each choice (sampling,
+drafting, logprobs, stop tokens and stop sequences, the stream's events) and
+sends the reply, given what is the family's own:
 
-- `load`: the model, from the deployment's `driver_args`. The host's start
-  check calls it too, so arguments it refuses keep the server from starting.
-- `admit`: a request the template cannot hold, refused before anything is
-  generated (by default, none).
-- `prefix_tokens`: how many tokens the prompt puts ahead of a completion's
-  text, which its echo does not spell (by default, none).
-- `stops`: the tokens that end its turn.
-- `open`: one choice's prompt (`chat::prompt`), the grammar its answer is
-  held to, and the reader of its answer.
+- how many tokens the prompt puts ahead of a completion's text, which its
+  echo does not spell;
+- the tokens that end its turn;
+- `open`: one choice's prompt (`compat::prompt`), the grammar its answer is
+  held to, and the reader of its answer (`turn::Opened`).
 
-`PICTURED` says the family reads a request's pictures.
+A request the template cannot hold is refused before `serve`, by the
+driver's own check (`compat::refusal` answers its error).
 
-The reader implements `chat::serve::Read`: it takes the answer a token at a
-time and gives back `Event`s (reasoning, content, a tool call). A family
+The reader implements `compat::demux::Read`: it takes the answer a token at
+a time and gives back `Event`s (reasoning, content, a tool call). A family
 whose demux reads as `inferlet::demux` does wraps it in `Named`, which names
 each call for the response and can write a call's arguments as the family
 types them. A demux of its own implements `Read` (or `Unnamed`, under
-`Named`) itself.
+`Named`) itself. `compat::tools` reads the calls the releases spell as
+Python call lists or as XML elements.
 
-`chat::guide` holds what a grammar is that no family owns: the call a
+`compat::guide` holds what a grammar is that no family owns: the call a
 `tool_choice` forces, a `response_format`'s document or structural tag, and
 how the two exclude each other. A family writes its calls' grammar (or holds
 a document its own way) and leaves the rest to it. `past_thinking` holds a
 whole-answer grammar past the thinking block that a cue opened.
 
-A family's tests read an answer whole through `chat::serve::answer`, which
+A family's tests read an answer whole through `compat::turn::answer`, which
 runs the same stop filter and call naming as a served reply.
 
 ## The lines of each model
