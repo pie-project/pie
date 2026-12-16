@@ -148,8 +148,8 @@ def decoder_layer(l, c, experts):
     """Pre-norm MLA decoder layer with LoRA and dense or routed SwiGLU MLP."""
     # The latent rows: on an e4m3 kv one fp8 row a token, the indexer's
     # keys bf16 beside them.
-    latent = state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], by_kv = {dtype.e4m3: kv_rows.fp8})
-    keys = state([tokens, c.index_head_dim], by_kv = {dtype.e4m3: dtype.bf16}) if index(c) else None
+    latent = state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], kv_rows.fp8 if getattr(c, "kv", None) == dtype.e4m3 else None)
+    keys = state([tokens, c.index_head_dim], dtype.bf16 if getattr(c, "kv", None) == dtype.e4m3 else None) if index(c) else None
     ix = indexer(c, keys) if keys != None else None
     mlp = (
         swiglu(c.hidden, c.dense_inter, group = "proj")
@@ -242,10 +242,18 @@ def read(b, s):
         w(f.shared.up, at("mlp.shared_experts.up_proj.weight"))
         w(f.shared.down, at("mlp.shared_experts.down_proj.weight"))
 
-def deepseek3(c, layers = None, experts = None):
+def kept_at(c, kv_dtype):
+    """`c`, stating `kv` the dtype `kv_dtype` names (`"e4m3"`), or None where
+    it names none: the deployment's."""
+    fields = {k: getattr(c, k) for k in dir(c)}
+    fields["kv"] = getattr(dtype, kv_dtype) if kv_dtype != None else None
+    return struct(**fields)
+
+def deepseek3(c, layers = None, experts = None, kv_dtype = None):
     """The DeepSeek-V3 model of dimensions `c`, `layers` deep and `experts`
     routed experts wide (`c`'s if none); V3's tokenizer unless `c.tokenizer`
     states another (or none, as a synthetic miniature does)."""
+    c = kept_at(c, kv_dtype)
     tokenizer = getattr(c, "tokenizer", TOKENIZER)
     layers = layers or c.layers
     experts = experts or c.experts
