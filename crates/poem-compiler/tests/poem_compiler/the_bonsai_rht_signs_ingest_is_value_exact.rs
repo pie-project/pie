@@ -1,5 +1,5 @@
 //! Ternary-Bonsai's RHT sign diagonals land in its contract value for value:
-//! the package's GGUF format decodes the GGUF's `prism.hadamard.sign_{widths,
+//! the program's GGUF import decodes the GGUF's `prism.hadamard.sign_{widths,
 //! values}` metadata into three constant tensors, keyed by width, identical to
 //! the PrismML llama.cpp fork's loaded sign arrays.
 //!
@@ -12,9 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::equivalence::{models, retired};
 use crate::sparse_gguf::{Kv, Scratch, reads_by};
-use poem::star::{Program, Source};
 
 const WIDTH_HIDDEN: u32 = 5120;
 const WIDTH_SSM_OUT: u32 = 6144;
@@ -68,16 +66,15 @@ fn table(block: u32, widths: &[u32], values: &[i8]) -> Vec<(&'static str, Kv)> {
     ]
 }
 
-/// What Bonsai 2.5's program reads of a GGUF stating `kvs`, as its older
-/// PTQ1_0 deployment imports (its knobs from the package, or its pins).
+/// The deployment the signs are read by: Bonsai 2.5's program over its
+/// release's own ternary blocks.
+const DEPLOYMENT: &str = "qwen36_27b_bonsai_2p5-ptq1_0-kv-bf16";
+
+/// What [`DEPLOYMENT`] reads of a GGUF stating `kvs`.
 fn reads(scratch: &Scratch, kvs: &[(&str, Kv)]) -> Vec<String> {
-    let older = retired::older("qwen36-27b-bonsai-2.5-ptq1_0-kv-bf16")
-        .unwrap_or_else(|why| panic!("{why}"));
-    let program = Program::open(&Source::dir(models()), "qwen36_27b_bonsai_2p5.poem").unwrap();
-    let mut knobs = older.knobs().unwrap_or_else(|why| panic!("{why}"));
-    crate::equivalence::acts_by_group(&mut knobs, program.groups()).unwrap();
+    let deployment = poem_compiler::testing::deployment(DEPLOYMENT);
     reads_by(&scratch.0, "bonsai-signs", kvs, |src| {
-        program.import(src, poem::Platform::Metal, &knobs)
+        deployment.contract(src, poem::Platform::Metal)
     })
 }
 
