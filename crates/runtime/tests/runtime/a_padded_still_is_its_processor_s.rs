@@ -121,14 +121,12 @@ fn a_padded_still_is_its_processor_s() {
 /// How far, of 255, a channel of a still scaled by `filter` may lie from its
 /// processor's: at most, and on average over the canvas.
 ///
-/// The processors' bicubic (Pillow's, and torchvision's on bytes) rounds to
-/// bytes, 0 to 255, between its two passes. The host's keeps what overshoots
-/// there, so the two part at the corners of hard edges: by 9 at most and
-/// 0.0851 on average over the stills recorded. Linear overshoots nowhere, and
-/// parts by the last rounding.
+/// The processors' covering filters (Pillow's, and torchvision's on bytes)
+/// round to bytes between their two passes, as the host's do, and so part by
+/// the roundings alone.
 fn scaled(filter: Filter) -> (u32, f64) {
     match filter {
-        Filter::Bicubic => (9, 0.09),
+        Filter::Bicubic => (2, 0.05),
         Filter::Bilinear | Filter::Bilinear4 => (1, 0.02),
     }
 }
