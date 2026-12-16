@@ -16,7 +16,7 @@ use std::path::Path;
 use backend_metal::serve::Seated;
 use checkpoint::contract::ModelContract;
 use checkpoint::file::emit::{self, Object};
-use checkpoint::serving::Stamp;
+use checkpoint::layout::Records;
 use engine::Engine;
 use engine::fire::{FrameSubmission, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
@@ -73,7 +73,7 @@ pub(super) fn write(path: &Path, table: &[f32]) {
     )];
     emit::write(
         path,
-        &Stamp::of(Platform::Metal.backend(), NAME),
+        &Records::of(Platform::Metal.backend()),
         &BTreeMap::new(),
         4096,
         &objects,

@@ -5,7 +5,8 @@ use ztensor::format::cbor::{self, Value};
 use ztensor::{Leaf, Plane, Term};
 
 use crate::error::Error;
-use crate::serving::{self, Stamp};
+use crate::layout::Records;
+use crate::serving;
 use crate::term::{MMA_TILED, blob_planes, gguf_name, term_of};
 use crate::types::{Encoding, TensorDecl};
 
@@ -68,7 +69,7 @@ pub struct Writer {
     plane_of: BTreeMap<String, ztensor::format::plane_of::PlaneOf>,
     sharding: Option<Sharding>,
     metadata: BTreeMap<String, String>,
-    serving: Option<Stamp>,
+    serving: Option<Records>,
 }
 
 struct Group {
@@ -145,20 +146,20 @@ impl Writer {
     pub fn create_serving(
         path: &Path,
         metadata: &BTreeMap<String, String>,
-        stamp: Stamp,
+        records: Records,
     ) -> Result<Self, Error> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| {
                 Error::Checkpoint(format!("cannot create {}: {err}", parent.display()))
             })?;
         }
-        Self::opened(path, metadata, Some(stamp))
+        Self::opened(path, metadata, Some(records))
     }
 
     pub fn append_serving(
         path: &Path,
         metadata: &BTreeMap<String, String>,
-        stamp: Stamp,
+        records: Records,
     ) -> Result<Self, Error> {
         let mut carried = BTreeMap::new();
         {
@@ -167,6 +168,7 @@ impl Writer {
                 for (key, value) in entries {
                     if let (Value::Text(key), Value::Text(value)) = (key, value)
                         && !key.starts_with(serving::PROFILE_FAMILY)
+                        && !crate::layout::is_record_key(key)
                     {
                         carried.insert(key.clone(), value.clone());
                     }
@@ -196,16 +198,16 @@ impl Writer {
             member_of: BTreeMap::new(),
             sharding: None,
             metadata: carried,
-            serving: Some(stamp),
+            serving: Some(records),
         })
     }
 
     fn opened(
         path: &Path,
         metadata: &BTreeMap<String, String>,
-        stamp: Option<Stamp>,
+        records: Option<Records>,
     ) -> Result<Self, Error> {
-        let mut writer = match &stamp {
+        let mut writer = match &records {
             Some(_) => ztensor::Writer::options()
                 .canonical(false)
                 .blocks(serving::BLOCK_BYTES)
@@ -224,7 +226,7 @@ impl Writer {
             member_of: BTreeMap::new(),
             sharding: None,
             metadata: metadata.clone(),
-            serving: stamp,
+            serving: records,
         })
     }
 
@@ -564,8 +566,8 @@ impl Writer {
             .canonical(false)
             .publish(&sharding.root)
             .map_err(Error::from)?;
-        if let Some(stamp) = self.serving.take() {
-            root.set_attributes(serving_attributes(&stamp, &sharding.attributes)?);
+        if let Some(records) = self.serving.take() {
+            root.set_attributes(serving_attributes(&records, &sharding.attributes)?);
         } else if !sharding.attributes.is_empty() {
             root.set_attributes(text_map(&sharding.attributes));
         }
@@ -600,8 +602,8 @@ impl Writer {
         let serving = self.serving.take();
         let metadata = std::mem::take(&mut self.metadata);
         let mut writer = self.writer.take().expect("writer present");
-        if let Some(stamp) = serving {
-            writer.set_attributes(serving_attributes(&stamp, &metadata)?);
+        if let Some(records) = serving {
+            writer.set_attributes(serving_attributes(&records, &metadata)?);
         }
         writer.finish().map_err(Error::from)?;
         Ok(())
@@ -627,45 +629,23 @@ pub(crate) fn pad_to(
     Ok(())
 }
 
+/// The attributes of a serving artifact: its `records`, and beside them
+/// the provenance `metadata`, none of it under a record's key.
 pub(crate) fn serving_attributes(
-    stamp: &Stamp,
+    records: &Records,
     metadata: &BTreeMap<String, String>,
 ) -> Result<Value, Error> {
-    let Value::Map(mut entries) = stamp.encode() else {
-        return Err(Error::Internal(
-            "the stamp encoded to something that is not a map".to_string(),
-        ));
-    };
-    entries.extend(records_of(stamp));
+    let mut entries = records.encode();
     for (key, value) in metadata {
         if key.starts_with(serving::PROFILE_FAMILY) || crate::layout::is_record_key(key) {
             return Err(Error::Checkpoint(format!(
-                "the provenance key {key:?} is the key the stamp itself is written \
-                 under, so this artifact would carry two answers for it"
+                "the provenance key {key:?} is a key a serving artifact's records are \
+                 written under, so this artifact would carry two answers for it"
             )));
         }
         entries.push((Value::Text(key.clone()), Value::Text(value.clone())));
     }
     Ok(Value::Map(entries))
-}
-
-/// The records written beside `stamp`: the layout its planes are in, and,
-/// for an import of a program's entry, the entry and the program's digest.
-fn records_of(stamp: &Stamp) -> Vec<(Value, Value)> {
-    let layout = crate::layout::Layout {
-        backend: stamp.backend.clone(),
-        layout_revision: stamp.layout_revision,
-        adapters_zeroed: stamp.adapters_zeroed,
-    };
-    let mut records = vec![layout.encode()];
-    if let Some(entry) = stamp.package.strip_suffix(".poem") {
-        let source = crate::layout::Source {
-            entry: entry.to_string(),
-            digest: stamp.package_digest.clone(),
-        };
-        records.push(source.encode());
-    }
-    records
 }
 
 pub fn write_zt(

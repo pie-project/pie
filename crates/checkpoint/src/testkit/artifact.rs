@@ -18,11 +18,11 @@ use crate::executor::Execution;
 use crate::executor::sink::MemorySink;
 use crate::file::write::Writer;
 use crate::file::zt;
+use crate::layout::Records;
 use crate::plan::{CONVERT_TILE_MAP_MASK, StorageTarget, compile_streaming};
-use crate::serving::Stamp;
 
 /// Writes at `out` the serving artifact `contract` reads `source` into,
-/// stamped `stamp`.
+/// stating `records`.
 ///
 /// `source` is a container whose tensors the contract's expressions name (a
 /// test's seeded planes: a packed weight stored as the floats it is
@@ -33,7 +33,7 @@ use crate::serving::Stamp;
 pub fn import(
     source: &Path,
     contract: &ModelContract,
-    stamp: &Stamp,
+    records: &Records,
     tiled: &[&str],
     out: &Path,
 ) -> Result<(), Error> {
@@ -61,7 +61,7 @@ pub fn import(
                 ))
             })
     };
-    let mut writer = Writer::create_serving(out, &BTreeMap::new(), stamp.clone())?;
+    let mut writer = Writer::create_serving(out, &BTreeMap::new(), records.clone())?;
     for attachment in &plan.attachments {
         let object = name_of(attachment.tensor)?;
         let mut planes = vec![object.clone(), name_of(attachment.scale_tensor)?];

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use checkpoint::file::emit::{self, Object};
-use checkpoint::serving::Stamp;
+use checkpoint::layout::Records;
 use poem_compiler::catalog::repository;
 
 const MODEL: &str = "qwen35_d0p8b-bf16-kv-bf16";
@@ -19,7 +19,7 @@ fn an_artifact_serves_by_its_entry_and_a_raw_checkpoint_by_its_import() {
     let objects = [Object::leaf("norm", vec![64], ztensor::Leaf::U8, &norm)];
     emit::write(
         &artifact,
-        &Stamp::of("cerebras", ""),
+        &Records::of("cerebras"),
         &BTreeMap::new(),
         4096,
         &objects,

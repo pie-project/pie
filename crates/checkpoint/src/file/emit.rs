@@ -6,7 +6,8 @@ use ztensor::Term;
 use ztensor::format::cbor::Value;
 
 use crate::error::Error;
-use crate::serving::{self, Stamp};
+use crate::layout::Records;
+use crate::serving;
 use crate::term::blob_planes;
 
 pub const SERVING_ALIGN: u64 = 2 << 20;
@@ -63,7 +64,7 @@ impl<'a> Object<'a> {
 
 pub fn write(
     path: &Path,
-    stamp: &Stamp,
+    records: &Records,
     provenance: &BTreeMap<String, String>,
     align: u64,
     objects: &[Object<'_>],
@@ -76,7 +77,7 @@ pub fn write(
     refuse_for_space(directory, path, objects)?;
 
     let temp = partial_path(path);
-    if let Err(why) = emit(&temp, stamp, provenance, align, objects, fill) {
+    if let Err(why) = emit(&temp, records, provenance, align, objects, fill) {
         let _ = std::fs::remove_file(&temp);
         return Err(why);
     }
@@ -93,7 +94,7 @@ pub fn write(
 
 fn emit(
     target: &Path,
-    stamp: &Stamp,
+    records: &Records,
     provenance: &BTreeMap<String, String>,
     align: u64,
     objects: &[Object<'_>],
@@ -115,7 +116,7 @@ fn emit(
             return Err(why);
         }
     }
-    let attributes = match super::write::serving_attributes(stamp, provenance) {
+    let attributes = match super::write::serving_attributes(records, provenance) {
         Ok(attributes) => attributes,
         Err(why) => {
             writer.abandon();

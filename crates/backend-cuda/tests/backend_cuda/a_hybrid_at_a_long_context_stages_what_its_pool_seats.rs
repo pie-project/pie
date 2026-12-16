@@ -117,7 +117,7 @@ fn a_hybrid_at_a_long_context_stages_what_its_pool_seats() {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract_of(&floats, &trace),
-        &checkpoint::serving::Stamp::of("cuda", &row.name),
+        &checkpoint::layout::Records::of("cuda"),
         &[],
         &artifact,
     )

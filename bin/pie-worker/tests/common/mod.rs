@@ -1070,7 +1070,7 @@ pub fn write_user_profile_override(
     path
 }
 
-/// Packs a local Safetensors/GGUF snapshot directory into a stamped serving `.zt`
+/// Packs a local Safetensors/GGUF snapshot directory into a serving `.zt`
 /// artifact in-process without spawning external CLI tools.
 pub fn pack_snapshot_to_zt(
     snap_dir: &Path,
@@ -1105,12 +1105,15 @@ pub fn pack_snapshot_to_zt(
     let row = runtime::engine::load::deployment(&deployment).expect("deployment row");
     let trace = runtime::engine::load::trace(&deployment, platform).expect("trace");
     let backend_word = format!("{platform:?}").to_lowercase();
-    let stamp = checkpoint::serving::Stamp::of(&backend_word, &deployment)
-        .with_package(row.origin_name(), &row.digest());
+    let entry = Path::new(row.origin_name())
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(row.origin_name());
+    let records = checkpoint::layout::Records::of(&backend_word).with_source(entry, &row.digest());
     let mut writer = checkpoint::file::write::Writer::create_serving(
         out_zt,
         &std::collections::BTreeMap::new(),
-        stamp,
+        records,
     )
     .expect("create serving zt");
 
@@ -1161,5 +1164,8 @@ pub fn pack_snapshot_to_zt(
         writer.add_tensor(decl, bytes).expect("add tensor");
     }
     writer.finish().expect("finish serving zt");
-    runtime::engine::load::verify_artifact(out_zt, platform).expect("verify packed zt");
+    checkpoint::file::serve::Artifact::open(out_zt)
+        .expect("open packed zt")
+        .check(&backend_word)
+        .expect("packed zt is laid out for its backend");
 }

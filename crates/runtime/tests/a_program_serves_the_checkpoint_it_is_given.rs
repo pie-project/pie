@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use checkpoint::file::write::Writer;
-use checkpoint::serving::Stamp;
+use checkpoint::layout::Records;
 use engine::load::{Budgets, Residency};
 use poem_ir::{Dtype, Platform};
 use runtime::engine::load::{Overrides, contract_for, request};
@@ -129,14 +129,10 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     // An artifact that states no entry it was imported for is imported
     // again.
     let artifact = home.path().join("entryless.zt");
-    Writer::create_serving(
-        &artifact,
-        &Default::default(),
-        Stamp::of("cuda", "qwen38-flash-next-mini-bf16-kv-bf16"),
-    )
-    .unwrap()
-    .finish()
-    .unwrap();
+    Writer::create_serving(&artifact, &Default::default(), Records::of("cuda"))
+        .unwrap()
+        .finish()
+        .unwrap();
     let Err(why) = runtime::catalog::serve_program(&spec, &artifact, None, None) else {
         panic!("an artifact stating no entry is refused");
     };
@@ -148,7 +144,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     let mut writer = Writer::create_serving(
         &imported,
         &Default::default(),
-        Stamp::of("cuda", "").with_package("tiny_lm.poem", ""),
+        Records::of("cuda").with_source("tiny_lm", ""),
     )
     .unwrap();
     for (id, name) in ["embed", "head"].into_iter().enumerate() {
@@ -187,7 +183,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     Writer::create_serving(
         &other,
         &Default::default(),
-        Stamp::of("cuda", "").with_package("qwen35_tiny.poem", ""),
+        Records::of("cuda").with_source("qwen35_tiny", ""),
     )
     .unwrap()
     .finish()
@@ -288,7 +284,7 @@ fn an_artifact_names_the_entry_it_serves_by() {
     Writer::create_serving(
         &path,
         &Default::default(),
-        Stamp::of("cuda", "").with_package("tiny_lm.poem", ""),
+        Records::of("cuda").with_source("tiny_lm", ""),
     )
     .unwrap()
     .finish()

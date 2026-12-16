@@ -1,5 +1,5 @@
 //! A checkpoint as it lies on disk, opened as one tensor name space: a
-//! diffusers pipeline, a stamped artifact, or the safetensors / zt containers of
+//! diffusers pipeline, a serving artifact, or the safetensors / zt containers of
 //! a snapshot directory. The configuration a snapshot ships beside its weights
 //! rides along as the source's `config` attribute, so an import reads what the
 //! checkpoint states of itself from the source it reads the weights from.

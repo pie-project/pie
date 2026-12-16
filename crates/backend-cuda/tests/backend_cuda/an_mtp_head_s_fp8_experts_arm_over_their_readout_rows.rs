@@ -205,7 +205,7 @@ fn an_mtp_head_s_fp8_experts_arm_over_their_readout_rows() {
         checkpoint::testkit::artifact::import(
             &floats,
             &contract_of(&floats, &trace),
-            &checkpoint::serving::Stamp::of("cuda", row),
+            &checkpoint::layout::Records::of("cuda"),
             &[],
             &artifact,
         )

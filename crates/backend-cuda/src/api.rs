@@ -2641,10 +2641,10 @@ fn refuse_an_artifact_for_another_backend(
 }
 
 #[cfg(test)]
-mod serving_stamp_tests {
+mod serving_layout_tests {
     use super::refuse_an_artifact_for_another_backend as refuse;
     use checkpoint::file::emit::{self, Object};
-    use checkpoint::serving::Stamp;
+    use checkpoint::layout::Records;
     use std::collections::BTreeMap;
 
     fn artifact(dir: &std::path::Path, backend: &str, deployment: &str) -> std::path::PathBuf {
@@ -2652,7 +2652,7 @@ mod serving_stamp_tests {
         let bytes = vec![7u8; 8192];
         emit::write(
             &path,
-            &Stamp::of(backend, deployment),
+            &Records::of(backend),
             &BTreeMap::new(),
             4096,
             &[Object::leaf("embed", vec![8192], ztensor::Leaf::U8, &bytes)],
@@ -2663,7 +2663,7 @@ mod serving_stamp_tests {
     }
 
     fn tmp(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("cuda_stamp_{tag}_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cuda_layout_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

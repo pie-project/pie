@@ -2,28 +2,56 @@
 //! states where (`Settings::share_dir`), and the boot's policy, the model's
 //! package and the driver the settings name are read there.
 
+use std::path::Path;
+
 use anyhow::Result;
-use checkpoint::{file::write::Writer, serving::Stamp};
 use server::{Server, Settings};
+
+/// A two-matrix program: the model the share's `models` holds.
+const ENTRY: &str = r#"
+load("./lib/checkpoints.poem", "read_weight")
+
+def forward(s, inputs):
+    output("logits", s.head(s.embed(inputs.tokens())))
+
+def checkpoints(b, s):
+    read_weight(b, s.embed, "embed.weight")
+    read_weight(b, s.head, "head.weight")
+
+MODEL = model(
+    struct(embed = embed(64, 16), head = linear(16, 64), layers = [1]),
+    forward,
+    checkpoints = checkpoints,
+)
+"#;
+
+/// The program's checkpoint, a snapshot directory: its two matrices as
+/// safetensors, and the config beside them.
+fn snapshot(dir: &Path) -> Result<()> {
+    const BYTES: usize = 64 * 16 * 2;
+    std::fs::create_dir_all(dir)?;
+    let header = format!(
+        r#"{{"embed.weight":{{"dtype":"BF16","shape":[64,16],"data_offsets":[0,{BYTES}]}},"head.weight":{{"dtype":"BF16","shape":[64,16],"data_offsets":[{BYTES},{}]}}}}"#,
+        2 * BYTES
+    );
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend_from_slice(header.as_bytes());
+    file.resize(file.len() + 2 * BYTES, 0);
+    std::fs::write(dir.join("model.safetensors"), file)?;
+    std::fs::write(dir.join("config.json"), "{}")?;
+    Ok(())
+}
 
 #[test]
 fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     let home = tempfile::tempdir()?;
-    let artifact = home.path().join("model.zt");
-    let package = runtime::catalog::package("vit").unwrap();
-    let tree = runtime::catalog::shipped_tree();
-    let mut writer = Writer::create_serving(
-        &artifact,
-        &Default::default(),
-        Stamp::of("metal", "vit-mini-bf16-kv-bf16").with_package(package.name(), &package.digest()),
-    )?;
-    writer.add_meta(server::weights::CONFIG_OBJECT, b"{}")?;
-    writer.finish()?;
+    let artifact = home.path().join("model");
+    snapshot(&artifact)?;
 
     let share = home.path().join("share/pie");
     std::fs::create_dir_all(share.join("policies"))?;
     let settings = Settings::parse(&format!(
-        r#"{{"engine": false, "cache_dir": {:?}, "share_dir": {share:?}}}"#,
+        r#"{{"engine": false, "cache_dir": {:?}, "share_dir": {share:?}, "spec": "tiny_lm"}}"#,
         home.path().join("cache")
     ))?;
 
@@ -36,17 +64,16 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     let models = share.join("models");
     assert!(why.contains(&models.display().to_string()), "{why}");
 
-    std::fs::create_dir(&models)?;
-    let (_, vit) = tree
-        .packages
-        .iter()
-        .find(|(name, _)| name == "vit")
-        .unwrap();
-    for (file, text) in vit.iter().chain(&tree.library) {
-        let path = models.join(file.trim_start_matches("//"));
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(path, text)?;
-    }
+    std::fs::create_dir_all(models.join("lib"))?;
+    std::fs::write(models.join("tiny_lm.poem"), ENTRY)?;
+    std::fs::write(
+        models.join("lib/checkpoints.poem"),
+        include_str!("../../../models/lib/checkpoints.poem"),
+    )?;
+    std::fs::write(
+        models.join("lib/codec.poem"),
+        include_str!("../../../models/lib/codec.poem"),
+    )?;
     // Nor a policy.
     let Err(why) = Server::embed(&artifact, &settings) else {
         panic!("a share with no policy booted");
@@ -64,7 +91,7 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     // A driver the settings name is the share's too, refused where it is not
     // there and served once it is.
     let settings = Settings::parse(&format!(
-        r#"{{"engine": false, "cache_dir": {:?}, "share_dir": {share:?},
+        r#"{{"engine": false, "cache_dir": {:?}, "share_dir": {share:?}, "spec": "tiny_lm",
             "driver": "chatml", "driver_args": {{"thinks": false}}}}"#,
         home.path().join("cache")
     ))?;

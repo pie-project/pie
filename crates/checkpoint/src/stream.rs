@@ -202,18 +202,17 @@ struct PreparedObject {
     digest: u64,
 }
 
-fn rewrite_stamp_backend_if_plain(attrs: &mut ztensor::format::cbor::Value, target_backend: &str) {
+fn rewrite_layout_backend_if_plain(attrs: &mut ztensor::format::cbor::Value, target_backend: &str) {
     let ztensor::format::cbor::Value::Map(top) = attrs else {
         return;
     };
-    // The stamp and the layout record each state the backend.
+    // The layout record states the backend.
     for (k, v) in top.iter_mut() {
-        if (k.as_text() == Some(crate::serving::PROFILE)
-            || k.as_text() == Some(crate::layout::LAYOUT))
+        if k.as_text() == Some(crate::layout::LAYOUT)
             && let ztensor::format::cbor::Value::Map(fields) = v
         {
             for (fk, fv) in fields.iter_mut() {
-                if fk.as_text() == Some(crate::serving::Field::Backend.key()) {
+                if fk.as_text() == Some("backend") {
                     *fv = ztensor::format::cbor::Value::Text(target_backend.to_string());
                 }
             }
@@ -490,8 +489,8 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
         prepared.push(obj);
     }
 
-    // 3. Carry top-level canonical `.zt` manifest attributes (`pie.serving/1`
-    //    stamp, package identity, provenance) so remote shards recognize the
+    // 3. Carry top-level canonical `.zt` manifest attributes (the layout and
+    //    source records, provenance) so remote shards recognize the
     //    materialized rank `.zt` as a valid serving artifact instead of falling
     //    back to raw checkpoint format recognition.
     let file_attrs_cbor: Vec<u8> = match src.attributes() {
@@ -500,7 +499,7 @@ fn handle_client(mut stream: TcpStream, zt_path: &Path, auth_token: Option<&str>
             if let Some(target) = req.target_backend.as_deref()
                 && !has_custom_layout
             {
-                rewrite_stamp_backend_if_plain(&mut attrs, target);
+                rewrite_layout_backend_if_plain(&mut attrs, target);
             }
             match ztensor::format::cbor::encode(&attrs) {
                 Ok(encoded) => encoded,
@@ -770,7 +769,7 @@ pub fn fetch_rank_slices_to_cache(
 
             let is_serving_artifact = file_attrs
                 .as_ref()
-                .is_some_and(|a| crate::serving::stated_profile(a).is_some());
+                .is_some_and(|a| crate::layout::Layout::decode(a).is_ok_and(|l| l.is_some()));
             let tmp_zt = cache_dir.join(format!(
                 "stream-{}-{}.tmp",
                 std::process::id(),
@@ -1128,13 +1127,12 @@ mod tests {
     }
 
     #[test]
-    fn streamed_serving_artifact_preserves_stamp_meta_blocks_and_cross_backend_plain() {
+    fn streamed_serving_artifact_preserves_records_meta_blocks_and_cross_backend_plain() {
         use std::collections::BTreeMap;
 
         let tmp = tempfile::tempdir().unwrap();
         let canonical = tmp.path().join("canonical.serving.zt");
-        let stamp = crate::serving::Stamp::of("cuda", "qwen3-0.6b-bf16-kv-bf16")
-            .with_package("qwen3", "sha256:abc123");
+        let records = crate::layout::Records::of("cuda").with_source("qwen3", "sha256:abc123");
         let meta_cfg = br#"{"architectures":["Qwen3ForCausalLM"]}"#;
         let layer_w = vec![0x3cu8; 4096];
         let mut provenance = BTreeMap::new();
@@ -1145,7 +1143,7 @@ mod tests {
 
         crate::file::emit::write(
             &canonical,
-            &stamp,
+            &records,
             &provenance,
             4096,
             &[
@@ -1189,23 +1187,20 @@ mod tests {
         )
         .expect("stream serving artifact");
 
-        // 1. Recognized as a stamped serving artifact with target backend & package intact.
-        let got_stamp = crate::file::serve::stamp_of(&mat.path)
-            .expect("decode stamp")
-            .expect("streamed .zt must carry pie.serving/1 stamp");
-        assert_eq!(got_stamp.backend, "metal");
-        assert_eq!(got_stamp.package, "qwen3");
-        assert_eq!(got_stamp.package_digest, "sha256:abc123");
+        // 1. Recognized as a serving artifact laid out for the target backend,
+        // its entry intact.
         let layout = crate::file::serve::layout_of(&mat.path)
             .expect("decode layout")
             .expect("a streamed .zt carries its layout record");
         assert_eq!(layout.backend, "metal");
-        got_stamp
-            .check(&crate::serving::Stamp::of(
-                "metal",
-                "qwen3-0.6b-bf16-kv-bf16-pp1of2",
-            ))
-            .expect("PP stage deployment matches canonical serving stamp");
+        layout
+            .check("metal")
+            .expect("the PP stage reads the canonical artifact's layout");
+        let source = crate::file::serve::source_of(&mat.path)
+            .expect("decode source")
+            .expect("a streamed .zt carries its source record");
+        assert_eq!(source.entry, "qwen3");
+        assert_eq!(source.digest, "sha256:abc123");
 
         // 2. Opens as `Artifact` with block digests, intact `__meta__/config.json`, and zero tiling faults.
         let artifact = crate::file::serve::Artifact::open(&mat.path).expect("Artifact::open");

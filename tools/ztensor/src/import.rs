@@ -24,7 +24,7 @@ pub(crate) fn pie_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// How an import selects the target backend [`Platform`] to stamp and prepare for.
+/// How an import selects the target backend [`Platform`] to lay out and prepare for.
 #[derive(Debug, Clone, Default)]
 pub enum PlatformChoice {
     /// Default host platform (`metal` on Apple silicon, `cuda` elsewhere).
@@ -270,7 +270,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             .unwrap_or_default()
     );
 
-    let stamp = stamp_of_deployment(deployment, platform)?;
+    let records = records_of_deployment(deployment, platform)?;
     let final_out = specialized_path(
         &out_file,
         &entry_of(deployment)?,
@@ -554,7 +554,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         (SOURCE_KEY.to_string(), source.origin.clone()),
         (SOURCE_ENCODING_KEY.to_string(), source_encoding(&metadata)),
     ]);
-    let mut writer = Writer::create_serving(&staging_out, &provenance, stamp.clone())
+    let mut writer = Writer::create_serving(&staging_out, &provenance, records.clone())
         .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
     for group in &groups {
         writer
@@ -1159,15 +1159,15 @@ fn same_file(a: &Path, b: &Path) -> bool {
     canon(a) == canon(b)
 }
 
-/// The stamp an artifact of `deployment`, a program's target, is written
+/// The records an artifact of `deployment`, a program's target, is written
 /// with: its layout, and the entry it was imported for.
-fn stamp_of_deployment(deployment: &str, platform: Platform) -> Result<checkpoint::serving::Stamp> {
+fn records_of_deployment(
+    deployment: &str,
+    platform: Platform,
+) -> Result<checkpoint::layout::Records> {
     let row = runtime::engine::load::deployment(deployment)?;
-    let served = row
-        .program()
-        .ok_or_else(|| anyhow!("`{deployment}` is no program's target"))?;
-    Ok(checkpoint::serving::Stamp::of(&backend_word(platform), "")
-        .with_package(served.program.entry(), &row.digest()))
+    Ok(checkpoint::layout::Records::of(&backend_word(platform))
+        .with_source(&entry_of(deployment)?, &row.digest()))
 }
 
 /// Whether the artifact at `artifact`, a program's target imported to
@@ -2627,8 +2627,8 @@ mod tests {
     }
 
     /// A program imported to a target (`--spec`) writes an artifact its
-    /// entry serves as stored: each object states its format, the stamp
-    /// names the entry alone, and the import's own check is that round trip.
+    /// entry serves as stored: each object states its format, its source
+    /// record names the entry, and the import's own check is that round trip.
     /// Held by each test that imports a program: a process serves one.
     static SERVED: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -2807,11 +2807,6 @@ MODEL = model(
             )
             .unwrap_or_else(|why| panic!("{why:#}"));
 
-            let stamp = checkpoint::file::serve::stamp_of(&artifact)
-                .expect("stamp")
-                .expect("a stamp");
-            assert_eq!(stamp.package, "tiny_lm.poem");
-            assert_eq!(stamp.deployment, "");
             // Its records: the layout, and the entry it was imported for
             // with the program's digest then.
             let layout = checkpoint::file::serve::layout_of(&artifact)
@@ -2823,7 +2818,6 @@ MODEL = model(
                 .expect("a source");
             assert_eq!(source.entry, "tiny_lm");
             assert!(!source.digest.is_empty());
-            assert_eq!(source.digest, stamp.package_digest);
             // An entry this build ships no program of is named.
             let checked = crate::check::of_zt_file("tiny.zt", &artifact);
             let reason = checked.reason.unwrap_or_default();

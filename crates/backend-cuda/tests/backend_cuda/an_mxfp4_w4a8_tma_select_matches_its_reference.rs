@@ -180,7 +180,7 @@ fn write_serving_artifact(path: &Path, trace: &Trace, model_name: &str) {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract,
-        &checkpoint::serving::Stamp::of("cuda", model_name),
+        &checkpoint::layout::Records::of("cuda"),
         &[],
         path,
     )
