@@ -1070,7 +1070,7 @@ fn a_pool_over_a_few_buffers_serves_the_same_logits() {
         ("qwen3-micro-text", false),
         ("qwen35-tiny", true),
         ("lfm2_moe_24b_a2b_mini", true),
-        ("nemotron3-nano-mini", true),
+        ("nemotron_h_nano_mini", true),
     ] {
         for buffers in [2, 4] {
             check_placed(

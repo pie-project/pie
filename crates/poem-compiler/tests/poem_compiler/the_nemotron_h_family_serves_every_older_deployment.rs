@@ -13,7 +13,7 @@
 use poem::star::{Program, Source};
 use poem_ir::ActQuant;
 
-use crate::equivalence::gpt2::{program_edited, traced_difference};
+use crate::equivalence::altered::altered_gate;
 use crate::equivalence::nemotron_h::{
     NemotronH, NemotronHLayout, nemotron_h_checkpoint, nemotron_h_checkpoint_with,
 };
@@ -137,10 +137,7 @@ fn program(entry: &str) -> Program {
 #[test]
 fn every_older_nemotron_h_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut targeted, mut stored, mut otherwise) = (0, 0, 0, Vec::new());
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == "nemotron_h"))
-    {
+    for d in crate::equivalence::retired::older_of("nemotron_h") {
         let (entry, dims) = sizes(&d.model.id)
             .unwrap_or_else(|| panic!("`{}`: no program serves `{}`", d.name, d.model.id));
         let weights = d.deploy.weights[0].dtype;
@@ -175,17 +172,23 @@ fn every_older_nemotron_h_deployment_is_served_by_its_size_s_program() {
         }
     }
     assert_eq!((weighed, targeted, stored), (17, 12, 12));
-    let names: Vec<&str> = otherwise.iter().map(|(n, _)| n.as_str()).collect();
+    let mut names: Vec<&str> = otherwise.iter().map(|(n, _)| n.as_str()).collect();
+    names.sort_unstable();
     assert_eq!(
         names,
         [
             "nemotron3-super-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
-            "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
             "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-bf16",
+            "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
         ]
     );
+    // Against the package the difference is said where; against its pins,
+    // only that the graph read as stored is not the older one's.
     for (name, why) in &otherwise {
-        assert!(why.contains("layers.1.moe.shared_down"), "{name}: {why}");
+        assert!(
+            why.contains("layers.1.moe.shared_down") || why.contains("the graph is"),
+            "{name}: {why}"
+        );
     }
 }
 
@@ -213,10 +216,21 @@ fn nemotron_h_declares_its_groups() {
 
 #[test]
 fn a_nemotron_h_entry_stating_a_wrong_width_is_caught() {
-    let program = program_edited(NANO_MINI, "moe_inter = 1856", "moe_inter = 1792");
-    assert!(traced_difference("nemotron3-nano-mini-bf16-kv-bf16", &program).is_some());
-    let program = program_edited(NANO_MINI, "scaling = 2.5", "scaling = 5.0");
-    assert!(traced_difference("nemotron3-nano-mini-bf16-kv-bf16", &program).is_some());
+    for (from, to) in [
+        ("moe_inter = 1856", "moe_inter = 1792"),
+        ("scaling = 2.5", "scaling = 5.0"),
+    ] {
+        let why = altered_gate("nemotron3-nano-mini-bf16-kv-bf16", NANO_MINI, |text| {
+            assert_eq!(
+                text.matches(from).count(),
+                1,
+                "the entry states `{from}` once"
+            );
+            text.replace(from, to)
+        })
+        .unwrap_err();
+        assert!(why.contains(NANO_MINI), "{to}: {why}");
+    }
 }
 
 #[test]

@@ -2210,10 +2210,6 @@ mod lb1_tests {
             ("minimax_h3", "minimax-h3-fl2va-bf16-kv-bf16"),
             ("muse_glimmer", "muse-glimmer-30b-mini-l24-bf16-kv-bf16"),
             ("muse_spark", "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-bf16"),
-            (
-                "nemotron_h",
-                "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
-            ),
             ("qwen3_asr", "qwen3-asr-0.6b-bf16-kv-bf16"),
             ("qwen3", "qwen3-sim-bf16-kv-bf16"),
             ("qwen3_moe", "qwen3-30b-a3b-mini-bf16-kv-bf16"),
@@ -2370,8 +2366,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            91,
-            "expected 91 single-file model packages in models/"
+            90,
+            "expected 90 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();

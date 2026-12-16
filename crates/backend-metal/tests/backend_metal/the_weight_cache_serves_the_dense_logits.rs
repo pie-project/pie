@@ -450,7 +450,7 @@ fn experts(model: &str) {
 #[test]
 fn a_mixtures_dense_experts_serve_the_dense_logits_nemotron() {
     let _device = crate::device_alone();
-    experts("nemotron3-nano-mini");
+    experts("nemotron_h_nano_mini");
 }
 
 /// A gated-delta hybrid with a conv no deferred recurrence reads.
