@@ -381,6 +381,30 @@ pub fn serves_release(release: &str, entry: &str, deployments: &[&str], ids: Opt
     }
 }
 
+/// Imports `src` into `entry` as it is stored and plans its load: the dtype
+/// each weight is told to be held at, for a release no older deployment
+/// reads.
+pub fn imports_as_stored(
+    src: &ztensor::Source,
+    entry: &str,
+) -> Result<BTreeMap<String, poem::Dtype>, String> {
+    let program =
+        Program::open(&poem::star::Source::dir(models()), entry).map_err(|e| format!("{e:#}"))?;
+    let precisions = (program.stored_precisions(src)).map_err(|e| format!("{e:#}"))?;
+    let told = precisions
+        .iter()
+        .map(|(n, p)| (n.clone(), p.dtype))
+        .collect();
+    let knobs = Knobs {
+        precisions,
+        ..Knobs::default()
+    };
+    let is = (program.import(src, Platform::Cuda, &knobs))
+        .map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))?;
+    planned(src, &is).map_err(|e| format!("`{entry}` {e}"))?;
+    Ok(told)
+}
+
 fn gated(
     deployment: &str,
     entry: &str,

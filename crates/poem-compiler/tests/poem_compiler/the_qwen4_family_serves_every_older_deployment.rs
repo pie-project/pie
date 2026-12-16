@@ -5,7 +5,10 @@
 //! that serves otherwise caught.
 
 use crate::equivalence::qwen::{Qwen4, closure_with, qwen4_hf};
-use crate::equivalence::{Scratch, added_tokens, gate, gate_as_stored, gate_by_target, gate_with};
+use crate::equivalence::{
+    Scratch, added_tokens, gate, gate_as_stored, gate_by_target, gate_with, imports_as_stored,
+    retired, serves_release,
+};
 
 /// Each size's model id and the entry serving it.
 const MOVED: [(&str, &str); 4] = [
@@ -202,4 +205,64 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
     )
     .unwrap_err();
     assert!(why.contains("qwen4_35b_a3b.poem"), "{why}");
+}
+
+/// The NVFP4 releases as they are published (NVIDIA's and RadixArk's): their
+/// experts NVFP4 one by one, their n-gram table e4m3 in shards under one
+/// scale.
+#[test]
+fn the_nvfp4_releases_are_served_as_stored() {
+    let ids = added_tokens("qwen35_added_tokens");
+    let flash = [
+        "qwen38-flash-next-bf16-nvfp4-kv-bf16",
+        "qwen38-flash-next-bf16-nvfp4a4-kv-bf16",
+    ];
+    let qwen4 = [
+        "qwen4-35b-a3b-bf16-nvfp4-kv-bf16",
+        "qwen4-35b-a3b-bf16-nvfp4a4-kv-bf16",
+    ];
+    for (release, entry, deployments) in [
+        (
+            "qwen38-flash-next-nvidia-nvfp4",
+            "qwen38_flash_next.poem",
+            flash,
+        ),
+        (
+            "qwen38-flash-next-radixark-nvfp4",
+            "qwen38_flash_next.poem",
+            flash,
+        ),
+        ("qwen4-35b-a3b-nvfp4", "qwen4_35b_a3b.poem", qwen4),
+    ] {
+        serves_release(release, entry, &deployments, Some(&ids));
+    }
+}
+
+/// The FP8 releases as they are published: experts one by one in 128-square
+/// blocks, the n-gram table e4m3 in shards under one scale. No older
+/// deployment reads them, so what each weight is held at is stated here, and
+/// the load is imported and planned.
+#[test]
+fn the_fp8_releases_are_read_as_stored() {
+    for (release, entry) in [
+        ("qwen38-flash-next-fp8", "qwen38_flash_next.poem"),
+        ("qwen4-35b-a3b-fp8", "qwen4_35b_a3b.poem"),
+    ] {
+        let dir = Scratch::new(release);
+        let src = retired::release(release).write(dir.path());
+        let told = imports_as_stored(&src, entry).unwrap_or_else(|e| panic!("{release}: {e}"));
+        assert_eq!(told["ple.table"], poem::Dtype::E4m3tensor, "{release}");
+        for (name, dtype) in &told {
+            let expert = ["gate", "up", "down"]
+                .iter()
+                .any(|leg| name.ends_with(&format!(".mlp.{leg}")));
+            let want = match expert {
+                true => poem::Dtype::E4m3tile128,
+                false => poem::Dtype::Bf16,
+            };
+            if name != "ple.table" {
+                assert_eq!(*dtype, want, "{release}: {name}");
+            }
+        }
+    }
 }
