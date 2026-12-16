@@ -43,14 +43,14 @@ impl ChatProtocol {
     /// Anthropic's `/v1/messages`, Gemini's `/v1beta/models/...`. With no
     /// path (a program run by hand), the body says which OpenAI API it is.
     /// Every one of them is a `POST`: another method is a 405 in its shape.
-    pub fn of(envelope: &Incoming) -> Result<Self, ApiError> {
-        let protocol = Self::of_path(envelope)?;
-        if envelope.is_post() {
+    pub fn of(incoming: &Incoming) -> Result<Self, ApiError> {
+        let protocol = Self::of_path(incoming)?;
+        if incoming.is_post() {
             Ok(protocol)
         } else {
             let mut refusal = protocol.invalid(format!(
                 "`{}` takes POST, not {}",
-                envelope.path, envelope.method
+                incoming.path, incoming.method
             ));
             refusal.status = 405;
             if let Some(code) = refusal.body.pointer_mut("/error/code")
@@ -62,17 +62,17 @@ impl ChatProtocol {
         }
     }
 
-    fn of_path(envelope: &Incoming) -> Result<Self, ApiError> {
-        let path = envelope.path.trim_end_matches('/');
+    fn of_path(incoming: &Incoming) -> Result<Self, ApiError> {
+        let path = incoming.path.trim_end_matches('/');
         if path == "/v1/messages" {
             return Ok(Self::Anthropic);
         }
         if path.starts_with("/v1beta/") {
-            let (model, stream) = gemini::route(&envelope.path)?;
-            let sse = stream && envelope.query.get("alt").map(String::as_str) == Some("sse");
+            let (model, stream) = gemini::route(&incoming.path)?;
+            let sse = stream && incoming.query.get("alt").map(String::as_str) == Some("sse");
             return Ok(Self::Gemini { model, stream, sse });
         }
-        Ok(match openai::route(envelope)? {
+        Ok(match openai::route(incoming)? {
             openai::Api::ChatCompletions => Self::OpenAiChat,
             openai::Api::Completions => Self::OpenAiCompletions,
             openai::Api::Responses => Self::OpenAiResponses,
@@ -100,29 +100,29 @@ impl ChatProtocol {
     }
 }
 
-/// The protocol `envelope` speaks and its request.
-pub fn parse_chat(envelope: &Incoming) -> Result<(ChatProtocol, ChatRequest), ApiError> {
-    let protocol = ChatProtocol::of(envelope)?;
-    let req = parse_chat_as(&protocol, envelope)?;
+/// The protocol `incoming` speaks and its request.
+pub fn parse_chat(incoming: &Incoming) -> Result<(ChatProtocol, ChatRequest), ApiError> {
+    let protocol = ChatProtocol::of(incoming)?;
+    let req = parse_chat_as(&protocol, incoming)?;
     Ok((protocol, req))
 }
 
 /// [`parse_chat`] for a driver that also places the pictures of a system
 /// message and of a tool's result: those are read too, where [`parse_chat`]
 /// refuses them. An assistant message's are still refused.
-pub fn parse_chat_pictured(envelope: &Incoming) -> Result<(ChatProtocol, ChatRequest), ApiError> {
-    let protocol = ChatProtocol::of(envelope)?;
-    let req = parse_as(&protocol, envelope, Pictures::AllButAssistant)?;
+pub fn parse_chat_pictured(incoming: &Incoming) -> Result<(ChatProtocol, ChatRequest), ApiError> {
+    let protocol = ChatProtocol::of(incoming)?;
+    let req = parse_as(&protocol, incoming, Pictures::AllButAssistant)?;
     Ok((protocol, req))
 }
 
-/// `envelope`'s request read as `protocol`, whatever its path says: for a
+/// `incoming`'s request read as `protocol`, whatever its path says: for a
 /// driver that serves one protocol whatever route reached it.
 pub fn parse_chat_as(
     protocol: &ChatProtocol,
-    envelope: &Incoming,
+    incoming: &Incoming,
 ) -> Result<ChatRequest, ApiError> {
-    parse_as(protocol, envelope, Pictures::User)
+    parse_as(protocol, incoming, Pictures::User)
 }
 
 /// The messages whose pictures are read; another's are refused.
@@ -147,16 +147,16 @@ impl Pictures {
 
 fn parse_as(
     protocol: &ChatProtocol,
-    envelope: &Incoming,
+    incoming: &Incoming,
     pictures: Pictures,
 ) -> Result<ChatRequest, ApiError> {
-    let body = envelope.body.clone();
+    let body = incoming.body.clone();
     match protocol {
         ChatProtocol::OpenAiChat => openai::chat::parse(body, pictures),
         ChatProtocol::OpenAiCompletions => openai::completions::parse(body),
         ChatProtocol::OpenAiResponses => openai::responses::parse(body, pictures),
         ChatProtocol::Anthropic => anthropic::parse(body, pictures),
-        ChatProtocol::Gemini { .. } => gemini::parse(&envelope.body, pictures),
+        ChatProtocol::Gemini { .. } => gemini::parse(&incoming.body, pictures),
     }
 }
 

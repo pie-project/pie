@@ -113,7 +113,7 @@ impl Finished {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Host {
     /// A short id unique to this process (the instance id's leading
-    /// alphanumerics, or a continued turn's id): every id a reply mints is
+    /// alphanumerics): every id a reply mints is
     /// built on it.
     pub short_id: String,
     /// Unix seconds the request arrived ([`crate::Incoming::time`]).

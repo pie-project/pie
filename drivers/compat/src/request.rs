@@ -310,8 +310,7 @@ impl ChatRequest {
     /// Whether the turn's `nth` token (from 1), `id`, ends it: how, and the
     /// stop token the request asked for if that did. `stops` are the model's
     /// own; `read` reads the token's text and answers whether a stop
-    /// sequence was in it. A turn continued from elsewhere passes its tokens
-    /// so far here as it did the first time: one of them may have ended it.
+    /// sequence was in it.
     pub fn read_token(
         &self,
         stops: &[u32],

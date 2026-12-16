@@ -407,8 +407,8 @@ pub(crate) enum Api {
     Responses,
 }
 
-pub(crate) fn route(envelope: &Incoming) -> Result<Api, ApiError> {
-    match envelope.path.trim_end_matches('/') {
+pub(crate) fn route(incoming: &Incoming) -> Result<Api, ApiError> {
+    match incoming.path.trim_end_matches('/') {
         "/v1/chat/completions" => return Ok(Api::ChatCompletions),
         "/v1/completions" => return Ok(Api::Completions),
         "/v1/responses" => return Ok(Api::Responses),
@@ -420,7 +420,7 @@ pub(crate) fn route(envelope: &Incoming) -> Result<Api, ApiError> {
             ));
         }
     }
-    let body = &envelope.body;
+    let body = &incoming.body;
     if body.get("messages").is_some() {
         Ok(Api::ChatCompletions)
     } else if body.get("prompt").is_some() {
