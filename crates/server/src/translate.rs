@@ -55,11 +55,12 @@ pub fn build_without_engine(
 /// # Errors
 ///
 /// There is no such driver, or what it names is no component; or
-/// `driver_args` is stated with no driver to read it.
+/// `driver_args` is stated with no driver to read it, but in the browser,
+/// whose page installs the program they are for.
 pub fn configured_driver(model: &config::ModelConfig) -> Result<Option<Driver>> {
     let Some(name) = &model.driver else {
         anyhow::ensure!(
-            model.driver_args.is_none(),
+            cfg!(target_arch = "wasm32") || model.driver_args.is_none(),
             "model.driver_args: knobs of no driver; name it by `[model] driver` or `--driver`"
         );
         return Ok(None);
@@ -165,6 +166,11 @@ fn runtime_config(
     }
     let builtin_programs =
         runtime::inferlet::driver::route(builtin_programs, driver.as_ref(), program.is_some());
+    let driver_args = match driver {
+        Some(driver) => Some(driver.args),
+        None if user.model.driver_args.is_some() => Some(user.model.driver_args_json()?),
+        None => None,
+    };
 
     let cache_dir = user.effective_cache_dir();
     #[cfg(not(target_arch = "wasm32"))]
@@ -185,7 +191,7 @@ fn runtime_config(
             .as_ref()
             .map(|dir| (dir.clone(), user.runtime.snapshot_budget.as_bytes())),
         builtin_programs,
-        driver_args: driver.map(|driver| driver.args),
+        driver_args,
         verbose: user.server.verbose,
         log_dir: None,
         telemetry: runtime::bootstrap::TelemetryConfig {
