@@ -84,6 +84,30 @@ interface model {
     // The lane of these `(name, value)` switches; unset ones take defaults.
     lane: func(switches: list<tuple<string, string>>) -> result<lane-decl, error>;
 
+    // A prompt as the text reading `reading` writes it: tokenized by the
+    // model's tokenizer `tokenizer` (`tokenizer.get`), cut or padded to
+    // `tokens` ids, its output `output` read out: only the row of its last
+    // token where `end-row` (where a CLIP pools), else every row.
+    record encoding {
+        reading: string,
+        tokenizer: string,
+        output: string,
+        tokens: u32,
+        end-row: bool,
+    }
+
+    // What the denoiser's input `input` is made of from a prompt: `blocks`
+    // of rows one after another, each block's encodings side by side and
+    // zero-padded to `width` columns where one is given.
+    record condition {
+        input: string,
+        blocks: list<list<encoding>>,
+        width: option<u32>,
+    }
+    // Each input a prompt makes, in the order the model states them; empty
+    // where it states none, its prompt the `text` reading's `hidden` rows.
+    conditions: func() -> list<condition>;
+
     // ── Stated facts ────────────────────────────────────────────────────
 
     // A value the model states.

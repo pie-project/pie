@@ -4,6 +4,38 @@
 pub struct Generative {
     pub latent: Option<LatentSpace>,
     pub schedule: Option<ScheduleFact>,
+    /// Each denoiser input a prompt makes, by the input's name.
+    pub conditions: Vec<(String, Condition)>,
+}
+
+/// What a denoiser input is made of from a prompt: blocks of rows one after
+/// another, each block's encodings side by side, zero-padded to `width`
+/// where one is stated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Condition {
+    pub blocks: Vec<Vec<Encoding>>,
+    pub width: Option<u32>,
+}
+
+/// A prompt as one text reading writes it: tokenized by the model's
+/// tokenizer `tokenizer`, cut or padded to `tokens` ids, read out of the
+/// reading's output `output`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Encoding {
+    pub reading: String,
+    pub tokenizer: String,
+    pub output: String,
+    pub tokens: u32,
+    pub rows: Rows,
+}
+
+/// Which of an encoding's rows a condition takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rows {
+    /// Every row.
+    All,
+    /// The row of the prompt's last token, its end of text.
+    End,
 }
 
 impl Generative {
@@ -160,6 +192,7 @@ mod tests {
                 pinned_sigmas: vec![1.0, 0.5],
                 stream_shifts: vec![("video".into(), 12.0)],
             }),
+            conditions: Vec::new(),
         };
         let named = |name: &str, value| (name.to_string(), value);
         assert_eq!(
@@ -180,6 +213,7 @@ mod tests {
         let none = Generative {
             latent: None,
             schedule: None,
+            conditions: Vec::new(),
         };
         assert!(none.facts().is_empty());
     }

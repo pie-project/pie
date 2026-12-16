@@ -31,10 +31,11 @@ No Rust code names a model family:
 
 ## Runtime catalog
 
-All packages are embedded at build time and served directly from memory on
-startup with zero disk seeding. When `[runtime] models_dir` is configured (or
+Pie reads this directory at run time, as `share/pie/models` beside its
+executable or in the package that ships it, and in a checkout from here
+(`crates/daemon/src/paths.rs`). When `[runtime] models_dir` is configured (or
 `--models-dir` is passed to offline tools), `.poem` packages in that overlay
-directory override or extend the embedded catalog without rebuilding Pie.
+directory override or extend the shipped catalog without rebuilding Pie.
 
 ## Package naming
 

@@ -1,17 +1,130 @@
-//! The model catalog this build serves: in-memory built-in packages by default,
-//! with optional explicit overlay files ([`overlay`]) or an explicit overlay
-//! directory ([`overlay_dir`], `[runtime] models_dir`). Zero disk seeding.
+//! The model catalog this process serves: the models shipped with pie
+//! (`share/pie/models`, as `daemon::paths::share_dirs` finds it, read once),
+//! with an explicit overlay directory ([`overlay_dir`], `[runtime]
+//! models_dir`) or explicit files ([`overlay`]) over them. A browser has no
+//! files: its page gives the models shipped too ([`ship`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use poem::star::{Package, Shelf, Source};
 pub use poem_compiler::catalog::{Catalog, Deployment, Refused, Tree, requantizes};
 pub use poem_compiler::identify::Unidentified;
 
-mod embedded {
-    include!(concat!(env!("OUT_DIR"), "/packages.rs"));
+/// The models one directory ships, as first read from it.
+struct Shipped {
+    /// None where no such directory is: nothing is shipped then, but what
+    /// [`ship`] gave.
+    dir: Option<PathBuf>,
+    tree: Tree,
+    /// Every package, loaded once the first time something asks for the whole
+    /// un-overlaid catalog: a boot asks only for the package it serves
+    /// ([`package`]).
+    catalog: OnceLock<Arc<Catalog>>,
+    /// The packages [`package`] loaded on their own before the whole catalog
+    /// was: each by name, `None` for one that does not load.
+    alone: Mutex<BTreeMap<String, Option<Arc<Package>>>>,
+}
+
+impl Shipped {
+    fn read(dir: Option<PathBuf>) -> Result<Shipped, Refused> {
+        let tree = match &dir {
+            Some(dir) => Tree::read(dir)?,
+            None => Tree::default(),
+        };
+        Ok(Shipped::of(dir, tree))
+    }
+
+    fn of(dir: Option<PathBuf>, tree: Tree) -> Shipped {
+        Shipped {
+            dir,
+            tree,
+            catalog: OnceLock::new(),
+            alone: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn catalog(&self) -> &Arc<Catalog> {
+        self.catalog.get_or_init(|| {
+            let (catalog, refused) = Catalog::of_tree(&self.tree);
+            for why in refused {
+                tracing::warn!("a shipped package does not load, left out: {why}");
+            }
+            Arc::new(catalog)
+        })
+    }
+}
+
+/// The models shipped, read again only where another directory is stated
+/// (`daemon::paths::set_share_dir`) or one appears.
+static SHIPPED: RwLock<Option<Arc<Shipped>>> = RwLock::new(None);
+
+/// Where the models shipped with pie are looked for: nowhere in a browser.
+fn models_dirs() -> Vec<PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        daemon::paths::share_dirs("models")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
+}
+
+fn read_shipped() -> Result<Arc<Shipped>, Refused> {
+    let dir = models_dirs().into_iter().find(|dir| dir.is_dir());
+    let held = SHIPPED
+        .read()
+        .expect("the shipped models lock poisoned")
+        .clone();
+    if let Some(held) = held.filter(|held| held.dir == dir) {
+        return Ok(held);
+    }
+    let read = Arc::new(Shipped::read(dir)?);
+    *SHIPPED.write().expect("the shipped models lock poisoned") = Some(Arc::clone(&read));
+    Ok(read)
+}
+
+/// Ships `files`, each named by its path under a models directory, for a host
+/// with no `share/pie` (a browser's page). Refuses one no such directory holds.
+pub fn ship(files: impl IntoIterator<Item = (String, String)>) -> Result<(), Refused> {
+    let tree = Tree::default().overlay(files)?;
+    *SHIPPED.write().expect("the shipped models lock poisoned") =
+        Some(Arc::new(Shipped::of(None, tree)));
+    Ok(())
+}
+
+/// The models shipped, none where they cannot be read: [`require`] is what
+/// says so to the one who can mend it.
+fn shipped() -> Arc<Shipped> {
+    read_shipped().unwrap_or_else(|why| {
+        tracing::warn!("the models shipped with pie cannot be read: {why}");
+        Arc::new(Shipped::of(None, Tree::default()))
+    })
+}
+
+/// Refuses a process that has no models: none shipped, and none overlaid.
+///
+/// # Errors
+///
+/// Names the places looked, or the file that cannot be read.
+pub fn require() -> Result<(), Refused> {
+    if is_overlaid() || !read_shipped()?.tree.packages.is_empty() {
+        return Ok(());
+    }
+    let looked: Vec<String> = models_dirs()
+        .iter()
+        .map(|dir| dir.display().to_string())
+        .collect();
+    Err(Refused(if looked.is_empty() {
+        "no models: the page gave none".to_string()
+    } else {
+        format!(
+            "no models: none of {} holds any. They ship beside pie as `share/pie/models`",
+            looked.join(", ")
+        )
+    }))
 }
 
 struct ActiveOverlay {
@@ -22,43 +135,22 @@ struct ActiveOverlay {
 
 static OVERLAID: RwLock<Option<ActiveOverlay>> = RwLock::new(None);
 
-/// Every embedded package, loaded once the first time something asks for the
-/// whole un-overlaid catalog: a boot asks only for the package it serves
-/// ([`package`]).
-static CATALOG: OnceLock<Arc<Catalog>> = OnceLock::new();
-
-/// The packages [`package`] loaded on their own from [`embedded_tree`], before
-/// the whole catalog was: each by name, `None` for one that does not load.
-static SERVED: LazyLock<Mutex<BTreeMap<String, Option<Arc<Package>>>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
-
+/// The models shipped with pie, as files.
 #[must_use]
-pub fn embedded_tree() -> Tree {
-    Tree {
-        packages: embedded::PACKAGES
-            .iter()
-            .map(|(name, files)| {
-                (
-                    (*name).to_string(),
-                    files
-                        .iter()
-                        .map(|(f, s)| ((*f).to_string(), (*s).to_string()))
-                        .collect(),
-                )
-            })
-            .collect(),
-        library: embedded::LIBRARY
-            .iter()
-            .map(|(f, s)| ((*f).to_string(), (*s).to_string()))
-            .collect(),
-    }
+pub fn shipped_tree() -> Tree {
+    shipped().tree.clone()
 }
 
-/// The embedded packages alone.
+/// The shipped packages alone, one that does not load left out.
 #[must_use]
-pub fn embedded() -> Catalog {
-    Catalog::from_tree(&embedded_tree())
-        .unwrap_or_else(|why| panic!("this build's packages do not load: {why}"))
+pub fn shipped_catalog() -> Arc<Catalog> {
+    Arc::clone(shipped().catalog())
+}
+
+/// Each shipped package that does not load.
+#[must_use]
+pub fn shipped_faults() -> Vec<Refused> {
+    Catalog::of_tree(&shipped().tree).1
 }
 
 fn active_overlay() -> Option<Arc<Catalog>> {
@@ -69,7 +161,7 @@ fn active_overlay() -> Option<Arc<Catalog>> {
         .map(|o| Arc::clone(&o.catalog))
 }
 
-/// The directory currently overlaid onto the embedded catalog, if any.
+/// The directory currently overlaid onto the shipped catalog, if any.
 #[must_use]
 pub fn overlay_path() -> Option<PathBuf> {
     OVERLAID
@@ -79,7 +171,7 @@ pub fn overlay_path() -> Option<PathBuf> {
         .and_then(|o| o.dir.clone())
 }
 
-/// Serves the embedded packages with `files` over them, for a host with no
+/// Serves the shipped packages with `files` over them, for a host with no
 /// models directory on disk (such as a browser tab): each is named by its
 /// relative `.poem` path. Refuses a package that does not load.
 pub fn overlay(files: impl IntoIterator<Item = (String, String)>) -> Result<(), Refused> {
@@ -98,7 +190,7 @@ pub fn overlay(files: impl IntoIterator<Item = (String, String)>) -> Result<(), 
     Ok(())
 }
 
-/// Serves the embedded packages with every `.poem` file under `dir` overlaid
+/// Serves the shipped packages with every `.poem` file under `dir` overlaid
 /// in memory. Refuses if `dir` cannot be read or any overlaid package fails to
 /// load. Re-reads `.poem` files so edits on disk take effect across restarts,
 /// while skipping Starlark re-evaluation when file contents are unchanged.
@@ -147,7 +239,7 @@ pub fn set_overlay_dir(dir: Option<&Path>) -> Result<(), Refused> {
 }
 
 fn overlaid(files: impl IntoIterator<Item = (String, String)>) -> Result<Catalog, Refused> {
-    let catalog = Catalog::from_tree(&embedded_tree().overlay(files)?)?;
+    let catalog = Catalog::from_tree(&shipped_tree().overlay(files)?)?;
     match template_faults(&catalog).into_iter().next() {
         Some(why) => Err(why),
         None => Ok(catalog),
@@ -176,28 +268,30 @@ fn on_disk(dir: &Path) -> std::io::Result<Vec<(String, String)>> {
 }
 
 /// The package `name`, as the catalog serves it: from the active overlay or
-/// whole catalog once loaded, else that package alone from [`embedded_tree`]
+/// whole catalog once loaded, else that package alone from the shipped tree
 /// with the `//lib/` files it loads, so a boot does not load every package to
 /// serve one.
 pub fn package(name: &str) -> Option<Arc<Package>> {
-    if let Some(catalog) = active_overlay().or_else(|| CATALOG.get().cloned()) {
+    let shipped = shipped();
+    if let Some(catalog) = active_overlay().or_else(|| shipped.catalog.get().cloned()) {
         return catalog.package(name).cloned();
     }
-    let mut served = SERVED.lock().expect("the served catalog lock poisoned");
-    if let Some(found) = served.get(name) {
+    let mut alone = shipped
+        .alone
+        .lock()
+        .expect("the served packages' lock poisoned");
+    if let Some(found) = alone.get(name) {
         return found.clone();
     }
-    let found = alone(name);
-    served.insert(name.to_string(), found.clone());
-    found
-}
-
-fn alone(name: &str) -> Option<Arc<Package>> {
-    let package = match Catalog::one_of_tree(&embedded_tree(), name)? {
-        Ok(package) => package,
-        Err(why) => panic!("this build's packages do not load: {why}"),
+    let found = match Catalog::one_of_tree(&shipped.tree, name)? {
+        Ok(package) => Some(Arc::new(package)),
+        Err(why) => {
+            tracing::warn!("the shipped package `{name}` does not load: {why}");
+            None
+        }
     };
-    Some(Arc::new(package))
+    alone.insert(name.to_string(), found.clone());
+    found
 }
 
 /// Each model whose template names a format or a setting the runtime does
@@ -218,7 +312,7 @@ pub fn template_faults(catalog: &Catalog) -> Vec<Refused> {
 }
 
 pub fn catalog() -> Arc<Catalog> {
-    active_overlay().unwrap_or_else(|| Arc::clone(CATALOG.get_or_init(|| Arc::new(embedded()))))
+    active_overlay().unwrap_or_else(shipped_catalog)
 }
 
 #[must_use]
@@ -239,9 +333,8 @@ static PROGRAM: RwLock<Option<Deployment>> = RwLock::new(None);
 
 /// The program `spec` names, as `[model] spec` (or the CLI's `<spec>`)
 /// states it: a path where it holds a `/` or ends `.poem`, opened as it is;
-/// else an entry's stem, `<exe>/../share/pie/models/<stem>.poem`, or, in a
-/// workspace build, `<exe>/../../models/<stem>.poem`, or the one this build
-/// embeds. Under an overlay a stem is the overlaid files' first.
+/// else the stem of an entry shipped with pie (`share/pie/models/<stem>.poem`).
+/// Under an overlay a stem is the overlaid files' first.
 pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
     // An entry is served bare: `{entry}-{deploy}` is the catalog's test
     // spelling of a target, not a name a server serves.
@@ -254,29 +347,19 @@ pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
              bare entry `{entry}` with the checkpoint it serves"
         )));
     }
-    let path = if spec.contains('/') || spec.ends_with(".poem") {
-        PathBuf::from(spec)
-    } else {
-        if is_overlaid()
-            && let Some(opened) = embedded_entry(spec)
-        {
-            return opened;
-        }
-        let candidates = beside_this(spec);
-        match candidates.iter().find(|p| p.is_file()) {
-            Some(path) => path.clone(),
-            // A host with no models beside it (a browser's) opens the
-            // entry this build embeds.
-            None => {
-                return embedded_entry(spec).unwrap_or_else(|| {
-                    Err(Refused(format!(
-                        "`{spec}` names no model entry: none of {candidates:?} is a file, and \
-                         this build embeds none so named"
-                    )))
-                });
-            }
-        }
-    };
+    if !spec.contains('/') && !spec.ends_with(".poem") {
+        return held_entry(spec).unwrap_or_else(|| {
+            require()?;
+            Err(Refused(match shipped().dir.as_deref() {
+                Some(dir) => format!(
+                    "`{spec}` names no model entry: {} is no entry",
+                    dir.join(format!("{spec}.poem")).display()
+                ),
+                None => format!("`{spec}` names no model entry: none of those given is so named"),
+            }))
+        });
+    }
+    let path = PathBuf::from(spec);
     let root = path.parent().unwrap_or(Path::new("."));
     let entry = path
         .file_name()
@@ -286,43 +369,28 @@ pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
         .map_err(|e| Refused(format!("`{spec}` ({path:?}): {e:#}")))
 }
 
-/// Where the entry `stem` is looked for beside this executable: nowhere on a
-/// host that cannot say where it is (a browser's).
-fn beside_this(stem: &str) -> Vec<PathBuf> {
-    let Ok(exe) = std::env::current_exe() else {
-        return Vec::new();
-    };
-    let dir = exe.parent().unwrap_or(Path::new("."));
-    let file = format!("{stem}.poem");
-    vec![
-        dir.join("../share/pie/models").join(&file),
-        dir.join("../../models").join(&file),
-    ]
+/// The entries shipped with pie, each by its stem.
+#[must_use]
+pub fn entries() -> Vec<String> {
+    shipped()
+        .tree
+        .packages
+        .iter()
+        .filter(|(_, files)| matches!(&files[..], [(_, text)] if poem::star::is_entry(text)))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
-/// The entries this build embeds, each by its stem.
-pub fn entries() -> &'static [&'static str] {
-    static ENTRIES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-        embedded::PACKAGES
-            .iter()
-            .filter(|(_, files)| matches!(files, [(_, text)] if poem::star::is_entry(text)))
-            .map(|(name, _)| *name)
-            .collect()
-    });
-    &ENTRIES
-}
-
-/// The embedded entry that replaced the older package's deployment `older`
+/// The shipped entry that replaced the older package's deployment `older`
 /// (`qwen35-d0.8b-u4g64-kv-bf16`), where its size is one: an entry spells an
 /// older model id with `_` for `-` and `p` for `.`.
-pub fn entry_replacing(older: &str) -> Option<&'static str> {
+pub fn entry_replacing(older: &str) -> Option<String> {
     let spelled = older.replace('-', "_").replace('.', "p");
     entries()
-        .iter()
-        .copied()
+        .into_iter()
         .filter(|stem| {
             spelled
-                .strip_prefix(stem)
+                .strip_prefix(stem.as_str())
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
         })
         .max_by_key(|stem| stem.len())
@@ -330,7 +398,7 @@ pub fn entry_replacing(older: &str) -> Option<&'static str> {
 
 /// The entry that reads the checkpoint at `checkpoint` (a directory or a
 /// GGUF, `source` opened and `metadata` described), serving it as stored, of
-/// those this build embeds: told by its tensors' names and shapes, and, among
+/// those shipped or overlaid: told by its tensors' names and shapes, and, among
 /// entries those do not tell apart, by whether each one's statement of its
 /// tokenizer reads the release's. An entry that does not open (a file being
 /// edited) is passed over with a warning, and named where none is found.
@@ -340,11 +408,8 @@ pub fn identify_entry(
     metadata: &checkpoint::file::Metadata,
     platform: poem::Platform,
 ) -> Result<Deployment, Unidentified> {
-    // Each entry as `open_spec` opens it: the file beside this executable,
-    // else the one embedded.
-    let mut shelves: BTreeMap<Option<PathBuf>, Shelf> = BTreeMap::new();
-    let overlaid = is_overlaid();
-    let mut stems: Vec<String> = entries().iter().map(|stem| stem.to_string()).collect();
+    let mut shelf = Shelf::over(held_source());
+    let mut stems = entries();
     for (path, text) in overlay_files() {
         if let Some(stem) = path.strip_suffix(".poem")
             && !stem.contains('/')
@@ -357,19 +422,7 @@ pub fn identify_entry(
     }
     let mut shut: Vec<(String, String)> = Vec::new();
     let programs = stems.iter().filter_map(|stem| {
-        let beside = (!overlaid)
-            .then(|| beside_this(stem))
-            .and_then(|paths| paths.into_iter().find(|path| path.is_file()))
-            .and_then(|path| path.parent().map(Path::to_path_buf));
-        let opened = shelves
-            .entry(beside.clone())
-            .or_insert_with(|| {
-                Shelf::over(match &beside {
-                    Some(dir) => Source::dir(dir),
-                    None => embedded_source(),
-                })
-            })
-            .open(&format!("{stem}.poem"));
+        let opened = shelf.open(&format!("{stem}.poem"));
         match opened {
             Ok(program) => Some((stem.as_str(), program)),
             Err(why) => {
@@ -427,39 +480,47 @@ fn overlay_files() -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// The entries and libraries this build embeds, the overlay's files over
-/// them, as one directory: an entry may load another (a chat tune, its base's
-/// dimensions).
-fn embedded_source() -> Source {
-    let mut files: BTreeMap<String, String> = embedded::PACKAGES
+/// The entries and libraries shipped, the overlay's files over them, as one
+/// directory: an entry may load another (a chat tune, its base's dimensions).
+fn held_source() -> Source {
+    let overlay = overlay_files();
+    let shipped = shipped();
+    if let Some(dir) = shipped.dir.as_deref().filter(|_| overlay.is_empty()) {
+        return Source::dir(dir);
+    }
+    let mut files: BTreeMap<String, String> = shipped
+        .tree
+        .packages
         .iter()
         .filter(|(_, files)| files.len() == 1)
-        .flat_map(|(_, files)| files.iter())
-        .chain(embedded::LIBRARY)
+        .flat_map(|(_, files)| files)
+        .chain(&shipped.tree.library)
         .map(|(f, s)| {
             let path = f.strip_prefix("//").unwrap_or(f);
-            (path.to_string(), (*s).to_string())
+            (path.to_string(), s.clone())
         })
         .collect();
-    files.extend(overlay_files());
-    Source::files(files).expect("the files a build embeds are named apart")
+    files.extend(overlay);
+    Source::files(files).expect("the files of one directory are named apart")
 }
 
-/// The entry `stem` the overlay holds or this build embeds
-/// (`models/<stem>.poem`), opened over the libraries of both; none where
-/// neither holds an entry so named.
-fn embedded_entry(stem: &str) -> Option<Result<poem::star::Program, Refused>> {
+/// The entry `stem` the overlay holds or pie ships (`models/<stem>.poem`),
+/// opened over the libraries of both; none where neither holds a file so
+/// named.
+fn held_entry(stem: &str) -> Option<Result<poem::star::Program, Refused>> {
     let file = format!("{stem}.poem");
-    let overlaid = overlay_files().iter().any(|(path, _)| *path == file);
-    let embeds = |(name, files): &(&str, &[(&str, &str)])| {
-        *name == stem && files.len() == 1 && files[0].0 == file
-    };
-    if !overlaid && !embedded::PACKAGES.iter().any(embeds) {
+    let shipped = shipped();
+    let ships =
+        shipped.tree.packages.iter().any(|(name, files)| {
+            name == stem && matches!(&files[..], [(only, _)] if *only == file)
+        });
+    if !ships && !overlay_files().iter().any(|(path, _)| *path == file) {
         return None;
     }
-    let opened = poem::star::Program::open(&embedded_source(), &file)
-        .map_err(|e| Refused(format!("`{stem}` (embedded): {e:#}")));
-    Some(opened)
+    Some(
+        poem::star::Program::open(&held_source(), &file)
+            .map_err(|e| Refused(format!("`{stem}`: {e:#}"))),
+    )
 }
 
 /// Serves the program `spec` names over the checkpoint at `checkpoint`
@@ -564,36 +625,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_embedded_catalog_loads_its_program_entries_left_out() {
-        // `build.rs` embeds every top-level `.poem` of `models/`, a program's
-        // entry (`qwen35_tiny.poem`) among them: the catalog leaves it out.
-        let tree = embedded_tree();
-        assert!(tree.packages.iter().any(|(n, _)| n == "qwen35_tiny"));
-        let catalog = embedded();
+    fn the_shipped_catalog_loads_its_program_entries_left_out() {
+        // A program's entry (`qwen35_tiny.poem`) lies among the packages: the
+        // catalog leaves it out.
+        assert!(
+            shipped_tree()
+                .packages
+                .iter()
+                .any(|(n, _)| n == "qwen35_tiny")
+        );
+        assert_eq!(shipped_faults(), []);
+        let catalog = shipped_catalog();
         assert!(catalog.package("qwen4").is_some());
         assert!(catalog.package("qwen35_tiny").is_none());
+        require().unwrap();
     }
 
     #[test]
-    fn every_embedded_entry_opens_by_its_name() {
-        // As a server with no models beside it opens one: each alone, over
-        // what this build embeds.
-        assert!(
-            beside_this("qwen35_tiny").iter().all(|path| !path.exists()),
-            "models lie beside this test"
-        );
-        let shut: Vec<String> = entries()
+    fn every_shipped_entry_opens_by_its_name() {
+        let entries = entries();
+        assert!(entries.iter().any(|stem| stem == "qwen35_tiny"));
+        let shut: Vec<String> = entries
             .iter()
             .filter_map(|stem| open_spec(stem).err().map(|why| why.0))
             .collect();
         assert!(shut.is_empty(), "{}", shut.join("\n"));
-        // An older package is no entry.
-        let package = embedded::PACKAGES
+        // As a browser's page gives them: one set of files, no directory.
+        let mut files: Vec<(String, String)> = Vec::new();
+        let tree = shipped_tree();
+        for (file, text) in tree
+            .packages
             .iter()
-            .find(|(_, files)| files.len() > 1)
-            .map(|(name, _)| *name);
-        if let Some(name) = package {
-            assert!(embedded_entry(name).is_none(), "{name}");
+            .flat_map(|(_, f)| f)
+            .chain(&tree.library)
+        {
+            let path = file.strip_prefix("//").unwrap_or(file);
+            files.push((path.to_string(), text.clone()));
+        }
+        let mut shelf = Shelf::over(Source::files(files).unwrap());
+        for stem in &entries {
+            if let Err(why) = shelf.open(&format!("{stem}.poem")) {
+                panic!("{stem}: {why:#}");
+            }
         }
     }
 
@@ -662,7 +735,7 @@ mod tests {
             ("qwen35-d7b-bf16-kv-bf16", None),
             ("", None),
         ] {
-            assert_eq!(entry_replacing(older), entry, "{older}");
+            assert_eq!(entry_replacing(older).as_deref(), entry, "{older}");
         }
     }
 
@@ -676,8 +749,8 @@ mod tests {
 
     #[test]
     fn an_overlay_replaces_and_adds_packages() {
-        let embedded = embedded_tree();
-        let tree = embedded
+        let shipped = shipped_tree();
+        let tree = shipped
             .clone()
             .overlay([
                 ("qwen4.poem".to_string(), "# edited\n".to_string()),
@@ -689,18 +762,14 @@ mod tests {
         assert_eq!(files("qwen4")[0].1, "# edited\n");
         assert_eq!(files("yours")[0].0, "model.poem");
         assert!(tree.library.iter().any(|(f, _)| f == "//lib/mine.poem"));
-        assert_eq!(tree.packages.len(), embedded.packages.len() + 1);
+        assert_eq!(tree.packages.len(), shipped.packages.len() + 1);
         assert!(tree.packages.is_sorted());
     }
 
     #[test]
     fn an_overlay_of_a_good_package_serves() {
-        let embedded = embedded_tree();
-        let (_, files) = embedded
-            .packages
-            .iter()
-            .find(|(n, _)| n == "qwen4")
-            .unwrap();
+        let shipped = shipped_tree();
+        let (_, files) = shipped.packages.iter().find(|(n, _)| n == "qwen4").unwrap();
         let edited = format!("# edited\n{}", files[0].1);
         let catalog = overlaid([("qwen4.poem".to_string(), edited)]).unwrap();
         assert!(catalog.package("qwen4").is_some());
@@ -709,7 +778,7 @@ mod tests {
     #[test]
     fn an_overlay_refuses_what_a_models_directory_cannot_hold() {
         for path in ["notes.txt", ".poem", "a/b/c.poem"] {
-            let refused = embedded_tree().overlay([(path.to_string(), String::new())]);
+            let refused = shipped_tree().overlay([(path.to_string(), String::new())]);
             assert!(refused.is_err(), "{path}");
         }
     }
@@ -723,12 +792,8 @@ mod tests {
     #[test]
     fn on_disk_reads_overlay_files_without_writing() {
         let tmp = tempfile::tempdir().unwrap();
-        let embedded = embedded_tree();
-        let (_, files) = embedded
-            .packages
-            .iter()
-            .find(|(n, _)| n == "qwen4")
-            .unwrap();
+        let shipped = shipped_tree();
+        let (_, files) = shipped.packages.iter().find(|(n, _)| n == "qwen4").unwrap();
         std::fs::write(
             tmp.path().join("qwen4.poem"),
             format!("# custom\n{}", files[0].1),

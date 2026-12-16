@@ -126,7 +126,7 @@ fn carried_config(artifact: &Path) -> Option<Vec<u8>> {
 }
 
 /// Expected trunk layer count (`num_hidden_layers` from `config.json` / carried
-/// `.zt` metadata, or `deploy.layers` / `model.layers` from the embedded catalog)
+/// `.zt` metadata, or `deploy.layers` / `model.layers` from the shipped catalog)
 /// for validating PP block recovery before cutting stages.
 #[must_use]
 pub fn expected_layers(checkpoint: &Path, deployment_name: &str) -> Option<u32> {
@@ -233,12 +233,15 @@ pub fn carried(path: &Path) -> Result<Arc<poem::star::Package>> {
     }
     let package = crate::catalog::package(&stamp.package).ok_or_else(|| {
         anyhow!(
-            "{path:?} was imported with the package `{}`, which this build's catalog does not \
+            "{path:?} was imported with the package `{}`, which pie's models do not \
              hold{}{}",
             stamp.package,
             match crate::catalog::overlay_path() {
-                Some(models) => format!(" (it reads {models:?} over what it embeds)"),
-                None => String::new(),
+                Some(models) => format!(" (it reads {models:?} over what pie ships)"),
+                None => match crate::catalog::require() {
+                    Ok(()) => String::new(),
+                    Err(why) => format!(" ({why})"),
+                },
             },
             match crate::catalog::entry_replacing(&stamp.deployment) {
                 Some(entry) => format!(

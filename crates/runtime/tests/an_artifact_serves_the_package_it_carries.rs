@@ -1,6 +1,6 @@
 //! An artifact is served by the package its stamp names, read from the
 //! installed models directory: its deployment is named, composed and traced
-//! by that package, and a model this build embeds no package for serves all
+//! by that package, and a model pie ships no package for serves all
 //! the same once its package is under `models/`.
 //!
 //! Its own binary, not a module of `tests/runtime`: it installs the
@@ -53,7 +53,11 @@ fn an_artifact_is_served_by_the_package_its_stamp_names() {
     let models = home.path().join("models");
     std::fs::create_dir_all(&models).unwrap();
     std::fs::write(models.join("stranger.poem"), STRANGER).unwrap();
-    assert!(runtime::catalog::embedded().package("stranger").is_none());
+    assert!(
+        runtime::catalog::shipped_catalog()
+            .package("stranger")
+            .is_none()
+    );
     runtime::catalog::overlay_dir(&models).expect("overlay custom models dir");
     a_package_under_models_serves_its_artifact();
     an_artifact_without_a_package_is_refused();

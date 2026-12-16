@@ -71,6 +71,9 @@ pub(crate) struct ModelGen<V> {
     /// The facts it states by name for its guests (`{"latent.channels":
     /// 32}`), a dict, empty where it states none.
     pub(crate) facts: V,
+    /// Each denoiser input a prompt makes (`{"pooled": condition(...)}`), or
+    /// `None`.
+    pub(crate) conditions: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModelGen<V> {
@@ -95,6 +98,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             driver: self.driver.freeze(freezer)?,
             driver_args: self.driver_args.freeze(freezer)?,
             facts: self.facts.freeze(freezer)?,
+            conditions: self.conditions.freeze(freezer)?,
         })
     }
 }
@@ -120,6 +124,7 @@ where
             "driver" => Some(self.driver.to_value()),
             "driver_args" => Some(self.driver_args.to_value()),
             "facts" => Some(self.facts.to_value()),
+            "conditions" => Some(self.conditions.to_value()),
             _ => None,
         }
     }
@@ -128,6 +133,7 @@ where
         vec![
             "acts".into(),
             "checkpoints".into(),
+            "conditions".into(),
             "driver".into(),
             "driver_args".into(),
             "exclusive".into(),
@@ -160,8 +166,10 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// knobs it reads, plain data that may nest; `facts`, what it states
     /// of itself by name for its guests to read (`{"latent.channels": 32}`),
     /// each a bool, an int, a float, a string, or a list of ints or of
-    /// numbers, which the host passes through unread. A program's entry
-    /// binds one as `MODEL`.
+    /// numbers, which the host passes through unread; and `conditions`,
+    /// each denoiser input a prompt makes, by its name (`{"pooled":
+    /// condition([[encoded("clip", ...)]])}`). A program's entry binds one
+    /// as `MODEL`.
     fn model<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
@@ -175,6 +183,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] driver: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] driver_args: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] facts: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] conditions: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         let parts = parts
@@ -267,7 +276,17 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         let facts = facts
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
-        facts_of(facts)?;
+        let stated = facts_of(facts)?;
+        let conditions = conditions.into_option().unwrap_or_else(Value::new_none);
+        if !conditions.is_none() {
+            if !stated.iter().any(|(name, _)| name.starts_with("latent.")) {
+                anyhow::bail!(
+                    "`model(..., conditions = ...)`: what a prompt makes is a denoiser's; state \
+                     its latent space (`facts = {{\"latent.channels\": ...}}`)"
+                );
+            }
+            conditions_of(conditions)?;
+        }
         Ok(heap.alloc(Model {
             state,
             forward,
@@ -281,6 +300,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             driver,
             driver_args,
             facts,
+            conditions,
         }))
     }
 
@@ -1214,6 +1234,17 @@ impl Program {
     #[must_use]
     pub fn stated_facts(&self) -> crate::facts::Facts {
         facts_of(self.frozen_model().facts.to_value()).expect("checked when the model was made")
+    }
+
+    /// Each denoiser input a prompt makes (`model(..., conditions = ...)`),
+    /// by the input's name.
+    #[must_use]
+    pub fn conditions(&self) -> Vec<(String, crate::generative::Condition)> {
+        let conditions = self.frozen_model().conditions.to_value();
+        if conditions.is_none() {
+            return Vec::new();
+        }
+        conditions_of(conditions).unwrap_or_default()
     }
 
     /// The kv dtype the model prefers (`model(..., kv = ...)`), if it states one.
@@ -2394,6 +2425,28 @@ impl Acts {
             Acts::ByGroup(by) => by.get(group).map_or(&[], Vec::as_slice),
         }
     }
+}
+
+/// `model(..., conditions = ...)`'s dict, each input's name to its
+/// `condition(...)`, in the order stated.
+fn conditions_of(v: Value<'_>) -> anyhow::Result<Vec<(String, crate::generative::Condition)>> {
+    let entries = dict_entries(v).ok_or_else(|| {
+        anyhow::anyhow!(
+            "`model(..., conditions = ...)` maps a denoiser input's name to its \
+             `condition(...)`, not {}",
+            v.get_type()
+        )
+    })?;
+    (entries.into_iter())
+        .map(|(input, condition)| {
+            let input = (input.unpack_str()).ok_or_else(|| {
+                anyhow::anyhow!("`model(..., conditions = ...)`: {input} names no input")
+            })?;
+            let condition = crate::star::generative::condition_of(condition)
+                .map_err(|why| anyhow::anyhow!("`conditions[{input:?}]`: {why}"))?;
+            Ok((input.to_string(), condition))
+        })
+        .collect()
 }
 
 /// The acts `acts` (`model(..., acts = ...)`) states.

@@ -1,6 +1,6 @@
-//! A program stating the latent driver gives it what it runs on: a latent space, one
-//! tokenizer, the `text` and `schedule` readings, and a denoiser that reads nothing the driver
-//! does not bind (`drivers/latent`).
+//! A program stating the latent driver gives it what it runs on: a latent space, the
+//! `schedule` reading, a prompt one tokenizer's `text` rows or what its conditions make of it,
+//! and a denoiser that reads nothing the driver does not bind (`drivers/latent`).
 
 use std::collections::BTreeSet;
 
@@ -23,7 +23,9 @@ const BOUND: [&str; 6] = [
 const ELSEWHERE: [&str; 5] = ["steps", "latent_cells", "pixels", "positions", "reference"];
 
 /// The programs of the diffusion families that state the driver.
-const SERVED: [&str; 12] = [
+const SERVED: [&str; 14] = [
+    "flux1_dev.poem",
+    "flux1_schnell.poem",
     "flux2_dev.poem",
     "flux2_klein_4b.poem",
     "flux2_klein_9b.poem",
@@ -74,13 +76,11 @@ const GOLDENS: [(&str, &str, &str); 7] = [
     ),
 ];
 
-/// Those that state none: a prompt read under two tokenizers or more, a conditioning the driver
-/// does not bind or does not meet, a clip, sound denoised beside the picture, no text encoder, or a canvas in the
-/// language model's own lane.
-const APART: [&str; 22] = [
-    "flux1_dev.poem",
+/// Those that state none: a prompt read under tokenizers no condition states, a conditioning the
+/// driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
+/// encoder or tokenizer, or a canvas in the language model's own lane.
+const APART: [&str; 20] = [
     "flux1_mini.poem",
-    "flux1_schnell.poem",
     "flux3_klein.poem",
     "flux3_klein_mini.poem",
     "hunyuan_video_13b.poem",
@@ -103,17 +103,20 @@ const APART: [&str; 22] = [
 ];
 
 fn opened(entry: &str) -> Program {
-    Program::open(&Source::dir(crate::equivalence::models()), entry)
+    Program::open(&Source::dir(crate::programs::models()), entry)
         .unwrap_or_else(|e| panic!("{entry}: {e:#}"))
 }
 
-/// The inputs `entry` reads that the driver neither binds nor leaves to another lane.
+/// The inputs `entry` reads that the driver neither binds, nor makes as its conditions state,
+/// nor leaves to another lane.
 fn unbound(entry: &str, program: &Program) -> BTreeSet<String> {
     let trace = program
         .trace(entry, Platform::Cuda, &Knobs::default())
         .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+    let made: BTreeSet<String> = program.conditions().into_iter().map(|(i, _)| i).collect();
     (trace.inputs.iter().map(|i| i.name.clone()))
         .filter(|n| !BOUND.contains(&n.as_str()) && !ELSEWHERE.contains(&n.as_str()))
+        .filter(|n| !made.contains(n))
         .collect()
 }
 
@@ -137,18 +140,76 @@ fn a_program_stating_the_latent_driver_gives_it_what_it_reads() {
             facts.contains(&("latent.temporal_compression".into(), FactValue::Int(1))),
             "{entry} draws pictures"
         );
-        assert_eq!(program.tokenizers().len(), 1, "{entry}: one tokenizer");
         let trace = program
             .trace(entry, Platform::Cuda, &Knobs::default())
             .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
-        for reading in ["text", "denoise", "vae.decode", "schedule"] {
-            trace
-                .facts
-                .check("reading", reading)
-                .unwrap_or_else(|e| panic!("{entry}: {e}"));
+        let reads = |reading: &str| {
+            (trace.facts.check("reading", reading)).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        };
+        let conditions = program.conditions();
+        if conditions.is_empty() {
+            assert_eq!(program.tokenizers().len(), 1, "{entry}: one tokenizer");
+            reads("text");
+        }
+        stated_as_it_has(entry, &program);
+        for reading in ["denoise", "vae.decode", "schedule"] {
+            reads(reading);
         }
         assert_eq!(unbound(entry, &program), BTreeSet::new(), "{entry}");
     }
+}
+
+/// `entry`'s conditions, each encoding a reading's output in a tokenizer the program states,
+/// for an input its denoiser reads.
+fn stated_as_it_has(entry: &str, program: &Program) {
+    let trace = program
+        .trace(entry, Platform::Cuda, &Knobs::default())
+        .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
+    for (input, condition) in program.conditions() {
+        assert!(
+            trace.inputs.iter().any(|i| i.name == input),
+            "{entry}: `{input}` is no input"
+        );
+        for encoding in condition.blocks.iter().flatten() {
+            (trace.facts.check("reading", &encoding.reading))
+                .unwrap_or_else(|e| panic!("{entry}: {e}"));
+            assert!(
+                trace.outputs.iter().any(|o| o.name == encoding.output),
+                "{entry}: no output `{}`",
+                encoding.output
+            );
+            assert!(
+                program.tokenizers().contains_key(&encoding.tokenizer),
+                "{entry}: no tokenizer `{}`",
+                encoding.tokenizer
+            );
+        }
+    }
+}
+
+#[test]
+fn each_program_stating_conditions_names_what_it_has() {
+    let dir = crate::programs::models();
+    let mut stating = Vec::new();
+    for file in std::fs::read_dir(&dir).expect("the models") {
+        let name = file
+            .expect("an entry")
+            .file_name()
+            .into_string()
+            .expect("UTF-8");
+        if !name.ends_with(".poem") {
+            continue;
+        }
+        let Ok(program) = Program::open(&Source::dir(&dir), &name) else {
+            continue;
+        };
+        if !program.conditions().is_empty() {
+            stated_as_it_has(&name, &program);
+            stating.push(name);
+        }
+    }
+    stating.sort();
+    assert_eq!(stating, ["flux1_dev.poem", "flux1_schnell.poem"]);
 }
 
 #[test]
@@ -156,10 +217,12 @@ fn a_program_the_latent_driver_cannot_serve_states_none() {
     for entry in APART {
         assert_eq!(opened(entry).driver(), None, "{entry}");
     }
-    // The input that keeps FLUX.1 from it is one it would refuse.
+    // FLUX.1's miniature reads no text: its `pooled` is made of a prompt
+    // only where its conditions say how.
     let flux1 = "flux1_mini.poem";
-    let unbound = unbound(flux1, &opened(flux1));
-    assert!(unbound.contains("pooled"), "{unbound:?}");
+    let program = opened(flux1);
+    assert!(program.conditions().is_empty());
+    assert!(unbound(flux1, &program).contains("pooled"));
 }
 
 /// What `entry` states the driver writes before a prompt and after it, and
@@ -171,7 +234,10 @@ fn template(entry: &str, program: &Program) -> (String, String, u64) {
     for key in args.keys() {
         assert!(["prompt", "drop"].contains(&key.as_str()), "{entry}: {key}");
     }
-    let prompt = args["prompt"].as_str().expect("a pattern");
+    // None stated: the prompt alone.
+    let prompt = args
+        .get("prompt")
+        .map_or("{}", |p| p.as_str().expect("a pattern"));
     let (before, after) = prompt.split_once("{}").expect("a place for the prompt");
     assert!(!after.contains("{}"), "{entry}: one place");
     let drop = args.get("drop").map_or(0, |n| n.as_u64().expect("a count"));
@@ -223,5 +289,46 @@ fn each_program_s_tokenizer_encodes_a_prompt_as_its_release_s_pipeline_does() {
             let want: Vec<u32> = serde_json::from_value(case["tokens"].clone()).expect("tokens");
             assert_eq!(tokenizer.encode(text), want, "{entry}: {text:?}");
         }
+    }
+}
+
+#[test]
+#[ignore = "reads FLUX.1's tokenizers from FLUX1_TOKENIZERS, its release's layout"]
+fn flux1_s_tokenizers_spell_a_prompt_as_its_release_s_pipeline_does() {
+    let dir = std::path::PathBuf::from(std::env::var_os("FLUX1_TOKENIZERS").expect("a folder"));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../drivers/latent/tests/golden/flux1.json");
+    let goldens: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("the goldens")).expect("JSON");
+    for entry in ["flux1_dev.poem", "flux1_schnell.poem"] {
+        let program = opened(entry);
+        let tokenizers = program.tokenizers();
+        // Each read from the first file its program states for it.
+        let read = |field: &str, golden: &str| {
+            let (spec, candidates) = &tokenizers[field];
+            let tokenizer = match candidates[0].split_once('+') {
+                Some((vocab, merges)) => {
+                    tokenizer::Tokenizer::from_spec_pair(spec, &dir.join(vocab), &dir.join(merges))
+                }
+                None => tokenizer::Tokenizer::from_spec_file(spec, &dir.join(&candidates[0])),
+            }
+            .unwrap_or_else(|e| panic!("{entry}: {field}: {e:#}"));
+            let bos = spec.roles.get("bos").map(|bos| tokenizer.encode(bos));
+            for case in goldens["flux1"].as_array().expect("cases") {
+                let prompt = case["prompt"].as_str().expect("a prompt");
+                let mut ids = bos.clone().unwrap_or_default();
+                ids.extend(tokenizer.encode(prompt));
+                ids.extend(
+                    spec.roles
+                        .get("eos")
+                        .map(|eos| tokenizer.encode(eos))
+                        .unwrap_or_default(),
+                );
+                let want: Vec<u32> = serde_json::from_value(case[golden].clone()).expect("ids");
+                assert_eq!(ids, want, "{entry}: {field}: {prompt:?}");
+            }
+        };
+        read("tokenizer", "clip");
+        read("tokenizer_2", "t5");
     }
 }

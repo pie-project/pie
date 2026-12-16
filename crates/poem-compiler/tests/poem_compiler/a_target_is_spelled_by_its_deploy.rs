@@ -67,7 +67,7 @@ fn a_target_s_layers_cut_its_model_short_and_no_further() {
     let deep = |layers: u32| {
         Deployment::of_target(
             poem::star::Program::open(
-                &poem::star::Source::dir(catalog::REPOSITORY),
+                &poem::star::Source::dir(catalog::models_dir()),
                 "qwen35_d0p8b.poem",
             )
             .unwrap(),

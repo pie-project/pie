@@ -278,15 +278,14 @@ fn a_server_serves_a_bare_entry_and_refuses_a_target_s_test_spelling() {
 }
 
 #[test]
-fn an_entry_with_no_models_beside_the_host_opens_as_this_build_embeds_it() {
-    // A test binary has no models directory beside it, as a browser has none.
+fn a_bare_entry_opens_from_the_models_shipped() {
     let program = runtime::catalog::open_spec("qwen35_tiny").unwrap_or_else(|e| panic!("{}", e.0));
     assert_eq!(program.entry(), "qwen35_tiny.poem");
     assert_eq!(program.depth(), Some(4));
     let Err(why) = runtime::catalog::open_spec("no_such_entry") else {
-        panic!("an entry this build embeds none of is refused");
+        panic!("an entry pie does not ship is refused");
     };
-    assert!(why.0.contains("embeds none so named"), "{}", why.0);
+    assert!(why.0.contains("no_such_entry.poem"), "{}", why.0);
 }
 
 /// An artifact the Qwen 3.5 family's older package imported: that package is

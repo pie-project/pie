@@ -101,6 +101,29 @@ impl pie::inferlet::model::Host for ProcessCtx {
         }))
     }
 
+    async fn conditions(&mut self) -> Result<Vec<pie::inferlet::model::Condition>> {
+        use pie::inferlet::model::{Condition, Encoding};
+        Ok((model::model().conditions().iter().cloned())
+            .map(|(input, condition)| Condition {
+                input,
+                blocks: (condition.blocks.into_iter())
+                    .map(|block| {
+                        (block.into_iter())
+                            .map(|encoding| Encoding {
+                                reading: encoding.reading,
+                                tokenizer: encoding.tokenizer,
+                                output: encoding.output,
+                                tokens: encoding.tokens,
+                                end_row: encoding.rows == poem::generative::Rows::End,
+                            })
+                            .collect()
+                    })
+                    .collect(),
+                width: condition.width,
+            })
+            .collect())
+    }
+
     async fn facts(&mut self) -> Result<Vec<pie::inferlet::model::Fact>> {
         use pie::inferlet::model::{Fact, FactValue};
         use poem::facts::FactValue as Stated;

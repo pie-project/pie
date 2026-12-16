@@ -4383,6 +4383,7 @@ dependencies = [
  "blake3",
  "chat-template",
  "checkpoint",
+ "daemon",
  "pie-poem",
  "pie-poem-compiler",
  "pie-poem-ir",

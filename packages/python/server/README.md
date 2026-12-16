@@ -23,6 +23,6 @@ asyncio.run(main())
 ## Build from source
 
 ```bash
-../../../scripts/build-policies.sh python/pie/share/pie/policies  # shipped in the wheel, loaded at boot
+../../../scripts/build-share.sh python/pie/share/pie  # shipped in the wheel, loaded at boot
 uv run --with maturin maturin develop --features cuda   # or metal, vulkan, wgpu
 ```

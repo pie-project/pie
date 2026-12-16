@@ -30,6 +30,11 @@ export function switches(): Array<SwitchDecl>;
  */
 export function lane(switches: Array<[string, string]>): LaneDecl;
 /**
+ * Each input a prompt makes, in the order the model states them; empty
+ * where it states none, its prompt the `text` reading's `hidden` rows.
+ */
+export function conditions(): Array<Condition>;
+/**
  * Every fact the bound model states, in name order; empty for one that
  * states none.
  */
@@ -179,6 +184,29 @@ export interface LaneDecl {
   state: boolean,
   embeds: boolean,
   outputs: Array<OutputDecl>,
+}
+/**
+ * A prompt as the text reading `reading` writes it: tokenized by the
+ * model's tokenizer `tokenizer` (`tokenizer.get`), cut or padded to
+ * `tokens` ids, its output `output` read out: only the row of its last
+ * token where `end-row` (where a CLIP pools), else every row.
+ */
+export interface Encoding {
+  reading: string,
+  tokenizer: string,
+  output: string,
+  tokens: number,
+  endRow: boolean,
+}
+/**
+ * What the denoiser's input `input` is made of from a prompt: `blocks`
+ * of rows one after another, each block's encodings side by side and
+ * zero-padded to `width` columns where one is given.
+ */
+export interface Condition {
+  input: string,
+  blocks: Array<Array<Encoding>>,
+  width?: number,
 }
 /**
  * ── Stated facts ────────────────────────────────────────────────────

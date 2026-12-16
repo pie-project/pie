@@ -93,6 +93,31 @@ class LaneDecl:
     embeds: bool
     outputs: List[OutputDecl]
 
+@dataclass
+class Encoding:
+    """
+    A prompt as the text reading `reading` writes it: tokenized by the
+    model's tokenizer `tokenizer` (`tokenizer.get`), cut or padded to
+    `tokens` ids, its output `output` read out: only the row of its last
+    token where `end-row` (where a CLIP pools), else every row.
+    """
+    reading: str
+    tokenizer: str
+    output: str
+    tokens: int
+    end_row: bool
+
+@dataclass
+class Condition:
+    """
+    What the denoiser's input `input` is made of from a prompt: `blocks`
+    of rows one after another, each block's encodings side by side and
+    zero-padded to `width` columns where one is given.
+    """
+    input: str
+    blocks: List[List[Encoding]]
+    width: Optional[int]
+
 
 @dataclass
 class FactValue_Flag:
@@ -177,6 +202,12 @@ def lane(switches: List[Tuple[str, str]]) -> LaneDecl:
     The lane of these `(name, value)` switches; unset ones take defaults.
     
     Raises: `componentize_py_types.Err(wit_world.imports.str)`
+    """
+    raise NotImplementedError
+def conditions() -> List[Condition]:
+    """
+    Each input a prompt makes, in the order the model states them; empty
+    where it states none, its prompt the `text` reading's `hidden` rows.
     """
     raise NotImplementedError
 def facts() -> List[Fact]:

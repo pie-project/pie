@@ -164,6 +164,7 @@ pub fn register(
         vocab_size: deployment.model.vocab,
         num_layers: deployment.deploy.layers.unwrap_or(deployment.model.layers),
         stated_facts,
+        conditions: deployment.conditions(),
         identity,
     });
     one_input_a_name_a_reading(&model)
@@ -445,6 +446,8 @@ pub struct Model {
     num_layers: u32,
     /// What it states by name for its guests, in name order.
     stated_facts: poem::facts::Facts,
+    /// Each denoiser input a prompt makes, by the input's name.
+    conditions: Vec<(String, poem::generative::Condition)>,
     identity: state::ModelIdentity,
 }
 
@@ -764,6 +767,12 @@ impl Model {
     /// and the block drafter its engines seed (`draft.*`).
     pub fn stated_facts(&self) -> &[(String, poem::facts::FactValue)] {
         &self.stated_facts
+    }
+
+    /// Each denoiser input a prompt makes, by the input's name: its
+    /// program's (`model(..., conditions = ...)`).
+    pub fn conditions(&self) -> &[(String, poem::generative::Condition)] {
+        &self.conditions
     }
 
     pub fn kv_page_size(&self) -> u32 {

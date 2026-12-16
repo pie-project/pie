@@ -1618,6 +1618,7 @@ fn identified(
     platform: Platform,
 ) -> Result<std::result::Result<(String, String), runtime::catalog::Unidentified>> {
     use runtime::catalog::Unidentified;
+    runtime::catalog::require().map_err(|why| anyhow!("{why}"))?;
     match runtime::catalog::identify_entry(&source.path, opened, metadata, platform) {
         Ok(served) => {
             let name = served.name.clone();

@@ -69,10 +69,10 @@ pub mod model {
         draft_block, fact, facts, latent, schedule,
     };
     pub use crate::pie::inferlet::model::{
-        InputAxis, InputDecl, LaneDecl, OutputDecl, RowCount, SwitchDecl, architecture,
-        channel_capacity, draft_depth, frame_size, frames_in_flight, kv_page_size, lane,
-        max_pass_rows, max_sequence_tokens, name, output_vocab_size, rs_state_size,
-        run_ahead_window, switches,
+        Condition, Encoding, InputAxis, InputDecl, LaneDecl, OutputDecl, RowCount, SwitchDecl,
+        architecture, channel_capacity, conditions, draft_depth, frame_size, frames_in_flight,
+        kv_page_size, lane, max_pass_rows, max_sequence_tokens, name, output_vocab_size,
+        rs_state_size, run_ahead_window, switches,
     };
 
     /// What a lane under these `(name, value)` switches binds.
