@@ -3,6 +3,9 @@
 //! do not vary apart, so a deployment names the whole form ([`Format`]) in
 //! its `driver_args`, never the model.
 
+pub mod ids;
+pub mod system;
+
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::Pieces;
@@ -10,8 +13,7 @@ use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Message, Role, ToolCall, ToolChoice};
 use serde_json::{Value, json};
 
-use crate::ids::Ids;
-use crate::system;
+use ids::Ids;
 
 pub const BOS: &str = "<s>";
 const EOS: &str = "</s>";

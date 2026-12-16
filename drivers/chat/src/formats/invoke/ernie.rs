@@ -8,7 +8,7 @@ use inferlet::pieces::Pieces;
 use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
 use serde_json::Value;
 
-use crate::calls::{Shape, arguments, spelled, tojson};
+use super::calls::{Shape, arguments, spelled, tojson};
 
 pub const CALLS: &str = "<ernie:tool_call>";
 pub const SHAPE: Shape = Shape {
@@ -28,7 +28,7 @@ const THINK_END: &str = "</ernie:think>";
 pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
     let off = req.thinking == Thinking::Disabled;
     let mut p = Pieces::new();
-    let (system, rest) = super::template::split_system(req);
+    let (system, rest) = super::split_system(req);
     p.control(BOS).control(START).control("system\n");
     if let Some(system) = system {
         p.control("<ernie:system_setting>\n")

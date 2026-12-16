@@ -10,15 +10,15 @@
 //! ([`inferlet::demux`]), stop where the turn ends, and send the frames the
 //! wire's stream functions answer. Nothing calls back into it.
 
-pub mod calls;
-pub mod dots;
-pub mod ernie;
-pub mod gigachat;
-pub mod marked;
-pub mod minicpm;
+pub use chat::formats::invoke::calls;
+pub use chat::formats::invoke::dots;
+pub use chat::formats::invoke::ernie;
+pub use chat::formats::invoke::gigachat;
+pub use chat::formats::invoke::marked;
+pub use chat::formats::invoke::minicpm;
 pub mod prompt;
-pub mod template;
-pub mod typescript;
+pub use chat::formats::invoke as template;
+pub use chat::formats::invoke::typescript;
 
 use std::cell::RefCell;
 

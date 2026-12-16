@@ -1,15 +1,21 @@
 //! The chat templates of four releases whose calls are elements that name a
-//! tool around elements that name its arguments ([`crate::calls`]). Each
+//! tool around elements that name its arguments ([`calls`]). Each
 //! writes its turns its own way, in a module of its own; a model's
 //! `driver_args` say which is its ([`Format`]).
+
+pub mod calls;
+pub mod dots;
+pub mod ernie;
+pub mod gigachat;
+pub mod marked;
+pub mod minicpm;
+pub mod typescript;
 
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::Pieces;
 use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Message, Role, Thinking};
 use serde_json::Value;
-
-use crate::{calls, dots, ernie, gigachat, marked, minicpm};
 
 /// A release's form of the template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

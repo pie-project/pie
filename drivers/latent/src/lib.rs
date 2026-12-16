@@ -16,7 +16,7 @@ use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
 use inferlet_wire::{ApiError, Envelope, emit_error, images, is_emitted};
 
-mod template;
+use chat::formats::latent as template;
 
 fn lane(reading: &str, stream: &str) -> Result<model::LaneDecl> {
     model::lane_of(&[("reading", reading), ("stream", stream)])

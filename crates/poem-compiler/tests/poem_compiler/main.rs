@@ -62,6 +62,7 @@ mod every_deployment_resolves_its_request_classes;
 mod every_deployment_ships_whole;
 mod every_encoder_entry_is_served_as_pinned;
 mod every_encoder_family_serves_its_older_deployments;
+mod every_entry_opens;
 mod every_entry_that_generates_text_has_a_driver_or_a_reason;
 mod every_fused_trace_keeps_its_order;
 mod every_model_is_spoken_through_a_format_the_runtime_ships;

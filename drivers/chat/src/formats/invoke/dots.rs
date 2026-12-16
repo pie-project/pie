@@ -4,7 +4,7 @@
 use inferlet::pieces::Pieces;
 use inferlet_wire::{ChatRequest, Message, Role, Thinking};
 
-use crate::calls::{Shape, arguments, definition, spelled};
+use super::calls::{Shape, arguments, definition, spelled};
 
 pub const CALLS: &str = "<dots_function_call>";
 pub const SHAPE: Shape = Shape {
@@ -25,7 +25,7 @@ const NO_THINK: &str = "<no_think>";
 pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
     let off = req.thinking == Thinking::Disabled;
     let mut p = Pieces::new();
-    let (system, rest) = super::template::split_system(req);
+    let (system, rest) = super::split_system(req);
     p.control("<|system|>");
     match system {
         Some(system) => p.data(system),
@@ -75,7 +75,7 @@ pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
 }
 
 fn assistant(p: &mut Pieces, m: &Message, off: bool) -> Result<(), String> {
-    let (reasoning, content) = super::template::reasoned(m);
+    let (reasoning, content) = super::reasoned(m);
     let reasoning = reasoning.trim();
     p.control("<|assistant|>");
     if off {

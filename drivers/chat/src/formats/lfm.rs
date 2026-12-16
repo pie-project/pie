@@ -3,13 +3,13 @@
 //! `tool` turn. The releases differ in whole forms that do not vary apart
 //! ([`Format`], a model's `driver_args`).
 
+pub mod pythonic;
+
 use inferlet::demux::CallList;
 use inferlet::pieces::Pieces;
 use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Message, Role, Thinking};
 use serde_json::{Map, Value};
-
-use crate::pythonic;
 
 pub const THINK_OPEN: &str = "<think>";
 pub const THINK_CLOSE: &str = "</think>";

@@ -6,14 +6,14 @@
 //! describes tools in the system turn and calls them as Python
 //! ([`Variant`], the deployment's `driver_args`, never the model).
 
+pub mod pythonic;
+
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::Pieces;
 use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Message, Role};
 use serde_json::Value;
-
-use crate::pythonic;
 
 pub const BOS: &str = "<|begin_of_text|>";
 const PYTHON_TAG: &str = "<|python_tag|>";

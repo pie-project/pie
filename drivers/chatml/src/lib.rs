@@ -11,7 +11,7 @@
 
 pub mod demux;
 pub mod prompt;
-pub mod template;
+pub use chat::formats::chatml as template;
 
 use std::cell::RefCell;
 

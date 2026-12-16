@@ -5,7 +5,7 @@
 use inferlet::pieces::Pieces;
 use serde_json::{Map, Value};
 
-use crate::template::QUOTE;
+use super::QUOTE;
 
 /// `tool` (an OpenAI function, as JSON) as the system turn declares it.
 pub fn declaration(p: &mut Pieces, tool: &str) -> Result<(), String> {
