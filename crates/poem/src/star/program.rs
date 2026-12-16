@@ -70,6 +70,9 @@ pub(crate) struct ModelGen<V> {
     /// Each denoiser input a prompt makes (`{"pooled": condition(...)}`), or
     /// `None`.
     pub(crate) conditions: V,
+    /// What it publishes of itself to its guests (`{"latent": {"channels":
+    /// 32}}`): a dict of plain values the host passes on as JSON, unread.
+    pub(crate) meta: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModelGen<V> {
@@ -93,6 +96,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             acts: self.acts.freeze(freezer)?,
             facts: self.facts.freeze(freezer)?,
             conditions: self.conditions.freeze(freezer)?,
+            meta: self.meta.freeze(freezer)?,
         })
     }
 }
@@ -117,6 +121,7 @@ where
             "acts" => Some(self.acts.to_value()),
             "facts" => Some(self.facts.to_value()),
             "conditions" => Some(self.conditions.to_value()),
+            "meta" => Some(self.meta.to_value()),
             _ => None,
         }
     }
@@ -131,6 +136,7 @@ where
             "forward".into(),
             "kv".into(),
             "media".into(),
+            "meta".into(),
             "parts".into(),
             "precisions".into(),
             "state".into(),
@@ -170,6 +176,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] acts: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] facts: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] conditions: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] meta: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         let parts = parts
@@ -257,6 +264,10 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             }
             conditions_of(conditions)?;
         }
+        let meta = meta
+            .into_option()
+            .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
+        meta_of(meta)?;
         Ok(heap.alloc(Model {
             state,
             forward,
@@ -269,6 +280,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             acts,
             facts,
             conditions,
+            meta,
         }))
     }
 
@@ -1186,6 +1198,13 @@ impl Program {
     #[must_use]
     pub fn stated_facts(&self) -> crate::facts::Facts {
         facts_of(self.frozen_model().facts.to_value()).expect("checked when the model was made")
+    }
+
+    /// What the model publishes of itself to its guests (`model(..., meta =
+    /// ...)`), as JSON: `{}` where it states nothing.
+    #[must_use]
+    pub fn meta(&self) -> String {
+        meta_of(self.frozen_model().meta.to_value()).expect("checked when the model was made")
     }
 
     /// Each denoiser input a prompt makes (`model(..., conditions = ...)`),
@@ -3019,6 +3038,55 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
         }
     }
     Ok(picks.len())
+}
+
+/// A model's `meta` (`model(..., meta = ...)`) as JSON: a dict keyed by
+/// strings whose values are plain (a bool, an int, a finite float, a string,
+/// `None`, or a list or such dict of them).
+fn meta_of(v: Value<'_>) -> anyhow::Result<String> {
+    if dict_entries(v).is_none() {
+        anyhow::bail!(
+            "`model(..., meta = ...)` is a dict of what the model publishes, not {}",
+            v.get_type()
+        );
+    }
+    fn plain(v: Value<'_>, at: &str) -> anyhow::Result<()> {
+        if v.is_none() || v.get_type() == "bool" || v.get_type() == "int" {
+            return Ok(());
+        }
+        if v.unpack_str().is_some() {
+            return Ok(());
+        }
+        if let Some(f) = v.downcast_ref::<StarlarkFloat>() {
+            if f.0.is_finite() {
+                return Ok(());
+            }
+            anyhow::bail!("`model(..., meta = ...)`: `{at}` is a finite float, not {}", f.0);
+        }
+        if let Some(list) = ListRef::from_value(v) {
+            for (i, item) in list.iter().enumerate() {
+                plain(item, &format!("{at}[{i}]"))?;
+            }
+            return Ok(());
+        }
+        if let Some(entries) = dict_entries(v) {
+            for (key, item) in entries {
+                let key = key.unpack_str().ok_or_else(|| {
+                    anyhow::anyhow!("`model(..., meta = ...)`: `{at}` is keyed by strings, not {key}")
+                })?;
+                let at = if at.is_empty() { key.to_string() } else { format!("{at}.{key}") };
+                plain(item, &at)?;
+            }
+            return Ok(());
+        }
+        anyhow::bail!(
+            "`model(..., meta = ...)`: `{at}` is a bool, an int, a float, a string, None, or a \
+             list or dict of them, not {}",
+            v.get_type()
+        )
+    }
+    plain(v, "")?;
+    v.to_json().map_err(|e| anyhow::anyhow!("`model(..., meta = ...)`: {e}"))
 }
 
 /// A model's named facts (`model(..., facts = ...)`): a dict of names to a

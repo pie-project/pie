@@ -731,6 +731,16 @@ impl Deployment {
         }
     }
 
+    /// What the model publishes of itself to its guests, as JSON: a
+    /// program's `model(..., meta = ...)`; `{}` for an older package.
+    #[must_use]
+    pub fn meta(&self) -> String {
+        match &self.origin {
+            Origin::Package(_) => "{}".to_string(),
+            Origin::Program(p) => p.program.meta(),
+        }
+    }
+
     /// [`Deployment::try_generative`], panicking: for a listed deployment.
     #[must_use]
     pub fn generative(&self) -> Option<Generative> {
