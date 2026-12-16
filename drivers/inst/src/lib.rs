@@ -14,21 +14,21 @@ pub use compat::formats::inst::system;
 use compat::turn::{Named, Opened};
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::guide::Guide;
-use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 
 use crate::template::{BOS, Variant};
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String, String> {
-    let (call, model) = match compat::turn::open(&input, false, Model::load)? {
-        compat::turn::Opening::Answered(answer) => return Ok(answer),
-        compat::turn::Opening::Request(call, model) => (call, model),
-    };
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> Result<inferlet::Response, inferlet::Response> {
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
     let prefix = model.prefix_tokens(&call.req);
-    compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
-    })
-    .await
+    });
+    Ok(reply.await)
 }
 
 /// What the template says of the loaded model.
@@ -86,9 +86,9 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
 }
 
 impl Model {
-    fn load(envelope: &Envelope) -> Result<Self, String> {
+    fn load(args: &serde_json::Value, time: u64) -> Result<Self, String> {
         // The deployment's variant of the template: its config, never the model.
-        Self::of(&envelope.driver_args, envelope.time)
+        Self::of(args, time)
     }
 
     fn prefix_tokens(&self, req: &ChatRequest) -> usize {

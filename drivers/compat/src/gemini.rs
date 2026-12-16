@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 
 use crate::chat::Pictures;
 use crate::error::ApiError;
-use crate::frame::Frame;
+use crate::sse::SseEvent;
 use crate::reply::{Finish, Finished, Host};
 use crate::request::{ChatRequest, Message, ResponseFormat, Role, Thinking, ToolCall, ToolChoice};
 
@@ -435,28 +435,28 @@ impl Stream {
         }
     }
 
-    fn part(&self, part: Value) -> Vec<Frame> {
-        vec![Frame::data(self.shell.chunk(vec![part], None, None))]
+    fn part(&self, part: Value) -> Vec<SseEvent> {
+        vec![SseEvent::data(self.shell.chunk(vec![part], None, None))]
     }
 
-    pub(crate) fn reasoning(&mut self, text: &str) -> Vec<Frame> {
+    pub(crate) fn reasoning(&mut self, text: &str) -> Vec<SseEvent> {
         if !self.include_thoughts {
             return Vec::new();
         }
         self.part(json!({"text": text, "thought": true}))
     }
 
-    pub(crate) fn content(&mut self, text: &str) -> Vec<Frame> {
+    pub(crate) fn content(&mut self, text: &str) -> Vec<SseEvent> {
         self.part(json!({"text": text}))
     }
 
-    pub(crate) fn tool_call(&mut self, call: &ToolCall) -> Vec<Frame> {
+    pub(crate) fn tool_call(&mut self, call: &ToolCall) -> Vec<SseEvent> {
         self.part(function_call_part(call))
     }
 
-    pub(crate) fn finish(&mut self, outcome: &Finished) -> Vec<Frame> {
+    pub(crate) fn finish(&mut self, outcome: &Finished) -> Vec<SseEvent> {
         let usage = (outcome.prompt_tokens, outcome.completion_tokens);
-        vec![Frame::data(self.shell.chunk(
+        vec![SseEvent::data(self.shell.chunk(
             Vec::new(),
             Some(outcome.finish),
             Some(usage),

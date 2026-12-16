@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use compat::{
-    ApiError, ChatProtocol, ChatRequest, ChatStream, Effort, Envelope, Finish, Finished, Frame,
+    ApiError, ChatProtocol, ChatRequest, ChatStream, Effort, Incoming, Finish, Finished, SseEvent,
     Host, Logprob, ResponseFormat, Role, Thinking, Token, ToolCall, ToolChoice, emit_error,
     emit_json, parse_chat, sse_content, sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs,
     sse_prompt_tokens, sse_reasoning, sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
@@ -215,7 +215,7 @@ fn serve(scenario: &Scenario) -> Value {
         }
     };
     let refused = |error: ApiError| json!({"frames": [], "result": {"err": emit_error(error)}, "requests": []});
-    let envelope = match Envelope::parse(&input) {
+    let envelope = match Incoming::parse(&input) {
         Ok(envelope) => envelope,
         Err(why) => return refused(shape(why)),
     };
@@ -230,7 +230,7 @@ fn serve(scenario: &Scenario) -> Value {
         prefix_tokens: raw["prefix_tokens"].as_u64().unwrap() as usize,
     };
     let streams = protocol.streams(&req);
-    let mut frames: Vec<Frame> = Vec::new();
+    let mut frames: Vec<SseEvent> = Vec::new();
     let mut requests = Vec::new();
     let mut outcomes = Vec::new();
     for index in 0..req.options.n {
@@ -285,7 +285,7 @@ fn serve(scenario: &Scenario) -> Value {
     };
     assert_eq!(adapter, raw["adapter"], "routed to another API");
     json!({
-        "frames": frames.iter().map(Frame::to_string).collect::<Vec<_>>(),
+        "frames": frames.iter().map(SseEvent::to_string).collect::<Vec<_>>(),
         "result": {"ok": body},
         "requests": requests,
     })

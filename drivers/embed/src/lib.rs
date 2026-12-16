@@ -12,32 +12,21 @@
 
 use inferlet::eta::prelude::*;
 use compat::embeddings::{self, EmbeddingRequest, Input, Widths};
-use compat::{ApiError, Envelope, emit_error, is_emitted};
+use compat::{ApiError, Incoming, emit_error};
 use serde_json::Value;
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String> {
-    let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
-    // The host's start check: the args read as a request reads them.
-    if let Some(answer) = envelope.checked(|args| Cut::of_args(args).map(drop)) {
-        return Ok(answer);
-    }
-    envelope.asks_for("/v1/embeddings").map_err(emit_error)?;
-    let req = embeddings::parse(&envelope.body).map_err(emit_error)?;
-    let cut =
-        Cut::of_args(&envelope.driver_args).map_err(|e| emit_error(ApiError::openai_server(e)))?;
-    let (vectors, tokens) = embed(&req, &cut).await.map_err(|e| {
-        if is_emitted(&e) {
-            return e;
-        }
-        emit_error(ApiError::openai_server(e))
-    })?;
-    Ok(embeddings::body(
-        &model::name(),
-        &vectors,
-        req.encoding,
-        tokens,
-    ))
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: Value,
+) -> std::result::Result<inferlet::Response, inferlet::Response> {
+    let incoming = Incoming::of(&req)?;
+    incoming.asks_for("/v1/embeddings")?;
+    let req = embeddings::parse(&incoming.body)?;
+    let cut = Cut::of_args(&args).map_err(ApiError::openai_server)?;
+    let (vectors, tokens) = embed(&req, &cut).await.map_err(compat::refusal)?;
+    let body = embeddings::body(&model::name(), &vectors, req.encoding, tokens);
+    Ok(compat::reply(&body))
 }
 
 /// How a release's vectors are cut, as its model card says.

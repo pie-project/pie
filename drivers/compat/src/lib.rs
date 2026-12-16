@@ -2,7 +2,7 @@
 //! formats, and the leaf helpers a driver's turn is made of. Plain data and
 //! functions; the codecs make no host calls.
 //!
-//! - [`Envelope`]: how the gateway hands a request to a driver.
+//! - [`Incoming`]: the route's request, read once into plain values.
 //! - [`parse_chat`]: an OpenAI chat completion, completion or response, an
 //!   Anthropic message or a Gemini `generateContent`, as one
 //!   [`ChatRequest`] and the [`ChatProtocol`] it came in on; a request that
@@ -10,8 +10,9 @@
 //! - [`images`]: OpenAI's `/v1/images/generations`, read and answered.
 //! - [`embeddings`]: OpenAI's `/v1/embeddings`, read and answered.
 //! - [`ChatStream`] and the `sse_*` functions: a streamed reply's
-//!   [`Frame`]s, fed what the generation produced. [`emit_json`]: an
-//!   unstreamed reply's body. [`emit_error`]: what a driver fails with.
+//!   [`SseEvent`]s, fed what the generation produced. [`emit_json`]: an
+//!   unstreamed reply's body. [`emit_error`]: what a driver fails with, and
+//!   [`refusal`] the response it answers.
 //!
 //! What the host knows (the instance's short id, the arrival time, the
 //! model's name, a token's text) comes in as plain values: [`Host`],
@@ -24,7 +25,7 @@
 //!   prompt is written by; [`prompt`] and [`guide`] what a prompt and the
 //!   grammar its answer is held to are made of.
 //! - [`turn`]: one request served, each choice generated over
-//!   [`inferlet::step`] and its frames out.
+//!   [`inferlet::step`] and its reply out, streamed or whole.
 //! - [`demux`]: an answer read a token at a time into reasoning, content and
 //!   named tool calls; [`tools`]: tool calls as the releases spell them.
 //!
@@ -41,9 +42,9 @@ pub mod prompt;
 pub mod tools;
 pub mod turn;
 pub mod embeddings;
-pub mod envelope;
+pub mod incoming;
 pub mod error;
-pub mod frame;
+pub mod sse;
 mod gemini;
 pub mod image;
 pub mod images;
@@ -56,9 +57,9 @@ pub use chat::{
     sse_content, sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs, sse_prompt_tokens,
     sse_reasoning, sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
 };
-pub use envelope::{Continuation, Envelope};
-pub use error::{ApiError, emit_error, is_emitted};
-pub use frame::Frame;
+pub use incoming::Incoming;
+pub use error::{ApiError, emit_error, is_emitted, refusal, reply};
+pub use sse::SseEvent;
 pub use reply::{Finish, Finished, Host, Logprob, Token, call_id};
 pub use request::{
     ChatRequest, Effort, LogprobsMode, MAX_TOP_LOGPROBS, Message, Options, Part, ResponseFormat,

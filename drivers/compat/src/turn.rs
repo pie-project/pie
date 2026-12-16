@@ -1,6 +1,5 @@
-//! A chat request served, in leaf functions a driver's `main` calls in
-//! turn: [`open`] reads the gateway's input into the request and the
-//! deployment's model (answering the host's start check on the way), and
+//! A chat request served, in leaf functions a driver's `serve` calls in
+//! turn: [`open`] reads the route's request and the deployment's model, and
 //! [`serve`] generates each choice in one flat loop over [`inferlet::step`]
 //! (fire, take a token, read it, stop where the turn ends, send the frames
 //! the stream functions answer) and sends the reply. What is a family's own
@@ -12,21 +11,23 @@ use std::cell::RefCell;
 use inferlet::eta::Pipeline;
 use inferlet::guide::Guide;
 use inferlet::holdback::HoldBack;
+use inferlet::serve::SseStream;
 use inferlet::step::{self, Generation};
+use inferlet::{Request, Response};
+use serde_json::Value;
 mod join;
-pub mod relay;
 pub mod sampling;
 
 pub use crate::demux::{Calls, Event, Held, Named, Read, Unnamed, past_thinking};
 use crate::prompt::Prompt;
 use crate::{
-    ApiError, ChatProtocol, ChatRequest, ChatStream, Envelope, Finish, Finished, Frame, Host,
-    Logprob, Token, ToolCall, emit_error, emit_json, parse_chat, parse_chat_pictured, sse_content,
+    ApiError, ChatProtocol, ChatRequest, ChatStream, Finish, Finished, SseEvent, Host, Incoming,
+    Logprob, Token, ToolCall, emit_json, parse_chat, parse_chat_pictured, sse_content,
     sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs, sse_prompt_tokens, sse_reasoning,
     sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
 };
+use crate::error::{refusal, reply};
 use join::join_all;
-use relay::Relay;
 use sampling::{logprob, sampling, token};
 
 /// A choice as its family opens it.
@@ -38,115 +39,136 @@ pub struct Opened<R> {
 
 /// A request read, ahead of its generation.
 pub struct Call {
-    pub envelope: Envelope,
+    pub incoming: Incoming,
     pub protocol: ChatProtocol,
     pub req: ChatRequest,
-    /// The response's id: the continued turn's, or this instance's.
+    /// The response's id: this instance's.
     pub short_id: String,
 }
 
-/// What [`open`] reads of an input.
-pub enum Opening<M> {
-    /// The host's start check, answered: what `main` returns.
-    Answered(String),
-    /// A request to serve, and the model it is served by.
-    Request(Call, M),
-}
-
-/// The gateway's input read: the host's start check answered by whether
-/// `load` takes the deployment's `driver_args`, or the request (its
-/// pictures read where `pictured`) and the model `load` makes of the
-/// deployment, its refusal a server error in the request's protocol.
+/// The route's request read (its pictures read where `pictured`), and the
+/// model `load` makes of the route's `args` at the request's arrival time;
+/// or the response that refuses it: the request's mistake in its
+/// protocol's shape, or `load`'s refusal as a server error.
 pub fn open<M>(
-    input: &str,
+    req: &Request,
+    args: &Value,
     pictured: bool,
-    load: impl Fn(&Envelope) -> Result<M, String>,
-) -> Result<Opening<M>, String> {
-    let envelope = Envelope::parse(input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
-    // The host's start check: the args read as a request reads them.
-    if let Some(answer) = envelope.checked(|_| load(&envelope).map(drop)) {
-        return Ok(Opening::Answered(answer));
-    }
+    load: impl FnOnce(&Value, u64) -> Result<M, String>,
+) -> Result<(Call, M), Response> {
+    let incoming = Incoming::of(req)?;
     let parse = if pictured {
         parse_chat_pictured
     } else {
         parse_chat
     };
-    let (protocol, req) = parse(&envelope).map_err(emit_error)?;
-    let short_id = match &envelope.continuation {
-        Some(continued) => continued.id.clone(),
-        None => inferlet::runtime::instance_id()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(12)
-            .collect(),
-    };
+    let (protocol, req) = parse(&incoming)?;
+    let short_id = inferlet::runtime::instance_id()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
     // The deployment's model: its config, never the request.
-    let model = load(&envelope).map_err(|e| emit_error(ApiError::openai_server(e)))?;
+    let model = load(args, incoming.time).map_err(ApiError::openai_server)?;
     let call = Call {
-        envelope,
+        incoming,
         protocol,
         req,
         short_id,
     };
-    Ok(Opening::Request(call, model))
+    Ok((call, model))
 }
 
 /// `call` served: each choice opened by `open` and generated until a token
 /// of `stops` (or the request's own ends), the reply out in the request's
-/// protocol. `prefix_tokens` is how many tokens the prompt puts ahead of a
-/// completion's text, which a completion's echo does not spell.
+/// protocol, streamed where it asks. `prefix_tokens` is how many tokens the
+/// prompt puts ahead of a completion's text, which a completion's echo does
+/// not spell.
 pub async fn serve<R: Read>(
     call: Call,
     prefix_tokens: usize,
     stops: &[u32],
     open: impl Fn(&ChatProtocol, &ChatRequest, &Host) -> Result<Opened<R>, String>,
-) -> Result<String, String> {
+) -> Response {
     let Call {
-        envelope,
+        incoming,
         protocol,
         req,
         short_id,
     } = call;
     let host = Host {
-        short_id: short_id.clone(),
-        created: envelope.time,
+        short_id,
+        created: incoming.time,
         model: inferlet::model::name(),
         prefix_tokens,
     };
-    let n = req.options.n;
-    // Several choices generate side by side: their frames go out plain.
-    let (continuable, continues) = if n > 1 {
-        (false, None)
-    } else {
-        (envelope.continuable, envelope.continuation.clone())
-    };
-    let relay = RefCell::new(Relay::new(continuable, continues.as_ref(), short_id));
-    let continued = continues.map(|c| c.tokens).unwrap_or_default();
-
-    let outcomes = join_all((0..n).map(|index| {
+    let out = RefCell::new(Out::default());
+    let outcomes = join_all((0..req.options.n).map(|index| {
         let choice = req.choice_request(index);
-        let (protocol, host, open, relay) = (&protocol, &host, &open, &relay);
-        let continued = &continued;
+        let (protocol, host, open, out) = (&protocol, &host, &open, &out);
         async move {
             // Ahead of the stream's first frame: a grammar that cannot be
             // built and a conversation the template refuses are the
             // request's mistakes.
             let opened = open(protocol, &choice, host)?;
-            generate(protocol, choice, host, opened, stops, relay, continued).await
+            generate(protocol, choice, host, opened, stops, out).await
         }
     }))
     .await
     .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
-
-    if protocol.streams(&req) {
-        relay
-            .borrow_mut()
-            .send(sse_done(&protocol, &req, &host, &outcomes));
-        return Ok(String::new());
+    .collect::<Result<Vec<_>, _>>();
+    let mut out = out.into_inner();
+    match outcomes {
+        // A stream begun and failed is dropped: the client's is aborted.
+        Err(why) => refusal(why),
+        Ok(outcomes) if protocol.streams(&req) => {
+            out.send(sse_done(&protocol, &req, &host, &outcomes));
+            out.finish()
+        }
+        Ok(outcomes) => reply(&emit_json(&protocol, &req, &host, &outcomes)),
     }
-    Ok(emit_json(&protocol, &req, &host, &outcomes))
+}
+
+/// A reply's stream: opened at its first frame.
+#[derive(Default)]
+struct Out {
+    stream: Option<SseStream>,
+    /// The host refused to open it.
+    refused: Option<Response>,
+}
+
+impl Out {
+    fn send(&mut self, frames: Vec<SseEvent>) {
+        if self.refused.is_some() {
+            return;
+        }
+        if self.stream.is_none() {
+            match Response::sse() {
+                Ok(stream) => self.stream = Some(stream),
+                Err(refused) => {
+                    self.refused = Some(refused);
+                    return;
+                }
+            }
+        }
+        let Some(stream) = self.stream.as_mut() else {
+            return;
+        };
+        for frame in frames {
+            match &frame.data {
+                Value::String(raw) => stream.send(frame.event.as_deref(), raw),
+                data => stream.send(frame.event.as_deref(), &data.to_string()),
+            }
+        }
+    }
+
+    fn finish(self) -> Response {
+        match (self.refused, self.stream) {
+            (Some(refused), _) => refused,
+            (None, Some(stream)) => stream.finish(),
+            (None, None) => Response::empty(200),
+        }
+    }
 }
 
 /// An answer read whole, with no stream: what a choice of `req` sends of
@@ -165,10 +187,10 @@ pub fn answer<R: Read>(
         prefix_tokens: 0,
     };
     let read = read(&host);
-    let relay = RefCell::new(Relay::new(false, None, String::new()));
+    let out = RefCell::new(Out::default());
     let mut sink = Sink {
         stream: None,
-        relay: &relay,
+        out: &out,
     };
     let mut out = Output::new(req, read);
     for token in tokens {
@@ -206,16 +228,16 @@ struct Output<R> {
     stop_token: Option<u32>,
 }
 
-/// Where a choice's events go: its stream's frames, out through the relay.
+/// Where a choice's events go: its stream's frames, out.
 struct Sink<'a> {
     stream: Option<ChatStream>,
-    relay: &'a RefCell<Relay>,
+    out: &'a RefCell<Out>,
 }
 
 impl Sink<'_> {
-    fn send(&mut self, frames: Vec<Frame>) {
+    fn send(&mut self, frames: Vec<SseEvent>) {
         if !frames.is_empty() {
-            self.relay.borrow_mut().send(frames);
+            self.out.borrow_mut().send(frames);
         }
     }
 
@@ -247,7 +269,7 @@ impl<R: Read> Output<R> {
         }
     }
 
-    /// The turn's `nth` token, sampled here or continued from where it ran:
+    /// The turn's `nth` token:
     /// whether it ended the turn.
     fn token(
         &mut self,
@@ -324,26 +346,23 @@ async fn generate<R: Read>(
     host: &Host,
     opened: Opened<R>,
     stops: &[u32],
-    relay: &RefCell<Relay>,
-    continued: &[u32],
+    out_: &RefCell<Out>,
 ) -> Result<Finished, String> {
     let streaming = protocol.streams(&req);
     let Opened {
-        mut prompt,
+        prompt,
         guide: mut matcher,
         read,
     } = opened;
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {
         stream: streaming.then(|| ChatStream::new(protocol, &req, host)),
-        relay,
+        out: out_,
     };
     if let Some(s) = sink.stream.as_mut() {
         let frames = sse_start(s, prompt_len);
         sink.send(frames);
     }
-    // A turn continued here goes on after what the client was sent.
-    prompt.tokens.extend_from_slice(continued);
     let mut generated = 0;
     let mut out = Output::new(&req, read);
     let ids = req.return_token_ids;
@@ -356,46 +375,15 @@ async fn generate<R: Read>(
         sse_prompt_tokens(s, &prompt_token_ids);
     }
     let mut token_ids: Vec<u32> = Vec::new();
-    // The guide stands where the turn stood, or its grammar would begin again
-    // in the middle of the answer.
-    if let Some(guide) = matcher.as_mut() {
-        guide.replay(continued)?;
-    }
-    // What the client was sent passes through the decoders, the stop filter
-    // and the stream again, whose frames the client has (the relay drops
-    // them), so they all stand where they stood.
-    let mut ended = false;
-    for &token in continued {
-        if ids {
-            token_ids.push(token);
-            if let Some(s) = sink.stream.as_mut() {
-                sse_tokens(s, &[token]);
-            }
-        }
-        generated += 1;
-        ended = out.token(token, generated, &req, stops, &mut sink);
-        if ended {
-            break;
-        }
-    }
-    ended |= matcher.as_ref().is_some_and(Guide::is_terminated);
+    let ended = matcher.as_ref().is_some_and(Guide::is_terminated);
 
     let mut prompt_logprobs = Vec::new();
     let mut logprobs: Vec<(Token, Logprob)> = Vec::new();
-    let budget = req.max_tokens.saturating_sub(continued.len());
+    let budget = req.max_tokens;
     let mut sampled = 0usize;
     let ran: Result<(), String> = async {
-        // Nothing is left of it: it ends as it would have where it ran.
+        // Nothing is left to generate.
         if ended || budget == 0 {
-            // The client has its prompt's scores, whose frame is one of those
-            // the relay drops.
-            if !continued.is_empty()
-                && req.sampling.prompt_logprobs.is_some()
-                && let Some(s) = sink.stream.as_mut()
-            {
-                let frames = sse_prompt_logprobs(s, &[]);
-                sink.send(frames);
-            }
             return Ok(());
         }
         let s = sampling(&req.sampling);
@@ -489,7 +477,6 @@ async fn generate<R: Read>(
                     m.accept(id)?;
                 }
                 // One token's turn: named, counted, ended on a stop, sent.
-                relay.borrow_mut().note(id);
                 if ids {
                     token_ids.push(id);
                     if let Some(s) = sink.stream.as_mut() {
@@ -541,14 +528,13 @@ async fn generate<R: Read>(
     if finish == Finish::Stop && !tool_calls.is_empty() {
         finish = Finish::ToolCalls;
     }
-    let continued = continued.len();
     let mut outcome = Finished::new(finish, std::mem::take(&mut out.content));
     outcome.stop_sequence = out.stop_sequence.take();
     outcome.stop_token = out.stop_token;
     outcome.stop_reason = stop_reason;
-    outcome.prompt_tokens = prompt.tokens.len() - continued;
-    outcome.cached_tokens = cached_tokens.min(prompt.tokens.len() - continued);
-    outcome.completion_tokens = sampled + continued;
+    outcome.prompt_tokens = prompt.tokens.len();
+    outcome.cached_tokens = cached_tokens.min(prompt.tokens.len());
+    outcome.completion_tokens = sampled;
     outcome.reasoning = out.read.reasoning();
     outcome.tool_calls = tool_calls;
     outcome.logprobs = logprobs;

@@ -1,24 +1,13 @@
-//! How an HTTP request reaches the program.
-//!
-//! The gateway launches a driver with this JSON as its input:
-//!
-//! ```json
-//! {"method": "POST", "path": "/v1/chat/completions", "query": {"alt": "sse"},
-//!  "headers": {"content-type": "application/json"}, "body": {…},
-//!  "time": 1758400000, "driver_args": {"thinking": true}}
-//! ```
+//! How an HTTP request reaches a driver: the route's request
+//! ([`inferlet::Request`]) read once into plain values, its body as JSON.
 //!
 //! `path` and `query` are there for the APIs that put meaning in them (Gemini
-//! chooses streaming by path); `time` is the request's wall-clock arrival in
-//! unix seconds, because the guest has no wall clock of its own;
-//! `driver_args` is the `[model] driver_args` table, opaque here. Its HTTP
-//! routes add `"continuable": true`, and `continuation` when they continue a
-//! turn whose worker was lost; a `continuation` without `continuable`, or one
-//! that does not read, is refused. An input without a `body` key is taken to
-//! be the body itself, so `pie run` with a hand-written request works too.
+//! chooses streaming by path); `time` is the request's arrival in unix
+//! seconds, which a reply states as its `created`.
 //!
-//! Parsing is all this does: acting on `continuable` and `continuation` is
-//! the driver's.
+//! [`Incoming::parse`] reads one written out as JSON (`{"method", "path",
+//! "query", "headers", "body", "time"}`, or the body alone), as the tests
+//! and a hand-written request state it.
 
 use std::collections::BTreeMap;
 
@@ -27,7 +16,7 @@ use serde_json::{Value, json};
 use crate::error::ApiError;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Envelope {
+pub struct Incoming {
     /// `POST` when the input names none.
     pub method: String,
     pub path: String,
@@ -35,40 +24,17 @@ pub struct Envelope {
     /// Header names lowercased.
     pub headers: BTreeMap<String, String>,
     pub body: Value,
-    /// Unix seconds at the gateway, or 0 when the program was not launched
-    /// through it.
+    /// Unix seconds the request arrived, or 0 where a written-out request
+    /// states none.
     pub time: u64,
-    /// The `[model] driver_args` table, `{}` when there is none.
-    pub driver_args: Value,
-    /// The gateway keeps the frames' continuation marks for this request.
-    pub continuable: bool,
-    /// The turn this request continues, when its worker was lost.
-    pub continuation: Option<Continuation>,
 }
 
-/// A turn the gateway asks to continue: the id it was answered under, the
-/// tokens already generated, and how many frames the client already has.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Continuation {
-    pub id: String,
-    pub tokens: Vec<u32>,
-    pub frames: usize,
-}
-
-impl Continuation {
-    #[must_use]
-    pub fn of(value: &Value) -> Option<Self> {
-        Some(Self {
-            id: value.get("id")?.as_str()?.to_string(),
-            tokens: value
-                .get("tokens")?
-                .as_array()?
-                .iter()
-                .map(|token| token.as_u64().and_then(|t| u32::try_from(t).ok()))
-                .collect::<Option<_>>()?,
-            frames: usize::try_from(value.get("frames")?.as_u64()?).ok()?,
-        })
-    }
+/// Unix seconds now, by the wall clock.
+#[must_use]
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// A JSON object's values as strings: a string as itself, anything else as
@@ -90,25 +56,7 @@ fn strings(value: Option<&Value>) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-impl Envelope {
-    /// The path the host launches a driver with once at start, its body
-    /// empty, before it serves a request.
-    pub const CHECK: &'static str = "/driver/check";
-
-    /// The answer to the host's start check, where this is one: `read` given
-    /// the `driver_args` reads them as a request would, and refuses what a
-    /// request would be refused for. `{"ok": true}`, or `{"refused": why}`,
-    /// which stops the start. `None` for any other input, `read` not called.
-    pub fn checked(&self, read: impl FnOnce(&Value) -> Result<(), String>) -> Option<String> {
-        (self.path == Self::CHECK).then(|| {
-            match read(&self.driver_args) {
-                Ok(()) => json!({"ok": true}),
-                Err(why) => json!({"refused": why}),
-            }
-            .to_string()
-        })
-    }
-
+impl Incoming {
     /// Whether the request asks for `path`, the one API a driver serves: a
     /// 404 for one that came by another route. The API routes all launch the
     /// model's driver, and their bodies read alike (a completion's `prompt`
@@ -137,6 +85,59 @@ impl Envelope {
         self.method.eq_ignore_ascii_case("POST")
     }
 
+    /// A route's request: its body read as JSON (an empty body as `{}`),
+    /// arriving now.
+    ///
+    /// # Errors
+    /// The body is not JSON: a 400 in OpenAI's shape.
+    pub fn of(req: &inferlet::Request) -> Result<Self, ApiError> {
+        let bytes = req.bytes();
+        let body = if bytes.iter().all(u8::is_ascii_whitespace) {
+            Value::Object(serde_json::Map::new())
+        } else {
+            serde_json::from_slice(&bytes)
+                .map_err(|e| ApiError::openai(format!("the request body is not JSON: {e}"), None))?
+        };
+        use inferlet::serve::Method;
+        let method = match req.method {
+            Method::Get => "GET",
+            Method::Head => "HEAD",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+            Method::Patch => "PATCH",
+            Method::Options => "OPTIONS",
+        }
+        .to_string();
+        // Each name the query states, its value decoded.
+        let query = req
+            .query
+            .split('&')
+            .filter_map(|pair| {
+                let name = pair.split_once('=').map_or(pair, |(k, _)| k);
+                let value = req.query_param(name)?;
+                Some((name.to_string(), value))
+            })
+            .collect();
+        let headers = req
+            .headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect();
+        Ok(Self {
+            method,
+            path: req.path.clone(),
+            query,
+            headers,
+            body,
+            time: now(),
+        })
+    }
+
+    /// A request written out as JSON.
+    ///
+    /// # Errors
+    /// `input` is not a JSON object.
     pub fn parse(input: &str) -> Result<Self, String> {
         let value: Value =
             serde_json::from_str(input).map_err(|e| format!("input is not JSON: {e}"))?;
@@ -151,9 +152,6 @@ impl Envelope {
                 headers: BTreeMap::new(),
                 body: Value::Object(object),
                 time: 0,
-                driver_args: Value::Object(serde_json::Map::new()),
-                continuable: false,
-                continuation: None,
             });
         };
         let method = object
@@ -172,21 +170,6 @@ impl Envelope {
             .map(|(k, v)| (k.to_ascii_lowercase(), v))
             .collect();
         let time = object.get("time").and_then(Value::as_u64).unwrap_or(0);
-        let driver_args = match object.remove("driver_args") {
-            None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
-            Some(args) => args,
-        };
-        let continuable = object.get("continuable").and_then(Value::as_bool) == Some(true);
-        let continuation = match object.get("continuation") {
-            None => None,
-            Some(_) if !continuable => {
-                return Err("`continuation` is the gateway's, on a continuable input".into());
-            }
-            Some(value) => Some(
-                Continuation::of(value)
-                    .ok_or("`continuation` does not read: an id, tokens and frames")?,
-            ),
-        };
         Ok(Self {
             method,
             path,
@@ -194,9 +177,6 @@ impl Envelope {
             headers,
             body,
             time,
-            driver_args,
-            continuable,
-            continuation,
         })
     }
 }
@@ -210,45 +190,17 @@ mod tests {
     fn a_chat_driver_refuses_the_apis_it_does_not_serve() {
         for path in ["/v1/embeddings", "/v1/images/generations"] {
             let body = json!({"input": "x", "prompt": "x", "messages": []});
-            let asked = Envelope::parse(&json!({"path": path, "body": body}).to_string()).unwrap();
+            let asked = Incoming::parse(&json!({"path": path, "body": body}).to_string()).unwrap();
             let why = crate::parse_chat(&asked).expect_err("refused");
             assert_eq!(why.status, 404);
             assert!(why.body.to_string().contains(path), "{}", why.body);
         }
     }
 
-    #[test]
-    fn the_start_check_reads_the_args_and_any_other_input_passes_by() {
-        let check = |args: Value| {
-            let input = json!({"path": Envelope::CHECK, "body": {}, "driver_args": args});
-            Envelope::parse(&input.to_string()).unwrap()
-        };
-        let format = |args: &Value| match args.get("format") {
-            Some(_) => Ok(()),
-            None => Err("it needs `driver_args.format`".to_string()),
-        };
-        assert_eq!(
-            check(json!({"format": "a"})).checked(format),
-            Some(json!({"ok": true}).to_string())
-        );
-        assert_eq!(
-            check(json!({})).checked(format),
-            Some(json!({"refused": "it needs `driver_args.format`"}).to_string())
-        );
-        // A request: not read, so not refused.
-        let request =
-            Envelope::parse(&json!({"path": "/v1/chat/completions", "body": {}}).to_string());
-        let mut read = false;
-        let answer = request.unwrap().checked(|_| {
-            read = true;
-            Err("no".into())
-        });
-        assert_eq!((answer, read), (None, false));
-    }
 
     #[test]
     fn a_request_for_another_api_is_a_404() {
-        let to = |path: &str| Envelope::parse(&json!({"path": path, "body": {}}).to_string());
+        let to = |path: &str| Incoming::parse(&json!({"path": path, "body": {}}).to_string());
         let images = "/v1/images/generations";
         assert!(to(images).unwrap().asks_for(images).is_ok());
         assert!(
@@ -259,7 +211,7 @@ mod tests {
         );
         // A body handed to the driver by itself.
         assert!(
-            Envelope::parse(r#"{"prompt":"x"}"#)
+            Incoming::parse(r#"{"prompt":"x"}"#)
                 .unwrap()
                 .asks_for(images)
                 .is_ok()
@@ -272,7 +224,7 @@ mod tests {
     #[test]
     fn an_api_path_asked_by_another_method_is_a_405() {
         let asked = |method: &str, path: &str| {
-            Envelope::parse(&json!({"method": method, "path": path, "body": {}}).to_string())
+            Incoming::parse(&json!({"method": method, "path": path, "body": {}}).to_string())
                 .unwrap()
         };
         let embeddings = "/v1/embeddings";
@@ -304,8 +256,8 @@ mod tests {
     }
 
     #[test]
-    fn envelope_every_case() {
-        let e = Envelope::parse(
+    fn incoming_every_case() {
+        let e = Incoming::parse(
             r#"{"path":"/v1/x","query":{"alt":"sse","n":2},"body":{"a":1},"time":7}"#,
         )
         .unwrap();
@@ -315,36 +267,20 @@ mod tests {
         assert_eq!(e.body, json!({"a": 1}));
         assert_eq!(e.time, 7);
 
-        let bare = Envelope::parse(r#"{"messages":[]}"#).unwrap();
+        let bare = Incoming::parse(r#"{"messages":[]}"#).unwrap();
         assert_eq!(bare.path, "");
         assert_eq!(bare.body, json!({"messages": []}));
         assert_eq!(bare.time, 0);
 
-        assert!(
-            Envelope::parse(r#"{"body":{},"continuation":{"id":"x","tokens":[],"frames":0}}"#)
-                .is_err(),
-            "a continuation on an input the gateway did not mark"
-        );
-        assert!(
-            Envelope::parse(r#"{"body":{},"continuable":true,"continuation":{"id":"x"}}"#).is_err(),
-            "a continuation that does not read"
-        );
-        assert!(
-            Envelope::parse(
-                r#"{"body":{},"continuable":true,"continuation":{"id":"x","tokens":[1],"frames":1}}"#
-            )
-            .is_ok()
-        );
-        assert!(Envelope::parse("[]").is_err());
-        assert!(Envelope::parse("nope").is_err());
+        assert!(Incoming::parse("[]").is_err());
+        assert!(Incoming::parse("nope").is_err());
     }
 
     #[test]
     fn the_new_fields_read_and_default() {
-        let e = Envelope::parse(
+        let e = Incoming::parse(
             r#"{"method":"GET","path":"/v1/models","headers":{"Content-Type":"application/json"},
-                "body":null,"driver_args":{"thinking":true},"continuable":true,
-                "continuation":{"id":"1a2b","tokens":[5,6],"frames":3}}"#,
+                "body":null}"#,
         )
         .unwrap();
         assert_eq!(e.method, "GET");
@@ -352,39 +288,10 @@ mod tests {
             e.headers.get("content-type").map(String::as_str),
             Some("application/json")
         );
-        assert_eq!(e.driver_args, json!({"thinking": true}));
-        assert!(e.continuable);
-        assert_eq!(
-            e.continuation,
-            Some(Continuation {
-                id: "1a2b".into(),
-                tokens: vec![5, 6],
-                frames: 3
-            })
-        );
 
-        let plain = Envelope::parse(r#"{"path":"/v1/x","body":{}}"#).unwrap();
+        let plain = Incoming::parse(r#"{"path":"/v1/x","body":{}}"#).unwrap();
         assert_eq!(plain.method, "POST");
         assert!(plain.headers.is_empty());
-        assert_eq!(plain.driver_args, json!({}));
-        assert!(!plain.continuable);
-        assert_eq!(plain.continuation, None);
     }
 
-    #[test]
-    fn a_continuation_reads_back_as_the_id_the_tokens_and_the_frames_sent() {
-        assert_eq!(
-            Continuation::of(&json!({"id": "1a2b", "tokens": [5, 6, 7], "frames": 3})),
-            Some(Continuation {
-                id: "1a2b".into(),
-                tokens: vec![5, 6, 7],
-                frames: 3,
-            })
-        );
-        assert_eq!(Continuation::of(&json!({"id": "1a2b"})), None);
-        assert_eq!(
-            Continuation::of(&json!({"id": "1a2b", "tokens": [-1], "frames": 1})),
-            None
-        );
-    }
 }

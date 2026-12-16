@@ -629,7 +629,7 @@ mod tests {
                 {"id": "b", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "b", "content": "second"},
             {"role": "tool", "tool_call_id": "a", "content": "first"}]}"#;
-        let envelope = crate::Envelope::parse(&format!(r#"{{"body": {req}}}"#)).unwrap();
+        let envelope = crate::Incoming::parse(&format!(r#"{{"body": {req}}}"#)).unwrap();
         let mut req =
             crate::parse_chat_as(&crate::ChatProtocol::OpenAiChat, &envelope)
                 .unwrap();

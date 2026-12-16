@@ -1,9 +1,10 @@
-//! An API error the gateway turns into an HTTP status and body.
+//! An API error: an HTTP status and the body each protocol shapes the way
+//! its API's clients expect.
 //!
-//! The program fails with a string. When that string parses as
-//! `{"status": <u16>, "body": <json>}` the gateway answers with exactly that
-//! status and body; anything else becomes a 500 with the string as the
-//! message. Each protocol shapes `body` the way its API's clients expect.
+//! Deep in a turn a failure is a string. One that parses as
+//! `{"status": <u16>, "body": <json>}` ([`emit_error`]) is answered with
+//! exactly that status and body ([`refusal`]); anything else is a server
+//! error with the string as its message.
 
 use serde_json::{Value, json};
 
@@ -65,6 +66,35 @@ impl From<ApiError> for String {
     fn from(error: ApiError) -> String {
         emit_error(error)
     }
+}
+
+impl From<ApiError> for inferlet::Response {
+    fn from(error: ApiError) -> inferlet::Response {
+        inferlet::Response::json(error.status, &error.body)
+    }
+}
+
+/// The response a failure answers: an [`emit_error`] string's status and
+/// body, or any other string as a server error in OpenAI's shape.
+#[must_use]
+pub fn refusal(why: String) -> inferlet::Response {
+    match serde_json::from_str::<Value>(&why) {
+        Ok(v) if is_emitted(&why) => {
+            let status = v["status"].as_u64().and_then(|s| u16::try_from(s).ok()).unwrap_or(500);
+            inferlet::Response::json(status, &v["body"])
+        }
+        _ => ApiError::openai_server(why).into(),
+    }
+}
+
+/// A whole JSON reply, 200.
+#[must_use]
+pub fn reply(body: &str) -> inferlet::Response {
+    inferlet::Response::bytes(
+        200,
+        &[("content-type".to_string(), "application/json".to_string())],
+        body.as_bytes(),
+    )
 }
 
 /// Whether `text` is already an [`emit_error`] string, which a driver

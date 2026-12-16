@@ -116,7 +116,7 @@ pub struct Host {
     /// alphanumerics, or a continued turn's id): every id a reply mints is
     /// built on it.
     pub short_id: String,
-    /// Unix seconds the request arrived ([`crate::Envelope::time`]).
+    /// Unix seconds the request arrived ([`crate::Incoming::time`]).
     pub created: u64,
     /// The model's name; a Gemini path that names one overrides it.
     pub model: String,

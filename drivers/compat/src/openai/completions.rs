@@ -34,7 +34,7 @@ use super::{
     usage_of,
 };
 use crate::error::ApiError;
-use crate::frame::Frame;
+use crate::sse::SseEvent;
 use crate::reply::{Finish, Finished, Host, Logprob, Token};
 use crate::request::{ChatRequest, Options};
 
@@ -370,17 +370,17 @@ impl Stream {
         }
     }
 
-    fn send(&mut self, mut chunk: Value) -> Vec<Frame> {
+    fn send(&mut self, mut chunk: Value) -> Vec<SseEvent> {
         if self.token_ids {
             self.pending_ids.attach(&mut chunk, true);
         }
-        vec![Frame::data(chunk)]
+        vec![SseEvent::data(chunk)]
     }
 
     /// An echo the prompt's scores do not wait for goes out first.
-    pub(crate) fn start(&mut self) -> Vec<Frame> {
+    pub(crate) fn start(&mut self) -> Vec<SseEvent> {
         if self.options.echo && echo_logprobs(&self.options).is_none() {
-            return vec![Frame::data(self.ids.chunk(
+            return vec![SseEvent::data(self.ids.chunk(
                 self.index,
                 &self.options.prompt,
                 None,
@@ -390,7 +390,7 @@ impl Stream {
         Vec::new()
     }
 
-    pub(crate) fn content(&mut self, piece: &str) -> Vec<Frame> {
+    pub(crate) fn content(&mut self, piece: &str) -> Vec<SseEvent> {
         let logprobs = if self.asked {
             let lp = legacy_logprobs(&self.options, &self.pending, self.offset);
             self.pending.clear();
@@ -408,7 +408,7 @@ impl Stream {
     }
 
     /// Scored, the echo waits for its scores, which come before any token.
-    pub(crate) fn prompt_logprobs(&mut self, prompt: &[(Token, Option<Logprob>)]) -> Vec<Frame> {
+    pub(crate) fn prompt_logprobs(&mut self, prompt: &[(Token, Option<Logprob>)]) -> Vec<SseEvent> {
         if echo_logprobs(&self.options).is_none() {
             return Vec::new();
         }
@@ -427,7 +427,7 @@ impl Stream {
         self.pending_ids.tokens.extend_from_slice(tokens);
     }
 
-    pub(crate) fn finish(&mut self, outcome: &Finished) -> Vec<Frame> {
+    pub(crate) fn finish(&mut self, outcome: &Finished) -> Vec<SseEvent> {
         let logprobs = if self.asked {
             legacy_logprobs(&self.options, &self.pending, self.offset)
         } else {
@@ -445,16 +445,16 @@ impl Stream {
 }
 
 /// The frames that end a streamed reply, after every choice finished.
-pub(crate) fn done(req: &ChatRequest, host: &Host, outcomes: &[Finished]) -> Vec<Frame> {
+pub(crate) fn done(req: &ChatRequest, host: &Host, outcomes: &[Finished]) -> Vec<SseEvent> {
     let ids = Ids::of(host);
     let mut frames = Vec::new();
     if req.options.include_usage {
-        frames.push(Frame::data(json!({
+        frames.push(SseEvent::data(json!({
             "id": ids.id, "object": "text_completion", "created": ids.created, "model": ids.model,
             "choices": [], "usage": usage_of(outcomes),
         })));
     }
-    frames.push(Frame::raw("[DONE]"));
+    frames.push(SseEvent::raw("[DONE]"));
     frames
 }
 

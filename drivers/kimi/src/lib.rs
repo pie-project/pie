@@ -15,23 +15,23 @@ use compat::turn::{Opened};
 use compat::guide::Format;
 use inferlet::guide::Guide;
 use inferlet::stand_in::StandIns;
-use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 
 use crate::demux::{Controls, Demux};
 use crate::segments::Vocabulary;
 use crate::template::{CLOSE, OPEN, SEP, STOOD_IN, STOPS};
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String, String> {
-    let (call, model) = match compat::turn::open(&input, false, Model::load)? {
-        compat::turn::Opening::Answered(answer) => return Ok(answer),
-        compat::turn::Opening::Request(call, model) => (call, model),
-    };
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> Result<inferlet::Response, inferlet::Response> {
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
     let prefix = 0;
-    compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
-    })
-    .await
+    });
+    Ok(reply.await)
 }
 
 /// What the template says of the loaded model.
@@ -127,9 +127,9 @@ fn guide(req: &ChatRequest, model: &Model, opens: Option<bool>) -> Result<Option
 }
 
 impl Model {
-    fn load(envelope: &Envelope) -> Result<Self, String> {
+    fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
         // The release's form of the template: its model's fact, never the request's.
-        Self::of(&envelope.driver_args)
+        Self::of(args)
     }
 
     fn open(

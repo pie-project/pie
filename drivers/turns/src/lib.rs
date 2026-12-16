@@ -16,22 +16,22 @@ use compat::turn::{Event, Opened, Read};
 
 use inferlet::guide::Guide;
 use inferlet::tokenizer::TextDecoder;
-use compat::{ChatProtocol, ChatRequest, Envelope, Finish, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Finish, Host, emit_error};
 
 use crate::template::Template;
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String, String> {
-    let (call, model) = match compat::turn::open(&input, false, Model::load)? {
-        compat::turn::Opening::Answered(answer) => return Ok(answer),
-        compat::turn::Opening::Request(call, model) => (call, model),
-    };
-    model.admit(&call.protocol, &call.req)?;
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> Result<inferlet::Response, inferlet::Response> {
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
+    model.admit(&call.protocol, &call.req).map_err(compat::refusal)?;
     let prefix = model.prefix_tokens(&call.req);
-    compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
-    })
-    .await
+    });
+    Ok(reply.await)
 }
 
 /// What the template says of the loaded model.
@@ -66,9 +66,9 @@ fn admit(template: &Template, protocol: &ChatProtocol, req: &ChatRequest) -> Res
 }
 
 impl Model {
-    fn load(envelope: &Envelope) -> Result<Self, String> {
+    fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
         // The deployment's template: its config, never the model.
-        let template = Template::of_args(&envelope.driver_args)?;
+        let template = Template::of_args(args)?;
         Ok(Self {
             stops: template.stop_ids(inferlet::tokenizer::token_id)?,
             template,
@@ -170,14 +170,14 @@ mod tests {
     use std::sync::LazyLock;
 
     use super::*;
-    use compat::{Message, Role, parse_chat};
+    use compat::{Incoming, Message, Role, parse_chat};
     use serde_json::{Value, json};
     use tokenizer::{Specials, Tokenizer};
 
     /// The answer to `body` at `path`, under `driver_args`: the error's
     /// status and message, or none.
     fn answer(driver_args: &Value, path: &str, body: Value) -> Option<(u64, String)> {
-        let envelope = Envelope::parse(&json!({"path": path, "body": body}).to_string()).unwrap();
+        let envelope = Incoming::parse(&json!({"path": path, "body": body}).to_string()).unwrap();
         let (protocol, req) = parse_chat(&envelope).unwrap();
         let template = Template::of_args(driver_args).unwrap();
         let error = admit(&template, &protocol, &req).err()?;

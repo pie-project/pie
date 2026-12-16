@@ -227,6 +227,7 @@ pub mod tests {
         out
     }
 
+    #[cfg(test)]
     /// The events, each kind's chunks joined.
     fn read(answer: &str, tools: bool, raw: bool, stopped: bool) -> Vec<Event> {
         let mut d = Demux::new(bytes, MARKS, tools, raw);
@@ -242,6 +243,7 @@ pub mod tests {
         })
     }
 
+    #[cfg(test)]
     fn call(arguments: &str) -> Event {
         Event::ToolCall {
             name: "f".into(),
@@ -249,6 +251,7 @@ pub mod tests {
         }
     }
 
+    #[cfg(test)]
     const THOUGHT: &str = "<|channel|>analysis<|message|>why é<|end|><|start|>assistant";
 
     #[test]

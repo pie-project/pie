@@ -1,16 +1,16 @@
 //! One chat request in, one reply out, whatever the wire.
 //!
-//! [`parse_chat`] reads an [`Envelope`] into the [`ChatProtocol`] it speaks
+//! [`parse_chat`] reads an [`Incoming`] into the [`ChatProtocol`] it speaks
 //! and a [`ChatRequest`]. A driver then generates, and formats as it goes:
 //! a streamed reply is a [`ChatStream`] per choice fed with what the
-//! generation produced, each call answering the [`Frame`]s to send now;
+//! generation produced, each call answering the [`SseEvent`]s to send now;
 //! [`sse_done`] ends the stream once every choice finished. An unstreamed
 //! reply is [`emit_json`] over the choices' [`Finished`] outcomes. The
 //! frames and bodies are those the API's clients read, byte for byte.
 
-use crate::envelope::Envelope;
+use crate::incoming::Incoming;
 use crate::error::ApiError;
-use crate::frame::Frame;
+use crate::sse::SseEvent;
 use crate::reply::{Finished, Host, Logprob, Token};
 use crate::request::{ChatRequest, Role, ToolCall};
 use crate::{anthropic, gemini, openai};
@@ -43,7 +43,7 @@ impl ChatProtocol {
     /// Anthropic's `/v1/messages`, Gemini's `/v1beta/models/...`. With no
     /// path (a program run by hand), the body says which OpenAI API it is.
     /// Every one of them is a `POST`: another method is a 405 in its shape.
-    pub fn of(envelope: &Envelope) -> Result<Self, ApiError> {
+    pub fn of(envelope: &Incoming) -> Result<Self, ApiError> {
         let protocol = Self::of_path(envelope)?;
         if envelope.is_post() {
             Ok(protocol)
@@ -62,7 +62,7 @@ impl ChatProtocol {
         }
     }
 
-    fn of_path(envelope: &Envelope) -> Result<Self, ApiError> {
+    fn of_path(envelope: &Incoming) -> Result<Self, ApiError> {
         let path = envelope.path.trim_end_matches('/');
         if path == "/v1/messages" {
             return Ok(Self::Anthropic);
@@ -80,7 +80,7 @@ impl ChatProtocol {
     }
 
     /// A 400 in this protocol's error shape: what a driver answers when its
-    /// input does not read (an [`Envelope::parse`] error, say).
+    /// input does not read (an [`Incoming::parse`] error, say).
     pub fn invalid(&self, message: impl Into<String>) -> ApiError {
         match self {
             Self::OpenAiChat | Self::OpenAiCompletions | Self::OpenAiResponses => {
@@ -101,7 +101,7 @@ impl ChatProtocol {
 }
 
 /// The protocol `envelope` speaks and its request.
-pub fn parse_chat(envelope: &Envelope) -> Result<(ChatProtocol, ChatRequest), ApiError> {
+pub fn parse_chat(envelope: &Incoming) -> Result<(ChatProtocol, ChatRequest), ApiError> {
     let protocol = ChatProtocol::of(envelope)?;
     let req = parse_chat_as(&protocol, envelope)?;
     Ok((protocol, req))
@@ -110,7 +110,7 @@ pub fn parse_chat(envelope: &Envelope) -> Result<(ChatProtocol, ChatRequest), Ap
 /// [`parse_chat`] for a driver that also places the pictures of a system
 /// message and of a tool's result: those are read too, where [`parse_chat`]
 /// refuses them. An assistant message's are still refused.
-pub fn parse_chat_pictured(envelope: &Envelope) -> Result<(ChatProtocol, ChatRequest), ApiError> {
+pub fn parse_chat_pictured(envelope: &Incoming) -> Result<(ChatProtocol, ChatRequest), ApiError> {
     let protocol = ChatProtocol::of(envelope)?;
     let req = parse_as(&protocol, envelope, Pictures::AllButAssistant)?;
     Ok((protocol, req))
@@ -120,7 +120,7 @@ pub fn parse_chat_pictured(envelope: &Envelope) -> Result<(ChatProtocol, ChatReq
 /// driver that serves one protocol whatever route reached it.
 pub fn parse_chat_as(
     protocol: &ChatProtocol,
-    envelope: &Envelope,
+    envelope: &Incoming,
 ) -> Result<ChatRequest, ApiError> {
     parse_as(protocol, envelope, Pictures::User)
 }
@@ -147,7 +147,7 @@ impl Pictures {
 
 fn parse_as(
     protocol: &ChatProtocol,
-    envelope: &Envelope,
+    envelope: &Incoming,
     pictures: Pictures,
 ) -> Result<ChatRequest, ApiError> {
     let body = envelope.body.clone();
@@ -200,7 +200,7 @@ impl ChatStream {
 /// `prompt_tokens`, the rendered prompt's length), the Responses API's
 /// `response.created`, or a completion's echo where its scores do not hold
 /// it back.
-pub fn sse_start(stream: &mut ChatStream, prompt_tokens: usize) -> Vec<Frame> {
+pub fn sse_start(stream: &mut ChatStream, prompt_tokens: usize) -> Vec<SseEvent> {
     match &mut stream.0 {
         Inner::Anthropic(s) => s.start(prompt_tokens),
         Inner::OpenAiResponses(s) => s.start(),
@@ -210,7 +210,7 @@ pub fn sse_start(stream: &mut ChatStream, prompt_tokens: usize) -> Vec<Frame> {
 }
 
 /// A chunk of the model's reasoning.
-pub fn sse_reasoning(stream: &mut ChatStream, text: &str) -> Vec<Frame> {
+pub fn sse_reasoning(stream: &mut ChatStream, text: &str) -> Vec<SseEvent> {
     match &mut stream.0 {
         Inner::OpenAiChat(s) => s.reasoning(text),
         Inner::OpenAiResponses(s) => s.reasoning(text),
@@ -222,7 +222,7 @@ pub fn sse_reasoning(stream: &mut ChatStream, text: &str) -> Vec<Frame> {
 }
 
 /// The reasoning block closed.
-pub fn sse_reasoning_end(stream: &mut ChatStream) -> Vec<Frame> {
+pub fn sse_reasoning_end(stream: &mut ChatStream) -> Vec<SseEvent> {
     match &mut stream.0 {
         Inner::OpenAiResponses(s) => s.reasoning_end(),
         Inner::Anthropic(s) => s.reasoning_end(),
@@ -233,7 +233,7 @@ pub fn sse_reasoning_end(stream: &mut ChatStream) -> Vec<Frame> {
 }
 
 /// A chunk of content.
-pub fn sse_content(stream: &mut ChatStream, text: &str) -> Vec<Frame> {
+pub fn sse_content(stream: &mut ChatStream, text: &str) -> Vec<SseEvent> {
     match &mut stream.0 {
         Inner::OpenAiChat(s) => s.content(text),
         Inner::OpenAiCompletions(s) => s.content(text),
@@ -245,7 +245,7 @@ pub fn sse_content(stream: &mut ChatStream, text: &str) -> Vec<Frame> {
 }
 
 /// A complete tool call.
-pub fn sse_tool_call(stream: &mut ChatStream, call: &ToolCall) -> Vec<Frame> {
+pub fn sse_tool_call(stream: &mut ChatStream, call: &ToolCall) -> Vec<SseEvent> {
     match &mut stream.0 {
         Inner::OpenAiChat(s) => s.tool_call(call),
         Inner::OpenAiResponses(s) => s.tool_call(call),
@@ -270,7 +270,7 @@ pub fn sse_logprobs(stream: &mut ChatStream, steps: &[(Token, Logprob)]) {
 pub fn sse_prompt_logprobs(
     stream: &mut ChatStream,
     prompt: &[(Token, Option<Logprob>)],
-) -> Vec<Frame> {
+) -> Vec<SseEvent> {
     match &mut stream.0 {
         Inner::OpenAiCompletions(s) => s.prompt_logprobs(prompt),
         _ => Vec::new(),
@@ -298,7 +298,7 @@ pub fn sse_tokens(stream: &mut ChatStream, tokens: &[u32]) {
 
 /// The choice ended: its last chunk, or for a one-choice API the frames
 /// that end the whole reply.
-pub fn sse_finish(stream: &mut ChatStream, outcome: &Finished) -> Vec<Frame> {
+pub fn sse_finish(stream: &mut ChatStream, outcome: &Finished) -> Vec<SseEvent> {
     match &mut stream.0 {
         Inner::OpenAiChat(s) => s.finish(outcome),
         Inner::OpenAiCompletions(s) => s.finish(outcome),
@@ -316,7 +316,7 @@ pub fn sse_done(
     req: &ChatRequest,
     host: &Host,
     outcomes: &[Finished],
-) -> Vec<Frame> {
+) -> Vec<SseEvent> {
     match protocol {
         ChatProtocol::OpenAiChat => openai::chat::done(req, host, outcomes),
         ChatProtocol::OpenAiCompletions => openai::completions::done(req, host, outcomes),

@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use crate::chat::Pictures;
 use crate::error::ApiError;
-use crate::frame::Frame;
+use crate::sse::SseEvent;
 use crate::reply::{Finish, Finished, Host};
 use crate::request::{ChatRequest, Message, Role, Thinking, ToolCall, ToolChoice};
 
@@ -358,7 +358,7 @@ enum Block {
 pub(crate) struct Stream {
     short_id: String,
     model: String,
-    frames: Vec<Frame>,
+    frames: Vec<SseEvent>,
     index: usize,
     open: Option<Block>,
     calls: usize,
@@ -377,10 +377,10 @@ impl Stream {
     }
 
     fn send_event(&mut self, event: &str, data: Value) {
-        self.frames.push(Frame::event(event, data));
+        self.frames.push(SseEvent::event(event, data));
     }
 
-    fn take(&mut self) -> Vec<Frame> {
+    fn take(&mut self) -> Vec<SseEvent> {
         std::mem::take(&mut self.frames)
     }
 
@@ -422,7 +422,7 @@ impl Stream {
 
     /// `message_start`: clients read `input_tokens` off it, before
     /// generation begins, so the driver counts the rendered prompt first.
-    pub(crate) fn start(&mut self, prompt_tokens: usize) -> Vec<Frame> {
+    pub(crate) fn start(&mut self, prompt_tokens: usize) -> Vec<SseEvent> {
         let id = format!("msg_{}", self.short_id);
         let model = self.model.clone();
         self.send_event(
@@ -436,24 +436,24 @@ impl Stream {
         self.take()
     }
 
-    pub(crate) fn reasoning(&mut self, text: &str) -> Vec<Frame> {
+    pub(crate) fn reasoning(&mut self, text: &str) -> Vec<SseEvent> {
         self.ensure(Block::Thinking);
         self.delta(json!({"type": "thinking_delta", "thinking": text}));
         self.take()
     }
 
-    pub(crate) fn reasoning_end(&mut self) -> Vec<Frame> {
+    pub(crate) fn reasoning_end(&mut self) -> Vec<SseEvent> {
         self.close();
         self.take()
     }
 
-    pub(crate) fn content(&mut self, text: &str) -> Vec<Frame> {
+    pub(crate) fn content(&mut self, text: &str) -> Vec<SseEvent> {
         self.ensure(Block::Text);
         self.delta(json!({"type": "text_delta", "text": text}));
         self.take()
     }
 
-    pub(crate) fn tool_call(&mut self, call: &ToolCall) -> Vec<Frame> {
+    pub(crate) fn tool_call(&mut self, call: &ToolCall) -> Vec<SseEvent> {
         self.close();
         let block = tool_use_block(&self.short_id, self.calls, call);
         let mut start = block.clone();
@@ -473,7 +473,7 @@ impl Stream {
         self.take()
     }
 
-    pub(crate) fn finish(&mut self, outcome: &Finished) -> Vec<Frame> {
+    pub(crate) fn finish(&mut self, outcome: &Finished) -> Vec<SseEvent> {
         if self.index == 0 && self.open.is_none() {
             self.ensure(Block::Text);
         }

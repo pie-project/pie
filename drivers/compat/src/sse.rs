@@ -1,27 +1,18 @@
-//! The streaming side of the gateway contract.
-//!
-//! Every `session.send` from a driver is one SSE frame:
-//!
-//! ```json
-//! {"event": "content_block_delta", "data": {…}}
-//! {"data": "[DONE]"}
-//! ```
-//!
-//! `event` is optional and becomes the frame's `event:` line; `data` is
-//! serialized as JSON unless it is a string, which is written verbatim (that
-//! is how OpenAI's `[DONE]` terminator goes out). On a continuable input the
-//! driver adds `continuation` to a frame before it sends it; nothing here
-//! knows of it.
+//! A streamed reply's events, as the stream functions write them: an
+//! optional `event:` name and the `data`, written as JSON unless it is a
+//! string, which goes out verbatim (that is how OpenAI's `[DONE]`
+//! terminator goes out). `compat::turn` writes each to the route's
+//! server-sent event stream.
 
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Frame {
+pub struct SseEvent {
     pub event: Option<String>,
     pub data: Value,
 }
 
-impl Frame {
+impl SseEvent {
     /// A JSON frame with no event name.
     pub fn data(data: Value) -> Self {
         Self { event: None, data }
@@ -40,7 +31,7 @@ impl Frame {
         Self::data(Value::String(data.to_string()))
     }
 
-    /// The frame as the gateway reads it.
+    /// The event as JSON: its `event`, where it has one, and its `data`.
     pub fn to_value(&self) -> Value {
         match &self.event {
             None => json!({"data": self.data}),
@@ -49,7 +40,7 @@ impl Frame {
     }
 }
 
-impl std::fmt::Display for Frame {
+impl std::fmt::Display for SseEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.to_value())
     }

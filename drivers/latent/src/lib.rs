@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
-use compat::{ApiError, Envelope, emit_error, images, is_emitted};
+use compat::{ApiError, Incoming, emit_error, images};
 
 use compat::formats::latent as template;
 
@@ -112,29 +112,20 @@ fn encode(
     Ok(out)
 }
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String> {
-    let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
-    // The host's start check: the args read as a request reads them.
-    if let Some(answer) = envelope.checked(|args| template::of_args(args).map(drop)) {
-        return Ok(answer);
-    }
-    envelope
-        .asks_for("/v1/images/generations")
-        .map_err(emit_error)?;
-    let req = images::parse(&envelope.body).map_err(emit_error)?;
-    let template = template::of_args(&envelope.driver_args)
-        .map_err(|e| emit_error(ApiError::openai_server(e)))?;
-    let (pngs, trace) = generate(&req, &template).await.map_err(|e| {
-        if is_emitted(&e) {
-            return e;
-        }
-        emit_error(ApiError::openai_server(e))
-    })?;
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> std::result::Result<inferlet::Response, inferlet::Response> {
+    let incoming = Incoming::of(&req)?;
+    incoming.asks_for("/v1/images/generations")?;
+    let req = images::parse(&incoming.body)?;
+    let template = template::of_args(&args).map_err(ApiError::openai_server)?;
+    let (pngs, trace) = generate(&req, &template).await.map_err(compat::refusal)?;
     let trace = trace
         .map(|t| serde_json::to_value(t).map_err(|e| e.to_string()))
         .transpose()?;
-    Ok(images::body(envelope.time, &pngs, trace))
+    Ok(compat::reply(&images::body(incoming.time, &pngs, trace)))
 }
 
 async fn generate(

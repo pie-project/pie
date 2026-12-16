@@ -2,7 +2,7 @@
 //! recorded by `tests/drivers/release_goldens.py`): the text of every
 //! prompt, and its tokens where the releases' tokenizers are on hand.
 
-use compat::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
+use compat::{ChatProtocol, ChatRequest, Incoming, parse_chat_as};
 use serde_json::{Value, json};
 
 use crate::marked::{Marked, Need, Tags};
@@ -33,7 +33,7 @@ fn rows() -> Vec<Row> {
     rows.into_iter()
         .map(|want| {
             let scenario = named(&scenarios, &want["name"]);
-            let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+            let envelope = Incoming::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
             Row {
                 release: named(&releases, &want["release"]).clone(),
                 req: parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap(),

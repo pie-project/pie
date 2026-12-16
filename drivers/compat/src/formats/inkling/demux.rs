@@ -194,6 +194,7 @@ pub mod tests {
         out
     }
 
+    #[cfg(test)]
     fn read(tools: bool, answer: &[(u32, &str)]) -> Vec<Event> {
         let mut d = Demux::new(MARKS, bytes, tools, false);
         let mut events: Vec<Event> = Vec::new();
@@ -213,6 +214,7 @@ pub mod tests {
         events
     }
 
+    #[cfg(test)]
     fn call(name: &str, arguments: &str) -> Event {
         Event::ToolCall {
             name: name.into(),
@@ -220,7 +222,9 @@ pub mod tests {
         }
     }
 
+    #[cfg(test)]
     const F: &str = r#"{"name":"f","args":{"a":"é"}}"#;
+    #[cfg(test)]
     const G: &str = r#"{"name":"g","args":{}}"#;
 
     #[test]

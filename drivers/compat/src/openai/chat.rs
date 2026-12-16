@@ -32,7 +32,7 @@ use super::{
 };
 use crate::chat::Pictures;
 use crate::error::ApiError;
-use crate::frame::Frame;
+use crate::sse::SseEvent;
 use crate::reply::{Finish, Finished, Host, Logprob, Token};
 use crate::request::{ChatRequest, Message, Role, Thinking, ToolCall, ToolChoice};
 
@@ -446,30 +446,30 @@ impl Stream {
         v
     }
 
-    fn send(&mut self, mut chunk: Value) -> Vec<Frame> {
+    fn send(&mut self, mut chunk: Value) -> Vec<SseEvent> {
         if self.token_ids {
             self.pending_ids.attach(&mut chunk, false);
         }
-        vec![Frame::data(chunk)]
+        vec![SseEvent::data(chunk)]
     }
 
-    fn body(&mut self, body: Value) -> Vec<Frame> {
+    fn body(&mut self, body: Value) -> Vec<SseEvent> {
         let logprobs = logprobs_field(self.asked, std::mem::take(&mut self.pending));
         let chunk = self.ids.chunk(self.index, body, None, logprobs);
         self.send(chunk)
     }
 
-    pub(crate) fn reasoning(&mut self, text: &str) -> Vec<Frame> {
+    pub(crate) fn reasoning(&mut self, text: &str) -> Vec<SseEvent> {
         let body = self.delta(json!({"reasoning_content": text}));
         self.body(body)
     }
 
-    pub(crate) fn content(&mut self, text: &str) -> Vec<Frame> {
+    pub(crate) fn content(&mut self, text: &str) -> Vec<SseEvent> {
         let body = self.delta(json!({"content": text}));
         self.body(body)
     }
 
-    pub(crate) fn tool_call(&mut self, call: &ToolCall) -> Vec<Frame> {
+    pub(crate) fn tool_call(&mut self, call: &ToolCall) -> Vec<SseEvent> {
         let body = self.delta(json!({"tool_calls": [tool_call_json(self.calls, call)]}));
         self.calls += 1;
         self.body(body)
@@ -489,7 +489,7 @@ impl Stream {
         self.pending_ids.tokens.extend_from_slice(tokens);
     }
 
-    pub(crate) fn finish(&mut self, outcome: &Finished) -> Vec<Frame> {
+    pub(crate) fn finish(&mut self, outcome: &Finished) -> Vec<SseEvent> {
         let logprobs = logprobs_field(self.asked, std::mem::take(&mut self.pending));
         let delta = self.delta(json!({}));
         let mut last = self.ids.chunk(
@@ -504,11 +504,11 @@ impl Stream {
 }
 
 /// The frames that end a streamed reply, after every choice finished.
-pub(crate) fn done(req: &ChatRequest, host: &Host, outcomes: &[Finished]) -> Vec<Frame> {
+pub(crate) fn done(req: &ChatRequest, host: &Host, outcomes: &[Finished]) -> Vec<SseEvent> {
     let ids = Ids::of(host);
     let mut frames = Vec::new();
     if req.options.include_usage {
-        frames.push(Frame::data(json!({
+        frames.push(SseEvent::data(json!({
             "id": ids.id,
             "object": "chat.completion.chunk",
             "created": ids.created,
@@ -517,7 +517,7 @@ pub(crate) fn done(req: &ChatRequest, host: &Host, outcomes: &[Finished]) -> Vec
             "usage": usage_of(outcomes),
         })));
     }
-    frames.push(Frame::raw("[DONE]"));
+    frames.push(SseEvent::raw("[DONE]"));
     frames
 }
 

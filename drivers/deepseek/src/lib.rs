@@ -12,22 +12,22 @@ pub use compat::formats::deepseek::prompt;
 use compat::turn::{Opened};
 use inferlet::guide::Guide;
 use inferlet::tokenizer::token_id;
-use compat::{ChatProtocol, ChatRequest, Envelope, Host, ResponseFormat, emit_error};
+use compat::{ChatProtocol, ChatRequest, Host, ResponseFormat, emit_error};
 
 use crate::demux::{Demux, Text};
 use crate::template::{Specials, Template, Variant, tool_call_grammar};
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String, String> {
-    let (call, model) = match compat::turn::open(&input, false, Model::load)? {
-        compat::turn::Opening::Answered(answer) => return Ok(answer),
-        compat::turn::Opening::Request(call, model) => (call, model),
-    };
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> Result<inferlet::Response, inferlet::Response> {
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
     let prefix = model.prefix_tokens(&call.req);
-    compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
-    })
-    .await
+    });
+    Ok(reply.await)
 }
 
 /// The grammar a request holds the output to, live.
@@ -50,9 +50,9 @@ struct Model {
 }
 
 impl Model {
-    fn load(envelope: &Envelope) -> Result<Self, String> {
+    fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
         // The release's form of the template: its model's fact, never the request's.
-        let t = Variant::of_args(&envelope.driver_args).and_then(|variant| {
+        let t = Variant::of_args(args).and_then(|variant| {
             Template::new(inferlet::model::encode, Specials::of_model()?, variant)
         })?;
         let stops = t.specials.stops();

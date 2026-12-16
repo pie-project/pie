@@ -3,12 +3,12 @@
 //! states none, and a value OpenAI's schema does not hold refused.
 
 use compat::{
-    ApiError, ChatProtocol, ChatRequest, Effort, Envelope, Thinking, parse_chat_as,
+    ApiError, ChatProtocol, ChatRequest, Effort, Incoming, Thinking, parse_chat_as,
 };
 use serde_json::{Value, json};
 
 fn read(body: Value, protocol: &ChatProtocol) -> Result<ChatRequest, ApiError> {
-    let envelope = Envelope::parse(&json!({ "body": body }).to_string()).unwrap();
+    let envelope = Incoming::parse(&json!({ "body": body }).to_string()).unwrap();
     parse_chat_as(protocol, &envelope)
 }
 

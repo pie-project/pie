@@ -2,7 +2,7 @@
 //! gives the prompt a plain word there gives.
 
 use inferlet::pieces::Mark;
-use compat::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
+use compat::{ChatProtocol, ChatRequest, Incoming, parse_chat_as};
 use serde_json::{Value, json};
 
 use crate::prompt;
@@ -64,7 +64,7 @@ fn shown(tokens: &[u32]) -> String {
 }
 
 fn request(body: &Value) -> ChatRequest {
-    let envelope = Envelope::parse(&json!({ "body": body }).to_string()).unwrap();
+    let envelope = Incoming::parse(&json!({ "body": body }).to_string()).unwrap();
     parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap()
 }
 

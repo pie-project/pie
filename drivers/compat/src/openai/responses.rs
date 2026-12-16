@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use super::invalid;
 use crate::chat::Pictures;
 use crate::error::ApiError;
-use crate::frame::Frame;
+use crate::sse::SseEvent;
 use crate::reply::{Finish, Finished, Host};
 use crate::request::{ChatRequest, Message, ResponseFormat, Role, ToolCall, ToolChoice};
 
@@ -418,7 +418,7 @@ enum Item {
 pub(crate) struct Stream {
     short_id: String,
     shell: Shell,
-    frames: Vec<Frame>,
+    frames: Vec<SseEvent>,
     seq: u64,
     index: usize,
     open: Option<Item>,
@@ -433,7 +433,7 @@ impl Stream {
         data["type"] = Value::String(kind.to_string());
         data["sequence_number"] = Value::from(self.seq);
         self.seq += 1;
-        self.frames.push(Frame::event(kind, data));
+        self.frames.push(SseEvent::event(kind, data));
     }
 
     fn close(&mut self) {
@@ -491,7 +491,7 @@ impl Stream {
         self.open = Some(item);
     }
 
-    fn take(&mut self) -> Vec<Frame> {
+    fn take(&mut self) -> Vec<SseEvent> {
         std::mem::take(&mut self.frames)
     }
 
@@ -510,14 +510,14 @@ impl Stream {
         }
     }
 
-    pub(crate) fn start(&mut self) -> Vec<Frame> {
+    pub(crate) fn start(&mut self) -> Vec<SseEvent> {
         let created = self.shell.response("in_progress", Vec::new(), None, None);
         self.event("response.created", json!({"response": created.clone()}));
         self.event("response.in_progress", json!({"response": created}));
         self.take()
     }
 
-    pub(crate) fn reasoning(&mut self, delta: &str) -> Vec<Frame> {
+    pub(crate) fn reasoning(&mut self, delta: &str) -> Vec<SseEvent> {
         self.ensure(Item::Reasoning);
         self.reasoning.push_str(delta);
         let id = self.item_id.clone();
@@ -528,12 +528,12 @@ impl Stream {
         self.take()
     }
 
-    pub(crate) fn reasoning_end(&mut self) -> Vec<Frame> {
+    pub(crate) fn reasoning_end(&mut self) -> Vec<SseEvent> {
         self.close();
         self.take()
     }
 
-    pub(crate) fn content(&mut self, delta: &str) -> Vec<Frame> {
+    pub(crate) fn content(&mut self, delta: &str) -> Vec<SseEvent> {
         self.ensure(Item::Message);
         self.text.push_str(delta);
         let id = self.item_id.clone();
@@ -541,7 +541,7 @@ impl Stream {
         self.take()
     }
 
-    pub(crate) fn tool_call(&mut self, call: &ToolCall) -> Vec<Frame> {
+    pub(crate) fn tool_call(&mut self, call: &ToolCall) -> Vec<SseEvent> {
         self.close();
         let id = format!("fc_{}_{}", self.short_id, self.index);
         let mut added = function_call_item(&id, call, "in_progress");
@@ -568,7 +568,7 @@ impl Stream {
         self.take()
     }
 
-    pub(crate) fn finish(&mut self, outcome: &Finished) -> Vec<Frame> {
+    pub(crate) fn finish(&mut self, outcome: &Finished) -> Vec<SseEvent> {
         let status = status(outcome);
         if self.output.is_empty() && self.open.is_none() {
             self.ensure(Item::Message);

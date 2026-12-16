@@ -14,24 +14,24 @@ pub use compat::formats::qwen4 as template;
 use compat::turn::{Opened, past_thinking};
 
 use inferlet::guide::Guide;
-use compat::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 use serde_json::Value;
 
 use crate::demux::{Demux, Text};
 use crate::forced::Forced;
 use crate::template::{TOOL_CALL_CLOSE, TOOL_CALL_OPEN, call_grammar};
 
-#[inferlet::main]
-async fn main(input: String) -> Result<String, String> {
-    let (call, model) = match compat::turn::open(&input, false, Model::load)? {
-        compat::turn::Opening::Answered(answer) => return Ok(answer),
-        compat::turn::Opening::Request(call, model) => (call, model),
-    };
+#[inferlet::driver]
+async fn serve(
+    req: inferlet::Request,
+    args: serde_json::Value,
+) -> Result<inferlet::Response, inferlet::Response> {
+    let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
     let prefix = 0;
-    compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
-    })
-    .await
+    });
+    Ok(reply.await)
 }
 
 /// Refuses `driver_args` that state anything: this driver reads none.
@@ -108,8 +108,8 @@ struct Model {
 }
 
 impl Model {
-    fn load(envelope: &Envelope) -> Result<Self, String> {
-        no_args(&envelope.driver_args)?;
+    fn load(args: &serde_json::Value, _time: u64) -> Result<Self, String> {
+        no_args(args)?;
         let specials = Specials::of_model()?;
         Ok(Self {
             stops: specials.stops().to_vec(),

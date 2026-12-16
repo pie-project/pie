@@ -2,13 +2,13 @@
 //! stands among the texts, for a driver that places one there, and refused
 //! for any other; an assistant message's is refused for both.
 
-use compat::{Envelope, Part, Role, parse_chat, parse_chat_pictured};
+use compat::{Incoming, Part, Role, parse_chat, parse_chat_pictured};
 use serde_json::{Value, json};
 
 const HI: &str = "data:image/png;base64,aGk=";
 
-fn envelope(path: &str, body: &Value) -> Envelope {
-    Envelope::parse(&json!({"path": path, "body": body}).to_string()).unwrap()
+fn envelope(path: &str, body: &Value) -> Incoming {
+    Incoming::parse(&json!({"path": path, "body": body}).to_string()).unwrap()
 }
 
 /// `body` refused by [`parse_chat`], and its message of `role` read by

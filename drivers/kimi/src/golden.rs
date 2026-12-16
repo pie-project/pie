@@ -5,7 +5,7 @@
 use std::sync::{Arc, RwLock};
 
 use inferlet::stand_in::{CHARS, StandIns};
-use compat::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
+use compat::{ChatProtocol, ChatRequest, Incoming, parse_chat_as};
 use serde_json::{Value, json};
 use tokenizer::Tokenizer;
 
@@ -36,7 +36,7 @@ fn rows() -> Vec<Row> {
     rows.into_iter()
         .map(|want| {
             let scenario = named(&scenarios, &want["name"]);
-            let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+            let envelope = Incoming::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
             Row {
                 release: named(&releases, &want["release"]).clone(),
                 req: parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap(),
@@ -225,7 +225,7 @@ fn a_prompt_and_a_forced_call_are_the_releases_tokens() {
                 }
             }]}
         ]);
-        let envelope = Envelope::parse(&json!({"body": {"messages": call}}).to_string()).unwrap();
+        let envelope = Incoming::parse(&json!({"body": {"messages": call}}).to_string()).unwrap();
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap();
         let written = template::write(&req).unwrap().encode(&v).unwrap().tokens;
         let opens = template::scaffold(false, true).encode(&v).unwrap().tokens;

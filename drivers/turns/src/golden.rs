@@ -3,7 +3,7 @@
 //! prompt, and its tokens where the releases' tokenizers are on hand.
 
 use inferlet::pieces::Mark;
-use compat::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
+use compat::{ChatProtocol, ChatRequest, Incoming, parse_chat_as};
 use serde_json::{Value, json};
 
 use crate::prompt;
@@ -40,7 +40,7 @@ fn rows_of(dir: &str) -> Vec<(Value, ChatRequest, Value)> {
     rows.into_iter()
         .map(|row| {
             let scenario = named(&scenarios, &row["name"]);
-            let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+            let envelope = Incoming::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
             let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap();
             (named(&releases, &row["release"]).clone(), req, row)
         })

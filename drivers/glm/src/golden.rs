@@ -3,7 +3,7 @@
 //! prompt, and its tokens where the releases' tokenizers are on hand.
 
 use inferlet::pieces::Mark;
-use compat::{ChatRequest, Envelope, parse_chat_pictured};
+use compat::{ChatRequest, Incoming, parse_chat_pictured};
 use serde_json::{Value, json};
 
 use crate::template::{STOPS, Variant};
@@ -36,7 +36,7 @@ fn rows() -> Vec<Row> {
     rows.into_iter()
         .map(|want| {
             let scenario = named(&scenarios, &want["name"]);
-            let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
+            let envelope = Incoming::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
             Row {
                 release: named(&releases, &want["release"]).clone(),
                 req: parse_chat_pictured(&envelope).unwrap().1,

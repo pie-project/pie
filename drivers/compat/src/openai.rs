@@ -10,7 +10,7 @@
 
 use serde_json::{Value, json};
 
-use crate::envelope::Envelope;
+use crate::incoming::Incoming;
 use crate::error::ApiError;
 use crate::reply::{Finished, Logprob, Token};
 use crate::request::{
@@ -341,7 +341,7 @@ pub(crate) enum Api {
     Responses,
 }
 
-pub(crate) fn route(envelope: &Envelope) -> Result<Api, ApiError> {
+pub(crate) fn route(envelope: &Incoming) -> Result<Api, ApiError> {
     match envelope.path.trim_end_matches('/') {
         "/v1/chat/completions" => return Ok(Api::ChatCompletions),
         "/v1/completions" => return Ok(Api::Completions),

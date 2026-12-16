@@ -1,11 +1,11 @@
 //! A tool result keeps the id of the call it answers, as the client sent
 //! it, in each API whose results carry one.
 
-use compat::{ChatProtocol, Envelope, Role, parse_chat_as};
+use compat::{ChatProtocol, Incoming, Role, parse_chat_as};
 use serde_json::{Value, json};
 
 fn ids(protocol: &ChatProtocol, body: Value) -> Vec<Option<String>> {
-    let envelope = Envelope::parse(&json!({ "body": body }).to_string()).unwrap();
+    let envelope = Incoming::parse(&json!({ "body": body }).to_string()).unwrap();
     let req = parse_chat_as(protocol, &envelope).unwrap();
     req.messages
         .into_iter()
