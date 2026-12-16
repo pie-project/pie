@@ -212,8 +212,8 @@ fn tools_in_a_syntax_it_does_not_write_are_refused() {
         {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]});
     let result = json!({"role": "tool", "tool_call_id": "c", "content": "1"});
     let (v3, none) = (
-        spelled(7, &json!({})),
-        spelled(7, &json!({"tools": "none"})),
+        spelled(7, &json!({"format": "v3"})),
+        spelled(7, &json!({"format": "v3", "tools": "none"})),
     );
     for body in [
         json!({"messages": [hi], "tools": [tool]}),

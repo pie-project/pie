@@ -2,7 +2,7 @@
  {
   "name": "DeepSeek-V3, one turn, thinking None",
   "think_tokens": false,
-  "driver_args": {},
+  "driver_args": {"format": "v3"},
   "body": {
    "messages": [
     {
@@ -16,7 +16,7 @@
  {
   "name": "DeepSeek-V3, one turn, thinking True",
   "think_tokens": false,
-  "driver_args": {},
+  "driver_args": {"format": "v3"},
   "body": {
    "messages": [
     {
@@ -33,7 +33,7 @@
  {
   "name": "DeepSeek-V3, one turn, thinking False",
   "think_tokens": false,
-  "driver_args": {},
+  "driver_args": {"format": "v3"},
   "body": {
    "messages": [
     {
@@ -50,7 +50,7 @@
  {
   "name": "DeepSeek-V3, history, thinking None",
   "think_tokens": false,
-  "driver_args": {},
+  "driver_args": {"format": "v3"},
   "body": {
    "messages": [
     {
@@ -76,7 +76,7 @@
  {
   "name": "DeepSeek-V3, history, thinking True",
   "think_tokens": false,
-  "driver_args": {},
+  "driver_args": {"format": "v3"},
   "body": {
    "messages": [
     {
@@ -105,7 +105,7 @@
  {
   "name": "DeepSeek-V3, history, thinking False",
   "think_tokens": false,
-  "driver_args": {},
+  "driver_args": {"format": "v3"},
   "body": {
    "messages": [
     {
@@ -134,7 +134,7 @@
  {
   "name": "DeepSeek-R1-0528, one turn, thinking None",
   "think_tokens": true,
-  "driver_args": {},
+  "driver_args": {"format": "v3"},
   "body": {
    "messages": [
     {
@@ -148,7 +148,7 @@
  {
   "name": "DeepSeek-R1-0528, one turn, thinking True",
   "think_tokens": true,
-  "driver_args": {},
+  "driver_args": {"format": "v3"},
   "body": {
    "messages": [
     {
@@ -165,7 +165,7 @@
  {
   "name": "DeepSeek-R1-0528, one turn, thinking False",
   "think_tokens": true,
-  "driver_args": {},
+  "driver_args": {"format": "v3"},
   "body": {
    "messages": [
     {
@@ -182,7 +182,7 @@
  {
   "name": "DeepSeek-R1-0528, history, thinking None",
   "think_tokens": true,
-  "driver_args": {},
+  "driver_args": {"format": "v3"},
   "body": {
    "messages": [
     {
@@ -208,7 +208,7 @@
  {
   "name": "DeepSeek-R1-0528, history, thinking True",
   "think_tokens": true,
-  "driver_args": {},
+  "driver_args": {"format": "v3"},
   "body": {
    "messages": [
     {
@@ -237,7 +237,7 @@
  {
   "name": "DeepSeek-R1-0528, history, thinking False",
   "think_tokens": true,
-  "driver_args": {},
+  "driver_args": {"format": "v3"},
   "body": {
    "messages": [
     {
@@ -266,9 +266,7 @@
  {
   "name": "DeepSeek-R1, one turn, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "open"
-  },
+  "driver_args": {"format": "r1"},
   "body": {
    "messages": [
     {
@@ -282,9 +280,7 @@
  {
   "name": "DeepSeek-R1, one turn, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "open"
-  },
+  "driver_args": {"format": "r1"},
   "body": {
    "messages": [
     {
@@ -301,9 +297,7 @@
  {
   "name": "DeepSeek-R1, one turn, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "open"
-  },
+  "driver_args": {"format": "r1"},
   "body": {
    "messages": [
     {
@@ -320,9 +314,7 @@
  {
   "name": "DeepSeek-R1, history, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "open"
-  },
+  "driver_args": {"format": "r1"},
   "body": {
    "messages": [
     {
@@ -348,9 +340,7 @@
  {
   "name": "DeepSeek-R1, history, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "open"
-  },
+  "driver_args": {"format": "r1"},
   "body": {
    "messages": [
     {
@@ -379,9 +369,7 @@
  {
   "name": "DeepSeek-R1, history, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "open"
-  },
+  "driver_args": {"format": "r1"},
   "body": {
    "messages": [
     {
@@ -410,9 +398,7 @@
  {
   "name": "DeepSeek-R1-Distill-Qwen-1.5B, one turn, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "open"
-  },
+  "driver_args": {"format": "r1"},
   "body": {
    "messages": [
     {
@@ -426,9 +412,7 @@
  {
   "name": "DeepSeek-R1-Distill-Qwen-1.5B, one turn, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "open"
-  },
+  "driver_args": {"format": "r1"},
   "body": {
    "messages": [
     {
@@ -445,9 +429,7 @@
  {
   "name": "DeepSeek-R1-Distill-Qwen-1.5B, one turn, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "open"
-  },
+  "driver_args": {"format": "r1"},
   "body": {
    "messages": [
     {
@@ -464,9 +446,7 @@
  {
   "name": "DeepSeek-R1-Distill-Qwen-1.5B, history, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "open"
-  },
+  "driver_args": {"format": "r1"},
   "body": {
    "messages": [
     {
@@ -492,9 +472,7 @@
  {
   "name": "DeepSeek-R1-Distill-Qwen-1.5B, history, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "open"
-  },
+  "driver_args": {"format": "r1"},
   "body": {
    "messages": [
     {
@@ -523,9 +501,7 @@
  {
   "name": "DeepSeek-R1-Distill-Qwen-1.5B, history, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "open"
-  },
+  "driver_args": {"format": "r1"},
   "body": {
    "messages": [
     {
@@ -554,10 +530,7 @@
  {
   "name": "DeepSeek-V3.1, one turn, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -571,10 +544,7 @@
  {
   "name": "DeepSeek-V3.1, one turn, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -591,10 +561,7 @@
  {
   "name": "DeepSeek-V3.1, one turn, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -611,10 +578,7 @@
  {
   "name": "DeepSeek-V3.1, history, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -640,10 +604,7 @@
  {
   "name": "DeepSeek-V3.1, history, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -672,10 +633,7 @@
  {
   "name": "DeepSeek-V3.1, history, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -704,10 +662,7 @@
  {
   "name": "DeepSeek-V3.1, reasoning beside, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -730,10 +685,7 @@
  {
   "name": "DeepSeek-V3.1, reasoning beside, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -759,10 +711,7 @@
  {
   "name": "DeepSeek-V3.1, reasoning beside, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -788,10 +737,7 @@
  {
   "name": "DeepSeek-V3.2-Exp, one turn, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -805,10 +751,7 @@
  {
   "name": "DeepSeek-V3.2-Exp, one turn, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -825,10 +768,7 @@
  {
   "name": "DeepSeek-V3.2-Exp, one turn, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -845,10 +785,7 @@
  {
   "name": "DeepSeek-V3.2-Exp, history, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -874,10 +811,7 @@
  {
   "name": "DeepSeek-V3.2-Exp, history, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -906,10 +840,7 @@
  {
   "name": "DeepSeek-V3.2-Exp, history, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -938,10 +869,7 @@
  {
   "name": "DeepSeek-V3.2-Exp, reasoning beside, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -964,10 +892,7 @@
  {
   "name": "DeepSeek-V3.2-Exp, reasoning beside, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -993,10 +918,7 @@
  {
   "name": "DeepSeek-V3.2-Exp, reasoning beside, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": false
-  },
+  "driver_args": {"format": "v4", "think_default": false, "tools": "v3"},
   "body": {
    "messages": [
     {
@@ -1022,11 +944,7 @@
  {
   "name": "DeepSeek-V3.2, one turn, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1040,11 +958,7 @@
  {
   "name": "DeepSeek-V3.2, one turn, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1061,11 +975,7 @@
  {
   "name": "DeepSeek-V3.2, one turn, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1082,11 +992,7 @@
  {
   "name": "DeepSeek-V3.2, system, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1104,11 +1010,7 @@
  {
   "name": "DeepSeek-V3.2, system, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1129,11 +1031,7 @@
  {
   "name": "DeepSeek-V3.2, system, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1154,11 +1052,7 @@
  {
   "name": "DeepSeek-V3.2, reasoning beside, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1181,11 +1075,7 @@
  {
   "name": "DeepSeek-V3.2, reasoning beside, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1211,11 +1101,7 @@
  {
   "name": "DeepSeek-V3.2, reasoning beside, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1241,11 +1127,7 @@
  {
   "name": "DeepSeek-V4-Flash, one turn, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1259,11 +1141,7 @@
  {
   "name": "DeepSeek-V4-Flash, one turn, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1280,11 +1158,7 @@
  {
   "name": "DeepSeek-V4-Flash, one turn, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1301,11 +1175,7 @@
  {
   "name": "DeepSeek-V4-Flash, system, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1323,11 +1193,7 @@
  {
   "name": "DeepSeek-V4-Flash, system, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1348,11 +1214,7 @@
  {
   "name": "DeepSeek-V4-Flash, system, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1373,11 +1235,7 @@
  {
   "name": "DeepSeek-V4-Flash, reasoning beside, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1400,11 +1258,7 @@
  {
   "name": "DeepSeek-V4-Flash, reasoning beside, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1430,11 +1284,7 @@
  {
   "name": "DeepSeek-V4-Flash, reasoning beside, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1460,11 +1310,7 @@
  {
   "name": "DeepSeek-V4-Pro, one turn, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1478,11 +1324,7 @@
  {
   "name": "DeepSeek-V4-Pro, one turn, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1499,11 +1341,7 @@
  {
   "name": "DeepSeek-V4-Pro, one turn, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1520,11 +1358,7 @@
  {
   "name": "DeepSeek-V4-Pro, system, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1542,11 +1376,7 @@
  {
   "name": "DeepSeek-V4-Pro, system, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1567,11 +1397,7 @@
  {
   "name": "DeepSeek-V4-Pro, system, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1592,11 +1418,7 @@
  {
   "name": "DeepSeek-V4-Pro, reasoning beside, thinking None",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1619,11 +1441,7 @@
  {
   "name": "DeepSeek-V4-Pro, reasoning beside, thinking True",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {
@@ -1649,11 +1467,7 @@
  {
   "name": "DeepSeek-V4-Pro, reasoning beside, thinking False",
   "think_tokens": true,
-  "driver_args": {
-   "think_cue": "switch",
-   "think_default": true,
-   "tools": "none"
-  },
+  "driver_args": {"format": "v4"},
   "body": {
    "messages": [
     {

@@ -5,6 +5,7 @@
 //! forms that do not vary apart ([`Format`], a model's `driver_args`).
 
 use inferlet::pieces::Pieces;
+use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use serde_json::{Map, Value};
 
@@ -57,56 +58,28 @@ pub struct Variant {
 /// The tokens a picture's encoded bytes stand as, asked for as it is written.
 pub type See<'a> = dyn FnMut(&[u8]) -> Result<Vec<u32>, String> + 'a;
 
+/// What `driver_args.format` names.
+const FORMATS: &[(&str, Variant)] = &[
+    ("glm45", Variant::of(Format::Glm45, false)),
+    ("glm47", Variant::of(Format::Glm47, false)),
+    ("glm51", Variant::of(Format::Glm51, false)),
+    ("glm53", Variant::of(Format::Glm53, false)),
+    ("glm53_flash", Variant::of(Format::Glm53, true)),
+];
+
 impl Variant {
-    /// The variant `driver_args` states. `format` has no default: one
-    /// release's template is wrong for another's model. A key this driver
-    /// does not read, or a value it cannot, is refused by name.
+    const fn of(format: Format, vision: bool) -> Self {
+        Self { format, vision }
+    }
+
+    /// The variant `driver_args` states; what this driver does not read is
+    /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
-        let empty = Map::new();
-        let args = match args {
-            Value::Null => &empty,
-            Value::Object(args) => args,
-            other => {
-                return Err(format!(
-                    "the GLM driver's `driver_args` is a table, not {other}"
-                ));
-            }
-        };
-        let (mut format, mut vision) = (None, false);
-        for (key, value) in args {
-            match key.as_str() {
-                "format" => {
-                    format = Some(match value.as_str() {
-                        Some("glm45") => Format::Glm45,
-                        Some("glm47") => Format::Glm47,
-                        Some("glm51") => Format::Glm51,
-                        Some("glm53") => Format::Glm53,
-                        _ => {
-                            return Err(format!(
-                                "`driver_args.format` is \"glm45\", \"glm47\", \"glm51\" or \
-                                 \"glm53\", not {value}"
-                            ));
-                        }
-                    });
-                }
-                "vision" => {
-                    vision = value
-                        .as_bool()
-                        .ok_or_else(|| format!("`driver_args.vision` is a boolean, not {value}"))?;
-                }
-                other => {
-                    return Err(format!(
-                        "the GLM driver reads `format` and `vision` from `driver_args`, not \
-                         `{other}`"
-                    ));
-                }
-            }
-        }
-        let format = format.ok_or(
-            "the GLM driver needs `driver_args.format`: \"glm45\", \"glm47\", \"glm51\" or \
-             \"glm53\"",
-        )?;
-        Ok(Self { format, vision })
+        let mut args = Args::of("GLM", args)?;
+        let mut variant = args.format(FORMATS)?;
+        args.flag("vision", &mut variant.vision)?;
+        args.finish()?;
+        Ok(variant)
     }
 
     /// Whether the cue leaves the generation inside a thinking block.
@@ -523,7 +496,7 @@ mod tests {
 
     #[test]
     fn a_variant_is_read_from_driver_args_and_refused_by_name() {
-        let flash = Variant::of_args(&json!({"format": "glm53", "vision": true})).unwrap();
+        let flash = variant("glm53_flash");
         assert!(flash.vision && !flash.reminds());
         assert!(variant("glm53").reminds());
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();

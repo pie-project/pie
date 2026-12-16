@@ -238,6 +238,4 @@ def nomic_embed(c, layers = None):
         forward,
         checkpoints = lambda b, s: checkpoints(b, s, c),
         precisions = precisions,
-        # Each lane pooled to one normalized vector: what `/v1/embeddings` asks.
-        driver = "embed",
     )

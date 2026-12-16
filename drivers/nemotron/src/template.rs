@@ -5,6 +5,7 @@
 //! kept.
 
 use inferlet::pieces::{Mark, Pieces, answer};
+use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
 use serde_json::{Map, Value};
 
@@ -44,47 +45,50 @@ pub struct Variant {
     pub effort_switch: Option<EffortSwitch>,
 }
 
+/// What `driver_args.format` names.
+const FORMATS: &[(&str, Variant)] = &[
+    (
+        "nano",
+        Variant {
+            tight_reasoning: false,
+            effort_switch: None,
+        },
+    ),
+    (
+        "super",
+        Variant {
+            tight_reasoning: false,
+            effort_switch: Some(EffortSwitch::Low),
+        },
+    ),
+    (
+        "ultra",
+        Variant {
+            tight_reasoning: true,
+            effort_switch: Some(EffortSwitch::Medium),
+        },
+    ),
+];
+
 impl Variant {
-    /// The variant `driver_args` states; a key this driver does not read, or
-    /// a value it cannot, is refused by name.
+    /// The variant `driver_args` states; what this driver does not read is
+    /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
-        let empty = Map::new();
-        let args = match args {
-            Value::Null => &empty,
-            Value::Object(args) => args,
-            other => {
-                return Err(format!(
-                    "the Nemotron driver's `driver_args` is a table, not {other}"
-                ));
-            }
-        };
-        let mut variant = Self::default();
-        for (key, value) in args {
-            match key.as_str() {
-                "tight_reasoning" => {
-                    variant.tight_reasoning = value.as_bool().ok_or_else(|| {
-                        format!("`driver_args.tight_reasoning` is a boolean, not {value}")
-                    })?;
-                }
-                "effort_switch" => {
-                    variant.effort_switch = Some(match value.as_str() {
-                        Some("low") => EffortSwitch::Low,
-                        Some("medium") => EffortSwitch::Medium,
-                        _ => {
-                            return Err(format!(
-                                "`driver_args.effort_switch` is \"low\" or \"medium\", not {value}"
-                            ));
-                        }
-                    });
-                }
-                other => {
+        let mut args = Args::of("Nemotron", args)?;
+        let mut variant = args.format(FORMATS)?;
+        args.flag("tight_reasoning", &mut variant.tight_reasoning)?;
+        if let Some(switch) = args.text("effort_switch")? {
+            variant.effort_switch = Some(match switch.as_str() {
+                "low" => EffortSwitch::Low,
+                "medium" => EffortSwitch::Medium,
+                _ => {
                     return Err(format!(
-                        "the Nemotron driver reads `tight_reasoning` and `effort_switch` from \
-                         `driver_args`, not `{other}`"
+                        "`driver_args.effort_switch` is \"low\" or \"medium\", not {switch:?}"
                     ));
                 }
-            }
+            });
         }
+        args.finish()?;
         Ok(variant)
     }
 
@@ -466,18 +470,23 @@ mod tests {
 
     #[test]
     fn a_variant_is_read_from_driver_args_and_refused_by_name() {
-        assert!(!Variant::of_args(&Value::Null).unwrap().tight_reasoning);
-        let ultra = Variant::of_args(&json!({"tight_reasoning": true})).unwrap();
-        assert!(ultra.tight_reasoning && ultra.effort_switch.is_none());
-        let switch = |of: &str| Variant::of_args(&json!({ "effort_switch": of }));
-        assert_eq!(
-            switch("low").unwrap().effort_switch,
-            Some(EffortSwitch::Low)
-        );
-        assert!(switch("high").unwrap_err().contains("effort_switch"));
+        let of = |format: &str| Variant::of_args(&json!({ "format": format })).unwrap();
+        assert_eq!(of("nano").effort_switch, None);
+        assert_eq!(of("super").effort_switch, Some(EffortSwitch::Low));
+        assert!(of("ultra").tight_reasoning);
+        let over = json!({"format": "nano", "tight_reasoning": true, "effort_switch": "medium"});
+        assert_eq!(Variant::of_args(&over), Ok(of("ultra")));
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
-        assert!(refused(json!({"tight_reasoning": 1})).contains("tight_reasoning"));
-        assert!(refused(json!({"tight": true})).contains("`tight`"));
+        assert!(refused(Value::Null).contains("needs `driver_args.format`"));
+        for (key, value) in [
+            ("effort_switch", json!("high")),
+            ("tight_reasoning", json!(1)),
+            ("tight", json!(true)),
+        ] {
+            let mut args = json!({"format": "nano"});
+            args[key] = value;
+            assert!(refused(args).contains(key));
+        }
         assert!(refused(json!([1])).contains("table"));
     }
 

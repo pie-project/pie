@@ -184,7 +184,7 @@ mod tests {
                 endoftext: 1002,
                 think: Some((1003, 1004)),
             },
-            Variant::default(),
+            Variant::of_args(&serde_json::json!({"format": "qwen35"})).unwrap(),
         )
         .unwrap();
         let asked = || ChatRequest::new(vec![Message::text(Role::User, "hi")]);
@@ -206,7 +206,12 @@ mod tests {
             endoftext: 1002,
             think: Some((1003, 1004)),
         };
-        let mut t = Template::new(encode, specials, Variant::default()).unwrap();
+        let mut t = Template::new(
+            encode,
+            specials,
+            Variant::of_args(&serde_json::json!({"format": "qwen35"})).unwrap(),
+        )
+        .unwrap();
         let mut req = ChatRequest::new(Vec::new());
         req.raw_prompt = Some("ab".into());
         assert_eq!(build(&req, &t).unwrap().tokens, [97, 98]);
@@ -220,8 +225,9 @@ mod tests {
         assert_eq!(build(&req, &t).unwrap().tokens, [5]);
     }
 
-    /// A template over the bytes of a text, its knobs `args`.
-    fn stated(args: serde_json::Value) -> Template {
+    /// Qwen 3.5's template but for `args`, over the bytes of a text.
+    fn stated(mut args: serde_json::Value) -> Template {
+        args["format"] = "qwen35".into();
         Template::new(
             encode,
             Specials {

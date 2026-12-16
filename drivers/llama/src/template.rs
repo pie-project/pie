@@ -9,6 +9,7 @@
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::Pieces;
+use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Message, Role};
 use serde_json::Value;
 
@@ -97,64 +98,51 @@ pub struct Variant {
     pub pythonic_tools: bool,
 }
 
-impl Default for Variant {
-    /// Llama 3.1's template.
-    fn default() -> Self {
-        Self {
-            markers: START_HEADER_ID,
-            date: "26 Jul 2024".into(),
-            pythonic_tools: false,
-        }
-    }
-}
+/// A format's name, and what it reads as.
+type Named = (&'static str, fn() -> Variant);
+
+/// What `driver_args.format` names.
+const FORMATS: &[Named] = &[
+    // Llama 3.3's too.
+    ("llama31", || Variant {
+        markers: START_HEADER_ID,
+        date: "26 Jul 2024".into(),
+        pythonic_tools: false,
+    }),
+    ("llama32", || Variant {
+        markers: START_HEADER_ID,
+        date: "today".into(),
+        pythonic_tools: false,
+    }),
+    ("llama4", || Variant {
+        markers: HEADER_START,
+        date: String::new(),
+        pythonic_tools: true,
+    }),
+];
 
 impl Variant {
-    /// The variant `driver_args` states: `{}` is Llama 3.1's; a key this
-    /// driver does not read, or a value it cannot, is refused by name.
+    /// The variant `driver_args` states; what this driver does not read is
+    /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
-        let mut variant = Self::default();
-        let Some(args) = args.as_object() else {
-            return if args.is_null() {
-                Ok(variant)
-            } else {
-                Err(format!(
-                    "the Llama driver's `driver_args` is a table, not {args}"
-                ))
-            };
-        };
-        for (key, value) in args {
-            match key.as_str() {
-                "headers" => {
-                    variant.markers = match value.as_str() {
-                        Some("start_header_id") => START_HEADER_ID,
-                        Some("header_start") => HEADER_START,
-                        _ => {
-                            return Err(format!(
-                                "`driver_args.headers` is \"start_header_id\" or \
-                                 \"header_start\", not {value}"
-                            ));
-                        }
-                    };
-                }
-                "date" => {
-                    variant.date = value
-                        .as_str()
-                        .ok_or_else(|| format!("`driver_args.date` is a string, not {value}"))?
-                        .into();
-                }
-                "pythonic_tools" => {
-                    variant.pythonic_tools = value.as_bool().ok_or_else(|| {
-                        format!("`driver_args.pythonic_tools` is a boolean, not {value}")
-                    })?;
-                }
-                other => {
-                    return Err(format!(
-                        "the Llama driver reads `headers`, `date` and `pythonic_tools` from \
-                         `driver_args`, not `{other}`"
-                    ));
-                }
+        let mut args = Args::of("Llama", args)?;
+        let mut variant = args.format(FORMATS)?();
+        match args.text("headers")?.as_deref() {
+            None => {}
+            Some("start_header_id") => variant.markers = START_HEADER_ID,
+            Some("header_start") => variant.markers = HEADER_START,
+            Some(other) => {
+                return Err(format!(
+                    "`driver_args.headers` is \"start_header_id\" or \"header_start\", not \
+                     {other:?}"
+                ));
             }
         }
+        if let Some(date) = args.text("date")? {
+            variant.date = date;
+        }
+        args.flag("pythonic_tools", &mut variant.pythonic_tools)?;
+        args.finish()?;
         Ok(variant)
     }
 
@@ -457,27 +445,36 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn llama4() -> Variant {
-        Variant::of_args(&json!({"headers": "header_start", "date": "", "pythonic_tools": true}))
-            .unwrap()
+    fn variant(format: &str) -> Variant {
+        Variant::of_args(&json!({"format": format})).unwrap()
     }
 
     #[test]
     fn a_variant_is_read_from_driver_args_and_refused_by_name() {
-        assert_eq!(Variant::of_args(&json!({})), Ok(Variant::default()));
-        assert_eq!(Variant::of_args(&Value::Null), Ok(Variant::default()));
-        assert_eq!(llama4().markers, HEADER_START);
+        assert_eq!(variant("llama4").markers, HEADER_START);
+        let dated = json!({"format": "llama31", "date": "today"});
+        assert_eq!(Variant::of_args(&dated), Ok(variant("llama32")));
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
-        assert!(refused(json!({"headers": "x"})).contains("driver_args.headers"));
-        assert!(refused(json!({"date": 1})).contains("driver_args.date"));
-        assert!(refused(json!({"pythonic_tools": "no"})).contains("driver_args.pythonic_tools"));
-        assert!(refused(json!({"tools": true})).contains("`tools`"));
+        for none in [json!({}), Value::Null, json!({"date": "today"})] {
+            assert!(refused(none).contains("needs `driver_args.format`"));
+        }
+        for (key, value) in [
+            ("format", json!("llama5")),
+            ("headers", json!("x")),
+            ("date", json!(1)),
+            ("pythonic_tools", json!("no")),
+        ] {
+            let mut args = json!({"format": "llama31"});
+            args[key] = value;
+            assert!(refused(args).contains(&format!("driver_args.{key}")));
+        }
+        assert!(refused(json!({"format": "llama31", "tools": true})).contains("`tools`"));
         assert!(refused(json!([1])).contains("table"));
     }
 
     #[test]
     fn json_calls_are_the_whole_turn() {
-        let parse = Variant::default().turn_calls().parse;
+        let parse = variant("llama31").turn_calls().parse;
         let f = ("f".to_string(), r#"{"a":1}"#.to_string());
         for text in [
             r#"{"name": "f", "parameters": {"a": 1}}"#,
@@ -516,11 +513,14 @@ mod tests {
             Message::text(Role::User, " what? "),
         ]);
         let spans = [vec![], vec![vec![901, 902]]];
-        let encoded = llama4().write(&req, 0, &spans).unwrap().encode(|run| {
-            run.iter()
-                .flat_map(|(_, text)| text.bytes().map(u32::from))
-                .collect()
-        });
+        let encoded = variant("llama4")
+            .write(&req, 0, &spans)
+            .unwrap()
+            .encode(|run| {
+                run.iter()
+                    .flat_map(|(_, text)| text.bytes().map(u32::from))
+                    .collect()
+            });
         let at = encoded.tokens.iter().position(|&t| t == 901).unwrap();
         assert_eq!(encoded.tokens[at + 1], 902);
         let text: Vec<u32> = "what?<|eot|>".bytes().map(u32::from).collect();
@@ -533,8 +533,8 @@ mod tests {
     fn tools_with_no_user_turn_to_hold_them_are_refused() {
         let mut req = ChatRequest::new(vec![Message::text(Role::System, "s")]);
         req.tools = vec!["{}".into()];
-        assert!(Variant::default().write(&req, 0, &[]).is_err());
-        assert!(llama4().write(&req, 0, &[]).is_ok());
+        assert!(variant("llama31").write(&req, 0, &[]).is_err());
+        assert!(variant("llama4").write(&req, 0, &[]).is_ok());
     }
 
     #[test]
@@ -544,12 +544,12 @@ mod tests {
             let grammar = v.tool_call_grammar(&tools, one).unwrap();
             grammar.lines().next().unwrap().to_string()
         };
-        let llama3 = Variant::default();
+        let llama3 = variant("llama31");
         assert_eq!(root(&llama3, true), "root ::= call");
         assert_eq!(root(&llama3, false), r#"root ::= call ("; " call)*"#);
-        assert_eq!(root(&llama4(), true), r#"root ::= "[" call "]""#);
+        assert_eq!(root(&variant("llama4"), true), r#"root ::= "[" call "]""#);
         assert_eq!(
-            root(&llama4(), false),
+            root(&variant("llama4"), false),
             r#"root ::= "[" call (", " call)* "]""#
         );
         assert_eq!(llama3.tool_call_grammar(&[], true), None);
@@ -571,7 +571,7 @@ mod tests {
     fn a_forced_call_is_one_the_driver_reads() {
         let tools = ["f", "g"]
             .map(|name| json!({"type": "function", "function": {"name": name}}).to_string());
-        let llama3 = Variant::default();
+        let llama3 = variant("llama31");
         for (v, one, two, others) in [
             (
                 &llama3,
@@ -580,7 +580,7 @@ mod tests {
                 [r#"{"name": "h", "parameters": {}}"#, "Sure."],
             ),
             (
-                &llama4(),
+                &variant("llama4"),
                 r#"[f(a="x \"y\"", b=[1, 2.5], c={"k": True})]"#,
                 r#"[f(), g(a=None)]"#,
                 ["[h()]", "[]"],

@@ -5,10 +5,10 @@ driver is held to the release and not to what pie served before it.
 
 | release | repo | `driver_args` |
 |---|---|---|
-| `llama31_8b` | `RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8` | `{}` |
-| `llama32_1b` | `RedHatAI/Llama-3.2-1B-Instruct-FP8` | `{ date = "today" }` |
-| `llama33_70b` | `RedHatAI/Llama-3.3-70B-Instruct-FP8-dynamic` | `{}` |
-| `llama4_scout` | `RedHatAI/Llama-4-Scout-17B-16E-Instruct-FP8-dynamic` | `{ headers = "header_start", date = "", pythonic_tools = true }` |
+| `llama31_8b` | `RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8` | `{ format = "llama31" }` |
+| `llama32_1b` | `RedHatAI/Llama-3.2-1B-Instruct-FP8` | `{ format = "llama32" }` |
+| `llama33_70b` | `RedHatAI/Llama-3.3-70B-Instruct-FP8-dynamic` | `{ format = "llama31" }` |
+| `llama4_scout` | `RedHatAI/Llama-4-Scout-17B-16E-Instruct-FP8-dynamic` | `{ format = "llama4" }` |
 | `llama4_maverick` | `RedHatAI/Llama-4-Maverick-17B-128E-Instruct-FP8` | as Scout |
 
 Meta's repos are gated, so these are mirrors. The last four say their

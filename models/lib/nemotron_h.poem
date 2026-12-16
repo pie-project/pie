@@ -335,6 +335,4 @@ def nemotron_h(c, layers = None, experts = None):
             "shared": dtype.e4m3tile128a8,
             "experts": dtype.nvfp4a4,
         } if latent != None else [],
-        driver = "nemotron",
-        driver_args = getattr(c, "chat", {}),
     )

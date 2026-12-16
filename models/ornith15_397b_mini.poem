@@ -1,9 +1,8 @@
 # Ornith-1.5's miniature, reading the release's first layers and experts.
 
-load("./lib/qwen35.poem", "qwen35", "CHAT_INTERLEAVED")
+load("./lib/qwen35.poem", "qwen35")
 
 ORNITH_MINI = struct(
-    chat = CHAT_INTERLEAVED,
     layers = 5,
     vocab = 248320,
     hidden = 4096,

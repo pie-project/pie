@@ -7,8 +7,9 @@
 //! ([`Format`], a model's `driver_args`).
 
 use inferlet::pieces::Pieces;
+use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 pub const MODEL: &str = "<|message_model|>";
 const USER: &str = "<|message_user|>";
@@ -35,36 +36,17 @@ pub enum Format {
     Inkling2,
 }
 
+/// What `driver_args.format` names.
+const FORMATS: &[(&str, Format)] = &[("inkling", Format::Inkling), ("inkling2", Format::Inkling2)];
+
 impl Format {
-    /// The form `driver_args.format` states. It has no default: one
-    /// release's template is wrong for another's model. A key this driver
-    /// does not read, or a value it cannot, is refused by name.
+    /// The form `driver_args.format` names; what this driver does not read is
+    /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
-        let empty = Map::new();
-        let args = match args {
-            Value::Null => &empty,
-            Value::Object(args) => args,
-            other => {
-                return Err(format!(
-                    "the Inkling driver's `driver_args` is a table, not {other}"
-                ));
-            }
-        };
-        if let Some(other) = args.keys().find(|key| *key != "format") {
-            return Err(format!(
-                "the Inkling driver reads `format` from `driver_args`, not `{other}`"
-            ));
-        }
-        match args.get("format") {
-            Some(Value::String(s)) if s == "inkling" => Ok(Self::Inkling),
-            Some(Value::String(s)) if s == "inkling2" => Ok(Self::Inkling2),
-            Some(other) => Err(format!(
-                "`driver_args.format` is \"inkling\" or \"inkling2\", not {other}"
-            )),
-            None => Err(
-                "the Inkling driver needs `driver_args.format`: \"inkling\" or \"inkling2\"".into(),
-            ),
-        }
+        let mut args = Args::of("Inkling", args)?;
+        let format = args.format(FORMATS)?;
+        args.finish()?;
+        Ok(format)
     }
 
     /// Whether the prompt ends on the model's `<|message_model|>`.

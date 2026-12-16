@@ -16,10 +16,6 @@ R1_DISTILL_QWEN_1P5B = struct(
     theta = 10000.0,
     norm_eps = 1e-6,
     tokenizer = R1_DISTILL_TOKENIZER,
-    # Its turns are DeepSeek's, not ChatML's; its cue always opens a thinking
-    # block.
-    driver = "deepseek",
-    driver_args = {"think_cue": "open", "tools": "none"},
 )
 
 MODEL = qwen25(R1_DISTILL_QWEN_1P5B)

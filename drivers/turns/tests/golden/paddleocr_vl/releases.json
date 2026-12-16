@@ -3,14 +3,6 @@
     "name": "paddleocr_vl_1p8",
     "repo": "PaddlePaddle/PaddleOCR-VL-1.8",
     "revision": "104b2c073daf3dd0fa96d2f1eca46c5002f0e6f5",
-    "driver_args": {
-      "open": "<|begin_of_sentence|>",
-      "system": "{}\n",
-      "user": "User: {}\n",
-      "assistant": "Assistant:\n{}</s>",
-      "cue": "Assistant:\n",
-      "stop": "</s>",
-      "pictures": "first"
-    }
+    "driver_args": {"format": "paddleocr_vl"}
   }
 ]

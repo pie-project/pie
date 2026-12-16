@@ -1,10 +1,9 @@
 # Qwen 3.8 27B: its vision tower, its MTP head, and two block drafters,
 # z-lab's DFlash2 and DSpark, drafting one at most; over Qwen 3.8's tokenizer.
 
-load("./lib/qwen35.poem", "qwen35", "CHAT_QWEN38", "QWEN38_TOKENIZER")
+load("./lib/qwen35.poem", "qwen35", "QWEN38_TOKENIZER")
 
 D27B = struct(
-    chat = CHAT_QWEN38,
     layers = 64,
     vocab = 248320,
     hidden = 5120,

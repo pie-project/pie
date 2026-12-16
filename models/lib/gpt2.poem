@@ -130,12 +130,9 @@ def gpt2(c, layers = None):
     def precisions(target):
         return {"table": compute(target)}
 
-    # A base model: no chat template, completions alone.
     return model(
         s,
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
-        driver = "turns",
-        driver_args = {"stop": "<|endoftext|>"},
     )

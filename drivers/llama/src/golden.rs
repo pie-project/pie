@@ -123,7 +123,7 @@ fn a_forced_call_is_allowed_in_the_releases_tokens() {
         let grammar = variant
             .tool_call_grammar(std::slice::from_ref(&tool), true)
             .unwrap();
-        let call = if release["driver_args"]["pythonic_tools"] == true {
+        let call = if release["driver_args"]["format"] == "llama4" {
             r#"[f(a="é 1")]"#
         } else {
             r#"{"name": "f", "parameters": {"a": "é 1"}}"#

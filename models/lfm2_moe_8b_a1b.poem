@@ -20,7 +20,6 @@ SIZE = struct(
     theta = 1000000.0,
     eps = 1e-5,
     tokenizer = LFM2_TOKENIZER,
-    chat = "lfm2",
 )
 
 MODEL = lfm2_moe(SIZE)

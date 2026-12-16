@@ -5,9 +5,9 @@ driver is held to the release and not to what pie served before it.
 
 | release | repo | `driver_args` |
 |---|---|---|
-| `phi4` | `microsoft/phi-4` | `<\|im_start\|>role<\|im_sep\|>{}<\|im_end\|>` |
-| `phi4_mini` | `microsoft/Phi-4-mini-instruct` | `<\|role\|>{}<\|end\|>` |
-| `falcon_7b_instruct` | `tiiuae/falcon-7b-instruct` | `\n\nUser: {}`, `strip`, `squeeze` |
+| `phi4` | `microsoft/phi-4` | `{ format = "phi4" }` |
+| `phi4_mini` | `microsoft/Phi-4-mini-instruct` | `{ format = "phi4_mini" }` |
+| `falcon_7b_instruct` | `tiiuae/falcon-7b-instruct` | `{ format = "falcon" }` |
 
 - `releases.json`: the repos, their commits and the `driver_args` of each.
 - `render.scenario.json`: OpenAI chat requests (no, empty and padded system

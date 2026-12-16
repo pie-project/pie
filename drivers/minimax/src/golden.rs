@@ -111,7 +111,9 @@ fn a_forced_call_is_allowed_in_the_releases_tokens() {
         let grammar = variant
             .tool_call_grammar(std::slice::from_ref(&tool), true)
             .unwrap();
-        let call = if release["driver_args"]["format"] == "m2" {
+        let call = if release["driver_args"]["format"] == "m25"
+            || release["driver_args"]["format"] == "m27"
+        {
             "\n\n<minimax:tool_call>\n<invoke name=\"f\">\n<parameter name=\"a\">é 1</parameter>\n</invoke>\n</minimax:tool_call>"
         } else {
             "]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"f\">]<]minimax[>[<a>é 1]<]minimax[>[</a>]<]minimax[>[<b>]<]minimax[>[<item>2]<]minimax[>[</item>]<]minimax[>[</b>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>"

@@ -165,8 +165,7 @@ def read(b, s):
 def glm4(c, layers = None, experts = None):
     """The GLM-4.5 model of dimensions `c`, `layers` deep and `experts`
     routed experts wide (`c`'s if none: a miniature reads its checkpoint's
-    first layers and experts); `c.chat` the glm driver's knobs, its release's
-    chat template's."""
+    first layers and experts)."""
     layers = layers or c.layers
     experts = experts or c.experts
     s = struct(
@@ -214,6 +213,4 @@ def glm4(c, layers = None, experts = None):
             "mlp": [dtype.e4m3tile128a8, dtype.e4m3g128a8],
             "experts": [dtype.e4m3tile128a8, dtype.e4m3g128a8, dtype.nvfp4a4],
         },
-        driver = "glm",
-        driver_args = c.chat,
     )

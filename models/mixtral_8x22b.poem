@@ -18,4 +18,4 @@ D8X22B = struct(
     tokenizer = MISTRAL_V3_TOKENIZER,
 )
 
-MODEL = llama(D8X22B, driver = "inst", driver_args = {"format": "v3"})
+MODEL = llama(D8X22B)

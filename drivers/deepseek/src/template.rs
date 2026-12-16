@@ -14,6 +14,7 @@
 //! Its text goes through the model's own `encode`, as the host's template
 //! did, so a prompt is the same tokens it was.
 
+use inferlet_wire::args::Args;
 use serde_json::Value;
 
 pub const THINK_OPEN: &str = "<think>";
@@ -174,78 +175,74 @@ pub struct Variant {
     pub tools: ToolSyntax,
 }
 
+/// What `driver_args.format` names.
+const FORMATS: &[(&str, Variant)] = &[
+    ("v3", Variant::of(ThinkCue::None, ToolSyntax::V3)),
+    ("r1", Variant::of(ThinkCue::Open, ToolSyntax::V3)),
+    ("r1_distill", Variant::of(ThinkCue::Open, ToolSyntax::None)),
+    // V3.2, V4 and V4.1.
+    (
+        "v4",
+        Variant::of(ThinkCue::Switch { default: true }, ToolSyntax::None),
+    ),
+];
+
 impl Variant {
-    /// The variant `driver_args` states; `{}` opens no block. What this
-    /// driver does not read is refused by name: a key, a value, and a
-    /// `think_default` missing under "switch" or stated where nothing
-    /// reads it.
+    const fn of(think_cue: ThinkCue, tools: ToolSyntax) -> Self {
+        Self { think_cue, tools }
+    }
+
+    /// The variant `driver_args` states. What this driver does not read is
+    /// refused by name: a key, a value, and a `think_default` missing under
+    /// "switch" or stated where nothing reads it.
     pub fn of_args(args: &Value) -> Result<Self, String> {
-        let empty = serde_json::Map::new();
-        let args = match args {
-            Value::Null => &empty,
-            Value::Object(args) => args,
-            other => {
-                return Err(format!(
-                    "the DeepSeek driver's `driver_args` is a table, not {other}"
-                ));
+        let mut args = Args::of("DeepSeek", args)?;
+        let mut variant = args.format(FORMATS)?;
+        let default =
+            match args.take("think_default") {
+                None => None,
+                Some(value) => Some(value.as_bool().ok_or_else(|| {
+                    format!("`driver_args.think_default` is a boolean, not {value}")
+                })?),
+            };
+        match args.text("think_cue")?.as_deref() {
+            None => {}
+            Some("none") => variant.think_cue = ThinkCue::None,
+            Some("open") => variant.think_cue = ThinkCue::Open,
+            Some("switch") if matches!(variant.think_cue, ThinkCue::Switch { .. }) => {}
+            Some("switch") => {
+                let default = default.ok_or(
+                    "`driver_args.think_cue` \"switch\" needs `think_default`: whether a request \
+                     that says neither thinks",
+                )?;
+                variant.think_cue = ThinkCue::Switch { default };
             }
-        };
-        let (mut cue, mut default) = ("none", None);
-        let mut tools = ToolSyntax::default();
-        for (key, value) in args {
-            match key.as_str() {
-                "think_cue" => {
-                    cue = value.as_str().ok_or_else(|| {
-                        format!("`driver_args.think_cue` is a string, not {value}")
-                    })?;
-                }
-                "think_default" => {
-                    default = Some(value.as_bool().ok_or_else(|| {
-                        format!("`driver_args.think_default` is a boolean, not {value}")
-                    })?);
-                }
-                "tools" => {
-                    tools = match value.as_str() {
-                        Some("v3") => ToolSyntax::V3,
-                        Some("none") => ToolSyntax::None,
-                        _ => {
-                            return Err(format!(
-                                "`driver_args.tools` is \"v3\" or \"none\", not {value}"
-                            ));
-                        }
-                    };
-                }
-                other => {
-                    return Err(format!(
-                        "the DeepSeek driver reads `think_cue`, `think_default` and `tools` from \
-                         `driver_args`, not `{other}`"
-                    ));
-                }
+            Some(other) => {
+                return Err(format!(
+                    "`driver_args.think_cue` is \"none\", \"open\" or \"switch\", not {other:?}"
+                ));
             }
         }
-        let think_cue = match (cue, default) {
-            ("none", None) => ThinkCue::None,
-            ("open", None) => ThinkCue::Open,
-            ("switch", Some(default)) => ThinkCue::Switch { default },
-            ("switch", None) => {
+        if let Some(stated) = default {
+            let ThinkCue::Switch { default } = &mut variant.think_cue else {
                 return Err(
-                    "`driver_args.think_cue` \"switch\" needs `think_default`: whether a request \
-                     that says neither thinks"
-                        .into(),
+                    "`driver_args.think_default` is read where `think_cue` is \"switch\"".into(),
                 );
-            }
-            ("none" | "open", Some(_)) => {
+            };
+            *default = stated;
+        }
+        match args.text("tools")?.as_deref() {
+            None => {}
+            Some("v3") => variant.tools = ToolSyntax::V3,
+            Some("none") => variant.tools = ToolSyntax::None,
+            Some(other) => {
                 return Err(format!(
-                    "`driver_args.think_default` is read under `think_cue` \"switch\", not \"{cue}\""
+                    "`driver_args.tools` is \"v3\" or \"none\", not {other:?}"
                 ));
             }
-            (other, _) => {
-                return Err(format!(
-                    "`driver_args.think_cue` is \"none\", \"open\" or \"switch\", not \"{other}\""
-                ));
-            }
-        };
-        Ok(Self { think_cue, tools })
+        }
+        args.finish()?;
+        Ok(variant)
     }
 }
 
@@ -635,31 +632,35 @@ mod tests {
 
     #[test]
     fn a_variant_is_read_from_driver_args_and_refused_by_name() {
-        let of = |args: Value| Variant::of_args(&args).map(|v| v.think_cue);
         use serde_json::json;
-        assert_eq!(of(Value::Null), Ok(ThinkCue::None));
-        assert_eq!(of(json!({})), Ok(ThinkCue::None));
-        assert_eq!(of(json!({"think_cue": "open"})), Ok(ThinkCue::Open));
-        assert_eq!(
-            of(json!({"think_cue": "switch", "think_default": false})),
-            Ok(ThinkCue::Switch { default: false })
-        );
+        let of = |args: Value| Variant::of_args(&args);
+        for (format, think_cue, tools) in [
+            ("v3", ThinkCue::None, ToolSyntax::V3),
+            ("r1", ThinkCue::Open, ToolSyntax::V3),
+            ("r1_distill", ThinkCue::Open, ToolSyntax::None),
+            ("v4", ThinkCue::Switch { default: true }, ToolSyntax::None),
+        ] {
+            assert_eq!(
+                of(json!({ "format": format })),
+                Ok(Variant { think_cue, tools })
+            );
+        }
+        let quiet = of(json!({"format": "v4", "think_default": false})).unwrap();
+        assert_eq!(quiet.think_cue, ThinkCue::Switch { default: false });
         for (args, named) in [
-            (json!({"think_cue": "shut"}), "shut"),
-            (json!({"think_cue": true}), "a string"),
-            (json!({"think_cue": "switch"}), "needs `think_default`"),
+            (Value::Null, "needs `driver_args.format`"),
+            (json!({"think_cue": "open"}), "needs `driver_args.format`"),
+            (json!({"format": "v3", "think_cue": "shut"}), "shut"),
+            (json!({"format": "v3", "think_cue": true}), "a string"),
             (
-                json!({"think_cue": "open", "think_default": true}),
-                "\"open\"",
+                json!({"format": "v3", "think_cue": "switch"}),
+                "needs `think_default`",
             ),
-            (json!({"think_default": true}), "\"none\""),
-            (
-                json!({"think_cue": "switch", "think_default": 1}),
-                "a boolean",
-            ),
-            (json!({"xml_tools": true}), "xml_tools"),
-            (json!({"tools": "dsml"}), "dsml"),
-            (json!({"tools": false}), "\"none\""),
+            (json!({"format": "r1", "think_default": true}), "\"switch\""),
+            (json!({"format": "v4", "think_default": 1}), "a boolean"),
+            (json!({"format": "v3", "xml_tools": true}), "xml_tools"),
+            (json!({"format": "v3", "tools": "dsml"}), "dsml"),
+            (json!({"format": "v3", "tools": false}), "a string"),
             (json!([]), "a table"),
         ] {
             let why = of(args.clone()).unwrap_err();

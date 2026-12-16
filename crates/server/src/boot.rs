@@ -521,12 +521,6 @@ fn served_program(
     };
     let served = runtime::catalog::serve_program(&spec, checkpoint, overrides.kv, platform)
         .map_err(|why| said(&why))?;
-    // With none configured, the entry's driver is refused as early.
-    if m.driver.is_none()
-        && let Some(served) = served.program()
-    {
-        translate::stated_driver(&served.program).map_err(|why| said(&format_args!("{why:#}")))?;
-    }
     tracing::info!(
         model = m.name,
         entry = served.origin_name(),

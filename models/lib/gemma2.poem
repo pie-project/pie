@@ -171,6 +171,4 @@ def gemma2(c, layers = None):
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
-        driver = "gemma",
-        driver_args = {"format": "gemma2"},
     )

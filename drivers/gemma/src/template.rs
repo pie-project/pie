@@ -5,6 +5,7 @@
 
 use inferlet::pieces::Pieces;
 use inferlet::stand_in::{CHARS, literal};
+use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Message, Part, Role, Thinking, ToolChoice};
 use serde_json::Value;
 
@@ -37,52 +38,34 @@ pub struct Variant {
     pub thought_cue: bool,
 }
 
+/// What `driver_args.format` names.
+const FORMATS: &[(&str, Variant)] = &[
+    ("gemma2", Variant::of(Format::Gemma2, false)),
+    ("gemma3", Variant::of(Format::Gemma3, false)),
+    ("gemma4", Variant::of(Format::Gemma4, true)),
+    // Gemma 4's E2B and E4B.
+    ("gemma4_e", Variant::of(Format::Gemma4, false)),
+];
+
 impl Variant {
-    /// `format` must be stated; a key this driver does not read, or a value
-    /// it cannot, is refused by name.
-    pub fn of_args(args: &Value) -> Result<Self, String> {
-        let Some(args) = args.as_object() else {
-            return Err(format!(
-                "the Gemma driver's `driver_args` is a table that states `format`, not {args}"
-            ));
-        };
-        let (mut format, mut thought_cue) = (None, false);
-        for (key, value) in args {
-            match key.as_str() {
-                "format" => {
-                    format = Some(match value.as_str() {
-                        Some("gemma2") => Format::Gemma2,
-                        Some("gemma3") => Format::Gemma3,
-                        Some("gemma4") => Format::Gemma4,
-                        _ => {
-                            return Err(format!(
-                                "`driver_args.format` is \"gemma2\", \"gemma3\" or \"gemma4\", \
-                                 not {value}"
-                            ));
-                        }
-                    });
-                }
-                "thought_cue" => {
-                    thought_cue = value.as_bool().ok_or_else(|| {
-                        format!("`driver_args.thought_cue` is a boolean, not {value}")
-                    })?;
-                }
-                other => {
-                    return Err(format!(
-                        "the Gemma driver reads `format` and `thought_cue` from `driver_args`, \
-                         not `{other}`"
-                    ));
-                }
-            }
-        }
-        let format = format.ok_or("the Gemma driver needs `driver_args.format`")?;
-        if thought_cue && format != Format::Gemma4 {
-            return Err("`driver_args.thought_cue`: this `format` has no thought channel".into());
-        }
-        Ok(Self {
+    const fn of(format: Format, thought_cue: bool) -> Self {
+        Self {
             format,
             thought_cue,
-        })
+        }
+    }
+
+    /// The variant `driver_args` states; what this driver does not read is
+    /// refused by name.
+    pub fn of_args(args: &Value) -> Result<Self, String> {
+        let mut args = Args::of("Gemma", args)?;
+        let mut variant = args.format(FORMATS)?;
+        args.flag("thought_cue", &mut variant.thought_cue)?;
+        args.finish()?;
+        if variant.thought_cue && variant.format != Format::Gemma4 {
+            return Err("`driver_args.thought_cue`: this `format` has no thought channel".into());
+        }
+        Ok(variant)
     }
 
     /// The literals of the tokens that end the model's turn. Gemma 4 waits
@@ -386,10 +369,10 @@ mod tests {
 
     #[test]
     fn a_variant_is_read_from_driver_args_and_refused_by_name() {
-        let v = Variant::of_args(&json!({"format": "gemma4", "thought_cue": true})).unwrap();
-        assert!(v.thought_cue);
+        assert!(variant("gemma4").thought_cue && !variant("gemma4_e").thought_cue);
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
-        assert!(refused(Value::Null).contains("table"));
+        assert!(refused(Value::Null).contains("driver_args.format"));
+        assert!(refused(json!([1])).contains("table"));
         assert!(refused(json!({})).contains("driver_args.format"));
         assert!(refused(json!({"format": "gemma5"})).contains("\"gemma5\""));
         assert!(refused(json!({"format": "gemma4", "thought_cue": 1})).contains("thought_cue"));
