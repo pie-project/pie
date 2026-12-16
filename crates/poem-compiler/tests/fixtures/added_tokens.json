@@ -93,6 +93,12 @@
   "markers": ["</think>", "<think>", "<unused_token_#>"]
 },
 {
+  "releases": ["stabilityai/stable-diffusion-3.5-large", "stabilityai/stable-diffusion-3.5-medium", "stabilityai/stable-diffusion-xl-base-1.0"],
+  "entries": ["sd35_large", "sd35_medium", "sdxl_base_1p0"],
+  "text": ["!"],
+  "markers": []
+},
+{
   "releases": ["tencent/Hy4-preview"],
   "text": [],
   "markers": ["</arg_key:opensource>", "</arg_value:opensource>", "</box:opensource>", "</det:opensource>", "</mask:opensource>", "</pFig:opensource>", "</point:opensource>", "</quad:opensource>", "</ref:opensource>", "</think:opensource>", "</tool_call:opensource>", "</tool_calls:opensource>", "<arg_key:opensource>", "<arg_value:opensource>", "<box:opensource>", "<det:opensource>", "<mask:opensource>", "<pFig:opensource>", "<point:opensource>", "<quad:opensource>", "<ref:opensource>", "<think:opensource>", "<tool_call:opensource>", "<tool_calls:opensource>", "<｜hy_place▁holder▁no▁13｜>", "<｜hy_place▁holder▁no▁14｜>"]
