@@ -347,16 +347,16 @@ fn oversize(message: &str) -> Option<Response> {
     })
 }
 
-/// A route whose model states no driver to run it: nothing a retry changes,
-/// and the answer says what does.
+/// A route no driver is bound to run: the server has no such route until its
+/// operator configures one, and the answer says how.
 fn undriven(message: &str) -> Option<Response> {
     message.starts_with(client::NO_DRIVER).then(|| {
         (
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::NOT_FOUND,
             Json(json!({"error": {
                 "message": message,
                 "type": "invalid_request_error",
-                "param": "model",
+                "param": null,
                 "code": "no_driver",
             }})),
         )
@@ -1160,10 +1160,10 @@ mod tests {
     }
 
     #[test]
-    fn a_model_stating_no_driver_is_the_requests_error() {
-        let said = format!("{}: `q.poem` names none", client::NO_DRIVER);
+    fn a_route_with_no_driver_configured_is_not_found() {
+        let said = format!("{}, so nothing answers this route", client::NO_DRIVER);
         let response = undriven(&said).expect("answered");
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(undriven("no program compat-openai is installed").is_none());
     }
 

@@ -23,8 +23,8 @@ pub const COMPAT_ROUTES: &[(&str, &str)] = &[
 ];
 
 /// How a worker's answer begins where one of [`COMPAT_ROUTES`] has nothing to
-/// run because the model states no driver: the gateway answers it as a 422.
-pub const NO_DRIVER: &str = "the model states no driver";
+/// run because no driver is bound: the gateway answers it as a 404.
+pub const NO_DRIVER: &str = "no `[model] driver` is configured";
 
 #[cfg(feature = "net")]
 pub mod client;
