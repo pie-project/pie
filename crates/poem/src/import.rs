@@ -4145,6 +4145,7 @@ mod tests {
             layout: poem_ir::ParamLayout::Natural,
             placement: poem_ir::ParamPlacement::Device,
             experts: None,
+            format: None,
         };
         let contract =
             own_contract(&src, &[param], 2, Platform::Metal).expect("the bank's contract");
@@ -4196,6 +4197,7 @@ mod tests {
                 experts: 4,
                 slots: 3,
             }),
+            format: None,
         };
         let contract =
             own_contract(&src, &[param], 1, Platform::Cuda).expect("the bank's contract");

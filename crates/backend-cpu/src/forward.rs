@@ -2626,6 +2626,7 @@ mod tests {
             layout: ParamLayout::Natural,
             placement: ParamPlacement::Device,
             experts: None,
+            format: None,
         });
         let push_val =
             |trace: &mut Trace, def: Def, rows: Dim, cols: u64, dtype: Dtype| -> ValueId {

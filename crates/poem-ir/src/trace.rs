@@ -103,7 +103,7 @@ pub enum ParamPlacement {
     Host,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Param {
     pub name: String,
     pub shape: Vec<u64>,
@@ -118,6 +118,45 @@ pub struct Param {
     /// engine's placement of MoE layer `layer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experts: Option<ExpertSlots>,
+    /// The format of the weight whose codes this plane is, where its dtype
+    /// is not it: block FP8 and MXFP8 codes are all raw `e4m3`, and what
+    /// their factors cover tells one from another. An artifact states it of
+    /// the plane. Left out of a written trace and of its `Debug` text, which
+    /// digests of a trace are taken of: nothing a trace runs reads it.
+    #[serde(skip)]
+    pub format: Option<Dtype>,
+}
+
+impl std::fmt::Debug for Param {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Param {
+            name,
+            shape,
+            shard,
+            dtype,
+            layout,
+            placement,
+            experts,
+            format: _,
+        } = self;
+        f.debug_struct("Param")
+            .field("name", name)
+            .field("shape", shape)
+            .field("shard", shard)
+            .field("dtype", dtype)
+            .field("layout", layout)
+            .field("placement", placement)
+            .field("experts", experts)
+            .finish()
+    }
+}
+
+impl Param {
+    /// The format of the weight this plane is the codes of.
+    #[must_use]
+    pub fn weight_format(&self) -> Dtype {
+        self.format.unwrap_or(self.dtype)
+    }
 }
 
 /// How an expert-parallel group holds a routed bank ([`Param::experts`]).

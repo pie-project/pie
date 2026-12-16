@@ -288,7 +288,16 @@ impl Recorder {
         for plane in w.planes() {
             let name = format!("{}{}", w.name, plane.suffix);
             let shard = restated(&w.shard, &w.shape, &plane.shape, &name);
-            let index = intern(&mut p, name, plane.shape, shard, plane.dtype, w.layout);
+            let format = (plane.suffix.is_empty() && plane.dtype != w.dtype).then_some(w.dtype);
+            let index = intern(
+                &mut p,
+                name,
+                plane.shape,
+                shard,
+                plane.dtype,
+                w.layout,
+                format,
+            );
             first.get_or_insert(index);
         }
         let first = first.expect("a weight stores at least one plane");
@@ -631,6 +640,7 @@ fn intern(
     shard: Split,
     dtype: Dtype,
     layout: ParamLayout,
+    format: Option<Dtype>,
 ) -> u32 {
     if let Some(i) = p.params.iter().position(|q| q.name == name) {
         let seen = &p.params[i];
@@ -642,6 +652,10 @@ fn intern(
             seen.layout == layout,
             "`{name}` is declared twice with two device layouts"
         );
+        assert!(
+            seen.format == format,
+            "`{name}` is declared twice with two formats"
+        );
         return i as u32;
     }
     p.params.push(Param {
@@ -652,6 +666,7 @@ fn intern(
         layout,
         placement: poem_ir::ParamPlacement::Device,
         experts: None,
+        format,
     });
     (p.params.len() - 1) as u32
 }
@@ -1104,5 +1119,51 @@ fn meet(a: Guard, b: Guard) -> Guard {
     match (a, b) {
         (Guard::Always, x) | (x, Guard::Always) => x,
         (a, _) => a,
+    }
+}
+
+#[cfg(test)]
+mod formats {
+    use super::*;
+
+    /// A weight's codes state the format it is declared at, whichever raw
+    /// dtype the plane itself is, down to a single block of it and over rows
+    /// that are no whole number of blocks; its other planes state none.
+    #[test]
+    fn a_weight_s_codes_state_the_format_it_is_declared_at() {
+        let mut split = 0;
+        for dtype in Dtype::ALL {
+            // Served, and not a representation a model text declares.
+            if dtype == Dtype::E4m3row || crate::compute_dtype(dtype).is_none() {
+                continue;
+            }
+            for shape in [
+                vec![1, 256],
+                vec![128, 256],
+                vec![200, 256],
+                vec![2, 256, 256],
+            ] {
+                // Blocks whose factors span rows of one projection.
+                if shape.len() > 2
+                    && matches!(dtype, Dtype::Fp8b128 | Dtype::Fp8b32 | Dtype::U4g64tiled)
+                {
+                    continue;
+                }
+                let p = Recorder::new("formats", Platform::Cuda, Vec::new());
+                p.weight(&Weight::sym("w", shape.clone(), dtype));
+                let trace = p.inner.borrow();
+                let placed = Platform::Cuda.placement(dtype);
+                assert_eq!(
+                    trace.params[0].weight_format(),
+                    placed,
+                    "{dtype:?} {shape:?}"
+                );
+                split += usize::from(trace.params[0].format.is_some());
+                for plane in &trace.params[1..] {
+                    assert_eq!(plane.format, None, "{dtype:?} {shape:?}: `{}`", plane.name);
+                }
+            }
+        }
+        assert!(split > 0, "no format's codes are of another dtype");
     }
 }
