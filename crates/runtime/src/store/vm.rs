@@ -241,7 +241,7 @@ pub struct VmTracker {
     budget_ops: AtomicU64,
     last_budget_gen: AtomicU64,
     state: Mutex<VmState>,
-    /// Shared by every take of pages ([`Self::kv_take`]), held alone across
+    /// Shared by every take of pages ([`take_pages`]), held alone across
     /// a guest take ([`guest_take`]): see there.
     take_gate: RwLock<()>,
 }
@@ -1001,6 +1001,13 @@ pub fn tracker(engine_idx: usize) -> Option<Arc<VmTracker>> {
     trackers().read().unwrap().get(&engine_idx).cloned()
 }
 
+/// Takes the read gate before the allocation takes any store lock.
+pub(crate) fn take_pages<T>(engine_idx: usize, allocate: impl FnOnce() -> T) -> T {
+    let tracker = tracker(engine_idx);
+    let _taking = tracker.as_deref().map(VmTracker::kv_take);
+    allocate()
+}
+
 /// The runtime's shared pool as it stands, for a refusal's diagnosis.
 fn shared_line() -> String {
     // Model 0's engine 0: on a multi-engine host the line describes that engine.
@@ -1053,7 +1060,7 @@ pub fn flush_before_fire(
 /// the guest took it, the target fell under what the runtime had handed
 /// out, and the fires holding those pages were refused room with no one
 /// left to give it (the 2 GiB Qwen3-30B-A3B stall). So takes of pages wait
-/// here ([`VmTracker::kv_take`]), what is pending goes to the shard first
+/// here ([`take_pages`]), what is pending goes to the shard first
 /// (frees and unpins alone when the rest is refused), and the target the
 /// take leaves is stated before a page is taken against it again: a shard
 /// tells its capacity events from inside the apply, and a remote one writes
@@ -1137,6 +1144,7 @@ mod tests {
     struct RejectPinBackend {
         reject_pin: Arc<AtomicBool>,
         seen: Arc<Mutex<Vec<ShardMutation>>>,
+        sink: Option<engine::wire::EventSink>,
     }
 
     impl Backend for RejectPinBackend {
@@ -1217,7 +1225,7 @@ mod tests {
                 measured_at_load: Vec::new(),
                 asynchronous: false,
                 disk_kv_tier: false,
-                supports_programs: false,
+                supports_programs: true,
                 supports_channels: false,
                 channel_hold_policy: ChannelHoldPolicy::None,
                 supports_peers: false,
@@ -1229,7 +1237,32 @@ mod tests {
                 shard_layout: None,
             })
         }
+        fn set_event_sink(&mut self, sink: engine::wire::EventSink) {
+            self.sink = Some(sink);
+        }
         fn apply(&mut self, ops: Vec<ShardMutation>) -> Result<ApplyAck> {
+            if let [ShardMutation::BindInstance(binding)] = ops.as_slice() {
+                let sink = self.sink.as_ref().unwrap();
+                sink(engine::wire::ShardEvent::EvictedDroppable {
+                    kind: PageKind::Kv,
+                    pages: vec![5],
+                });
+                sink(engine::wire::ShardEvent::CapacityChanged {
+                    target_capacity_pages: 1,
+                    pinned_pages: 2,
+                    max_fire_tokens: 0,
+                    pressure: 0.0,
+                    host_room: None,
+                });
+                return Ok(ApplyAck {
+                    results: vec![ApplyResult::BoundInstance(engine::BoundInstance {
+                        id: engine::InstanceId(1),
+                        program: binding.program,
+                        geometry: binding.geometry,
+                        standing_guest_bytes: 0,
+                    })],
+                });
+            }
             let n = ops.len();
             for op in ops {
                 if self.reject_pin.load(Ordering::Acquire)
@@ -1271,6 +1304,7 @@ mod tests {
         let mut group = ShardGroup::solo(Shard::local(Box::new(RejectPinBackend {
             reject_pin: Arc::clone(&reject),
             seen: Arc::clone(&seen),
+            sink: None,
         })));
         let req = LoadRequest {
             trace: poem_ir::Trace {
@@ -1618,4 +1652,5 @@ mod tests {
         );
         assert!(tracker.take_gate.try_read().is_ok());
     }
+    mod guest_take;
 }
