@@ -6,7 +6,7 @@
 use inferlet::media;
 use inferlet_wire::{ChatRequest, Message, Role, Thinking};
 
-use crate::template::{THINK_CLOSE, THINK_OPEN, Template, ThinkCue, ToolSyntax};
+use super::{THINK_CLOSE, THINK_OPEN, Template, ThinkCue, ToolSyntax};
 
 pub struct Prompt {
     pub tokens: Vec<u32>,
