@@ -122,6 +122,100 @@ impl ResidencyPlanner {
     }
 }
 
+/// A fire of a process the scheduler holds short of device room: the
+/// engine's pool had no page to back it, it never ran, and it goes again
+/// once room comes. Its sets' leases stand meanwhile, so an eviction of its
+/// process, which waits for them, would wait on the room it was to give:
+/// while the token stands the process is no victim
+/// ([`super::proc::Proc::room_held`]), and an eviction of it already
+/// waiting on those leases is taken back ([`ResidencyPlanner::quiesce_unless_held`]).
+/// Dropped with the fire: landed, failed or gone.
+pub struct RoomHeldFire {
+    planner: Weak<ResidencyPlanner>,
+    pid: ProcessId,
+}
+
+impl std::fmt::Debug for RoomHeldFire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoomHeldFire")
+            .field("pid", &self.pid)
+            .finish()
+    }
+}
+
+impl ResidencyPlanner {
+    /// A fire of `pid` is held short of device room until the token drops.
+    pub fn fire_held_for_room(self: &Arc<Self>, pid: ProcessId) -> RoomHeldFire {
+        let signal = self.with_inner(|inner| {
+            let proc = inner.procs.get_mut(&pid)?;
+            proc.room_held += 1;
+            Some(proc.signal.clone())
+        });
+        // An eviction of it waiting on its leases looks again.
+        if let Some(signal) = signal {
+            signal.notify_waiters();
+        }
+        RoomHeldFire {
+            planner: Arc::downgrade(self),
+            pid,
+        }
+    }
+
+    /// Whether a fire of `pid` is held short of device room.
+    #[must_use]
+    pub fn room_held(&self, pid: ProcessId) -> bool {
+        self.with_inner(|inner| inner.procs.get(&pid).is_some_and(|proc| proc.room_held > 0))
+    }
+
+    /// Waits until `quiesced` ends (an eviction's wait for its sets'
+    /// fires), unless a fire of `pid` is or comes to be held short of
+    /// device room: then `false` at once, and the eviction is taken back,
+    /// for that fire lands only once room comes, which the eviction was to
+    /// give. `true` once quiesced.
+    pub async fn quiesce_unless_held<F>(&self, pid: ProcessId, quiesced: F) -> bool
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let Some(signal) =
+            self.with_inner(|inner| inner.procs.get(&pid).map(|proc| proc.signal.clone()))
+        else {
+            quiesced.await;
+            return true;
+        };
+        let mut quiesced = std::pin::pin!(quiesced);
+        loop {
+            let notified = signal.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            if self.room_held(pid) {
+                return false;
+            }
+            match futures::future::select(quiesced.as_mut(), notified).await {
+                futures::future::Either::Left(((), _)) => return true,
+                futures::future::Either::Right(((), _)) => {}
+            }
+        }
+    }
+}
+
+impl Drop for RoomHeldFire {
+    fn drop(&mut self) {
+        let Some(planner) = self.planner.upgrade() else {
+            return;
+        };
+        let freed = planner.with_inner(|inner| {
+            inner.procs.get_mut(&self.pid).is_some_and(|proc| {
+                proc.room_held = proc.room_held.saturating_sub(1);
+                proc.room_held == 0
+            })
+        });
+        // A victim again: the planner looks again.
+        if freed {
+            planner.poke();
+        }
+    }
+}
+
 impl Drop for FireInFlight {
     fn drop(&mut self) {
         if self.counted

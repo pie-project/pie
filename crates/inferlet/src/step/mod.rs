@@ -439,8 +439,9 @@ pub struct Run {
 ///
 /// # Errors
 ///
-/// It does not fit. The gateway answers it as a 400 for the context length,
-/// as it does the host's refusal, by the words the two share.
+/// It does not fit. The refusal leads with the code the host's own refusal
+/// leads with (`[context_length_exceeded]`, `runtime::planner::lead_code`),
+/// which the gateway answers as a 400 for the context length.
 pub fn prompt_fits(tokens: usize) -> Result<()> {
     fits(tokens, model::max_sequence_tokens())
 }
@@ -451,8 +452,8 @@ fn fits(tokens: usize, most: u32) -> Result<()> {
         return Ok(());
     }
     Err(format!(
-        "the prompt is {tokens} tokens, past the {most} tokens one sequence holds on this \
-         engine; raise `[engine] max_context` or send fewer tokens"
+        "[context_length_exceeded] the prompt is {tokens} tokens, past the {most} tokens \
+         one sequence holds on this engine; raise `[engine] max_context` or send fewer tokens"
     ))
 }
 
@@ -828,7 +829,8 @@ mod tests {
         assert!(fits(262_144, 262_144).is_ok());
         assert!(fits(usize::MAX, 0).is_ok());
         let why = fits(262_145, 262_144).unwrap_err();
-        // What the gateway knows the refusal by (`ingress::compat::OVERFLOW`).
+        // What the gateway knows the refusal by (`ingress::compat::CODED`).
+        assert!(why.starts_with("[context_length_exceeded] "), "{why}");
         assert!(why.contains("one sequence holds on this engine"), "{why}");
     }
 

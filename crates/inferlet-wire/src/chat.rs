@@ -42,7 +42,27 @@ impl ChatProtocol {
     /// The protocol a request's path names: the three OpenAI routes,
     /// Anthropic's `/v1/messages`, Gemini's `/v1beta/models/...`. With no
     /// path (a program run by hand), the body says which OpenAI API it is.
+    /// Every one of them is a `POST`: another method is a 405 in its shape.
     pub fn of(envelope: &Envelope) -> Result<Self, ApiError> {
+        let protocol = Self::of_path(envelope)?;
+        if envelope.is_post() {
+            Ok(protocol)
+        } else {
+            let mut refusal = protocol.invalid(format!(
+                "`{}` takes POST, not {}",
+                envelope.path, envelope.method
+            ));
+            refusal.status = 405;
+            if let Some(code) = refusal.body.pointer_mut("/error/code")
+                && code.is_u64()
+            {
+                *code = 405.into();
+            }
+            Err(refusal)
+        }
+    }
+
+    fn of_path(envelope: &Envelope) -> Result<Self, ApiError> {
         let path = envelope.path.trim_end_matches('/');
         if path == "/v1/messages" {
             return Ok(Self::Anthropic);

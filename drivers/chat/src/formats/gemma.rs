@@ -361,6 +361,7 @@ fn without_thoughts(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use inferlet_wire::ToolCall;
     use serde_json::json;
 
     fn variant(format: &str) -> Variant {
@@ -422,6 +423,63 @@ mod tests {
                 "{format}"
             );
         }
+    }
+
+    /// Main's `chat-template` Gemma 4 (`Gemma::open`, `cue`,
+    /// `assistant_calls`, `answers`) and this driver write the same text for
+    /// a thinking request with a system message and a tool, a call and its
+    /// result: the system turn opens with `<|think|>`, the tools declared in
+    /// it; the cue is the bare model header; the calling turn stops at
+    /// `<|tool_response>`, where its results follow in the same turn.
+    #[test]
+    fn a_thinking_tool_round_is_the_text_the_chat_template_crate_writes() {
+        let text = |req: &ChatRequest, v: &str| {
+            let variant =
+                Variant::of_args(&json!({"format": "gemma4", "thought_cue": v == "quiet"}));
+            let (pieces, inside) = variant.unwrap().write(req, &[]).unwrap();
+            (pieces.text(), inside)
+        };
+        let tool = r#"{"type":"function","function":{"name":"f"}}"#.to_string();
+        let mut req = ChatRequest::new(vec![
+            Message::text(Role::System, " Be brief. "),
+            Message::text(Role::User, "q"),
+        ]);
+        req.tools = vec![tool];
+        req.thinking = Thinking::Enabled;
+        let open = "<bos><|turn>system\n<|think|>\nBe brief.\
+                    <|tool>declaration:f{description:<|\"|><|\"|>}<tool|><turn|>\n\
+                    <|turn>user\nq<turn|>\n";
+        assert_eq!(
+            text(&req, "quiet"),
+            (format!("{open}<|turn>model\n"), false)
+        );
+
+        let mut called = Message::new(Role::Assistant);
+        called.tool_calls = vec![ToolCall {
+            id: "call_0".into(),
+            name: "f".into(),
+            arguments: r#"{"b":"x","a":1}"#.into(),
+        }];
+        let mut result = Message::text(Role::Tool, "r");
+        result.tool_call_id = Some("call_0".into());
+        req.messages.extend([called, result]);
+        let (written, inside) = text(&req, "quiet");
+        let round = "<|turn>model\n<|tool_call>call:f{a:1,b:<|\"|>x<|\"|>}<tool_call|>\
+                     <|tool_response>response:f{value:<|\"|>r<|\"|>}<tool_response|>";
+        // Thinking, the model is cued into its thought on the results.
+        assert_eq!(written, format!("{open}{round}<|channel>thought\n"));
+        assert!(inside);
+
+        // Not thinking: no `<|think|>`, and the quiet cue closes an empty
+        // thought channel where the release's does.
+        req.thinking = Thinking::Disabled;
+        req.messages.truncate(2);
+        let quiet = open.replace("<|think|>\n", "");
+        assert_eq!(
+            text(&req, "quiet").0,
+            format!("{quiet}<|turn>model\n<|channel>thought\n<channel|>")
+        );
+        assert_eq!(text(&req, "").0, format!("{quiet}<|turn>model\n"));
     }
 
     #[test]

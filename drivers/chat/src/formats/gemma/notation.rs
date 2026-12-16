@@ -256,13 +256,17 @@ impl Reader<'_> {
             }
             return Some(Value::Array(items));
         }
-        // A number, `true`, `false`, `null`, or a string left unquoted.
+        // A number, `true`, `false`, `null` (or Python's `None`, which a
+        // model may write for it), or a string left unquoted.
         let end = self.rest.find([',', '}', ']'])?;
         let word = self.rest[..end].trim();
         if word.is_empty() {
             return None;
         }
-        let read = serde_json::from_str(word).unwrap_or_else(|_| Value::String(word.into()));
+        let read = match word {
+            "None" => Value::Null,
+            _ => serde_json::from_str(word).unwrap_or_else(|_| Value::String(word.into())),
+        };
         self.rest = &self.rest[end..];
         Some(read)
     }
@@ -367,6 +371,7 @@ fn number(n: &serde_json::Number) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::template::{CALL_CLOSE, CALL_OPEN};
 
     #[test]
     fn a_call_is_read_back_as_it_is_written() {
@@ -383,6 +388,47 @@ mod tests {
         assert_eq!(
             parse_call("call:f{city: Paris, <|\"|>n<|\"|>:1}"),
             Some(("f".into(), r#"{"city":"Paris","n":1}"#.into()))
+        );
+    }
+
+    /// Main's `chat-template` Gemma 4 cases (`gemma::tests`), held here:
+    /// the same call reads back to the same name and arguments, and the
+    /// same call and tool are written as the same text.
+    #[test]
+    fn a_call_reads_and_writes_as_the_chat_template_crate_does() {
+        let span = "call:read{path:<|\"|>src/a, b.rs<|\"|>,start:10,all:true,\
+                    tags:[<|\"|>x<|\"|>,2],opt:{k:<|\"|>v}<|\"|>}}";
+        assert_eq!(
+            parse_call(span),
+            Some((
+                "read".to_string(),
+                r#"{"path":"src/a, b.rs","start":10,"all":true,"tags":["x",2],"opt":{"k":"v}"}}"#
+                    .to_string()
+            ))
+        );
+        assert_eq!(parse_call("call:now{}"), Some(("now".into(), "{}".into())));
+        assert_eq!(
+            parse_call("call:f{a:None,b:null}"),
+            Some(("f".into(), r#"{"a":null,"b":null}"#.into()))
+        );
+
+        let mut written = Pieces::new();
+        written.control(CALL_OPEN);
+        call(&mut written, "read", r#"{"start":1,"path":"a.rs"}"#).unwrap();
+        written.control(CALL_CLOSE);
+        assert_eq!(
+            written.text(),
+            "<|tool_call>call:read{path:<|\"|>a.rs<|\"|>,start:1}<tool_call|>"
+        );
+
+        let tool = r#"{"type":"function","function":{"name":"read","description":"Read a file.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"The file."},"lines":{"type":"array","items":{"type":"integer"}}},"required":["path"]}}}"#;
+        let mut declared = Pieces::new();
+        declared.control("<|tool>");
+        declaration(&mut declared, tool).unwrap();
+        declared.control("<tool|>");
+        assert_eq!(
+            declared.text(),
+            "<|tool>declaration:read{description:<|\"|>Read a file.<|\"|>,parameters:{properties:{lines:{items:{type:<|\"|>INTEGER<|\"|>},type:<|\"|>ARRAY<|\"|>},path:{description:<|\"|>The file.<|\"|>,type:<|\"|>STRING<|\"|>}},required:[<|\"|>path<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|>"
         );
     }
 
