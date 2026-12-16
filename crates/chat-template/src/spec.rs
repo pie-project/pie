@@ -31,6 +31,7 @@ pub const FORMATS: &[&str] = &[
     "hy",
     "llama",
     "qwen3_coder",
+    "qwen4",
     "lines",
     "raw",
 ];
@@ -122,7 +123,7 @@ impl Spec {
             "raw" => &["stop"],
             "harmony" | "deepseek" | "dots" | "ergo" | "glm" | "glm47" | "glm45" | "kimi"
             | "kimi3" | "inkling" | "atem" | "atem_open" | "mimo" | "minimax" | "llama"
-            | "qwen3_coder" | "gigachat" => &[],
+            | "qwen3_coder" | "qwen4" | "gigachat" => &[],
             other => {
                 return Err(format!(
                     "`{other}` names no template format; this build ships {}",
@@ -197,6 +198,7 @@ pub fn build(spec: &Spec, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn Instruct>
         "hy" => Arc::new(crate::hy::Hy::try_new(tokenizer, spec.thinking)?),
         "llama" => Arc::new(crate::llama::Llama::try_new(tokenizer)?),
         "qwen3_coder" => Arc::new(crate::qwen3_coder::Qwen3Coder::try_new(tokenizer)?),
+        "qwen4" => Arc::new(crate::qwen4::Qwen4::try_new(tokenizer)?),
         "lines" => Arc::new(crate::lines::Lines::try_new(
             tokenizer,
             spec.bos.as_deref().unwrap_or_default(),
