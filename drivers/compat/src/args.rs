@@ -1,8 +1,8 @@
-//! `[model] driver_args` read by name: a `format`, the release whose values
+//! A route's `args` read by name: a `format`, the release whose values
 //! the driver holds, then the fields stated over it.
 //!
 //! ```
-//! # use crate::args::Args;
+//! # use compat::args::Args;
 //! #[derive(Clone)]
 //! struct Variant {
 //!     date: &'static str,
