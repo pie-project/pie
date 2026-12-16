@@ -113,6 +113,9 @@ fn of_groups(name: &str, entry: &str, deploy: Deploy, groups: &[(&str, &str)]) -
         parts: Some((deploy.parts.iter().chain(&deploy.drafter).cloned()).collect()),
         layers: deploy.layers,
         yarn: deploy.yarn,
+        // Exactly the activations the words spell: a group no word quantizes
+        // reads them as they are, whatever the model states of its release.
+        act: Some(Default::default()),
         ..Knobs::default()
     };
     for (group, word) in groups {
@@ -129,7 +132,10 @@ fn of_groups(name: &str, entry: &str, deploy: Deploy, groups: &[(&str, &str)]) -
         }
         assert!(held > 0, "`{entry}` has no group `{group}`");
         if let Some(act) = precision.act {
-            knobs.act.insert((*group).to_string(), act);
+            knobs
+                .act
+                .get_or_insert_default()
+                .insert((*group).to_string(), act);
         }
     }
     let digest = program
