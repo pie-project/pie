@@ -42,6 +42,85 @@ pub struct Config {
     /// Other workers' part in this one's passes, and its in theirs.
     #[serde(default)]
     pub offload: OffloadConfig,
+    /// The drivers that answer the HTTP API, each at a path prefix: a
+    /// request goes to the one at its path's longest prefix, `/` taking
+    /// every path no longer one does. With none, only the gateway's own
+    /// `/_pie/*` answers.
+    #[serde(default)]
+    pub routes: std::collections::BTreeMap<String, RouteConfig>,
+}
+
+/// A route's driver: its file (`"chatml.wasm"`, looked up among the
+/// install's drivers, or a path, `"./rerank.wasm"`), with the options it
+/// is handed with each request.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum RouteConfig {
+    Driver(String),
+    With(RouteWith),
+}
+
+/// A route's driver with its options: `{ driver = "...", args = { ... } }`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteWith {
+    pub driver: String,
+    #[serde(default)]
+    pub args: Option<toml::Table>,
+}
+
+impl RouteConfig {
+    /// The driver's file, as the configuration names it.
+    #[must_use]
+    pub fn driver(&self) -> &str {
+        match self {
+            RouteConfig::Driver(driver) | RouteConfig::With(RouteWith { driver, .. }) => driver,
+        }
+    }
+
+    /// The route's options as its driver reads them, JSON: `{}` unstated.
+    ///
+    /// # Errors
+    ///
+    /// A value JSON has no spelling for, named by its key under `at`.
+    pub fn args_json(&self, at: &str) -> Result<serde_json::Value> {
+        match self {
+            RouteConfig::With(RouteWith {
+                args: Some(args), ..
+            }) => toml_json(at, args),
+            _ => Ok(serde_json::json!({})),
+        }
+    }
+}
+
+/// `table` as JSON, each value named by its key under `at` where JSON has
+/// no spelling for it.
+fn toml_json(at: &str, table: &toml::Table) -> Result<serde_json::Value> {
+    fn json(at: &str, value: &toml::Value) -> Result<serde_json::Value> {
+        Ok(match value {
+            toml::Value::Datetime(_) => {
+                anyhow::bail!("{at}: JSON has no date or time; state it as a string")
+            }
+            toml::Value::Float(f) => serde_json::Number::from_f64(*f)
+                .ok_or_else(|| anyhow::anyhow!("{at}: JSON has no {f}"))?
+                .into(),
+            toml::Value::String(s) => s.clone().into(),
+            toml::Value::Integer(i) => (*i).into(),
+            toml::Value::Boolean(b) => (*b).into(),
+            toml::Value::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| json(&format!("{at}[{i}]"), item))
+                .collect::<Result<Vec<_>>>()?
+                .into(),
+            toml::Value::Table(table) => toml_json(at, table)?,
+        })
+    }
+    Ok(table
+        .iter()
+        .map(|(key, value)| Ok((key.clone(), json(&format!("{at}.{key}"), value)?)))
+        .collect::<Result<serde_json::Map<_, _>>>()?
+        .into())
 }
 
 impl Config {
@@ -129,6 +208,17 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
+        for (prefix, route) in &self.routes {
+            ensure!(
+                prefix.starts_with('/'),
+                "routes.{prefix:?}: a route is a path prefix, starting `/`"
+            );
+            ensure!(
+                !route.driver().trim().is_empty(),
+                "routes.{prefix:?}: the route must name a driver's file"
+            );
+            route.args_json(&format!("routes.{prefix:?}.args"))?;
+        }
         self.engine.validate()?;
         self.server.validate()?;
         self.runtime.validate(Self::max_frames(self.engine.kind))?;
@@ -596,19 +686,6 @@ pub struct ModelConfig {
     /// The dtype the kv cache is kept at. Omit for the model's default.
     #[serde(default)]
     pub kv_dtype: Option<String>,
-    /// The driver that serves the HTTP API routes: its name (`chatml`, the
-    /// `share/pie/drivers/chatml.wasm` of an install), or a path to a
-    /// component of your own (one with a `/`, or ending `.wasm`);
-    /// `drivers/README.md` gives each model's. Unbound, those routes answer
-    /// 404, and `pie run` works as ever.
-    #[serde(default)]
-    pub driver: Option<String>,
-    /// The driver's own knobs, carried to it with every request and read by
-    /// nothing else: `{ format = "qwen3" }` names the release whose template
-    /// it writes. In the browser they need no `driver`: they are for the
-    /// program its page installs.
-    #[serde(default)]
-    pub driver_args: Option<toml::Table>,
 }
 
 impl ModelConfig {
@@ -631,55 +708,11 @@ impl ModelConfig {
         })
     }
 
-    /// `driver_args` as a driver reads them, JSON: `{}` unstated.
-    ///
-    /// # Errors
-    ///
-    /// A value JSON has no spelling for, named by its key.
-    pub fn driver_args_json(&self) -> Result<serde_json::Value> {
-        fn json(at: &str, value: &toml::Value) -> Result<serde_json::Value> {
-            Ok(match value {
-                toml::Value::Datetime(_) => {
-                    anyhow::bail!("{at}: JSON has no date or time; state it as a string")
-                }
-                toml::Value::Float(f) => serde_json::Number::from_f64(*f)
-                    .ok_or_else(|| anyhow::anyhow!("{at}: JSON has no {f}"))?
-                    .into(),
-                toml::Value::String(s) => s.clone().into(),
-                toml::Value::Integer(i) => (*i).into(),
-                toml::Value::Boolean(b) => (*b).into(),
-                toml::Value::Array(items) => items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, item)| json(&format!("{at}[{i}]"), item))
-                    .collect::<Result<Vec<_>>>()?
-                    .into(),
-                toml::Value::Table(table) => object(at, table)?,
-            })
-        }
-        fn object(at: &str, table: &toml::Table) -> Result<serde_json::Value> {
-            Ok(table
-                .iter()
-                .map(|(key, value)| Ok((key.clone(), json(&format!("{at}.{key}"), value)?)))
-                .collect::<Result<serde_json::Map<_, _>>>()?
-                .into())
-        }
-        object(
-            "model.driver_args",
-            self.driver_args.as_ref().unwrap_or(&toml::Table::new()),
-        )
-    }
-
     fn validate(&self) -> Result<()> {
         ensure!(
             !self.name.is_empty(),
             "model.name must be a non-empty string"
         );
-        ensure!(
-            self.driver.as_ref().is_none_or(|d| !d.trim().is_empty()),
-            "model.driver must name a driver or a path to one"
-        );
-        self.driver_args_json()?;
         ensure!(
             !self.source.trim().is_empty(),
             "model.source must be a path to a `.zt` artifact or checkpoint directory"
@@ -1220,24 +1253,43 @@ where
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_driver_and_its_args_are_the_models_keys() {
-        let with = |keys: &str| {
-            Config::parse(&MINIMAL_METAL.replace("[model]\n", &format!("[model]\n{keys}\n")))
-        };
-        let cfg = with("driver = \"chatml\"\ndriver_args = { thinks = false }").unwrap();
-        assert_eq!(cfg.model.driver.as_deref(), Some("chatml"));
-        // It crosses to an expert-parallel peer whole.
-        let sent = rmp_serde::to_vec_named(&cfg.model).unwrap();
-        let model: ModelConfig = rmp_serde::from_slice(&sent).unwrap();
-        assert_eq!(model.driver_args, cfg.model.driver_args);
-        for (keys, said) in [
-            ("driver = \"\"", "model.driver"),
-            ("driver_args = { at = 2026-01-01 }", "model.driver_args.at"),
-            ("driver_args = { of = [nan] }", "model.driver_args.of[0]"),
+    fn a_route_names_a_driver_with_its_args() {
+        let with = |routes: &str| Config::parse(&format!("{MINIMAL_METAL}\n[routes]\n{routes}\n"));
+        let cfg = with(
+            "\"/v1/embeddings\" = \"embed.wasm\"\n\"/\" = { driver = \"chatml.wasm\", args = { tools = \"xml\", think_cue = true } }",
+        )
+        .unwrap();
+        assert_eq!(cfg.routes["/v1/embeddings"].driver(), "embed.wasm");
+        assert_eq!(cfg.routes["/"].driver(), "chatml.wasm");
+        assert_eq!(
+            cfg.routes["/"].args_json("at").unwrap(),
+            serde_json::json!({"tools": "xml", "think_cue": true})
+        );
+        assert_eq!(
+            cfg.routes["/v1/embeddings"].args_json("at").unwrap(),
+            serde_json::json!({})
+        );
+        for (routes, said) in [
+            ("\"v1\" = \"embed.wasm\"", "path prefix"),
+            ("\"/\" = \"\"", "name a driver"),
+            (
+                "\"/\" = { driver = \"chatml.wasm\", args = { at = 2026-01-01 } }",
+                "args.at",
+            ),
         ] {
-            let why = format!("{:#}", with(keys).unwrap_err());
+            let why = format!("{:#}", with(routes).unwrap_err());
             assert!(why.contains(said), "{why}");
         }
+        // No route, no driver: none is mounted.
+        assert!(Config::parse(MINIMAL_METAL).unwrap().routes.is_empty());
+    }
+
+    #[test]
+    fn a_driver_is_no_key_of_the_model() {
+        let why =
+            Config::parse(&MINIMAL_METAL.replace("[model]\n", "[model]\ndriver = \"chatml\"\n"))
+                .unwrap_err();
+        assert!(format!("{why:#}").contains("driver"), "{why:#}");
     }
 
     /// The defaults said here are `daemon::paths`' own.

@@ -366,7 +366,6 @@ impl ProcessCtx {
     }
 
     /// Gives this launch the request it serves's response sink.
-    #[allow(dead_code, reason = "the worker's serve launch comes next")]
     pub(crate) fn set_serve_sink(&mut self, sink: crate::inferlet::host::serve::ServeSink) {
         self.serve_sink = Some(sink);
     }
@@ -374,6 +373,11 @@ impl ProcessCtx {
     /// The sink of the response this launch serves, where it serves one.
     pub(crate) fn serve_sink(&self) -> Option<&crate::inferlet::host::serve::ServeSink> {
         self.serve_sink.as_ref()
+    }
+
+    /// Whether the served response's body stream is opened: its head went out.
+    pub(crate) fn serve_opened(&self) -> bool {
+        self.serve_opened
     }
 
     /// Marks the served response's body stream opened: false where it was.

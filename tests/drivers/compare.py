@@ -136,7 +136,7 @@ def launch(base: str, tenant: str, path: str, body: dict, continuation: dict | N
         envelope["continuation"] = continuation
     message = {"type": "launch_process", "corr_id": 1, "inferlet": inferlet(route), "input": json.dumps(envelope),
                "capture_outputs": True, "props": {}, "session": None, "files": {}}
-    req = urllib.request.Request(base + "/v1/generate", data=json.dumps(message).encode(),
+    req = urllib.request.Request(base + "/_pie/run", data=json.dumps(message).encode(),
                                  headers={"content-type": "application/json", "x-pie-identity": f"{tenant}/compare"})
     events = []
     with urllib.request.urlopen(req, timeout=300) as resp:

@@ -107,8 +107,10 @@ pie-client submit --path main.py -- --prompt "The capital of France is"
 ```
 
 `pie serve` also speaks the OpenAI, Anthropic, and Gemini APIs on the same
-port, through the model's [driver](drivers/README.md) (`--driver <name>`, or
-`driver` under `[model]`); with none bound, those routes answer 404:
+port, through the [driver](drivers/README.md) mounted at a path prefix
+(`--driver <name>` for `/`, or `[routes]` in the configuration). Pie's own
+endpoints are under `/_pie/`; with no driver mounted, every other path answers
+404:
 
 ```python
 from openai import OpenAI

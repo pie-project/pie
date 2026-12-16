@@ -16,7 +16,7 @@ mkdir -p "$work/cache"
 port=${PIE_LAVAPIPE_PORT:-28419}
 ctrl_port=$((port + 1))
 worker_port=$((port + 2))
-ws="ws://127.0.0.1:$port/v1/ws"
+ws="ws://127.0.0.1:$port/_pie/ws"
 http="http://127.0.0.1:$port"
 
 echo "== a random-weight snapshot"

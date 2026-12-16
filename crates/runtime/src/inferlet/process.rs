@@ -1,5 +1,4 @@
 mod ctx;
-mod driver_args;
 pub(crate) mod gate;
 pub(crate) mod ordered;
 mod output;
@@ -34,6 +33,180 @@ use super::linker;
 use super::program::Program;
 
 const RUN_INTERFACE: &str = "pie:inferlet/run@0.3.0";
+const HANDLER_INTERFACE: &str = "pie:inferlet/handler@0.3.0";
+
+/// The failure `call_err` is, as a process's result says it: a planner
+/// error in its chain leads the text with its code, found by type.
+fn trap_text(call_err: &wasmtime::Error, stderr: Option<String>) -> String {
+    let text = trapped(call_err, stderr);
+    match call_err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::planner::PlannerError>())
+    {
+        Some(error) => error.lead(text),
+        None => text,
+    }
+}
+
+/// `instance`'s `run` on `input`: a `world inferlet` program's launch.
+async fn call_run(
+    store: &mut wasmtime::Store<ProcessCtx>,
+    instance: &wasmtime::component::Instance,
+    input: String,
+) -> Result<String, String> {
+    let Some((_, run_export)) = instance.get_export(&mut *store, None, RUN_INTERFACE) else {
+        return Err(
+            match instance.get_export(&mut *store, None, HANDLER_INTERFACE) {
+                Some(_) => "this program is a driver (`world driver`, it exports `handler`): a \
+                        `[routes]` entry mounts it, and `pie run` launches a `world inferlet` \
+                        program, which exports `run`"
+                    .to_string(),
+                None => "No 'run' interface found".to_string(),
+            },
+        );
+    };
+    let (_, run_func_export) = instance
+        .get_export(&mut *store, Some(&run_export), "run")
+        .ok_or_else(|| "No 'run' function found".to_string())?;
+    let run_func = instance
+        .get_typed_func::<(&str,), (Result<String, String>,)>(&mut *store, &run_func_export)
+        .map_err(|e| format!("Failed to get 'run' function: {e:?}"))?;
+    // A script's component is its language component; the script itself
+    // rides in the launch input.
+    let input = match store.data().script() {
+        Some(script) => script.envelope(&input),
+        None => input,
+    };
+    match run_func.call_async(&mut *store, (&input,)).await {
+        Ok((result,)) => result,
+        Err(call_err) => Err(trap_text(&call_err, store.data().stderr_said())),
+    }
+}
+
+/// `instance`'s `serve` on `served`'s request: a `world driver` program's
+/// launch. Its response goes to the request's sink, whole or as it was
+/// streamed; a failure before any of it went out answers 500, and one
+/// after aborts what was sent.
+async fn call_serve(
+    store: &mut wasmtime::Store<ProcessCtx>,
+    instance: &wasmtime::component::Instance,
+    served: Served,
+) -> Result<String, String> {
+    use crate::inferlet::host::blob::Blob;
+    use crate::inferlet::host::pie::inferlet::serve::Request;
+    use crate::inferlet::host::serve::{Response, ServeEvent};
+    use wasmtime::component::Resource;
+    use wasmtime_wasi::WasiView;
+
+    let Served {
+        request,
+        args,
+        sink,
+    } = served;
+    let failed = |sink: &crate::inferlet::host::serve::ServeSink, opened: bool, why: &str| {
+        if opened {
+            let _ = sink.send(ServeEvent::Abort);
+        } else {
+            Response::Whole {
+                status: 500,
+                headers: vec![(
+                    "content-type".to_string(),
+                    "text/plain; charset=utf-8".to_string(),
+                )],
+                body: bytes::Bytes::from(why.to_string()),
+            }
+            .send(sink);
+        }
+    };
+    let Some((_, handler)) = instance.get_export(&mut *store, None, HANDLER_INTERFACE) else {
+        let why = "this program is no driver: a `[routes]` entry mounts a `world driver` \
+                   program, which exports `handler`, and this one exports `run` (`pie run` \
+                   launches it)";
+        failed(&sink, false, why);
+        return Err(why.to_string());
+    };
+    let Some((_, serve_export)) = instance.get_export(&mut *store, Some(&handler), "serve") else {
+        failed(&sink, false, "the driver exports no `serve`");
+        return Err("No 'serve' function found".to_string());
+    };
+    let serve = match instance
+        .get_typed_func::<(Request, &str), (Resource<Response>,)>(&mut *store, &serve_export)
+    {
+        Ok(serve) => serve,
+        Err(why) => {
+            let why = format!("the driver's `serve` is not the host's: {why:#}");
+            failed(&sink, false, &why);
+            return Err(why);
+        }
+    };
+    let content_type = request
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    let body = match store
+        .data_mut()
+        .ctx()
+        .table
+        .push(Blob::new(request.body, content_type))
+    {
+        Ok(body) => body,
+        Err(why) => {
+            let why = format!("the request body is not held: {why}");
+            failed(&sink, false, &why);
+            return Err(why);
+        }
+    };
+    store.data_mut().set_serve_sink(sink.clone());
+    let request = Request {
+        method: request.method,
+        path: request.path,
+        query: request.query,
+        headers: request.headers,
+        body,
+    };
+    match serve.call_async(&mut *store, (request, &args)).await {
+        Ok((response,)) => match store.data_mut().ctx().table.delete(response) {
+            Ok(response) => {
+                response.send(&sink);
+                Ok(String::new())
+            }
+            Err(why) => {
+                let why = format!("the driver's response is not the host's: {why}");
+                failed(&sink, store.data().serve_opened(), &why);
+                Err(why)
+            }
+        },
+        Err(call_err) => {
+            let why = trap_text(&call_err, store.data().stderr_said());
+            failed(&sink, store.data().serve_opened(), &why);
+            Err(why)
+        }
+    }
+}
+
+/// An HTTP request a driver serves, as its route hands it over.
+#[derive(Debug, Clone)]
+pub(crate) struct ServedRequest {
+    pub method: crate::inferlet::host::pie::inferlet::serve::Method,
+    pub path: String,
+    pub query: String,
+    pub headers: Vec<(String, String)>,
+    pub body: bytes::Bytes,
+}
+
+/// A launch that serves a request: what its driver's `serve` is called
+/// with, and where the response goes.
+pub(crate) struct Served {
+    pub request: ServedRequest,
+    /// The route's args, as JSON.
+    pub args: String,
+    pub sink: crate::inferlet::host::serve::ServeSink,
+}
+
+/// The served request of each launch that serves one, taken as it runs.
+static SERVED: LazyLock<Mutex<HashMap<ProcessId, Served>>> = LazyLock::new(Default::default);
 
 static RESTARTABLE: LazyLock<RwLock<HashSet<ProcessId>>> = LazyLock::new(Default::default);
 static RESTART_REQUESTED: LazyLock<RwLock<HashSet<ProcessId>>> = LazyLock::new(Default::default);
@@ -715,6 +888,34 @@ pub(crate) fn spawn(
         arrival,
         executors,
         false,
+        None,
+    )
+    .map(|(id, _)| id)
+}
+
+/// Launches `program`, a driver, to serve one request: its response goes
+/// to `served.sink` as it is made, and the launch sends nothing else.
+pub(crate) fn spawn_served(
+    username: String,
+    program: Program,
+    served: Served,
+    arrival: Arrival,
+) -> Result<ProcessId> {
+    spawn_inner(
+        username,
+        program,
+        String::new(),
+        Arc::new(client::Files::new()),
+        None,
+        false,
+        Arc::new(Mutex::new(None)),
+        None,
+        None,
+        None,
+        arrival,
+        Vec::new(),
+        false,
+        Some(served),
     )
     .map(|(id, _)| id)
 }
@@ -752,6 +953,7 @@ pub(crate) fn spawn_watched(
         arrival,
         executors,
         true,
+        None,
     )?;
     Ok((id, watch.expect("a watch was asked for")))
 }
@@ -774,8 +976,8 @@ fn spawn_inner(
     arrival: Arrival,
     executors: Vec<String>,
     watch_departure: bool,
+    served: Option<Served>,
 ) -> Result<(ProcessId, Option<crate::planner::DepartureWatch>)> {
-    let input = driver_args::laid(input)?;
     let _weights = crate::model::reload::launching()?;
     let id = Uuid::new_v4();
     // Before anything is held under the id, so no departure is missed.
@@ -811,7 +1013,11 @@ fn spawn_inner(
         executors,
         departure,
     );
+    if let Some(served) = served {
+        SERVED.lock().unwrap().insert(id, served);
+    }
     if let Err(error) = SERVICES.spawn(id, || process) {
+        SERVED.lock().unwrap().remove(&id);
         if let Some(planner) = crate::planner::planner_of(id) {
             planner.unregister(id);
         }
@@ -1167,55 +1373,13 @@ impl Process {
                 crate::handle::enter(process_id).await?;
             }
 
-            let run_interface = RUN_INTERFACE;
-
-            let (_, run_export) = instance
-                .get_export(&mut store, None, run_interface)
-                .ok_or_else(|| "No 'run' interface found".to_string())?;
-
-            let (_, run_func_export) = instance
-                .get_export(&mut store, Some(&run_export), "run")
-                .ok_or_else(|| "No 'run' function found".to_string())?;
-
-            let run_func = instance
-                .get_typed_func::<(&str,), (Result<String, String>,)>(&mut store, &run_func_export)
-                .map_err(|e| format!("Failed to get 'run' function: {e:?}"))?;
-
-            // A script's component is its language component; the script
-            // itself rides in the launch input.
-            let input = match store.data().script() {
-                Some(script) => script.envelope(&input),
-                None => input,
-            };
-
+            let served = SERVED.lock().unwrap().remove(&process_id);
             let wasm_run_start = Instant::now();
-            let call = run_func.call_async(&mut store, (&input,));
-            let called = call.await;
-            let result = match called {
-                Ok((Ok(output),)) => {
-                    wasm_run_us = duration_us(wasm_run_start.elapsed());
-                    Ok(output)
-                }
-                Ok((Err(runtime_err),)) => {
-                    wasm_run_us = duration_us(wasm_run_start.elapsed());
-                    Err(runtime_err)
-                }
-                Err(call_err) => {
-                    wasm_run_us = duration_us(wasm_run_start.elapsed());
-                    let text = trapped(&call_err, store.data().stderr_said());
-                    // A planner error in the trap's chain leads the text
-                    // with its code, found by type.
-                    Err(
-                        match call_err
-                            .chain()
-                            .find_map(|cause| cause.downcast_ref::<crate::planner::PlannerError>())
-                        {
-                            Some(error) => error.lead(text),
-                            None => text,
-                        },
-                    )
-                }
+            let result = match served {
+                Some(served) => call_serve(&mut store, &instance, served).await,
+                None => call_run(&mut store, &instance, input).await,
             };
+            wasm_run_us = duration_us(wasm_run_start.elapsed());
             admission_wait_us = store.data().admission_wait_us();
             tracing::debug!(
                 target: "pie::launch",
@@ -1287,6 +1451,7 @@ impl Process {
             self.arrival.clone(),
             self.executors.clone(),
             false,
+            None,
         )
         .map(|(id, _)| id);
         match spawned {

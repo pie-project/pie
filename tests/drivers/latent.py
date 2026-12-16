@@ -41,7 +41,7 @@ def launch(base, name, inp, tenant):
     """The process's return value and the files it sent, by name."""
     msg = {"type": "launch_process", "corr_id": 1, "inferlet": name, "input": json.dumps(inp),
            "capture_outputs": True, "props": {}, "session": None, "files": {}}
-    req = urllib.request.Request(base + "/v1/generate", data=json.dumps(msg).encode(),
+    req = urllib.request.Request(base + "/_pie/run", data=json.dumps(msg).encode(),
                                  headers={"content-type": "application/json",
                                           "x-pie-identity": f"{tenant}/latent-gate"})
     value, files, bufs, error = None, {}, {}, None

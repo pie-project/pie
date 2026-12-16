@@ -1,21 +1,22 @@
 # Drivers
 
-A driver is the program that serves the HTTP API routes of a model: it reads
-the request, writes the prompt as the release's chat template does, and reads
-the answer back. Which one serves is the configuration's to say:
+A driver is the program that serves HTTP paths of a model: it reads the
+request, writes the prompt as the release's chat template does, and reads the
+answer back. Which one serves which paths is the configuration's to say, by
+path prefix; a request goes to the route of its path's longest prefix:
 
 ```toml
-[model]
-driver = "chatml"
-driver_args = { format = "qwen3" }
+[routes]
+"/" = { driver = "chatml.wasm", args = { format = "qwen3" } }
+"/v1/embeddings" = "embed.wasm"
 ```
 
-`driver` is a name (`share/pie/drivers/<name>.wasm` of an install) or a path to
-a component of your own; `--driver` says the same on the command line. With
-none, the routes answer 404 and `pie run` works as ever. Nothing is guessed from
-the model or its tokenizer: the wrong template answers fluently and worse.
+A driver is a file among the install's (`share/pie/drivers/`) or a path to a
+component of your own (one with a `/`); `--driver chatml.wasm` mounts one at
+`/`. With no route, every path but the gateway's own `/_pie/*` answers 404 and
+`pie run` works as ever.
 
-`driver_args` is the driver's own. A driver that writes more than one release's
+A route's `args` are its driver's own, handed to it with each request. A driver that writes more than one release's
 template is told which by `format`, and refuses a request where it is missing or
 unknown, listing those it has. Any other key changes one thing the format says,
 for a fine-tune whose template differs there.

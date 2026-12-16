@@ -143,7 +143,7 @@ pub struct CommonOverrides {
     pub model: Option<String>,
     /// The program serving `model` (`<spec> <weights>` on the CLI).
     pub spec: Option<String>,
-    /// The driver bound to the HTTP API routes: a name or a path.
+    /// The driver of the route `/`: a file name or a path.
     pub driver: Option<String>,
     pub listen: Option<SocketAddr>,
     pub engine: Option<String>,
@@ -363,8 +363,12 @@ pub fn apply_common_overrides(cfg: &mut Config, common: &CommonOverrides) -> Res
     if let Some(spec) = &common.spec {
         cfg.model.spec = Some(spec.clone());
     }
+    // `--driver x.wasm` is the route `/`.
     if let Some(driver) = &common.driver {
-        cfg.model.driver = Some(driver.clone());
+        cfg.routes.insert(
+            "/".to_string(),
+            crate::config::RouteConfig::Driver(driver.clone()),
+        );
     }
     if let Some(engine) = &common.engine {
         cfg.engine.kind = toml::Value::String(engine.clone())

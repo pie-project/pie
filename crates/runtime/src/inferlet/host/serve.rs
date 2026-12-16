@@ -2,7 +2,6 @@
 //! it. The host owns it: a driver makes one only through these
 //! constructors, and only the host writes it to the client, as
 //! [`ServeEvent`]s on the sink its launch was given.
-#![allow(dead_code, reason = "the worker's serve launch comes next")]
 
 use crate::inferlet::ProcessCtx;
 use crate::inferlet::host::blob::Blob;

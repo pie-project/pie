@@ -141,8 +141,7 @@ impl TokenRx {
 
     /// The turn ended because its worker was lost after it had sent the
     /// client output: what it sent cannot be unsent, so it was not run
-    /// again. An ingress that knows the API may continue it
-    /// (`ingress::compat`); any other client is told to retry.
+    /// again: its client is told to retry.
     #[must_use]
     pub fn lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
@@ -734,6 +733,11 @@ impl Sessions {
                 {
                     resume_hook = Some(resume.clone());
                 }
+                // A served request's head is output: the client has its
+                // status, so the request is not run again.
+                if message.served().is_some() {
+                    turn.emitted = true;
+                }
                 if let ServerMessage::ProcessEvent { process_id, .. }
                 | ServerMessage::File { process_id, .. } = message
                 {
@@ -771,6 +775,19 @@ impl Sessions {
     }
 
     fn note(&self, turn: &mut TurnState, req_id: ReqId, message: &ServerMessage) {
+        if let ClientMessage::Serve { corr_id, .. } = &turn.request.message {
+            match message {
+                ServerMessage::Response {
+                    corr_id: answered,
+                    ok: false,
+                    ..
+                } if answered == corr_id => turn.outcome = Some(Outcome::Failed),
+                ServerMessage::ServeEnd { .. } => turn.outcome = Some(Outcome::Completed),
+                ServerMessage::ServeAbort { .. } => turn.outcome = Some(Outcome::Failed),
+                _ => {}
+            }
+            return;
+        }
         let ClientMessage::LaunchProcess { corr_id, .. } = &turn.request.message else {
             return;
         };
@@ -1077,7 +1094,7 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
             for (req_id, open) in affected {
                 enum Next {
                     Again(Box<Request>),
-                    Lost(mpsc::Sender<Tokens>, Option<String>),
+                    Lost(mpsc::Sender<Tokens>, Option<ServerMessage>),
                     End,
                 }
                 let next = {
@@ -1102,7 +1119,25 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
                         // structured error instead of hanging on a relaunch.
                         turn.lost.store(true, Ordering::Release);
                         tracing::info!(req = %req_id, from = %old, "a turn that sent output lost its worker");
-                        Next::Lost(turn.sink.clone(), turn.process.clone())
+                        // Its client is told so: a served request's
+                        // response is cut short, a process's turn errs.
+                        let told =
+                            match &turn.request.message {
+                                ClientMessage::Serve { corr_id, .. } => {
+                                    Some(ServerMessage::ServeAbort {
+                                        corr_id: *corr_id,
+                                        reason: LOST_AFTER_OUTPUT.to_string(),
+                                    })
+                                }
+                                _ => turn.process.clone().map(|process_id| {
+                                    ServerMessage::ProcessEvent {
+                                        process_id,
+                                        event: "error".to_string(),
+                                        value: LOST_AFTER_OUTPUT.to_string(),
+                                    }
+                                }),
+                            };
+                        Next::Lost(turn.sink.clone(), told)
                     } else {
                         relaunch(turn, old);
                         tracing::info!(req = %req_id, from = %old, "running a turn again: its worker dropped it before it sent output");
@@ -1113,21 +1148,15 @@ fn spawn_drop_watcher(inner: Arc<Inner>) {
                     Next::Again(request) => {
                         let _ = inner.dispatch(req_id, &request, &open).await;
                     }
-                    Next::Lost(sink, process_id) => {
+                    Next::Lost(sink, told) => {
                         // Ended first, so nothing the lost worker still sends
                         // reaches the client after the error; told on its
                         // own, so a client that does not read holds no other
                         // turn's recovery.
                         inner.end(req_id, Outcome::Failed, By::Host);
-                        if let Some(process_id) = process_id {
+                        if let Some(told) = told {
                             tokio::spawn(async move {
-                                let _ = sink
-                                    .send(Tokens::Chunk(ServerMessage::ProcessEvent {
-                                        process_id,
-                                        event: "error".to_string(),
-                                        value: LOST_AFTER_OUTPUT.to_string(),
-                                    }))
-                                    .await;
+                                let _ = sink.send(Tokens::Chunk(told)).await;
                             });
                         }
                     }

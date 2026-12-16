@@ -250,6 +250,47 @@ pub enum ClientMessage {
         #[serde(default)]
         version: Option<u64>,
     },
+
+    /// An HTTP request for the driver its worker mounts on the longest
+    /// prefix of `path` (`[routes]`), relayed as it came. Answered by
+    /// [`ServerMessage::ServeHead`], its body's [`ServerMessage::ServeChunk`]s
+    /// and [`ServerMessage::ServeEnd`], or [`ServerMessage::ServeAbort`]; a
+    /// request no route takes is refused with a [`ServerMessage::Response`].
+    #[serde(rename = "serve")]
+    Serve {
+        corr_id: u32,
+        method: String,
+        path: String,
+        query: String,
+        headers: Vec<(String, String)>,
+        body: ServeBody,
+        // Always written: msgpack reads fields by place, so none may be
+        // skipped.
+        #[serde(default)]
+        props: Props,
+        #[serde(default)]
+        session: Option<String>,
+    },
+}
+
+/// A served request's body: its bytes where they are small, else the hash
+/// of the blob the request's gateway holds for it (`fabric`'s `BlobRef`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServeBody {
+    Inline(serde_bytes::ByteBuf),
+    Blob { hash: String, size: u64 },
+}
+
+impl ServeBody {
+    /// The largest body that goes inline.
+    pub const INLINE_MAX: usize = 64 * 1024;
+
+    /// `bytes`, inline.
+    #[must_use]
+    pub fn inline(bytes: impl Into<Vec<u8>>) -> Self {
+        ServeBody::Inline(serde_bytes::ByteBuf::from(bytes.into()))
+    }
 }
 
 impl ClientMessage {
@@ -292,7 +333,8 @@ impl ClientMessage {
             | ClientMessage::TerminateProcess { corr_id, .. }
             | ClientMessage::ListProcesses { corr_id }
             | ClientMessage::Ping { corr_id }
-            | ClientMessage::ReloadWeights { corr_id, .. } => Some(*corr_id),
+            | ClientMessage::ReloadWeights { corr_id, .. }
+            | ClientMessage::Serve { corr_id, .. } => Some(*corr_id),
             ClientMessage::SignalProcess { .. } | ClientMessage::TransferFile { .. } => None,
         }
     }
@@ -312,7 +354,8 @@ impl ClientMessage {
             | ClientMessage::TerminateProcess { corr_id, .. }
             | ClientMessage::ListProcesses { corr_id }
             | ClientMessage::Ping { corr_id }
-            | ClientMessage::ReloadWeights { corr_id, .. } => Some(corr_id),
+            | ClientMessage::ReloadWeights { corr_id, .. }
+            | ClientMessage::Serve { corr_id, .. } => Some(corr_id),
             ClientMessage::SignalProcess { .. } | ClientMessage::TransferFile { .. } => None,
         }
     }
@@ -346,6 +389,53 @@ pub enum ServerMessage {
         #[serde(default)]
         name: Option<String>,
     },
+
+    /// A served response's status and headers: sent first, once.
+    #[serde(rename = "serve_head")]
+    ServeHead {
+        corr_id: u32,
+        status: u16,
+        headers: Vec<(String, String)>,
+    },
+
+    /// The next bytes of a served response's body.
+    #[serde(rename = "serve_chunk")]
+    ServeChunk {
+        corr_id: u32,
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+
+    /// A served response is whole.
+    #[serde(rename = "serve_end")]
+    ServeEnd { corr_id: u32 },
+
+    /// A served response is cut short: what its client has is not whole.
+    #[serde(rename = "serve_abort")]
+    ServeAbort { corr_id: u32, reason: String },
+}
+
+impl ServerMessage {
+    /// The served request this message answers, where it answers one.
+    #[must_use]
+    pub fn served(&self) -> Option<u32> {
+        match self {
+            ServerMessage::ServeHead { corr_id, .. }
+            | ServerMessage::ServeChunk { corr_id, .. }
+            | ServerMessage::ServeEnd { corr_id }
+            | ServerMessage::ServeAbort { corr_id, .. } => Some(*corr_id),
+            _ => None,
+        }
+    }
+
+    /// Whether this message ends a served response.
+    #[must_use]
+    pub fn ends_serving(&self) -> bool {
+        matches!(
+            self,
+            ServerMessage::ServeEnd { .. } | ServerMessage::ServeAbort { .. }
+        )
+    }
 }
 
 /// Summary of a running inferlet process returned by [`ClientMessage::ListProcesses`].

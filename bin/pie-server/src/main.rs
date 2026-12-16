@@ -39,10 +39,11 @@ struct Cli {
     /// GGUF), as it is stored.
     weights: Option<String>,
 
-    /// The driver that serves the HTTP API routes: its name (`chatml`) or a
-    /// path to a component (`./my_driver.wasm`), overriding `[model] driver`.
-    /// With none, those routes answer 404.
-    #[arg(long, value_name = "NAME|PATH")]
+    /// The driver that answers every HTTP path but `/_pie/*`: shorthand for
+    /// the route `/` (`[routes] "/" = "chatml.wasm"`), by its file among the
+    /// install's drivers or by path (`./my_driver.wasm`).
+    /// With no route, those paths answer 404.
+    #[arg(long, value_name = "FILE|PATH")]
     driver: Option<String>,
 
     /// Client HTTP/WebSocket listen address (`host:port`, default `127.0.0.1:8080`).
@@ -343,13 +344,13 @@ mod tests {
         assert_eq!(cfg.model.source, "/tmp/Qwen3.5-0.8B");
         assert_eq!(cfg.model.spec.as_deref(), Some("qwen35_d0p8b"));
         assert_eq!(cfg.model.name, "qwen35_d0p8b");
-        assert_eq!(cfg.model.driver, None);
-        // `--driver` wins over the file's, whose knobs stand.
+        assert!(cfg.routes.is_empty());
+        // `--driver` is the route `/`, over the file's; its other routes stand.
         let cli = Cli::try_parse_from(["pie-server", "m.zt", "--driver", "./mine.wasm"]).unwrap();
-        let file = "[model]\ndriver = \"chatml\"\ndriver_args = { thinks = false }\n";
+        let file = "[routes]\n\"/\" = \"chatml.wasm\"\n\"/v1/embeddings\" = \"embed.wasm\"\n";
         let cfg = build_config(file, None, &cli.common_overrides()).expect("valid config");
-        assert_eq!(cfg.model.driver.as_deref(), Some("./mine.wasm"));
-        assert_eq!(cfg.model.driver_args_json().unwrap()["thinks"], false);
+        assert_eq!(cfg.routes["/"].driver(), "./mine.wasm");
+        assert_eq!(cfg.routes["/v1/embeddings"].driver(), "embed.wasm");
         // One positional is a model path, as before.
         let cli = Cli::try_parse_from(["pie-server", "/tmp/qwen3.zt"]).unwrap();
         assert_eq!(cli.common_overrides().spec, None);

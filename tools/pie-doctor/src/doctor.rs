@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::Result;
-use runtime::inferlet::program::{Language, Program, ProgramRef, Repository};
+use runtime::inferlet::program::Language;
 
 use crate::ui::{Mark, Palette};
 
@@ -164,7 +164,6 @@ pub fn run(opts: &DoctorOptions) -> Result<crate::ui::Answer> {
     let named_engine = loaded_cfg.as_ref().and_then(LoadedConfig::named_engine);
 
     let languages_dir = parsed_cfg.and_then(|c| c.runtime.languages_dir.as_deref());
-    let inferlets_dir = parsed_cfg.and_then(|c| c.runtime.inferlets_dir.as_deref());
     let models_dir = opts
         .models_dir
         .as_deref()
@@ -191,7 +190,7 @@ pub fn run(opts: &DoctorOptions) -> Result<crate::ui::Answer> {
             .map(|l| check_language(l, languages_dir)),
     );
     sections.push(("system", system));
-    sections.push(("built-in inferlets", check_builtin_inferlets(inferlets_dir)));
+    sections.push(("routes", check_routes(parsed_cfg)));
     sections.push(("models", check_models(models_dir, kernels_dir)));
     sections.push(("gpus", check_gpus(named_engine.as_deref())));
     sections.push((
@@ -380,29 +379,31 @@ fn absent_because(name: &str) -> String {
     }
 }
 
-fn installed(inferlets_dir: Option<&Path>, name: &str) -> Option<Program> {
-    let dir = inferlets_dir?;
-    let repo = Repository::new(dir.to_path_buf());
-    repo.resolve(None, &ProgramRef::parse(name).ok()?).ok()
-}
-
-fn check_builtin_inferlets(inferlets_dir: Option<&Path>) -> Checks {
-    let what = "every `/v1/*` and `/v1beta/*` request";
-    let driver = match installed(inferlets_dir, client::DRIVER) {
-        Some(overridden) => (
-            client::DRIVER.to_string(),
-            format!(
-                "{overridden} in `[runtime] inferlets_dir` serves {what} in the bound driver's place"
-            ),
+/// The drivers `[routes]` mounts, each where it is mounted: the HTTP paths
+/// outside `/_pie/*` it answers.
+fn check_routes(config: Option<&server::Config>) -> Checks {
+    let routes = config
+        .map(|c| &c.routes)
+        .filter(|routes| !routes.is_empty());
+    let Some(routes) = routes else {
+        return vec![(
+            "/".to_string(),
+            "no `[routes]` mounts a driver: every HTTP path but `/_pie/*` answers 404 \
+             (`--driver <file>.wasm` mounts one at `/`)"
+                .to_string(),
             Status::Pass,
-        ),
-        None => (
-            client::DRIVER.to_string(),
-            format!("the driver `[model] driver` binds serves {what}; with none, it answers 404"),
-            Status::Pass,
-        ),
+        )];
     };
-    vec![driver]
+    routes
+        .iter()
+        .map(|(prefix, route)| {
+            (
+                prefix.clone(),
+                format!("`{}` answers the paths under it", route.driver()),
+                Status::Pass,
+            )
+        })
+        .collect()
 }
 
 fn check_models(overlay_dir: Option<&Path>, kernels_dir: Option<&Path>) -> Checks {
@@ -712,10 +713,6 @@ mod tests {
                 builtin.name
             );
         }
-        assert!(
-            builtins::find(client::DRIVER).is_none(),
-            "the drivers' one name is the bound driver's, no built-in's"
-        );
     }
 
     #[test]

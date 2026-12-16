@@ -54,12 +54,11 @@ pub struct Settings {
     /// its package ships and no search beside the host's executable finds
     /// ([`crate::set_share_dir`]).
     pub share_dir: Option<PathBuf>,
-    /// See [`crate::config::ModelConfig::driver`]: the driver that serves the
-    /// API requests' program (`driver`), by name (`chatml`, read from
-    /// `share_dir`'s `drivers`) or by path. None serves them with nothing for a
-    /// model a program describes.
+    /// The driver of the route `/` (see [`crate::config::Config::routes`]),
+    /// by the name the page ships it under (`chatml`). None mounts nothing:
+    /// only `/_pie/*` answers.
     pub driver: Option<String>,
-    /// See [`crate::config::ModelConfig::driver_args`]: the driver's knobs.
+    /// The route's options, handed to its driver with each request.
     #[serde(deserialize_with = "knobs")]
     pub driver_args: Option<toml::Table>,
 }
@@ -114,11 +113,17 @@ impl Settings {
         if let Some(spec) = &self.spec {
             model.insert("spec".into(), spec.as_str().into());
         }
+        // The page's driver answers every path: the route `/`, named by its
+        // file among those the page ships.
         if let Some(driver) = &self.driver {
-            model.insert("driver".into(), driver.as_str().into());
-        }
-        if let Some(args) = &self.driver_args {
-            model.insert("driver_args".into(), args.clone().into());
+            let mut route = toml::Table::new();
+            route.insert("driver".into(), format!("{driver}.wasm").into());
+            if let Some(args) = &self.driver_args {
+                route.insert("args".into(), args.clone().into());
+            }
+            let mut routes = toml::Table::new();
+            routes.insert("/".into(), route.into());
+            document.insert("routes".into(), routes.into());
         }
         let mut engine = toml::Table::new();
         engine.insert("type".into(), kind.as_str().into());
@@ -262,25 +267,25 @@ mod tests {
         assert_eq!(config.runtime.frame_size, u32::from(Runahead::STEPS_MAX));
     }
 
-    /// The driver and its knobs are the model's, as `[model]` states them.
+    /// The page's driver, with its knobs, is the route `/`.
     #[test]
-    fn a_driver_and_its_knobs_are_the_models() {
+    fn a_driver_and_its_knobs_are_the_root_route() {
         let settings = Settings::parse(
             r#"{"driver": "chatml", "driver_args": {"thinks": false, "depth": [1, 2.5]}}"#,
         )
         .unwrap();
         let config = settings.config(Path::new("model.zt")).unwrap();
-        assert_eq!(config.model.driver.as_deref(), Some("chatml"));
-        assert_eq!(
-            config.model.driver_args_json().unwrap(),
-            serde_json::json!({"thinks": false, "depth": [1, 2.5]})
-        );
+        let root = &config.routes["/"];
+        assert_eq!(root.driver(), "chatml.wasm");
+        let args = serde_json::json!({"thinks": false, "depth": [1, 2.5]});
+        assert_eq!(root.args_json("args").unwrap(), args);
         // TOML states the same knobs.
         let settings = Settings::parse(
             "driver = \"chatml\"\ndriver_args = { thinks = false, depth = [1, 2.5] }",
         )
         .unwrap();
-        assert_eq!(settings.driver_args, config.model.driver_args);
+        let config = settings.config(Path::new("model.zt")).unwrap();
+        assert_eq!(config.routes["/"].args_json("args").unwrap(), args);
         let why = Settings::parse(r#"{"driver_args": {"of": [null]}}"#).unwrap_err();
         assert!(format!("{why:#}").contains("driver_args.of[0]"), "{why:#}");
     }

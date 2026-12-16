@@ -2,9 +2,9 @@ use crate::crypto::ParsedPrivateKey;
 use crate::error::{Error, Result};
 use crate::message::{
     CHUNK_SIZE_BYTES, ClientMessage, Files, GrammarSource, HandleKind, HandleName, HandleOp,
-    Handles, Props, ServerMessage,
+    Handles, Props, ServeBody, ServerMessage,
 };
-use crate::utils::IdPool;
+use crate::utils::{IdGuard, IdPool};
 use base64::Engine;
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -112,6 +112,58 @@ struct ClientInner {
     pending_requests: DashMap<CorrId, oneshot::Sender<(bool, String)>>,
     process_events: StdMutex<HashMap<String, ProcessEventRoute>>,
     pending_downloads: DashMap<String, Mutex<DownloadState>>,
+    /// Each served request's answer, by its correlation id, until it ends.
+    pending_serves: DashMap<CorrId, UnboundedSender<Served>>,
+}
+
+/// A part of a served request's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Served {
+    /// The status and headers: first, once.
+    Head {
+        status: u16,
+        headers: Vec<(String, String)>,
+    },
+    /// A piece of the body.
+    Chunk(Bytes),
+    /// The body is whole.
+    End,
+    /// The body was cut short, with why.
+    Abort(String),
+    /// No driver took the request (no route serves its path, or the launch
+    /// was refused), with why.
+    Refused(String),
+}
+
+impl Served {
+    /// Whether nothing follows this part.
+    #[must_use]
+    pub fn ends(&self) -> bool {
+        matches!(self, Served::End | Served::Abort(_) | Served::Refused(_))
+    }
+}
+
+/// A request served by the driver of its path's route: its answer, as it
+/// comes.
+#[derive(Debug)]
+pub struct ServeStream {
+    corr_id: IdGuard<CorrId>,
+    inner: Arc<ClientInner>,
+    rx: mpsc::UnboundedReceiver<Served>,
+}
+
+impl ServeStream {
+    /// The next part of the answer; `None` once it ended or the connection
+    /// closed.
+    pub async fn recv(&mut self) -> Option<Served> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for ServeStream {
+    fn drop(&mut self) {
+        self.inner.pending_serves.remove(&*self.corr_id);
+    }
 }
 
 #[derive(Debug)]
@@ -215,6 +267,7 @@ impl Client {
             pending_requests: DashMap::new(),
             process_events: StdMutex::new(HashMap::new()),
             pending_downloads: DashMap::new(),
+            pending_serves: DashMap::new(),
         });
 
         let writer_handle = task::spawn(async move {
@@ -267,6 +320,7 @@ impl Client {
             pending_requests: DashMap::new(),
             process_events: StdMutex::new(HashMap::new()),
             pending_downloads: DashMap::new(),
+            pending_serves: DashMap::new(),
         });
         let writer_handle = task::spawn(async move {
             while let Some(bin) = ws_writer_rx.recv().await {
@@ -320,6 +374,46 @@ impl Client {
         self.inner.pending_requests.insert(*corr_id_guard, tx);
         self.inner.send(&msg)?;
         rx.await.map_err(|_| Error::Disconnected)
+    }
+
+    /// Sends an HTTP request to the driver its path's route mounts, as the
+    /// gateway relays one: `body` goes inline, so it is at most
+    /// [`ServeBody::INLINE_MAX`] bytes.
+    pub async fn serve(
+        &self,
+        method: &str,
+        path: &str,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        props: Props,
+    ) -> Result<ServeStream> {
+        if body.len() > ServeBody::INLINE_MAX {
+            return Err(Error::Internal(format!(
+                "a served request's body goes inline, at most {} bytes; this is {}",
+                ServeBody::INLINE_MAX,
+                body.len()
+            )));
+        }
+        let corr_id = self.inner.corr_id_pool.acquire().await?;
+        let (tx, rx) = unbounded_channel();
+        self.inner.pending_serves.insert(*corr_id, tx);
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let stream = ServeStream {
+            corr_id,
+            inner: self.inner.clone(),
+            rx,
+        };
+        self.inner.send(&ClientMessage::Serve {
+            corr_id: *stream.corr_id,
+            method: method.to_string(),
+            path: path.to_string(),
+            query: query.to_string(),
+            headers,
+            body: ServeBody::inline(body),
+            props,
+            session: None,
+        })?;
+        Ok(stream)
     }
 
     pub async fn authenticate(
@@ -816,6 +910,18 @@ impl ClientInner {
 
 async fn handle_server_message(msg: ServerMessage, inner: &Arc<ClientInner>) {
     match msg {
+        ServerMessage::ServeHead {
+            corr_id,
+            status,
+            headers,
+        } => serve_part(inner, corr_id, Served::Head { status, headers }),
+        ServerMessage::ServeChunk { corr_id, data } => {
+            serve_part(inner, corr_id, Served::Chunk(Bytes::from(data)));
+        }
+        ServerMessage::ServeEnd { corr_id } => serve_part(inner, corr_id, Served::End),
+        ServerMessage::ServeAbort { corr_id, reason } => {
+            serve_part(inner, corr_id, Served::Abort(reason));
+        }
         ServerMessage::Response {
             corr_id,
             ok,
@@ -823,6 +929,8 @@ async fn handle_server_message(msg: ServerMessage, inner: &Arc<ClientInner>) {
         } => {
             if let Some((_, sender)) = inner.pending_requests.remove(&corr_id) {
                 sender.send((ok, result)).ok();
+            } else if !ok {
+                serve_part(inner, corr_id, Served::Refused(result));
             }
         }
         ServerMessage::ProcessEvent {
@@ -889,8 +997,20 @@ async fn handle_server_message(msg: ServerMessage, inner: &Arc<ClientInner>) {
     }
 }
 
+/// `part` of the answer to the served request `corr_id`, where one waits.
+fn serve_part(inner: &ClientInner, corr_id: CorrId, part: Served) {
+    let ends = part.ends();
+    if let Some(sender) = inner.pending_serves.get(&corr_id) {
+        sender.send(part).ok();
+    }
+    if ends {
+        inner.pending_serves.remove(&corr_id);
+    }
+}
+
 async fn handle_server_termination(inner: &Arc<ClientInner>) {
     inner.pending_requests.clear();
+    inner.pending_serves.clear();
     inner
         .process_events
         .lock()
@@ -1028,6 +1148,7 @@ mod tests {
             pending_requests: DashMap::new(),
             process_events: StdMutex::new(HashMap::new()),
             pending_downloads: DashMap::new(),
+            pending_serves: DashMap::new(),
         })
     }
 

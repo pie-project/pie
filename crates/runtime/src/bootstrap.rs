@@ -140,13 +140,9 @@ pub struct Config {
     /// The built-in inferlets: the system's programs, each under whatever
     /// the operator installs of its name in `inferlets_dir`.
     pub builtin_programs: Vec<BuiltinProgram>,
-    /// The knobs of the driver that serves the API routes, carried to it in
-    /// each request's Envelope (`[model] driver_args`), where any are stated.
-    pub driver_args: Option<serde_json::Value>,
-    /// What an API request is told of the driver to bind where none serves
-    /// the API routes (the drivers' README's line for the model), where
-    /// known.
-    pub driver_hint: Option<String>,
+    /// The drivers mounted on the HTTP API's paths (`[routes]`), each
+    /// among `builtin_programs` under its program's name.
+    pub routes: Vec<crate::inferlet::routes::Mount>,
     pub verbose: bool,
     pub log_dir: Option<PathBuf>,
     pub telemetry: TelemetryConfig,
@@ -670,11 +666,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     // (`sandbox_pool`), so what those hold is already out of it.
     let wasm_engine = init_wasmtime(&config.runtime)?;
 
-    crate::inferlet::driver::bind(
-        config.driver_args.clone(),
-        config.driver_hint.clone(),
-        &config.builtin_programs,
-    );
+    crate::inferlet::routes::mount(config.routes.clone());
     program::spawn(
         &wasm_engine,
         config.inferlets_dir.clone(),
@@ -912,9 +904,11 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             dir,
             engines: prints.join(";"),
             deployment: model_id.clone(),
-            sampler_builtin: (config.builtin_programs.iter())
-                .find(|b| b.name == client::DRIVER)
-                .map(|b| (program::ProgramHash::of(b.component), b.source)),
+            sampler_builtin: crate::inferlet::routes::route(WARM_PATH).and_then(|mount| {
+                (config.builtin_programs.iter())
+                    .find(|b| b.name == mount.program)
+                    .map(|b| (program::ProgramHash::of(b.component), b.source))
+            }),
             committed: engine_configs
                 .iter()
                 .flat_map(|d| d.engine_backend.committed_covers().iter().copied())
@@ -1088,9 +1082,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         scheduler_shutdown.shutdown().await.ok();
         return Err(error);
     }
-    // The bound driver reads its `driver_args` before ready: what it refuses
-    // stops the start, as a driver that is missing does.
-    if let Err(error) = check_driver().await {
+    // A route mounts a driver, and nothing else: a program built for the
+    // other world stops the start.
+    if let Err(error) = check_routes().await {
         scheduler_shutdown.shutdown().await.ok();
         return Err(error);
     }
@@ -1179,19 +1173,21 @@ async fn host_cover(
             false,
         ));
     }
-    // What the warm runs launch: the API requests' program (the bound
-    // driver, or one installed under its name). Under `measure = false` one
-    // that is not installed (the tab's has none) names no key; with no driver
-    // bound there is none to launch either way.
+    // What the warm runs launch: the driver the route of a completion
+    // request mounts. With none mounted there is none to launch; under
+    // `measure = false` one that is not installed names no key.
     let resolve =
         async |name: &str| program::resolve(None, &program::ProgramRef::parse(name)?).await;
-    let sampler = match resolve(client::DRIVER).await {
-        Ok(built) => Some(built),
-        Err(why) if skipped || !crate::inferlet::driver::is_bound() => {
-            tracing::info!(%why, "the host cover's sampler names no key: none is read");
-            None
-        }
-        Err(why) => return Err(why),
+    let sampler = match crate::inferlet::routes::route(WARM_PATH) {
+        None => None,
+        Some(mount) => match resolve(&mount.program).await {
+            Ok(built) => Some(built),
+            Err(why) if skipped => {
+                tracing::info!(%why, "the host cover's sampler names no key: none is read");
+                None
+            }
+            Err(why) => return Err(why),
+        },
     };
     let keyed = cache
         .zip(sampler.as_ref())
@@ -1205,7 +1201,7 @@ async fn host_cover(
         CoverChoice::Measure => {
             let Some(sampler) = &sampler else {
                 return Ok((
-                    cover_estimate("no driver is bound, so no program runs a warm decode"),
+                    cover_estimate("no route mounts a driver, so no program runs a warm decode"),
                     false,
                 ));
             };
@@ -1398,76 +1394,68 @@ impl std::fmt::Display for Declined {
 
 impl std::error::Error for Declined {}
 
-/// How long the start check waits for the driver's answer.
-const CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The path the warm runs ask: a completion of a raw prompt of token ids.
+const WARM_PATH: &str = "/v1/completions";
 
-/// The bound driver's start check: the API routes' program launched once
-/// with the path [`client::DRIVER_CHECK`], an empty body and its
-/// `driver_args`, before ready. Its refusal stops the start; any other
-/// answer, an error or none within [`CHECK_WAIT`] lets it go on, so a driver
-/// that checks nothing starts as it did.
-async fn check_driver() -> Result<()> {
-    if !crate::inferlet::driver::is_bound() {
-        return Ok(());
+/// Each mounted route's program, loaded and built for `world driver`.
+async fn check_routes() -> Result<()> {
+    for mount in crate::inferlet::routes::mounted() {
+        let reference = program::ProgramRef::parse(&mount.program)?;
+        let driver = program::resolve(None, &reference).await?;
+        program::load(&driver).await?;
+        program::expect_world(&driver, program::World::Driver)
+            .await
+            .map_err(|why| anyhow::anyhow!("the route `{}`: {why:#}", mount.prefix))?;
     }
-    let reference = program::ProgramRef::parse(client::DRIVER)?;
-    let driver = program::resolve(None, &reference).await?;
-    program::load(&driver).await?;
-    let input = serde_json::json!({"path": client::DRIVER_CHECK, "body": {}, "time": 0});
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    process::spawn(
+    Ok(())
+}
+
+/// Why a warm run failed, of the status its response had: a 4xx is the
+/// driver declining the request, not a failure of the engine.
+fn warm_failure(status: u16, body: &[u8]) -> anyhow::Error {
+    let why = format!("{status}: {}", String::from_utf8_lossy(body));
+    if (400..500).contains(&status) {
+        Declined(why).into()
+    } else {
+        anyhow::anyhow!("the warm run failed: {why}")
+    }
+}
+
+/// One warm run: `sampler` serving `body` at [`WARM_PATH`], to its end.
+async fn warm_run(sampler: &program::Program, body: serde_json::Value) -> Result<()> {
+    use crate::inferlet::host::serve::ServeEvent;
+    let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let served = process::Served {
+        request: process::ServedRequest {
+            method: crate::inferlet::host::pie::inferlet::serve::Method::Post,
+            path: WARM_PATH.to_string(),
+            query: String::new(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: bytes::Bytes::from(body.to_string()),
+        },
+        args: crate::inferlet::routes::route(WARM_PATH)
+            .map_or_else(|| "{}".to_string(), |mount| mount.args.to_string()),
+        sink,
+    };
+    process::spawn_served(
         "pie".to_string(),
-        driver,
-        input.to_string(),
-        std::sync::Arc::new(Default::default()),
-        None,
-        false,
-        Some(tx),
-        None,
+        sampler.clone(),
+        served,
         crate::policy::Arrival::default(),
-        Vec::new(),
     )?;
-    let answer = tokio::time::timeout(CHECK_WAIT, rx)
-        .await
-        .ok()
-        .and_then(Result::ok);
-    checked(answer)
-}
-
-/// What the start check's `answer` says of the start: its refusal stops it.
-fn checked(answer: Option<std::result::Result<String, String>>) -> Result<()> {
-    let said = answer
-        .and_then(Result::ok)
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-    match said {
-        Some(said) if said.get("ok") == Some(&serde_json::Value::Bool(true)) => {
-            tracing::info!("the driver reads its `driver_args`");
-            Ok(())
-        }
-        Some(said) if said.get("refused").is_some() => {
-            let why = match &said["refused"] {
-                serde_json::Value::String(why) => why.clone(),
-                other => other.to_string(),
-            };
-            anyhow::bail!("the driver refuses its configuration: {why}")
-        }
-        _ => {
-            tracing::info!("the driver does not check its `driver_args` at start");
-            Ok(())
+    let mut status = 0u16;
+    let mut said = Vec::new();
+    while let Some(event) = events.recv().await {
+        match event {
+            ServeEvent::Head { status: head, .. } => status = head,
+            ServeEvent::Chunk(chunk) if status >= 400 => said.extend_from_slice(&chunk),
+            ServeEvent::Chunk(_) => {}
+            ServeEvent::End if status < 400 => return Ok(()),
+            ServeEvent::End => return Err(warm_failure(status, &said)),
+            ServeEvent::Abort => anyhow::bail!("the warm run's response was cut short"),
         }
     }
-}
-
-/// Why a warm run failed, of the error its program ended with.
-fn warm_failure(why: String) -> anyhow::Error {
-    let declined = serde_json::from_str::<serde_json::Value>(&why)
-        .ok()
-        .and_then(|answer| answer.get("status")?.as_u64())
-        .is_some_and(|status| (400..500).contains(&status));
-    match declined {
-        true => Declined(why).into(),
-        false => anyhow::anyhow!("the warm run failed: {why}"),
-    }
+    anyhow::bail!("the warm run ended unanswered")
 }
 
 async fn measure_host_cover(
@@ -1505,38 +1493,16 @@ async fn warm_runs(
     let mut prev: Option<(u64, u64, u64, u64)> = None;
     loop {
         let before = crate::scheduler::get_stats().await;
-        let input = serde_json::json!({
-            // A raw prompt of token ids: no chat template, no tokenizer.
-            "path": "/v1/completions",
-            "body": {
-                "model": model,
-                "prompt": [1, 2, 3, 4, 5, 6, 7, 8],
-                "ignore_eos": true,
-                "max_tokens": tokens,
-                "temperature": 0.8,
-                "top_p": 0.9,
-            },
-            "time": 0,
-        })
-        .to_string();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        process::spawn(
-            "pie".to_string(),
-            sampler.clone(),
-            input,
-            std::sync::Arc::new(Default::default()),
-            None,
-            false,
-            Some(tx),
-            None,
-            crate::policy::Arrival::default(),
-            Vec::new(),
-        )?;
-        match rx.await {
-            Ok(Ok(_)) => {}
-            Ok(Err(why)) => return Err(warm_failure(why.to_string())),
-            Err(_) => anyhow::bail!("the warm run ended unanswered"),
-        }
+        // A raw prompt of token ids: no chat template, no tokenizer.
+        let body = serde_json::json!({
+            "model": model,
+            "prompt": [1, 2, 3, 4, 5, 6, 7, 8],
+            "ignore_eos": true,
+            "max_tokens": tokens,
+            "temperature": 0.8,
+            "top_p": 0.9,
+        });
+        warm_run(sampler, body).await?;
         let after = crate::scheduler::get_stats().await;
         let fires = after.total_batches.saturating_sub(before.total_batches);
         let device_us = after
@@ -2094,47 +2060,15 @@ mod sandbox_refusal_tests {
 
 #[cfg(test)]
 mod warm_run_tests {
-    use super::{Declined, checked, warm_failure};
+    use super::{Declined, warm_failure};
 
     #[test]
     fn a_declined_warm_run_is_no_failure_of_the_engine() {
-        let declined = r#"{"status":400,"body":{"error":{"message":"no such route"}}}"#;
-        assert!(warm_failure(declined.to_string()).is::<Declined>());
-        for failed in [
-            r#"{"status":500,"body":{}}"#,
-            "Call error: error while executing at wasm backtrace",
-        ] {
-            let why = warm_failure(failed.to_string());
+        assert!(warm_failure(400, br#"{"error":"no such route"}"#).is::<Declined>());
+        for (status, body) in [(500, &b"{}"[..]), (503, &b"busy"[..])] {
+            let why = warm_failure(status, body);
             assert!(!why.is::<Declined>(), "{why}");
             assert!(why.to_string().starts_with("the warm run failed"), "{why}");
-        }
-    }
-
-    /// Only a driver's refusal stops the start: its answer that it reads its
-    /// args, another answer, an error, a crash or none lets it go on.
-    #[test]
-    fn a_refusal_alone_stops_the_start() {
-        let refused = checked(Some(Ok(
-            serde_json::json!({"refused": "the Llama driver needs `driver_args.format`"})
-                .to_string(),
-        )))
-        .unwrap_err();
-        assert_eq!(
-            refused.to_string(),
-            "the driver refuses its configuration: the Llama driver needs `driver_args.format`"
-        );
-        for answer in [
-            Some(Ok(r#"{"ok": true}"#.to_string())),
-            // A driver that predates the check: a request it cannot read.
-            Some(Err(
-                r#"{"status":400,"body":{"error":{"message":"`messages` is required"}}}"#
-                    .to_string(),
-            )),
-            Some(Ok(r#"{"choices": []}"#.to_string())),
-            Some(Ok(String::new())),
-            None,
-        ] {
-            assert!(checked(answer.clone()).is_ok(), "{answer:?}");
         }
     }
 }

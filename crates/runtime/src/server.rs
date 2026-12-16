@@ -539,6 +539,20 @@ impl Session {
                 .await
             }
 
+            ClientMessage::Serve {
+                corr_id,
+                method,
+                path,
+                query,
+                headers,
+                body,
+                props,
+                session,
+            } => {
+                self.handle_serve(corr_id, method, path, query, headers, body, props, session)
+                    .await
+            }
+
             ClientMessage::ReadHandle {
                 corr_id,
                 name,

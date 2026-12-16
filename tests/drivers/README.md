@@ -43,7 +43,7 @@ does (compat's Gemini route refuses pictures with a 400; the driver must
 answer alike).
 
 Continuation: the `+continued` cases launch a streamed case raw through
-`/v1/generate`, as the gateway launches it (`continuable`, every frame
+`/_pie/run`, as the gateway launches it (`continuable`, every frame
 naming the tokens it covers), then launch it again with the
 `continuation` the gateway would send had the worker been lost after 1
 frame and after half of them. A resumed run prefills what was kept in one
