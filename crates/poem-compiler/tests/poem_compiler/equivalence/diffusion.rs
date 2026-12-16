@@ -1443,6 +1443,17 @@ pub fn sd35_release(deployment: &str) -> Tensors {
     listed(deployment, || sd35_spelled(deployment))
 }
 
+/// [`sd35_release`] with CLIP-L's projection, which the release holds and
+/// the program reads: the older package did not, so neither its trace nor
+/// the list taken of it has it, and the pins hold the checkpoint without
+/// it.
+pub fn sd35_release_with_projection(deployment: &str) -> Tensors {
+    let mut tensors = sd35_release(deployment);
+    let width = tensors.shape("te.text_model.final_layer_norm.weight")[0];
+    tensors.put_as("te.text_projection.weight", &[width, width], "BF16");
+    tensors
+}
+
 fn sd35_spelled(deployment: &str) -> Tensors {
     let exact: &[(&str, &str)] = &[("te2.text_proj", "te2.text_projection.weight")];
     let block: &[(&str, &str)] = &[

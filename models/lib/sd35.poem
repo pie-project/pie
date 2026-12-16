@@ -765,7 +765,7 @@ def sd35(c):
             c.clip1_max_pos,
             c.clip1_eps,
             True,
-            False,
+            True,
             dtype.bf16,
         ),
         te2 = clip_encoder(

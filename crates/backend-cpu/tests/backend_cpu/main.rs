@@ -25,5 +25,6 @@ mod inkling_2_mini_answers_transformers;
 mod relative_position_attention_answers_transformers;
 mod sam2_hiera_answers_transformers;
 mod schedule;
+mod sd35_s_clip_l_reads_out_its_rows_projected;
 mod sd35_s_denoiser_lays_its_patches_as_diffusers;
 mod wan_2_2_a14b_hands_each_step_to_diffusers_expert;

@@ -5,7 +5,7 @@
 use crate::equivalence::diffusion::{
     Tensors, flux_release, flux2_release, flux3_release, hunyuan_video_release,
     kandinsky_sr_release, krea2_release, ltx2_release, p_image_release, qwen_image_release,
-    sd35_release, wan_release, z_image_release,
+    sd35_release, sd35_release_with_projection, wan_release, z_image_release,
 };
 use crate::equivalence::{Scratch, imported, loads, retired};
 use crate::the_sdxl_family_serves_every_older_deployment::sdxl_release;
@@ -100,6 +100,13 @@ const RELEASES: [Release; 13] = [
     ),
 ];
 
+/// The programs reading a release the older deployment's checkpoint does
+/// not hold all of, and the release they read.
+const READS_MORE: &[(&str, Spelled)] = &[("sd35_medium.poem", sd35_release_with_projection)];
+
+/// A release's tensors, by the deployment whose weights spell them.
+type Spelled = fn(&str) -> Tensors;
+
 #[test]
 fn a_diffusion_release_imports_at_4_bits() {
     let mut refused = Vec::new();
@@ -110,6 +117,9 @@ fn a_diffusion_release_imports_at_4_bits() {
         if let Err(why) = old.loads(&src) {
             refused.push(format!("{u4} {why}"));
         }
+        let more = READS_MORE.iter().find(|(e, _)| *e == entry);
+        let dir = Scratch::new("diffusion-u4-program");
+        let src = more.map_or(src, |(_, release)| release(bf16).write(dir.path()));
         let new = imported(entry, old.deploy.weights[0], &[], None);
         if let Err(why) = new
             .map_err(|e| e.to_string())
