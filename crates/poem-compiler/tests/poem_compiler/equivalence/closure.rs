@@ -108,6 +108,7 @@ pub fn acts_reach(deployment: &str, entry: &str, group: &str) -> Result<(), Stri
     let plain = trace(&knobs)?;
     knobs
         .act
+        .get_or_insert_default()
         .insert(group.to_string(), poem_ir::ActQuant::Nvfp4);
     match same_lanes(&plain, &trace(&knobs)?) {
         Ok(_) => Err(format!(

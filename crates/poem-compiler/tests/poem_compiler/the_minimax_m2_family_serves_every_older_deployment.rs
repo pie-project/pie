@@ -114,12 +114,15 @@ fn a_width_stated_otherwise_is_caught_naming_the_tensor() {
 #[test]
 fn activations_quantized_otherwise_than_the_deployment_are_caught() {
     let why = gate_with(FP8[1], MINI, None, None, |knobs| {
-        knobs.act.remove("proj");
+        knobs.act.get_or_insert_default().remove("proj");
     })
     .unwrap_err();
     assert!(why.contains(MINI), "{why}");
     let why = gate_with(MIXES[2], MINI, None, None, |knobs| {
-        knobs.act.insert("experts".to_string(), ActQuant::Nvfp4);
+        knobs
+            .act
+            .get_or_insert_default()
+            .insert("experts".to_string(), ActQuant::Nvfp4);
     })
     .unwrap_err();
     assert!(why.contains(MINI), "{why}");

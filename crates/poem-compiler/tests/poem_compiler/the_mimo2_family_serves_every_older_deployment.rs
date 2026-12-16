@@ -118,7 +118,7 @@ fn mimo2_activations_quantized_otherwise_than_its_deployment_are_caught() {
         None,
         None,
         |knobs| {
-            knobs.act.remove("experts");
+            knobs.act.get_or_insert_default().remove("experts");
         },
     )
     .unwrap_err();
@@ -131,6 +131,7 @@ fn mimo2_activations_quantized_otherwise_than_its_deployment_are_caught() {
         |knobs| {
             knobs
                 .act
+                .get_or_insert_default()
                 .insert("experts".to_string(), ActQuant::E4m3 { gran: 32 });
         },
     )

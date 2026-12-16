@@ -220,7 +220,7 @@ fn experts_quantized_otherwise_than_the_deployment_are_caught() {
     let dir = Scratch::new("kimi-k3-act");
     let src = kimi_checkpoint(dir.path(), MINI_A8, RELEASE);
     let why = gate_with(MINI_A8, "kimi_k3_mini.poem", Some(&src), None, |knobs| {
-        knobs.act.remove("experts");
+        knobs.act.get_or_insert_default().remove("experts");
     })
     .unwrap_err();
     assert!(why.contains("differs"), "{why}");

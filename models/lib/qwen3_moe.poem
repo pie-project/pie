@@ -153,6 +153,9 @@ def qwen3_moe(c, layers = None, experts = None):
         forward,
         checkpoints = lambda b, s: checkpoints(b, s, c),
         precisions = precisions,
+        # Over the FP8 releases, e4m3 activations in 1x128 blocks; over an NVFP4
+        # export's routed experts, NVFP4 ones, its attention's bf16.
+        acts = {"proj": dtype.e4m3tile128a8, "experts": [dtype.e4m3tile128a8, dtype.nvfp4a4]},
         driver = "chatml",
         driver_args = getattr(c, "chat", CHAT),
     )

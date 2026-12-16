@@ -65,7 +65,8 @@ pub enum Glm5Layout {
     Bf16,
     /// The release's FP8: every projection, MLP and expert e4m3 beside f32
     /// `*_scale_inv` factors a 128-square block; the table, the head, the
-    /// norms, the routers, the indexers' head weights bf16.
+    /// norms, the routers, the indexers' head weights and the draft head's
+    /// `eh_proj` bf16.
     Fp8,
     /// ModelOpt's export: the dense MLPs e4m3 under one `.weight_scale` (and
     /// `.input_scale`), the routed experts NVFP4, the rest bf16.
@@ -167,6 +168,7 @@ pub fn glm5_checkpoint_with(
                     || name.ends_with("indexer.wq_b.weight")
                     || name.ends_with("indexer.wk.weight"))
                 && !name.ends_with("weights_proj.weight")
+                && !name.ends_with("eh_proj.weight")
         }),
         Glm5Layout::ModelOpt => {
             let tensors = nvfp4(tensors, |name| name.contains(".mlp.experts."));

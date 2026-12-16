@@ -234,7 +234,10 @@ fn another_size_s_nemotron_h_program_is_caught() {
 #[test]
 fn nemotron_h_activations_quantized_otherwise_than_its_deployment_are_caught() {
     let why = gate_with(NANO_MINI_NVFP4, NANO_MINI, None, None, |knobs| {
-        knobs.act.insert("experts".to_string(), ActQuant::Nvfp4);
+        knobs
+            .act
+            .get_or_insert_default()
+            .insert("experts".to_string(), ActQuant::Nvfp4);
     })
     .unwrap_err();
     assert!(why.contains(NANO_MINI), "{why}");

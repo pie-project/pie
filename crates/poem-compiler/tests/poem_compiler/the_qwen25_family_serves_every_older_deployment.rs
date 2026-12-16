@@ -191,7 +191,7 @@ fn a_wrong_width_in_the_entry_is_caught() {
 fn activations_quantized_otherwise_than_the_deployment_are_caught() {
     let deployment = "qwen25-7b-e4m3tile128a8-kv-e4m3";
     let why = gate_with(deployment, "qwen25_7b.poem", None, None, |knobs| {
-        knobs.act.remove("proj");
+        knobs.act.get_or_insert_default().remove("proj");
     })
     .unwrap_err();
     assert!(why.contains("qwen25_7b.poem"), "{why}");

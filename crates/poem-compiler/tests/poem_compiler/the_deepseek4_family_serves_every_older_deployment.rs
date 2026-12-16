@@ -223,7 +223,7 @@ fn a_program_drafting_or_quantizing_otherwise_is_caught() {
         None,
         None,
         |knobs| {
-            knobs.act.remove("experts");
+            knobs.act.get_or_insert_default().remove("experts");
         },
     )
     .unwrap_err();

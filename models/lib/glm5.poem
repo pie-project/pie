@@ -286,7 +286,7 @@ def read_mtp(b, s, hidden):
         # read, as a checkpoint holding it spells them.
         return
     for w, name in named(m.attn, at):
-        read_tensor(b, w, name, part = "mtp")
+        read_weight(b, w, name, quantized = "widen", part = "mtp")
     read_moe(b, at, m.mlp, part = "mtp")
     t(m.norm.w, "shared_head.norm.weight")
 
@@ -366,6 +366,14 @@ def glm5(c, layers = None, experts = None):
         forward,
         checkpoints = checkpoints,
         parts = {"mtp": "mtp"} if drafts else {},
+        # Over FP8, e4m3 activations in 1x128 blocks; over an NVFP4 export's
+        # routed experts, NVFP4 ones, as its config states.
+        acts = dict(
+            {"draft": dtype.e4m3tile128a8} if drafts else {},
+            proj = dtype.e4m3tile128a8,
+            dense = dtype.e4m3tile128a8,
+            experts = [dtype.e4m3tile128a8, dtype.nvfp4a4],
+        ),
         driver = "glm" if chat != None else None,
         driver_args = chat,
     )
