@@ -2251,7 +2251,6 @@ mod lb1_tests {
             ("omnivoice", "omnivoice-mini-bf16-kv-bf16"),
             ("paddleocr_vl", "paddleocr-vl-mini-bf16-kv-bf16"),
             ("parakeet", "parakeet-mini-bf16-kv-bf16"),
-            ("phi4", "phi4-mini-sim-bf16-kv-bf16"),
             ("qwen25_vl", "qwen25-vl-mini-bf16-kv-bf16"),
             ("qwen3_vl", "qwen3-vl-mini-bf16-kv-bf16"),
             ("qwen25", "qwen25-mini-bf16-kv-bf16"),
@@ -2339,8 +2338,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            66,
-            "expected 66 single-file model packages in models/"
+            65,
+            "expected 65 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
