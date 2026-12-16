@@ -2234,6 +2234,10 @@ fn unet_spelled(deployment: &str, xl: bool) -> Tensors {
 /// VAE's stages nested (`upsampler`, `downsampler`), the Wan 2.1 VAE's
 /// encoder numbered on flat.
 pub fn wan_release(deployment: &str) -> Tensors {
+    listed(deployment, || wan_spelled(deployment))
+}
+
+fn wan_spelled(deployment: &str) -> Tensors {
     let params = params_of(deployment);
     let dim = shape(&params, "dit.patch_embed.w")[0];
     let mut exact: Vec<(String, String)> = [
