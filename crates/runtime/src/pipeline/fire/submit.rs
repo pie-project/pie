@@ -1162,6 +1162,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
         }
         // Pages below the device come back up first; the run stays held
         // until it is mapped in just below.
+        let mut promotion_failure = None;
         let promoted = match &pass_slots {
             Some(slots) if !matches!(attach, Attach::No) => promote(
                 ctx,
@@ -1173,11 +1174,15 @@ pub async fn submit_pass_stamped<C: FireContext>(
             )
             .await
             .unwrap_or_else(|error| {
+                promotion_failure = pipeline_failed(&pipeline_failure);
                 tracing::debug!(%error, "kv supply: bringing sealed pages back to the device");
                 None
             }),
             _ => None,
         };
+        if let Some(error) = promotion_failure {
+            return Ok(Err(error));
+        }
         let Supplied {
             rows: supplied,
             keys,

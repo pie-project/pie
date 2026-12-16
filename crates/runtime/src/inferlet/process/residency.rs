@@ -145,6 +145,17 @@ pub(crate) fn pipelines_of(pid: uuid::Uuid) -> Vec<PendingFires> {
     with_residency(pid, |residency| residency.pipelines())
 }
 
+pub(crate) fn pipeline_of(
+    pid: uuid::Uuid,
+    scope: uuid::Uuid,
+) -> Option<(PendingFires, crate::store::PipelineScope)> {
+    with_residency(pid, |residency| {
+        let pipelines = &residency.pipelines;
+        let pipeline = pipelines.iter().find(|p| p.scope.scheduler_id() == scope)?;
+        Some((pipeline.fires.upgrade()?, pipeline.scope.clone()))
+    })
+}
+
 pub(crate) fn kv_lease_quiescent(pid: uuid::Uuid, model: usize, engine: usize) -> bool {
     with_residency(pid, |residency| {
         residency

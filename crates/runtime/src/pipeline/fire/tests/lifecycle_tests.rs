@@ -128,7 +128,7 @@ async fn cancelled_full_drain_keeps_pending_kv_for_teardown() -> anyhow::Result<
     Ok(())
 }
 
-struct Flag(std::sync::atomic::AtomicBool);
+pub(super) struct Flag(pub(super) std::sync::atomic::AtomicBool);
 
 impl std::task::Wake for Flag {
     fn wake(self: Arc<Self>) {

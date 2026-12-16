@@ -116,3 +116,184 @@ async fn a_lane_whose_prefix_and_rows_pass_the_device_is_refused_at_once() {
     let fits = fire(&mut ctx, model, &stores, &[(&lane, 6..8)]).await;
     drop(fits.expect("eight of eight").unfired.submitted());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_waiting_reserve_settles_only_safe_pieces() -> Result<(), String> {
+    use super::lifecycle_tests::{Flag, pending_fire_fixture, resolve_test_completion};
+    use crate::inferlet::process::residency::{
+        ProcessResidency, ResidentPipeline, register_residency,
+    };
+    use crate::store::rs::RsGeometry;
+    use futures::FutureExt;
+    use std::future::Future;
+    use std::sync::atomic::Ordering;
+    use std::task::{Context, Waker};
+
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    for (engine, failed, deferred) in [(94, false, false), (95, true, false), (96, false, true)] {
+        let (fires, completion, kv, stores, failure) = pending_fire_fixture(Vec::new());
+        let model = kv.model;
+        let planner = Arc::new(crate::planner::ResidencyPlanner::new(Arc::new(
+            crate::planner::RegistryPool::new(model, 0, false),
+        )));
+        // With no drain task, finalization's wake runs the planner immediately.
+        crate::planner::set_test_planner(0, engine, Some(planner.clone()));
+        let mut ctx = TestContext {
+            id: uuid::Uuid::new_v4(),
+            resources: wasmtime::component::ResourceTable::new(),
+        };
+        let pid = ctx.id;
+        crate::planner::place(pid, engine);
+        planner.register(pid);
+        planner.note_admitted(pid);
+        let in_flight = planner.fire_in_flight(pid);
+        let scope = crate::store::PipelineScope::failing_as(failure.clone(), || true);
+        let residency = Arc::new(Mutex::new(ProcessResidency::default()));
+        residency.lock().unwrap().pipelines.push(ResidentPipeline {
+            scope: scope.clone(),
+            fires: Arc::downgrade(&fires),
+        });
+        register_residency(pid, Arc::downgrade(&residency));
+        let (snapshot, next) = {
+            let mut rs = stores.rs.lock().unwrap();
+            let geometry = RsGeometry {
+                state_size: 1024,
+                buffer_page_tokens: PAGE,
+            };
+            let snapshot = rs.create_working_set(geometry);
+            let prepared = rs::prepare(&mut rs, snapshot, 1).unwrap();
+            rs::settle(&mut rs, prepared.txn);
+            (snapshot, rs.create_working_set(geometry))
+        };
+        if let Some(PendingOp::Fire(fire)) = fires.lock().unwrap().front_mut() {
+            if deferred {
+                stores.rs.lock().unwrap().fold(next, 4);
+                stores.kv.lock().fold(kv.id, 4, false).unwrap();
+                let report = ReportTag::new();
+                let tag = report.0;
+                record_kv_writes(vec![::engine::KvWrites {
+                    tag,
+                    fold: Some(8),
+                    ..Default::default()
+                }]);
+                fire.kv[0].reports.push(report);
+                fire.kv[0].fold = Some(FoldAt {
+                    by: FoldBy::Settled {
+                        count: None,
+                        tags: vec![tag],
+                        reach: 12,
+                        written: false,
+                        rs: Some(RsDeviceFold::planned(next)),
+                        unplaced: None,
+                    },
+                    decoded: false,
+                });
+                mark_device_folds(&stores, &completion, &mut fire.kv);
+            } else {
+                fire.checkpoints.push(TakeCheckpoint {
+                    kv: kv.id,
+                    rs: snapshot,
+                    snapshot: true,
+                    declined: false,
+                    pages: 1,
+                    key: [7; 32],
+                });
+            }
+        } else {
+            panic!("the fixture has a pending fire");
+        }
+        let ids = [next];
+        let groups = vec![(kv.id, vec![0])];
+        let piece = async |ctx: &mut TestContext, start, rows| {
+            reserve(
+                ctx,
+                (model, 0),
+                &stores,
+                scope.scheduler_id(),
+                &failure,
+                &[],
+                &[],
+                &ids,
+                || {
+                    if deferred {
+                        let mut lane = ::engine::Lane::default();
+                        lane.kv.held = start;
+                        lane.tokens.resize(rows, 0);
+                        let mut req = crate::engine::FireRequest::default();
+                        req.lanes.push(lane.into());
+                        let fold = geometry::Fold::Host(vec![u32::MAX]);
+                        host_rs_plan(&stores, &ids, &groups, &req, &fold, &[], None, None)
+                    } else {
+                        Ok(rs::RsPlan::Groups(vec![rs::GroupPlan {
+                            lanes: vec![0],
+                            writes: None,
+                            fold: rs::GroupFold::Host(1),
+                            snapshots: vec![],
+                            beams: false,
+                        }]))
+                    }
+                },
+            )
+            .await
+        };
+        let mut asked = Box::pin(piece(&mut ctx, 4, 12));
+        assert!(
+            asked.as_mut().now_or_never().is_none(),
+            "the hidden checkpoint holds the record"
+        );
+        assert_eq!(planner.diagnostics().rs_free.slots, 0);
+        resolve_test_completion(&completion, failed);
+        let result = asked.as_mut().now_or_never();
+        let result = if deferred {
+            assert!(result.is_none(), "the landed fold leaves the grant pending");
+            assert!(fires.try_finalize_guard().is_some());
+            let woke = Arc::new(Flag(Default::default()));
+            let waker = Waker::from(woke.clone());
+            assert!(
+                asked
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            assert!(
+                !woke.0.load(Ordering::Acquire),
+                "the wait does not wake itself"
+            );
+            stores.rs.lock().unwrap().release_working_set(snapshot);
+            planner.pages_freed();
+            let first = asked.now_or_never().expect("the grant arrives").unwrap();
+            drop(first.unfired.submitted());
+            piece(&mut ctx, 16, 4).now_or_never()
+        } else {
+            drop(asked);
+            result
+        };
+        let diagnostics = planner.diagnostics();
+        let finalized = fires.lock().unwrap().is_empty();
+        let result = result.expect("the reserve is answered");
+        let result = if failed {
+            assert!(
+                result
+                    .err()
+                    .expect("the piece failed")
+                    .contains("test callback failure")
+            );
+            Ok(())
+        } else {
+            result.map(|reserved| drop(reserved.unfired.submitted()))
+        };
+        if deferred {
+            finalize_all(&mut ctx, &fires, false).await.unwrap();
+        }
+        drop(in_flight);
+        crate::planner::release(pid);
+        crate::planner::set_test_planner(0, engine, None);
+        result?;
+        assert_eq!(finalized, !deferred);
+        assert_eq!((diagnostics.parks_total, diagnostics.serves_total), (1, 1));
+        assert!(diagnostics.queue.is_empty());
+        // When the fire failed, the grant stored during finalization went back.
+        assert_eq!(diagnostics.rs_free.slots, u32::from(failed));
+    }
+    Ok(())
+}

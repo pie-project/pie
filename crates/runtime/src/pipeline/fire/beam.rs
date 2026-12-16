@@ -1,6 +1,7 @@
 //! A beam group's relist: the grant a fire acquires, and the wait on the tails it lands behind.
 
 use super::*;
+use crate::inferlet::process::residency::pipeline_of;
 
 /// The planner's grant for a fire's `demand`.
 ///
@@ -51,8 +52,42 @@ pub(super) async fn acquire_grant<C: FireContext>(
         "plan: the planner's grant",
         pid,
         planner.acquire(pid, pipeline_id, demand),
-    )
-    .await;
+    );
+    tokio::pin!(acquired);
+    let acquired = loop {
+        let next = tokio::select! {
+            biased;
+            grant = &mut acquired => break grant,
+            next = async {
+                let (fires, scope) = pipeline_of(pid, pipeline_id)?;
+                loop {
+                    let front = fires.lock().unwrap().front()?.completion_signal();
+                    front.await;
+                    let gate = fires.finalize_guard().await;
+                    let mut queue = fires.lock().unwrap();
+                    let Some(PendingOp::Fire(fire)) = queue.front() else {
+                        return None;
+                    };
+                    // A deferred fold can move the frozen row past the next piece's writes.
+                    if fire.device_geometry || fire.kv.iter().any(|ws| {
+                        matches!(ws.fold, Some(FoldAt { by: FoldBy::Settled { .. }, .. }))
+                    }) {
+                        return None;
+                    }
+                    if fire.completion.is_settled() {
+                        return Some((queue.pop_front().unwrap(), scope, gate));
+                    }
+                }
+            } => next,
+        };
+        let Some((op, scope, _gate)) = next else {
+            break acquired.await;
+        };
+        complete_finalize(ctx, finalize_op_await(op).await);
+        if let Some(reason) = scope.failure() {
+            return Err(format!("pipeline: pipeline failed: {reason}"));
+        }
+    };
     // A request the planner dropped while its process is still its own
     // (its entry gone under it) is asked again, quoted anew: a wait, never
     // the client's failure (a beam must not fail with "planner request
