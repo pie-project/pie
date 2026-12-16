@@ -281,16 +281,22 @@ fn build_model(
     let group0_caps = engines.groups[0].caps.clone();
     let snapshot_dir = engines.groups[0].snapshot_dir.clone();
     let engines_facts = engines.groups[0].facts.trace_name.clone();
-    let tokenizer_path = if metadata.tokenizer.is_some() || snapshot_dir.is_file() {
-        snapshot_dir.clone()
-    } else {
-        let tokenizer_json = snapshot_dir.join("tokenizer.json");
-        if tokenizer_json.exists() {
-            tokenizer_json
+    // A program names its tokenizers' files in the checkpoint itself.
+    let states_tokenizers = runtime::catalog::served_program()
+        .filter(|served| served.name == engines_facts)
+        .and_then(|served| Some(!served.program()?.program.tokenizers().is_empty()))
+        .unwrap_or(false);
+    let tokenizer_path =
+        if metadata.tokenizer.is_some() || snapshot_dir.is_file() || states_tokenizers {
+            snapshot_dir.clone()
         } else {
-            snapshot_dir.join("tiktoken.model")
-        }
-    };
+            let tokenizer_json = snapshot_dir.join("tokenizer.json");
+            if tokenizer_json.exists() {
+                tokenizer_json
+            } else {
+                snapshot_dir.join("tiktoken.model")
+            }
+        };
 
     let engines = engines
         .groups

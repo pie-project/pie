@@ -5,6 +5,8 @@ use runtime::model::ModelMetadata;
 
 use checkpoint::file::read::{parse_metadata, read_meta};
 
+use checkpoint::file::meta::META_PREFIX;
+
 pub use checkpoint::file::meta::CONFIG_OBJECT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,20 +42,33 @@ impl Model {
             )
         })?;
 
-        let mut tokenizer = Vec::with_capacity(tokenizer::canonical::OBJECTS.len() + 1);
-        for name in tokenizer::canonical::OBJECTS {
-            let Some(bytes) = read_meta(&checkpoint, name)? else {
-                tokenizer.clear();
-                break;
+        // Each tokenizer it carries whole, by the name its objects go under.
+        let descriptor = tokenizer::canonical::under("", tokenizer::canonical::DESCRIPTOR);
+        let mut tokenizer = Vec::new();
+        for object in checkpoint.meta_objects() {
+            let path = object.name.trim_start_matches(META_PREFIX);
+            let Some(prefix) = path.strip_suffix(descriptor.as_str()) else {
+                continue;
             };
-            tokenizer.push((name.to_string(), bytes));
-        }
-        if !tokenizer.is_empty() {
+            let mut read = Vec::new();
+            for name in tokenizer::canonical::OBJECTS {
+                let name = tokenizer::canonical::under(prefix, name);
+                let Some(bytes) = read_meta(&checkpoint, &name)? else {
+                    read.clear();
+                    break;
+                };
+                read.push((name, bytes));
+            }
+            if read.is_empty() {
+                continue;
+            }
             for name in tokenizer::canonical::OPTIONAL_OBJECTS {
-                if let Some(bytes) = read_meta(&checkpoint, name)? {
-                    tokenizer.push((name.to_string(), bytes));
+                let name = tokenizer::canonical::under(prefix, name);
+                if let Some(bytes) = read_meta(&checkpoint, &name)? {
+                    read.push((name, bytes));
                 }
             }
+            tokenizer.append(&mut read);
         }
         Ok(ModelMetadata {
             tokenizer: (!tokenizer.is_empty()).then_some(tokenizer),
@@ -527,6 +542,7 @@ impl Memo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokenizer::canonical::CanonicalTokenizer;
 
     use checkpoint::file::write::Writer;
     use checkpoint::types::{DType, Encoding, TensorDecl, TensorId};
@@ -713,6 +729,9 @@ mod tests {
             }
             writer.add_meta(name, bytes).unwrap();
         }
+        for (name, bytes) in canonical.objects_under("tokenizer_2") {
+            writer.add_meta(&name, &bytes).unwrap();
+        }
         writer
             .add_tensor(
                 &TensorDecl {
@@ -735,20 +754,26 @@ mod tests {
         let config = br#"{"version":"pie.model/1","vocab_size":7,"num_hidden_layers":4}"#;
         let lifted = artifact(dir.path(), config, true).metadata().unwrap();
 
-        let objects = lifted.tokenizer.as_ref().expect("no compiled tokenizer");
-        assert_eq!(objects.len(), tokenizer::canonical::OBJECTS.len());
         assert_eq!(lifted.config, config);
-
-        let rebuilt = tokenizer::canonical::CanonicalTokenizer::from_objects(|name| {
-            objects
-                .iter()
-                .find(|(have, _)| have == name)
-                .map(|(_, bytes)| bytes.clone())
-        })
-        .unwrap();
-        let rebuilt = tokenizer::Tokenizer::from_canonical(&rebuilt).unwrap();
         let original = tokenizer::Tokenizer::from_vocab(&["a".to_string(), "b".to_string()]);
-        assert_eq!(rebuilt.vocab_size(), original.vocab_size());
+        let rebuilt = |lifted: &ModelMetadata, prefix| {
+            let objects = lifted.tokenizer.as_ref().expect("no compiled tokenizer");
+            let read = |name: &str| {
+                let (_, bytes) = objects.iter().find(|(have, _)| have == name)?;
+                Some(bytes.clone())
+            };
+            let canonical = CanonicalTokenizer::from_objects_under(prefix, read).ok()?;
+            Some(tokenizer::Tokenizer::from_canonical(&canonical).unwrap())
+        };
+        for prefix in ["tokenizer", "tokenizer_2"] {
+            let rebuilt = rebuilt(&lifted, prefix).expect(prefix);
+            assert_eq!(rebuilt.vocab_size(), original.vocab_size());
+        }
+
+        // One it carries in part is left out, and the other is not.
+        let lifted = artifact(dir.path(), config, false).metadata().unwrap();
+        assert!(rebuilt(&lifted, "tokenizer").is_none());
+        assert!(rebuilt(&lifted, "tokenizer_2").is_some());
     }
 
     fn every_model_form_produces_the_checkpoints_config() {

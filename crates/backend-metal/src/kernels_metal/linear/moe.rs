@@ -842,21 +842,18 @@ fn routed_point(
     }
 }
 
+/// What [`hits_args`] gives: the constants, then the arguments.
+type HitsArgs = (
+    &'static [(u32, FunctionConst)],
+    Vec<crate::kernels_metal::encode::ArgValue>,
+);
+
 /// The use-record arguments of a routed qmv (`hits`, `hits_n`) and the
 /// constant stating them (`qmv_fc_counts`): the select counts each route
 /// against its expert where `hits` is given (as [`count_routes`] does, in the
 /// same launch); where it is not (a bank read in place), the kernel is
 /// specialized without the count, its arguments or its branch.
-fn hits_args(
-    op: &'static str,
-    hits: Option<Tensor>,
-) -> Result<
-    (
-        &'static [(u32, FunctionConst)],
-        Vec<crate::kernels_metal::encode::ArgValue>,
-    ),
-    Error,
-> {
+fn hits_args(op: &'static str, hits: Option<Tensor>) -> Result<HitsArgs, Error> {
     const COUNTS: &[(u32, FunctionConst)] = &[(QMV_FC_COUNTS, FunctionConst::Bool(true))];
     const NO_COUNTS: &[(u32, FunctionConst)] = &[(QMV_FC_COUNTS, FunctionConst::Bool(false))];
     Ok(match hits {
@@ -902,6 +899,7 @@ fn routed_bank(op: &'static str, x: Tensor, bank: Bank) -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn matmul_select_bias(
     ctx: &Ctx<'_>,
     x: Tensor,
