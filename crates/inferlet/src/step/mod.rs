@@ -3,7 +3,7 @@
 //! owns the loop around them; nothing here loops over a generation, takes a
 //! callback or decides when a turn ends.
 //!
-//! The sampler is one ETA epilogue: the OpenAI penalties (presence,
+//! The sampler is one ETA epilogue: the penalties (presence,
 //! frequency, and the multiplicative repetition penalty) over a vocabulary
 //! histogram carried on the device, an optional grammar mask, temperature,
 //! then min-p, top-k and top-p truncation and a Gumbel-max draw. Temperature
@@ -52,7 +52,7 @@ use crate::sampler::{self, Knobs, Slots};
 
 pub use crate::sampler::LogprobsMode;
 
-/// Sampling parameters. The defaults are the OpenAI defaults: temperature 1,
+/// Sampling parameters. The defaults are the HTTP APIs' own: temperature 1,
 /// no truncation, no penalties.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sampling {
