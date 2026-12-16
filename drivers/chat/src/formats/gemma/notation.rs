@@ -371,7 +371,7 @@ fn number(n: &serde_json::Number) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::template::{CALL_CLOSE, CALL_OPEN};
+    use crate::formats::gemma::{CALL_CLOSE, CALL_OPEN};
 
     #[test]
     fn a_call_is_read_back_as_it_is_written() {

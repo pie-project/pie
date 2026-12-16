@@ -9,7 +9,7 @@
 use inferlet::pieces::Pieces;
 use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 pub const MODEL: &str = "<|message_model|>";
 const USER: &str = "<|message_user|>";
