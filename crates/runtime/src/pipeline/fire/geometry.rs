@@ -876,22 +876,18 @@ pub fn map_geometry_evaluated_with(
             .map(|lane| lane[1] - 1)
             .collect(),
     };
+    let by_lane = readout_by_lane(&readout, &g.qo_indptr).map_err(|reason| {
+        EvaluatedGeometryError::BadValue {
+            port: Port::Readout,
+            reason,
+        }
+    })?;
     let mut sampling_indices = Vec::with_capacity(readout.len());
     let mut sampling_indptr = Vec::with_capacity(g.qo_indptr.len());
     sampling_indptr.push(0);
-    for lane in g.qo_indptr.windows(2) {
-        for &index in &readout {
-            if index >= lane[0] && index < lane[1] {
-                sampling_indices.push(index - lane[0]);
-            }
-        }
+    for rows in by_lane {
+        sampling_indices.extend(rows);
         sampling_indptr.push(sampling_indices.len() as u32);
-    }
-    if sampling_indices.len() != readout.len() {
-        return Err(EvaluatedGeometryError::BadValue {
-            port: Port::Readout,
-            reason: "read-out rows do not partition into the lane CSR".to_string(),
-        });
     }
     g.sampling_indices = sampling_indices;
     g.sampling_indptr = sampling_indptr;
@@ -901,6 +897,34 @@ pub fn map_geometry_evaluated_with(
         .map(|(port, slot)| (port, slot.map_err(|blocker| blocker.to_string())))
         .collect();
     Ok((g, evaluated))
+}
+
+/// The rows each lane reads out, its own counted from 0, of those `readout`
+/// states over all the pass's rows, which `bounds` splits into lanes. A
+/// lane's own rows keep the order stated. A row of no lane is refused, and
+/// one stated after a later lane's: the rows land lane by lane, so a pass
+/// reading them all from its first lane would read them in another order
+/// than it stated.
+pub(crate) fn readout_by_lane(readout: &[u32], bounds: &[u32]) -> Result<Vec<Vec<u32>>, String> {
+    let mut by_lane = vec![Vec::new(); bounds.len().saturating_sub(1)];
+    let mut last: Option<(usize, u32)> = None;
+    for &row in readout {
+        let Some(lane) = bounds
+            .windows(2)
+            .position(|span| (span[0]..span[1]).contains(&row))
+        else {
+            return Err("read-out rows do not partition into the lane CSR".to_string());
+        };
+        if let Some((later, before)) = last.filter(|&(later, _)| lane < later) {
+            return Err(format!(
+                "row {row} of lane {lane} is stated after row {before} of lane {later}; state \
+                 each lane's rows together, in lane order"
+            ));
+        }
+        last = Some((lane, row));
+        by_lane[lane].push(row - bounds[lane]);
+    }
+    Ok(by_lane)
 }
 
 pub(crate) fn value_as_u32(value: &eta_compiler::eval::interp::Value) -> Vec<u32> {
@@ -1066,6 +1090,74 @@ mod tests {
         a_decode_stating_no_slots_is_not_pooled();
         a_decode_another_pass_lays_out_is_pooled_device_geometry();
         a_fold_list_states_every_lanes_fold_or_a_fold_a_lane();
+        a_readout_out_of_lane_order_is_refused();
+    }
+
+    /// Lanes of 2, 1 and 2 rows: their readout evaluated as a fire does.
+    fn a_readout_out_of_lane_order_is_refused() {
+        use eta_compiler::eval::interp::Value;
+        use eta_ir::registry::EngineCaps;
+
+        let mapped = |readout: Vec<u32>| {
+            let mut container = decode(
+                3,
+                &[
+                    (Port::EmbedIndptr, Shape::vector(4), Dtype::U32),
+                    (
+                        Port::Readout,
+                        Shape::vector(readout.len() as u32),
+                        Dtype::U32,
+                    ),
+                ],
+            );
+            container.channels[0].shape = Shape::vector(5);
+            container.stages[0].ops.clear();
+            let bound = eta_ir::validate::bind(container, vec![vec![]; 3], EngineCaps::default())
+                .expect("the pass binds");
+            let mut known = |channel: u32| {
+                Some(match channel {
+                    0 => Value::I32(vec![5, 6, 7, 8, 9]),
+                    1 => Value::U32(vec![0, 2, 3, 5]),
+                    _ => Value::U32(readout.clone()),
+                })
+            };
+            map_geometry_evaluated_with(&bound, &mut known, PortMask::NONE)
+                .map(|(geometry, _)| (geometry.sampling_indices, geometry.sampling_indptr))
+        };
+        assert_eq!(
+            mapped(vec![1, 2, 4]).ok(),
+            Some((vec![1, 0, 1], vec![0, 1, 2, 3]))
+        );
+        assert_eq!(
+            mapped(vec![1, 0, 4]).ok(),
+            Some((vec![1, 0, 1], vec![0, 2, 2, 3])),
+            "a lane's own rows keep the order stated"
+        );
+        // What the device route splits its rows by, the same spans.
+        let split = |readout: &[u32]| readout_by_lane(readout, &[0, 2, 3, 5]);
+        assert_eq!(split(&[1, 0, 4]), Ok(vec![vec![1, 0], vec![], vec![1]]));
+        // A lane of no rows reads out none.
+        assert_eq!(
+            readout_by_lane(&[1, 2], &[0, 2, 2, 3]),
+            Ok(vec![vec![1], vec![], vec![0]])
+        );
+        let why = split(&[4, 1]).unwrap_err();
+        assert!(
+            why.contains("state each lane's rows together, in lane order"),
+            "{why}"
+        );
+        let why = split(&[1, 5]).unwrap_err();
+        assert!(why.contains("do not partition into the lane CSR"), "{why}");
+        match mapped(vec![4, 1]) {
+            Err(EvaluatedGeometryError::BadValue {
+                port: Port::Readout,
+                reason,
+            }) => assert!(
+                reason.contains("row 1 of lane 0 is stated after row 4 of lane 2"),
+                "{reason}"
+            ),
+            other => panic!("a readout out of lane order maps: {other:?}"),
+        }
     }
 
     /// A fold list of one entry is every lane's fold and a longer one a
