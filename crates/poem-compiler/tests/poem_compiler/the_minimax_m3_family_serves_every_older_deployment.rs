@@ -352,3 +352,69 @@ fn an_expert_whose_legs_are_stored_at_two_dtypes_is_refused() {
     let why = program.stored_precisions(&src).unwrap_err();
     assert!(format!("{why:#}").contains("holds one dtype"), "{why:#}");
 }
+
+/// The intended divergence from the older package over MiniMax-M3-MXFP8: a
+/// routed bank imported to a target other than MXFP8 is widened by its
+/// exponents, where the older package stacked its codes alone. These edits
+/// take the widening out of the library; its values are checked by
+/// `minimax_m3_s_mxfp8_release_at_bf16_widens_each_block_by_its_exponent`.
+const WIDENED: [(&str, &str, &str); 1] = [(
+    "lib/minimax_m3.poem",
+    "    elif has(stems[0] + \".weight_scale_inv\"):",
+    "    elif False:",
+)];
+
+/// The bf16 miniature over the MXFP8 release, which no older deployment
+/// was pinned over: as committed it reads the release otherwise than with
+/// [`WIDENED`] taken out in the routed banks alone (and the planes their
+/// widening reads through), every other tensor read alike.
+#[test]
+fn over_the_mxfp8_release_the_bf16_miniature_differs_by_the_widening_alone() {
+    let dir = Scratch::new("minimax-m3-mxfp8-widened");
+    let src = minimax_m3_checkpoint(dir.path(), &M3_MINI, MinimaxM3Layout::Mxfp8);
+    let older = altered_models(&[MINI, "lib/minimax_m3.poem"], &WIDENED);
+    let contract = |models: &std::path::Path| {
+        let program = poem::star::Program::open(&poem::star::Source::dir(models), MINI).unwrap();
+        let d = poem_compiler::catalog::Deployment::of_target(
+            program,
+            poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let c = d
+            .contract(&src, poem::Platform::Cuda)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let tensors = serde_json::to_value(&c).unwrap()["tensors"]
+            .as_array()
+            .unwrap()
+            .clone();
+        (tensors.into_iter())
+            .map(|t| (t["name"].as_str().unwrap().to_string(), t))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (now, was) = (
+        contract(&crate::equivalence::models()),
+        contract(older.path()),
+    );
+    let banks: Vec<String> = (M3_MINI.dense_layers..6)
+        .flat_map(|l| {
+            [
+                format!("layers.{l}.mlp.gate_up"),
+                format!("layers.{l}.mlp.down"),
+            ]
+        })
+        .collect();
+    let differ: std::collections::BTreeSet<&String> = (now.keys().chain(was.keys()))
+        .filter(|n| now.get(*n) != was.get(*n))
+        .collect();
+    assert!(!differ.is_empty());
+    for name in differ {
+        let widening = name.contains(".block_sparse_moe.experts.")
+            && [".e8m0", ".exps", ".f32", ".scaled", ".bf16"]
+                .iter()
+                .any(|s| name.ends_with(s));
+        assert!(
+            banks.contains(name) || widening,
+            "`{name}` is read otherwise"
+        );
+    }
+}

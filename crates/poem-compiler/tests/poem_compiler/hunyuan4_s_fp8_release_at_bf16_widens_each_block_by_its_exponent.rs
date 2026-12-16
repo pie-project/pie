@@ -8,8 +8,10 @@
 //! gathered projection, `kv_b_proj`, the dense MLP's, a shared expert's and
 //! a routed bank given values.
 
-use std::io::{Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use crate::release_values::{
+    Held, Scratch, bf16, bytes, e4m3, e8m0, imported, plane, seed_e4m3, seed_exponents, stored,
+    write_sparse,
+};
 
 const VOCAB: u64 = 120_832;
 const HIDDEN: u64 = 6144;
@@ -27,18 +29,9 @@ const EXPERTS: u64 = 16;
 const MOE_INTER: u64 = 2048;
 const SHARED_INTER: u64 = 2048;
 
-/// A directory of its own, removed when dropped.
-struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// The header of Hy4-preview-FP8's first two layers at the miniature's
 /// widths: name, shape, dtype.
-fn release() -> Vec<(String, Vec<u64>, &'static str)> {
+fn release() -> Vec<Held> {
     let mut t = Vec::new();
     let h = HIDDEN;
     let mut put = |name: String, shape: Vec<u64>, dtype: &'static str, mx: bool| {
@@ -183,38 +176,9 @@ fn release() -> Vec<(String, Vec<u64>, &'static str)> {
     t
 }
 
-/// A safetensors file of `tensors` at `path`, each zero (its data a hole).
-fn write_sparse(path: &Path, tensors: &[(String, Vec<u64>, &'static str)]) {
-    let mut header = serde_json::Map::new();
-    let mut at = 0u64;
-    for (name, shape, dtype) in tensors {
-        let width = match *dtype {
-            "F32" => 4,
-            "U8" | "F8_E4M3" => 1,
-            _ => 2,
-        };
-        let end = at + shape.iter().product::<u64>() * width;
-        header.insert(
-            name.clone(),
-            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [at, end]}),
-        );
-        at = end;
-    }
-    let mut text = serde_json::to_string(&header).unwrap();
-    while !text.len().is_multiple_of(8) {
-        text.push(' ');
-    }
-    let mut file = std::fs::File::create(path).unwrap();
-    file.write_all(&(text.len() as u64).to_le_bytes()).unwrap();
-    file.write_all(text.as_bytes()).unwrap();
-    file.set_len(8 + text.len() as u64 + at).unwrap();
-}
-
 #[test]
 fn hunyuan4_s_fp8_release_at_bf16_widens_each_block_by_its_exponent() {
-    let dir = std::env::temp_dir().join(format!("hy4-fp8-at-bf16-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let dir = Scratch(dir);
+    let dir = Scratch::new("hy4-fp8-at-bf16");
     let file = dir.0.join("model.safetensors");
     write_sparse(&file, &release());
     let seeded = [
@@ -242,65 +206,27 @@ fn hunyuan4_s_fp8_release_at_bf16_widens_each_block_by_its_exponent() {
         ("model.layers.1.mlp.experts.down_proj", None, "mlp.down"),
     ];
     for (name, _, _) in &seeded {
-        seed(&file, name, |i| {
-            // Every e4m3 code but the NaNs, both signs.
-            let code = (i.wrapping_mul(2_654_435_761) >> 7) as u8;
-            if code & 0x7f == 0x7f { code ^ 1 } else { code }
-        });
-        seed(&file, &format!("{name}_scale"), |i| {
-            120 + (i.wrapping_mul(40_503) >> 3) as u8 % 15
-        });
+        seed_e4m3(&file, name);
+        seed_exponents(&file, &format!("{name}_scale"));
     }
-    let src = ztensor_compat::index(&file).unwrap();
-    let d = poem_compiler::catalog::Deployment::of_target(
-        crate::programs::program("hy4_mini.poem"),
-        poem::star::Deploy {
-            weights: vec![poem::Precision::of(poem::Dtype::Bf16)],
-            layers: Some(2),
-            ..poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16)
-        },
-    )
-    .unwrap_or_else(|e| panic!("{e}"));
-    let contract = d
-        .contract(&src, poem::Platform::Cuda)
-        .unwrap_or_else(|e| panic!("{e}"));
-    let held = checkpoint::file::zt::describe(&src).unwrap();
-    let plan = checkpoint::plan::compile_streaming(
-        &held,
-        &contract,
-        checkpoint::plan::StorageTarget::default(),
-    )
-    .unwrap_or_else(|e| panic!("{e:#}"));
-    let mut sink = checkpoint::executor::sink::MemorySink::default();
-    checkpoint::executor::Execution::new(&plan, &dir.0)
-        .streaming()
-        .sink(&mut sink)
-        .run()
-        .unwrap_or_else(|e| panic!("the import runs: {e}"));
+    let sink = imported("hy4_mini.poem", poem::Dtype::Bf16, 2, &dir.0);
     for (name, rows, weight) in seeded {
         let layer = &name["model.layers.".len()..][..1];
-        let plane = format!("layers.{layer}.{weight}");
-        let got = sink
-            .tensors
-            .get(&plane)
-            .unwrap_or_else(|| panic!("no plane `{plane}` of {:?}", sorted(&sink)));
+        let at = format!("layers.{layer}.{weight}");
+        let got = plane(&sink, &at);
         let (shape, codes, exps) = (
             stored(&file, name),
             bytes(&file, name),
             bytes(&file, &format!("{name}_scale")),
         );
-        let cols = *shape.last().unwrap() as usize;
-        let lines = codes.len() / cols;
-        assert_eq!(got.len(), 2 * codes.len(), "{plane}");
-        for out in 0..lines {
+        let cols = usize::try_from(*shape.last().unwrap()).unwrap();
+        assert_eq!(got.len(), 2 * codes.len(), "{at}");
+        for out in 0..codes.len() / cols {
             let line = rows.as_ref().map_or(out, |r| r[out]);
             for k in 0..cols {
-                let want = e4m3(codes[line * cols + k])
-                    * 2f32.powi(i32::from(exps[line * cols / 32 + k / 32]) - 127);
-                let at = 2 * (out * cols + k);
-                let have =
-                    f32::from_bits(u32::from(u16::from_le_bytes([got[at], got[at + 1]])) << 16);
-                assert!(have == want, "{plane} [{out}, {k}]: {have} for {want}");
+                let want = e4m3(codes[line * cols + k]) * e8m0(exps[(line * cols + k) / 32]);
+                let have = bf16(got, out * cols + k);
+                assert!(have == want, "{at} [{out}, {k}]: {have} for {want}");
             }
         }
     }
@@ -318,71 +244,4 @@ fn q_b_rows() -> Vec<usize> {
         rows.extend((0..rope / 2).map(|i| base + nope + 2 * i + 1));
     }
     rows
-}
-
-fn sorted(sink: &checkpoint::executor::sink::MemorySink) -> Vec<&String> {
-    let mut names: Vec<_> = sink.tensors.keys().collect();
-    names.sort();
-    names
-}
-
-/// The e4m3 code `b`'s value.
-fn e4m3(b: u8) -> f32 {
-    let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
-    let (e, m) = (i32::from((b >> 3) & 0xf), f32::from(b & 7));
-    if e == 0xf && b & 7 == 7 {
-        return f32::NAN;
-    }
-    sign * if e == 0 {
-        m / 8.0 * 2f32.powi(-6)
-    } else {
-        (1.0 + m / 8.0) * 2f32.powi(e - 7)
-    }
-}
-
-/// The header entry of `name` in the safetensors file `path`: its shape and
-/// its data's span from the file's start.
-fn span(path: &Path, name: &str) -> (Vec<u64>, std::ops::Range<u64>) {
-    let mut file = std::fs::File::open(path).unwrap();
-    let mut len = [0u8; 8];
-    file.read_exact(&mut len).unwrap();
-    let len = u64::from_le_bytes(len);
-    let mut text = vec![0u8; len as usize];
-    file.read_exact(&mut text).unwrap();
-    let header: serde_json::Value = serde_json::from_slice(&text).unwrap();
-    let entry = &header[name];
-    let shape = entry["shape"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d.as_u64().unwrap())
-        .collect();
-    let offsets = entry["data_offsets"].as_array().unwrap();
-    let base = 8 + len;
-    (
-        shape,
-        base + offsets[0].as_u64().unwrap()..base + offsets[1].as_u64().unwrap(),
-    )
-}
-
-fn stored(path: &Path, name: &str) -> Vec<u64> {
-    span(path, name).0
-}
-
-fn bytes(path: &Path, name: &str) -> Vec<u8> {
-    let range = span(path, name).1;
-    let mut file = std::fs::File::open(path).unwrap();
-    file.seek(std::io::SeekFrom::Start(range.start)).unwrap();
-    let mut out = vec![0u8; (range.end - range.start) as usize];
-    file.read_exact(&mut out).unwrap();
-    out
-}
-
-/// Writes the one-byte tensor `name`'s `i`th byte as `value(i)`.
-fn seed(path: &Path, name: &str, value: impl Fn(usize) -> u8) {
-    let range = span(path, name).1;
-    let data: Vec<u8> = (0..(range.end - range.start) as usize).map(value).collect();
-    let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-    file.seek(std::io::SeekFrom::Start(range.start)).unwrap();
-    file.write_all(&data).unwrap();
 }
