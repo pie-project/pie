@@ -26,6 +26,7 @@ doctor=$target_dir/pie-doctor
 cargo build -p pie -p pie-controller -p pie-gateway -p ztensor-cli
 cargo build -p pie-server -p pie-worker -p pie-doctor --features cuda
 bash scripts/build-policies.sh  # the daemons load them from policies/target/components
+bash scripts/build-drivers.sh   # the route below serves chatml from drivers/target/wasm32-wasip3/release
 (cd examples && cargo build -q --release -p text-completion -p naive-baseline)
 
 # Download local checkpoint snapshot into the runner cache if needed, then pack `.zt`.
@@ -52,6 +53,8 @@ device = ["cuda:0"]
 allow_fs = false
 allow_network = true
 network_allowed_hosts = ["*"]
+[routes]
+"/" = { driver = "$PWD/drivers/target/wasm32-wasip3/release/chatml.wasm", args = { format = "qwen35" } }
 TOML
 "$doctor" -c "$work/config.toml" || true
 
