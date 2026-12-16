@@ -1937,6 +1937,7 @@ impl PreparedLoad<'_> {
         // chunked to it; said by name.
         let unweighed = boot.measure == engine::rates::Measuring::Skip
             && !chip.rates().complete(&crate::rates::KEYS);
+        let mut picked = ruled;
         if let Some((counts, rungs, live, _)) = weighed.as_ref().filter(|_| boot.top == Top::Ruled)
         {
             let (live, rungs) = (*live, rungs.clone());
@@ -1989,6 +1990,7 @@ impl PreparedLoad<'_> {
                 ?counts,
                 "the rungs the top is chosen of"
             );
+            picked = Some(pick);
             if pick.tokens < asked {
                 budgets.tokens = crate::top::bounded(&budgets.tokens, pick.tokens);
                 boot.budget = budgets.tokens.clone();
@@ -2037,9 +2039,8 @@ impl PreparedLoad<'_> {
         };
         let (mut paging, mut pool_bytes, mut layout) = room(tables_chunks).lay()?;
         // A fitted context the lay shortened, laid again at that context
-        // over the weights already placed, from the budgets and axes as
-        // prepared and with its top ruled anew: the load preparing it again
-        // at that context makes, with no weight placed twice. Not where the
+        // over the weights already placed, keeping the ruled top when it
+        // still fits. The load stages its inputs at that context. Not where the
         // prepared load read the room the context leaves (a voxel ladder,
         // fitted frame slots) or tables were taken out of the pool at the
         // longer context: those are prepared again whole.
@@ -2051,7 +2052,12 @@ impl PreparedLoad<'_> {
             && !boot.residency.experts_in_place()
         {
             boot.context = paging.context();
-            let budgets = prepared.clone();
+            let ruled = picked.filter(|pick| pick.tokens <= boot.context);
+            let budgets = if ruled.is_some() {
+                budgets
+            } else {
+                prepared.clone()
+            };
             boot.budget = budgets.tokens.clone();
             let compiled = compile_axes(&boot.trace, &budgets, &profile)?;
             drop(scratch);
@@ -2072,7 +2078,7 @@ impl PreparedLoad<'_> {
                     recipe,
                     weight_caches,
                 }),
-                ruled: None,
+                ruled,
                 ane_cache,
                 addressing,
                 prepared,

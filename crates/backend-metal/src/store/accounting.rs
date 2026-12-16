@@ -121,9 +121,8 @@ impl Accounting {
 /// rule [`Accounting::admit`] applies: the weights that stay in device memory
 /// ([`crate::api::weight_demand`]), one sequence at the context, and the
 /// driver's floor, against the working set less what the device holds for
-/// this process already. No `[engine.memory] budget_device` is read. The
-/// widest fire's activation is not counted: a load narrows the fire until it
-/// fits.
+/// this process already. No `[engine.memory] budget_device` is read.
+/// [`Need::estimate`] includes the load's narrowest arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Need {
     /// `recommendedMaxWorkingSetSize`.

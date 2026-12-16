@@ -977,35 +977,21 @@ impl Engine for Metal {
         // the width halves until it fits: a narrower prefill fire is slower,
         // a refused load serves nothing.
         let mut budgets = budgets;
-        let admits = |scratch: u64| accounting(weights, scratch).admit().is_ok();
         // The widest fire's activation (its carve, its rs scratch, its
         // staged rows) beside one working set past the allowance: the fit
         // refuses, and the widest fire halves until it fits, once at load
         // (nothing narrows while serving). What was cut and why is told once.
         let asked = budgets.max_tokens;
         let mut cut: Option<engine::chunk::FitShort> = None;
-        // A declared context shortens beside the widest fire (`fit_context`
-        // below), so it never narrows the fire: what does is real memory, the
-        // fire's scratch beside the weights and the least sequence, one
-        // page's. A stated kv budget is held whole, so the fire narrows to
-        // leave it room.
+        // A fitted load admits the fire beside at least one page. The final
+        // pool fits the context beside the ruled span. A stated pool is held whole.
         let least_sequence = demand(page_size.max(1)).map_err(fault)?;
-        let fire_admits = |scratch: u64| {
+        let fire_admission = |scratch: u64| {
+            let mut charge = accounting(weights, scratch);
             if fits {
-                crate::store::accounting::Accounting::of(
-                    working_set,
-                    outside,
-                    residency.device.budget,
-                    weights,
-                    scratch,
-                    least_sequence,
-                )
-                .with_streamable(streamable)
-                .admit()
-                .is_ok()
-            } else {
-                admits(scratch)
+                charge.minimum = least_sequence;
             }
+            charge.admit()
         };
         let mut shell = loop {
             let mut prepared = loop {
@@ -1061,8 +1047,8 @@ impl Engine for Metal {
                 // A stated budget no fire's scratch admits beside is refused
                 // by the admission below, at any width.
                 if narrower >= budgets.max_tokens
-                    || fire_admits(prepared.arena_bytes())
-                    || (!fits && !admits(0))
+                    || fire_admission(prepared.arena_bytes()).is_ok()
+                    || (!fits && fire_admission(0).is_err())
                 {
                     break prepared;
                 }
@@ -1076,10 +1062,10 @@ impl Engine for Metal {
                 budgets.buckets.retain(|&rows| rows <= narrower);
             };
             let scratch = prepared.arena_bytes();
-            // The fire's scratch known, a fitted context shortens to what
-            // it leaves, prepared again at that context.
+            // Stage at most what fits beside the weights. The pool will account
+            // for the fire after the ruling has chosen its top rung.
             if fits {
-                let context = fit_context(accounting(weights, scratch).pool)?;
+                let context = fit_context(accounting(weights, 0).pool)?;
                 if context < budgets.max_context {
                     budgets.max_context = context;
                     kv_pool.set(demand(context).map_err(fault)?);
@@ -1087,7 +1073,7 @@ impl Engine for Metal {
                 }
             }
 
-            accounting(weights, scratch).admit().map_err(fault)?;
+            fire_admission(scratch).map_err(fault)?;
 
             prepared.set_residency(
                 experts::Plan::default()
