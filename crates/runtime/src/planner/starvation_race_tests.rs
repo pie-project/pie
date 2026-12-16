@@ -8984,3 +8984,98 @@ async fn every_tier_full_fails_the_lowest_resident_by_name() {
         |inner| !inner.failed.contains_key(&head) && !inner.failed.contains_key(&older)
     ));
 }
+
+/// The field stall (Qwen3-30B-A3B on Metal under a 2 GiB budget, 900-word
+/// chats at 8 at once): the shard's target fell under what the runtime
+/// had granted, the vm flush of a frame's pages was refused for room, and
+/// the scheduler held its fires to go again once room came. The planner
+/// evicted a process whose fire was among them; the eviction waited for
+/// that fire's lease, and the fire for the room the eviction was to give:
+/// neither ever ended, and every request waited until its client gave up.
+///
+/// A fire held short of device room makes its process no victim, and an
+/// eviction already waiting on its leases is taken back when one of its
+/// fires comes to be held: the process stays resident, its sets unfenced,
+/// and the planner moves another.
+#[tokio::test(flavor = "current_thread")]
+async fn an_eviction_waiting_on_a_fire_held_for_room_is_taken_back() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    use futures::FutureExt;
+    let model = crate::store::registry::register_model(16, &[64], &[2]);
+    let planner = Arc::new(ResidencyPlanner::new(departure_pool(model)));
+    let victim = leaving(&planner, model, false);
+    let pid = victim.pid;
+    // A fire of its has bound its slots and leases its set.
+    let lease = victim
+        .ws
+        .fire_lease()
+        .expect("a fire leases the working set");
+    planner.with_inner(|inner| {
+        inner.begin_eviction(
+            pid,
+            super::reclaim::Reclaim {
+                pages: 2,
+                rs: RsUnits::default(),
+            },
+        );
+    });
+    let mut evicting = Box::pin(super::exec::evict(planner.clone(), pid));
+    assert!(
+        evicting.as_mut().now_or_never().is_none(),
+        "the eviction waits for its fire to land"
+    );
+    // The vm flush of that fire's pages is refused for room: the scheduler
+    // holds it, to go again once room comes, its lease kept.
+    let held = planner.fire_held_for_room(pid);
+    assert!(
+        evicting.as_mut().now_or_never().is_some(),
+        "the eviction is taken back, not left waiting on the room it was to give"
+    );
+    assert!(planner.is_resident(pid), "it stays resident");
+    assert!(
+        planner.with_inner(|inner| !inner.evicting.contains_key(&pid)),
+        "no move of it in flight"
+    );
+    assert!(
+        victim.ws.fire_lease().is_ok(),
+        "its set is unfenced: its fires go on"
+    );
+
+    // While its fire is held it is no victim; once the fire lands it is.
+    // Waiting on its client, it is a victim for anyone.
+    planner.with_inner(|inner| inner.procs.get_mut(&pid).unwrap().idle = true);
+    let head = ProcessId::new_v4();
+    planner.with_inner(|inner| {
+        let seq = inner.next_seq;
+        inner.next_seq += 1;
+        let mut proc = Proc::new(seq);
+        proc.admitted = true;
+        inner.procs.insert(head, proc);
+        inner.enqueue(
+            head,
+            allocation(Demand {
+                kv_pages: 2,
+                rs: RsUnits::default(),
+            }),
+        );
+    });
+    let members = |planner: &ResidencyPlanner| {
+        planner
+            .victim_set()
+            .expect("the head is short")
+            .members
+            .iter()
+            .map(|victim| victim.pid)
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        !members(&planner).contains(&pid),
+        "a process whose fire waits for room is no victim"
+    );
+    drop(held);
+    drop(lease);
+    assert!(
+        members(&planner).contains(&pid),
+        "its fire gone, it is a victim again"
+    );
+}

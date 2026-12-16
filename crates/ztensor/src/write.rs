@@ -262,6 +262,30 @@ impl Writer {
         self.object(name, |o| o.shape(shape).term(leaf).bytes(data))
     }
 
+    pub fn replace(
+        &mut self,
+        name: &str,
+        shape: impl Into<Vec<u64>>,
+        leaf: Leaf,
+        data: &[u8],
+    ) -> Result<()> {
+        if !self.appending {
+            return Err(Error::InvalidInput(
+                "replacement requires append mode".into(),
+            ));
+        }
+        let previous = self
+            .manifest
+            .objects
+            .remove(name)
+            .ok_or_else(|| Error::NotFound(format!("object {name:?}")))?;
+        let result = self.add(name, shape, leaf, data);
+        if result.is_err() {
+            self.manifest.objects.insert(name.to_string(), previous);
+        }
+        result
+    }
+
     pub fn add_shard(&mut self, name: impl Into<String>, shard: &Shard) -> Result<()> {
         if self.canonical {
             return Err(Error::InvalidInput(

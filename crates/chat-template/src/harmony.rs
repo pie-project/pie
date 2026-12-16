@@ -222,6 +222,29 @@ impl Instruct for Harmony {
         self.wrap(&self.developer_prefix, &prompt)
     }
 
+    /// An earlier reply and its calls as the reference template writes them:
+    /// the text (with calls, a commentary preamble) and each call a message
+    /// on the commentary channel addressed to its function, ended by
+    /// `<|call|>`.
+    fn assistant_calls(&self, msg: &str, calls: &[(String, String)], _current: bool) -> Vec<u32> {
+        if calls.is_empty() {
+            return self.assistant(msg);
+        }
+        let mut tokens = Vec::new();
+        if !msg.trim().is_empty() {
+            tokens.extend(self.tokenizer.encode(&format!(
+                "<|start|>assistant<|channel|>commentary<|message|>{msg}<|end|>"
+            )));
+        }
+        for (name, arguments) in calls {
+            tokens.extend(self.tokenizer.encode(&format!(
+                "<|start|>assistant<|channel|>commentary to=functions.{name} \
+                 <|constrain|>json<|message|>{arguments}<|call|>"
+            )));
+        }
+        tokens
+    }
+
     fn answer(&self, name: &str, value: &str) -> Vec<u32> {
         let header =
             format!("<|start|>functions.{name} to=assistant<|channel|>commentary<|message|>");

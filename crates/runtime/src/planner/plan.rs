@@ -374,6 +374,25 @@ impl ResidencyPlanner {
         self.with_inner(|inner| inner.handed.get(&pid).copied())
     }
 
+    /// `result`, its error kept as the one handed `pid` where it has a code
+    /// ([`super::PlannerError::code`]): the process's result leads with
+    /// that code ([`super::lead_result`]) however its text is wrapped on
+    /// the way out, a bind's or a fire's, so the client reads by machine a
+    /// need that can never fit as its own to shrink.
+    pub fn hand<T>(
+        &self,
+        pid: ProcessId,
+        result: Result<T, super::PlannerError>,
+    ) -> Result<T, super::PlannerError> {
+        if let Err(error) = &result
+            && error.code().is_some()
+        {
+            let error = *error;
+            self.with_inner(|inner| inner.handed.insert(pid, error));
+        }
+        result
+    }
+
     pub fn registered(&self, pid: ProcessId) -> bool {
         self.with_inner(|inner| inner.procs.contains_key(&pid))
     }
