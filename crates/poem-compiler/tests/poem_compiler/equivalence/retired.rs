@@ -10,8 +10,9 @@
 //! a family's tests say the same thing before and after.
 //!
 //! `PIE_RETIRE=record` writes the pins of every deployment a test gates, from
-//! its package; `PIE_RETIRE=pins` reads them where the package is still there,
-//! to see the tests answer alike before it goes.
+//! its package, and reads a deleted package's as they stand; `PIE_RETIRE=pins`
+//! reads them where the package is still there, to see the tests answer alike
+//! before it goes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -61,6 +62,8 @@ pub struct Stills {
 enum Mode {
     /// The package where it is there, the pins where it is not.
     Serve,
+    /// As [`Mode::Serve`], writing what the packages there answer: a
+    /// deleted package's pins are read, never written again.
     Record,
     Pins,
 }
@@ -493,8 +496,7 @@ pub fn older(name: &str) -> Result<Older, String> {
             .find_map(|(package, pins)| pins.get(name).map(|pin| Older::pinned(package, name, pin)))
     };
     let found = match mode() {
-        Mode::Serve => live().or_else(pinned),
-        Mode::Record => live(),
+        Mode::Serve | Mode::Record => live().or_else(pinned),
         Mode::Pins => pinned(),
     };
     found.ok_or_else(|| format!("the catalog serves no `{name}`"))
@@ -517,10 +519,9 @@ pub fn older_of(package: &str) -> Vec<Older> {
         })
     };
     match mode() {
-        Mode::Serve => Some(live())
+        Mode::Serve | Mode::Record => Some(live())
             .filter(|l| !l.is_empty())
             .unwrap_or_else(pinned),
-        Mode::Record => live(),
         Mode::Pins => pinned(),
     }
 }
