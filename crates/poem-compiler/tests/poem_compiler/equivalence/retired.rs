@@ -447,19 +447,6 @@ pub fn older(name: &str) -> Result<Older, String> {
     found.ok_or_else(|| format!("the catalog serves no `{name}`"))
 }
 
-/// `entry`'s trace at the knobs the older deployment `name` stated, lowered as
-/// a load lowers it: how a test reads a mix of precisions no one target spells.
-pub fn traced(name: &str, entry: &str) -> poem::Trace {
-    let d = older(name).unwrap_or_else(|why| panic!("{why}"));
-    let program = super::program(entry);
-    let mut knobs = d.knobs().unwrap_or_else(|why| panic!("{why}"));
-    super::acts_by_group(&mut knobs, program.groups()).unwrap_or_else(|why| panic!("{why}"));
-    let trace = program
-        .trace(name, Platform::Cuda, &knobs)
-        .unwrap_or_else(|e| panic!("`{entry}` does not trace: {e:#}"));
-    poem_compiler::catalog::lowered(trace, &d.deploy).unwrap_or_else(|why| panic!("{why}"))
-}
-
 /// Every older deployment of `package`.
 pub fn older_of(package: &str) -> Vec<Older> {
     let live = || -> Vec<Older> {
