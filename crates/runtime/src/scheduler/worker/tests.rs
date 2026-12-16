@@ -210,6 +210,7 @@ fn refused_request(fire: u64) -> Box<PendingRequest> {
     Box::new(PendingRequest {
         queued: std::time::Instant::now(),
         lora_program: false,
+        room_held: None,
         logical_fire_id: fire,
         request: crate::engine::FireRequest::one(crate::engine::fire::lane_of(
             slot,
@@ -738,6 +739,7 @@ fn a_pass_that_only_reorders_lets_the_worker_park() {
         PendingRequest {
             queued: std::time::Instant::now(),
             lora_program: false,
+            room_held: None,
             logical_fire_id: 9,
             request: crate::engine::FireRequest::default(),
             instance_id: instance,
@@ -902,6 +904,7 @@ fn a_launch_waits_for_the_copy_queued_ahead_of_it() {
         prelaunch_copy: None,
         prelaunch_state_copy: Some(StateCopy::default()),
         frame: None,
+        room_held: None,
     };
     let mut pending = PendingQueue::default();
     BatchScheduler::queue_attempt(&mut pending, request);

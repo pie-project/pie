@@ -407,31 +407,25 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     if tokenizers.is_empty() {
         eprintln!("convert: WARNING - {}", no_tokenizer(&source));
     }
-    let config = match carry_config(&source)? {
-        Some(bytes) => {
-            eprintln!(
-                "convert: carrying the checkpoint's config.json ({} bytes) as {CONFIG_OBJECT}",
-                bytes.len()
-            );
-            Some(bytes)
-        }
-        None => match attributes.as_ref().filter(|a| !a.is_empty()) {
-            Some(attributes) => {
-                let bytes = attributes.to_json().into_bytes();
-                eprintln!(
-                    "convert: no config.json beside the weights; carrying the GGUF's own \
-                     key-value block ({} bytes) as {CONFIG_OBJECT} instead",
-                    bytes.len()
-                );
-                Some(bytes)
-            }
-            None => {
-                eprintln!(
-                    "convert: no config.json beside the weights; carrying empty {{}} as {CONFIG_OBJECT}"
-                );
-                Some(b"{}".to_vec())
-            }
-        },
+    let config = if let Some(bytes) = carry_config(&source)? {
+        eprintln!(
+            "convert: carrying the checkpoint's config.json ({} bytes) as {CONFIG_OBJECT}",
+            bytes.len()
+        );
+        bytes
+    } else if let Some(attributes) = attributes.as_ref().filter(|a| !a.is_empty()) {
+        let bytes = attributes.to_json().into_bytes();
+        eprintln!(
+            "convert: no config.json beside the weights; carrying the GGUF's own \
+             key-value block ({} bytes) as {CONFIG_OBJECT} instead",
+            bytes.len()
+        );
+        bytes
+    } else {
+        eprintln!(
+            "convert: no config.json beside the weights; carrying empty {{}} as {CONFIG_OBJECT}"
+        );
+        b"{}".to_vec()
     };
 
     let consume = should_consume_source(&args);
@@ -454,9 +448,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             meta.push((meta_name(&path), bytes));
         }
     }
-    if let Some(config) = &config {
-        meta.push((meta_name(CONFIG_OBJECT), config.clone()));
-    }
+    meta.push((meta_name(CONFIG_OBJECT), config));
     for (folder, bytes) in carry_component_configs(&source)? {
         let object = component_config_object(&folder);
         eprintln!(
