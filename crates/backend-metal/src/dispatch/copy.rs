@@ -120,7 +120,10 @@ impl Run<'_> {
         let tables = self.fire_tables();
         if tables.mask_stride > 0 {
             for (handle, width) in [
-                (tables.mask, tables.mask_stride / 4),
+                (
+                    tables.mask,
+                    (tables.mask_stride / crate::mask::COLUMNS_A_WORD as u32).max(1),
+                ),
                 (tables.mask_enabled, 1),
             ] {
                 let wide = Tensor::new(handle.buf, handle.rows, width, poem_ir::Dtype::I32);

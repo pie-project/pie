@@ -840,9 +840,12 @@ impl Inputs {
         let readout_positions = take(rows * 4);
         let readout_request_of_token = take(rows * 4);
         let readout_mask_enabled = take(rows * 4);
-        let context = u64::from(paging.pages_per_slot) * u64::from(paging.page_size);
+        // A mask row: a bit a key of the context, whole words of them
+        // (`mask::stage`).
+        let context = (u64::from(paging.pages_per_slot) * u64::from(paging.page_size))
+            .next_multiple_of(crate::mask::COLUMNS_A_WORD);
         let mask_stride = u32::try_from(context).unwrap_or(u32::MAX);
-        let mask_plane_bytes = rows * context;
+        let mask_plane_bytes = rows * crate::mask::row_bytes(mask_stride);
         let mask_planes = take(mask_plane_bytes);
         let mask_enabled = take(rows * 4);
         let page_tables: Vec<TableAt> = (0..page_tables)
@@ -1732,10 +1735,12 @@ impl Inputs {
                 handles.bind(
                     self.store.view(),
                     self.store.at(self.mask_planes),
-                    u64::from(rows) * u64::from(stride),
+                    u64::from(rows) * crate::mask::row_bytes(stride),
                 )?,
                 rows,
-                stride.max(1),
+                u32::try_from(crate::mask::row_bytes(stride))
+                    .unwrap_or(u32::MAX)
+                    .max(1),
                 Dtype::U8,
             ),
             mask_enabled: Tensor::new(
