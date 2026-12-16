@@ -12,8 +12,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::sparse_gguf::{Kv, Scratch, reads};
-use poem::Dtype;
+use crate::equivalence::{models, retired};
+use crate::sparse_gguf::{Kv, Scratch, reads_by};
+use poem::star::{Program, Source};
 
 const WIDTH_HIDDEN: u32 = 5120;
 const WIDTH_SSM_OUT: u32 = 6144;
@@ -67,6 +68,19 @@ fn table(block: u32, widths: &[u32], values: &[i8]) -> Vec<(&'static str, Kv)> {
     ]
 }
 
+/// What Bonsai 2.5's program reads of a GGUF stating `kvs`, as its older
+/// PTQ1_0 deployment imports (its knobs from the package, or its pins).
+fn reads(scratch: &Scratch, kvs: &[(&str, Kv)]) -> Vec<String> {
+    let older = retired::older("qwen36-27b-bonsai-2.5-ptq1_0-kv-bf16")
+        .unwrap_or_else(|why| panic!("{why}"));
+    let program = Program::open(&Source::dir(models()), "qwen36_27b_bonsai_2p5.poem").unwrap();
+    let mut knobs = older.knobs().unwrap_or_else(|why| panic!("{why}"));
+    crate::equivalence::acts_by_group(&mut knobs, program.groups()).unwrap();
+    reads_by(&scratch.0, "bonsai-signs", kvs, |src| {
+        program.import(src, poem::Platform::Metal, &knobs)
+    })
+}
+
 /// The `±1` values of the bf16 constant the recorded read of `weight` lands.
 fn landed(log: &[String], weight: &str) -> Vec<i8> {
     let read = log
@@ -98,12 +112,7 @@ fn the_contract_carries_the_forks_signs_value_for_value() {
         .flat_map(|w| oracle[w].iter().copied())
         .collect();
     let scratch = Scratch::new("bonsai-signs");
-    let log = reads(
-        &scratch.0,
-        "qwen36-27b-bonsai",
-        Dtype::Ptq1_0,
-        &table(1024, &BONSAI_SIGN_WIDTHS, &values),
-    );
+    let log = reads(&scratch, &table(1024, &BONSAI_SIGN_WIDTHS, &values));
     let mut checked = 0;
     for width in BONSAI_SIGN_WIDTHS {
         let bank = match width {
@@ -130,14 +139,8 @@ fn a_table_off_the_1024_block_is_refused() {
         .flat_map(|w| oracle[w].iter().copied())
         .collect();
     let scratch = Scratch::new("bonsai-signs-block");
-    let refused = std::panic::catch_unwind(|| {
-        reads(
-            &scratch.0,
-            "qwen36-27b-bonsai",
-            Dtype::Ptq1_0,
-            &table(512, &BONSAI_SIGN_WIDTHS, &values),
-        )
-    });
+    let refused =
+        std::panic::catch_unwind(|| reads(&scratch, &table(512, &BONSAI_SIGN_WIDTHS, &values)));
     assert!(
         refused.is_err(),
         "a 512-wide Hadamard block is not the Bonsai rotation's"
