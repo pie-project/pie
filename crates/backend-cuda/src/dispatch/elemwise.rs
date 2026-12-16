@@ -973,14 +973,12 @@ impl Run<'_> {
                     self.floor_staged(*y, &[*cond, *a, *b]),
                 )
             }
-            Elemwise::Fill { value, y, .. } => {
-                crate::floor::dispatch_fill(
-                    self.ctx(),
-                    self.tensor(*y),
-                    *value,
-                    self.floor_staged(*y, &[]),
-                )
-            }
+            Elemwise::Fill { value, y, .. } => crate::floor::dispatch_fill(
+                self.ctx(),
+                self.tensor(*y),
+                *value,
+                self.floor_staged(*y, &[]),
+            ),
             Elemwise::Reduce { x, op, axis, y } => crate::floor::dispatch_reduce(
                 self.ctx(),
                 self.tensor(*x),
@@ -989,11 +987,9 @@ impl Run<'_> {
                 *axis,
                 self.floor_staged(*y, &[*x]),
             ),
-            Elemwise::Iota { y, .. } => crate::floor::dispatch_iota(
-                self.ctx(),
-                self.tensor(*y),
-                self.floor_staged(*y, &[]),
-            ),
+            Elemwise::Iota { y, .. } => {
+                crate::floor::dispatch_iota(self.ctx(), self.tensor(*y), self.floor_staged(*y, &[]))
+            }
             Elemwise::Peer { x, at, y } => crate::floor::dispatch_peer(
                 self.ctx(),
                 self.tensor(*x),

@@ -1488,7 +1488,17 @@ pub fn dispatch_select(
     }
     #[cfg(not(any(feature = "cuda", feature = "rocm")))]
     {
-        let _ = (ctx, cond, c_is_weight, a, a_is_weight, b, b_is_weight, y, staged);
+        let _ = (
+            ctx,
+            cond,
+            c_is_weight,
+            a,
+            a_is_weight,
+            b,
+            b_is_weight,
+            y,
+            staged,
+        );
         Err(crate::kernels_cuda::Error::Unsupported {
             op: "elemwise.select",
         })
@@ -2299,9 +2309,18 @@ mod tests {
         ];
         if dtypes.iter().all(|&dt| {
             let t = crate::kernels_cuda::Tensor::new(0x1000, 4, 16, dt);
-            all_binary
-                .iter()
-                .all(|&op| is_supported(dispatch_binary(&ctx, t, false, t, false, t, op, Staged::NONE)))
+            all_binary.iter().all(|&op| {
+                is_supported(dispatch_binary(
+                    &ctx,
+                    t,
+                    false,
+                    t,
+                    false,
+                    t,
+                    op,
+                    Staged::NONE,
+                ))
+            })
         }) {
             supported.insert("elemwise.binary");
         }
@@ -2377,7 +2396,17 @@ mod tests {
             let a = crate::kernels_cuda::Tensor::new(0x2000, 4, 16, dt);
             let b = crate::kernels_cuda::Tensor::new(0x3000, 4, 16, dt);
             let y = crate::kernels_cuda::Tensor::new(0x4000, 4, 16, dt);
-            is_supported(dispatch_select(&ctx, c, false, a, false, b, false, y, Staged::NONE))
+            is_supported(dispatch_select(
+                &ctx,
+                c,
+                false,
+                a,
+                false,
+                b,
+                false,
+                y,
+                Staged::NONE,
+            ))
         }) {
             supported.insert("elemwise.select");
         }

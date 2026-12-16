@@ -1,6 +1,6 @@
 use super::*;
-use crate::kernels_cuda::error::Error;
 use crate::floor::Staged;
+use crate::kernels_cuda::error::Error;
 use crate::kernels_cuda::jit::{
     Arg, ArgValue, Ctx, Fire, Launch, dtype_dispatch, kernel, nonzero, refuse, stated,
 };

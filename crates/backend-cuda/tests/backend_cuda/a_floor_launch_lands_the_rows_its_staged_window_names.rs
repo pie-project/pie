@@ -154,7 +154,11 @@ fn a_floor_launch_lands_the_rows_its_staged_window_names() {
     for c in 0..WIDTH {
         assert_eq!(z[9 * WIDTH + c], x[9 * WIDTH + c] * y[c / HEAD]);
     }
-    assert_eq!(z[0].to_bits(), poison.to_bits(), "row 0 is no row of the window's");
+    assert_eq!(
+        z[0].to_bits(),
+        poison.to_bits(),
+        "row 0 is no row of the window's"
+    );
 
     // A scratch the launch's rows land in from its first (a product blind
     // to the window runs over it): the window's rows cast into it, then
@@ -166,9 +170,26 @@ fn a_floor_launch_lands_the_rows_its_staged_window_names() {
     d_z.write(0, &bytes(&[poison; PLANE * WIDTH]))
         .expect("poison z");
     stage(&mut d_win, 2, 10);
-    dispatch_cast(device.ctx(), xt, st, Staged { follows: 0b1, ..staged }).expect("cast in");
-    dispatch_cast(device.ctx(), st, zt, Staged { follows: Staged::RESULT, ..staged })
-        .expect("cast back");
+    dispatch_cast(
+        device.ctx(),
+        xt,
+        st,
+        Staged {
+            follows: 0b1,
+            ..staged
+        },
+    )
+    .expect("cast in");
+    dispatch_cast(
+        device.ctx(),
+        st,
+        zt,
+        Staged {
+            follows: Staged::RESULT,
+            ..staged
+        },
+    )
+    .expect("cast back");
     device.synchronize().expect("sync casts");
     let mut raw = vec![0u8; RUNG as usize * WIDTH * 4];
     d_s.read(0, &mut raw).expect("read s");
@@ -178,8 +199,16 @@ fn a_floor_launch_lands_the_rows_its_staged_window_names() {
     let z = floats(&raw);
     for (k, r) in [10usize, 11].into_iter().enumerate() {
         for c in 0..WIDTH {
-            assert_eq!(s[k * WIDTH + c], x[r * WIDTH + c], "scratch row {k} holds row {r}");
-            assert_eq!(z[r * WIDTH + c], x[r * WIDTH + c], "row {r} comes back to its row");
+            assert_eq!(
+                s[k * WIDTH + c],
+                x[r * WIDTH + c],
+                "scratch row {k} holds row {r}"
+            );
+            assert_eq!(
+                z[r * WIDTH + c],
+                x[r * WIDTH + c],
+                "row {r} comes back to its row"
+            );
         }
     }
     assert_eq!(
@@ -187,5 +216,9 @@ fn a_floor_launch_lands_the_rows_its_staged_window_names() {
         poison.to_bits(),
         "the scratch holds the window's rows alone"
     );
-    assert_eq!(z[9 * WIDTH].to_bits(), poison.to_bits(), "row 9 is no row of the window's");
+    assert_eq!(
+        z[9 * WIDTH].to_bits(),
+        poison.to_bits(),
+        "row 9 is no row of the window's"
+    );
 }

@@ -315,7 +315,13 @@ impl Run<'_> {
                     }
                 }
                 if let Some((codes, scales, biases)) = self.maybe_tiled_planes(*w) {
-                    return self.matmul_tiled_f32((*act, act_t), codes, scales, biases, (*y, &mut y_t));
+                    return self.matmul_tiled_f32(
+                        (*act, act_t),
+                        codes,
+                        scales,
+                        biases,
+                        (*y, &mut y_t),
+                    );
                 }
                 let weight = self.dense_or_decoded("linear.matmul", *w, y_t.width, act_t.width)?;
                 if y_t.dtype == Dtype::F32
@@ -369,7 +375,13 @@ impl Run<'_> {
                 let act_t = self.tensor(*act);
                 let mut y_t = self.tensor(*y);
                 if let Some((codes, scales, biases)) = self.maybe_tiled_planes(*w) {
-                    return self.matmul_tiled_f32((*act, act_t), codes, scales, biases, (*y, &mut y_t));
+                    return self.matmul_tiled_f32(
+                        (*act, act_t),
+                        codes,
+                        scales,
+                        biases,
+                        (*y, &mut y_t),
+                    );
                 }
                 let weight = self.dense_or_decoded("linear.matmul", *w, y_t.width, act_t.width)?;
                 linear::gemm::matmul_f32(self.ctx(), act_t, weight, &mut y_t)
@@ -2564,24 +2576,24 @@ impl Run<'_> {
         let into = self.floor_staged(act_id, &[act_id]);
         let back = self.floor_staged(y_id, &[]);
         let unseat = into.win != 0 || back.win != 0;
-        let act_bf16 = if act.dtype == Dtype::Bf16 && !unseat {
-            act
-        } else {
-            let bytes = usize::try_from(u64::from(act.rows) * u64::from(act.width) * 2).map_err(
-                |_| crate::kernels_cuda::Error::Backend {
-                    op: OP,
-                    detail: "f32->bf16 tiled matmul activation scratch overflow".into(),
-                },
-            )?;
-            let ptr = self.ctx().scratch(OP, "linear.f32_tiled.act", bytes)? as u64;
-            let dst = Tensor::new(ptr, act.rows, act.width, Dtype::Bf16);
-            let into = crate::floor::Staged {
-                follows: into.follows & !crate::floor::Staged::RESULT,
-                ..into
+        let act_bf16 =
+            if act.dtype == Dtype::Bf16 && !unseat {
+                act
+            } else {
+                let bytes = usize::try_from(u64::from(act.rows) * u64::from(act.width) * 2)
+                    .map_err(|_| crate::kernels_cuda::Error::Backend {
+                        op: OP,
+                        detail: "f32->bf16 tiled matmul activation scratch overflow".into(),
+                    })?;
+                let ptr = self.ctx().scratch(OP, "linear.f32_tiled.act", bytes)? as u64;
+                let dst = Tensor::new(ptr, act.rows, act.width, Dtype::Bf16);
+                let into = crate::floor::Staged {
+                    follows: into.follows & !crate::floor::Staged::RESULT,
+                    ..into
+                };
+                crate::floor::dispatch_cast(self.ctx(), act, dst, into)?;
+                dst
             };
-            crate::floor::dispatch_cast(self.ctx(), act, dst, into)?;
-            dst
-        };
         let mut y_bf16 = if y.dtype == Dtype::Bf16 && !unseat {
             *y
         } else {
