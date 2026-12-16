@@ -47,7 +47,7 @@ fn main() {
     for dep in ["compat", "Cargo.toml", "Cargo.lock"] {
         println!("cargo:rerun-if-changed={}", inferlets.join(dep).display());
     }
-    for dep in ["Cargo.toml", "Cargo.lock"] {
+    for dep in ["chat", "Cargo.toml", "Cargo.lock"] {
         println!("cargo:rerun-if-changed={}", drivers.join(dep).display());
     }
     for dep in GUEST_CRATES.iter().chain(WIRE) {

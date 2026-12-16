@@ -35,7 +35,36 @@ export const modelStub = {
 
 // Byte-identity codec: keeps assertions readable while still exercising the
 // Uint32Array marshalling.
+const tokenizers = ['tokenizer', 'tokenizer_2'];
 export const tokenizerStub = {
+  list: () => tokenizers,
+  // The codec with one added token, `<eos>`.
+  get: (name: string) => {
+    if (!tokenizers.includes(name)) return undefined;
+    const encodeMarked = (run: { mark: 'control' | 'data'; text: string }[]) =>
+      Uint32Array.from(
+        run.flatMap(({ mark, text }) =>
+          (mark === 'control' ? text.split('<eos>') : [text]).flatMap((part, i) => [
+            ...(i ? [256] : []),
+            ...[...part].map((c) => c.charCodeAt(0)),
+          ]),
+        ),
+      );
+    const decode = (tokens: Uint32Array) =>
+      Array.from(tokens, (t) => (t === 256 ? '<eos>' : String.fromCharCode(t))).join('');
+    return {
+      encode: (text: string) => encodeMarked([{ mark: 'control', text }]),
+      encodeMarked,
+      decode,
+      tokenId: (literal: string) => (literal === '<eos>' ? 256 : undefined),
+      tokenBytes: (tokens: Uint32Array) =>
+        Array.from(tokens, (t) => new TextEncoder().encode(decode(Uint32Array.of(t)))),
+      tokensWithPrefix: (prefix: Uint8Array) => Uint32Array.from(prefix),
+      specialTokens: () => [{ id: 256, bytes: new TextEncoder().encode('<eos>') }],
+      vocabSize: () => 257,
+      role: (role: string) => (role === 'eos' ? 256 : undefined),
+    };
+  },
   encode: (text: string) =>
     Uint32Array.from([...text].map((c) => c.charCodeAt(0))),
   decode: (tokens: Uint32Array) =>

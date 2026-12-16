@@ -781,9 +781,65 @@ fn check(model: &str, hybrid: bool) {
 /// both load in `profiles`, so they fire the same kernels (a caller that
 /// compares the result with another `check_near` passes the same one).
 fn check_near(model: &str, hybrid: bool, chunk: Option<u64>, profiles: &Profiles) -> Vec<Vec<f32>> {
+    check_placed(model, hybrid, chunk, profiles, None)
+}
+
+/// A pool of `kv_budget` bytes laid over `buffers` buffers of a quarter (a
+/// third, a half) of its segments each, where [`check_placed`] puts the
+/// scattered slots in the second.
+struct Spread {
+    kv_budget: u64,
+    buffers: u32,
+}
+
+/// [`check_near`], over a pool spread over buffers where `spread` states
+/// it: the seats' runs in the first buffer, the scattered slots in a
+/// segment of their own at the second's start, evacuated into the first
+/// mid-decode.
+fn check_placed(
+    model: &str,
+    hybrid: bool,
+    chunk: Option<u64>,
+    profiles: &Profiles,
+    spread: Option<Spread>,
+) -> Vec<Vec<f32>> {
     let fixture = fixture(model);
     const STEPS: usize = 12;
-    let load = |fixture: &Fixture| load_stored(fixture, CONTEXT, chunk, profiles);
+    let kv_budget = spread.as_ref().map(|spread| spread.kv_budget);
+    let load = |fixture: &Fixture| {
+        let residency = backend_metal::ResidencyPlan::default();
+        Load {
+            residency: match chunk {
+                Some(bytes) => residency.with_chunk_bytes(bytes),
+                None => residency,
+            },
+            profiles: Some(profiles.path()),
+            kv_budget,
+            ..Load::default()
+        }
+        .boot(fixture)
+        .and_then(|mut shell| shell.raise_whole().map(|()| shell))
+        .unwrap_or_else(|why| panic!("the shell loads: {why}"))
+    };
+    // Each buffer as many whole segments as a quarter (a third, a half) of
+    // the pool's in one: the second starts at segment `above`.
+    let (_over, above) = match &spread {
+        Some(spread) => {
+            let facts = load(&fixture).pool_chunk_facts();
+            let per = facts.segments.max.div_ceil(spread.buffers);
+            let over = OverBuffers::segments(
+                u64::from(per) * u64::from(facts.segment_chunks) * facts.chunk_bytes,
+            );
+            let facts = load(&fixture).pool_chunk_facts();
+            let buffers = facts.total_chunks.div_ceil(per * facts.segment_chunks);
+            assert!(
+                (2..=spread.buffers).contains(&buffers),
+                "{model}: the pool spans {buffers} buffers of {per} segments"
+            );
+            (Some(over), per)
+        }
+        None => (None, 0),
+    };
 
     let mut shell = load(&fixture);
     let facts = shell.pool_chunk_facts();
@@ -828,7 +884,7 @@ fn check_near(model: &str, hybrid: bool, chunk: Option<u64>, profiles: &Profiles
         ring,
     };
     let held = place.held();
-    let kept = (low + held).div_ceil(segment);
+    let kept = (low + held).div_ceil(segment).max(above);
     let first = kept * segment;
     let commit = kept + held.div_ceil(segment);
     assert!(
@@ -974,6 +1030,12 @@ impl OverBuffers {
         backend_metal::store::pool::cap_parts(1);
         OverBuffers
     }
+
+    /// Each buffer at most `bytes`, whole segments.
+    fn segments(bytes: u64) -> OverBuffers {
+        backend_metal::store::pool::cap_parts(bytes);
+        OverBuffers
+    }
 }
 
 impl Drop for OverBuffers {
@@ -994,6 +1056,39 @@ fn a_pool_over_buffers_serves_the_same_logits() {
     let _over = OverBuffers::cap();
     check("qwen3-micro-text", false);
     check("qwen35_tiny", true);
+}
+
+/// The range over four buffers or fewer, every buffer past the first reached
+/// through its GPU address as a load constant and none through the address
+/// table (`kv_page.h`'s `pie_part_address`): kv pages, and the records of a
+/// gated-delta, a short-conv and a Mamba-2 hybrid (`state_map.h`'s
+/// `pie_state_bank`), scattered in the second buffer and evacuated into the
+/// first mid-decode, give the seats' logits.
+#[test]
+fn a_pool_over_a_few_buffers_serves_the_same_logits() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        return;
+    }
+    for (model, hybrid) in [
+        ("qwen3-micro-text", false),
+        ("qwen35-tiny", true),
+        ("lfm25-24b-a2b-mini", true),
+        ("nemotron3-nano-mini", true),
+    ] {
+        for buffers in [2, 4] {
+            check_placed(
+                model,
+                hybrid,
+                None,
+                &Profiles::new(&format!("few-buffers-{model}-{buffers}")),
+                Some(Spread {
+                    kv_budget: 1 << 30,
+                    buffers,
+                }),
+            );
+        }
+    }
 }
 
 /// A gated-delta hybrid's record cut into pieces on device: its chunk aimed

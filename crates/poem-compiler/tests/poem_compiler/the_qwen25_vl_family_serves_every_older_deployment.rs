@@ -126,7 +126,7 @@ fn every_older_qwen25_vl_deployment_is_served_by_its_size_s_program() {
 }
 
 #[test]
-fn a_qwen25_vl_checkpoint_without_its_tower_serves_without_it_and_one_with_half_is_refused() {
+fn a_qwen25_vl_checkpoint_without_its_tower_or_with_half_of_it_is_refused() {
     let program = Program::open(&Source::dir(models()), "qwen25_vl_mini.poem").unwrap();
     let dir = Scratch::new("qwen25-vl-parts");
     let whole = qwen25_vl_hf(dir.path(), &MINI);
@@ -142,16 +142,15 @@ fn a_qwen25_vl_checkpoint_without_its_tower_serves_without_it_and_one_with_half_
         },
     );
     assert!(program.live_parts(&text).unwrap().is_empty());
-    // The text deployment reads it as the older one would its tower-less
-    // reads: the older package recognizes no checkpoint without the tower,
-    // so only the program is asked.
+    // Without the tower the names and shapes are a Qwen 2.5's, which that
+    // family's entries read.
     let knobs = poem::star::Knobs {
         parts: Some(Default::default()),
         ..poem::star::Knobs::default()
     };
-    program
-        .import(&text, poem::Platform::Cuda, &knobs)
-        .unwrap_or_else(|e| panic!("{e:#}"));
+    let refused = program.import(&text, poem::Platform::Cuda, &knobs);
+    let why = format!("{:#}", refused.map(|_| ()).unwrap_err());
+    assert!(why.contains("recognizes this checkpoint"), "{why}");
 
     let dir = Scratch::new("qwen25-vl-half");
     let half = qwen25_vl_hf_with(dir.path(), &MINI, |t| {

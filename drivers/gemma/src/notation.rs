@@ -2,157 +2,192 @@
 //! the calls it writes and reads. Keys are bare and in order, strings stand
 //! between `<|"|>`, and the rest is as JSON has it.
 
+use inferlet::pieces::Pieces;
 use serde_json::{Map, Value};
 
 use crate::template::QUOTE;
 
 /// `tool` (an OpenAI function, as JSON) as the system turn declares it.
-pub fn declaration(tool: &str) -> Result<String, String> {
+pub fn declaration(p: &mut Pieces, tool: &str) -> Result<(), String> {
     let tool: Value = serde_json::from_str(tool).map_err(|e| format!("`tools`: {e}"))?;
     let function = tool["function"]
         .as_object()
         .ok_or("`tools`: a tool gives no `function`")?;
     let text = |key| function.get(key).map(printed).unwrap_or_default();
-    let mut out = format!(
-        "declaration:{}{{description:{}",
-        text("name"),
-        quoted(&text("description"))
-    );
-    if let Some(params) = function.get("parameters").filter(|p| truthy(p)) {
-        out.push_str(",parameters:{");
-        if let Some(properties) = params["properties"].as_object().filter(|p| !p.is_empty()) {
-            out.push_str(&format!(
-                "properties:{{{}}},",
-                parameters(properties, false)
-            ));
+    p.control("declaration:").data(&text("name"));
+    p.control("{description:");
+    quoted(p, &text("description"));
+    if let Some(params) = function.get("parameters").filter(|v| truthy(v)) {
+        p.control(",parameters:{");
+        if let Some(properties) = params["properties"].as_object().filter(|v| !v.is_empty()) {
+            p.control("properties:{");
+            parameters(p, properties, false);
+            p.control("},");
         }
         if truthy(&params["required"]) {
-            out.push_str(&format!("required:[{}],", names(&params["required"])));
+            p.control("required:[");
+            names(p, &params["required"]);
+            p.control("],");
         }
         // The template closes `parameters` with its type.
         if truthy(&params["type"]) {
-            out.push_str(&format!("type:{}}}", quoted(&upper(params.get("type")))));
+            p.control("type:");
+            quoted(p, &upper(params.get("type")));
+            p.control("}");
         }
     }
     if let Some(response) = function.get("response") {
-        out.push_str(",response:{");
+        p.control(",response:{");
         if truthy(&response["description"]) {
-            out.push_str(&format!(
-                "description:{},",
-                quoted(&printed(&response["description"]))
-            ));
+            p.control("description:");
+            quoted(p, &printed(&response["description"]));
+            p.control(",");
         }
         if upper(response.get("type")) == "OBJECT" {
-            out.push_str(&format!("type:{}}}", quoted("OBJECT")));
+            p.control("type:");
+            quoted(p, "OBJECT");
+            p.control("}");
         }
     }
-    out.push('}');
-    Ok(out.trim().to_string())
+    p.control("}");
+    Ok(())
+}
+
+/// Each of `items` by `write`, a comma between.
+fn listed<T>(
+    p: &mut Pieces,
+    items: impl IntoIterator<Item = T>,
+    mut write: impl FnMut(&mut Pieces, T),
+) {
+    for (at, item) in items.into_iter().enumerate() {
+        p.control(if at > 0 { "," } else { "" });
+        write(p, item);
+    }
 }
 
 /// Each property's schema. `bare` is an object's schema with no
 /// `properties`, whose other keys the template takes for them.
-fn parameters(properties: &Map<String, Value>, bare: bool) -> String {
+fn parameters(p: &mut Pieces, properties: &Map<String, Value>, bare: bool) {
     const KEYWORDS: [&str; 5] = ["description", "type", "properties", "required", "nullable"];
     let described = sorted(properties)
         .into_iter()
-        .filter(|(key, _)| !bare || !KEYWORDS.contains(&key.as_str()))
-        .map(|(key, schema)| format!("{key}:{{{}}}", property(schema)));
-    described.collect::<Vec<_>>().join(",")
+        .filter(|(key, _)| !bare || !KEYWORDS.contains(&key.as_str()));
+    listed(p, described, |p, (key, schema)| {
+        p.data(key).control(":{");
+        property(p, schema);
+        p.control("}");
+    });
 }
 
-fn property(schema: &Value) -> String {
-    let mut fields = Vec::new();
+/// A property's fields, its type the last.
+fn property(p: &mut Pieces, schema: &Value) {
     if truthy(&schema["description"]) {
-        fields.push(format!(
-            "description:{}",
-            quoted(&printed(&schema["description"]))
-        ));
+        p.control("description:");
+        quoted(p, &printed(&schema["description"]));
+        p.control(",");
     }
     let kind = upper(schema.get("type"));
     match kind.as_str() {
         "STRING" if truthy(&schema["enum"]) => {
-            fields.push(format!("enum:{}", value(&schema["enum"], true)));
+            p.control("enum:");
+            value(p, &schema["enum"], true);
+            p.control(",");
         }
         "ARRAY" => {
             if let Some(items) = schema["items"].as_object().filter(|i| !i.is_empty()) {
-                fields.push(format!("items:{{{}}}", array_items(items)));
+                p.control("items:{");
+                array_items(p, items);
+                p.control("},");
             }
         }
         _ => {}
     }
     if truthy(&schema["nullable"]) {
-        fields.push("nullable:true".into());
+        p.control("nullable:true,");
     }
     if kind == "OBJECT" {
-        if let Some(properties) = schema["properties"].as_object() {
-            fields.push(format!("properties:{{{}}}", parameters(properties, false)));
-        } else if let Some(schema) = schema.as_object() {
-            fields.push(format!("properties:{{{}}}", parameters(schema, true)));
+        let given = schema["properties"].as_object();
+        if let Some(properties) = given.or(schema.as_object()) {
+            p.control("properties:{");
+            parameters(p, properties, given.is_none());
+            p.control("},");
         }
         if truthy(&schema["required"]) {
-            fields.push(format!("required:[{}]", names(&schema["required"])));
+            p.control("required:[");
+            names(p, &schema["required"]);
+            p.control("],");
         }
     }
-    fields.push(format!("type:{}", quoted(&kind)));
-    fields.join(",")
+    p.control("type:");
+    quoted(p, &kind);
 }
 
-fn array_items(items: &Map<String, Value>) -> String {
-    let fields = sorted(items)
+fn array_items(p: &mut Pieces, items: &Map<String, Value>) {
+    let given = sorted(items)
         .into_iter()
-        .filter(|(_, item)| !item.is_null())
-        .map(|(key, item)| match (key.as_str(), item) {
+        .filter(|(_, item)| !item.is_null());
+    listed(p, given, |p, (key, item)| {
+        p.data(key).control(":");
+        match (key.as_str(), item) {
             ("properties", item) => {
-                let inner = item.as_object().map(|p| parameters(p, false));
-                format!("properties:{{{}}}", inner.unwrap_or_default())
+                p.control("{");
+                if let Some(properties) = item.as_object() {
+                    parameters(p, properties, false);
+                }
+                p.control("}");
             }
-            ("required", item) => format!("required:[{}]", names(item)),
+            ("required", item) => {
+                p.control("[");
+                names(p, item);
+                p.control("]");
+            }
             ("type", Value::Array(kinds)) => {
                 let kinds = kinds.iter().map(|k| Value::String(upper(Some(k))));
-                format!("type:{}", value(&Value::Array(kinds.collect()), true))
+                value(p, &Value::Array(kinds.collect()), true);
             }
-            ("type", item) => format!("type:{}", quoted(&upper(Some(item)))),
-            (key, item) => format!("{key}:{}", value(item, true)),
-        });
-    fields.collect::<Vec<_>>().join(",")
+            ("type", item) => quoted(p, &upper(Some(item))),
+            (_, item) => value(p, item, true),
+        }
+    });
 }
 
 /// A past call, between its markers. `arguments` is a JSON object.
-pub fn call(name: &str, arguments: &str) -> Result<String, String> {
+pub fn call(p: &mut Pieces, name: &str, arguments: &str) -> Result<(), String> {
     let Ok(Value::Object(arguments)) = serde_json::from_str(arguments) else {
         return Err(format!(
             "the arguments of the call to `{name}` are not a JSON object"
         ));
     };
-    Ok(format!(
-        "call:{name}{}",
-        value(&Value::Object(arguments), false)
-    ))
+    p.control("call:").data(name);
+    value(p, &Value::Object(arguments), false);
+    Ok(())
 }
 
 /// A value as the template's `format_argument` writes it; `quotes_keys` is
 /// its `escape_keys`.
-fn value(v: &Value, quotes_keys: bool) -> String {
+fn value(p: &mut Pieces, v: &Value, quotes_keys: bool) {
     match v {
-        Value::String(s) => quoted(s),
+        Value::String(s) => quoted(p, s),
         Value::Object(map) => {
-            let items = sorted(map).into_iter().map(|(key, v)| {
-                let key = if quotes_keys {
-                    quoted(key)
+            p.control("{");
+            listed(p, sorted(map), |p, (key, v)| {
+                if quotes_keys {
+                    quoted(p, key);
                 } else {
-                    key.clone()
-                };
-                format!("{key}:{}", value(v, quotes_keys))
+                    p.data(key);
+                }
+                p.control(":");
+                value(p, v, quotes_keys);
             });
-            format!("{{{}}}", items.collect::<Vec<_>>().join(","))
+            p.control("}");
         }
         Value::Array(items) => {
-            let items = items.iter().map(|v| value(v, quotes_keys));
-            format!("[{}]", items.collect::<Vec<_>>().join(","))
+            p.control("[");
+            listed(p, items, |p, v| value(p, v, quotes_keys));
+            p.control("]");
         }
-        Value::Number(n) => number(n),
-        Value::Null | Value::Bool(_) => v.to_string(),
+        Value::Number(n) => _ = p.data(&number(n)),
+        Value::Null | Value::Bool(_) => _ = p.data(&v.to_string()),
     }
 }
 
@@ -233,16 +268,15 @@ impl Reader<'_> {
     }
 }
 
-fn quoted(text: &str) -> String {
-    format!("{QUOTE}{text}{QUOTE}")
+/// `text` between the template's quotes, which are tokens: one in `text` is
+/// not.
+fn quoted(p: &mut Pieces, text: &str) {
+    p.control(QUOTE).data(text).control(QUOTE);
 }
 
-fn names(list: &Value) -> String {
+fn names(p: &mut Pieces, list: &Value) {
     let names = list.as_array().into_iter().flatten();
-    names
-        .map(|name| quoted(&printed(name)))
-        .collect::<Vec<_>>()
-        .join(",")
+    listed(p, names, |p, name| quoted(p, &printed(name)));
 }
 
 /// Jinja's `dictsort`: by key, case aside.
@@ -338,8 +372,12 @@ mod tests {
     fn a_call_is_read_back_as_it_is_written() {
         let arguments =
             r#"{"a":"x, }\" é","b":[1,-2.5,"y"],"c":{"d":null,"e":false},"f":[],"g":{}}"#;
-        let written = call("f", arguments).unwrap();
-        assert_eq!(parse_call(&written), Some(("f".into(), arguments.into())));
+        let mut written = Pieces::new();
+        call(&mut written, "f", arguments).unwrap();
+        assert_eq!(
+            parse_call(&written.text()),
+            Some(("f".into(), arguments.into()))
+        );
         assert_eq!(parse_call("call:f{}"), Some(("f".into(), "{}".into())));
         // A string the model left unquoted, and a key it quoted.
         assert_eq!(
@@ -361,6 +399,6 @@ mod tests {
         ] {
             assert_eq!(parse_call(text), None, "{text}");
         }
-        assert!(call("f", "[1]").is_err());
+        assert!(call(&mut Pieces::new(), "f", "[1]").is_err());
     }
 }

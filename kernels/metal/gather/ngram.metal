@@ -66,13 +66,13 @@ inline void ple_hash_row(
     uint pos [[thread_position_in_grid]]) {
   const int r = int(pos);
   const int span = ngram - 1;
-  const size_t slab = pie_state_slot(segs, slots[r]);
+  const auto slab = pie_state_slot(state, segs, slots[r]);
 
   int window[PLE_MAX_NGRAM];
   const int fresh = ids[r];
   window[0] = fresh;
   for (int p = 1; p <= span; ++p) {
-    const int cell = state[slab + size_t(span - p)];
+    const int cell = slab[size_t(span - p)];
     window[p] = cell == 0 ? eos : cell - 1;
   }
   ple_mask_window(window, ngram, eos);
@@ -85,9 +85,9 @@ inline void ple_hash_row(
   }
 
   for (int p = 0; p + 1 < span; ++p) {
-    state[slab + size_t(p)] = state[slab + size_t(p + 1)];
+    slab[size_t(p)] = slab[size_t(p + 1)];
   }
-  state[slab + size_t(span - 1)] = fresh + 1;
+  slab[size_t(span - 1)] = fresh + 1;
 }
 
 [[kernel]] void ngram_ids_chunked(
@@ -113,7 +113,7 @@ inline void ple_hash_row(
   }
   const int rows = end - begin;
   const int span = ngram - 1;
-  const size_t slab = pie_state_slot(segs, slots[begin]);
+  const auto slab = pie_state_slot(state, segs, slots[begin]);
 
   for (int t = 0; t < rows; ++t) {
     int window[PLE_MAX_NGRAM];
@@ -122,7 +122,7 @@ inline void ple_hash_row(
       if (t - p >= 0) {
         window[p] = ids[begin + t - p];
       } else {
-        const int cell = state[slab + size_t(span - (p - t))];
+        const int cell = slab[size_t(span - (p - t))];
         window[p] = cell == 0 ? eos : cell - 1;
       }
     }
@@ -139,10 +139,10 @@ inline void ple_hash_row(
   int next[PLE_MAX_NGRAM];
   for (int p = 0; p < span; ++p) {
     const int src = rows - span + p;
-    next[p] = src >= 0 ? ids[begin + src] + 1 : state[slab + size_t(p + rows)];
+    next[p] = src >= 0 ? ids[begin + src] + 1 : slab[size_t(p + rows)];
   }
   for (int p = 0; p < span; ++p) {
-    state[slab + size_t(p)] = next[p];
+    slab[size_t(p)] = next[p];
   }
 }
 
@@ -178,7 +178,7 @@ inline void ple_hash_row(
     return;
   }
   const int span = ngram - 1;
-  const size_t slab = pie_state_slot(segs, uint(slot));
+  const auto slab = pie_state_slot(state, segs, uint(slot));
 
   for (int t = 0; t < rows; ++t) {
     int window[PLE_MAX_NGRAM];
@@ -187,7 +187,7 @@ inline void ple_hash_row(
       if (t - p >= 0) {
         window[p] = ids[begin + t - p];
       } else {
-        const int cell = state[slab + size_t(span - (p - t))];
+        const int cell = slab[size_t(span - (p - t))];
         window[p] = cell == 0 ? eos : cell - 1;
       }
     }
@@ -216,9 +216,9 @@ inline void ple_hash_row(
   int next[PLE_MAX_NGRAM];
   for (int p = 0; p < span; ++p) {
     const int src = keep - span + p;
-    next[p] = src >= 0 ? ids[begin + src] + 1 : state[slab + size_t(p + keep)];
+    next[p] = src >= 0 ? ids[begin + src] + 1 : slab[size_t(p + keep)];
   }
   for (int p = 0; p < span; ++p) {
-    state[slab + size_t(p)] = next[p];
+    slab[size_t(p)] = next[p];
   }
 }

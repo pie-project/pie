@@ -4,7 +4,9 @@
 //! codes and every companion a routed arm reads. A bank no shape takes is
 //! read whole, in place (`Weights::open_unclaimed`), off the cache: a
 //! scalar an expert no arm reads (an NVFP4 bank's input scales) once
-//! refused its layer's shape so.
+//! refused its layer's shape so, and a plane no routed select reads at all
+//! (gpt-oss's `down_bias`, added by a route-weighted gather) refused its
+//! MXFP4 banks theirs.
 
 use backend_metal::store::streamed::{Shape, streamed_experts};
 use poem_compiler::chunk::ChunkProfile;
@@ -16,6 +18,8 @@ fn every_streamed_bank_is_read_through_a_cache() {
     for name in [
         "inkling-small-mini-l7-e8-bf16-u4g64-kv-bf16",
         "dsv41-flash-mini-bf16-mxfp4-kv-bf16",
+        "gptoss-20b-mini-bf16-mxfp4-kv-bf16",
+        "gptoss-20b-u4g64-mxfp4-kv-bf16",
     ] {
         let deployment = poem_compiler::catalog::deployment(name)
             .unwrap_or_else(|| panic!("`{name}` is listed"));

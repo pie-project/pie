@@ -97,6 +97,7 @@ pub(crate) fn from_spec(
                 special: token.special,
                 lstrip: token.lstrip,
                 rstrip: token.rstrip,
+                text: false,
             },
         );
     }
@@ -139,6 +140,7 @@ pub(crate) fn from_spec(
                         special: true,
                         lstrip: false,
                         rstrip: false,
+                        text: false,
                     },
                 );
             }

@@ -381,6 +381,7 @@ impl Run<'_> {
                 Ok(())
             }
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 selection: Some(selection),
@@ -484,6 +485,7 @@ impl Run<'_> {
                 )
             }
             Attn::Paged {
+                ahead: None,
                 q,
                 plan,
                 cache,
@@ -572,6 +574,7 @@ impl Run<'_> {
                 }
             }
             Attn::Paged {
+                ahead,
                 q,
                 plan,
                 cache,
@@ -602,7 +605,9 @@ impl Run<'_> {
                 #[cfg(feature = "rocm")]
                 let use_poem_paged = {
                     let span_rows = self.window().span().rows;
-                    self.is_decode_plan(*plan) || (span_rows > 0 && span_rows <= 16)
+                    self.is_decode_plan(*plan)
+                        || (span_rows > 0 && span_rows <= 16)
+                        || ahead.is_some()
                 };
                 #[cfg(not(feature = "rocm"))]
                 let use_poem_paged = true;
@@ -673,6 +678,7 @@ impl Run<'_> {
                                     poem_ir::BoundAttr::Bool(hnd_layout),
                                     poem_ir::BoundAttr::Bool(has_mask),
                                     poem_ir::BoundAttr::U32(chunk_floor_tokens),
+                                    ahead.map_or(poem_ir::BoundAttr::None, poem_ir::BoundAttr::U32),
                                 ]
                                 .into(),
                             };
@@ -695,7 +701,8 @@ impl Run<'_> {
                         }
                     }
                 }
-                if self.is_device_planned(*plan) {
+                // (the arms below know no bound ahead of a row)
+                if self.is_device_planned(*plan) || ahead.is_some() {
                     return Err(crate::kernels_cuda::Error::Unsupported { op: "attn.paged" });
                 }
                 if self.is_decode_plan(*plan) {
@@ -805,6 +812,7 @@ impl Run<'_> {
                 }
             }
             Attn::Paged {
+                ahead,
                 q,
                 plan,
                 cache,
@@ -887,6 +895,10 @@ impl Run<'_> {
                                         poem_ir::BoundAttr::Bool(hnd_layout),
                                         poem_ir::BoundAttr::Bool(has_mask),
                                         poem_ir::BoundAttr::U32(0),
+                                        ahead.map_or(
+                                            poem_ir::BoundAttr::None,
+                                            poem_ir::BoundAttr::U32,
+                                        ),
                                     ]
                                     .into(),
                                 };
@@ -910,7 +922,8 @@ impl Run<'_> {
                         }
                     }
                 }
-                if self.is_device_planned(*plan) {
+                // (the arms below know no bound ahead of a row)
+                if self.is_device_planned(*plan) || ahead.is_some() {
                     return Err(crate::kernels_cuda::Error::Unsupported { op: "attn.paged" });
                 }
                 if self.is_decode_plan(*plan) {

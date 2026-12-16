@@ -76,7 +76,7 @@ fn every_older_paddleocr_vl_deployment_is_served_by_its_size_s_program() {
 }
 
 #[test]
-fn a_paddleocr_vl_checkpoint_without_its_tower_serves_without_it_and_one_with_half_is_refused() {
+fn a_paddleocr_vl_checkpoint_without_its_tower_or_with_half_of_it_is_refused() {
     let program = Program::open(&Source::dir(models()), "paddleocr_vl_mini.poem").unwrap();
     let dir = Scratch::new("paddleocr-vl-parts");
     let whole = paddleocr_vl_hf(dir.path(), &MINI);
@@ -101,9 +101,10 @@ fn a_paddleocr_vl_checkpoint_without_its_tower_serves_without_it_and_one_with_ha
         parts: Some(Default::default()),
         ..Knobs::default()
     };
-    program
-        .import(&text, poem::Platform::Cuda, &knobs)
-        .unwrap_or_else(|e| panic!("{e:#}"));
+    // Without the tower the names are any Llama-like decoder's.
+    let refused = program.import(&text, poem::Platform::Cuda, &knobs);
+    let why = format!("{:#}", refused.map(|_| ()).unwrap_err());
+    assert!(why.contains("recognizes this checkpoint"), "{why}");
     let dir = Scratch::new("paddleocr-vl-half");
     let half = paddleocr_vl_hf_with(dir.path(), &MINI, |t| {
         t.retain(|(name, _, _)| !name.starts_with("mlp_AR."));

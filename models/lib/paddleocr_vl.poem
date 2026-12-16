@@ -18,7 +18,9 @@ load("./reads.poem", "flattened")
 
 # ERNIE 4.5's tokenizer: SentencePiece-style BPE over `▁`-marked spaces,
 # bytes it cannot spell as `<0xNN>` pieces; the markers a driver frames text
-# and stills with pinned where the release spells them.
+# and stills with pinned where the release spells them. Its other added tokens
+# are what it reads and writes, not markers: the digits, a table's cells and
+# a place on a page. A request's text spells them as any other.
 TOKENIZER = tokenizer.sentencepiece_bpe(
     vocab = 101316,
     prepend = "none",
@@ -38,6 +40,9 @@ TOKENIZER = tokenizer.sentencepiece_bpe(
         "<|TEXT_START|>": 101314,
         "<|TEXT_END|>": 101315,
     },
+    text = [str(digit) for digit in range(10)] +
+           ["<fcel>", "<ecel>", "<lcel>", "<ucel>", "<xcel>", "<nl>"] +
+           ["<|LOC_{}|>".format(at) for at in range(1001)],
 )
 
 PATCH = 14
@@ -227,7 +232,7 @@ def checkpoints(b, s):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("model.embed_tokens.weight"),
+            recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("visual.vision_model.embeddings.patch_embedding.weight"),
             extra = read_hf,
         ),
     ]

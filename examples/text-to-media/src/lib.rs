@@ -13,6 +13,12 @@ struct Input {
     /// split by `|`), seeded `seed + i` and written as `<out>_<i>`.
     #[serde(deserialize_with = "prompt_list")]
     prompts: Vec<String>,
+    /// What the model's text encoder reads a prompt in: a pattern with one `{}` where the
+    /// prompt goes (`"{}"`, its text alone). A model that states a chat template of its own
+    /// needs none.
+    template: Option<String>,
+    /// How many leading rows of the encoder's output are the template's own, and cut.
+    drop: u32,
     negative_prompt: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
@@ -77,31 +83,14 @@ fn on(pass: &ForwardPass, at: u32, reading: &str, stream: &str) -> Result<()> {
     Ok(())
 }
 
-/// A prompt's turn as the text encoder reads it, in the tokens its model
-/// states as roles: one `bos` before it (a template may have written it), then
-/// up to the template's cue, or with no template (T5 reads the text alone) up
-/// to `eos`. A role the model does not state adds nothing.
-fn wrapped(turn: Vec<u32>, cue: Vec<u32>, (bos, eos): (Option<u32>, Option<u32>)) -> Vec<u32> {
-    let written = turn.first().copied();
-    let mut ids: Vec<u32> = bos
-        .filter(|&bos| written != Some(bos))
-        .into_iter()
-        .collect();
-    ids.extend(turn);
-    if cue.is_empty() {
-        ids.extend(eos);
-    } else {
-        ids.extend(cue);
-    }
-    ids
-}
-
 /// Each prompt's hidden rows, zero-padded to the rows `context` takes, and their count: one
 /// text pass, a lane and group a prompt.
 fn encode(
     pipe: &Pipeline,
     context: &model::InputDecl,
     prompts: &[&str],
+    read: impl Fn(&str) -> Vec<u32>,
+    drop: u32,
     trace: &mut Option<Trace>,
 ) -> Result<Vec<(Channel, Channel)>> {
     let text =
@@ -121,15 +110,14 @@ fn encode(
     let (mut tokens, mut indptr, mut lens) = (Vec::new(), vec![0u32], Vec::new());
     let mut out = Vec::with_capacity(prompts.len());
     for (i, prompt) in prompts.iter().enumerate() {
-        let ids = wrapped(
-            inferlet::chat::first_user(prompt),
-            inferlet::chat::cue(),
-            (model::role("bos"), model::role("eos")),
-        );
+        let ids = read(prompt);
         if let Some(trace) = trace {
             trace.prompts.push(ids.clone());
         }
-        let len = ids.len() as u32;
+        let total = ids.len() as u32;
+        let len = (total.checked_sub(drop).filter(|&len| len > 0)).ok_or_else(|| {
+            format!("the prompt is {total} rows and its template cuts the first {drop}")
+        })?;
         let rows = match context.rows {
             None => len,
             Some(model::RowCount::Exact(n)) if len <= n => n,
@@ -145,8 +133,8 @@ fn encode(
             pass.group(i as u32, i as u32)?;
         }
         tokens.extend(ids.iter().map(|&id| id as i32));
-        indptr.push(indptr[i] + len);
-        lens.push((len, rows));
+        indptr.push(indptr[i] + total);
+        lens.push((total, len, rows));
         out.push((
             Channel::new([rows, width], dtype::f32).queued(),
             Channel::from([len as f32]),
@@ -161,12 +149,12 @@ fn encode(
     }
     let hidden: Vec<Channel> = out.iter().map(|o| o.0).collect();
     pass.epilogue(move || {
-        for (i, (&(len, rows), h_ch)) in lens.iter().zip(&hidden).enumerate() {
+        for (i, (&(total, len, rows), h_ch)) in lens.iter().zip(&hidden).enumerate() {
             let r = iota(rows);
             let keep = cast(lt(&r, len), dtype::f32);
             let h = gather(
-                intrinsics::output_rows(i as u32, "hidden", len),
-                min_elem(&r, len - 1),
+                intrinsics::output_rows(i as u32, "hidden", total),
+                min_elem(&r + drop, total - 1),
             );
             h_ch.put(&h * &broadcast(reshape(&keep, [rows, 1]), [rows, width]));
         }
@@ -206,6 +194,37 @@ fn picture(name: &str, width: u32, height: u32) -> Result<Option<Frames>> {
     Ok(Some(media))
 }
 
+/// The tokens a prompt is read as: `template`'s, or the host's chat template's, its one user
+/// turn up to its cue, for a model that has one. A model the host serves from a program has
+/// none, as it has no schedule fact (its schedule is a reading), and is asked for one here:
+/// a guess would draw a worse picture and say nothing.
+fn reader(template: Option<PromptTemplate>) -> Result<impl Fn(&str) -> Vec<u32>> {
+    if template.is_none() && model::schedule().is_none() {
+        return Err(
+            "this model states no chat template: pass `template`, the pattern its text encoder \
+             reads a prompt in (`{}` for the text alone)"
+                .into(),
+        );
+    }
+    let roles = (model::role("bos"), model::role("eos"));
+    Ok(move |prompt: &str| match &template {
+        Some(template) => template.tokens(prompt, roles, inferlet::pieces::encode_marked),
+        None => {
+            // The host writes the turn; what the roles add is the template's to say.
+            let mut ids = inferlet::chat::first_user(prompt);
+            let cue = inferlet::chat::cue();
+            if let Some(bos) = roles.0.filter(|&bos| ids.first() != Some(&bos)) {
+                ids.insert(0, bos);
+            }
+            if cue.is_empty() {
+                ids.extend(roles.1);
+            }
+            ids.extend(cue);
+            ids
+        }
+    })
+}
+
 fn need(value: Option<u32>, name: &str) -> Result<u32> {
     value.ok_or_else(|| format!("`{name}` is required"))
 }
@@ -221,6 +240,13 @@ async fn main(input: Input) -> Result<Output> {
         return Err("empty prompt".into());
     }
     let images = prompts.len();
+    let template = (input.template.as_deref())
+        .map(|pattern| PromptTemplate::new(pattern, input.drop))
+        .transpose()?;
+    if template.is_none() && input.drop > 0 {
+        return Err("`drop` counts the rows of a `template`: pass one".into());
+    }
+    let tokens = reader(template)?;
     let space = model::latent().ok_or("this model states no latent space")?;
     let (sc, tc, first, c) = (
         space.spatial_compression,
@@ -284,9 +310,10 @@ async fn main(input: Input) -> Result<Output> {
         return Err("a batch of prompts takes no `init`, mask or `dpm2m`".into());
     }
 
-    let fact = model::schedule().ok_or("this model states no schedule")?;
+    // A model whose schedule is a reading states no fact, and no step count.
+    let pinned = model::schedule().map_or(0, |fact| fact.pinned_sigmas.len() as u32);
     let steps = match input.steps {
-        None if !fact.pinned_sigmas.is_empty() => fact.pinned_sigmas.len() as u32,
+        None if pinned > 0 => pinned,
         steps => need(steps, "steps")?,
     };
     let mut sched = FlowMatchEuler::of_model(steps, n).await?;
@@ -328,7 +355,7 @@ async fn main(input: Input) -> Result<Output> {
     if let Some(neg) = negative.as_deref().filter(|_| cfg) {
         texts.push(neg);
     }
-    let mut encoded = encode(&pipe, context_in, &texts, &mut trace)?;
+    let mut encoded = encode(&pipe, context_in, &texts, &tokens, input.drop, &mut trace)?;
     let uncond = cfg.then(|| encoded.pop()).flatten();
     let conds: Vec<_> = encoded.into_iter().map(|c| (c, uncond)).collect();
 
@@ -707,29 +734,4 @@ async fn main(input: Input) -> Result<Output> {
         cfg,
         trace,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_prompt_ends_at_its_cue_or_in_one_stated_eos() {
-        let eos = (None, Some(1));
-        assert_eq!(wrapped(vec![7, 8], vec![], eos), [7, 8, 1]);
-        assert_eq!(wrapped(vec![], vec![], eos), [1]);
-        assert_eq!(wrapped(vec![7, 8], vec![], (None, None)), [7, 8]);
-        assert_eq!(wrapped(vec![7, 8], vec![5, 6], eos), [7, 8, 5, 6]);
-    }
-
-    #[test]
-    fn a_prompt_starts_with_one_stated_bos() {
-        let bos = (Some(2), None);
-        assert_eq!(wrapped(vec![7, 8], vec![], bos), [2, 7, 8]);
-        assert_eq!(wrapped(vec![], vec![], bos), [2]);
-        // A template that writes it already, and one that does not.
-        assert_eq!(wrapped(vec![2, 7], vec![5], bos), [2, 7, 5]);
-        assert_eq!(wrapped(vec![7], vec![5], bos), [2, 7, 5]);
-        assert_eq!(wrapped(vec![7], vec![], (Some(2), Some(1))), [2, 7, 1]);
-    }
 }

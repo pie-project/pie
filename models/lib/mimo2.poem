@@ -254,7 +254,7 @@ def checkpoints(b, s, c):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("model.layers.0.self_attn.qkv_proj.weight"),
+            recognizes = lambda ckpt: has("model.layers.0.self_attn.qkv_proj.weight") and not has("model.layers.0.mlp.gate_up_proj.weight"),
             extra = lambda b, s: read_release(b, s, c),
         ),
     ]

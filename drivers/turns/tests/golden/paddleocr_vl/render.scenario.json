@@ -238,6 +238,23 @@
     }
   },
   {
+    "name": "spells_its_own_text",
+    "body": {
+      "model": "m",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Page 1207: is <|LOC_5|><|LOC_1000|> in cell <fcel>3.14<lcel><nl>?"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
     "name": "leading_spaces",
     "body": {
       "model": "m",

@@ -2,12 +2,15 @@
 //! recorded by `tests/drivers/release_goldens.py`): the text of every
 //! prompt, and its tokens where the releases' tokenizers are on hand.
 
-use std::sync::RwLock;
-
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
+use inferlet::pieces::Mark;
+use inferlet_wire::{ChatRequest, Envelope, parse_chat_pictured};
 use serde_json::{Value, json};
 
 use crate::template::{STOPS, Variant};
+
+/// What a release's template writes for a picture, its processor widening the
+/// middle token to the picture's own count.
+const PICTURE: &str = "<|begin_of_image|><|image|><|end_of_image|>";
 
 fn golden(name: &str) -> Vec<Value> {
     let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -36,7 +39,7 @@ fn rows() -> Vec<Row> {
             let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
             Row {
                 release: named(&releases, &want["release"]).clone(),
-                req: parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap(),
+                req: parse_chat_pictured(&envelope).unwrap().1,
                 want,
             }
         })
@@ -48,23 +51,30 @@ fn a_prompt_is_the_text_the_releases_template_writes() {
     for Row { release, req, want } in rows() {
         let variant = Variant::of_args(&release["driver_args"]).unwrap();
         let at = format!("{}/{}", want["release"], want["name"]);
-        let written = variant.write(&req);
+        // Characters for tokens, so that a picture's place shows.
+        let chars = |t: &str| t.chars().map(u32::from).collect::<Vec<u32>>();
+        let written = variant.write(&req, &mut |_| Ok(chars(PICTURE)));
         if want["refused"].is_string() {
             assert!(written.is_err(), "{at}: {}", want["refused"]);
             continue;
         }
-        assert_eq!(json!(written.unwrap().text()), want["text"], "{at}");
+        let written = written
+            .unwrap()
+            .encode(|run| run.iter().flat_map(|(_, t)| chars(t)).collect());
+        let text: String = written
+            .tokens
+            .into_iter()
+            .filter_map(char::from_u32)
+            .collect();
+        assert_eq!(json!(text), want["text"], "{at}");
     }
 }
 
 #[test]
 #[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
 fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
-    static TOKENIZER: RwLock<Option<tokenizer::Tokenizer>> = RwLock::new(None);
-    fn encode(text: &str) -> Vec<u32> {
-        TOKENIZER.read().unwrap().as_ref().unwrap().encode(text)
-    }
-    let dir = std::env::var("RELEASE_DIR").expect("RELEASE_DIR names the releases' directory");
+    let mut goldens = golden::Goldens::of(env!("CARGO_MANIFEST_DIR"));
+    let mut held = None;
     let mut loaded = Value::Null;
     for Row { release, req, want } in rows() {
         if want["refused"].is_string() {
@@ -72,29 +82,21 @@ fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
         }
         let variant = Variant::of_args(&release["driver_args"]).unwrap();
         if loaded != release["name"] {
-            let path = format!(
-                "{dir}/{}/{}/tokenizer.json",
-                release["repo"].as_str().unwrap().replace('/', "--"),
-                release["revision"].as_str().unwrap()
-            );
-            let t = tokenizer::Tokenizer::from_file(std::path::Path::new(&path)).expect(&path);
+            let t = golden::tokenizer_of(&release);
             for stop in STOPS {
                 assert!(t.token_to_id(stop).is_some(), "{}: {stop}", release["name"]);
             }
-            *TOKENIZER.write().unwrap() = Some(t);
+            held = Some(t);
             loaded = release["name"].clone();
         }
-        let prompt = variant.write(&req).unwrap().encode(encode);
-        assert_eq!(
-            json!(prompt.tokens),
-            want["tokens"],
-            "{}/{}: {}",
-            want["release"],
-            want["name"],
-            want["text"]
-        );
-        assert!(!prompt.ends.is_empty());
+        goldens.check(held.as_ref().unwrap(), &want, &want["tokens"], |encode| {
+            let mut picture = |_: &[u8]| Ok(encode(&[(Mark::Control, PICTURE)]));
+            let prompt = variant.write(&req, &mut picture).unwrap().encode(encode);
+            assert!(!prompt.ends.is_empty());
+            prompt.tokens
+        });
     }
+    goldens.finish();
 }
 
 /// A forced call by the tokens a release spells it in, not its text: no mask

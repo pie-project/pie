@@ -171,7 +171,12 @@ def checkpoints(b, s):
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.1.mlp.gate.e_score_correction_bias") and has("model.layers.0.self_attn.q_proj.weight"),
+            # GLM-4.5-Air stores these names too, its projections biased.
+            recognizes = lambda ckpt: (
+                has("model.layers.1.mlp.gate.e_score_correction_bias")
+                and has("model.layers.0.self_attn.q_proj.weight")
+                and not has("model.layers.0.self_attn.q_proj.bias")
+            ),
             extra = read_hf,
         ),
     ]

@@ -1,0 +1,7 @@
+# Llama 2 13B Chat (`meta-llama/Llama-2-13b-chat-hf`): the base release's
+# dimensions and tokenizer, and a chat template.
+
+load("./llama2_13b.poem", "LLAMA2_13B")
+load("./lib/llama.poem", "llama")
+
+MODEL = llama(LLAMA2_13B, driver = "inst", driver_args = {"format": "sys"})

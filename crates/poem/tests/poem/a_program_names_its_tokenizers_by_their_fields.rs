@@ -3,7 +3,7 @@
 //! kinds' defaults are the spec's; and the split regexes of
 //! `models/lib/tokenizers.poem` arrive byte for byte.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use poem::star::{Program, Source};
 use tokenizer::{Kind, Prepend, Split, TokenizerSpec};
@@ -73,6 +73,7 @@ MODEL = model(s, forward, checkpoints = checkpoints)
                 ("<|im_end|>".to_string(), 151645),
             ]),
             roles: BTreeMap::new(),
+            text: BTreeSet::new(),
             offset: 0,
         }
     );

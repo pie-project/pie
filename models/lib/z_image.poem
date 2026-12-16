@@ -733,4 +733,6 @@ def z_image(c, tap = ""):
         latent = latent_space(channels = c.channels, spatial_compression = c.spatial_compression, temporal_compression = 1, first_frames = 1),
         # A denoiser with no text encoder beside it is no picture from a prompt.
         driver = "latent" if s.te != None else None,
+        # diffusers' `ZImagePipeline`: the chat template, thinking left on.
+        driver_args = {"prompt": "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"} if s.te != None else None,
     )

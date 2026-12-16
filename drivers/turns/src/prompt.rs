@@ -2,7 +2,7 @@
 //! chat by the template.
 
 use inferlet::media;
-use inferlet::pieces::Pieces;
+use inferlet::pieces::{Mark, Pieces};
 use inferlet_wire::ChatRequest;
 
 use crate::template::Template;
@@ -22,7 +22,7 @@ pub fn build(
     req: &ChatRequest,
     t: &Template,
     bos: Option<u32>,
-    encode: fn(&str) -> Vec<u32>,
+    encode: impl Fn(&[(Mark, &str)]) -> Vec<u32>,
 ) -> Result<Prompt, String> {
     build_with(req, t, bos, encode, |bytes| {
         let image = media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
@@ -35,7 +35,7 @@ pub fn build_with<P>(
     req: &ChatRequest,
     t: &Template,
     bos: Option<u32>,
-    encode: fn(&str) -> Vec<u32>,
+    encode: impl Fn(&[(Mark, &str)]) -> Vec<u32>,
     see: impl Fn(&[u8]) -> Result<(Vec<u32>, P), String>,
 ) -> Result<Prompt<P>, String> {
     let mut images = Vec::new();
@@ -44,7 +44,7 @@ pub fn build_with<P>(
         pieces.tokens(ids.clone()).close();
         pieces.encode(encode)
     } else if let Some(raw) = &req.raw_prompt {
-        let body = encode(raw);
+        let body = encode(&[(Mark::Control, raw)]);
         let mut pieces = Pieces::new();
         if let Some(bos) = bos.filter(|bos| body.first() != Some(bos)) {
             pieces.tokens(vec![bos]);
@@ -78,8 +78,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn bytes(text: &str) -> Vec<u32> {
-        text.bytes().map(u32::from).collect()
+    fn bytes(run: &[(Mark, &str)]) -> Vec<u32> {
+        run.iter()
+            .flat_map(|(_, text)| text.bytes().map(u32::from))
+            .collect()
     }
 
     #[test]

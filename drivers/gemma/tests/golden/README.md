@@ -18,6 +18,10 @@ Google's Gemma 2 and 3 repos are gated, so those are mirrors.
 - `render.expected.json`: for each, the text the release's template renders
   and the tokens its tokenizer encodes that to, or the words the template
   refuses the conversation in.
+- `marked.json`: the rows whose messages spell a marker. The release makes
+  that marker of them and the driver does not: each row names the markers
+  and holds the driver's tokens, the release's staying beside them in
+  `render.expected.json`. `GOLDEN_WRITE=1` writes it anew.
 
 `src/golden.rs` checks both. The text needs nothing on hand; the tokens, and
 a forced call spelled in them, need the releases' tokenizers:

@@ -38,7 +38,8 @@ template <typename T>
   const size_t col = size_t(c);
   const pie_state_column piece =
       pie_state_inner(map, slots + size_t(r) * pie_state_pieces(map), uint(c), uint(channels));
-  const size_t slab = piece.base;
+  const auto state_in = pie_state_at(conv_state, piece);
+  const auto state_out = pie_state_at(new_conv_state, piece);
   const size_t pitch = piece.pitch;
   const size_t pcol = piece.col;
   const size_t tap0 = size_t(c) * taps;
@@ -47,17 +48,17 @@ template <typename T>
 
   float acc = has_bias != 0 ? float(bias[col]) : 0.0f;
   for (size_t k = 0; k + 1 < taps; ++k) {
-    acc += conv_state[slab + (k * size_t(dilation) + 1) * pitch + pcol] *
+    acc += state_in[(k * size_t(dilation) + 1) * pitch + pcol] *
            float(weight[tap0 + k]);
   }
   acc += fresh * float(weight[tap0 + taps - 1]);
   y[size_t(r) * chans + col] = T(causal_conv1d_silu(acc));
 
   for (size_t k = 0; k + 1 < hist; ++k) {
-    new_conv_state[slab + k * pitch + pcol] =
-        conv_state[slab + (k + 1) * pitch + pcol];
+    state_out[k * pitch + pcol] =
+        state_in[(k + 1) * pitch + pcol];
   }
-  new_conv_state[slab + (hist - 1) * pitch + pcol] = fresh;
+  state_out[(hist - 1) * pitch + pcol] = fresh;
 }
 
 template <typename T>
@@ -102,7 +103,8 @@ template <typename T>
 
   const pie_state_column piece =
       pie_state_inner(map, slots + size_t(begin) * pie_state_pieces(map), uint(c), uint(channels));
-  const size_t slab = piece.base;
+  const auto state_in = pie_state_at(conv_state, piece);
+  const auto state_out = pie_state_at(new_conv_state, piece);
   const size_t pitch = piece.pitch;
   const size_t pcol = piece.col;
   const size_t tap0 = size_t(c) * taps;
@@ -119,7 +121,7 @@ template <typename T>
     for (int k = 0; k < width; ++k) {
       const int src = t - (width - 1 - k) * dil;
       const float tap = (src < 0)
-          ? conv_state[slab + size_t(hist + src) * pitch + pcol]
+          ? state_in[size_t(hist + src) * pitch + pcol]
           : float(x[size_t(begin + src) * chans + col]);
       acc += tap * float(weight[tap0 + size_t(k)]);
     }
@@ -134,14 +136,14 @@ template <typename T>
   if (snap_lane0 >= 0) {
     const device int* snap = snaps + size_t(snap_lane0 + r) * pie_state_snap_row(map) * PIE_RS_SNAPSHOTS;
     for (int i = 0; i < PIE_RS_SNAPSHOTS && snap[i] > 0; ++i) {
-      const size_t into =
+      const auto into = pie_state_at(
+          new_conv_state,
           pie_state_inner(map, snap + PIE_RS_SNAPSHOTS + i * int(pie_state_pieces(map)), uint(c),
-                          uint(channels))
-              .base;
+                          uint(channels)));
       for (int s = 0; s < hist; ++s) {
         const int src = snap[i] - hist + s;
-        new_conv_state[into + size_t(s) * pitch + pcol] = (src < 0)
-            ? conv_state[slab + size_t(hist + src) * pitch + pcol]
+        into[size_t(s) * pitch + pcol] = (src < 0)
+            ? state_in[size_t(hist + src) * pitch + pcol]
             : float(x[size_t(begin + src) * chans + col]);
       }
     }
@@ -149,8 +151,8 @@ template <typename T>
 
   for (int s = 0; s < hist; ++s) {
     const int src = span - hist + s;
-    new_conv_state[slab + size_t(s) * pitch + pcol] = (src < 0)
-        ? conv_state[slab + size_t(hist + src) * pitch + pcol]
+    state_out[size_t(s) * pitch + pcol] = (src < 0)
+        ? state_in[size_t(hist + src) * pitch + pcol]
         : float(x[size_t(begin + src) * chans + col]);
   }
 }
@@ -163,10 +165,10 @@ template <typename T>
 // Four channels' tap at row `src` of a lane, the carried window's before it.
 template <typename T>
 inline float4 causal_conv1d_x4_tap(
-    const device T* x, const device float* conv_state, size_t slab, size_t pitch, size_t pcol,
+    const device T* x, const device float* state_in, size_t pitch, size_t pcol,
     size_t chans, size_t col, int begin, int hist, int src) {
   return (src < 0)
-      ? *reinterpret_cast<const device float4*>(conv_state + slab + size_t(hist + src) * pitch + pcol)
+      ? *reinterpret_cast<const device float4*>(state_in + size_t(hist + src) * pitch + pcol)
       : float4(*reinterpret_cast<const device vec<T, 4>*>(x + size_t(begin + src) * chans + col));
 }
 
@@ -204,7 +206,8 @@ template <typename T>
   const size_t col = size_t(c);
   const pie_state_column piece =
       pie_state_inner(map, slots + size_t(begin) * pie_state_pieces(map), uint(c), uint(channels));
-  const size_t slab = piece.base;
+  const auto state_in = pie_state_at(conv_state, piece);
+  const auto state_out = pie_state_at(new_conv_state, piece);
   const size_t pitch = piece.pitch;
   const size_t pcol = piece.col;
   const int run = max(run_rows, hist);
@@ -227,7 +230,7 @@ template <typename T>
   for (int t = first; t < last; ++t) {
     float4 acc = bias_v;
     for (int k = 0; k < width; ++k) {
-      const float4 tap = causal_conv1d_x4_tap<T>(x, conv_state, slab, pitch, pcol, chans, col, begin, hist, t - (width - 1 - k) * dil);
+      const float4 tap = causal_conv1d_x4_tap<T>(x, state_in, pitch, pcol, chans, col, begin, hist, t - (width - 1 - k) * dil);
       acc.x += tap.x * w[k].x;
       acc.y += tap.y * w[k].y;
       acc.z += tap.z * w[k].z;
@@ -243,19 +246,19 @@ template <typename T>
   if (snap_lane0 >= 0) {
     const device int* snap = snaps + size_t(snap_lane0 + r) * pie_state_snap_row(map) * PIE_RS_SNAPSHOTS;
     for (int i = 0; i < PIE_RS_SNAPSHOTS && snap[i] > 0; ++i) {
-      const size_t into =
+      const auto into = pie_state_at(
+          new_conv_state,
           pie_state_inner(map, snap + PIE_RS_SNAPSHOTS + i * int(pie_state_pieces(map)), uint(c),
-                          uint(channels))
-              .base;
+                          uint(channels)));
       for (int s = 0; s < hist; ++s) {
-        *reinterpret_cast<device float4*>(new_conv_state + into + size_t(s) * pitch + pcol) =
-            causal_conv1d_x4_tap<T>(x, conv_state, slab, pitch, pcol, chans, col, begin, hist, snap[i] - hist + s);
+        *reinterpret_cast<device float4*>(into + size_t(s) * pitch + pcol) =
+            causal_conv1d_x4_tap<T>(x, state_in, pitch, pcol, chans, col, begin, hist, snap[i] - hist + s);
       }
     }
   }
   for (int s = 0; s < hist; ++s) {
-    *reinterpret_cast<device float4*>(new_conv_state + slab + size_t(s) * pitch + pcol) =
-        causal_conv1d_x4_tap<T>(x, conv_state, slab, pitch, pcol, chans, col, begin, hist, span - hist + s);
+    *reinterpret_cast<device float4*>(state_out + size_t(s) * pitch + pcol) =
+        causal_conv1d_x4_tap<T>(x, state_in, pitch, pcol, chans, col, begin, hist, span - hist + s);
   }
 }
 
@@ -337,7 +340,8 @@ template <typename T>
   }
   const pie_state_column piece =
       pie_state_inner(map, ids, uint(c), uint(channels));
-  const size_t slab = piece.base;
+  const auto state_in = pie_state_at(conv_state, piece);
+  const auto state_out = pie_state_at(new_conv_state, piece);
   const size_t pitch = piece.pitch;
   const size_t pcol = piece.col;
   const size_t tap0 = size_t(c) * taps;
@@ -347,7 +351,7 @@ template <typename T>
     for (int k = 0; k < width; ++k) {
       const int src = t - (width - 1 - k) * dil;
       const float tap = (src < 0)
-          ? conv_state[slab + size_t(hist + src) * pitch + pcol]
+          ? state_in[size_t(hist + src) * pitch + pcol]
           : float(x[size_t(begin + src) * chans + col]);
       acc += tap * float(weight[tap0 + size_t(k)]);
     }
@@ -358,14 +362,14 @@ template <typename T>
   if (snap_lane0 >= 0) {
     const device int* snap = snaps + size_t(snap_lane0 + r) * pie_state_snap_row(map) * PIE_RS_SNAPSHOTS;
     for (int i = 0; i < PIE_RS_SNAPSHOTS && snap[i] > 0; ++i) {
-      const size_t into =
+      const auto into = pie_state_at(
+          new_conv_state,
           pie_state_inner(map, snap + PIE_RS_SNAPSHOTS + i * int(pie_state_pieces(map)), uint(c),
-                          uint(channels))
-              .base;
+                          uint(channels)));
       for (int s = 0; s < hist; ++s) {
         const int src = snap[i] - hist + s;
-        new_conv_state[into + size_t(s) * pitch + pcol] = (src < 0)
-            ? conv_state[slab + size_t(hist + src) * pitch + pcol]
+        into[size_t(s) * pitch + pcol] = (src < 0)
+            ? state_in[size_t(hist + src) * pitch + pcol]
             : float(x[size_t(begin + src) * chans + col]);
       }
     }
@@ -383,11 +387,11 @@ template <typename T>
   for (int s = 0; s < hist && s < 64; ++s) {
     const int src = keep - hist + s;
     next[s] = (src < 0)
-        ? conv_state[slab + size_t(hist + src) * pitch + pcol]
+        ? state_in[size_t(hist + src) * pitch + pcol]
         : float(x[size_t(begin + src) * chans + col]);
   }
   for (int s = 0; s < hist && s < 64; ++s) {
-    new_conv_state[slab + size_t(s) * pitch + pcol] = next[s];
+    state_out[size_t(s) * pitch + pcol] = next[s];
   }
 }
 
@@ -411,7 +415,7 @@ inline device uchar* rs_buffered_row(
     device uchar* slab, const device int* pages, int e, uint page_tokens, uint page_bytes,
     uint row_bytes) {
   const uint at = uint(pages[0] + e);
-  return slab + pie_page_at(uint(pages[1 + at / page_tokens]), page_bytes, 1) +
+  return pie_page(slab, uint(pages[1 + at / page_tokens]), page_bytes, 1) +
          size_t(at % page_tokens) * row_bytes;
 }
 
@@ -492,7 +496,8 @@ template <typename T>
   const size_t col = size_t(c);
   const pie_state_column piece =
       pie_state_inner(map, ids, live ? uint(c) : 0u, uint(channels));
-  const size_t bank = piece.base;
+  const auto state_in = pie_state_at(conv_state, piece);
+  const auto state_out = pie_state_at(new_conv_state, piece);
   const size_t pitch = piece.pitch;
   const size_t pcol = piece.col;
   const int own = indptr[r] - rep;
@@ -507,8 +512,7 @@ template <typename T>
   // Four channels of the lane's row `src`, the carried window's before it.
   auto tap = [&](int src) -> float4 {
     if (src < 0) {
-      return *reinterpret_cast<const device float4*>(conv_state + bank +
-                                                     size_t(hist + src) * pitch + pcol);
+      return *reinterpret_cast<const device float4*>(state_in + size_t(hist + src) * pitch + pcol);
     }
     if (pages == nullptr) {
       return float4(*reinterpret_cast<const device vec<T, 4>*>(x + size_t(begin + src) * chans + col));
@@ -566,12 +570,12 @@ template <typename T>
   if (live && snap_lane0 >= 0) {
     const device int* snap = snaps + size_t(snap_lane0 + r) * pie_state_snap_row(map) * PIE_RS_SNAPSHOTS;
     for (int i = 0; i < PIE_RS_SNAPSHOTS && snap[i] > 0; ++i) {
-      const size_t into =
+      const auto into = pie_state_at(
+          new_conv_state,
           pie_state_inner(map, snap + PIE_RS_SNAPSHOTS + i * int(pie_state_pieces(map)), uint(c),
-                          uint(channels))
-              .base;
+                          uint(channels)));
       for (int s = first; s < hist; s += rows) {
-        *reinterpret_cast<device float4*>(new_conv_state + into + size_t(s) * pitch + pcol) =
+        *reinterpret_cast<device float4*>(into + size_t(s) * pitch + pcol) =
             tap(snap[i] - hist + s);
       }
     }
@@ -586,7 +590,7 @@ template <typename T>
   threadgroup_barrier(mem_flags::mem_device);
   held = 0;
   for (int s = first; live && keep > 0 && s < hist; s += rows) {
-    *reinterpret_cast<device float4*>(new_conv_state + bank + size_t(s) * pitch + pcol) =
+    *reinterpret_cast<device float4*>(state_out + size_t(s) * pitch + pcol) =
         next[held++];
   }
 }
@@ -652,8 +656,7 @@ template <typename T>
   const device int* pages = page_table + size_t(lane) * page_ints;
   auto tap = [&](int src) -> float4 {
     if (src < 0) {
-      return *reinterpret_cast<const device float4*>(conv_state + piece.base +
-                                                     size_t(hist + src) * piece.pitch + piece.col);
+      return *reinterpret_cast<const device float4*>(pie_state_at(conv_state, piece) + size_t(hist + src) * piece.pitch + piece.col);
     }
     return float4(*reinterpret_cast<const device vec<T, 4>*>(
         rs_buffered_row(slab, pages, src - n, page_tokens, page_bytes, row_bytes) +
@@ -664,7 +667,7 @@ template <typename T>
     next[s] = tap(n - hist + s);
   }
   for (int s = 0; s < hist; ++s) {
-    *reinterpret_cast<device float4*>(conv_state + piece.base + size_t(s) * piece.pitch +
+    *reinterpret_cast<device float4*>(pie_state_at(conv_state, piece) + size_t(s) * piece.pitch +
                                       piece.col) = next[s];
   }
   }
@@ -773,7 +776,7 @@ template <typename T>
   };
   auto tap = [&](int src) -> float {
     if (src < 0) {
-      return conv_state[piece.base + size_t(hist + src) * piece.pitch + piece.col];
+      return pie_state_at(conv_state, piece)[size_t(hist + src) * piece.pitch + piece.col];
     }
     if (src < rep) {
       return float(*buffered(src));
@@ -797,7 +800,7 @@ template <typename T>
       next[s] = tap(keep - hist + s);
     }
     for (int s = 0; s < hist; ++s) {
-      conv_state[piece.base + size_t(s) * piece.pitch + piece.col] = next[s];
+      pie_state_at(conv_state, piece)[size_t(s) * piece.pitch + piece.col] = next[s];
     }
   }
 }

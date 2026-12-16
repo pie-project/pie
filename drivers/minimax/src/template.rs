@@ -266,7 +266,8 @@ impl Variant {
                 p.control(open).data(reasoning).control(close);
             }
         }
-        p.data(content);
+        // M3's own block is read out above; one spelled as M2's passes through.
+        p.answer(content, "<think>", "</think>");
         if m.tool_calls.is_empty() {
             return Ok(());
         }

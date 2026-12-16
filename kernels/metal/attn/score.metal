@@ -102,10 +102,10 @@ template <typename T, int HEAD_DIM_MAX, int SIMDS>
       float running_max = NEG_INF;
       float running_sum = 0.0f;
       for (int j = warp; j < limit; j += SIMDS) {
-        const size_t cell =
-            pie_page_at(kv_page_indices[page_first + j / page_size], k_page, sizeof(T)) +
-            size_t(j % page_size) * size_t(row_stride);
-        const device T* k_row = k_pages + cell + size_t(kv_head) * size_t(head_dim);
+        const size_t cell = size_t(j % page_size) * size_t(row_stride);
+        const device T* k_row =
+            pie_page(k_pages, kv_page_indices[page_first + j / page_size], k_page, sizeof(T)) + cell +
+            size_t(kv_head) * size_t(head_dim);
         float dot = 0.0f;
         for (int u = 0; u < VPT; ++u) {
           const int d = lane + u * 32;
@@ -137,10 +137,10 @@ template <typename T, int HEAD_DIM_MAX, int SIMDS>
       const float inv = denominator > 0.0f ? 1.0f / denominator : 0.0f;
 
       for (int j = warp; j < limit; j += SIMDS) {
-        const size_t cell =
-            pie_page_at(kv_page_indices[page_first + j / page_size], k_page, sizeof(T)) +
-            size_t(j % page_size) * size_t(row_stride);
-        const device T* k_row = k_pages + cell + size_t(kv_head) * size_t(head_dim);
+        const size_t cell = size_t(j % page_size) * size_t(row_stride);
+        const device T* k_row =
+            pie_page(k_pages, kv_page_indices[page_first + j / page_size], k_page, sizeof(T)) + cell +
+            size_t(kv_head) * size_t(head_dim);
         float dot = 0.0f;
         for (int u = 0; u < VPT; ++u) {
           const int d = lane + u * 32;

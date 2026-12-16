@@ -188,6 +188,21 @@ impl LaneCommit {
 /// landing takes them (`None` once landed: steps land in any order).
 type LandingReads = Option<(Vec<::engine::InstanceId>, Vec<crate::store::roles::Owner>)>;
 
+/// A lane's queues: frames to fire, controls, and the landings of the
+/// steps it fired.
+struct Queues {
+    launch: crate::rt::channel::Receiver<LaneRequest>,
+    control: crate::rt::channel::Receiver<LaneRequest>,
+    landed: crate::rt::channel::Receiver<LaneRequest>,
+}
+
+/// A step the engine told landed, off its submit ([`LaneRequest::Landed`]).
+struct Landing {
+    frame: ::engine::FrameId,
+    step: u32,
+    outcome: ::engine::StepOutcome,
+}
+
 /// Takes step `step` of `frame`'s reads at its landing, and the frame's
 /// entry once every step of it has landed, in whatever order they land.
 fn take_landing(
@@ -973,7 +988,7 @@ impl Lane {
     ) -> Self {
         let (launch_tx, launch_rx) = crate::rt::channel::unbounded::<LaneRequest>();
         let (control_tx, control_rx) = crate::rt::channel::unbounded::<LaneRequest>();
-        let landed_tx = control_tx.clone();
+        let (landed_tx, landed_rx) = crate::rt::channel::unbounded::<LaneRequest>();
         let parks = Arc::new(SchedulerParks::default());
         let lane_parks = Arc::clone(&parks);
         LANES.lock().unwrap().push(control_tx.clone());
@@ -984,8 +999,11 @@ impl Lane {
                 Self::run(
                     engine_idx,
                     engine,
-                    launch_rx,
-                    control_rx,
+                    Queues {
+                        launch: launch_rx,
+                        control: control_rx,
+                        landed: landed_rx,
+                    },
                     landed_tx,
                     &lane_parks,
                     stats,
@@ -1050,17 +1068,17 @@ impl Lane {
         state
     }
 
-    /// The lane's next request, in the turn's order. With both queues
-    /// empty the lane waits as its state says, never on a timer. It stays
-    /// awake on the queues while it is `awake`: a fire of its own is owed
-    /// its landing (which comes to it on the control queue), or fires it
-    /// settled have not yet been acted on by its scheduler (which has not
-    /// parked since), whose next launch follows from them. Either way the
-    /// request that comes is taken with no wake. With neither, it sleeps in
-    /// the select over both queues until one has a request.
+    /// The lane's next request: a landing first, then launches and controls
+    /// in the turn's order. With the queues empty the lane waits as its
+    /// state says, never on a timer. It stays awake on the queues while it
+    /// is `awake`: a fire of its own is owed its landing (which comes to it
+    /// on the landing queue), or fires it settled have not yet been acted on
+    /// by its scheduler (which has not parked since), whose next launch
+    /// follows from them. Either way the request that comes is taken with no
+    /// wake. With neither, it sleeps in the select over the queues until one
+    /// has a request.
     fn next_request(
-        launch_rx: &crate::rt::channel::Receiver<LaneRequest>,
-        control_rx: &crate::rt::channel::Receiver<LaneRequest>,
+        queues: &Queues,
         turn: &mut LaneTurn,
         awake: impl Fn() -> bool,
         mut behind: impl FnMut() -> Option<std::time::Duration>,
@@ -1083,7 +1101,18 @@ impl Lane {
                 );
             }
         };
+        let Queues {
+            launch: launch_rx,
+            control: control_rx,
+            landed: landed_rx,
+        } = queues;
         loop {
+            // A landing first: a guest waits on what it put, and it takes
+            // no turn from either queue.
+            if let Ok(request) = landed_rx.try_recv() {
+                waited(sliced);
+                return Ok(request);
+            }
             if turn.control_due() {
                 match control_rx.try_recv() {
                     Ok(request) => {
@@ -1139,6 +1168,7 @@ impl Lane {
             let mut select = crate::rt::channel::Select::new();
             select.recv(launch_rx);
             select.recv(control_rx);
+            select.recv(landed_rx);
             select.ready();
         }
     }
@@ -1159,8 +1189,7 @@ impl Lane {
     fn run(
         engine_idx: usize,
         mut engine: Option<EngineBox>,
-        launch_rx: crate::rt::channel::Receiver<LaneRequest>,
-        control_rx: crate::rt::channel::Receiver<LaneRequest>,
+        queues: Queues,
         landed_tx: crate::rt::channel::Sender<LaneRequest>,
         parks: &SchedulerParks,
         stats: Arc<SchedulerStats>,
@@ -1241,8 +1270,9 @@ impl Lane {
                     // opening a pipeline (a request the scheduler is still
                     // binding reaches the lane only later).
                     let arrived = || {
-                        !launch_rx.is_empty()
-                            || !control_rx.is_empty()
+                        !queues.launch.is_empty()
+                            || !queues.control.is_empty()
+                            || !queues.landed.is_empty()
                             || !crate::pipeline::none_active()
                     };
                     // Idle, nothing in flight: the VM mutations queued since
@@ -1258,8 +1288,7 @@ impl Lane {
                         }
                         Self::measure_behind(engine_idx, &mut engine, &arrived)
                     };
-                    match Self::next_request(&launch_rx, &control_rx, &mut lane_turn, awake, behind)
-                    {
+                    match Self::next_request(&queues, &mut lane_turn, awake, behind) {
                         Ok(request) => request,
                         Err(()) => break,
                     }
@@ -1324,7 +1353,7 @@ impl Lane {
                                         &channels,
                                         roles.get_or_init(|| roles_of(engine_idx)).as_ref(),
                                         &mut frame,
-                                        &launch_rx,
+                                        &queues,
                                         &mut stash,
                                         &broker,
                                         &settlements,
@@ -1372,9 +1401,8 @@ impl Lane {
                         result
                     }));
                     let panicked = served.is_err();
-                    let _ = reply.send(
-                        served.unwrap_or_else(|_| Err(LANE_PANICKED.to_string().into())),
-                    );
+                    let _ = reply
+                        .send(served.unwrap_or_else(|_| Err(LANE_PANICKED.to_string().into())));
                     panicked
                 }
                 LaneRequest::Control { item, reply } => {
@@ -1408,41 +1436,19 @@ impl Lane {
                     step,
                     outcome,
                 } => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if (::engine::StepDone { frame, step }) == ::engine::StepDone::WAKE {
-                        return;
-                    }
-                    if step == 0
-                        && let Some(at) = SUBMITTED_AT.lock().unwrap().remove(&frame.0)
-                    {
-                        note_step(at.elapsed().as_nanos() as u64);
-                    }
-                    // Taken, not read: a frame's steps land in any order (an
-                    // engine tells a step with no instance from its device's
-                    // completion, one with instances at a later harvest), and
-                    // each step's reads go back at its own landing.
-                    let (instances, reads) =
-                        take_landing(&mut landed_instances, frame, step as usize)
-                            .unwrap_or_default();
-                    if let Some(engine) = engine.as_mut() {
-                        let roles = roles.get_or_init(|| roles_of(engine_idx)).as_ref();
-                        for instance in instances {
-                            if let Err(error) =
-                                crate::store::roles::pump(roles, instance, Pump::Out, || {
-                                    channels.pump_out(engine.as_mut(), instance)
-                                })
-                            {
-                                tracing::error!(frame = frame.0, step, %error, "channel take after landing");
-                            }
-                        }
-                    }
-                    // What the step named is read no more: let go under it,
-                    // it goes back now.
-                    if let Some(roles) = roles.get_or_init(|| roles_of(engine_idx)).as_ref() {
-                        roles.lock().unwrap().landed(&reads);
-                    }
-                    tracing::debug!(frame = frame.0, step, "channels pumped out after landing");
-                    settlements.settled(frame, step as usize, &outcome, &broker);
-
+                    Self::land(
+                        engine.as_mut(),
+                        &channels,
+                        roles.get_or_init(|| roles_of(engine_idx)).as_ref(),
+                        &mut landed_instances,
+                        &settlements,
+                        &broker,
+                        Landing {
+                            frame,
+                            step,
+                            outcome,
+                        },
+                    );
                 }))
                 .is_err(),
             };
@@ -1467,7 +1473,7 @@ impl Lane {
                 if let Some(stashed) = stash.take() {
                     fail_request(stashed, "the engine lane is down after a panic");
                 }
-                Self::drain_poisoned(&launch_rx, &control_rx, engine, channels);
+                Self::drain_poisoned(&queues, engine, channels);
                 return;
             }
         }
@@ -1496,18 +1502,11 @@ impl Lane {
         }
     }
 
-    fn drain_poisoned(
-        launch_rx: &crate::rt::channel::Receiver<LaneRequest>,
-        control_rx: &crate::rt::channel::Receiver<LaneRequest>,
-        engine: Option<EngineBox>,
-        channels: ChannelJoin,
-    ) {
+    fn drain_poisoned(queues: &Queues, engine: Option<EngineBox>, channels: ChannelJoin) {
         std::mem::forget(engine);
         drop(channels);
         let mut turn = LaneTurn::default();
-        while let Ok(request) =
-            Self::next_request(launch_rx, control_rx, &mut turn, || false, || None)
-        {
+        while let Ok(request) = Self::next_request(queues, &mut turn, || false, || None) {
             if let LaneRequest::Shutdown { response } = request {
                 let _ = response.send((None, ChannelJoin::new()));
                 return;
@@ -1526,7 +1525,7 @@ impl Lane {
         channels: &ChannelJoin,
         roles: Option<&crate::store::roles::RolesHandle>,
         frame: &mut crate::engine::FrameFire,
-        launch_rx: &crate::rt::channel::Receiver<LaneRequest>,
+        queues: &Queues,
         stash: &mut Option<LaneRequest>,
         broker: &crate::engine::CompletionBroker,
         settlements: &std::sync::Arc<crate::engine::completion::FrameSettlements>,
@@ -1539,7 +1538,7 @@ impl Lane {
         inline_faults.lock().unwrap().clear();
 
         if stash.is_none()
-            && let Ok(queued) = launch_rx.try_recv()
+            && let Ok(queued) = queues.launch.try_recv()
         {
             *stash = Some(queued);
         }
@@ -1569,6 +1568,9 @@ impl Lane {
             Vec::new();
         // Where `pending` starts in `frame.steps`.
         let mut at = 0usize;
+        // Landings of this frame's own steps told before its books are
+        // kept: landed once they are.
+        let mut held: Vec<Landing> = Vec::new();
         while !pending.is_empty() {
             let submitted = ::engine::FrameSubmission { steps: pending };
             // What each step's attachments name (their instances, and the
@@ -1626,6 +1628,8 @@ impl Lane {
             // submit itself where the engine settles inside it, else from
             // here to its first step's landing.
             match &submit_result {
+                // A ticket of no step lands nothing.
+                Ok(ticket) if asynchronous && ticket.steps.is_empty() => {}
                 Ok(ticket) if asynchronous => {
                     SUBMITTED_AT
                         .lock()
@@ -1753,14 +1757,61 @@ impl Lane {
 
             at = ran_at.end;
             if refused.is_empty() {
-                if !rest.is_empty() {
+                if rest.is_empty() {
+                    break;
+                }
+                if !asynchronous {
                     return Err(format!(
                         "the engine fired {fired} of a frame's {} steps and named no lane it \
                          refused",
                         fired + rest.len()
                     ));
                 }
-                break;
+                // The engine had no room for the next step without waiting
+                // on the device (`engine::FrameTicket`): the steps that
+                // landed meanwhile are told their guests now, and the rest
+                // of the frame goes again. Waited inside the submit, a
+                // step's token would reach its guest only with the next
+                // step's, and a prompt pass's first token only once the
+                // decode staged behind it was encoded. With no step fired,
+                // the lane waits here for the landing the engine would have
+                // waited on. Steps of this frame land after its books are
+                // kept, below.
+                let mut first = if fired == 0 {
+                    Self::await_landing(&queues.landed)
+                } else {
+                    None
+                };
+                while let Some(request) = first.take().or_else(|| queues.landed.try_recv().ok()) {
+                    let LaneRequest::Landed {
+                        frame: at_frame,
+                        step,
+                        outcome,
+                    } = request
+                    else {
+                        continue;
+                    };
+                    let landing = Landing {
+                        frame: at_frame,
+                        step,
+                        outcome,
+                    };
+                    if booked.iter().any(|(id, ..)| *id == at_frame) {
+                        held.push(landing);
+                    } else {
+                        Self::land(
+                            Some(engine),
+                            channels,
+                            roles,
+                            landed,
+                            settlements,
+                            broker,
+                            landing,
+                        );
+                    }
+                }
+                pending = rest;
+                continue;
             }
             // The refused lanes' fires fail alone, with every later fire of
             // their instances; the rest go to the engine again.
@@ -1797,7 +1848,76 @@ impl Lane {
                 broker,
             );
         }
+        for landing in held {
+            Self::land(
+                Some(engine),
+                channels,
+                roles,
+                landed,
+                settlements,
+                broker,
+                landing,
+            );
+        }
         Ok(completion)
+    }
+
+    /// The next landing, waited for: the engine stopped a frame before its
+    /// first step, which would have waited on the device for a step in
+    /// flight to land. The wait is the engine's own, moved here so the
+    /// landing reaches its guest before the next frame is encoded. The step
+    /// it waits on is one the engine tells landed on this queue
+    /// (`engine::Engine::submit`), so the wait ends with it.
+    fn await_landing(landed: &crate::rt::channel::Receiver<LaneRequest>) -> Option<LaneRequest> {
+        landed.recv().ok()
+    }
+
+    /// Step `landing.step` of engine frame `landing.frame` landed: its
+    /// instances' channels are taken, what it named is let go, and its
+    /// fires settle.
+    fn land(
+        mut engine: Option<&mut EngineBox>,
+        channels: &ChannelJoin,
+        roles: Option<&crate::store::roles::RolesHandle>,
+        landed: &mut HashMap<::engine::FrameId, Vec<LandingReads>>,
+        settlements: &crate::engine::completion::FrameSettlements,
+        broker: &crate::engine::CompletionBroker,
+        landing: Landing,
+    ) {
+        let Landing {
+            frame,
+            step,
+            outcome,
+        } = landing;
+        if (::engine::StepDone { frame, step }) == ::engine::StepDone::WAKE {
+            return;
+        }
+        if step == 0
+            && let Some(at) = SUBMITTED_AT.lock().unwrap().remove(&frame.0)
+        {
+            note_step(at.elapsed().as_nanos() as u64);
+        }
+        // Taken, not read: a frame's steps land in any order (an engine
+        // tells a step with no instance from its device's completion, one
+        // with instances at a later harvest), and each step's reads go back
+        // at its own landing.
+        let (instances, reads) = take_landing(landed, frame, step as usize).unwrap_or_default();
+        if let Some(engine) = engine.as_mut() {
+            for instance in instances {
+                if let Err(error) = crate::store::roles::pump(roles, instance, Pump::Out, || {
+                    channels.pump_out(engine.as_mut(), instance)
+                }) {
+                    tracing::error!(frame = frame.0, step, %error, "channel take after landing");
+                }
+            }
+        }
+        // What the step named is read no more: let go under it, it goes
+        // back now.
+        if let Some(roles) = roles {
+            roles.lock().unwrap().landed(&reads);
+        }
+        tracing::debug!(frame = frame.0, step, "channels pumped out after landing");
+        settlements.settled(frame, step as usize, &outcome, broker);
     }
 
     fn execute_control(

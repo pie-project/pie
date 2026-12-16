@@ -318,26 +318,19 @@ def read_mlx(b, s, c):
         fail("`{}` is stored quantized; this deployment would widen it to bf16".format(q + ".weight"))
     read_safetensors(b, s, c, "language_model.model.", "language_model.lm_head.weight", "vision_tower.", True)
 
-def normed(trunk):
-    """Whether the first layer under `trunk` norms its queries and not its
-    MLP's input a second time: a Qwen 3.5 release's first layer holds no
-    `q_norm`, a Gemma 3's a norm before its MLP and one after it."""
-    first = trunk + "layers.0."
-    return has(first + "self_attn.q_norm.weight") and not has(first + "pre_feedforward_layernorm.weight")
-
 def checkpoints(b, s, c):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: normed("model.language_model."),
+            recognizes = lambda ckpt: has("model.language_model.layers.0.self_attn.q_norm.weight") and has("model.visual.patch_embed.proj.weight"),
             extra = lambda b, s: read_safetensors(b, s, c, "model.language_model.", "lm_head.weight", "model.visual.", False),
         ),
         # mlx_vlm's conversion: `language_model.model.` and `vision_tower.`
         # names, the patch convolution channels last.
         checkpoint(
             "mlx",
-            recognizes = lambda ckpt: normed("language_model.model."),
+            recognizes = lambda ckpt: has("language_model.model.layers.0.self_attn.q_norm.weight") and has("vision_tower.patch_embed.proj.weight"),
             extra = lambda b, s: read_mlx(b, s, c),
         ),
     ]

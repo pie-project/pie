@@ -8,6 +8,7 @@ description = "The ChatML driver: Qwen 3.5–3.8 and Qwen3-Next chat with <think
 crate-type = ["cdylib"]
 
 [dependencies]
+chat = { path = "../chat" }
 inferlet = { path = "../../crates/inferlet" }
 inferlet-wire = { path = "../../crates/inferlet-wire" }
 serde_json = { version = "1.0", features = ["preserve_order"] }

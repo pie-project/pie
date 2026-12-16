@@ -285,6 +285,19 @@ impl<I: PoolId> ShapePool<I> {
             Backing::Shape(_, _) => 1,
             Backing::Own(_) | Backing::Records(_) => 0,
         };
+        // A shared pool's room is bound by the budget itself: every shape's
+        // takes and every read of its room (the planner's) go by the one
+        // figure. Its moves are told as room given back is.
+        if let Backing::Shape(shared, _) | Backing::Records(shared) = &self.slots
+            && shared.lock().unwrap().attach_budget(Arc::clone(&tracker))
+        {
+            let pool = Arc::downgrade(shared);
+            tracker.add_capacity_listener(Arc::new(move |_| {
+                if let Some(pool) = pool.upgrade() {
+                    pool.lock().unwrap().pool().budget_moved();
+                }
+            }));
+        }
         self.vm = Some((tracker, kind));
         self.vm_ids = Some(VmIdMap::starting_at(first_id));
     }
@@ -674,9 +687,10 @@ impl<I: PoolId> ShapePool<I> {
             .map_or(0, |segment| segment + 1)
     }
 
-    /// Free ids. A VM-backed pool enforces a single combined chunk budget across
-    /// KV, RS records, RS buffers, and window buffers matching the shard's last
-    /// stated `target_capacity_pages`, so KV and RS cannot overcommit together.
+    /// Free ids. A shared pool's are bound by the device budget the shard
+    /// states in the pool itself ([`super::slots::SlotPool::headroom`]), the
+    /// one figure kv, records and buffers share, so they cannot overcommit
+    /// together; a pool of its own is bound here by the kv target.
     pub fn available(&self) -> usize {
         let raw = self.raw_available();
         let Some((tracker, kind)) = self.vm.as_ref() else {
@@ -687,33 +701,8 @@ impl<I: PoolId> ShapePool<I> {
             return raw;
         }
         match (kind, &self.slots) {
-            (::engine::wire::PageKind::Kv, Backing::Shape(shared, shape)) => {
-                let combined_kv = shared
-                    .lock()
-                    .unwrap()
-                    .vm_kv_available_pages(*shape, target_kv);
-                let by_kv_target =
-                    raw.saturating_sub(self.raw_capacity().saturating_sub(target_kv) as usize);
-                raw.min(by_kv_target).min(combined_kv)
-            }
-            (::engine::wire::PageKind::Kv, _) => {
+            (::engine::wire::PageKind::Kv, Backing::Own(_)) => {
                 raw.saturating_sub(self.raw_capacity().saturating_sub(target_kv) as usize)
-            }
-            (::engine::wire::PageKind::Record, Backing::Records(shared)) => {
-                let s = shared.lock().unwrap();
-                let rem_chunks = s.vm_combined_free_chunks(target_kv);
-                raw.min(s.records_fitting(rem_chunks) as usize)
-            }
-            (
-                ::engine::wire::PageKind::RsBuffer | ::engine::wire::PageKind::WindowBuffer,
-                Backing::Shape(shared, shape),
-            ) => {
-                let s = shared.lock().unwrap();
-                let rem_chunks = s.vm_combined_free_chunks(target_kv);
-                let partial = s.pool().partial_free(*shape);
-                let combined =
-                    partial.saturating_add(u64::from(s.shape_slots_fitting(*shape, rem_chunks)));
-                raw.min(usize::try_from(combined).unwrap_or(usize::MAX))
             }
             _ => raw,
         }
@@ -1366,14 +1355,16 @@ mod seats_tests {
             pressure: 0.0,
             host_room: None,
         };
-        tracker.on_capacity(stated(7));
-        assert_eq!((pool.capacity(), pool.available()), (7, 7));
-        let held = pool.try_alloc_n(5).expect("5 of the 7 stated");
+        // The shard states whole chunks' pages (two chunks of four here):
+        // the pool's room is what they hold.
+        tracker.on_capacity(stated(8));
+        assert_eq!((pool.capacity(), pool.available()), (8, 8));
+        let held = pool.try_alloc_n(5).expect("5 of the 8 stated");
         assert!(
-            pool.try_alloc_n(3).is_none(),
-            "3 past the 2 the shard still backs"
+            pool.try_alloc_n(4).is_none(),
+            "4 past the 3 the shard still backs"
         );
-        assert_eq!(pool.available(), 2);
+        assert_eq!(pool.available(), 3);
 
         // Guest state closed: the shard states its room back, and it is handed out.
         tracker.on_capacity(stated(12));

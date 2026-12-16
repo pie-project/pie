@@ -190,7 +190,7 @@ impl Keys {
         let node = &t.nodes[n];
         let mut outs = Vec::new();
         Operands::outputs(&node.op, &mut outs);
-        let text = format!("{:?}", node.op);
+        let text = stated(&format!("{:?}", node.op));
         let text = self.substitute(&text, |keys, id| {
             if outs.contains(&id) {
                 "out".to_string()
@@ -385,6 +385,13 @@ fn replace_numbered(text: &str, prefix: &str, mut with: impl FnMut(u32) -> Strin
     out
 }
 
+/// An op's text without the fields that came to the IR after traces were
+/// pinned by this text and that the op does not state: as its JSON leaves
+/// them out, so an op that states none keeps its name.
+fn stated(op: &str) -> String {
+    op.replace(", ahead: None", "")
+}
+
 fn hash(text: &str) -> u64 {
     let mut h = DefaultHasher::new();
     text.hash(&mut h);
@@ -398,6 +405,16 @@ mod tests {
     #[test]
     fn canon_every_case() {
         a_numbered_token_is_replaced_and_others_kept();
+        an_unstated_bound_ahead_is_left_out();
+    }
+
+    fn an_unstated_bound_ahead_is_left_out() {
+        assert_eq!(
+            stated("Paged { causal: false, ahead: None, selection: None }"),
+            "Paged { causal: false, selection: None }"
+        );
+        let bounded = "Paged { causal: false, ahead: Some(64), selection: None }";
+        assert_eq!(stated(bounded), bounded);
     }
 
     fn a_numbered_token_is_replaced_and_others_kept() {

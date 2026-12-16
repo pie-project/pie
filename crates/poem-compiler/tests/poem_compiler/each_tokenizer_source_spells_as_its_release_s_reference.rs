@@ -14,7 +14,7 @@
 //!   read as a character-level spec states it, at the ids its pipeline's
 //!   lookup gives (each held character's id, the rest dropped).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use tokenizer::{Candidate, Kind, Tokenizer, TokenizerSpec};
@@ -64,6 +64,7 @@ fn esm2() -> TokenizerSpec {
             .map(|(t, id)| (t.to_string(), id)),
         ),
         roles: BTreeMap::new(),
+        text: BTreeSet::new(),
         offset: 0,
     }
 }
@@ -104,7 +105,8 @@ fn clip() -> TokenizerSpec {
             ("<|endoftext|>".to_string(), 49407),
         ]),
         roles: BTreeMap::new(),
-        offset: 0,
+        text: BTreeSet::new(),
+            offset: 0,
     }
 }
 
@@ -199,7 +201,8 @@ fn qwen3_tts() -> TokenizerSpec {
                 .map(|(t, id)| (t.to_string(), id)),
         ),
         roles: BTreeMap::new(),
-        offset: 0,
+        text: BTreeSet::new(),
+            offset: 0,
     }
 }
 
@@ -255,6 +258,7 @@ fn a_character_map_spells_as_its_release_s_reference() {
         vocab: 178,
         specials: BTreeMap::new(),
         roles: BTreeMap::new(),
+        text: BTreeSet::new(),
         offset: 0,
     };
     let Candidate::CharMap { file, key } = Candidate::parse("config.json#vocab").unwrap() else {

@@ -20,6 +20,11 @@ pub struct Plan {
     /// whose pool seating them would take past one buffer, where its kv
     /// alone takes one, reads them so (`serve::tables_in_place`).
     tables_in_place: bool,
+    /// No cache shape takes the routed banks: each is read whole, in
+    /// place, out of its own window. A held load whose pool seats a bank
+    /// whole reads it so: none of its slots is ever evicted
+    /// (`serve`, after the rings are chosen).
+    experts_in_place: bool,
     /// The chunk the pool's recipe aims near, where not the on-device
     /// Metal profile's (a diagnostic: records cut into pieces).
     chunk_bytes: Option<u64>,
@@ -88,6 +93,19 @@ impl Plan {
     #[must_use]
     pub fn tables_in_place(&self) -> bool {
         self.tables_in_place
+    }
+
+    /// This plan reading the routed banks in place (see
+    /// `experts_in_place`).
+    #[must_use]
+    pub fn with_experts_in_place(mut self) -> Plan {
+        self.experts_in_place = true;
+        self
+    }
+
+    #[must_use]
+    pub fn experts_in_place(&self) -> bool {
+        self.experts_in_place
     }
 
     /// This plan told the runtime holds the weights (see `weights_held`).

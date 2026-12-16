@@ -14,7 +14,6 @@ pub struct Prompt {
 
 /// `time` is the day the template writes, in Unix seconds.
 pub fn build(req: &ChatRequest, time: u64) -> Result<Prompt, String> {
-    let encode = inferlet::model::encode;
     let pieces = if let Some(ids) = &req.prompt_tokens {
         let mut pieces = Pieces::new();
         pieces.tokens(ids.clone()).close();
@@ -22,12 +21,12 @@ pub fn build(req: &ChatRequest, time: u64) -> Result<Prompt, String> {
     } else if let Some(raw) = &req.raw_prompt {
         // The release's tokenizer puts nothing ahead of a text.
         let mut pieces = Pieces::new();
-        pieces.data(raw).close();
+        pieces.control(raw).close();
         pieces
     } else {
         template::write(req, time)?
     };
-    let mut encoded = pieces.encode(encode);
+    let mut encoded = pieces.encode(inferlet::pieces::encode_marked);
     // The prefill needs at least one token.
     if encoded.tokens.is_empty() {
         encoded.tokens.push(0);

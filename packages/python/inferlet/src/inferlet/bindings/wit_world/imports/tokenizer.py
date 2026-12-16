@@ -12,6 +12,18 @@ import componentize_py_async_support
 from componentize_py_async_support.streams import StreamReader, StreamWriter, ByteStreamReader, ByteStreamWriter
 from componentize_py_async_support.futures import FutureReader, FutureWriter
 
+class Mark(Enum):
+    """
+    Who wrote a piece of a prompt.
+    """
+    CONTROL = 0
+    DATA = 1
+
+@dataclass
+class Piece:
+    mark: Mark
+    text: str
+
 @dataclass
 class Token:
     """
@@ -22,11 +34,83 @@ class Token:
     id: int
     bytes: bytes
 
+class Handle:
+    """
+    One of the model's tokenizers.
+    """
+    
+    def encode(self, text: str) -> List[int]:
+        """
+        The ids of `text`, every added token it spells matched.
+        """
+        raise NotImplementedError
+    def encode_marked(self, run: List[Piece]) -> List[int]:
+        """
+        The ids of `run`'s pieces as one text. An added token is matched
+        where its whole literal is control, so data opens and closes no
+        turn; one of whitespace alone is matched anywhere. Where data
+        spells none, these are `encode`'s ids of the joined text.
+        
+        A run is encoded whole because a token may straddle two pieces,
+        and some tokenizers mark the first word of what they are given.
+        """
+        raise NotImplementedError
+    def decode(self, tokens: List[int]) -> str:
+        """
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def token_id(self, literal: str) -> Optional[int]:
+        """
+        The id of the token `literal` spells.
+        """
+        raise NotImplementedError
+    def token_bytes(self, tokens: List[int]) -> List[bytes]:
+        """
+        As the functions of these names below.
+        """
+        raise NotImplementedError
+    def tokens_with_prefix(self, prefix: bytes) -> List[int]:
+        raise NotImplementedError
+    def special_tokens(self) -> List[Token]:
+        raise NotImplementedError
+    def vocab_size(self) -> int:
+        """
+        How many ids it has.
+        """
+        raise NotImplementedError
+    def role(self, name: str) -> Optional[int]:
+        """
+        The id of the token the model gives `name` in this tokenizer.
+        """
+        raise NotImplementedError
+    def __enter__(self) -> Self:
+        """Returns self"""
+        return self
+                                
+    def __exit__(self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: TracebackType | None) -> bool | None:
+        """
+        Release this resource.
+        """
+        raise NotImplementedError
 
+
+
+def get(name: str) -> Optional[Handle]:
+    """
+    The tokenizer the model names `name`, none where it names no such.
+    """
+    raise NotImplementedError
+def list() -> List[str]:
+    """
+    The names of the model's tokenizers, in order: empty for a model that
+    reads no text.
+    """
+    raise NotImplementedError
 def encode(text: str) -> List[int]:
     """
-    The tokenizer half of the former `model` interface: global functions over
-    the single bound model's tokenizer (no resource handle).
+    What follows answers for the model's only tokenizer, and fails for a
+    model of none or of several, which are asked for by name (`get`).
     Converts input text into a list of token IDs
     """
     raise NotImplementedError

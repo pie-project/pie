@@ -154,47 +154,26 @@ affine_qmm_mpp(const device uchar *weights [[buffer(0)]], const device bfloat *s
       device bfloat *, constant int &, constant int &, const device float *, constant int &,       \
       constant int &, uint3, uint);
 
-// The routed twin of the in-place kernel: a row tile belongs to one expert, whose bank lies
-// `expert * columns` rows into the planes, and a tile no expert claimed is left unwritten.
-template <int M, int N, int S, int TILE>
-[[kernel]] void
-affine_qmm_mpp_routed(const device uchar *weights [[buffer(0)]],
-                      const device bfloat *scales [[buffer(1)]],
-                      const device bfloat *biases [[buffer(2)]],
-                      const device bfloat *input [[buffer(3)]],
-                      device bfloat *output [[buffer(4)]], constant int &width [[buffer(5)]],
-                      constant int &columns [[buffer(6)]], const device float *sums [[buffer(7)]],
-                      const device int *tile_expert [[buffer(8)]], PIE_EXPERT_TABLE_ARGS,
-                      uint3 position [[threadgroup_position_in_grid]]) {
-  const uint column_tile = position.x, row_tile = position.y;
-  const int expert = tile_expert[row_tile * M / TILE];
-  if (expert < 0)
-    return;
+// The multiply of a routed tile's first `MM` of its `M` rows against `N` columns of its
+// expert's bank, landed in `output`; the input sums stay laid a whole `M`-row tile at a time.
+template <int MM, int M, int N, int S>
+__attribute__((always_inline)) void
+affine_qmm_mpp_routed_rows(const device uchar *weights, const device bfloat *scales,
+                           const device bfloat *biases, const device bfloat *input,
+                           device bfloat *output, int width, int columns, const device float *sums,
+                           uint row_tile, ulong column) {
   const int groups = width / 64;
   const uint row = row_tile * M;
-  // The expert's planes as the bank lays them, or where its table puts the
-  // piece holding this tile's N columns; `column` counts from the expert's.
-  const ulong column = column_tile * N;
-  const ulong w_row = ulong(width / 2), g_row = ulong(groups) * sizeof(bfloat);
-  weights = (const device uchar *)expert_plane((const device char *)weights, codes_at, pieces,
-                                               piece_rows, ulong(columns) * w_row, w_row,
-                                               uint(expert), uint(column));
-  scales = (const device bfloat *)expert_plane((const device char *)scales, scales_at, pieces,
-                                               piece_rows, ulong(columns) * g_row, g_row,
-                                               uint(expert), uint(column));
-  biases = (const device bfloat *)expert_plane((const device char *)biases, biases_at, pieces,
-                                               piece_rows, ulong(columns) * g_row, g_row,
-                                               uint(expert), uint(column));
   auto activations = tensor(const_cast<device bfloat *>(input) + ulong(row) * width,
-                            dextents<int, 2>{width, M}, array<int, 2>{1, width});
+                            dextents<int, 2>{width, MM}, array<int, 2>{1, width});
   auto weight_view = [&](uint group) {
     return tensor<device uint4b_format, dextents<int, 2>, tensor_inline>(
         const_cast<device uchar *>(weights) + column * (width / 2) + ulong(group) * 32,
         dextents<int, 2>{64, N}, array<int, 2>{1, width});
   };
-  constexpr auto descriptor = matmul2d_descriptor(M, N, 64, false, true, false);
+  constexpr auto descriptor = matmul2d_descriptor(MM, N, 64, false, true, false);
   matmul2d<descriptor, execution_simdgroups<S>> multiply;
-  auto a = activations.template slice<64, M>(0, 0);
+  auto a = activations.template slice<64, MM>(0, 0);
   auto b = weight_view(0).template slice<64, N>(0, 0);
   auto total =
       multiply.template get_destination_cooperative_tensor<decltype(a), decltype(b), float>();
@@ -202,7 +181,7 @@ affine_qmm_mpp_routed(const device uchar *weights [[buffer(0)]],
   mpp_for_each(total, valid_mask, [&](ushort i) __attribute__((always_inline)) { total[i] = 0; });
   for (uint group = 0; group < uint(groups); ++group) {
     decltype(total) result;
-    auto lhs = activations.template slice<64, M>(group * 64, 0);
+    auto lhs = activations.template slice<64, MM>(group * 64, 0);
     auto rhs = weight_view(group).template slice<64, N>(0, 0);
     multiply.run(lhs, rhs, result);
     mpp_for_each(total, valid_mask, [&](ushort i) __attribute__((always_inline)) {
@@ -216,16 +195,62 @@ affine_qmm_mpp_routed(const device uchar *weights [[buffer(0)]],
       multiply.template get_destination_cooperative_tensor<decltype(a), decltype(b), bfloat>();
   mpp_for_each(total, valid_mask,
                [&](ushort i) __attribute__((always_inline)) { converted[i] = bfloat(total[i]); });
-  auto destination = tensor(output + ulong(row) * columns + column_tile * N,
-                            dextents<int, 2>{columns, M}, array<int, 2>{1, columns});
-  converted.store(destination.template slice<N, M>(0, 0));
+  auto destination = tensor(output + ulong(row) * columns + column, dextents<int, 2>{columns, MM},
+                            array<int, 2>{1, columns});
+  converted.store(destination.template slice<N, MM>(0, 0));
+}
+
+// The routed twin of the in-place kernel: a row tile belongs to one expert, whose bank lies
+// `expert * columns` rows into the planes, and a tile no expert claimed is left unwritten.
+// A 16-row tile whose last 8 rows are padding (as `perm` says) multiplies its first 8 alone:
+// a decode wave of distinct prompts routes a few rows an expert, which mostly fill half a tile,
+// and the half multiply reads the same codes at half the work. On an M5 Max over 32 distinct
+// prompts on Qwen3-30B-A3B the routed matmuls take 31.8 ms a step where whole tiles took 34.3.
+template <int M, int N, int S, int TILE>
+[[kernel]] void
+affine_qmm_mpp_routed(const device uchar *weights [[buffer(0)]],
+                      const device bfloat *scales [[buffer(1)]],
+                      const device bfloat *biases [[buffer(2)]],
+                      const device bfloat *input [[buffer(3)]],
+                      device bfloat *output [[buffer(4)]], constant int &width [[buffer(5)]],
+                      constant int &columns [[buffer(6)]], const device float *sums [[buffer(7)]],
+                      const device int *tile_expert [[buffer(8)]],
+                      const device int *perm [[buffer(9)]], PIE_EXPERT_TABLE_ARGS,
+                      uint3 position [[threadgroup_position_in_grid]]) {
+  const uint column_tile = position.x, row_tile = position.y;
+  const int expert = tile_expert[row_tile * M / TILE];
+  if (expert < 0)
+    return;
+  const int groups = width / 64;
+  // The expert's planes as the bank lays them, or where its table puts the
+  // piece holding this tile's N columns; `column` counts from the expert's.
+  const ulong column = column_tile * N;
+  const ulong w_row = ulong(width / 2), g_row = ulong(groups) * sizeof(bfloat);
+  weights = (const device uchar *)expert_plane((const device char *)weights, codes_at, pieces,
+                                               piece_rows, ulong(columns) * w_row, w_row,
+                                               uint(expert), uint(column));
+  scales = (const device bfloat *)expert_plane((const device char *)scales, scales_at, pieces,
+                                               piece_rows, ulong(columns) * g_row, g_row,
+                                               uint(expert), uint(column));
+  biases = (const device bfloat *)expert_plane((const device char *)biases, biases_at, pieces,
+                                               piece_rows, ulong(columns) * g_row, g_row,
+                                               uint(expert), uint(column));
+  if constexpr (M == 16) {
+    if (perm[row_tile * M + M / 2] < 0) {
+      affine_qmm_mpp_routed_rows<M / 2, M, N, S>(weights, scales, biases, input, output, width,
+                                                 columns, sums, row_tile, column);
+      return;
+    }
+  }
+  affine_qmm_mpp_routed_rows<M, M, N, S>(weights, scales, biases, input, output, width, columns,
+                                         sums, row_tile, column);
 }
 
 #define PIE_MPP_ROUTED_POINT(name, m, n, s, tile)                                                  \
   template [[host_name(name)]] [[kernel]] void affine_qmm_mpp_routed<m, n, s, tile>(               \
       const device uchar *, const device bfloat *, const device bfloat *, const device bfloat *,   \
       device bfloat *, constant int &, constant int &, const device float *, const device int *,   \
-      PIE_EXPERT_TABLE_TYPES, uint3);
+      const device int *, PIE_EXPERT_TABLE_TYPES, uint3);
 
 // The routed MXFP4 matmul on the MPP matmul: each
 // 64-wide slice of the expert's codes is decoded into threadgroup bfloat (an E2M1 value times
@@ -357,7 +382,8 @@ mxfp4_qmm_mpp_routed(const device uchar *codes [[buffer(0)]],
     }
   } decode{code_row, exponent_row + byte / 16, n * LD + byte * 2};
   // An expert's rows fill its tiles from the front, so a tile whose later rows no route
-  // claimed multiplies only its leading 16 or 32 rows.
+  // claimed multiplies only its leading 16 or 32 rows (of 64), or 8 (of 16: a decode wave's
+  // few routes an expert).
   if constexpr (M == 64) {
     if (perm[row + 16] < 0) {
       mxfp4_mpp_rows<16, N, S, BK, LD, BIAS>(input, output, width, columns, bias, column, row,
@@ -367,6 +393,13 @@ mxfp4_qmm_mpp_routed(const device uchar *codes [[buffer(0)]],
     if (perm[row + 32] < 0) {
       mxfp4_mpp_rows<32, N, S, BK, LD, BIAS>(input, output, width, columns, bias, column, row,
                                              column_tile, staged, decode);
+      return;
+    }
+  }
+  if constexpr (M == 16) {
+    if (perm[row + 8] < 0) {
+      mxfp4_mpp_rows<8, N, S, BK, LD, BIAS>(input, output, width, columns, bias, column, row,
+                                            column_tile, staged, decode);
       return;
     }
   }

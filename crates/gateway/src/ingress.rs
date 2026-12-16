@@ -1,6 +1,7 @@
 pub mod compat;
 pub mod http;
 pub mod identity;
+mod multipart;
 pub mod plex;
 pub mod ws;
 
