@@ -537,8 +537,10 @@ const RELEASES: &[(&str, &[&str])] = &[
             "layers.0.hc_attn_base",
         ],
     ),
+    // DeepSeek V4's GGUF, refused by the architecture it states: no entry
+    // takes it by its names.
     (
-        "deepseek4",
+        "",
         &[
             "token_embd.weight",
             "output_norm.weight",
