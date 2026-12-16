@@ -6,13 +6,15 @@
 //! stored (`gate_as_stored`). A quantized one reads its experts only from a
 //! release that stores them quantized (NVFP4 codes stacked under
 //! `gate_up_proj`, Quark's MXFP4 planes, MLX's 4-bit legs), never a bf16
-//! one, in the older package as in the program: no fixture here spells
-//! those, so it is gated over its trace alone.
+//! one, in the older package as in the program: it is gated over its trace, and
+//! the NVFP4 miniature over a release spelled as the published one is. The
+//! published releases themselves are read whole by the ignored test.
 
 use crate::equivalence::diffusion::{
-    Faults, each_fault_is_caught, muse_spark_release, serve_every,
+    Faults, Tensors, each_fault_is_caught, muse_spark_release, serve_every,
 };
-use crate::equivalence::{gate_with, serves_release};
+use crate::equivalence::quant::{spelled_as, stacked_nvfp4};
+use crate::equivalence::{Scratch, gate, gate_as_stored, gate_with, retired, serves_release};
 
 /// Each size's model id and the entry serving it.
 const MOVED: &[(&str, &str)] = &[
@@ -74,10 +76,52 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
     assert!(why.contains(entry), "{why}");
 }
 
+/// The miniature keeping its experts NVFP4, over its release spelled as
+/// unsloth's: each layer's bank stacked, the layers the deployment keeps
+/// bf16 stored so.
+#[test]
+fn a_release_s_nvfp4_experts_are_served_as_stored() {
+    const ENTRY: &str = "muse_spark_open_mini_l8.poem";
+    for name in [
+        "muse-spark-open-mini-l8-bf16-nvfp4-kv-bf16",
+        "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-bf16",
+        "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-e4m3",
+    ] {
+        let older = retired::older(name).unwrap_or_else(|e| panic!("{e}"));
+        let held = older.knobs().unwrap_or_else(|e| panic!("{e}")).precisions;
+        let quantized = |layer: &str| {
+            held.get(&format!("layers.{layer}.mlp.down"))
+                .is_some_and(|p| p.dtype == poem::Dtype::Nvfp4)
+        };
+        let mut tensors = stacked_nvfp4(muse_spark_release(name).0, |tensor| {
+            let rest = tensor.strip_prefix("model.language_model.layers.")?;
+            let (layer, leaf) = rest.split_once('.')?;
+            let legs = match leaf {
+                "mlp.experts.gate_up_proj" => 2,
+                "mlp.experts.down_proj" => 1,
+                _ => return None,
+            };
+            quantized(layer).then_some(legs)
+        });
+        assert!(tensors.iter().any(|t| t.2 == "U8"), "{name}");
+        spelled_as(&mut tensors, "muse-spark-open-nvfp4");
+        let dir = Scratch::new(name);
+        let src = Tensors(tensors).write(dir.path());
+        for alike in [
+            gate(name, ENTRY, Some(&src), None),
+            gate_as_stored(name, ENTRY, &src, None),
+        ] {
+            let alike = alike.unwrap_or_else(|e| panic!("{e}"));
+            assert!(alike.contract, "{name}: {alike:?}");
+        }
+    }
+}
+
 /// The quantized releases as they are published: unsloth's NVFP4 (experts
 /// stacked a bank at a time) and Quark's MXFP4 (a plane an expert).
 #[test]
-fn the_quantized_releases_are_served_as_stored() {
+#[ignore = "reads release-size checkpoints, minutes and gigabytes each: run with --ignored"]
+fn the_published_releases_are_served_as_stored() {
     const ENTRY: &str = "muse_spark_open.poem";
     let nvfp4 = [
         "muse-spark-open-bf16-nvfp4-kv-bf16",

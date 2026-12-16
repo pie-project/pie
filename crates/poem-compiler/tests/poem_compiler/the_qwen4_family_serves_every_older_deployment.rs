@@ -4,10 +4,11 @@
 //! by weight and, a deployment of one dtype, imported to it; and a program
 //! that serves otherwise caught.
 
+use crate::equivalence::quant::{block_fp8, nvfp4, one_by_one, spelled_as};
 use crate::equivalence::qwen::{Qwen4, closure_with, qwen4_hf};
 use crate::equivalence::{
-    Scratch, added_tokens, gate, gate_as_stored, gate_by_target, gate_with, imports_as_stored,
-    retired, serves_release,
+    Held, Scratch, added_tokens, gate, gate_as_stored, gate_by_target, gate_with,
+    imports_as_stored, retired, serves_release,
 };
 
 /// Each size's model id and the entry serving it.
@@ -207,11 +208,90 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
     assert!(why.contains("qwen4_35b_a3b.poem"), "{why}");
 }
 
-/// The NVFP4 releases as they are published (NVIDIA's and RadixArk's): their
-/// experts NVFP4 one by one, their n-gram table e4m3 in shards under one
-/// scale.
+/// [`MINI`] spelled as the published release `release` spells its model: its
+/// experts stored one by one as `experts` quantizes them, its n-gram table
+/// e4m3 in shards under one scale of `scale`'s dtype, its drafter and tower where `whole`.
+fn released(
+    dir: &std::path::Path,
+    release: &str,
+    scale: &'static str,
+    whole: bool,
+    experts: fn(Vec<Held>) -> Vec<Held>,
+) -> ztensor::Source {
+    qwen4_hf(dir, &MINI, whole, whole, |tensors| {
+        let mut held = experts(one_by_one(std::mem::take(tensors)));
+        for (name, _, dtype) in &mut held {
+            if name.contains(".ngram_embedding.shard_") {
+                *dtype = "F8_E4M3";
+            }
+        }
+        let table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+        held.push((format!("{table}.weight_scale"), vec![1], scale));
+        spelled_as(&mut held, release);
+        *tensors = held;
+    })
+}
+
 #[test]
-fn the_nvfp4_releases_are_served_as_stored() {
+fn a_release_s_nvfp4_experts_are_served_as_stored() {
+    let dir = Scratch::new("qwen4-nvfp4");
+    let src = released(dir.path(), "qwen4-35b-a3b-nvfp4", "F32", false, |t| {
+        nvfp4(t, |name| name.contains(".mlp.experts."))
+    });
+    let ids = added_tokens("qwen35_added_tokens");
+    for deployment in [
+        "qwen4-35b-a3b-mini-bf16-nvfp4-kv-bf16",
+        "qwen4-35b-a3b-mini-bf16-nvfp4a4-kv-bf16",
+    ] {
+        for alike in [
+            gate(deployment, MINI_ENTRY, Some(&src), Some(&ids)),
+            gate_as_stored(deployment, MINI_ENTRY, &src, Some(&ids)),
+        ] {
+            let alike = alike.unwrap_or_else(|why| panic!("{why}"));
+            assert!(alike.contract, "{deployment}: {alike:?}");
+        }
+    }
+}
+
+/// No older deployment reads an FP8 release, so what each weight is held at
+/// is stated here.
+fn holds_its_fp8(src: &ztensor::Source, entry: &str) {
+    let told = imports_as_stored(src, entry).unwrap_or_else(|e| panic!("{e}"));
+    for (name, dtype) in &told {
+        let expert =
+            (["gate", "up", "down"].iter()).any(|leg| name.ends_with(&format!(".mlp.{leg}")));
+        let want = match name.as_str() {
+            "ple.table" => poem::Dtype::E4m3tensor,
+            _ if expert => poem::Dtype::E4m3tile128,
+            _ => poem::Dtype::Bf16,
+        };
+        assert_eq!(*dtype, want, "{entry}: {name}");
+    }
+    assert!(told.contains_key("ple.table") && told.contains_key("layers.0.mlp.gate"));
+}
+
+#[test]
+fn a_release_s_fp8_experts_are_served_as_stored() {
+    let dir = Scratch::new("qwen4-fp8");
+    let src = released(dir.path(), "qwen4-35b-a3b-fp8", "BF16", true, |t| {
+        block_fp8(t, |name| name.contains(".mlp.experts."))
+    });
+    holds_its_fp8(&src, MINI_ENTRY);
+}
+
+/// Every published release, whole: some hundred thousand tensors each.
+#[test]
+#[ignore = "reads release-size checkpoints, minutes and gigabytes each: run with --ignored"]
+fn the_published_releases_are_served_as_stored() {
+    const FLASH: &str = "qwen38_flash_next.poem";
+    const QWEN4: &str = "qwen4_35b_a3b.poem";
+    for (release, entry) in [
+        ("qwen38-flash-next-fp8", FLASH),
+        ("qwen4-35b-a3b-fp8", QWEN4),
+    ] {
+        let dir = Scratch::new(release);
+        holds_its_fp8(&retired::release(release).write(dir.path()), entry);
+    }
     let ids = added_tokens("qwen35_added_tokens");
     let flash = [
         "qwen38-flash-next-bf16-nvfp4-kv-bf16",
@@ -222,47 +302,10 @@ fn the_nvfp4_releases_are_served_as_stored() {
         "qwen4-35b-a3b-bf16-nvfp4a4-kv-bf16",
     ];
     for (release, entry, deployments) in [
-        (
-            "qwen38-flash-next-nvidia-nvfp4",
-            "qwen38_flash_next.poem",
-            flash,
-        ),
-        (
-            "qwen38-flash-next-radixark-nvfp4",
-            "qwen38_flash_next.poem",
-            flash,
-        ),
-        ("qwen4-35b-a3b-nvfp4", "qwen4_35b_a3b.poem", qwen4),
+        ("qwen38-flash-next-nvidia-nvfp4", FLASH, flash),
+        ("qwen38-flash-next-radixark-nvfp4", FLASH, flash),
+        ("qwen4-35b-a3b-nvfp4", QWEN4, qwen4),
     ] {
         serves_release(release, entry, &deployments, Some(&ids));
-    }
-}
-
-/// The FP8 releases as they are published: experts one by one in 128-square
-/// blocks, the n-gram table e4m3 in shards under one scale. No older
-/// deployment reads them, so what each weight is held at is stated here, and
-/// the load is imported and planned.
-#[test]
-fn the_fp8_releases_are_read_as_stored() {
-    for (release, entry) in [
-        ("qwen38-flash-next-fp8", "qwen38_flash_next.poem"),
-        ("qwen4-35b-a3b-fp8", "qwen4_35b_a3b.poem"),
-    ] {
-        let dir = Scratch::new(release);
-        let src = retired::release(release).write(dir.path());
-        let told = imports_as_stored(&src, entry).unwrap_or_else(|e| panic!("{release}: {e}"));
-        assert_eq!(told["ple.table"], poem::Dtype::E4m3tensor, "{release}");
-        for (name, dtype) in &told {
-            let expert = ["gate", "up", "down"]
-                .iter()
-                .any(|leg| name.ends_with(&format!(".mlp.{leg}")));
-            let want = match expert {
-                true => poem::Dtype::E4m3tile128,
-                false => poem::Dtype::Bf16,
-            };
-            if name != "ple.table" {
-                assert_eq!(*dtype, want, "{release}: {name}");
-            }
-        }
     }
 }
