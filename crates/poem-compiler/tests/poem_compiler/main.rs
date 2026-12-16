@@ -85,6 +85,7 @@ mod legs_join_into_what_a_package_once_packed;
 mod ltx_2_dims;
 mod minimax_h3_dims;
 mod minimax_m3_s_mxfp8_release_at_bf16_widens_each_block_by_its_exponent;
+mod muse_spark_s_nvfp4_release_imports_as_stored;
 mod no_program_names_a_driver;
 mod programs;
 mod qwen3_next_reads_its_fused_recurrences;
