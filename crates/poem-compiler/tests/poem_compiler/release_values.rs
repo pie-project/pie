@@ -119,6 +119,11 @@ pub fn seed_e4m3(path: &Path, name: &str) {
     });
 }
 
+/// Seeds bytes of any value (e2m1 pairs: every code, both signs).
+pub fn seed_any(path: &Path, name: &str) {
+    seed(path, name, |i| (i.wrapping_mul(2_654_435_761) >> 9) as u8);
+}
+
 /// Seeds e8m0 exponents near 127, each block its own.
 pub fn seed_exponents(path: &Path, name: &str) {
     seed(path, name, |i| {
@@ -135,6 +140,13 @@ pub fn e4m3(b: u8) -> f32 {
     } else {
         (1.0 + m / 8.0) * 2f32.powi(e - 7)
     }
+}
+
+/// The e2m1 code `n`'s value (its low four bits).
+pub fn e2m1(n: u8) -> f32 {
+    const VALUES: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let v = VALUES[usize::from(n & 7)];
+    if n & 8 != 0 { -v } else { v }
 }
 
 /// Two to the e8m0 exponent `e`.

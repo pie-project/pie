@@ -56,6 +56,7 @@ mod each_speech_model_states_its_release_s_tokenizer;
 mod each_tokenizer_source_spells_as_its_release_s_reference;
 mod each_vision_language_size_reads_its_release_s_tokenizer;
 mod equivalence;
+mod ernie5_s_mxfp4_experts_at_bf16_widen_each_block_by_its_exponent;
 mod every_added_token_is_text_or_a_marker;
 mod every_catalog_row_bakes;
 mod every_deployment_packs_into_chunks;

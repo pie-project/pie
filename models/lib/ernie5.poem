@@ -20,6 +20,7 @@
 
 load("./attn.poem", "attend_mla", "index_rope", "merge_lse", "sink")
 load("./checkpoints.poem", "read_expr", "read_tensor", "read_weight")
+load("./codec.poem", "land")
 load("./elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load(
     "./hyper.poem",
@@ -400,10 +401,24 @@ def read_vha(b, a, n):
     read_tensor(b, a.compressor.ape, cp("ape"))
     read_tensor(b, a.compressor.norm.w, cp("norm.weight"))
 
+def mxfp4_widened(b, name, scale):
+    """The MXFP4 codes `name` (e2m1 pairs, a byte each) as bf16: each code
+    times two to its block's e8m0 exponent (`scale`, one a 32 of each row)."""
+    rows, cols = shape(name)[0], 2 * shape(name)[1]
+    e = src(scale)
+    if stored(scale) != raw(dtype.e8m0):
+        e = e.transmute([rows, cols // 32], raw(dtype.e8m0))
+    b.extend([
+        tensor(name + ".e8m0", e, raw(dtype.e8m0), internal = True),
+        tensor(name + ".exps", out(name + ".e8m0").cast(raw(dtype.f32)), raw(dtype.f32), internal = True),
+        tensor(name + ".bf16", src(name).transmute([rows, cols], encoding(dtype.mxfp4)).scale_by(out(name + ".exps")), raw(dtype.bf16), internal = True),
+    ])
+    return out(name + ".bf16")
+
 def read_experts(b, bank, n, leaf, count):
     """A routed bank from each expert's leg `leaf`: MXFP4 codes and
-    exponents as released where the deployment keeps them, else the legs
-    stacked as stored."""
+    exponents as released where the deployment keeps them, widened by their
+    exponents where it does not, else the legs stacked as stored."""
     names = [n("block_sparse_moe.experts.{}.{}.weight".format(e, leaf)) for e in range(count)]
     sc_names = [k + "_scale_inv" for k in names]
     if not b.reads_weights:
@@ -413,6 +428,8 @@ def read_experts(b, bank, n, leaf, count):
             tensor(bank.name, concat(0, [src(k).transmute([1] + bank.shape[1:], encoding(dtype.mxfp4)) for k in names]), encoding(dtype.mxfp4), shape = bank.shape),
             tensor(scales_name(bank.name), concat(0, [src(k).transmute([1] + scales_shape(bank)[1:], encoding(dtype.e8m0)) for k in sc_names]), encoding(dtype.e8m0), shape = scales_shape(bank), scaling = bank),
         ])
+    elif has(sc_names[0]):
+        land(b, bank, concat(0, [mxfp4_widened(b, k, sc).transmute([1] + bank.shape[1:], raw(dtype.bf16)) for k, sc in zip(names, sc_names)]))
     else:
         dims = list(bank.shape)
         if bank.cut_axis != None:
