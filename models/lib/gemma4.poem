@@ -908,12 +908,19 @@ def gemma4(c):
 
         towered = tower(inputs) if tower != None else None
         ids = inputs.tokens()
+        layer_ids = ids
         root = f32(sqrt(c.hidden))
         y = s.embed(ids) * root
 
         if towered != None:
             imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+            # A picture's rows read each layer's own table at the pad id, 0,
+            # as the release reads them, not at the token that holds their
+            # place.
+            numbered = ids.cast(dtype.f32)
+            held = numbered.on(fact.media)
+            layer_ids = merge([held - held, numbered.on(~fact.media)]).cast(dtype.i32)
 
         h_block = None
         if dr != None:
@@ -941,7 +948,7 @@ def gemma4(c):
             gathered = lambda v: ops.gather.rows(v.on(read), rows_r)
             ro = struct(
                 positions = gathered(positions),
-                ids = gathered(ids),
+                ids = gathered(layer_ids),
                 relay = gathered(relay) if relay != None else None,
                 plans = plan_r,
             )
@@ -961,7 +968,7 @@ def gemma4(c):
                             positions,
                             lanes = trunk_inputs.on(~read),
                             ple_step = ple_step,
-                            layer_ids = ids,
+                            layer_ids = layer_ids,
                             layer_relay = relay,
                         ),
                         readouts = layer(
@@ -982,7 +989,7 @@ def gemma4(c):
                 positions,
                 lanes = trunk_inputs,
                 ple_step = ple_step,
-                layer_ids = ids,
+                layer_ids = layer_ids,
                 layer_relay = relay,
             )
             if dr != None and l in c.dflash.taps:
