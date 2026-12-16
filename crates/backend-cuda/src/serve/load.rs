@@ -2028,8 +2028,7 @@ impl Shell {
         }
         shell.walk_steps(&rules);
         let walked = if shell.pools.fresh() {
-            let (filed, held_copied) = shell.preseats(boot.knobs.weights_held);
-            shell.size_arming(filed || held_copied)?
+            shell.size_arming()?
         } else {
             None
         };

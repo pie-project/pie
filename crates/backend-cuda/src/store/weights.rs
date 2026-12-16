@@ -222,9 +222,10 @@ impl Pools {
             .collect()
     }
 
-    /// Whether a size-only walk reads the expert tables as located: the
-    /// fit claimed the weights whole, so the runtime's first residency
-    /// holds them.
+    /// Whether a size-only walk may read the expert tables as located: the
+    /// pool's chunks, as fitted so far, hold the weights whole. Before the
+    /// pool is fitted that is every chunk its range asks, which the fit
+    /// after may cut below the weights.
     #[must_use]
     pub fn walk_finds_held(&self) -> bool {
         !self.expert_caches.is_empty()
