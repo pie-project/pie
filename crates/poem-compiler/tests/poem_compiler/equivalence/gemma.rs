@@ -687,7 +687,7 @@ pub fn gemma4_gguf(
         put(n("ffn_gate.weight"), vec![iw, h]);
         put(n("ffn_up.weight"), vec![iw, h]);
         put(n("ffn_down.weight"), vec![h, iw]);
-        put(n("layer_scalar"), vec![1]);
+        put(n("layer_output_scale.weight"), vec![1]);
         if let Some(ple) = c.ple_dim {
             put(n("inp_gate.weight"), vec![ple, h]);
             put(n("proj.weight"), vec![h, ple]);
@@ -706,17 +706,48 @@ pub fn gemma4_gguf(
         );
     }
     edit(&mut t);
+    gemma4_gguf_of(dir, c, window, &t)
+}
+
+/// The GGUF published for `c`'s release, its tensors as `releases/<list>.txt`
+/// lists its header's.
+pub fn gemma4_published_gguf(dir: &Path, c: &Gemma4, window: u32, list: &str) -> ztensor::Source {
+    gemma4_gguf_of(dir, c, window, &listed_gguf(list))
+}
+
+/// The tensors `releases/<list>.txt` lists, as a GGUF stores them.
+pub fn listed_gguf(list: &str) -> Vec<(String, Vec<u64>, Ggml)> {
+    super::releases::listed(list)
+        .into_iter()
+        .map(|(name, shape, dtype)| {
+            let ty = match dtype {
+                "F32" => Ggml::F32,
+                "BF16" => Ggml::Bf16,
+                "MXFP4" => Ggml::Mxfp4,
+                other => panic!("`{list}`: no fixture GGUF stores `{other}`"),
+            };
+            (name, shape, ty)
+        })
+        .collect()
+}
+
+fn gemma4_gguf_of(
+    dir: &Path,
+    c: &Gemma4,
+    window: u32,
+    tensors: &[(String, Vec<u64>, Ggml)],
+) -> ztensor::Source {
     let path = dir.join("model.gguf");
     write_gguf(
         &path,
         &[
             ("general.architecture", GgufKv::Str("gemma4")),
-            ("gemma4.embedding_length", GgufKv::U32(h as u32)),
+            ("gemma4.embedding_length", GgufKv::U32(c.hidden as u32)),
             ("gemma4.block_count", GgufKv::U32(c.release_layers as u32)),
             ("gemma4.attention.head_count", GgufKv::U32(c.q_heads as u32)),
             ("gemma4.attention.sliding_window", GgufKv::U32(window)),
         ],
-        &t,
+        tensors,
     );
     ztensor_compat::index(&path).expect("a fixture GGUF opens")
 }

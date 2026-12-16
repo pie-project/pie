@@ -1510,13 +1510,14 @@ def checkpoints(m):
             if hasattr(w.attn, "k"):
                 reads.read(w.attn.k_norm.w, blk("attn_k_norm.weight"))
                 reads.read(w.attn.k, blk("attn_k.weight"))
-                reads.read(w.attn.v, blk("attn_v.weight"))
+                v = blk("attn_v.weight")
+                reads.read(w.attn.v, v if has(v) else blk("attn_k.weight"))
             reads.read(w.attn.o, blk("attn_output.weight"))
             reads.read(w.mlp.gate, blk("ffn_gate.weight"))
             reads.read(w.mlp.up, blk("ffn_up.weight"))
             reads.read(w.mlp.down, blk("ffn_down.weight"))
             if w.scalar != None:
-                reads.read(w.scalar, blk("layer_scalar"))
+                reads.read(w.scalar, blk("layer_output_scale.weight"))
         if m.ple != None:
             ple = m.ple
             reads.read(ple.model_proj, "per_layer_model_proj.weight")
@@ -1526,7 +1527,7 @@ def checkpoints(m):
                 reads.read(p.gate, "blk.{}.inp_gate.weight".format(l))
                 reads.read(p.proj, "blk.{}.proj.weight".format(l))
                 reads.read(p.norm.w, "blk.{}.post_norm.weight".format(l))
-                reads.read(p.scalar, "blk.{}.layer_scalar".format(l))
+                reads.read(p.scalar, "blk.{}.layer_output_scale.weight".format(l))
 
     def safetensors_checkpoint(kind):
         layout = layouts[kind]
