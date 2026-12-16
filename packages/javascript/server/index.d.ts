@@ -17,7 +17,7 @@ export interface StartOptions {
   /** Node: optional derived-cache directory override (`[runtime] cache_dir`). */
   cacheDir?: string;
   /**
-   * Browser only: poem files over the ones this build embeds, each a path under
+   * Browser only: poem files over the ones the package ships, each a path under
    * a models directory to its text or a URL. Node uses `config.runtime.models_dir`,
    * and refuses this option rather than ignore it.
    */

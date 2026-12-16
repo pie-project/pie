@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use runtime::inferlet::driver::Driver;
 
 use crate::backend::ModelEngines;
@@ -72,19 +72,17 @@ pub fn configured_driver(model: &config::ModelConfig) -> Result<Option<Driver>> 
 ///
 /// # Errors
 ///
-/// As [`configured_driver`]. A build that embeds no driver and finds none of
-/// the name serves with none.
+/// As [`configured_driver`]. The browser serves with none.
 pub fn stated_driver(program: &poem::star::Program) -> Result<Option<Driver>> {
     let Some((name, args)) = program.driver() else {
         return Ok(None);
     };
-    match driver(&name, args) {
-        Ok(driver) => Ok(Some(driver)),
-        Err(why) if embeds_drivers() => {
-            Err(why.context(format!("`{}` states the driver `{name}`", program.entry())))
-        }
-        Err(_) => Ok(None),
+    if cfg!(target_arch = "wasm32") {
+        return Ok(None);
     }
+    driver(&name, args)
+        .map(Some)
+        .with_context(|| format!("`{}` states the driver `{name}`", program.entry()))
 }
 
 /// The driver that serves: the one `configured`, else the one `program`
@@ -99,67 +97,31 @@ fn resolved(
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn embeds_drivers() -> bool {
-    !builtins::drivers().is_empty()
-}
-
 /// The driver `spec` names with `args` as its knobs: a path's component, or a
-/// name's, from an install, the checkout, or (until drivers are packaged)
-/// this binary.
+/// name's, from where pie's drivers lie ([`daemon::paths::driver_component`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn driver(spec: &str, args: serde_json::Value) -> Result<Driver> {
-    let embedded = builtins::drivers()
-        .iter()
-        .find(|driver| driver.name == spec);
-    let (component, source, from): (&'static [u8], &'static str, String) =
-        match daemon::paths::driver_component(spec) {
-            Ok((path, bytes)) => {
-                anyhow::ensure!(
-                    bytes.starts_with(b"\0asm\x0d\0\x01\0"),
-                    "driver `{spec}`: {} is not a WebAssembly component",
-                    path.display()
-                );
-                match embedded.filter(|driver| driver.component == bytes) {
-                    Some(same) => (same.component, same.source, path.display().to_string()),
-                    // Both held for the process, which binds one driver.
-                    None => {
-                        let source = blake3::hash(&bytes).to_hex().to_string();
-                        (
-                            Box::leak(bytes.into_boxed_slice()),
-                            Box::leak(source.into_boxed_str()),
-                            path.display().to_string(),
-                        )
-                    }
-                }
-            }
-            Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
-                let Some(embedded) = embedded else {
-                    let names: Vec<&str> = builtins::drivers().iter().map(|d| d.name).collect();
-                    anyhow::bail!("{why}; this pie embeds {names:?}");
-                };
-                (embedded.component, embedded.source, "this binary".into())
-            }
-            Err(why) => return Err(why.into()),
-        };
-    tracing::info!(driver = spec, %from, "the driver of the HTTP API routes");
+    let (path, component) = daemon::paths::driver_component(spec)?;
+    anyhow::ensure!(
+        component.starts_with(b"\0asm\x0d\0\x01\0"),
+        "driver `{spec}`: {} is not a WebAssembly component",
+        path.display()
+    );
+    let source = blake3::hash(&component).to_hex().to_string();
+    tracing::info!(driver = spec, path = %path.display(), "the driver of the HTTP API routes");
     Ok(Driver {
         name: spec.to_string(),
-        component,
-        source,
+        // Both held for the process, which binds one driver.
+        component: component.leak(),
+        source: source.leak(),
         args,
     })
 }
 
-/// The browser serves no HTTP route and embeds no driver.
+/// The browser serves no HTTP route and has no driver.
 #[cfg(target_arch = "wasm32")]
 fn driver(spec: &str, _args: serde_json::Value) -> Result<Driver> {
     anyhow::bail!("driver `{spec}`: the browser's build has no HTTP route to serve by one")
-}
-
-#[cfg(target_arch = "wasm32")]
-fn embeds_drivers() -> bool {
-    false
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -441,7 +403,7 @@ mod tests {
                 "no_such",
                 "drivers/target/wasm32-wasip3/release/no_such.wasm",
             ),
-            ("no_such", "this pie embeds"),
+            ("no_such", "scripts/build-drivers.sh"),
             ("/no/such.wasm", "/no/such.wasm"),
         ] {
             let why = crate::boot::Embedded::load(

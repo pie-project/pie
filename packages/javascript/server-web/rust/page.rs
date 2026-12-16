@@ -202,11 +202,13 @@ pub fn pie_boot_lazy(
     config_toml: String,
     model_name: String,
     len: f64,
+    models_json: String,
     packages_json: String,
 ) -> js_sys::Promise {
     promise(async move {
-        let packages: std::collections::BTreeMap<String, String> =
-            serde_json::from_str(&packages_json)?;
+        type Files = std::collections::BTreeMap<String, String>;
+        runtime::catalog::ship(serde_json::from_str::<Files>(&models_json)?)?;
+        let packages: Files = serde_json::from_str(&packages_json)?;
         if !packages.is_empty() {
             runtime::catalog::overlay(packages)?;
         }
