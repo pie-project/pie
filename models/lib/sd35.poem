@@ -439,6 +439,15 @@ def vae(c):
 
     return module(s, forward)
 
+def read_patch_out(reads, proj, stem, channels, patch):
+    """The release's final projection, its rows a patch's channels last
+    (its unpatchify is `nhwpqc -> nchpwq`), read in the order unpatchify
+    takes them: channels first."""
+    cells = patch * patch
+    rows = [q * channels + k for k in range(channels) for q in range(cells)]
+    reads.read_expr(proj.w, src(stem + ".weight").gather(0, rows), names = stem + ".weight")
+    reads.read_expr(proj.bias, src(stem + ".bias").gather(0, rows), names = stem + ".bias")
+
 def checkpoints_of(c):
 
     def read_b(reads, proj, stem):
@@ -627,7 +636,7 @@ def checkpoints_of(c):
                 read_b(reads, b.txt_ff_out, cb + "mlp.fc2")
 
         read_mod(reads, d.norm_out, p + "final_layer.adaLN_modulation.1", [1, 0], dim)
-        read_b(reads, d.proj_out, p + "final_layer.linear")
+        read_patch_out(reads, d.proj_out, p + "final_layer.linear", c.latent_ch, c.patch)
 
     def read_dit_diffusers(reads, d, p):
         dim = c.dim
@@ -675,7 +684,7 @@ def checkpoints_of(c):
                 read_b(reads, b.txt_ff_out, bp + "ff_context.net.2")
 
         read_b(reads, d.norm_out, p + "norm_out.linear")
-        read_b(reads, d.proj_out, p + "proj_out")
+        read_patch_out(reads, d.proj_out, p + "proj_out", c.latent_ch, c.patch)
 
     def read_comfy(reads, m):
         if has("model.diffusion_model.joint_blocks.0.x_block.attn.qkv.weight"):
