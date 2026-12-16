@@ -2,7 +2,9 @@ pub mod format;
 mod int4;
 
 use crate::{Dtype, Platform, Split, Weight};
-use checkpoint::contract::{Expr, ModelContract, Scales, TensorContract, TensorType};
+use checkpoint::contract::{
+    BiasBy, Expr, ModelContract, ScaleFactor, Scales, TensorContract, TensorType,
+};
 use checkpoint::types::{
     Axis, DType, Encoding, QuantGranularity, QuantScheme, QuantSpec, RepackLayout, ScaleForm,
     TILED_BAND,
@@ -666,9 +668,14 @@ pub fn join_read(
             })
             .unwrap_or_else(|| name.to_string())
     };
-    let mut made = Vec::new();
+    let mut made: Vec<TensorContract> = Vec::new();
     let mut inlined: Vec<String> = Vec::new();
     for (p, plane) in first.iter().enumerate() {
+        // A plane the joined weight is decoded from is joined with it.
+        let name = format!("{}{plane}", join.name);
+        if made.iter().any(|t| t.name == name) {
+            continue;
+        }
         let legs: Vec<&TensorContract> = planes
             .iter()
             .map(|mine| &contract.tensors[mine[p]])
@@ -732,8 +739,35 @@ pub fn join_read(
         // the extents landing in the joined plane as a stated pack's do: a
         // serving load lands no leg apart to move it after. A leg the load
         // computes is joined as what it lands, which only an import moves.
+        // Legs decoded from codes into banks, whose rows run along the
+        // second axis, are joined as the codes: a load moves no part of what
+        // it computed.
         let read = legs.iter().all(|t| t.expr.is_affine());
         let axis = u8::try_from(join.axis).unwrap_or(0);
+        if plane.is_empty()
+            && axis > 0
+            && shape.as_ref().is_some_and(|s| s.len() > axis as usize + 1)
+        {
+            let exprs: Vec<&Expr> = legs.iter().map(|t| &t.expr).collect();
+            let mut under = Vec::new();
+            if let Some(expr) = decoded_join(src, &contract.tensors, join, &exprs, &mut under)
+                && !under.is_empty()
+            {
+                inlined.extend(legs.iter().map(|t| t.name.clone()));
+                for t in &under {
+                    let rest = &t.name[join.name.len()..];
+                    inlined.extend(join.legs.iter().map(|leg| format!("{leg}{rest}")));
+                }
+                made.extend(under);
+                made.push(TensorContract {
+                    name: join.name.clone(),
+                    expr,
+                    shape,
+                    ..lead.clone()
+                });
+                continue;
+            }
+        }
         // Quantized legs are joined before quantizing, so the joined weight's scales are the loader's.
         fn quantized(t: &TensorContract) -> Option<(&Expr, &checkpoint::types::Encoding)> {
             match &t.expr {
@@ -793,17 +827,150 @@ pub fn join_read(
     contract.tensors.extend(made);
     contract.tensors.extend(tail);
     // A leg joined as its reads lands nothing of its own, unless something
-    // else reads what it lands.
-    let read: std::collections::BTreeSet<String> = contract
-        .tensors
-        .iter()
-        .flat_map(|t| t.expr.outputs())
-        .map(str::to_string)
-        .collect();
-    contract
-        .tensors
-        .retain(|t| !inlined.contains(&t.name) || read.contains(&t.name));
+    // else reads what it lands; nor, then, does what only it read.
+    loop {
+        let read: std::collections::BTreeSet<String> = contract
+            .tensors
+            .iter()
+            .flat_map(|t| t.expr.outputs())
+            .map(str::to_string)
+            .collect();
+        let before = contract.tensors.len();
+        contract
+            .tensors
+            .retain(|t| !inlined.contains(&t.name) || read.contains(&t.name));
+        if contract.tensors.len() == before {
+            break;
+        }
+    }
     Ok(())
+}
+
+/// `exprs`, one a leg of `join`, as one over the legs joined: where each
+/// scales, biases or casts planes of its leg's own, the same of those planes
+/// joined, each left in `made` under the joined name before what reads it.
+/// None where the legs are computed another way.
+fn decoded_join(
+    src: &ztensor::Source,
+    tensors: &[TensorContract],
+    join: &crate::Join,
+    exprs: &[&Expr],
+    made: &mut Vec<TensorContract>,
+) -> Option<Expr> {
+    let lead = *exprs.first()?;
+    if exprs
+        .iter()
+        .all(|e| e.is_affine() && e.outputs().is_empty())
+    {
+        let axis = u8::try_from(join.axis).ok()?;
+        return Some(Expr::concat(
+            axis,
+            exprs.iter().map(|&e| e.clone()).collect(),
+        ));
+    }
+    let mut of = |pick: &dyn Fn(&Expr) -> Option<&Expr>| -> Option<Box<Expr>> {
+        let under = exprs.iter().map(|&e| pick(e)).collect::<Option<Vec<_>>>()?;
+        decoded_join(src, tensors, join, &under, made).map(Box::new)
+    };
+    match lead {
+        Expr::Out(name) => {
+            let rest = name.strip_prefix(join.legs.first()?.as_str())?;
+            let joined = format!("{}{rest}", join.name);
+            let planes = join
+                .legs
+                .iter()
+                .zip(exprs)
+                .map(|(leg, e)| {
+                    let name = format!("{leg}{rest}");
+                    matches!(e, Expr::Out(out) if *out == name)
+                        .then(|| tensors.iter().find(|t| t.name == name))?
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let first = *planes.first()?;
+            if !rest.starts_with('.') || planes.iter().any(|t| t.encoding != first.encoding) {
+                return None;
+            }
+            if made.iter().all(|t| t.name != joined) {
+                let exprs: Vec<&Expr> = planes.iter().map(|t| &t.expr).collect();
+                let expr = decoded_join(src, tensors, join, &exprs, made)?;
+                let at = join.axis as usize;
+                let shape = match &first.shape {
+                    Some(shape) => {
+                        let mut whole = shape.clone();
+                        *whole.get_mut(at)? = planes
+                            .iter()
+                            .map(|t| t.shape.as_ref()?.get(at).copied())
+                            .sum::<Option<i64>>()?;
+                        Some(whole)
+                    }
+                    None => None,
+                };
+                made.push(TensorContract {
+                    name: joined.clone(),
+                    expr,
+                    shape,
+                    ..first.clone()
+                });
+            }
+            Some(Expr::out(joined))
+        }
+        // Block-scaled codes read in a cast are scaled over their own rows.
+        Expr::Cast { to, chunks: 0, .. }
+            if exprs.iter().flat_map(|e| e.sources()).all(|name| {
+                stored_encoding(src, name).is_ok_and(|held| matches!(held, Encoding::Raw(_)))
+            }) =>
+        {
+            Some(Expr::Cast {
+                src: of(&|e| match e {
+                    Expr::Cast {
+                        src,
+                        to: too,
+                        chunks: 0,
+                    } if too == to => Some(src),
+                    _ => None,
+                })?,
+                to: to.clone(),
+                chunks: 0,
+            })
+        }
+        Expr::Scale {
+            factor: ScaleFactor::PerBlock { .. },
+            ..
+        } => Some(Expr::Scale {
+            src: of(&|e| match e {
+                Expr::Scale { src, .. } => Some(src),
+                _ => None,
+            })?,
+            factor: ScaleFactor::PerBlock {
+                by: of(&|e| match e {
+                    Expr::Scale {
+                        factor: ScaleFactor::PerBlock { by },
+                        ..
+                    } => Some(by),
+                    _ => None,
+                })?,
+            },
+        }),
+        Expr::Bias {
+            by: BiasBy::PerBlock { .. },
+            ..
+        } => Some(Expr::Bias {
+            src: of(&|e| match e {
+                Expr::Bias { src, .. } => Some(src),
+                _ => None,
+            })?,
+            by: BiasBy::PerBlock {
+                by: of(&|e| match e {
+                    Expr::Bias {
+                        by: BiasBy::PerBlock { by },
+                        ..
+                    } => Some(by),
+                    _ => None,
+                })?,
+            },
+        }),
+        _ => None,
+    }
 }
 
 /// `expr` reading an expert-parallel rank's slots of each bank it reads
@@ -1869,12 +2036,28 @@ fn mlx_stored(src: &ztensor::Source, w: &Weight, part: &str, columns: i64) -> Re
             .unwrap_or(0))
     };
     let (words, groups) = (last(part)?, last(&crate::scales_name(stem))?);
-    let refuse = || Error::Illegible {
-        name: w.name.clone(),
-        detail: format!(
-            "`{part}` packs {words} words and {groups} scales a row over {columns} columns, \
-             which is no MLX affine width and grouping"
-        ),
+    let refuse = || {
+        let packed = if words > 0
+            && groups > 0
+            && 32 * words % columns == 0
+            && columns % groups == 0
+        {
+            format!(
+                "`{part}` is stored at {} bits in groups of {}, MLX affine codes no read here \
+                 takes",
+                32 * words / columns,
+                columns / groups
+            )
+        } else {
+            format!(
+                "`{part}` packs {words} words and {groups} scales a row over {columns} columns, \
+                 which is no MLX affine width and grouping"
+            )
+        };
+        Error::Illegible {
+            name: w.name.clone(),
+            detail: packed,
+        }
     };
     if words <= 0 || groups <= 0 || (32 * words) % columns != 0 || columns % groups != 0 {
         return Err(refuse());
@@ -2400,6 +2583,9 @@ fn affine_decoded(
         name: w.name.clone(),
         detail,
     };
+    if let Some(group) = mlx_six(src, w, &from)? {
+        return six_decoded(src, w, &from, group);
+    }
     let stem = from
         .strip_suffix(".weight")
         .ok_or_else(|| {
@@ -3295,8 +3481,9 @@ fn agreed(src: &ztensor::Source, name: &str, expr: &Expr) -> Result<Encoding, Er
 
 /// The dtype a weight `w` served as its checkpoint stores it is held at,
 /// by its leg `name`: an artifact's encoding; MLX's affine codes at their
-/// width and grouping; e4m3 codes by the scales beside them (block factors
-/// or ModelOpt's one scale, 128-square tiles; one a row, per-channel; e8m0
+/// width and grouping, or at bf16 where they are six bits wide; e4m3 codes
+/// by the scales beside them (block factors or ModelOpt's one scale,
+/// 128-square tiles; one a row, per-channel; e8m0
 /// exponents, MXFP8); ModelOpt's NVFP4 pairs beside their tensor scale;
 /// MXFP4 codes beside their e8m0 exponents (mlx_lm's words, Transformers'
 /// `_blocks` bytes, a release's `.weight` pairs); and a plain tensor at its
@@ -3390,6 +3577,10 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
             Ok(Dtype::Mxfp4)
         }
         DType::U32 if stored_mlx_codes(src, name)? => {
+            // No dtype holds six-bit codes: they are read decoded.
+            if mlx_six(src, w, name)?.is_some() {
+                return Ok(Dtype::Bf16);
+            }
             let columns = w.shape.last().copied().unwrap_or(0);
             let columns = i64::try_from(columns).expect("an extent inside i64");
             mlx_stored(src, w, name, columns)
@@ -3959,6 +4150,115 @@ mod tests {
         a_tensor_rank_loads_its_block_of_a_bank_cut_by_its_experts();
         mxfp4_codes_are_told_as_mxfp4_however_they_are_spelled();
         deepseek_s_planes_are_told_by_the_blocks_their_exponents_scale();
+        mlx_codes_of_six_bits_are_told_and_read_as_bf16_and_of_five_refused();
+        banks_of_six_bit_codes_are_joined_expert_by_expert();
+    }
+
+    /// A routed bank's gate and up of six-bit codes, joined along their rows,
+    /// land each expert's gate beside its up, as each lands alone.
+    fn banks_of_six_bit_codes_are_joined_expert_by_expert() {
+        use checkpoint::executor::Execution;
+        use checkpoint::executor::sink::MemorySink;
+        use checkpoint::plan::{StorageTarget, compile};
+
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let path = dir.path().join("model.zt");
+        let mut writer = ztensor::Writer::create(&path).expect("the container opens");
+        for (leg, seed) in [("gate", 1u8), ("up", 2)] {
+            // 1.0, 1.5, 2.0, ... as bf16, one a group.
+            let factors: Vec<u8> = (0..8u8).flat_map(|i| [0x80 + 4 * i, 0x3f]).collect();
+            let codes: Vec<u8> = (0..2 * 2 * 24 * 4u32)
+                .map(|i| (i as u8).wrapping_mul(37).wrapping_add(seed))
+                .collect();
+            for (plane, columns, of, bytes) in [
+                ("biases", 2, ztensor::Leaf::BF16, &factors),
+                ("scales", 2, ztensor::Leaf::BF16, &factors),
+                ("weight", 24, ztensor::Leaf::U32, &codes),
+            ] {
+                writer
+                    .add(format!("{leg}.{plane}"), vec![2, 2, columns], of, bytes)
+                    .expect("a plane lands");
+            }
+        }
+        writer.finish().expect("the container closes");
+        let src = ztensor::Source::open(&path).expect("it reads back");
+        let metadata = checkpoint::file::read::parse_metadata(dir.path()).expect("it parses");
+        let legs = ModelContract {
+            alignment: ALIGNMENT,
+            tensors: ["gate", "up"]
+                .into_iter()
+                .flat_map(|leg| {
+                    let w = Weight::sym(leg, [2, 2, 128], Dtype::Bf16);
+                    affine_decoded(&src, &w, format!("{leg}.weight")).expect("it is read")
+                })
+                .collect(),
+            groups: Vec::new(),
+        };
+        let landed = |contract: &ModelContract| {
+            let plan = compile(&metadata, contract, StorageTarget::default()).expect("compiles");
+            let mut sink = MemorySink::default();
+            Execution::new(&plan, dir.path())
+                .sink(&mut sink)
+                .run()
+                .expect("the plan executes");
+            sink.tensors
+        };
+        let mut whole = legs.clone();
+        let join = crate::Join {
+            name: "gate_up".to_string(),
+            legs: vec!["gate".to_string(), "up".to_string()],
+            axis: 1,
+        };
+        join_read(&src, &mut whole, &join).expect("the legs join");
+        let (apart, joined) = (landed(&legs), landed(&whole));
+        assert_ne!(apart["gate"], apart["up"]);
+        let an_expert = 2 * 128 * 2;
+        let want: Vec<u8> = apart["gate"]
+            .chunks(an_expert)
+            .zip(apart["up"].chunks(an_expert))
+            .flat_map(|(gate, up)| [gate, up].concat())
+            .collect();
+        assert_eq!(joined.keys().collect::<Vec<_>>(), ["gate_up"]);
+        assert_eq!(joined["gate_up"], want);
+    }
+
+    /// No dtype holds MLX's six-bit codes, so a weight stored at them is told
+    /// as bf16 and read decoded; three and five bits, which nothing decodes,
+    /// are refused by their width.
+    fn mlx_codes_of_six_bits_are_told_and_read_as_bf16_and_of_five_refused() {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let path = dir.path().join("model.zt");
+        let mut writer = ztensor::Writer::create(&path).expect("the container opens");
+        for bits in [3u64, 4, 5, 6] {
+            for (leaf, columns, of) in [
+                ("biases", 4, ztensor::Leaf::BF16),
+                ("scales", 4, ztensor::Leaf::BF16),
+                ("weight", 8 * bits, ztensor::Leaf::U32),
+            ] {
+                let width = if leaf == "weight" { 4 } else { 2 };
+                let bytes = vec![0u8; (128 * columns * width) as usize];
+                writer
+                    .add(format!("b{bits}.{leaf}"), vec![128, columns], of, &bytes)
+                    .expect("a plane lands");
+            }
+        }
+        writer.finish().expect("the container closes");
+        let src = ztensor::Source::open(&path).expect("it reads back");
+        let w = Weight::sym("w", [128, 256], Dtype::Bf16);
+        let told = |name: &str| stored_dtype(&src, &w, name);
+        assert_eq!(told("b4.weight").expect("told"), Dtype::U4g64);
+        assert_eq!(told("b6.weight").expect("told"), Dtype::Bf16);
+        for (name, width) in [("b3.weight", "at 3 bits"), ("b5.weight", "at 5 bits")] {
+            let why = told(name).expect_err("no read takes it").to_string();
+            assert!(why.contains(width), "{why}");
+        }
+        let read = affine_decoded(&src, &w, "b6.weight".to_string()).expect("it is read");
+        let landed = read.last().expect("the weight lands");
+        assert_eq!(
+            (landed.name.as_str(), &landed.encoding),
+            ("w", &encoding(Dtype::Bf16))
+        );
+        assert!(affine_decoded(&src, &w, "b5.weight".to_string()).is_err());
     }
 
     /// DeepSeek-V4's planes beside `{stem}.scale` e8m0 exponents: e4m3 codes
