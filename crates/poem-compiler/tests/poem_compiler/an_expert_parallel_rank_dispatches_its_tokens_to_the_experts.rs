@@ -30,7 +30,7 @@ const PROGRAM_ROWS: &[&str] = &[
 /// (deepseek v4).
 const ROWS: [&str; 3] = [
     "qwen3-30b-a3b-2507-bf16-kv-bf16",
-    "gptoss-120b-bf16-mxfp4-kv-bf16",
+    "gpt_oss_120b-bf16-mxfp4-kv-bf16",
     "deepseek_v4_flash-fp8b128a8-mxfp4a8-kv-bf16",
 ];
 
@@ -139,7 +139,7 @@ fn an_expert_parallel_rank_dispatches_its_tokens_to_the_experts() {
 /// One rank is the trace as written.
 #[test]
 fn one_expert_rank_is_the_trace_as_written() {
-    let row = poem_compiler::catalog::deployment(ROWS[0]).expect("listed");
+    let row = poem_compiler::testing::deployment(ROWS[0]);
     let trace = row.trace(Platform::Cuda);
     assert_eq!(
         poem_compiler::expert::lower(trace.clone(), 1, 0).unwrap(),

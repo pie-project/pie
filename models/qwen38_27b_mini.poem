@@ -1,10 +1,9 @@
 # Qwen 3.8 27B's miniature: its widths at eight layers, over Qwen 3.8's
 # tokenizer.
 
-load("./lib/qwen35.poem", "qwen35", "CHAT_QWEN38", "QWEN38_TOKENIZER")
+load("./lib/qwen35.poem", "qwen35", "QWEN38_TOKENIZER")
 
 D27B_MINI = struct(
-    chat = CHAT_QWEN38,
     layers = 8,
     vocab = 248320,
     hidden = 5120,

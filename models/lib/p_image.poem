@@ -670,7 +670,4 @@ def p_image(c):
             "latent.temporal_compression": 1,
             "latent.first_frames": 1,
         },
-        driver = "latent",
-        # Its encoder reads the prompt verbatim, in no turn.
-        driver_args = {"prompt": "{}"},
     )

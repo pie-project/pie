@@ -66,8 +66,8 @@ const char *pie_version(void);
    the executable's: an app that links libpie statically, or copies the
    library without that directory, states it.
 
-   `driver` names the driver that serves the HTTP API routes' programs
-   (`compat-openai`, ...) for the model: "chatml" is
+   `driver` names the driver that serves the HTTP API requests' program
+   (`driver`) for the model: "chatml" is
    `<share_dir>/drivers/chatml.wasm`, and a path names a file. `driver_args`,
    an object, carries its knobs to it. With no driver, a model a program
    describes runs only the programs the app installs.

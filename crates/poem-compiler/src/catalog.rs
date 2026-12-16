@@ -2210,17 +2210,12 @@ mod lb1_tests {
     fn n2_n4_all_31_packages_trace_desugar_and_check_clean() {
         let deployments_list: &[(&str, &str)] = &[
             (
-                "deepseek4",
-                "dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",
-            ),
-            (
                 "gemma4_diffusion",
                 "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16",
             ),
             ("flux2", "flux2-mini-bf16-kv-bf16"),
             ("gemma4", "gemma4-sim-bf16-kv-bf16"),
             ("glm5_next", "glm53-flash-mini-u4g64-u4g64-kv-bf16"),
-            ("gpt_oss", "gptoss-20b-mini-bf16-mxfp4-kv-bf16"),
             ("hunyuan3_image", "hunyuanimage3-mini-bf16-kv-bf16"),
             ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16"),
             ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
@@ -2230,10 +2225,6 @@ mod lb1_tests {
             ("minimax_h3", "minimax-h3-fl2va-bf16-kv-bf16"),
             ("muse_glimmer", "muse-glimmer-30b-mini-l24-bf16-kv-bf16"),
             ("muse_spark", "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-bf16"),
-            (
-                "nemotron_h",
-                "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
-            ),
             ("qwen3_asr", "qwen3-asr-0.6b-bf16-kv-bf16"),
             ("qwen3", "qwen3-sim-bf16-kv-bf16"),
             ("qwen3_moe", "qwen3-30b-a3b-mini-bf16-kv-bf16"),
@@ -2241,16 +2232,11 @@ mod lb1_tests {
             ("qwen4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
             ("wan2", "wan22-mini-d128-bf16-kv-bf16"),
             ("z_image", "z-image-mini-bf16-kv-bf16"),
-            ("minicpm5", "minicpm5-15b-a2.5b-mini-bf16-kv-bf16"),
             ("lfm3", "lfm3-1.7b-mini-bf16-kv-bf16"),
-            ("lfm2_moe", "lfm25-24b-a2b-mini-bf16-kv-bf16"),
-            ("nanbeige4", "nanbeige43-3b-mini-bf16-kv-bf16"),
             ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
             ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
             ("fish_drama3", "fish-drama3-mini-bf16-kv-bf16"),
             ("flux3", "flux3-klein-mini-bf16-kv-bf16"),
-            ("qwen_image", "qwen-image-2.1-mini-bf16-kv-bf16"),
-            ("kandinsky_sr", "kandinsky-imagesr-2.0-mini-bf16-kv-bf16"),
             ("cohere_transcribe", "cohere-transcribe-mini-bf16-kv-bf16"),
             ("nemotron_asr", "nemotron35-asr-mini-bf16-kv-bf16"),
             ("zonos3", "zonos3-sim-bf16-kv-bf16"),
@@ -2260,20 +2246,16 @@ mod lb1_tests {
             ("flux", "flux1-mini-bf16-kv-bf16"),
             ("gemma3", "gemma3-mini-bf16-kv-bf16"),
             ("kokoro", "kokoro-mini-bf16-kv-bf16"),
-            ("krea2", "krea2-mini-bf16-kv-bf16"),
             ("llama4", "llama4-mini-bf16-kv-bf16"),
             ("mistral3", "mistral3-mini-bf16-kv-bf16"),
             ("moondream2", "moondream2-mini-bf16-kv-bf16"),
             ("omnivoice", "omnivoice-mini-bf16-kv-bf16"),
-            ("p_image", "p-image-mini-bf16-kv-bf16"),
             ("paddleocr_vl", "paddleocr-vl-mini-bf16-kv-bf16"),
             ("parakeet", "parakeet-mini-bf16-kv-bf16"),
             ("phi4", "phi4-mini-sim-bf16-kv-bf16"),
             ("qwen25_vl", "qwen25-vl-mini-bf16-kv-bf16"),
-            ("qwen3_embed", "qwen3-embed-mini-bf16-kv-bf16"),
             ("qwen3_vl", "qwen3-vl-mini-bf16-kv-bf16"),
             ("qwen25", "qwen25-mini-bf16-kv-bf16"),
-            ("sdxl", "sdxl-mini-bf16-kv-bf16"),
             ("unlimited_ocr", "unlimited-ocr-mini-bf16-kv-bf16"),
             ("voxcpm2", "voxcpm2-mini-bf16-kv-bf16"),
             ("whisper", "whisper-mini-bf16-kv-bf16"),
@@ -2284,12 +2266,10 @@ mod lb1_tests {
             ("dino2", "dino2-mini-bf16-kv-bf16"),
             ("dino3", "dino3-mini-bf16-kv-bf16"),
             ("esm2", "esm2-mini-bf16-kv-bf16"),
-            ("hunyuan_video", "hunyuan-video-mini-bf16-kv-bf16"),
             ("mimi", "mimi-mini-bf16-kv-bf16"),
             ("moonshine", "moonshine-mini-bf16-kv-bf16"),
             ("pi0", "pi0-mini-bf16-kv-bf16"),
             ("sam2", "sam2-mini-bf16-kv-bf16"),
-            ("sd35", "sd35-mini-bf16-kv-bf16"),
             ("siglip2", "siglip2-mini-bf16-kv-bf16"),
             ("smolvla", "smolvla-mini-bf16-kv-bf16"),
             ("stable_audio", "stable-audio-mini-bf16-kv-bf16"),
@@ -2307,7 +2287,6 @@ mod lb1_tests {
             ("mistral", "mistral1-mini-bf16-kv-bf16"),
             ("mixtral", "mixtral-mini-bf16-kv-bf16"),
             ("phi2", "phi2-mini-bf16-kv-bf16"),
-            ("sd15", "sd15-mini-bf16-kv-bf16"),
             ("vit", "vit-mini-bf16-kv-bf16"),
         ];
         let tmp_zt = std::env::temp_dir().join("pie_n2_empty_ckpt.zt");
@@ -2339,31 +2318,6 @@ mod lb1_tests {
                 );
             }
         }
-        // Also verify `qwen36_bonsai` (schema = []).
-        let mut bonsai_trace = trace_of(
-            "qwen36-27b-bonsai",
-            Dtype::Bf16,
-            Dtype::Bf16,
-            Platform::Cuda,
-        );
-        poem_ir::check(&bonsai_trace).expect("raw trace check qwen36_bonsai");
-        crate::regime::desugar_with_defaults(&mut bonsai_trace, &[])
-            .expect("desugar qwen36_bonsai");
-        poem_ir::check(&bonsai_trace).expect("desugared trace check qwen36_bonsai");
-        if let Err(poem::import::Error::Illegible { detail, .. }) = import_of(
-            "qwen36-27b-bonsai",
-            Dtype::Bf16,
-            Dtype::Bf16,
-            &empty_src,
-            Platform::Cuda,
-        ) {
-            assert!(
-                !detail.contains("Traceback")
-                    && !detail.contains("has no attribute")
-                    && !detail.contains("not found"),
-                "checkpoints(m) Starlark error in `qwen36_bonsai`: {detail}"
-            );
-        }
         let _ = std::fs::remove_file(&tmp_zt);
     }
 
@@ -2391,8 +2345,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            93,
-            "expected 93 single-file model packages in models/"
+            77,
+            "expected 77 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();

@@ -9,7 +9,7 @@
 //! wire's stream functions answer. Nothing calls back into it.
 
 pub mod prompt;
-pub mod template;
+pub use chat::formats::glm as template;
 
 use std::cell::RefCell;
 

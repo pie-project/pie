@@ -1,7 +1,7 @@
 # MiniMax-M3.1-Flash (MiniMaxAI/MiniMax-M3.1-Flash), its language model:
 # M3's dimensions, its rope turning at 1e7.
 
-load("./lib/minimax_m3.poem", "CHAT_M31", "minimax_m3")
+load("./lib/minimax_m3.poem", "minimax_m3")
 
 SIZE = struct(
     layers = 60,
@@ -29,7 +29,6 @@ SIZE = struct(
     # all 1), its first three dense ones too.
     index_from = 0,
     norm_eps = 1e-6,
-    chat = CHAT_M31,
 )
 
 MODEL = minimax_m3(SIZE)

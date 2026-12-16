@@ -450,7 +450,7 @@ fn experts(model: &str) {
 #[test]
 fn a_mixtures_dense_experts_serve_the_dense_logits_nemotron() {
     let _device = crate::device_alone();
-    experts("nemotron3-nano-mini");
+    experts("nemotron_h_nano_mini");
 }
 
 /// A gated-delta hybrid with a conv no deferred recurrence reads.
@@ -525,7 +525,7 @@ fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4() {
 #[test]
 fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4_biased() {
     let _device = crate::device_alone();
-    quantized("gptoss-20b-mini-bf16-mxfp4-kv-bf16", WeightKind::Expert);
+    quantized("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16", WeightKind::Expert);
 }
 
 /// MXFP4 experts as released beside u4g64 projections (widened from the
@@ -943,7 +943,7 @@ fn a_ring_filled_biased_mxfp4_load_lands_the_seated_logits() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let (fixture, want, mut ringed) = ring_filled("gptoss-20b-mini-bf16-mxfp4-kv-bf16");
+    let (fixture, want, mut ringed) = ring_filled("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16");
     assert!(
         ringed
             .pool_chunk_facts()

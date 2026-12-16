@@ -55,7 +55,7 @@ pub struct Settings {
     /// ([`crate::set_share_dir`]).
     pub share_dir: Option<PathBuf>,
     /// See [`crate::config::ModelConfig::driver`]: the driver that serves the
-    /// API routes' names (`compat-openai`, ...), by name (`chatml`, read from
+    /// API requests' program (`driver`), by name (`chatml`, read from
     /// `share_dir`'s `drivers`) or by path. None serves them with nothing for a
     /// model a program describes.
     pub driver: Option<String>,

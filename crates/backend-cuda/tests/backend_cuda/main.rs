@@ -119,6 +119,7 @@ mod an_epilogue_past_a_regions_lanes_is_split_and_answers_the_same;
 mod an_exported_kv_stays_mapped;
 #[cfg(feature = "cuda")]
 mod an_mla_absorb_answers_its_formula;
+mod an_mtp_head_s_fp8_experts_arm_over_their_readout_rows;
 #[cfg(feature = "cuda")]
 mod an_mxfp4_w4a8_tma_select_matches_its_reference;
 mod an_output_of_ids_reads_as_stored;

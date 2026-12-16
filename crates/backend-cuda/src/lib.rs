@@ -607,7 +607,7 @@ mod tests {
             "qwen3-0.6b-bf16-kv-bf16",
             "qwen3-micro-text-bf16-kv-bf16",
             "qwen35_tiny-bf16-kv-bf16",
-            "nemotron3-nano-mini-bf16-kv-bf16",
+            "nemotron_h_nano_mini-bf16-kv-bf16",
             "mimo26-flash-mini-bf16-kv-bf16",
         ];
         for name in deployments {

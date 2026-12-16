@@ -15,8 +15,9 @@ use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::Trace;
 
-/// gpt-oss's miniature: MXFP4 routed banks, each with its expert bias.
-const ROW: &str = "gptoss-20b-mini-bf16-mxfp4-kv-bf16";
+/// gpt-oss's miniature: MXFP4 routed banks, each with its expert bias,
+/// the rest bf16.
+const ROW: &str = "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16";
 const CEILING: u32 = 256;
 const CONTEXT: u32 = 1024;
 /// The widest prompt fired.
@@ -94,19 +95,48 @@ fn contract_of(container: &Path, trace: &Trace) -> ModelContract {
 
 /// The prompt widths, 1 to [`WIDEST`], whose one-lane fire is refused
 /// under a load `held` or not, laid as a tuning load lays it
-/// (`backend_cuda::tune::load`: the device's whole room its own).
+/// (`backend_cuda::tune::load_traced`: the device's whole room its own).
+/// [`ROW`]'s trace: the miniature's program, its experts MXFP4.
+fn traced() -> Trace {
+    let program = poem::star::Program::open(
+        &poem::star::Source::dir(poem_compiler::catalog::models_dir()),
+        "gpt_oss_20b_mini.poem",
+    )
+    .expect("the miniature's program opens");
+    let mut knobs = poem::star::Knobs {
+        kv: Some(Dtype::Bf16),
+        compute: Some(Dtype::Bf16),
+        act: Some(Default::default()),
+        ..poem::star::Knobs::default()
+    };
+    for (weight, group) in program.groups() {
+        if group == "experts" {
+            knobs
+                .precisions
+                .insert(weight.clone(), poem::Precision::of(Dtype::Mxfp4));
+        }
+    }
+    let trace = program
+        .trace(ROW, Platform::Cuda, &knobs)
+        .unwrap_or_else(|why| panic!("{ROW} traces: {why:#}"));
+    let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
+    poem_compiler::catalog::lowered(trace, &deploy).unwrap_or_else(|why| panic!("{ROW}: {why}"))
+}
+
 fn refused(trace: &Trace, artifact: &Path, held: bool) -> Vec<(u32, String)> {
     let knobs = backend_cuda::Knobs {
         weights_held: held,
         ..backend_cuda::Knobs::default()
     };
     let (mut shell, _) =
-        backend_cuda::tune::load(artifact, ROW, knobs, |trace| backend_cuda::tune::Shape {
-            slots: 4,
-            budget: Budget::new(4, CEILING),
-            patches: backend_cuda::tune::patches(trace, 4),
-            page_size: 16,
-            context: CONTEXT,
+        backend_cuda::tune::load_traced(artifact, trace.clone(), 1, knobs, |trace| {
+            backend_cuda::tune::Shape {
+                slots: 4,
+                budget: Budget::new(4, CEILING),
+                patches: backend_cuda::tune::patches(trace, 4),
+                page_size: 16,
+                context: CONTEXT,
+            }
         })
         .unwrap_or_else(|why| panic!("{ROW} loads: {why}"));
     let mut refused = Vec::new();
@@ -131,7 +161,7 @@ fn a_load_that_seats_no_weights_ahead_walks_its_streamed_experts() {
         eprintln!("skipping: no CUDA device on this machine");
         return;
     }
-    let trace = poem_compiler::testing::deployment(ROW).trace(Platform::Cuda);
+    let trace = traced();
     assert!(
         trace.params.iter().any(|param| param.dtype == Dtype::Mxfp4),
         "{ROW} holds MXFP4 banks"

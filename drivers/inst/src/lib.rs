@@ -8,9 +8,10 @@
 //! ([`inferlet::demux`]), stop where the turn ends, and send the frames the
 //! wire's stream functions answer. Nothing calls back into it.
 
-pub mod ids;
+pub use chat::formats::inst::ids;
 pub mod prompt;
-pub mod template;
+use chat::formats::inst as template;
+pub use chat::formats::inst::system;
 
 use std::cell::RefCell;
 

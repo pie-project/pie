@@ -186,7 +186,7 @@ def lstm_cell(dim):
 
 def transducer_decoder(c, out_vocab):
     """The prediction network (`dec_layers` LSTM cells over the last token,
-    their states the driver carries) and the additive ReLU joint over an
+    their states carried from step to step) and the additive ReLU joint over an
     encoder frame, scoring `out_vocab` classes."""
     dim = c.dec_dim
     s = struct(

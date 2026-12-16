@@ -29,8 +29,8 @@ load("./ssm.poem", "gdn_gates")
 load("./tokenizers.poem", "QWEN2_SPLIT_REGEX", "QWEN4_SPLIT_REGEX")
 
 # The Qwen 3.5 tokenizer: byte-level BPE, its 248044 merges' vocabulary
-# then 26 added tokens, each pinned where the release spells it. A driver
-# finds its markers (`<|im_end|>`, `<|vision_start|>`, ...) among these.
+# then 26 added tokens, each pinned where the release spells it. Its markers
+# are (`<|im_end|>`, `<|vision_start|>`, ...) among these.
 QWEN35_SPECIALS = {
     "<|endoftext|>": 248044,
     "<|im_start|>": 248045,
@@ -969,20 +969,6 @@ def checkpoints(b, s, c, variants = []):
         ),
     ]
 
-# The chatml driver's knobs, each family's chat template's: whether a
-# turn's thinking is kept in the history it replays (`preserve_thinking`),
-# the syntax its tools are written in (`tools`), a thinking request's system turn
-# opens with a reasoning-effort instruction (`reasoning_effort`), and the
-# prompt ends inside an open `<think>` (`think_cue`). A config states one
-# as `chat`, else Qwen 3.5's.
-CHAT_QWEN35 = {"preserve_thinking": False, "tools": "xml", "reasoning_effort": False, "think_cue": True}
-# Interleaved thinking: each turn's kept in the history.
-CHAT_INTERLEAVED = {"preserve_thinking": True, "tools": "json", "reasoning_effort": False, "think_cue": True}
-CHAT_QWEN38 = {"preserve_thinking": True, "tools": "xml", "reasoning_effort": True, "think_cue": True}
-# Qwen3-Next's Instruct and Thinking releases share one configuration; its
-# Instruct template's cue opens no thinking block.
-CHAT_NEXT = {"preserve_thinking": False, "tools": "json", "reasoning_effort": False, "think_cue": False}
-
 def qwen35(c, layers = None):
     """The Qwen 3.5 model of dimensions `c`, `layers` deep (`c.layers` if
     none: a miniature reads its checkpoint's first layers); with a vision
@@ -1124,6 +1110,4 @@ def qwen35(c, layers = None):
         # releases); over ModelOpt's NVFP4, the routed experts' NVFP4 (W4A4),
         # the shared expert's NVFP4 reading bf16.
         acts = acts,
-        driver = "chatml",
-        driver_args = getattr(c, "chat", CHAT_QWEN35),
     )

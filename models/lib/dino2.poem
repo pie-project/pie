@@ -7,7 +7,7 @@
 #
 # Its weights state no dtype but the stem's and the LayerScales': the
 # deployment's precisions hold them, the encoder's projections the group
-# `proj`. The driver hands it pixels; it states no media.
+# `proj`. It is given pixels; it states no media.
 
 load("./elemwise.poem", "residual_add")
 load("./mlp.poem", "gating", "glu")

@@ -7,7 +7,7 @@
 # Its weights state no dtype: the deployment's precisions hold them. The
 # blocks' projections are the group `proj`; the patch embedding and the
 # predictor's in and out projections are `dense`, held at the compute dtype
-# whatever the import's target. The driver hands it video voxels; it states
+# whatever the import's target. It is given video voxels; it states
 # no media.
 
 load("./elemwise.poem", "residual_add")

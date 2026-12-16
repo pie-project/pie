@@ -12,7 +12,7 @@
 # precisions hold the rest. The attention and MLP projections whose widths
 # tile by 64 are the group `proj`; the narrower ones and the small heads
 # (`dense`) are held at the compute dtype whatever the import's target.
-# The driver hands it pixels, prompts and memories; it states no media.
+# It is given pixels, prompts and memories; it states no media.
 
 load("./elemwise.poem", "add_bias", "relu", "residual_add")
 load("./nn.poem", "conv3d", "layernorm")

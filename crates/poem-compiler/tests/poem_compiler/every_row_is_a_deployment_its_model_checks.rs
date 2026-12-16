@@ -86,21 +86,20 @@ fn a_deployment_is_checked_against_its_model() {
         .check(Platform::Cuda)
         .unwrap_or_else(|why| panic!("DeepSeek-V4-Flash splits eight ways: {}", why.0));
 
-    for id in ["gptoss-20b", "gptoss-120b"] {
-        check(
-            id,
-            deploy(&[Dtype::Bf16, Dtype::Mxfp4], 4, &[], None),
-            Platform::Cuda,
-        )
-        .unwrap_or_else(|why| panic!("{id} pads its expert width to split four ways: {why}"));
+    for entry in ["gpt_oss_20b", "gpt_oss_120b"] {
+        poem_compiler::testing::deployment(&format!("{entry}-bf16-mxfp4-kv-bf16-tp4"))
+            .check(Platform::Cuda)
+            .unwrap_or_else(|why| {
+                panic!(
+                    "{entry} pads its expert width to split four ways: {}",
+                    why.0
+                )
+            });
     }
     assert!(
-        check(
-            "gptoss-20b",
-            deploy(&[Dtype::Bf16, Dtype::Mxfp4], 3, &[], None),
-            Platform::Cuda
-        )
-        .is_err(),
+        poem_compiler::testing::deployment("gpt_oss_20b-bf16-mxfp4-kv-bf16-tp3")
+            .check(Platform::Cuda)
+            .is_err(),
         "gpt-oss-20b's kv heads do not split three ways"
     );
 }

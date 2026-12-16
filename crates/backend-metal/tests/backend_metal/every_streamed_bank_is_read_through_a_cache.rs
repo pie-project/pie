@@ -18,8 +18,8 @@ fn every_streamed_bank_is_read_through_a_cache() {
     for name in [
         "inkling-small-mini-l7-e8-bf16-u4g64-kv-bf16",
         "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16",
-        "gptoss-20b-mini-bf16-mxfp4-kv-bf16",
-        "gptoss-20b-u4g64-mxfp4-kv-bf16",
+        "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16",
+        "gpt_oss_20b-u4g64-mxfp4-kv-bf16",
     ] {
         let deployment = poem_compiler::testing::deployment(name);
         let trace =

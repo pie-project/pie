@@ -703,7 +703,7 @@ def flux(c):
 
     # A prompt is T5's rows, cut or padded to the release's length, and
     # CLIP-L's pooled at its end of text: each read in its own tokenizer, so
-    # a miniature, which has none, states neither, nor the driver.
+    # a miniature, which has none, states neither.
     reads_text = s.tokenizer != None and s.tokenizer_2 != None
     conditions = {
         "context": condition([[encoded("text", tokenizer = "tokenizer_2", tokens = c.prompt_tokens)]]),
@@ -719,6 +719,5 @@ def flux(c):
             "latent.temporal_compression": 1,
             "latent.first_frames": 1,
         },
-        driver = "latent" if reads_text else None,
         conditions = conditions if reads_text else None,
     )

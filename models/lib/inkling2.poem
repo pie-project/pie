@@ -602,6 +602,4 @@ def inkling2(c):
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
-        driver = "inkling",
-        driver_args = {"format": "inkling2"},
     )

@@ -1154,16 +1154,14 @@ mod tests {
             "qwen35_d0p8b-bf16-kv-bf16",
             "qwen35_d9b-bf16-kv-bf16",
             "llama31-8b-bf16-kv-bf16",
-            "gptoss-20b-bf16-mxfp4-kv-bf16",
+            "gpt_oss_20b-bf16-mxfp4-kv-bf16",
             // one unit on the band
-            "gptoss-20b-mini-bf16-mxfp4-kv-bf16",
+            "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16",
             "gemma4-e2b-bf16-kv-bf16",
         ];
         let mut plans = Vec::new();
         for m in models {
-            let t = poem_compiler::catalog::parse(m)
-                .unwrap_or_else(|| panic!("{m} parses"))
-                .trace(poem_ir::Platform::Cerebras);
+            let t = poem_compiler::testing::deployment(m).trace(poem_ir::Platform::Cerebras);
             let p = crate::kernels_cerebras::compile::target::plan(
                 &t,
                 &crate::kernels_cerebras::compile::target::Ask::default(),

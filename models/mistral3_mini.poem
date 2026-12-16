@@ -29,4 +29,4 @@ MISTRAL3_MINI = struct(
     ),
 )
 
-MODEL = mistral3(MISTRAL3_MINI, {"format": "v7"})
+MODEL = mistral3(MISTRAL3_MINI)

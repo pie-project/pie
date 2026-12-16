@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use runtime::inferlet::driver::Driver;
 
 use crate::backend::ModelEngines;
@@ -66,33 +66,6 @@ pub fn configured_driver(model: &config::ModelConfig) -> Result<Option<Driver>> 
         return Ok(None);
     };
     driver(name, model.driver_args_json()?).map(Some)
-}
-
-/// The driver the entry `program` states (`model(..., driver = ...)`), where
-/// it states one: what serves with none configured.
-///
-/// # Errors
-///
-/// As [`configured_driver`].
-pub fn stated_driver(program: &poem::star::Program) -> Result<Option<Driver>> {
-    let Some((name, args)) = program.driver() else {
-        return Ok(None);
-    };
-    driver(&name, args)
-        .map(Some)
-        .with_context(|| format!("`{}` states the driver `{name}`", program.entry()))
-}
-
-/// The driver that serves: the one `configured`, else the one `program`
-/// states.
-fn resolved(
-    configured: Option<Driver>,
-    program: Option<&poem::star::Program>,
-) -> Result<Option<Driver>> {
-    match (configured, program) {
-        (None, Some(program)) => stated_driver(program),
-        (configured, _) => Ok(configured),
-    }
 }
 
 /// The driver `spec` names with `args` as its knobs: a path's component, or a
@@ -213,16 +186,18 @@ fn runtime_config(
     #[cfg(target_arch = "wasm32")]
     let policy = None;
 
-    // The API routes run the driver configured, else the one the served
-    // entry states.
+    // The API routes run the driver configured, and nothing else for a
+    // model a program describes.
     let served = runtime::catalog::served_program();
-    let program = served.as_ref().and_then(|d| Some(&*d.program()?.program));
-    let driver = resolved(driver, program)?;
-    if driver.is_none() && program.is_some() {
-        tracing::info!("no `[model] driver` is configured: the HTTP API routes answer 404");
+    let program = served.as_ref().is_some_and(|d| d.program().is_some());
+    if driver.is_none() && program {
+        tracing::info!(
+            "no `[model] driver` is configured: the HTTP API routes answer 404; \
+             drivers/README.md lists each model's"
+        );
     }
     let builtin_programs =
-        runtime::inferlet::driver::route(builtin_programs, driver.as_ref(), program.is_some());
+        runtime::inferlet::driver::route(builtin_programs, driver.as_ref(), program);
     let driver_args = match driver {
         Some(driver) => Some(driver.args),
         None if user.model.driver_args.is_some() => Some(user.model.driver_args_json()?),
@@ -482,26 +457,5 @@ mod tests {
                 "{why}"
             );
         }
-    }
-
-    #[test]
-    fn the_configured_driver_and_args_win_over_an_entrys() {
-        let entry = "MODEL = model(struct(), lambda s, inputs: None, driver = \"latent\", \
-                     driver_args = {\"steps\": 4})\n";
-        let source = poem::star::Source::files([("entry.poem", entry)]).unwrap();
-        let program = poem::star::Program::open(&source, "entry.poem").unwrap();
-        let stated = resolved(None, Some(&program)).unwrap().expect("stated");
-        assert_eq!(
-            (stated.name.as_str(), stated.args),
-            ("latent", serde_json::json!({"steps": 4}))
-        );
-        let configured = bound("driver = \"chatml\"").unwrap();
-        let won = resolved(configured, Some(&program))
-            .unwrap()
-            .expect("bound");
-        assert_eq!(
-            (won.name.as_str(), won.args),
-            ("chatml", serde_json::json!({}))
-        );
     }
 }

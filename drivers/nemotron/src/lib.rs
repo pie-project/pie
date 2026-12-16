@@ -9,7 +9,7 @@
 //! wire's stream functions answer. Nothing calls back into it.
 
 pub mod prompt;
-pub mod template;
+pub use chat::formats::nemotron as template;
 
 use std::cell::RefCell;
 
@@ -627,7 +627,7 @@ mod tests {
     }
     #[test]
     fn a_tokenizer_without_the_turns_tokens_is_refused_by_the_one_it_lacks() {
-        let args = json!({});
+        let args = json!({"format": "nano"});
         let Err(refused) = Model::find(&args, |t| (t != STOPS[0]).then_some(7)) else {
             panic!("found");
         };

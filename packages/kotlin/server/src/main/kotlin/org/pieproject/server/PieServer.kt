@@ -62,7 +62,7 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
          */
         @SerialName("spec") public var spec: String? = null
         /**
-         * The driver that serves the API routes' programs (`compat-openai`, ...):
+         * The driver that serves the API requests' program (`driver`):
          * a name (`chatml`, shipped in [unpackShare]'s `drivers`) or a path.
          */
         @SerialName("driver") public var driver: String? = null

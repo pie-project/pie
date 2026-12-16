@@ -9,8 +9,8 @@
 //! wire's stream functions answer. Nothing calls back into it.
 
 pub mod prompt;
-pub mod pythonic;
-pub mod template;
+pub use chat::formats::lfm as template;
+pub use chat::formats::lfm::pythonic;
 
 use std::cell::RefCell;
 

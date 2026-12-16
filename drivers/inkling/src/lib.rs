@@ -12,7 +12,7 @@
 pub mod demux;
 pub mod frame;
 pub mod prompt;
-pub mod template;
+pub use chat::formats::inkling as template;
 
 use std::cell::RefCell;
 

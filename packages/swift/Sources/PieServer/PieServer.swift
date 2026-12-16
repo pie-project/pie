@@ -35,8 +35,8 @@ public final class PieServer: Sendable {
         /// where it was imported with `ztensor import --spec`; nil serves an
         /// artifact by its stamp.
         public var spec: String? = nil
-        /// The driver that serves the API routes' programs (`compat-openai`,
-        /// ...): a name (`chatml`, shipped in the package's `drivers`) or a path.
+        /// The driver that serves the API requests' program (`driver`): a
+        /// name (`chatml`, shipped in the package's `drivers`) or a path.
         public var driver: String? = nil
         /// The `share/pie` the runtime loads its policies, drivers and models from: the package's.
         var shareDirectory: URL? = nil

@@ -10,7 +10,7 @@
 
 pub mod demux;
 pub mod prompt;
-pub mod template;
+pub use chat::formats::deepseek as template;
 
 use std::cell::RefCell;
 

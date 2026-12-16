@@ -11,8 +11,8 @@ driver is held to the release and not to what pie served before it.
 | `mistral_7b_v0p3` | `mistralai/Mistral-7B-Instruct-v0.3` | `v3` | |
 | `mixtral_8x22b` | `mistralai/Mixtral-8x22B-Instruct-v0.1` | `v3` | |
 | `ministral_8b` | `mistralai/Ministral-8B-Instruct-2410` | `v3_tight` | |
-| `mistral_small_3p1_24b` | `mistralai/Mistral-Small-3.1-24B-Instruct-2503` | `v7` | `default_system` |
-| `devstral_small_24b` | `unsloth/Devstral-Small-2505` | `v7` | `default_system`, `tools = false` |
+| `mistral_small_3p1_24b` | `mistralai/Mistral-Small-3.1-24B-Instruct-2503` | `mistral_small_3p1` | |
+| `devstral_small_24b` | `unsloth/Devstral-Small-2505` | `devstral` | |
 
 Two are mirrors. Meta's Llama 2 is gated; this mirror says it was synced
 from it on 2026-12-02. Mistral's own Devstral repo has no template, so the

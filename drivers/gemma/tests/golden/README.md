@@ -7,8 +7,8 @@ driver is held to the release and not to what pie served before it.
 |---|---|---|
 | `gemma2_2b`, `gemma2_9b`, `gemma2_27b` | `unsloth/gemma-2-{2b,9b,27b}-it` | `{ format = "gemma2" }` |
 | `gemma3_1b`, `gemma3_4b`, `gemma3_12b`, `gemma3_27b` | `unsloth/gemma-3-{1b,4b,12b,27b}-it` | `{ format = "gemma3" }` |
-| `gemma4_e2b`, `gemma4_e4b` | `google/gemma-4-{E2B,E4B}-it` | `{ format = "gemma4" }` |
-| `gemma4_12b`, `gemma4_26b_a4b`, `gemma4_31b` | `google/gemma-4-{12B,26B-A4B,31B}-it` | `{ format = "gemma4", thought_cue = true }` |
+| `gemma4_e2b`, `gemma4_e4b` | `google/gemma-4-{E2B,E4B}-it` | `{ format = "gemma4_e" }` |
+| `gemma4_12b`, `gemma4_26b_a4b`, `gemma4_31b` | `google/gemma-4-{12B,26B-A4B,31B}-it` | `{ format = "gemma4" }` |
 
 Google's Gemma 2 and 3 repos are gated, so those are mirrors.
 

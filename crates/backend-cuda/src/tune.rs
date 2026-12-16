@@ -104,14 +104,24 @@ pub fn load(
     knobs: crate::Knobs,
     shape: impl FnOnce(&poem_ir::Trace) -> Shape,
 ) -> Result<(crate::Shell, poem_ir::Trace), String> {
-    use poem::Platform;
     let row = poem_compiler::catalog::deployment(deployment)
         .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
-    let trace = row.trace(Platform::Cuda);
+    let trace = row.trace(poem::Platform::Cuda);
+    load_traced(artifact, trace, row.deploy.tp, knobs, shape)
+}
+
+/// [`load`] of `trace`, cut `tp` ways, where no catalog row names it.
+pub fn load_traced(
+    artifact: &Path,
+    trace: poem_ir::Trace,
+    tp: u32,
+    knobs: crate::Knobs,
+    shape: impl FnOnce(&poem_ir::Trace) -> Shape,
+) -> Result<(crate::Shell, poem_ir::Trace), String> {
+    use poem::Platform;
     let source = ztensor_compat::index(artifact).map_err(|e| e.to_string())?;
-    let contract =
-        poem::import::own_contract(&source, &trace.params, row.deploy.tp, Platform::Cuda)
-            .map_err(|e| e.to_string())?;
+    let contract = poem::import::own_contract(&source, &trace.params, tp, Platform::Cuda)
+        .map_err(|e| e.to_string())?;
     drop(source);
     let target =
         checkpoint::plan::StorageTarget::for_backend(checkpoint::types::BackendKind::Cuda, 0, 1);

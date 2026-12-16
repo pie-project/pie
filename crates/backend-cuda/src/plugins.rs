@@ -10107,7 +10107,7 @@ mod sm_tma_safeguards {
             "deepseek_v4_flash_mini-bf16-kv-bf16",
             "deepseek_v4_flash_mini-fp8b128a8-mxfp4a8-kv-e4m3",
             "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16",
-            "gptoss-20b-mini-bf16-mxfp4-kv-bf16",
+            "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16",
         ] {
             let tr = poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cuda);
             let tr =
