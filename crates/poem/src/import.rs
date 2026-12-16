@@ -1524,7 +1524,7 @@ fn placed_from_encode(
         .collect();
     let pairing = scaling(w);
     let landed = banded_rows(w, extents(w));
-    let counted = divided(&landed, pairing.channel_axis, pairing.group_size, &w.name);
+    let counted = divided(&landed, pairing.channel_axis, pairing.group_size, &w.name)?;
     let factor_target = |shape: Vec<i64>| TensorType::new(shape, encoding(Dtype::Bf16));
     let relabel = |name: String, from: String| {
         TensorContract::new(
@@ -1761,7 +1761,7 @@ fn affine_planes(
         pairing.channel_axis,
         pairing.group_size,
         &w.name,
-    );
+    )?;
     Ok(vec![
         TensorContract::inferred(w.name.clone(), joined(axis, codes), grouped(w)),
         factors(
@@ -1845,7 +1845,7 @@ fn affine_columns(
         )));
     }
     let pairing = scaling(w);
-    let counted = divided(&shape, pairing.channel_axis, pairing.group_size, &w.name);
+    let counted = divided(&shape, pairing.channel_axis, pairing.group_size, &w.name)?;
     let factor = |name: String, of: &str| -> Result<TensorContract, Error> {
         let expr = Expr::src(of.to_string()).slice(axis, start / group, len / group);
         let stored = agreed(src, &name, &expr)?;
@@ -1967,7 +1967,7 @@ fn affine_rows(
         )));
     }
     let pairing = scaling(&stored_w);
-    let counted = divided(&shape, pairing.channel_axis, pairing.group_size, &w.name);
+    let counted = divided(&shape, pairing.channel_axis, pairing.group_size, &w.name)?;
     let factor = |name: String, of: &str| -> Result<TensorContract, Error> {
         let expr = rows.of(Expr::src(of.to_string()));
         let stored = agreed(src, &name, &expr)?;
@@ -2197,7 +2197,7 @@ fn padded_codes(
         ));
     }
     let pairing = scaling(w);
-    let counted = divided(&declared, pairing.channel_axis, pairing.group_size, &w.name);
+    let counted = divided(&declared, pairing.channel_axis, pairing.group_size, &w.name)?;
     let bf16 = encoding(Dtype::Bf16);
     let factor = |name: String, legs: Vec<Expr>| -> Result<TensorContract, Error> {
         let expr = ladder(&name, Expr::concat(0, legs), &held, &bf16)?;
@@ -2243,7 +2243,7 @@ fn padded_concat(
             };
             let shape = unpacked_extents(src, &stored_w, part)?;
             let pairing = scaling(&stored_w);
-            let counted = divided(&shape, pairing.channel_axis, pairing.group_size, &leg);
+            let counted = divided(&shape, pairing.channel_axis, pairing.group_size, &leg)?;
             let (codes, scales, biases) = (
                 format!("{leg}.codes"),
                 format!("{leg}.scales"),
@@ -2448,7 +2448,7 @@ fn affine_reencoded(
         pairing.channel_axis,
         pairing.group_size,
         &w.name,
-    );
+    )?;
     let stored_name = format!("{}.stored", w.name);
     let stored_scales = format!("{stored_name}.scales");
     let stored_biases = format!("{stored_name}.biases");
@@ -2528,7 +2528,7 @@ fn six_decoded(
         group_size: group,
         channel_axis: Some(Axis(channel_axis(w))),
     });
-    let counted = divided(&shape, u32::from(channel_axis(w)), group, &w.name);
+    let counted = divided(&shape, u32::from(channel_axis(w)), group, &w.name)?;
     let stored = format!("{}.six", w.name);
     let (scales, biases) = (format!("{stored}.scales"), format!("{stored}.biases"));
     let (scaled, values) = (format!("{stored}.scaled"), format!("{stored}.values"));
@@ -2672,7 +2672,7 @@ fn affine_decoded(
         pairing.channel_axis,
         pairing.group_size,
         &w.name,
-    );
+    )?;
     let stored_name = format!("{}.stored", w.name);
     let stored_scales = format!("{stored_name}.scales");
     let stored_biases = format!("{stored_name}.biases");
@@ -2754,7 +2754,7 @@ fn affine_stacked(
     };
     let declared = extents(w);
     let pairing = scaling(w);
-    let counted = divided(&declared, pairing.channel_axis, pairing.group_size, &w.name);
+    let counted = divided(&declared, pairing.channel_axis, pairing.group_size, &w.name)?;
     let group = i64::from(pairing.group_size);
     let mut codes = Vec::new();
     let mut scales = Vec::new();
@@ -2896,7 +2896,7 @@ fn mx_planes(
                 ),
             });
         }
-        let counted = divided(&unpacked, pairing.channel_axis, pairing.group_size, &w.name);
+        let counted = divided(&unpacked, pairing.channel_axis, pairing.group_size, &w.name)?;
         legs.push(unpacked.clone());
         codes.push(Expr::src(part.clone()).transmute(TensorType::new(unpacked, grouped(w))));
         scales.push(Expr::src(scale).transmute(TensorType::new(counted, encoding(Dtype::E8m0))));
@@ -2907,7 +2907,7 @@ fn mx_planes(
         pairing.channel_axis,
         pairing.group_size,
         &w.name,
-    );
+    )?;
     Ok(vec![
         TensorContract::inferred(w.name.clone(), joined(axis, codes), grouped(w)),
         TensorContract::new(
@@ -3094,7 +3094,7 @@ fn nv_planes(
         let unpacked = vec![rows, 2 * bytes];
         let scale = format!("{stem}.weight_scale");
         let stored = stored_encoding(src, &scale)?;
-        let counted = divided(&unpacked, pairing.channel_axis, pairing.group_size, &w.name);
+        let counted = divided(&unpacked, pairing.channel_axis, pairing.group_size, &w.name)?;
         let held: Vec<i64> = src
             .get(&scale)
             .map(|tensor| tensor.shape().iter().map(|&n| n as i64).collect())
@@ -3139,7 +3139,7 @@ fn nv_planes(
         pairing.channel_axis,
         pairing.group_size,
         &w.name,
-    );
+    )?;
     let rows = extents(w)[..1].to_vec();
     Ok(vec![
         TensorContract::inferred(w.name.clone(), joined(axis, codes), grouped(w)),
@@ -3222,7 +3222,7 @@ fn tiled_planes(
     let pairing = scaling(w);
     let flat = extents(w);
     let landed = banded_rows(w, flat.clone());
-    let counted = divided(&landed, pairing.channel_axis, pairing.group_size, &w.name);
+    let counted = divided(&landed, pairing.channel_axis, pairing.group_size, &w.name)?;
     let factor_target = |shape: Vec<i64>| TensorType::new(shape, encoding(Dtype::Bf16));
     Ok(vec![
         TensorContract::inferred(
@@ -3409,14 +3409,16 @@ fn interned(
             .scaling(pairing),
         ]);
     }
-    let declared = divided(shape, pairing.channel_axis, pairing.group_size, of);
+    let declared = divided(shape, pairing.channel_axis, pairing.group_size, of)?;
     // A scale plane is stored beside its codes, a block of them each.
     let stored = stored_shape(src, of).filter(|codes| {
         codes
             .get(pairing.channel_axis as usize)
             .is_some_and(|extent| extent % i64::from(pairing.group_size) == 0)
     });
-    let stored = stored.map(|codes| divided(&codes, pairing.channel_axis, pairing.group_size, of));
+    let stored = stored
+        .map(|codes| divided(&codes, pairing.channel_axis, pairing.group_size, of))
+        .transpose()?;
     let plane = |name: String, dtype: Dtype, shape: Vec<i64>| {
         let expr = padded(
             &name,
@@ -3918,20 +3920,33 @@ fn whole(w: &Weight, tp: u32) -> Vec<i64> {
     dims
 }
 
-pub fn divided(shape: &[i64], axis: u32, group: u32, name: &str) -> Vec<i64> {
+/// `shape` with its `axis` counted in blocks of `group` codes: the extents
+/// of the scales a block-scaled weight `name` is stored with. A release
+/// whose extent along that axis is not a whole number of blocks is refused,
+/// naming the weight and its extents.
+pub fn divided(shape: &[i64], axis: u32, group: u32, name: &str) -> Result<Vec<i64>, Error> {
     let mut dims = shape.to_vec();
     let at = axis as usize;
-    let extent = *dims
-        .get(at)
-        .unwrap_or_else(|| panic!("`{name}` is {shape:?} and its blocks count along axis {at}"));
+    let Some(&extent) = dims.get(at) else {
+        return Err(Error::Illegible {
+            name: name.to_string(),
+            detail: format!(
+                "it is {shape:?}, which has no axis {at} for its {group}-code blocks to count along"
+            ),
+        });
+    };
     let width = i64::from(group);
-    assert!(
-        extent % width == 0,
-        "`{name}` contracts over {extent}, which is not a whole number of \
-         {group}-code blocks",
-    );
+    if width == 0 || extent % width != 0 {
+        return Err(Error::Illegible {
+            name: name.to_string(),
+            detail: format!(
+                "it is {shape:?} and contracts over {extent} along axis {at}, which is not \
+                 a whole number of {group}-code blocks"
+            ),
+        });
+    }
     dims[at] = extent / width;
-    dims
+    Ok(dims)
 }
 
 fn seams_clear_the_blocked_axis(name: &str, bands: Option<&Bands>, channel: u32, group: u32) {
@@ -4234,6 +4249,34 @@ mod tests {
         banks_of_six_bit_codes_are_joined_expert_by_expert();
         block_factors_are_told_from_exponents_under_the_same_name();
         codes_whose_scales_are_not_found_are_refused();
+        a_weight_of_no_whole_blocks_is_refused_by_name_and_extents();
+    }
+
+    /// A weight encoded at load whose contracted extent is no whole number
+    /// of its blocks (48 columns of 32-code MXFP4 blocks) is refused,
+    /// naming the weight and its extents, where its scales were counted by a
+    /// panic before; a whole number of blocks is read.
+    fn a_weight_of_no_whole_blocks_is_refused_by_name_and_extents() {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let src = planes_of(
+            dir.path(),
+            &[
+                ("odd", &[8, 48], ztensor::Leaf::BF16, 2),
+                ("even", &[8, 64], ztensor::Leaf::BF16, 2),
+            ],
+        );
+        let read = |name: &str, columns: u64| {
+            let w = Weight::sym(name, [8, columns], Dtype::Mxfp4);
+            placed_from_encode(&w, |canon| Ok(vec![copy(&src, canon, name)?]))
+        };
+        read("even", 64).expect("whole blocks are read");
+        let why = read("odd", 48).expect_err("no whole number of blocks is read");
+        let said = why.to_string();
+        for named in ["`odd`", "[8, 48]", "48 along axis 1", "32-code blocks"] {
+            assert!(said.contains(named), "`{named}` is not in: {said}");
+        }
+        let why = divided(&[8], 1, 32, "flat").expect_err("an absent axis is refused");
+        assert!(why.to_string().contains("`flat`"), "{why}");
     }
 
     /// A routed bank's gate and up of six-bit codes, joined along their rows,
