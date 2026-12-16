@@ -851,9 +851,7 @@ mod tests {
     use super::*;
 
     fn gpt_oss() -> Trace {
-        poem_compiler::catalog::deployment("gptoss-20b-bf16-mxfp4-kv-bf16")
-            .expect("the catalog ships the deployment")
-            .trace(Platform::Cuda)
+        poem_compiler::testing::deployment("gpt_oss_20b-bf16-mxfp4-kv-bf16").trace(Platform::Cuda)
     }
 
     fn scales_of(trace: &Trace) -> Attachments {

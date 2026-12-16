@@ -2054,7 +2054,7 @@ mod tests {
                 "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",
                 8u32,
             ),
-            ("gptoss-20b-mini-bf16-mxfp4-kv-bf16", 5u32),
+            ("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16", 5u32),
         ] {
             let whole = crate::testing::deployment(dep_name)
                 .recorded(Platform::Cuda)

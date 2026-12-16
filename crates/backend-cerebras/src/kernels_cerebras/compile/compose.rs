@@ -414,9 +414,7 @@ mod tests {
     use crate::kernels_cerebras::compile::target::{SHIPPING, searched};
 
     fn trace(name: &str) -> poem_ir::Trace {
-        poem_compiler::catalog::parse(name)
-            .unwrap_or_else(|| panic!("{name} parses"))
-            .trace(poem_ir::Platform::Cerebras)
+        poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cerebras)
     }
 
     fn program(t: &poem_ir::Trace) -> LayerProgram {
@@ -454,7 +452,7 @@ mod tests {
             ("llama31-8b-bf16-kv-bf16", 0, 0, 0, 0, 0, 0),
             ("gemma4-e4b-bf16-kv-bf16", 1, 1, 1, 1, 1, 0),
             ("gemma4-12b-bf16-kv-bf16", 1, 1, 1, 0, 0, 1),
-            ("gptoss-20b-bf16-mxfp4-kv-bf16", 2, 2, 0, 0, 0, 0),
+            ("gpt_oss_20b-bf16-mxfp4-kv-bf16", 2, 2, 0, 0, 0, 0),
         ] {
             let sc = schedule(name);
             assert_eq!(
@@ -465,7 +463,7 @@ mod tests {
         }
         // the MoE halves' variants: gpt-oss's biases and sinks, the mini's head norms and SiLU
         for (name, want) in [
-            ("gptoss-20b-bf16-mxfp4-kv-bf16", (1, 1, 0, 1, 1, 1, 0)),
+            ("gpt_oss_20b-bf16-mxfp4-kv-bf16", (1, 1, 0, 1, 1, 1, 0)),
             ("qwen3-30b-a3b-mini-bf16-kv-bf16", (0, 0, 1, 0, 0, 0, 1)),
         ] {
             let sc = schedule(name);
@@ -500,7 +498,7 @@ mod tests {
         for (name, set) in [
             ("qwen35_d9b-bf16-kv-bf16", "G2=5"),
             ("qwen35_d9b-bf16-kv-bf16", "G2Y=5"),
-            ("gptoss-20b-bf16-mxfp4-kv-bf16", "G2=5"),
+            ("gpt_oss_20b-bf16-mxfp4-kv-bf16", "G2=5"),
         ] {
             let p = searched(name);
             let preset = p.preset.set(set).unwrap();

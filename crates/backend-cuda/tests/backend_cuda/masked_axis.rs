@@ -100,7 +100,7 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
     const DECLARE: &[&str] = &[
         "gemma4-",
         "diffusiongemma-",
-        "gptoss-",
+        "gpt_oss_",
         "hunyuanimage3-",
         "llama31-",
         "llama33-",

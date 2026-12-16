@@ -8,10 +8,11 @@
 use poem::star::{Program, Source};
 use poem_ir::ActQuant;
 
+use crate::equivalence::altered::altered_gate;
 use crate::equivalence::gpt_oss::{
     GptOss, GptOssLayout, gpt_oss_checkpoint, gpt_oss_checkpoint_with,
 };
-use crate::equivalence::gpt2::{program_edited, traced_difference};
+use crate::equivalence::retired::{Older, older_of};
 use crate::equivalence::{Scratch, gate, gate_as_stored, gate_with};
 
 const DFLASH: (u64, u64, u64) = (5, 8, 7680);
@@ -41,7 +42,7 @@ fn program(entry: &str) -> Program {
 }
 
 /// The layout a release stores a deployment's trunk dtype in.
-fn layout_of(d: &poem_compiler::catalog::Deployment) -> GptOssLayout {
+fn layout_of(d: &Older) -> GptOssLayout {
     match d.deploy.weights[0].dtype {
         poem::Dtype::Bf16 => GptOssLayout::Hf,
         poem::Dtype::U4g64 => GptOssLayout::Mlx(64),
@@ -53,10 +54,7 @@ fn layout_of(d: &poem_compiler::catalog::Deployment) -> GptOssLayout {
 #[test]
 fn every_older_gpt_oss_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut stored) = (0, 0);
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == "gpt_oss"))
-    {
+    for d in older_of("gpt_oss") {
         let id = d.model.id.as_str();
         let (_, entry, dims) = SIZES
             .iter()
@@ -68,7 +66,7 @@ fn every_older_gpt_oss_deployment_is_served_by_its_size_s_program() {
             ..*dims
         };
         let dir = Scratch::new("gpt-oss");
-        let src = gpt_oss_checkpoint(dir.path(), &dims, layout_of(d));
+        let src = gpt_oss_checkpoint(dir.path(), &dims, layout_of(&d));
         let alike = gate(&d.name, entry, Some(&src), None).unwrap_or_else(|e| panic!("{e}"));
         assert!(alike.contract && alike.lanes >= 1, "{}: {alike:?}", d.name);
         weighed += 1;
@@ -126,21 +124,13 @@ fn transformers_mxfp4_bytes_are_told_as_mxfp4() {
 
 /// Transformers' release interleaves each expert's gate and up rows in one
 /// plane, which a reader takes apart only under the compiler's join of the
-/// two legs: unread plainly, by the older package as by the program, and
-/// read alike by both through the gate, each under its own trace's joins.
+/// two legs: read alike by the older deployment and the program through the
+/// gate, each under its own trace's joins.
 #[test]
 fn an_interleaved_gate_and_up_release_is_read_by_both_under_their_joins() {
     const MINI: &str = "gptoss-20b-mini-bf16-mxfp4-kv-bf16";
     let dir = Scratch::new("gpt-oss-joined");
     let src = gpt_oss_checkpoint(dir.path(), &SIZES[1].2, GptOssLayout::Hf);
-    let d = poem_compiler::catalog::deployment(MINI).unwrap();
-    let why = d
-        .package()
-        .unwrap()
-        .import(&d.model.id, &d.deploy, &src, poem::Platform::Cuda)
-        .unwrap_err()
-        .to_string();
-    assert!(why.contains("gate_up_proj_blocks"), "{why}");
     let alike =
         gate(MINI, "gpt_oss_20b_mini.poem", Some(&src), None).unwrap_or_else(|e| panic!("{e}"));
     assert!(alike.contract, "{alike:?}");
@@ -188,14 +178,23 @@ fn a_gpt_oss_checkpoint_without_the_head_serves_without_it() {
 
 #[test]
 fn a_gpt_oss_entry_stating_a_wrong_width_is_caught() {
-    // Its window 64 tokens, not 128.
-    let program = program_edited("gpt_oss_20b_mini.poem", "window = 128", "window = 64");
-    assert!(traced_difference("gptoss-20b-mini-bf16-mxfp4-kv-bf16", &program).is_some());
-    // Fifteen of its experts, not sixteen.
-    let program = program_edited("gpt_oss_20b_mini.poem", "experts = 16", "experts = 15");
-    let how =
-        traced_difference("gptoss-20b-mini-bf16-mxfp4-kv-bf16", &program).expect("the graphs part");
-    assert!(!how.is_empty());
+    const MINI: &str = "gptoss-20b-mini-bf16-mxfp4-kv-bf16";
+    // Its window 64 tokens, not 128; fifteen of its experts, not sixteen.
+    for (from, to) in [
+        ("window = 128", "window = 64"),
+        ("experts = 16", "experts = 15"),
+    ] {
+        let why = altered_gate(MINI, "gpt_oss_20b_mini.poem", |text| {
+            assert_eq!(
+                text.matches(from).count(),
+                1,
+                "the entry states `{from}` once"
+            );
+            text.replace(from, to)
+        })
+        .unwrap_err();
+        assert!(why.contains("gpt_oss_20b_mini.poem"), "{to}: {why}");
+    }
 }
 
 #[test]
