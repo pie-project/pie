@@ -1144,7 +1144,6 @@ mod tests {
     struct RejectPinBackend {
         reject_pin: Arc<AtomicBool>,
         seen: Arc<Mutex<Vec<ShardMutation>>>,
-        sink: Option<engine::wire::EventSink>,
     }
 
     impl Backend for RejectPinBackend {
@@ -1225,7 +1224,7 @@ mod tests {
                 measured_at_load: Vec::new(),
                 asynchronous: false,
                 disk_kv_tier: false,
-                supports_programs: true,
+                supports_programs: false,
                 supports_channels: false,
                 channel_hold_policy: ChannelHoldPolicy::None,
                 supports_peers: false,
@@ -1237,32 +1236,7 @@ mod tests {
                 shard_layout: None,
             })
         }
-        fn set_event_sink(&mut self, sink: engine::wire::EventSink) {
-            self.sink = Some(sink);
-        }
         fn apply(&mut self, ops: Vec<ShardMutation>) -> Result<ApplyAck> {
-            if let [ShardMutation::BindInstance(binding)] = ops.as_slice() {
-                let sink = self.sink.as_ref().unwrap();
-                sink(engine::wire::ShardEvent::EvictedDroppable {
-                    kind: PageKind::Kv,
-                    pages: vec![5],
-                });
-                sink(engine::wire::ShardEvent::CapacityChanged {
-                    target_capacity_pages: 1,
-                    pinned_pages: 2,
-                    max_fire_tokens: 0,
-                    pressure: 0.0,
-                    host_room: None,
-                });
-                return Ok(ApplyAck {
-                    results: vec![ApplyResult::BoundInstance(engine::BoundInstance {
-                        id: engine::InstanceId(1),
-                        program: binding.program,
-                        geometry: binding.geometry,
-                        standing_guest_bytes: 0,
-                    })],
-                });
-            }
             let n = ops.len();
             for op in ops {
                 if self.reject_pin.load(Ordering::Acquire)
@@ -1304,7 +1278,6 @@ mod tests {
         let mut group = ShardGroup::solo(Shard::local(Box::new(RejectPinBackend {
             reject_pin: Arc::clone(&reject),
             seen: Arc::clone(&seen),
-            sink: None,
         })));
         let req = LoadRequest {
             trace: poem_ir::Trace {
