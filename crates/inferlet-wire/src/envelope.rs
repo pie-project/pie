@@ -91,6 +91,24 @@ fn strings(value: Option<&Value>) -> BTreeMap<String, String> {
 }
 
 impl Envelope {
+    /// The path the host launches a driver with once at start, its body
+    /// empty, before it serves a request.
+    pub const CHECK: &'static str = "/driver/check";
+
+    /// The answer to the host's start check, where this is one: `read` given
+    /// the `driver_args` reads them as a request would, and refuses what a
+    /// request would be refused for. `{"ok": true}`, or `{"refused": why}`,
+    /// which stops the start. `None` for any other input, `read` not called.
+    pub fn checked(&self, read: impl FnOnce(&Value) -> Result<(), String>) -> Option<String> {
+        (self.path == Self::CHECK).then(|| {
+            match read(&self.driver_args) {
+                Ok(()) => json!({"ok": true}),
+                Err(why) => json!({"refused": why}),
+            }
+            .to_string()
+        })
+    }
+
     /// Whether the request asks for `path`, the one API a driver serves: a
     /// 404 for one that came by another route. The API routes all launch the
     /// model's driver, and their bodies read alike (a completion's `prompt`
@@ -197,6 +215,35 @@ mod tests {
             assert_eq!(why.status, 404);
             assert!(why.body.to_string().contains(path), "{}", why.body);
         }
+    }
+
+    #[test]
+    fn the_start_check_reads_the_args_and_any_other_input_passes_by() {
+        let check = |args: Value| {
+            let input = json!({"path": Envelope::CHECK, "body": {}, "driver_args": args});
+            Envelope::parse(&input.to_string()).unwrap()
+        };
+        let format = |args: &Value| match args.get("format") {
+            Some(_) => Ok(()),
+            None => Err("it needs `driver_args.format`".to_string()),
+        };
+        assert_eq!(
+            check(json!({"format": "a"})).checked(format),
+            Some(json!({"ok": true}).to_string())
+        );
+        assert_eq!(
+            check(json!({})).checked(format),
+            Some(json!({"refused": "it needs `driver_args.format`"}).to_string())
+        );
+        // A request: not read, so not refused.
+        let request =
+            Envelope::parse(&json!({"path": "/v1/chat/completions", "body": {}}).to_string());
+        let mut read = false;
+        let answer = request.unwrap().checked(|_| {
+            read = true;
+            Err("no".into())
+        });
+        assert_eq!((answer, read), (None, false));
     }
 
     #[test]
