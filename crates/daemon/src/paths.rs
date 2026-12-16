@@ -6,7 +6,7 @@
 //! `%LOCALAPPDATA%\pie` on Windows) unless overridden in `config.toml`.
 
 use std::path::{Path, PathBuf};
-use std::sync::{PoisonError, RwLock};
+use std::sync::RwLock;
 
 /// Default OS cache root for disposable derived artifacts (`<os_cache>/pie`).
 #[must_use]
@@ -36,7 +36,9 @@ static SHARE_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 /// pie's (`python`, `node`, an app), which ships the directory in its own
 /// package and knows where that is.
 pub fn set_share_dir(dir: impl Into<PathBuf>) {
-    *SHARE_DIR.write().unwrap_or_else(PoisonError::into_inner) = Some(dir.into());
+    *SHARE_DIR
+        .write()
+        .expect("the share directory's lock is poisoned") = Some(dir.into());
 }
 
 /// Where pie looks for the files of `share/pie/<kind>` (`models`, `drivers`,
@@ -52,7 +54,9 @@ pub fn set_share_dir(dir: impl Into<PathBuf>) {
 ///    distributed does.
 #[must_use]
 pub fn share_dirs(kind: &str) -> Vec<PathBuf> {
-    let stated = SHARE_DIR.read().unwrap_or_else(PoisonError::into_inner);
+    let stated = SHARE_DIR
+        .read()
+        .expect("the share directory's lock is poisoned");
     if let Some(share) = &*stated {
         return vec![share.join(kind)];
     }
