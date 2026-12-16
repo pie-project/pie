@@ -1110,26 +1110,19 @@ impl Frame {
     /// released: host writes reach the GPU's reads through the shared
     /// event's signal, whether the buffer was committed before them or not.
     /// Nothing is encoded where no ticket is outstanding.
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn await_host_fills(&self, context: &Context) -> Result<()> {
-        #[cfg(target_vendor = "apple")]
-        {
-            let issued = context.host_fills_value.get();
-            if issued <= context.host_fills_awaited.get() {
-                return Ok(());
-            }
-            let event = context.host_fills.get().ok_or(Fault::Device {
-                call: "await_host_fills",
-                why: "a ticket was handed out with no event".to_string(),
-            })?;
-            self.fence(ProtocolObject::from_ref(&**event), issued, false)?;
-            context.host_fills_awaited.set(issued);
-            Ok(())
+        let issued = context.host_fills_value.get();
+        if issued <= context.host_fills_awaited.get() {
+            return Ok(());
         }
-        #[cfg(not(target_vendor = "apple"))]
-        {
-            let _ = context;
-            Err(Fault::Deviceless)
-        }
+        let event = context.host_fills.get().ok_or(Fault::Device {
+            call: "await_host_fills",
+            why: "a ticket was handed out with no event".to_string(),
+        })?;
+        self.fence(ProtocolObject::from_ref(&**event), issued, false)?;
+        context.host_fills_awaited.set(issued);
+        Ok(())
     }
 
     /// Closes any open blit/compute pass and encodes a GPU-side
@@ -1176,8 +1169,8 @@ impl Frame {
     }
 }
 
-/// A held fill's ticket ([`Context::host_fill_ticket`]): what the reads of
-/// its slots through plain pointers wait on until the host releases it.
+/// A held fill's ticket. Reads of its slots through plain pointers wait
+/// until the host releases it.
 pub struct HostRelease {
     #[cfg(target_vendor = "apple")]
     event: Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
@@ -1228,26 +1221,20 @@ impl Context {
     /// The next ticket for a held fill's host writes: released (signalled)
     /// once they are done. A frame's work is held behind it only where
     /// [`Frame::await_host_fills`] is encoded.
+    #[cfg(target_vendor = "apple")]
     pub(crate) fn host_fill_ticket(&self) -> Result<HostRelease> {
-        #[cfg(target_vendor = "apple")]
-        {
-            use objc2_metal::MTLDevice as _;
-            if self.host_fills.get().is_none() {
-                let event = self.device().newSharedEvent().ok_or(Fault::Device {
-                    call: "newSharedEvent",
-                    why: "the device would not make a shared event".to_string(),
-                })?;
-                let _ = self.host_fills.set(event);
-            }
-            let event = self.host_fills.get().expect("seated above").clone();
-            let value = self.host_fills_value.get() + 1;
-            self.host_fills_value.set(value);
-            Ok(HostRelease { event, value })
+        use objc2_metal::MTLDevice as _;
+        if self.host_fills.get().is_none() {
+            let event = self.device().newSharedEvent().ok_or(Fault::Device {
+                call: "newSharedEvent",
+                why: "the device would not make a shared event".to_string(),
+            })?;
+            let _ = self.host_fills.set(event);
         }
-        #[cfg(not(target_vendor = "apple"))]
-        {
-            Err(Fault::Deviceless)
-        }
+        let event = self.host_fills.get().expect("seated above").clone();
+        let value = self.host_fills_value.get() + 1;
+        self.host_fills_value.set(value);
+        Ok(HostRelease { event, value })
     }
 
     pub(crate) fn host_fence(
