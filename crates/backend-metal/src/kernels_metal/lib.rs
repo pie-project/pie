@@ -30,5 +30,5 @@ pub use encode::{
 };
 pub use error::Error;
 pub use sources::{SOURCES, resolve, source};
-pub use tensor::{Bank, KvPool, RaggedTensor, RecurrentPool, StateMap, Tensor};
+pub use tensor::{Bank, BankFormat, KvPool, RaggedTensor, RecurrentPool, StateMap, Tensor};
 pub use tuning::Tuning;

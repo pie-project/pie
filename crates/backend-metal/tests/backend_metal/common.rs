@@ -38,6 +38,20 @@ pub(crate) fn bf16_round(v: f32) -> f32 {
 }
 
 /// A row's mask words, one u32 a row (its enable flag, its boundary 0).
+/// A mask plane of `cells` (kept nonzero), `stride` columns a row, packed a
+/// bit a column as the kernels read it (`mask::stage`).
+pub(crate) fn mask_bits(cells: &[u8], stride: usize) -> Vec<u8> {
+    assert!(stride.is_multiple_of(8), "a mask row is whole bytes");
+    let mut out = vec![0u8; cells.len() / 8];
+    for (at, &cell) in cells.iter().enumerate() {
+        if cell != 0 {
+            let (row, column) = (at / stride, at % stride);
+            out[row * stride / 8 + column / 8] |= 1 << (column % 8);
+        }
+    }
+    out
+}
+
 pub(crate) fn mask_words(v: &[u32]) -> Vec<u8> {
     v.iter().flat_map(|w| w.to_le_bytes()).collect()
 }

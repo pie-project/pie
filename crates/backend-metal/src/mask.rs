@@ -30,9 +30,10 @@ impl LaneMask<'_> {
 }
 
 /// A fire's mask plane: a row of `stride` columns each masked row reads from
-/// its lane's committed boundary on, and a word a row packing its enable
-/// flag (bits 0-1: 1 masked, 2 wide) and that boundary (bits 2-31), the key
-/// its column 0 is.
+/// its lane's committed boundary on, a bit a column (column `c` of a row is
+/// bit `c % 8` of its byte `c / 8`: a column is kept or hidden, nothing
+/// between), and a word a row packing its enable flag (bits 0-1: 1 masked,
+/// 2 wide) and that boundary (bits 2-31), the key its column 0 is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Staged {
     pub bytes: Vec<u8>,
@@ -89,7 +90,7 @@ pub fn stage(lanes: &[LaneMask<'_>]) -> Result<Option<Staged>> {
     // A whole number of 4-byte words a row: a copied window gathers the
     // plane's rows as words (`dispatch::copy`). Columns past a lane's extent
     // are no key of it, and read as hidden.
-    let widest = widest.next_multiple_of(4);
+    let widest = widest.next_multiple_of(COLUMNS_A_WORD);
     let stride = u32::try_from(widest).map_err(|_| Fault::Ceiling {
         what: "columns in one mask row",
         need: widest,
@@ -97,7 +98,7 @@ pub fn stage(lanes: &[LaneMask<'_>]) -> Result<Option<Staged>> {
     })?;
 
     let rows: u64 = lanes.iter().map(|lane| u64::from(lane.rows)).sum();
-    let cells = rows.saturating_mul(u64::from(stride));
+    let cells = rows.saturating_mul(row_bytes(stride));
     let size = usize::try_from(cells).map_err(|_| Fault::Ceiling {
         what: "bytes of one fire's mask plane",
         need: cells,
@@ -164,10 +165,19 @@ pub fn stage(lanes: &[LaneMask<'_>]) -> Result<Option<Staged>> {
     Ok(Some(out))
 }
 
+/// The columns of a 4-byte word of the plane, a bit each.
+pub const COLUMNS_A_WORD: u64 = 32;
+
+/// The bytes of a plane row of `stride` columns, a bit each.
+#[must_use]
+pub fn row_bytes(stride: u32) -> u64 {
+    u64::from(stride).div_ceil(8)
+}
+
 fn keep(bytes: &mut [u8], stride: u32, row: u64, column: u64) {
-    let cell = row * u64::from(stride) + column;
-    if let Some(word) = bytes.get_mut(cell as usize) {
-        *word = 1;
+    let cell = row * row_bytes(stride) + column / 8;
+    if let Some(byte) = bytes.get_mut(cell as usize) {
+        *byte |= 1 << (column % 8);
     }
 }
 
@@ -175,6 +185,19 @@ fn keep(bytes: &mut [u8], stride: u32, row: u64, column: u64) {
 mod tests {
     use super::*;
     use engine::fire::Mask;
+
+    /// The plane's first `columns` columns of every row, kept 1, hidden 0.
+    fn cells(staged: &Staged, columns: u64) -> Vec<u8> {
+        let rows = staged.words.len() as u64;
+        assert_eq!(staged.bytes.len() as u64, rows * row_bytes(staged.stride));
+        (0..rows)
+            .flat_map(|row| (0..columns).map(move |column| (row, column)))
+            .map(|(row, column)| {
+                let byte = staged.bytes[(row * row_bytes(staged.stride) + column / 8) as usize];
+                (byte >> (column % 8)) & 1
+            })
+            .collect()
+    }
 
     #[test]
     fn mask_every_case() {
@@ -202,9 +225,12 @@ mod tests {
         }])
         .unwrap()
         .unwrap();
-        assert_eq!(staged.stride, 4, "buffer and rows, not the context");
+        assert_eq!(
+            staged.stride, 32,
+            "buffer and rows in a word, not the context"
+        );
         assert_eq!(staged.words, vec![1 | (10 << 2), 1 | (10 << 2)]);
-        assert_eq!(staged.bytes, vec![0, 1, 1, 0, 0, 1, 1, 1]);
+        assert_eq!(cells(&staged, 4), vec![0, 1, 1, 0, 0, 1, 1, 1]);
         // Its extent is its buffer and its rows, not its keys.
         let short = Masking::Extent(Mask::new(vec![0, 3], 3));
         let refused = stage(&[LaneMask {
@@ -240,9 +266,10 @@ mod tests {
         .unwrap();
         assert_eq!(causal.words, vec![1, 1]);
         // Three columns a row, padded to a whole word (`stage`): the fourth
-        // is no key and reads as hidden.
-        assert_eq!(causal.stride, 4);
-        assert_eq!(causal.bytes, vec![1, 1, 0, 0, 1, 1, 1, 0]);
+        // on is no key and reads as hidden.
+        assert_eq!(causal.stride, 32);
+        assert_eq!(cells(&causal, 32).iter().filter(|&&c| c == 1).count(), 5);
+        assert_eq!(cells(&causal, 4), vec![1, 1, 0, 0, 1, 1, 1, 0]);
         let wide = stage(&[LaneMask {
             mask: Some(&all),
             have: 1,
@@ -253,7 +280,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(wide.words, vec![2, 2]);
-        assert_eq!(wide.bytes, vec![1, 1, 1, 0, 1, 1, 1, 0]);
+        assert_eq!(cells(&wide, 4), vec![1, 1, 1, 0, 1, 1, 1, 0]);
         let rows = Masking::Rows(vec![Mask::new(vec![0, 3], 3), Mask::new(vec![1, 2], 3)]);
         let wide = stage(&[LaneMask {
             mask: Some(&rows),
@@ -264,7 +291,7 @@ mod tests {
         }])
         .unwrap()
         .unwrap();
-        assert_eq!(wide.bytes, vec![1, 1, 1, 0, 0, 1, 1, 0]);
+        assert_eq!(cells(&wide, 4), vec![1, 1, 1, 0, 0, 1, 1, 0]);
     }
 
     fn a_per_row_mask_of_the_wrong_height_is_refused() {

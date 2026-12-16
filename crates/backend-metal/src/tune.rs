@@ -1195,6 +1195,7 @@ fn measure(
                     let copy = copy % w.codes.len();
                     let b = crate::kernels_metal::Bank {
                         mpp_codes: None,
+                        gains: None,
                         codes: Tensor::new(w.codes[copy], n, k, dtype(bank.bits, bank.group)),
                         scales: Tensor::new(w.scales[copy], n, k / bank.group, Dtype::Bf16),
                         biases: Some(Tensor::new(w.biases[copy], n, k / bank.group, Dtype::Bf16)),

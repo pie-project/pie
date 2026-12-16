@@ -72,6 +72,7 @@ fn every_staged_row_answers_an_affine_reference() {
             let bind = |b: &Buffer| handles.bind(b, 0, b.bytes()).expect("bind");
             let bank = Bank {
                 mpp_codes: None,
+                gains: None,
                 codes: Tensor::new(bind(&codes_b), n, k, Dtype::U4g64),
                 scales: Tensor::new(bind(&scales_b), n, groups, Dtype::Bf16),
                 biases: Some(Tensor::new(bind(&biases_b), n, groups, Dtype::Bf16)),
@@ -194,6 +195,7 @@ fn the_coop_swiglu_is_the_matmul_then_the_swiglu() {
         );
         let bank = Bank {
             mpp_codes: None,
+            gains: None,
             codes: Tensor::new(bind(&codes), n, k, Dtype::U4g64),
             scales: Tensor::new(bind(&scales), n, groups, Dtype::Bf16),
             biases: Some(Tensor::new(bind(&biases), n, groups, Dtype::Bf16)),
@@ -303,6 +305,7 @@ fn the_coop_segments_are_their_matmuls() {
         let bb = upload(&biases.iter().flat_map(|&v| bf16(v)).collect::<Vec<_>>());
         let bank = Bank {
             mpp_codes: None,
+            gains: None,
             codes: Tensor::new(bind(&cb), n, k, Dtype::U4g64),
             scales: Tensor::new(bind(&sb), n, groups, Dtype::Bf16),
             biases: Some(Tensor::new(bind(&bb), n, groups, Dtype::Bf16)),

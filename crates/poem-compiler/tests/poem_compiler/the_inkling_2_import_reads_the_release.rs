@@ -9,7 +9,9 @@
 //! release identifies as the bf16 deployment; mlx-community's 4-bit
 //! conversion of it (mlx_lm's names, its projections, embedding and head
 //! 4-bit in 64-wide groups, its experts the release's codes as words) as
-//! the deployment that lands those 4-bit planes as stored.
+//! the deployment that lands those 4-bit planes and its experts' NVFP4 and
+//! MXFP8 banks as stored; the deployment that widens those experts reads
+//! it too.
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +26,7 @@ const FULL: &str = "inkling2-mini-bf16-kv-bf16";
 const MINI: &str = "inkling2-mini-l12-e16-bf16-kv-bf16";
 const MINI_WHOLE: &str = "inkling2-mini-l24-e16-bf16-kv-bf16";
 const MLX: &str = "inkling2-mini-u4g64-kv-bf16";
+const PACKED: &str = "inkling2-mini-u4g64-nvfp4-mxfp8-kv-bf16";
 
 const LAYERS: u64 = 24;
 const HIDDEN: u64 = 2304;
@@ -434,7 +437,7 @@ fn mlx_communitys_4bit_inkling_2_lands_its_4bit_planes_as_stored() {
     let src = synthetic(&dir, &mlx_release());
     let identified = poem_compiler::catalog::identify(&src, Platform::Metal)
         .unwrap_or_else(|unmatched| panic!("no deployment claims the mlx release: {unmatched}"));
-    assert_eq!(identified, MLX);
+    assert_eq!(identified, PACKED);
     let contract = poem_compiler::catalog::deployment(MLX)
         .unwrap_or_else(|| panic!("the catalog ships `{MLX}`"))
         .contract(&src, Platform::Metal)
@@ -460,6 +463,40 @@ fn mlx_communitys_4bit_inkling_2_lands_its_4bit_planes_as_stored() {
             .iter()
             .any(|t| t.name.ends_with(".exps_f32")),
         "the last layers' MXFP8 experts are widened"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The packed deployment lands every routed bank of mlx-community's 4-bit
+/// release as the release stores it: an NVFP4 bank's codes, e4m3 scales
+/// and per-row gains, an MXFP8 bank's codes and e8m0 exponents, nothing
+/// widened, so what it publishes is about the bytes it reads.
+#[test]
+fn mlx_communitys_4bit_inkling_2_lands_its_experts_packed() {
+    let dir = std::env::temp_dir().join(format!("inkling_2_packed_import_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|why| panic!("{}: {why}", dir.display()));
+    let tensors = mlx_release();
+    let src = synthetic(&dir, &tensors);
+    let (expert_source, rest_source) = source_bytes(&tensors);
+    let contract = poem_compiler::catalog::deployment(PACKED)
+        .unwrap_or_else(|| panic!("the catalog ships `{PACKED}`"))
+        .contract(&src, Platform::Metal)
+        .unwrap_or_else(|why| panic!("`{PACKED}` does not read the mlx release: {why}"));
+    let plan = type_checks(PACKED, &contract, &src);
+    assert!(
+        !contract
+            .tensors
+            .iter()
+            .any(|t| t.name.ends_with(".exps_f32") || t.name.ends_with(".blocked")),
+        "no expert is widened"
+    );
+    let published = plan.published_bytes();
+    // Each NVFP4 bank's gains land once a row, four bytes, beside its codes.
+    let gains = MX_FROM * EXPERTS * (2 * INTER + HIDDEN) * 4;
+    assert!(
+        published <= expert_source + gains + 2 * rest_source,
+        "{PACKED} publishes {published} bytes: its experts as stored ({expert_source}), their          gains ({gains}) and at most twice the rest ({rest_source})"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

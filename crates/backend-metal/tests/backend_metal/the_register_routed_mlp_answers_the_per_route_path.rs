@@ -144,6 +144,7 @@ fn bits_bank_of(
     let bind = |b: &Buffer| handles.bind(b, 0, b.bytes()).expect("bind");
     let bank = Bank {
         mpp_codes: None,
+        gains: None,
         codes: Tensor::new(
             bind(&planes[0]),
             n,

@@ -20,7 +20,7 @@ pub const PAST_ONE_BUFFER: &str = "past one buffer";
 pub fn counts(trace: &Trace) -> Result<Counts> {
     let planes = crate::weights::plane_bytes(trace)?;
     let tables = crate::store::streamed::streamed_rows(trace);
-    let banks = crate::store::streamed::streamed_experts(trace);
+    let banks = crate::store::streamed::routed_banks(trace);
     let attention = poem_exec::store::kv::attention_counts(trace)?;
     Ok(Counts::of(
         trace,
@@ -171,5 +171,41 @@ mod tests {
                 .contains("1024 tokens (span 300 MiB): past one buffer"),
             "{err}"
         );
+    }
+
+    /// Inkling-2-Mini's experts are routed banks whether this engine streams
+    /// them or not (it streams neither its packed NVFP4 and MXFP8 banks nor
+    /// its widened bf16 ones under an expert bias): the bytes of every expert
+    /// plane of two axes or more (not an expert's scalar gain) count as
+    /// the routed banks', read as far as a fire's rows touch them and
+    /// multiplied for a row's `k` of `E` experts, none as a dense plane
+    /// every row multiplies whole.
+    #[test]
+    fn every_routed_bank_counts_as_routed_streamed_or_not() {
+        use poem_ir::residency::{Residency, residency};
+        for name in [
+            "inkling2-mini-u4g64-nvfp4-mxfp8-kv-bf16",
+            "inkling2-mini-u4g64-kv-bf16",
+        ] {
+            let trace = poem_compiler::catalog::deployment(name)
+                .unwrap_or_else(|| panic!("`{name}` is listed"))
+                .trace(poem_ir::Platform::Metal);
+            let planes = crate::weights::plane_bytes(&trace).expect("its planes");
+            let experts: u64 = residency(&trace)
+                .iter()
+                .zip(&planes)
+                .zip(&trace.params)
+                .filter(|((class, _), param)| {
+                    matches!(class, Residency::Expert(_)) && param.shape.len() >= 2
+                })
+                .map(|((_, &bytes), _)| bytes)
+                .sum();
+            let counted = super::counts(&trace).expect("its counts");
+            assert_eq!(counted.experts, Some((8, 128)), "{name}");
+            assert_eq!(
+                counted.expert_bytes, experts,
+                "{name}: the routed banks' bytes"
+            );
+        }
     }
 }

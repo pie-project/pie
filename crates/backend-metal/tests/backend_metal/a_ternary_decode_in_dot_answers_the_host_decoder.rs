@@ -256,6 +256,7 @@ fn a_random_activation_answers_the_host_decoded_weights(
         group: 128,
         bits: 2,
         mpp_codes: None,
+        gains: None,
         ld: ki.unsigned_abs(),
     };
     let act = Tensor::new(hx, mi.unsigned_abs(), ki.unsigned_abs(), Dtype::Bf16);

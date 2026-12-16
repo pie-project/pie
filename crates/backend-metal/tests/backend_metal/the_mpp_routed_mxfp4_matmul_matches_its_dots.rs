@@ -113,6 +113,7 @@ moe.tile_rows = [
                 // A bank states its codes as K-wide expert columns or as one row an expert.
                 let bank = Bank {
                     mpp_codes: None,
+                    gains: None,
                     codes: if flat {
                         at(0, experts, n * k / 2, Dtype::Mxfp4)
                     } else {
