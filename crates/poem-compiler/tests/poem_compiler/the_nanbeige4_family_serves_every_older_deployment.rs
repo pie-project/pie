@@ -20,10 +20,7 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
     let dir = Scratch::new("nanbeige4");
     let src = nanbeige4_checkpoint(dir.path(), &nanbeige43_3b(22), |_| {});
     let mut gated = 0;
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == "nanbeige4"))
-    {
+    for d in crate::equivalence::retired::older_of("nanbeige4") {
         let id = d.model.id.as_str();
         let (_, entry) = MOVED
             .iter()
