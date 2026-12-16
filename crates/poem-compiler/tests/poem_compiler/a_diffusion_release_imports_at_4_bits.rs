@@ -1,5 +1,5 @@
 //! Each diffusion release stores bf16, and imports to a deployment of 4-bit
-//! codes, the older one's and the program's, each weight laid as the compiler
+//! codes, the older one's (from its package, or its pins) and the program's, each weight laid as the compiler
 //! lays it: a projection's codes tiled, which no read states row-major.
 
 use crate::equivalence::diffusion::{
@@ -7,7 +7,7 @@ use crate::equivalence::diffusion::{
     kandinsky_sr_release, krea2_release, ltx2_release, p_image_release, qwen_image_release,
     sd35_release, wan_release, z_image_release,
 };
-use crate::equivalence::{Scratch, imported, loads};
+use crate::equivalence::{Scratch, imported, loads, retired};
 use crate::the_sdxl_family_serves_every_older_deployment::sdxl_release;
 
 /// A 4-bit deployment, the program serving it, the deployment storing the
@@ -106,8 +106,8 @@ fn a_diffusion_release_imports_at_4_bits() {
     for (u4, entry, bf16, release) in RELEASES {
         let dir = Scratch::new("diffusion-u4");
         let src = release(bf16).write(dir.path());
-        let old = poem_compiler::catalog::deployment(u4).expect("the 4-bit deployment ships");
-        if let Err(why) = loads(old, &src) {
+        let old = retired::older(u4).unwrap_or_else(|why| panic!("{why}"));
+        if let Err(why) = old.loads(&src) {
             refused.push(format!("{u4} {why}"));
         }
         let new = imported(entry, old.deploy.weights[0], &[], None);

@@ -215,6 +215,34 @@ impl Older {
             .expect("the pins are written");
     }
 
+    /// Whether the deployment's load of `src` is planned, from its contract:
+    /// planned while the package is here, and pinned as `planned` or the
+    /// refusal, which is read after it. A checkpoint no pin was taken of
+    /// panics.
+    pub fn loads(&self, src: &ztensor::Source) -> Result<(), String> {
+        let held = spelled(src);
+        let planned = match &self.held {
+            Held::Pins(pin) => {
+                let was = pin["loads"][&held]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("`{}`: no load of `{held}` is pinned", self.name));
+                return if was == PLANNED {
+                    Ok(())
+                } else {
+                    Err(was.to_string())
+                };
+            }
+            Held::Package(d) => super::loads(d, src).map(drop),
+        };
+        self.record(|| {
+            let was = planned
+                .as_ref()
+                .map_or_else(Clone::clone, |()| PLANNED.into());
+            vec![(format!("loads/{held}"), json!(was))]
+        });
+        planned
+    }
+
     /// The reads the older package asks of a checkpoint (`read`, named
     /// `what`): read while the package is here, and pinned by their count
     /// and digest, which are read after it.
@@ -414,6 +442,9 @@ impl Older {
 
 /// What a checkpoint the older package refused is pinned as.
 const REFUSED: &str = "refused";
+
+/// What a load the older package planned is pinned as.
+const PLANNED: &str = "planned";
 
 /// The older deployments whose checkpoint a plain import cannot read on one
 /// side or the other: a reader takes one plane (a bank of MXFP4 or NVFP4
