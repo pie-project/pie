@@ -10,9 +10,10 @@
 //!
 //! M3.1-Flash ranks its key blocks on every layer, as its release's
 //! `sparse_attention_freq` states (all 1), its three dense layers too; the
-//! older package ranks from layer 3 as M3 does. Its program diverges there
-//! by intent: each older deployment it serves is gated to differ, and the
-//! program reads the release (indexers on every layer) as stored.
+//! older package ranks from layer 3 as M3 does. Its program diverges there by
+//! intent and nowhere else: each older deployment it serves is gated against
+//! the program with that one line set back to 3, and the program as it stands
+//! reads the release (indexers on every layer) as stored.
 
 use poem_ir::ActQuant;
 
@@ -23,6 +24,7 @@ use crate::equivalence::minimax_m3::{
 use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with, within};
 
 const MINI: &str = "minimax_m3_mini.poem";
+const FLASH: &str = "minimax_m31_flash.poem";
 const FLASH_MINI: &str = "minimax_m31_flash_mini.poem";
 
 /// The entry serving the older deployment `name` of the model `id`.
@@ -30,11 +32,11 @@ fn entry(id: &str, name: &str) -> &'static str {
     // M3.1-Flash's mixed release, deployed under M3's spec.
     let flash = name.contains("-mxfp8a8g32-nvfp4a4-");
     match id {
-        "minimax-m3" if flash => "minimax_m31_flash.poem",
+        "minimax-m3" if flash => FLASH,
         "minimax-m3-mini" if flash => FLASH_MINI,
         "minimax-m3" => "minimax_m3_lm.poem",
         "minimax-m3-mini" => MINI,
-        "minimax-m31-flash" => "minimax_m31_flash.poem",
+        "minimax-m31-flash" => FLASH,
         "minimax-m31-flash-mini" => FLASH_MINI,
         other => panic!("`{name}`: no program serves `{other}`"),
     }
@@ -46,53 +48,52 @@ fn ranks_every_layer(entry: &str) -> bool {
     entry.starts_with("minimax_m31_flash")
 }
 
-#[test]
-fn every_older_deployment_is_served_by_its_size_s_program() {
-    let (mut weighed, mut targeted, mut diverged) = (0, 0, 0);
-    for d in crate::equivalence::retired::older_of("minimax_m3") {
-        let entry = entry(&d.model.id, &d.name);
-        if ranks_every_layer(entry) {
-            let why = gate(&d.name, entry, None, None).expect_err(&d.name);
-            assert!(why.contains(entry), "{why}");
-            if d.deploy.weights.len() == 1 {
-                gate_by_target(&d.name, entry, None, None).expect_err(&d.name);
-            }
-            diverged += 1;
-            continue;
-        }
-        gate(&d.name, entry, None, None).unwrap_or_else(|e| panic!("{e}"));
-        weighed += 1;
-        if d.deploy.weights.len() == 1 {
-            gate_by_target(&d.name, entry, None, None).unwrap_or_else(|e| panic!("{e}"));
-            targeted += 1;
-        }
-    }
-    // M3's six; M3.1-Flash's two and the two of M3's spec serving its
-    // mixed release diverge.
-    assert_eq!((weighed, targeted, diverged), (6, 6, 4));
-}
-
-/// Where M3.1-Flash's indexers start is all that sets its program apart:
-/// ranking from layer 3, it serves each older deployment as its package did.
-#[test]
-fn m3_1_flash_ranking_from_layer_3_is_its_older_deployments() {
-    const FLASH: &str = "minimax_m31_flash.poem";
+/// Runs `f` over M3.1-Flash's programs ranking from layer 3, as the older
+/// package does: all that sets them apart from its deployments.
+fn ranking_from_layer_3<T>(f: impl FnOnce() -> T) -> T {
     let from = ("    index_from = 0,\n", "    index_from = 3,\n");
     let older = altered_models(
         &[FLASH, FLASH_MINI],
         &[(FLASH, from.0, from.1), (FLASH_MINI, from.0, from.1)],
     );
-    let mut gated = 0;
-    within(older.path(), || {
-        for d in crate::equivalence::retired::older_of("minimax_m3") {
-            let entry = entry(&d.model.id, &d.name);
-            if ranks_every_layer(entry) {
-                gate(&d.name, entry, None, None).unwrap_or_else(|e| panic!("{e}"));
-                gated += 1;
-            }
+    within(older.path(), f)
+}
+
+/// Gates `d` against `entry`, and by its target where it states one dtype:
+/// whether it did.
+fn gated(d: &crate::equivalence::retired::Older, entry: &str) -> bool {
+    gate(&d.name, entry, None, None).unwrap_or_else(|e| panic!("{e}"));
+    let one = d.deploy.weights.len() == 1;
+    if one {
+        gate_by_target(&d.name, entry, None, None).unwrap_or_else(|e| panic!("{e}"));
+    }
+    one
+}
+
+#[test]
+fn every_older_deployment_is_served_by_its_size_s_program() {
+    let (mut weighed, mut targeted) = (0, 0);
+    let mut flash = Vec::new();
+    for d in crate::equivalence::retired::older_of("minimax_m3") {
+        let entry = entry(&d.model.id, &d.name);
+        if ranks_every_layer(entry) {
+            // As it stands it differs, as intended.
+            let why = gate(&d.name, entry, None, None).expect_err(&d.name);
+            assert!(why.contains(entry), "{why}");
+            flash.push((d, entry));
+            continue;
+        }
+        targeted += usize::from(gated(&d, entry));
+        weighed += 1;
+    }
+    assert_eq!((weighed, targeted), (6, 6));
+    // M3.1-Flash's two, and the two of M3's spec serving its mixed release.
+    assert_eq!(flash.len(), 4);
+    ranking_from_layer_3(|| {
+        for (d, entry) in &flash {
+            gated(d, entry);
         }
     });
-    assert_eq!(gated, 4);
 }
 
 #[test]
@@ -130,14 +131,24 @@ fn the_miniatures_read_their_releases_as_their_older_deployments_do() {
     let dir = Scratch::new("minimax-m3-flash");
     let src = minimax_m3_checkpoint(dir.path(), &M3_MINI, MinimaxM3Layout::Flash);
     let mixed = "minimax-m3-mini-mxfp8a8g32-nvfp4a4-kv-bf16";
-    for why in [
-        gate(mixed, FLASH_MINI, Some(&src), None),
-        gate_as_stored(mixed, FLASH_MINI, &src, None),
-    ] {
-        // The older package ranks from layer 3: the intended divergence.
-        let why = why.expect_err(mixed);
-        assert!(why.contains(FLASH_MINI), "{why}");
-    }
+    let bf16_dir = Scratch::new("minimax-m3-flash-bf16");
+    let bf16_src = minimax_m3_checkpoint(bf16_dir.path(), &M3_MINI, MinimaxM3Layout::Bf16);
+    let bf16 = "minimax-m31-flash-mini-bf16-kv-bf16";
+    ranking_from_layer_3(|| {
+        for (deployment, alike) in [
+            (mixed, gate(mixed, FLASH_MINI, Some(&src), None)),
+            (mixed, gate_as_stored(mixed, FLASH_MINI, &src, None)),
+            (bf16, gate(bf16, FLASH_MINI, Some(&bf16_src), None)),
+            (
+                bf16,
+                gate_by_target(bf16, FLASH_MINI, Some(&bf16_src), None),
+            ),
+            (bf16, gate_as_stored(bf16, FLASH_MINI, &bf16_src, None)),
+        ] {
+            let alike = alike.unwrap_or_else(|e| panic!("{e}"));
+            assert!(alike.contract, "{deployment}: {alike:?}");
+        }
+    });
     // The program reads the release as stored, its indexers on every layer.
     flash_imports_as_stored(&src).unwrap_or_else(|e| panic!("{e}"));
 }
@@ -257,8 +268,8 @@ fn a_quantized_plane_stored_at_other_extents_is_caught() {
     }
 }
 
-/// M3.1-Flash's miniature imports `src` as stored and plans its load (the
-/// older package, which ranks from layer 3, gates none of its deployments).
+/// M3.1-Flash's miniature imports `src` as stored and plans its load with
+/// its indexers on every layer, which no older deployment reads.
 fn flash_imports_as_stored(src: &ztensor::Source) -> Result<(), String> {
     let program = poem::star::Program::open(
         &poem::star::Source::dir(crate::equivalence::models()),
