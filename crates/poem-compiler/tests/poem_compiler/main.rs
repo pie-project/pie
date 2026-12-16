@@ -12,6 +12,7 @@ mod a_grouped_norm_binds_each_groups_own_gain;
 mod a_grouped_target_holds_whole_groups;
 mod a_kv_head_is_held_by_a_group_of_ranks;
 mod a_matmul_and_its_epilogue_fold_into_one_anchored_region;
+mod a_mimo_release_no_deployment_reads_is_refused_by_name;
 mod a_miniature_cut_short_of_its_shared_tail_traces;
 mod a_miniature_cut_to_other_counts_is_read_at_them;
 mod a_named_run_lowers_to_its_region;
