@@ -155,7 +155,10 @@ pub async fn world_of(program: &Program) -> Result<World> {
     }
     let component = &main.component;
     let ty = component.component_type();
-    let exports: Vec<&str> = ty.exports(component.engine()).map(|(name, _)| name).collect();
+    let exports: Vec<&str> = ty
+        .exports(component.engine())
+        .map(|(name, _)| name)
+        .collect();
     [World::Driver, World::Inferlet]
         .into_iter()
         .find(|world| exports.contains(&world.export()))
