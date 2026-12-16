@@ -396,17 +396,16 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             .count(),
     );
 
-    let tokenizer = compile_tokenizer(&source, &metadata)?;
-    match &tokenizer {
-        Some(canonical) => eprintln!(
-            "convert: tokenizer compiled to {} ({} KiB)",
+    let tokenizers = compile_tokenizers(&source, &metadata, deployment)?;
+    for (name, canonical) in &tokenizers {
+        eprintln!(
+            "convert: {name} compiled to {} ({} KiB)",
             tokenizer::canonical::VERSION,
             canonical.byte_size() / 1024
-        ),
-        None => eprintln!(
-            "convert: no tokenizer beside the weights — the artifact will carry none, \
-             and serving it needs one from elsewhere"
-        ),
+        );
+    }
+    if tokenizers.is_empty() {
+        eprintln!("convert: WARNING - {}", no_tokenizer(&source));
     }
     let config = match carry_config(&source)? {
         Some(bytes) => {
@@ -450,9 +449,9 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     let copy_bytes: u64 = split.copies.iter().map(|copy| copy.raw.span_bytes).sum();
 
     let mut meta: Vec<(String, Vec<u8>)> = Vec::new();
-    if let Some(canonical) = &tokenizer {
-        for (path, bytes) in canonical.objects() {
-            meta.push((meta_name(path), bytes.to_vec()));
+    for (name, canonical) in &tokenizers {
+        for (path, bytes) in canonical.objects_under(name) {
+            meta.push((meta_name(&path), bytes));
         }
     }
     if let Some(config) = &config {
@@ -1577,11 +1576,15 @@ pub(crate) fn artifact_path(out: &Path, name: &str) -> PathBuf {
     }
 }
 
+/// The tokenizer file beside the weights: in a release's folder, or in the
+/// folder a lone GGUF lies in.
 fn tokenizer_path(source: &Source) -> Option<PathBuf> {
-    if source.path.is_file() {
+    let gguf = (source.path.extension()).is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
+    if source.path.is_file() && !gguf {
         return None;
     }
-    for dir in [source.path.clone(), source.path.join("tokenizer")] {
+    let base = source.base();
+    for dir in [base.clone(), base.join("tokenizer")] {
         let json = dir.join("tokenizer.json");
         if json.exists() {
             return Some(json);
@@ -1592,6 +1595,16 @@ fn tokenizer_path(source: &Source) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// What an import that finds no tokenizer says.
+fn no_tokenizer(source: &Source) -> String {
+    format!(
+        "no tokenizer beside the weights: the artifact will carry none, and will serve token \
+         ids alone. To have it read text, put the release's tokenizer.json or tiktoken.model \
+         in {} and import again",
+        source.base().display()
+    )
 }
 
 fn backend_word(platform: Platform) -> String {
@@ -2095,7 +2108,36 @@ fn bundles_beside(path: &Path) -> Vec<String> {
     found
 }
 
-pub(crate) fn compile_tokenizer(
+/// The tokenizers an artifact of `deployment` carries, each with the name
+/// its objects go under: those its program states, all of them, or the one
+/// an older package finds beside the weights.
+fn compile_tokenizers(
+    source: &Source,
+    metadata: &Metadata,
+    deployment: &str,
+) -> Result<Vec<(String, tokenizer::canonical::CanonicalTokenizer)>> {
+    let target = runtime::engine::load::deployment(deployment)?;
+    if let Some(served) = target.program()
+        && !served.program.tokenizers().is_empty()
+    {
+        return runtime::model::tokenizers::compiled(&served.program, &source.path).with_context(
+            || {
+                format!(
+                    "{}: the artifact is not written, because one without a working tokenizer \
+                     cannot serve",
+                    source.name
+                )
+            },
+        );
+    }
+    let one = compile_tokenizer(source, metadata)?;
+    Ok(one
+        .map(|one| ("tokenizer".to_string(), one))
+        .into_iter()
+        .collect())
+}
+
+fn compile_tokenizer(
     source: &Source,
     metadata: &Metadata,
 ) -> Result<Option<tokenizer::canonical::CanonicalTokenizer>> {
@@ -3165,10 +3207,10 @@ mod tests {
     /// A program imported to a target (`--spec`) writes an artifact its
     /// entry serves as stored: each object states its format, the stamp
     /// names the entry alone, and the import's own check is that round trip.
-    #[test]
-    fn a_program_s_target_imports_to_an_artifact_its_entry_serves_as_stored() {
-        let home = tempfile::tempdir().expect("home");
-        let lib = home.path().join("lib");
+    /// A two-matrix program's entry, written in `home` with the libraries it
+    /// loads.
+    fn tiny_lm(home: &Path) -> PathBuf {
+        let lib = home.join("lib");
         std::fs::create_dir_all(&lib).expect("lib");
         std::fs::write(
             lib.join("checkpoints.poem"),
@@ -3180,7 +3222,7 @@ mod tests {
             include_str!("../../../models/lib/codec.poem"),
         )
         .expect("codec.poem");
-        let entry = home.path().join("tiny_lm.poem");
+        let entry = home.join("tiny_lm.poem");
         std::fs::write(
             &entry,
             r#"
@@ -3201,6 +3243,109 @@ MODEL = model(
 "#,
         )
         .expect("entry");
+        entry
+    }
+
+    /// A GGUF of `tiny_lm`'s two matrices, holding no tokenizer of its own.
+    fn tiny_gguf(path: &Path) {
+        let string = |out: &mut Vec<u8>, s: &str| {
+            out.extend((s.len() as u64).to_le_bytes());
+            out.extend(s.as_bytes());
+        };
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(2u64.to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        string(&mut out, "general.architecture");
+        out.extend(8u32.to_le_bytes());
+        string(&mut out, "tiny");
+        for (at, name) in ["embed.weight", "head.weight"].into_iter().enumerate() {
+            string(&mut out, name);
+            out.extend(2u32.to_le_bytes());
+            out.extend(16u64.to_le_bytes());
+            out.extend(64u64.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.extend((at as u64 * 4096).to_le_bytes());
+        }
+        out.resize(out.len().next_multiple_of(32) + 8192, 0);
+        std::fs::write(path, out).expect("gguf");
+    }
+
+    #[test]
+    fn a_lone_gguf_is_imported_with_the_tokenizer_beside_it() {
+        let home = tempfile::tempdir().expect("home");
+        let entry = tiny_lm(home.path());
+        let folder = home.path().join("gguf");
+        std::fs::create_dir(&folder).expect("folder");
+        let gguf = folder.join("tiny.gguf");
+        tiny_gguf(&gguf);
+        let artifact = home.path().join("tiny.zt");
+        let carried = || {
+            let options = ImportOptions {
+                source: gguf.to_string_lossy().into_owned(),
+                spec: Some(SpecTarget {
+                    entry: entry.to_string_lossy().into_owned(),
+                    weights: None,
+                    kv: None,
+                    parts: Vec::new(),
+                    drafter: None,
+                }),
+                out: Some(artifact.clone()),
+                force: true,
+                platform: PlatformChoice::Explicit(Platform::Cuda),
+                ..ImportOptions::default()
+            };
+            run(options, &mut NoopObserver).unwrap_or_else(|why| panic!("{why:#}"));
+            let written = checkpoint::file::read::parse_metadata(&artifact).expect("artifact");
+            (written.meta_objects())
+                .filter(|object| object.name.contains("/tokenizer/"))
+                .count()
+        };
+
+        // None beside it: an artifact without one, and the folder named.
+        assert_eq!(carried(), 0);
+        let source = Source {
+            path: gguf.clone(),
+            name: "tiny".to_string(),
+            origin: String::new(),
+        };
+        let why = no_tokenizer(&source);
+        assert!(why.contains(&folder.display().to_string()), "{why}");
+
+        // GPT-2's spelling of each byte: itself where it prints, else the
+        // next character past the bytes.
+        let mut past = 255;
+        let atoms = (0..=255u8).enumerate().map(|(id, byte)| {
+            let atom = match byte {
+                b'!'..=b'~' | 0xA1..=0xAC | 0xAE.. => char::from(byte),
+                _ => {
+                    past += 1;
+                    char::from_u32(past).expect("a character")
+                }
+            };
+            (atom.to_string(), serde_json::json!(id))
+        });
+        let mut vocab: serde_json::Map<String, serde_json::Value> = atoms.collect();
+        vocab.insert("ab".to_string(), serde_json::json!(256));
+        let tokenizer = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false,
+                "trim_offsets": false, "use_regex": true},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false,
+                "trim_offsets": false, "use_regex": true},
+            "model": {"type": "BPE", "vocab": vocab, "merges": ["a b"]}
+        });
+        std::fs::write(folder.join("tokenizer.json"), tokenizer.to_string()).expect("tokenizer");
+        assert_eq!(carried(), tokenizer::canonical::OBJECTS.len());
+    }
+
+    #[test]
+    fn a_program_s_target_imports_to_an_artifact_its_entry_serves_as_stored() {
+        let home = tempfile::tempdir().expect("home");
+        let entry = tiny_lm(home.path());
         let snapshot = home.path().join("snapshot");
         std::fs::create_dir_all(&snapshot).expect("snapshot");
         let header = r#"{"embed.weight":{"dtype":"BF16","shape":[64,16],"data_offsets":[0,2048]},"head.weight":{"dtype":"BF16","shape":[64,16],"data_offsets":[2048,4096]}}"#;

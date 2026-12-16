@@ -3,9 +3,10 @@
 //! put them among its texts, each as the span its handle spells.
 
 use inferlet::media;
+use inferlet::pieces::Mark;
 use inferlet_wire::{ChatRequest, Effort, Message, Part, Role, Thinking};
 
-use crate::template::{self, Piece};
+use crate::template::{self, Encode, Piece};
 
 pub struct Prompt<P = media::Image> {
     pub tokens: Vec<u32>,
@@ -48,7 +49,7 @@ fn effort(req: &ChatRequest) -> Result<&'static str, String> {
     }
 }
 
-pub fn build(req: &ChatRequest, encode: fn(&str) -> Vec<u32>) -> Result<Prompt, String> {
+pub fn build(req: &ChatRequest, encode: Encode) -> Result<Prompt, String> {
     build_with(req, encode, |bytes| {
         let image = media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
         Ok((image.tokens(), image))
@@ -66,7 +67,7 @@ fn texts(m: &Message) -> impl Iterator<Item = &str> {
 /// The prompt, each picture read by `see`: its span's tokens and its handle.
 pub fn build_with<P>(
     req: &ChatRequest,
-    encode: fn(&str) -> Vec<u32>,
+    encode: Encode,
     see: impl Fn(&[u8]) -> Result<(Vec<u32>, P), String>,
 ) -> Result<Prompt<P>, String> {
     let mut out = Prompt {
@@ -78,7 +79,7 @@ pub fn build_with<P>(
         out.tokens.extend_from_slice(ids);
         out.end();
     } else if let Some(raw) = &req.raw_prompt {
-        out.tokens.extend(encode(raw));
+        out.tokens.extend(encode(&[(Mark::Control, raw)]));
         out.end();
     } else {
         out.push(&template::open(effort(req)?, &req.tools), encode);
@@ -136,7 +137,7 @@ pub fn build_with<P>(
 }
 
 impl<P> Prompt<P> {
-    fn push(&mut self, pieces: &[Piece], encode: fn(&str) -> Vec<u32>) {
+    fn push(&mut self, pieces: &[Piece], encode: Encode) {
         for piece in pieces {
             self.tokens.extend(piece.encode(encode));
         }

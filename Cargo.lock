@@ -4235,9 +4235,11 @@ name = "pie-c"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "libc",
  "serde_json",
  "server",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5345,6 +5347,7 @@ dependencies = [
  "chat-template",
  "checkpoint",
  "crossbeam",
+ "daemon",
  "dashmap",
  "engine",
  "eta-compiler",

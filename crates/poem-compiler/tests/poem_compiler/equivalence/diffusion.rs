@@ -120,6 +120,12 @@ pub fn bf16_twin(d: &Older) -> String {
 /// (a quantized deployment's packed planes and their scales are its
 /// import's, not its release's).
 pub fn params_of(deployment: &str) -> Params {
+    traced_dense(deployment, false)
+}
+
+/// [`params_of`], for a package that states a dense deployment as one
+/// dtype (`alone`) and refuses the bf16 twice over.
+fn traced_dense(deployment: &str, alone: bool) -> Params {
     let d = poem_compiler::catalog::repository()
         .deployment(deployment)
         .unwrap_or_else(|| panic!("the catalog serves no `{deployment}`"));
@@ -128,6 +134,9 @@ pub fn params_of(deployment: &str) -> Params {
         dtype: poem::Dtype::Bf16,
         act: None,
     });
+    if alone {
+        dense.weights.truncate(1);
+    }
     let trace = d
         .package()
         .expect("an older deployment is its package's")
@@ -2832,7 +2841,7 @@ pub fn hunyuan3_image_release(deployment: &str) -> Tensors {
 /// layer's routed experts' gate and up banks one `gate_up_proj` (rows
 /// joined), their down bank one `down_proj`.
 pub fn muse_spark_release(deployment: &str) -> Tensors {
-    let params = params_of(deployment);
+    let params = traced_dense(deployment, true);
     let t = "model.language_model.";
     let mut exact: Vec<(String, String)> = vec![
         ("embed".into(), format!("{t}embed_tokens.weight")),

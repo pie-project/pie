@@ -38,6 +38,12 @@ struct Cli {
     /// GGUF), as it is stored.
     weights: Option<String>,
 
+    /// The driver that serves the HTTP API routes: its name (`chatml`) or a
+    /// path to a component (`./my_driver.wasm`), overriding `[model] driver`.
+    /// With none, those routes answer 404.
+    #[arg(long, value_name = "NAME|PATH")]
+    driver: Option<String>,
+
     /// Worker address advertised to `pie-controller` (`host:port`, default `127.0.0.1:8080`).
     #[arg(long, value_name = "ADDR")]
     listen: Option<SocketAddr>,
@@ -129,6 +135,7 @@ impl Cli {
         CommonOverrides {
             model: self.weights.clone().or_else(|| self.model.clone()),
             spec: self.weights.as_ref().and(self.model.clone()),
+            driver: self.driver.clone(),
             listen: self.listen,
             engine: self.engine.clone(),
             devices: self.devices.clone(),
@@ -484,6 +491,9 @@ async fn serve_join(
             )?;
             if args.model.is_none() && follower_doc.model.is_none() {
                 cfg.model = welcome.model;
+                if args.driver.is_some() {
+                    cfg.model.driver.clone_from(&args.driver);
+                }
             }
             apply_worker_fields(&mut cfg, args);
             cfg.engine.expert_parallel_size = welcome.ep_group.ep_size;
@@ -627,6 +637,7 @@ mod tests {
             global: daemon::GlobalArgs::default(),
             model: Some("org/model-\"quoted\"\\path.zt".into()),
             weights: None,
+            driver: Some("chatml".into()),
             listen: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))),
             engine: Some("cpu".into()),
             devices: vec!["cpu:0".into()],
@@ -720,6 +731,7 @@ yield = 0.25
         apply_worker_overrides(&mut cfg, &with_cli).unwrap();
         assert_eq!(cfg.model.name, "default");
         assert_eq!(cfg.model.source, "org/model-\"quoted\"\\path.zt");
+        assert_eq!(cfg.model.driver.as_deref(), Some("chatml"));
         assert_eq!(cfg.engine.expert_parallel_size, 2);
         assert_eq!(cfg.engine.pipeline_parallel_size, 3);
         assert_eq!(cfg.engine.tensor_parallel_size, 4);

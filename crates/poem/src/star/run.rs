@@ -19,12 +19,16 @@ use crate::star::values::{DtypeValue, alloc_precision};
 
 /// How a deployment reads a still: cut into `patch` × `patch` patches in
 /// `block` × `block` blocks, its tokens placed by mrope or in sequence,
-/// spelled between `prefix` and `suffix` as `placeholder` tokens.
+/// spelled between `prefix` and `suffix` (each empty for none) as
+/// `placeholder` tokens: one a block, `row_end` more after each row of
+/// blocks and `end` more after the last.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageSpec {
     pub patch: u32,
     pub block: u32,
     pub mrope: bool,
+    pub row_end: u32,
+    pub end: u32,
     pub prefix: String,
     pub placeholder: String,
     pub suffix: String,
@@ -54,6 +58,9 @@ impl ImageSpec {
             patch: int("patch")?,
             block: int("block")?,
             mrope: field("mrope")?.to_bool(),
+            // A package states neither: its stills are their blocks.
+            row_end: 0,
+            end: 0,
             prefix: text("prefix")?,
             placeholder: text("placeholder")?,
             suffix: text("suffix")?,

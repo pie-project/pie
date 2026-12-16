@@ -39,6 +39,12 @@ fn every_qwen_text_and_deepseek4_entry_states_its_driver() {
                 continue;
             }
             "qwen25_vl" | "qwen3_next_80b_a3b" | "qwen3_next_80b_a3b_mini" => continue,
+            e if ["qwen3_asr_", "qwen3_tts_", "qwen3_vl_", "qwen25_vl_"]
+                .iter()
+                .any(|family| e.starts_with(family)) =>
+            {
+                continue;
+            }
             // DeepSeek's turns over Qwen 2.5's graph.
             "r1_distill_qwen_1p5b" => Some((
                 "deepseek".to_string(),

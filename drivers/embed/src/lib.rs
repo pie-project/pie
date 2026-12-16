@@ -6,18 +6,23 @@
 //! the model gives the roles `bos` and `eos`, each only where the model
 //! states it; ids a request sends are taken as they are. Each input is a
 //! pass of one lane, so one program serves them all, and the passes a fire
-//! can carry go out together. Each pass's row comes back as its vector.
+//! can carry go out together. Each pass's row comes back as its vector, cut
+//! to the request's `dimensions` where the deployment names how ([`Cut`],
+//! its `driver_args`).
 
 use inferlet::eta::prelude::*;
-use inferlet_wire::embeddings::{self, EmbeddingRequest, Input};
+use inferlet_wire::embeddings::{self, EmbeddingRequest, Input, Widths};
 use inferlet_wire::{ApiError, Envelope, emit_error, is_emitted};
+use serde_json::Value;
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String> {
     let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
     envelope.asks_for("/v1/embeddings").map_err(emit_error)?;
     let req = embeddings::parse(&envelope.body).map_err(emit_error)?;
-    let (vectors, tokens) = embed(&req).await.map_err(|e| {
+    let cut =
+        Cut::of_args(&envelope.driver_args).map_err(|e| emit_error(ApiError::openai_server(e)))?;
+    let (vectors, tokens) = embed(&req, &cut).await.map_err(|e| {
         if is_emitted(&e) {
             return e;
         }
@@ -29,6 +34,79 @@ async fn main(input: String) -> Result<String> {
         req.encoding,
         tokens,
     ))
+}
+
+/// How a release's vectors are cut, as its model card says.
+struct Format {
+    name: &'static str,
+    widths: fn() -> Widths,
+    /// Whether the whole vector's mean is taken off before the cut.
+    centered: bool,
+}
+
+const FORMATS: &[Format] = &[
+    // Qwen3-Embedding: any width from 32 up to the size's own.
+    Format {
+        name: "qwen3",
+        widths: || Widths::From(32),
+        centered: false,
+    },
+    // gte-multilingual-base: 128 to 768.
+    Format {
+        name: "gte",
+        widths: || Widths::From(128),
+        centered: false,
+    },
+    // snowflake-arctic-embed v2.0.
+    Format {
+        name: "arctic_v2",
+        widths: || Widths::Of(vec![256]),
+        centered: false,
+    },
+    // nomic-embed-text-v1.5, whose example normalizes the layer first.
+    Format {
+        name: "nomic_v1p5",
+        widths: || Widths::Of(vec![64, 128, 256, 512]),
+        centered: true,
+    },
+];
+
+/// The cut the deployment's `driver_args` name, as `{"format": "qwen3"}`.
+/// With none named a vector is only served whole.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Cut {
+    widths: Widths,
+    centered: bool,
+}
+
+impl Cut {
+    fn of_args(args: &Value) -> std::result::Result<Self, String> {
+        if args.is_null() {
+            return Ok(Self::default());
+        }
+        let args = args
+            .as_object()
+            .ok_or_else(|| format!("the embed driver's `driver_args` is a table, not {args}"))?;
+        if let Some(other) = args.keys().find(|key| *key != "format") {
+            return Err(format!(
+                "the embed driver reads `format` from `driver_args`, not `{other}`"
+            ));
+        }
+        let Some(stated) = args.get("format") else {
+            return Ok(Self::default());
+        };
+        let format = FORMATS.iter().find(|f| stated == f.name).ok_or_else(|| {
+            let names: Vec<&str> = FORMATS.iter().map(|f| f.name).collect();
+            format!(
+                "the embed driver's `driver_args.format` is one of {}, not {stated}",
+                names.join(", ")
+            )
+        })?;
+        Ok(Self {
+            widths: (format.widths)(),
+            centered: format.centered,
+        })
+    }
 }
 
 /// Each input's ids: a text (after the request's prefix) encoded whole by
@@ -80,7 +158,7 @@ fn batches(ids: &[Vec<u32>], max: u32) -> Vec<std::ops::Range<usize>> {
     out
 }
 
-async fn embed(req: &EmbeddingRequest) -> Result<(Vec<Vec<f32>>, u64)> {
+async fn embed(req: &EmbeddingRequest, cut: &Cut) -> Result<(Vec<Vec<f32>>, u64)> {
     let lane = model::lane_of(&[]).map_err(|e| format!("this model binds no plain lane: {e}"))?;
     let width = lane
         .outputs
@@ -88,7 +166,7 @@ async fn embed(req: &EmbeddingRequest) -> Result<(Vec<Vec<f32>>, u64)> {
         .find(|o| o.name == "embeddings")
         .map(|o| o.width)
         .ok_or("this model reads out no `embeddings`; the embed driver serves embedders")?;
-    embeddings::dimensions_fit(req.dimensions, width).map_err(emit_error)?;
+    embeddings::dimensions_fit(req.dimensions, width, &cut.widths).map_err(emit_error)?;
     let ids = tokens(req, model::encode, model::role("bos"), model::role("eos"));
     let seat = model::max_sequence_tokens();
     for (i, ids) in ids.iter().enumerate() {
@@ -114,7 +192,10 @@ async fn embed(req: &EmbeddingRequest) -> Result<(Vec<Vec<f32>>, u64)> {
             landing.push((pass, out, pipe));
         }
         for (pass, out, pipe) in landing {
-            let v: Vec<f32> = out.take_host().await?;
+            let mut v: Vec<f32> = out.take_host().await?;
+            if let Some(width) = req.dimensions {
+                embeddings::cut(&mut v, width as usize, cut.centered);
+            }
             // Its channels go with it, the one just read among them.
             drop(pass);
             pipe.close();
@@ -144,3 +225,37 @@ fn pass(ids: &[u32], state: bool, width: u32, pipe: &Pipeline) -> Result<(Forwar
 
 #[cfg(test)]
 mod golden;
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_cut_is_named_by_its_format_and_refused_by_name() {
+        let cut = |widths, centered| Ok(Cut { widths, centered });
+        assert_eq!(Cut::of_args(&Value::Null), cut(Widths::Whole, false));
+        assert_eq!(Cut::of_args(&json!({})), cut(Widths::Whole, false));
+        assert_eq!(
+            Cut::of_args(&json!({"format": "qwen3"})),
+            cut(Widths::From(32), false)
+        );
+        assert_eq!(
+            Cut::of_args(&json!({"format": "nomic_v1p5"})),
+            cut(Widths::Of(vec![64, 128, 256, 512]), true)
+        );
+        for (args, why) in [
+            (json!([]), "a table"),
+            (json!({"widths": 3}), "`widths`"),
+            (
+                json!({"format": "bert"}),
+                "qwen3, gte, arctic_v2, nomic_v1p5",
+            ),
+            (json!({"format": 3}), "not 3"),
+        ] {
+            let e = Cut::of_args(&args).unwrap_err();
+            assert!(e.contains(why), "{args}: {e}");
+        }
+    }
+}

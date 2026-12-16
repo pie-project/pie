@@ -54,7 +54,15 @@ const char *pie_version(void);
      {"budget_device": "2GiB", "max_context": 4096, "yield": null,
       "sandbox_memory_mb": 512, "max_concurrent_processes": null, "engine": true,
       "frame_size": 4, "frame_dispatch_depth": 2, "verbose": false,
-      "cache_dir": null}
+      "measure": true, "cache_dir": null, "share_dir": null, "spec": null}
+
+   `spec` names the model entry that serves the artifact as stored
+   ("qwen35_d0p8b"); null serves it by its stamp.
+
+   `share_dir` is the `share/pie` directory installed with the library, which
+   holds the policies pie runs by. NULL takes `../share/pie` from the directory
+   the library was loaded from, else from the executable's: an app that links
+   libpie statically, or copies the library without that directory, states it.
 
    One server at a time per process: the next, of any model, starts once this
    one is shut down. */

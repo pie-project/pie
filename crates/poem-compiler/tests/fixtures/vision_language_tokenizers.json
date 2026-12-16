@@ -94,11 +94,11 @@
   "split": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
  },
  {
-  "source": "PaddlePaddle/PaddleOCR-VL tokenizer.json",
+  "source": "PaddlePaddle/PaddleOCR-VL-1.8 tokenizer.json",
   "entries": [
    "paddleocr_vl_1p8.poem"
   ],
-  "vocab": 101314,
+  "vocab": 101316,
   "kind": "sentencepiece_bpe",
   "roles": {},
   "media": [
@@ -112,12 +112,15 @@
    "<s>": 1,
    "</s>": 2,
    "<|end_of_sentence|>": 100272,
+   "<|begin_of_sentence|>": 100273,
    "<|IMAGE_PLACEHOLDER|>": 100295,
    "<|IMAGE_SEP|>": 101303,
    "<|image_pad|>": 101304,
    "<|IMAGE_START|>": 101305,
    "<|IMAGE_END|>": 101306,
-   "<|video_pad|>": 101307
+   "<|video_pad|>": 101307,
+   "<|TEXT_START|>": 101314,
+   "<|TEXT_END|>": 101315
   },
   "unk": 0,
   "prepend": "none"

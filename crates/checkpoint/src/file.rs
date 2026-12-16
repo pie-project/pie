@@ -176,8 +176,10 @@ impl<'a> Sources<'a> {
     }
 
     /// The block factors an FP8 plane is read under: f32 factors beside it as
-    /// `<name>_scale_inv`, or (DeepSeek's release layout) e8m0 exponents beside
-    /// it as `<stem>.scale`. A plane that is not FP8 has none.
+    /// `<name>_scale_inv`, (DeepSeek's release layout) e8m0 exponents beside
+    /// it as `<stem>.scale`, or (compressed-tensors' block FP8) plain factors
+    /// as `<stem>.weight_scale`, one a 128x128 block. A plane that is not FP8
+    /// has none.
     pub fn fp8_block_scale(&self, raw: &RawTensor) -> Option<&'a RawTensor> {
         if !matches!(raw.encoding, Encoding::Raw(DType::E4m3)) {
             return None;
@@ -189,6 +191,16 @@ impl<'a> Sources<'a> {
                 let stem = raw.name.strip_suffix(".weight")?;
                 self.by_name(&format!("{stem}.scale"))
                     .filter(|scale| matches!(scale.encoding, Encoding::Raw(DType::E8m0)))
+                    .or_else(|| {
+                        let blocks: Vec<i64> = raw.shape.iter().map(|n| (n + 127) / 128).collect();
+                        self.by_name(&format!("{stem}.weight_scale"))
+                            .filter(|scale| {
+                                matches!(scale.encoding, Encoding::Raw(DType::F32 | DType::Bf16))
+                                    && raw.shape.len() == 2
+                                    && scale.shape == blocks
+                                    && blocks.iter().product::<i64>() > 1
+                            })
+                    })
             })
     }
 

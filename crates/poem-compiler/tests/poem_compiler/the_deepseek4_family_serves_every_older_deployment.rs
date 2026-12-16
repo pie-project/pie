@@ -15,7 +15,9 @@ use crate::equivalence::deepseek4::{
     Experts, ds4_base_hf, ds4_release, released_fp8, v4_flash, v4_flash_mini, v41_flash_mini,
 };
 use crate::equivalence::qwen::closure;
-use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with, models};
+use crate::equivalence::{
+    Scratch, gate, gate_as_stored, gate_by_target, gate_with, models, served,
+};
 use crate::sparse_gguf::{self, Kv};
 
 /// Each size's model id and the entry serving it.
@@ -243,6 +245,32 @@ fn a_width_stored_otherwise_is_caught_naming_the_tensor() {
     )
     .unwrap_err();
     assert!(why.contains(name), "{why}");
+}
+
+/// V4.1 is published without the table Engram hashes tokens by: the refusal
+/// says what to write, and where.
+#[test]
+fn v41_s_release_without_its_token_map_is_refused_saying_what_to_write() {
+    let dir = Scratch::new("ds41-no-token-map");
+    let src = ds4_release(dir.path(), &v41_flash_mini(), Experts::Mxfp4, true, |t| {
+        t.retain(|t| t.0 != "engram.token_map");
+    });
+    let why = served(V41_MINI, &src)
+        .map_err(|why| why.0)
+        .and_then(|d| {
+            d.contract(&src, poem::Platform::Cuda)
+                .map_err(|why| why.to_string())
+        })
+        .map(|_| ())
+        .unwrap_err();
+    for said in [
+        "`engram.token_map`",
+        "inference/engram.py",
+        "int64 of shape [129280]",
+        "engram_token_map.safetensors",
+    ] {
+        assert!(why.contains(said), "{said}: {why}");
+    }
 }
 
 #[test]

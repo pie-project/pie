@@ -320,7 +320,7 @@ async fn generate(
     // 400 in its protocol's shape.
     let invalid = |e: String| emit_error(protocol.invalid(e));
     let mut matcher = guide(&req, specials).map_err(invalid)?;
-    let mut prompt = prompt::build(&req, inferlet::model::encode).map_err(invalid)?;
+    let mut prompt = prompt::build(&req, inferlet::pieces::encode_marked).map_err(invalid)?;
     let prompt_len = prompt.tokens.len();
     let mut sink = Sink {
         stream: streaming.then(|| ChatStream::new(protocol, &req, host)),
@@ -580,3 +580,5 @@ async fn generate(
 
 #[cfg(test)]
 mod golden;
+#[cfg(test)]
+mod typed_markers;

@@ -200,9 +200,10 @@ pub(crate) fn wordpiece_decode_cleanup(text: String) -> String {
 mod tests {
     use tokenizers::{NormalizedString, Normalizer, normalizers::bert::BertNormalizer};
 
-    /// Characters later Unicode versions gave another category or a
-    /// decomposition, read by two tables of different versions: rare scripts'
-    /// vowel signs.
+    /// Characters Unicode assigned, gave another category or gave a
+    /// decomposition after version 9, rare scripts' vowel signs: we decompose
+    /// by Unicode 18 (`unicode-normalization`), `tokenizers` by Unicode 9
+    /// (`unicode-normalization-alignments`).
     const NEWER: [u32; 15] = [
         0x1734, 0x105C9, 0x105E4, 0x11383, 0x11385, 0x1138E, 0x11391, 0x113C5, 0x113C7, 0x113C8,
         0x1171E, 0x11938, 0x16D68, 0x16D69, 0x16D6A,

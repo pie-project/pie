@@ -50,6 +50,38 @@ fn a_marker_no_tokenizer_pins_is_refused() {
     );
 }
 
+/// A release may mark no start or end, so either may be empty; its run is
+/// still filled with a token, so the placeholder may not.
+#[test]
+fn an_empty_prefix_or_suffix_is_none_and_an_empty_placeholder_is_refused() {
+    let stated = |markers: &str| {
+        let text = UNPINNED
+            .replace(r#"["<s>", "<pad>", "</s>"]"#, markers)
+            .replace(
+                "    struct(embed",
+                "    struct(tokenizer = TOKENIZER, embed",
+            );
+        let text = format!(
+            "TOKENIZER = tokenizer.byte_bpe(vocab = 64, specials = {{\"<pad>\": 3}})\n{text}"
+        );
+        let source = Source::files([("m.poem", text.as_str())]).unwrap();
+        Program::open(&source, "m.poem").map_err(|why| format!("{why:#}"))
+    };
+    let program = stated(r#"["", "<pad>", ""]"#).unwrap();
+    let media = program.media(&poem::star::Knobs::default());
+    let Some(Media::Image(image)) = media.get("vision") else {
+        panic!("it reads stills: {media:?}");
+    };
+    let markers = image.markers.as_ref().expect("its stills are marked");
+    assert_eq!((markers.prefix.as_str(), markers.suffix.as_str()), ("", ""));
+    for markers in [r#"["", "", ""]"#, r#"["<s>", "<pad>", ""]"#] {
+        let Err(why) = stated(markers) else {
+            panic!("{markers} is taken");
+        };
+        assert!(why.contains("no tokenizer of the model pins"), "{why}");
+    }
+}
+
 #[test]
 fn markers_are_a_prefix_a_placeholder_and_a_suffix() {
     let two = UNPINNED.replace(r#"["<s>", "<pad>", "</s>"]"#, r#"["<s>", "</s>"]"#);

@@ -25,6 +25,12 @@ pub const OBJECTS: [&str; 5] = [
 
 pub const OPTIONAL_OBJECTS: [&str; 1] = [UNIGRAM_SCORES];
 
+/// The object `name` of the tokenizer that goes by `prefix`.
+#[must_use]
+pub fn under(prefix: &str, name: &str) -> String {
+    format!("{prefix}/{}", name.trim_start_matches("tokenizer/"))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalTokenizer {
     pub byte_fallback: Vec<u8>,
@@ -67,6 +73,23 @@ impl CanonicalTokenizer {
             vocab_bytes,
             vocab_offsets,
         })
+    }
+
+    /// [`Self::objects`], each under `prefix` in place of `tokenizer`: the
+    /// names one of several tokenizers of an artifact goes by.
+    #[must_use]
+    pub fn objects_under(&self, prefix: &str) -> Vec<(String, Vec<u8>)> {
+        (self.objects().into_iter())
+            .map(|(name, bytes)| (under(prefix, name), bytes.to_vec()))
+            .collect()
+    }
+
+    /// [`Self::from_objects`] of those [`Self::objects_under`] names.
+    pub fn from_objects_under(
+        prefix: &str,
+        mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Self> {
+        Self::from_objects(|name| read(&under(prefix, name)))
     }
 
     pub fn byte_size(&self) -> usize {

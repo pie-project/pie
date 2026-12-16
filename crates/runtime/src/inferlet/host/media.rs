@@ -40,8 +40,8 @@ fn encode(rgb: &Rgb8, budget: Budget) -> Result<EncodedSpan, String> {
         patch: spec.patch,
         block: spec.block,
         mrope: spec.mrope,
-        // An older package states no row ends: its stills are their blocks.
-        ..media::front::Image::default()
+        row_end: spec.row_end,
+        end: spec.end,
     };
     let mut span = image
         .encode(&decode::laid(rgb, &how), how.canvas, decode::resize_exact)

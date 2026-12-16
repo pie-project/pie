@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use grammar::grammar::Grammar;
 use grammar::matcher::GrammarMatcher;
+use inferlet::pieces::Mark;
 use inferlet_wire::{ChatProtocol, Envelope, parse_chat_as};
 use serde_json::{Value, json};
 use tokenizer::{Tokenizer, TokenizerSpec};
@@ -18,15 +19,7 @@ use tokenizer::{Tokenizer, TokenizerSpec};
 use crate::demux::{Demux, Event, Text};
 use crate::{Specials, prompt, template};
 
-/// Scenarios whose text is the encoder's and whose tokens are not.
-const DIFFERS: &[&str] = &[
-    // A message spells a control token: the encoder keeps it text, and a
-    // guest's `encode` reads it as the token.
-    "history_reasoning_inline",
-    "control_tokens_in_text",
-];
-
-fn golden(name: &str) -> Vec<Value> {
+fn recorded(name: &str) -> Vec<Value> {
     let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     serde_json::from_str(&text).unwrap()
@@ -55,6 +48,11 @@ fn encode(text: &str) -> Vec<u32> {
     tokenizer().encode(text)
 }
 
+/// A run of a prompt, its marks kept.
+fn marked(run: &[(Mark, &str)]) -> Vec<u32> {
+    golden::encode(tokenizer(), run)
+}
+
 /// A token's own bytes, a character it splits left split, as the model's
 /// `token_bytes` answers.
 fn bytes(token: u32) -> Vec<u8> {
@@ -68,8 +66,8 @@ fn specials() -> Specials {
 #[test]
 #[ignore = "needs QWEN4_TOKENIZER: Qwen4-35B-A3B's tiktoken.model"]
 fn a_prompt_is_the_tokens_the_releases_encoder_writes() {
-    let scenarios = golden("render.scenario.json");
-    let expected = golden("render.expected.json");
+    let scenarios = recorded("render.scenario.json");
+    let expected = recorded("render.expected.json");
     assert_eq!(expected.len(), scenarios.len());
     for (scenario, want) in scenarios.iter().zip(&expected) {
         assert_eq!(scenario["name"], want["name"]);
@@ -77,7 +75,7 @@ fn a_prompt_is_the_tokens_the_releases_encoder_writes() {
         let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
         let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let prompt = prompt::build_with(&req, encode, |_| {
+        let prompt = prompt::build_with(&req, marked, |_| {
             let span = encode("<|vision_start|><|image_pad|><|vision_end|>");
             Ok((span, ()))
         });
@@ -89,14 +87,7 @@ fn a_prompt_is_the_tokens_the_releases_encoder_writes() {
         let text = tokenizer().decode(&tokens, tokenizer::Specials::Keep);
         assert_eq!(text, want["text"].as_str().unwrap(), "{name}");
         let want: Vec<u32> = serde_json::from_value(want["tokens"].clone()).unwrap();
-        if DIFFERS.contains(&name) {
-            assert_ne!(
-                tokens, want,
-                "{name} is the encoder's now: take it off the list"
-            );
-        } else {
-            assert_eq!(tokens, want, "{name}");
-        }
+        assert_eq!(tokens, want, "{name}");
     }
 }
 
@@ -105,7 +96,7 @@ fn a_prompt_is_the_tokens_the_releases_encoder_writes() {
 fn an_answer_reads_as_the_releases_parser_reads_it() {
     let s = specials();
     assert_eq!(s.stops(), [248046, 248044], "generation_config.json's");
-    for want in golden("parse.expected.json") {
+    for want in recorded("parse.expected.json") {
         let name = want["name"].as_str().unwrap();
         let mut tokens: Vec<u32> = serde_json::from_value(want["tokens"].clone()).unwrap();
         // A thinking cue opened the block already.
@@ -159,7 +150,7 @@ fn a_forced_call_is_held_to_the_protocols_syntax() {
     let s = specials();
     let takes = |name: &str, arguments: &str, cut: usize| {
         let turn = template::assistant("", [].into_iter(), &[(name, arguments)]).unwrap();
-        let tokens: Vec<u32> = turn.iter().flat_map(|piece| piece.encode(encode)).collect();
+        let tokens: Vec<u32> = turn.iter().flat_map(|piece| piece.encode(marked)).collect();
         let at = |token: u32| tokens.iter().position(|&t| t == token).unwrap();
         let body = &tokens[at(s.call_open) + 1..at(s.call_close) - cut];
         let mut matcher =

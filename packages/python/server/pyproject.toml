@@ -30,6 +30,8 @@ python-source = "python"
 python-packages = ["pie"]
 module-name = "pie._engine"
 manifest-path = "Cargo.toml"
+# Built by `scripts/build-policies.sh`, and ignored by git, which maturin goes by.
+include = [{ path = "python/pie/share/**/*", format = ["sdist", "wheel"] }]
 
 [tool.uv.sources]
 pie-client = { path = "../client", editable = true }
