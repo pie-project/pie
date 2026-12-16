@@ -672,9 +672,11 @@ impl Declared {
                         .collect()
                 })
                 .ok_or_else(not_groups)?;
-            if members.len() < 2 {
+            // A group of one is a program's one drafter, as its arguments
+            // name it.
+            if members.is_empty() {
                 anyhow::bail!(
-                    "`model(..., exclusive = ...)`: a group holds two parts or more, not {group}"
+                    "`model(..., exclusive = ...)`: a group holds a part or more, not {group}"
                 );
             }
             for (at, member) in members.iter().enumerate() {
@@ -3067,9 +3069,7 @@ fn evaluate(
         .iter()
         .map(|file| (file.clone(), library.modules[file].clone()))
         .collect();
-    library
-        .modules
-        .retain(|file, _| crate::star::package::is_library(file));
+    library.keep_libraries();
     let model = entry_model(&modules[key], key, args)?;
     if model.value().downcast_ref::<FrozenModel>().is_none() {
         anyhow::bail!(
