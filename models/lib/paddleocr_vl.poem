@@ -17,8 +17,8 @@ load("./peft.poem", "residual_lora")
 load("./reads.poem", "flattened")
 
 # ERNIE 4.5's tokenizer: SentencePiece-style BPE over `▁`-marked spaces,
-# bytes it cannot spell as `<0xNN>` pieces; the markers a driver frames text
-# and stills with pinned where the release spells them. Its other added tokens
+# bytes it cannot spell as `<0xNN>` pieces; the markers text and stills are
+# framed with pinned where the release spells them. Its other added tokens
 # are what it reads and writes, not markers: the digits, a table's cells and
 # a place on a page. A request's text spells them as any other.
 TOKENIZER = tokenizer.sentencepiece_bpe(
@@ -60,7 +60,7 @@ IMAGE = media.image(
     mean = MEAN,
     std = STD,
     # The tokens the host splices a still between and fills it with, until a
-    # driver assembles a still's tokens itself.
+    # still's tokens are assembled apart from the host.
     markers = ["<|IMAGE_START|>", "<|IMAGE_PLACEHOLDER|>", "<|IMAGE_END|>"],
 )
 

@@ -29,8 +29,8 @@ load("./ssm.poem", "gdn_gates")
 load("./tokenizers.poem", "QWEN2_SPLIT_REGEX", "QWEN4_SPLIT_REGEX")
 
 # The Qwen 3.5 tokenizer: byte-level BPE, its 248044 merges' vocabulary
-# then 26 added tokens, each pinned where the release spells it. A driver
-# finds its markers (`<|im_end|>`, `<|vision_start|>`, ...) among these.
+# then 26 added tokens, each pinned where the release spells it. Its markers
+# are (`<|im_end|>`, `<|vision_start|>`, ...) among these.
 QWEN35_SPECIALS = {
     "<|endoftext|>": 248044,
     "<|im_start|>": 248045,

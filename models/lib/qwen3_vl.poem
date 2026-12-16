@@ -75,7 +75,7 @@ IMAGE = media.image(
     mean = MEAN,
     std = STD,
     # The tokens the host splices a still between and fills it with, until a
-    # driver assembles a still's tokens itself.
+    # still's tokens are assembled apart from the host.
     markers = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"],
 )
 

@@ -11,7 +11,7 @@
 # the deployment's precisions hold them. The layers' projections are the
 # group `proj`; the residual blocks (`dense`) and the frequency table
 # (`table`) are held at the compute dtype whatever the import's target. Its
-# kv rows are kept at the deployment's kv dtype. The driver hands it
+# kv rows are kept at the deployment's kv dtype. It is given
 # patches of the series; it states no media.
 
 load("./attn.poem", "attend")
