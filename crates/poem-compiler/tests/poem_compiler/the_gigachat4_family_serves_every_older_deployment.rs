@@ -40,9 +40,14 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
                 gate_by_target(&d.name, entry, Some(&src), None).unwrap_or_else(|e| panic!("{e}"));
             assert!(alike.contract, "{}: {alike:?}", d.name);
             gated.1 += 1;
-            // An FP8 deployment serves no checkpoint as stored: it widens
-            // weights the release keeps FP8 (the MLA's `kv_b_proj`).
-            if d.deploy.weights[0].dtype == poem::Dtype::Bf16 && !fp8 {
+            // The release's FP8 is what an FP8 deployment serves, but for the
+            // MLA's `kv_b_proj`, stored FP8 and held bf16 by both.
+            let stored = if fp8 {
+                poem::Dtype::E4m3tile128
+            } else {
+                poem::Dtype::Bf16
+            };
+            if d.deploy.weights[0].dtype == stored {
                 let alike =
                     gate_as_stored(&d.name, entry, &src, None).unwrap_or_else(|e| panic!("{e}"));
                 assert!(alike.contract, "{}: {alike:?}", d.name);
@@ -51,8 +56,9 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
         }
     }
     // The older package's seven deployments on the FP8 fixture, the five
-    // not FP8 on the bf16 one too; the three bf16 ones served as stored.
-    assert_eq!(gated, (12, 12, 3));
+    // not FP8 on the bf16 one too; the three bf16 ones and the two FP8 ones
+    // served as stored.
+    assert_eq!(gated, (12, 12, 5));
 }
 
 #[test]

@@ -192,15 +192,19 @@ fn every_older_deployment_gated() {
         .unwrap_or_else(|e| panic!("{e}"));
         assert!(alike.contract, "{}: {alike:?}", d.name);
         gated.1 += 1;
-        if !release {
+        // The release's FP8 projections are what an FP8 deployment serves,
+        // but for `kv_b_proj` and the grouped output, stored FP8 and held
+        // bf16 by both.
+        if !release || weights[0] != poem::Dtype::Bf16 {
             let alike =
                 gate_as_stored(&d.name, entry, &src, None).unwrap_or_else(|e| panic!("{e}"));
             assert!(alike.contract, "{}: {alike:?}", d.name);
             gated.2 += 1;
         }
     }
-    // The older package's six deployments; the two bf16 ones as stored.
-    assert_eq!(gated, (6, 6, 2));
+    // The older package's six deployments; the two bf16 ones and the two
+    // FP8 ones as stored.
+    assert_eq!(gated, (6, 6, 4));
 }
 
 #[test]

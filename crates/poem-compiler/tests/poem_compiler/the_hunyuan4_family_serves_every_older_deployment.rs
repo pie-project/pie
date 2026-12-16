@@ -70,6 +70,59 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
     assert_eq!(gated, (13, 13, 6));
 }
 
+/// Hy4-preview-FP8 stores the MLA's `kv_b_proj` MXFP8 too, where the
+/// fixture the older deployments were pinned over holds it bf16: served as
+/// the release stores it, the program holds it bf16 and traces what the
+/// older MXFP8 deployments did, and its load plans.
+#[test]
+fn the_fp8_release_is_served_as_its_older_deployments_serve_it() {
+    for (deployment, entry, c) in [
+        ("hy4-mini-mxfp8a8g32-kv-bf16", MINI, HY4_MINI),
+        (
+            "hy4-preview-mtp-mxfp8a8g32-mxfp8a8g32-mxfp8a8g32-kv-bf16",
+            "hy4_preview.poem",
+            HY4_PREVIEW,
+        ),
+    ] {
+        let dir = Scratch::new("hunyuan4-released");
+        let src = hunyuan4_checkpoint(dir.path(), &c, true, |tensors| {
+            let mut scales = Vec::new();
+            for (name, shape, dtype) in tensors.iter_mut() {
+                if name.ends_with("self_attn.kv_b_proj.weight") {
+                    *dtype = "F8_E4M3";
+                    scales.push((format!("{name}_scale"), vec![shape[0], shape[1] / 32], "U8"));
+                }
+            }
+            assert!(!scales.is_empty());
+            tensors.extend(scales);
+        });
+        let program = poem::star::Program::open(
+            &poem::star::Source::dir(crate::equivalence::models()),
+            entry,
+        )
+        .unwrap();
+        let stored = program.stored_precisions(&src).unwrap();
+        for (weight, held) in &stored {
+            if weight.ends_with("kv_b_proj") {
+                assert_eq!(held.dtype, poem::Dtype::Bf16, "{weight}");
+            }
+        }
+        let mut served = None;
+        let alike = gate_with(deployment, entry, None, None, |knobs| {
+            knobs.precisions = stored;
+            served = Some(knobs.clone());
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(alike.lanes >= 1, "{deployment}: {alike:?}");
+        let is = program
+            .import(&src, poem::Platform::Cuda, &served.unwrap())
+            .unwrap_or_else(|e| panic!("{deployment}: {e:#}"));
+        let held = checkpoint::file::zt::describe(&src).unwrap();
+        checkpoint::plan::build::build(&held, &is, checkpoint::plan::StorageTarget::default())
+            .unwrap_or_else(|e| panic!("{deployment}: {e:#}"));
+    }
+}
+
 #[test]
 fn a_width_other_than_the_release_s_is_caught() {
     let why = altered_gate("hy4-mini-bf16-kv-bf16", MINI, |text| {
