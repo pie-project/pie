@@ -41,6 +41,7 @@ use crate::kernels_metal::{KvPool, PrefillPlan, StateMap, Tensor, Tuning, attn, 
 use engine::rates::{AttnShape, SCAN_SHAPE, Touched};
 use poem_ir::Dtype;
 use profile::rates::Rates;
+use std::{cell::Cell, time::Instant};
 
 /// The rates this backend's estimate weighs a fire by, of
 /// `profile::rates::KEYS` (every one): what its load measures where its
@@ -117,6 +118,7 @@ struct Bench<'a> {
     tuning: &'a Tuning,
     /// `engine::rates::operand_pattern`, made once.
     pattern: Vec<u8>,
+    warm_until: Cell<Option<Instant>>,
 }
 
 impl Bench<'_> {
@@ -161,6 +163,7 @@ impl Bench<'_> {
         let sink = Sink::new(self.device, &frame, &self.pipelines, &self.handles);
         for _ in 0..k {
             let at = turn.next(u32::MAX as usize) as u32;
+            check_limit(&self.warm_until, Instant::now)?;
             encode(&sink, at).map_err(|e| e.to_string())?;
         }
         frame.commit_timed().map_err(|e| e.to_string())
@@ -218,7 +221,7 @@ impl Bench<'_> {
         )?;
         self.frame_of(&turn, encode, 1)?;
         let k = engine::rates::warmed_frames(
-            None,
+            Some(std::time::Duration::from_secs(1)),
             None,
             |k| self.frame_of(&turn, encode, k).map(|s| s * 1e9),
             |why| why,
@@ -581,8 +584,6 @@ pub fn provenance(device: &str) -> (&'static str, String) {
 /// (`engine::rates::rates_at_load`, every engine's rule): as its layers
 /// state them where they state them all; else `device`'s own, measured
 /// before the load is ready, saved to the user's profile under `profiles`.
-/// Metal states no bound on one submission yet, so its frames are capped by
-/// `engine::rates::MAX_FIRES` alone (`engine::rates::timed_frames`).
 pub fn at_load(
     device: &Context,
     chip: profile::Profile,
@@ -649,6 +650,7 @@ pub fn measure_keys(
         pipelines: Pipelines::new(),
         tuning: &tuning,
         pattern: engine::rates::operand_pattern(),
+        warm_until: Cell::default(),
     };
     // The launch first: every rate below takes its dispatches' launches off
     // (engine::rates::rate_from).
@@ -665,9 +667,11 @@ pub fn measure_keys(
             .join(", ")
     ));
     let gap = launch as f64;
-    // Warm the device until its rate stops falling (engine::rates::warm_up):
+    // Warm the device until its rate settles or time runs out:
     // rotations of the widest matmul over its planes.
     {
+        let until = Instant::now() + std::time::Duration::from_secs(30);
+        bench.warm_until.set(Some(until));
         let (m, n, k) = engine::rates::WARM_SHAPE;
         let plane = operand(&bench.pattern, (n * k) as usize * 2);
         let weights = (0..engine::rates::weights_at(n, k))
@@ -678,12 +682,15 @@ pub fn measure_keys(
             .collect::<Result<Vec<(Tensor, Buffer)>, String>>()?;
         let tensors: Vec<Tensor> = weights.iter().map(|(t, _)| *t).collect();
         let touched = Touched::default();
-        let warmed =
-            engine::rates::warm_up(|| bench.matmul_flops(m, n, k, &tensors, &touched, 0.0))?;
+        let rotation = || bench.matmul_flops(m, n, k, &tensors, &touched, 0.0);
+        let warmed = warm_up(&bench.warm_until, rotation)?;
+        bench.warm_until.set(None);
+        let rate = (warmed.steps > 0).then(|| format!("{:.2} TFLOP/s", warmed.last / 1e3));
+        let end = if warmed.capped { "stopped" } else { "settled" };
         say(&format!(
-            "  warm-up: {} rotations of the {m}^3 matmul, settled at {:.2} TFLOP/s",
-            warmed.rotations,
-            warmed.rate / 1e3
+            "  warm-up: {} rotations of the {m}^3 matmul, {} ({end})",
+            warmed.steps,
+            rate.as_deref().unwrap_or("no rate")
         ));
     }
     // The matmul curves: at each width w of engine::rates::GEMM_WIDTHS,
@@ -886,3 +893,49 @@ pub fn measure_keys(
 /// The decode-shaped rows `few_row_tflops` is timed at: 4 to 256, the rows
 /// below the matmul curve's first.
 const FEW_ROWS: [u32; 7] = [4, 8, 16, 32, 64, 128, 256];
+
+fn check_limit(at: &Cell<Option<Instant>>, now: impl FnOnce() -> Instant) -> Result<(), String> {
+    if at.get().is_some_and(|limit| now() >= limit) {
+        at.set(None);
+        return Err("warm-up time limit reached".into());
+    }
+    Ok(())
+}
+
+fn warm_up(
+    until: &Cell<Option<Instant>>,
+    mut rotation: impl FnMut() -> Result<f64, String>,
+) -> Result<engine::rates::Settled, String> {
+    engine::rates::settle(|_| match rotation() {
+        Err(_) if until.get().is_none() => Ok(None),
+        rate => rate.map(Some),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_limit, warm_up};
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn warm_up_stops_when_the_deadline_passes_in_the_first_rotation() {
+        let started = Instant::now();
+        let until = Cell::new(Some(started + Duration::from_secs(30)));
+        let mut submissions = 0;
+        let warmed = warm_up(&until, || {
+            for elapsed in [0, 15, 30, 45] {
+                check_limit(&until, || started + Duration::from_secs(elapsed))?;
+                submissions += 1;
+            }
+            Ok(110.0)
+        })
+        .expect("warm-up");
+        assert!(warmed.capped);
+        assert_eq!(warmed.steps, 0);
+        assert_eq!(submissions, 2);
+        assert!(warmed.last.is_nan());
+    }
+}
