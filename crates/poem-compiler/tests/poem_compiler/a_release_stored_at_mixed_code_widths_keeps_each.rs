@@ -1,7 +1,9 @@
 //! A release storing its weights at several MLX widths is read by its entry
 //! with each weight held as it is stored, but for six-bit codes, which no
 //! dtype holds: those are held decoded, at bf16. The names, shapes and widths
-//! here are `LiquidAI/LFM2.5-24B-A2B-MLX-4bit`'s at 667408d4.
+//! here are `LiquidAI/LFM2.5-24B-A2B-MLX-4bit`'s at 667408d4, and
+//! `mlx-community/Nemotron-3-Ultra-550B-A55B-4bit`'s at bccbfd2b, whose table
+//! and head stay bf16 beside four-bit codes in groups of 32.
 
 use std::path::{Path, PathBuf};
 
@@ -87,6 +89,67 @@ fn lfm2(table: u64, bits: u64) -> Vec<Held> {
     tensors
 }
 
+/// Nemotron 3 Ultra's tensors.
+fn nemotron() -> Vec<Held> {
+    const PATTERN: &str = "MEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME";
+    let mut tensors: Vec<Held> = Vec::new();
+    let mut plain = |name: String, shape: &[u64], dtype, width| {
+        tensors.push((name, shape.to_vec(), dtype, width));
+    };
+    for name in ["backbone.embeddings.weight", "lm_head.weight"] {
+        plain(name.into(), &[131_072, 8192], "BF16", 2);
+    }
+    plain("backbone.norm_f.weight".into(), &[8192], "BF16", 2);
+    for (l, kind) in PATTERN.chars().enumerate() {
+        plain(
+            format!("backbone.layers.{l}.norm.weight"),
+            &[8192],
+            "BF16",
+            2,
+        );
+        let n = |leaf: &str| format!("backbone.layers.{l}.mixer.{leaf}");
+        let coded: &[(&str, &[u64], u64)] = match kind {
+            'M' => &[("in_proj", &[35_072], 8192), ("out_proj", &[8192], 16_384)],
+            '*' => &[
+                ("q_proj", &[8192], 8192),
+                ("k_proj", &[256], 8192),
+                ("v_proj", &[256], 8192),
+                ("o_proj", &[8192], 8192),
+            ],
+            _ => &[
+                ("fc1_latent_proj", &[2048], 8192),
+                ("fc2_latent_proj", &[8192], 2048),
+                ("shared_experts.up_proj", &[10_240], 8192),
+                ("shared_experts.down_proj", &[8192], 10_240),
+                ("switch_mlp.fc1", &[512, 5120], 2048),
+                ("switch_mlp.fc2", &[512, 2048], 5120),
+            ],
+        };
+        for (stem, lead, columns) in coded {
+            let at = |last: u64| [lead, &[last][..]].concat();
+            plain(n(&format!("{stem}.weight")), &at(columns / 8), "U32", 4);
+            plain(n(&format!("{stem}.scales")), &at(columns / 32), "BF16", 2);
+            plain(n(&format!("{stem}.biases")), &at(columns / 32), "BF16", 2);
+        }
+        match kind {
+            'M' => {
+                plain(n("conv1d.weight"), &[18_432, 4, 1], "BF16", 2);
+                plain(n("conv1d.bias"), &[18_432], "BF16", 2);
+                plain(n("norm.weight"), &[16_384], "BF16", 2);
+                for leaf in ["A_log", "D", "dt_bias"] {
+                    plain(n(leaf), &[256], "BF16", 2);
+                }
+            }
+            'E' => {
+                plain(n("gate.weight"), &[512, 8192], "F32", 4);
+                plain(n("gate.e_score_correction_bias"), &[512], "F32", 4);
+            }
+            _ => {}
+        }
+    }
+    tensors
+}
+
 /// `tensors` in a directory of `label`'s, beside `config`, no byte of them
 /// written.
 fn release(label: &str, config: &str, tensors: Vec<Held>) -> PathBuf {
@@ -167,4 +230,21 @@ fn a_release_of_six_bits_throughout_is_held_at_bf16() {
     for t in contract.tensors.iter().filter(|t| t.visibility.is_public()) {
         assert!(format!("{:?}", t.encoding).starts_with("Raw("), "{t:?}");
     }
+}
+
+#[test]
+fn a_bf16_table_beside_stacked_four_bit_experts_is_mlx_s_release() {
+    let config = r#"{"quantization": {"group_size": 32, "bits": 4, "mode": "affine"}}"#;
+    let contract = served(
+        "nemotron_h_ultra",
+        &release("table-apart", config, nemotron()),
+    );
+    for name in ["embed", "head"] {
+        assert_eq!(held(&contract, name), "Raw(Bf16)", "{name}");
+    }
+    let experts = held(&contract, "layers.1.moe.up");
+    assert!(
+        experts.contains("bits_per_element: 4") && experts.contains("group_size: 32"),
+        "{experts}"
+    );
 }

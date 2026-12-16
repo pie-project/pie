@@ -252,16 +252,22 @@ def read_release(b, s, c, mlx):
 
 
 def checkpoints(b, s, c):
+    """NVIDIA's safetensors, each expert apart, or mlx_lm's: told by its
+    stacked experts (one may leave the table bf16), or, where no layer is
+    routed, by its table's scales."""
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    routed = c.pattern.find("E")
+    stacked = "backbone.layers.{}.mixer.switch_mlp.fc1.weight".format(routed)
+    mlx = lambda: has(stacked) if routed >= 0 else has("backbone.embeddings.scales")
     return [
         checkpoint(
             "hf",
-            recognizes = lambda ckpt: has("backbone.embeddings.weight") and not has("backbone.embeddings.scales"),
+            recognizes = lambda ckpt: has("backbone.embeddings.weight") and not mlx(),
             extra = lambda b, s: read_release(b, s, c, False),
         ),
         checkpoint(
             "mlx",
-            recognizes = lambda ckpt: has("backbone.embeddings.scales"),
+            recognizes = lambda ckpt: has("backbone.embeddings.weight") and mlx(),
             extra = lambda b, s: read_release(b, s, c, True),
         ),
     ]
