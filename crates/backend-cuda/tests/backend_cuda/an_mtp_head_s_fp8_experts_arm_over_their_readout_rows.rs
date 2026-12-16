@@ -11,14 +11,13 @@ use std::path::{Path, PathBuf};
 use crate::common::fnv;
 use backend_cuda::Lane;
 use checkpoint::contract::ModelContract;
-use poem::{Dtype, Platform, Precision, Request};
+use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_ir::{ActQuant, Trace};
+use poem_ir::Trace;
 
 /// Qwen 4's miniature with its MTP head, served bf16 but for its routed
 /// experts, held as its FP8 release stores them and computed over as it
 /// states: block FP8, eight picks a token, e4m3 activations a 1x128 block.
-const ENTRY: &str = "qwen4_35b_a3b_mini";
 const ROW: &str = "qwen4_35b_a3b_mini-mtp-bf16-e4m3tile128a8-kv-bf16";
 /// Lanes and tokens a fire, each a load: their windows' rows divide no
 /// readout plane's.
@@ -174,35 +173,10 @@ fn loads(artifact: &Path, trace: &Trace, lanes: u32, ceiling: u32) -> Result<(),
 }
 
 /// [`ROW`]'s trace, lowered: the program's bf16 target with its MTP head,
-/// its `experts` group held at block FP8 over e4m3 activations, which no one
-/// target spells.
+/// its `experts` group held at block FP8 over e4m3 activations, a mix no one
+/// target spells (`poem_compiler::testing` reads it from its tests' mixes).
 fn traced() -> Trace {
-    let deploy = poem_compiler::catalog::spelled_deploy(ENTRY, "mtp-bf16-kv-bf16")
-        .unwrap_or_else(|| panic!("`{ENTRY}` spells its MTP head at bf16"));
-    let target = poem_compiler::catalog::target(ENTRY, deploy.clone())
-        .unwrap_or_else(|why| panic!("{ENTRY}: {}", why.0));
-    let served = target.program().expect("a target is its program's");
-    let mut knobs = served.knobs.clone();
-    let mut held = 0;
-    for (name, group) in served.program.groups() {
-        if group == "experts" {
-            knobs
-                .precisions
-                .insert(name.clone(), Precision::of(Dtype::E4m3tile128));
-            held += 1;
-        }
-    }
-    assert!(held > 0, "`{ENTRY}` has routed experts");
-    knobs.act = Some(
-        [("experts".to_string(), ActQuant::E4m3 { gran: 128 })]
-            .into_iter()
-            .collect(),
-    );
-    let trace = served
-        .program
-        .trace(ROW, Platform::Cuda, &knobs)
-        .unwrap_or_else(|why| panic!("{ROW}: {why:#}"));
-    poem_compiler::catalog::lowered(trace, &deploy).unwrap_or_else(|why| panic!("{ROW}: {why}"))
+    poem_compiler::testing::deployment(ROW).trace(Platform::Cuda)
 }
 
 #[test]
