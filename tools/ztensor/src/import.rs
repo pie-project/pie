@@ -271,7 +271,12 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     );
 
     let stamp = stamp_of_deployment(deployment, platform)?;
-    let final_out = specialized_path(&out_file, &source.name, &stamp, args.out.as_deref());
+    let final_out = specialized_path(
+        &out_file,
+        &entry_of(deployment)?,
+        platform,
+        args.out.as_deref(),
+    );
 
     let clobbered: Vec<&str> = metadata
         .files
@@ -1243,10 +1248,27 @@ fn backend_word(platform: Platform) -> String {
     format!("{platform:?}").to_lowercase()
 }
 
+/// The entry `deployment`, a program's target, serves by: its entry file's
+/// stem, as `[model] spec` names it.
+fn entry_of(deployment: &str) -> Result<String> {
+    let row = runtime::engine::load::deployment(deployment)?;
+    let served = row
+        .program()
+        .ok_or_else(|| anyhow!("`{deployment}` is no program's target"))?;
+    let entry = served.program.entry();
+    Ok(Path::new(entry)
+        .file_stem()
+        .map_or(entry, |stem| stem.to_str().unwrap_or(entry))
+        .to_string())
+}
+
+/// Where an import into a directory lands: `<entry>.<backend>.zt` beside
+/// what it wrote, the one artifact of that entry a backend serves there;
+/// an `--out` naming a `.zt` file lands as named.
 fn specialized_path(
     written: &Path,
-    slug: &str,
-    stamp: &checkpoint::serving::Stamp,
+    entry: &str,
+    platform: Platform,
     out: Option<&Path>,
 ) -> PathBuf {
     if out.is_some_and(|out| {
@@ -1256,7 +1278,7 @@ fn specialized_path(
         return written.to_path_buf();
     }
     match written.parent() {
-        Some(directory) => directory.join(checkpoint::serving::Name::of(stamp, slug).render()),
+        Some(directory) => directory.join(format!("{entry}.{}.zt", backend_word(platform))),
         None => written.to_path_buf(),
     }
 }
@@ -2191,7 +2213,7 @@ mod tests {
         a_destination_that_is_the_source_is_recognized_through_a_symlink();
         #[cfg(unix)]
         remove_cache_file_never_deletes_symlink_target();
-        the_chosen_row_is_in_the_filename_the_dry_run_reports();
+        an_import_is_named_by_its_entry_and_backend();
         two_imports_beside_one_output_spool_apart();
         a_consumed_source_leaves_no_index_over_its_shards();
         import_never_deletes_or_consumes_source_without_explicit_flag();
@@ -2473,23 +2495,21 @@ mod tests {
         assert!(!same_file(&dir.path().join("nowhere.zt"), &real));
     }
 
-    fn the_chosen_row_is_in_the_filename_the_dry_run_reports() {
-        let stamp = checkpoint::serving::Stamp::of("vulkan", "gemma4-e4b-vision-bf16-kv-bf16");
+    fn an_import_is_named_by_its_entry_and_backend() {
         let written = Path::new("/data/models/google--gemma-4-E4B-it/archive.zt");
         assert_eq!(
-            specialized_path(written, "google--gemma-4-E4B-it", &stamp, None),
-            Path::new(
-                "/data/models/google--gemma-4-E4B-it/\
-                 google--gemma-4-e4b-it.gemma4-e4b-vision-bf16-kv-bf16.vulkan.zt"
-            ),
+            specialized_path(written, "gemma4", Platform::Vulkan, None),
+            Path::new("/data/models/google--gemma-4-E4B-it/gemma4.vulkan.zt"),
         );
-        let text = checkpoint::serving::Stamp::of("vulkan", "gemma4-e4b-bf16-kv-bf16");
         assert_ne!(
-            specialized_path(written, "google--gemma-4-E4B-it", &stamp, None),
-            specialized_path(written, "google--gemma-4-E4B-it", &text, None),
+            specialized_path(written, "gemma4", Platform::Vulkan, None),
+            specialized_path(written, "gemma4", Platform::Cuda, None),
         );
         let out = Path::new("/tmp/mine.zt");
-        assert_eq!(specialized_path(out, "whatever", &stamp, Some(out)), out);
+        assert_eq!(
+            specialized_path(out, "whatever", Platform::Vulkan, Some(out)),
+            out
+        );
     }
 
     #[test]

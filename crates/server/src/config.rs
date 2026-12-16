@@ -586,11 +586,11 @@ pub struct ModelConfig {
     pub source: String,
     /// The program that serves the checkpoint: an entry's stem
     /// (`qwen35_d0p8b`, a file of the installed models) or a path to one
-    /// (`./my_model.poem`). It serves the checkpoint (a directory or a
-    /// GGUF) as stored: of the keys below, `kv_dtype` alone applies.
-    /// Unstated, the entry an artifact's stamp names serves it; a checkpoint
-    /// is served by the one entry that reads it, told by its tensors' names
-    /// and shapes, else by a package of the catalog.
+    /// (`./my_model.poem`). It serves the checkpoint (a directory, a GGUF
+    /// or a `.zt` artifact) as stored: of the keys below, `kv_dtype` alone
+    /// applies. Required to serve: here, or as `pie-server <entry>
+    /// <weights>` states it (absent from a config that leaves it to the
+    /// command line).
     #[serde(default)]
     pub spec: Option<String>,
     /// The dtype the kv cache is kept at. Omit for the model's default.

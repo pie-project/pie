@@ -316,12 +316,22 @@ fn check_config(loaded: Option<&LoadedConfig<'_>>) -> Checks {
         ));
     }
     let flavor = server::backend::flavor::resolve(worker.engine.kind, &worker.model.name);
-    let overrides = worker.model.overrides().ok();
-    let want = server::weights::Want {
-        backend: flavor.as_ref().ok().map(|f| f.as_str()),
-        overrides: overrides.as_ref(),
-    };
-    match server::weights::resolve(&worker.model.source, want) {
+    if worker.model.spec.is_none() {
+        out.push((
+            "spec".into(),
+            "`[model] spec` names no program to serve the weights: state the entry \
+             (`spec = \"<entry>\"`) or pass it as `pie-server <entry> <weights>`"
+                .into(),
+            Status::Fail,
+        ));
+    }
+    let named = worker
+        .model
+        .spec
+        .as_deref()
+        .zip(flavor.as_ref().ok())
+        .map(|(spec, flavor)| server::weights::artifact_named(spec, flavor.as_str()));
+    match server::weights::resolve(&worker.model.source, named.as_deref()) {
         Ok(resolved) => out.push((
             "weights".into(),
             match resolved {
