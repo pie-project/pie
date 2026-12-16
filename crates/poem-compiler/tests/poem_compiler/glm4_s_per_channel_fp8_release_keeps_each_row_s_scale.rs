@@ -4,11 +4,12 @@
 //! routed bank at the release's width (128 experts of 1408 rows, 32 spans a
 //! row) is millions of spread factors, and must still plan; on the
 //! miniature, a bank lands each expert's codes as stored and each row's
-//! scale over every span of its row.
+//! scale over every span of its row. Deployed at the release's precision
+//! (`--weights e4m3g128a8`), it reads the release as an import naming none.
 
 use crate::release_values::{
-    Held, Scratch, bytes, imported_as_stored, plane, planned_as_stored, seed, seed_e4m3,
-    write_sparse,
+    Held, Scratch, bytes, contract_as_stored, contract_at, imported_as_stored, plane,
+    planned_as_stored, seed, seed_e4m3, write_sparse,
 };
 
 const VOCAB: u64 = 151_552;
@@ -135,4 +136,50 @@ fn a_routed_bank_holds_each_row_s_scale_over_its_spans() {
             }
         }
     }
+}
+
+#[test]
+fn a_deployment_at_the_release_s_precision_reads_it_as_stored() {
+    let dir = Scratch::new("glm45-air-fp8-target");
+    write_sparse(&dir.0.join("model.safetensors"), &release(16, 4));
+    let entry = "glm45_air_mini.poem";
+    let stored = contract_as_stored(entry, 2, &dir.0).unwrap_or_else(|e| panic!("{e}"));
+    let target = contract_at(entry, poem::Dtype::E4m3g128, 2, &dir.0)
+        .unwrap_or_else(|e| panic!("GLM-4.5-Air-FP8 deployed at e4m3g128 does not import: {e}"));
+    let held = |c: &checkpoint::contract::ModelContract| {
+        c.tensors
+            .iter()
+            .map(|t| (t.name.clone(), format!("{:?}", t.encoding)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (stored, target) = (held(&stored), held(&target));
+    // A deployment joins a projection's legs (`qkv`, `gate_up`): each joined
+    // plane holds the encoding of every leg it joins.
+    let legs = |name: &str| -> Vec<String> {
+        if name.contains(".qkv.") {
+            ["q", "k", "v"]
+                .map(|leg| name.replace(".qkv.", &format!(".{leg}.")))
+                .to_vec()
+        } else if name.contains("gate_up") {
+            ["gate", "up"]
+                .map(|leg| name.replace("gate_up", leg))
+                .to_vec()
+        } else {
+            vec![name.to_string()]
+        }
+    };
+    let mut read = std::collections::BTreeSet::new();
+    for (name, encoding) in &target {
+        for leg in legs(name) {
+            assert_eq!(
+                stored.get(&leg),
+                Some(encoding),
+                "`{name}` is {encoding} where the stored import holds `{leg}` as {:?}",
+                stored.get(&leg)
+            );
+            read.insert(leg);
+        }
+    }
+    let unread: Vec<_> = stored.keys().filter(|name| !read.contains(*name)).collect();
+    assert!(unread.is_empty(), "the deployment leaves {unread:?} unread");
 }
