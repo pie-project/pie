@@ -197,6 +197,9 @@ pub(crate) struct PendingRequest {
     pub(crate) prelaunch_state_copy: Option<StateCopy>,
     pub(crate) frame: Option<FrameStamp>,
     pub(crate) lora_program: bool,
+    /// Held short of device room once ([`crate::planner::RoomHeldFire`]):
+    /// its process is no victim until the fire lands or goes.
+    pub(crate) room_held: Option<crate::planner::RoomHeldFire>,
 }
 
 impl PendingRequest {
@@ -231,6 +234,7 @@ impl PendingRequest {
             prelaunch_state_copy,
             frame,
             lora_program,
+            room_held: None,
         }
     }
 

@@ -1485,10 +1485,13 @@ pub async fn submit_pass_stamped<C: FireContext>(
             if why.is_empty() {
                 why.push("its rows read one another (attention both ways, a block draft, an attention group, inputs or voxels)");
             }
-            return Ok(Err(format!(
-                "pipeline: a pass of {rows_total} rows would run {widest_rows} in one fire, \
-                 past the {capacity} a fire holds, and cannot be cut further: {}",
-                why.join("; ")
+            return Ok(Err(crate::planner::lead_code(
+                crate::planner::NEVER_FITS,
+                format!(
+                    "pipeline: a pass of {rows_total} rows would run {widest_rows} in one fire, \
+                     past the {capacity} a fire holds, and cannot be cut further: {}",
+                    why.join("; ")
+                ),
             )));
         }
         // The pieces in frames of their own, in the order they are cut, so

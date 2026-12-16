@@ -23,8 +23,7 @@ struct TierPool {
     disk: (u32, u32),
     host_cache: u32,
     disk_cache: u32,
-    /// The capacity gate's end and census (none: no gate).
-    context: Option<u32>,
+    /// The capacity census (none: no gate).
     census: Option<super::pool::CapacityCensus>,
 }
 
@@ -90,9 +89,6 @@ impl PoolPort for TierPool {
     }
     fn prepare_demote(&self, _room: usize) -> Option<crate::store::kv::KvResidencyTxn> {
         None
-    }
-    fn context_pages(&self) -> Option<u32> {
-        self.context
     }
     fn capacity_census(&self) -> Option<super::pool::CapacityCensus> {
         self.census

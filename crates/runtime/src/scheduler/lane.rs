@@ -2052,7 +2052,9 @@ impl Lane {
                     if let Some(id) = dup {
                         Err((Vec::new(), anyhow!("channel {id} is already registered")))
                     } else {
-                        match engine.open_channels_and_bind(&plans, &bind.binding) {
+                        match crate::store::vm::guest_take(engine_idx, engine, |engine| {
+                            engine.open_channels_and_bind(&plans, &bind.binding)
+                        }) {
                             Ok((answers, raw_bound)) => {
                                 let mut registered = Vec::with_capacity(plans.len());
                                 let mut finish_err = None;
@@ -2110,7 +2112,9 @@ impl Lane {
                                     waits: false,
                                 };
                             }
-                            match Self::bind(engine, channels, &bind) {
+                            match crate::store::vm::guest_take(engine_idx, engine, |engine| {
+                                Self::bind(engine, channels, &bind)
+                            }) {
                                 Ok((bound, standing)) => Ok((registered, bound, standing)),
                                 Err(error) => Err((registered, error)),
                             }
@@ -2400,7 +2404,7 @@ impl Lane {
     }
 
     fn bind(
-        engine: &mut EngineBox,
+        engine: &mut shard::group::ShardGroup,
         channels: &mut ChannelJoin,
         plan: &crate::engine::InstanceBindingPlan,
     ) -> Result<(BoundInstance, u64)> {
@@ -2438,7 +2442,9 @@ impl Lane {
                 undo(engine, channels, &registered_ids);
                 return Err(anyhow!("channel {} is already registered", plan.id));
             }
-            match crate::engine::verbs::register_channel(engine, engine_idx, plan) {
+            match crate::store::vm::guest_take(engine_idx, engine, |engine| {
+                crate::engine::verbs::register_channel(engine, engine_idx, plan)
+            }) {
                 Ok(channel) => {
                     channels.insert(channel.clone(), plan.host_role);
                     registered_ids.push(plan.id);

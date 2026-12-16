@@ -1260,6 +1260,10 @@ impl ResidencyPlanner {
                         // Waiting at a bind, held or idle, it makes no
                         // progress whatever is in flight of its own.
                         && (!proc.firing() || proc.bind_waiting || proc.idle || proc.held)
+                        // A fire of its held short of device room holds its
+                        // sets' leases until room comes: its eviction would
+                        // wait on the room it was to give ([`super::RoomHeldFire`]).
+                        && proc.room_held == 0
                         // On its way into a process: it was asked back.
                         && (!proc.holder || proc.idle)
                         && proc.state == Residency::Resident
@@ -1382,6 +1386,7 @@ impl ResidencyPlanner {
                 // the victim set chose it (the one rule there).
                 let yields = proc.idle || proc.held || proc.bind_waiting || quiet || !proc.firing();
                 if proc.state != Residency::Resident
+                    || proc.room_held > 0
                     || (snapshot && !(proc.holder && proc.idle))
                     || inner.bind_served(pid)
                     || inner.evicted_for_by(head_pid, pid)
