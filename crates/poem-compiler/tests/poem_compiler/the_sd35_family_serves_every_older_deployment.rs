@@ -23,7 +23,8 @@ const MOVED: &[(&str, &str)] = &[
 /// against diffusers' StableDiffusion3Pipeline. The first weight read
 /// apart is `dit.proj_out`.
 const AFTER_THE_RELEASE: &str = "the program follows the release where the older package did not: \
-    the denoiser's output rows are read in its unpatchify's order (a patch's channels last)";
+    the denoiser's output rows are read in its unpatchify's order (a patch's channels last), \
+    and a patch's position is its row of the table with its grid centred";
 
 #[test]
 fn every_older_deployment_is_served_by_its_size_s_program() {
@@ -31,9 +32,9 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
         .map(|(model, _)| Divergence {
             model,
             why: AFTER_THE_RELEASE,
-            // Under pins the gate names no weight, only that the
-            // checkpoint is read apart.
-            shows: "reads the checkpoint otherwise",
+            // Under pins the gate names no weight, only that the graph
+            // moved.
+            shows: "the graph is",
         })
         .collect();
     let (served, diverged) = serve_every_diverging(
