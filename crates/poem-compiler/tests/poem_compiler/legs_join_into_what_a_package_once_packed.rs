@@ -127,6 +127,85 @@ fn legs_join_into_what_a_package_once_packed() {
     assert_eq!(names, ["qkv", "qkv_bias", "gate_up"]);
 }
 
+struct OneFormat {
+    embed: Weight,
+    gate: Weight,
+    up: Weight,
+    head: Weight,
+}
+
+impl ForwardHybrid for OneFormat {
+    fn states(&self) -> StateRows {
+        StateRows::new()
+    }
+
+    fn forward(&self, inputs: Input) {
+        let x = ops::gather::embed(&inputs.tokens(), &self.embed, VOCAB);
+        let gate = ops::linear::matmul(&x, &self.gate);
+        let up = ops::linear::matmul(&x, &self.up);
+        let f = ops::linear::glu(&gate, poem_ir::GluAct::Swiglu, None, Some(&up), None, None);
+        let logits = ops::linear::lm_head(&f, &self.head);
+        poem::output("logits", &logits, None);
+    }
+}
+
+/// The codes of block FP8 and MXFP8 are all raw e4m3: joined, cut across
+/// two ranks and tiled, they state the format their legs do, and legs of two
+/// formats stay apart, whatever their planes have in common.
+#[test]
+fn a_join_holds_the_format_its_legs_do() {
+    let gated = |gate: Dtype, up: Dtype| {
+        // Block FP8 of no f32 factors and MXFP8 are read against quantized
+        // activations alone.
+        let at = |dtype: Dtype| match dtype {
+            Dtype::Fp8b128 | Dtype::Fp8b32 | Dtype::Mxfp8 => *poem::Precision::ACTED
+                .iter()
+                .find(|p| p.dtype == dtype)
+                .unwrap(),
+            _ => dtype.into(),
+        };
+        let leg = |name: &str, dtype| Weight::at(name, [INTER, HIDDEN], at(dtype)).columns();
+        let model = OneFormat {
+            embed: embed(),
+            gate: leg("gate", gate),
+            up: leg("up", up),
+            head: Weight::sym("head", [u64::from(VOCAB), INTER], Dtype::Bf16),
+        };
+        trace_hybrid("micro", &model, Platform::Cuda)
+    };
+    let formats = [
+        Dtype::E4m3tile128,
+        Dtype::E4m3g128,
+        Dtype::Fp8b128,
+        Dtype::Fp8b32,
+        Dtype::Mxfp8,
+        Dtype::U4g64,
+    ];
+    for format in formats {
+        let packed = poem_compiler::pack::pack(gated(format, format));
+        for world in [1, 2] {
+            let cut = poem_compiler::shard::shard(packed.clone(), world)
+                .unwrap_or_else(|why| panic!("{format:?} across {world}: {why:?}"));
+            let tiled = poem_compiler::tile::tile(cut);
+            let joined = (tiled.params.iter())
+                .find(|p| p.name == "gate_up")
+                .unwrap_or_else(|| panic!("{format:?}: the legs join"));
+            let held = match joined.weight_format() {
+                Dtype::U4g64tiled => Dtype::U4g64,
+                other => other,
+            };
+            assert_eq!(held, format, "across {world}");
+        }
+        for other in formats.into_iter().filter(|o| *o != format) {
+            let packed = poem_compiler::pack::pack(gated(format, other));
+            assert!(
+                packed.params.iter().all(|p| p.name != "gate_up"),
+                "{format:?} joins {other:?}"
+            );
+        }
+    }
+}
+
 const EXPERTS: u64 = 8;
 const TOP_K: u32 = 2;
 

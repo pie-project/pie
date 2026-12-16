@@ -2209,7 +2209,7 @@ struct Group {
     tiled: bool,
 }
 
-/// What each plane the trace reads stands for in its weight: the param's
+/// What each plane the trace reads stands for in its weight: the weight's
 /// format by its dtype's spelling, and the plane's role in it. A companion
 /// plane a trace also reads as a param of its own keeps its role.
 fn planes_of(
@@ -2218,7 +2218,7 @@ fn planes_of(
     use ztensor::format::plane_of::{PlaneOf, Role};
     let mut planes = BTreeMap::new();
     let of = |param: &poem::Param, role| PlaneOf {
-        format: param.dtype.spelling().to_string(),
+        format: param.weight_format().spelling().to_string(),
         role,
     };
     for param in &trace.params {
@@ -3355,6 +3355,155 @@ MODEL = model(
                 served.deploy.weights,
                 vec![poem::Precision::from(poem::Dtype::Bf16)]
             );
+            runtime::catalog::clear_program();
+        }
+        a_weight_of_each_block_format_is_served_from_its_artifact_as_it_was_stored(home.path());
+    }
+
+    /// The artifact of a checkpoint holding one projection in each format
+    /// whose factors are planes of their own states that format of it, and
+    /// its entry plans the artifact by it: the codes of five of them are the
+    /// same raw `e4m3`. (Not MXFP4, whose codes are of its own dtype, and
+    /// which no shared reader takes as a projection.)
+    fn a_weight_of_each_block_format_is_served_from_its_artifact_as_it_was_stored(home: &Path) {
+        use poem::Dtype;
+        let entry = home.join("block_lm.poem");
+        std::fs::write(
+            &entry,
+            r#"
+load("./lib/checkpoints.poem", "read_weight")
+
+def forward(s, inputs):
+    output("logits", s.head(s.proj(s.embed(inputs.tokens()))))
+
+def checkpoints(b, s):
+    read_weight(b, s.embed, "embed.weight")
+    read_weight(b, s.proj, "proj.weight", quantized = "read")
+    read_weight(b, s.head, "head.weight")
+
+MODEL = model(
+    struct(embed = embed(64, 256), proj = linear(256, 128, group = "proj"), head = linear(128, 64), layers = [1]),
+    forward,
+    checkpoints = checkpoints,
+    acts = [dtype.fp8b128a8, dtype.fp8b32a8g32, dtype.mxfp8a8g32],
+)
+"#,
+        )
+        .expect("entry");
+        // Each as a release spells it: the codes, then what scales them.
+        type Plane = (&'static str, &'static str, &'static [u64], u64);
+        let formats: [(Dtype, &[Plane]); 6] = [
+            (
+                Dtype::E4m3tile128,
+                &[
+                    ("proj.weight", "F8_E4M3", &[128, 256], 1),
+                    ("proj.weight_scale_inv", "F32", &[1, 2], 4),
+                ],
+            ),
+            (
+                Dtype::E4m3g128,
+                &[
+                    ("proj.weight", "F8_E4M3", &[128, 256], 1),
+                    ("proj.weight_scale", "F32", &[128, 1], 4),
+                ],
+            ),
+            (
+                Dtype::Fp8b128,
+                &[
+                    ("proj.weight", "F8_E4M3", &[128, 256], 1),
+                    ("proj.scale", "F8_E8M0", &[1, 2], 1),
+                ],
+            ),
+            (
+                Dtype::Fp8b32,
+                &[
+                    ("proj.weight", "F8_E4M3", &[128, 256], 1),
+                    ("proj.scale", "F8_E8M0", &[4, 8], 1),
+                ],
+            ),
+            (
+                Dtype::Mxfp8,
+                &[
+                    ("proj.weight", "F8_E4M3", &[128, 256], 1),
+                    ("proj.weight_scale_inv", "U8", &[128, 8], 1),
+                ],
+            ),
+            (
+                Dtype::Nvfp4,
+                &[
+                    ("proj.weight", "U8", &[128, 128], 1),
+                    ("proj.weight_scale", "F8_E4M3", &[128, 16], 1),
+                    ("proj.weight_scale_2", "F32", &[], 4),
+                    ("proj.input_scale", "F32", &[], 4),
+                ],
+            ),
+        ];
+        for (format, planes) in formats {
+            let dir = home.join(format!("{format:?}"));
+            std::fs::create_dir_all(&dir).expect("snapshot");
+            let mut header = Vec::new();
+            let mut at = 0;
+            let plain: [Plane; 2] = [
+                ("embed.weight", "BF16", &[64, 256], 2),
+                ("head.weight", "BF16", &[64, 128], 2),
+            ];
+            for (name, dtype, shape, width) in plain.iter().chain(planes) {
+                let end = at + shape.iter().product::<u64>() * width;
+                header.push(format!(
+                    r#""{name}":{{"dtype":"{dtype}","shape":{shape:?},"data_offsets":[{at},{end}]}}"#
+                ));
+                at = end;
+            }
+            let header = format!("{{{}}}", header.join(","));
+            let mut file = (header.len() as u64).to_le_bytes().to_vec();
+            file.extend_from_slice(header.as_bytes());
+            file.extend(std::iter::repeat_n(0u8, at as usize));
+            std::fs::write(dir.join("model.safetensors"), file).expect("weights");
+
+            let artifact = home.join(format!("{format:?}.zt"));
+            run(
+                ImportOptions {
+                    source: dir.to_string_lossy().into_owned(),
+                    spec: Some(SpecTarget {
+                        entry: entry.to_string_lossy().into_owned(),
+                        weights: None,
+                        kv: None,
+                        parts: Vec::new(),
+                        drafter: None,
+                    }),
+                    out: Some(artifact.clone()),
+                    force: true,
+                    platform: PlatformChoice::Explicit(Platform::Cuda),
+                    ..ImportOptions::default()
+                },
+                &mut NoopObserver,
+            )
+            .unwrap_or_else(|why| panic!("{format:?}: {why:#}"));
+
+            let src = checkpoint::file::snapshot::open(&artifact).expect("open");
+            let stated = poem_compiler::catalog::artifact_formats(&src)
+                .expect("formats")
+                .expect("stated");
+            assert_eq!(stated["proj"], format);
+            let served = runtime::catalog::serve_program(
+                &entry.to_string_lossy(),
+                &artifact,
+                None,
+                Some(Platform::Cuda),
+            )
+            .unwrap_or_else(|why| panic!("{format:?}: {}", why.0));
+            let trace = served.trace(Platform::Cuda);
+            let proj = trace
+                .params
+                .iter()
+                .find(|p| p.name == "proj")
+                .expect("proj");
+            assert_eq!(proj.weight_format(), format);
+            let contract = runtime::engine::load::contract_for(&trace, &artifact)
+                .unwrap_or_else(|why| panic!("{format:?}: {why}"));
+            let metadata = parse_metadata(&artifact).expect("metadata");
+            checkpoint::plan::compile(&metadata, &contract, decode_target())
+                .unwrap_or_else(|why| panic!("{format:?}: {why}"));
             runtime::catalog::clear_program();
         }
     }

@@ -98,6 +98,7 @@ impl Toy {
             layout: Default::default(),
             placement: Default::default(),
             experts: None,
+            format: None,
         });
         let ty = Ty::Tensor {
             shape: shape.iter().map(|n| Dim::Const(*n)).collect(),
