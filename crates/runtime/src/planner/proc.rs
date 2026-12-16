@@ -60,8 +60,12 @@ pub(super) struct Proc {
     pub(super) peak: (u32, crate::store::rs::RsUnits),
     /// Its holds past its exit; see [`Departure`].
     pub(super) departure: Weak<Departure>,
-    /// Admitted against the state pool: it counts for the fixed sets a
-    /// running working set takes until it leaves.
+    /// Asked for a seat of the state pool ([`super::ResidencyPlanner::admit`]):
+    /// until it starts, its rank says whether it has one.
+    pub(super) seeks_state: bool,
+    /// Started against the state pool: it counts for the fixed sets a
+    /// running working set takes until it leaves
+    /// ([`Self::takes_state_seat`]).
     pub(super) charged: bool,
     /// Its fires on their way through the engine ([`super::FireInFlight`]).
     pub(super) fires: u32,
@@ -232,6 +236,14 @@ impl Proc {
         self.fires > 0 && self.fired_at.elapsed() < super::in_flight::FIRE_PROGRESS
     }
 
+    /// It takes a seat of the state pool: started and not left, but for one
+    /// the schedule holds whose state a pause moved off the device. That one
+    /// stands aside for whom the schedule chose, and takes room again as its
+    /// restore does.
+    pub(super) fn takes_state_seat(&self) -> bool {
+        self.charged && !(self.held && self.state == Residency::Evicted)
+    }
+
     pub(super) fn rank(&self) -> Rank {
         Rank::of(self.key, self.seq).kept(self.kept)
     }
@@ -267,6 +279,7 @@ impl Proc {
             seated: false,
             peak: Default::default(),
             departure: Weak::new(),
+            seeks_state: false,
             charged: false,
             fires: 0,
             fired_at: crate::rt::Instant::now(),
