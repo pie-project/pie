@@ -3,10 +3,10 @@
 //! resampled to the rate the model hears. Other containers are named in the
 //! refusal, so a client knows what to send.
 
-use crate::error::ApiError;
+use compat::OpenAiError;
 
-fn refuse(message: impl Into<String>) -> ApiError {
-    ApiError::invalid(message, Some("file"))
+fn refuse(message: impl Into<String>) -> OpenAiError {
+    OpenAiError::invalid(message, Some("file"))
 }
 
 /// What `bytes` look like, for a file that is not a WAV.
@@ -22,7 +22,7 @@ fn container(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// A WAV file's samples, mono, at `rate` Hz.
-pub fn wav(bytes: &[u8], rate: u32) -> Result<Vec<f32>, ApiError> {
+pub fn wav(bytes: &[u8], rate: u32) -> Result<Vec<f32>, OpenAiError> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(refuse(match container(bytes) {
             Some(kind) => format!("the file is {kind}: send WAV (PCM or float)"),

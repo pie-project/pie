@@ -58,6 +58,7 @@ pub use chat::{
     sse_reasoning, sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
 };
 pub use incoming::Incoming;
+pub use openai::OpenAiError;
 pub use error::{ApiError, emit_error, is_emitted, refusal, reply};
 pub use sse::SseEvent;
 pub use reply::{Finish, Finished, Host, Logprob, Token, call_id};

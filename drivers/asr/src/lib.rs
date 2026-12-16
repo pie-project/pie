@@ -12,13 +12,12 @@
 //! 32, and 16 a second of audio).
 
 pub mod audio;
-pub mod error;
 pub mod format;
 pub mod mel;
 pub mod qwen3;
 pub mod request;
 
-use error::ApiError;
+use compat::OpenAiError;
 use format::Transcript;
 use inferlet::serve::Method;
 use inferlet::{Request, Response};
@@ -33,14 +32,14 @@ pub struct Args {
 }
 
 /// The task a request's `path` asks for.
-pub fn task_of(path: &str) -> Result<Task, ApiError> {
+pub fn task_of(path: &str) -> Result<Task, OpenAiError> {
     let path = path.trim_end_matches('/');
     if path.ends_with("/audio/transcriptions") {
         Ok(Task::Transcribe)
     } else if path.ends_with("/audio/translations") {
         Ok(Task::Translate)
     } else {
-        Err(ApiError {
+        Err(OpenAiError {
             status: 404,
             message: format!(
                 "`{path}` is not served here: the asr driver serves /v1/audio/transcriptions and /v1/audio/translations"
@@ -57,9 +56,9 @@ pub fn max_tokens(args: &Args, seconds: f64) -> usize {
 }
 
 #[inferlet::driver]
-async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
+async fn serve(req: Request, args: Args) -> Result<Response, OpenAiError> {
     if !matches!(req.method, Method::Post) {
-        return Err(ApiError {
+        return Err(OpenAiError {
             status: 405,
             message: "a transcription is a POST".into(),
             param: None,
@@ -72,15 +71,15 @@ async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     answer(&ask, &args).await
 }
 
-async fn answer(ask: &Transcription<'_>, args: &Args) -> Result<Response, ApiError> {
+async fn answer(ask: &Transcription<'_>, args: &Args) -> Result<Response, OpenAiError> {
     let samples = audio::wav(ask.file, mel::RATE)?;
     let program = qwen3::Qwen3Asr::bind().map_err(|why| {
-        ApiError::server(format!(
+        OpenAiError::server(format!(
             "this model has no speech program the asr driver reads (Qwen3-ASR's): {why}"
         ))
     })?;
     if ask.task == Task::Translate {
-        return Err(ApiError::invalid(
+        return Err(OpenAiError::invalid(
             "this model transcribes, and does not translate: send it to /v1/audio/transcriptions",
             Some("model"),
         ));
@@ -88,7 +87,7 @@ async fn answer(ask: &Transcription<'_>, args: &Args) -> Result<Response, ApiErr
     let language = match &ask.language {
         None => None,
         Some(code) => Some(qwen3::language(code).ok_or_else(|| {
-            ApiError::invalid(
+            OpenAiError::invalid(
                 format!("this model does not know the language `{code}`"),
                 Some("language"),
             )
@@ -110,20 +109,20 @@ async fn answer(ask: &Transcription<'_>, args: &Args) -> Result<Response, ApiErr
         temperature: ask.temperature,
     };
     if ask.stream {
-        let mut sse = Response::sse().map_err(|_| ApiError::server("the host opens no stream"))?;
+        let mut sse = Response::sse().map_err(|_| OpenAiError::server("the host opens no stream"))?;
         let heard = program
             .transcribe(&samples, language, context, sampling, &mut |piece| {
                 sse.send_json(None, &format::delta(piece));
             })
             .await
-            .map_err(ApiError::server)?;
+            .map_err(OpenAiError::server)?;
         sse.send_json(None, &format::done(&transcript(heard)));
         return Ok(sse.finish());
     }
     let heard = program
         .transcribe(&samples, language, context, sampling, &mut |_| {})
         .await
-        .map_err(ApiError::server)?;
+        .map_err(OpenAiError::server)?;
     let (content_type, body) = format::body(ask.task, ask.format, &transcript(heard));
     Ok(Response::bytes(
         200,
