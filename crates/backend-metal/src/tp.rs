@@ -343,6 +343,11 @@ mod imp {
     // relay thread shares only `Shared`, which synchronizes itself.
     unsafe impl Send for TpGroup {}
 
+    #[cfg(test)]
+    pub(super) fn page_size() -> usize {
+        page()
+    }
+
     fn page() -> usize {
         // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
         let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -350,6 +355,43 @@ mod imp {
             .ok()
             .filter(|&p| p >= 4096)
             .unwrap_or(16384)
+    }
+
+    /// Why a peer of `spec` is gone, if one is: its process exited, or a
+    /// death descriptor reads end of file (or fails).
+    fn peer_gone(spec: &GroupSpec) -> Option<String> {
+        for &pid in &spec.peer_pids {
+            // SAFETY: signal 0 only probes that `pid` exists.
+            if unsafe { libc::kill(pid, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return Some(format!("peer process {pid} exited"));
+            }
+        }
+        for &fd in &spec.death_fds {
+            let mut poll = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one pollfd, no wait.
+            if unsafe { libc::poll(&mut poll, 1, 0) } > 0 {
+                let mut byte = 0u8;
+                // SAFETY: peeks one byte into a local; the descriptor stays unread.
+                let n = unsafe {
+                    libc::recv(
+                        fd,
+                        (&raw mut byte).cast(),
+                        1,
+                        libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                    )
+                };
+                if n == 0 || poll.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                    return Some(format!("death descriptor {fd} closed"));
+                }
+            }
+        }
+        None
     }
 
     fn os(call: &'static str) -> Fault {
@@ -361,9 +403,10 @@ mod imp {
 
     impl TpGroup {
         /// Opens rank `spec.rank`'s group. Every rank creates or attaches the
-        /// segment (the bootstrap mints a name of its own per group) and sizes
-        /// it alike, from the same `slot_bytes`: no rank waits on another to
-        /// open. Rank 0's relay unlinks the name once every rank attached.
+        /// segment (the bootstrap mints a name of its own per group), laid
+        /// alike from the same `slot_bytes`: the first rank in sizes it, and a
+        /// later one waits only for that size, and only while its peers live.
+        /// Rank 0's relay unlinks the name once every rank attached.
         pub fn open(ctx: &Context, spec: &GroupSpec) -> Result<TpGroup> {
             let refuse = |why: String| Fault::Device {
                 call: "TpGroup::open",
@@ -388,35 +431,50 @@ mod imp {
             let data_bytes = 2 * u64::from(spec.world) * slot_bytes;
             let map_len = header_bytes
                 + usize::try_from(data_bytes).map_err(|_| refuse("too large".into()))?;
+            // The first rank in creates the segment and sizes it; a later
+            // rank opens it and reads the size. macOS sizes a shared-memory
+            // object once, by `ftruncate` on the descriptor that made it, so
+            // a later rank may open it before its creator has sized it: it
+            // waits for the size while every peer lives (a peer that is gone
+            // never sizes it), and the size it reads must be its own.
             // SAFETY: plain POSIX calls on a name we own; results checked.
             let fd = unsafe {
                 let fd = libc::shm_open(
                     name.as_ptr(),
-                    libc::O_CREAT | libc::O_RDWR,
+                    libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
                     0o600 as libc::c_uint,
                 );
                 if fd >= 0 {
-                    // macOS sizes a shared-memory object once; a later rank
-                    // finds it sized and checks it below.
-                    let mut st: libc::stat = std::mem::zeroed();
-                    if libc::fstat(fd, &mut st) != 0 {
+                    if libc::ftruncate(fd, map_len as libc::off_t) != 0 {
+                        let err = os("ftruncate(TpGroup)");
                         libc::close(fd);
-                        return Err(os("fstat(TpGroup)"));
+                        libc::shm_unlink(name.as_ptr());
+                        return Err(err);
                     }
-                    // Two ranks may both find it unsized: the second's
-                    // ftruncate is refused (EINVAL) once the first sized it,
-                    // which the check below reads.
-                    if st.st_size == 0 && libc::ftruncate(fd, map_len as libc::off_t) != 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.raw_os_error() != Some(libc::EINVAL) {
+                    fd
+                } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+                    let fd = libc::shm_open(name.as_ptr(), libc::O_RDWR, 0o600 as libc::c_uint);
+                    if fd < 0 {
+                        return Err(os("shm_open(TpGroup)"));
+                    }
+                    let mut st: libc::stat = std::mem::zeroed();
+                    loop {
+                        if libc::fstat(fd, &mut st) != 0 {
                             libc::close(fd);
-                            return Err(Fault::Device {
-                                call: "ftruncate(TpGroup)",
-                                why: err.to_string(),
-                            });
+                            return Err(os("fstat(TpGroup)"));
                         }
+                        if st.st_size != 0 {
+                            break;
+                        }
+                        if let Some(why) = peer_gone(spec) {
+                            libc::close(fd);
+                            return Err(refuse(format!(
+                                "`{}` was never sized: {why}",
+                                spec.shm_name
+                            )));
+                        }
+                        std::thread::yield_now();
                     }
-                    libc::fstat(fd, &mut st);
                     if st.st_size as usize != map_len {
                         libc::close(fd);
                         return Err(refuse(format!(
@@ -424,12 +482,11 @@ mod imp {
                             spec.shm_name, st.st_size
                         )));
                     }
+                    fd
+                } else {
+                    return Err(os("shm_open(TpGroup)"));
                 }
-                fd
             };
-            if fd < 0 {
-                return Err(os("shm_open(TpGroup)"));
-            }
             // SAFETY: map the segment shared; `fd` is closed once mapped.
             let raw = unsafe {
                 let raw = libc::mmap(
@@ -686,6 +743,11 @@ mod imp {
 /// Two real processes on this Mac's GPU: the test re-runs itself as rank 0
 /// and rank 1 (`PIE_TP_TEST_RANK`), each learning its peer's pid on stdin.
 #[cfg(all(test, target_vendor = "apple"))]
+fn imp_page() -> usize {
+    imp::page_size()
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
 mod tests {
     use std::io::{BufRead, Write};
     use std::process::{Command, Stdio};
@@ -910,6 +972,98 @@ mod tests {
             String::from_utf8_lossy(&oa.stdout).into_owned(),
             String::from_utf8_lossy(&ob.stdout).into_owned(),
         )
+    }
+
+    /// A segment its creator has made but not yet sized: a later rank
+    /// waits for the size while its peer lives, then attaches.
+    #[test]
+    fn a_rank_waits_for_its_creator_to_size_the_segment() {
+        if !crate::device::present() {
+            return;
+        }
+        let shm = format!("/pie-tpt-{}-sz", std::process::id());
+        let name = std::ffi::CString::new(shm.clone()).unwrap();
+        // SAFETY: a fresh name of this test's own.
+        let fd = unsafe {
+            libc::shm_open(
+                name.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600 as libc::c_uint,
+            )
+        };
+        assert!(fd >= 0, "the creator makes the segment");
+        let spec = GroupSpec {
+            shm_name: shm.clone(),
+            rank: 1,
+            world: 2,
+            peer_pids: vec![std::process::id() as i32],
+            death_fds: vec![],
+            slot_bytes: u64::from(N) * 4,
+        };
+        let opener = std::thread::spawn(move || {
+            let ctx = Context::bind().unwrap();
+            TpGroup::open(&ctx, &spec).map(|g| g.world())
+        });
+        // The opener finds it unsized for a while: its creator sizes it late.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let ps = super::imp_page();
+        let len = ps + 2 * 2 * (u64::from(N) as usize * 4).next_multiple_of(ps);
+        // SAFETY: sizes the descriptor that made the segment.
+        assert_eq!(
+            unsafe { libc::ftruncate(fd, len as libc::off_t) },
+            0,
+            "the creator sizes it"
+        );
+        assert_eq!(opener.join().unwrap().expect("the later rank attaches"), 2);
+        // SAFETY: closes and unlinks what this test made.
+        unsafe {
+            libc::close(fd);
+            libc::shm_unlink(name.as_ptr());
+        }
+    }
+
+    /// A segment whose creator exited before sizing it: a later rank refuses
+    /// it, naming the gone peer, and does not wait on it.
+    #[test]
+    fn a_rank_refuses_a_segment_its_gone_creator_never_sized() {
+        if !crate::device::present() {
+            return;
+        }
+        let shm = format!("/pie-tpt-{}-gone", std::process::id());
+        let name = std::ffi::CString::new(shm.clone()).unwrap();
+        // SAFETY: a fresh name of this test's own.
+        let fd = unsafe {
+            libc::shm_open(
+                name.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600 as libc::c_uint,
+            )
+        };
+        assert!(fd >= 0, "the creator makes the segment");
+        let mut gone = Command::new("true").spawn().unwrap();
+        let pid = gone.id() as i32;
+        gone.wait().unwrap();
+        let ctx = Context::bind().unwrap();
+        let why = TpGroup::open(
+            &ctx,
+            &GroupSpec {
+                shm_name: shm,
+                rank: 1,
+                world: 2,
+                peer_pids: vec![pid],
+                death_fds: vec![],
+                slot_bytes: u64::from(N) * 4,
+            },
+        )
+        .err()
+        .expect("an unsized segment of a gone peer is refused")
+        .to_string();
+        assert!(why.contains("never sized"), "{why}");
+        // SAFETY: closes and unlinks what this test made.
+        unsafe {
+            libc::close(fd);
+            libc::shm_unlink(name.as_ptr());
+        }
     }
 
     /// The worker's entry: inert unless the pair test spawned it.
