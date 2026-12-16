@@ -3477,6 +3477,16 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
             )))
         }
         DType::U8 if beside("weight_scale_2").is_some_and(|n| has(&n)) => Ok(Dtype::Nvfp4),
+        // The same stacked a bank at a time (Muse Spark's experts), the
+        // scales under `{name}_weight_scale` and `{name}_weight_scale_2`.
+        DType::U8
+            if matches!(
+                stored_encoding(src, &format!("{name}_weight_scale")),
+                Ok(Encoding::Raw(DType::E4m3))
+            ) && has(&format!("{name}_weight_scale_2")) =>
+        {
+            Ok(Dtype::Nvfp4)
+        }
         // compressed-tensors' NVFP4: e2m1 pairs (`.weight_packed`) beside a
         // `.weight_global_scale`.
         DType::U8
@@ -3486,7 +3496,13 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
         {
             Ok(Dtype::Nvfp4)
         }
-        other => Ok(other),
+        plain @ (DType::Bf16 | DType::F16 | DType::F32) => Ok(plain),
+        // Integers are no weight's values: they are codes, and codes whose
+        // scales are not found are refused, never served as the bytes they
+        // are stored in.
+        codes => Err(illegible(format!(
+            "`{name}` holds {codes:?} codes beside no scales a reader here names"
+        ))),
     }
 }
 
@@ -3998,6 +4014,57 @@ mod tests {
         a_tensor_rank_loads_its_block_of_a_bank_cut_by_its_experts();
         mxfp4_codes_are_told_as_mxfp4_however_they_are_spelled();
         deepseek_s_planes_are_told_by_the_blocks_their_exponents_scale();
+        codes_whose_scales_are_not_found_are_refused();
+    }
+
+    /// A container of zeroed planes, each at its leaf.
+    fn planes_of(
+        dir: &std::path::Path,
+        planes: &[(&str, &[u64], ztensor::Leaf, u64)],
+    ) -> ztensor::Source {
+        let path = dir.join("model.zt");
+        let mut planes = planes.to_vec();
+        // A container is written in its names' order.
+        planes.sort_by(|a, b| a.0.cmp(b.0));
+        let mut writer = ztensor::Writer::create(&path).expect("the container opens");
+        for (name, shape, leaf, width) in planes {
+            let bytes = vec![0u8; (shape.iter().product::<u64>() * width) as usize];
+            writer
+                .add(name, shape.to_vec(), leaf, &bytes)
+                .expect("a plane lands");
+        }
+        writer.finish().expect("the container closes");
+        ztensor::Source::open(&path).expect("it reads back")
+    }
+
+    /// Bytes are codes: NVFP4 where their scales are beside them, however a
+    /// release spells them, and refused by name where none are found. Plain
+    /// floats are told as they are.
+    fn codes_whose_scales_are_not_found_are_refused() {
+        use ztensor::Leaf;
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let src = planes_of(
+            dir.path(),
+            &[
+                ("bank", &[2, 8, 32], Leaf::U8, 1),
+                ("bank_weight_scale", &[2, 8, 4], Leaf::E4M3, 1),
+                ("bank_weight_scale_2", &[2], Leaf::F32, 4),
+                ("half", &[2, 8, 32], Leaf::U8, 1),
+                ("half_weight_scale", &[2, 8, 4], Leaf::E4M3, 1),
+                ("bare.weight", &[8, 32], Leaf::U8, 1),
+                ("signed.weight", &[8, 32], Leaf::I8, 1),
+                ("words.weight", &[8, 8], Leaf::U32, 4),
+                ("plain.weight", &[8, 64], Leaf::BF16, 2),
+            ],
+        );
+        let w = Weight::sym("w", [8, 64], Dtype::Bf16);
+        assert_eq!(stored_dtype(&src, &w, "bank").expect("told"), Dtype::Nvfp4);
+        let plain = stored_dtype(&src, &w, "plain.weight").expect("told");
+        assert_eq!(plain, Dtype::Bf16);
+        for name in ["half", "bare.weight", "signed.weight", "words.weight"] {
+            let why = stored_dtype(&src, &w, name).expect_err(name);
+            assert!(why.to_string().contains(name), "{why}");
+        }
     }
 
     /// DeepSeek-V4's planes beside `{stem}.scale` e8m0 exponents: e4m3 codes
@@ -4109,8 +4176,9 @@ mod tests {
         assert_eq!(told("bank"), Dtype::Mxfp4);
         assert_eq!(told("dotted"), Dtype::Mxfp4);
         assert_eq!(told("expert.weight"), Dtype::Mxfp4);
-        // Bytes beside a scale of another extent are bytes.
-        assert_eq!(told("odd"), Dtype::U8);
+        // Bytes beside a scale of another extent are told as nothing.
+        let why = stored_dtype(&src, &w, "odd").expect_err("no scales are found");
+        assert!(why.to_string().contains("odd"), "{why}");
     }
 
     /// A bank of four experts cut along its experts over two tensor ranks:

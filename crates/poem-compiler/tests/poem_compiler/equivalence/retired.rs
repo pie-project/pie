@@ -585,13 +585,21 @@ pub fn listed(deployment: &str, spelled: impl FnOnce() -> Tensors) -> Tensors {
         }
         return tensors;
     }
+    release(deployment)
+}
+
+/// The tensors `pins/releases/<name>.json` lists.
+pub fn release(name: &str) -> Tensors {
+    let file = dir()
+        .with_file_name("releases")
+        .join(format!("{name}.json"));
     let text = std::fs::read_to_string(&file).expect("the release's list is read");
     let list: Value = serde_json::from_str(&text)
         .unwrap_or_else(|e| panic!("{} does not parse: {e}", file.display()));
     let mut tensors = Tensors::default();
     for (name, word) in named(&list["tensors"]) {
         let (dtype, shape) = word.split_once(' ').expect("a dtype and a shape");
-        let dtype = *(["BF16", "F16", "F32", "I64"].iter())
+        let dtype = *(["BF16", "F16", "F32", "I64", "U8", "U32", "F8_E4M3"].iter())
             .find(|d| **d == dtype)
             .unwrap_or_else(|| panic!("`{name}` is stored as {dtype}"));
         let shape: Vec<u64> = (shape.split(',').filter(|n| !n.is_empty()))

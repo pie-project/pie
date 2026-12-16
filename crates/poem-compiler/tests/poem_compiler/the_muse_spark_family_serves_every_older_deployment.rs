@@ -12,7 +12,7 @@
 use crate::equivalence::diffusion::{
     Faults, each_fault_is_caught, muse_spark_release, serve_every,
 };
-use crate::equivalence::gate_with;
+use crate::equivalence::{gate_with, serves_release};
 
 /// Each size's model id and the entry serving it.
 const MOVED: &[(&str, &str)] = &[
@@ -72,4 +72,19 @@ fn activations_quantized_otherwise_than_the_deployment_are_caught() {
     )
     .unwrap_err();
     assert!(why.contains(entry), "{why}");
+}
+
+/// The quantized releases as they are published: unsloth's NVFP4 (experts
+/// stacked a bank at a time) and Quark's MXFP4 (a plane an expert).
+#[test]
+fn the_quantized_releases_are_served_as_stored() {
+    const ENTRY: &str = "muse_spark_open.poem";
+    let nvfp4 = [
+        "muse-spark-open-bf16-nvfp4-kv-bf16",
+        "muse-spark-open-bf16-nvfp4a4-kv-bf16",
+        "muse-spark-open-bf16-nvfp4a4-kv-e4m3",
+    ];
+    serves_release("muse-spark-open-nvfp4", ENTRY, &nvfp4, None);
+    let mxfp4 = ["muse-spark-open-bf16-mxfp4-kv-bf16"];
+    serves_release("muse-spark-open-quark-mxfp4", ENTRY, &mxfp4, None);
 }

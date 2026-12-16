@@ -364,6 +364,23 @@ pub fn gate_as_stored(
     )
 }
 
+/// Each of `deployments` served by `entry` over the published release
+/// `release` (its list in `pins/releases/`): imported as the older package
+/// imports it ([`gate`]), and served as it is stored ([`gate_as_stored`]).
+pub fn serves_release(release: &str, entry: &str, deployments: &[&str], ids: Option<&Ids>) {
+    let dir = Scratch::new(release);
+    let src = retired::release(release).write(dir.path());
+    for &deployment in deployments {
+        for alike in [
+            gate(deployment, entry, Some(&src), ids),
+            gate_as_stored(deployment, entry, &src, ids),
+        ] {
+            let alike = alike.unwrap_or_else(|e| panic!("{release}: {e}"));
+            assert!(alike.contract, "{release}: {deployment}: {alike:?}");
+        }
+    }
+}
+
 fn gated(
     deployment: &str,
     entry: &str,
