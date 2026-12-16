@@ -16,12 +16,15 @@
 //! decode past the largest activation rung's tokens is refused by name there
 //! until a fold can commit some rows and drop others.
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     #[serde(default = "default_max_tokens")]
@@ -106,11 +109,11 @@ fn report(generated: &[u32], n: u32, sink: u32, window: u32, fires: u32) -> Resu
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
+    let template = Format::asked(input.format.as_deref())?;
     let sink = input.sink_size;
     let window = input.window_size.max(1);
 
-    let mut prompt = chat::system_user("You are a helpful assistant.", &input.prompt);
-    prompt.extend(chat::cue());
+    let mut prompt = template.prompt(Some("You are a helpful assistant."), &input.prompt, None)?;
     if prompt.is_empty() {
         prompt.push(0);
     }
@@ -155,10 +158,10 @@ async fn main(input: Input) -> Result<Output> {
     let first = first_out.take_host::<i32>().await? as u32;
 
     let mut generated = Vec::with_capacity(input.max_tokens);
-    if !chat::is_stop(first) {
+    if !template.is_stop(first) {
         generated.push(first);
     }
-    if generated.len() >= input.max_tokens || chat::is_stop(first) {
+    if generated.len() >= input.max_tokens || template.is_stop(first) {
         pipeline.close();
         return report(&generated, n, sink, window, 0);
     }
@@ -191,7 +194,7 @@ async fn main(input: Input) -> Result<Output> {
     run_ahead(&pipeline, &decode, budget, async || {
         let token = token_out.take_host::<i32>().await? as u32;
         fires += 1;
-        if chat::is_stop(token) {
+        if template.is_stop(token) {
             return Ok(ControlFlow::Break(()));
         }
         generated.push(token);

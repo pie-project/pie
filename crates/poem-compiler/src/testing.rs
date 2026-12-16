@@ -1,10 +1,11 @@
 //! The deployments tests name, in every crate that compiles a model: those
 //! [`crate::catalog::deployment`] spells, and a program held at a mix of
 //! precisions, which no one target is. A server reads a mix from the
-//! checkpoint that stores it; a test without one names it here.
+//! checkpoint that stores it; a test without one names it, and the mixes
+//! are stated for tests alone in `tests/mixes.json`, not here.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use poem::Precision;
 use poem::star::{Deploy, Knobs, Program, Source, precision_of};
@@ -12,60 +13,30 @@ use poem_ir::Dtype;
 
 use crate::catalog::{self, Deployment};
 
-/// A mix: the entries it is held in, by how their names start, its
-/// precisions as a name spells them, and the one each group of weights is
-/// held at, or each weight whose name ends so (`.gate_up.gate`), the later
-/// over the earlier. A group not named is bf16.
-type Mix = (
-    &'static str,
-    &'static str,
-    &'static [(&'static str, &'static str)],
-);
+/// A mix (`tests/mixes.json`, which says what one is): the entries it is
+/// held in, by how their names start; its precisions as a name spells them;
+/// and the precision each group of weights is held at, or each weight whose
+/// name ends so, the later over the earlier.
+#[derive(serde::Deserialize)]
+struct Mix {
+    entry: String,
+    precisions: String,
+    groups: Vec<(String, String)>,
+}
 
-const MIXES: &[Mix] = &[
-    ("deepseek_v4", "bf16-mxfp4", &[("experts", "mxfp4")]),
-    (
-        "deepseek_v4_",
-        "fp8b128a8-mxfp4a8",
-        &[("proj", "fp8b128a8"), ("experts", "mxfp4a8")],
-    ),
-    (
-        "deepseek_v41_",
-        "u4g64-mxfp4",
-        &[
-            ("proj", "u4g64"),
-            ("dense", "u4g64"),
-            ("experts", "mxfp4"),
-            ("table", "mxfp8"),
-        ],
-    ),
-    (
-        "deepseek_v41_",
-        "fp8b32a8g32-mxfp4a8g32",
-        &[
-            ("proj", "fp8b32a8g32"),
-            ("experts", "mxfp4a8g32"),
-            ("table", "mxfp8"),
-        ],
-    ),
-    // Every gate but the last layer's in groups of 32.
-    (
-        "deepseek_v4_flash_mini",
-        "u4g64-u2g64",
-        &[
-            ("proj", "u4g64"),
-            ("dense", "u4g64"),
-            ("experts", "u2g64"),
-            (".gate_up.gate", "u2g32"),
-            (".4.mlp.gate_up.gate", "u2g64"),
-        ],
-    ),
-    (
-        "glm47",
-        "bf16-nvfp4a4-nvfp4",
-        &[("experts", "nvfp4a4"), ("mlp", "nvfp4")],
-    ),
-];
+/// The mixes tests name, read from the checkout the tests run in.
+static MIXES: LazyLock<Vec<Mix>> = LazyLock::new(|| {
+    #[derive(serde::Deserialize)]
+    struct Mixes {
+        mixes: Vec<Mix>,
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mixes.json");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|why| panic!("{} is not read: {why}", path.display()));
+    let mixes: Mixes = serde_json::from_str(&text)
+        .unwrap_or_else(|why| panic!("{} does not parse: {why}", path.display()));
+    mixes.mixes
+});
 
 /// The deployment `name` spells: one [`catalog::deployment`] knows, else
 /// [`mixed`].
@@ -82,7 +53,7 @@ pub fn deployment(name: &str) -> Deployment {
         .unwrap_or_else(|| panic!("`{name}` spells no deployment"))
 }
 
-/// The deployment `name` spells by one of [`MIXES`]:
+/// The deployment `name` spells by one of the mixes (`tests/mixes.json`):
 /// `{entry}-{parts}-{precisions}-kv-{kv}`.
 ///
 /// # Panics
@@ -92,27 +63,35 @@ pub fn deployment(name: &str) -> Deployment {
 pub fn mixed(name: &str) -> Option<Deployment> {
     let (entry, deploy, groups) = name.split_once('-').and_then(|(entry, rest)| {
         let held = |mix: &&Mix| {
-            let words = format!("-{}-kv-", mix.1);
-            entry.starts_with(mix.0) && format!("-{rest}").contains(&words)
+            let words = format!("-{}-kv-", mix.precisions);
+            entry.starts_with(&mix.entry) && format!("-{rest}").contains(&words)
         };
-        let (.., groups) = MIXES.iter().find(held)?;
-        Some((entry, catalog::spelled_deploy(entry, rest)?, *groups))
+        let mix = MIXES.iter().find(held)?;
+        Some((entry, catalog::spelled_deploy(entry, rest)?, &mix.groups))
     })?;
-    Some(of_groups(name, entry, deploy, groups))
+    let groups: Vec<(&str, &str)> = (groups.iter())
+        .map(|(group, word)| (group.as_str(), word.as_str()))
+        .collect();
+    Some(of_groups(name, entry, deploy, &groups))
 }
 
 /// The repository's program `entry` served as `deploy` states under `name`,
 /// each of `groups` held at its precision.
 fn of_groups(name: &str, entry: &str, deploy: Deploy, groups: &[(&str, &str)]) -> Deployment {
-    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let program = Program::open(&Source::dir(&models), &format!("{entry}.poem"))
-        .unwrap_or_else(|why| panic!("`{entry}` does not open: {why:#}"));
+    let program = Program::open(
+        &Source::dir(catalog::models_dir()),
+        &format!("{entry}.poem"),
+    )
+    .unwrap_or_else(|why| panic!("`{entry}` does not open: {why:#}"));
     let mut knobs = Knobs {
         kv: Some(deploy.kv),
         compute: Some(Dtype::Bf16),
         parts: Some((deploy.parts.iter().chain(&deploy.drafter).cloned()).collect()),
         layers: deploy.layers,
         yarn: deploy.yarn,
+        // Exactly the activations the words spell: a group no word quantizes
+        // reads them as they are, whatever the model states of its release.
+        act: Some(Default::default()),
         ..Knobs::default()
     };
     for (group, word) in groups {
@@ -129,7 +108,10 @@ fn of_groups(name: &str, entry: &str, deploy: Deploy, groups: &[(&str, &str)]) -
         }
         assert!(held > 0, "`{entry}` has no group `{group}`");
         if let Some(act) = precision.act {
-            knobs.act.insert((*group).to_string(), act);
+            knobs
+                .act
+                .get_or_insert_default()
+                .insert((*group).to_string(), act);
         }
     }
     let digest = program

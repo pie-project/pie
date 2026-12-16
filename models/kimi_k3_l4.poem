@@ -36,7 +36,6 @@ SIZE = struct(
     situ_beta = 4.0,
     situ_cap = 25.0,
     norm_eps = 1e-5,
-    driver = "kimi",
 )
 
 MODEL = kimi_k3(SIZE)

@@ -146,6 +146,7 @@ pub fn families() -> Families {
 
 /// Checks a local checkpoint/adapter directory or packed `.zt` artifact at `source`.
 pub fn check(source: &str, platform: Platform) -> Result<Checked> {
+    runtime::catalog::require().map_err(|why| anyhow::anyhow!("{why}"))?;
     let path = Path::new(source);
     if path.is_file()
         && path
@@ -160,36 +161,52 @@ pub fn check(source: &str, platform: Platform) -> Result<Checked> {
     Ok(of_folder(source, path, platform))
 }
 
-fn of_zt_file(source: &str, path: &Path) -> Checked {
+pub(crate) fn of_zt_file(source: &str, path: &Path) -> Checked {
     let mut checked = blank(source, Kind::Model);
+    let layout = match checkpoint::file::serve::layout_of(path) {
+        Ok(Some(layout)) => layout,
+        Ok(None) => return unsupported(checked, "the `.zt` file states no serving layout"),
+        Err(e) => return unsupported(checked, &format!("cannot read `.zt` header: {e}")),
+    };
+    let platform = match crate::import::parse_platform(&layout.backend) {
+        Ok(p) => p,
+        Err(e) => return unsupported(checked, &format!("{e:#}")),
+    };
+    // One imported for an entry is served by it, as stored.
+    match checkpoint::file::serve::source_of(path) {
+        Ok(Some(source)) => {
+            let entry = source.entry;
+            if !runtime::catalog::entries().contains(&entry) {
+                return unsupported(
+                    checked,
+                    &format!(
+                        "it was imported for the entry `{entry}`, which this build ships no program of"
+                    ),
+                );
+            }
+            return match entry_serves(&entry, path, platform) {
+                Ok(served) => {
+                    let quant = quant_of(&served);
+                    Checked {
+                        verdict: Verdict::Ready,
+                        package: Some(format!("{entry}.poem")),
+                        backend: Some(layout.backend),
+                        deployment: Some(served.name),
+                        quant,
+                        ..checked
+                    }
+                }
+                Err(e) => unsupported(checked, &format!("{e:#}")),
+            };
+        }
+        Ok(None) => {}
+        Err(e) => return unsupported(checked, &format!("cannot read `.zt` header: {e}")),
+    }
     let stamp = match checkpoint::file::serve::stamp_of(path) {
         Ok(Some(s)) => s,
         Ok(None) => return unsupported(checked, "the `.zt` file carries no serving stamp"),
         Err(e) => return unsupported(checked, &format!("cannot read `.zt` header: {e}")),
     };
-    let platform = match crate::import::parse_platform(&stamp.backend) {
-        Ok(p) => p,
-        Err(e) => return unsupported(checked, &format!("{e:#}")),
-    };
-    // One of an entry this build embeds is served by it, as stored.
-    if let Some(entry) = stamp.package.strip_suffix(".poem")
-        && runtime::catalog::entries().contains(&entry)
-    {
-        return match entry_serves(entry, path, platform) {
-            Ok(served) => {
-                let quant = quant_of(&served);
-                Checked {
-                    verdict: Verdict::Ready,
-                    package: Some(stamp.package),
-                    backend: Some(stamp.backend),
-                    deployment: Some(served.name),
-                    quant,
-                    ..checked
-                }
-            }
-            Err(e) => unsupported(checked, &format!("{e:#}")),
-        };
-    }
     if let Err(e) = runtime::engine::load::verify_artifact(path, platform) {
         return unsupported(checked, &format!("{e:#}"));
     }

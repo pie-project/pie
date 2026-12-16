@@ -19,7 +19,7 @@ load("./elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./nn.poem", "causal_conv", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./norm.poem", "rmsnorm_gated")
 load("./peft.poem", "residual_lora")
-load("./qwen35.poem", "CHAT_QWEN38", "TOKENIZER")
+load("./qwen35.poem", "TOKENIZER")
 load("./rope.poem", _yarn = "yarn")
 load("./ssm.poem", "gdn_gates")
 
@@ -422,7 +422,4 @@ def qwen36_bonsai(c, layers = None, yarn = None):
         checkpoints = lambda b, s: checkpoints(b, s, c),
         parts = {"self": "draft_kv"} if ends_in_attn else {},
         precisions = precisions,
-        # Ternary-Bonsai 2.5 ships Qwen 3.8's chat template, not Qwen 3.6's.
-        driver = "chatml",
-        driver_args = CHAT_QWEN38,
     )

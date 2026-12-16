@@ -866,6 +866,16 @@ impl Precision {
         },
     ];
 
+    /// Whether a product over weights stored at `dtype` may quantize its
+    /// activations as `act` ([`Precision::ACTED`]).
+    #[must_use]
+    pub fn pairs(dtype: Dtype, act: ActQuant) -> bool {
+        Precision::ACTED.contains(&Precision {
+            dtype,
+            act: Some(act),
+        })
+    }
+
     #[must_use]
     pub const fn of(dtype: Dtype) -> Precision {
         Precision { dtype, act: None }

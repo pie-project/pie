@@ -26,8 +26,8 @@
 
 mod verify;
 
+use chat::formats::named::Format;
 use inferlet::beam::BeamGroup;
-use inferlet::chat;
 use inferlet::eta::prelude::*;
 use serde::Deserialize;
 use verify::{Record, Taps};
@@ -35,6 +35,9 @@ use verify::{Record, Taps};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     /// The prompt as token ids, in place of the chat-templated `prompt`.
@@ -108,6 +111,7 @@ fn advance<T: Copy>(rows: &[Vec<T>], picked: &[T], parents: &[u32]) -> Result<Ve
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<String> {
+    let template = Format::asked(input.format.as_deref())?;
     let max_steps = input.max_tokens;
     let b = input.beams;
     if b == 0 {
@@ -123,11 +127,7 @@ async fn main(input: Input) -> Result<String> {
 
     let prompt: Vec<u32> = match &input.prompt_tokens {
         Some(tokens) => tokens.clone(),
-        None => {
-            let mut p = chat::system_user(&input.system, &input.prompt);
-            p.extend(chat::cue_thinking(!input.no_think));
-            p
-        }
+        None => template.prompt(Some(&input.system), &input.prompt, Some(!input.no_think))?,
     };
     if prompt.is_empty() {
         return Err("empty prompt".into());

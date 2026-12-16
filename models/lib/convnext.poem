@@ -9,7 +9,7 @@
 # deployment's precisions hold them. The blocks' pointwise projections are
 # the group `proj`, or `dense` where their width is no multiple of 64 (held
 # at the compute dtype whatever the import's target); the classifier is
-# `head`, at the compute dtype. The driver hands it pixels; it states no
+# `head`, at the compute dtype. It is given pixels; it states no
 # media.
 
 load("./elemwise.poem", "residual_add")

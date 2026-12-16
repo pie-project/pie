@@ -1,0 +1,20 @@
+//! Each family's chat formats: the releases' templates a driver writes a
+//! prompt by, named as a configuration's `driver_args.format` names them,
+//! and the knobs it may state besides. Plain data and functions over
+//! [`inferlet::pieces`], so a guest that is no driver writes a release's
+//! prompt as its driver does.
+
+pub mod chatml;
+pub mod deepseek;
+pub mod gemma;
+pub mod glm;
+pub mod inkling;
+pub mod inst;
+pub mod invoke;
+pub mod latent;
+pub mod lfm;
+pub mod llama;
+pub mod minimax;
+pub mod named;
+pub mod nemotron;
+pub mod turns;

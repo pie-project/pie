@@ -4,12 +4,14 @@ The shortest complete inferlet: the README's example. `text-completion-py`
 is the same program with a device loop-carried decode.
 """
 
-from inferlet import chat, model
+from inferlet import model
 from inferlet.eta import ForwardPass, Pipeline, StateGeometry, WorkingSet, intrinsics, reduce_argmax
 
 
 async def main(input: dict) -> dict:
-    tokens = chat.prefix() + model.encode(input.get("prompt", "The capital of France is"))
+    prompt = input.get("prompt", "The capital of France is")
+    bos = model.role("bos")  # the token the model opens on, where it has one
+    tokens = ([] if bos is None else [bos]) + model.encode(prompt)
     max_tokens = int(input.get("max_tokens", 8))
     ws = WorkingSet()  # the sequence's state, whatever the model keeps
     pipe = Pipeline()

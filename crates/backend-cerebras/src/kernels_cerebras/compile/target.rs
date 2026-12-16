@@ -707,7 +707,7 @@ pub(crate) const SHIPPING: [&str; 9] = [
     "gemma4-e2b-bf16-kv-bf16",
     "gemma4-e4b-bf16-kv-bf16",
     "gemma4-12b-bf16-kv-bf16",
-    "gptoss-20b-bf16-mxfp4-kv-bf16",
+    "gpt_oss_20b-bf16-mxfp4-kv-bf16",
 ];
 
 /// The search's plan of catalog deployment `name`, searched once a test run.
@@ -724,9 +724,7 @@ pub(crate) fn searched(name: &str) -> Planned {
         .or_default()
         .clone();
     cell.get_or_init(|| {
-        let t = poem_compiler::catalog::parse(name)
-            .unwrap_or_else(|| panic!("{name} parses"))
-            .trace(poem_ir::Platform::Cerebras);
+        let t = poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cerebras);
         plan(&t, &Ask::default()).unwrap_or_else(|e| panic!("{name}: {e}"))
     })
     .clone()
@@ -739,9 +737,7 @@ mod tests {
     use crate::kernels_cerebras::compile::program::Program;
 
     fn trace(name: &str) -> Trace {
-        poem_compiler::catalog::parse(name)
-            .unwrap_or_else(|| panic!("{name} parses"))
-            .trace(poem_ir::Platform::Cerebras)
+        poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cerebras)
     }
 
     /// A multimodal deployment (what `pie serve` identifies from a checkpoint with its vision
@@ -769,7 +765,7 @@ mod tests {
             ("gemma4-e2b-bf16-kv-bf16", KernelSet::Shared),
             ("gemma4-e4b-bf16-kv-bf16", KernelSet::Shared),
             ("gemma4-12b-bf16-kv-bf16", KernelSet::Windows),
-            ("gptoss-20b-bf16-mxfp4-kv-bf16", KernelSet::Experts),
+            ("gpt_oss_20b-bf16-mxfp4-kv-bf16", KernelSet::Experts),
             ("llama31-8b-bf16-kv-bf16", KernelSet::Own),
         ] {
             let p = searched(name).plan;

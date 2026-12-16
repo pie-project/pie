@@ -9,7 +9,7 @@
 # Its weights state no dtype: the deployment's precisions hold them. The
 # layers' projections are the group `proj`; the residual blocks (`dense`)
 # and the decoder's token table (`table`) are held at the compute dtype
-# whatever the import's target. The driver hands it patches of the series;
+# whatever the import's target. It is given patches of the series;
 # it states no media.
 
 load("./elemwise.poem", "relu", "residual_add")

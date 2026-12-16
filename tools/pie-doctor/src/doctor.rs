@@ -377,65 +377,76 @@ fn installed(inferlets_dir: Option<&Path>, name: &str) -> Option<Program> {
 }
 
 fn check_builtin_inferlets(inferlets_dir: Option<&Path>) -> Checks {
-    let mut programs: Vec<&str> = client::COMPAT_ROUTES
-        .iter()
-        .map(|(_, name)| *name)
-        .collect();
-    programs.sort_unstable();
-    programs.dedup();
-    programs
-        .into_iter()
-        .map(|name| {
-            let routes: Vec<&str> = client::COMPAT_ROUTES
-                .iter()
-                .filter(|(_, program)| *program == name)
-                .map(|(route, _)| *route)
-                .collect();
-            let routes = routes.join(", ");
-            let builtin = builtins::find(name).map(|builtin| Program {
-                name: name.to_string(),
-                hash: ProgramHash::of(builtin.component),
-            });
-            match (builtin, installed(inferlets_dir, name)) {
-                (Some(builtin), None) => (
-                    name.to_string(),
-                    format!("{builtin} built in, serves {routes}"),
-                    Status::Pass,
+    let what = "every `/v1/*` and `/v1beta/*` request";
+    let driver = match installed(inferlets_dir, client::DRIVER) {
+        Some(overridden) => (
+            client::DRIVER.to_string(),
+            format!(
+                "{overridden} in `[runtime] inferlets_dir` serves {what} in the bound driver's place"
+            ),
+            Status::Pass,
+        ),
+        None => (
+            client::DRIVER.to_string(),
+            format!("the driver `[model] driver` binds serves {what}"),
+            Status::Pass,
+        ),
+    };
+    let legacy = runtime::inferlet::driver::LEGACY.iter().map(|name| {
+        let builtin = builtins::find(name).map(|builtin| Program {
+            name: name.to_string(),
+            hash: ProgramHash::of(builtin.component),
+        });
+        match (builtin, installed(inferlets_dir, name)) {
+            (Some(builtin), None) => (
+                name.to_string(),
+                format!("{builtin} built in, serves a package's model's requests of its API with no driver bound"),
+                Status::Pass,
+            ),
+            (Some(builtin), Some(overridden)) => (
+                name.to_string(),
+                format!(
+                    "{builtin} built in; {overridden} in `[runtime] inferlets_dir` serves in its place"
                 ),
-                (Some(builtin), Some(overridden)) => (
-                    name.to_string(),
-                    format!(
-                        "{builtin} built in; {overridden} in `[runtime] inferlets_dir` serves {routes} in its place"
-                    ),
-                    Status::Pass,
-                ),
-                (None, Some(overridden)) => (
-                    name.to_string(),
-                    format!("{overridden} installed, serves {routes} (not built into this binary)"),
-                    Status::Pass,
-                ),
-                (None, None) => (
-                    name.to_string(),
-                    format!("not built into this binary, so {routes} answer 404"),
-                    Status::Warn,
-                ),
-            }
-        })
-        .collect()
+                Status::Pass,
+            ),
+            (None, Some(overridden)) => (
+                name.to_string(),
+                format!("{overridden} installed (not built into this binary)"),
+                Status::Pass,
+            ),
+            (None, None) => (
+                name.to_string(),
+                "not built into this binary, so a package's model needs a driver bound".to_string(),
+                Status::Warn,
+            ),
+        }
+    });
+    std::iter::once(driver).chain(legacy).collect()
 }
 
 fn check_models(overlay_dir: Option<&Path>, kernels_dir: Option<&Path>) -> Checks {
-    let embedded = runtime::catalog::embedded();
-    let pkg_count = runtime::catalog::embedded_tree().packages.len();
-    let dep_count = embedded.deployments().count();
-    let mut out = vec![(
-        "embedded".to_string(),
-        format!(
-            "{pkg_count} built-in packages, {dep_count} deployments (in-memory, zero disk seeding)"
-        ),
-        Status::Pass,
-    )];
-    for why in runtime::catalog::template_faults(&embedded) {
+    let mut out = Checks::new();
+    match runtime::catalog::require() {
+        Ok(()) => {
+            let shipped = runtime::catalog::shipped_catalog();
+            out.push((
+                "shipped".to_string(),
+                format!(
+                    "{} model entries, {} packages, {} deployments",
+                    runtime::catalog::entries().len(),
+                    shipped.packages().len(),
+                    shipped.deployments().count()
+                ),
+                Status::Pass,
+            ));
+        }
+        Err(why) => out.push(("shipped".to_string(), why.to_string(), Status::Fail)),
+    }
+    for why in runtime::catalog::shipped_faults() {
+        out.push(("shipped".to_string(), why.to_string(), Status::Fail));
+    }
+    for why in runtime::catalog::template_faults(&runtime::catalog::shipped_catalog()) {
         out.push(("template".to_string(), why.to_string(), Status::Fail));
     }
     if let Some(dir) = overlay_dir {
@@ -715,27 +726,28 @@ mod tests {
     }
 
     #[test]
-    fn every_route_is_served_by_a_built_in_program_and_vice_versa() {
+    fn every_legacy_api_program_is_built_in_and_vice_versa() {
         if builtins::all().is_empty()
             && std::env::var_os("PIE_BUILTINS").is_some_and(|v| v == "skip")
         {
             return;
         }
-        let routes = client::COMPAT_ROUTES;
-        for (route, name) in routes {
-            assert!(
-                builtins::find(name).is_some(),
-                "{route}: {name} is not built in"
-            );
+        let legacy = runtime::inferlet::driver::LEGACY;
+        for name in legacy {
+            assert!(builtins::find(name).is_some(), "{name} is not built in");
         }
         for builtin in builtins::all() {
             assert!(
-                routes.iter().any(|(_, name)| *name == builtin.name)
+                legacy.contains(&builtin.name)
                     || builtin.name == runtime::offload::prefill::PROGRAM,
-                "{} is built in but neither a route nor the runtime runs it",
+                "{} is built in but neither a package's API nor the runtime runs it",
                 builtin.name
             );
         }
+        assert!(
+            builtins::find(client::DRIVER).is_none(),
+            "the drivers' one name is the bound driver's, no built-in's"
+        );
     }
 
     #[test]

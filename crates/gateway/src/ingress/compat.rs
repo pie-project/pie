@@ -1,8 +1,14 @@
-//! The API-compatible HTTP routes: a thin relay to the built-in inferlets.
+//! The API relay: every `/v1/*` and `/v1beta/*` request the gateway does not
+//! answer itself goes, as it came, to the driver of the model it names.
 //!
-//! The gateway knows no API here. Each route maps to an inferlet name; the
-//! request arrives at the inferlet as `{"path", "query", "body", "time"}`;
-//! and the inferlet's events come back as the HTTP response, decided by the
+//! The gateway knows no API's routes here. Every request launches
+//! [`client::DRIVER`] on a worker serving the model the request names (a JSON
+//! body's `model`, a form's `model` field, the model a `/v1beta/models/...`
+//! path names; none, or `pie`/`default`, is any model), and arrives there as
+//! `{"method", "path", "query", "headers", "body", "time"}`: a JSON body as
+//! itself, a form as the object [`multipart`] reads it into, no body as `{}`.
+//! The driver answers the paths it serves and refuses the rest (a 404 in its
+//! API's shape). Its events come back as the HTTP response, decided by the
 //! first event it emits:
 //!
 //! - `message` — a streamed reply. The response is `text/event-stream`, and
@@ -18,15 +24,16 @@
 //!   any other error text is a 500.
 //!
 //! A streamed reply whose worker is lost after the client had output goes
-//! on elsewhere: each frame names, under `continuation`, the tokens it
+//! on elsewhere: each frame may name, under `continuation`, the tokens it
 //! covers (taken off before the client sees it), and the request is
 //! launched again with them, the new run dropping the frames the client
-//! has. These APIs alone are continued, because their meaning is known
-//! here; any other program's turn ends and its client retries.
+//! has. A driver whose frames name none is not continued; its turn ends and
+//! its client retries.
 //!
 //! These routes carry no authentication: pie is an offline, single-user
-//! server, and every compat request runs as tenant `default` unless an
-//! `x-plex-tenant` header names another.
+//! server, and every request runs as tenant `default` unless an
+//! `x-plex-tenant` header names another. Credentials a client sends anyway
+//! are not passed on ([`forwarded`]).
 //!
 //! Hints (props, to the runtime) come from `x-plex-hint-<name>` headers (JSON if it parses) over a
 //! `plex` body object; `x-plex-session` names the session; `prompt` defaults to
@@ -40,13 +47,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::{
     Json,
     body::Bytes,
-    extract::{Query, State, rejection::BytesRejection},
-    http::{HeaderMap, StatusCode, Uri, header},
+    extract::{Path, Query, State, rejection::BytesRejection},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{MethodRouter, post},
 };
 use client::{ClientMessage, Props, ServerMessage};
 use fabric::gateway::{Priority, Tokens};
@@ -60,46 +66,68 @@ use crate::ingress::identity::REQUEST_ID_HEADER;
 use crate::session::{Identity, Resume, SessionError, SessionHandle, TokenRx, TurnInput};
 use crate::worker::MAX_CLIENT_FRAME_BYTES;
 
-/// Route → the built-in inferlet that serves it.
-pub use client::COMPAT_ROUTES as ROUTES;
+/// The handler of every `/v1/*` and `/v1beta/*` path the gateway does not
+/// answer itself, of any method: the request relayed to the model's driver.
+pub async fn relay_request(
+    State(state): State<GatewayState>,
+    method: Method,
+    uri: Uri,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let dialect = Dialect::of(uri.path(), &headers);
+    match body {
+        Ok(body) => relay(state, dialect, method, uri, query, headers, body).await,
+        Err(why) if why.status() == StatusCode::PAYLOAD_TOO_LARGE => too_large(
+            dialect,
+            multipart::boundary(&headers).map(|_| multipart::largest_file()),
+        ),
+        Err(why) => refused(dialect, why.status(), &why.body_text()),
+    }
+}
 
-/// The handler for one of [`ROUTES`]: a `POST` relayed to `inferlet`.
-pub fn route(inferlet: &'static str) -> MethodRouter<GatewayState> {
-    post(
-        move |State(state): State<GatewayState>,
-              uri: Uri,
-              Query(query): Query<HashMap<String, String>>,
-              headers: HeaderMap,
-              body: Result<Bytes, BytesRejection>| async move {
-            match body {
-                Ok(body) => relay(state, inferlet, uri, query, headers, body).await,
-                Err(why) if why.status() == StatusCode::PAYLOAD_TOO_LARGE => too_large(
-                    inferlet,
-                    multipart::boundary(&headers).map(|_| multipart::largest_file()),
-                ),
-                Err(why) => refused(inferlet, why.status(), &why.body_text()),
-            }
-        },
-    )
+/// The error shape of what the gateway refuses itself, before any driver
+/// sees the request: a body past the limit, or a form that does not read.
+/// Told by the protocol's own marks, never by a route: Anthropic's clients
+/// state `anthropic-version` on every request, and Google's API lives under
+/// `/v1beta`. Everything else reads OpenAI's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dialect {
+    OpenAi,
+    Anthropic,
+    Gemini,
+}
+
+impl Dialect {
+    fn of(path: &str, headers: &HeaderMap) -> Self {
+        if path.starts_with("/v1beta/") {
+            Self::Gemini
+        } else if headers.contains_key("anthropic-version") {
+            Self::Anthropic
+        } else {
+            Self::OpenAi
+        }
+    }
 }
 
 /// A body past the limit: as it came, or, where it is a form, as the JSON it
 /// is read into, which a file of at most `largest` bytes fits.
-fn too_large(inferlet: &str, largest: Option<usize>) -> Response {
+fn too_large(dialect: Dialect, largest: Option<usize>) -> Response {
     let mut message = format!("request too large: the limit is {MAX_CLIENT_FRAME_BYTES} bytes");
     if let Some(largest) = largest {
         message += &format!(
             " as JSON, its files in base64; the largest file that fits is {largest} bytes"
         );
     }
-    refused(inferlet, StatusCode::PAYLOAD_TOO_LARGE, &message)
+    refused(dialect, StatusCode::PAYLOAD_TOO_LARGE, &message)
 }
 
-/// A body that was not read, in the error shape of the API `inferlet` speaks.
-fn refused(inferlet: &str, status: StatusCode, message: &str) -> Response {
+/// A body that was not read, in the error shape of the API `dialect` names.
+fn refused(dialect: Dialect, status: StatusCode, message: &str) -> Response {
     let large = status == StatusCode::PAYLOAD_TOO_LARGE;
-    let body = match inferlet {
-        "compat-anthropic" => {
+    let body = match dialect {
+        Dialect::Anthropic => {
             let kind = if large {
                 "request_too_large"
             } else {
@@ -107,12 +135,12 @@ fn refused(inferlet: &str, status: StatusCode, message: &str) -> Response {
             };
             json!({"type": "error", "error": {"type": kind, "message": message}})
         }
-        "compat-gemini" => json!({"error": {
+        Dialect::Gemini => json!({"error": {
             "code": status.as_u16(),
             "message": message,
             "status": "INVALID_ARGUMENT",
         }}),
-        _ => json!({"error": {
+        Dialect::OpenAi => json!({"error": {
             "message": message,
             "type": "invalid_request_error",
             "param": null,
@@ -210,11 +238,13 @@ fn completion_token_ids(body: &Value) -> Option<Value> {
 /// The prompt the runtime looks up at arrival, from the request body alone:
 /// a completion's text as `raw-prompt`, or its token ids as `prompt-tokens`.
 /// Whatever a client set for either is dropped, so no client can state a
-/// cached prefix its request does not have; a chat request states neither.
-fn state_prompt(path: &str, body: &Value, props: &mut Props) {
+/// cached prefix its request does not have. A completion is told by its
+/// body, not its path: a JSON `prompt` with no `messages` (a chat request
+/// states neither, and a form's `prompt`, a transcription's hint, is none).
+fn state_prompt(body: &Value, form: bool, props: &mut Props) {
     props.remove(client::props::RAW_PROMPT);
     props.remove(client::props::PROMPT_TOKENS);
-    if path != "/v1/completions" {
+    if form || body.get("messages").is_some() {
         return;
     }
     if let Some(text) = completion_prompt(body) {
@@ -225,6 +255,61 @@ fn state_prompt(path: &str, body: &Value, props: &mut Props) {
     } else if let Some(ids) = completion_token_ids(body) {
         props.insert(client::props::PROMPT_TOKENS.to_string(), ids);
     }
+}
+
+/// Headers no driver is handed: the connection's own, those the relay
+/// rewrites (the body's length), credentials (these routes carry no
+/// authentication, and a driver has no use for a client's keys), and the
+/// gateway's own `x-plex-*`, which it reads itself.
+const UNFORWARDED: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+    "api-key",
+    "x-goog-api-key",
+    "host",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "content-length",
+];
+
+/// The most bytes of headers a driver is handed: past it, the rest are left.
+const FORWARDED_BYTES: usize = 16 * 1024;
+
+/// The request's headers as a driver reads them: lowercased names, values
+/// that are text, a name sent twice joined by `, `; none of [`UNFORWARDED`],
+/// and at most [`FORWARDED_BYTES`] of them.
+fn forwarded(headers: &HeaderMap) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    let mut bytes = 0;
+    for (name, value) in headers {
+        let name = name.as_str();
+        if UNFORWARDED.contains(&name) || name.starts_with("x-plex-") {
+            continue;
+        }
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        bytes += name.len() + value.len();
+        if bytes > FORWARDED_BYTES {
+            break;
+        }
+        match out.get_mut(name) {
+            Some(Value::String(joined)) => {
+                joined.push_str(", ");
+                joined.push_str(value);
+            }
+            _ => {
+                out.insert(name.to_string(), Value::String(value.to_string()));
+            }
+        }
+    }
+    out
 }
 
 /// In order, so a later turn's text starts with an earlier one's.
@@ -300,34 +385,6 @@ fn media_limit(message: &str) -> Option<Response> {
     })
 }
 
-/// What the runtime says when one request can never fit: past the context one
-/// sequence holds, more KV pages than the pool has, or fire limits a single
-/// request cannot satisfy.
-const OVERFLOW: &[&str] = &[
-    "one sequence holds on this engine",
-    "KV pool exhausted by this process alone",
-    "can never fit",
-    "exceeding engine limit",
-    "and cannot be cut further",
-];
-
-/// A turn that failed because its prompt and budget do not fit is the
-/// client's to shorten: a 400, as the OpenAI servers answer it.
-fn overflow(message: &str) -> Option<Response> {
-    OVERFLOW.iter().any(|m| message.contains(m)).then(|| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": {
-                "message": format!("the prompt and max_tokens do not fit this model's context: {message}"),
-                "type": "invalid_request_error",
-                "param": "messages",
-                "code": "context_length_exceeded",
-            }})),
-        )
-            .into_response()
-    })
-}
-
 /// What the worker says of a reply past one message of its link.
 const OVERSIZE: &str = "-byte message limit";
 
@@ -370,31 +427,61 @@ fn undriven(message: &str) -> Option<Response> {
 }
 
 /// The runtime's stable error codes, carried at the head of a failed
-/// process's result as `[code] ...` (`runtime::planner::PlannerError::code`)
-/// through the worker's reply unchanged: the client reads `code` by machine.
-/// An admission refusal is retried (503); every tier full fails the process
-/// for good (503 too, its own code).
-const CODED: &[(&str, &str)] = &[
-    ("[admission_refused]", "admission_refused"),
-    ("[tiers_full]", "tiers_full"),
-    ("[starved]", "starved"),
+/// process's result as `[code] ...` (`runtime::planner::PlannerError::code`,
+/// `runtime::planner::lead_code`) through the worker's reply unchanged: set
+/// by the error's kind where it is made, read here by that code alone,
+/// never by the wording around it. Each code's status and the code the
+/// client reads by machine. An admission refusal is retried (503); every
+/// tier full and a starved allocation fail the process (503 too, each its
+/// own code). A need that can never fit (`never_fits`: past the device
+/// alone, a pool, a fire's rows) and a sequence past the context one
+/// sequence holds (`context_length_exceeded`) are the client's to shorten:
+/// a 400, as the OpenAI servers answer a prompt and budget too long.
+const CODED: &[(&str, StatusCode, &str)] = &[
+    (
+        "[admission_refused]",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "admission_refused",
+    ),
+    (
+        "[tiers_full]",
+        StatusCode::SERVICE_UNAVAILABLE,
+        "tiers_full",
+    ),
+    ("[starved]", StatusCode::SERVICE_UNAVAILABLE, "starved"),
+    (
+        "[never_fits]",
+        StatusCode::BAD_REQUEST,
+        "context_length_exceeded",
+    ),
+    (
+        "[context_length_exceeded]",
+        StatusCode::BAD_REQUEST,
+        "context_length_exceeded",
+    ),
 ];
 
 /// A failure the runtime coded, with its code in the error body.
 fn coded(message: &str) -> Option<Response> {
     CODED
         .iter()
-        .find(|(tag, _)| message.contains(tag))
-        .map(|&(_, code)| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": {
+        .find(|(tag, _, _)| message.contains(tag))
+        .map(|&(_, status, code)| {
+            let body = if status == StatusCode::BAD_REQUEST {
+                json!({"error": {
+                    "message": format!("the prompt and max_tokens do not fit this model's context: {message}"),
+                    "type": "invalid_request_error",
+                    "param": "messages",
+                    "code": code,
+                }})
+            } else {
+                json!({"error": {
                     "message": message,
                     "type": "server_error",
                     "code": code,
-                }})),
-            )
-                .into_response()
+                }})
+            };
+            (status, Json(body)).into_response()
         })
 }
 
@@ -552,28 +639,33 @@ fn extract_want_model(path: &str, body: &Value) -> Option<String> {
     }
 }
 
-/// Relay one request to `inferlet` and answer with what it emits. The
-/// session handle lives as long as the response does: dropping it cancels
-/// the turn, which is what a client going away mid-stream does.
+/// Relay one request to the driver of the model it names and answer with
+/// what it emits. The session handle lives as long as the response does:
+/// dropping it cancels the turn, which is what a client going away
+/// mid-stream does.
 async fn relay(
     state: GatewayState,
-    inferlet: &str,
+    dialect: Dialect,
+    method: Method,
     uri: Uri,
     query: HashMap<String, String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let body: Value = if let Some(boundary) = multipart::boundary(&headers) {
+    let inferlet = client::DRIVER;
+    let form = multipart::boundary(&headers);
+    let is_form = form.is_some();
+    let body: Value = if let Some(boundary) = form {
         let read = match boundary {
             Ok(boundary) => multipart::object(body, boundary).await,
             Err(why) => Err(why),
         };
         match read {
             Ok(object) => object,
-            Err(Unread::TooLarge { largest }) => return too_large(inferlet, Some(largest)),
+            Err(Unread::TooLarge { largest }) => return too_large(dialect, Some(largest)),
             Err(Unread::Malformed(why)) => {
                 let message = format!("body is not a form: {why}");
-                return refused(inferlet, StatusCode::BAD_REQUEST, &message);
+                return refused(dialect, StatusCode::BAD_REQUEST, &message);
             }
         }
     } else if body.is_empty() {
@@ -585,7 +677,7 @@ async fn relay(
         }
     };
     let mut props = props(&headers, &body);
-    state_prompt(uri.path(), &body, &mut props);
+    state_prompt(&body, is_form, &mut props);
     let want_model = extract_want_model(uri.path(), &body);
     let launch = Launch {
         state,
@@ -595,8 +687,10 @@ async fn relay(
         // keeps and takes off ([`Kept`]); a program launched any other way
         // sends its frames plain.
         input: Arc::new(json!({
+            "method": method.as_str(),
             "path": uri.path(),
             "query": query,
+            "headers": forwarded(&headers),
             "body": body,
             "time": unix_now(),
             "continuable": true,
@@ -625,7 +719,7 @@ async fn relay(
         match rx.recv().await {
             Some(Tokens::Chunk(ServerMessage::Response { ok, result, .. })) => {
                 if !ok {
-                    if let Some(response) = coded(&result).or_else(|| overflow(&result)) {
+                    if let Some(response) = coded(&result).or_else(|| media_limit(&result)) {
                         return response;
                     }
                     if let Some(response) = undriven(&result) {
@@ -782,7 +876,6 @@ fn error_response(value: &str) -> Response {
     }
     if let Some(response) = coded(value)
         .or_else(|| media_limit(value))
-        .or_else(|| overflow(value))
         .or_else(|| oversize(value))
     {
         return response;
@@ -928,10 +1021,9 @@ fn frames(
     futures::stream::once(async move { Ok(first) }).chain(rest)
 }
 
-/// `GET /v1/models`: the loaded model, in the OpenAI list shape. Answered
-/// by the gateway from the runtime's model status, because an inferlet is
-/// too much machinery for one name.
-pub async fn models(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+/// The names of the models the workers serve, from the runtime's model
+/// status; or why none could be asked.
+async fn model_names(state: &GatewayState, headers: &HeaderMap) -> Result<Vec<String>, String> {
     let turn = TurnInput {
         message: ClientMessage::Query {
             corr_id: CORR,
@@ -943,9 +1035,9 @@ pub async fn models(State(state): State<GatewayState>, headers: HeaderMap) -> Re
         resume: None,
         want_model: None,
     };
-    let (_handle, mut rx) = match state.sessions.create(identity(&headers), turn).await {
+    let (_handle, mut rx) = match state.sessions.create(identity(headers), turn).await {
         Ok(pair) => pair,
-        Err(e) => return error_body(StatusCode::SERVICE_UNAVAILABLE, format!("admission: {e}")),
+        Err(e) => return Err(format!("admission: {e}")),
     };
     let mut names: Vec<String> = Vec::new();
     while let Some(token) = rx.recv().await {
@@ -966,16 +1058,57 @@ pub async fn models(State(state): State<GatewayState>, headers: HeaderMap) -> Re
             _ => {}
         }
     }
+    Ok(names)
+}
+
+fn model_object(id: String, created: u64) -> Value {
+    json!({"id": id, "object": "model", "created": created, "owned_by": "pie"})
+}
+
+/// `GET /v1/models`: the loaded model, in the OpenAI list shape. Answered
+/// by the gateway from the runtime's model status, because an inferlet is
+/// too much machinery for one name.
+pub async fn models(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    let names = match model_names(&state, &headers).await {
+        Ok(names) => names,
+        Err(why) => return error_body(StatusCode::SERVICE_UNAVAILABLE, why),
+    };
     let created = unix_now();
     let data: Vec<Value> = names
         .into_iter()
-        .map(|id| json!({"id": id, "object": "model", "created": created, "owned_by": "pie"}))
+        .map(|id| model_object(id, created))
         .collect();
     (
         StatusCode::OK,
         Json(json!({"object": "list", "data": data})),
     )
         .into_response()
+}
+
+/// `GET /v1/models/{id}`: one model of [`models`], or a 404. A host route
+/// like it: no driver is asked. The id may hold `/` (`org/name`).
+pub async fn model(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let names = match model_names(&state, &headers).await {
+        Ok(names) => names,
+        Err(why) => return error_body(StatusCode::SERVICE_UNAVAILABLE, why),
+    };
+    match names.into_iter().find(|name| *name == id) {
+        Some(name) => (StatusCode::OK, Json(model_object(name, unix_now()))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {
+                "message": format!("the model `{id}` does not exist"),
+                "type": "invalid_request_error",
+                "param": null,
+                "code": "model_not_found",
+            }})),
+        )
+            .into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -1139,17 +1272,34 @@ mod tests {
             (status, body)
         };
 
-        let hog = "prefill submit @0: KV pool exhausted by this process alone: it holds 3 pages and asks 9000 more of a 4096-page pool";
+        // Read by the code the runtime leads the result with, set by the
+        // error's kind (`PlannerError::code`, `lead_code`), however the
+        // guest wrapped the text.
+        let hog = "[never_fits] prefill submit @0: KV pool exhausted by this process alone: it holds 3 pages and asks 9000 more of a 4096-page pool";
         let (st, body) = read_json(error_response(hog)).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"]["code"], "context_length_exceeded");
 
         let (st, body) = read_json(error_response(
-            "pipeline: this fire would grow its sequence to 9 KV page(s) (up to 144 tokens), past the 128 tokens (8 page(s)) one sequence holds on this engine",
+            "prefill submit: [context_length_exceeded] pipeline: this fire would grow its sequence to 9 KV page(s) (up to 144 tokens), past the 128 tokens (8 page(s)) one sequence holds on this engine",
         ))
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"]["code"], "context_length_exceeded");
+
+        // A bind past the device, its planner error led by its code.
+        let (st, body) = read_json(error_response(
+            "[never_fits] prefill submit: pipeline: register+bind: device memory can never hold this need: 900 pages past the whole 816-page device pool",
+        ))
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "context_length_exceeded");
+        // The same words with no code are no kind the runtime named: no
+        // wording is read for one.
+        assert_eq!(
+            error_response("device memory can never hold this need").status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
 
         for msg in [
             "pipeline: indivisible media span of 1024 token rows exceeds the 512 tokens a fire holds — this request can never fit on this engine",
@@ -1170,7 +1320,7 @@ mod tests {
         }
 
         assert_eq!(
-            error_response("pipeline: a pass of 1143 rows would run 1143 in one fire, past the 512 a fire holds, and cannot be cut further: its rows read one another").status(),
+            error_response("[never_fits] pipeline: a pass of 1143 rows would run 1143 in one fire, past the 512 a fire holds, and cannot be cut further: its rows read one another").status(),
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
@@ -1254,29 +1404,34 @@ mod tests {
         assert!(!props(&HeaderMap::new(), &json!({"model": "m"})).contains_key("prompt"));
     }
 
-    #[test]
-    fn every_route_names_an_inferlet() {
-        for (path, inferlet) in ROUTES {
-            assert!(path.starts_with("/v1"), "{path}");
-            assert!(!inferlet.is_empty());
-        }
-    }
-
     /// The body limit is the socket's, and a body past it is refused in the
-    /// error shape its API's clients read.
+    /// error shape its API's clients read, told by the protocol's marks.
     #[tokio::test]
     async fn a_body_past_the_limit_is_a_413_in_its_apis_shape() {
         use axum::extract::{DefaultBodyLimit, FromRequest, Request};
-        for (path, inferlet) in ROUTES {
-            let read = async |len: usize| {
-                let mut request = Request::new(axum::body::Body::from(vec![b' '; len]));
-                DefaultBodyLimit::max(MAX_CLIENT_FRAME_BYTES).apply(&mut request);
-                Bytes::from_request(request, &()).await
-            };
-            assert!(read(MAX_CLIENT_FRAME_BYTES).await.is_ok());
-            let why = read(MAX_CLIENT_FRAME_BYTES + 1).await.unwrap_err();
-            assert_eq!(why.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
-            let response = too_large(inferlet, None);
+        let read = async |len: usize| {
+            let mut request = Request::new(axum::body::Body::from(vec![b' '; len]));
+            DefaultBodyLimit::max(MAX_CLIENT_FRAME_BYTES).apply(&mut request);
+            Bytes::from_request(request, &()).await
+        };
+        assert!(read(MAX_CLIENT_FRAME_BYTES).await.is_ok());
+        let why = read(MAX_CLIENT_FRAME_BYTES + 1).await.unwrap_err();
+        assert_eq!(why.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let mut anthropic = HeaderMap::new();
+        anthropic.insert("anthropic-version", "2023-06-01".parse().unwrap());
+        for (path, headers, dialect) in [
+            ("/v1/chat/completions", HeaderMap::new(), Dialect::OpenAi),
+            ("/v1/audio/speech", HeaderMap::new(), Dialect::OpenAi),
+            ("/v1/rerank", HeaderMap::new(), Dialect::OpenAi),
+            ("/v1/messages", anthropic, Dialect::Anthropic),
+            (
+                "/v1beta/models/m:generateContent",
+                HeaderMap::new(),
+                Dialect::Gemini,
+            ),
+        ] {
+            assert_eq!(Dialect::of(path, &headers), dialect, "{path}");
+            let response = too_large(dialect, None);
             assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
             let body = axum::body::to_bytes(response.into_body(), 4096)
                 .await
@@ -1287,15 +1442,47 @@ mod tests {
                 error["message"].as_str().unwrap().contains("7340032"),
                 "{body}"
             );
-            match *path {
-                "/v1/messages" => {
+            match dialect {
+                Dialect::Anthropic => {
                     assert_eq!(body["type"], "error");
                     assert_eq!(error["type"], "request_too_large");
                 }
-                "/v1beta/models/{model}" => assert_eq!(error["code"], 413),
-                _ => assert_eq!(error["code"], "request_too_large"),
+                Dialect::Gemini => assert_eq!(error["code"], 413),
+                Dialect::OpenAi => assert_eq!(error["code"], "request_too_large"),
             }
         }
+    }
+
+    /// A driver is handed what the client said, not its keys or the
+    /// connection's own headers.
+    #[test]
+    fn a_driver_is_handed_the_headers_that_are_the_requests() {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "application/json".parse().unwrap());
+        headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+        headers.append("accept", "text/event-stream".parse().unwrap());
+        headers.append("accept", "application/json".parse().unwrap());
+        for secret in ["authorization", "x-api-key", "cookie", "x-goog-api-key"] {
+            headers.insert(secret, "s3cret".parse().unwrap());
+        }
+        headers.insert("x-plex-tenant", "acme".parse().unwrap());
+        headers.insert("content-length", "12".parse().unwrap());
+        let handed = Value::Object(forwarded(&headers));
+        assert_eq!(
+            handed,
+            json!({
+                "content-type": "application/json",
+                "anthropic-version": "2023-06-01",
+                "accept": "text/event-stream, application/json",
+            })
+        );
+        let mut many = HeaderMap::new();
+        for i in 0..64 {
+            let name = axum::http::HeaderName::try_from(format!("x-big-{i}")).unwrap();
+            many.insert(name, "v".repeat(1024).parse().unwrap());
+        }
+        let kept = forwarded(&many);
+        assert!(!kept.is_empty() && kept.len() < 64, "{}", kept.len());
     }
 
     #[test]
@@ -1304,6 +1491,28 @@ mod tests {
                     large results with session.send-file";
         assert_eq!(error_response(said).status(), StatusCode::BAD_REQUEST);
         assert!(oversize("`return` trapped").is_none());
+    }
+
+    /// The workers' start check is no route: every path the gateway routes,
+    /// the relay's included, lies under `/v1` or `/v1beta`, so a client
+    /// asking for the check's is an ordinary 404, and no relayed request
+    /// carries its path.
+    #[test]
+    fn the_start_check_is_no_route() {
+        let ingress = include_str!("../ingress.rs");
+        let routed: Vec<&str> = ingress
+            .split(".route(")
+            .skip(1)
+            .filter_map(|call| call.trim_start().strip_prefix('"')?.split('"').next())
+            .collect();
+        assert!(routed.len() > 5, "{routed:?}");
+        for path in routed {
+            assert!(
+                path.starts_with("/v1/") || path.starts_with("/v1beta/"),
+                "{path}"
+            );
+        }
+        assert!(!client::DRIVER_CHECK.starts_with("/v1"));
     }
 
     #[test]
@@ -1324,15 +1533,23 @@ mod tests {
             .unwrap()
         };
         let mut props = faked();
-        state_prompt("/v1/completions", &json!({"prompt": "abc"}), &mut props);
+        state_prompt(&json!({"prompt": "abc"}), false, &mut props);
         assert_eq!(props.get("raw-prompt"), Some(&json!("abc")));
         assert!(!props.contains_key("prompt-tokens"));
         let mut props = faked();
-        state_prompt("/v1/completions", &json!({"prompt": [5, 6]}), &mut props);
+        state_prompt(&json!({"prompt": [5, 6]}), false, &mut props);
         assert_eq!(props.get("prompt-tokens"), Some(&json!([5, 6])));
         assert!(!props.contains_key("raw-prompt"));
         let mut props = faked();
-        state_prompt("/v1/chat/completions", &json!({"messages": []}), &mut props);
+        state_prompt(&json!({"messages": []}), false, &mut props);
+        assert!(props.is_empty());
+        // A chat body with a `prompt` beside its messages, and a form's
+        // `prompt` (a transcription's hint), state none.
+        let mut props = faked();
+        state_prompt(&json!({"messages": [], "prompt": "x"}), false, &mut props);
+        assert!(props.is_empty());
+        let mut props = faked();
+        state_prompt(&json!({"prompt": "names: Ana"}), true, &mut props);
         assert!(props.is_empty());
     }
 }

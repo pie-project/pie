@@ -51,7 +51,7 @@
 //! silently corrupt the constraint instead of failing, so it is checked here
 //! rather than assumed.
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::mask::bit_allowed;
@@ -136,6 +136,9 @@ fn match_deterministic_token(
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     #[serde(default = "default_schema")]
@@ -416,6 +419,7 @@ impl Target {
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
+    let template = Format::asked(input.format.as_deref())?;
     if input.max_tokens == 0 {
         return Err("max_tokens must be at least 1".into());
     }
@@ -429,14 +433,14 @@ async fn main(input: Input) -> Result<Output> {
     };
     let constraint = Matcher::new(
         &Grammar::from_json_schema(&input.schema)?,
-        &chat::stop_tokens(),
+        &template.stop_tokens()?,
     );
 
-    let mut committed = chat::system_user(
-        "Generate only the requested JSON value, with no markdown or explanation.",
+    let mut committed = template.prompt(
+        Some("Generate only the requested JSON value, with no markdown or explanation."),
         &input.prompt,
-    );
-    committed.extend(chat::cue_without_thinking());
+        Some(false),
+    )?;
     if committed.is_empty() {
         committed.push(0);
     }

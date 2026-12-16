@@ -305,5 +305,4 @@ def ergo(c):
         s,
         forward,
         checkpoints = checkpoints,
-        driver = "ergo" if s.tokenizer != None else None,
     )

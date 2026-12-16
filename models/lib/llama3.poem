@@ -149,11 +149,9 @@ def checkpoints(b, s):
         ),
     ]
 
-def llama3(c, layers = None, driver_args = {}):
+def llama3(c, layers = None):
     """The Llama 3 model of dimensions `c`, `layers` deep (`c.layers` if
-    none: a miniature reads its checkpoint's first layers). `driver_args` are
-    the `llama` driver's: what sets a release's chat template apart from
-    Llama 3.1's."""
+    none: a miniature reads its checkpoint's first layers)."""
     layers = layers or c.layers
     kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim])
     mtp = getattr(c, "mtp", False)
@@ -222,6 +220,7 @@ def llama3(c, layers = None, driver_args = {}):
         parts = parts,
         exclusive = [["mtp", "self"]] if mtp else [],
         precisions = precisions,
-        driver = "llama",
-        driver_args = driver_args,
+        # Over an FP8 export, e4m3 activations in 1x128 blocks, as its config
+        # states; over an NVFP4 one, bf16.
+        acts = [dtype.e4m3tile128a8, dtype.e4m3g128a8],
     )

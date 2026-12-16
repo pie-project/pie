@@ -1858,7 +1858,11 @@ impl<'c> Run<'c> {
         {
             return 1;
         }
-        if self.expert.get(plane.0 as usize).copied().unwrap_or(false)
+        // An expert region's value, or a readout-rowed one, is laid over
+        // other rows than the token window's (every rank's tokens at the
+        // bucket; the fire's readout rows): its fan is the one it states.
+        if (self.expert.get(plane.0 as usize).copied().unwrap_or(false)
+            || self.readout_rowed_shaped(plane))
             && let Some(Ty::Tensor { shape, .. }) =
                 self.values.get(plane.0 as usize).map(|decl| &decl.ty)
         {
@@ -2324,7 +2328,23 @@ impl<'c> Run<'c> {
     /// (`lane_shaped`, `voxel_shaped` or `scaled_shaped`), requiring unwindowed dispatch against
     /// `run.tensor(id)`'s own pointer and row count.
     pub(crate) fn unwindowed_shaped(&self, id: ValueId) -> bool {
-        self.lane_shaped(id) || self.voxel_shaped(id) || self.scaled_shaped(id)
+        self.lane_shaped(id)
+            || self.voxel_shaped(id)
+            || self.scaled_shaped(id)
+            || self.readout_rowed_shaped(id)
+    }
+
+    /// Whether `id` is declared over tokens (`Dim::Tokens`,
+    /// `Dim::TokensTimes(k)`) but made on a purely readout-rowed path (an
+    /// MoE inside an MTP head): its rows are the fire's readout rows, as
+    /// [`Run::tensor`] cuts them, not the token window's, so the window's
+    /// span and staged seat say nothing of them.
+    pub(crate) fn readout_rowed_shaped(&self, id: ValueId) -> bool {
+        self.readout_rowed
+            .0
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Whether attention over query `id` attends one row a lane, as a decode

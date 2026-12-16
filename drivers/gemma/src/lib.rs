@@ -9,9 +9,9 @@
 //! stream functions answer. Nothing calls back into it.
 
 pub mod demux;
-pub mod notation;
+pub use chat::formats::gemma::notation;
 pub mod prompt;
-pub mod template;
+pub use chat::formats::gemma as template;
 
 use std::cell::RefCell;
 
@@ -37,6 +37,10 @@ use crate::template::{BOS, CHANNEL_CLOSE, CHANNEL_OPEN, Variant};
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
     let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
+    // The host's start check: the args read as a request reads them.
+    if let Some(answer) = envelope.checked(|args| Model::load(args).map(drop)) {
+        return Ok(answer);
+    }
     let (protocol, req) = parse_chat(&envelope).map_err(emit_error)?;
     let short_id = match &envelope.continuation {
         Some(continued) => continued.id.clone(),

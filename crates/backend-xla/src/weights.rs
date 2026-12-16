@@ -13,7 +13,6 @@ use checkpoint::file::read::parse_metadata;
 use checkpoint::file::serve;
 use checkpoint::file::zt;
 use checkpoint::plan::{LoadPlan, StorageTarget, compile_streaming};
-use checkpoint::serving::Stamp;
 use checkpoint::types::{BackendKind, ScaleForm, TensorId};
 use poem_ir::{Dtype, Trace};
 
@@ -152,7 +151,7 @@ impl Weights {
     ) -> Result<Weights> {
         let streamed_params = streamed.as_ref().map(|s| s.params()).unwrap_or_default();
         let streams = |at: usize| streamed_params.contains(&at);
-        serves_this_deployment(path, trace.platform.backend(), &trace.name)?;
+        serves_this_deployment(path, trace.platform.backend())?;
 
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
@@ -564,18 +563,17 @@ fn pairings<'a>(
     Ok(out)
 }
 
-pub(crate) fn serves_this_deployment(path: &Path, backend: &str, deployment: &str) -> Result<()> {
+pub(crate) fn serves_this_deployment(path: &Path, backend: &str) -> Result<()> {
     if path.is_dir() {
         return Ok(());
     }
-    let artifact = match serve::stamp_of(path) {
+    let layout = match serve::layout_of(path) {
         Ok(None) => return Ok(()),
-        Ok(Some(stamp)) => stamp,
+        Ok(Some(layout)) => layout,
         Err(why) => return Err(Fault::Recipe(format!("checkpoint: {why}"))),
     };
-    let wanted = Stamp::of(backend, deployment);
-    artifact
-        .check(&wanted)
+    layout
+        .check(backend)
         .map_err(|mismatch| Fault::Recipe(mismatch.refuse(&path.display().to_string())))
 }
 

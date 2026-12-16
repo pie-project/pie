@@ -59,17 +59,6 @@ impl pie::inferlet::model::Host for ProcessCtx {
         Ok(model::model().arch().to_string())
     }
 
-    async fn draft_block(&mut self) -> Result<Option<pie::inferlet::model::BlockDrafter>> {
-        let caps = model::model().eta_caps();
-        Ok(
-            (caps.draft_block > 0).then_some(pie::inferlet::model::BlockDrafter {
-                rows: caps.draft_block,
-                mask_token: caps.draft_mask_token,
-                proposals_from: caps.draft_proposals_from,
-            }),
-        )
-    }
-
     async fn draft_depth(&mut self) -> Result<u32> {
         Ok(model::model().facts().draft_depth.unwrap_or(0))
     }
@@ -112,41 +101,47 @@ impl pie::inferlet::model::Host for ProcessCtx {
         }))
     }
 
-    async fn latent(&mut self) -> Result<Option<pie::inferlet::model::LatentSpace>> {
-        Ok(model::model().generative().and_then(|g| g.latent).map(|l| {
-            pie::inferlet::model::LatentSpace {
-                channels: l.channels,
-                spatial_compression: l.spatial_compression,
-                temporal_compression: l.temporal_compression,
-                first_frames: l.first_frames,
-            }
-        }))
-    }
-
-    async fn schedule(&mut self) -> Result<Option<pie::inferlet::model::ScheduleFact>> {
-        use pie::inferlet::model::ScheduleKind;
-        Ok(model::model()
-            .generative()
-            .and_then(|g| g.schedule.as_ref())
-            .map(|s| pie::inferlet::model::ScheduleFact {
-                kind: match s.kind {
-                    poem::generative::ScheduleKind::Flow => ScheduleKind::Flow,
-                    poem::generative::ScheduleKind::Epsilon => ScheduleKind::Epsilon,
-                    poem::generative::ScheduleKind::V => ScheduleKind::V,
-                },
-                shift: s.shift,
-                train_steps: s.train_steps,
-                boundary: s.boundary,
-                pinned_sigmas: s.pinned_sigmas.clone(),
-                stream_shifts: s
-                    .stream_shifts
-                    .iter()
-                    .map(|(stream, shift)| pie::inferlet::model::StreamShift {
-                        lane: stream.clone(),
-                        shift: *shift,
+    async fn conditions(&mut self) -> Result<Vec<pie::inferlet::model::Condition>> {
+        use pie::inferlet::model::{Condition, Encoding};
+        Ok((model::model().conditions().iter().cloned())
+            .map(|(input, condition)| Condition {
+                input,
+                blocks: (condition.blocks.into_iter())
+                    .map(|block| {
+                        (block.into_iter())
+                            .map(|encoding| Encoding {
+                                reading: encoding.reading,
+                                tokenizer: encoding.tokenizer,
+                                output: encoding.output,
+                                tokens: encoding.tokens,
+                                end_row: encoding.rows == poem::generative::Rows::End,
+                            })
+                            .collect()
                     })
                     .collect(),
-            }))
+                width: condition.width,
+            })
+            .collect())
+    }
+
+    async fn facts(&mut self) -> Result<Vec<pie::inferlet::model::Fact>> {
+        use pie::inferlet::model::{Fact, FactValue};
+        use poem::facts::FactValue as Stated;
+        Ok(model::model()
+            .stated_facts()
+            .iter()
+            .map(|(name, value)| Fact {
+                name: name.clone(),
+                value: match value {
+                    Stated::Flag(b) => FactValue::Flag(*b),
+                    Stated::Int(i) => FactValue::Int(*i),
+                    Stated::Float(f) => FactValue::Float(*f),
+                    Stated::Text(t) => FactValue::Text(t.clone()),
+                    Stated::Ints(is) => FactValue::Ints(is.clone()),
+                    Stated::Floats(fs) => FactValue::Floats(fs.clone()),
+                },
+            })
+            .collect())
     }
 
     async fn max_pass_rows(&mut self) -> Result<u32> {

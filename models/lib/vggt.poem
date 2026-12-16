@@ -10,8 +10,8 @@
 # Its weights state no dtype but the convolutions' (bf16, f32 biases): the
 # deployment's precisions hold the rest. The ViT blocks' projections are
 # the group `proj`; the heads, the tracker and the patch embedding
-# (`dense`) are held at the compute dtype whatever the import's target. The
-# driver hands it pixels and track state; it states no media.
+# (`dense`) are held at the compute dtype whatever the import's target. It is
+# given pixels and track state; it states no media.
 
 load("./elemwise.poem", "add_bias", "gated_residual_add", "modulate", "relu", "residual_add")
 load("./nn.poem", "conv3d", "layernorm")

@@ -42,25 +42,6 @@ PHI4_MINI_TOKENIZER = tokenizer.byte_bpe(
     },
 )
 
-# The releases' chat templates, by the `turns` driver's knobs.
-PHI4_CHAT = {
-    "system": "<|im_start|>system<|im_sep|>{}<|im_end|>",
-    "user": "<|im_start|>user<|im_sep|>{}<|im_end|>",
-    "assistant": "<|im_start|>assistant<|im_sep|>{}<|im_end|>",
-    "cue": "<|im_start|>assistant<|im_sep|>",
-    "stop": "<|im_end|>",
-    "end": "<|endoftext|>",
-}
-
-PHI4_MINI_CHAT = {
-    "system": "<|system|>{}<|end|>",
-    "user": "<|user|>{}<|end|>",
-    "assistant": "<|assistant|>{}<|end|>",
-    "cue": "<|assistant|>",
-    "stop": "<|end|>",
-    "end": "<|endoftext|>",
-}
-
 def decoder_layer(c):
     rot_dim = None if c.rotary_dim == c.head_dim else c.rotary_dim
     s = struct(
@@ -119,9 +100,8 @@ def checkpoints(b, s):
         ),
     ]
 
-def phi4(c, driver_args, layers = None):
-    """The Phi-4 model of dimensions `c`, `layers` deep (`c.layers` if none).
-    `driver_args` are the `turns` driver's: the release's chat template."""
+def phi4(c, layers = None):
+    """The Phi-4 model of dimensions `c`, `layers` deep (`c.layers` if none)."""
     layers = layers or c.layers
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
@@ -154,6 +134,4 @@ def phi4(c, driver_args, layers = None):
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
-        driver = "turns",
-        driver_args = driver_args,
     )

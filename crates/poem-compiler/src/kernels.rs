@@ -1958,7 +1958,7 @@ mod tests {
                         call.attrs
                             .insert("prev_gate_eps".into(), BoundAttr::F32(1e-6));
                     }
-                    "fused.pool_attention" => {
+                    "fused.pool_attention" | "fused.pool_attention_floored" => {
                         call.bucket_rows = 16;
                         set_slot(&mut call, "q", Dtype::Bf16, 16, 64 * 512);
                         set_slot(&mut call, "positions", Dtype::I32, 16, 1);
@@ -3659,8 +3659,8 @@ kernel(
             "qwen3-0.6b-bf16-kv-bf16",
             "qwen35_d0p8b-vision-mtp-bf16-kv-bf16",
             "gemma4-e2b-bf16-kv-bf16",
-            "gptoss-20b-u4g64-mxfp4-kv-bf16",
-            "gptoss-20b-bf16-kv-bf16",
+            "gpt_oss_20b-u4g64-mxfp4-kv-bf16",
+            "gpt_oss_20b-bf16-kv-bf16",
             "dots3_note_prev_mini-bf16-kv-bf16",
         ];
         let targets = [
@@ -3791,7 +3791,9 @@ kernel(
                 })
                 .collect();
             for dep in &deployments {
-                let Some(d) = crate::catalog::deployment(dep) else {
+                let Some(d) =
+                    crate::testing::mixed(dep).or_else(|| crate::catalog::deployment(dep).cloned())
+                else {
                     continue;
                 };
                 let Ok(traced) = d.try_trace(*platform) else {

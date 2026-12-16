@@ -299,4 +299,7 @@ def fish_drama3(c):
         checkpoints = checkpoints,
         parts = {"audio": "audio_dec"},
         precisions = precisions,
+        # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
+        # config states (`activation_scheme: dynamic`).
+        acts = [dtype.e4m3tile128a8],
     )

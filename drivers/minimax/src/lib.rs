@@ -10,7 +10,7 @@
 //! wire's stream functions answer. Nothing calls back into it.
 
 pub mod prompt;
-pub mod template;
+pub use chat::formats::minimax as template;
 
 use std::cell::RefCell;
 
@@ -35,6 +35,10 @@ use crate::template::{self as form, STOPS, Variant};
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
     let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
+    // The host's start check: the args read as a request reads them.
+    if let Some(answer) = envelope.checked(|args| Model::load(args).map(drop)) {
+        return Ok(answer);
+    }
     let (protocol, req) = parse_chat(&envelope).map_err(emit_error)?;
     let short_id = match &envelope.continuation {
         Some(continued) => continued.id.clone(),
@@ -611,7 +615,6 @@ async fn generate(
     Ok(outcome)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,7 +661,7 @@ mod tests {
         let m2 = "\n\nOn it.\n<minimax:tool_call>\n<invoke name=\"f\">\n<parameter name=\"a\">1</parameter>\n</invoke>\n<invoke name=\"f\">\n</invoke>\n</minimax:tool_call>";
         let m3 = "On it.]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"f\">]<]minimax[>[<a>1]<]minimax[>[</a>]<]minimax[>[</invoke>\n]<]minimax[>[<invoke name=\"f\">]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
         for out in [
-            read("m2", true, &[(0, "why\n"), (2, m2)]),
+            read("m25", true, &[(0, "why\n"), (2, m2)]),
             read("m3", true, &[(0, "why"), (2, m3)]),
             read("m3", false, &[(1, "why"), (2, m3)]),
             read("m3p1", false, &[(1, "why"), (2, m3)]),
@@ -686,7 +689,7 @@ mod tests {
 
     #[test]
     fn a_tokenizer_without_the_turns_tokens_is_refused_by_the_one_it_lacks() {
-        let args = json!({"format": "m2", "identity": ""});
+        let args = json!({"format": "m25"});
         let Err(refused) = Model::find(&args, |t| (t != STOPS[0]).then_some(7)) else {
             panic!("found");
         };

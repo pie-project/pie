@@ -1,9 +1,9 @@
 //! The built-in inferlets: what serves pie's OpenAI / Anthropic / Gemini
-//! interface they were built against. With them, the drivers of `drivers/`,
-//! which serve those routes for a model whose program names one. With `test-policies`, also the
-//! policies of `policies/`, for tests.
+//! interface they were built against. With `test-policies`, also the policies
+//! of `policies/`, for tests.
 //!
-//! `build.rs` does the compiling; this crate only holds the bytes.
+//! `build.rs` does the compiling, the drivers' of `drivers/` with them, which
+//! pie reads from their files; this crate only holds the built-ins' bytes.
 
 #[derive(Clone, Copy, Debug)]
 pub struct Builtin {
@@ -22,12 +22,6 @@ pub fn all() -> &'static [Builtin] {
 
 pub fn find(name: &str) -> Option<&'static Builtin> {
     ALL.iter().find(|b| b.name == name)
-}
-
-/// Every driver of `drivers/`: what runs the API routes' turns for a model
-/// whose program names it (`model(..., driver = "chatml")`).
-pub fn drivers() -> &'static [Builtin] {
-    DRIVERS
 }
 
 /// Every policy of `policies/`, `test-*` ones included, with the
@@ -64,19 +58,34 @@ mod tests {
             "every built-in states the source fingerprint"
         );
         assert!(find("nobody").is_none());
-        assert!(DRIVERS.iter().any(|b| b.name == "chatml"));
-        assert!(
-            DRIVERS.iter().all(|b| b.name != "chat"),
-            "the library the drivers share is no driver"
-        );
-        for b in DRIVERS {
-            assert!(
-                b.component.starts_with(b"\0asm"),
-                "{}: component is not wasm",
-                b.name
-            );
-            assert_eq!(b.source, DRIVER_SOURCE);
-            assert!(find(b.name).is_none(), "{} is no API route's name", b.name);
+    }
+
+    #[test]
+    fn every_driver_is_built_where_a_checkout_finds_it() {
+        if ALL.is_empty() {
+            return; // PIE_BUILTINS=skip
         }
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../drivers");
+        let mut drivers = 0;
+        for entry in std::fs::read_dir(root).unwrap().flatten() {
+            let Ok(manifest) = std::fs::read_to_string(entry.path().join("Cargo.toml")) else {
+                continue;
+            };
+            let name = entry.file_name().into_string().unwrap();
+            let built = format!("{root}/target/wasm32-wasip3/release/{name}.wasm");
+            if !manifest.contains("cdylib") {
+                // The library the drivers share.
+                assert!(
+                    !std::path::Path::new(&built).exists(),
+                    "{name} is no driver"
+                );
+                continue;
+            }
+            let component = std::fs::read(&built).unwrap_or_else(|e| panic!("{built}: {e}"));
+            assert!(component.starts_with(b"\0asm\x0d\0\x01\0"), "{built}");
+            assert!(find(&name).is_none(), "{name} is no API route's name");
+            drivers += 1;
+        }
+        assert!(drivers > 0);
     }
 }

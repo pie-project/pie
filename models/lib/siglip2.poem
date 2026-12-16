@@ -11,7 +11,7 @@
 # encoders' projections are the group `proj`, or `dense` where their width
 # is no multiple of 64; the patch embedding, the pooling head and the text
 # head are `dense` and the token table `table`, both held at the compute
-# dtype whatever the import's target. The driver hands it pixels; it states
+# dtype whatever the import's target. It is given pixels; it states
 # no media.
 
 load("./elemwise.poem", "residual_add")

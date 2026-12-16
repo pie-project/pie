@@ -37,6 +37,8 @@ FLUX1_MINI = struct(
     t5_layers = 2,
     t5_buckets = 32,
     t5_max_tokens = 64,
+    # The T5 ids a prompt is cut or padded to, as the release's pipeline reads one.
+    prompt_tokens = 64,
     t5_eps = 1e-6,
     vae_blocks = [32, 32, 32, 32],
     vae_layers_per_block = 1,

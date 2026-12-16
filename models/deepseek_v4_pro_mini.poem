@@ -37,7 +37,7 @@ SIZE = struct(
     scaling = 2.5,
     swiglu_limit = 10.0,
     norm_eps = 1e-6,
-    draft_experts = 256,
+    draft_experts = 16,
 )
 
 MODEL = deepseek4(SIZE)

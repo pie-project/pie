@@ -25,12 +25,15 @@
 //! shifts every entry of the blended vector by the same amount and cancels in
 //! the softmax.
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     #[serde(default)]
@@ -104,6 +107,7 @@ fn guided_pick(
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
+    let template = Format::asked(input.format.as_deref())?;
     if !input.guidance.is_finite() || input.guidance < 0.0 {
         return Err("guidance must be finite and non-negative".into());
     }
@@ -111,8 +115,8 @@ async fn main(input: Input) -> Result<Output> {
     let vocab = model::output_vocab_size();
     let gamma = input.guidance;
 
-    let mut cond_prompt = chat::system_user("You are a helpful assistant.", &input.prompt);
-    cond_prompt.extend(chat::cue());
+    let mut cond_prompt =
+        template.prompt(Some("You are a helpful assistant."), &input.prompt, None)?;
     if cond_prompt.is_empty() {
         cond_prompt.push(0);
     }
@@ -123,9 +127,11 @@ async fn main(input: Input) -> Result<Output> {
     // The unconditional stream drops the conditioning text. With no negative
     // prompt it keeps only the chat scaffolding, which is the paper's
     // "unconditional" ∅ context for an instruction-tuned model.
-    let mut uncond_prompt =
-        chat::system_user("You are a helpful assistant.", &input.negative_prompt);
-    uncond_prompt.extend(chat::cue());
+    let mut uncond_prompt = template.prompt(
+        Some("You are a helpful assistant."),
+        &input.negative_prompt,
+        None,
+    )?;
     if uncond_prompt.is_empty() {
         uncond_prompt.push(0);
     }
@@ -201,7 +207,7 @@ async fn main(input: Input) -> Result<Output> {
         shifts += row[1] as u64;
         kl_total += row[2] as f64;
         scored += 1;
-        if chat::is_stop(token) {
+        if template.is_stop(token) {
             return Ok(ControlFlow::Break(()));
         }
         generated.push(token);

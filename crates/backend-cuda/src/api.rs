@@ -797,11 +797,7 @@ impl Engine for Cuda {
                     .into(),
             ));
         };
-        refuse_an_artifact_for_another_deployment(
-            &path,
-            trace.platform.backend(),
-            width_free(&trace.name),
-        )?;
+        refuse_an_artifact_for_another_backend(&path, trace.platform.backend())?;
         let (contract, plan) = self.settle_plan(&trace, &path)?;
         let kv_budget = match (residency.device_kv_budget, residency.device_kv_tokens) {
             (Some(_), Some(_)) => {
@@ -1857,11 +1853,7 @@ impl Cuda {
             .shell
             .as_mut()
             .ok_or_else(|| Error::Load("the cuda engine has no model loaded".into()))?;
-        refuse_an_artifact_for_another_deployment(
-            path,
-            shell.trace().platform.backend(),
-            width_free(&shell.trace().name),
-        )?;
+        refuse_an_artifact_for_another_backend(path, shell.trace().platform.backend())?;
         let contract = (self.contract_for)(shell.trace(), path).map_err(Error::Load)?;
         let (planes, bytes) = shell
             .reload_weights(&contract, path, target, &mut self.torn)
@@ -2631,55 +2623,26 @@ mod tests {
     }
 }
 
-fn width_free(mut deployment: &str) -> &str {
-    loop {
-        if let Some((base, rest)) = deployment.rsplit_once("-pp")
-            && let Some((stage, total)) = rest.split_once("of")
-            && !stage.is_empty()
-            && !total.is_empty()
-            && stage.bytes().all(|b| b.is_ascii_digit())
-            && total.bytes().all(|b| b.is_ascii_digit())
-        {
-            deployment = base;
-            continue;
-        }
-        if let Some((base, width)) = deployment.rsplit_once("-tp")
-            && !width.is_empty()
-            && width.bytes().all(|b| b.is_ascii_digit())
-        {
-            deployment = base;
-            continue;
-        }
-        if let Some((base, width)) = deployment.rsplit_once("-ep")
-            && !width.is_empty()
-            && width.bytes().all(|b| b.is_ascii_digit())
-        {
-            deployment = base;
-            continue;
-        }
-        return deployment;
-    }
-}
-
-fn refuse_an_artifact_for_another_deployment(
+/// Refuses an artifact laid out for another backend or layout revision
+/// before anything of it is opened: whether it serves the trace is its
+/// planes' to say, each checked by name, shape and dtype as it lands.
+fn refuse_an_artifact_for_another_backend(
     path: &std::path::Path,
     backend: &str,
-    deployment: &str,
 ) -> EngineResult<()> {
-    let stamp = match checkpoint::file::serve::stamp_of(path) {
+    let layout = match checkpoint::file::serve::layout_of(path) {
         Ok(None) => return Ok(()),
-        Ok(Some(stamp)) => stamp,
+        Ok(Some(layout)) => layout,
         Err(why) => return Err(Error::Load(why.to_string())),
     };
-    let wanted = checkpoint::serving::Stamp::of(backend, deployment);
-    stamp
-        .check(&wanted)
+    layout
+        .check(backend)
         .map_err(|mismatch| Error::Load(mismatch.refuse(&path.display().to_string())))
 }
 
 #[cfg(test)]
 mod serving_stamp_tests {
-    use super::refuse_an_artifact_for_another_deployment as refuse;
+    use super::refuse_an_artifact_for_another_backend as refuse;
     use checkpoint::file::emit::{self, Object};
     use checkpoint::serving::Stamp;
     use std::collections::BTreeMap;
@@ -2710,17 +2673,20 @@ mod serving_stamp_tests {
     fn an_artifact_for_another_shell_is_refused_before_anything_is_opened() {
         let dir = tmp("cross");
         let foreign = artifact(&dir, "metal", "qwen_3");
-        let why =
-            refuse(&foreign, "cuda", "qwen_3").expect_err("a metal artifact is not servable here");
+        let why = refuse(&foreign, "cuda").expect_err("a metal artifact is not servable here");
         let said = format!("{why}");
-        for wanted in ["backend", "\"metal\"", "\"cuda\"", "ztensor import --force"] {
+        for wanted in [
+            "backend",
+            "\"metal\"",
+            "\"cuda\"",
+            "import the checkpoint again",
+        ] {
             assert!(
                 said.contains(wanted),
                 "the refusal does not say {wanted:?}: {said}"
             );
         }
-        refuse(&artifact(&dir, "cuda", "qwen_3"), "cuda", "qwen_3")
-            .expect("a cuda artifact serves on cuda");
+        refuse(&artifact(&dir, "cuda", "qwen_3"), "cuda").expect("a cuda artifact serves on cuda");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

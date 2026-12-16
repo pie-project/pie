@@ -1,5 +1,5 @@
 //! Ternary-Bonsai's RHT sign diagonals land in its contract value for value:
-//! the package's GGUF format decodes the GGUF's `prism.hadamard.sign_{widths,
+//! the program's GGUF import decodes the GGUF's `prism.hadamard.sign_{widths,
 //! values}` metadata into three constant tensors, keyed by width, identical to
 //! the PrismML llama.cpp fork's loaded sign arrays.
 //!
@@ -12,8 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::sparse_gguf::{Kv, Scratch, reads};
-use poem::Dtype;
+use crate::sparse_gguf::{Kv, Scratch, reads_by};
 
 const WIDTH_HIDDEN: u32 = 5120;
 const WIDTH_SSM_OUT: u32 = 6144;
@@ -67,6 +66,18 @@ fn table(block: u32, widths: &[u32], values: &[i8]) -> Vec<(&'static str, Kv)> {
     ]
 }
 
+/// The deployment the signs are read by: Bonsai 2.5's program over its
+/// release's own ternary blocks.
+const DEPLOYMENT: &str = "qwen36_27b_bonsai_2p5-ptq1_0-kv-bf16";
+
+/// What [`DEPLOYMENT`] reads of a GGUF stating `kvs`.
+fn reads(scratch: &Scratch, kvs: &[(&str, Kv)]) -> Vec<String> {
+    let deployment = poem_compiler::testing::deployment(DEPLOYMENT);
+    reads_by(&scratch.0, "bonsai-signs", kvs, |src| {
+        deployment.contract(src, poem::Platform::Metal)
+    })
+}
+
 /// The `±1` values of the bf16 constant the recorded read of `weight` lands.
 fn landed(log: &[String], weight: &str) -> Vec<i8> {
     let read = log
@@ -98,12 +109,7 @@ fn the_contract_carries_the_forks_signs_value_for_value() {
         .flat_map(|w| oracle[w].iter().copied())
         .collect();
     let scratch = Scratch::new("bonsai-signs");
-    let log = reads(
-        &scratch.0,
-        "qwen36-27b-bonsai",
-        Dtype::Ptq1_0,
-        &table(1024, &BONSAI_SIGN_WIDTHS, &values),
-    );
+    let log = reads(&scratch, &table(1024, &BONSAI_SIGN_WIDTHS, &values));
     let mut checked = 0;
     for width in BONSAI_SIGN_WIDTHS {
         let bank = match width {
@@ -130,14 +136,8 @@ fn a_table_off_the_1024_block_is_refused() {
         .flat_map(|w| oracle[w].iter().copied())
         .collect();
     let scratch = Scratch::new("bonsai-signs-block");
-    let refused = std::panic::catch_unwind(|| {
-        reads(
-            &scratch.0,
-            "qwen36-27b-bonsai",
-            Dtype::Ptq1_0,
-            &table(512, &BONSAI_SIGN_WIDTHS, &values),
-        )
-    });
+    let refused =
+        std::panic::catch_unwind(|| reads(&scratch, &table(512, &BONSAI_SIGN_WIDTHS, &values)));
     assert!(
         refused.is_err(),
         "a 512-wide Hadamard block is not the Bonsai rotation's"

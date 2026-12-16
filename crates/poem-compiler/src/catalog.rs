@@ -1,5 +1,5 @@
 //! The catalog: model packages and every deployment they list, each under
-//! the name it is served by. A build embeds its packages; the tests read the
+//! the name it is served by. Pie ships its packages beside it; the tests read the
 //! repository's through [`repository`]. Nothing here names a model.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,7 +99,10 @@ impl Deployment {
         let mut stored: Vec<poem::Precision> = precisions
             .iter()
             .map(|(name, p)| poem::Precision {
-                act: groups.get(name).and_then(|g| act.get(g).copied()),
+                act: groups
+                    .get(name)
+                    .and_then(|g| act.get(g).copied())
+                    .filter(|a| poem::Precision::pairs(p.dtype, *a)),
                 ..*p
             })
             .collect();
@@ -206,7 +209,10 @@ impl Deployment {
             let mut stored: Vec<poem::Precision> = precisions
                 .iter()
                 .map(|(weight, p)| poem::Precision {
-                    act: groups.get(weight).and_then(|g| act.get(g).copied()),
+                    act: groups
+                        .get(weight)
+                        .and_then(|g| act.get(g).copied())
+                        .filter(|a| poem::Precision::pairs(p.dtype, *a)),
                     ..*p
                 })
                 .collect();
@@ -285,7 +291,11 @@ impl Deployment {
     /// `ztensor import --spec` stamps. A part, precision or kv the program
     /// cannot lay out is refused by name, never defaulted. Its layers, if
     /// stated, cut the model short: fewer than its depth.
-    pub fn of_target(program: Program, deploy: Deploy) -> Result<Deployment, Refused> {
+    pub fn of_target(
+        program: impl Into<Arc<Program>>,
+        deploy: Deploy,
+    ) -> Result<Deployment, Refused> {
+        let program: Arc<Program> = program.into();
         let entry = program.entry().to_string();
         let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
         for (stated, what) in [
@@ -358,9 +368,14 @@ impl Deployment {
                 knobs = by_itself;
             }
         }
+        // A grouped target holds every weight it quantizes in whole groups:
+        // one with a weight contracting over less is no target of the program.
+        if let Some(why) = program.ungrouped(&knobs).map_err(|e| said(&e))? {
+            return Err(said(&format!("no {:?} target: {why}", target.dtype)));
+        }
         let digest = program.digest().map_err(|e| said(&e))?;
-        let served = Deployment::of_served(Arc::new(program), &name, knobs, deploy, digest)
-            .map_err(|e| said(&e.0))?;
+        let served =
+            Deployment::of_served(program, &name, knobs, deploy, digest).map_err(|e| said(&e.0))?;
         // Its activations as the target states them: the model's to state.
         if let Some(act) = target.act {
             let s = served.program().expect("served by a program");
@@ -680,17 +695,38 @@ impl Deployment {
         }
     }
 
-    /// What it states of itself as a generative model: a program, the latent
-    /// space it denoises in, its schedule a reading and no fact.
+    /// What an older package states of itself as a generative model
+    /// (`generation(...)`); none for a program, which states its facts by
+    /// name ([`Deployment::facts`]).
     pub fn try_generative(&self) -> Result<Option<Generative>, Refused> {
         match &self.origin {
             Origin::Package(p) => p
                 .generative(&self.model.id, &self.deploy)
                 .map_err(|why| Refused(format!("{why:#}"))),
-            Origin::Program(p) => Ok(p.program.latent().map(|latent| Generative {
-                latent: Some(latent),
-                schedule: None,
-            })),
+            Origin::Program(_) => Ok(None),
+        }
+    }
+
+    /// Each denoiser input a prompt makes, by the input's name: a program's
+    /// `model(..., conditions = ...)`; none for an older package.
+    #[must_use]
+    pub fn conditions(&self) -> Vec<(String, poem::generative::Condition)> {
+        match &self.origin {
+            Origin::Package(_) => Vec::new(),
+            Origin::Program(p) => p.program.conditions(),
+        }
+    }
+
+    /// The facts it states by name for its guests, in name order: a
+    /// program's `model(..., facts = ...)`, an older package's generative
+    /// facts by the names a program states them by.
+    pub fn facts(&self) -> Result<poem::facts::Facts, Refused> {
+        match &self.origin {
+            Origin::Package(_) => Ok(self
+                .try_generative()?
+                .map(|g| g.facts())
+                .unwrap_or_default()),
+            Origin::Program(p) => Ok(p.program.stated_facts()),
         }
     }
 
@@ -1651,19 +1687,55 @@ impl std::fmt::Display for Unmatched {
 
 impl std::error::Error for Unmatched {}
 
-pub const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../models");
-const TEST_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+/// The `models/` the tests and the tuners read: the directory
+/// `PIE_MODELS_DIR` names (a binary run away from any), else that of the
+/// checkout the working directory is in, as cargo runs a test of any profile,
+/// else what pie finds as `share/pie/models` (`daemon::paths::share_dirs`).
+/// The checkout comes before an installed share: an edit to its
+/// `models/*.poem` is what its tests check.
+///
+/// # Panics
+///
+/// When `PIE_MODELS_DIR` is unset and neither a checkout around the working
+/// directory nor any of the share directories holds a `models/`: the message
+/// names each place looked.
+#[must_use]
+pub fn models_dir() -> &'static Path {
+    static DIR: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
+        if let Some(dir) = std::env::var_os("PIE_MODELS_DIR") {
+            return dir.into();
+        }
+        let checkout = std::env::current_dir().ok().and_then(|dir| {
+            dir.ancestors()
+                .find(|dir| dir.join(FIXTURES).is_dir())
+                .map(|checkout| checkout.join("models"))
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let shared = daemon::paths::share_dirs("models");
+        #[cfg(target_arch = "wasm32")]
+        let shared = Vec::new();
+        let looked: Vec<std::path::PathBuf> = checkout.into_iter().chain(shared).collect();
+        match looked.iter().find(|dir| dir.is_dir()) {
+            Some(dir) => dir.clone(),
+            None => panic!(
+                "no models: none of {looked:?} is a directory, and PIE_MODELS_DIR names none"
+            ),
+        }
+    });
+    &DIR
+}
+
+/// The tests' own packages, in a checkout.
+const FIXTURES: &str = "crates/poem-compiler/tests/fixtures";
 
 static REPOSITORY_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
-    // `PIE_MODELS_DIR` names a copy of `models/` for a binary run away from
-    // the tree it was built in (a remote worker).
-    let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
-    Catalog::from_dir(Path::new(&dir))
-        .unwrap_or_else(|why| panic!("the repository's packages under {dir}: {why}"))
+    let dir = models_dir();
+    Catalog::from_dir(dir).unwrap_or_else(|why| panic!("the packages under {dir:?}: {why}"))
 });
 
 static FIXTURE_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
-    let fixtures_dir = Path::new(TEST_FIXTURES);
+    let models_dir = models_dir();
+    let fixtures_dir = &models_dir.join("..").join(FIXTURES);
     if !fixtures_dir.is_dir() {
         return Catalog::from_tree(&Tree {
             packages: Vec::new(),
@@ -1671,9 +1743,8 @@ static FIXTURE_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
         })
         .expect("empty fixture catalog");
     }
-    let models_dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
     let mut library = Vec::new();
-    let lib_dir = Path::new(&models_dir).join("lib");
+    let lib_dir = models_dir.join("lib");
     if lib_dir.is_dir() {
         walk(&lib_dir, LIBRARY, &mut library)
             .unwrap_or_else(|why| panic!("fixture library under {lib_dir:?}: {why}"));
@@ -1729,8 +1800,7 @@ fn spelled(name: &str) -> Option<&'static Deployment> {
         return Some(d);
     }
     let (stem, rest) = name.split_once('-')?;
-    let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
-    if !Path::new(&dir).join(format!("{stem}.poem")).is_file() {
+    if !models_dir().join(format!("{stem}.poem")).is_file() {
         return None;
     }
     let deploy = spelled_deploy(stem, rest)?;
@@ -1766,9 +1836,9 @@ fn spelled_target(name: &str, stem: &str, deploy: Deploy) -> Result<&'static Dep
 /// file at its top that binds a `MODEL`.
 pub fn entries() -> &'static [String] {
     static ENTRIES: LazyLock<Vec<String>> = LazyLock::new(|| {
-        let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
-        let tree = Tree::read(Path::new(&dir))
-            .unwrap_or_else(|why| panic!("the models under {dir}: {}", why.0));
+        let dir = models_dir();
+        let tree =
+            Tree::read(dir).unwrap_or_else(|why| panic!("the models under {dir:?}: {}", why.0));
         tree.packages
             .into_iter()
             .filter(|(_, files)| is_program(files))
@@ -1847,17 +1917,47 @@ pub fn target(entry: &str, deploy: Deploy) -> Result<&'static Deployment, Refuse
     {
         return Ok(d);
     }
-    let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
-    let file = format!("{entry}.poem");
-    let program = Program::open(&poem::star::Source::dir(Path::new(&dir)), &file)
-        .map_err(|e| Refused(format!("`{file}` does not open: {e:#}")))?;
-    let d: &'static Deployment =
-        Box::leak(Box::new(Deployment::of_target(program, key.1.clone())?));
+    let d: &'static Deployment = Box::leak(Box::new(Deployment::of_target(
+        opened(entry)?,
+        key.1.clone(),
+    )?));
     Ok(*TARGETS
         .lock()
         .expect("the targets' lock is poisoned")
         .entry(key)
         .or_insert(d))
+}
+
+/// The program `<entry>.poem` of [`models_dir`], read once a process: its
+/// targets share it, each tracing it at knobs of its own, and every program
+/// shares the library files it loads.
+fn opened(entry: &str) -> Result<Arc<Program>, Refused> {
+    static PROGRAMS: LazyLock<std::sync::Mutex<BTreeMap<String, Arc<Program>>>> =
+        LazyLock::new(Default::default);
+    // The library files the programs load are evaluated once for them all.
+    static SHELF: LazyLock<std::sync::Mutex<poem::star::Shelf>> = LazyLock::new(|| {
+        let source = poem::star::Source::dir(models_dir());
+        std::sync::Mutex::new(poem::star::Shelf::over(source))
+    });
+    if let Some(program) = PROGRAMS
+        .lock()
+        .expect("the programs' lock is poisoned")
+        .get(entry)
+    {
+        return Ok(program.clone());
+    }
+    let file = format!("{entry}.poem");
+    let program = SHELF
+        .lock()
+        .expect("the shelf's lock is poisoned")
+        .open(&file)
+        .map_err(|e| Refused(format!("`{file}` does not open: {e:#}")))?;
+    Ok(PROGRAMS
+        .lock()
+        .expect("the programs' lock is poisoned")
+        .entry(entry.to_string())
+        .or_insert_with(|| Arc::new(program))
+        .clone())
 }
 
 /// The programs' targets `names` spell ([`deployment`]): a sweep's rows past
@@ -2080,7 +2180,7 @@ mod lb1_tests {
             let v4 = ["bf16", "bf16-mxfp4", "fp8b128a8-mxfp4a8"].map(|w| {
                 crate::testing::deployment(&format!("deepseek_v4_flash_mini-{w}-kv-bf16"))
             });
-            let glm5 = ["bf16", "u4g64"]
+            let glm5 = ["bf16", "u4g64", "e4m3tile128a8"]
                 .map(|w| crate::testing::deployment(&format!("glm53_flash_mini-{w}-kv-bf16")));
             for dep in v4.into_iter().chain(glm5) {
                 let trace = dep.trace(platform);
@@ -2115,17 +2215,12 @@ mod lb1_tests {
     fn n2_n4_all_31_packages_trace_desugar_and_check_clean() {
         let deployments_list: &[(&str, &str)] = &[
             (
-                "deepseek4",
-                "dsv41-flash-mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",
-            ),
-            (
                 "gemma4_diffusion",
                 "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16",
             ),
             ("flux2", "flux2-mini-bf16-kv-bf16"),
             ("gemma4", "gemma4-sim-bf16-kv-bf16"),
             ("glm5_next", "glm53-flash-mini-u4g64-u4g64-kv-bf16"),
-            ("gpt_oss", "gptoss-20b-mini-bf16-mxfp4-kv-bf16"),
             ("hunyuan3_image", "hunyuanimage3-mini-bf16-kv-bf16"),
             ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16"),
             ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
@@ -2135,10 +2230,6 @@ mod lb1_tests {
             ("minimax_h3", "minimax-h3-fl2va-bf16-kv-bf16"),
             ("muse_glimmer", "muse-glimmer-30b-mini-l24-bf16-kv-bf16"),
             ("muse_spark", "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-bf16"),
-            (
-                "nemotron_h",
-                "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
-            ),
             ("qwen3_asr", "qwen3-asr-0.6b-bf16-kv-bf16"),
             ("qwen3", "qwen3-sim-bf16-kv-bf16"),
             ("qwen3_moe", "qwen3-30b-a3b-mini-bf16-kv-bf16"),
@@ -2146,16 +2237,11 @@ mod lb1_tests {
             ("qwen4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
             ("wan2", "wan22-mini-d128-bf16-kv-bf16"),
             ("z_image", "z-image-mini-bf16-kv-bf16"),
-            ("minicpm5", "minicpm5-15b-a2.5b-mini-bf16-kv-bf16"),
             ("lfm3", "lfm3-1.7b-mini-bf16-kv-bf16"),
-            ("lfm2_moe", "lfm25-24b-a2b-mini-bf16-kv-bf16"),
-            ("nanbeige4", "nanbeige43-3b-mini-bf16-kv-bf16"),
             ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
             ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
             ("fish_drama3", "fish-drama3-mini-bf16-kv-bf16"),
             ("flux3", "flux3-klein-mini-bf16-kv-bf16"),
-            ("qwen_image", "qwen-image-2.1-mini-bf16-kv-bf16"),
-            ("kandinsky_sr", "kandinsky-imagesr-2.0-mini-bf16-kv-bf16"),
             ("cohere_transcribe", "cohere-transcribe-mini-bf16-kv-bf16"),
             ("nemotron_asr", "nemotron35-asr-mini-bf16-kv-bf16"),
             ("zonos3", "zonos3-sim-bf16-kv-bf16"),
@@ -2165,20 +2251,16 @@ mod lb1_tests {
             ("flux", "flux1-mini-bf16-kv-bf16"),
             ("gemma3", "gemma3-mini-bf16-kv-bf16"),
             ("kokoro", "kokoro-mini-bf16-kv-bf16"),
-            ("krea2", "krea2-mini-bf16-kv-bf16"),
             ("llama4", "llama4-mini-bf16-kv-bf16"),
             ("mistral3", "mistral3-mini-bf16-kv-bf16"),
             ("moondream2", "moondream2-mini-bf16-kv-bf16"),
             ("omnivoice", "omnivoice-mini-bf16-kv-bf16"),
-            ("p_image", "p-image-mini-bf16-kv-bf16"),
             ("paddleocr_vl", "paddleocr-vl-mini-bf16-kv-bf16"),
             ("parakeet", "parakeet-mini-bf16-kv-bf16"),
             ("phi4", "phi4-mini-sim-bf16-kv-bf16"),
             ("qwen25_vl", "qwen25-vl-mini-bf16-kv-bf16"),
-            ("qwen3_embed", "qwen3-embed-mini-bf16-kv-bf16"),
             ("qwen3_vl", "qwen3-vl-mini-bf16-kv-bf16"),
             ("qwen25", "qwen25-mini-bf16-kv-bf16"),
-            ("sdxl", "sdxl-mini-bf16-kv-bf16"),
             ("unlimited_ocr", "unlimited-ocr-mini-bf16-kv-bf16"),
             ("voxcpm2", "voxcpm2-mini-bf16-kv-bf16"),
             ("whisper", "whisper-mini-bf16-kv-bf16"),
@@ -2189,12 +2271,10 @@ mod lb1_tests {
             ("dino2", "dino2-mini-bf16-kv-bf16"),
             ("dino3", "dino3-mini-bf16-kv-bf16"),
             ("esm2", "esm2-mini-bf16-kv-bf16"),
-            ("hunyuan_video", "hunyuan-video-mini-bf16-kv-bf16"),
             ("mimi", "mimi-mini-bf16-kv-bf16"),
             ("moonshine", "moonshine-mini-bf16-kv-bf16"),
             ("pi0", "pi0-mini-bf16-kv-bf16"),
             ("sam2", "sam2-mini-bf16-kv-bf16"),
-            ("sd35", "sd35-mini-bf16-kv-bf16"),
             ("siglip2", "siglip2-mini-bf16-kv-bf16"),
             ("smolvla", "smolvla-mini-bf16-kv-bf16"),
             ("stable_audio", "stable-audio-mini-bf16-kv-bf16"),
@@ -2212,7 +2292,6 @@ mod lb1_tests {
             ("mistral", "mistral1-mini-bf16-kv-bf16"),
             ("mixtral", "mixtral-mini-bf16-kv-bf16"),
             ("phi2", "phi2-mini-bf16-kv-bf16"),
-            ("sd15", "sd15-mini-bf16-kv-bf16"),
             ("vit", "vit-mini-bf16-kv-bf16"),
         ];
         let tmp_zt = std::env::temp_dir().join("pie_n2_empty_ckpt.zt");
@@ -2244,31 +2323,6 @@ mod lb1_tests {
                 );
             }
         }
-        // Also verify `qwen36_bonsai` (schema = []).
-        let mut bonsai_trace = trace_of(
-            "qwen36-27b-bonsai",
-            Dtype::Bf16,
-            Dtype::Bf16,
-            Platform::Cuda,
-        );
-        poem_ir::check(&bonsai_trace).expect("raw trace check qwen36_bonsai");
-        crate::regime::desugar_with_defaults(&mut bonsai_trace, &[])
-            .expect("desugar qwen36_bonsai");
-        poem_ir::check(&bonsai_trace).expect("desugared trace check qwen36_bonsai");
-        if let Err(poem::import::Error::Illegible { detail, .. }) = import_of(
-            "qwen36-27b-bonsai",
-            Dtype::Bf16,
-            Dtype::Bf16,
-            &empty_src,
-            Platform::Cuda,
-        ) {
-            assert!(
-                !detail.contains("Traceback")
-                    && !detail.contains("has no attribute")
-                    && !detail.contains("not found"),
-                "checkpoints(m) Starlark error in `qwen36_bonsai`: {detail}"
-            );
-        }
         let _ = std::fs::remove_file(&tmp_zt);
     }
 
@@ -2296,8 +2350,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            93,
-            "expected 93 single-file model packages in models/"
+            77,
+            "expected 77 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();

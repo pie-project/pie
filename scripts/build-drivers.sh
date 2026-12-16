@@ -5,40 +5,45 @@
 #
 #   scripts/build-drivers.sh [OUT_DIR]
 #     OUT_DIR   where the `<name>.wasm` go (default:
-#               drivers/target/wasm32-wasip3/release, where a debug build of
-#               this checkout finds them, and where they are built in any case).
-#               A release build under this checkout finds them there too; for
-#               one in a target directory elsewhere, give
-#               <target>/share/pie/drivers.
+#               drivers/target/wasm32-wasip3/release, where they are staged in
+#               any case, and where a debug build of this checkout finds them,
+#               and a release build under it. For a release build in a target
+#               directory elsewhere, give <target>/share/pie/drivers).
 #
-# Environment:
-#   PIE_BUILTINS_TARGET_DIR   the cargo target directory they build in, as
-#                             `builtins`' build script takes it
+# The build is `builtins`' build script, which every build of pie runs; it is
+# asked for as `scripts/build-policies.sh` asks, so the two share one run.
 
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-target="${PIE_BUILTINS_TARGET_DIR:-$root/drivers/target}"
-built="$target/wasm32-wasip3/release"
-out="${1:-$root/drivers/target/wasm32-wasip3/release}"
+staged="$root/drivers/target/wasm32-wasip3/release"
+out="${1:-$staged}"
 case "$out" in /* | [A-Za-z]:*) ;; *) out="$PWD/$out" ;; esac
 
-# The outer toolchain, target and flags are for the host; the drivers are wasm.
-(cd "$root/drivers" && env -u RUSTUP_TOOLCHAIN -u RUSTC -u RUSTC_WORKSPACE_WRAPPER \
-  -u CARGO_BUILD_TARGET -u CARGO_BUILD_RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-  RUSTFLAGS= CARGO_TARGET_DIR="$target" \
-  cargo build --quiet --release --target wasm32-wasip3)
-
-mkdir -p "$out"
-count=0
+names=()
 for manifest in "$root"/drivers/*/Cargo.toml; do
   grep -Eq '^crate-type *=.*cdylib' "$manifest" || continue
-  name="$(basename "$(dirname "$manifest")")"
-  [ -f "$built/$name.wasm" ] || { echo "driver $name was not built ($built/$name.wasm)" >&2; exit 1; }
-  if [ "$out" != "$built" ]; then
-    cp "$built/$name.wasm" "$out/$name.wasm"
-  fi
-  count=$((count + 1))
+  names+=("$(basename "$(dirname "$manifest")")")
 done
-[ "$count" -gt 0 ] || { echo "no crate under $root/drivers builds a component" >&2; exit 1; }
-echo "== $count drivers in $out"
+[ "${#names[@]}" -gt 0 ] || { echo "no crate under $root/drivers builds a component" >&2; exit 1; }
+
+build() { (cd "$root" && env -u CARGO_BUILD_TARGET -u PIE_BUILTINS cargo check --quiet -p builtins --features test-policies); }
+build
+# Staged components deleted since: cargo would not rerun the build script
+# for that alone.
+for name in "${names[@]}"; do
+  if ! [ -f "$staged/$name.wasm" ]; then
+    touch "$root/drivers/Cargo.toml"
+    build
+    break
+  fi
+done
+
+mkdir -p "$out"
+for name in "${names[@]}"; do
+  [ -f "$staged/$name.wasm" ] || { echo "driver $name was not built ($staged/$name.wasm)" >&2; exit 1; }
+  if [ "$out" != "$staged" ]; then
+    cp "$staged/$name.wasm" "$out/$name.wasm"
+  fi
+done
+echo "== ${#names[@]} drivers in $out"

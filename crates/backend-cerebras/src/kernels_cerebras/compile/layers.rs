@@ -262,12 +262,10 @@ mod tests {
             "gemma4-e2b-bf16-kv-bf16",
             "gemma4-e4b-bf16-kv-bf16",
             "gemma4-12b-bf16-kv-bf16",
-            "gptoss-20b-bf16-mxfp4-kv-bf16",
+            "gpt_oss_20b-bf16-mxfp4-kv-bf16",
             "qwen3-30b-a3b-mini-bf16-kv-bf16",
         ] {
-            let t = poem_compiler::catalog::parse(name)
-                .unwrap_or_else(|| panic!("{name} parses"))
-                .trace(poem_ir::Platform::Cerebras);
+            let t = poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cerebras);
             let a = poem_compiler::analysis::analyze(&t).unwrap();
             let lowered = poem_compiler::spatial::layer::lower(&t, &a, &|g| {
                 poem_compiler::spatial::layer::single_token(&t, g)

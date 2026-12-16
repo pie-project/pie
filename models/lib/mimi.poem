@@ -3,7 +3,7 @@
 # encoder and decoder, causal sliding-window RoPE encoder and decoder
 # transformers with LayerScale, a 2x causal convolution downsampler and a
 # depthwise transposed-convolution upsampler, and a split RVQ (semantic and
-# acoustic codebooks). Eight readings, one a stage, the driver firing each.
+# acoustic codebooks). Eight readings, one a stage, each fired in turn.
 #
 # The transformers' projections are the group `proj`; the quantizer's
 # projections and codebooks `dense`, which an import to a quantized target

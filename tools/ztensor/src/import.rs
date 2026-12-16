@@ -407,31 +407,25 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     if tokenizers.is_empty() {
         eprintln!("convert: WARNING - {}", no_tokenizer(&source));
     }
-    let config = match carry_config(&source)? {
-        Some(bytes) => {
-            eprintln!(
-                "convert: carrying the checkpoint's config.json ({} bytes) as {CONFIG_OBJECT}",
-                bytes.len()
-            );
-            Some(bytes)
-        }
-        None => match attributes.as_ref().filter(|a| !a.is_empty()) {
-            Some(attributes) => {
-                let bytes = attributes.to_json().into_bytes();
-                eprintln!(
-                    "convert: no config.json beside the weights; carrying the GGUF's own \
-                     key-value block ({} bytes) as {CONFIG_OBJECT} instead",
-                    bytes.len()
-                );
-                Some(bytes)
-            }
-            None => {
-                eprintln!(
-                    "convert: no config.json beside the weights; carrying empty {{}} as {CONFIG_OBJECT}"
-                );
-                Some(b"{}".to_vec())
-            }
-        },
+    let config = if let Some(bytes) = carry_config(&source)? {
+        eprintln!(
+            "convert: carrying the checkpoint's config.json ({} bytes) as {CONFIG_OBJECT}",
+            bytes.len()
+        );
+        bytes
+    } else if let Some(attributes) = attributes.as_ref().filter(|a| !a.is_empty()) {
+        let bytes = attributes.to_json().into_bytes();
+        eprintln!(
+            "convert: no config.json beside the weights; carrying the GGUF's own \
+             key-value block ({} bytes) as {CONFIG_OBJECT} instead",
+            bytes.len()
+        );
+        bytes
+    } else {
+        eprintln!(
+            "convert: no config.json beside the weights; carrying empty {{}} as {CONFIG_OBJECT}"
+        );
+        b"{}".to_vec()
     };
 
     let consume = should_consume_source(&args);
@@ -454,9 +448,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             meta.push((meta_name(&path), bytes));
         }
     }
-    if let Some(config) = &config {
-        meta.push((meta_name(CONFIG_OBJECT), config.clone()));
-    }
+    meta.push((meta_name(CONFIG_OBJECT), config));
     for (folder, bytes) in carry_component_configs(&source)? {
         let object = component_config_object(&folder);
         eprintln!(
@@ -1503,7 +1495,7 @@ fn stamp_of_deployment(deployment: &str, platform: Platform) -> Result<checkpoin
     // and no deployment.
     if let Some(served) = row.program() {
         return Ok(checkpoint::serving::Stamp::of(&backend_word(platform), "")
-            .with_package(served.program.entry(), ""));
+            .with_package(served.program.entry(), &row.digest()));
     }
     Ok(
         checkpoint::serving::Stamp::of(&backend_word(platform), deployment)
@@ -1618,6 +1610,7 @@ fn identified(
     platform: Platform,
 ) -> Result<std::result::Result<(String, String), runtime::catalog::Unidentified>> {
     use runtime::catalog::Unidentified;
+    runtime::catalog::require().map_err(|why| anyhow!("{why}"))?;
     match runtime::catalog::identify_entry(&source.path, opened, metadata, platform) {
         Ok(served) => {
             let name = served.name.clone();
@@ -3335,7 +3328,22 @@ MODEL = model(
                 .expect("a stamp");
             assert_eq!(stamp.package, "tiny_lm.poem");
             assert_eq!(stamp.deployment, "");
-            assert_eq!(stamp.package_digest, "");
+            // Its records: the layout, and the entry it was imported for
+            // with the program's digest then.
+            let layout = checkpoint::file::serve::layout_of(&artifact)
+                .expect("layout")
+                .expect("a layout");
+            assert_eq!(layout, checkpoint::layout::Layout::of("cuda"));
+            let source = checkpoint::file::serve::source_of(&artifact)
+                .expect("source")
+                .expect("a source");
+            assert_eq!(source.entry, "tiny_lm");
+            assert!(!source.digest.is_empty());
+            assert_eq!(source.digest, stamp.package_digest);
+            // An entry this build ships no program of is named.
+            let checked = crate::check::of_zt_file("tiny.zt", &artifact);
+            let reason = checked.reason.unwrap_or_default();
+            assert!(reason.contains("`tiny_lm`"), "{reason}");
             let src = checkpoint::file::snapshot::open(&artifact).expect("open");
             let formats = poem_compiler::catalog::artifact_formats(&src)
                 .expect("formats")

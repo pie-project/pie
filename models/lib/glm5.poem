@@ -286,7 +286,7 @@ def read_mtp(b, s, hidden):
         # read, as a checkpoint holding it spells them.
         return
     for w, name in named(m.attn, at):
-        read_tensor(b, w, name, part = "mtp")
+        read_weight(b, w, name, quantized = "widen", part = "mtp")
     read_moe(b, at, m.mlp, part = "mtp")
     t(m.norm.w, "shared_head.norm.weight")
 
@@ -312,9 +312,7 @@ def read(b, s):
 def glm5(c, layers = None, experts = None):
     """The GLM-5 model of dimensions `c`, `layers` deep and `experts` routed
     experts wide (`c`'s if none: a miniature reads its checkpoint's first
-    layers and experts); `c.chat` the glm driver's knobs, its release's chat
-    template's, or none for a release whose template was not read."""
-    chat = getattr(c, "chat", None)
+    layers and experts)."""
     layers = layers or c.layers
     experts = experts or c.experts
     # Whether layer `l` runs an indexer of its own.
@@ -366,6 +364,12 @@ def glm5(c, layers = None, experts = None):
         forward,
         checkpoints = checkpoints,
         parts = {"mtp": "mtp"} if drafts else {},
-        driver = "glm" if chat != None else None,
-        driver_args = chat,
+        # Over FP8, e4m3 activations in 1x128 blocks; over an NVFP4 export's
+        # routed experts, NVFP4 ones, as its config states.
+        acts = dict(
+            {"draft": dtype.e4m3tile128a8} if drafts else {},
+            proj = dtype.e4m3tile128a8,
+            dense = dtype.e4m3tile128a8,
+            experts = [dtype.e4m3tile128a8, dtype.nvfp4a4],
+        ),
     )

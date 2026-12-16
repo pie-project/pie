@@ -131,13 +131,8 @@ def checkpoints(b, s, c):
         ),
     ]
 
-# How a base release is run: it has no chat template, so the `turns` driver
-# completes text and refuses chat.
-COMPLETIONS = {"stop": "<|endoftext|>"}
-
-def falcon(c, layers = None, driver = "turns", driver_args = COMPLETIONS):
-    """The Falcon model of dimensions `c`, `layers` deep (`c.layers` if none).
-    `driver` runs its turns, by the knobs `driver_args`."""
+def falcon(c, layers = None):
+    """The Falcon model of dimensions `c`, `layers` deep (`c.layers` if none)."""
     layers = layers or c.layers
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
@@ -165,6 +160,4 @@ def falcon(c, layers = None, driver = "turns", driver_args = COMPLETIONS):
         forward,
         checkpoints = lambda b, s: checkpoints(b, s, c),
         precisions = precisions,
-        driver = driver,
-        driver_args = driver_args,
     )

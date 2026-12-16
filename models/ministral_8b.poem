@@ -17,4 +17,4 @@ MINISTRAL_8B = struct(
     full_every = 4,
 )
 
-MODEL = mistral3(MINISTRAL_8B, {"format": "v3_tight"})
+MODEL = mistral3(MINISTRAL_8B)

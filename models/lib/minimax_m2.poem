@@ -159,18 +159,6 @@ def read(b, s):
                 fail("`{}`: MiniMax-M2 is released FP8 and exported NVFP4; this deployment reads its experts as {}".format(bank.name, bank.dtype))
             read_bank(b, bank, [[e(i, leg)] for i in range(bank.shape[0])])
 
-# The minimax driver's knobs, each release's chat template's: its form, and
-# what it tells the model it is.
-CHAT_M25 = {
-    "format": "m2",
-    "identity": "You are a helpful assistant. Your name is MiniMax-M2.5 and is built by MiniMax.",
-}
-
-CHAT_M27 = {
-    "format": "m2",
-    "identity": "You are a helpful assistant. Your name is MiniMax-M2.7 and is built by MiniMax.",
-}
-
 def minimax_m2(c, layers = None, experts = None):
     """The MiniMax-M2 model of dimensions `c`, `layers` deep and `experts`
     routed experts wide (`c`'s if none: a miniature reads its checkpoint's
@@ -212,6 +200,7 @@ def minimax_m2(c, layers = None, experts = None):
         checkpoints = checkpoints,
         precisions = precisions,
         kv = dtype.e4m3,
-        driver = "minimax",
-        driver_args = c.chat,
+        # Over the release's block FP8, e4m3 activations in 1x128 blocks; over an
+        # NVFP4 export's experts, NVFP4 ones, as its config states.
+        acts = {"proj": dtype.e4m3tile128a8, "experts": [dtype.e4m3tile128a8, dtype.nvfp4a4]},
     )

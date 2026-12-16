@@ -91,19 +91,50 @@ fn strings(value: Option<&Value>) -> BTreeMap<String, String> {
 }
 
 impl Envelope {
+    /// The path the host launches a driver with once at start, its body
+    /// empty, before it serves a request.
+    pub const CHECK: &'static str = "/driver/check";
+
+    /// The answer to the host's start check, where this is one: `read` given
+    /// the `driver_args` reads them as a request would, and refuses what a
+    /// request would be refused for. `{"ok": true}`, or `{"refused": why}`,
+    /// which stops the start. `None` for any other input, `read` not called.
+    pub fn checked(&self, read: impl FnOnce(&Value) -> Result<(), String>) -> Option<String> {
+        (self.path == Self::CHECK).then(|| {
+            match read(&self.driver_args) {
+                Ok(()) => json!({"ok": true}),
+                Err(why) => json!({"refused": why}),
+            }
+            .to_string()
+        })
+    }
+
     /// Whether the request asks for `path`, the one API a driver serves: a
     /// 404 for one that came by another route. The API routes all launch the
     /// model's driver, and their bodies read alike (a completion's `prompt`
     /// is a picture's too). An input that names no path is `path`'s.
+    ///
+    /// Every API path is a `POST`: one asked by another method is a 405.
     pub fn asks_for(&self, path: &str) -> Result<(), ApiError> {
         match self.path.trim_end_matches('/') {
             "" => Ok(()),
-            asked if asked == path => Ok(()),
+            asked if asked == path && self.is_post() => Ok(()),
+            asked if asked == path => Err(ApiError::new(
+                405,
+                json!({"error": {"message": format!("`{path}` takes POST, not {}", self.method), "type": "invalid_request_error", "param": null, "code": null}}),
+            )),
             asked => Err(ApiError::new(
                 404,
                 json!({"error": {"message": format!("this model serves `{path}`, not `{asked}`"), "type": "invalid_request_error", "param": null, "code": null}}),
             )),
         }
+    }
+
+    /// Whether the request is a `POST`, as every API request a driver
+    /// serves is; an input that names no method is one.
+    #[must_use]
+    pub fn is_post(&self) -> bool {
+        self.method.eq_ignore_ascii_case("POST")
     }
 
     pub fn parse(input: &str) -> Result<Self, String> {
@@ -187,6 +218,35 @@ mod tests {
     }
 
     #[test]
+    fn the_start_check_reads_the_args_and_any_other_input_passes_by() {
+        let check = |args: Value| {
+            let input = json!({"path": Envelope::CHECK, "body": {}, "driver_args": args});
+            Envelope::parse(&input.to_string()).unwrap()
+        };
+        let format = |args: &Value| match args.get("format") {
+            Some(_) => Ok(()),
+            None => Err("it needs `driver_args.format`".to_string()),
+        };
+        assert_eq!(
+            check(json!({"format": "a"})).checked(format),
+            Some(json!({"ok": true}).to_string())
+        );
+        assert_eq!(
+            check(json!({})).checked(format),
+            Some(json!({"refused": "it needs `driver_args.format`"}).to_string())
+        );
+        // A request: not read, so not refused.
+        let request =
+            Envelope::parse(&json!({"path": "/v1/chat/completions", "body": {}}).to_string());
+        let mut read = false;
+        let answer = request.unwrap().checked(|_| {
+            read = true;
+            Err("no".into())
+        });
+        assert_eq!((answer, read), (None, false));
+    }
+
+    #[test]
     fn a_request_for_another_api_is_a_404() {
         let to = |path: &str| Envelope::parse(&json!({"path": path, "body": {}}).to_string());
         let images = "/v1/images/generations";
@@ -207,6 +267,40 @@ mod tests {
         let why = to("/v1/completions").unwrap().asks_for(images).unwrap_err();
         assert_eq!(why.status, 404);
         assert!(why.body.to_string().contains(images), "{}", why.body);
+    }
+
+    #[test]
+    fn an_api_path_asked_by_another_method_is_a_405() {
+        let asked = |method: &str, path: &str| {
+            Envelope::parse(&json!({"method": method, "path": path, "body": {}}).to_string())
+                .unwrap()
+        };
+        let embeddings = "/v1/embeddings";
+        assert!(asked("POST", embeddings).asks_for(embeddings).is_ok());
+        assert!(asked("post", embeddings).asks_for(embeddings).is_ok());
+        let why = asked("GET", embeddings).asks_for(embeddings).unwrap_err();
+        assert_eq!(why.status, 405);
+        // Another path is still the 404, whatever its method.
+        let why = asked("GET", "/v1/rerank").asks_for(embeddings).unwrap_err();
+        assert_eq!(why.status, 404);
+        for (path, shape) in [
+            ("/v1/chat/completions", "/error/type"),
+            ("/v1/messages", "/type"),
+            ("/v1beta/models/m:generateContent", "/error/status"),
+        ] {
+            let why = crate::ChatProtocol::of(&asked("GET", path)).unwrap_err();
+            assert_eq!(why.status, 405, "{path}");
+            assert!(why.body.pointer(shape).is_some(), "{path}: {}", why.body);
+            assert!(
+                crate::ChatProtocol::of(&asked("POST", path)).is_ok(),
+                "{path}"
+            );
+        }
+        let gemini = crate::ChatProtocol::of(&asked("GET", "/v1beta/models/m:generateContent"));
+        assert_eq!(gemini.unwrap_err().body["error"]["code"], 405);
+        // An unknown path is the driver's 404 before its method is read.
+        let why = crate::ChatProtocol::of(&asked("GET", "/v1/rerank")).unwrap_err();
+        assert_eq!(why.status, 404);
     }
 
     #[test]

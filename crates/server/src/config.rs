@@ -661,22 +661,17 @@ pub struct ModelConfig {
     pub rope_scaling: Option<RopeScalingConfig>,
     /// The driver that serves the HTTP API routes: its name (`chatml`, the
     /// `share/pie/drivers/chatml.wasm` of an install), or a path to a
-    /// component of your own (one with a `/`, or ending `.wasm`). It wins
-    /// over one the model's entry states.
-    /// Unbound, those routes answer 404, and `pie run` works as ever.
+    /// component of your own (one with a `/`, or ending `.wasm`);
+    /// `drivers/README.md` gives each model's. Unbound, those routes answer
+    /// 404, and `pie run` works as ever.
     #[serde(default)]
     pub driver: Option<String>,
     /// The driver's own knobs, carried to it with every request and read by
-    /// nothing else.
+    /// nothing else: `{ format = "qwen3" }` names the release whose template
+    /// it writes. In the browser they need no `driver`: they are for the
+    /// program its page installs.
     #[serde(default)]
     pub driver_args: Option<toml::Table>,
-    /// Dtype weights are materialized in.
-    #[serde(default = "default_weight_dtype")]
-    pub weight_dtype: String,
-}
-
-fn default_weight_dtype() -> String {
-    "bfloat16".to_string()
 }
 
 impl ModelConfig {

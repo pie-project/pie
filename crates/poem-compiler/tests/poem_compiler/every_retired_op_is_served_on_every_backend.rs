@@ -1104,7 +1104,7 @@ fn catalog_deployment_leaf_elemwise_census_across_all_6_backends() {
         "qwen3-0.6b-bf16-kv-bf16",
         "qwen35_d0p8b-bf16-kv-bf16",
         "gemma4-e2b-bf16-kv-bf16",
-        "gptoss-20b-u4g64-mxfp4-kv-bf16",
+        "gpt_oss_20b-u4g64-mxfp4-kv-bf16",
         "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16",
         "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16",
         "inkling2-mini-l12-e16-bf16-kv-bf16",

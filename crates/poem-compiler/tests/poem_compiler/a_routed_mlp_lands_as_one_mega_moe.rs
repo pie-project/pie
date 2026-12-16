@@ -63,19 +63,17 @@ fn a_routed_mlp_lands_as_one_mega_moe() {
     ]);
     for (deployment, fold) in [
         (
-            "dsv4-flash-fp8b128a8-mxfp4a8-kv-bf16",
+            "deepseek_v4_flash-fp8b128a8-mxfp4a8-kv-bf16",
             Fold::First { shared: true },
         ),
         (
-            "dsv4-flash-mini-fp8b128a8-mxfp4a8-kv-e4m3",
+            "deepseek_v4_flash_mini-fp8b128a8-mxfp4a8-kv-e4m3",
             Fold::First { shared: true },
         ),
-        ("dsv4-flash-bf16-kv-bf16", Fold::Weighted),
+        ("deepseek_v4_flash-bf16-kv-bf16", Fold::Weighted),
         ("glm47-bf16-kv-bf16", Fold::Weighted),
     ] {
-        let row = poem_compiler::catalog::deployment(deployment)
-            .unwrap_or_else(|| panic!("the catalog states {deployment}"));
-        let trace = row.trace(Platform::Cuda);
+        let trace = poem_compiler::testing::deployment(deployment).trace(Platform::Cuda);
         let layers = trace
             .nodes
             .iter()
@@ -130,9 +128,12 @@ fn a_bank_the_mega_moe_does_not_take_stays_with_the_grouped_experts() {
                     .insert(name.clone(), Precision::of(experts));
             }
         }
-        knobs
-            .act
-            .extend(act.map(|act| ("experts".to_string(), act)));
+        // Exactly the mix's activations, not the model's statement.
+        knobs.act = Some(
+            act.map(|act| ("experts".to_string(), act))
+                .into_iter()
+                .collect(),
+        );
         let trace = served
             .program
             .trace(deployment, Platform::Cuda, &knobs)

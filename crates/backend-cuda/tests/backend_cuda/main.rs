@@ -18,6 +18,8 @@ mod a_beam_reads_up_to_its_slot_what_its_mask_admits;
 mod a_beam_step_answers_what_the_interpreter_answers;
 mod a_bidirectional_attention_adds_its_relative_bias_through_the_engine;
 mod a_bound_guest_holds_its_scratch_as_state;
+#[cfg(feature = "cuda")]
+mod a_bounded_replay_serves_under_generated_regions;
 mod a_buffer_asked_after_ready_is_refused_by_name;
 mod a_buffer_frees_after_another_context_closes;
 mod a_capability_typed_abi_enforces_capture_safety_and_sanitizer;
@@ -35,12 +37,15 @@ mod a_declined_unaliased_cover_writes_its_residual_output;
 mod a_decode_envelope_packs_its_device_mask_into_each_lane;
 mod a_dit_plan_loads_at_a_sixty_four_k_row_ceiling;
 mod a_double_block_fires_two_streams_through_the_engine;
+mod a_drafter_s_experts_of_their_own_count_are_planned_beside_the_trunk_s;
 #[cfg(feature = "cuda")]
 mod a_drop_in_layer1_layer2_and_extern_run_on_gpu;
 mod a_dropped_shell_takes_its_queues_with_it;
 mod a_faulted_epilogue_faults_its_own_lanes;
 #[cfg(feature = "cuda")]
 mod a_fired_router_and_mega_moe_answer_what_their_legs_answer;
+#[cfg(feature = "cuda")]
+mod a_floored_window_is_read_by_its_fused_attention_under_generated_regions;
 mod a_fragmented_window_gets_a_view_per_run;
 mod a_fused_geglu_reads_its_affine_bank_as_planes;
 #[cfg(feature = "cuda")]
@@ -62,6 +67,7 @@ mod a_k3_macro_p2p_and_tier2_so_gate;
 mod a_k4_consensus_and_overlay_fallback_gate;
 mod a_lane_reads_no_slot_its_set_has_not_written;
 mod a_lane_sampler_draws_what_the_interpreter_draws;
+mod a_load_that_seats_no_weights_ahead_walks_its_streamed_experts;
 mod a_masked_beam_beside_plain_decodes_answers_as_each_alone;
 mod a_max_pool_keeps_each_blocks_largest;
 mod a_missing_or_misshapen_input_feed_is_refused_by_name;
@@ -118,6 +124,7 @@ mod an_epilogue_past_a_regions_lanes_is_split_and_answers_the_same;
 mod an_exported_kv_stays_mapped;
 #[cfg(feature = "cuda")]
 mod an_mla_absorb_answers_its_formula;
+mod an_mtp_head_s_fp8_experts_arm_over_their_readout_rows;
 #[cfg(feature = "cuda")]
 mod an_mxfp4_w4a8_tma_select_matches_its_reference;
 mod an_output_of_ids_reads_as_stored;

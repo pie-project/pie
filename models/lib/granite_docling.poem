@@ -14,7 +14,7 @@ load("./nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("./peft.poem", "lora")
 
 # Granite's tokenizer: byte-level BPE (GPT-2's split), its added tokens past
-# the merges' vocabulary; the markers a driver frames text and stills with
+# the merges' vocabulary; the markers text and stills are framed with
 # pinned where the release spells them.
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 133800,

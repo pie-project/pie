@@ -417,7 +417,7 @@ fn fixed_overhead(recipe: &ChunkRecipe) -> f64 {
 
 #[test]
 fn nemotron_super_holds_40_four_mib_states_and_their_convs() {
-    let (trace, recipe) = planned("nemotron3-super-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3");
+    let (trace, recipe) = planned("nemotron_h_super-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3");
     assert_eq!(
         fixed_rows(&trace, &recipe, "mamba.ssm_state"),
         (40, vec![4 << 20])

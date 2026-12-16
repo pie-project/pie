@@ -223,6 +223,53 @@ fn a_one_element_scale_is_a_scalar_parameter() {
     );
 }
 
+/// A grouped norm's `[G, D]` gain (DeepSeek-V4.1's engram query and key
+/// norms) is one row every row reads, its groups' gains one after another:
+/// the region keeps the row whole, each group reading its own of the
+/// gain's rows, rather than cutting the row into its groups and reading the
+/// gain as rows of its own.
+#[test]
+fn a_grouped_gain_is_one_row_every_row_reads_whole() {
+    const GROUP: u32 = 16;
+    let groups = WIDTH / u64::from(GROUP);
+    let t = trace(|p| {
+        let xf = elemwise::cast(&p.rows("x", WIDTH), poem_ir::Dtype::F32);
+        let ss = elemwise::reduce_sum_head(&elemwise::mul(&xf, &xf), GROUP);
+        let ms = elemwise::mul_scalar(1.0 / GROUP as f32, &ss);
+        let r = elemwise::rsqrt(&elemwise::add(&ms, &elemwise::fill(&ms, EPS)));
+        let n = elemwise::mul(&xf, &r);
+        let g = elemwise::weight_val(&n, &p.weight("g", [groups, u64::from(GROUP)]));
+        let gained = elemwise::add(&n, &elemwise::mul(&n, &g));
+        read_later(p, &elemwise::cast(&gained, poem_ir::Dtype::Bf16));
+    });
+    let formed = chains(&t, SERVES);
+    let chain = the_one(&formed);
+    assert_eq!(
+        chain.region.width, WIDTH as u32,
+        "the row is whole, not cut into its groups"
+    );
+    let shared: Vec<bool> = chain.ins.iter().map(|input| input.shared).collect();
+    assert_eq!(shared, [false, true], "x a row a row, the gain one row");
+
+    let (x, g) = (row(1), row(2));
+    let out =
+        eval(&chain.region, &[Arg::Row(x.clone()), Arg::Row(g.clone())]).expect("the region runs");
+    for (e, got) in out[0].iter().enumerate() {
+        let group = e / GROUP as usize * GROUP as usize;
+        let ms = x[group..group + GROUP as usize]
+            .iter()
+            .map(|v| v * v)
+            .sum::<f32>()
+            / GROUP as f32;
+        let n = x[e] / (ms + EPS).sqrt();
+        let want = n + n * g[e];
+        assert!(
+            (got - want).abs() <= want.abs().max(1.0) / 128.0,
+            "{e}: {got} vs {want}"
+        );
+    }
+}
+
 #[test]
 fn a_lone_op_keeps_its_hand_kernel() {
     let t = trace(|p| drop(elemwise::silu(&p.rows("x", WIDTH))));

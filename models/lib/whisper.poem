@@ -6,7 +6,7 @@
 # cross-attention and its head tied to the token table. Three readings: the
 # stem over a clip's log-mel (`audio.conv`), the encoder over its rows
 # (`audio.encode`) and the decoder (`decode`), its memory the encoder's rows
-# (the stream `memory`). The log-mel is computed by the driver.
+# (the stream `memory`). The log-mel arrives computed.
 #
 # Its projections are the group `proj`, its token table `table`, which an
 # import to a quantized target keeps at the compute dtype. Norms, the stem
@@ -19,7 +19,7 @@ load("./nn.poem", "conv3d", "layernorm")
 
 def spelled_tokenizer(ids):
     """The multilingual tokenizer of `ids` ids: byte-level BPE, the added
-    tokens a driver frames a transcript with pinned. The languages follow
+    tokens a transcript is framed with pinned. The languages follow
     `<|startoftranscript|>`, as many as the release names, so the tasks and
     the 1501 timestamps that end the vocabulary are placed from its end. The
     release wraps a text as `bos`, `notimestamps`, the text, `eos`."""

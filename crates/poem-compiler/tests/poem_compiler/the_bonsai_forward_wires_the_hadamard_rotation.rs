@@ -141,7 +141,7 @@ fn the_bonsai_forward_wires_the_hadamard_rotation_every_case() {
 fn every_metal_rotation_lands_on_the_butterfly_kernel() {
     use poem_compiler::fuse::select::annotate_specs;
     let trace = trace_of(
-        "qwen36-27b-bonsai-mini",
+        "qwen36_27b_bonsai_mini",
         Dtype::U2g128,
         Dtype::Bf16,
         Platform::Metal,
@@ -176,7 +176,7 @@ fn every_metal_rotation_lands_on_the_butterfly_kernel() {
 /// GGUF, no Metal.
 fn the_attention_q_k_v_share_the_one_rotated_input() {
     let trace = trace_of(
-        "qwen36-27b-bonsai",
+        "qwen36_27b_bonsai_2p5",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Metal,
@@ -271,7 +271,7 @@ fn the_bonsai_flag_declares_three_width_keyed_sign_banks() {
     );
 
     let b = trace_of(
-        "qwen36-27b-bonsai",
+        "qwen36_27b_bonsai_2p5",
         Dtype::Ptq1_0,
         Dtype::Bf16,
         Platform::Metal,
@@ -327,7 +327,7 @@ fn a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform(
 
 fn the_bonsai_forward_rotates_every_site_by_input_width() {
     let trace = trace_of(
-        "qwen36-27b-bonsai",
+        "qwen36_27b_bonsai_2p5",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Metal,

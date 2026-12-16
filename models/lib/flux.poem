@@ -701,11 +701,23 @@ def flux(c):
             b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/tokenizer.json"])
         return checkpoints_of(c)
 
-    # No `driver`: its prompt is read by T5 and CLIP-L, each under its
-    # own tokenizer, and the latent driver encodes one.
+    # A prompt is T5's rows, cut or padded to the release's length, and
+    # CLIP-L's pooled at its end of text: each read in its own tokenizer, so
+    # a miniature, which has none, states neither.
+    reads_text = s.tokenizer != None and s.tokenizer_2 != None
+    conditions = {
+        "context": condition([[encoded("text", tokenizer = "tokenizer_2", tokens = c.prompt_tokens)]]),
+        "pooled": condition([[encoded("clip", tokenizer = "tokenizer", tokens = c.clip_max_pos, rows = "end")]]),
+    }
     return model(
         s,
         forward,
         checkpoints = checkpoints,
-        latent = latent_space(channels = c.latent_ch, spatial_compression = 8, temporal_compression = 1, first_frames = 1),
+        facts = {
+            "latent.channels": c.latent_ch,
+            "latent.spatial_compression": 8,
+            "latent.temporal_compression": 1,
+            "latent.first_frames": 1,
+        },
+        conditions = conditions if reads_text else None,
     )

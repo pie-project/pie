@@ -11,6 +11,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import org.pieproject.client.PieClient
 import org.pieproject.client.PieException
 import org.pieproject.client.PieTransport
@@ -60,7 +61,14 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
          * was imported with `ztensor import --spec`; null serves an artifact by its stamp.
          */
         @SerialName("spec") public var spec: String? = null
-        /** The `share/pie` the runtime loads its policies from: [unpackShare]'s. */
+        /**
+         * The driver that serves the API requests' program (`driver`):
+         * a name (`chatml`, shipped in [unpackShare]'s `drivers`) or a path.
+         */
+        @SerialName("driver") public var driver: String? = null
+        /** The driver's knobs, carried to it as they are. */
+        @SerialName("driver_args") public var driverArgs: JsonObject? = null
+        /** The `share/pie` the runtime loads its policies, drivers and models from: [unpackShare]'s. */
         @SerialName("share_dir") internal var shareDir: String? = null
     }
 

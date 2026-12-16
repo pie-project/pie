@@ -4,7 +4,7 @@
 // The container bytes the `eta` port encodes are pinned to the Rust
 // encoder's by `eta_goldens.test.ts`.
 
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as model from '../model.js';
 import * as tokenizer from '../tokenizer.js';
@@ -13,7 +13,7 @@ import * as chat from '../chat.js';
 import * as reasoning from '../reasoning.js';
 import * as inferlet from '../index.js';
 import { Channel, ForwardPass, Pipeline, Port, WorkingSet, dtype } from '../eta/index.js';
-import { ForwardPassStub, chatScript, reasoningScript, sessionSpy } from './stubs.js';
+import { ForwardPassStub, modelStub, reasoningScript, sessionSpy, tokenIds, tokenizers } from './stubs.js';
 
 describe('package surface', () => {
   it('exports only the live modules', () => {
@@ -64,7 +64,44 @@ describe('model', () => {
   it('exposes diffusion and drafting facts', () => {
     expect(model.lane([['mode', 'denoise']]).inputs.map((i) => i.name)).toEqual(['self_cond_ids']);
     expect(model.draftBlock()).toBeUndefined();
+    expect(model.latent()).toBeUndefined();
+    expect(model.schedule()).toBeUndefined();
     expect(model.runAheadWindow()).toBe(4);
+  });
+
+  it('reads the stated facts as what they state', () => {
+    const int = (val: number) => ({ tag: 'int', val: BigInt(val) });
+    const float = (val: number) => ({ tag: 'float', val });
+    const stated = [
+      { name: 'draft.mask_token', value: int(7) },
+      { name: 'draft.proposals_from', value: int(1) },
+      { name: 'draft.rows', value: int(16) },
+      { name: 'latent.channels', value: int(32) },
+      { name: 'latent.first_frames', value: int(1) },
+      { name: 'latent.spatial_compression', value: int(8) },
+      { name: 'latent.temporal_compression', value: int(1) },
+      { name: 'schedule.boundary', value: float(0.875) },
+      { name: 'schedule.kind', value: { tag: 'text', val: 'flow' } },
+      { name: 'schedule.pinned_sigmas', value: { tag: 'floats', val: Float64Array.from([1, 0.5]) } },
+      { name: 'schedule.shift', value: float(3) },
+      { name: 'schedule.stream_shift.video', value: float(12) },
+      { name: 'schedule.train_steps', value: int(1000) },
+    ];
+    const facts = vi.spyOn(modelStub, 'facts').mockReturnValue(stated);
+    try {
+      expect(model.draftBlock()).toEqual({ rows: 16, maskToken: 7, proposalsFrom: 1 });
+      expect(model.latent()).toEqual({ channels: 32, spatialCompression: 8, temporalCompression: 1, firstFrames: 1 });
+      expect(model.schedule()).toEqual({
+        kind: 'flow',
+        shift: 3,
+        trainSteps: 1000,
+        boundary: 0.875,
+        pinnedSigmas: Float32Array.from([1, 0.5]),
+        streamShifts: [{ lane: 'video', shift: 12 }],
+      });
+    } finally {
+      facts.mockRestore();
+    }
   });
 
   it('reports an output vocab that may exceed the tokenizer vocab', () => {
@@ -160,60 +197,52 @@ describe('session', () => {
   });
 });
 
-describe('chat fillers', () => {
-  it('returns token sequences', () => {
-    expect(chat.system('s')[0]).toBe(1);
-    expect(chat.user('u')[0]).toBe(3);
-    expect(chat.assistant('a')[0]).toBe(5);
-    expect(Array.from(chat.cue())).toEqual([6]);
-    expect(Array.from(chat.seal())).toEqual([7]);
-    expect(Array.from(chat.stopTokens())).toEqual([8, 9]);
-  });
-
-  it('opens a conversation as the template writes it', () => {
-    expect(Array.from(chat.open('s', ['t1', 't2'], 'medium'))).toEqual([1, 115, 2, 1]);
-    expect(Array.from(chat.systemUser('s', 'u'))).toEqual([1, 115, 0, 0, 3, 117]);
-  });
-});
-
-describe('chat decoder', () => {
+describe('chat formats', () => {
+  const text = (tokens: number[]) => String.fromCharCode(...tokens);
   beforeEach(() => {
-    chatScript.events = [];
+    tokenizers.splice(0, tokenizers.length, 'tokenizer');
+    Object.assign(tokenIds, { '<|eot_id|>': 7, '<|eom_id|>': 8, '<|end_of_text|>': 9 });
+  });
+  afterEach(() => {
+    tokenizers.splice(0, tokenizers.length, 'tokenizer', 'tokenizer_2');
+    for (const key of Object.keys(tokenIds)) delete tokenIds[key];
   });
 
-  const decoder = (events: { tag: string; val?: unknown }[]) => {
-    chatScript.events = events;
-    return new chat.Decoder();
-  };
-
-  it('maps delta and done', () => {
-    const d = decoder([
-      { tag: 'delta', val: 'he' },
-      { tag: 'delta', val: 'llo' },
-      { tag: 'done', val: 'hello' },
-    ]);
-    expect(d.feed(Uint32Array.from([1]))).toEqual(chat.Event.Delta('he'));
-    expect(d.feed(Uint32Array.from([2]))).toEqual(chat.Event.Delta('llo'));
-    expect(d.feed(Uint32Array.from([3]))).toEqual(chat.Event.Done('hello'));
+  it('resolves a name bare or whole, and lists them for an unknown one', () => {
+    expect(chat.resolve('llama31')).toBe('llama/llama31');
+    expect(chat.resolve('llama/llama31')).toBe('llama/llama31');
+    expect(() => chat.Format.named('qwen9')).toThrow(chat.NAMES.join(', '));
+    expect(() => chat.Format.asked(undefined)).toThrow('llama/llama31');
   });
 
-  it('turns an empty delta into idle', () => {
-    // So callers never need an `if (text)` guard around a Delta branch.
-    const d = decoder([{ tag: 'delta', val: '' }]);
-    expect(d.feed(Uint32Array.from([1]))).toEqual(chat.Event.Idle());
+  it("writes the template's runs, its slots filled", () => {
+    const prompt = chat.Format.named('llama/llama31').prompt('  Be terse. ', 'Count.\n');
+    expect(text(prompt)).toBe(
+      '<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n' +
+        'Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n' +
+        'Be terse.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nCount.<|eot_id|>' +
+        '<|start_header_id|>assistant<|end_header_id|>\n\n',
+    );
   });
 
-  it('surfaces interrupt raw', () => {
-    const d = decoder([{ tag: 'interrupt', val: 42 }]);
-    expect(d.feed(Uint32Array.from([1]))).toEqual(chat.Event.Interrupt(42));
+  it('writes today where a template dates its prompt', () => {
+    const now = new Date();
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const today = `${String(now.getUTCDate()).padStart(2, '0')} ${months[now.getUTCMonth()]} ${now.getUTCFullYear()}`;
+    expect(text(chat.Format.named('llama/llama32').prompt(undefined, 'hi'))).toContain(`Today Date: ${today}\n`);
   });
 
-  it('forwards tokens and resets to the host decoder', () => {
-    const d = decoder([{ tag: 'delta', val: 'x' }]);
-    d.feed(Uint32Array.from([7, 8]));
-    expect(chatScript.last!.fed).toEqual([[7, 8]]);
-    d.reset();
-    expect(chatScript.last!.resets).toBe(1);
+  it("answers the model's stop tokens for the format's literals", () => {
+    const fmt = chat.Format.named('llama/llama31');
+    expect(fmt.stopTokens()).toEqual([7, 8, 9]);
+    expect(fmt.isStop(7)).toBe(true);
+    expect(fmt.isStop(1)).toBe(false);
+    expect(() => chat.Format.named('gemma/gemma3').stopTokens()).toThrow("not this model's format");
+  });
+
+  it('refuses what the template refuses', () => {
+    expect(() => chat.Format.named('gemma/gemma2').prompt('s', 'u')).toThrow('System role not supported');
+    expect(chat.Format.named('gemma/gemma2').prompt(undefined, 'u').length).toBeGreaterThan(0);
   });
 });
 

@@ -1,4 +1,4 @@
-// One chat turn through compat-openai, end to end on a Mac:
+// One chat turn through the model's driver, end to end on a Mac:
 //   swift run pie-smoke <model.zt | ws://host:port> ["prompt"]
 // or, with PIE_SCRIPT=<inferlet.py | inferlet.js>, one run of that script
 // inferlet (in-process only) with {"prompt", "max_tokens"} as its input.
@@ -75,7 +75,7 @@ if let server, let script = ProcessInfo.processInfo.environment["PIE_SCRIPT"].ma
 
 let launched = clock.now
 let process = try await client.launch(
-    "compat-openai",
+    "driver",
     input: ChatRequest(messages: [.init(role: "user", content: prompt)], maxTokens: maxTokens)
 )
 var firstToken: ContinuousClock.Instant?

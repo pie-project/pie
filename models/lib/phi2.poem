@@ -105,13 +105,8 @@ def checkpoints(b, s):
         ),
     ]
 
-# How a base release is run: it has no chat template, so the `turns` driver
-# completes text and refuses chat.
-COMPLETIONS = {"stop": "<|endoftext|>"}
-
-def phi2(c, layers = None, driver = "turns", driver_args = COMPLETIONS):
-    """The Phi-2 model of dimensions `c`, `layers` deep (`c.layers` if none).
-    `driver` runs its turns, by the knobs `driver_args`."""
+def phi2(c, layers = None):
+    """The Phi-2 model of dimensions `c`, `layers` deep (`c.layers` if none)."""
     layers = layers or c.layers
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
@@ -139,6 +134,4 @@ def phi2(c, layers = None, driver = "turns", driver_args = COMPLETIONS):
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
-        driver = driver,
-        driver_args = driver_args,
     )

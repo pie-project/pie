@@ -29,14 +29,14 @@ cargo build --release -p pie-c --features vulkan  # Linux, Windows (or cuda, wgp
 
 ## Install
 
-The library loads its policies from `share/pie`, and does not boot without them. Laid out under one prefix, it finds them from where it was loaded:
+The library loads its policies, drivers and models from `share/pie`, and does not boot without them. Laid out under one prefix, it finds them from where it was loaded:
 
 ```bash
 prefix=/usr/local
 mkdir -p "$prefix/lib" "$prefix/include"
 cp target/release/libpie.so "$prefix/lib/"   # libpie.dylib on macOS; pie.dll into bin/ on Windows
 cp packages/c/include/pie.h "$prefix/include/"
-scripts/build-policies.sh "$prefix/share/pie/policies"
+scripts/build-share.sh "$prefix/share/pie"
 ```
 
 An app that links `libpie.a`, or copies the library out of that layout, ships `share/pie` itself and names it in the config: `{"share_dir": "/opt/myapp/share/pie"}`.

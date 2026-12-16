@@ -53,17 +53,6 @@ MERGE = 2
 MEAN = [0.48145466, 0.4578275, 0.40821073]
 STD = [0.26862954, 0.26130258, 0.27577711]
 
-# The chatml driver's knobs, as the release's chat template has it: its own
-# system text where a request has none, no thinking, a message as it came, and
-# no tools.
-CHAT = {
-    "thinks": False,
-    "tools": "none",
-    "reasoning_effort": False,
-    "trims": False,
-    "default_system": "You are a helpful assistant.",
-}
-
 # How a still is read: framed by the processor's resize, cut into 14x14
 # patches in 2x2 merge blocks, its tokens placed by M-RoPE.
 IMAGE = media.image(
@@ -74,7 +63,7 @@ IMAGE = media.image(
     mean = MEAN,
     std = STD,
     # The tokens the host splices a still between and fills it with, until a
-    # driver assembles a still's tokens itself.
+    # still's tokens are assembled apart from the host.
     markers = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"],
 )
 
@@ -274,6 +263,4 @@ def qwen25_vl(c, layers = None):
         parts = {"vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
-        driver = "chatml",
-        driver_args = CHAT,
     )

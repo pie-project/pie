@@ -18,6 +18,10 @@ use serde_json::Value;
 #[inferlet::main]
 async fn main(input: String) -> Result<String> {
     let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
+    // The host's start check: the args read as a request reads them.
+    if let Some(answer) = envelope.checked(|args| Cut::of_args(args).map(drop)) {
+        return Ok(answer);
+    }
     envelope.asks_for("/v1/embeddings").map_err(emit_error)?;
     let req = embeddings::parse(&envelope.body).map_err(emit_error)?;
     let cut =
@@ -222,7 +226,6 @@ fn pass(ids: &[u32], state: bool, width: u32, pipe: &Pipeline) -> Result<(Forwar
     pass.submit(pipe)?;
     Ok((pass, out))
 }
-
 
 #[cfg(test)]
 mod tests {

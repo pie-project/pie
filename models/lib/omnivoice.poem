@@ -3,7 +3,7 @@
 # TTS on a bidirectional Qwen3 backbone over 8 parallel audio codebooks, and
 # the HiggsAudioV2 DAC audio tokenizer's quantizer and decoder, together the
 # part `audio`, which a deployment may serve without. Its unmasking schedule
-# (how many codes a step commits) is its driver's.
+# (how many codes a step commits) is its caller's.
 
 load("./checkpoints.poem", "read_expr", "read_tensor")
 load("./elemwise.poem", "residual_add")

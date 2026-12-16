@@ -426,6 +426,73 @@ mod tests {
         );
     }
 
+    /// An earlier reply's calls are replayed in Harmony, which this
+    /// driver's own reader takes back (main's `chat-template` fix, "Harmony
+    /// replays its calls", in `harmony.rs`): its text ahead of them on the
+    /// commentary channel, and each call a commentary message addressed to
+    /// its function, ended by `<|call|>`. The release's template puts the
+    /// recipient in the header's role, `assistant to=functions.NAME`; the
+    /// `chat-template` crate puts it after the channel, as gpt-oss writes
+    /// it; the reader takes both (`demux::tests`).
+    #[test]
+    fn a_replayed_call_reads_back_as_the_call_it_was() {
+        use crate::demux::tests::{MARKS, bytes, tokens};
+        use crate::demux::{Demux, Event};
+
+        let mut second = calling("", "", r#"{"q":"x, }"}"#);
+        second.tool_calls[0].name = "g".into();
+        let req = ChatRequest::new(vec![
+            Message::text(Role::User, "go"),
+            calling("why", "On it.", r#"{"a":1}"#),
+            Message {
+                tool_call_id: Some("c".into()),
+                ..Message::text(Role::Tool, "done")
+            },
+            second,
+        ]);
+        let text = write(&req, 0).unwrap().text();
+        // Each generation as the model wrote it: past the cue, up to the
+        // stop token it ended on. The reasoning and text ahead of the first
+        // call were the same generation's.
+        let (_, replayed) = text
+            .split_once("<|start|>user<|message|>go<|end|>")
+            .unwrap();
+        let (first, rest) = replayed.split_once("<|call|>").unwrap();
+        let (_, rest) = rest.split_once("<|end|>").unwrap();
+        let (second, _) = rest.split_once("<|call|>").unwrap();
+        let mut read = Vec::new();
+        for reply in [first, second] {
+            let reply = reply.strip_prefix("<|start|>assistant").unwrap();
+            let mut d = Demux::new(bytes, MARKS, true, false);
+            read.extend(tokens(reply).into_iter().flat_map(|t| d.feed(t)));
+            read.extend(d.finish(true));
+        }
+        // Each kind's chunks joined.
+        let read = read.into_iter().fold(Vec::new(), |mut out: Vec<Event>, e| {
+            match (out.last_mut(), e) {
+                (Some(Event::Text(a)), Event::Text(b))
+                | (Some(Event::Reasoning(a)), Event::Reasoning(b)) => a.push_str(&b),
+                (_, e) => out.push(e),
+            }
+            out
+        });
+        let call = |name: &str, arguments: &str| Event::ToolCall {
+            name: name.into(),
+            arguments: arguments.into(),
+        };
+        assert_eq!(
+            read,
+            [
+                Event::Reasoning("why".into()),
+                Event::ReasoningEnd,
+                Event::Text("On it.".into()),
+                call("f", r#"{"a": 1}"#),
+                call("g", r#"{"q": "x, }"}"#),
+            ],
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_tool_without_a_description_has_no_comment() {
         let tools = [json!({"type": "function", "function": {"name": "f"}}).to_string()];

@@ -1,6 +1,6 @@
 # Phi-4 14B (`microsoft/phi-4`): full RoPE, an untied head.
 
-load("./lib/phi4.poem", "phi4", "PHI4_CHAT", "PHI4_TOKENIZER")
+load("./lib/phi4.poem", "phi4", "PHI4_TOKENIZER")
 
 PHI4_14B = struct(
     layers = 40,
@@ -18,4 +18,4 @@ PHI4_14B = struct(
     tokenizer = PHI4_TOKENIZER,
 )
 
-MODEL = phi4(PHI4_14B, PHI4_CHAT)
+MODEL = phi4(PHI4_14B)

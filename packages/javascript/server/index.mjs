@@ -34,7 +34,7 @@ export function addonPath() {
   }
 }
 
-/** `share/pie` beside the addon, which the runtime loads its policies from; null when it was built without. */
+/** `share/pie` beside the addon, which the runtime loads its policies, drivers and models from; null when it was built without. */
 export function shareDir() {
   const addon = addonPath();
   const share = addon && join(dirname(addon), 'share', 'pie');

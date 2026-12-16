@@ -4,6 +4,9 @@ use std::path::Path;
 pub struct GenerativeFacts {
     pub latent: Option<Latent>,
     pub schedule: Option<Schedule>,
+    /// What a program states by name for its guests (`model(..., facts =
+    /// ...)`), `name = value` each.
+    pub facts: Vec<String>,
     /// `inputs` and `switches` are traced by `ztensor info`.
     pub inputs: Vec<String>,
     pub switches: Vec<String>,
@@ -26,7 +29,19 @@ pub struct Schedule {
 }
 
 fn from_deployment(deployment: &runtime::catalog::Deployment) -> Option<GenerativeFacts> {
-    let generative = deployment.try_generative().ok()??;
+    let Some(generative) = deployment.try_generative().ok()? else {
+        let facts = deployment.facts().ok()?;
+        return (!facts.is_empty()).then(|| GenerativeFacts {
+            latent: None,
+            schedule: None,
+            facts: facts
+                .iter()
+                .map(|(name, value)| format!("{name} = {}", told(value)))
+                .collect(),
+            inputs: Vec::new(),
+            switches: Vec::new(),
+        });
+    };
     Some(GenerativeFacts {
         latent: generative.latent.map(|l| Latent {
             channels: l.channels,
@@ -45,6 +60,7 @@ fn from_deployment(deployment: &runtime::catalog::Deployment) -> Option<Generati
             boundary: s.boundary,
             pinned_sigmas: s.pinned_sigmas.clone(),
         }),
+        facts: Vec::new(),
         inputs: Vec::new(),
         switches: Vec::new(),
     })
@@ -94,6 +110,20 @@ pub fn of(deployment: Option<&str>) -> Option<GenerativeFacts> {
 pub fn traced(deployment: &str) -> Option<poem::Trace> {
     let deployment = runtime::catalog::catalog().parse(deployment)?;
     deployment.try_trace(poem::Platform::Cuda).ok()
+}
+
+/// A stated fact's value as a program writes it.
+fn told(value: &poem::facts::FactValue) -> String {
+    use poem::facts::FactValue;
+    let list = |items: Vec<String>| format!("[{}]", items.join(", "));
+    match value {
+        FactValue::Flag(b) => if *b { "True" } else { "False" }.to_string(),
+        FactValue::Int(i) => i.to_string(),
+        FactValue::Float(f) => format!("{f:?}"),
+        FactValue::Text(t) => format!("{t:?}"),
+        FactValue::Ints(is) => list(is.iter().map(ToString::to_string).collect()),
+        FactValue::Floats(fs) => list(fs.iter().map(|f| format!("{f:?}")).collect()),
+    }
 }
 
 /// `name = value|value|...`, the first value the default.

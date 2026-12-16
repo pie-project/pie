@@ -44,6 +44,7 @@ pub use pie::inferlet::types;
 
 pub mod beam;
 pub mod eta;
+pub mod facts;
 /// The standard sampler's stage bodies ([`eta_dsl::sampler`]).
 pub use eta_dsl::sampler;
 pub mod date;
@@ -63,12 +64,15 @@ pub mod chat;
 pub mod latent;
 
 pub mod model {
+    pub use crate::facts::{
+        BlockDrafter, Fact, FactValue, LatentSpace, ScheduleFact, ScheduleKind, StreamShift,
+        draft_block, fact, facts, latent, schedule,
+    };
     pub use crate::pie::inferlet::model::{
-        BlockDrafter, InputAxis, InputDecl, LaneDecl, LatentSpace, OutputDecl, RowCount,
-        ScheduleFact, ScheduleKind, SwitchDecl, architecture, channel_capacity, draft_block,
-        draft_depth, frame_size, frames_in_flight, kv_page_size, lane, latent, max_pass_rows,
-        max_sequence_tokens, name, output_vocab_size, rs_state_size, run_ahead_window, schedule,
-        switches,
+        Condition, Encoding, InputAxis, InputDecl, LaneDecl, OutputDecl, RowCount, SwitchDecl,
+        architecture, channel_capacity, conditions, draft_depth, frame_size, frames_in_flight,
+        kv_page_size, lane, max_pass_rows, max_sequence_tokens, name, output_vocab_size,
+        rs_state_size, run_ahead_window, switches,
     };
 
     /// What a lane under these `(name, value)` switches binds.

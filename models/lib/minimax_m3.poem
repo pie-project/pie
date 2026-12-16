@@ -239,18 +239,6 @@ def read(b, s):
             read_experts(b, bk, [moe_at("experts.{}.{}".format(e, x)) for e in range(bk.shape[0])])
         read_mlp(f.shared, lambda leaf: moe_at("shared_experts." + leaf))
 
-# The minimax driver's knobs, each release's chat template's: its form, and
-# what it tells the model it is.
-CHAT_M3 = {
-    "format": "m3",
-    "identity": "Your model version is MiniMax-M3, developed by MiniMax. Knowledge cutoff: January 2026. Founded in early 2022, MiniMax is a global AI foundation model company committed to advancing the frontiers of AI towards AGI.",
-}
-
-CHAT_M31 = {
-    "format": "m3p1",
-    "identity": "Your model version is MiniMax-M3.1, developed by MiniMax. Knowledge cutoff: January 2026. Founded in early 2022, MiniMax is a global AI foundation model company committed to advancing the frontiers of AI towards AGI.",
-}
-
 def minimax_m3(c, layers = None, experts = None):
     """The MiniMax-M3 language model of dimensions `c`, `layers` deep and
     `experts` routed experts wide (`c`'s if none: a miniature reads its
@@ -306,6 +294,7 @@ def minimax_m3(c, layers = None, experts = None):
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
-        driver = "minimax",
-        driver_args = c.chat,
+        # Over MXFP8, e4m3 activations in blocks of 32; over M3.1-Flash's NVFP4
+        # experts, NVFP4 ones, as the releases' configs state.
+        acts = {"proj": dtype.mxfp8a8g32, "index": dtype.mxfp8a8g32, "experts": [dtype.mxfp8a8g32, dtype.nvfp4a4]},
     )

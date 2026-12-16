@@ -703,11 +703,14 @@ def hunyuan_video(c):
             b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/vocab.json+tokenizer_2/merges.txt"])
         return checkpoints_of(c)
 
-    # No `driver`: its prompt is read by Llama 3 and CLIP-L, each under its
-    # own tokenizer, and the latent driver encodes one.
     return model(
         s,
         forward,
         checkpoints = checkpoints,
-        latent = latent_space(channels = c.latent_ch, spatial_compression = 8, temporal_compression = 4, first_frames = 1),
+        facts = {
+            "latent.channels": c.latent_ch,
+            "latent.spatial_compression": 8,
+            "latent.temporal_compression": 4,
+            "latent.first_frames": 1,
+        },
     )

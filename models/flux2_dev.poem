@@ -1,7 +1,7 @@
 # FLUX.2 [dev]: 8 double- and 48 single-stream blocks, guidance-distilled, with
 # its Mistral Small 3.1 text encoder and VAE.
 
-load("./lib/flux2.poem", "DEV_PROMPT", "flux2")
+load("./lib/flux2.poem", "flux2")
 load("./lib/text_tokenizers.poem", "MISTRAL3_TOKENIZER")
 
 FLUX2_DEV = struct(
@@ -30,7 +30,6 @@ FLUX2_DEV = struct(
     vae_layers_per_block = 2,
     vae_groups = 32,
     tokenizer = MISTRAL3_TOKENIZER,
-    prompt = DEV_PROMPT,
 )
 
 MODEL = flux2(FLUX2_DEV)

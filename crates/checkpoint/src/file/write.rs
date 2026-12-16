@@ -636,8 +636,9 @@ pub(crate) fn serving_attributes(
             "the stamp encoded to something that is not a map".to_string(),
         ));
     };
+    entries.extend(records_of(stamp));
     for (key, value) in metadata {
-        if key.starts_with(serving::PROFILE_FAMILY) {
+        if key.starts_with(serving::PROFILE_FAMILY) || crate::layout::is_record_key(key) {
             return Err(Error::Checkpoint(format!(
                 "the provenance key {key:?} is the key the stamp itself is written \
                  under, so this artifact would carry two answers for it"
@@ -646,6 +647,25 @@ pub(crate) fn serving_attributes(
         entries.push((Value::Text(key.clone()), Value::Text(value.clone())));
     }
     Ok(Value::Map(entries))
+}
+
+/// The records written beside `stamp`: the layout its planes are in, and,
+/// for an import of a program's entry, the entry and the program's digest.
+fn records_of(stamp: &Stamp) -> Vec<(Value, Value)> {
+    let layout = crate::layout::Layout {
+        backend: stamp.backend.clone(),
+        layout_revision: stamp.layout_revision,
+        adapters_zeroed: stamp.adapters_zeroed,
+    };
+    let mut records = vec![layout.encode()];
+    if let Some(entry) = stamp.package.strip_suffix(".poem") {
+        let source = crate::layout::Source {
+            entry: entry.to_string(),
+            digest: stamp.package_digest.clone(),
+        };
+        records.push(source.encode());
+    }
+    records
 }
 
 pub fn write_zt(

@@ -41,7 +41,6 @@ D31B = struct(
         inter = 8192,
         readings = ["sliding", "sliding", "sliding", "global"],
     ),
-    thought_cue = True,
 )
 
 MODEL = gemma4(D31B)

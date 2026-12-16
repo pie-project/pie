@@ -19,9 +19,9 @@ load("./audio_schedules.poem", "falling_sway_times")
 #
 # Literal marker text in a prompt (`<|audio_start|>`) is encoded as plain
 # text, unlike the release, whose `tokenizer_config.json` makes the markers
-# whole tokens: a driver reaches them by name. `bos` is what the release's
+# whole tokens: a prompt reaches them by name. `bos` is what the release's
 # `tokenizer.json` puts before a text; OpenBMB's own inference code does not
-# add it, so a driver must not wrap by role for this model.
+# add it, so nothing wraps a text by role for this model.
 TOKENIZER = tokenizer.sentencepiece_bpe(
     vocab = 73448,
     prepend = "always",

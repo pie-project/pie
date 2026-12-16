@@ -501,10 +501,10 @@ def minimax_h3(c):
         s,
         forward,
         checkpoints = checkpoints,
-        latent = latent_space(
-            channels = c.latent_channels,
-            spatial_compression = c.spatial_compression,
-            temporal_compression = c.temporal_compression,
-            first_frames = 1,
-        ),
+        facts = {
+            "latent.channels": c.latent_channels,
+            "latent.spatial_compression": c.spatial_compression,
+            "latent.temporal_compression": c.temporal_compression,
+            "latent.first_frames": 1,
+        },
     )

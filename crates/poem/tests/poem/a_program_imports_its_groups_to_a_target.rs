@@ -155,7 +155,10 @@ MODEL = model(
             .insert(name.to_string(), poem::Precision::of(dtype));
     }
     let gran = poem_ir::ActQuant::E4m3 { gran: 128 };
-    knobs.act.insert("proj".to_string(), gran);
+    knobs
+        .act
+        .get_or_insert_default()
+        .insert("proj".to_string(), gran);
     let trace = program.trace("m", Platform::Cuda, &knobs).unwrap();
     assert_eq!(
         acts(&trace),

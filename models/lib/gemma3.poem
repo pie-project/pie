@@ -24,7 +24,7 @@ WEB_TAGS = ["a", "html", "body", "img", "span", "bbox", "ul", "li", "div", "ifra
 
 # Gemma 3's tokenizer: SentencePiece BPE (spaces as `▁`, no dummy prefix,
 # bytes it cannot spell as `<0xNN>`), its 262144 merges' ids then
-# `<image_soft_token>`. A driver finds its markers among these; a still is
+# `<image_soft_token>`. Its markers are among these; a still is
 # framed by `<start_of_image>`, its soft tokens and `<end_of_image>`.
 TOKENIZER = tokenizer.sentencepiece_bpe(
     vocab = 262145,
@@ -342,6 +342,4 @@ def gemma3(c, layers = None):
         precisions = precisions,
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
-        driver = "gemma",
-        driver_args = {"format": "gemma3"},
     )

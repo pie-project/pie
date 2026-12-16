@@ -64,7 +64,7 @@ enum Command {
     /// Run a local `.wasm`/`.py`/`.js` inferlet or a server-installed program.
     Run(run::RunArgs),
 
-    /// Interactive terminal chat or single-turn prompt via `compat-openai`.
+    /// Interactive terminal chat or single-turn prompt via the model's driver.
     Chat(chat::ChatArgs),
 
     /// Upload and install a `.wasm`, `.py`, or `.js` inferlet onto the server.

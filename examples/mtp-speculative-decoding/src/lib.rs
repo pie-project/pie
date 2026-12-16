@@ -26,13 +26,16 @@
 //!
 //! **ROLLBACK IS OVERWRITE.** The next fire writes again the slots past the accepted run.
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     #[serde(default = "default_max_tokens")]
@@ -146,6 +149,7 @@ const NONE: i32 = -1;
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
+    let template = Format::asked(input.format.as_deref())?;
     let lane = model::lane_of(&[])?;
     let output = |name: &str| lane.outputs.iter().find(|output| output.name == name);
     // The output's width is how the chains lie in memory; the depth is how
@@ -158,8 +162,11 @@ async fn main(input: Input) -> Result<Output> {
     }
     let w = k + 1 + input.pad;
 
-    let mut prompt = chat::system_user("You are a helpful assistant.", &input.prompt);
-    prompt.extend(chat::cue_without_thinking());
+    let mut prompt = template.prompt(
+        Some("You are a helpful assistant."),
+        &input.prompt,
+        Some(false),
+    )?;
     if prompt.is_empty() {
         prompt.push(0);
     }
@@ -235,7 +242,7 @@ async fn main(input: Input) -> Result<Output> {
     generated.push(x);
     let (mut rounds, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
     let mut commits_trace: Vec<u32> = Vec::new();
-    let mut stopped = chat::is_stop(x) || generated.len() >= input.max_tokens;
+    let mut stopped = template.is_stop(x) || generated.len() >= input.max_tokens;
 
     // ── DECODE: one window per fire, loop-carried on the device ──────────
     //
@@ -335,7 +342,7 @@ async fn main(input: Input) -> Result<Output> {
             commits_trace.push(live.len() as u32);
             for t in live {
                 generated.push(t);
-                if chat::is_stop(t) || generated.len() >= input.max_tokens {
+                if template.is_stop(t) || generated.len() >= input.max_tokens {
                     stopped = true;
                     break;
                 }
@@ -352,7 +359,7 @@ async fn main(input: Input) -> Result<Output> {
 
     // A stop token ends the text; anything the last window committed past
     // it is not the answer.
-    if let Some(at) = generated.iter().position(|t| chat::is_stop(*t)) {
+    if let Some(at) = generated.iter().position(|t| template.is_stop(*t)) {
         generated.truncate(at + 1);
     }
     generated.truncate(input.max_tokens);

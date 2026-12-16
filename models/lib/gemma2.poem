@@ -16,8 +16,8 @@ load("./nn.poem", "rmsnorm")
 load("./tokenizers.poem", "TEXT_TAGS", "markup")
 
 # Gemma's tokenizer: SentencePiece BPE (spaces as `▁`, no dummy prefix,
-# bytes it cannot spell as `<0xNN>`), its 256000 ids. A driver finds its
-# markers among these.
+# bytes it cannot spell as `<0xNN>`), its 256000 ids. Its markers
+# are among these.
 TOKENIZER = tokenizer.sentencepiece_bpe(
     vocab = 256000,
     prepend = "none",
@@ -169,6 +169,4 @@ def gemma2(c, layers = None):
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
-        driver = "gemma",
-        driver_args = {"format": "gemma2"},
     )

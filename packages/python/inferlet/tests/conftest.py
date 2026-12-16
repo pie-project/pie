@@ -43,12 +43,6 @@ class InputAxis(Enum):
     VOXEL = 2
 
 
-class ScheduleKind(Enum):
-    FLOW = 0
-    EPSILON = 1
-    V = 2
-
-
 def _make_model() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.model")
     m.InputAxis = InputAxis
@@ -58,7 +52,7 @@ def _make_model() -> types.ModuleType:
     m.RowCount_Exact = RowCountExactStub
     m.RowCount_Multiple = RowCountMultipleStub
     m.RowCount = RowCountExactStub | RowCountMultipleStub
-    m.ScheduleKind = ScheduleKind
+    m.Fact = FactStub
     m.SwitchDecl = SwitchDeclStub
     m.name = lambda: "mock-model"
     m.architecture = lambda: "qwen3_5"
@@ -68,8 +62,7 @@ def _make_model() -> types.ModuleType:
     m.channel_capacity = lambda: 8
     m.rs_state_size = lambda: 4096
     m.run_ahead_window = lambda: 4
-    m.BlockDrafter = BlockDrafterStub
-    m.draft_block = lambda: None
+    m.facts = lambda: []
     m.draft_depth = lambda: 0
     m.switches = lambda: [SwitchDeclStub("mode", ["encode", "denoise"])]
     m.lane = _lane
@@ -77,10 +70,9 @@ def _make_model() -> types.ModuleType:
 
 
 @dataclass
-class BlockDrafterStub:
-    rows: int
-    mask_token: int
-    proposals_from: int
+class FactStub:
+    name: str
+    value: object
 
 
 @dataclass

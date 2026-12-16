@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>pie: a chat by its driver's name</title>
+<p>The boot config names a driver (<code>driver</code> and <code>driver_args</code>, as <code>[model] driver</code> and <code>driver_args</code> do for <code>pie serve</code>): the worker fetches it alone (its log names each driver it fetches), and the API route's program is it. A name of no driver is refused with the list of them.</p>
+<pre id="out"></pre>
+<script type="module">
+  import { Server, load } from "../../packages/javascript/server-web/dist/pie.mjs";
+
+  const out = document.getElementById("out");
+  const log = (s) => { out.textContent += s + "\n"; console.log(s); };
+  const finish = (status) => window.__pie_done?.(status);
+  const params = new URLSearchParams(location.search);
+  const model = params.get("model") ?? "models/tiny.wgpu.zt";
+  const driver = params.get("driver") ?? "chatml";
+  // The release whose template it writes, as drivers/README.md gives each model's.
+  const driverArgs = JSON.parse(params.get("driver_args") ?? '{"format":"qwen35"}');
+  const config = (named) => {
+    const config = { budget_device: "1GiB", measure: params.get("measure") !== "false", driver: named, driver_args: driverArgs };
+    // `spec`: the model entry serving an artifact a program's target was imported to.
+    if (params.get("spec")) config.spec = params.get("spec");
+    return config;
+  };
+
+  try {
+    let refused = null;
+    await Server.start({ model, config: config("no_such_driver") }).catch((e) => { refused = String(e?.message ?? e); });
+    if (!refused?.includes("no_such_driver") || !refused.includes(driver)) throw new Error(`an unknown driver: ${refused}`);
+    log(`refused: ${refused}`);
+    await load({ fresh: true });
+
+    const t0 = performance.now();
+    const server = await Server.start({ model, config: config(driver) });
+    log(`booted in ${(performance.now() - t0).toFixed(0)} ms: ${JSON.stringify(server.summary)}`);
+
+    const client = await server.connect();
+    const body = {
+      messages: [{ role: "user", content: "What is the capital of France?" }],
+      max_tokens: 4,
+      chat_template_kwargs: { enable_thinking: false },
+    };
+    const proc = await client.launchProcess("compat-openai", {
+      path: "/v1/chat/completions",
+      query: {},
+      body,
+      time: Math.floor(Date.now() / 1000),
+    });
+    let reply = null;
+    for (;;) {
+      const { event, value } = await proc.recv();
+      if (event === "return") { reply = value; break; }
+      if (event === "error") throw new Error(`process: ${value}`);
+    }
+    log(`reply: ${reply}`);
+    if (!reply.includes("chat.completion")) throw new Error("the reply is no chat completion");
+
+    await server.shutdown();
+    log("ok");
+    finish(0);
+  } catch (e) {
+    log(`failed: ${e.stack ?? e}`);
+    finish(1);
+  }
+</script>

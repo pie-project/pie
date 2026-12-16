@@ -124,3 +124,9 @@ export function splitRegex(): string {
 export function specialTokens(): [Uint32Array, Uint8Array[]] {
   return split(_tokenizer.specialTokens());
 }
+
+/** The id of the token the model gives `name` (pad, bos, eos...), undefined
+ *  where it gives that role none. */
+export function role(name: string): number | undefined {
+  return _tokenizer.role(name);
+}

@@ -21,7 +21,6 @@ A4B_MINI = struct(
     softcap = 30.0,
     norm_eps = 1e-6,
     moe = struct(experts = 64, top_k = 8, inter = 704),
-    thought_cue = True,
 )
 
 MODEL = gemma4(A4B_MINI)

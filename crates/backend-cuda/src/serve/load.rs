@@ -325,6 +325,15 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         let tuning = crate::kernels_cuda::tuning::Tuning::of(&chip);
         boot.trace = crate::narrow::gdn_out_bf16(boot.trace.clone(), || tuning.ssm_gdn_out_bf16());
     }
+    // The sole readers, before a join's branches are laid side by side: a
+    // branch moved between a floored attention and the pool it merges with
+    // would leave the floored span without its reader.
+    boot.trace = poem_compiler::fuse::select::annotate_specs_where(
+        boot.trace.clone(),
+        &catalog,
+        crate::sole_reader,
+        &locked_benefits,
+    );
     // A join's independent branches side by side, where the profile forks
     // them onto side streams (`compiler.branches`).
     if profile.branches {
@@ -357,14 +366,11 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     };
     profile.synth_anchors = false;
     {
-        let allow_optional_post_anchor = !profile.synth_regions;
+        let synth_regions = profile.synth_regions;
         boot.trace = poem_compiler::fuse::select::annotate_specs_where(
             boot.trace.clone(),
             &catalog,
-            |spec| {
-                spec.stage == poem_ir::KernelStage::PostAnchor
-                    && (spec.unconditional || allow_optional_post_anchor)
-            },
+            |spec| crate::annotates_post_anchor(spec, synth_regions),
             &locked_benefits,
         );
     }
@@ -2022,7 +2028,8 @@ impl Shell {
         }
         shell.walk_steps(&rules);
         let walked = if shell.pools.fresh() {
-            shell.size_arming()?
+            let (filed, held_copied) = shell.preseats(boot.knobs.weights_held);
+            shell.size_arming(filed || held_copied)?
         } else {
             None
         };

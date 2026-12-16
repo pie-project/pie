@@ -187,6 +187,4 @@ def lfm3(c, layers = None):
         s,
         forward,
         checkpoints = checkpoints,
-        driver = "lfm",
-        driver_args = {"format": "lfm3"},
     )

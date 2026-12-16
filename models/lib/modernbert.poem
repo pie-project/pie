@@ -175,5 +175,4 @@ def modernbert(c, layers = None):
         parts = {"mlm": "head"},
         precisions = precisions,
         # Each lane pooled to one normalized vector: what `/v1/embeddings` asks.
-        driver = "embed",
     )

@@ -333,6 +333,4 @@ def dots3_note(c):
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
-        driver = "invoke",
-        driver_args = {"format": "dots"},
     )

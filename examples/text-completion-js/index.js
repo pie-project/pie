@@ -1,6 +1,6 @@
 // Greedy text completion, device-carried: the JavaScript twin of `text-completion`.
 
-import { chat, eta, model } from '@pie-project/inferlet';
+import { eta, model } from '@pie-project/inferlet';
 
 const { Channel, ForwardPass, Pipeline, WorkingSet, channelCapacity, dtype, intrinsics, reduceArgmax, reshape } = eta;
 
@@ -17,9 +17,11 @@ export function main(input) {
 
   if (maxTokens === 0) return { text: '', count: 0, tokens: [] };
 
-  // The model's opening (`<bos>` where it has one) before the raw text: a
-  // gemma without it answers noise.
-  const prompt = [...chat.prefix(), ...model.encode(promptText)];
+  // The raw text after the token the model gives the role `bos`, where it
+  // gives one (a gemma without it answers noise). No chat template: a model
+  // a program describes has none, its driver assembling its turns.
+  const bos = model.role('bos');
+  const prompt = [...(bos === undefined ? [] : [bos]), ...model.encode(promptText)];
   if (prompt.length === 0) throw new Error('empty prompt');
   const n = prompt.length;
 

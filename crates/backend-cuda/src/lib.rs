@@ -62,6 +62,30 @@ pub const EXCLUSIVE: [&str; 0] = [];
 
 pub const GROUPED: [&str; 1] = ["fused.lora_shrink_expand"];
 
+/// The post-anchor kernels a load annotates whatever else it generates,
+/// and ahead of a join's branches laid side by side: each the only reader
+/// of something its span holds, so no region or primitive serves the span
+/// without it (a window held above a replay floor, which only the fused
+/// pool attention reads).
+pub const SOLE_READERS: [&str; 1] = ["fused.pool_attention_floored"];
+
+/// Whether `spec` is one of the [`SOLE_READERS`].
+#[must_use]
+pub fn sole_reader(spec: &poem_ir::KernelSpec) -> bool {
+    spec.stage == poem_ir::KernelStage::PostAnchor && SOLE_READERS.contains(&spec.symbol.as_str())
+}
+
+/// Whether a load annotates the post-anchor `spec` after its generated
+/// anchors: every unconditional one, and the conditional ones where no
+/// generated region takes their spans' ops; the sole readers
+/// ([`sole_reader`]) are annotated before.
+#[must_use]
+pub fn annotates_post_anchor(spec: &poem_ir::KernelSpec, synth_regions: bool) -> bool {
+    spec.stage == poem_ir::KernelStage::PostAnchor
+        && !sole_reader(spec)
+        && (spec.unconditional || !synth_regions)
+}
+
 /// Kernel catalog target name for this build (`"cuda"` or `"rocm"`).
 #[cfg(not(feature = "rocm"))]
 pub const KERNEL_TARGET: &str = "cuda";
@@ -607,7 +631,7 @@ mod tests {
             "qwen3-0.6b-bf16-kv-bf16",
             "qwen3-micro-text-bf16-kv-bf16",
             "qwen35_tiny-bf16-kv-bf16",
-            "nemotron3-nano-mini-bf16-kv-bf16",
+            "nemotron_h_nano_mini-bf16-kv-bf16",
             "mimo26-flash-mini-bf16-kv-bf16",
         ];
         for name in deployments {

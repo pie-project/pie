@@ -9,7 +9,7 @@ The traced container is byte-identical to the Rust inferlet's, so both share
 one program-cache entry.
 """
 
-from inferlet import chat, model
+from inferlet import model
 from inferlet.eta import (
     Channel,
     ForwardPass,
@@ -36,9 +36,11 @@ async def main(input: dict) -> dict:
     if max_tokens == 0:
         return {"text": "", "count": 0, "tokens": []}
 
-    # The model's opening (`<bos>` where it has one) before the raw text: a
-    # gemma without it answers noise.
-    prompt = chat.prefix() + model.encode(prompt_text)
+    # The raw text after the token the model gives the role `bos`, where it
+    # gives one (a gemma without it answers noise). No chat template: a model
+    # a program describes has none, its driver assembling its turns.
+    bos = model.role("bos")
+    prompt = ([] if bos is None else [bos]) + model.encode(prompt_text)
     if not prompt:
         raise ValueError("empty prompt")
     n = len(prompt)

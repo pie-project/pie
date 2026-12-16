@@ -37,6 +37,12 @@ pub(super) struct Proc {
     /// until room comes, its refused bind holds nothing, and parked it binds
     /// once restored, so it yields as an idle process does.
     pub(super) bind_waiting: bool,
+    /// Its fires the scheduler holds short of device room
+    /// ([`super::RoomHeldFire`]): never run, they hold their sets' leases
+    /// until room comes, and an eviction of it waits on those leases, so
+    /// it is no victim while any is held: evicted, it would wait on the
+    /// room its own eviction was to give.
+    pub(super) room_held: u32,
     /// Restoring, its state back and committed, it waits for instances its
     /// rebinds cannot name yet (their pair parked with another process, or
     /// their room not given back): the instances it waits on, said by the
@@ -271,6 +277,7 @@ impl Proc {
             snapshot: false,
             idle: false,
             bind_waiting: false,
+            room_held: 0,
             rebind_waiting: None,
             roles_short_why: None,
             parked: None,

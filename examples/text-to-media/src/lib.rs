@@ -1,6 +1,8 @@
 //! A model-agnostic text-to-image/video sampler: rectified-flow Euler over the
 //! model's latent, by the standard reading, stream and input names.
 
+use std::collections::BTreeMap;
+
 use inferlet::frames::{Frames, ImageFormat};
 use inferlet::latent::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -14,9 +16,11 @@ struct Input {
     #[serde(deserialize_with = "prompt_list")]
     prompts: Vec<String>,
     /// What the model's text encoder reads a prompt in: a pattern with one `{}` where the
-    /// prompt goes (`"{}"`, its text alone). A model that states a chat template of its own
-    /// needs none.
+    /// prompt goes (`"{}"`, its text alone).
     template: Option<String>,
+    /// The release's prompt format instead of a `template`, as `drivers/README.md` names the
+    /// latent driver's (`flux2`, `latent/qwen_image`).
+    prompt_format: Option<String>,
     /// How many leading rows of the encoder's output are the template's own, and cut.
     drop: u32,
     negative_prompt: Option<String>,
@@ -194,35 +198,30 @@ fn picture(name: &str, width: u32, height: u32) -> Result<Option<Frames>> {
     Ok(Some(media))
 }
 
-/// The tokens a prompt is read as: `template`'s, or the host's chat template's, its one user
-/// turn up to its cue, for a model that has one. A model the host serves from a program has
-/// none, as it has no schedule fact (its schedule is a reading), and is asked for one here:
-/// a guess would draw a worse picture and say nothing.
-fn reader(template: Option<PromptTemplate>) -> Result<impl Fn(&str) -> Vec<u32>> {
-    if template.is_none() && model::schedule().is_none() {
-        return Err(
-            "this model states no chat template: pass `template`, the pattern its text encoder \
-             reads a prompt in (`{}` for the text alone)"
-                .into(),
-        );
-    }
+/// The tokens a prompt is read as, by `template`.
+fn reader(template: PromptTemplate) -> impl Fn(&str) -> Vec<u32> {
     let roles = (model::role("bos"), model::role("eos"));
-    Ok(move |prompt: &str| match &template {
-        Some(template) => template.tokens(prompt, roles, inferlet::pieces::encode_marked),
-        None => {
-            // The host writes the turn; what the roles add is the template's to say.
-            let mut ids = inferlet::chat::first_user(prompt);
-            let cue = inferlet::chat::cue();
-            if let Some(bos) = roles.0.filter(|&bos| ids.first() != Some(&bos)) {
-                ids.insert(0, bos);
+    move |prompt: &str| template.tokens(prompt, roles, inferlet::pieces::encode_marked)
+}
+
+/// The template `input` names: its `template` pattern, or its `prompt_format`.
+fn template_of(input: &Input) -> Result<Option<PromptTemplate>> {
+    match (input.template.as_deref(), input.prompt_format.as_deref()) {
+        (Some(_), Some(_)) => Err("pass `template` or `prompt_format`, not both".into()),
+        (Some(pattern), None) => Ok(Some(PromptTemplate::new(pattern, input.drop)?)),
+        (None, Some(format)) => {
+            let format = format.strip_prefix("latent/").unwrap_or(format);
+            let mut args = serde_json::json!({ "format": format });
+            if input.drop > 0 {
+                args["drop"] = input.drop.into();
             }
-            if cue.is_empty() {
-                ids.extend(roles.1);
-            }
-            ids.extend(cue);
-            ids
+            Ok(Some(chat::formats::latent::of_args(&args)?))
         }
-    })
+        (None, None) if input.drop > 0 => {
+            Err("`drop` counts the rows of a `template`: pass one".into())
+        }
+        (None, None) => Ok(None),
+    }
 }
 
 fn need(value: Option<u32>, name: &str) -> Result<u32> {
@@ -240,13 +239,22 @@ async fn main(input: Input) -> Result<Output> {
         return Err("empty prompt".into());
     }
     let images = prompts.len();
-    let template = (input.template.as_deref())
-        .map(|pattern| PromptTemplate::new(pattern, input.drop))
-        .transpose()?;
-    if template.is_none() && input.drop > 0 {
-        return Err("`drop` counts the rows of a `template`: pass one".into());
-    }
-    let tokens = reader(template)?;
+    let template = template_of(&input)?;
+    // A model stating what a prompt makes of its inputs reads one in each of
+    // its tokenizers, by `template` or as the text alone.
+    let stated = model::conditions();
+    let made_by = template.clone().unwrap_or_default();
+    let tokens = match (stated.is_empty(), template) {
+        (false, _) => None,
+        (true, Some(template)) => Some(reader(template)),
+        (true, None) => {
+            return Err(
+                "this model states no conditions: pass `template`, the pattern its text \
+                        encoder reads a prompt in (`{}` for the text alone), or `prompt_format`"
+                    .into(),
+            );
+        }
+    };
     let space = model::latent().ok_or("this model states no latent space")?;
     let (sc, tc, first, c) = (
         space.spatial_compression,
@@ -355,9 +363,19 @@ async fn main(input: Input) -> Result<Output> {
     if let Some(neg) = negative.as_deref().filter(|_| cfg) {
         texts.push(neg);
     }
-    let mut encoded = encode(&pipe, context_in, &texts, &tokens, input.drop, &mut trace)?;
+    let mut encoded: Vec<BTreeMap<String, Channel>> = match &tokens {
+        Some(tokens) => (encode(&pipe, context_in, &texts, tokens, made_by.drop, &mut trace)?)
+            .into_iter()
+            .map(|(ctx, len)| BTreeMap::from([("context".into(), ctx), ("length".into(), len)]))
+            .collect(),
+        None => {
+            let inputs: Vec<&model::InputDecl> =
+                context.inputs.iter().chain(&latents.inputs).collect();
+            conditioned(&pipe, &stated, &inputs, &made_by, &texts, &mut trace)?
+        }
+    };
     let uncond = cfg.then(|| encoded.pop()).flatten();
-    let conds: Vec<_> = encoded.into_iter().map(|c| (c, uncond)).collect();
+    let conds: Vec<_> = encoded.into_iter().map(|c| (c, uncond.clone())).collect();
 
     let start = init
         .map(|init| -> Result<Channel> {
@@ -466,7 +484,7 @@ async fn main(input: Input) -> Result<Output> {
                 .into_iter()
                 .flatten()
         });
-        for (g, ((ctx, len), x)) in groups.enumerate() {
+        for (g, (made, x)) in groups.enumerate() {
             for (s, (stream, lane)) in [("context", &context), ("latents", &latents)]
                 .into_iter()
                 .enumerate()
@@ -479,8 +497,7 @@ async fn main(input: Input) -> Result<Output> {
                         "latents" => x,
                         "timestep" => &t,
                         "guidance" => &guidance_ch,
-                        "context" => ctx,
-                        "length" => len,
+                        other if made.contains_key(other) => &made[other],
                         other => {
                             return Err(format!(
                                 "`denoise` reads `{other}`, which this sampler does not bind"

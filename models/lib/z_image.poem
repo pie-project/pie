@@ -730,9 +730,10 @@ def z_image(c, tap = ""):
         checkpoints = checkpoints,
         # The pad tokens' one-column tables compute: no target's groups span them.
         precisions = lambda target: {"pad": compute(target)},
-        latent = latent_space(channels = c.channels, spatial_compression = c.spatial_compression, temporal_compression = 1, first_frames = 1),
-        # A denoiser with no text encoder beside it is no picture from a prompt.
-        driver = "latent" if s.te != None else None,
-        # diffusers' `ZImagePipeline`: the chat template, thinking left on.
-        driver_args = {"prompt": "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"} if s.te != None else None,
+        facts = {
+            "latent.channels": c.channels,
+            "latent.spatial_compression": c.spatial_compression,
+            "latent.temporal_compression": 1,
+            "latent.first_frames": 1,
+        },
     )

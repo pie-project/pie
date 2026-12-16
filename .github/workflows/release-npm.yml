@@ -69,6 +69,10 @@ jobs:
       - run: npm ci --include=dev
         working-directory: packages/javascript
       - run: bash packages/javascript/server-web/build.sh dist
+      - name: the drivers lie beside the bundle
+        run: |
+          test -f packages/javascript/server-web/dist/drivers/chatml.wasm
+          grep -q '"chatml"' packages/javascript/server-web/dist/worker.mjs
       - uses: actions/upload-artifact@v7
         with:
           name: server-web-dist
@@ -99,9 +103,10 @@ jobs:
           cache-key: release-server-${{ matrix.target.npm }}
       - shell: bash
         run: |
-          cargo build --profile dist --target ${{ matrix.target.triple }} -p pie-server-node --no-default-features --features ${{ matrix.target.features }}
+          cargo build --profile dist --config "$(python3 scripts/build-path-audit.py --cargo-config)" --target ${{ matrix.target.triple }} -p pie-server-node --no-default-features --features ${{ matrix.target.features }}
           cp "${CARGO_TARGET_DIR:-target}/${{ matrix.target.triple }}/dist/${{ matrix.target.lib }}" packages/javascript/server/npm/${{ matrix.target.npm }}/pie-server.node
-          bash scripts/build-policies.sh packages/javascript/server/npm/${{ matrix.target.npm }}/share/pie/policies
+          bash scripts/build-share.sh packages/javascript/server/npm/${{ matrix.target.npm }}/share/pie
+          python3 scripts/build-path-audit.py packages/javascript/server/npm/${{ matrix.target.npm }}
       - uses: actions/upload-artifact@v7
         with:
           name: addon-${{ matrix.target.npm }}
@@ -142,7 +147,7 @@ jobs:
           name: ${{ inputs.package }}
           path: packages/javascript/${{ inputs.package }}
       - if: inputs.package == 'server'
-        run: for d in packages/javascript/server/npm/addon-*; do mv "$d"/* "${d/addon-/}/" && rmdir "$d" && test -f "${d/addon-/}/share/pie/policies/default.wasm"; done && ls -la packages/javascript/server/npm/*/
+        run: for d in packages/javascript/server/npm/addon-*; do mv "$d"/* "${d/addon-/}/" && rmdir "$d" && test -f "${d/addon-/}/share/pie/policies/default.wasm" && test -f "${d/addon-/}/share/pie/drivers/chatml.wasm" && test -f "${d/addon-/}/share/pie/models/qwen35_d0p8b.poem"; done && ls -la packages/javascript/server/npm/*/
       - run: npm ci --include=dev
         working-directory: packages/javascript
       # The checked-in bindings are an artifact of whatever world they were

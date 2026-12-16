@@ -38,11 +38,15 @@
 //!
 //! Faithfulness: **Exact**.
 
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     #[serde(default = "default_mass")]
@@ -152,6 +156,7 @@ fn typical_step(
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
+    let template = Format::asked(input.format.as_deref())?;
     if !input.mass.is_finite() || input.mass <= 0.0 || input.mass > 1.0 {
         return Err("mass must be finite and in (0, 1]".into());
     }
@@ -185,7 +190,7 @@ async fn main(input: Input) -> Result<Output> {
 
     // The model's opening (`<bos>` where it has one) before the raw text: a
     // gemma without it answers noise.
-    let mut prompt = inferlet::chat::prefix();
+    let mut prompt = template.prefix();
     prompt.extend(model::encode(&input.prompt));
     if prompt.is_empty() {
         prompt.push(0);
@@ -227,7 +232,7 @@ async fn main(input: Input) -> Result<Output> {
     let m0 = mass_out_p.take_host::<f32>().await?;
     // A stop token ends the text and is not part of it, as every chat
     // inferlet here ends its text.
-    let stopped = inferlet::chat::is_stop(g0 as u32);
+    let stopped = template.is_stop(g0 as u32);
     if !stopped {
         generated.push(g0 as u32);
     }
@@ -269,7 +274,7 @@ async fn main(input: Input) -> Result<Output> {
                 .with_context(|| format!("@{}", generated.len()))?;
             let k = kept_out.take_host::<f32>().await?;
             let m = mass_out.take_host::<f32>().await?;
-            if inferlet::chat::is_stop(t as u32) {
+            if template.is_stop(t as u32) {
                 return Ok(ControlFlow::Break(()));
             }
             generated.push(t as u32);

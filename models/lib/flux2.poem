@@ -16,15 +16,6 @@ load("./norm.poem", "layernorm_no_scale", "standardize")
 load("./schedules.poem", "empirically_shifted_flow_sigmas")
 load("./staged.poem", "via")
 
-# The turn [klein]'s Qwen3 reads a prompt in (diffusers' `Flux2KleinPipeline`:
-# the chat template, thinking off).
-KLEIN_PROMPT = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-
-# The turn [dev]'s Mistral reads one in (diffusers' `Flux2Pipeline`: its
-# system message, its line break BFL's own, then the instruction), after the
-# `<s>` its tokenizer states as `bos`.
-DEV_PROMPT = "[SYSTEM_PROMPT]You are an AI that reasons about image descriptions. You give structured responses focusing on object relationships, object\nattribution and actions without speculation.[/SYSTEM_PROMPT][INST]{}[/INST]"
-
 def embedder(dim):
     """Two-layer SiLU timestep or guidance embedder."""
     s = struct(
@@ -771,7 +762,10 @@ def flux2(c):
         s,
         forward,
         checkpoints = checkpoints,
-        latent = latent_space(channels = 32, spatial_compression = 8, temporal_compression = 1, first_frames = 1),
-        driver = "latent",
-        driver_args = {"prompt": c.prompt},
+        facts = {
+            "latent.channels": 32,
+            "latent.spatial_compression": 8,
+            "latent.temporal_compression": 1,
+            "latent.first_frames": 1,
+        },
     )

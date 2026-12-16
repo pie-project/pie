@@ -4,4 +4,4 @@
 load("./mixtral_8x7b.poem", "D8X7B")
 load("./lib/llama.poem", "llama")
 
-MODEL = llama(D8X7B, driver = "inst", driver_args = {"format": "v1"})
+MODEL = llama(D8X7B)

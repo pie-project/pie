@@ -20,13 +20,16 @@
 //! **identical**. If a rejected draft ever leaked into later state, the two
 //! would diverge.
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     #[serde(default)]
@@ -310,6 +313,7 @@ async fn decode<T: Target>(
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
+    let template = Format::asked(input.format.as_deref())?;
     let empty = || Output {
         sampler: "cacheback-speculative",
         text: String::new(),
@@ -330,9 +334,11 @@ async fn main(input: Input) -> Result<Output> {
     let mut prompt = if let Some(toks) = input.prompt_tokens.clone() {
         toks
     } else {
-        let mut p = chat::system_user("Continue the requested text.", &input.prompt);
-        p.extend(chat::cue_without_thinking());
-        p
+        template.prompt(
+            Some("Continue the requested text."),
+            &input.prompt,
+            Some(false),
+        )?
     };
     if prompt.is_empty() {
         prompt.push(0);
@@ -340,7 +346,7 @@ async fn main(input: Input) -> Result<Output> {
     let stop_tokens = if input.ignore_eos {
         Vec::new()
     } else {
-        chat::stop_tokens()
+        template.stop_tokens()?
     };
     let stream = input.stream;
 

@@ -36,6 +36,10 @@ use crate::template::STOPS;
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
     let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
+    // The host's start check: the args read as a request reads them.
+    if let Some(answer) = envelope.checked(|args| template::read_args(args).map(drop)) {
+        return Ok(answer);
+    }
     let (protocol, req) = parse_chat(&envelope).map_err(emit_error)?;
     let short_id = match &envelope.continuation {
         Some(continued) => continued.id.clone(),
@@ -550,7 +554,6 @@ async fn generate(
     }
     Ok(outcome)
 }
-
 
 #[cfg(test)]
 mod tests {

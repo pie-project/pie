@@ -3,11 +3,12 @@
 JavaScript SDK for writing Pie inferlets.
 
 ```js
-import { chat, eta, model } from '@pie-project/inferlet';
+import { eta, model } from '@pie-project/inferlet';
 const { ForwardPass, Pipeline, WorkingSet, intrinsics, reduceArgmax } = eta;
 
 export function main(input) {
-  const tokens = [...chat.prefix(), ...model.encode(input.prompt ?? 'The capital of France is')];
+  const bos = model.role('bos'); // the token the model opens on, where it has one
+  const tokens = [...(bos === undefined ? [] : [bos]), ...model.encode(input.prompt ?? 'The capital of France is')];
   const maxTokens = Number(input.max_tokens ?? 8);
   const ws = new WorkingSet();
   const pipe = new Pipeline();

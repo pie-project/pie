@@ -35,7 +35,6 @@ SIZE = struct(
     norm_weights = True,
     norm_eps = 1e-5,
     drafters = ["mtp"],
-    chat = {"format": "glm53"},
 )
 
 MODEL = glm5(SIZE)

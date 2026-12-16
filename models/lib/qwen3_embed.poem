@@ -146,11 +146,11 @@ def qwen3_embed(c, layers = None, yarn = None):
             held["head"] = compute(target)
         return held
 
-    # A reranker reads out logits, which no driver serves yet.
     return model(
         s,
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
-        driver = None if c.reranker else "embed",
+        # Over FP8, e4m3 activations in 1x128 blocks.
+        acts = [dtype.e4m3g128a8],
     )

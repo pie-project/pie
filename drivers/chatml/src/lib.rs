@@ -10,8 +10,8 @@
 //! back into it.
 
 pub mod demux;
-pub mod prompt;
-pub mod template;
+pub use chat::formats::chatml as template;
+pub use chat::formats::chatml::prompt;
 
 use std::cell::RefCell;
 
@@ -36,6 +36,20 @@ use crate::template::{Specials, Template, ToolSyntax, Variant, tool_call_grammar
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
     let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
+    // The host's start check: the args read as a request reads them.
+    if let Some(answer) = envelope.checked(|args| {
+        Variant::of_args(args)
+            .and_then(|variant| {
+                Template::new(
+                    inferlet::pieces::encode_marked,
+                    Specials::of_model()?,
+                    variant,
+                )
+            })
+            .map(drop)
+    }) {
+        return Ok(answer);
+    }
     let (protocol, req) = parse_chat(&envelope).map_err(emit_error)?;
     let short_id = match &envelope.continuation {
         Some(continued) => continued.id.clone(),

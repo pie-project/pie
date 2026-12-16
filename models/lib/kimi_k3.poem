@@ -536,8 +536,7 @@ def checkpoints_of(c):
 def kimi_k3(c, layers = None, experts = None):
     """The Kimi-K3 model of dimensions `c`, `layers` deep and `experts` routed
     experts wide (`c`'s if none: a miniature reads its checkpoint's first
-    layers and experts); `c.driver` the driver of its release's chat format,
-    none for a fixture of no release."""
+    layers and experts)."""
     num_layers = layers or c.layers
     num_experts = experts or c.experts
     top_k = min(c.top_k, num_experts)
@@ -583,5 +582,4 @@ def kimi_k3(c, layers = None, experts = None):
         s,
         forward,
         checkpoints = checkpoints,
-        driver = getattr(c, "driver", None),
     )

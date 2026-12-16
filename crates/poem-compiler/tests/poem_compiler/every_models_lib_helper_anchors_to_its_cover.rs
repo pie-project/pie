@@ -233,12 +233,10 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
         ("qwen35_d0p8b-vision-mtp-bf16-kv-bf16", 550),
         ("qwen35_d9b-bf16-kv-bf16", 400),
         ("gemma4-e2b-bf16-kv-bf16", 500),
-        ("gptoss-20b-u4g64-mxfp4-kv-bf16", 450),
+        ("gpt_oss_20b-u4g64-mxfp4-kv-bf16", 450),
     ];
     for (dep_id, max_effective_ops) in targets {
-        let dep = catalog::deployment(dep_id)
-            .unwrap_or_else(|| panic!("deployment `{dep_id}` not found in catalog"));
-        let raw = dep.trace(Platform::Cuda);
+        let raw = poem_compiler::testing::deployment(dep_id).trace(Platform::Cuda);
         let covered = run_full_cuda_pipeline(raw);
         let owner = poem_ir::cover::cover_of_node(&covered.covers, covered.nodes.len());
 

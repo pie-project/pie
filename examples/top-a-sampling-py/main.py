@@ -67,7 +67,8 @@ async def main(input: dict) -> dict:
 
     # The model's opening (`<bos>` where it has one) before the raw text: a
     # gemma without it answers noise.
-    prompt = (chat.prefix() + model.encode(prompt_text)) or [0]
+    fmt = chat.Format.asked(input.get("format"))
+    prompt = (fmt.prefix() + model.encode(prompt_text)) or [0]
     n = len(prompt)
 
     generated: list[int] = []
@@ -100,7 +101,7 @@ async def main(input: dict) -> dict:
     pipe = Pipeline()
     pipe.submit(fwd_p)
     # A stop token ends the text and is not part of it, as `top-a-sampling` ends it.
-    stop = set(chat.stop_tokens())
+    stop = set(fmt.stop_tokens())
     g0 = await tok_out_p.take_scalar()
     s1.append(await s1_out_p.take_scalar())
     s2.append(await s2_out_p.take_scalar())

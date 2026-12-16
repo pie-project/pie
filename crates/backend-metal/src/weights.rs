@@ -11,8 +11,8 @@ use checkpoint::file::serve;
 use checkpoint::file::serve::Artifact;
 use checkpoint::file::zt;
 use checkpoint::overwrite::{Held, Overwrite};
-use checkpoint::plan::{LoadPlan, StorageTarget, compile};
-use checkpoint::serving::{self, Stamp};
+use checkpoint::plan::{LoadPlan, StorageTarget, compile_streaming};
+use checkpoint::serving;
 use checkpoint::types::{BackendKind, ScaleForm, TensorId};
 use poem_ir::{Dtype, Trace};
 
@@ -140,7 +140,7 @@ impl Weights {
     ) -> Result<Weights> {
         readable_plane_orders(trace)?;
 
-        serves_this_deployment(path, trace.platform.backend(), &trace.name)?;
+        serves_this_deployment(path, trace.platform.backend())?;
 
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
@@ -151,7 +151,10 @@ impl Weights {
         // A tensor-parallel rank lands its share of each cut weight.
         let (rank, world) = plan.partition();
         let target = StorageTarget::for_backend(BackendKind::Metal, rank, world);
-        let landing = compile(&metadata, contract, target.clone())?;
+        // Every plane is published as it lands, so the walk holds none past
+        // its last use: what the plan's transforms keep live (a bank's
+        // widening, one at a time), never a host image of the whole model.
+        let landing = compile_streaming(&metadata, contract, target.clone())?;
 
         let places = places(trace)?;
         let index: BTreeMap<&str, usize> = trace
@@ -235,17 +238,11 @@ impl Weights {
             index: &index,
             landed: vec![false; places.len()],
         };
-        let landed = {
-            let mut scratch = vec![0u8; usize::try_from(landing.memory.arena_bytes()).unwrap_or(0)];
-            let mut backing: &mut [u8] = &mut scratch;
-            Execution::new(&landing, snapshot)
-                .arena(&mut backing)
-                .sink(&mut sink)
-                .run()?;
-            let landed = sink.landed;
-            drop(scratch);
-            landed
-        };
+        Execution::new(&landing, snapshot)
+            .streaming()
+            .sink(&mut sink)
+            .run()?;
+        let landed = sink.landed;
 
         let mut weight_table = Vec::with_capacity(places.len());
         for (at, place) in places.iter().enumerate() {
@@ -484,7 +481,7 @@ impl Weights {
         if let Some(why) = self.unreloadable() {
             return Err(Fault::Load(LoadError::Unsupported(why.to_string())));
         }
-        serves_this_deployment(path, trace.platform.backend(), &trace.name)?;
+        serves_this_deployment(path, trace.platform.backend())?;
         let held: Vec<Option<Held<'_>>> = trace
             .params
             .iter()
@@ -1135,18 +1132,17 @@ pub(crate) fn readable_plane_orders(trace: &Trace) -> Result<()> {
     }
 }
 
-pub(crate) fn serves_this_deployment(path: &Path, backend: &str, deployment: &str) -> Result<()> {
+pub(crate) fn serves_this_deployment(path: &Path, backend: &str) -> Result<()> {
     if path.is_dir() {
         return Ok(());
     }
-    let artifact = match serve::stamp_of(path) {
+    let layout = match serve::layout_of(path) {
         Ok(None) => return Ok(()),
-        Ok(Some(stamp)) => stamp,
+        Ok(Some(layout)) => layout,
         Err(why) => return Err(Fault::Recipe(format!("checkpoint: {why}"))),
     };
-    let wanted = Stamp::of(backend, deployment);
-    artifact
-        .check(&wanted)
+    layout
+        .check(backend)
         .map_err(|mismatch| Fault::Recipe(mismatch.refuse(&path.display().to_string())))
 }
 
@@ -1708,21 +1704,19 @@ fn warm(
             tensors: landed,
             groups: Vec::new(),
         };
-        let plan = compile(metadata, &only, target).map_err(|why| {
+        let plan = compile_streaming(metadata, &only, target).map_err(|why| {
             Some(format!(
                 "the {} plane(s) it does not store do not compile ({why})",
                 only.tensors.len(),
             ))
         })?;
-        let mut scratch = vec![0u8; usize::try_from(plan.memory.arena_bytes()).unwrap_or(0)];
-        let mut backing: &mut [u8] = &mut scratch;
         let mut sink = Residue {
             store: &mut store,
             into: &into,
             landed: 0,
         };
         Execution::new(&plan, snapshot)
-            .arena(&mut backing)
+            .streaming()
             .sink(&mut sink)
             .run()
             .map_err(|why| {

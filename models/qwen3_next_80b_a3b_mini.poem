@@ -1,10 +1,9 @@
 # Qwen3-Next 80B-A3B's miniature, reading the release's first layers and
 # experts.
 
-load("./lib/qwen35.poem", "qwen35", "CHAT_NEXT", "QWEN3_TOKENIZER")
+load("./lib/qwen35.poem", "qwen35", "QWEN3_TOKENIZER")
 
 NEXT_MINI = struct(
-    chat = CHAT_NEXT,
     layers = 8,
     vocab = 151936,
     hidden = 2048,

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 import os
 import sys
 
@@ -19,10 +20,6 @@ import pytest  # noqa: E402
 
 from conftest import (  # noqa: E402
     SESSION_SPY,
-    ChatDecoderStub,
-    ChatDelta,
-    ChatDone,
-    ChatInterrupt,
     ReasoningComplete,
     ReasoningDecoderStub,
     ReasoningDelta,
@@ -272,84 +269,83 @@ class TestSession:
 # =============================================================================
 
 
-class TestChatFillers:
-    def test_fillers_return_lists(self):
+class TestChatFormats:
+    """`chat.Format`: a format by its name, written from `formats.json`."""
+
+    @pytest.fixture
+    def tok(self, monkeypatch):
+        from inferlet import tokenizer
+
+        class Recorder:
+            def __init__(self):
+                self.runs = []
+
+            def encode_marked(self, run):
+                run = list(run)
+                self.runs.append([(p.mark.name, p.text) for p in run])
+                return [len(self.runs)]
+
+            def token_id(self, literal):
+                ids = {"<|eot_id|>": 7, "<|eom_id|>": 8, "<|end_of_text|>": 9}
+                return {**ids, "<|begin_of_text|>": 1}.get(literal)
+
+        rec = Recorder()
+        monkeypatch.setattr(tokenizer, "names", lambda: ["tokenizer"])
+        monkeypatch.setattr(tokenizer, "get", lambda name: rec)
+        return rec
+
+    def test_a_name_resolves_bare_or_whole_and_an_unknown_one_lists_them(self):
         from inferlet import chat
 
-        assert chat.system("s")[0] == 1
-        assert chat.user("u")[0] == 3
-        assert chat.assistant("a")[0] == 5
-        assert chat.cue() == [6]
-        assert chat.cue_without_thinking() == [6, 7]
-        assert chat.cue_thinking(True) == chat.cue()
-        assert chat.cue_thinking(False) == chat.cue_without_thinking()
-        assert chat.seal() == [7]
-        assert chat.stop_tokens() == [8, 9]
-        assert isinstance(chat.system("s"), list)
+        assert chat.resolve("llama31") == "llama/llama31"
+        assert chat.resolve("llama/llama31") == "llama/llama31"
+        with pytest.raises(ValueError) as why:
+            chat.Format.named("qwen9")
+        assert all(name in str(why.value) for name in chat.NAMES)
+        with pytest.raises(ValueError) as why:
+            chat.Format.asked(None)
+        assert "llama/llama31" in str(why.value)
 
-    def test_a_conversation_opens_as_the_template_writes_it(self):
+    def test_a_prompt_is_the_template_s_runs_its_slots_filled(self, tok):
         from inferlet import chat
 
-        assert chat.open("s", ["t1", "t2"], "medium") == [1, ord("s"), 2, 2]
-        assert chat.open() == [1, 0, 0]
-        assert chat.system_user("s", "u") == [1, ord("s"), 0, 0, 3, ord("u")]
+        fmt = chat.Format.named("llama/llama31")
+        assert fmt.prompt("  Be terse. ", "Count.\n") == [1, 2, 3]
+        system, user, cue = tok.runs
+        assert system[0] == (
+            "CONTROL",
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+            "Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n",
+        )
+        assert ("DATA", "Be terse.") in system
+        assert ("DATA", "Count.") in user
+        assert cue == [("CONTROL", "<|start_header_id|>assistant<|end_header_id|>\n\n")]
 
+    def test_a_template_that_dates_its_prompt_writes_today(self, tok):
+        import datetime
 
-class TestChatDecoder:
-    def teardown_method(self):
-        ChatDecoderStub.script = []
-
-    def _decoder(self, script):
         from inferlet import chat
 
-        ChatDecoderStub.script = script
-        return chat.Decoder()
+        chat.Format.named("llama/llama32").prompt(None, "hi")
+        today = datetime.datetime.now(datetime.timezone.utc).date().strftime("%d %b %Y")
+        assert ("CONTROL", today) in tok.runs[0]
 
-    def test_delta_and_done(self):
+    def test_the_stops_are_the_model_s_tokens_for_the_format_s_literals(self, tok):
         from inferlet import chat
 
-        dec = self._decoder([ChatDelta("he"), ChatDelta("llo"), ChatDone("hello")])
-        assert dec.feed([1]) == chat.Event.Delta("he")
-        assert dec.feed([2]) == chat.Event.Delta("llo")
-        assert dec.feed([3]) == chat.Event.Done("hello")
+        fmt = chat.Format.named("llama/llama31")
+        assert fmt.stop_tokens() == [7, 8, 9]
+        assert fmt.is_stop(7) and not fmt.is_stop(1)
+        assert fmt.prefix() == [1]
+        with pytest.raises(ValueError, match="not this model's format"):
+            chat.Format.named("gemma/gemma3").stop_tokens()
 
-    def test_empty_delta_becomes_idle(self):
-        """So callers never need an `if text:` guard around a Delta branch."""
+    def test_what_a_template_refuses_is_refused_by_the_format(self, tok):
         from inferlet import chat
 
-        dec = self._decoder([ChatDelta("")])
-        assert dec.feed([1]) == chat.Event.Idle()
-
-    def test_interrupt_is_surfaced_raw(self):
-        from inferlet import chat
-
-        dec = self._decoder([ChatInterrupt(42)])
-        assert dec.feed([1]) == chat.Event.Interrupt(42)
-
-    def test_unknown_variant_is_idle(self):
-        """`feed` returns `result<event, error>`, so it never returns nothing --
-        but the wrapper still has a trailing Idle for a case it does not know.
-        That branch is what keeps a newly added WIT variant from crashing an
-        older library, so it is worth pinning."""
-        from inferlet import chat
-
-        dec = self._decoder([object()])
-        assert dec.feed([1]) == chat.Event.Idle()
-
-    def test_tokens_reach_the_host_decoder(self):
-        dec = self._decoder([ChatDelta("x")])
-        dec.feed([7, 8])
-        assert dec._inner.fed == [[7, 8]]
-
-    def test_reset_forwards(self):
-        dec = self._decoder([])
-        dec.reset()
-        assert dec._inner.resets == 1
-
-
-# =============================================================================
-# Reasoning
-# =============================================================================
+        with pytest.raises(ValueError, match="System role not supported"):
+            chat.Format.named("gemma/gemma2").prompt("s", "u")
+        assert chat.Format.named("gemma/gemma2").prompt(None, "u")
 
 
 class TestReasoningDecoder:
@@ -471,7 +467,42 @@ class TestDiffusionSurface:
 
         assert [i.name for i in model.lane([("mode", "denoise")]).inputs] == ["self_cond_ids"]
         assert model.draft_block() is None
+        assert model.latent() is None
+        assert model.schedule() is None
         assert model.run_ahead_window() == 4
+
+    def test_the_stated_facts_read_as_what_they_state(self, monkeypatch):
+        import wit_world.imports.model as wit
+        from conftest import FactStub
+        from inferlet import model
+
+        @dataclass
+        class V:
+            value: object
+
+        stated = [
+            FactStub("draft.mask_token", V(7)),
+            FactStub("draft.proposals_from", V(1)),
+            FactStub("draft.rows", V(16)),
+            FactStub("latent.channels", V(32)),
+            FactStub("latent.first_frames", V(1)),
+            FactStub("latent.spatial_compression", V(8)),
+            FactStub("latent.temporal_compression", V(1)),
+            FactStub("schedule.boundary", V(0.875)),
+            FactStub("schedule.kind", V("flow")),
+            FactStub("schedule.pinned_sigmas", V([1.0, 0.5])),
+            FactStub("schedule.shift", V(3.0)),
+            FactStub("schedule.stream_shift.video", V(12.0)),
+            FactStub("schedule.train_steps", V(1000)),
+        ]
+        monkeypatch.setattr(wit, "facts", lambda: stated)
+        assert model.draft_block() == model.BlockDrafter(16, 7, 1)
+        assert model.latent() == model.LatentSpace(32, 8, 1, 1)
+        assert model.schedule() == model.ScheduleFact(
+            model.ScheduleKind.FLOW, 3.0, 1000, 0.875, [1.0, 0.5], [model.StreamShift("video", 12.0)]
+        )
+        assert model.fact("latent.channels") == 32
+        assert model.fact("nothing") is None
 
     def test_pass_sets_a_model_switch(self):
         from inferlet.eta import ForwardPass

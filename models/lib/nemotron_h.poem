@@ -121,6 +121,8 @@ def moe_mixer(c, n_experts, top_k):
             routing.sigmoid(renormalize = True, scaling = c.scaling),
             bias = s.bias,
         )
+        if s.up.dtype == dtype.nvfp4a4 and c.moe_inter % 128 != 0:
+            fail("the experts' {} rows are no whole number of the 128-row blocks a product over NVFP4 activations takes; they are served over bf16 ones".format(c.moe_inter))
         # Super's and Ultra's experts read the residual squeezed to the latent
         # width; Nano's read it whole.
         z = s.down_latent(x) if s.down_latent != None else x
@@ -324,6 +326,13 @@ def nemotron_h(c, layers = None, experts = None):
         forward,
         checkpoints = lambda b, s: checkpoints(b, s, c),
         precisions = precisions,
-        driver = "nemotron",
-        driver_args = getattr(c, "chat", {}),
+        # Over Super's and Ultra's FP8 projections, e4m3 activations in 1x128
+        # blocks, and over their NVFP4 experts, NVFP4 ones, as their configs state.
+        # Over Nano's NVFP4, bf16: its experts' 1856 rows are no whole number of
+        # the 128-row blocks the product over NVFP4 activations takes.
+        acts = {
+            "proj": dtype.e4m3tile128a8,
+            "shared": dtype.e4m3tile128a8,
+            "experts": dtype.nvfp4a4,
+        } if latent != None else [],
     )

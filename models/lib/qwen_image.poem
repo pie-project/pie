@@ -404,11 +404,10 @@ def qwen_image(c):
         s,
         forward,
         checkpoints = checkpoints,
-        latent = latent_space(channels = 64, spatial_compression = 16, temporal_compression = 1, first_frames = 1),
-        driver = "latent",
-        # diffusers' `QwenImage21Pipeline`: its system turn's rows are cut.
-        driver_args = {
-            "prompt": "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-            "drop": 14,
+        facts = {
+            "latent.channels": 64,
+            "latent.spatial_compression": 16,
+            "latent.temporal_compression": 1,
+            "latent.first_frames": 1,
         },
     )

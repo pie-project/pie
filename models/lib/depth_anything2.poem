@@ -8,8 +8,8 @@
 #
 # Its weights state no dtype but the stem's, the LayerScales' and the neck's
 # and head's (bf16 convolutions beside f32 biases): the deployment's
-# precisions hold the backbone's, its projections the group `proj`. The
-# driver hands it pixels; it states no media.
+# precisions hold the backbone's, its projections the group `proj`. It is
+# given pixels; it states no media.
 
 load("./elemwise.poem", "add_bias", "relu", "residual_add")
 load("./nn.poem", "conv3d", "layernorm")

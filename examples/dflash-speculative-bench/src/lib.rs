@@ -15,8 +15,9 @@
 //! different order than a one-row one). `baseline` runs that decode over the
 //! same prompt, so the speedup is measured rather than argued.
 
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
-use inferlet::{chat, monotonic_now_ns, session};
+use inferlet::{monotonic_now_ns, session};
 use serde::{Deserialize, Serialize};
 
 mod budget;
@@ -25,6 +26,9 @@ use budget::Budget;
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     #[serde(default)]
@@ -511,6 +515,7 @@ const MASK_TOKEN: i32 = 248_070;
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
+    let template = Format::asked(input.format.as_deref())?;
     let drafts = model::lane_of(&[])?
         .outputs
         .iter()
@@ -540,11 +545,7 @@ async fn main(input: Input) -> Result<Output> {
     // The template `text-completion-bench` applies, so the two read the same prefill.
     let mut prompt: Vec<u32> = match &input.prompt_tokens {
         Some(tokens) => tokens.clone(),
-        None => {
-            let mut p = chat::system_user(&input.system, &input.prompt);
-            p.extend(chat::cue_thinking(!input.no_think));
-            p
-        }
+        None => template.prompt(Some(&input.system), &input.prompt, Some(!input.no_think))?,
     };
     if prompt.is_empty() {
         prompt.push(0);
@@ -552,7 +553,7 @@ async fn main(input: Input) -> Result<Output> {
     let stop_tokens: Vec<u32> = if input.ignore_eos {
         Vec::new()
     } else {
-        chat::stop_tokens()
+        template.stop_tokens()?
     };
     if input.wait_for_start {
         session::send("ready");

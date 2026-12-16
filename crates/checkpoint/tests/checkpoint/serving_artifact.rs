@@ -156,6 +156,49 @@ fn serving_artifact_every_case() {
     every_weight_carries_a_layout_ztensor_itself_defines();
     a_mounted_artifact_is_served_and_verified_out_of_memory();
     a_chunked_mount_is_verified_across_its_seams();
+    an_artifact_states_its_layout_and_a_programs_entry();
+}
+
+fn an_artifact_states_its_layout_and_a_programs_entry() {
+    let fixture = Fixture::write("layout", 4096);
+    let layout = serve::layout_of(&fixture.path).unwrap();
+    assert_eq!(layout, Some(checkpoint::layout::Layout::of("cuda")));
+    // A package's import names no entry.
+    assert_eq!(serve::source_of(&fixture.path).unwrap(), None);
+
+    let program = fixture.dir.join("program.zt");
+    let bytes = plane(9, 4096);
+    emit::write(
+        &program,
+        &Stamp::of("metal", "").with_package("tiny_lm.poem", "d1"),
+        &provenance(),
+        4096,
+        &[leaf("embed", &bytes)],
+        |object, plane, _| panic!("{object}/{plane} is handed in"),
+    )
+    .unwrap();
+    let layout = serve::layout_of(&program).unwrap().unwrap();
+    assert_eq!(layout.check("metal"), Ok(()));
+    assert_eq!(layout.check("cuda").unwrap_err().field, "backend");
+    let source = serve::source_of(&program).unwrap().unwrap();
+    assert_eq!(
+        source,
+        checkpoint::layout::Source {
+            entry: "tiny_lm".to_string(),
+            digest: "d1".to_string(),
+        }
+    );
+
+    // A file of the older stamp alone is imported again.
+    let older = fixture.dir.join("older.zt");
+    restate(&fixture.path, &older, |attributes| {
+        strip(attributes, checkpoint::layout::LAYOUT);
+    });
+    let why = serve::layout_of(&older).unwrap_err().to_string();
+    assert!(
+        why.contains("pie.serving/1") && why.contains("import it again"),
+        "{why}"
+    );
 }
 
 fn a_chunked_mount_is_verified_across_its_seams() {
@@ -573,7 +616,15 @@ fn every_weight_carries_a_layout_ztensor_itself_defines() {
 }
 
 fn strip_every_serving_key(from: &Path, to: &Path) {
-    restate(from, to, |attributes| strip(attributes, PROFILE));
+    restate(from, to, |attributes| {
+        for key in [
+            PROFILE,
+            checkpoint::layout::LAYOUT,
+            checkpoint::layout::SOURCE,
+        ] {
+            strip(attributes, key);
+        }
+    });
 }
 
 fn restate(from: &Path, to: &Path, edit: impl FnOnce(&mut Value)) {

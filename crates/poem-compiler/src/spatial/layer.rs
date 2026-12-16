@@ -895,11 +895,7 @@ mod tests {
     use crate::analysis::analyze;
 
     fn program(name: &str) -> Result<LayerProgram, String> {
-        let t = crate::catalog::repository()
-            .parse(name)
-            .or_else(|| crate::catalog::deployment(name).cloned())
-            .unwrap_or_else(|| panic!("{name} parses"))
-            .trace(poem_ir::Platform::Cerebras);
+        let t = crate::testing::deployment(name).trace(poem_ir::Platform::Cerebras);
         let a = analyze(&t).unwrap();
         lower(&t, &a, &|g| single_token(&t, g))
     }
@@ -957,7 +953,7 @@ mod tests {
             form(q.body(0)),
             "Rr12 Cr Mr2 Cc X34 Mc1 Rr16 Cr Mr1 Rc5 Cc Mc1 Rr4"
         );
-        let g = program("gptoss-20b-bf16-mxfp4-kv-bf16").unwrap();
+        let g = program("gpt_oss_20b-bf16-mxfp4-kv-bf16").unwrap();
         assert_eq!(
             form(g.body(0)),
             "Rr11 Cr Mr1 Rc4 Cc X3 Mc1 Rr18 Cr Mr1 Rc3 Sc Rc1 Mr1 Rc15 Cc Mc1 Rr1 I1 Rr1 I1 Rr6"
@@ -976,7 +972,7 @@ mod tests {
             ("gemma4-e2b-bf16-kv-bf16", 4),
             ("gemma4-e4b-bf16-kv-bf16", 4),
             ("gemma4-12b-bf16-kv-bf16", 2),
-            ("gptoss-20b-bf16-mxfp4-kv-bf16", 2),
+            ("gpt_oss_20b-bf16-mxfp4-kv-bf16", 2),
             ("qwen3-30b-a3b-mini-bf16-kv-bf16", 1),
         ] {
             let p = program(name).unwrap_or_else(|e| panic!("{e}"));

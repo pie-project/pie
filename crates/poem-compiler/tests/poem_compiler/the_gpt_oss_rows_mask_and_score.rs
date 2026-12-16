@@ -19,13 +19,24 @@ fn count(trace: &poem::Trace, wanted: impl Fn(&Operation) -> bool) -> usize {
 // The full-attention layers (the odd ones) capture their prefill scores for
 // the eviction programs, each adding into the row the layer before filled,
 // and the trace reads that row out once (`attn.scores`, `attn.scores.pages`).
+/// Every size's targets, as its release and its quantizations store it.
+const ROWS: [&str; 11] = [
+    "gpt_oss_20b-dflash-u4g64-mxfp4-kv-bf16",
+    "gpt_oss_20b-u4g64-mxfp4-kv-bf16",
+    "gpt_oss_20b-bf16-mxfp4-kv-bf16",
+    "gpt_oss_20b-bf16-mxfp4-kv-e4m3",
+    "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16",
+    "gpt_oss_20b_mini-u4g64-mxfp4-kv-bf16",
+    "gpt_oss_120b_mini_e64-bf16-mxfp4-kv-bf16",
+    "gpt_oss_120b_mini_e64-u4g32-mxfp4-kv-bf16",
+    "gpt_oss_120b-bf16-mxfp4-kv-bf16",
+    "gpt_oss_120b-u4g32-mxfp4-kv-bf16",
+    "gpt_oss_120b-bf16-mxfp4-kv-e4m3",
+];
+
 #[test]
 fn every_gpt_oss_row_declares_a_masked_arm_and_exports_its_scores() {
-    let rows: Vec<_> = poem_compiler::catalog::deployments()
-        .filter(|row| row.name.starts_with("gptoss-"))
-        .collect();
-    assert!(!rows.is_empty(), "this build ships no gpt-oss row");
-    for row in rows {
+    for row in ROWS.map(poem_compiler::testing::deployment) {
         for platform in PLATFORMS {
             let trace = row.trace(platform);
             let sinks = (0..trace.nodes.len())
@@ -73,8 +84,7 @@ fn every_gpt_oss_row_declares_a_masked_arm_and_exports_its_scores() {
 
 #[test]
 fn gpt_oss_20b_forms_48_of_48_fused_lse_sink_covers_after_regime_desugar() {
-    let dep = poem_compiler::catalog::deployment("gptoss-20b-u4g64-mxfp4-kv-bf16")
-        .expect("gptoss-20b deployment");
+    let dep = poem_compiler::testing::deployment("gpt_oss_20b-u4g64-mxfp4-kv-bf16");
     let mut raw = dep.trace(Platform::Cuda);
     let _ = poem_compiler::regime::desugar_with_defaults(&mut raw, &[]).expect("desugar");
     let catalog = poem_compiler::kernels::builtin_catalog("cuda");

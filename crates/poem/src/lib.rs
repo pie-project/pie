@@ -2,6 +2,7 @@
 
 pub mod declare;
 pub mod fact;
+pub mod facts;
 pub mod forward;
 pub mod generative;
 pub mod import;

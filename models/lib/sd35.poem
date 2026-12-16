@@ -789,11 +789,14 @@ def sd35(c):
             b.read_tokenizer(s.tokenizer_3, ["tokenizer_3/tokenizer.json"])
         return checkpoints_of(c)
 
-    # No `driver`: its prompt is read by CLIP-L, OpenCLIP bigG and T5, each under its
-    # own tokenizer, and the latent driver encodes one.
     return model(
         s,
         forward,
         checkpoints = checkpoints,
-        latent = latent_space(channels = c.latent_ch, spatial_compression = 8, temporal_compression = 1, first_frames = 1),
+        facts = {
+            "latent.channels": c.latent_ch,
+            "latent.spatial_compression": 8,
+            "latent.temporal_compression": 1,
+            "latent.first_frames": 1,
+        },
     )

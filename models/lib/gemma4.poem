@@ -811,13 +811,8 @@ def checkpoints(b, s, c):
     ]
 
 def gemma4(c):
-    """The Gemma 4 model of dimensions `c`; `c.thought_cue` where its release's
-    chat template writes an empty thought after the cue of a turn that is not
-    to think (a knob of the gemma driver)."""
+    """The Gemma 4 model of dimensions `c`."""
     layers = c.layers
-    chat = {"format": "gemma4"}
-    if getattr(c, "thought_cue", False):
-        chat["thought_cue"] = True
     moe_ = getattr(c, "moe", None)
     ple_dim = getattr(c, "ple_dim", None)
     shared_tail = getattr(c, "shared_tail", None)
@@ -1037,6 +1032,7 @@ def gemma4(c):
         media = media,
         exclusive = [drafters] if len(drafters) > 1 else [],
         precisions = precisions,
-        driver = "gemma",
-        driver_args = chat,
+        # Over an NVFP4 export's routed experts, NVFP4 activations, as its config
+        # states; over its MLP, bf16.
+        acts = {"experts": dtype.nvfp4a4} if moe_ != None else {},
     )

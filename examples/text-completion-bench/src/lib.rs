@@ -1,11 +1,15 @@
 //! Text completion for benchmarking: exact token counts, no per-token streaming.
 
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
-use inferlet::{chat, sampler, session};
+use inferlet::{sampler, session};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default)]
     prompt: String,
     #[serde(default)]
@@ -306,6 +310,7 @@ struct RunResult {
 }
 
 async fn run_one(
+    template: &Format,
     input: &Input,
     prompt: &str,
     prompt_tokens: Option<&[u32]>,
@@ -332,9 +337,7 @@ async fn run_one(
     let prompt_vec: Vec<u32> = if let Some(tokens) = prompt_tokens {
         tokens.to_vec()
     } else {
-        let mut p = chat::system_user(&input.system, prompt);
-        p.extend(chat::cue_thinking(!input.no_think));
-        p
+        template.prompt(Some(&input.system), prompt, Some(!input.no_think))?
     };
     step(&mut prologue_us, input.report_timing); // [1] tokenize
     let num_prompt_tokens = prompt_vec.len();
@@ -692,6 +695,7 @@ fn decode_budget(max_tokens: usize) -> Result<usize> {
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
+    let template = Format::asked(input.format.as_deref())?;
     let main_start = std::time::Instant::now();
     decode_budget(input.max_tokens)?;
 
@@ -712,7 +716,7 @@ async fn main(input: Input) -> Result<Output> {
     let stop_tokens: Vec<u32> = if input.ignore_eos {
         Vec::new()
     } else {
-        chat::stop_tokens()
+        template.stop_tokens()?
     };
 
     let batch_len = input.prompt_tokens_batch.len().max(input.prompts.len());
@@ -726,8 +730,7 @@ async fn main(input: Input) -> Result<Output> {
                     .get(i)
                     .map(String::as_str)
                     .unwrap_or(input.prompt.as_str());
-                let mut pt = chat::system_user(&input.system, prompt);
-                pt.extend(chat::cue_thinking(!input.no_think));
+                let pt = template.prompt(Some(&input.system), prompt, Some(!input.no_think))?;
                 prepared_prompt_tokens.push(pt);
             }
         }
@@ -756,6 +759,7 @@ async fn main(input: Input) -> Result<Output> {
                 };
                 let lane: Lane<'_> = (
                     Box::pin(run_one(
+                        &template,
                         &input,
                         prompt,
                         prompt_tokens,
@@ -855,6 +859,7 @@ async fn main(input: Input) -> Result<Output> {
     }
 
     let result = run_one(
+        &template,
         &input,
         &input.prompt,
         input.prompt_tokens.as_deref(),

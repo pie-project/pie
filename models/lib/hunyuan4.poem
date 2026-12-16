@@ -495,5 +495,7 @@ def hunyuan4(c):
         checkpoints = checkpoints,
         parts = {"mtp": "mtp"} if drafts else {},
         precisions = precisions,
-        driver = "hunyuan",
+        # Over MXFP8, e4m3 activations in blocks of 32, as the FP8 release's config
+        # states.
+        acts = [dtype.mxfp8a8g32],
     )

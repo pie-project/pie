@@ -23,7 +23,7 @@ load("./peft.poem", "lora")
 
 # The o200k_harmony tokenizer: byte-level BPE preferring whole tokens,
 # 199998 merges' tokens and the harmony format's added tokens after them, the
-# last at 200018 (the table holds 201088 rows). A driver finds its markers
+# last at 200018 (the table holds 201088 rows). Its markers are
 # (`<|return|>`, `<|call|>`, ...) among these.
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 200019,
@@ -431,5 +431,4 @@ def gpt_oss(c, layers = None, experts = None):
         checkpoints = checkpoints,
         parts = {"dflash": "dflash"} if d != None else {},
         precisions = precisions,
-        driver = "harmony",
     )

@@ -104,7 +104,7 @@ async fn main(input: Input) -> Result<Output> {
     let mut prompt = match &input.prompt_tokens {
         Some(pt) => pt.clone(),
         None => {
-            let mut p = inferlet::chat::prefix();
+            let mut p = inferlet::model::role("bos").into_iter().collect::<Vec<_>>();
             p.extend(model::encode(&input.prompt));
             p
         }

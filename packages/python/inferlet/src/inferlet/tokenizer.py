@@ -130,3 +130,9 @@ def split_regex() -> str:
 def special_tokens() -> tuple[list[int], list[bytes]]:
     """Returns ``(token_ids, token_bytes)`` for special tokens."""
     return _split(_tokenizer.special_tokens())
+
+
+def role(name: str) -> int | None:
+    """The id of the token the model gives ``name`` (pad, bos, eos...), None
+    where it gives that role none."""
+    return _tokenizer.role(name)

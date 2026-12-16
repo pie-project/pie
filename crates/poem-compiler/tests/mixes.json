@@ -1,0 +1,17 @@
+{
+"about": "Mixes, for tests only: a program held at a precision for each group of its weights, which no one target spells and no server is told (a server reads a mix from the checkpoint that stores it). A test names a mixed deployment `{entry}-{precisions}-kv-{kv}`; `poem_compiler::testing` reads this file to serve it. Each mix holds the entries whose names start with `entry`, spelled by `precisions`, and the precision each group is held at, or each weight whose name ends so (`.gate_up.gate`), the later over the earlier. A group not named is bf16.",
+"mixes": [
+  {"entry": "gpt_oss_", "precisions": "bf16-mxfp4", "why": "the routed experts MXFP4 as released, the rest bf16", "groups": [["experts", "mxfp4"]]},
+  {"entry": "gpt_oss_20b_mini", "precisions": "u4g64-mxfp4", "why": "mlx_lm's 4-bit cut: its experts MXFP4 as released, the router at 8 bits; no drafter", "groups": [["table", "u4g64"], ["head", "u4g64"], ["proj", "u4g64"], ["router", "u8g64"], ["experts", "mxfp4"]]},
+  {"entry": "gpt_oss_20b", "precisions": "u4g64-mxfp4", "why": "mlx_lm's 4-bit cut: its experts MXFP4 as released, the router at 8 bits, the drafter beside it", "groups": [["table", "u4g64"], ["head", "u4g64"], ["proj", "u4g64"], ["router", "u8g64"], ["experts", "mxfp4"], ["drafter", "u4g64"]]},
+  {"entry": "gpt_oss_120b", "precisions": "u4g32-mxfp4", "why": "mlx_lm's 4-bit cut in groups of 32: its experts MXFP4 as released, the router at 8 bits", "groups": [["table", "u4g32"], ["head", "u4g32"], ["proj", "u4g32"], ["router", "u8g64"], ["experts", "mxfp4"]]},
+  {"entry": "nemotron_h_super", "precisions": "bf16-nvfp4a4-e4m3tile128a8", "why": "modelopt's export: its routed experts NVFP4 against NVFP4 activations, every projection and the shared expert FP8 in 128-wide tiles (the export leaves some bf16, layer by layer)", "groups": [["proj", "e4m3tile128a8"], ["shared", "e4m3tile128a8"], ["experts", "nvfp4a4"]]},
+  {"entry": "deepseek_v4", "precisions": "bf16-mxfp4", "groups": [["experts", "mxfp4"]]},
+  {"entry": "deepseek_v4_", "precisions": "fp8b128a8-mxfp4a8", "groups": [["proj", "fp8b128a8"], ["experts", "mxfp4a8"]]},
+  {"entry": "deepseek_v41_", "precisions": "u4g64-mxfp4", "groups": [["proj", "u4g64"], ["dense", "u4g64"], ["experts", "mxfp4"], ["table", "mxfp8"]]},
+  {"entry": "deepseek_v41_", "precisions": "fp8b32a8g32-mxfp4a8g32", "groups": [["proj", "fp8b32a8g32"], ["experts", "mxfp4a8g32"], ["table", "mxfp8"]]},
+  {"entry": "deepseek_v4_flash_mini", "precisions": "u4g64-u2g64", "why": "every gate but the last layer's in groups of 32", "groups": [["proj", "u4g64"], ["dense", "u4g64"], ["experts", "u2g64"], [".gate_up.gate", "u2g32"], [".4.mlp.gate_up.gate", "u2g64"]]},
+  {"entry": "glm47", "precisions": "bf16-nvfp4a4-nvfp4", "groups": [["experts", "nvfp4a4"], ["mlp", "nvfp4"]]},
+  {"entry": "qwen4_35b_a3b_mini", "precisions": "bf16-e4m3tile128a8", "why": "the routed experts as the FP8 release stores and computes over them", "groups": [["experts", "e4m3tile128a8"]]}
+]
+}

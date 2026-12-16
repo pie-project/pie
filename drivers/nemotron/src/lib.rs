@@ -9,7 +9,7 @@
 //! wire's stream functions answer. Nothing calls back into it.
 
 pub mod prompt;
-pub mod template;
+pub use chat::formats::nemotron as template;
 
 use std::cell::RefCell;
 
@@ -34,6 +34,10 @@ use crate::template::{self as form, STOPS, Variant};
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
     let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
+    // The host's start check: the args read as a request reads them.
+    if let Some(answer) = envelope.checked(|args| Model::load(args).map(drop)) {
+        return Ok(answer);
+    }
     let (protocol, req) = parse_chat(&envelope).map_err(emit_error)?;
     let short_id = match &envelope.continuation {
         Some(continued) => continued.id.clone(),
@@ -582,7 +586,6 @@ async fn generate(
     Ok(outcome)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,7 +628,7 @@ mod tests {
     }
     #[test]
     fn a_tokenizer_without_the_turns_tokens_is_refused_by_the_one_it_lacks() {
-        let args = json!({});
+        let args = json!({"format": "nano"});
         let Err(refused) = Model::find(&args, |t| (t != STOPS[0]).then_some(7)) else {
             panic!("found");
         };

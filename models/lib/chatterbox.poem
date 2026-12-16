@@ -14,7 +14,7 @@ load("./audio_schedules.poem", "cosine_times")
 # Chatterbox's tokenizer: BPE over characters, split at word and punctuation
 # runs, each space of the text the token `[SPACE]`. The file wraps no text,
 # so no role is stated; the release's model code puts `[START]` before the
-# text's ids and `[STOP]` after them, which a driver must do.
+# text's ids and `[STOP]` after them, which its caller must do.
 TOKENIZER = tokenizer.char_bpe(
     vocab = 704,
     split = r"\w+|[^\w\s]+",

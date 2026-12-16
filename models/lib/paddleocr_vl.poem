@@ -15,8 +15,8 @@ load("./peft.poem", "residual_lora")
 load("./reads.poem", "flattened")
 
 # ERNIE 4.5's tokenizer: SentencePiece-style BPE over `▁`-marked spaces,
-# bytes it cannot spell as `<0xNN>` pieces; the markers a driver frames text
-# and stills with pinned where the release spells them. Its other added tokens
+# bytes it cannot spell as `<0xNN>` pieces; the markers text and stills are
+# framed with pinned where the release spells them. Its other added tokens
 # are what it reads and writes, not markers: the digits, a table's cells and
 # a place on a page. A request's text spells them as any other.
 TOKENIZER = tokenizer.sentencepiece_bpe(
@@ -48,18 +48,6 @@ MERGE = 2
 MEAN = [0.5, 0.5, 0.5]
 STD = [0.5, 0.5, 0.5]
 
-# The turns driver's patterns, as the release's chat template has them: a
-# turn's pictures ahead of all its text.
-CHAT = {
-    "open": "<|begin_of_sentence|>",
-    "system": "{}\n",
-    "user": "User: {}\n",
-    "assistant": "Assistant:\n{}</s>",
-    "cue": "Assistant:\n",
-    "stop": "</s>",
-    "pictures": "first",
-}
-
 # How a still is read: framed by the processor's resize, cut into 14x14
 # patches in 2x2 merge blocks, its tokens placed by M-RoPE.
 IMAGE = media.image(
@@ -70,7 +58,7 @@ IMAGE = media.image(
     mean = MEAN,
     std = STD,
     # The tokens the host splices a still between and fills it with, until a
-    # driver assembles a still's tokens itself.
+    # still's tokens are assembled apart from the host.
     markers = ["<|IMAGE_START|>", "<|IMAGE_PLACEHOLDER|>", "<|IMAGE_END|>"],
 )
 
@@ -273,6 +261,4 @@ def paddleocr_vl(c, layers = None):
         parts = {"vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
-        driver = "turns",
-        driver_args = CHAT,
     )

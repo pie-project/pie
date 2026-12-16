@@ -26,9 +26,9 @@ if TYPE_CHECKING:
     from pie_client import PieClient
 
 
-# What the runtime loads from disk (`policies/default.wasm`), shipped in the
+# What the runtime loads from disk (policies, drivers and models), shipped in the
 # wheel. A source build (`maturin develop`) has none staged unless
-# `scripts/build-policies.sh` was run into it.
+# `scripts/build-share.sh` was run into it.
 _SHARE_DIR = Path(__file__).parent / "share" / "pie"
 
 

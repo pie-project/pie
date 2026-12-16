@@ -206,14 +206,15 @@ fn rewrite_stamp_backend_if_plain(attrs: &mut ztensor::format::cbor::Value, targ
     let ztensor::format::cbor::Value::Map(top) = attrs else {
         return;
     };
+    // The stamp and the layout record each state the backend.
     for (k, v) in top.iter_mut() {
-        if k.as_text() == Some(crate::serving::PROFILE)
+        if (k.as_text() == Some(crate::serving::PROFILE)
+            || k.as_text() == Some(crate::layout::LAYOUT))
             && let ztensor::format::cbor::Value::Map(fields) = v
         {
             for (fk, fv) in fields.iter_mut() {
                 if fk.as_text() == Some(crate::serving::Field::Backend.key()) {
                     *fv = ztensor::format::cbor::Value::Text(target_backend.to_string());
-                    return;
                 }
             }
         }
@@ -1195,6 +1196,10 @@ mod tests {
         assert_eq!(got_stamp.backend, "metal");
         assert_eq!(got_stamp.package, "qwen3");
         assert_eq!(got_stamp.package_digest, "sha256:abc123");
+        let layout = crate::file::serve::layout_of(&mat.path)
+            .expect("decode layout")
+            .expect("a streamed .zt carries its layout record");
+        assert_eq!(layout.backend, "metal");
         got_stamp
             .check(&crate::serving::Stamp::of(
                 "metal",

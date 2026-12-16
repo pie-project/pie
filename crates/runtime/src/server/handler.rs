@@ -524,6 +524,17 @@ impl Session {
                 .await;
             return;
         }
+        // The start check is the worker's own launch: a client's is refused
+        // as a route no one serves.
+        if crate::inferlet::driver::asks_for_the_check(&input) {
+            self.send_response(
+                corr_id,
+                false,
+                format!("launch refused: no route serves `{}`", client::DRIVER_CHECK),
+            )
+            .await;
+            return;
+        }
         // The gateway's cluster policy speaks for itself, under its prefix.
         props.extend(
             cluster_props
@@ -531,8 +542,8 @@ impl Session {
                 .map(|(name, value)| (format!("{}{name}", client::props::CLUSTER_PREFIX), value)),
         );
         // A bare `name` runs its latest install, the tenant's own before the
-        // system's: how the gateway's fixed routes reach the built-ins.
-        let program = match self.launchable(&inferlet).await {
+        // system's: how the gateway's relay reaches the bound driver.
+        let program = match self.launchable(&inferlet, &input).await {
             Ok(program) => program,
             Err(e) => {
                 self.send_response(corr_id, false, format!("{e:#}")).await;
@@ -600,13 +611,29 @@ impl Session {
 
 impl Session {
     /// The program `inferlet` names for this session's tenant, compiled.
-    async fn launchable(&self, inferlet: &str) -> anyhow::Result<program::Program> {
+    /// [`client::DRIVER`] with none installed runs, for a model an older
+    /// package describes, the built-in of the API `input`'s path speaks
+    /// ([`driver::legacy`]); with none of those either and nothing bound, it
+    /// is refused as a route no driver serves.
+    async fn launchable(&self, inferlet: &str, input: &str) -> anyhow::Result<program::Program> {
         let reference = ProgramRef::parse(inferlet)?;
         let t0 = crate::rt::Instant::now();
         let program = match program::resolve(Some(&self.tenant), &reference).await {
             Ok(program) => program,
-            Err(_) if driver::serves_a_route(inferlet) && !driver::is_bound() => {
-                anyhow::bail!("{}", driver::refusal())
+            Err(why) if driver::serves_a_route(inferlet) => {
+                let legacy = if inferlet == client::DRIVER {
+                    let name = driver::legacy(&driver::input_path(input));
+                    program::resolve(Some(&self.tenant), &ProgramRef::parse(name)?)
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                match legacy {
+                    Some(program) => program,
+                    None if !driver::is_bound() => anyhow::bail!("{}", driver::refusal()),
+                    None => return Err(why),
+                }
             }
             Err(why) => return Err(why),
         };

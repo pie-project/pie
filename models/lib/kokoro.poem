@@ -15,7 +15,7 @@ load("./norm.poem", "layernorm_no_scale")
 # one character at a time, each the id `config.json`'s `vocab` maps it to,
 # a character it does not map dropped. The map wraps no text, so no role is
 # stated; the release's model code puts id 0 before the text's ids and after
-# them, which a driver must do.
+# them, which its caller must do.
 TOKENIZER = tokenizer.char_bpe(vocab = 178)
 
 # Submodules: Conv1d text encoder, AdaIN1d ResBlock1d prosody & decoder blocks,

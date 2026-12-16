@@ -216,6 +216,4 @@ def lfm2_moe(c, layers = None, experts = None):
         s,
         forward,
         checkpoints = lambda b, s: checkpoints(b, s, c),
-        driver = "lfm",
-        driver_args = {"format": getattr(c, "chat", "lfm25")},
     )

@@ -35,7 +35,10 @@ public final class PieServer: Sendable {
         /// where it was imported with `ztensor import --spec`; nil serves an
         /// artifact by its stamp.
         public var spec: String? = nil
-        /// The `share/pie` the runtime loads its policies from: the package's.
+        /// The driver that serves the API requests' program (`driver`): a
+        /// name (`chatml`, shipped in the package's `drivers`) or a path.
+        public var driver: String? = nil
+        /// The `share/pie` the runtime loads its policies, drivers and models from: the package's.
         var shareDirectory: URL? = nil
 
         public init() {}
@@ -48,6 +51,7 @@ public final class PieServer: Sendable {
             case cacheDirectory = "cache_dir"
             case spec
             case shareDirectory = "share_dir"
+            case driver
         }
 
         public func encode(to encoder: any Encoder) throws {
@@ -59,6 +63,7 @@ public final class PieServer: Sendable {
             try c.encodeIfPresent(cacheDirectory?.path(percentEncoded: false), forKey: .cacheDirectory)
             try c.encodeIfPresent(spec, forKey: .spec)
             try c.encodeIfPresent(shareDirectory?.path(percentEncoded: false), forKey: .shareDirectory)
+            try c.encodeIfPresent(driver, forKey: .driver)
         }
     }
 

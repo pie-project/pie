@@ -281,8 +281,15 @@ impl Model {
             ),
         };
         let deploy = poem::star::Deploy { layers, ..base };
-        let trace = poem_compiler::catalog::traced(model_id, &deploy, name, Platform::Xla)
-            .unwrap_or_else(|why| panic!("`{name}` traces: {}", why.0));
+        // A program held at a mix of precisions no one target is (gpt-oss's
+        // MXFP4 experts beside its trunk's): spelled by the tests' mixes, its
+        // cut stated in the name.
+        let cut = layers.map_or_else(|| name.to_string(), |l| format!("{name}-l{l}"));
+        let trace = match poem_compiler::testing::mixed(&cut) {
+            Some(mixed) => mixed.trace(Platform::Xla),
+            None => poem_compiler::catalog::traced(model_id, &deploy, name, Platform::Xla)
+                .unwrap_or_else(|why| panic!("`{name}` traces: {}", why.0)),
+        };
         sweep_fixtures();
         let dir = std::env::temp_dir().join(format!(
             "pie-xla-llm-{name}-{}-{}",

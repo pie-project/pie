@@ -106,10 +106,20 @@ jobs:
       # every ladder program of a 0.8B hybrid over a dry device, 14.7 GB
       # resident at its peak, past what a 16 GB runner holds beside the other
       # binaries (it lost the runner); the TPU gate runs it.
+      # backend-cerebras's own tests run in one process, as `cargo test` runs them: most
+      # of them plan the shipping models (`target::searched`), a floorplan
+      # search of minutes each that the one process keeps for every later
+      # test. Under nextest, a process to a test, each searched them again:
+      # 4 to 8 minutes a test.
       - name: cargo test
         run: |
           cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --no-fail-fast \
-            -E 'not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs))'
+            -E 'not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs)) & not (package(backend-cerebras) & kind(lib))'
+          # (its binary as the build above made it: `cargo test -p` would
+          # unify features anew and rebuild)
+          bin=$(cargo test --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --lib --no-run --message-format=json \
+            | jq -r 'select(.profile.test and .target.name == "backend_cerebras") | .executable')
+          (cd crates/backend-cerebras && "$bin")
           cargo test --doc -p inferlet
       # The C library from C: its header compiles warning-free, its version
       # matches the library's, and a refused boot reports why.
@@ -179,10 +189,10 @@ jobs:
         working-directory: packages/python/server
         run: |
           python -m pip install maturin
-          bash ../../../scripts/build-policies.sh python/pie/share/pie/policies
+          bash ../../../scripts/build-share.sh python/pie/share/pie
           maturin build --no-default-features --out dist
           python -m pip install -e ../client dist/*.whl
-          python -c "from pie import _engine, server; from pie.config import Config; print(Config().to_toml()); assert (server._SHARE_DIR / 'policies/default.wasm').is_file(), 'the wheel ships no policies'"
+          python -c "from pie import _engine, server; from pie.config import Config; print(Config().to_toml()); assert all((server._SHARE_DIR / f).is_file() for f in ('policies/default.wasm', 'drivers/chatml.wasm', 'models/qwen35_d0p8b.poem')), 'the wheel ships no share/pie'"
           python -c "import asyncio, pie.server as s; asyncio.run(s.Server(s.Config()).__aenter__())" 2>&1 | grep -q 'config' && echo "a bad config is refused"
 
   # `examples/` is its own workspace, so `cargo build --workspace` never
@@ -354,7 +364,8 @@ jobs:
           node tests/browser/tools/headless.mjs . --timeout 1800000 \
             "tests/browser/transport.html?n=20&model=models/tiny.wgpu.zt&spec=qwen35_tiny" \
             "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.wgpu.zt&spec=qwen35_tiny&config=budget_device%20%3D%20%221GiB%22%2C%20measure%20%3D%20false" \
-            "tests/browser/server.html?model=models/tiny.wgpu.zt&spec=qwen35_tiny&measure=false"
+            "tests/browser/server.html?model=models/tiny.wgpu.zt&spec=qwen35_tiny&measure=false" \
+            "tests/browser/chat.html?model=models/tiny.wgpu.zt&spec=qwen35_tiny&measure=false"
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
 

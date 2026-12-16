@@ -2,10 +2,9 @@
 # only, over Qwen 3's tokenizer; its release fuses each GDN's projections head
 # by head.
 
-load("./lib/qwen35.poem", "qwen35", "CHAT_NEXT", "QWEN3_TOKENIZER")
+load("./lib/qwen35.poem", "qwen35", "QWEN3_TOKENIZER")
 
 NEXT = struct(
-    chat = CHAT_NEXT,
     layers = 48,
     vocab = 151936,
     hidden = 2048,

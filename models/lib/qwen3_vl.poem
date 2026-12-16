@@ -63,11 +63,6 @@ MERGE = 2
 MEAN = [0.5, 0.5, 0.5]
 STD = [0.5, 0.5, 0.5]
 
-# The chatml driver's knobs, as the release's chat template has it: Hermes
-# JSON calls, no thinking, a message as it came, and no system message past
-# the first.
-CHAT = {"thinks": False, "tools": "json", "reasoning_effort": False, "trims": False, "later_systems": False}
-
 # How a still is read: framed by the processor's resize, cut into 16x16
 # patches in 2x2 merge blocks, its tokens placed by M-RoPE.
 IMAGE = media.image(
@@ -78,7 +73,7 @@ IMAGE = media.image(
     mean = MEAN,
     std = STD,
     # The tokens the host splices a still between and fills it with, until a
-    # driver assembles a still's tokens itself.
+    # still's tokens are assembled apart from the host.
     markers = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"],
 )
 
@@ -382,6 +377,7 @@ def qwen3_vl(c, layers = None, experts = None):
         parts = {"vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
-        driver = "chatml",
-        driver_args = CHAT,
+        # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
+        # config states (`activation_scheme: dynamic`).
+        acts = [dtype.e4m3tile128a8],
     )

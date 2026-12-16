@@ -76,11 +76,15 @@
 //! tokenizer-dependent), and `max_ngram` caps the match length, so the penalty
 //! saturates at `multiplier · base^(max_ngram − allowed_length)`.
 
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     /// Penalty scale. 0.0 disables DRY entirely.
@@ -298,6 +302,7 @@ fn longest_repeat(toks: &[u32]) -> usize {
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
+    let template = Format::asked(input.format.as_deref())?;
     if !input.multiplier.is_finite() || input.multiplier < 0.0 {
         return Err("multiplier must be finite and non-negative".into());
     }
@@ -338,7 +343,7 @@ async fn main(input: Input) -> Result<Output> {
     let mut prompt = if let Some(toks) = input.prompt_tokens {
         toks
     } else {
-        let mut p = inferlet::chat::prefix();
+        let mut p = template.prefix();
         p.extend(model::encode(&input.prompt));
         p
     };
@@ -400,7 +405,7 @@ async fn main(input: Input) -> Result<Output> {
     let k0 = peak_out_p.take_host::<f32>().await?;
     // A stop token ends the text and is not part of it, as every chat
     // inferlet here ends its text.
-    let stopped = inferlet::chat::is_stop(g0 as u32);
+    let stopped = template.is_stop(g0 as u32);
     if !stopped {
         if stream {
             inferlet::session::send("t:1");
@@ -464,7 +469,7 @@ async fn main(input: Input) -> Result<Output> {
                 .take_host::<Vec<f32>>()
                 .await
                 .with_context(|| format!("@{}", generated.len()))?;
-            if inferlet::chat::is_stop(v[0] as u32) {
+            if template.is_stop(v[0] as u32) {
                 return Ok(ControlFlow::Break(()));
             }
             if stream {

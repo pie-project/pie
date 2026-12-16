@@ -260,16 +260,12 @@ impl DeferredLeaf {
         // ones), or quantized with no product against it (NVFP4 under e4m3
         // activations), reads its activations as they are.
         let dtype = stated.dtype;
+        let pairs = |act: &poem_ir::ActQuant| crate::Precision::pairs(dtype, *act);
         if let Some(act) = self
             .group
             .as_ref()
             .and_then(|g| crate::star::layout::ACT.with(|a| a.borrow().get(g).copied()))
-            .filter(|act| {
-                crate::Precision::ACTED.contains(&crate::Precision {
-                    dtype,
-                    act: Some(*act),
-                })
-            })
+            .filter(pairs)
         {
             if stated.act.is_some() {
                 anyhow::bail!(
@@ -284,6 +280,7 @@ impl DeferredLeaf {
                 .group
                 .as_ref()
                 .and_then(|g| crate::star::layout::FACT_ACT.with(|a| a.borrow().get(g).copied()))
+                .filter(pairs)
         {
             stated.act = Some(act);
             crate::star::layout::FACT_ACTED.with(|a| a.borrow_mut().insert(name.clone()));

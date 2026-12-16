@@ -140,8 +140,8 @@ pub struct Config {
     /// The built-in inferlets: the system's programs, each under whatever
     /// the operator installs of its name in `inferlets_dir`.
     pub builtin_programs: Vec<BuiltinProgram>,
-    /// The knobs of the driver bound to the API routes, carried to it in each
-    /// request's Envelope (`[model] driver_args`); `None` with none bound.
+    /// The knobs of the driver that serves the API routes, carried to it in
+    /// each request's Envelope (`[model] driver_args`), where any are stated.
     pub driver_args: Option<serde_json::Value>,
     pub verbose: bool,
     pub log_dir: Option<PathBuf>,
@@ -668,7 +668,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     // (`sandbox_pool`), so what those hold is already out of it.
     let wasm_engine = init_wasmtime(&config.runtime)?;
 
-    crate::inferlet::driver::bind(config.driver_args.clone());
+    crate::inferlet::driver::bind(config.driver_args.clone(), &config.builtin_programs);
     program::spawn(
         &wasm_engine,
         config.inferlets_dir.clone(),
@@ -906,10 +906,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             dir,
             engines: prints.join(";"),
             deployment: model_id.clone(),
-            sampler_builtin: config
-                .builtin_programs
+            sampler_builtin: [client::DRIVER, crate::inferlet::driver::LEGACY[0]]
                 .iter()
-                .find(|b| b.name == "compat-openai")
+                .find_map(|name| config.builtin_programs.iter().find(|b| b.name == *name))
                 .map(|b| (program::ProgramHash::of(b.component), b.source)),
             committed: engine_configs
                 .iter()
@@ -1084,6 +1083,12 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         scheduler_shutdown.shutdown().await.ok();
         return Err(error);
     }
+    // The bound driver reads its `driver_args` before ready: what it refuses
+    // stops the start, as a driver that is missing does.
+    if let Err(error) = check_driver().await {
+        scheduler_shutdown.shutdown().await.ok();
+        return Err(error);
+    }
     // The host cover, measured through the ordinary pipeline before ready,
     // or read where an earlier boot measured it under the same key.
     match host_cover(
@@ -1169,17 +1174,23 @@ async fn host_cover(
             false,
         ));
     }
-    // What the warm runs launch: the API routes' program. Under
-    // `measure = false` one that is not installed (the tab's has none) names
-    // no key; with no driver bound there is none to launch either way.
-    let reference = program::ProgramRef::parse("compat-openai")?;
-    let sampler = match program::resolve(None, &reference).await {
+    // What the warm runs launch: the API requests' program (the bound
+    // driver, or one installed under its name), else a package's OpenAI
+    // built-in. Under `measure = false` one that is not
+    // installed (the tab's has none) names no key; with no driver bound for a
+    // program there is none to launch either way.
+    let resolve =
+        async |name: &str| program::resolve(None, &program::ProgramRef::parse(name)?).await;
+    let sampler = match resolve(client::DRIVER).await {
         Ok(built) => Some(built),
-        Err(why) if skipped || !crate::inferlet::driver::is_bound() => {
-            tracing::info!(%why, "the host cover's sampler names no key: none is read");
-            None
-        }
-        Err(why) => return Err(why),
+        Err(why) => match resolve(crate::inferlet::driver::LEGACY[0]).await {
+            Ok(built) => Some(built),
+            Err(_) if skipped || !crate::inferlet::driver::is_bound() => {
+                tracing::info!(%why, "the host cover's sampler names no key: none is read");
+                None
+            }
+            Err(_) => return Err(why),
+        },
     };
     let keyed = cache
         .zip(sampler.as_ref())
@@ -1385,6 +1396,66 @@ impl std::fmt::Display for Declined {
 }
 
 impl std::error::Error for Declined {}
+
+/// How long the start check waits for the driver's answer.
+const CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The bound driver's start check: the API routes' program launched once
+/// with the path [`client::DRIVER_CHECK`], an empty body and its
+/// `driver_args`, before ready. Its refusal stops the start; any other
+/// answer, an error or none within [`CHECK_WAIT`] lets it go on, so a driver
+/// that checks nothing starts as it did.
+async fn check_driver() -> Result<()> {
+    if !crate::inferlet::driver::is_bound() {
+        return Ok(());
+    }
+    let reference = program::ProgramRef::parse(client::DRIVER)?;
+    let driver = program::resolve(None, &reference).await?;
+    program::load(&driver).await?;
+    let input = serde_json::json!({"path": client::DRIVER_CHECK, "body": {}, "time": 0});
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    process::spawn(
+        "pie".to_string(),
+        driver,
+        input.to_string(),
+        std::sync::Arc::new(Default::default()),
+        None,
+        false,
+        Some(tx),
+        None,
+        crate::policy::Arrival::default(),
+        Vec::new(),
+    )?;
+    let answer = tokio::time::timeout(CHECK_WAIT, rx)
+        .await
+        .ok()
+        .and_then(Result::ok);
+    checked(answer)
+}
+
+/// What the start check's `answer` says of the start: its refusal stops it.
+fn checked(answer: Option<std::result::Result<String, String>>) -> Result<()> {
+    let said = answer
+        .and_then(Result::ok)
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    match said {
+        Some(said) if said.get("ok") == Some(&serde_json::Value::Bool(true)) => {
+            tracing::info!("the driver reads its `driver_args`");
+            Ok(())
+        }
+        Some(said) if said.get("refused").is_some() => {
+            let why = match &said["refused"] {
+                serde_json::Value::String(why) => why.clone(),
+                other => other.to_string(),
+            };
+            anyhow::bail!("the driver refuses its configuration: {why}")
+        }
+        _ => {
+            tracing::info!("the driver does not check its `driver_args` at start");
+            Ok(())
+        }
+    }
+}
 
 /// Why a warm run failed, of the error its program ended with.
 fn warm_failure(why: String) -> anyhow::Error {
@@ -2022,7 +2093,7 @@ mod sandbox_refusal_tests {
 
 #[cfg(test)]
 mod warm_run_tests {
-    use super::{Declined, warm_failure};
+    use super::{Declined, checked, warm_failure};
 
     #[test]
     fn a_declined_warm_run_is_no_failure_of_the_engine() {
@@ -2035,6 +2106,34 @@ mod warm_run_tests {
             let why = warm_failure(failed.to_string());
             assert!(!why.is::<Declined>(), "{why}");
             assert!(why.to_string().starts_with("the warm run failed"), "{why}");
+        }
+    }
+
+    /// Only a driver's refusal stops the start: its answer that it reads its
+    /// args, another answer, an error, a crash or none lets it go on.
+    #[test]
+    fn a_refusal_alone_stops_the_start() {
+        let refused = checked(Some(Ok(
+            serde_json::json!({"refused": "the Llama driver needs `driver_args.format`"})
+                .to_string(),
+        )))
+        .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "the driver refuses its configuration: the Llama driver needs `driver_args.format`"
+        );
+        for answer in [
+            Some(Ok(r#"{"ok": true}"#.to_string())),
+            // A driver that predates the check: a request it cannot read.
+            Some(Err(
+                r#"{"status":400,"body":{"error":{"message":"`messages` is required"}}}"#
+                    .to_string(),
+            )),
+            Some(Ok(r#"{"choices": []}"#.to_string())),
+            Some(Ok(String::new())),
+            None,
+        ] {
+            assert!(checked(answer.clone()).is_ok(), "{answer:?}");
         }
     }
 }

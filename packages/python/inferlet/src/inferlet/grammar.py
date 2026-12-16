@@ -9,7 +9,8 @@ interprets::
     from inferlet import chat, grammar, mask
     from inferlet.eta import *
 
-    constraint = grammar.Matcher(grammar.Grammar.from_json_schema(schema), chat.stop_tokens())
+    stops = chat.Format.named(input["format"]).stop_tokens()
+    constraint = grammar.Matcher(grammar.Grammar.from_json_schema(schema), stops)
     allowed = Channel([vocab], dtype.bool)
     allowed.put(mask.unpack_mask(constraint.mask(), vocab))
     ...
@@ -70,7 +71,7 @@ class Matcher:
     """An incremental match of one generation against a :class:`Grammar`.
 
     ``stop_tokens`` end the output, allowed exactly where the grammar could
-    end: the model's, as :func:`inferlet.chat.stop_tokens` answers them. With
+    end: the model's, as :meth:`inferlet.chat.Format.stop_tokens` answers them. With
     none, nothing ends it in-grammar: check :meth:`is_terminated` before
     :meth:`mask`, which traps once nothing more may come. An id past the
     tokenizer's vocabulary traps."""

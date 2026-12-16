@@ -1,6 +1,6 @@
 # GLM-5.3 as a miniature: its first seven layers at full width (three dense
 # layers that rank, three that share, one that ranks) and its first eight
-# routed experts.
+# routed experts; its MTP draft head beside them, as the release's.
 
 load("./lib/glm5.poem", "glm5")
 
@@ -35,7 +35,7 @@ SIZE = struct(
     router_bias = True,
     norm_weights = True,
     norm_eps = 1e-5,
-    chat = {"format": "glm53"},
+    drafters = ["mtp"],
 )
 
 MODEL = glm5(SIZE)

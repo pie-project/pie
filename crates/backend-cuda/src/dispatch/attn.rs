@@ -972,7 +972,7 @@ impl Run<'_> {
                     return Err(crate::kernels_cuda::Error::Backend {
                         op: "attn.paged",
                         detail: "the window is held above a replay floor, which only the fused \
-                                 `fused.pool_attention` reads"
+                                 `fused.pool_attention_floored` reads"
                             .to_string(),
                     });
                 }

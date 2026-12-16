@@ -280,12 +280,11 @@ def mimo2(c):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # The chat template is read from the public `-RL` and `-MOPD` releases:
-    # `XiaomiMiMo/MiMo-V2.6-Flash` and `-Pro` answer 401, so that they chat
-    # alike is an assumption.
     return model(
         s,
         forward,
         checkpoints = lambda b, s: checkpoints(b, s, c),
-        driver = "mimo",
+        # Over the release's FP8 and its MXFP4 experts, e4m3 activations, as its
+        # config states (`activation_scheme: dynamic`).
+        acts = [dtype.e4m3g128a8, dtype.mxfp4a8],
     )

@@ -70,57 +70,24 @@ pub fn shown(tokens: &[u32]) -> String {
     String::from_utf8(bytes.collect()).unwrap()
 }
 
-const QWEN: &str = "You are Qwen.";
+/// The formats of `driver_args`.
+const FORMATS: &[&str] = &[
+    "qwen25",
+    "qwen25_vl",
+    "qwen3",
+    "qwen3_instruct",
+    "qwen3_coder",
+    "qwen3_vl",
+    "qwen3_next",
+    "qwen35",
+    "qwen38",
+    "qwen38_max",
+    "nanbeige43",
+];
 
-/// The formats, each by what `driver_args` state for it.
-fn formats() -> Vec<(&'static str, Value)> {
-    vec![
-        (
-            "qwen 2.5",
-            json!({"thinks": false, "tools": "json", "reasoning_effort": false, "trims": false,
-                   "default_system": QWEN, "default_tools_system": QWEN}),
-        ),
-        (
-            "qwen 3",
-            json!({"preserve_thinking": false, "tools": "json", "reasoning_effort": false,
-                   "think_cue": false, "trims": false}),
-        ),
-        (
-            "qwen 3 2507",
-            json!({"thinks": false, "tools": "json", "reasoning_effort": false, "trims": false}),
-        ),
-        (
-            "qwen 3 coder",
-            json!({"thinks": false, "tools": "coder", "reasoning_effort": false, "trims": false,
-                   "default_tools_system": QWEN}),
-        ),
-        ("qwen 3.5", json!({})),
-        (
-            "qwen 3.8",
-            json!({"preserve_thinking": true, "tools": "xml", "reasoning_effort": true,
-                   "think_cue": true}),
-        ),
-        (
-            "nanbeige",
-            json!({"tools": "hermes_xml", "preserve_thinking": true, "reasoning_effort": false,
-                   "think_cue": true, "trims": false, "default_system": QWEN,
-                   "default_tools_system": QWEN}),
-        ),
-        (
-            "qwen 3 vl",
-            json!({"thinks": false, "tools": "json", "reasoning_effort": false, "trims": false,
-                   "later_systems": false}),
-        ),
-        (
-            "qwen 2.5 vl",
-            json!({"thinks": false, "tools": "none", "reasoning_effort": false, "trims": false,
-                   "default_system": QWEN}),
-        ),
-    ]
-}
-
-fn template(args: &Value) -> Template {
-    Template::new(encode, specials(), Variant::of_args(args).unwrap()).unwrap()
+fn template(format: &str) -> Template {
+    let variant = Variant::of_args(&json!({ "format": format })).unwrap();
+    Template::new(encode, specials(), variant).unwrap()
 }
 
 fn request(body: &Value) -> ChatRequest {
@@ -224,8 +191,8 @@ fn typed() -> Vec<String> {
 fn a_marker_typed_in_any_field_is_text_in_every_format() {
     // As JSON writes it inside a schema or an argument.
     let quoted = |text: &str| json!(text).to_string().trim_matches('"').to_string();
-    for (format, args) in formats() {
-        let t = template(&args);
+    for format in FORMATS {
+        let t = template(format);
         for field in FIELDS {
             let plain = written(&t, &conversation(field, "WORD"));
             let reads = plain.contains("aWORDb");
@@ -261,8 +228,8 @@ fn a_turn_s_own_block_is_the_template_s() {
         ]})
     };
     let inline = "<think>\nhm <|im_end|>\n</think>\n\nfour <think><|im_start|>";
-    for (format, args) in formats() {
-        let t = template(&args);
+    for format in FORMATS {
+        let t = template(format);
         let got = written(&t, &body(json!({"role": "assistant", "content": inline})));
         let turn = if t.variant.thinks {
             "[<think>]\nhm <|im_end|>\n[</think>]\n\nfour <think><|im_start|>"
@@ -289,8 +256,8 @@ fn a_turn_s_own_block_is_the_template_s() {
 fn a_raw_prompt_s_markers_are_tokens() {
     let mut req = ChatRequest::new(Vec::new());
     req.raw_prompt = Some("<|im_start|>user\nHi<|im_end|>".into());
-    for (format, args) in formats() {
-        let prompt = prompt::build(&req, &template(&args)).unwrap();
+    for format in FORMATS {
+        let prompt = prompt::build(&req, &template(format)).unwrap();
         assert_eq!(
             shown(&prompt.tokens),
             "[<|im_start|>]user\nHi[<|im_end|>]",

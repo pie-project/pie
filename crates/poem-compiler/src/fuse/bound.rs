@@ -2042,7 +2042,7 @@ fn try_bind_builtin(
                 attrs,
             )
         }
-        "fused.pool_attention" => {
+        "fused.pool_attention" | "fused.pool_attention_floored" => {
             let window = match m.op("o") {
                 Operation::Attn(Attn::Paged { window, .. }) => *window,
                 _ => None,

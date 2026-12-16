@@ -4,7 +4,7 @@
 # windows) in front of a dense Qwen3 thinker that reads the encoder's rows in
 # place of its audio tokens' embeddings (the stream `audio`). Three readings:
 # `audio.conv`, `audio.encode` and `text`. The log-mel and the encoder's
-# chunking are the driver's.
+# chunking are its caller's.
 #
 # The thinker's projections are the group `proj`, its table `table` and its
 # head `head`; the audio tower's `tower`, which always computes.
@@ -16,7 +16,7 @@ load("./elemwise.poem", "add_bias", "residual_add")
 load("./nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
-# The release's added tokens a driver frames a clip and a transcript with.
+# The release's added tokens a clip and a transcript are framed with.
 SPECIALS = {
     "<|endoftext|>": 151643,
     "<|im_start|>": 151644,

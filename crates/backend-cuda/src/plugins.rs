@@ -3131,7 +3131,10 @@ impl LoadedPacks {
             } else {
                 0
             };
-            let kv_pool_mode = if call.symbol == "fused.pool_attention" {
+            let kv_pool_mode = if matches!(
+                call.symbol.as_str(),
+                "fused.pool_attention" | "fused.pool_attention_floored"
+            ) {
                 KvPoolMode::Whole
             } else {
                 KvPoolMode::Auto
@@ -10107,7 +10110,7 @@ mod sm_tma_safeguards {
             "deepseek_v4_flash_mini-bf16-kv-bf16",
             "deepseek_v4_flash_mini-fp8b128a8-mxfp4a8-kv-e4m3",
             "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16",
-            "gptoss-20b-mini-bf16-mxfp4-kv-bf16",
+            "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16",
         ] {
             let tr = poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cuda);
             let tr =
@@ -10121,6 +10124,7 @@ mod sm_tma_safeguards {
                         call.symbol.as_str(),
                         "fused.moe_mega"
                             | "fused.pool_attention"
+                            | "fused.pool_attention_floored"
                             | "fused.matmul_moe_route"
                             | "fused.hc_fold_pre"
                     ) {
@@ -10145,7 +10149,7 @@ mod sm_tma_safeguards {
                             assert_ne!(snap.dtypes.get("bank"), Some(&Dtype::I32));
                             assert_ne!(snap.dtypes.get("down"), Some(&Dtype::I32));
                         }
-                        "fused.pool_attention" => {
+                        "fused.pool_attention" | "fused.pool_attention_floored" => {
                             assert_eq!(snap.dtypes.get("q"), Some(&Dtype::Bf16));
                             assert_eq!(snap.dtypes.get("positions"), Some(&Dtype::I32));
                             assert_eq!(snap.dtypes.get("requests"), Some(&Dtype::I32));

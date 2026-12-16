@@ -51,19 +51,6 @@ TOKENIZER = tokenizer.byte_bpe(
     specials = SPECIALS,
 )
 
-# The chatml driver's knobs, as Qwen 2.5's chat template has it: Hermes JSON
-# calls, no thinking, a message as it came, and a system text of its own
-# where a request has no system message.
-SYSTEM = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
-CHAT = {
-    "thinks": False,
-    "tools": "json",
-    "reasoning_effort": False,
-    "trims": False,
-    "default_system": SYSTEM,
-    "default_tools_system": SYSTEM,
-}
-
 # DeepSeek-R1-Distill-Qwen's: Qwen 2.5's merges, its added tokens DeepSeek's
 # turn markers and Qwen's own past them.
 R1_DISTILL_TOKENIZER = tokenizer.byte_bpe(
@@ -199,6 +186,6 @@ def qwen25(c, layers = None, yarn = None):
         forward,
         checkpoints = lambda b, s: checkpoints(b, s, c),
         precisions = precisions,
-        driver = getattr(c, "driver", "chatml"),
-        driver_args = getattr(c, "driver_args", CHAT),
+        # Over FP8, e4m3 activations in 1x128 blocks.
+        acts = [dtype.e4m3tile128a8, dtype.e4m3g128a8],
     )

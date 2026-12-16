@@ -385,5 +385,10 @@ def hunyuan3_image(c):
         forward,
         checkpoints = checkpoints,
         precisions = precisions,
-        latent = latent_space(channels = c.latent_channels, spatial_compression = c.spatial_compression, temporal_compression = 1, first_frames = 1),
+        facts = {
+            "latent.channels": c.latent_channels,
+            "latent.spatial_compression": c.spatial_compression,
+            "latent.temporal_compression": 1,
+            "latent.first_frames": 1,
+        },
     )

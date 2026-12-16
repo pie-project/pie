@@ -494,7 +494,6 @@ fn routed(
     let mut seen: BTreeSet<usize> = BTreeSet::new();
     let mut banks: Vec<BankPlan> = Vec::new();
     let mut groups: Vec<GroupPlan> = Vec::new();
-    let mut arity: Option<u32> = None;
     let selects = trace.nodes.iter().filter_map(|node| match &node.op {
         Operation::Linear(op) => Some(op),
         _ => None,
@@ -550,18 +549,10 @@ fn routed(
                       `[experts, ...]`; a slot stride cannot be divided out of it",
             });
         }
-        match arity {
-            None => arity = Some(experts),
-            Some(first) if first != experts => {
-                return Err(Fault::Param {
-                    name: param.name.clone(),
-                    why: "is a routed expert bank whose expert count differs from an \
-                          earlier bank of the same plan; one residency decision covers \
-                          the plan, and two arities would make it two decisions",
-                });
-            }
-            Some(_) => {}
-        }
+        // Each bank is planned by its own expert count (its `BankPlan`
+        // states it, and its stride is divided out of it): a drafter's banks
+        // may route over other experts than the trunk's (DeepSeek-V4.1's
+        // DSpark stages over 128, its trunk over 384).
         if dense {
             let plane = bytes[at];
             if plane == 0 || !plane.is_multiple_of(u64::from(experts)) {
@@ -851,9 +842,7 @@ mod tests {
     use super::*;
 
     fn gpt_oss() -> Trace {
-        poem_compiler::catalog::deployment("gptoss-20b-bf16-mxfp4-kv-bf16")
-            .expect("the catalog ships the deployment")
-            .trace(Platform::Cuda)
+        poem_compiler::testing::deployment("gpt_oss_20b-bf16-mxfp4-kv-bf16").trace(Platform::Cuda)
     }
 
     fn scales_of(trace: &Trace) -> Attachments {

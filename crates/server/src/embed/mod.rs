@@ -54,6 +54,14 @@ pub struct Settings {
     /// its package ships and no search beside the host's executable finds
     /// ([`crate::set_share_dir`]).
     pub share_dir: Option<PathBuf>,
+    /// See [`crate::config::ModelConfig::driver`]: the driver that serves the
+    /// API requests' program (`driver`), by name (`chatml`, read from
+    /// `share_dir`'s `drivers`) or by path. None serves them with nothing for a
+    /// model a program describes.
+    pub driver: Option<String>,
+    /// See [`crate::config::ModelConfig::driver_args`]: the driver's knobs.
+    #[serde(deserialize_with = "knobs")]
+    pub driver_args: Option<toml::Table>,
 }
 
 impl Default for Settings {
@@ -72,6 +80,8 @@ impl Default for Settings {
             cache_dir: None,
             spec: None,
             share_dir: None,
+            driver: None,
+            driver_args: None,
         }
     }
 }
@@ -103,6 +113,12 @@ impl Settings {
         );
         if let Some(spec) = &self.spec {
             model.insert("spec".into(), spec.as_str().into());
+        }
+        if let Some(driver) = &self.driver {
+            model.insert("driver".into(), driver.as_str().into());
+        }
+        if let Some(args) = &self.driver_args {
+            model.insert("driver_args".into(), args.clone().into());
         }
         let mut engine = toml::Table::new();
         engine.insert("type".into(), kind.as_str().into());
@@ -188,6 +204,50 @@ pub async fn recv_frames(session: u32, max_wait_ms: u64, max: usize) -> Result<V
         .collect()
 }
 
+/// `driver_args` from JSON as from TOML. Read straight into TOML, a JSON
+/// number with a fraction would come out as serde_json's private marker of
+/// one (`arbitrary_precision`), so they are read as JSON and turned here.
+fn knobs<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<toml::Table>, D::Error> {
+    use serde::de::Error;
+    match Option::<serde_json::Value>::deserialize(from)? {
+        None => Ok(None),
+        Some(serde_json::Value::Object(knobs)) => knobs
+            .into_iter()
+            .map(|(name, value)| Ok((name.clone(), knob(&format!("driver_args.{name}"), value)?)))
+            .collect::<Result<toml::Table, String>>()
+            .map(Some)
+            .map_err(D::Error::custom),
+        Some(_) => Err(D::Error::custom("driver_args is a table of knobs")),
+    }
+}
+
+fn knob(at: &str, value: serde_json::Value) -> Result<toml::Value, String> {
+    use serde_json::Value as J;
+    Ok(match value {
+        J::Null => return Err(format!("{at}: null is no knob")),
+        J::Bool(b) => toml::Value::Boolean(b),
+        J::Number(n) => match (n.as_i64(), n.as_f64()) {
+            (Some(i), _) => toml::Value::Integer(i),
+            (None, Some(f)) => toml::Value::Float(f),
+            (None, None) => return Err(format!("{at}: {n} is out of range")),
+        },
+        J::String(text) => toml::Value::String(text),
+        J::Array(items) => toml::Value::Array(
+            items
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| knob(&format!("{at}[{i}]"), item))
+                .collect::<Result<_, _>>()?,
+        ),
+        J::Object(table) => toml::Value::Table(
+            table
+                .into_iter()
+                .map(|(name, item)| Ok((name.clone(), knob(&format!("{at}.{name}"), item)?)))
+                .collect::<Result<_, String>>()?,
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +260,28 @@ mod tests {
             .config(Path::new("model.zt"))
             .expect("the default settings validate");
         assert_eq!(config.runtime.frame_size, u32::from(Runahead::STEPS_MAX));
+    }
+
+    /// The driver and its knobs are the model's, as `[model]` states them.
+    #[test]
+    fn a_driver_and_its_knobs_are_the_models() {
+        let settings = Settings::parse(
+            r#"{"driver": "chatml", "driver_args": {"thinks": false, "depth": [1, 2.5]}}"#,
+        )
+        .unwrap();
+        let config = settings.config(Path::new("model.zt")).unwrap();
+        assert_eq!(config.model.driver.as_deref(), Some("chatml"));
+        assert_eq!(
+            config.model.driver_args_json().unwrap(),
+            serde_json::json!({"thinks": false, "depth": [1, 2.5]})
+        );
+        // TOML states the same knobs.
+        let settings = Settings::parse(
+            "driver = \"chatml\"\ndriver_args = { thinks = false, depth = [1, 2.5] }",
+        )
+        .unwrap();
+        assert_eq!(settings.driver_args, config.model.driver_args);
+        let why = Settings::parse(r#"{"driver_args": {"of": [null]}}"#).unwrap_err();
+        assert!(format!("{why:#}").contains("driver_args.of[0]"), "{why:#}");
     }
 }

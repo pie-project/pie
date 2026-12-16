@@ -72,18 +72,6 @@ V32_TOKENIZER = deepseek_tokenizer(793, dict(THINK_MARKERS, **{
     "<｜search▁end｜>": 128797,
 }))
 
-# The deepseek driver's knobs, each release's chat template's: what its
-# generation cue says of thinking, and the syntax it writes tools in
-# ("none": one the driver does not write, so it refuses them).
-CHAT_V3 = {"think_cue": "none", "tools": "v3"}
-
-# R1's cue opens the thinking block itself.
-CHAT_R1 = {"think_cue": "open", "tools": "v3"}
-
-# V3.2's follows the request. The release has no default (its encoder makes
-# the caller choose): thinking where a request does not say is ours.
-CHAT_V32 = {"think_cue": "switch", "think_default": True, "tools": "none"}
-
 def indexer(c, keys):
     """DeepSeek-V3.2 lightning indexer ranking keys per query."""
     index_width = c.index_heads * c.index_head_dim
@@ -257,8 +245,7 @@ def read(b, s):
 def deepseek3(c, layers = None, experts = None):
     """The DeepSeek-V3 model of dimensions `c`, `layers` deep and `experts`
     routed experts wide (`c`'s if none); V3's tokenizer unless `c.tokenizer`
-    states another (or none, as a synthetic miniature does: it then states no
-    driver, having no turns to mark), and V3's chat unless `c.chat` does."""
+    states another (or none, as a synthetic miniature does)."""
     tokenizer = getattr(c, "tokenizer", TOKENIZER)
     layers = layers or c.layers
     experts = experts or c.experts
@@ -295,11 +282,11 @@ def deepseek3(c, layers = None, experts = None):
             extra = read,
         )]
 
-    chats = tokenizer != None
     return model(
         s,
         forward,
         checkpoints = checkpoints,
-        driver = "deepseek" if chats else None,
-        driver_args = getattr(c, "chat", CHAT_V3) if chats else None,
+        # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
+        # config states (`activation_scheme: dynamic`).
+        acts = [dtype.e4m3tile128a8],
     )
