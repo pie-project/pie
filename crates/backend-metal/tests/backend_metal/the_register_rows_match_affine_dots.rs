@@ -63,6 +63,7 @@ fn every_register_row_answers_an_affine_reference() {
             let bind = |b: &Buffer| handles.bind(b, 0, b.bytes()).expect("bind");
             let bank = Bank {
                 mpp_codes: None,
+                gains: None,
                 codes: Tensor::new(bind(&codes_b), n, k, Dtype::U4g64),
                 scales: Tensor::new(bind(&scales_b), n, groups, Dtype::Bf16),
                 biases: Some(Tensor::new(bind(&biases_b), n, groups, Dtype::Bf16)),
@@ -180,6 +181,7 @@ fn bank_of(device: &Context, handles: &Handles, k: u32, n: u32, seed: u64) -> (B
     let bind = |b: &Buffer| handles.bind(b, 0, b.bytes()).expect("bind");
     let bank = Bank {
         mpp_codes: None,
+        gains: None,
         codes: Tensor::new(bind(&planes[0]), n, k, Dtype::U4g64),
         scales: Tensor::new(bind(&planes[1]), n, groups, Dtype::Bf16),
         biases: Some(Tensor::new(bind(&planes[2]), n, groups, Dtype::Bf16)),

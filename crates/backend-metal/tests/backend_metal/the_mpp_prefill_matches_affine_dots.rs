@@ -124,6 +124,7 @@ fn every_prefill_row_answers_an_exact_affine_reference() {
                 mpp_codes: packed_buffer
                     .as_ref()
                     .map(|b| Tensor::new(bind(b), n, k, Dtype::U4g64)),
+                gains: None,
                 codes: Tensor::new(bind(&codes_b), n, k, Dtype::U4g64),
                 scales: Tensor::new(bind(&scales_b), n, groups, Dtype::Bf16),
                 biases: Some(Tensor::new(bind(&biases_b), n, groups, Dtype::Bf16)),

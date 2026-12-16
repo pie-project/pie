@@ -40,6 +40,7 @@ kernel void qmm_mpp_pack_bank(const device uint *codes [[buffer(0)]],
 
 #include "../prim/mpp.h"
 #include "moe/expert_at.h"
+#include "fp_codes.h"
 
 template <int M, int N, int S, bool PACKED, bool RELAXED, int PARTS, bool PAIRED, bool LOCAL,
           int ROW_GROUP, class Index>
@@ -252,16 +253,20 @@ affine_qmm_mpp_routed(const device uchar *weights [[buffer(0)]],
       device bfloat *, constant int &, constant int &, const device float *, const device int *,   \
       const device int *, PIE_EXPERT_TABLE_TYPES, uint3);
 
-// The routed MXFP4 matmul on the MPP matmul: each
-// 64-wide slice of the expert's codes is decoded into threadgroup bfloat (an E2M1 value times
-// its power-of-two block scale is exact in bfloat) and multiplied there, two slices in flight
-// so one barrier separates a slice's decode from its multiply.
+// The routed block-format matmul on the MPP matmul: each 64-wide slice of the expert's codes
+// is decoded into threadgroup bfloat and multiplied there, two slices in flight so one barrier
+// separates a slice's decode from its multiply. MXFP4: an E2M1 value times its power-of-two
+// block scale, exact in bfloat. NVFP4: an E2M1 value times its e4m3 scale, exact, then its
+// row's f32 tensor scale, rounded once. MXFP8: an E4M3 value times its power-of-two block
+// scale.
 inline float mpp_mxfp4_scale(uchar code) {
   return code == 0xff ? NAN : metal::ldexp(1.0f, int(code) - 127);
 }
 
 // The multiply of a routed MXFP4 tile's first `R` rows: every thread decodes its run of each
 // slice into `staged`, and the matmul reads only the rows an expert holds.
+constant constexpr int BK_MPP_BLOCK = 64;
+
 template <int R, int N, int S, int BK, int LD, bool BIAS, class Decode>
 inline void mxfp4_mpp_rows(const device bfloat *input, device bfloat *output, int width,
                            int columns, const device bfloat *bias, ulong column, uint row,
@@ -306,35 +311,112 @@ inline void mxfp4_mpp_rows(const device bfloat *input, device bfloat *output, in
   converted.store(destination.template slice<N, R>(0, 0));
 }
 
-template <int M, int N, int S, int TILE, bool BIAS>
+// The format of a block bank's codes: `FMT`.
+constant constexpr int MPP_MXFP4 = 1, MPP_NVFP4 = 2, MPP_MXFP8 = 3;
+
+// A thread's run of a weight row a slice: 32 codes (16 bytes of E2M1 codes, 32 of E4M3 ones),
+// their block's scale (an NVFP4 run's two blocks' scales), and an NVFP4 row's tensor scale.
+template <int FMT> struct BlockRun {
+  uint4 words[FMT == MPP_MXFP8 ? 2 : 1];
+  float scale;
+  float scale2;
+};
+
+template <int FMT> struct BlockDecoder {
+  const device uchar *code_row;
+  const device uchar *scale_row;
+  float gain;
+  uint offset;
+  BlockRun<FMT> load(uint k0) const {
+    BlockRun<FMT> run;
+    if constexpr (FMT == MPP_MXFP8) {
+      run.words[0] = *reinterpret_cast<const device uint4 *>(code_row + k0);
+      run.words[1] = *reinterpret_cast<const device uint4 *>(code_row + k0 + 16);
+      run.scale = fp_e8m0(scale_row[k0 / 32]);
+      run.scale2 = 0;
+    } else if constexpr (FMT == MPP_NVFP4) {
+      run.words[0] = *reinterpret_cast<const device uint4 *>(code_row + k0 / 2);
+      run.scale = fp_e4m3(scale_row[k0 / 16]);
+      run.scale2 = fp_e4m3(scale_row[k0 / 16 + 1]);
+    } else {
+      run.words[0] = *reinterpret_cast<const device uint4 *>(code_row + k0 / 2);
+      run.scale = mpp_mxfp4_scale(scale_row[k0 / 32]);
+      run.scale2 = 0;
+    }
+    return run;
+  }
+  void store(BlockRun<FMT> run, threadgroup bfloat *into) const {
+    threadgroup bfloat4 *to = reinterpret_cast<threadgroup bfloat4 *>(into + offset);
+    if constexpr (FMT == MPP_MXFP8) {
+      // Four E4M3 codes a word, each times its block's power of two.
+#pragma unroll
+      for (int w = 0; w < 8; ++w)
+        to[w] = bfloat4(fp_e4m3x4(run.words[w / 4][w % 4]) * run.scale);
+      return;
+    }
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        // An E2M1 code's low three bits placed at a half's bits 9..11 read as the code's value
+        // over 2^14, exactly.
+        const uint word = run.words[0][w] >> (16 * h);
+        const uint low = ((word & 0x7u) << 9) | ((word & 0x8u) << 12) |
+                         ((word & 0x70u) << 21) | ((word & 0x80u) << 24);
+        const uint high = (((word >> 8) & 0x7u) << 9) | (((word >> 8) & 0x8u) << 12) |
+                          (((word >> 8) & 0x70u) << 21) | (((word >> 8) & 0x80u) << 24);
+        // An NVFP4 run's first 16 codes (words 0 and 1) lie in its first block.
+        const float scale = FMT == MPP_NVFP4 && w >= 2 ? run.scale2 : run.scale;
+        float2 a = float2(as_type<half2>(low) * half(16384.0h)) * scale;
+        float2 b = float2(as_type<half2>(high) * half(16384.0h)) * scale;
+        if constexpr (FMT == MPP_NVFP4) {
+          a *= gain;
+          b *= gain;
+        }
+        to[2 * w + h] = bfloat4(bfloat(a.x), bfloat(a.y), bfloat(b.x), bfloat(b.y));
+      }
+    }
+  }
+};
+
+template <int FMT, int M, int N, int S, int TILE, bool BIAS>
 [[kernel]] void
-mxfp4_qmm_mpp_routed(const device uchar *codes [[buffer(0)]],
-                     const device uchar *exponents [[buffer(1)]],
+block_qmm_mpp_routed(const device uchar *codes [[buffer(0)]],
+                     const device uchar *scales [[buffer(1)]],
                      const device bfloat *input [[buffer(2)]], device bfloat *output [[buffer(3)]],
                      constant int &width [[buffer(4)]], constant int &columns [[buffer(5)]],
                      const device bfloat *bias [[buffer(6)]],
                      const device int *tile_expert [[buffer(7)]],
-                     const device int *perm [[buffer(8)]], PIE_EXPERT_TABLE_ARGS,
+                     const device int *perm [[buffer(8)]],
+                     const device float *gains [[buffer(9)]], PIE_EXPERT_TABLE_ARGS,
                      uint3 position [[threadgroup_position_in_grid]],
                      uint thread_id [[thread_index_in_threadgroup]]) {
-  constexpr int BK = 64, LD = BK + 8, THREADS = 32 * S;
-  constexpr int BYTES = N * BK / 2, PER_THREAD = BYTES / THREADS;
+  constexpr bool BYTES = FMT == MPP_MXFP8;
+  // A row's codes a slice, and its scales a row: one a 32-code block, or a 16-code one.
+  constexpr int SLICE_BYTES = BYTES ? BK_MPP_BLOCK : BK_MPP_BLOCK / 2;
+  constexpr int BK = BK_MPP_BLOCK, LD = BK + 8, THREADS = 32 * S;
+  constexpr int BLOCK = FMT == MPP_NVFP4 ? 16 : 32;
+  constexpr int PER_THREAD = N * SLICE_BYTES / THREADS;
   const uint column_tile = position.x, row_tile = position.y;
   const int expert = tile_expert[row_tile * M / TILE];
   if (expert < 0)
     return;
   const uint row = row_tile * M;
-  const int blocks = width / 32;
   // The expert's planes as the bank lays them, or where its table puts the
   // piece holding this tile's N columns; `column` counts from the expert's.
   const ulong column = column_tile * N;
-  const ulong w_row = ulong(width / 2), s_row = ulong(blocks);
+  const ulong w_row = BYTES ? ulong(width) : ulong(width / 2), s_row = ulong(width / BLOCK);
   codes = (const device uchar *)expert_plane((const device char *)codes, codes_at, pieces,
                                              piece_rows, ulong(columns) * w_row, w_row,
                                              uint(expert), uint(column));
-  exponents = (const device uchar *)expert_plane((const device char *)exponents, scales_at,
-                                                 pieces, piece_rows, ulong(columns) * s_row,
-                                                 s_row, uint(expert), uint(column));
+  scales = (const device uchar *)expert_plane((const device char *)scales, scales_at, pieces,
+                                              piece_rows, ulong(columns) * s_row, s_row,
+                                              uint(expert), uint(column));
+  if (FMT == MPP_NVFP4) {
+    gains = (const device float *)expert_plane((const device char *)gains, biases_at, pieces,
+                                               piece_rows, ulong(columns) * sizeof(float),
+                                               sizeof(float), uint(expert), uint(column));
+  }
   if (BIAS) {
     bias = (const device bfloat *)expert_plane((const device char *)bias, bias_at, pieces,
                                                piece_rows, ulong(columns) * sizeof(bfloat),
@@ -342,45 +424,16 @@ mxfp4_qmm_mpp_routed(const device uchar *codes [[buffer(0)]],
   }
   threadgroup bfloat staged[2][N * LD];
 
-  // This thread's run of PER_THREAD bytes: one weight row, BK/2 bytes per row.
-  const uint first = thread_id * PER_THREAD;
-  const uint n = first / (BK / 2), byte = first % (BK / 2);
-  const device uchar *code_row = codes + (column + n) * (width / 2) + byte;
-  const device uchar *exponent_row = exponents + (column + n) * blocks;
-  // A run starts on a 16-byte boundary inside one 32-wide block, so it reads one exponent and
-  // one aligned word quad; an E2M1 code's low three bits placed at a half's bits 9..11 read
-  // as the code's value over 2^14, exactly.
-  static_assert(PER_THREAD == 16, "a thread decodes one aligned quad of words");
-  struct Slice {
-    uint4 words;
-    float scale;
-  };
-  struct Decoder {
-    const device uchar *code_row;
-    const device uchar *exponent_row;
-    uint offset;
-    Slice load(uint k0) const {
-      return {*reinterpret_cast<const device uint4 *>(code_row + k0 / 2),
-              mpp_mxfp4_scale(exponent_row[k0 / 32])};
-    }
-    void store(Slice slice, threadgroup bfloat *into) const {
-      threadgroup bfloat4 *to = reinterpret_cast<threadgroup bfloat4 *>(into + offset);
-#pragma unroll
-      for (int w = 0; w < 4; ++w) {
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const uint word = slice.words[w] >> (16 * h);
-          const uint low = ((word & 0x7u) << 9) | ((word & 0x8u) << 12) |
-                           ((word & 0x70u) << 21) | ((word & 0x80u) << 24);
-          const uint high = (((word >> 8) & 0x7u) << 9) | (((word >> 8) & 0x8u) << 12) |
-                            (((word >> 8) & 0x70u) << 21) | (((word >> 8) & 0x80u) << 24);
-          const float2 a = float2(as_type<half2>(low) * half(16384.0h)) * slice.scale;
-          const float2 b = float2(as_type<half2>(high) * half(16384.0h)) * slice.scale;
-          to[2 * w + h] = bfloat4(bfloat(a.x), bfloat(a.y), bfloat(b.x), bfloat(b.y));
-        }
-      }
-    }
-  } decode{code_row, exponent_row + byte / 16, n * LD + byte * 2};
+  // This thread's run of 32 codes of one weight row (PER_THREAD bytes), on a 16-byte boundary
+  // inside one 32-code block: one MXFP block's exponent, or two NVFP4 blocks' scales.
+  static_assert(PER_THREAD == (BYTES ? 32 : 16), "a thread decodes one run of 32 codes");
+  const uint first = thread_id * 32;
+  const uint n = first / BK, code = first % BK;
+  BlockDecoder<FMT> decode{
+      codes + (column + n) * w_row + (BYTES ? code : code / 2),
+      scales + (column + n) * s_row + code / BLOCK,
+      FMT == MPP_NVFP4 ? gains[column + n] : 1.0f,
+      n * LD + code};
   // An expert's rows fill its tiles from the front, so a tile whose later rows no route
   // claimed multiplies only its leading 16 or 32 rows (of 64), or 8 (of 16: a decode wave's
   // few routes an expert).
@@ -407,8 +460,8 @@ mxfp4_qmm_mpp_routed(const device uchar *codes [[buffer(0)]],
                                         column_tile, staged, decode);
 }
 
-#define PIE_MPP_MXFP4_POINT(name, m, n, s, tile, bias)                                             \
-  template [[host_name(name)]] [[kernel]] void mxfp4_qmm_mpp_routed<m, n, s, tile, bias>(          \
+#define PIE_MPP_BLOCK_POINT(name, format, m, n, s, tile, bias)                                     \
+  template [[host_name(name)]] [[kernel]] void block_qmm_mpp_routed<format, m, n, s, tile, bias>(  \
       const device uchar *, const device uchar *, const device bfloat *, device bfloat *,          \
       constant int &, constant int &, const device bfloat *, const device int *, const device int *, \
-      PIE_EXPERT_TABLE_TYPES, uint3, uint);
+      const device float *, PIE_EXPERT_TABLE_TYPES, uint3, uint);
