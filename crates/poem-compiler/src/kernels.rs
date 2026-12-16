@@ -592,7 +592,7 @@ mod tests {
         let pats = all_builtin_patterns();
         let unique_syms: std::collections::BTreeSet<&str> =
             pats.iter().map(|p| p.symbol.as_str()).collect();
-        assert_eq!(unique_syms.len(), 75, "expected 75 unique symbols");
+        assert_eq!(unique_syms.len(), 76, "expected 76 unique symbols");
         for target in ["cuda", "rocm", "metal", "vulkan", "wgpu", "cerebras", "xla"] {
             assert!(
                 !builtin_patterns(target).is_empty(),
