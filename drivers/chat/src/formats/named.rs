@@ -463,6 +463,9 @@ pub enum Bos {
 }
 
 #[cfg(test)]
+mod table;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

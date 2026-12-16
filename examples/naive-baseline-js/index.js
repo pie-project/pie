@@ -6,7 +6,7 @@
 // Gumbel-max sample; `stats` adds the two extra `[1]` f32 drains. Traces to
 // the same container bytes as the Rust inferlet.
 
-import { chat, model, eta } from '@pie-project/inferlet';
+import { model, eta } from '@pie-project/inferlet';
 
 const {
   Channel,
@@ -41,7 +41,8 @@ export function main(input) {
 
   if (maxTokens === 0) return { sampler: 'naive-baseline-js', text: '', tokens: [], count: 0, stats: wantStats };
 
-  let prompt = [...chat.prefix(), ...model.encode(promptText)];
+  const bos = model.role('bos');
+  let prompt = [...(bos === undefined ? [] : [bos]), ...model.encode(promptText)];
   if (prompt.length === 0) prompt = [0];
   const n = prompt.length;
 

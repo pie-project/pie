@@ -7,7 +7,7 @@ sample; `stats` adds the two extra `[1]` f32 drains the algorithm inferlets
 carry. Traces to the same container bytes as the Rust inferlet.
 """
 
-from inferlet import chat, model
+from inferlet import model
 from inferlet.eta import (
     Channel,
     ForwardPass,
@@ -46,7 +46,8 @@ async def main(input: dict) -> dict:
         return {"sampler": "naive-baseline-py", "text": "", "tokens": [], "count": 0, "stats": want_stats}
 
     # The model's opening (`<bos>` where it has one) before the raw text.
-    prompt = list(chat.prefix()) + list(model.encode(prompt_text))
+    bos = model.role("bos")
+    prompt = ([] if bos is None else [bos]) + list(model.encode(prompt_text))
     if not prompt:
         prompt = [0]
     n = len(prompt)

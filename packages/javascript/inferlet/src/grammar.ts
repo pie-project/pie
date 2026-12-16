@@ -58,7 +58,7 @@ export class Matcher {
 
   /**
    * `stopTokens` end the output, allowed exactly where the grammar could end:
-   * the model's, as `chat.stopTokens()` answers them. With none, nothing ends
+   * the model's, as `chat.Format.stopTokens()` answers them. With none, nothing ends
    * it in-grammar: check `isTerminated()` before `mask()`, which traps once
    * nothing more may come. An id past the tokenizer's vocabulary traps.
    */
@@ -70,7 +70,7 @@ export class Matcher {
       this.inner = grammar;
       return;
     }
-    if (stopTokens === undefined) throw new TypeError('Matcher: state its stop tokens (chat.stopTokens(), or [] for none)');
+    if (stopTokens === undefined) throw new TypeError('Matcher: state its stop tokens (chat.Format.stopTokens(), or [] for none)');
     this.inner = new _grammar.Matcher(grammar.inner, Uint32Array.from(stopTokens));
   }
 
