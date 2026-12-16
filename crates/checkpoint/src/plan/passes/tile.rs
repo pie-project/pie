@@ -210,11 +210,11 @@ fn tile_map_facts(
             .iter()
             .chain(outputs)
             .chain(dest.as_ref().map(|dest| &dest.buffer))
-            .all(|buffer| in_arena(plan, *buffer)),
+            .all(|buffer| in_arena(plan, index, *buffer)),
     })
 }
 
-fn in_arena(plan: &LoadPlan, id: BufferId) -> bool {
+fn in_arena(plan: &LoadPlan, index: &PlanIndex, id: BufferId) -> bool {
     let mut id = id;
     for _ in 0..MAX_VIEW_HOPS {
         let Ok(decl) = plan.buffer(id) else {
@@ -223,11 +223,7 @@ fn in_arena(plan: &LoadPlan, id: BufferId) -> bool {
         if decl.arena_offset().is_some() {
             return true;
         }
-        let base = plan.instrs.iter().find_map(|instr| match instr {
-            StorageInstr::CreateView { input, output, .. } if *output == id => Some(*input),
-            _ => None,
-        });
-        match base {
+        match index.view_base(id) {
             Some(base) => id = base,
             None => return false,
         }

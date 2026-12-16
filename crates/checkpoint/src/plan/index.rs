@@ -75,13 +75,25 @@ fn dense(found: u32, wanted: u32, what: &str) -> Result<()> {
 
 pub struct PlanIndex {
     source: HashMap<TensorId, u32>,
+    views: HashMap<BufferId, BufferId>,
 }
 
 impl PlanIndex {
     pub fn new(plan: &LoadPlan) -> Self {
+        let mut views = HashMap::new();
+        for instr in &plan.instrs {
+            if let StorageInstr::CreateView { input, output, .. } = instr {
+                views.entry(*output).or_insert(*input);
+            }
+        }
         Self {
             source: position_by_id(plan.sources.iter().map(|decl| decl.id)),
+            views,
         }
+    }
+
+    pub fn view_base(&self, id: BufferId) -> Option<BufferId> {
+        self.views.get(&id).copied()
     }
 
     pub fn source<'a>(&self, plan: &'a LoadPlan, id: TensorId) -> Option<&'a SourceTensorDecl> {

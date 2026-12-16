@@ -377,6 +377,29 @@ def widened_rows(reads, name, at, width):
     reads.push(tensor(leg, src(name).slice(0, at, width).cast(raw(dtype.bf16)), raw(dtype.bf16), internal = True))
     return out(leg)
 
+def mlx_widened(reads, name, dims):
+    stem = name[:-len(".weight")]
+    codes = encoding(dtype.u8g64) if 32 * shape(name)[-1] == 8 * dims[-1] else encoding(dtype.u4g64)
+    bf16 = raw(dtype.bf16)
+    reads.push(tensor(stem + ".codes", src(name).transmute(dims, codes), codes, internal = True))
+    reads.push(tensor(stem + ".s", src(stem + ".scales"), bf16, internal = True))
+    reads.push(tensor(stem + ".b", src(stem + ".biases"), bf16, internal = True))
+    reads.push(tensor(stem + ".scaled", out(stem + ".codes").scale_by(out(stem + ".s")), bf16, shape = dims, internal = True))
+    reads.push(tensor(stem + ".bf16", out(stem + ".scaled").bias_by(out(stem + ".b")), bf16, shape = dims, internal = True))
+    return out(stem + ".bf16")
+
+def mlx_kv_b(reads, c, w, stem):
+    h, nope, v, r = c.mla_heads, c.qk_nope_head_dim, c.v_head_dim, c.kv_lora_rank
+    bf16 = raw(dtype.bf16)
+    q = mlx_widened(reads, stem + "embed_q.weight", [h, r, nope])
+    reads.push(tensor(stem + "embed_q.t", q.transmute([h * r, nope], bf16).permute([h * r, nope], [1, 0], bf16), bf16, internal = True))
+    o = mlx_widened(reads, stem + "unembed_out.weight", [h, v, r])
+    reads.push(tensor(stem + "kv_b.rows", concat(0, [out(stem + "embed_q.t").transmute([nope * h, r], bf16), o.transmute([h * v, r], bf16)]), bf16, internal = True))
+    rows = []
+    for head in range(h):
+        rows += [i * h + head for i in range(nope)] + [nope * h + head * v + i for i in range(v)]
+    land(reads, w, out(stem + "kv_b.rows").gather(0, rows))
+
 def checkpoints(m):
     c = m.spec
     moe_layers = [w.mlp for w in m.layers if hasattr(w.mlp, "router")]
@@ -416,7 +439,10 @@ def checkpoints(m):
                 read_weight(reads, a.q_b_proj, n("self_attn.q_b_proj.weight"), quantized = "widen")
                 read_weight(reads, a.kv_a_proj, n("self_attn.kv_a_proj_with_mqa.weight"), quantized = "widen")
                 read_gn(reads, a.kv_a_norm, n("self_attn.kv_a_layernorm"))
-                read_weight(reads, a.kv_b_proj, n("self_attn.kv_b_proj.weight"), quantized = "widen")
+                if has(n("self_attn.embed_q.weight")):
+                    mlx_kv_b(reads, c, a.kv_b_proj, n("self_attn."))
+                else:
+                    read_weight(reads, a.kv_b_proj, n("self_attn.kv_b_proj.weight"), quantized = "widen")
                 read_weight(reads, a.gate, n("self_attn.gate_proj.weight"), quantized = "widen")
                 read_weight(reads, a.o_proj, n("self_attn.o_proj.weight"), quantized = "widen")
                 ix = a.indexer
@@ -430,7 +456,10 @@ def checkpoints(m):
                 # (and [b | a] within each head of in_proj_ba); the model
                 # reads all q, then k, then v, as the conv's channels run.
                 qkvz = n("self_attn.in_proj_qkvz.weight")
-                if kept(g.in_qkv) or kind(qkvz) == None:
+                if has(n("self_attn.in_proj_qkvz.scales")):
+                    reads.read_gathered(g.in_qkv, qkvz, pick(0, c.k_dim) + pick(c.k_dim, c.k_dim) + pick(2 * c.k_dim, v_g))
+                    reads.read_gathered(g.in_z, qkvz, pick(2 * c.k_dim + v_g, v_g))
+                elif kept(g.in_qkv) or kind(qkvz) == None:
                     read_weight(reads, g.in_qkv, qkvz, rows = pick(0, c.k_dim) + pick(c.k_dim, c.k_dim) + pick(2 * c.k_dim, v_g), quantized = "widen")
                     read_weight(reads, g.in_z, qkvz, rows = pick(2 * c.k_dim + v_g, v_g), quantized = "widen")
                 else:
@@ -443,8 +472,12 @@ def checkpoints(m):
                     land(reads, g.in_qkv, concat(0, qkv))
                     land(reads, g.in_z, concat(0, runs(2 * c.k_dim + v_g, v_g)))
                 ba = src(n("self_attn.in_proj_ba.weight"))
-                reads.read_expr(g.in_b, ba.gather(0, ba_pick(0)))
-                reads.read_expr(g.in_a, ba.gather(0, ba_pick(per)))
+                if has(n("self_attn.in_proj_ba.scales")):
+                    reads.read_gathered(g.in_b, n("self_attn.in_proj_ba.weight"), ba_pick(0))
+                    reads.read_gathered(g.in_a, n("self_attn.in_proj_ba.weight"), ba_pick(per))
+                else:
+                    reads.read_expr(g.in_b, ba.gather(0, ba_pick(0)))
+                    reads.read_expr(g.in_a, ba.gather(0, ba_pick(per)))
                 reads.read_expr(g.conv.w, src(n("self_attn.conv1d.weight")).transmute(g.conv.w.shape, stored(n("self_attn.conv1d.weight"))))
                 reads.read(g.dt_bias, n("self_attn.dt_bias"))
                 reads.read(g.a_log, n("self_attn.A_log"))
@@ -460,7 +493,9 @@ def checkpoints(m):
                 reads.read(f.bias, n("mlp.gate.e_score_correction_bias"))
                 for b, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
                     names = [n("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(n_experts)]
-                    if kept(b):
+                    if has(n("mlp.switch_mlp.{}.weight".format(leaf))):
+                        reads.read(b, n("mlp.switch_mlp.{}.weight".format(leaf)))
+                    elif kept(b):
                         bank(reads, b, [[k] for k in names])
                     else:
                         land(reads, b, concat(0, [dequantized(reads, k).transmute([1] + b.shape[1:], raw(dtype.bf16)) for k in names]))

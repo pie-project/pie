@@ -182,9 +182,14 @@ def checkpoints(m):
             else:
                 reads.read(f.router, n("mlp.gate.weight"))
                 reads.read(f.bias, n("mlp.gate.e_score_correction_bias"))
-                read_bank(reads, f.gate, [n("mlp.experts.{}.gate_proj.weight".format(e)) for e in range(n_experts)])
-                read_bank(reads, f.up, [n("mlp.experts.{}.up_proj.weight".format(e)) for e in range(n_experts)])
-                read_bank(reads, f.down, [n("mlp.experts.{}.down_proj.weight".format(e)) for e in range(n_experts)])
+                if has(n("mlp.switch_mlp.gate_proj.weight")):
+                    reads.read(f.gate, n("mlp.switch_mlp.gate_proj.weight"))
+                    reads.read(f.up, n("mlp.switch_mlp.up_proj.weight"))
+                    reads.read(f.down, n("mlp.switch_mlp.down_proj.weight"))
+                else:
+                    read_bank(reads, f.gate, [n("mlp.experts.{}.gate_proj.weight".format(e)) for e in range(n_experts)])
+                    read_bank(reads, f.up, [n("mlp.experts.{}.up_proj.weight".format(e)) for e in range(n_experts)])
+                    read_bank(reads, f.down, [n("mlp.experts.{}.down_proj.weight".format(e)) for e in range(n_experts)])
                 reads.read(f.shared.gate, n("mlp.shared_experts.gate_proj.weight"))
                 reads.read(f.shared.up, n("mlp.shared_experts.up_proj.weight"))
                 reads.read(f.shared.down, n("mlp.shared_experts.down_proj.weight"))

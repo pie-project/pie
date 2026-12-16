@@ -381,6 +381,13 @@ fn expr_methods(builder: &mut MethodsBuilder) {
         Ok(ExprValue(this.0.clone().scale_per_block(expr_of(by)?)))
     }
 
+    fn bias_by<'v>(
+        this: &ExprValue,
+        #[starlark(require = pos)] by: Value<'v>,
+    ) -> anyhow::Result<ExprValue> {
+        Ok(ExprValue(this.0.clone().bias_per_block(expr_of(by)?)))
+    }
+
     /// The values plus `by`.
     fn bias(
         this: &ExprValue,
