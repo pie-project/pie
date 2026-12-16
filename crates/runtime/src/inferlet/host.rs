@@ -1,9 +1,11 @@
+pub mod blob;
 pub mod forward;
 pub mod frames;
 pub mod grammar;
 pub mod media;
 pub mod model;
 pub mod pipeline;
+pub mod serve;
 pub mod session;
 pub mod system;
 pub mod tokenizer;
@@ -60,6 +62,9 @@ wasmtime::component::bindgen!({
         "pie:inferlet/media.audio": media::Audio,
         "pie:inferlet/frames.frames": frames::Frames,
         "pie:inferlet/frames.pcm": frames::Pcm,
+        "pie:inferlet/blob.blob": blob::Blob,
+        "pie:inferlet/serve.response": serve::Response,
+        "pie:inferlet/serve.body-stream": serve::BodyStream,
     },
     imports: { default: async | trappable },
     exports: { default: async },
@@ -81,6 +86,8 @@ pub fn add_to_linker(
     pie::inferlet::media::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
     pie::inferlet::frames::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
     pie::inferlet::system::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
+    pie::inferlet::blob::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
+    pie::inferlet::serve::add_to_linker::<ProcessCtx, D>(linker, |s| s)?;
 
     Ok(())
 }
