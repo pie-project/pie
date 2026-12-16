@@ -6,6 +6,8 @@ CSM_1B = struct(
     layers = 16,
     vocab = 2051,
     text_vocab = 128256,
+    # One row of zeros after the text's: the token of a row that is codes alone.
+    text_zeros = 1,
     hidden = 2048,
     q_heads = 32,
     kv_heads = 8,

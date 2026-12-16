@@ -385,7 +385,11 @@ def checkpoints(b, s, c):
         read_conv(reads, cm.decoder.last, "{}decoder.layers.{}.conv".format(cp, 3 * len(c.codec_ratios) + 2))
 
     def read(reads, m):
-        read_tensor(reads, m.text_embed, "embed_text_tokens.weight")
+        te = "embed_text_tokens.weight"
+        if c.text_zeros:
+            read_expr(reads, m.text_embed, te, lambda: concat(0, [src(te), fill(0.0, [c.text_zeros, c.hidden], stored(te))]))
+        else:
+            read_tensor(reads, m.text_embed, te)
         ae = "depth_decoder.model.embed_tokens.weight"
         read_expr(reads, m.audio_embed, ae, lambda: concat(0, [src(ae), fill(0.0, [1, c.hidden], stored(ae))]))
         read_llama(reads, m.backbone, "backbone_model.")
@@ -443,7 +447,7 @@ def csm(c):
 
     s = struct(
         tokenizer = TOKENIZER,
-        text_embed = embed(c.text_vocab, c.hidden, dtype.bf16),
+        text_embed = embed(c.text_vocab + c.text_zeros, c.hidden, dtype.bf16),
         audio_embed = embed(n_audio_codes, c.hidden, dtype.bf16),
         backbone = llama_stack(c.layers, c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps, dt, None, back_rope),
         lm_head = linear(c.hidden, c.vocab, dtype.bf16),
@@ -483,6 +487,8 @@ def csm(c):
 
         # Backbone: sum text token embedding + weighted 32-codebook audio frame,
         # predict codebook 0 logits and export backbone hidden state for depth.
+        # A frame's row is its codes alone: its token is the text's zero row,
+        # `text_vocab`.
         back_arm = reading("backbone")
         text = s.text_embed(back_arm.tokens())
         codes = back_arm.input("codes", dtype.i32, "row", c.num_codebooks)

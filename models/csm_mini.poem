@@ -6,6 +6,8 @@ CSM_MINI = struct(
     layers = 2,
     vocab = 256,
     text_vocab = 4096,
+    # One row of zeros after the text's: the token of a row that is codes alone.
+    text_zeros = 1,
     hidden = 256,
     q_heads = 4,
     kv_heads = 2,
