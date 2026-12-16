@@ -347,6 +347,7 @@ SPECS = [
         template = TEMPLATE_CHATML,
         tokenizer = TOKENIZER,
         arch = "qwen3_5",
+        parts = ["vision"],
         layers = 40,
         vocab = 248320,
         hidden = 2048,
@@ -368,9 +369,16 @@ SPECS = [
         top_k = 8,
         inter = 512,
         shared_inter = 512,
-        vision = None,
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
         vision_with_mtp = False,
         dflash = {},
+        schema = [
+            schema(weights = dtype.bf16, kv = dtype.bf16),
+            # mlx-community/Qwen3.5-35B-A3B-4bit stores its router and
+            # shared-expert gate at u4g64, as all else.
+            schema(weights = [dtype.u4g64, dtype.u4g64], kv = dtype.bf16),
+            schema(weights = [dtype.u4g64, dtype.u4g64], kv = dtype.bf16, parts = ["vision"]),
+        ],
     ),
     spec(
         "qwen35-d9b",
@@ -1353,10 +1361,17 @@ def dflash_drafter(c, d, w, bw, kv_dt):
 def model(c, deploy):
     ws = deploy.weights
     mix = None
+    # An MLX release's router and shared-expert gate are read at the width
+    # it stores them: named beside its weights' ([u4g64, u4g64] where they
+    # are quantized as all else), or u8g64 under u4g64 alone, as
+    # mlx-community's Qwen3.6 releases store them.
+    gates = None
     if len(ws) == 3 and ws[0] == dtype.bf16 and ws[1] in [dtype.nvfp4, dtype.nvfp4a4] and ws[2] == dtype.e4m3tile128a8:
         mix = struct(experts = ws[1], mlp = dtype.nvfp4, proj = ws[2])
+    elif len(ws) == 2 and ws[0] == dtype.u4g64 and ws[1] in [dtype.u4g64, dtype.u8g64] and c.routed:
+        gates = ws[1]
     elif len(ws) != 1:
-        fail("{} stores its weights at one dtype, or as modelopt's mix [bf16, nvfp4, e4m3tile128a8], not {}".format(c.id, ws))
+        fail("{} stores its weights at one dtype, as an MLX release [u4g64, its gates' width] or as modelopt's mix [bf16, nvfp4, e4m3tile128a8], not {}".format(c.id, ws))
 
     dflash_cfg = c.dflash.get(deploy.drafter, None)
     if "vision" in deploy.parts and dflash_cfg != None and not getattr(dflash_cfg, "with_vision", False):
@@ -1371,7 +1386,7 @@ def model(c, deploy):
     # table, head, router, gates and GDN beta/alpha, unquantized, at bf16.
     fp8 = w in [dtype.e4m3tile128, dtype.e4m3tile128a8]
     table = dtype.bf16 if fp8 else w
-    gate = dtype.u8g64 if w == dtype.u4g64 else table
+    gate = gates or (dtype.u8g64 if w == dtype.u4g64 else table)
     proj = mix.proj if mix != None else w
     experts_dt = mix.experts if mix != None else w
     mlp_dt = mix.mlp if mix != None else proj
