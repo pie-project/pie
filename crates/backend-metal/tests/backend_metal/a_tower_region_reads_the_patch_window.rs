@@ -344,9 +344,9 @@ fn a_narrow_text_fire_fits_its_image_patches() {
         measure: engine::rates::Measuring::Skip,
         ..DeviceBoot::default()
     };
-    let mut residency = Residency::default();
-    residency.device.budget = Some(512 << 20);
-    let served = [(4096, None), (512, None), (512, Some(1024))].map(|(max_tokens, max_patches)| {
+    let load = |max_tokens, max_patches, device_budget, max_context| {
+        let mut residency = Residency::default();
+        residency.device.budget = Some(device_budget);
         let loaded = Metal::new(boot.clone(), contract_for)
             .load(LoadRequest {
                 trace: fixture.trace.clone(),
@@ -355,18 +355,28 @@ fn a_narrow_text_fire_fits_its_image_patches() {
                     max_tokens,
                     max_patches,
                     max_lanes: 1,
-                    max_context: 1 << 20,
+                    max_context,
                     context_from: ContextFrom::Declared,
                     ..Budgets::default()
                 },
-                residency: residency.clone(),
+                residency,
                 ordinal: 0,
                 frames_in_flight: 1,
                 steps: Default::default(),
             })
-            .expect("the miniature fits with a shorter context");
+            .expect("the miniature fits within the device budget");
         let limits = loaded.caps.limits;
         (limits.max_tokens, limits.max_patch_rows)
-    });
-    assert_eq!(served, [(512, 2048), (512, 2048), (512, 1024)]);
+    };
+
+    // Leave room for the declared context beside the weights, but force a narrower fire.
+    let asked = 4096;
+    let (tokens, patches) = load(asked, None, 344 << 20, 16 << 10);
+    assert_eq!(patches, 4 * tokens, "patch rows follow the served fire");
+    assert!(tokens < asked, "device memory must narrow the fire");
+    assert!(patches < 4096, "the patch window must stay below the cap");
+
+    let served = [(512, None), (512, Some(1024))]
+        .map(|(tokens, patches)| load(tokens, patches, 512 << 20, 1 << 20));
+    assert_eq!(served, [(512, 2048), (512, 1024)]);
 }
