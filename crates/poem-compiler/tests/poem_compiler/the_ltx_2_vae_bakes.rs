@@ -6,12 +6,10 @@ use poem::{Def, Dtype, Operation, Platform, RuntimeInput, Trace};
 use poem_ir::{Conv, GridRule, InputAxis, TimePad};
 
 const FLAGSHIP: &str = "ltx25-bf16-kv-bf16";
-const MINI: &str = "ltx25-mini-bf16-kv-bf16";
+const MINI: &str = "ltx25_mini-bf16-kv-bf16";
 
-fn row(deployment: &str) -> &'static poem_compiler::catalog::Deployment {
-    poem_compiler::catalog::repository()
-        .deployment(deployment)
-        .unwrap_or_else(|| panic!("this build ships no `{deployment}`"))
+fn row(deployment: &str) -> poem_compiler::catalog::Deployment {
+    poem_compiler::testing::deployment(deployment)
 }
 
 fn trace(deployment: &str) -> Trace {
