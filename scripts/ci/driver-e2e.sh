@@ -3,22 +3,17 @@
 # (tests/builtins/test_compat.py) run against the driver, which replaced the
 # built-in compat inferlets.
 #
-# A model whose program states a driver (`model(..., driver = "chatml")`) is
-# served by it with no script: pie ships `drivers/*`, and the gateway relays
-# every `/v1/*` and `/v1beta/*` request to the name `driver`, which runs it.
-# This script runs any driver over any model instead, such as one its program
-# does not state, or over a package: a program the operator installs under a
-# name shadows the built-in of that name, so the worker runs with an on-disk
-# `inferlets_dir` seeded, before it starts, with the driver's component
-# installed as `driver`. With PIE_DRIVER=none nothing is installed, and the
-# requests run what pie itself routes them to: with no driver bound, nothing
-# (every API route answers 404).
+# The worker serves the driver at the route `/` (`[routes]`), with the
+# route's args PIE_DRIVER_ARGS (a TOML inline table, default the format of
+# Qwen3.5-0.8B). With PIE_DRIVER=none there is no route, and every path but
+# the gateway's own `/_pie/*` answers 404.
 #
-# The host cover's warm run launches `driver` too, so it runs the driver: a
-# raw completion of token ids, or an estimate where it serves none.
+# The host cover's warm run sends its completion to the route too, so it runs
+# the driver: a raw completion of token ids, or an estimate where it serves none.
 #
 #   bash scripts/ci/driver-e2e.sh            # the chatml driver
-#   PIE_DRIVER=none bash scripts/ci/driver-e2e.sh   # what pie routes to by itself
+#   PIE_DRIVER=embed PIE_DRIVER_ARGS='{ format = "qwen3" }' ...  # another driver and its args
+#   PIE_DRIVER=none bash scripts/ci/driver-e2e.sh   # no route
 #   PIE_E2E_RECORD=out.jsonl ...             # also record tests/drivers/compare.py's replies
 #   PIE_E2E_BENCH=out.json ...               # also time greedy generation (compare.py bench)
 #   PIE_E2E_PROBE='python3 probe.py' ...     # also run a command, given the base URL
@@ -53,16 +48,14 @@ cargo build "${cargo_profile[@]}" -p pie-worker --features cuda
 # Beside the profile's directory, as an install's: the target directory may lie outside the checkout.
 bash scripts/build-share.sh "${CARGO_TARGET_DIR:-target}/share/pie"
 
-# The driver, installed under the name the gateway relays every request to.
+# The driver, served at the route `/`.
+routes=""
 if [ "$driver" != none ]; then
     (cd drivers && cargo build -q --release -p "$driver")
     wasm=$(cd drivers && cargo metadata --format-version 1 --no-deps | jq -r .target_directory)/wasm32-wasip3/release/$driver.wasm
-    hash=$(uv run -q --with blake3 python3 -c 'import sys, blake3; print(blake3.blake3(open(sys.argv[1], "rb").read()).hexdigest())' "$wasm")
-    mkdir -p "$work/inferlets/blobs"
-    cp "$wasm" "$work/inferlets/blobs/$hash.wasm"
-    mkdir -p "$work/inferlets/system/driver"
-    date +%s > "$work/inferlets/system/driver/$hash"
-    echo "== $driver ($hash) installed as driver"
+    args=${PIE_DRIVER_ARGS:-'{ format = "qwen35" }'}
+    routes=$(printf '[routes]\n"/" = { driver = "%s", args = %s }' "$wasm" "$args")
+    echo "== $driver served at /"
 fi
 
 for pair in ${PIE_E2E_INSTALL:-}; do
@@ -114,6 +107,7 @@ ${PIE_E2E_DIAG:+diagnostics = \"$PIE_E2E_DIAG\"}
 allow_fs = false
 allow_network = true
 network_allowed_hosts = ["*"]
+$routes
 TOML
 
 log="$work/pie-worker.log"

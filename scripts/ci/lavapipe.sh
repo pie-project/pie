@@ -28,6 +28,7 @@ echo "== pie daemons + thin client + ztensor ($engine engine)"
 cargo build --release -p pie -p pie-controller -p pie-gateway -p ztensor-cli
 cargo build --release -p pie-worker --features "$engine"
 bash scripts/build-policies.sh  # the worker and controller load them from policies/target/components
+bash scripts/build-drivers.sh   # the route below serves chatml from drivers/target/wasm32-wasip3/release
 controller=./target/release/pie-controller
 gateway=./target/release/pie-gateway
 worker=./target/release/pie-worker
@@ -78,6 +79,8 @@ budget_device = "1GiB"
 allow_fs = false
 allow_network = true
 network_allowed_hosts = ["*"]
+[routes]
+"/" = { driver = "$PWD/drivers/target/wasm32-wasip3/release/chatml.wasm", args = { format = "qwen35" } }
 TOML
 
 echo "== serve on lavapipe"
@@ -104,7 +107,7 @@ curl -fsS "$http/v1/models" | grep -q '"id"' || { echo "gateway did not see the 
 
 echo "== corners"
 PIE_CORNERS_FIXTURE=1 node tests/browser/tools/native.mjs "$ws" | grep -v "^RESULT" | cut -c1-160
-echo "== compat API: one chat completion through the built-in inferlet"
+echo "== compat API: one chat completion through the route's driver"
 curl -fsS -X POST "$http/v1/chat/completions" -H 'content-type: application/json' \
   -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":4,"chat_template_kwargs":{"enable_thinking":false}}' \
   | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["choices"][0]["message"]["role"]=="assistant", r; print("chat completion:", json.dumps(r["choices"][0]["message"])[:120])'
