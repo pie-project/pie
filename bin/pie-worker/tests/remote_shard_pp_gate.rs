@@ -495,12 +495,7 @@ fn import_qwen3_sim_zt(tmp: &Path, home: &Path) -> std::path::PathBuf {
     let zt_path = tmp.join("qwen3-sim.zt");
     std::fs::create_dir_all(home).unwrap();
     write_qwen3_sim_snapshot(&snap_dir);
-    pack_snapshot_to_zt(
-        &snap_dir,
-        Some("qwen3-sim-bf16-kv-bf16"),
-        Platform::Cuda,
-        &zt_path,
-    );
+    pack_snapshot_to_zt(&snap_dir, "qwen3_sim", Platform::Cuda, &zt_path);
     zt_path
 }
 

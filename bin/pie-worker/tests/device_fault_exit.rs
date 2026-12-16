@@ -39,6 +39,7 @@ role = "decode"
 [model]
 name = "default"
 source = '{zt}'
+spec = '{entry}'
 [runtime]
 cache_dir = '{cache}'
 [engine]
@@ -49,6 +50,7 @@ measure = false
 "#,
             ctrl = cluster.controller_addr,
             zt = zt.display(),
+            entry = common::entry_of(&zt),
             cache = home.path().display(),
         ),
     )

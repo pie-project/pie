@@ -65,6 +65,7 @@ fn single_gpu_multiprocess_cuda_tp2_uds_shm_serving_gate() {
     tp_cmd.args([
         "-c",
         &cfg_path.display().to_string(),
+        &common::entry_of(&cuda_zt),
         &cuda_zt.display().to_string(),
         "--engine",
         "cuda",

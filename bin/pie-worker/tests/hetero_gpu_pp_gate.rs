@@ -48,7 +48,7 @@ fn resolve_or_import_artifact(
         "wgpu" => poem_ir::Platform::Wgpu,
         other => panic!("unsupported backend {other}"),
     };
-    pack_snapshot_to_zt(hf_snap, None, platform, &out);
+    pack_snapshot_to_zt(hf_snap, "qwen3_0p6b", platform, &out);
     out
 }
 
@@ -88,6 +88,7 @@ fn hetero_gpu_pp2_cuda_stage0_vulkan_stage1_real_serving_gate() {
     base_cmd.args([
         "-c",
         &cfg_path.display().to_string(),
+        &common::entry_of(&cuda_zt),
         &cuda_zt.display().to_string(),
         "--engine",
         "cuda",
@@ -145,6 +146,7 @@ fn hetero_gpu_pp2_cuda_stage0_vulkan_stage1_real_serving_gate() {
     pp_cmd.args([
         "-c",
         &cfg_path.display().to_string(),
+        &common::entry_of(&cuda_zt),
         &cuda_zt.display().to_string(),
         "--engine",
         "cuda",
