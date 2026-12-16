@@ -3116,9 +3116,7 @@ mod tests {
     #[test]
     fn a_diffusion_denoise_composition_is_stated_eager_and_a_text_models_none() {
         let compiled = |name: &str| {
-            let trace = poem_compiler::catalog::deployment(name)
-                .expect("the catalog ships the deployment")
-                .trace(poem::Platform::Cuda);
+            let trace = poem_compiler::testing::deployment(name).trace(poem::Platform::Cuda);
             let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 256))
                 .with_voxels(poem_compiler::VoxelLadder {
                     max_voxels: 1024,
@@ -3133,7 +3131,7 @@ mod tests {
             .unwrap_or_else(|why| panic!("{name} bakes: {why}"));
             crate::exports::grouped_classes(&trace, &compiled)
         };
-        let grouped = compiled("z-image-mini-bf16-kv-bf16");
+        let grouped = compiled("z_image_mini-bf16-kv-bf16");
         let classes: Vec<u32> = grouped.iter().map(|class| class as u32).collect();
         assert!(
             classes.len() >= 2,

@@ -11,8 +11,8 @@ use poem::Platform;
 use ztensor::Leaf;
 use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 
-const TURBO: &str = "z-image-turbo-bf16-kv-bf16";
-const MINI: &str = "z-image-mini-bf16-kv-bf16";
+const TURBO: &str = "z_image_turbo-bf16-kv-bf16";
+const MINI: &str = "z_image_mini-bf16-kv-bf16";
 
 type Named = (String, Vec<u64>, Leaf);
 
@@ -299,7 +299,7 @@ fn type_checks(contract: &ModelContract, src: &ztensor::Source) {
 }
 
 fn check_turbo(src: &ztensor::Source, index: &BTreeSet<String>) {
-    let row = poem_compiler::catalog::deployment(TURBO).expect("the catalog ships the flagship");
+    let row = poem_compiler::testing::deployment(TURBO);
     let contract = row
         .contract(src, Platform::Cuda)
         .unwrap_or_else(|why| panic!("the flagship does not read this checkpoint: {why}"));
@@ -359,7 +359,7 @@ fn check_turbo(src: &ztensor::Source, index: &BTreeSet<String>) {
 }
 
 fn check_mini(src: &ztensor::Source, index: &BTreeSet<String>) {
-    let row = poem_compiler::catalog::deployment(MINI).expect("the catalog ships the miniature");
+    let row = poem_compiler::testing::deployment(MINI);
     let contract = row
         .contract(src, Platform::Cuda)
         .unwrap_or_else(|why| panic!("the miniature does not read its checkpoint: {why}"));
@@ -421,7 +421,7 @@ fn neither_row_serves_the_other_rows_checkpoint() {
     let dir = scratch();
     let turbo = prefixed("dit.", transformer(&Dims::turbo(), Leaf::F32));
     let src = synthetic(&dir, &turbo);
-    let mini = poem_compiler::catalog::deployment(MINI).unwrap();
+    let mini = poem_compiler::testing::deployment(MINI);
     let contract = mini
         .contract(&src, Platform::Cuda)
         .expect("the names are there; a raw read is not shape-checked at build");
@@ -447,7 +447,7 @@ fn neither_row_serves_the_other_rows_checkpoint() {
     );
     let bare = transformer(&Dims::mini(), Leaf::F32);
     let src = synthetic(&dir, &bare);
-    let flagship = poem_compiler::catalog::deployment(TURBO).unwrap();
+    let flagship = poem_compiler::testing::deployment(TURBO);
     assert!(
         flagship.contract(&src, Platform::Cuda).is_err(),
         "the flagship read a bare 256-wide transformer with no encoder"
@@ -459,7 +459,7 @@ fn the_derived_planes_are_stated_as_constants() {
     let dir = scratch();
     let tensors = prefixed("dit.", transformer(&Dims::mini(), Leaf::F32));
     let src = synthetic(&dir, &tensors);
-    let row = poem_compiler::catalog::deployment(MINI).unwrap();
+    let row = poem_compiler::testing::deployment(MINI);
     let contract = row.contract(&src, Platform::Cuda).unwrap();
     let named = |name: &str| {
         contract
