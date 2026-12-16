@@ -23,6 +23,52 @@ for a fine-tune whose template differs there.
 `stop` in place of a `format` is a base model's: `turns` completes text up to that
 token and refuses a chat.
 
+## A text driver
+
+Each chat driver is one model family, and `chat::serve` serves it: the
+envelope read, the start check, each choice generated (sampling, drafting,
+logprobs, stop tokens and stop sequences, a continued turn, the stream's
+frames) and the reply sent. A driver's `main` names its model and nothing
+else:
+
+```rust
+#[inferlet::main]
+async fn main(input: String) -> Result<String, String> {
+    chat::serve::main::<Model>(input).await
+}
+```
+
+Its model implements `chat::serve::Family`, which says only what is the
+family's own:
+
+- `load`: the model, from the deployment's `driver_args`. The host's start
+  check calls it too, so arguments it refuses keep the server from starting.
+- `admit`: a request the template cannot hold, refused before anything is
+  generated (by default, none).
+- `prefix_tokens`: how many tokens the prompt puts ahead of a completion's
+  text, which its echo does not spell (by default, none).
+- `stops`: the tokens that end its turn.
+- `open`: one choice's prompt (`chat::prompt`), the grammar its answer is
+  held to, and the reader of its answer.
+
+`PICTURED` says the family reads a request's pictures.
+
+The reader implements `chat::serve::Read`: it takes the answer a token at a
+time and gives back `Event`s (reasoning, content, a tool call). A family
+whose demux reads as `inferlet::demux` does wraps it in `Named`, which names
+each call for the response and can write a call's arguments as the family
+types them. A demux of its own implements `Read` (or `Unnamed`, under
+`Named`) itself.
+
+`chat::guide` holds what a grammar is that no family owns: the call a
+`tool_choice` forces, a `response_format`'s document or structural tag, and
+how the two exclude each other. A family writes its calls' grammar (or holds
+a document its own way) and leaves the rest to it. `past_thinking` holds a
+whole-answer grammar past the thinking block that a cue opened.
+
+A family's tests read an answer whole through `chat::serve::answer`, which
+runs the same stop filter and call naming as a served reply.
+
 ## The lines of each model
 
 A fine-tune takes the lines of the release it was tuned from, unless it ships a

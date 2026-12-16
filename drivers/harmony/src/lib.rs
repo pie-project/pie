@@ -10,11 +10,10 @@ pub mod forced;
 pub mod prompt;
 pub mod template;
 
+use chat::guide::Format;
 use chat::serve::{Family, Named, Opened};
-use inferlet::grammar::Grammar;
 use inferlet::guide::Guide;
-use inferlet::trigger::{self, Trigger};
-use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, ResponseFormat, emit_error};
+use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 
 use crate::demux::{Demux, Marks};
 use crate::forced::{Forced, Tokens};
@@ -73,41 +72,17 @@ impl Model {
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.tokens.stops.as_slice();
-    let forced = req.forces_tool_call();
-    let formatted = req.response_format != ResponseFormat::Text;
-    if forced && formatted {
-        return Err(
-            "a forced tool call and a response_format cannot both constrain one response".into(),
-        );
-    }
-    if forced {
+    if let Some(call) = chat::guide::forced(req)? {
         // `<|call|>` ends the turn, so a forced answer is one call.
-        let held = Forced::call(model.tokens.clone(), &forced::callable(req)?)?;
+        let held = Forced::call(model.tokens.clone(), &forced::callable(call.tools()?)?)?;
         return Ok(Some(Guide::by(held)));
     }
-    let grammar = match &req.response_format {
-        ResponseFormat::Text => return Ok(None),
-        ResponseFormat::StructuralTag(tag) => {
-            tag.validate()?;
-            let structures = tag
-                .structures
-                .iter()
-                .map(|s| trigger::Structure {
-                    begin: s.begin.clone(),
-                    schema: s.schema.clone(),
-                    end: s.end.clone(),
-                })
-                .collect();
-            // A grammar could end where the turn could: at a stop token
-            // (the host's list named each stop twice, as its stops and its seal).
-            let mut ends = stops.to_vec();
-            ends.extend(stops);
-            let tag = Trigger::new(structures, tag.triggers.clone(), ends);
-            return Ok(Some(Guide::by(tag)));
-        }
-        ResponseFormat::JsonObject => Grammar::json(),
-        ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
-            .map_err(|e| format!("response_format schema: {e:?}"))?,
+    let grammar = match chat::guide::format(req)? {
+        Format::Text => return Ok(None),
+        // A grammar could end where the turn could: at a stop token (the
+        // host's list named each stop twice, as its stops and its seal).
+        Format::Tag(tag) => return Ok(Some(chat::guide::tag(tag, [stops, stops].concat()))),
+        Format::Document(grammar) => grammar,
     };
     // A completion's text is the document; a chat's final message is.
     if req.raw_prompt.is_some() || req.prompt_tokens.is_some() {

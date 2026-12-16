@@ -12,13 +12,10 @@ pub mod template;
 
 use chat::serve::{Family, Opened};
 
-use inferlet::grammar::Grammar;
+use chat::guide::Format;
 use inferlet::guide::Guide;
 use inferlet::stand_in::StandIns;
-use inferlet::trigger::{self, Trigger};
-use inferlet_wire::{
-    ChatProtocol, ChatRequest, Envelope, Host, ResponseFormat, ToolChoice, emit_error,
-};
+use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 
 use crate::demux::{Controls, Demux};
 use crate::segments::Vocabulary;
@@ -80,45 +77,19 @@ impl Model {
 /// The grammar a request holds the output to, live. `opens` is the element
 /// the cue opened, none after a raw prompt: whether it is `think`.
 fn guide(req: &ChatRequest, model: &Model, opens: Option<bool>) -> Result<Option<Guide>, String> {
-    let calls = req.forces_tool_call();
-    let (grammar, stops, stand_ins) = if calls {
-        if req.response_format != ResponseFormat::Text {
-            return Err(
-                "a forced tool call and a response_format cannot both constrain one response"
-                    .into(),
-            );
-        }
-        let callable = req.callable_tools();
-        if callable.is_empty() {
-            return Err("tool_choice names a tool that is not in `tools`".into());
-        }
-        // A tool named is called once; `required` may call several times.
-        let one = matches!(req.tool_choice, ToolChoice::Named(_));
-        let source = template::tool_call_grammar(&callable, one)?
+    let forced = chat::guide::forced(req)?;
+    let calls = forced.is_some();
+    let (grammar, stops, stand_ins) = if let Some(forced) = forced {
+        let source = template::tool_call_grammar(forced.tools()?, forced.one)?
             .ok_or("tool_choice forces a call, but no tool has a name")?;
-        let grammar = Grammar::from_ebnf(&source).map_err(|e| format!("tool grammar: {e:?}"))?;
+        let grammar = chat::guide::calls(&source)?;
         (grammar, model.stops.clone(), model.stand_ins.clone())
     } else {
-        let grammar = match &req.response_format {
-            ResponseFormat::Text => return Ok(None),
-            ResponseFormat::StructuralTag(tag) => {
-                tag.validate()?;
-                let structures = tag
-                    .structures
-                    .iter()
-                    .map(|s| trigger::Structure {
-                        begin: s.begin.clone(),
-                        schema: s.schema.clone(),
-                        end: s.end.clone(),
-                    })
-                    .collect();
-                // A grammar could end where the turn could: at a stop token.
-                let tag = Trigger::new(structures, tag.triggers.clone(), model.stops.clone());
-                return Ok(Some(Guide::by(tag)));
-            }
-            ResponseFormat::JsonObject => Grammar::json(),
-            ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
-                .map_err(|e| format!("response_format schema: {e:?}"))?,
+        let grammar = match chat::guide::format(req)? {
+            Format::Text => return Ok(None),
+            // A grammar could end where the turn could: at a stop token.
+            Format::Tag(tag) => return Ok(Some(chat::guide::tag(tag, model.stops.clone()))),
+            Format::Document(grammar) => grammar,
         };
         // The document ends where the element it stands in closes; a raw
         // prompt's stands in none, and ends where the turn does.
