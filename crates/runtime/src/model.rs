@@ -59,14 +59,27 @@ fn compiled_tokenizer(metadata: &ModelMetadata) -> Option<Result<Tokenizer>> {
     })())
 }
 
-/// Whether a model may boot without a tokenizer file: either its vocabulary is
-/// non-LLM (vision, ConvNet, audio codec/CTC, protein, time-series, diffusion:
-/// `vocab <= 2048`), its package declares no tokenizer contract, or it is a
-/// stamped `.zt` serving artifact whose source checkpoint carried no tokenizer.
+/// Whether a model may boot without a tokenizer file: a program, which
+/// starts with the tokenizers it states and without one it states none of;
+/// an older package by [`package_allows_absent_tokenizer`]; or a stamped
+/// `.zt` serving artifact whose source checkpoint carried no tokenizer.
 pub(crate) fn allows_absent_tokenizer(
     deployment: &crate::catalog::Deployment,
     tokenizer_path: &Path,
 ) -> bool {
+    deployment.program().is_some()
+        || package_allows_absent_tokenizer(deployment)
+        || checkpoint::file::serve::stamp_of(tokenizer_path)
+            .ok()
+            .flatten()
+            .is_some()
+}
+
+/// Whether an older package may boot without a tokenizer file: its
+/// vocabulary is non-LLM (vision, ConvNet, audio codec/CTC, protein,
+/// time-series, diffusion: `vocab <= 2048`), or it declares no tokenizer
+/// contract. Goes with the packages: a program states its tokenizers.
+fn package_allows_absent_tokenizer(deployment: &crate::catalog::Deployment) -> bool {
     deployment.model.vocab <= 2048
         || (deployment.markers().is_empty()
             && deployment.model.tokenizer.pinned.is_empty()
@@ -75,10 +88,6 @@ pub(crate) fn allows_absent_tokenizer(
                 .template
                 .as_ref()
                 .is_none_or(|t| t.format == "raw" && t.stop.is_empty()))
-        || checkpoint::file::serve::stamp_of(tokenizer_path)
-            .ok()
-            .flatten()
-            .is_some()
 }
 
 pub(crate) fn deployment_allows_absent_tokenizer(model_id: &str, tokenizer_path: &Path) -> bool {
@@ -771,6 +780,43 @@ impl Model {
 
     pub fn eta_caps(&self) -> EtaCaps {
         self.eta_caps
+    }
+}
+
+#[cfg(test)]
+mod absent_tokenizer_tests {
+    use super::*;
+
+    fn program(entry: &str) -> crate::catalog::Deployment {
+        let program = crate::catalog::open_spec(entry).unwrap_or_else(|e| panic!("{entry}: {e:?}"));
+        crate::catalog::Deployment::of_target(
+            program,
+            poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16),
+        )
+        .unwrap_or_else(|e| panic!("{entry}: {e:?}"))
+    }
+
+    /// The miniatures of models that read no text start with no tokenizer
+    /// because their programs state none, whatever their vocabulary: a
+    /// vision tower's 1000 classes and a protein model's 33 tokens alike.
+    #[test]
+    fn a_program_stating_no_tokenizer_starts_without_one_whatever_its_vocabulary() {
+        let nowhere = Path::new("/nonexistent/weights");
+        for entry in [
+            "vit_mini",
+            "convnext_mini",
+            "dino2_mini",
+            "sam2_mini",
+            "chronos_mini",
+        ] {
+            let served = program(entry);
+            let program = served.program().expect("a program");
+            assert!(
+                program.program.tokenizers().is_empty(),
+                "{entry} states none"
+            );
+            assert!(allows_absent_tokenizer(&served, nowhere), "{entry}");
+        }
     }
 }
 
