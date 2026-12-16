@@ -1,5 +1,5 @@
 pub mod reload;
-pub mod tokenizers;
+pub use artifact::tokenizers;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -289,7 +289,7 @@ fn packaged(
         chat_template::build(&spec, tokenizer.clone())
             .map_err(|why| anyhow!("`{model_id}` states a template this runtime refuses: {why}"))
     };
-    let template = template_of(&deployment.model);
+    let template = crate::catalog::template_of(&deployment.model);
     let instruct = match template {
         Some(mut raw) if placeholder => {
             raw.format = "raw".into();
@@ -345,27 +345,6 @@ fn identity_of(
         weights: deployment.model.id.clone(),
         tokenizer: hasher.finalize().to_hex().to_string(),
     }
-}
-
-/// The template a model's package states, as the template crate reads it.
-/// The template `model` states, as the host builds it; none where a driver
-/// assembles its turns (a program's).
-pub(crate) fn template_of(model: &poem::star::Model) -> Option<chat_template::Spec> {
-    let t = model.template.as_ref()?;
-    Some(chat_template::Spec {
-        format: t.format.clone(),
-        thinking: t.thinking,
-        preserve_thinking: t.preserve_thinking,
-        reasoning_effort: t.reasoning_effort,
-        tools: t.tools,
-        xml_tools: t.xml_tools,
-        generation_suffix: t.generation_suffix.clone(),
-        quiet_suffix: t.quiet_suffix.clone(),
-        identity: t.identity.clone(),
-        stop: t.stop.clone(),
-        bos: t.bos.clone(),
-        eos: t.eos.clone(),
-    })
 }
 
 /// Whether `deployment` states the template the host's chat, tools and

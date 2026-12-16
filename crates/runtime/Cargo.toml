@@ -47,6 +47,7 @@ chat-template = { path = "../chat-template" }
 checkpoint = { path = "../checkpoint", default-features = false }
 poem = { package = "pie-poem", path = "../poem" }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
+artifact = { package = "pie-artifact", path = "../artifact" }
 media = { path = "../media" }
 ztensor = { workspace = true }
 blake3 = "1.8"

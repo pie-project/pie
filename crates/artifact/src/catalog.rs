@@ -300,7 +300,7 @@ pub fn template_faults(catalog: &Catalog) -> Vec<Refused> {
     catalog
         .models()
         .filter_map(|(package, model)| {
-            crate::model::template_of(model)?.check().err().map(|why| {
+            template_of(model)?.check().err().map(|why| {
                 Refused(format!(
                     "`{}` in the package `{}`: {why}",
                     model.id,
@@ -309,6 +309,27 @@ pub fn template_faults(catalog: &Catalog) -> Vec<Refused> {
             })
         })
         .collect()
+}
+
+/// The template a model's package states, as the template crate reads it.
+/// The template `model` states, as the host builds it; none where a driver
+/// assembles its turns (a program's).
+pub fn template_of(model: &poem::star::Model) -> Option<chat_template::Spec> {
+    let t = model.template.as_ref()?;
+    Some(chat_template::Spec {
+        format: t.format.clone(),
+        thinking: t.thinking,
+        preserve_thinking: t.preserve_thinking,
+        reasoning_effort: t.reasoning_effort,
+        tools: t.tools,
+        xml_tools: t.xml_tools,
+        generation_suffix: t.generation_suffix.clone(),
+        quiet_suffix: t.quiet_suffix.clone(),
+        identity: t.identity.clone(),
+        stop: t.stop.clone(),
+        bos: t.bos.clone(),
+        eos: t.eos.clone(),
+    })
 }
 
 pub fn catalog() -> Arc<Catalog> {
@@ -436,7 +457,7 @@ pub fn identify_entry(
         programs,
         source,
         metadata,
-        |program| crate::model::tokenizers::refuses(program, checkpoint),
+        |program| crate::tokenizers::refuses(program, checkpoint),
         platform,
     )
     .map_err(|why| unread(why, &shut))?;

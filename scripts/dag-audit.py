@@ -54,6 +54,7 @@ TIERS = {
     "backend-cerebras": 2,
     # Tier 3: shard transport & multi-shard group
     "shard": 3,
+    "pie-artifact": 3,
     # Tier 4: single-model replica runtime
     "runtime": 4,
     # Tier 5: role hosts & tuning libraries

@@ -4205,6 +4205,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "pie-artifact"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "chat-template",
+ "checkpoint",
+ "daemon",
+ "pie-poem",
+ "pie-poem-compiler",
+ "serde_json",
+ "tempfile",
+ "tokenizer",
+ "tracing",
+ "ztensor",
+]
+
+[[package]]
 name = "pie-browser"
 version = "0.6.0"
 dependencies = [
@@ -5369,6 +5386,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "parking_lot",
+ "pie-artifact",
  "pie-client",
  "pie-eta-dsl",
  "pie-eta-ir",

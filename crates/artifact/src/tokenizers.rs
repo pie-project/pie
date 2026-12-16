@@ -87,12 +87,9 @@ impl Named {
     }
 }
 
-/// A guest's hold on one of the model's tokenizers.
-pub struct Handle(pub(crate) Arc<Named>);
-
 /// The one tokenizer of the model `model`, which has `named` and lacks
 /// `missing`: none or several is refused, and one that is missing with why.
-pub(crate) fn only<'a>(
+pub fn only<'a>(
     model: &str,
     named: &'a BTreeMap<String, Arc<Named>>,
     missing: &BTreeMap<String, String>,
@@ -410,7 +407,7 @@ pub struct Unstated {
 impl Unstated {
     /// What tells it from another: its file's bytes, or, out of a GGUF,
     /// what an artifact would carry of it.
-    pub(crate) fn identity(&self) -> Result<Vec<u8>> {
+    pub fn identity(&self) -> Result<Vec<u8>> {
         let Some((tokenizer, from)) = &self.found else {
             return Ok(b"none".to_vec());
         };
@@ -526,7 +523,7 @@ fn file_of(dir: &Path) -> Option<PathBuf> {
 
 /// Whether [`unstated`] has anything to read at `weights`, told without
 /// reading it.
-pub(crate) fn may_hold(weights: &Path) -> bool {
+pub fn may_hold(weights: &Path) -> bool {
     gguf_weights(weights).is_ok_and(|gguf| gguf.is_some())
         || (weights.is_dir() && file_of(weights).is_some())
 }
