@@ -2084,7 +2084,13 @@ mod tests {
         let (mut p_x, mut p_y) = (d_x as u64, d_y as u64);
         let (mut x_dt, mut y_dt) = (0u32, 0u32);
         let (mut rv, mut cv, mut op) = (rows, cols, 17u32);
-        let mut params: [*mut c_void; 7] = [
+        // An eager launch: no staged window, its planes cut to its rows.
+        let Staged {
+            win: mut p_win,
+            mut follows,
+            mut fan,
+        } = Staged::NONE;
+        let mut params: [*mut c_void; 10] = [
             (&raw mut p_x).cast(),
             (&raw mut p_y).cast(),
             (&raw mut x_dt).cast(),
@@ -2092,6 +2098,9 @@ mod tests {
             (&raw mut rv).cast(),
             (&raw mut cv).cast(),
             (&raw mut op).cast(),
+            (&raw mut p_win).cast(),
+            (&raw mut follows).cast(),
+            (&raw mut fan).cast(),
         ];
         // SAFETY: `func` is the loaded `floor_unary_op`; `params` points to live argument storage matching its ABI, and device pointers are freed after synchronizing.
         unsafe {
