@@ -74,7 +74,7 @@ pub enum Streamed {
 use poem_compiler::chunk::ChunkRecipe;
 use poem_ir::{Def, Operands, Operation, Trace};
 
-use crate::device::alloc::slab_address;
+use crate::device::alloc::{Slab, slab_address};
 use crate::device::ctx::Frame;
 use crate::device::handles::Binding;
 use crate::device::{Buffer, Context, Handles};
@@ -780,6 +780,29 @@ impl Shape {
 /// The byte offset in the pool of a slot ref.
 type SlotAt<'a> = &'a dyn Fn(u32) -> Result<u64>;
 
+/// An atom's bytes a held weight's own host-visible memory gives, written
+/// into its pool slot on the host ([`Cache::take`]): `len` bytes from
+/// `from` of `source` to byte `to` of the pool.
+pub struct HostFill {
+    pub source: Slab,
+    pub from: u64,
+    pub to: u64,
+    pub len: u64,
+}
+
+/// Whether the host reads `slab`'s bytes through `contents()`: a buffer the
+/// device alone holds (private) is blitted instead.
+#[cfg(target_vendor = "apple")]
+fn host_readable(slab: &Slab) -> bool {
+    use objc2_metal::{MTLResource as _, MTLStorageMode};
+    slab.storageMode() != MTLStorageMode::Private
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn host_readable(_: &Slab) -> bool {
+    false
+}
+
 /// The buffer byte `offset` of the pool's range lies in, and where in it.
 type PoolAt<'a> = &'a dyn Fn(u64) -> (&'a Buffer, u64);
 
@@ -1208,13 +1231,16 @@ impl Cache {
     /// [`Cache::restage`] once `frame` is committed.
     ///
     /// A weight read from the serving file is not blitted: its fills are
-    /// answered, for the caller to write on the host.
+    /// answered, for the caller to write on the host. Nor is one whose
+    /// memory the host reads: its atoms go to `host_fills`, for the caller
+    /// to write on the host. The caller has drained every frame.
     pub fn take(
         &mut self,
         frame: &mut Frame,
         named: Vec<Option<u32>>,
         into: PoolAt<'_>,
         offset: SlotAt<'_>,
+        host_fills: &mut Vec<HostFill>,
     ) -> Result<Vec<FileFills>> {
         // Each atom newly named a slot, and the slot's byte offset.
         let mut to: Vec<Option<u64>> = vec![None; named.len()];
@@ -1227,6 +1253,7 @@ impl Cache {
         // A plane at a time, its entries in order: a file weight's fills
         // follow one another in the file.
         let mut fills = Vec::new();
+
         for (plane, host) in self.shape.planes.iter().zip(&self.hosts) {
             let mut file_fills = Vec::new();
             for entry in 0..plane.entries {
@@ -1253,8 +1280,22 @@ impl Cache {
                     }
                     continue;
                 }
-                let (buffer, local) = into(to + plane.at);
                 let (binding, at) = host.at(plane.entry_at(entry));
+                // Written on the host where the weight's memory is the
+                // host's: a blit an atom (a token table's row, a plane at a
+                // time) leaves a resource of its command buffer's the
+                // driver keeps after, and a table's hundreds of thousands
+                // of them held 341 MiB (Inkling-2-Mini).
+                if host_readable(binding.slab()) {
+                    host_fills.push(HostFill {
+                        source: binding.slab().clone(),
+                        from: binding.offset() + at,
+                        to: to + plane.at,
+                        len: bytes,
+                    });
+                    continue;
+                }
+                let (buffer, local) = into(to + plane.at);
                 frame.copy(
                     binding.slab(),
                     binding.offset() + at,
