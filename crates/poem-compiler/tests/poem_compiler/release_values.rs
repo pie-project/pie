@@ -190,7 +190,7 @@ pub fn contract_at(
 /// (`ztensor import` naming none), or why it has none.
 pub fn contract_as_stored(
     entry: &str,
-    layers: u32,
+    layers: impl Into<Option<u32>>,
     dir: &Path,
 ) -> Result<checkpoint::contract::ModelContract, String> {
     let src = source(dir);
@@ -199,7 +199,7 @@ pub fn contract_as_stored(
         precisions: program
             .stored_precisions(&src)
             .map_err(|e| format!("{e:#}"))?,
-        layers: Some(layers),
+        layers: layers.into(),
         ..poem::star::Knobs::default()
     };
     program
@@ -213,8 +213,12 @@ fn plan_of(
     dir: &Path,
 ) -> Result<checkpoint::plan::LoadPlan, String> {
     let held = checkpoint::file::zt::describe(&source(dir)).unwrap();
-    checkpoint::plan::compile_streaming(&held, contract, checkpoint::plan::StorageTarget::default())
-        .map_err(|e| format!("{e:#}"))
+    // As `ztensor import` plans it: every conversion an import runs.
+    let target = checkpoint::plan::StorageTarget {
+        tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,
+        ..checkpoint::plan::StorageTarget::default()
+    };
+    checkpoint::plan::compile_streaming(&held, contract, target).map_err(|e| format!("{e:#}"))
 }
 
 /// The plan of the import of `entry` (one dtype, its first `layers` layers)
@@ -233,7 +237,7 @@ pub fn planned(
 /// it has none.
 pub fn planned_as_stored(
     entry: &str,
-    layers: u32,
+    layers: impl Into<Option<u32>>,
     dir: &Path,
 ) -> Result<checkpoint::plan::LoadPlan, String> {
     plan_of(&contract_as_stored(entry, layers, dir)?, dir)

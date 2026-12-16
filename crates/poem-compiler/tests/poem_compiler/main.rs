@@ -88,6 +88,7 @@ mod minimax_m3_s_mxfp8_release_at_bf16_widens_each_block_by_its_exponent;
 mod no_program_names_a_driver;
 mod programs;
 mod qwen3_next_reads_its_fused_recurrences;
+mod qwen3_vl_s_fused_fp8_experts_keep_each_block_s_factor;
 mod release_values;
 mod sparse_gguf;
 mod the_block_drafters_state_their_facts;
