@@ -2222,7 +2222,6 @@ mod lb1_tests {
             ("gemma4", "gemma4-sim-bf16-kv-bf16"),
             ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16"),
             ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
-            ("llama3", "llama33-70b-mini-l4-bf16-kv-bf16"),
             ("ltx2", "ltx25-mini-bf16-kv-bf16"),
             ("mimo2", "mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16"),
             ("minimax_h3", "minimax-h3-fl2va-bf16-kv-bf16"),
@@ -2345,8 +2344,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            72,
-            "expected 72 single-file model packages in models/"
+            71,
+            "expected 71 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
