@@ -4,6 +4,7 @@
 
 pub mod formats;
 mod join;
+pub mod prompt;
 pub mod relay;
 pub mod reply;
 

@@ -7,13 +7,7 @@ use inferlet_wire::ChatRequest;
 
 use crate::template::Template;
 
-pub struct Prompt<P = media::Image> {
-    pub tokens: Vec<u32>,
-    /// Each picture, in the order its span sits in `tokens`.
-    pub images: Vec<P>,
-    /// The prefill's checkpoints.
-    pub ends: Vec<u32>,
-}
+pub use chat::prompt::Prompt;
 
 /// `bos` is the token the model's tokenizer opens a text on, where it opens
 /// one on any: a completion's prompt opens on it unless it already does. A
@@ -39,33 +33,20 @@ pub fn build_with<P>(
     see: impl Fn(&[u8]) -> Result<(Vec<u32>, P), String>,
 ) -> Result<Prompt<P>, String> {
     let mut images = Vec::new();
-    let mut prompt = if let Some(ids) = &req.prompt_tokens {
-        let mut pieces = Pieces::new();
-        pieces.tokens(ids.clone()).close();
-        pieces.encode(encode)
-    } else if let Some(raw) = &req.raw_prompt {
-        let body = encode(&[(Mark::Control, raw)]);
-        let mut pieces = Pieces::new();
-        if let Some(bos) = bos.filter(|bos| body.first() != Some(bos)) {
-            pieces.tokens(vec![bos]);
-        }
-        pieces.tokens(body).close();
-        pieces.encode(encode)
-    } else if let Some(chat) = &t.chat {
-        let pieces = chat.write(req, |pieces, bytes| {
-            let (span, image) = see(bytes)?;
-            pieces.tokens(span);
-            images.push(image);
-            Ok(())
-        })?;
-        pieces.encode(encode)
-    } else {
-        Default::default()
+    let text = |raw: &str| chat::prompt::after_bos(raw, bos, |raw| encode(&[(Mark::Control, raw)]));
+    let pieces = match chat::prompt::completion(req, text) {
+        Some(pieces) => pieces,
+        None => match &t.chat {
+            Some(chat) => chat.write(req, |pieces, bytes| {
+                let (span, image) = see(bytes)?;
+                pieces.tokens(span);
+                images.push(image);
+                Ok(())
+            })?,
+            None => Pieces::new(),
+        },
     };
-    // The prefill needs at least one token.
-    if prompt.tokens.is_empty() {
-        prompt.tokens.push(0);
-    }
+    let prompt = chat::prompt::encoded(&pieces, encode);
     Ok(Prompt {
         tokens: prompt.tokens,
         images,

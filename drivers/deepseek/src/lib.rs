@@ -9,8 +9,8 @@
 //! back into it.
 
 pub mod demux;
-pub mod prompt;
 pub use chat::formats::deepseek as template;
+pub use chat::formats::deepseek::prompt;
 
 use std::cell::RefCell;
 

@@ -14,6 +14,8 @@
 //! Its text goes through the model's own `encode`, as the host's template
 //! did, so a prompt is the same tokens it was.
 
+pub mod prompt;
+
 use inferlet_wire::args::Args;
 use serde_json::Value;
 

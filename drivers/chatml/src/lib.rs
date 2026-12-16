@@ -10,8 +10,8 @@
 //! back into it.
 
 pub mod demux;
-pub mod prompt;
 pub use chat::formats::chatml as template;
+pub use chat::formats::chatml::prompt;
 
 use std::cell::RefCell;
 
