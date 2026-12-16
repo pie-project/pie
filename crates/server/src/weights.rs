@@ -296,20 +296,13 @@ fn pick(dir: &Path, found: Vec<PathBuf>, want: Want<'_>) -> Result<Option<PathBu
         .map(|name| format!("`{}`", name.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(", ");
-    let picks = want
-        .overrides
-        .is_some_and(|o| o.precision.is_some() || o.drafter.is_some());
     let asked = match want.backend {
-        Some(backend) if picks && wanted.is_empty() => {
-            format!(" and not one of them serves the config's precision and drafter on {backend}")
-        }
         Some(backend) => format!(" and {} of them are for {backend}", wanted.len()),
         None => String::new(),
     };
     bail!(
         "{} holds {} `.zt` artifacts{asked}. Name the file to serve in \
-         `[model] source` — {candidates} — or state `[model] weight_precision` or \
-         `[model] drafter` to pick between artifacts of one backend.",
+         `[model] source` — {candidates}.",
         dir.display(),
         named.len(),
     )
@@ -713,7 +706,10 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(why.contains("[model] weight_precision"), "{why}");
+        assert!(
+            why.contains("Name the file to serve in `[model] source`"),
+            "{why}"
+        );
     }
 
     fn artifact(dir: &Path, config: &[u8], whole_tokenizer: bool) -> Model {
