@@ -833,8 +833,12 @@ def vision_tower(c, t, weights):
         pos = ops.gather.embed_weighted(ids, weights, s.pos_embed, positions)
         y = residual_add(pos, y)
 
+        # A grid row is a patch's (frame, row, column); the release turns a
+        # head's first half by the column and its second by the row.
+        frame, row, col = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+        turned = ops.gather.concat_cols([frame, col, row]).cast(dtype.i32)
         for b in s.blocks:
-            y = b(y, segments, grid)
+            y = b(y, segments, turned)
 
         pooled = ops.gather.pool_rows(y, t.pool) * pool_scale
         if s.std != None:
