@@ -3021,17 +3021,6 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
     Ok(picks.len())
 }
 
-/// The codes each group of an affine bank stored as `dtype` holds
-/// (`declare`'s planes), `None` for a dtype stored by no such groups.
-fn affine_group(dtype: Dtype) -> Option<u64> {
-    match dtype {
-        Dtype::U4g32 | Dtype::U2g32 => Some(32),
-        Dtype::U4g64 | Dtype::U8g64 | Dtype::U2g64 => Some(64),
-        Dtype::U2g128 => Some(128),
-        _ => None,
-    }
-}
-
 /// A model's named facts (`model(..., facts = ...)`): a dict of names to a
 /// bool, an int, a float, a string, or a list of ints or of numbers.
 fn facts_of(v: Value<'_>) -> anyhow::Result<crate::facts::Facts> {
@@ -3104,4 +3093,15 @@ fn facts_of(v: Value<'_>) -> anyhow::Result<crate::facts::Facts> {
 /// Whether `value` is a Starlark int (a bool is not).
 fn value_is_int(value: Value<'_>) -> bool {
     value.get_type() == "int"
+}
+
+/// The codes each group of an affine bank stored as `dtype` holds
+/// (`declare`'s planes), `None` for a dtype stored by no such groups.
+fn affine_group(dtype: Dtype) -> Option<u64> {
+    match dtype {
+        Dtype::U4g32 | Dtype::U2g32 => Some(32),
+        Dtype::U4g64 | Dtype::U8g64 | Dtype::U2g64 => Some(64),
+        Dtype::U2g128 => Some(128),
+        _ => None,
+    }
 }

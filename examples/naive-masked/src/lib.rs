@@ -99,7 +99,7 @@ async fn main(input: Input) -> Result<Output> {
 
     // The model's opening (`<bos>` where it has one) before the raw text: a
     // gemma without it answers noise.
-    let mut prompt = inferlet::chat::prefix();
+    let mut prompt = inferlet::model::role("bos").into_iter().collect::<Vec<_>>();
     prompt.extend(wit_model::encode(&input.prompt));
     if prompt.is_empty() {
         prompt.push(0);

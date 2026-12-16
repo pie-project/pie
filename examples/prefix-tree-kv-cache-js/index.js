@@ -27,9 +27,9 @@ function appendTokens(ws, pipeline, tokens) {
   return nextToken.takeScalar();
 }
 
-function generate(ws, pipeline, firstToken, maxTokens) {
+function generate(fmt, ws, pipeline, firstToken, maxTokens) {
   if (maxTokens === 0) return [];
-  const stop = new Set(chat.stopTokens());
+  const stop = new Set(fmt.stopTokens());
   const generated = [];
   if (!stop.has(firstToken)) generated.push(firstToken);
   if (generated.length >= maxTokens || stop.has(firstToken)) return generated;
@@ -58,6 +58,7 @@ function generate(ws, pipeline, firstToken, maxTokens) {
 
 export function main(input) {
   const numTokens = Number(input.num_tokens ?? 32);
+  const fmt = chat.Format.asked(input.format);
   const root = new WorkingSet();
 
   const rootTokens = [...model.encode('Write a short scene set')];
@@ -85,7 +86,7 @@ export function main(input) {
 
   const outputs = [];
   for (const leaf of leaves) {
-    const generated = generate(leaf.ws, new Pipeline(), leaf.first, numTokens);
+    const generated = generate(fmt, leaf.ws, new Pipeline(), leaf.first, numTokens);
     outputs.push(`${leaf.label}: ${model.decode(generated)}`);
   }
   return outputs.join('\n');

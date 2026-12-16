@@ -60,7 +60,7 @@
 
 mod verdict;
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -71,6 +71,9 @@ const HASH_MULTIPLIER: u32 = 31;
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     /// Watermark secret. The detector needs this and nothing else.
@@ -318,6 +321,7 @@ fn step(
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<Output> {
+    let template = Format::asked(input.format.as_deref())?;
     if input.context_width == 0 || input.context_width > 8 {
         return Err("context_width must satisfy 1 <= context_width <= 8".into());
     }
@@ -359,9 +363,7 @@ async fn main(input: Input) -> Result<Output> {
     let mut prompt = if let Some(toks) = input.prompt_tokens {
         toks
     } else {
-        let mut p = chat::system_user("You are a helpful assistant.", &input.prompt);
-        p.extend(chat::cue());
-        p
+        template.prompt(Some("You are a helpful assistant."), &input.prompt, None)?
     };
     if prompt.is_empty() {
         prompt.push(0);
@@ -420,7 +422,7 @@ async fn main(input: Input) -> Result<Output> {
     let g0 = tok_out_p.take_host::<i32>().await?;
     // A stop token ends the text and is not part of it, as every chat
     // inferlet here ends its text.
-    let stopped = chat::is_stop(g0 as u32);
+    let stopped = template.is_stop(g0 as u32);
     if !stopped {
         if stream {
             inferlet::session::send("t:1");
@@ -474,7 +476,7 @@ async fn main(input: Input) -> Result<Output> {
                 .take_host::<i32>()
                 .await
                 .with_context(|| format!("@{}", generated.len()))?;
-            if chat::is_stop(t as u32) {
+            if template.is_stop(t as u32) {
                 return Ok(ControlFlow::Break(()));
             }
             if stream {

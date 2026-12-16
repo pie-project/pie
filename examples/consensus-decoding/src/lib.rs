@@ -4,13 +4,17 @@
 //! `strsim` to compute pairwise similarity between the extracted answers and
 //! selects the most central (consensus) answer.
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
+use inferlet::tokenizer::TextDecoder;
 use serde::Deserialize;
 use std::time::Instant;
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_question")]
     question: String,
     #[serde(default = "default_num_candidates")]
@@ -50,17 +54,15 @@ fn decode_text(tokens: &[u32]) -> Result<String> {
     if tokens.is_empty() {
         return Ok(String::new());
     }
-    let dec = chat::Decoder::new();
-    let mut text = String::new();
-    match dec.feed(tokens)? {
-        chat::Event::Delta(s) | chat::Event::Done(s) => text.push_str(&s),
-        _ => {}
-    }
+    let mut dec = TextDecoder::new();
+    let mut text = dec.feed(tokens);
+    text.push_str(&dec.finish());
     Ok(text)
 }
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<String> {
+    let template = Format::asked(input.format.as_deref())?;
     let question = input.question;
     let num_candidates = input.num_candidates;
     let temperature = input.temperature.max(1e-4);
@@ -77,8 +79,7 @@ async fn main(input: Input) -> Result<String> {
     // Shared prefix: system + question via the deferred-system `system_user`
     // form, plus the assistant cue. The cue is identical for every candidate so
     // it folds into the shared prefill.
-    let mut prefix = chat::system_user(SYSTEM_PROMPT, &question);
-    prefix.extend(chat::cue());
+    let mut prefix = template.prompt(Some(SYSTEM_PROMPT), &question, None)?;
     if prefix.is_empty() {
         prefix.push(0);
     }
@@ -145,7 +146,7 @@ async fn main(input: Input) -> Result<String> {
         let mut done = vec![false; num_candidates];
         for (c, &t) in g0s.iter().enumerate().take(num_candidates) {
             let t = t as u32;
-            if chat::is_stop(t) {
+            if template.is_stop(t) {
                 done[c] = true;
             } else {
                 cand_tokens[c].push(t);
@@ -198,7 +199,7 @@ async fn main(input: Input) -> Result<String> {
                     continue; // lane keeps firing; its output is ignored
                 }
                 let t = t as u32;
-                if chat::is_stop(t) {
+                if template.is_stop(t) {
                     done[c] = true;
                 } else {
                     cand_tokens[c].push(t);

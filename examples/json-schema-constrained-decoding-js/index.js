@@ -32,12 +32,10 @@ export function main(input) {
 
   const vocab = model.outputVocabSize();
   const ws = new WorkingSet();
-  const constraint = new grammar.Matcher(grammar.Grammar.fromJsonSchema(schema), chat.stopTokens());
+  const fmt = chat.Format.asked(input.format);
+  const constraint = new grammar.Matcher(grammar.Grammar.fromJsonSchema(schema), fmt.stopTokens());
 
-  let prompt = [
-    ...chat.systemUser('Generate only the requested JSON value, with no markdown or explanation.', promptText),
-    ...chat.cue(),
-  ];
+  let prompt = fmt.prompt('Generate only the requested JSON value, with no markdown or explanation.', promptText);
   if (prompt.length === 0) prompt = [0];
   const n = prompt.length;
 

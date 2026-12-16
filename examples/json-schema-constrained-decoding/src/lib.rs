@@ -3,7 +3,7 @@
 //! The host grammar matcher advances after every accepted token and supplies
 //! the next allowed-token mask to an ETA `mask_apply` + argmax epilogue.
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::mask::bit_allowed;
@@ -131,6 +131,9 @@ impl DecodePass {
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     #[serde(default)]
@@ -171,6 +174,7 @@ fn default_max_tokens() -> usize {
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<String> {
+    let template = Format::asked(input.format.as_deref())?;
     if input.max_tokens == 0 {
         return Err("max_tokens must be at least 1".into());
     }
@@ -185,18 +189,17 @@ async fn main(input: Input) -> Result<String> {
     let ws = WorkingSet::new();
     let constraint = Matcher::new(
         &Grammar::from_json_schema(&input.schema)?,
-        &chat::stop_tokens(),
+        &template.stop_tokens()?,
     );
 
     let mut prompt = if let Some(toks) = input.prompt_tokens {
         toks
     } else {
-        let mut p = chat::system_user(
-            "Generate only the requested JSON value, with no markdown or explanation.",
+        template.prompt(
+            Some("Generate only the requested JSON value, with no markdown or explanation."),
             &input.prompt,
-        );
-        p.extend(chat::cue_without_thinking());
-        p
+            Some(false),
+        )?
     };
     if prompt.is_empty() {
         prompt.push(0);

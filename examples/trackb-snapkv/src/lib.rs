@@ -123,7 +123,7 @@ async fn main(input: Input) -> Result<Output> {
     let mut prompt = if let Some(toks) = input.prompt_tokens {
         toks
     } else {
-        let mut p = inferlet::chat::prefix();
+        let mut p = inferlet::model::role("bos").into_iter().collect::<Vec<_>>();
         p.extend(model::encode(&input.prompt));
         p
     };

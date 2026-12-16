@@ -27,12 +27,15 @@
 //! argument as classifier-free guidance: the difference is a per-stream
 //! constant that cancels in the softmax.
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_context")]
     context: String,
     #[serde(default = "default_query")]
@@ -87,6 +90,7 @@ fn cad_pick(
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<String> {
+    let template = Format::asked(input.format.as_deref())?;
     if !input.alpha.is_finite() || input.alpha < 0.0 {
         return Err("alpha must be finite and non-negative".into());
     }
@@ -102,17 +106,19 @@ async fn main(input: Input) -> Result<String> {
     // system prompt, chat scaffolding, instruction wording — is held fixed so
     // the only difference between the two streams is the context itself.
     let with_context_text = format!("{}\n\n{}", input.context, input.query);
-    let mut cond_prompt = chat::system_user(
-        "Answer using only the provided context.",
+    let mut cond_prompt = template.prompt(
+        Some("Answer using only the provided context."),
         &with_context_text,
-    );
-    cond_prompt.extend(chat::cue());
+        None,
+    )?;
     if cond_prompt.is_empty() {
         cond_prompt.push(0);
     }
-    let mut uncond_prompt =
-        chat::system_user("Answer using only the provided context.", &input.query);
-    uncond_prompt.extend(chat::cue());
+    let mut uncond_prompt = template.prompt(
+        Some("Answer using only the provided context."),
+        &input.query,
+        None,
+    )?;
     if uncond_prompt.is_empty() {
         uncond_prompt.push(0);
     }
@@ -188,7 +194,7 @@ async fn main(input: Input) -> Result<String> {
         shifts += row[1] as u64;
         kl_total += row[2] as f64;
         scored += 1;
-        if chat::is_stop(token) {
+        if template.is_stop(token) {
             return Ok(ControlFlow::Break(()));
         }
         generated.push(token);

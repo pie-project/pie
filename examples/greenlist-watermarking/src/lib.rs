@@ -10,12 +10,15 @@
 //! greenlist. Hashing the vocabulary on the host cost five milliseconds a
 //! token — most of the token — and pinned the loop to one fire in flight.
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     #[serde(default = "default_max_tokens")]
@@ -70,6 +73,7 @@ fn watermarked_sample(
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<String> {
+    let template = Format::asked(input.format.as_deref())?;
     if !(0.0..=1.0).contains(&input.gamma) {
         return Err("gamma must be between 0 and 1".into());
     }
@@ -83,8 +87,7 @@ async fn main(input: Input) -> Result<String> {
     let vocab = model::output_vocab_size();
     let ws = WorkingSet::new();
 
-    let mut prompt = chat::system_user("You are a helpful assistant.", &input.prompt);
-    prompt.extend(chat::cue());
+    let mut prompt = template.prompt(Some("You are a helpful assistant."), &input.prompt, None)?;
     if prompt.is_empty() {
         prompt.push(0);
     }
@@ -115,11 +118,11 @@ async fn main(input: Input) -> Result<String> {
     let first = first_out.take_host::<i32>().await? as u32;
 
     let mut generated = Vec::with_capacity(input.max_tokens);
-    if !chat::is_stop(first) {
+    if !template.is_stop(first) {
         generated.push(first);
     }
 
-    if generated.len() < input.max_tokens && !chat::is_stop(first) {
+    if generated.len() < input.max_tokens && !template.is_stop(first) {
         let token_in = Channel::from([first as i32]);
         let rng = Channel::from([0x9e37_u32, 0]);
         let embed_indptr = Channel::from([0u32, 1]);
@@ -153,7 +156,7 @@ async fn main(input: Input) -> Result<String> {
             decode.submit(&pipeline).context("watermark decode")?;
             submitted += 1;
             let token = token_out.take_host::<i32>().await? as u32;
-            if chat::is_stop(token) {
+            if template.is_stop(token) {
                 break;
             }
             generated.push(token);

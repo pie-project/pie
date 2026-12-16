@@ -46,7 +46,8 @@ export function main(input) {
 
   // The model's opening (`<bos>` where it has one) before the raw text: a
   // gemma without it answers noise.
-  let prompt = [...chat.prefix(), ...model.encode(promptText)];
+  const fmt = chat.Format.asked(input.format);
+  let prompt = [...fmt.prefix(), ...model.encode(promptText)];
   if (prompt.length === 0) prompt = [0];
   const n = prompt.length;
 
@@ -79,7 +80,7 @@ export function main(input) {
   const pipe = new Pipeline();
   pipe.submit(fwdP);
   // A stop token ends the text and is not part of it, as `top-a-sampling` ends it.
-  const stop = new Set(chat.stopTokens());
+  const stop = new Set(fmt.stopTokens());
   const g0 = tokOutP.takeScalar();
   s1.push(s1OutP.takeScalar());
   s2.push(s2OutP.takeScalar());
