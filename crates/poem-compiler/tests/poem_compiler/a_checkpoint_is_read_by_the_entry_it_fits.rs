@@ -26,9 +26,35 @@ use crate::every_qwen35_entry_is_served_as_pinned::PINS;
 const TWINS: [&[&str]; 4] = [
     &["qwen36_27b", "qwen38_27b"],
     &["qwen36_27b_mini", "qwen38_27b_mini"],
-    &["qwen35_a3b", "qwen36_35b_a3b"],
-    &["ornith15_397b", "qwen35_397b_a17b"],
+    &["qwen35(size=a3b)", "qwen36_35b_a3b"],
+    &["ornith15_397b", "qwen35(size=397b_a17b)"],
 ];
+
+/// The programs Qwen 3.5's entry makes of its sizes' arguments, beside the
+/// entries taking none: what a host that names no arguments chooses among.
+const QWEN35_SIZES: [&str; 10] = [
+    "qwen35(size=tiny)",
+    "qwen35(size=d0p8b)",
+    "qwen35(size=d2b)",
+    "qwen35(size=d3b)",
+    "qwen35(size=d4b)",
+    "qwen35(size=d9b)",
+    "qwen35(size=a3b)",
+    "qwen35(size=122b_a10b)",
+    "qwen35(experts=16,layers=8,size=122b_a10b,vision=false)",
+    "qwen35(size=397b_a17b)",
+];
+
+/// The programs a checkpoint is identified among, in order: each entry
+/// taking no arguments, and in Qwen 3.5's place each of [`QWEN35_SIZES`].
+fn candidates() -> Vec<String> {
+    (entries().iter())
+        .flat_map(|stem| match stem.as_str() {
+            "qwen35" => QWEN35_SIZES.map(str::to_string).to_vec(),
+            _ => vec![stem.clone()],
+        })
+        .collect()
+}
 
 fn identified(
     dir: &Scratch,
@@ -36,12 +62,12 @@ fn identified(
     released: Option<BTreeMap<String, u32>>,
 ) -> Result<Deployment, Unidentified> {
     let metadata = checkpoint::file::read::parse_metadata(dir.path()).unwrap();
-    let mut shelf = Shelf::over(poem::star::Source::dir(models()));
-    let programs = entries().iter().map(|stem| {
-        let program = shelf
-            .open(&format!("{stem}.poem"))
-            .unwrap_or_else(|e| panic!("`{stem}`: {e:#}"));
-        (stem.as_str(), program)
+    let source = poem::star::Source::dir(models());
+    let spellings = candidates();
+    let programs = spellings.iter().map(|spelling| {
+        let program = poem_compiler::catalog::open_spelled(&source, spelling)
+            .unwrap_or_else(|e| panic!("`{spelling}`: {e}"));
+        (spelling.as_str(), program)
     });
     // A host loads the release's file by the entry's spec; here, the specials
     // the spec pins against the added tokens the release's spells.
@@ -62,8 +88,19 @@ fn every_stored_checkpoint_is_read_by_its_entry_or_listed_among_its_twins() {
     let mut wrong = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for pin in PINS.iter().filter(|p| p.target.is_none()) {
-        let stem = pin.entry.trim_end_matches(".poem");
-        if !seen.insert((stem, format!("{:?}", pin.layout), pin.parts, pin.drafter)) {
+        // Identified among the sizes, drafting by none: the drafter a pin
+        // names is its arguments', no checkpoint's.
+        let spelled = pin.entry.trim_end_matches(".poem");
+        let stem = match pin.drafter {
+            Some(d) => spelled.replace(&format!("drafter={d},"), ""),
+            None => spelled.to_string(),
+        };
+        if !seen.insert((
+            stem.clone(),
+            format!("{:?}", pin.layout),
+            pin.parts,
+            pin.drafter,
+        )) {
             continue;
         }
         let dir = Scratch::new(&format!("identified-{}", pin.older));
@@ -76,12 +113,14 @@ fn every_stored_checkpoint_is_read_by_its_entry_or_listed_among_its_twins() {
         let right = match &found {
             Ok(served) => {
                 served.name == stem
-                    && served.deploy.drafter.as_deref() == pin.drafter
-                    && served.deploy.parts == pin.parts
+                    && served.deploy.parts
+                        == (pin.parts.iter().filter(|p| **p != "mtp" && **p != "eagle"))
+                            .copied()
+                            .collect::<Vec<_>>()
             }
             Err(Unidentified::Several { entries }) => TWINS
                 .iter()
-                .any(|twins| twins.contains(&stem) && entries.as_slice() == *twins),
+                .any(|twins| twins.contains(&stem.as_str()) && entries.as_slice() == *twins),
             Err(Unidentified::None { .. }) => false,
         };
         if !right {
@@ -102,9 +141,9 @@ fn stored(older: &str) -> (Scratch, ztensor::Source) {
 #[test]
 fn a_miniature_and_a_small_size_are_read_by_their_entries() {
     for (older, entry) in [
-        ("qwen35-tiny-u4g64-kv-bf16", "qwen35_tiny"),
-        ("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", "qwen35_d0p8b"),
-        ("qwen35-d9b-mtp-bf16-kv-bf16", "qwen35_d9b"),
+        ("qwen35-tiny-u4g64-kv-bf16", "qwen35(size=tiny)"),
+        ("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", "qwen35(size=d0p8b)"),
+        ("qwen35-d9b-mtp-bf16-kv-bf16", "qwen35(size=d9b)"),
         ("qwen36-35b-a3b-mini-u4g64-kv-bf16", "qwen36_35b_a3b_mini"),
     ] {
         let (dir, src) = stored(older);
@@ -265,21 +304,24 @@ fn an_entry_stating_no_tower_is_listed_where_the_checkpoint_holds_one() {
     assert_eq!(
         identified(&dir, &src, None).map(|d| d.name).unwrap_err(),
         Unidentified::Several {
-            entries: vec!["qwen35_a3b".to_string(), "qwen36_35b_a3b".to_string()]
+            entries: vec!["qwen35(size=a3b)".to_string(), "qwen36_35b_a3b".to_string()]
         }
     );
 }
 
 #[test]
 fn no_other_family_s_format_recognizes_a_qwen_3_5_checkpoint() {
-    let tiny = PINS.iter().find(|p| p.entry == "qwen35_tiny.poem").unwrap();
+    let tiny = PINS
+        .iter()
+        .find(|p| p.entry == "qwen35(size=tiny).poem")
+        .unwrap();
     for layout in [Layout::Hf, Layout::Mlx] {
         let dir = Scratch::new(&format!("recognized-{layout:?}"));
         let src = qwen35_checkpoint(dir.path(), &tiny.dims, layout);
         let mut shelf = Shelf::over(poem::star::Source::dir(models()));
         for stem in entries() {
             let program = shelf.open(&format!("{stem}.poem")).unwrap();
-            let own = program.files().any(|f| f == "lib/qwen35.poem");
+            let own = program.files().any(|f| f == "qwen35.poem");
             let foreign = matches!(program.fits(&src), Fit::Foreign);
             assert!(foreign || own, "{layout:?}: `{stem}`");
         }
@@ -1060,7 +1102,10 @@ fn misrecognized(releases: Vec<Release>) {
 
 #[test]
 fn a_checkpoint_no_entry_reads_names_the_nearest_and_what_it_misses() {
-    let tiny = PINS.iter().find(|p| p.entry == "qwen35_tiny.poem").unwrap();
+    let tiny = PINS
+        .iter()
+        .find(|p| p.entry == "qwen35(size=tiny).poem")
+        .unwrap();
     // Nothing of a format the entries read.
     let dir = Scratch::new("identify-foreign");
     let src = qwen35_checkpoint_with(dir.path(), &tiny.dims, Layout::Hf, |tensors| {
@@ -1084,7 +1129,7 @@ fn a_checkpoint_no_entry_reads_names_the_nearest_and_what_it_misses() {
     else {
         panic!("a checkpoint missing a weight is read");
     };
-    assert_eq!(entry, "qwen35_tiny");
+    assert_eq!(entry, "qwen35(size=tiny)");
     assert!(miss.contains(lost), "{miss}");
     // A size no entry states.
     let dir = Scratch::new("identify-other-size");
@@ -1099,7 +1144,7 @@ fn a_checkpoint_no_entry_reads_names_the_nearest_and_what_it_misses() {
     else {
         panic!("a checkpoint of another size is read");
     };
-    assert_eq!(entry, "qwen35_tiny");
+    assert_eq!(entry, "qwen35(size=tiny)");
     assert!(miss.contains("mlp"), "{miss}");
 }
 

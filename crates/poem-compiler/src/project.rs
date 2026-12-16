@@ -2048,7 +2048,10 @@ mod tests {
             ("llama31_8b-bf16-kv-bf16", 32u32),
             ("gemma4-e4b-bf16-kv-bf16", 42u32),
             ("gemma4-e4b-mini-l6-bf16-kv-bf16", 6u32),
-            ("qwen35_d0p8b-vision-mtp-bf16-kv-bf16", 24u32),
+            (
+                "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16",
+                24u32,
+            ),
             ("qwen38-flash-next-mini-bf16-kv-bf16", 4u32),
             (
                 "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",

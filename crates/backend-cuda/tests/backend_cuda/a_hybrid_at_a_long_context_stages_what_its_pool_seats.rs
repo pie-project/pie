@@ -18,7 +18,7 @@ use poem_compiler::Budget;
 use poem_compiler::catalog::Deployment;
 use poem_ir::Trace;
 
-const ENTRY: &str = "qwen35_tiny.poem";
+const ENTRY: &str = "qwen35(size=tiny).poem";
 /// Qwen 3.5's own context.
 const CONTEXT: u32 = 262_144;
 const LANES: u32 = 128;
@@ -46,7 +46,7 @@ fn program() -> Program {
     let mut files = vec![(ENTRY.to_string(), read(&models.join(ENTRY)))];
     files.extend(poem::star::shared_files(&models).expect("the shared files are read"));
     let source = Source::files(files).expect("the files are held");
-    Program::open(&source, ENTRY).unwrap_or_else(|why| panic!("{why:#}"))
+    poem_compiler::catalog::open_spelled(&source, ENTRY).unwrap_or_else(|why| panic!("{why:#}"))
 }
 
 /// The trace's planes seeded by name, small around zero (a norm's around

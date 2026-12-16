@@ -448,7 +448,7 @@ mod tests {
     #[test]
     fn a_layer_program_schedules_its_kernels() {
         for (name, nrm, mixk, act, ple, kvs, hg) in [
-            ("qwen35_d9b-bf16-kv-bf16", 0, 0, 0, 0, 0, 0),
+            ("qwen35(size=d9b)-bf16-kv-bf16", 0, 0, 0, 0, 0, 0),
             ("llama31_8b-bf16-kv-bf16", 0, 0, 0, 0, 0, 0),
             ("gemma4-e4b-bf16-kv-bf16", 1, 1, 1, 1, 1, 0),
             ("gemma4-12b-bf16-kv-bf16", 1, 1, 1, 0, 0, 1),
@@ -496,8 +496,8 @@ mod tests {
     #[test]
     fn a_short_last_reduction_group_composes() {
         for (name, set) in [
-            ("qwen35_d9b-bf16-kv-bf16", "G2=5"),
-            ("qwen35_d9b-bf16-kv-bf16", "G2Y=5"),
+            ("qwen35(size=d9b)-bf16-kv-bf16", "G2=5"),
+            ("qwen35(size=d9b)-bf16-kv-bf16", "G2Y=5"),
             ("gpt_oss_20b-bf16-mxfp4-kv-bf16", "G2=5"),
         ] {
             let p = searched(name);

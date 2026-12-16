@@ -874,9 +874,11 @@ mod tests {
     fn qwen35_reads_its_released_tokenizers_and_their_repacks() {
         let dirs = std::env::var("PIE_QWEN35_TOKENIZERS").expect("set the variable");
         let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-        let program =
-            poem::star::Program::open(&poem::star::Source::dir(models), "qwen35_d0p8b.poem")
-                .unwrap_or_else(|e| panic!("{e:#}"));
+        let program = poem_compiler::catalog::open_spelled(
+            &poem::star::Source::dir(models),
+            "qwen35(size=d0p8b).poem",
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
         let (spec, _) = &program.tokenizers()["tokenizer"];
         assert_eq!(spec.vocab, 248070);
         let mut read_ones = Vec::new();
@@ -951,8 +953,8 @@ mod tests {
         let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
         for entry in ["sdxl_base_1p0.poem", "sd35_medium.poem"] {
             let source = poem::star::Source::dir(&models);
-            let program =
-                poem::star::Program::open(&source, entry).unwrap_or_else(|e| panic!("{e:#}"));
+            let program = poem_compiler::catalog::open_spelled(&source, entry)
+                .unwrap_or_else(|e| panic!("{e:#}"));
             let (spec, candidates) = &program.tokenizers()["tokenizer_2"];
             let released = read(spec, candidates, Path::new(&dir)).unwrap();
             // As an artifact carries it, too.
@@ -1205,7 +1207,8 @@ mod tests {
              specials = {{\"<|end|>\": {end}}})), lambda s, inputs: None, checkpoints = read)\n"
         );
         let source = poem::star::Source::files([("entry.poem", entry.as_str())]).unwrap();
-        poem::star::Program::open(&source, "entry.poem").unwrap_or_else(|e| panic!("{e:#}"))
+        poem_compiler::catalog::open_spelled(&source, "entry.poem")
+            .unwrap_or_else(|e| panic!("{e:#}"))
     }
 
     #[test]
@@ -1258,8 +1261,8 @@ mod tests {
              lambda s, inputs: None, checkpoints = read)\n"
         );
         let source = poem::star::Source::files([("entry.poem", entry.as_str())]).unwrap();
-        let program =
-            poem::star::Program::open(&source, "entry.poem").unwrap_or_else(|e| panic!("{e:#}"));
+        let program = poem_compiler::catalog::open_spelled(&source, "entry.poem")
+            .unwrap_or_else(|e| panic!("{e:#}"));
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("tokenizer_2")).unwrap();
         for file in ["tokenizer.json", "tokenizer_2/tokenizer.json"] {

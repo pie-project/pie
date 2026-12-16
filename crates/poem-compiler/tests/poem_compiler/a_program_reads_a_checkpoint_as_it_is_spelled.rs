@@ -36,7 +36,7 @@ pub(crate) const QWEN35_TINY: Qwen35 = Qwen35 {
 fn qwen35_tiny_reads_its_checkpoint_as_stored_and_at_a_target() {
     let dir = Scratch::new("qwen35-tiny");
     let src = qwen35_hf(dir.path(), &QWEN35_TINY);
-    let stored = served("qwen35_tiny.poem", &src).unwrap_or_else(|e| panic!("{e}"));
+    let stored = served("qwen35(size=tiny).poem", &src).unwrap_or_else(|e| panic!("{e}"));
     let contract = loads(&stored, &src).unwrap_or_else(|e| panic!("{e}"));
     // The release spells a GDN's q, k and v in one tensor, and one table,
     // which the head ties to.
@@ -44,7 +44,7 @@ fn qwen35_tiny_reads_its_checkpoint_as_stored_and_at_a_target() {
     let reads = format!("{:?}", contract.tensors);
     assert!(reads.contains(&format!("{p}.layers.0.linear_attn.in_proj_qkv.weight")));
     assert!(read_of(&contract, "embed").contains(&format!("{p}.embed_tokens.weight")));
-    let u4 = imported("qwen35_tiny.poem", Dtype::U4g64.into(), &[], None)
+    let u4 = imported("qwen35(size=tiny).poem", Dtype::U4g64.into(), &[], None)
         .unwrap_or_else(|e| panic!("{e}"));
     loads(&u4, &src).unwrap_or_else(|e| panic!("{e}"));
 }
@@ -56,13 +56,13 @@ fn a_program_against_another_family_s_deployment_is_caught() {
     // digests after it.
     let why = gate(
         "qwen36-27b-bonsai-mini-bf16-kv-bf16",
-        "qwen35_tiny.poem",
+        "qwen35(size=tiny).poem",
         None,
         None,
     )
     .unwrap_err();
     assert!(
-        why.contains("qwen35_tiny.poem")
+        why.contains("qwen35(size=tiny).poem")
             && (why.contains("differs") || why.contains("the graph is")),
         "{why}"
     );
@@ -125,19 +125,29 @@ pub(crate) const QWEN35_D0P8B: Qwen35 = Qwen35 {
     dflash: None,
 };
 
+/// Qwen 3.5 0.8B drafting by `drafter`, or by none.
+fn d0p8b(drafter: Option<&str>) -> String {
+    match drafter {
+        Some(d) => format!("qwen35(drafter={d},size=d0p8b)"),
+        None => "qwen35(size=d0p8b)".to_string(),
+    }
+}
+
 #[test]
 fn qwen35_0p8b_serves_the_tower_its_checkpoint_holds() {
     let dir = Scratch::new("qwen35-d0p8b");
     let src = qwen35_hf(dir.path(), &QWEN35_D0P8B);
-    let whole = served("qwen35_d0p8b.poem", &src).unwrap_or_else(|e| panic!("{e}"));
+    let whole = served("qwen35(size=d0p8b).poem", &src).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(whole.deploy.parts, ["vision"]);
     loads(&whole, &src).unwrap_or_else(|e| panic!("{e}"));
-    // The checkpoint holds the tower: the program finds the part in it, and
-    // drafting by itself, which holds no weight.
-    let live = program("qwen35_d0p8b.poem").live_parts(&src).unwrap();
+    // The checkpoint holds the tower: the program finds the part in it; and,
+    // drafting by itself, that drafter too, which holds no weight.
+    let live = program("qwen35(size=d0p8b).poem").live_parts(&src).unwrap();
+    assert_eq!(live.into_iter().collect::<Vec<_>>(), ["vision"]);
+    let live = program(&d0p8b(Some("self"))).live_parts(&src).unwrap();
     assert_eq!(live.into_iter().collect::<Vec<_>>(), ["self", "vision"]);
     // Text alone reads nothing of the tower.
-    let text = imported("qwen35_d0p8b.poem", Dtype::Bf16.into(), &[], None)
+    let text = imported("qwen35(size=d0p8b).poem", Dtype::Bf16.into(), &[], None)
         .unwrap_or_else(|e| panic!("{e}"));
     let contract = loads(&text, &src).unwrap_or_else(|e| panic!("{e}"));
     assert!(
@@ -150,7 +160,7 @@ fn qwen35_0p8b_serves_the_tower_its_checkpoint_holds() {
 
 #[test]
 fn a_still_s_markers_are_pinned_at_the_release_s_ids() {
-    let program = program("qwen35_d0p8b.poem");
+    let program = program("qwen35(size=d0p8b).poem");
     let released = added_tokens("qwen35_added_tokens");
     let (spec, _) = &program.tokenizers()["tokenizer"];
     for marker in ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"] {
@@ -173,7 +183,7 @@ fn a_still_s_markers_are_pinned_at_the_release_s_ids() {
 fn qwen35_0p8b_reads_its_release() {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
     let release = std::path::Path::new(&home).join(".cache/pie-e2e/sources/Qwen--Qwen3.5-0.8B");
-    let program = program("qwen35_d0p8b.poem");
+    let program = program("qwen35(size=d0p8b).poem");
     let (spec, _) = &program.tokenizers()["tokenizer"];
     tokenizer::Tokenizer::from_spec_file(spec, &release.join("tokenizer.json"))
         .unwrap_or_else(|e| panic!("{e:#}"));
@@ -185,7 +195,7 @@ fn qwen35_0p8b_reads_its_release() {
         (&[], Some("mtp")),
         (&["vision"], Some("mtp")),
     ] {
-        let d = imported("qwen35_d0p8b.poem", Dtype::Bf16.into(), parts, drafter)
+        let d = imported(&d0p8b(drafter), Dtype::Bf16.into(), parts, drafter)
             .unwrap_or_else(|e| panic!("{parts:?} {drafter:?}: {e}"));
         loads(&d, &src).unwrap_or_else(|e| panic!("{parts:?} {drafter:?}: {e}"));
     }
@@ -197,14 +207,14 @@ fn qwen35_0p8b_reads_an_mlx_checkpoint() {
     // embedding channels last, read through a gather.
     let dir = Scratch::new("qwen35-d0p8b-mlx");
     let src = qwen35_checkpoint(dir.path(), &QWEN35_D0P8B, Layout::Mlx);
-    let d = served("qwen35_d0p8b.poem", &src).unwrap_or_else(|e| panic!("{e}"));
+    let d = served("qwen35(size=d0p8b).poem", &src).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(d.deploy.parts, ["vision"]);
     let contract = loads(&d, &src).unwrap_or_else(|e| panic!("{e}"));
     assert!(read_of(&contract, "final_norm.w").contains("Bias"));
     assert!(read_of(&contract, "tower.patch_embed.w").contains("Gather"));
     let hf = Scratch::new("qwen35-d0p8b-mlx-hf");
     let src = qwen35_hf(hf.path(), &QWEN35_D0P8B);
-    let d = served("qwen35_d0p8b.poem", &src).unwrap_or_else(|e| panic!("{e}"));
+    let d = served("qwen35(size=d0p8b).poem", &src).unwrap_or_else(|e| panic!("{e}"));
     let contract = loads(&d, &src).unwrap_or_else(|e| panic!("{e}"));
     assert!(!read_of(&contract, "final_norm.w").contains("Bias"));
 }
@@ -223,7 +233,7 @@ fn qwen35_0p8b_drafts_by_itself_by_mtp_and_by_eagle() {
         (&[], Some("mtp")),
         (&["vision"], Some("mtp")),
     ] {
-        let d = imported("qwen35_d0p8b.poem", Dtype::Bf16.into(), parts, drafter)
+        let d = imported(&d0p8b(drafter), Dtype::Bf16.into(), parts, drafter)
             .unwrap_or_else(|e| panic!("{parts:?} {drafter:?}: {e}"));
         let contract = loads(&d, &src).unwrap_or_else(|e| panic!("{parts:?} {drafter:?}: {e}"));
         assert_eq!(
@@ -232,20 +242,17 @@ fn qwen35_0p8b_drafts_by_itself_by_mtp_and_by_eagle() {
             "{parts:?} {drafter:?}"
         );
     }
-    let program = program("qwen35_d0p8b.poem");
-    assert_eq!(program.exclusive(), [vec!["mtp", "eagle", "self"]]);
-    let held = program.live_parts(&src).unwrap();
-    assert_eq!(
-        held.into_iter().collect::<Vec<_>>(),
-        ["mtp", "self", "vision"]
-    );
+    // Each program declares the one drafter its argument names.
+    let by_mtp = program(&d0p8b(Some("mtp")));
+    assert_eq!(by_mtp.exclusive(), [vec!["mtp"]]);
+    let held = by_mtp.live_parts(&src).unwrap();
+    assert_eq!(held.into_iter().collect::<Vec<_>>(), ["mtp", "vision"]);
     // A checkpoint shipping MTP's head drafts by it; one asked to, by itself.
-    let served = program.serving_parts(&src, None, None).unwrap();
+    let served = by_mtp.serving_parts(&src, None, None).unwrap();
     assert_eq!(served.into_iter().collect::<Vec<_>>(), ["mtp", "vision"]);
-    let served = program.serving_parts(&src, None, Some("self")).unwrap();
+    let by_itself = program(&d0p8b(Some("self")));
+    let served = by_itself.serving_parts(&src, None, Some("self")).unwrap();
     assert_eq!(served.into_iter().collect::<Vec<_>>(), ["self", "vision"]);
-    let served = program.serving_parts(&src, None, Some("mtp")).unwrap();
-    assert_eq!(served.into_iter().collect::<Vec<_>>(), ["mtp", "vision"]);
 
     // An EAGLE head merged in under `aux.`.
     let dir = Scratch::new("qwen35-d0p8b-eagle");
@@ -256,7 +263,7 @@ fn qwen35_0p8b_drafts_by_itself_by_mtp_and_by_eagle() {
     let src = qwen35_hf(dir.path(), &eagle);
     for parts in [&[][..], &["vision"]] {
         let d = imported(
-            "qwen35_d0p8b.poem",
+            &d0p8b(Some("eagle")),
             Dtype::Bf16.into(),
             parts,
             Some("eagle"),

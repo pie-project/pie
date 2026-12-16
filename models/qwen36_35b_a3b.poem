@@ -1,7 +1,7 @@
 # Qwen 3.6 35B-A3B: routed experts, its vision tower, its MTP head, and two
 # block drafters, z-lab's DFlash and DFlash2, drafting one at most.
 
-load("./lib/qwen35.poem", "qwen35")
+load("./qwen35.poem", "qwen35")
 
 A3B = struct(
     layers = 40,

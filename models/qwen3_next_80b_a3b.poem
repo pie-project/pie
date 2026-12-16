@@ -2,7 +2,7 @@
 # only, over Qwen 3's tokenizer; its release fuses each GDN's projections head
 # by head.
 
-load("./lib/qwen35.poem", "qwen35", "QWEN3_TOKENIZER")
+load("./qwen35.poem", "qwen35", "QWEN3_TOKENIZER")
 
 NEXT = struct(
     layers = 48,

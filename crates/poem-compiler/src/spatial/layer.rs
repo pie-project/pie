@@ -948,7 +948,7 @@ mod tests {
     /// Qwen3.5's GDN layer and gpt-oss's layer lower to their expected bodies.
     #[test]
     fn gdn_and_routed_layers_have_their_phases() {
-        let q = program("qwen35_d0p8b-bf16-kv-bf16").unwrap();
+        let q = program("qwen35(size=d0p8b)-bf16-kv-bf16").unwrap();
         assert_eq!(
             form(q.body(0)),
             "Rr12 Cr Mr2 Cc X34 Mc1 Rr16 Cr Mr1 Rc5 Cc Mc1 Rr4"
@@ -964,9 +964,9 @@ mod tests {
     #[test]
     fn shipping_models_lower() {
         for (name, bodies) in [
-            ("qwen35_d9b-bf16-kv-bf16", 2),
-            ("qwen35_d4b-bf16-kv-bf16", 2),
-            ("qwen35_d0p8b-bf16-kv-bf16", 2),
+            ("qwen35(size=d9b)-bf16-kv-bf16", 2),
+            ("qwen35(size=d4b)-bf16-kv-bf16", 2),
+            ("qwen35(size=d0p8b)-bf16-kv-bf16", 2),
             ("qwen3-8b-bf16-kv-bf16", 1),
             ("llama31_8b-bf16-kv-bf16", 1),
             ("gemma4-e2b-bf16-kv-bf16", 4),

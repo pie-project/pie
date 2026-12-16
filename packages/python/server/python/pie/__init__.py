@@ -7,7 +7,7 @@ of `@pie-project/server`.
 
     cfg = Config(
         server=ServerConfig(listen="127.0.0.1:0"),  # port 0: a free one; see server.url
-        model=ModelConfig(source="Qwen/Qwen3.5-0.8B", spec="qwen35_d0p8b"),
+        model=ModelConfig(source="Qwen/Qwen3.5-0.8B", spec="qwen35"),
         engine=EngineConfig(type="cuda", device=["cuda:0"]),
     )
 

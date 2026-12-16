@@ -346,11 +346,11 @@ impl Deployment {
             yarn: deploy.yarn,
             ..Knobs::default()
         };
-        let name = Path::new(&entry)
+        let stem = Path::new(&entry)
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or(&entry)
-            .to_string();
+            .unwrap_or(&entry);
+        let name = program_spelling(stem, program.args());
         // Naming none, it drafts by itself where it can (its weightless
         // drafter), as an older deployment naming none did: not where a cut
         // leaves it nothing to draft by.
@@ -441,11 +441,13 @@ impl Deployment {
                 marked.insert(part, vec![group]);
             }
         }
-        let id = Path::new(program.entry())
+        // A program's model is named by its entry's stem and its arguments
+        // (`qwen35(size=d4b)`), as a test spells a target of it.
+        let stem = Path::new(program.entry())
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or(program.entry())
-            .to_string();
+            .unwrap_or(program.entry());
+        let id = program_spelling(stem, program.args());
         let model = Model {
             id: id.clone(),
             mini: false,
@@ -1691,7 +1693,8 @@ pub fn deployment(name: &str) -> Option<&'static Deployment> {
 /// be stored in ways no one target is.
 fn target_spelled(name: &str) -> Option<&'static Deployment> {
     let (stem, rest) = name.split_once('-')?;
-    entries().iter().find(|entry| *entry == stem)?;
+    let (file, _) = spelled_program(stem)?;
+    entries().iter().find(|entry| *entry == file)?;
     let deploy = spelled_deploy(stem, rest)?;
     spelled_target(name, stem, deploy).ok()
 }
@@ -1713,7 +1716,8 @@ fn spelled(name: &str) -> Option<&'static Deployment> {
         return Some(d);
     }
     let (stem, rest) = name.split_once('-')?;
-    if !models_dir().join(format!("{stem}.poem")).is_file() {
+    let (file, _) = spelled_program(stem)?;
+    if !models_dir().join(format!("{file}.poem")).is_file() {
         return None;
     }
     let deploy = spelled_deploy(stem, rest)?;
@@ -1745,8 +1749,51 @@ fn spelled_target(name: &str, stem: &str, deploy: Deploy) -> Result<&'static Dep
         .or_insert(d))
 }
 
+/// The entry's stem and the arguments a program's spelling names:
+/// `qwen35(drafter=dflash,size=d9b)`, its entry `qwen35.poem` called with
+/// `size = "d9b", drafter = "dflash"`; a bare stem, with none. A value holds
+/// no `,`, `)` or `-`, which ends a spelling's program.
+#[must_use]
+pub fn spelled_program(spelling: &str) -> Option<(&str, poem::Args)> {
+    let Some((stem, args)) = spelling.split_once('(') else {
+        return Some((spelling, poem::Args::new()));
+    };
+    let args = args.strip_suffix(')')?;
+    let args = if args.is_empty() {
+        poem::Args::new()
+    } else {
+        poem::Args::parse(args.split(',')).ok()?
+    };
+    Some((stem, args))
+}
+
+/// The program `entry` spells under `source`: an entry's file
+/// (`qwen35.poem`), or a program's spelling ([`spelled_program`]),
+/// `.poem` after it or not (`qwen35(size=d9b)`).
+///
+/// # Errors
+///
+/// It spells no program, or the program does not open.
+pub fn open_spelled(source: &poem::star::Source, entry: &str) -> Result<Program, Refused> {
+    let spelling = entry.strip_suffix(".poem").unwrap_or(entry);
+    let (stem, args) =
+        spelled_program(spelling).ok_or_else(|| Refused(format!("`{entry}` spells no program")))?;
+    Program::open_with_args(source, &format!("{stem}.poem"), &args)
+        .map_err(|e| Refused(format!("`{entry}`: {e:#}")))
+}
+
+/// How `stem`'s entry called with `args` is spelled ([`spelled_program`]).
+#[must_use]
+pub fn program_spelling(stem: &str, args: &poem::Args) -> String {
+    if args.is_empty() {
+        return stem.to_string();
+    }
+    let args: Vec<String> = args.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!("{stem}({})", args.join(","))
+}
+
 /// The programs `models/` holds, each by its entry's stem, in order: every
-/// file at its top that binds a `MODEL`.
+/// file at its top that is an entry, opened with no arguments.
 pub fn entries() -> &'static [String] {
     static ENTRIES: LazyLock<Vec<String>> = LazyLock::new(|| {
         let dir = models_dir();
@@ -1859,12 +1906,14 @@ fn opened(entry: &str) -> Result<Arc<Program>, Refused> {
     {
         return Ok(program.clone());
     }
-    let file = format!("{entry}.poem");
+    let (stem, args) =
+        spelled_program(entry).ok_or_else(|| Refused(format!("`{entry}` spells no program")))?;
+    let file = format!("{stem}.poem");
     let program = SHELF
         .lock()
         .expect("the shelf's lock is poisoned")
-        .open(&file)
-        .map_err(|e| Refused(format!("`{file}` does not open: {e:#}")))?;
+        .open_with_args(&file, &args)
+        .map_err(|e| Refused(format!("`{entry}` does not open: {e:#}")))?;
     Ok(PROGRAMS
         .lock()
         .expect("the programs' lock is poisoned")

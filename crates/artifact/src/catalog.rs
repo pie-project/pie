@@ -342,8 +342,9 @@ static PROGRAM: RwLock<Option<Deployment>> = RwLock::new(None);
 
 /// The program `spec` names, as `[model] spec` (or the CLI's `<spec>`)
 /// states it: a path where it holds a `/` or ends `.poem`, opened as it is;
-/// else the stem of an entry shipped with pie (`share/pie/models/<stem>.poem`).
-/// Under an overlay a stem is the overlaid files' first.
+/// else the stem of an entry shipped with pie (`share/pie/models/<stem>.poem`),
+/// its arguments after it where it takes any (`qwen35(size=d4b)`). Under an
+/// overlay a stem is the overlaid files' first.
 pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
     // An entry is served bare: `{entry}-{deploy}` is the catalog's test
     // spelling of a target, not a name a server serves.
@@ -501,7 +502,8 @@ fn held_source() -> Source {
 /// The entry `stem` the overlay holds or pie ships (`models/<stem>.poem`),
 /// opened over the libraries of both; none where neither holds a file so
 /// named.
-fn held_entry(stem: &str) -> Option<Result<poem::star::Program, Refused>> {
+fn held_entry(spelling: &str) -> Option<Result<poem::star::Program, Refused>> {
+    let (stem, args) = poem_compiler::catalog::spelled_program(spelling)?;
     let file = format!("{stem}.poem");
     let shipped = shipped();
     let ships =
@@ -512,8 +514,8 @@ fn held_entry(stem: &str) -> Option<Result<poem::star::Program, Refused>> {
         return None;
     }
     Some(
-        poem::star::Program::open(&held_source(), &file)
-            .map_err(|e| Refused(format!("`{stem}`: {e:#}"))),
+        poem::star::Program::open_with_args(&held_source(), &file, &args)
+            .map_err(|e| Refused(format!("`{spelling}`: {e:#}"))),
     )
 }
 
@@ -541,11 +543,12 @@ pub fn serve_program(
         )));
     }
     let program = open_spec(spec)?;
-    let name = Path::new(program.entry())
+    // Named by its entry and its arguments, as an import spells it.
+    let stem = Path::new(program.entry())
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or(spec)
-        .to_string();
+        .unwrap_or(spec);
+    let name = poem_compiler::catalog::program_spelling(stem, program.args());
     if let Some(source) = &source {
         source
             .check(&name, "")
@@ -621,25 +624,20 @@ mod tests {
 
     #[test]
     fn the_shipped_catalog_loads_its_program_entries_left_out() {
-        // A program's entry (`qwen35_tiny.poem`) lies among the packages: the
+        // A program's entry (`qwen35.poem`) lies among the packages: the
         // catalog leaves it out.
-        assert!(
-            shipped_tree()
-                .packages
-                .iter()
-                .any(|(n, _)| n == "qwen35_tiny")
-        );
+        assert!(shipped_tree().packages.iter().any(|(n, _)| n == "qwen35"));
         assert_eq!(shipped_faults(), []);
         let catalog = shipped_catalog();
         assert!(catalog.package("qwen4").is_some());
-        assert!(catalog.package("qwen35_tiny").is_none());
+        assert!(catalog.package("qwen35").is_none());
         require().unwrap();
     }
 
     #[test]
     fn every_shipped_entry_opens_by_its_name() {
         let entries = entries();
-        assert!(entries.iter().any(|stem| stem == "qwen35_tiny"));
+        assert!(entries.iter().any(|stem| stem == "qwen35"));
         let shut: Vec<String> = entries
             .iter()
             .filter_map(|stem| open_spec(stem).err().map(|why| why.0))
@@ -696,11 +694,11 @@ mod tests {
         .unwrap();
         set_overlay_dir(Some(&dir)).unwrap();
         let mine = open_spec("mine").map(|p| p.entry().to_string());
-        let embeds = open_spec("qwen35_tiny").map(|p| p.entry().to_string());
+        let embeds = open_spec("qwen35(size=tiny)").map(|p| p.identity());
         set_overlay_dir(None).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(mine.unwrap(), "mine.poem");
-        assert_eq!(embeds.unwrap(), "qwen35_tiny.poem");
+        assert_eq!(embeds.unwrap(), "qwen35.poem size=tiny");
         assert!(open_spec("mine").is_err());
     }
 

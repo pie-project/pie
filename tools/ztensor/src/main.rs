@@ -82,7 +82,7 @@ pub struct ImportArgs {
     #[arg(long, value_name = "PATH")]
     pub aux: Option<String>,
 
-    /// A model's program, by its entry (`qwen35_d0p8b`, or a `.poem` path),
+    /// A model's program, by its entry (`qwen35(size=d0p8b)`, or a `.poem` path),
     /// imported to the target `--weights` states, or as the checkpoint is
     /// stored where none is given.
     #[arg(long, value_name = "ENTRY")]

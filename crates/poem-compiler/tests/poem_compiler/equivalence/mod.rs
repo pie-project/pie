@@ -538,8 +538,8 @@ pub fn imports_as_stored(
     src: &ztensor::Source,
     entry: &str,
 ) -> Result<BTreeMap<String, poem::Dtype>, String> {
-    let program =
-        Program::open(&poem::star::Source::dir(models()), entry).map_err(|e| format!("{e:#}"))?;
+    let program = poem_compiler::catalog::open_spelled(&poem::star::Source::dir(models()), entry)
+        .map_err(|e| format!("{e:#}"))?;
     let precisions = (program.stored_precisions(src)).map_err(|e| format!("{e:#}"))?;
     let told = precisions
         .iter()
@@ -563,7 +563,7 @@ fn gated(
     precisions: Precisions,
     knob: impl FnOnce(&mut Knobs),
 ) -> Result<Alike, String> {
-    let program = Program::open(&Source::dir(root()), entry)
+    let program = poem_compiler::catalog::open_spelled(&Source::dir(root()), entry)
         .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
     gate_program(
         deployment, entry, &program, checkpoint, ids, precisions, knob,
