@@ -51,7 +51,9 @@ fn qwen35_tiny_reads_its_checkpoint_as_stored_and_at_a_target() {
 
 #[test]
 fn a_program_against_another_family_s_deployment_is_caught() {
-    // The tiny program is no Bonsai: their graphs part at once.
+    // The tiny program is no Bonsai: their graphs part at once, told by
+    // their first difference while the older package is here and by their
+    // digests after it.
     let why = gate(
         "qwen36-27b-bonsai-mini-bf16-kv-bf16",
         "qwen35_tiny.poem",
@@ -60,7 +62,8 @@ fn a_program_against_another_family_s_deployment_is_caught() {
     )
     .unwrap_err();
     assert!(
-        why.contains("qwen35_tiny.poem") && why.contains("differs"),
+        why.contains("qwen35_tiny.poem")
+            && (why.contains("differs") || why.contains("the graph is")),
         "{why}"
     );
 }
