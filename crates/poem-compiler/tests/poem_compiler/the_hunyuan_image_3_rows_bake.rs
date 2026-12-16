@@ -333,7 +333,7 @@ fn the_mixture_is_a_renormalised_top_k_over_the_whole_bank_beside_a_shared_exper
 fn both_fact_columns_state_what_the_trace_does() {
     for deployment in ROWS {
         let catalog = row(deployment);
-        let facts = catalog.generative().expect("generative facts");
+        let facts = catalog.facts().expect("stated facts");
         let names = catalog
             .trace(Platform::Cuda)
             .facts
@@ -348,19 +348,25 @@ fn both_fact_columns_state_what_the_trace_does() {
             ),
             "{deployment}"
         );
-        let latent = facts.latent.expect("a latent space");
         assert_eq!(
             (
-                latent.channels,
-                latent.spatial_compression,
-                latent.temporal_compression
+                int(&facts, "latent.channels"),
+                int(&facts, "latent.spatial_compression"),
+                int(&facts, "latent.temporal_compression")
             ),
-            (model::LATENT_CHANNELS, model::SPATIAL_COMPRESSION, 1)
+            (
+                i64::from(model::LATENT_CHANNELS),
+                i64::from(model::SPATIAL_COMPRESSION),
+                1
+            )
         );
         // The program runs its flow schedule as its `schedule` reading, its
         // sigmas shifted by the constants its entry binds, and states none
         // as a fact.
-        assert!(facts.schedule.is_none(), "{deployment}");
+        assert!(
+            !facts.iter().any(|(name, _)| name.starts_with("schedule.")),
+            "{deployment}"
+        );
         let entry = if deployment == MINI {
             "hunyuanimage3_mini.poem"
         } else {
@@ -417,5 +423,13 @@ fn a_sharded_row_reduces_once_per_cut_projection() {
             reduces, want,
             "{deployment}: one collective per cut projection, and the logits"
         );
+    }
+}
+
+/// The whole number `facts` states as `name`.
+fn int(facts: &poem::facts::Facts, name: &str) -> i64 {
+    match facts.iter().find(|(n, _)| n == name) {
+        Some((_, poem::facts::FactValue::Int(v))) => *v,
+        other => panic!("`{name}` is stated as {other:?}"),
     }
 }
