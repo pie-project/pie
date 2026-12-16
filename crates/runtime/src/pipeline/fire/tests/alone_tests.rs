@@ -130,11 +130,28 @@ async fn a_waiting_reserve_settles_only_safe_pieces() -> Result<(), String> {
     use std::task::{Context, Waker};
 
     let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    for (engine, failed, deferred) in [(94, false, false), (95, true, false), (96, false, true)] {
-        let (fires, completion, kv, stores, failure) = pending_fire_fixture(Vec::new());
+    for (engine, failed, deferred, race) in [
+        (94, false, false, None),
+        (95, true, false, None),
+        (96, false, true, None),
+        (97, false, false, Some((false, false))),
+        (98, false, false, Some((true, false))),
+        (99, false, false, Some((false, true))),
+        (100, false, true, Some((false, false))),
+    ] {
+        let (shared, guest_blocked) = race.unwrap_or_default();
+        let model = shared.then(|| {
+            use crate::planner::budget_tests::{budgeted_model, stated};
+            let tracker = Arc::new(crate::store::vm::VmTracker::new(64));
+            let model = budgeted_model(&tracker, Some(27));
+            tracker.on_capacity(stated(29));
+            model
+        });
+        let (fires, completion, kv, stores, failure) = pending_fire_fixture(Vec::new(), model);
         let model = kv.model;
+        let swap_pages = if shared { 4096 } else { 0 };
         let planner = Arc::new(crate::planner::ResidencyPlanner::new(Arc::new(
-            crate::planner::RegistryPool::new(model, 0, false),
+            crate::planner::RegistryPool::new(model, 0, shared).with_vm_swap_pages(swap_pages),
         )));
         // With no drain task, finalization's wake runs the planner immediately.
         crate::planner::set_test_planner(0, engine, Some(planner.clone()));
@@ -146,7 +163,15 @@ async fn a_waiting_reserve_settles_only_safe_pieces() -> Result<(), String> {
         crate::planner::place(pid, engine);
         planner.register(pid);
         planner.note_admitted(pid);
-        let in_flight = planner.fire_in_flight(pid);
+        let mut in_flight = Some(planner.fire_in_flight(pid));
+        if race.is_some() {
+            let epoch = FireEpoch {
+                _txn: KvTxnGuard::new(model, 0, Some(kv::begin_fire(&mut stores.kv.lock()))),
+                _in_flight: in_flight.take(),
+            };
+            epoch.retire_on(&completion);
+            planner.arm_drain_task();
+        }
         let scope = crate::store::PipelineScope::failing_as(failure.clone(), || true);
         let residency = Arc::new(Mutex::new(ProcessResidency::default()));
         residency.lock().unwrap().pipelines.push(ResidentPipeline {
@@ -158,7 +183,7 @@ async fn a_waiting_reserve_settles_only_safe_pieces() -> Result<(), String> {
             let mut rs = stores.rs.lock().unwrap();
             let geometry = RsGeometry {
                 state_size: 1024,
-                buffer_page_tokens: PAGE,
+                buffer_page_tokens: if shared { 16 } else { PAGE },
             };
             let snapshot = rs.create_working_set(geometry);
             let prepared = rs::prepare(&mut rs, snapshot, 1).unwrap();
@@ -242,8 +267,42 @@ async fn a_waiting_reserve_settles_only_safe_pieces() -> Result<(), String> {
             "the hidden checkpoint holds the record"
         );
         assert_eq!(planner.diagnostics().rs_free.slots, 0);
-        resolve_test_completion(&completion, failed);
-        let result = asked.as_mut().now_or_never();
+        if guest_blocked {
+            use crate::{planner::budget_tests::is_firing, rt::test_clock};
+            test_clock::start();
+            for _ in 0..3 {
+                test_clock::advance(SEAT_WAIT);
+                drop(asked);
+                let after_cancel = is_firing(&planner, pid);
+                asked = Box::pin(piece(&mut ctx, 4, 12));
+                assert!(asked.as_mut().now_or_never().is_none());
+                let lapsed = !after_cancel && !is_firing(&planner, pid);
+                lapsed.then_some(()).ok_or("lapsed fire revived")?;
+            }
+        } else {
+            resolve_test_completion(&completion, failed);
+        }
+        let result = if race.is_some() {
+            tokio::time::sleep(crate::policy::pressure::AGAIN * 3).await;
+            let timeout = std::time::Duration::from_secs(2);
+            tokio::time::timeout(timeout, asked.as_mut()).await.ok()
+        } else {
+            asked.as_mut().now_or_never()
+        };
+        if guest_blocked || (deferred && race.is_some()) {
+            let error = result.expect("the wait ends").err().expect("starved");
+            assert!(error.contains("[starved]"), "{error}");
+            assert!(!fires.lock().unwrap().is_empty());
+            drop(asked);
+            if guest_blocked {
+                resolve_test_completion(&completion, failed);
+                crate::rt::test_clock::stop();
+            }
+            finalize_all(&mut ctx, &fires, false).await.unwrap();
+            crate::planner::release(pid);
+            crate::planner::set_test_planner(0, engine, None);
+            continue;
+        }
         let result = if deferred {
             assert!(result.is_none(), "the landed fold leaves the grant pending");
             assert!(fires.try_finalize_guard().is_some());

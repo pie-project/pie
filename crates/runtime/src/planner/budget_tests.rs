@@ -37,7 +37,7 @@ const PASSES: usize = 8;
 type Ask<'a> = Pin<Box<dyn std::future::Future<Output = Result<Acquired, PlannerError>> + 'a>>;
 
 /// The shard's statement of the budget: `chunks` chunks' worth of kv pages.
-pub(super) fn stated(chunks: u32) -> ::engine::CapacityUpdate {
+pub(crate) fn stated(chunks: u32) -> ::engine::CapacityUpdate {
     ::engine::CapacityUpdate {
         target_capacity_pages: chunks * LIST,
         pinned_pages: 0,
@@ -51,7 +51,7 @@ pub(super) fn stated(chunks: u32) -> ::engine::CapacityUpdate {
 /// and state stores under `tracker`, as the boot attaches them. A state
 /// record is two chunks (three pieces four a chunk, and one), or with
 /// `record` its first part's pieces a chunk each: `record + 1` chunks.
-pub(super) fn budgeted_model(tracker: &Arc<VmTracker>, record: Option<u32>) -> usize {
+pub(crate) fn budgeted_model(tracker: &Arc<VmTracker>, record: Option<u32>) -> usize {
     let mut facts = crate::store::shared::tests::facts();
     // Every segment backed: under a stated budget the shard backs what the
     // budget holds, and the pool's own room is every chunk.
@@ -915,4 +915,8 @@ fn settle_asks(
             }
         }
     }
+}
+
+pub(crate) fn is_firing(planner: &ResidencyPlanner, pid: ProcessId) -> bool {
+    planner.with_counts(|inner| inner.procs[&pid].firing())
 }

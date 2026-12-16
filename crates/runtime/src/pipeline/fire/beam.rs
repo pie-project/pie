@@ -3,6 +3,15 @@
 use super::*;
 use crate::inferlet::process::residency::pipeline_of;
 
+fn finalizable_front(queue: &VecDeque<PendingOp>) -> Option<&PendingOp> {
+    // A deferred fold can move the frozen row past the next piece's writes.
+    queue.front().filter(|op| {
+        matches!(op, PendingOp::Fire(fire) if !fire.device_geometry && !fire.kv.iter().any(|ws| {
+            matches!(ws.fold, Some(FoldAt { by: FoldBy::Settled { .. }, .. }))
+        }))
+    })
+}
+
 /// The planner's grant for a fire's `demand`.
 ///
 /// `alone`: what each unit of the fire takes on the device by itself
@@ -46,6 +55,11 @@ pub(super) async fn acquire_grant<C: FireContext>(
             }
         }
     }
+    let pipeline = pipeline_of(pid, pipeline_id);
+    let mut finishing = pipeline.as_ref().and_then(|(fires, _)| {
+        finalizable_front(&fires.lock().unwrap())?;
+        planner.finishing_fire(pid)
+    });
     // A yield may have dropped snapshots the demand was quoted against, so
     // the caller quotes it again rather than asking for the same.
     let acquired = crate::inferlet::process::said(
@@ -59,28 +73,21 @@ pub(super) async fn acquire_grant<C: FireContext>(
             biased;
             grant = &mut acquired => break grant,
             next = async {
-                let (fires, scope) = pipeline_of(pid, pipeline_id)?;
+                let (fires, scope) = pipeline.as_ref().filter(|_| finishing.is_some())?;
                 loop {
-                    let front = fires.lock().unwrap().front()?.completion_signal();
+                    let front = finalizable_front(&fires.lock().unwrap())?.completion_signal();
                     front.await;
                     let gate = fires.finalize_guard().await;
                     let mut queue = fires.lock().unwrap();
-                    let Some(PendingOp::Fire(fire)) = queue.front() else {
-                        return None;
-                    };
-                    // A deferred fold can move the frozen row past the next piece's writes.
-                    if fire.device_geometry || fire.kv.iter().any(|ws| {
-                        matches!(ws.fold, Some(FoldAt { by: FoldBy::Settled { .. }, .. }))
-                    }) {
-                        return None;
-                    }
-                    if fire.completion.is_settled() {
+                    let front = finalizable_front(&queue)?;
+                    if front.is_settled() {
                         return Some((queue.pop_front().unwrap(), scope, gate));
                     }
                 }
             } => next,
         };
         let Some((op, scope, _gate)) = next else {
+            drop(finishing.take());
             break acquired.await;
         };
         complete_finalize(ctx, finalize_op_await(op).await);
@@ -88,6 +95,7 @@ pub(super) async fn acquire_grant<C: FireContext>(
             return Err(format!("pipeline: pipeline failed: {reason}"));
         }
     };
+    drop(finishing);
     // A request the planner dropped while its process is still its own
     // (its entry gone under it) is asked again, quoted anew: a wait, never
     // the client's failure (a beam must not fail with "planner request

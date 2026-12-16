@@ -20,6 +20,7 @@
 //! [`FIRE_PROGRESS`] since the process last began or settled one, past which
 //! it is stalled as before.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -36,6 +37,9 @@ pub struct FireInFlight {
     pid: ProcessId,
     counted: bool,
 }
+
+/// Keeps a fire counted until the allocation waiter finalizes it.
+pub(crate) struct FinishingFire<'a>(&'a Arc<ResidencyPlanner>, ProcessId);
 
 impl ResidencyPlanner {
     /// `pid` binds a fire's slots: it counts as in flight until the token
@@ -77,6 +81,13 @@ impl ResidencyPlanner {
             pid,
             counted,
         }
+    }
+
+    pub(crate) fn finishing_fire(self: &Arc<Self>, pid: ProcessId) -> Option<FinishingFire<'_>> {
+        self.with_counts(|inner| {
+            inner.procs.get_mut(&pid)?.fires += 1;
+            Some(FinishingFire(self, pid))
+        })
     }
 
     fn fire_landed(self: &Arc<Self>, pid: ProcessId) {
@@ -222,6 +233,23 @@ impl Drop for FireInFlight {
             && let Some(planner) = self.planner.upgrade()
         {
             planner.fire_landed(self.pid);
+        }
+    }
+}
+
+impl Drop for FinishingFire<'_> {
+    fn drop(&mut self) {
+        let Self(planner, pid) = self;
+        let wake = planner.with_counts(|inner| {
+            inner.procs.get_mut(pid).is_some_and(|proc| {
+                // The tick cannot report a lapse once the last count is gone.
+                let wake = proc.fires == 1 && !proc.fire_lapsed;
+                proc.fires = proc.fires.saturating_sub(1);
+                wake
+            })
+        });
+        if wake && planner.returns.waiters.load(Ordering::Acquire) != 0 {
+            planner.poke();
         }
     }
 }

@@ -18,6 +18,7 @@ impl FireContext for TestContext {
 
 pub(crate) fn pending_fire_fixture(
     cells: BoundCells,
+    model: Option<usize>,
 ) -> (
     PendingFires,
     crate::engine::WorkItemCompletion,
@@ -25,7 +26,7 @@ pub(crate) fn pending_fire_fixture(
     crate::store::registry::Stores,
     PipelineFailure,
 ) {
-    let model = crate::store::registry::register_model(32, &[1], &[1]);
+    let model = model.unwrap_or_else(|| crate::store::registry::register_model(32, &[1], &[1]));
     let stores = crate::store::registry::get(model, 0);
     let (id, txn) = {
         let mut store = stores.kv.lock();
@@ -38,7 +39,7 @@ pub(crate) fn pending_fire_fixture(
             .expect("publish a real pending KV transaction");
         (id, txn)
     };
-    let ws = KvWorkingSet::new(model, 0, id, 32);
+    let ws = KvWorkingSet::new(model, 0, id, stores.kv_page_size);
     let completion = crate::engine::WorkItemCompletion::deferred_with_guard(None);
     let failure = Arc::new(Mutex::new(None));
     let fires = Arc::new(PendingFireQueue::new());
@@ -92,7 +93,7 @@ pub(crate) fn resolve_test_completion(
 async fn cancelled_full_drain_keeps_pending_kv_for_teardown() -> anyhow::Result<()> {
     use std::future::Future;
     for failed in [false, true] {
-        let (fires, completion, ws, stores, failure) = pending_fire_fixture(Vec::new());
+        let (fires, completion, ws, stores, failure) = pending_fire_fixture(Vec::new(), None);
         let mut context = TestContext {
             id: uuid::Uuid::new_v4(),
             resources: ResourceTable::new(),
@@ -144,7 +145,7 @@ impl std::task::Wake for Flag {
 async fn every_lane_waiting_on_the_front_fire_wakes_when_it_settles() -> anyhow::Result<()> {
     use std::future::Future;
     use std::sync::atomic::{AtomicBool, Ordering};
-    let (fires, completion, ws, _stores, _failure) = pending_fire_fixture(Vec::new());
+    let (fires, completion, ws, _stores, _failure) = pending_fire_fixture(Vec::new(), None);
     let mut context = TestContext {
         id: uuid::Uuid::new_v4(),
         resources: ResourceTable::new(),

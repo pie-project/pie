@@ -2220,7 +2220,8 @@ mod tests {
                 cell.lock().expect("test channel").read(),
                 Ok(7i32.to_ne_bytes().to_vec())
             );
-            let (fires, completion, ws, stores, failure) = pending_fire_fixture(vec![cell.clone()]);
+            let (fires, completion, ws, stores, failure) =
+                pending_fire_fixture(vec![cell.clone()], None);
             let mut context = ProcessCtx::new(
                 uuid::Uuid::new_v4(),
                 crate::inferlet::process::OutputMode::Discard,
