@@ -1,7 +1,7 @@
 use super::ProcessId;
 use std::collections::HashSet;
 
-use crate::store::rs::RsUnits;
+use crate::store::rs::{RsStore, RsUnits};
 
 /// The device's chunks by slot shape, each free and in all. In the
 /// degenerate mode a chunk is one slot of a pinned shape: a kv page (the list
@@ -1332,10 +1332,22 @@ impl RegistryPool {
         crate::store::registry::with_kv_lock(&stores.kv, tag, operation)
     }
 
+    fn with_kv_take<R>(
+        &self,
+        tag: &'static str,
+        operation: impl FnOnce(&mut crate::store::kv::KvStore) -> R,
+    ) -> R {
+        crate::store::vm::take_pages(self.engine, || self.with_kv_tagged(tag, operation))
+    }
+
     fn with_rs<R>(&self, operation: impl FnOnce(&mut crate::store::rs::RsStore) -> R) -> R {
         let stores = crate::store::registry::get(self.model, self.engine);
         let mut store = stores.rs.lock().unwrap();
         operation(&mut store)
+    }
+
+    fn with_rs_take<R>(&self, operation: impl FnOnce(&mut RsStore) -> R) -> R {
+        crate::store::vm::take_pages(self.engine, || self.with_rs(operation))
     }
 }
 
@@ -2298,7 +2310,7 @@ impl PoolPort for RegistryPool {
         &self,
         count: u32,
     ) -> Option<Vec<crate::store::kv::page_table::PhysicalKvPageId>> {
-        self.with_kv_tagged("planner-reserve", |kv| {
+        self.with_kv_take("planner-reserve", |kv| {
             let pages = kv.reserve_device_pages(count as usize);
             // Short is marked once the asker is queued ([`Self::grow`]): the
             // rung comes down for a mark no one is queued for.
@@ -2337,7 +2349,7 @@ impl PoolPort for RegistryPool {
         &self,
         count: u32,
     ) -> Vec<crate::store::kv::page_table::PhysicalKvPageId> {
-        self.with_kv_tagged("planner-reserve-up-to", |kv| {
+        self.with_kv_take("planner-reserve-up-to", |kv| {
             let take = (kv.free_committed() as u32).min(count);
             if take == 0 {
                 return Vec::new();
@@ -2361,11 +2373,11 @@ impl PoolPort for RegistryPool {
         {
             return pages;
         }
-        self.with_kv_tagged("planner-repack", |kv| kv.repack_reserved(pages))
+        self.with_kv_take("planner-repack", |kv| kv.repack_reserved(pages))
     }
 
     fn reserve_rs(&self, need: RsUnits) -> Option<crate::store::rs::RsGrant> {
-        self.with_rs(|rs| {
+        self.with_rs_take(|rs| {
             let grant = rs.reserve(need);
             // A shared pool's waiter got what it was short: its shortfall
             // no longer asks the segment walker for more.
