@@ -123,6 +123,27 @@ fn named(path: &str, at: &str) -> Option<(String, u64)> {
 /// Each is stored bf16, or f32 where its weight is; a block's adaLN
 /// projections are one tensor, the modalities' runs stacked on its rows.
 pub fn h3_release(deployment: &str, pipeline: bool) -> Vec<Held> {
+    let listed = super::retired::listed(deployment, || {
+        super::diffusion::Tensors(h3_spelled(deployment, true))
+    })
+    .0;
+    if pipeline {
+        return listed;
+    }
+    // A bare transformer stores the pipeline's `dit.` names without it.
+    listed
+        .into_iter()
+        .map(|(name, shape, dtype)| {
+            let name = name
+                .strip_prefix("dit.")
+                .map_or(name.clone(), str::to_string);
+            (name, shape, dtype)
+        })
+        .collect()
+}
+
+/// The release of `deployment` spelled from its older package's trace.
+fn h3_spelled(deployment: &str, pipeline: bool) -> Vec<Held> {
     let at = if pipeline { "dit." } else { "" };
     let mut out: BTreeMap<String, (Vec<u64>, &'static str)> = BTreeMap::new();
     for (path, shape, dtype) in params_of(deployment) {

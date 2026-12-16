@@ -8,6 +8,7 @@
 //! `schedule` lane: the video grid and each other stream's own.
 
 use crate::equivalence::minimax_h3::{h3_checkpoint, h3_checkpoint_with};
+use crate::equivalence::retired::older_of;
 use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, knobs};
 use poem::star::same_lanes;
 
@@ -33,10 +34,7 @@ fn entry_of(id: &str) -> &'static str {
 #[test]
 fn every_older_deployment_is_served_by_its_size_s_program() {
     let (mut weighed, mut targeted, mut stored) = (0, 0, 0);
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == "minimax_h3"))
-    {
+    for d in older_of("minimax_h3") {
         let entry = entry_of(d.model.id.as_str());
         // A miniature's release is its bare transformer, read also as a
         // pipeline's `dit.`; a full size's is its pipeline.
