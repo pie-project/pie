@@ -140,8 +140,8 @@ pub struct Config {
     /// The built-in inferlets: the system's programs, each under whatever
     /// the operator installs of its name in `inferlets_dir`.
     pub builtin_programs: Vec<BuiltinProgram>,
-    /// The knobs of the driver bound to the API routes, carried to it in each
-    /// request's Envelope (`[model] driver_args`); `None` with none bound.
+    /// The knobs of the driver that serves the API routes, carried to it in
+    /// each request's Envelope (`[model] driver_args`), where any are stated.
     pub driver_args: Option<serde_json::Value>,
     pub verbose: bool,
     pub log_dir: Option<PathBuf>,
@@ -668,7 +668,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     // (`sandbox_pool`), so what those hold is already out of it.
     let wasm_engine = init_wasmtime(&config.runtime)?;
 
-    crate::inferlet::driver::bind(config.driver_args.clone());
+    crate::inferlet::driver::bind(config.driver_args.clone(), &config.builtin_programs);
     program::spawn(
         &wasm_engine,
         config.inferlets_dir.clone(),
@@ -1169,28 +1169,22 @@ async fn host_cover(
         ));
     }
     // What the warm runs launch: the API requests' program (the bound
-    // driver, or one installed under its name), else, with none bound, a
-    // package's OpenAI built-in. Under `measure = false` one that is not
+    // driver, or one installed under its name), else a package's OpenAI
+    // built-in. Under `measure = false` one that is not
     // installed (the tab's has none) names no key; with no driver bound for a
     // program there is none to launch either way.
     let resolve =
         async |name: &str| program::resolve(None, &program::ProgramRef::parse(name)?).await;
     let sampler = match resolve(client::DRIVER).await {
         Ok(built) => Some(built),
-        Err(why) if !crate::inferlet::driver::is_bound() => {
-            match resolve(crate::inferlet::driver::LEGACY[0]).await {
-                Ok(built) => Some(built),
-                Err(_) => {
-                    tracing::info!(%why, "the host cover's sampler names no key: none is read");
-                    None
-                }
+        Err(why) => match resolve(crate::inferlet::driver::LEGACY[0]).await {
+            Ok(built) => Some(built),
+            Err(_) if skipped || !crate::inferlet::driver::is_bound() => {
+                tracing::info!(%why, "the host cover's sampler names no key: none is read");
+                None
             }
-        }
-        Err(why) if skipped => {
-            tracing::info!(%why, "the host cover's sampler names no key: none is read");
-            None
-        }
-        Err(why) => return Err(why),
+            Err(_) => return Err(why),
+        },
     };
     let keyed = cache
         .zip(sampler.as_ref())

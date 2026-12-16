@@ -4,7 +4,7 @@
 # built-in compat inferlets.
 #
 # A model whose program states a driver (`model(..., driver = "chatml")`) is
-# served by it with no script: pie embeds `drivers/*`, and the gateway relays
+# served by it with no script: pie ships `drivers/*`, and the gateway relays
 # every `/v1/*` and `/v1beta/*` request to the name `driver`, which runs it.
 # This script runs any driver over any model instead, such as one its program
 # does not state, or over a package: a program the operator installs under a
@@ -50,7 +50,7 @@ ztensor=$target_dir/ztensor
 cargo build "${cargo_profile[@]}" -p pie-controller -p pie-gateway -p ztensor-cli
 cargo build "${cargo_profile[@]}" -p pie-worker --features cuda
 # Beside the profile's directory, as an install's: the target directory may lie outside the checkout.
-bash scripts/build-policies.sh "${CARGO_TARGET_DIR:-target}/share/pie/policies"
+bash scripts/build-share.sh "${CARGO_TARGET_DIR:-target}/share/pie"
 
 # The driver, installed under the name the gateway relays every request to.
 if [ "$driver" != none ]; then

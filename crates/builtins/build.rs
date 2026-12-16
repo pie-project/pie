@@ -5,7 +5,12 @@
 //! `wasm32-wasip3`; without the target the build fails here with how to add
 //! it.
 //!
-//! `PIE_BUILTINS=skip` embeds nothing — for a host that cannot build wasm
+//! It builds the drivers of `drivers/` too, and embeds none: pie reads a
+//! driver at run time (`daemon::paths::driver_component`), in a checkout from
+//! `drivers/target/wasm32-wasip3/release`, which a build of pie so keeps
+//! fresh. `scripts/build-drivers.sh` fills an install's.
+//!
+//! `PIE_BUILTINS=skip` builds nothing — for a host that cannot build wasm
 //! at all. A pie built that way answers 404 on every compat route and
 //! `pie doctor` says so.
 
@@ -32,10 +37,7 @@ struct Builtin {
 }
 
 fn main() {
-    let root = manifest_dir()
-        .join("../..")
-        .canonicalize()
-        .expect("repository root");
+    let root = workspace_root();
     let inferlets = manifest_dir().join("inferlets");
     let drivers = root.join("drivers");
     let policies = root.join("policies");
@@ -99,25 +101,20 @@ fn main() {
     // keys a path crate's symbols by where it lies), so a key on a
     // built-in's behaviour (a committed host cover's) takes this, not the
     // component's hash.
-    // The drivers have their own: an edit to one changes no key of a
-    // built-in it is no part of.
     let of = |workspace: &PathBuf, deps: &[&[&str]]| {
         let mut inputs = vec![workspace.clone()];
         inputs.extend(deps.iter().copied().flatten().map(|dep| root.join(dep)));
         source_fingerprint(&root, &inputs)
     };
     let source = of(&inferlets, &[GUEST_CRATES]);
-    let driver_source = of(&drivers, &[GUEST_CRATES, WIRE]);
     let mut generated = format!(
-        "/// What the built-ins are built from, by content.\npub const SOURCE: &str = {source:?};\n\
-         /// What the drivers are built from, by content.\npub const DRIVER_SOURCE: &str = {driver_source:?};\n"
+        "/// What the built-ins are built from, by content.\npub const SOURCE: &str = {source:?};\n"
     );
     // Inferlets are WASI 0.3 components as built. PLEX 1.1 policies are
     // core modules carrying their component type, made components here: a
     // policy imports only the contract, no WASI.
     for (name, workspace, set, target) in [
         ("ALL", &inferlets, &builtins, "wasm32-wasip3"),
-        ("DRIVERS", &drivers, &driver_builtins, "wasm32-wasip3"),
         (
             "POLICIES",
             &policies,
@@ -125,11 +122,6 @@ fn main() {
             "wasm32-unknown-unknown",
         ),
     ] {
-        let states = if name == "DRIVERS" {
-            "DRIVER_SOURCE"
-        } else {
-            "SOURCE"
-        };
         let staged_dir = out_dir.join(name.to_lowercase());
         fs::create_dir_all(&staged_dir).expect("create staging directory");
         generated.push_str(&format!("static {name}: &[Builtin] = &[\n"));
@@ -163,7 +155,7 @@ fn main() {
                         .unwrap_or_else(|e| panic!("{} was not built: {e}", wasm.display()));
                 }
                 generated.push_str(&format!(
-                    "    Builtin {{ name: {:?}, component: include_bytes!({:?}), source: {states} }},\n",
+                    "    Builtin {{ name: {:?}, component: include_bytes!({:?}), source: SOURCE }},\n",
                     builtin.name,
                     staged.display().to_string(),
                 ));
@@ -172,6 +164,31 @@ fn main() {
         generated.push_str("];\n");
     }
     fs::write(out_dir.join("builtins.rs"), generated).expect("write builtins.rs");
+    if !skip {
+        stage_drivers(&drivers, target_dir.as_deref(), &driver_builtins);
+    }
+}
+
+/// Builds the drivers, and leaves each where a checkout's pie finds it by its
+/// name, wherever they were built.
+fn stage_drivers(workspace: &Path, target_dir: Option<&Path>, drivers: &[Builtin]) {
+    let target = "wasm32-wasip3";
+    let checkout = workspace.join("target");
+    let target_dir = target_dir.unwrap_or(&checkout);
+    build(workspace, target_dir, drivers, target);
+    let found = checkout.join(target).join("release");
+    fs::create_dir_all(&found).expect("create the drivers' directory");
+    for driver in drivers {
+        let wasm = target_dir
+            .join(target)
+            .join("release")
+            .join(format!("{}.wasm", driver.name.replace('-', "_")));
+        let staged = found.join(format!("{}.wasm", driver.name));
+        if wasm != staged {
+            fs::copy(&wasm, &staged)
+                .unwrap_or_else(|e| panic!("{} was not built: {e}", wasm.display()));
+        }
+    }
 }
 
 /// A fingerprint of every file under `inputs` (no `target` directory),
@@ -290,7 +307,21 @@ fn build(workspace: &Path, target_dir: &Path, builtins: &[Builtin], target: &str
     ] {
         command.env_remove(var);
     }
-    command.env("RUSTFLAGS", "");
+    // Nor do the components name this checkout: a panic in a crate from
+    // outside the workspace states its file by its whole path.
+    let root = workspace_root();
+    let remap: Vec<String> = [
+        Some((root.display().to_string(), "/pie")),
+        root.to_str()
+            .and_then(|root| root.strip_prefix(r"\\?\"))
+            .map(|root| (root.to_string(), "/pie")),
+        cargo_home().map(|home| (home.display().to_string(), "/cargo")),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|(from, to)| format!("--remap-path-prefix={from}={to}"))
+    .collect();
+    command.env("CARGO_ENCODED_RUSTFLAGS", remap.join("\x1f"));
     command.env("CARGO_TARGET_DIR", target_dir);
 
     let output = command
@@ -309,6 +340,21 @@ fn build(workspace: &Path, target_dir: &Path, builtins: &[Builtin], target: &str
             workspace.display()
         );
     }
+}
+
+fn workspace_root() -> PathBuf {
+    manifest_dir()
+        .join("../..")
+        .canonicalize()
+        .expect("repository root")
+}
+
+/// Where cargo keeps the dependencies' sources.
+fn cargo_home() -> Option<PathBuf> {
+    env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| {
+        let home = env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+        Some(PathBuf::from(home).join(".cargo"))
+    })
 }
 
 /// This crate's directory, read when the build script runs: a path baked in

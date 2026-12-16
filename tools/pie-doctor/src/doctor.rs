@@ -426,17 +426,27 @@ fn check_builtin_inferlets(inferlets_dir: Option<&Path>) -> Checks {
 }
 
 fn check_models(overlay_dir: Option<&Path>, kernels_dir: Option<&Path>) -> Checks {
-    let embedded = runtime::catalog::embedded();
-    let pkg_count = runtime::catalog::embedded_tree().packages.len();
-    let dep_count = embedded.deployments().count();
-    let mut out = vec![(
-        "embedded".to_string(),
-        format!(
-            "{pkg_count} built-in packages, {dep_count} deployments (in-memory, zero disk seeding)"
-        ),
-        Status::Pass,
-    )];
-    for why in runtime::catalog::template_faults(&embedded) {
+    let mut out = Checks::new();
+    match runtime::catalog::require() {
+        Ok(()) => {
+            let shipped = runtime::catalog::shipped_catalog();
+            out.push((
+                "shipped".to_string(),
+                format!(
+                    "{} model entries, {} packages, {} deployments",
+                    runtime::catalog::entries().len(),
+                    shipped.packages().len(),
+                    shipped.deployments().count()
+                ),
+                Status::Pass,
+            ));
+        }
+        Err(why) => out.push(("shipped".to_string(), why.to_string(), Status::Fail)),
+    }
+    for why in runtime::catalog::shipped_faults() {
+        out.push(("shipped".to_string(), why.to_string(), Status::Fail));
+    }
+    for why in runtime::catalog::template_faults(&runtime::catalog::shipped_catalog()) {
         out.push(("template".to_string(), why.to_string(), Status::Fail));
     }
     if let Some(dir) = overlay_dir {

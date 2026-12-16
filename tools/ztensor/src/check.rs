@@ -146,6 +146,7 @@ pub fn families() -> Families {
 
 /// Checks a local checkpoint/adapter directory or packed `.zt` artifact at `source`.
 pub fn check(source: &str, platform: Platform) -> Result<Checked> {
+    runtime::catalog::require().map_err(|why| anyhow::anyhow!("{why}"))?;
     let path = Path::new(source);
     if path.is_file()
         && path
@@ -171,9 +172,9 @@ fn of_zt_file(source: &str, path: &Path) -> Checked {
         Ok(p) => p,
         Err(e) => return unsupported(checked, &format!("{e:#}")),
     };
-    // One of an entry this build embeds is served by it, as stored.
+    // One of an entry pie ships is served by it, as stored.
     if let Some(entry) = stamp.package.strip_suffix(".poem")
-        && runtime::catalog::entries().contains(&entry)
+        && runtime::catalog::entries().iter().any(|stem| stem == entry)
     {
         return match entry_serves(entry, path, platform) {
             Ok(served) => {

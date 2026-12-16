@@ -30,8 +30,13 @@ python-source = "python"
 python-packages = ["pie"]
 module-name = "pie._engine"
 manifest-path = "Cargo.toml"
-# Built by `scripts/build-policies.sh`, and ignored by git, which maturin goes by.
+# Built by `scripts/build-share.sh`, and ignored by git, which maturin goes by.
 include = [{ path = "python/pie/share/**/*", format = ["sdist", "wheel"] }]
+
+# No SBOM of the Rust crates: cargo-cyclonedx names each workspace crate by its
+# absolute path on the machine that built the wheel.
+[tool.maturin.sbom]
+rust = false
 
 [tool.uv.sources]
 pie-client = { path = "../client", editable = true }

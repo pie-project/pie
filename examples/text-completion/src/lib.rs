@@ -46,9 +46,10 @@ async fn main(input: Input) -> Result<Output> {
         });
     }
 
-    // The model's opening (`<bos>` where it has one) before the raw text: a
-    // gemma without it answers noise.
-    let mut prompt = inferlet::chat::prefix();
+    // The raw text after the token the model gives the role `bos`, where it
+    // gives one (a gemma without it answers noise). No chat template: a model
+    // a program describes has none, its driver assembling its turns.
+    let mut prompt: Vec<u32> = model::role("bos").into_iter().collect();
     prompt.extend(model::encode(&input.prompt));
     if prompt.is_empty() {
         return Err("empty prompt".into());

@@ -600,27 +600,28 @@ impl Session {
 
 impl Session {
     /// The program `inferlet` names for this session's tenant, compiled.
-    /// [`client::DRIVER`] with no driver bound and none installed runs, for a
-    /// model an older package describes, the built-in of the API `input`'s
-    /// path speaks ([`driver::legacy`]); with none of those either, it is
-    /// refused as a route no driver serves.
+    /// [`client::DRIVER`] with none installed runs, for a model an older
+    /// package describes, the built-in of the API `input`'s path speaks
+    /// ([`driver::legacy`]); with none of those either and nothing bound, it
+    /// is refused as a route no driver serves.
     async fn launchable(&self, inferlet: &str, input: &str) -> anyhow::Result<program::Program> {
         let reference = ProgramRef::parse(inferlet)?;
         let t0 = crate::rt::Instant::now();
         let program = match program::resolve(Some(&self.tenant), &reference).await {
             Ok(program) => program,
-            Err(_) if driver::serves_a_route(inferlet) && !driver::is_bound() => {
-                let legacy = (inferlet == client::DRIVER)
-                    .then(|| driver::legacy(&driver::input_path(input)));
-                let resolved = match legacy {
-                    Some(name) => program::resolve(Some(&self.tenant), &ProgramRef::parse(name)?)
+            Err(why) if driver::serves_a_route(inferlet) => {
+                let legacy = if inferlet == client::DRIVER {
+                    let name = driver::legacy(&driver::input_path(input));
+                    program::resolve(Some(&self.tenant), &ProgramRef::parse(name)?)
                         .await
-                        .ok(),
-                    None => None,
+                        .ok()
+                } else {
+                    None
                 };
-                match resolved {
+                match legacy {
                     Some(program) => program,
-                    None => anyhow::bail!("{}", driver::refusal()),
+                    None if !driver::is_bound() => anyhow::bail!("{}", driver::refusal()),
+                    None => return Err(why),
                 }
             }
             Err(why) => return Err(why),

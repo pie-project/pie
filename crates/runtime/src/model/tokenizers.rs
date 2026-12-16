@@ -1127,7 +1127,8 @@ mod tests {
             .collect();
         let mut statements: Vec<(String, TokenizerSpec, Vec<String>)> = Vec::new();
         for stem in crate::catalog::entries() {
-            let program = crate::catalog::open_spec(stem).unwrap_or_else(|why| panic!("{}", why.0));
+            let program =
+                crate::catalog::open_spec(&stem).unwrap_or_else(|why| panic!("{}", why.0));
             for (spec, candidates) in program.tokenizers().values() {
                 let known =
                     (statements.iter()).any(|(_, have, from)| have == spec && from == candidates);
