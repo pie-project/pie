@@ -10,8 +10,8 @@ use poem::{
 };
 use poem_ir::{Conv, InputAxis};
 
-const KLEIN: &str = "flux2-klein-4b-bf16-kv-bf16";
-const MINI: &str = "flux2-mini-bf16-kv-bf16";
+const KLEIN: &str = "flux2_klein_4b-bf16-kv-bf16";
+const MINI: &str = "flux2_mini-bf16-kv-bf16";
 
 const PLATFORMS: [Platform; 4] = [
     Platform::Cuda,
@@ -408,29 +408,47 @@ fn every_rope_turns_four_axes_of_the_whole_head_interleaved() {
     );
 }
 
+/// The whole number the deployment's facts state under `name`.
+fn fact(facts: &poem::facts::Facts, name: &str) -> u32 {
+    match facts.iter().find(|(n, _)| n == name) {
+        Some((_, poem::facts::FactValue::Int(v))) => u32::try_from(*v).expect("a small number"),
+        other => panic!("`{name}` is no stated whole number: {other:?}"),
+    }
+}
+
 fn the_schedule_is_the_goldens_and_the_mu_fit_reproduces_it() {
-    let facts = row(KLEIN).generative().unwrap();
-    let schedule = facts
-        .schedule
-        .as_ref()
-        .expect("a denoiser states its schedule");
-    assert_eq!(schedule.kind, poem::generative::ScheduleKind::Flow);
-    assert_eq!(schedule.train_steps, model::TRAIN_STEPS);
+    let facts = row(KLEIN).facts().expect("facts");
+    // The program runs its flow schedule as its `schedule` reading, shifted
+    // empirically by the image's tokens (four latent cells a token), and
+    // states none as a fact.
+    assert!(!facts.iter().any(|(n, _)| n.starts_with("schedule.")));
+    let lib = std::fs::read_to_string(poem_compiler::catalog::models_dir().join("lib/flux2.poem"))
+        .expect("the library reads");
+    let schedule = format!("64, 4, {})", model::TRAIN_STEPS);
+    assert!(
+        lib.lines().any(|line| {
+            line.contains("empirically_shifted_flow_sigmas(") && line.contains(&schedule)
+        }),
+        "the schedule reading shifts by four cells a token over {} steps",
+        model::TRAIN_STEPS
+    );
     let golden = [1.0f32, 0.967_384_04, 0.908_143_94, 0.767_199_93];
-    assert_eq!(schedule.pinned_sigmas.len(), 4);
-    for (mine, theirs) in schedule.pinned_sigmas.iter().zip(golden) {
+    let sigmas = forward::sigmas(4096, 4);
+    assert_eq!(sigmas.len(), 4);
+    for (mine, theirs) in sigmas.iter().zip(golden) {
         assert!((mine - theirs).abs() < 2e-6, "{mine} vs {theirs}");
     }
-    assert_eq!(forward::sigmas(4096, 4), schedule.pinned_sigmas);
     assert_eq!(
         forward::empirical_mu(8192, 4),
         forward::empirical_mu(8192, 50)
     );
     assert_eq!(forward::sigmas(4096, 1), vec![1.0]);
 
-    let latent = facts.latent.unwrap();
     assert_eq!(
-        (latent.channels, latent.spatial_compression),
+        (
+            fact(&facts, "latent.channels"),
+            fact(&facts, "latent.spatial_compression")
+        ),
         (model::VAE_CHANNELS, model::VAE_COMPRESSION)
     );
     assert_eq!(

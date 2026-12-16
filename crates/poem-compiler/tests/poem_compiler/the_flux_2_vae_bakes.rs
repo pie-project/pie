@@ -4,8 +4,8 @@ use crate::flux_2_dims::{self as model, vae};
 use poem::{Def, Dim, Dtype, Operation, Platform, Request, Trace, Ty};
 use poem_ir::{Attn, Conv, GridRule, InputAxis, Output, ParamLayout};
 
-const KLEIN: &str = "flux2-klein-4b-bf16-kv-bf16";
-const MINI: &str = "flux2-mini-bf16-kv-bf16";
+const KLEIN: &str = "flux2_klein_4b-bf16-kv-bf16";
+const MINI: &str = "flux2_mini-bf16-kv-bf16";
 
 fn row(deployment: &str) -> &'static poem_compiler::catalog::Deployment {
     poem_compiler::catalog::deployment(deployment)
@@ -32,15 +32,25 @@ fn the_flux_2_vae_bakes_every_case() {
     each_vae_lane_has_a_class_of_its_own();
 }
 
+/// The whole number the deployment's facts state under `name`.
+fn fact(facts: &poem::facts::Facts, name: &str) -> u32 {
+    match facts.iter().find(|(n, _)| n == name) {
+        Some((_, poem::facts::FactValue::Int(v))) => u32::try_from(*v).expect("a small number"),
+        other => panic!("`{name}` is no stated whole number: {other:?}"),
+    }
+}
+
 fn the_flagship_and_the_miniature_declare_the_two_vae_readings() {
     assert_eq!(
         readings(KLEIN),
         ["text", "denoise", "vae.decode", "vae.encode", "schedule"].map(String::from)
     );
-    let facts = row(KLEIN).generative().expect("facts");
-    let latent = facts.latent.as_ref().expect("a latent space");
+    let facts = row(KLEIN).facts().expect("facts");
     assert_eq!(
-        (latent.channels, latent.spatial_compression),
+        (
+            fact(&facts, "latent.channels"),
+            fact(&facts, "latent.spatial_compression")
+        ),
         (model::VAE_CHANNELS, model::VAE_COMPRESSION),
         "the public latent is the VAE's own 32 channels at /8"
     );

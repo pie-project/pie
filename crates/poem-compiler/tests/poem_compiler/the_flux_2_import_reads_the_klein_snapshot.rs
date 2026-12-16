@@ -10,8 +10,8 @@ use poem::Platform;
 use ztensor::Leaf;
 use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 
-const KLEIN: &str = "flux2-klein-4b-bf16-kv-bf16";
-const MINI: &str = "flux2-mini-bf16-kv-bf16";
+const KLEIN: &str = "flux2_klein_4b-bf16-kv-bf16";
+const MINI: &str = "flux2_mini-bf16-kv-bf16";
 
 type Named = (String, Vec<u64>, Leaf);
 
