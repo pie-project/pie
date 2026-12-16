@@ -415,7 +415,7 @@ pub fn identify_entry(
         programs,
         source,
         metadata,
-        |program| crate::model::tokenizers::refuses(program, checkpoint),
+        |program| crate::tokenizers::refuses(program, checkpoint),
         platform,
     )
     .map_err(|why| unread(why, &shut))?;
@@ -542,7 +542,7 @@ pub fn serve_program(
         .and_then(|s| s.to_str())
         .unwrap_or(spec)
         .to_string();
-    let formats = poem_compiler::catalog::artifact_formats(&src)
+    let formats = checkpoint::file::formats::artifact_formats(&src)
         .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
     let deployment = match formats {
         Some(formats) => {

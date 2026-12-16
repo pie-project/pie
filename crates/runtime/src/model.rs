@@ -1,5 +1,5 @@
 pub mod reload;
-pub mod tokenizers;
+pub use artifact::tokenizers;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

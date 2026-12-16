@@ -49,7 +49,7 @@ wasmtime::component::bindgen!({
         "wasi:clocks": wasmtime_wasi::p3::bindings::clocks,
         "wasi:filesystem": wasmtime_wasi::p3::bindings::filesystem,
         "pie:inferlet/working-set.working-set": working_set::WorkingSet,
-        "pie:inferlet/tokenizer.handle": crate::model::tokenizers::Handle,
+        "pie:inferlet/tokenizer.handle": tokenizer::Handle,
         "pie:inferlet/grammar.grammar": grammar::Grammar,
         "pie:inferlet/grammar.matcher": grammar::Matcher,
         "pie:inferlet/channel.channel": forward::Channel,
