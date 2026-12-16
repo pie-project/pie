@@ -382,8 +382,9 @@ pub fn serves_release(release: &str, entry: &str, deployments: &[&str], ids: Opt
 }
 
 /// Each of `deployments` served by `entry` over the published release
-/// `release`, imported to the dtype it states: as the older package reads it
-/// ([`gate`]) and as the program's one target ([`gate_by_target`]).
+/// `release`, whose codes it widens to the dtype it states: as the older
+/// package reads it ([`gate`]), as the program's one target
+/// ([`gate_by_target`]) and as stored ([`gate_as_stored`]).
 pub fn widens_release(release: &str, entry: &str, deployments: &[&str]) {
     let dir = Scratch::new(release);
     let src = retired::release(release).write(dir.path());
@@ -391,6 +392,7 @@ pub fn widens_release(release: &str, entry: &str, deployments: &[&str]) {
         for alike in [
             gate(deployment, entry, Some(&src), None),
             gate_by_target(deployment, entry, Some(&src), None),
+            gate_as_stored(deployment, entry, &src, None),
         ] {
             let alike = alike.unwrap_or_else(|e| panic!("{release}: {e}"));
             assert!(alike.contract, "{release}: {deployment}: {alike:?}");
@@ -420,18 +422,6 @@ pub fn imports_as_stored(
         .map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))?;
     planned(src, &is).map_err(|e| format!("`{entry}` {e}"))?;
     Ok(told)
-}
-
-/// Why `entry` tells no precisions of the published release `release`.
-pub fn untold(release: &str, entry: &str) -> String {
-    let dir = Scratch::new(release);
-    let src = retired::release(release).write(dir.path());
-    let program = Program::open(&poem::star::Source::dir(models()), entry)
-        .unwrap_or_else(|e| panic!("{e:#}"));
-    match program.stored_precisions(&src) {
-        Ok(_) => panic!("`{entry}` tells the precisions of `{release}`"),
-        Err(why) => format!("{why:#}"),
-    }
 }
 
 fn gated(

@@ -217,8 +217,10 @@ def read_routed(b, f, n, c):
         b.reads_leaf(f.router, router)
         b.reads_leaf(f.bias, gate_bias)
         b.reads_leaf(f.scale, n("mlp.gate.global_scale"))
-        b.reads_leaf(f.gate_up, [w13, shared_w13])
-        b.reads_leaf(f.down, [w2, shared_w2])
+        # NVFP4 routed experts are widened to join the shared ones' bf16.
+        yields = dtype.bf16 if has(w13 + ".scale") else None
+        b.reads_leaf(f.gate_up, [w13, shared_w13], yields = yields)
+        b.reads_leaf(f.down, [w2, shared_w2], yields = yields)
         return
     stored = shape(gate_bias)[0]
     first = lambda expr: expr if c.experts == stored else expr.slice(0, 0, c.experts)

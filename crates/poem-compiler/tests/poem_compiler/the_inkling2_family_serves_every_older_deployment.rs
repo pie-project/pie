@@ -4,12 +4,12 @@
 //! (`gate_by_target`) on a synthetic partition of the checkpoint it reads:
 //! the release (NVFP4 and MXFP8 experts) for the bf16 ones,
 //! mlx-community's 4-bit conversion for the 4-bit ones; the minis read a
-//! prefix of the whole model's. None is served as stored: every checkpoint
-//! keeps its experts as codes the deployments widen to bf16.
+//! prefix of the whole model's. The published release is also served as
+//! stored, its experts widened to bf16 as the deployments widen them.
 
 use crate::equivalence::altered::altered_gate;
 use crate::equivalence::{
-    Scratch, gate, gate_as_stored, gate_by_target, gate_with, untold, widens_release,
+    Scratch, gate, gate_as_stored, gate_by_target, gate_with, widens_release,
 };
 use crate::the_inkling_2_import_reads_the_release::{mlx_release, release, synthetic};
 
@@ -110,13 +110,11 @@ fn a_four_bit_conversion_served_as_bf16_is_caught() {
     assert!(why.contains(MINI), "{why}");
 }
 
-/// The release as it is published, imported to bf16 as the older package
-/// imports it. Its experts are NVFP4 and MXFP8 codes under scales no dtype
-/// here holds, so none is served as stored: refused, naming them.
+/// The release as it is published: its experts, NVFP4 and MXFP8 codes under
+/// scales no dtype here holds, are widened to bf16, imported to it and
+/// served as stored alike.
 #[test]
-fn the_release_is_widened_as_the_older_package_widens_it() {
+fn the_release_is_served_as_stored() {
     let entry = "inkling2_mini.poem";
     widens_release("inkling2-mini", entry, &["inkling2-mini-bf16-kv-bf16"]);
-    let why = untold("inkling2-mini", entry);
-    assert!(why.contains("mlp.experts.w2_weight"), "{why}");
 }

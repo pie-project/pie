@@ -3,14 +3,14 @@
 //! (`gate`) on a fixture of its release both as bf16 and with its routed
 //! experts NVFP4 (widened to bf16 as they are read); the one-dtype ones
 //! imported to that dtype as their target (`gate_by_target`) and served as
-//! the bf16 fixture stores them (`gate_as_stored`). The `[bf16, u4g64]`
+//! each fixture stores them (`gate_as_stored`). The `[bf16, u4g64]`
 //! deployments, which state no one target, are imported to 4-bit codes as
 //! the target with the model's own layout (`precisions(u4g64)`).
 
 use crate::equivalence::altered::altered_gate;
 use crate::equivalence::inkling::{inkling, inkling_checkpoint, inkling_small};
 use crate::equivalence::{
-    Scratch, gate, gate_as_stored, gate_by_target, gate_with, untold, widens_release,
+    Scratch, gate, gate_as_stored, gate_by_target, gate_with, widens_release,
 };
 
 fn entry(model: &str) -> &'static str {
@@ -46,9 +46,6 @@ fn gated(small: bool, nvfp4: bool) -> (usize, usize, usize, usize) {
         let alike = gate(&d.name, entry, Some(&src), None).unwrap_or_else(|e| panic!("{e}"));
         assert!(alike.contract, "{}: {alike:?}", d.name);
         gated.0 += 1;
-        if nvfp4 {
-            continue;
-        }
         if d.deploy.weights.len() == 1 {
             let alike =
                 gate_by_target(&d.name, entry, Some(&src), None).unwrap_or_else(|e| panic!("{e}"));
@@ -82,7 +79,7 @@ fn every_older_deployment_of_inkling_is_served_by_its_size_s_program() {
 
 #[test]
 fn every_older_deployment_of_inkling_is_served_from_nvfp4_experts() {
-    assert_eq!(gated(false, true), (3, 0, 0, 0));
+    assert_eq!(gated(false, true), (3, 3, 3, 0));
 }
 
 #[test]
@@ -92,7 +89,7 @@ fn every_older_deployment_of_inkling_small_is_served_by_its_size_s_program() {
 
 #[test]
 fn every_older_deployment_of_inkling_small_is_served_from_nvfp4_experts() {
-    assert_eq!(gated(true, true), (6, 0, 0, 0));
+    assert_eq!(gated(true, true), (6, 4, 4, 2));
 }
 
 #[test]
@@ -164,12 +161,12 @@ fn a_checkpoint_stored_at_other_extents_is_caught() {
     }
 }
 
-/// The NVFP4 releases as they are published, imported to bf16 as the older
-/// package imports them. Neither tells what to serve it as: its routed
-/// experts are NVFP4 beside shared ones in bf16, one weight here, and the
-/// program is refused by name rather than held at either.
+/// The published NVFP4 releases, whole: their routed experts, NVFP4
+/// beside shared ones in bf16, are widened to the one bank they join,
+/// imported to bf16 and served as stored alike.
 #[test]
-fn the_nvfp4_releases_are_widened_as_the_older_package_widens_them() {
+#[ignore = "reads release-size checkpoints, minutes and gigabytes each: run with --ignored"]
+fn the_published_releases_are_served_as_stored() {
     for (release, entry, deployments) in [
         (
             "inkling-nvfp4",
@@ -183,7 +180,5 @@ fn the_nvfp4_releases_are_widened_as_the_older_package_widens_them() {
         ),
     ] {
         widens_release(release, entry, deployments);
-        let why = untold(release, entry);
-        assert!(why.contains("mlp.experts.w2_weight"), "{release}: {why}");
     }
 }
