@@ -2305,31 +2305,6 @@ mod lb1_tests {
                 );
             }
         }
-        // Also verify `qwen36_bonsai` (schema = []).
-        let mut bonsai_trace = trace_of(
-            "qwen36-27b-bonsai",
-            Dtype::Bf16,
-            Dtype::Bf16,
-            Platform::Cuda,
-        );
-        poem_ir::check(&bonsai_trace).expect("raw trace check qwen36_bonsai");
-        crate::regime::desugar_with_defaults(&mut bonsai_trace, &[])
-            .expect("desugar qwen36_bonsai");
-        poem_ir::check(&bonsai_trace).expect("desugared trace check qwen36_bonsai");
-        if let Err(poem::import::Error::Illegible { detail, .. }) = import_of(
-            "qwen36-27b-bonsai",
-            Dtype::Bf16,
-            Dtype::Bf16,
-            &empty_src,
-            Platform::Cuda,
-        ) {
-            assert!(
-                !detail.contains("Traceback")
-                    && !detail.contains("has no attribute")
-                    && !detail.contains("not found"),
-                "checkpoints(m) Starlark error in `qwen36_bonsai`: {detail}"
-            );
-        }
         let _ = std::fs::remove_file(&tmp_zt);
     }
 
@@ -2357,8 +2332,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            81,
-            "expected 81 single-file model packages in models/"
+            80,
+            "expected 80 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
