@@ -134,6 +134,8 @@ profile-fire = []
 test-slot-fill = []
 
 [dev-dependencies]
+# Tests read releases as `ztensor import` does.
+checkpoint = { path = "../checkpoint", features = ["import"] }
 tempfile = "3"
 builtins = { path = "../builtins", features = ["test-policies"] }
 wasmtime = { version = "49", default-features = false, features = ["wat"] }

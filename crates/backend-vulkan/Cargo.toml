@@ -34,7 +34,7 @@ eta-exec = { path = "../eta-exec" }
 eta-compiler = { path = "../eta-compiler" }
 checkpoint = { path = "../checkpoint" }
 poem = { package = "pie-poem", path = "../poem" }
-ztensor-compat = { workspace = true }
+ztensor = { workspace = true }
 
 libc = "0.2"
 
@@ -50,6 +50,9 @@ ash = { version = "0.38", default-features = false, features = [
 ], optional = true }
 
 [dev-dependencies]
+ztensor-compat = { workspace = true }
+# Tests read releases as `ztensor import` does.
+checkpoint = { path = "../checkpoint", features = ["import"] }
 backend-vulkan = { path = ".", features = ["test-limits"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 # The CPU oracle the score capture is held against.

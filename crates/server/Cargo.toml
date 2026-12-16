@@ -109,6 +109,8 @@ dirs = "7.0"
 tokio = { version = "1.53", features = ["rt-multi-thread", "time"] }
 
 [dev-dependencies]
+# Tests read releases as `ztensor import` does.
+checkpoint = { path = "../checkpoint", features = ["import"] }
 # The policies, built and staged where `daemon::paths` finds them by name,
 # for the tests that boot a worker on its default policy.
 builtins = { path = "../builtins", features = ["test-policies"] }

@@ -589,7 +589,7 @@ fn serve(artifact: &Path, deployment: &str, device: &str, file: &str) -> Result<
     let row = poem_compiler::catalog::deployment(deployment)
         .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(Platform::Metal);
-    let source = ztensor_compat::index(artifact).map_err(|e| e.to_string())?;
+    let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
     let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Metal)
         .map_err(|e| e.to_string())?;
     drop(source);
@@ -1451,7 +1451,7 @@ pub fn check_bench<'a>(
         .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(Platform::Metal);
     let model = engine::load::model_class(&trace).to_owned();
-    let source = ztensor_compat::index(artifact).map_err(|e| e.to_string())?;
+    let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
     let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Metal)
         .map_err(|e| e.to_string())?;
     Ok(CheckBench {

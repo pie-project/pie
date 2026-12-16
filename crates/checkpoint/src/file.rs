@@ -1,3 +1,4 @@
+#[cfg(feature = "import")]
 pub mod diffusers;
 pub mod emit;
 pub mod formats;

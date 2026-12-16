@@ -37,7 +37,7 @@ poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler" }
 profile = { package = "pie-profile", path = "../profile" }
 checkpoint = { path = "../checkpoint" }
 poem = { package = "pie-poem", path = "../poem" }
-ztensor-compat = { workspace = true }
+ztensor = { workspace = true }
 
 cudarc = { version = "0.19.8", optional = true, default-features = false, features = [
     "std",
@@ -92,6 +92,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# Tests read releases as `ztensor import` does.
+checkpoint = { path = "../checkpoint", features = ["import"] }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["test-support"] }
 backend-cuda = { path = ".", features = ["test-pins", "fault-injection"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }

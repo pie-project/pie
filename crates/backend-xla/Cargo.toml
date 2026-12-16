@@ -37,6 +37,8 @@ serde_json = "1"
 zstd = "0.14"
 
 [dev-dependencies]
+# Tests read releases as `ztensor import` does.
+checkpoint = { path = "../checkpoint", features = ["import"] }
 poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["test-support"] }
 eta-dsl = { package = "pie-eta-dsl", path = "../eta-dsl" }
 poem = { package = "pie-poem", path = "../poem" }

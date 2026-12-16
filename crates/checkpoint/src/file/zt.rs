@@ -14,10 +14,27 @@ fn index(path: &Path) -> Result<Source, Error> {
     if ztensor::memfs::is_mounted(path) {
         return Source::open(path).map_err(Error::from);
     }
-    ztensor_compat::index(path).map_err(Error::from)
+    #[cfg(feature = "import")]
+    return ztensor_compat::index(path).map_err(Error::from);
+    #[cfg(not(feature = "import"))]
+    native(path)
+}
+
+/// The `.zt` at `path`: what a build without `import` reads, refusing any
+/// other format with the command that converts it.
+#[cfg(not(feature = "import"))]
+pub(crate) fn native(path: &Path) -> Result<Source, Error> {
+    if path.extension().is_some_and(|e| e == "zt") {
+        return Source::open(path).map_err(Error::from);
+    }
+    Err(Error::Unsupported(format!(
+        "{} is not a `.zt`; this build reads `.zt` alone: convert it with `ztensor import`",
+        path.display()
+    )))
 }
 
 fn index_all(paths: &[PathBuf]) -> Result<Source, Error> {
+    #[cfg(feature = "import")]
     if !paths.iter().any(ztensor::memfs::is_mounted) {
         return ztensor_compat::index_all(paths).map_err(Error::from);
     }

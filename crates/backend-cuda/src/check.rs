@@ -285,7 +285,7 @@ pub fn teacher_forced_logits(
     let row = poem_compiler::catalog::deployment(deployment)
         .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(poem::Platform::Cuda);
-    let source = ztensor_compat::index(artifact).map_err(|e| e.to_string())?;
+    let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
     let contract =
         poem::import::own_contract(&source, &trace.params, row.deploy.tp, poem::Platform::Cuda)
             .map_err(|e| e.to_string())?;
