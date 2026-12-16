@@ -365,6 +365,10 @@ pub fn borrowed(rules: &[(String, String)]) -> Vec<(&str, &str)> {
 /// A Qwen-Image 2.1 diffusers pipeline (`dit.`, `te.`, `vae.`) of the
 /// deployment `deployment`'s widths.
 pub fn qwen_image_release(deployment: &str) -> Tensors {
+    listed(deployment, || qwen_image_spelled(deployment))
+}
+
+fn qwen_image_spelled(deployment: &str) -> Tensors {
     let mut rules: Vec<(String, String)> = [
         ("dit.img_in", "dit.img_in.weight"),
         ("dit.txt_norm.w", "dit.txt_in.text_norm.weight"),
@@ -864,6 +868,10 @@ pub fn flux_release(deployment: &str) -> Tensors {
 /// A Kandinsky ImageSR 2.0 diffusers pipeline (`dit.`, `vae.`, FLUX.1's
 /// AutoencoderKL) of the deployment `deployment`'s widths.
 pub fn kandinsky_sr_release(deployment: &str) -> Tensors {
+    listed(deployment, || kandinsky_sr_spelled(deployment))
+}
+
+fn kandinsky_sr_spelled(deployment: &str) -> Tensors {
     let exact = [
         ("dit.time_table", "dit.time_embed_table"),
         (
@@ -938,6 +946,10 @@ fn flat_index(params: &Params, res: &str, conv: &str, stage: usize, block: Optio
 /// `deployment`'s widths: the text projector one `[taps]` vector, the VAE's
 /// `conv1` head storing the mean and log-variance rows both.
 pub fn krea2_release(deployment: &str) -> Tensors {
+    listed(deployment, || krea2_spelled(deployment))
+}
+
+fn krea2_spelled(deployment: &str) -> Tensors {
     let params = params_of(deployment);
     let fusion = |a: &str, b: &str| -> Vec<(String, String)> {
         [
@@ -1359,6 +1371,10 @@ fn flux2_spelled(deployment: &str) -> Tensors {
 /// `te2.`, T5 under `text_encoder_3.`, `vae.`) of the deployment
 /// `deployment`'s widths.
 pub fn sd35_release(deployment: &str) -> Tensors {
+    listed(deployment, || sd35_spelled(deployment))
+}
+
+fn sd35_spelled(deployment: &str) -> Tensors {
     let exact: &[(&str, &str)] = &[("te2.text_proj", "te2.text_projection.weight")];
     let block: &[(&str, &str)] = &[
         ("img_mod", "norm1.linear"),
@@ -1578,6 +1594,10 @@ pub fn llama_names(field: &str, prefix: &str, nested: bool) -> Vec<(String, Stri
 /// `te.`, CLIP-L under `te2.`, its causal 3D VAE under `vae.`) of the
 /// deployment `deployment`'s widths.
 pub fn hunyuan_video_release(deployment: &str) -> Tensors {
+    listed(deployment, || hunyuan_video_spelled(deployment))
+}
+
+fn hunyuan_video_spelled(deployment: &str) -> Tensors {
     let params = params_of(deployment);
     let exact = llama_names("te", "te.", true);
     let stream = |a: &str, b: &str, txt: bool| -> Vec<(String, String)> {
@@ -1769,6 +1789,10 @@ pub fn hunyuan_video_release(deployment: &str) -> Tensors {
 /// `vae.`) of the deployment `deployment`'s widths: each block's image and
 /// text modulations the halves of one `adaln_proj.linear`.
 pub fn p_image_release(deployment: &str) -> Tensors {
+    listed(deployment, || p_image_spelled(deployment))
+}
+
+fn p_image_spelled(deployment: &str) -> Tensors {
     let params = params_of(deployment);
     let mut exact: Vec<(String, String)> = [
         ("dit.refine_norm.w", "dit.token_refiner.final_norm.weight"),
@@ -2084,6 +2108,10 @@ fn unet_natural(name: &str, at: &[u64], pointwise_proj: bool) -> Vec<u64> {
 /// An SD 1.5 (or, `xl`, SDXL) diffusers pipeline (`unet.`, CLIP under `te.`
 /// (`te1.` and `te2.`), `vae.`) of the deployment `deployment`'s widths.
 pub fn unet_release(deployment: &str, xl: bool) -> Tensors {
+    listed(deployment, || unet_spelled(deployment, xl))
+}
+
+fn unet_spelled(deployment: &str, xl: bool) -> Tensors {
     let params = params_of(deployment);
     let mut exact: Vec<(String, String)> =
         vec![("te2.text_proj".into(), "te2.text_projection.weight".into())];
@@ -2475,6 +2503,10 @@ fn wan_resnet(
 /// gate's both), each head's doubled time projection its time embedder's
 /// own `linear_2`, each connector's registers one eighth of the rows.
 pub fn ltx2_release(deployment: &str) -> Tensors {
+    listed(deployment, || ltx2_spelled(deployment))
+}
+
+fn ltx2_spelled(deployment: &str) -> Tensors {
     let params = params_of(deployment);
     let mut exact: Vec<(String, String)> = [
         ("dit.video_start", ""),
@@ -2698,6 +2730,10 @@ pub fn ltx2_release(deployment: &str) -> Tensors {
 /// each routed expert's own `gate_and_up_proj` and `down_proj`, the canvas
 /// time embedding's doubled output the release's `timestep_emb.mlp.2`.
 pub fn hunyuan3_image_release(deployment: &str) -> Tensors {
+    listed(deployment, || hunyuan3_image_spelled(deployment))
+}
+
+fn hunyuan3_image_spelled(deployment: &str) -> Tensors {
     let params = params_of(deployment);
     let exact: Vec<(String, String)> = [
         ("trunk.embed", "model.wte.weight"),
