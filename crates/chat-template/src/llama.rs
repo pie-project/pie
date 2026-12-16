@@ -267,6 +267,11 @@ impl ToolDecoder for LlamaToolDecoder {
             .filter(|t| Some(*t) != self.python_tag)
             .collect();
         self.text.push_str(&self.decoder.feed(&kept));
+        if !self.started
+            && let Some(at) = self.text.rfind("<|end_header_id|>")
+        {
+            self.text.drain(..at + "<|end_header_id|>".len());
+        }
         let mut events = Vec::new();
         loop {
             let lead = self.text.trim_start_matches([' ', '\n', ';']);
