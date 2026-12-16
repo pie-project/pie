@@ -640,6 +640,11 @@ pub fn contract_difference(
     a: &checkpoint::contract::ModelContract,
     b: &checkpoint::contract::ModelContract,
 ) -> Option<String> {
+    // Equal contracts are told so without their JSON trees: a release-size
+    // contract's two trees took some thirteen gigabytes.
+    if a == b {
+        return None;
+    }
     let (a, b) = (
         serde_json::to_value(a).expect("a contract serializes"),
         serde_json::to_value(b).expect("a contract serializes"),
