@@ -248,6 +248,7 @@ fn refused_limits() -> SchedulerLimits {
         max_patch_rows: 0,
         max_clips: 0,
         max_voxel_rows: 0,
+        max_mask_bits: 0,
         shapes: None,
     }
 }
@@ -550,6 +551,7 @@ impl Unlanding {
         max_patch_rows: 0,
         max_clips: 0,
         max_voxel_rows: 0,
+        max_mask_bits: 0,
         shapes: None,
     };
 
@@ -784,6 +786,7 @@ fn a_pass_that_only_reorders_lets_the_worker_park() {
             max_patch_rows: 0,
             max_clips: 0,
             max_voxel_rows: 0,
+            max_mask_bits: 0,
             shapes: None,
         },
         &stats,

@@ -47,6 +47,24 @@ pub(crate) struct RequestCapacityUsage {
     /// (`Lane::rs_snapshots`): a step lands no more than the engine's body
     /// holds ([`snapshot_cap`]), else it walks with no recorded body.
     pub(crate) snapshots: usize,
+    /// The attention-mask bits its lanes stating masks stage
+    /// ([`mask_bits`]): a step stages no more than the engine's
+    /// `max_mask_bits` of them.
+    pub(crate) mask_bits: usize,
+}
+
+/// The mask bits `lanes` stage, the lanes stating a mask: a plane of a
+/// lane's rows by its buffer and its rows ([`::engine::fire::Lane::mask`]).
+pub(crate) fn mask_bits<'a>(lanes: impl IntoIterator<Item = &'a ::engine::fire::Lane>) -> usize {
+    lanes
+        .into_iter()
+        .filter(|lane| lane.mask.is_some() && !lane.kv_less)
+        .map(|lane| {
+            let rows = lane.tokens.len() as u64;
+            let buffer = u64::from(lane.kv.held.saturating_sub(lane.kv.folded));
+            usize::try_from(rows.saturating_mul(buffer.saturating_add(rows))).unwrap_or(usize::MAX)
+        })
+        .fold(0usize, usize::saturating_add)
 }
 
 pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> RequestCapacityUsage {
@@ -94,6 +112,7 @@ pub(crate) fn request_capacity_usage(req: &PendingRequest, page_size: u32) -> Re
             .iter()
             .map(|lane| lane.rs_snapshots.len())
             .fold(0usize, usize::saturating_add),
+        mask_bits: mask_bits(req.request.lanes.iter().map(|lane| &lane.lane)),
     }
 }
 
@@ -170,6 +189,16 @@ impl AdmissionLimits {
             return Some(format!(
                 "forward request of instance {} carries {} voxel rows, exceeding engine limit {}",
                 req.instance_id.0, usage.voxel_rows, self.limits.max_voxel_rows
+            ));
+        }
+        // Lanes stating masks past what the engine's staging holds a fire:
+        // a lone masked lane's pass is cut to it (`pipeline::fire::rows::
+        // mask_share`), so this names lanes stating masks together.
+        if self.limits.max_mask_bits > 0 && usage.mask_bits > self.limits.max_mask_bits {
+            return Some(format!(
+                "forward request of instance {} stages {} attention-mask bits over its lanes, \
+                 more than the {} one fire's staging holds",
+                req.instance_id.0, usage.mask_bits, self.limits.max_mask_bits
             ));
         }
         // A request whose lanes alone make a step outside the set the load
@@ -333,6 +362,8 @@ pub(crate) struct StepGroup {
     voxel_rows: usize,
     /// The snapshots its members land: no more than [`snapshot_cap`].
     snapshots: usize,
+    /// The mask bits its members' lanes stating masks stage.
+    mask_bits: usize,
     /// Lanes taken, and whether any decodes: a step of prompts only holds
     /// no more than `prefill_lanes`.
     lanes: usize,
@@ -469,6 +500,11 @@ impl StepGroup {
             && (limits.max_voxel_rows == 0
                 || self.forward_requests == 0
                 || self.voxel_rows.saturating_add(usage.voxel_rows) <= limits.max_voxel_rows)
+            // The masks the engine's staging holds a fire: a member stating
+            // more goes in a step after.
+            && (limits.max_mask_bits == 0
+                || self.forward_requests == 0
+                || self.mask_bits.saturating_add(usage.mask_bits) <= limits.max_mask_bits)
             // Snapshots past what a body holds would walk the whole step
             // eagerly: the member goes in a later step instead.
             && (usage.snapshots == 0
@@ -535,6 +571,7 @@ impl StepGroup {
         self.clips = self.clips.saturating_add(usage.clips);
         self.voxel_rows = self.voxel_rows.saturating_add(usage.voxel_rows);
         self.snapshots = self.snapshots.saturating_add(usage.snapshots);
+        self.mask_bits = self.mask_bits.saturating_add(usage.mask_bits);
         if self.replay_rungs.is_none() {
             self.replay_rungs.clone_from(&request.request.replay_rungs);
         }
@@ -555,6 +592,7 @@ impl StepGroup {
             || (limits.max_patch_rows > 0 && self.patch_rows >= limits.max_patch_rows)
             || (limits.max_clips > 0 && self.clips >= limits.max_clips)
             || (limits.max_voxel_rows > 0 && self.voxel_rows >= limits.max_voxel_rows)
+            || (limits.max_mask_bits > 0 && self.mask_bits >= limits.max_mask_bits)
     }
 }
 
@@ -944,6 +982,7 @@ mod tests {
             max_patch_rows: 0,
             max_clips: 0,
             max_voxel_rows: 0,
+            max_mask_bits: 0,
             shapes: None,
         }
     }
@@ -1682,6 +1721,7 @@ mod tests {
             max_page_refs: 256,
             max_clips: 3,
             max_voxel_rows: 100,
+            max_mask_bits: 0,
             ..limits
         };
         let (vframe, _) =
@@ -1695,6 +1735,65 @@ mod tests {
         assert_eq!(clip_counts, vec![3, 2]);
     }
 
+    /// A masked prompt piece of `rows` rows over a buffer of `buffer`.
+    fn masked_request(rows: usize, buffer: u32, page: u32) -> FireRequest {
+        let mut lane = crate::engine::fire::lane_of(0, vec![7; rows], buffer, vec![page]);
+        lane.lane.mask = Some(::engine::fire::Masking::Extent(::engine::fire::Mask::new(
+            vec![0, buffer + rows as u32],
+            u64::from(buffer) + rows as u64,
+        )));
+        FireRequest::one(lane)
+    }
+
+    /// Masked prompts each within the mask bits the engine stages a fire,
+    /// together past them: a step each, a plain prompt joining either; a
+    /// lone request past them is refused by name.
+    #[test]
+    fn masked_prompts_step_within_the_mask_bits_a_fire_stages() {
+        // 64 rows over a buffer of 192: 64 * 256 bits each.
+        let each = 64 * 256;
+        let lim = SchedulerLimits {
+            max_forward_requests: 64,
+            max_forward_tokens: 2048,
+            max_page_refs: 256,
+            max_mask_bits: each + each / 2,
+            ..limits()
+        };
+        let burst: Vec<Box<PendingRequest>> = (0..3u64)
+            .map(|i| pending(masked_request(64, 192, i as u32), InstanceId(300 + i)))
+            .chain([pending(
+                crate::engine::FireRequest::one(crate::engine::fire::lane_of(
+                    0,
+                    vec![7; 64],
+                    0,
+                    vec![9],
+                )),
+                InstanceId(400),
+            )])
+            .collect();
+        let (frame, _) = build_frame_submission(vec![burst], lim, 16, &SchedulerStats::default());
+        let masked: Vec<usize> = frame
+            .steps
+            .iter()
+            .map(|s| mask_bits(s.submission.lanes.iter().filter(|lane| lane.mask.is_some())))
+            .collect();
+        assert_eq!(masked, vec![each; 3], "a masked prompt a step");
+        let admission = AdmissionLimits::new(lim, 16);
+        let wide = pending(masked_request(128, 192, 0), InstanceId(12));
+        let err = admission
+            .single_request_limit_error(&wide)
+            .expect("128 rows over 320 keys past the staging");
+        assert!(
+            err.contains("instance 12") && err.contains("attention-mask bits"),
+            "{err}"
+        );
+        assert!(
+            admission
+                .single_request_limit_error(&pending(masked_request(64, 192, 0), InstanceId(13)))
+                .is_none()
+        );
+    }
+
     #[test]
     fn a_single_request_past_media_or_voxel_limits_is_refused_by_name() {
         let lim = SchedulerLimits {
@@ -1705,6 +1804,7 @@ mod tests {
             max_patch_rows: 1024,
             max_clips: 4,
             max_voxel_rows: 512,
+            max_mask_bits: 0,
             ..limits()
         };
         let admission = AdmissionLimits::new(lim, 16);

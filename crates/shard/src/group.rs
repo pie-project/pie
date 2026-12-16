@@ -955,6 +955,10 @@ impl ShardGroup {
                     min_bound(loaded.caps.limits.max_clips, lim.max_clips);
                 loaded.caps.limits.max_voxel_rows =
                     min_bound(loaded.caps.limits.max_voxel_rows, lim.max_voxel_rows);
+                loaded.caps.limits.mask_bits = match (loaded.caps.limits.mask_bits, lim.mask_bits) {
+                    (0, x) | (x, 0) => x,
+                    (x, y) => x.min(y),
+                };
                 if let Some(c) = f.fire_ceiling {
                     loaded.caps.limits.max_lanes = loaded.caps.limits.max_lanes.min(c.lanes);
                     loaded.caps.limits.max_tokens = loaded.caps.limits.max_tokens.min(c.tokens);

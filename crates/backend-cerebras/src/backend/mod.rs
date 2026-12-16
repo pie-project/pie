@@ -535,6 +535,7 @@ impl Engine for CerebrasEngine {
                 max_patch_rows: 0,
                 max_clips: 0,
                 max_voxel_rows: 0,
+                mask_bits: 0,
             },
             has_lora: false,
             // (a ring's seats each hold a lane's every row in their own window)

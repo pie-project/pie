@@ -1689,6 +1689,10 @@ impl Shell {
             stated_feeds.len(),
             // A fire's beam work names no more pages than the pool seats.
             pools.seatable_pages(),
+            // The lanes stating masks are held to an allowance, the runtime
+            // cutting a pass to it; a wide class stages a plane for lanes
+            // stating none, which the runtime does not count.
+            wide.is_empty().then_some(mask_allowance(&boot.knobs)),
         )?;
 
         let exports = Exports::of(&boot.trace, &compiled, boot.context, boot.page_size)?;
@@ -2431,6 +2435,17 @@ fn walk_fire_fit(trace: &poem_ir::Trace, rows: u32, sms: u32) -> Option<u32> {
         })
         .max()?;
     Some((sms / heads.max(1)).max(1) * rows)
+}
+
+/// The pinned bytes a staging slot gives the masks one fire's lanes state:
+/// [`crate::inputs::MASK_ALLOWANCE`], or a test's.
+fn mask_allowance(knobs: &crate::Knobs) -> u64 {
+    #[cfg(feature = "test-pins")]
+    if let Some(bytes) = knobs.mask_allowance {
+        return bytes;
+    }
+    let _ = knobs;
+    crate::inputs::MASK_ALLOWANCE
 }
 
 /// The activation rungs below the largest (SPEC decision 6): for every

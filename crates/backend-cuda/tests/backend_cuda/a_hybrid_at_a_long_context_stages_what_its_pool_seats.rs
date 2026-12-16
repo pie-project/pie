@@ -99,16 +99,20 @@ fn contract_of(container: &Path, trace: &Trace) -> ModelContract {
         .expect("a container of the plan's own planes is read by its own names")
 }
 
-#[test]
-fn a_hybrid_at_a_long_context_stages_what_its_pool_seats() {
+/// The miniature, imported, loaded at [`CONTEXT`] tokens for `lanes`
+/// lanes and fires of `ceiling` rows; `None` with no CUDA device.
+fn load(lanes: u32, ceiling: u32) -> Option<(backend_cuda::Shell, Trace, String, Scratch)> {
     if !backend_cuda::device::present() {
         eprintln!("skipping: no CUDA device on this machine");
-        return;
+        return None;
     }
     let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
     let row = Deployment::of_target(program(), deploy).unwrap_or_else(|why| panic!("{}", why.0));
     let trace = row.trace(Platform::Cuda);
-    let dir = std::env::temp_dir().join(format!("pie-hybrid-staging-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "pie-hybrid-staging-{}-{lanes}-{ceiling}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).expect("the scratch directory is made");
     let scratch = Scratch(dir);
     let floats = scratch.0.join("floats.zt");
@@ -129,16 +133,16 @@ fn a_hybrid_at_a_long_context_stages_what_its_pool_seats() {
         checkpoint::plan::StorageTarget::for_backend(checkpoint::types::BackendKind::Cuda, 0, 1);
     let prospect = backend_cuda::weights::prospect(&trace, &contract, &artifact, target)
         .unwrap_or_else(|why| panic!("{why}"));
-    let mut shell = backend_cuda::Shell::load(backend_cuda::Boot {
+    let shell = backend_cuda::Shell::load(backend_cuda::Boot {
         voxels: None,
         patches: backend_cuda::tune::patches(&trace, 1),
         trace: trace.clone(),
         contract: &contract,
         checkpoint: &artifact,
-        budget: Budget::new(LANES, CEILING),
+        budget: Budget::new(lanes, ceiling),
         page_size: 16,
         context: CONTEXT,
-        slots: LANES,
+        slots: lanes,
         kv_budget: None,
         allowance: engine::Allowance {
             budget: Some(ALLOWANCE),
@@ -155,12 +159,19 @@ fn a_hybrid_at_a_long_context_stages_what_its_pool_seats() {
         steps: engine::StepRules::runtime(),
     })
     .unwrap_or_else(|why| panic!("{} loads: {why}", row.name));
+    Some((shell, trace, row.name.clone(), scratch))
+}
 
+#[test]
+fn a_hybrid_at_a_long_context_stages_what_its_pool_seats() {
+    let Some((mut shell, trace, name, _scratch)) = load(LANES, CEILING) else {
+        return;
+    };
     let staging = shell.staging_bytes();
     let (_, _, _, slab) = shell.footprint();
     eprintln!(
         "{} at {CONTEXT} tokens, {LANES} lanes: staging {} MiB pinned, slab {} MiB",
-        row.name,
+        name,
         staging >> 20,
         slab >> 20
     );
@@ -192,3 +203,38 @@ fn a_hybrid_at_a_long_context_stages_what_its_pool_seats() {
         );
     }
 }
+
+/// A fire of 8192 rows at 262144 tokens: a dense plane at every row by the
+/// context is 256 MiB a staging slot. The masks its lanes state hold to the
+/// allowance, 2048 rows at the context, which the load states; a mask the
+/// device resolves takes a lane's row beside them.
+#[test]
+fn a_wide_fire_at_a_long_context_stages_its_masks_by_the_allowance() {
+    const WIDE: u32 = 8192;
+    const FEW: u32 = 8;
+    let Some((shell, _trace, name, _scratch)) = load(FEW, WIDE) else {
+        return;
+    };
+    let staging = shell.staging_bytes();
+    let rows = shell.mask_bits() / u64::from(CONTEXT);
+    eprintln!(
+        "{name} at {CONTEXT} tokens, {WIDE} rows: staging {} MiB pinned, masks of {rows} rows",
+        staging >> 20
+    );
+    assert!(
+        staging <= WIDE_STAGING_MAX,
+        "the staging slots pin {staging} bytes for {WIDE}-row fires at a {CONTEXT}-token \
+         context, more than {WIDE_STAGING_MAX}: a fire's masks are laid at every row by the \
+         context"
+    );
+    assert_eq!(
+        shell.mask_bits(),
+        (backend_cuda::inputs::MASK_ALLOWANCE * 8 / u64::from(CONTEXT)) * u64::from(CONTEXT),
+        "the stated masks hold to the allowance's rows at the context"
+    );
+}
+
+/// What [`a_wide_fire_at_a_long_context_stages_its_masks_by_the_allowance`]'s
+/// load may pin: its masks a slot are 64 MiB and a lane's row each, where
+/// every row by the context was 256 MiB, five slots of them.
+const WIDE_STAGING_MAX: u64 = 512 << 20;

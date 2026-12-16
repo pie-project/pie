@@ -1032,6 +1032,7 @@ impl Engine for Cuda {
                 max_patch_rows: shell.patch_limits().1,
                 max_clips: shell.voxel_limits().0,
                 max_voxel_rows: shell.voxel_limits().1,
+                mask_bits: shell.mask_bits(),
             },
             has_lora: true,
             pages_per_lane: false,
