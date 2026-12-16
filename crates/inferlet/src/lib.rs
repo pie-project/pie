@@ -59,8 +59,6 @@ pub mod step;
 pub mod tokenizer;
 pub mod trigger;
 
-pub mod chat;
-
 pub mod latent;
 
 pub mod model {

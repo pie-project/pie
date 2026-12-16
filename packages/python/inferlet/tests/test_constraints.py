@@ -1,10 +1,10 @@
-"""The grammar / mask / tools / media wrappers, against the conftest stubs."""
+"""The grammar / mask / media wrappers, against the conftest stubs."""
 
 from __future__ import annotations
 
 import pytest
 
-from inferlet import grammar, mask, media, tools
+from inferlet import grammar, mask, media
 
 
 class TestMask:
@@ -55,20 +55,6 @@ class TestGrammar:
         m = grammar.Matcher(grammar.Grammar.json(), [])
         with pytest.raises(grammar.GrammarError, match="999"):
             m.accept_tokens([999])
-
-
-class TestTools:
-    def test_answers_calls_format(self):
-        assert tools.answers([("f", "xyz"), ("g", "")]) == [11, 4, 1]
-        assert tools.assistant_calls("", [tools.ToolCall("f", "{}")], True) == [12, 1, 1]
-        assert tools.format([]) is None
-        assert str(tools.format(["a"])) == "tools"
-
-    def test_decoder_events(self):
-        d = tools.Decoder()
-        assert isinstance(d.feed([1]), tools.Event.Start)
-        ev = d.feed([2])
-        assert isinstance(ev, tools.Event.Call) and ev.call == tools.ToolCall("lookup", '{"q": 1}')
 
 
 class TestMedia:

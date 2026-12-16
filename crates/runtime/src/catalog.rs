@@ -239,11 +239,7 @@ pub fn set_overlay_dir(dir: Option<&Path>) -> Result<(), Refused> {
 }
 
 fn overlaid(files: impl IntoIterator<Item = (String, String)>) -> Result<Catalog, Refused> {
-    let catalog = Catalog::from_tree(&shipped_tree().overlay(files)?)?;
-    match template_faults(&catalog).into_iter().next() {
-        Some(why) => Err(why),
-        None => Ok(catalog),
-    }
+    Catalog::from_tree(&shipped_tree().overlay(files)?)
 }
 
 /// The `.poem` files under `dir`, by relative slash-separated path below it.
@@ -292,23 +288,6 @@ pub fn package(name: &str) -> Option<Arc<Package>> {
     };
     alone.insert(name.to_string(), found.clone());
     found
-}
-
-/// Each model whose template names a format or a setting the runtime does
-/// not ship. The catalog still lists it; registering it refuses.
-pub fn template_faults(catalog: &Catalog) -> Vec<Refused> {
-    catalog
-        .models()
-        .filter_map(|(package, model)| {
-            crate::model::template_of(model)?.check().err().map(|why| {
-                Refused(format!(
-                    "`{}` in the package `{}`: {why}",
-                    model.id,
-                    package.name()
-                ))
-            })
-        })
-        .collect()
 }
 
 pub fn catalog() -> Arc<Catalog> {

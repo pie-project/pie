@@ -11,7 +11,7 @@
 //! fresh. `scripts/build-drivers.sh` fills an install's.
 //!
 //! `PIE_BUILTINS=skip` builds nothing — for a host that cannot build wasm
-//! at all. A pie built that way answers 404 on every compat route and
+//! at all. A pie built that way embeds no `prefill`, and
 //! `pie doctor` says so.
 
 use std::env;
@@ -46,7 +46,7 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=PIE_BUILTINS");
     println!("cargo:rerun-if-env-changed=PIE_BUILTINS_TARGET_DIR");
-    for dep in ["compat", "Cargo.toml", "Cargo.lock"] {
+    for dep in ["Cargo.toml", "Cargo.lock"] {
         println!("cargo:rerun-if-changed={}", inferlets.join(dep).display());
     }
     for dep in ["chat", "Cargo.toml", "Cargo.lock"] {
@@ -336,7 +336,7 @@ fn build(workspace: &Path, target_dir: &Path, builtins: &[Builtin], target: &str
         };
         panic!(
             "building the built-ins in {} for {target} failed:\n{stderr}{hint}\n\n\
-             PIE_BUILTINS=skip builds a pie with no built-in inferlets (every compat route then answers 404)",
+             PIE_BUILTINS=skip builds a pie with no built-in inferlets",
             workspace.display()
         );
     }

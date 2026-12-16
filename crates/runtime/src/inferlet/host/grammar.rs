@@ -109,15 +109,6 @@ fn matcher_of(compiled: Arc<CompiledGrammar>, stop_tokens: Vec<u32>) -> Result<M
     })
 }
 
-/// The stop tokens of a matcher a client opened, whose message states none
-/// and whose guest is not there yet: its template's seal where the model has
-/// one, and none where it does not (a program's).
-///
-/// The grammar host's one read of the template.
-fn sealed_by(template: Option<&dyn chat_template::Instruct>) -> Vec<u32> {
-    template.map(|t| t.seal()).unwrap_or_default()
-}
-
 /// A matcher at the start of what a client wrote.
 pub(crate) fn compile_matcher(source: &client::GrammarSource) -> Result<Matcher> {
     use client::GrammarSource;
@@ -130,7 +121,9 @@ pub(crate) fn compile_matcher(source: &client::GrammarSource) -> Result<Matcher>
         GrammarSource::Ebnf(ebnf) => compiler.compile_ebnf(ebnf, "root")?,
         GrammarSource::Json => compiler.compile_builtin_json()?,
     };
-    matcher_of(compiled, sealed_by(crate::model::model().instruct()))
+    // Its message states no stop tokens and its guest is not there yet: none
+    // ends it.
+    matcher_of(compiled, Vec::new())
 }
 
 impl Matcher {
@@ -232,10 +225,8 @@ impl pie::inferlet::grammar::HostMatcher for ProcessCtx {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chat_template::{Instruct, Spec};
     use tokenizer::Tokenizer;
 
-    const IM_START: u32 = 256;
     const IM_END: u32 = 257;
     const END_OF_TEXT: u32 = 258;
 
@@ -322,21 +313,5 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(why.contains(&format!("stop token {past}")), "{why}");
-    }
-
-    #[test]
-    fn a_client_s_matcher_ends_as_its_template_seals_and_a_program_s_by_nothing() {
-        let template: Arc<dyn Instruct> = chat_template::build(
-            &Spec {
-                stop: vec!["<|im_end|>".into(), "<|endoftext|>".into()],
-                ..Spec::of("chatml")
-            },
-            vocabulary(),
-        )
-        .unwrap();
-        // What a package's matcher read itself before its callers stated it.
-        assert_eq!(sealed_by(Some(&*template)), [IM_END, END_OF_TEXT]);
-        assert!(!sealed_by(Some(&*template)).contains(&IM_START));
-        assert!(sealed_by(None).is_empty());
     }
 }

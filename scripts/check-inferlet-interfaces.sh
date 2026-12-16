@@ -79,7 +79,7 @@ py_listed=$(
 py_refs=$(printf '%s\n%s\n' "$py_dotted" "$py_listed" | grep -v '^$' | sort -u || true)
 
 # JavaScript: hand-written modules import the WIT specifier directly
-# (`import * as _chat from 'pie:inferlet/chat'`), which tsconfig's generated
+# (`import * as _model from 'pie:inferlet/model'`), which tsconfig's generated
 # `paths` map resolves. Read the specifiers, not the bindings directory -- same
 # reason as Python.
 pkg_ns=$(sed -nE 's/^package ([a-z0-9]+):([a-z0-9-]+).*/\1:\2/p' "$SRC/world.wit" | head -1)

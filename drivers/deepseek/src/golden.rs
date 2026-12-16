@@ -1,5 +1,5 @@
 //! The driver against the host's DeepSeek template and demux, as compat
-//! recorded them (`tests/golden`, made by `tests/golden/harness`).
+//! recorded them (`tests/golden`), both since removed: a frozen record.
 //!
 //! The parse goldens carry each token's bytes, so the demux runs here over
 //! them alone. The render goldens need the tokenizer they were recorded

@@ -272,127 +272,6 @@ def _make_session(spy: SessionSpy) -> types.ModuleType:
 
 
 # ---------------------------------------------------------------------------
-# pie:inferlet/chat and pie:inferlet/reasoning
-#
-# Both are a `variant event` plus a `decoder` resource. componentize-py lowers
-# a variant to one dataclass per case, named `Event_<Case>`, and the wrappers
-# dispatch with `isinstance` -- so the stub has to keep that shape exactly.
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class ChatDelta:
-    value: str
-
-
-@dataclass
-class ChatInterrupt:
-    value: int
-
-
-@dataclass
-class ChatDone:
-    value: str
-
-
-class _ScriptedDecoder:
-    """Replays a class-level script, one event per `feed` call.
-
-    Tests set `script` before constructing the inferlet library's wrapper, because the
-    wrapper builds its inner decoder in `__init__`.
-    """
-
-    script: list[object] = []
-
-    def __init__(self) -> None:
-        self.fed: list[list[int]] = []
-        self.resets = 0
-        self._queue = list(type(self).script)
-
-    def feed(self, tokens: list[int]) -> object:
-        self.fed.append(list(tokens))
-        # WIT declares `feed: func(...) -> result<event, error>`, so there is
-        # no empty return: a run off the end of the script is a test bug, not
-        # an idle event.
-        if not self._queue:
-            raise AssertionError("decoder stub: script exhausted")
-        return self._queue.pop(0)
-
-    def reset(self) -> None:
-        self.resets += 1
-        self._queue = list(type(self).script)
-
-
-class ChatDecoderStub(_ScriptedDecoder):
-    script: list[object] = []
-
-
-def _make_chat() -> types.ModuleType:
-    m = types.ModuleType("wit_world.imports.chat")
-    m.Event_Delta = ChatDelta
-    m.Event_Interrupt = ChatInterrupt
-    m.Event_Done = ChatDone
-    m.Decoder = ChatDecoderStub
-    m.prefix = lambda: [0]
-    m.system = lambda message: [1, *(ord(c) for c in message)]
-    m.first_user = lambda message: [2, *(ord(c) for c in message)]
-    m.user = lambda message: [3, *(ord(c) for c in message)]
-    m.assistant = lambda message: [5, *(ord(c) for c in message)]
-    m.cue = lambda: [6]
-    m.cue_without_thinking = lambda: [6, 7]
-    m.ReasoningEffort = enum.Enum("ReasoningEffort", ["XHIGH", "MEDIUM", "LOW"])
-    m.open = lambda system, tools, effort: [
-        1,
-        *(ord(c) for c in system or ""),
-        len(tools),
-        effort.value if effort else 0,
-    ]
-    m.seal = lambda: [7]
-    m.stop_tokens = lambda: [8, 9]
-    return m
-
-
-@dataclass
-class ReasoningStart:
-    pass
-
-
-@dataclass
-class ReasoningDelta:
-    value: str
-
-
-@dataclass
-class ReasoningComplete:
-    value: str
-
-
-class ReasoningDecoderStub(_ScriptedDecoder):
-    script: list[object] = []
-    inside = False
-
-    @classmethod
-    def for_cue(cls, cue: list[int]) -> ReasoningDecoderStub:
-        decoder = cls()
-        decoder.inside = bool(cue) and cue[-1] == 6
-        return decoder
-
-    def starts_inside(self) -> bool:
-        return self.inside
-
-
-def _make_reasoning() -> types.ModuleType:
-    m = types.ModuleType("wit_world.imports.reasoning")
-    m.Event_Start = ReasoningStart
-    m.Event_Delta = ReasoningDelta
-    m.Event_Complete = ReasoningComplete
-    m.Decoder = ReasoningDecoderStub
-    return m
-
-
-
-
-# ---------------------------------------------------------------------------
 # The forward-pass surface: pie:inferlet/{types, channel, pipeline,
 # working-set, forward} + the
 # componentize-py `Err` type. Enough for `inferlet.eta.bridge` to import and
@@ -569,7 +448,7 @@ def _make_forward() -> types.ModuleType:
 
 
 # ---------------------------------------------------------------------------
-# pie:inferlet/grammar, tools, media — enough for the wrappers to import and
+# pie:inferlet/grammar, media — enough for the wrappers to import and
 # marshal; a grammar "matches" everything and terminates after 3 tokens.
 # ---------------------------------------------------------------------------
 
@@ -636,48 +515,6 @@ def _make_grammar() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.grammar")
     m.Grammar = GrammarStub
     m.Matcher = MatcherStub
-    return m
-
-
-@dataclass
-class ToolCallStub:
-    name: str
-    arguments_json: str
-
-
-@dataclass
-class ToolsEventStart:
-    pass
-
-
-@dataclass
-class ToolsEventCall:
-    value: ToolCallStub
-
-
-class ToolsDecoderStub:
-    def __init__(self) -> None:
-        self.n = 0
-
-    def feed(self, tokens):
-        self.n += 1
-        if self.n == 1:
-            return ToolsEventStart()
-        return ToolsEventCall(ToolCallStub("lookup", '{"q": 1}'))
-
-    def reset(self) -> None:
-        self.n = 0
-
-
-def _make_tools() -> types.ModuleType:
-    m = types.ModuleType("wit_world.imports.tools")
-    m.Event_Start = ToolsEventStart
-    m.Event_Call = ToolsEventCall
-    m.ToolCall = ToolCallStub
-    m.Decoder = ToolsDecoderStub
-    m.answers = lambda results: [11, *(len(name) + len(value) for name, value in results)]
-    m.assistant_calls = lambda message, calls, current: [12, len(calls), int(current)]
-    m.format = lambda tools: GrammarStub("tools") if tools else None
     return m
 
 
@@ -758,15 +595,12 @@ def install() -> None:
         "model": _make_model(),
         "tokenizer": _make_tokenizer(),
         "session": _make_session(SESSION_SPY),
-        "chat": _make_chat(),
-        "reasoning": _make_reasoning(),
         "pie_inferlet_types": _make_types(),
         "channel": _make_channel(),
         "pipeline": _make_pipeline(),
         "working_set": _make_working_set(),
         "forward": _make_forward(),
         "grammar": _make_grammar(),
-        "tools": _make_tools(),
         "media": _make_media(),
         "frames": _make_frames(),
     }

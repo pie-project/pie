@@ -1,9 +1,7 @@
 //! Which program serves the API requests: the gateway relays every one to
 //! [`client::DRIVER`], and the worker runs under that name the driver its
-//! configuration binds (`[model] driver`). With none bound, a model a program
-//! describes has nothing to run there and its requests answer 404; one an
-//! older package describes keeps the built-ins it was built against
-//! ([`LEGACY`]), each request going to the one of its API ([`legacy`]).
+//! configuration binds (`[model] driver`). With none bound, nothing runs
+//! there and every request answers 404.
 
 use std::sync::RwLock;
 
@@ -69,31 +67,10 @@ pub(crate) fn is_bound() -> bool {
     BOUND.read().unwrap().routed
 }
 
-/// The built-ins that serve a model an older package describes, by the API
-/// each speaks: what [`client::DRIVER`] runs there with no driver bound. They
-/// go with `crates/builtins`.
-pub const LEGACY: [&str; 3] = ["compat-openai", "compat-anthropic", "compat-gemini"];
-
-/// Whether `name` is one the API requests run: [`client::DRIVER`], or one of
-/// the [`LEGACY`] built-ins.
+/// Whether `name` is the one the API requests run, [`client::DRIVER`].
 #[must_use]
 pub fn serves_a_route(name: &str) -> bool {
-    name == client::DRIVER || LEGACY.contains(&name)
-}
-
-/// The [`LEGACY`] built-in that answers a request to `path` for a model a
-/// package describes, no driver bound: Anthropic's messages, Gemini's
-/// `/v1beta`, and OpenAI's otherwise, a request with no path (`pie run`)
-/// among them. The built-in refuses a path of its API it does not serve.
-#[must_use]
-pub fn legacy(path: &str) -> &'static str {
-    if path.trim_end_matches('/') == "/v1/messages" {
-        LEGACY[1]
-    } else if path.starts_with("/v1beta/") {
-        LEGACY[2]
-    } else {
-        LEGACY[0]
-    }
+    name == client::DRIVER
 }
 
 /// The path of a launch's input, where it is an Envelope that states one:
@@ -110,18 +87,11 @@ pub fn input_path(input: &str) -> String {
         .unwrap_or_default()
 }
 
-/// `builtins` with [`client::DRIVER`] running `driver`. With a driver bound,
-/// or a model a program describes, the [`LEGACY`] built-ins go: with none
-/// bound, a program's requests run nothing, and a package's the built-ins.
+/// `builtins` with [`client::DRIVER`] running `driver`, where one is bound:
+/// with none, the API requests run nothing.
 #[must_use]
-pub fn route(
-    mut builtins: Vec<BuiltinProgram>,
-    driver: Option<&Driver>,
-    program: bool,
-) -> Vec<BuiltinProgram> {
-    if driver.is_some() || program {
-        builtins.retain(|builtin| !serves_a_route(builtin.name));
-    }
+pub fn route(mut builtins: Vec<BuiltinProgram>, driver: Option<&Driver>) -> Vec<BuiltinProgram> {
+    builtins.retain(|builtin| !serves_a_route(builtin.name));
     let Some(driver) = driver else {
         return builtins;
     };
@@ -170,11 +140,7 @@ mod tests {
     }
 
     fn builtins() -> Vec<BuiltinProgram> {
-        vec![
-            builtin("compat-openai", b"compat"),
-            builtin("compat-anthropic", b"compat"),
-            builtin("prefill", b"prefill"),
-        ]
+        vec![builtin("prefill", b"prefill")]
     }
 
     fn runs(programs: &[BuiltinProgram]) -> Vec<(&str, &[u8])> {
@@ -190,50 +156,36 @@ mod tests {
             args: Value::Null,
         };
         let driven_name = [(client::DRIVER, &b"latent"[..])];
-        // Over a package's model as over a program's: the legacy built-ins
-        // go, and the driver serves under the one name the gateway launches.
-        for program in [true, false] {
-            let driven = route(builtins(), Some(&latent), program);
-            let mut want = vec![("prefill", &b"prefill"[..])];
-            want.extend(driven_name);
-            assert_eq!(runs(&driven), want);
-            assert_eq!(driven[1].source, "latent");
-        }
+        let driven = route(builtins(), Some(&latent));
+        let mut want = vec![("prefill", &b"prefill"[..])];
+        want.extend(driven_name);
+        assert_eq!(runs(&driven), want);
+        assert_eq!(driven[1].source, "latent");
         // Of a build that embeds no built-in too.
-        assert_eq!(runs(&route(Vec::new(), Some(&latent), true)), driven_name);
-        // With none, a program's requests run nothing and a package's the built-ins.
-        let bare = route(builtins(), None, true);
-        assert_eq!(runs(&bare), [("prefill", &b"prefill"[..])]);
-        assert_eq!(runs(&route(builtins(), None, false)), runs(&builtins()));
+        assert_eq!(runs(&route(Vec::new(), Some(&latent))), driven_name);
+        // With none, the requests run nothing: a built-in under the name is no
+        // driver.
+        let mut squatter = builtins();
+        squatter.push(builtin(client::DRIVER, b"other"));
+        assert_eq!(runs(&route(squatter, None)), runs(&builtins()));
+        assert!(serves_a_route(client::DRIVER));
+        assert!(!serves_a_route("chatml"));
     }
 
     #[test]
-    fn a_package_s_request_runs_the_built_in_of_its_api() {
-        assert_eq!(legacy("/v1/chat/completions"), "compat-openai");
-        assert_eq!(legacy("/v1/completions"), "compat-openai");
-        assert_eq!(legacy("/v1/rerank"), "compat-openai");
-        assert_eq!(legacy(""), "compat-openai");
-        assert_eq!(legacy("/v1/messages"), "compat-anthropic");
-        assert_eq!(legacy("/v1/messages/"), "compat-anthropic");
-        assert_eq!(
-            legacy("/v1beta/models/m:streamGenerateContent"),
-            "compat-gemini"
-        );
+    fn an_envelope_s_path_is_read_without_its_body() {
         assert_eq!(
             input_path(r#"{"path":"/v1/messages","body":{"big":[1,2,3]}}"#),
             "/v1/messages"
         );
         assert_eq!(input_path(r#"{"messages":[]}"#), "");
         assert_eq!(input_path("not json"), "");
-        assert!(serves_a_route(client::DRIVER));
-        assert!(serves_a_route("compat-gemini"));
-        assert!(!serves_a_route("chatml"));
     }
 
     #[test]
     fn knobs_alone_bind_no_program() {
         let args = Some(serde_json::json!({"format": "a"}));
-        let alone = Bound::of(args.clone(), &route(builtins(), None, true));
+        let alone = Bound::of(args.clone(), &route(builtins(), None));
         assert!(!alone.routed);
         assert_eq!(alone.args, args);
         let latent = Driver {
@@ -242,7 +194,7 @@ mod tests {
             source: "latent",
             args: Value::Null,
         };
-        assert!(Bound::of(args, &route(builtins(), Some(&latent), true)).routed);
+        assert!(Bound::of(args, &route(builtins(), Some(&latent))).routed);
         assert!(!Bound::of(None, &[]).routed);
     }
 

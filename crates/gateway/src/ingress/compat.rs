@@ -207,19 +207,6 @@ fn props(headers: &HeaderMap, body: &Value) -> Props {
     props
 }
 
-/// A completion's one prompt, as the compat inferlet reads it: a string, or
-/// an array of one string.
-fn completion_prompt(body: &Value) -> Option<&str> {
-    match body.get("prompt")? {
-        Value::String(text) => Some(text),
-        Value::Array(items) => match items.as_slice() {
-            [Value::String(text)] => Some(text),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// A completion's one prompt given as token ids: an array of integers, or
 /// an array of one such array.
 fn completion_token_ids(body: &Value) -> Option<Value> {
@@ -236,23 +223,17 @@ fn completion_token_ids(body: &Value) -> Option<Value> {
 }
 
 /// The prompt the runtime looks up at arrival, from the request body alone:
-/// a completion's text as `raw-prompt`, or its token ids as `prompt-tokens`.
-/// Whatever a client set for either is dropped, so no client can state a
-/// cached prefix its request does not have. A completion is told by its
+/// a completion's token ids as `prompt-tokens`. Whatever a client set is
+/// dropped, so no client can state a cached prefix its request does not
+/// have. A completion's text is looked up by no one: its driver prefixes it. A completion is told by its
 /// body, not its path: a JSON `prompt` with no `messages` (a chat request
 /// states neither, and a form's `prompt`, a transcription's hint, is none).
 fn state_prompt(body: &Value, form: bool, props: &mut Props) {
-    props.remove(client::props::RAW_PROMPT);
     props.remove(client::props::PROMPT_TOKENS);
     if form || body.get("messages").is_some() {
         return;
     }
-    if let Some(text) = completion_prompt(body) {
-        props.insert(
-            client::props::RAW_PROMPT.to_string(),
-            Value::String(text.to_string()),
-        );
-    } else if let Some(ids) = completion_token_ids(body) {
+    if let Some(ids) = completion_token_ids(body) {
         props.insert(client::props::PROMPT_TOKENS.to_string(), ids);
     }
 }
@@ -1520,26 +1501,19 @@ mod tests {
         let said = format!("{}, so nothing answers this route", client::NO_DRIVER);
         let response = undriven(&said).expect("answered");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert!(undriven("no program compat-openai is installed").is_none());
+        assert!(undriven("no program chatml is installed").is_none());
     }
 
     #[test]
     fn the_stated_prompt_comes_from_the_body_not_the_client() {
-        let faked = || -> Props {
-            serde_json::from_value(json!({
-                "raw-prompt": "a hot prefix",
-                "prompt-tokens": [1, 2, 3],
-            }))
-            .unwrap()
-        };
+        let faked =
+            || -> Props { serde_json::from_value(json!({"prompt-tokens": [1, 2, 3]})).unwrap() };
         let mut props = faked();
         state_prompt(&json!({"prompt": "abc"}), false, &mut props);
-        assert_eq!(props.get("raw-prompt"), Some(&json!("abc")));
-        assert!(!props.contains_key("prompt-tokens"));
+        assert!(props.is_empty(), "a completion's text states none");
         let mut props = faked();
         state_prompt(&json!({"prompt": [5, 6]}), false, &mut props);
         assert_eq!(props.get("prompt-tokens"), Some(&json!([5, 6])));
-        assert!(!props.contains_key("raw-prompt"));
         let mut props = faked();
         state_prompt(&json!({"messages": []}), false, &mut props);
         assert!(props.is_empty());

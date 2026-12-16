@@ -56,7 +56,6 @@ members = [
     "crates/poem",
     "crates/poem-compiler",
     "crates/kernel-abi",
-    "crates/chat-template",
     "crates/media",
     "crates/poem-loop",
     "crates/backend-cuda",

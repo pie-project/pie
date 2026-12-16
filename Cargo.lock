@@ -830,16 +830,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chat-template"
-version = "0.6.0"
-dependencies = [
- "serde",
- "serde_json",
- "tokenizer",
- "web-std",
-]
-
-[[package]]
 name = "checkpoint"
 version = "0.6.0"
 dependencies = [
@@ -4381,7 +4371,6 @@ name = "pie-poem-compiler"
 version = "0.6.0"
 dependencies = [
  "blake3",
- "chat-template",
  "checkpoint",
  "daemon",
  "pie-poem",
@@ -5346,7 +5335,6 @@ dependencies = [
  "boxcar",
  "builtins",
  "bytes",
- "chat-template",
  "checkpoint",
  "crossbeam",
  "daemon",

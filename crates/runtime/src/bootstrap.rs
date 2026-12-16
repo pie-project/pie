@@ -914,9 +914,8 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             dir,
             engines: prints.join(";"),
             deployment: model_id.clone(),
-            sampler_builtin: [client::DRIVER, crate::inferlet::driver::LEGACY[0]]
-                .iter()
-                .find_map(|name| config.builtin_programs.iter().find(|b| b.name == *name))
+            sampler_builtin: (config.builtin_programs.iter())
+                .find(|b| b.name == client::DRIVER)
                 .map(|b| (program::ProgramHash::of(b.component), b.source)),
             committed: engine_configs
                 .iter()
@@ -1183,22 +1182,18 @@ async fn host_cover(
         ));
     }
     // What the warm runs launch: the API requests' program (the bound
-    // driver, or one installed under its name), else a package's OpenAI
-    // built-in. Under `measure = false` one that is not
-    // installed (the tab's has none) names no key; with no driver bound for a
-    // program there is none to launch either way.
+    // driver, or one installed under its name). Under `measure = false` one
+    // that is not installed (the tab's has none) names no key; with no driver
+    // bound there is none to launch either way.
     let resolve =
         async |name: &str| program::resolve(None, &program::ProgramRef::parse(name)?).await;
     let sampler = match resolve(client::DRIVER).await {
         Ok(built) => Some(built),
-        Err(why) => match resolve(crate::inferlet::driver::LEGACY[0]).await {
-            Ok(built) => Some(built),
-            Err(_) if skipped || !crate::inferlet::driver::is_bound() => {
-                tracing::info!(%why, "the host cover's sampler names no key: none is read");
-                None
-            }
-            Err(_) => return Err(why),
-        },
+        Err(why) if skipped || !crate::inferlet::driver::is_bound() => {
+            tracing::info!(%why, "the host cover's sampler names no key: none is read");
+            None
+        }
+        Err(why) => return Err(why),
     };
     let keyed = cache
         .zip(sampler.as_ref())

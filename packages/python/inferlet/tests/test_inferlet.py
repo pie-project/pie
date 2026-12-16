@@ -18,13 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import pytest  # noqa: E402
 
-from conftest import (  # noqa: E402
-    SESSION_SPY,
-    ReasoningComplete,
-    ReasoningDecoderStub,
-    ReasoningDelta,
-    ReasoningStart,
-)
+from conftest import SESSION_SPY  # noqa: E402
 
 
 # =============================================================================
@@ -44,10 +38,8 @@ class TestPackageSurface:
             "mask",
             "media",
             "model",
-            "reasoning",
             "session",
             "tokenizer",
-            "tools",
         }
 
     def test_forward_surface_is_absent(self):
@@ -346,47 +338,6 @@ class TestChatFormats:
         with pytest.raises(ValueError, match="System role not supported"):
             chat.Format.named("gemma/gemma2").prompt("s", "u")
         assert chat.Format.named("gemma/gemma2").prompt(None, "u")
-
-
-class TestReasoningDecoder:
-    def teardown_method(self):
-        ReasoningDecoderStub.script = []
-
-    def _decoder(self, script):
-        from inferlet import reasoning
-
-        ReasoningDecoderStub.script = script
-        return reasoning.Decoder()
-
-    def test_start_delta_end(self):
-        from inferlet import reasoning
-
-        dec = self._decoder(
-            [ReasoningStart(), ReasoningDelta("think"), ReasoningComplete("think")]
-        )
-        assert dec.feed([1]) == reasoning.Event.Start()
-        assert dec.feed([2]) == reasoning.Event.Delta("think")
-        assert dec.feed([3]) == reasoning.Event.End("think")
-
-    def test_empty_delta_becomes_idle(self):
-        from inferlet import reasoning
-
-        dec = self._decoder([ReasoningDelta("")])
-        assert dec.feed([1]) == reasoning.Event.Idle()
-
-    def test_unknown_variant_is_idle(self):
-        from inferlet import reasoning
-
-        dec = self._decoder([object()])
-        assert dec.feed([1]) == reasoning.Event.Idle()
-
-    def test_complete_maps_to_end(self):
-        """The WIT case is `complete`; the inferlet library calls it `End`. The rename is
-        the reason this mapping is worth a test of its own."""
-        from inferlet import reasoning
-
-        dec = self._decoder([ReasoningComplete("done")])
-        assert dec.feed([1]) == reasoning.Event.End("done")
 
 
 class TestForwardPassState:

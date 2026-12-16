@@ -34,7 +34,7 @@ async def main(input: dict) -> dict:
 - `inferlet.eta`: tensor eDSL (`Tensor`, `Channel`, `WorkingSet`, `StateGeometry`, `ForwardPass`, `Pipeline`); emits trace bytes identical to the Rust [`inferlet`](../../../crates/inferlet) crate.
 - `inferlet.model` / `inferlet.tokenizer`: model metadata and tokenization; `tokenizer.get(name)` for a model of several tokenizers.
 - `inferlet.grammar` / `inferlet.mask`: JSON Schema, regex, and EBNF constraints.
-- `inferlet.chat`: a model's chat format by name (`chat.Format.named("chatml/qwen3")`), the prompt its template writes and its stop tokens. `inferlet.reasoning` / `inferlet.tools`: thinking blocks and tool calls.
+- `inferlet.chat`: a model's chat format by name (`chat.Format.named("chatml/qwen3")`), the prompt its template writes and its stop tokens.
 - `inferlet.media`: multimodal image, video, and audio spans.
 - `inferlet.frames`: pictures and sound the host encodes (PNG, WAV, ...).
 - `inferlet.session`: client streaming and messaging, files, and `send_frames` / `send_pcm`.

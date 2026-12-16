@@ -543,7 +543,7 @@ impl Session {
         );
         // A bare `name` runs its latest install, the tenant's own before the
         // system's: how the gateway's relay reaches the bound driver.
-        let program = match self.launchable(&inferlet, &input).await {
+        let program = match self.launchable(&inferlet).await {
             Ok(program) => program,
             Err(e) => {
                 self.send_response(corr_id, false, format!("{e:#}")).await;
@@ -611,29 +611,15 @@ impl Session {
 
 impl Session {
     /// The program `inferlet` names for this session's tenant, compiled.
-    /// [`client::DRIVER`] with none installed runs, for a model an older
-    /// package describes, the built-in of the API `input`'s path speaks
-    /// ([`driver::legacy`]); with none of those either and nothing bound, it
-    /// is refused as a route no driver serves.
-    async fn launchable(&self, inferlet: &str, input: &str) -> anyhow::Result<program::Program> {
+    /// [`client::DRIVER`] with none installed and nothing bound is refused as
+    /// a route no driver serves.
+    async fn launchable(&self, inferlet: &str) -> anyhow::Result<program::Program> {
         let reference = ProgramRef::parse(inferlet)?;
         let t0 = crate::rt::Instant::now();
         let program = match program::resolve(Some(&self.tenant), &reference).await {
             Ok(program) => program,
-            Err(why) if driver::serves_a_route(inferlet) => {
-                let legacy = if inferlet == client::DRIVER {
-                    let name = driver::legacy(&driver::input_path(input));
-                    program::resolve(Some(&self.tenant), &ProgramRef::parse(name)?)
-                        .await
-                        .ok()
-                } else {
-                    None
-                };
-                match legacy {
-                    Some(program) => program,
-                    None if !driver::is_bound() => anyhow::bail!("{}", driver::refusal()),
-                    None => return Err(why),
-                }
+            Err(_) if driver::serves_a_route(inferlet) && !driver::is_bound() => {
+                anyhow::bail!("{}", driver::refusal())
             }
             Err(why) => return Err(why),
         };

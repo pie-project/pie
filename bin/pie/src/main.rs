@@ -660,7 +660,7 @@ mod tests {
                             id: "11111111-2222-3333-4444-555555555555".into(),
                             tenant: "default".into(),
                             username: "pie-cli".into(),
-                            program: "compat-openai".into(),
+                            program: "driver".into(),
                             input: "{}".into(),
                             elapsed_secs: 7,
                         }])

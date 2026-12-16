@@ -888,9 +888,8 @@ fn arrival_prompt_tokens(props: &Props) -> Option<u32> {
     if let Some(ids) = client::props::prompt_tokens(props) {
         return u32::try_from(ids.len()).ok();
     }
-    [client::props::RAW_PROMPT, client::props::PROMPT]
-        .iter()
-        .find_map(|name| props.get(*name).and_then(|v| v.as_str()))
+    (props.get(client::props::PROMPT))
+        .and_then(|v| v.as_str())
         .map(|text| (text.len() as f64 * client::props::TOKENS_PER_BYTE).ceil() as u32)
 }
 #[cfg(test)]

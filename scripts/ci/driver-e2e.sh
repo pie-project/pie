@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A driver (drivers/<name>) on a real GPU, end to end: the compat API suite
-# (tests/builtins/test_compat.py) run against the driver in place of the
+# (tests/builtins/test_compat.py) run against the driver, which replaced the
 # built-in compat inferlets.
 #
 # A model whose program states a driver (`model(..., driver = "chatml")`) is
@@ -11,7 +11,8 @@
 # name shadows the built-in of that name, so the worker runs with an on-disk
 # `inferlets_dir` seeded, before it starts, with the driver's component
 # installed as `driver`. With PIE_DRIVER=none nothing is installed, and the
-# requests run what pie itself routes them to.
+# requests run what pie itself routes them to: with no driver bound, nothing
+# (every API route answers 404).
 #
 # The host cover's warm run launches `driver` too, so it runs the driver: a
 # raw completion of token ids, or an estimate where it serves none.

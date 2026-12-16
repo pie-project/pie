@@ -103,14 +103,6 @@ fn a_program_serves_the_checkpoint_it_is_given() {
         assert_eq!(found.digest(), served.digest());
     }
 
-    // It states no template: the host's builtin chat refuses it.
-    let why = runtime::model::templated(&served).unwrap_err();
-    assert!(format!("{why}").contains("serve it with a driver"), "{why}");
-    let older = runtime::catalog::catalog()
-        .parse("qwen38-flash-next-mini-bf16-kv-bf16")
-        .unwrap();
-    runtime::model::templated(&older).unwrap();
-
     // Its load traces it, and reads the checkpoint by it.
     let loaded = load(&Overrides::default(), &weights).unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(loaded.trace.name, "tiny_lm");
@@ -254,12 +246,6 @@ fn a_program_serves_the_checkpoint_it_is_given() {
         },
     )
     .unwrap_or_else(|e| panic!("a program's deployment registers: {e:#}"));
-    let model = runtime::model::model();
-    assert!(model.instruct().is_none());
-    let Err(why) = model.templated() else {
-        panic!("a program's model states no template the host speaks");
-    };
-    assert!(format!("{why}").contains("serve it with a driver"), "{why}");
 
     // A spec naming no entry is refused.
     let Err(why) = runtime::catalog::serve_program("no_such_model", &weights, None, None) else {

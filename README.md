@@ -106,11 +106,9 @@ pie run main.py -- --prompt "The capital of France is"
 pie-client submit --path main.py -- --prompt "The capital of France is"
 ```
 
-`pie serve` also speaks the
-[OpenAI](crates/builtins/inferlets/compat-openai),
-[Anthropic](crates/builtins/inferlets/compat-anthropic), and
-[Gemini](crates/builtins/inferlets/compat-gemini) APIs on the same port as
-[built-in inferlets](crates/builtins/inferlets):
+`pie serve` also speaks the OpenAI, Anthropic, and Gemini APIs on the same
+port, through the model's [driver](drivers/README.md) (`--driver <name>`, or
+`driver` under `[model]`); with none bound, those routes answer 404:
 
 ```python
 from openai import OpenAI
