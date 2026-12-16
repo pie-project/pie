@@ -328,9 +328,23 @@ pub async fn unknown(uri: Uri) -> Response {
     )
 }
 
-/// `/_pie/health`: the gateway is up.
-pub async fn health() -> &'static str {
-    "ok\n"
+/// `/_pie/health`: ready once a request can reach a worker. 503 until a
+/// healthy worker is linked to this gateway, 200 after; the body names the
+/// pools a request can reach and the path prefixes each mounts, as
+/// `{"status": "ok", "pools": {"<model>": ["/", ...]}}` (`"waiting"` and no
+/// pools before).
+pub async fn health(State(state): State<GatewayState>) -> Response {
+    let pools = state.routing.routable_pools();
+    let (status, word) = if pools.is_empty() {
+        (StatusCode::SERVICE_UNAVAILABLE, "waiting")
+    } else {
+        (StatusCode::OK, "ok")
+    };
+    (
+        status,
+        axum::Json(serde_json::json!({ "status": word, "pools": pools })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

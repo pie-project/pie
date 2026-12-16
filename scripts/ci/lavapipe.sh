@@ -103,7 +103,7 @@ for _ in $(seq 1 30); do
   curl -fsS "$http/_pie/health" 2>/dev/null | grep -q ok && break
   sleep 0.5
 done
-curl -fsS "$http/_pie/health" | grep -q ok || { echo "the gateway does not answer"; tail -20 "$work/gateway.log"; tail -20 "$work/controller.log"; exit 1; }
+curl -fsS "$http/_pie/health" | grep -q ok || { echo "gateway did not see the worker"; tail -20 "$work/gateway.log"; tail -20 "$work/controller.log"; exit 1; }
 
 echo "== corners"
 PIE_CORNERS_FIXTURE=1 node tests/browser/tools/native.mjs "$ws" | grep -v "^RESULT" | cut -c1-160
