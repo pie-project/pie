@@ -155,6 +155,18 @@ def denoiser(c):
         joint = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
         img_g = struct(perm = img_in.row_permutation(), csr = img_in.group_indptr())
 
+        def column(v, slot):
+            tail = v if slot == 0 else ops.gather.split_cols(v, slot)[1]
+            return tail if slot == 2 else ops.gather.split_cols(tail, 1)[0]
+
+        def table_rows(rows, tgrid):
+            # Each patch's row of the `pos_max`² table, its grid centred in
+            # the table as the release's PatchEmbed crops it (a text row's,
+            # which no patch reads, is the table's centre).
+            cells, size = ops.gather.split_cols(ops.conv.cells(tgrid, rows.positions(), 0), 3)
+            at = lambda axis: column(cells, axis) + ((column(size, axis) * -1.0 + c.pos_max) * 0.5).floor()
+            return (at(1) * c.pos_max + at(2)).cast(dtype.i32)
+
         def joint_attn(q, k, v):
             o = ops.attn.ragged(
                 ops.gather.pack_rows(q, joint.perm),
@@ -193,7 +205,7 @@ def denoiser(c):
         grid, tgrid = img_in.grid(), img_in.token_grid(patch)
         latents = img_in.input("latents", dtype.bf16, "voxel", c.latent_ch)
         img = s.x_embed(ops.conv.patchify(latents, grid, patch, tgrid))
-        img = residual_add(img, ops.gather.embed(img_in.positions(), s.pos_embed, pos_len))
+        img = residual_add(img, ops.gather.embed(table_rows(arm, arm.token_grid(patch)), s.pos_embed, pos_len).on(~text))
 
         for b in s.blocks:
             txt, img = b((txt, img), stemb_txt, stemb_img, lanes_txt, lanes_img, text, joint_attn, img_attn)
@@ -237,7 +249,8 @@ def clip_layer(hidden, heads, head_dim, inter, eps, quick_gelu, kv):
     return module(s, forward)
 
 def clip_encoder(vocab, hidden, heads, head_dim, inter, layers, max_pos, eps, quick_gelu, with_proj, kv):
-    """CLIP text encoder emitting `[penultimate | pooled_or_final]` hidden rows."""
+    """CLIP text encoder: its penultimate layer's rows, and its final rows
+    projected (unprojected where it has no projection)."""
     s = struct(
         embed = embed(vocab, hidden, group = "proj"),
         pos_embed = weight([max_pos, hidden], dtype.bf16),
@@ -260,9 +273,10 @@ def clip_encoder(vocab, hidden, heads, head_dim, inter, layers, max_pos, eps, qu
                 penult = y
         normed = s.final_norm(y)
         proj = s.text_proj(normed) if s.text_proj != None else normed
-        out = ops.gather.concat_cols([penult, proj]) if penult != None else proj
-        output("hidden", out)
-        return out
+        if penult != None:
+            output("penultimate", penult)
+        output("projected", proj)
+        return proj
 
     return module(s, forward)
 
@@ -438,6 +452,15 @@ def vae(c):
         output("pixels", ez, grid = egrid)
 
     return module(s, forward)
+
+def read_patch_out(reads, proj, stem, channels, patch):
+    """The release's final projection, its rows a patch's channels last
+    (its unpatchify is `nhwpqc -> nchpwq`), read in the order unpatchify
+    takes them: channels first."""
+    cells = patch * patch
+    rows = [q * channels + k for k in range(channels) for q in range(cells)]
+    reads.read_expr(proj.w, src(stem + ".weight").gather(0, rows), names = stem + ".weight")
+    reads.read_expr(proj.bias, src(stem + ".bias").gather(0, rows), names = stem + ".bias")
 
 def checkpoints_of(c):
 
@@ -627,7 +650,7 @@ def checkpoints_of(c):
                 read_b(reads, b.txt_ff_out, cb + "mlp.fc2")
 
         read_mod(reads, d.norm_out, p + "final_layer.adaLN_modulation.1", [1, 0], dim)
-        read_b(reads, d.proj_out, p + "final_layer.linear")
+        read_patch_out(reads, d.proj_out, p + "final_layer.linear", c.latent_ch, c.patch)
 
     def read_dit_diffusers(reads, d, p):
         dim = c.dim
@@ -675,7 +698,7 @@ def checkpoints_of(c):
                 read_b(reads, b.txt_ff_out, bp + "ff_context.net.2")
 
         read_b(reads, d.norm_out, p + "norm_out.linear")
-        read_b(reads, d.proj_out, p + "proj_out")
+        read_patch_out(reads, d.proj_out, p + "proj_out", c.latent_ch, c.patch)
 
     def read_comfy(reads, m):
         if has("model.diffusion_model.joint_blocks.0.x_block.attn.qkv.weight"):
@@ -744,7 +767,7 @@ def sd35(c):
             c.clip1_max_pos,
             c.clip1_eps,
             True,
-            False,
+            True,
             dtype.bf16,
         ),
         te2 = clip_encoder(
@@ -789,6 +812,28 @@ def sd35(c):
             b.read_tokenizer(s.tokenizer_3, ["tokenizer_3/tokenizer.json"])
         return checkpoints_of(c)
 
+    # A prompt is the two CLIPs' penultimate rows side by side, padded to
+    # T5's width, then T5's rows; and the two CLIPs' projected rows at their
+    # end of text, side by side. Each is read in its own tokenizer, so a
+    # miniature, which has none, states none.
+    clip = lambda reading, tokenizer, output, rows: encoded(
+        reading,
+        tokenizer = tokenizer,
+        tokens = c.clip1_max_pos,
+        output = output,
+        rows = rows,
+    )
+    reads_text = s.tokenizer != None and s.tokenizer_2 != None and s.tokenizer_3 != None
+    conditions = {
+        "context": condition(
+            [
+                [clip("text", "tokenizer", "penultimate", "all"), clip("text_2", "tokenizer_2", "penultimate", "all")],
+                [encoded("text_3", tokenizer = "tokenizer_3", tokens = c.prompt_tokens)],
+            ],
+            width = c.context_in,
+        ),
+        "pooled": condition([[clip("text", "tokenizer", "projected", "end"), clip("text_2", "tokenizer_2", "projected", "end")]]),
+    }
     return model(
         s,
         forward,
@@ -799,4 +844,5 @@ def sd35(c):
             "latent.temporal_compression": 1,
             "latent.first_frames": 1,
         },
+        conditions = conditions if reads_text else None,
     )

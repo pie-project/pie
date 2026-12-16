@@ -4,6 +4,10 @@
 
 use std::path::Path;
 
+use poem::Platform;
+use poem::star::{Program, Source};
+
+use super::audio::Divergence;
 use super::retired::{Older, listed, older_of};
 use super::{Held, sparse_safetensors};
 
@@ -63,7 +67,24 @@ pub fn serve_every(
     moved: &[(&str, &str)],
     fixture: impl Fn(&Older, &Path) -> Option<ztensor::Source>,
 ) -> Served {
-    let (mut weighed, mut targeted, mut stored) = (0, 0, 0);
+    let (served, diverged) = serve_every_diverging(package, moved, fixture, &[]);
+    assert_eq!(diverged, 0);
+    served
+}
+
+/// [`serve_every`], save the models `diverging` names: each of their
+/// deployments is shown to differ from its program where the divergence
+/// says (the reason recorded with it), and the program is shown to serve
+/// the fixture alone, at the deployment's precisions and, for a
+/// single-dtype one, imported to its one dtype. The counts gated each way,
+/// and the deployments diverging.
+pub fn serve_every_diverging(
+    package: &str,
+    moved: &[(&str, &str)],
+    fixture: impl Fn(&Older, &Path) -> Option<ztensor::Source>,
+    diverging: &[Divergence],
+) -> (Served, usize) {
+    let (mut weighed, mut targeted, mut stored, mut diverged) = (0, 0, 0, 0);
     for d in older_of(package) {
         let id = d.model.id.as_str();
         let entry = moved
@@ -73,6 +94,24 @@ pub fn serve_every(
             .unwrap_or_else(|| panic!("`{}`: no program serves `{id}`", d.name));
         let dir = super::Scratch::new(package);
         let src = fixture(&d, dir.path());
+        if let Some(why) = diverging.iter().find(|v| v.model == id) {
+            let differs = super::gate(&d.name, entry, src.as_ref(), None)
+                .expect_err(&format!("{}: diverges ({})", d.name, why.why));
+            assert!(
+                differs.contains(why.shows),
+                "{}: diverges ({}) where it names `{}`: {differs}",
+                d.name,
+                why.why,
+                why.shows
+            );
+            let src = src.unwrap_or_else(|| panic!("{}: diverges with no fixture", d.name));
+            served_alone(&d, entry, &src, false).unwrap_or_else(|e| panic!("{e}"));
+            if d.deploy.weights.len() == 1 {
+                served_alone(&d, entry, &src, true).unwrap_or_else(|e| panic!("{e}"));
+            }
+            diverged += 1;
+            continue;
+        }
         super::gate(&d.name, entry, src.as_ref(), None).unwrap_or_else(|e| panic!("{e}"));
         weighed += 1;
         if d.deploy.weights.len() == 1 {
@@ -93,7 +132,37 @@ pub fn serve_every(
             stored += 1;
         }
     }
-    (weighed, targeted, stored)
+    ((weighed, targeted, stored), diverged)
+}
+
+/// The program `entry` alone, at the older deployment `d`'s knobs (or
+/// imported to its one dtype, `targeted`): it traces, imports the
+/// checkpoint `src`, and plans its load of it.
+fn served_alone(
+    d: &Older,
+    entry: &str,
+    src: &ztensor::Source,
+    targeted: bool,
+) -> Result<(), String> {
+    let program = Program::open(&Source::dir(super::models()), entry)
+        .map_err(|e| format!("`{entry}` does not open: {e:#}"))?;
+    let mut k = d.knobs()?;
+    super::acts_by_group(&mut k, program.groups())?;
+    if targeted {
+        k.precisions.clear();
+        k.weights = Some(d.deploy.weights[0].dtype);
+    }
+    program
+        .trace(&d.name, Platform::Cuda, &k)
+        .map_err(|e| format!("`{entry}` does not trace: {e:#}"))?;
+    let is = program
+        .import(src, Platform::Cuda, &k)
+        .map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))?;
+    let held = checkpoint::file::zt::describe(src)
+        .map_err(|e| format!("the checkpoint is not described: {e}"))?;
+    checkpoint::plan::build::build(&held, &is, checkpoint::plan::StorageTarget::default())
+        .map_err(|e| format!("`{entry}` does not plan its load of the checkpoint: {e:#}"))?;
+    Ok(())
 }
 
 /// The weights of an older deployment, by state path: each one's shape and
@@ -1372,6 +1441,17 @@ fn flux2_spelled(deployment: &str) -> Tensors {
 /// `deployment`'s widths.
 pub fn sd35_release(deployment: &str) -> Tensors {
     listed(deployment, || sd35_spelled(deployment))
+}
+
+/// [`sd35_release`] with CLIP-L's projection, which the release holds and
+/// the program reads: the older package did not, so neither its trace nor
+/// the list taken of it has it, and the pins hold the checkpoint without
+/// it.
+pub fn sd35_release_with_projection(deployment: &str) -> Tensors {
+    let mut tensors = sd35_release(deployment);
+    let width = tensors.shape("te.text_model.final_layer_norm.weight")[0];
+    tensors.put_as("te.text_projection.weight", &[width, width], "BF16");
+    tensors
 }
 
 fn sd35_spelled(deployment: &str) -> Tensors {
@@ -2977,6 +3057,36 @@ pub fn each_fault_is_caught(f: &Faults) {
     let why = super::gate_with(deployment, entry, None, None, acts_quantized)
         .expect_err("activations the deployment keeps are quantized");
     assert!(why.contains(entry), "{why}");
+}
+
+/// [`each_fault_is_caught`] for a family diverging from its older
+/// deployments, which the gate refuses whatever the fault: each fault is
+/// caught by the program serving the release alone at the deployment's
+/// knobs. A wrong width refuses the other size's release; a missing weight
+/// and one at another extent are each named. Its 4-bit and activation
+/// faults stand on the gate, which names the divergence first.
+pub fn each_fault_is_caught_diverging(f: &Faults) {
+    let (deployment, entry) = f.bf16;
+    let older = |name: &str| super::retired::older(name).unwrap_or_else(|why| panic!("{why}"));
+
+    let other = older(f.other_size);
+    let dir = super::Scratch::new("fault-width");
+    let src = (f.release)(&bf16_twin(&other)).write(dir.path());
+    served_alone(&other, entry, &src, false).expect_err("a wrong width is served");
+
+    let d = older(deployment);
+    let dir = super::Scratch::new("fault-missing");
+    let src = (f.release)(deployment).without(f.weight).write(dir.path());
+    let why = served_alone(&d, entry, &src, false).expect_err("a missing weight is read");
+    assert!(why.contains(f.weight), "{why}");
+
+    let dir = super::Scratch::new("fault-extent");
+    let tensors = (f.release)(deployment);
+    let mut narrow = tensors.shape(f.weight);
+    narrow[0] -= 1;
+    let src = tensors.with(f.weight, &narrow, "BF16").write(dir.path());
+    let why = served_alone(&d, entry, &src, false).expect_err("a narrowed weight is read");
+    assert!(why.contains(f.weight), "{why}");
 }
 
 /// Each weight quantizing its activations, stated by the weight: a group's

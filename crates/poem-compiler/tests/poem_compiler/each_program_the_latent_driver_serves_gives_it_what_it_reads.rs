@@ -208,7 +208,15 @@ fn each_program_stating_conditions_names_what_it_has() {
         }
     }
     stating.sort();
-    assert_eq!(stating, ["flux1_dev.poem", "flux1_schnell.poem"]);
+    assert_eq!(
+        stating,
+        [
+            "flux1_dev.poem",
+            "flux1_schnell.poem",
+            "sd35_large.poem",
+            "sd35_medium.poem"
+        ]
+    );
 }
 
 #[test]
