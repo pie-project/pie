@@ -39,6 +39,12 @@ struct Cli {
     /// GGUF), as it is stored.
     weights: Option<String>,
 
+    /// The driver that serves the HTTP API routes: its name (`chatml`) or a
+    /// path to a component (`./my_driver.wasm`), overriding `[model] driver`.
+    /// With none, those routes answer 404.
+    #[arg(long, value_name = "NAME|PATH")]
+    driver: Option<String>,
+
     /// Client HTTP/WebSocket listen address (`host:port`, default `127.0.0.1:8080`).
     #[arg(long, value_name = "ADDR")]
     listen: Option<SocketAddr>,
@@ -85,6 +91,7 @@ impl Cli {
         CommonOverrides {
             model: self.weights.clone().or_else(|| self.model.clone()),
             spec: self.weights.as_ref().and(self.model.clone()),
+            driver: self.driver.clone(),
             listen: self.listen,
             engine: self.engine.clone(),
             devices: self.devices.clone(),
@@ -336,6 +343,13 @@ mod tests {
         assert_eq!(cfg.model.source, "/tmp/Qwen3.5-0.8B");
         assert_eq!(cfg.model.spec.as_deref(), Some("qwen35_d0p8b"));
         assert_eq!(cfg.model.name, "qwen35_d0p8b");
+        assert_eq!(cfg.model.driver, None);
+        // `--driver` wins over the file's, whose knobs stand.
+        let cli = Cli::try_parse_from(["pie-server", "m.zt", "--driver", "./mine.wasm"]).unwrap();
+        let file = "[model]\ndriver = \"chatml\"\ndriver_args = { thinks = false }\n";
+        let cfg = build_config(file, None, &cli.common_overrides()).expect("valid config");
+        assert_eq!(cfg.model.driver.as_deref(), Some("./mine.wasm"));
+        assert_eq!(cfg.model.driver_args_json().unwrap()["thinks"], false);
         // One positional is a model path, as before.
         let cli = Cli::try_parse_from(["pie-server", "/tmp/qwen3.zt"]).unwrap();
         assert_eq!(cli.common_overrides().spec, None);

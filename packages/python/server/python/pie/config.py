@@ -9,6 +9,7 @@ and are left out of the TOML, so the Rust side supplies its own defaults.
 from __future__ import annotations
 
 import io
+import json
 import os
 from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Optional
@@ -132,6 +133,14 @@ class ModelConfig:
     name: str = "default"
     # Path to a `.zt` artifact or a local checkpoint directory.
     source: str | os.PathLike[str] = ""
+    # The model program that serves the checkpoint as stored: an entry's name
+    # ("qwen35_d0p8b") or a path to one ("./my_model.poem").
+    spec: Optional[str] = None
+    # The driver of the HTTP API routes, a name ("chatml") or a path
+    # ("./my_driver.wasm"), and the knobs carried to it as they are. With no
+    # driver those routes answer 404.
+    driver: Optional[str] = None
+    driver_args: Optional[dict] = None
     # What the deployment changes about the one its checkpoint states:
     # the precision it expects ("u4g64", "u4g64+u2g64"), the kv dtype, the
     # parts left unloaded ("vision") and the drafter ("mtp", or "none").
@@ -202,7 +211,8 @@ class Config:
 
         m = self.model
         model: dict = {"name": m.name, "source": os.fspath(m.source)}
-        for name in ("weight_precision", "kv_dtype", "drafter", "weight_dtype", "rope_scaling"):
+        for name in ("spec", "weight_precision", "kv_dtype", "drafter", "weight_dtype", "rope_scaling",
+                     "driver", "driver_args"):
             put(model, name, getattr(m, name))
         memory = _block(self.engine.memory)
         if "budget_host" not in memory:
@@ -282,6 +292,11 @@ def _emit_table(buf, name: str, kv: dict, leading_newline: bool = False) -> None
         buf.write(f"{k} = {_render(v)}\n")
 
 
+def _key(name: str) -> str:
+    bare = name and all(c.isascii() and (c.isalnum() or c in "_-") for c in name)
+    return name if bare else json.dumps(name, ensure_ascii=False)
+
+
 def _render(v) -> str:
     if is_dataclass(v):
         v = _block(v)
@@ -292,11 +307,11 @@ def _render(v) -> str:
     if isinstance(v, (int, float)):
         return str(v)
     if isinstance(v, str):
-        escaped = v.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{escaped}"'
+        # A JSON string is a TOML basic string.
+        return json.dumps(v, ensure_ascii=False)
     if isinstance(v, list):
         return "[" + ", ".join(_render(x) for x in v) + "]"
     if isinstance(v, dict):
-        items = ", ".join(f"{k} = {_render(val)}" for k, val in v.items() if val is not None)
+        items = ", ".join(f"{_key(k)} = {_render(val)}" for k, val in v.items() if val is not None)
         return "{ " + items + " }"
     raise TypeError(f"cannot render {type(v).__name__} as TOML: {v!r}")

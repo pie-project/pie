@@ -388,6 +388,8 @@ fn load(
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     #[cfg(feature = "net")] mesh: Option<crate::rendezvous::RendezvousMesh>,
 ) -> Result<Loaded> {
+    // A driver that is not there is refused before any weight is read.
+    let driver = translate::configured_driver(&user_cfg.model)?;
     // Before any engine loads: what the sandbox pool leaves the rest of
     // the process to grow by (what an engine maps does not grow after its
     // load).
@@ -396,7 +398,7 @@ fn load(
         .map_err(|e| anyhow!("{}", e.0))?;
     poem_compiler::kernels::set_kernel_overlay_dir(user_cfg.engine.kernels_dir.clone());
     let opened = match engine {
-        Engine::None => return load_without_engine(user_cfg, builtins),
+        Engine::None => return load_without_engine(user_cfg, builtins, driver),
         Engine::Configured => None,
         Engine::Opened(engine) => Some(engine),
     };
@@ -425,7 +427,7 @@ fn load(
         max_lanes: caps.limits.max_lanes,
         max_tokens: caps.limits.max_tokens,
     };
-    let config = translate::build(user_cfg, builtins, engines, metadata)
+    let config = translate::build(user_cfg, builtins, engines, metadata, driver)
         .context("translating to bootstrap::Config")?;
     Ok(Loaded {
         model,
@@ -441,6 +443,7 @@ fn load(
 fn load_without_engine(
     user_cfg: &config::Config,
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
+    driver: Option<runtime::inferlet::driver::Driver>,
 ) -> Result<Loaded> {
     let m = &user_cfg.model;
     let want = weights::Want {
@@ -459,9 +462,15 @@ fn load_without_engine(
             .map(|stamp| stamp.deployment)
             .ok_or_else(|| anyhow!("{} carries no serving stamp", artifact.display()))?,
     };
-    let config =
-        translate::build_without_engine(user_cfg, builtins, &artifact, &deployment, metadata)
-            .context("translating to bootstrap::Config")?;
+    let config = translate::build_without_engine(
+        user_cfg,
+        builtins,
+        &artifact,
+        &deployment,
+        metadata,
+        driver,
+    )
+    .context("translating to bootstrap::Config")?;
     Ok(Loaded {
         model: m.name.clone(),
         kv_handle: None,
@@ -506,12 +515,11 @@ fn served_program(
     };
     let served = runtime::catalog::serve_program(&spec, checkpoint, overrides.kv, platform)
         .map_err(|why| said(&why))?;
-    // A driver this build has not is refused before any weight is read.
-    if let Some(program) = served.program().map(|s| &s.program)
-        && let Some((driver, _)) = program.driver()
+    // With none configured, the entry's driver is refused as early.
+    if m.driver.is_none()
+        && let Some(served) = served.program()
     {
-        runtime::inferlet::driver::find(program.entry(), &driver, &translate::drivers())
-            .map_err(|why| said(&why))?;
+        translate::stated_driver(&served.program).map_err(|why| said(&format_args!("{why:#}")))?;
     }
     tracing::info!(
         model = m.name,

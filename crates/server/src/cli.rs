@@ -143,6 +143,8 @@ pub struct CommonOverrides {
     pub model: Option<String>,
     /// The program serving `model` (`<spec> <weights>` on the CLI).
     pub spec: Option<String>,
+    /// The driver bound to the HTTP API routes: a name or a path.
+    pub driver: Option<String>,
     pub listen: Option<SocketAddr>,
     pub engine: Option<String>,
     pub devices: Vec<String>,
@@ -360,6 +362,9 @@ pub fn apply_common_overrides(cfg: &mut Config, common: &CommonOverrides) -> Res
     }
     if let Some(spec) = &common.spec {
         cfg.model.spec = Some(spec.clone());
+    }
+    if let Some(driver) = &common.driver {
+        cfg.model.driver = Some(driver.clone());
     }
     if let Some(engine) = &common.engine {
         cfg.engine.kind = toml::Value::String(engine.clone())

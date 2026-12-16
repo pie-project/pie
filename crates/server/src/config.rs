@@ -659,6 +659,17 @@ pub struct ModelConfig {
     /// the model's package does not turn one on its own.
     #[serde(default)]
     pub rope_scaling: Option<RopeScalingConfig>,
+    /// The driver that serves the HTTP API routes: its name (`chatml`, the
+    /// `share/pie/drivers/chatml.wasm` of an install), or a path to a
+    /// component of your own (one with a `/`, or ending `.wasm`). It wins
+    /// over one the model's entry states.
+    /// Unbound, those routes answer 404, and `pie run` works as ever.
+    #[serde(default)]
+    pub driver: Option<String>,
+    /// The driver's own knobs, carried to it with every request and read by
+    /// nothing else.
+    #[serde(default)]
+    pub driver_args: Option<toml::Table>,
     /// Dtype weights are materialized in.
     #[serde(default = "default_weight_dtype")]
     pub weight_dtype: String,
@@ -731,11 +742,55 @@ impl ModelConfig {
         })
     }
 
+    /// `driver_args` as a driver reads them, JSON: `{}` unstated.
+    ///
+    /// # Errors
+    ///
+    /// A value JSON has no spelling for, named by its key.
+    pub fn driver_args_json(&self) -> Result<serde_json::Value> {
+        fn json(at: &str, value: &toml::Value) -> Result<serde_json::Value> {
+            Ok(match value {
+                toml::Value::Datetime(_) => {
+                    anyhow::bail!("{at}: JSON has no date or time; state it as a string")
+                }
+                toml::Value::Float(f) => serde_json::Number::from_f64(*f)
+                    .ok_or_else(|| anyhow::anyhow!("{at}: JSON has no {f}"))?
+                    .into(),
+                toml::Value::String(s) => s.clone().into(),
+                toml::Value::Integer(i) => (*i).into(),
+                toml::Value::Boolean(b) => (*b).into(),
+                toml::Value::Array(items) => items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| json(&format!("{at}[{i}]"), item))
+                    .collect::<Result<Vec<_>>>()?
+                    .into(),
+                toml::Value::Table(table) => object(at, table)?,
+            })
+        }
+        fn object(at: &str, table: &toml::Table) -> Result<serde_json::Value> {
+            Ok(table
+                .iter()
+                .map(|(key, value)| Ok((key.clone(), json(&format!("{at}.{key}"), value)?)))
+                .collect::<Result<serde_json::Map<_, _>>>()?
+                .into())
+        }
+        object(
+            "model.driver_args",
+            self.driver_args.as_ref().unwrap_or(&toml::Table::new()),
+        )
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             !self.name.is_empty(),
             "model.name must be a non-empty string"
         );
+        ensure!(
+            self.driver.as_ref().is_none_or(|d| !d.trim().is_empty()),
+            "model.driver must name a driver or a path to one"
+        );
+        self.driver_args_json()?;
         ensure!(
             !self.source.trim().is_empty(),
             "model.source must be a path to a `.zt` artifact or checkpoint directory"
@@ -1294,6 +1349,27 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_driver_and_its_args_are_the_models_keys() {
+        let with = |keys: &str| {
+            Config::parse(&MINIMAL_METAL.replace("[model]\n", &format!("[model]\n{keys}\n")))
+        };
+        let cfg = with("driver = \"chatml\"\ndriver_args = { thinks = false }").unwrap();
+        assert_eq!(cfg.model.driver.as_deref(), Some("chatml"));
+        // It crosses to an expert-parallel peer whole.
+        let sent = rmp_serde::to_vec_named(&cfg.model).unwrap();
+        let model: ModelConfig = rmp_serde::from_slice(&sent).unwrap();
+        assert_eq!(model.driver_args, cfg.model.driver_args);
+        for (keys, said) in [
+            ("driver = \"\"", "model.driver"),
+            ("driver_args = { at = 2026-01-01 }", "model.driver_args.at"),
+            ("driver_args = { of = [nan] }", "model.driver_args.of[0]"),
+        ] {
+            let why = format!("{:#}", with(keys).unwrap_err());
+            assert!(why.contains(said), "{why}");
+        }
+    }
+
     /// The defaults said here are `daemon::paths`' own.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
