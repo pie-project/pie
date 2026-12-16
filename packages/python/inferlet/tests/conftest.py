@@ -572,6 +572,12 @@ def _make_frames() -> types.ModuleType:
     return m
 
 
+def _make_blob() -> types.ModuleType:
+    m = types.ModuleType("wit_world.imports.blob")
+    m.Blob = type("Blob", (), {})
+    return m
+
+
 # ---------------------------------------------------------------------------
 # Installation
 # ---------------------------------------------------------------------------
@@ -603,6 +609,7 @@ def install() -> None:
         "grammar": _make_grammar(),
         "media": _make_media(),
         "frames": _make_frames(),
+        "blob": _make_blob(),
     }
     sys.modules.setdefault("componentize_py_types", _make_componentize_py_types())
 
