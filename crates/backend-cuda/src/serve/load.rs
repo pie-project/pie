@@ -543,9 +543,9 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         after_weights,
     );
     tracing::info!("{room_line}");
-    let (banks, banks_said) = room::beside(boot, after_weights)?;
-    let after_weights = after_weights - banks;
-    let room_line = format!("{room_line}{banks_said}");
+    let (mut banks, banks_said) = room::beside(boot, after_weights)?;
+    let mut after_weights = after_weights - banks;
+    let mut room_line = format!("{room_line}{banks_said}");
     // A declared context is the model's, not the operator's: it is served at
     // the longest one sequence of which takes half the room this line leaves
     // (this process's context and modules already out of it), and the fit
@@ -676,6 +676,26 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
                 plan,
                 beside: sequence,
             });
+        }
+        // Banks held beside the fires that leave no rung room for one
+        // sequence are streamed instead: the fires are sized in the room
+        // as it is, and the banks take what the pool has past them.
+        let fits = |live: u64| {
+            candidates.iter().any(|candidate| {
+                candidate
+                    .plan
+                    .is_ok_and(|(span, _)| span.saturating_add(candidate.beside) <= live)
+            })
+        };
+        if banks > 0 && !fits(after_weights) && fits(after_weights + banks) {
+            tracing::info!(
+                "the weight cache streams its routed banks ({} MiB): held beside the fires, \
+                 they would leave no rung room for one sequence",
+                banks >> 20
+            );
+            after_weights += banks;
+            banks = 0;
+            room_line = room_line.replace(&banks_said, "");
         }
         // The lanes one fire carries (`Shell::fire_lanes`): the runtime
         // fires a wider wave as fires of this many, and a rung's check fire
@@ -935,6 +955,7 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
         }
     }
     Ok(Baked {
+        banks_beside: banks > 0,
         device,
         engine,
         compiled,
@@ -976,6 +997,7 @@ impl Shell {
         let expert_ranks = boot.expert.size;
         crate::program::launch::state_queue_masks(&boot.knobs.queue_masks);
         let Baked {
+            banks_beside,
             mut device,
             engine,
             compiled,
@@ -1191,6 +1213,7 @@ impl Shell {
             engine,
             &asked,
             ceiling,
+            banks_beside,
         )?;
         let paging = paging
             .windowed(
@@ -2315,6 +2338,10 @@ fn adapter_fact(classes: &poem_ir::ClassTable, corrected: &poem_ir::ClassSet) ->
 }
 
 pub(super) struct Baked {
+    /// Whether the routed banks the weight cache takes are held beside the
+    /// fires ([`room::beside`]), or streamed, the fires sized in the room
+    /// as it is.
+    pub(super) banks_beside: bool,
     pub(super) device: Context,
     pub(super) engine: crate::chip::Engine,
     pub(super) compiled: CompiledModel,

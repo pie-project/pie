@@ -6,7 +6,9 @@
 //! streamed select's route order. Told its weights are held, the same load
 //! fires every width as before; and so does one told held whose budget
 //! leaves its pool short of the experts whole, which fires them streamed
-//! though its walk, run before the pool is fitted, found the pool whole.
+//! though its walk, run before the pool is fitted, found the pool whole;
+//! and one whose room would hold the experts beside the fires only by
+//! leaving no rung room for one sequence, which streams them.
 
 use std::path::{Path, PathBuf};
 
@@ -30,6 +32,11 @@ const WIDEST: u32 = 160;
 /// scaled down. Before its walk sized the streamed fires, this load refused
 /// every prompt past four rows.
 const SHORT_BUDGET: u64 = 3_800_000_000;
+/// A budget whose room past the resident tier (1 GiB) holds the routed
+/// experts whole (1009 MiB) beside the fires, which then leaves no rung room
+/// for one sequence: the load streams them instead. Before it did, the load
+/// was refused, at a budget past the 3.8 GB one it serves.
+const BESIDE_BUDGET: u64 = 4_200_000_000;
 
 struct Scratch(PathBuf);
 
@@ -244,5 +251,33 @@ fn a_load_whose_pool_cannot_hold_its_experts_walks_them_streamed() {
     )
     .unwrap_or_else(|why| panic!("{ROW} imports: {why}"));
     let refused = refused(&trace, &artifact, true, Some(SHORT_BUDGET));
+    assert!(refused.is_empty(), "refused prompt widths: {refused:?}");
+}
+
+/// Told its weights are held, a load whose room holds the routed experts
+/// beside the fires, but with no rung left room for one sequence then,
+/// streams them and fires every width.
+#[test]
+fn a_load_whose_banks_leave_no_rung_room_streams_them() {
+    if !backend_cuda::device::present() {
+        eprintln!("skipping: no CUDA device on this machine");
+        return;
+    }
+    let trace = traced();
+    let dir = std::env::temp_dir().join(format!("pie-walked-beside-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("the scratch directory is made");
+    let scratch = Scratch(dir);
+    let floats = scratch.0.join("floats.zt");
+    write_floats(&floats, &trace);
+    let artifact = scratch.0.join("serving.zt");
+    checkpoint::testkit::artifact::import(
+        &floats,
+        &contract_of(&floats, &trace),
+        &checkpoint::serving::Stamp::of("cuda", ROW),
+        &[],
+        &artifact,
+    )
+    .unwrap_or_else(|why| panic!("{ROW} imports: {why}"));
+    let refused = refused(&trace, &artifact, true, Some(BESIDE_BUDGET));
     assert!(refused.is_empty(), "refused prompt widths: {refused:?}");
 }

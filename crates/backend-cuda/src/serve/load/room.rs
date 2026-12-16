@@ -203,10 +203,15 @@ pub(super) fn refit(
     engine: crate::chip::Engine,
     asked: &Budget,
     ceiling: u64,
+    banks_beside: bool,
 ) -> Result<(CompiledModel, Budgets, Vec<u64>)> {
     let (free, total) = crate::store::device_memory()?;
     let live = crate::device::elastic::room_under(ceiling, free, total);
-    let live = held_beside(boot, live)?;
+    let live = if banks_beside {
+        held_beside(boot, live)?
+    } else {
+        live
+    };
     let facts = kv::probe(&boot.trace)?;
     let window = crate::store::window_of(&boot.trace)?;
     let (asked_lanes, asked_tokens) = (boot.budget.max_lanes, boot.budget.max_tokens);
