@@ -73,14 +73,16 @@ impl ProcessCtx {
 impl wit::Host for ProcessCtx {
     async fn get(&mut self, name: String) -> Result<Option<Resource<Handle>>> {
         let model = model::model();
-        let Some(named) = model.tokenizers().get(&name) else {
+        let Some(named) = model.tokenizer_named(&name)? else {
             return Ok(None);
         };
         Ok(Some(self.ctx().table.push(Handle(named.clone()))?))
     }
 
     async fn list(&mut self) -> Result<Vec<String>> {
-        Ok(model::model().tokenizers().keys().cloned().collect())
+        let mut names: Vec<String> = model::model().tokenizer_names().cloned().collect();
+        names.sort();
+        Ok(names)
     }
 
     async fn encode(&mut self, text: String) -> Result<Vec<u32>> {
