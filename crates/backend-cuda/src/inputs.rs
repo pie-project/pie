@@ -1080,6 +1080,56 @@ pub struct GroupMaskHandles {
     pub indptr: Tensor,
 }
 
+/// What one fire's beam work names at most ([`PagesAt`]): `trans` the
+/// pool pages of its groups, `bases` those pages' and the rs buffer pages'
+/// addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageCaps {
+    trans: u64,
+    bases: u64,
+}
+
+impl PageCaps {
+    /// A group's pool spans at most a sequence's pages, and a hybrid's
+    /// lanes name their sets' rs buffer pages, a sequence's at most (its
+    /// pages of `rs_page_tokens` rows), a lane's. Those are pages past
+    /// what the sets froze, each a set's own, and a fire names a set once:
+    /// so it names no more of each kind than the pool can seat
+    /// (`seatable`), whatever its lanes' contexts. A bound of lanes by
+    /// contexts alone is the context's rows a lane, an rs page holding a
+    /// row: gigabytes a staging slot at a long context, a slot a fire in
+    /// flight, every one pinned at load. A kind the pool states no pages
+    /// of keeps the lanes' bound.
+    fn of(
+        lanes: u64,
+        paging: Paging,
+        rs_page_tokens: Option<u32>,
+        rs: bool,
+        seatable: crate::store::SeatablePages,
+    ) -> PageCaps {
+        let capped = |by_lanes: u64, seatable: u64| {
+            if seatable == 0 {
+                by_lanes
+            } else {
+                by_lanes.min(seatable)
+            }
+        };
+        let kv = capped(lanes * u64::from(paging.pages_per_slot), seatable.kv);
+        let rs_entries = match rs_page_tokens {
+            Some(tokens) if rs => {
+                u64::from(paging.pages_per_slot) * u64::from(paging.page_size)
+                    / u64::from(tokens.max(1))
+                    + 1
+            }
+            _ => 0,
+        };
+        PageCaps {
+            trans: kv,
+            bases: kv + capped(lanes * rs_entries, seatable.rs),
+        }
+    }
+}
+
 /// The threads that fault a staging slot's pages in before it is pinned.
 const STAGING_FAULTERS: usize = 16;
 
@@ -1110,6 +1160,7 @@ impl Inputs {
         kv_planes: usize,
         rs_planes: usize,
         group_mask_feeds: usize,
+        seatable: crate::store::SeatablePages,
     ) -> Result<Inputs> {
         let rows = u64::from(budget.max_tokens);
         let lanes = u64::from(crate::window::lane_capacity(budget.max_lanes));
@@ -1166,16 +1217,13 @@ impl Inputs {
             // `rs_page_tokens` rows), an rs table and an rs copy a lane, the
             // rs planes beside the kv ones.
             let rs_side = u64::from(rs_planes > 0);
-            let rs_entries = rs_page_tokens.map_or(0, |tokens| {
-                u64::from(paging.pages_per_slot) * u64::from(paging.page_size)
-                    / u64::from(tokens.max(1))
-                    + 1
-            });
             // A copy run spans every kv plane a page holds
             // (`Pools::page_planes`), then the rs planes beside them.
             let planes_cap = (kv_planes + rs_planes) as u64;
-            // A group's pool spans at most a sequence's pages, a lane's.
-            let reserve = lanes * u64::from(paging.pages_per_slot);
+            let PageCaps {
+                trans: reserve,
+                bases: bases_cap,
+            } = PageCaps::of(lanes, paging, rs_page_tokens, rs_side > 0, seatable);
             let lists_cap = lanes * page_tables as u64;
             // A fire's lanes' fault words, a set a fire in flight: the next
             // fire's step runs before this one's settle reads them.
@@ -1185,7 +1233,6 @@ impl Inputs {
             let rs = take(lanes * rs_side * size_of::<RsRows>() as u64);
             let faults = take(lanes * 4 * in_flight);
             let trans = take(reserve * 4);
-            let bases_cap = reserve + lanes * rs_side * rs_entries;
             // The stretch holds every table at its cap.
             for bytes in [
                 bases_cap * 8,
@@ -1343,6 +1390,13 @@ impl Inputs {
         let store = Buffer::lent(usize::try_from(total).unwrap_or(usize::MAX));
         let depth = runahead.staging_depth();
         let slot_bytes = usize::try_from(stage_bytes).unwrap_or(usize::MAX);
+        tracing::info!(
+            "inputs: {depth} staging slot(s) of {} KiB pinned, a {} KiB slab; a fire's beam \
+             work names {} pages at most",
+            stage_bytes >> 10,
+            total >> 10,
+            pages_at.bases_cap
+        );
         let mut staging = Vec::with_capacity(depth);
         // A slot spans the widest fire's every staged table (a dense mask
         // at every row by the context, gigabytes on a long one), a slot a
@@ -1414,6 +1468,12 @@ impl Inputs {
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.store.bytes() as u64
+    }
+
+    /// The pinned host bytes the staging slots hold, every slot's.
+    #[must_use]
+    pub fn staging_bytes(&self) -> u64 {
+        self.staging.iter().map(|slot| slot.bytes() as u64).sum()
     }
 
     /// The slab lies at `base` from here on: a run of the activation's
@@ -2473,5 +2533,48 @@ mod claim_tests {
         );
         assert!(refused.to_string().contains("staging slots"), "{refused}");
         drop(held);
+    }
+}
+
+#[cfg(test)]
+mod page_caps_tests {
+    use super::{PageCaps, Paging};
+    use crate::store::SeatablePages;
+
+    /// Qwen3.5-0.8B under a 16 GB budget: 1024 lanes of 262144 tokens, an
+    /// rs page a token. Its beam work names no more pages than its pool
+    /// seats, each kind; a kind the pool states none of keeps the lanes'
+    /// bound.
+    #[test]
+    fn a_fire_names_no_more_pages_than_its_pool_seats() {
+        let paging = Paging {
+            page_size: 16,
+            pages_per_slot: 16_384,
+            slots: 1024,
+            pages: 0,
+            window: None,
+        };
+        let seatable = SeatablePages {
+            kv: 80_000,
+            rs: 120_000,
+        };
+        let caps = PageCaps::of(1024, paging, Some(1), true, seatable);
+        assert_eq!(
+            caps,
+            PageCaps {
+                trans: 80_000,
+                bases: 200_000,
+            }
+        );
+        let unstated = PageCaps::of(4, paging, Some(1), true, SeatablePages::default());
+        assert_eq!(
+            unstated,
+            PageCaps {
+                trans: 4 * 16_384,
+                bases: 4 * 16_384 + 4 * (262_144 + 1),
+            }
+        );
+        let dense = PageCaps::of(4, paging, None, false, seatable);
+        assert_eq!(dense.bases, dense.trans);
     }
 }

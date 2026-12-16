@@ -58,6 +58,8 @@ mod a_guest_slot_parks_on_the_host_and_comes_back;
 mod a_head_mix_answers_what_the_host_answers;
 mod a_host_function_runs_off_the_drivers_thread;
 #[cfg(feature = "cuda")]
+mod a_hybrid_at_a_long_context_stages_what_its_pool_seats;
+#[cfg(feature = "cuda")]
 mod a_joined_projection_answers_what_its_legs_answer;
 #[cfg(feature = "cuda")]
 mod a_k2_single_pass_poem_kernels_gate_a;

@@ -244,6 +244,12 @@ impl Shell {
         )
     }
 
+    /// The pinned host bytes the inputs' staging slots hold.
+    #[must_use]
+    pub fn staging_bytes(&self) -> u64 {
+        self.inputs.staging_bytes()
+    }
+
     #[must_use]
     pub fn footprint(&self) -> (u64, u64, u64, u64) {
         (
