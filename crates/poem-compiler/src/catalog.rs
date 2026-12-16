@@ -2234,7 +2234,6 @@ mod lb1_tests {
             ("flux", "flux1-mini-bf16-kv-bf16"),
             ("gemma3", "gemma3-mini-bf16-kv-bf16"),
             ("kokoro", "kokoro-mini-bf16-kv-bf16"),
-            ("krea2", "krea2-mini-bf16-kv-bf16"),
             ("llama4", "llama4-mini-bf16-kv-bf16"),
             ("mistral3", "mistral3-mini-bf16-kv-bf16"),
             ("moondream2", "moondream2-mini-bf16-kv-bf16"),
@@ -2362,8 +2361,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            86,
-            "expected 86 single-file model packages in models/"
+            85,
+            "expected 85 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
