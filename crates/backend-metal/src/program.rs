@@ -1585,10 +1585,15 @@ impl Plane {
     }
 
     /// Whether the host may take from instance `id`'s channel `channel`
-    /// while its passes are still in flight: it runs ahead, and no stage of
-    /// its program takes from that channel (a pass in flight puts there at
-    /// most, past the committed cell the host takes, and its commit moves
-    /// the tail, not the head).
+    /// while passes are still in flight, its own or those of the instances
+    /// it shares rings with: no stage of its program takes from that
+    /// channel (a pass in flight puts there at most, past the committed
+    /// cell the host takes, and its commit moves the tail, not the head),
+    /// and the ring is its own or it runs ahead. A ring of its own moves
+    /// only with its own passes: a sharer's pass in flight touches no cell
+    /// of it, so the take waits for neither. A shared ring's cursors move
+    /// under its sharers, so a take of one by an instance that does not
+    /// run ahead waits them out.
     #[must_use]
     pub fn takes_ahead(&self, id: InstanceId, channel: u32) -> bool {
         let Some(bound) = self.instances.get(&id) else {
@@ -1597,7 +1602,7 @@ impl Plane {
         let Some(program) = self.programs.get(&bound.program_id) else {
             return false;
         };
-        bound.session.runs_ahead()
+        (bound.session.runs_ahead() || bound.session.owns_ring(channel))
             && ![Attach::Prologue, Attach::Epilogue]
                 .into_iter()
                 .any(|at| program.plan.takes_channel(channel, at))

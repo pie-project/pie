@@ -22,10 +22,28 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+// `coherent(system)` is behind Metal's internals pragma (as in
+// `tp/exchange.metal`): a routed select reading the weight cache's slots
+// reads them through it.
+#pragma METAL internals : enable
 #include <metal_simdgroup>
 #include <metal_stdlib>
 #include "moe/expert_at.h"
 using namespace metal;
+
+// A pointer to `E` the kernel reads, through a system-coherent pointer where
+// `C`: the bytes of a weight cache slot the host writes while the buffer that
+// reads them may already be committed (a ring fill), which a line an earlier
+// read left in a GPU cache must not answer in place of (as `host_take` reads
+// the host's bytes).
+template <bool C, typename E>
+struct SlotRead {
+  typedef const device E* type;
+};
+template <typename E>
+struct SlotRead<true, E> {
+  typedef coherent(system) const device E* type;
+};
 
 #define PIE_CONST static constant constexpr const
 PIE_CONST int SIMD_SIZE = 32;
@@ -76,19 +94,20 @@ inline U load_vector(const device T* x, thread U* x_thread) {
   return sum;
 }
 
-template <typename U, int values_per_thread, int bits>
+template <typename U, int values_per_thread, int bits, bool C = false>
 inline U qdot(
-    const device uint8_t* w,
+    typename SlotRead<C, uint8_t>::type w,
     const thread U* x_thread,
     U scale,
     U bias,
     U sum) {
   static_assert(bits == 2 || bits == 4 || bits == 8,
                 "port covers the affine widths this box ships");
+  typedef typename SlotRead<C, uint16_t>::type W16;
   U accum = 0;
   if (bits == 2) {
 
-    const device uint16_t* ws = (const device uint16_t*)w;
+    W16 ws = (W16)w;
     for (int i = 0; i < (values_per_thread / 8); i++) {
       accum +=
           (x_thread[8 * i] * (ws[i] & 0x0003) +
@@ -101,7 +120,7 @@ inline U qdot(
            x_thread[8 * i + 7] * (ws[i] & 0xc000));
     }
   } else if (bits == 4) {
-    const device uint16_t* ws = (const device uint16_t*)w;
+    W16 ws = (W16)w;
     for (int i = 0; i < (values_per_thread / 4); i++) {
       accum +=
           (x_thread[4 * i] * (ws[i] & 0x000f) +
@@ -456,10 +475,10 @@ struct AffineQ {
   static METAL_FUNC U prepare(const device T* x, thread U* x_thread) {
     return load_vector<T, U, VPT, BITS>(x, x_thread);
   }
-  template <typename U, int VPT>
-  static METAL_FUNC U dot(const device uint8_t* w, const thread U* x_thread, U scale,
-                          U bias, U sum) {
-    return qdot<U, VPT, BITS>(w, x_thread, scale, bias, sum);
+  template <typename U, int VPT, bool C = false>
+  static METAL_FUNC U dot(typename SlotRead<C, uint8_t>::type w, const thread U* x_thread,
+                          U scale, U bias, U sum) {
+    return qdot<U, VPT, BITS, C>(w, x_thread, scale, bias, sum);
   }
 };
 
@@ -484,9 +503,9 @@ struct Mxfp4 {
     }
     return U(0);
   }
-  template <typename U, int VPT>
-  static METAL_FUNC U dot(const device uint8_t* w, const thread U* x_thread, U scale,
-                          U, U) {
+  template <typename U, int VPT, bool C = false>
+  static METAL_FUNC U dot(typename SlotRead<C, uint8_t>::type w, const thread U* x_thread,
+                          U scale, U, U) {
     U accum = 0;
     for (int i = 0; i < VPT / 2; i++) {
       const uint8_t byte = w[i];
@@ -496,7 +515,28 @@ struct Mxfp4 {
   }
 };
 
-template <typename T, typename Codec, bool BIASED, bool ROUTED, int PPT>
+// Whether a routed select keeps the weight cache's use record (counts each
+// route against its expert, `hits`): stated true only for a select that
+// reads its bank through the cache's slots. A bank read in place keeps no
+// record, and its select carries neither the arguments nor the branch.
+constant bool qmv_fc_counts [[function_constant(12)]];
+constant bool qmv_counts = is_function_constant_defined(qmv_fc_counts) && qmv_fc_counts;
+
+// `expert_plane` over a table and its planes read through `SlotRead<C>`.
+template <bool C>
+inline typename SlotRead<C, char>::type slot_plane(
+    typename SlotRead<C, char>::type bank, const device ExpertPlaneAt* table, int pieces,
+    int piece_rows, ulong expert_bytes, ulong row_bytes, uint e, uint row) {
+  if (pieces <= 0) {
+    return bank + ulong(e) * expert_bytes;
+  }
+  typedef typename SlotRead<C, ExpertPlaneAt>::type Table;
+  const uint piece = row / uint(piece_rows);
+  return (typename SlotRead<C, char>::type)(((Table)table)[e * uint(pieces) + piece].at) -
+      ulong(piece) * ulong(piece_rows) * row_bytes;
+}
+
+template <typename T, typename Codec, bool BIASED, bool ROUTED, int PPT, bool C = false>
 METAL_FUNC void qmv_codec_impl(
     const device uint32_t* w,
     const device typename Codec::scale_t* scales,
@@ -516,6 +556,8 @@ METAL_FUNC void qmv_codec_impl(
     const device ExpertPlaneAt* bias_at,
     int pieces,
     int piece_rows,
+    device atomic_uint* hits,
+    uint hits_n,
     uint3 tid,
     uint simd_gid,
     uint simd_lid) {
@@ -529,7 +571,13 @@ METAL_FUNC void qmv_codec_impl(
   constexpr int values_per_thread = pack_factor * packs_per_thread;
   constexpr int block_size = values_per_thread * SIMD_SIZE;
 
-  const device uint8_t* ws = (const device uint8_t*)w;
+  typedef typename SlotRead<C, uint8_t>::type WP;
+  typedef typename SlotRead<C, typename Codec::scale_t>::type SP;
+  typedef typename SlotRead<C, T>::type TP;
+  typedef typename SlotRead<C, char>::type CP;
+  WP ws = (WP)w;
+  SP scs = (SP)scales;
+  TP bis = (TP)biases;
   typedef float U;
 
   thread U x_thread[values_per_thread];
@@ -556,29 +604,36 @@ METAL_FUNC void qmv_codec_impl(
       }
       return;
     }
+    // The weight cache's use record (`moe_count_routes`'s count, where
+    // `hits_n` names its experts): each route once, by its first tile's
+    // first thread.
+    if (qmv_counts && hits_n != 0 && tid.y == 0 && simd_gid == 0 && simd_lid == 0 &&
+        uint(expert_ids[sel]) < hits_n) {
+      atomic_fetch_add_explicit(&hits[expert_ids[sel]], 1u, memory_order_relaxed);
+    }
     // Each expert's planes where the bank lays them, or where the weight
     // cache's tables put the piece of this simdgroup's rows (a piece holds
     // whole threadgroups' rows: `piece_rows` is a multiple of 8).
     const uint e = uint(expert_ids[sel]);
     const ulong rows = ulong(out_vec_size);
     const ulong scale_row = ulong(in_vec_size_g) * sizeof(typename Codec::scale_t);
-    ws = (const device uint8_t*)expert_plane(
-        (const device char*)ws, codes_at, pieces, piece_rows,
+    ws = (WP)slot_plane<C>(
+        (CP)ws, codes_at, pieces, piece_rows,
         rows * ulong(in_vec_size_w), ulong(in_vec_size_w), e, uint(out_row));
-    scales = (const device typename Codec::scale_t*)expert_plane(
-        (const device char*)scales, scales_at, pieces, piece_rows, rows * scale_row,
+    scs = (SP)slot_plane<C>(
+        (CP)scs, scales_at, pieces, piece_rows, rows * scale_row,
         scale_row, e, uint(out_row));
     if (Codec::zero_point) {
       const ulong bias_row = ulong(in_vec_size_g) * sizeof(T);
-      biases = (const device T*)expert_plane(
-          (const device char*)biases, biases_at, pieces, piece_rows, rows * bias_row,
+      bis = (TP)slot_plane<C>(
+          (CP)bis, biases_at, pieces, piece_rows, rows * bias_row,
           bias_row, e, uint(out_row));
     }
   }
 
-  const device uint8_t* ws_row = ws + int64_t(out_row) * in_vec_size_w;
-  const device typename Codec::scale_t* sc_row = scales + int64_t(out_row) * in_vec_size_g;
-  const device T* bi_row = Codec::zero_point ? biases + int64_t(out_row) * in_vec_size_g : biases;
+  WP ws_row = ws + int64_t(out_row) * in_vec_size_w;
+  SP sc_row = scs + int64_t(out_row) * in_vec_size_g;
+  TP bi_row = Codec::zero_point ? bis + int64_t(out_row) * in_vec_size_g : bis;
 
   const device T* x_row = x + int64_t(row) * x_row_stride + int64_t(slot) * x_slot_stride;
 
@@ -586,24 +641,23 @@ METAL_FUNC void qmv_codec_impl(
     const int base = k + int(simd_lid) * values_per_thread;
 
     if (base + values_per_thread <= in_vec_size) {
-      const device uint8_t* wl =
-          ws_row + size_t(base) * size_t(bytes_per_pack) / size_t(pack_factor);
+      WP wl = ws_row + size_t(base) * size_t(bytes_per_pack) / size_t(pack_factor);
       U sum = Codec::template prepare<U, values_per_thread>(x_row + base, x_thread);
       const int g = base / group_size;
       for (int row = 0; row < results_per_simdgroup; row++) {
-        const device uint8_t* wr = wl + row * in_vec_size_w;
+        WP wr = wl + row * in_vec_size_w;
         U s = Codec::scale_of(sc_row[row * in_vec_size_g + g]);
         U b = Codec::zero_point ? U(bi_row[row * in_vec_size_g + g]) : U(0);
-        result[row] += Codec::template dot<U, values_per_thread>(wr, x_thread, s, b, sum);
+        result[row] += Codec::template dot<U, values_per_thread, C>(wr, x_thread, s, b, sum);
       }
     }
   }
 
   device T* y_row = y + (ROUTED ? sel : row) * out_vec_size + out_row;
-  const device T* bias_row = bias;
+  TP bias_row = (TP)bias;
   if (BIASED && ROUTED) {
-    bias_row = (const device T*)expert_plane(
-        (const device char*)bias, bias_at, pieces, piece_rows,
+    bias_row = (TP)slot_plane<C>(
+        (CP)bias, bias_at, pieces, piece_rows,
         ulong(out_vec_size) * sizeof(T), sizeof(T), uint(expert_ids[sel]), uint(out_row));
   }
   for (int row = 0; row < results_per_simdgroup; row++) {
@@ -615,7 +669,7 @@ METAL_FUNC void qmv_codec_impl(
   }
 }
 
-#define qmv_codec_kernel(name, BIASED, ROUTED, PPT)                                \
+#define qmv_codec_kernel(name, BIASED, ROUTED, PPT, C)                             \
   template <typename T, template <typename> class Codec>                       \
   [[kernel]] void name(                                                        \
       const device uint32_t* w   [[buffer(0)]],                                \
@@ -636,24 +690,36 @@ METAL_FUNC void qmv_codec_impl(
       const device ExpertPlaneAt* bias_at   [[buffer(15)]],                    \
       const constant int& pieces     [[buffer(16)]],                           \
       const constant int& piece_rows [[buffer(17)]],                           \
+      device atomic_uint* hits                                                 \
+          [[buffer(18), function_constant(qmv_counts)]],                       \
+      const constant uint& hits_n                                              \
+          [[buffer(19), function_constant(qmv_counts)]],                       \
       uint3 tid       [[threadgroup_position_in_grid]],                        \
       uint simd_gid   [[simdgroup_index_in_threadgroup]],                      \
       uint simd_lid   [[thread_index_in_simdgroup]]) {                         \
-    qmv_codec_impl<T, Codec<T>, BIASED, ROUTED, PPT>(                              \
+    qmv_codec_impl<T, Codec<T>, BIASED, ROUTED, PPT, C>(                           \
         w, scales, biases, x, y, bias, expert_ids, in_vec_size, out_vec_size,  \
         x_slot_stride, x_row_stride, slots_per_row, codes_at, scales_at,       \
-        biases_at, bias_at, ROUTED ? pieces : 0, ROUTED ? piece_rows : 0, tid,  \
-        simd_gid, simd_lid);                                                   \
+        biases_at, bias_at, ROUTED ? pieces : 0, ROUTED ? piece_rows : 0,      \
+        hits, (ROUTED && qmv_counts) ? hits_n : 0u, tid, simd_gid, simd_lid); \
   }
 
-qmv_codec_kernel(qmv_tail, false, false, 2)
-qmv_codec_kernel(qmv_tail_bias, true, false, 2)
+qmv_codec_kernel(qmv_tail, false, false, 2, false)
+qmv_codec_kernel(qmv_tail_bias, true, false, 2, false)
 
-qmv_codec_kernel(qmv_routed_bias, true, true, 1)
-qmv_codec_kernel(qmv_routed, false, true, 1)
+qmv_codec_kernel(qmv_routed_bias, true, true, 1, false)
+qmv_codec_kernel(qmv_routed, false, true, 1, false)
 
-qmv_codec_kernel(qmv_routed_bias_p2, true, true, 2)
-qmv_codec_kernel(qmv_routed_p2, false, true, 2)
+qmv_codec_kernel(qmv_routed_bias_p2, true, true, 2, false)
+qmv_codec_kernel(qmv_routed_p2, false, true, 2, false)
+
+// The routed selects over the weight cache's slots: each plane and table
+// entry read through a system-coherent pointer (`SlotRead`).
+qmv_codec_kernel(qmv_routed_bias_slots, true, true, 1, true)
+qmv_codec_kernel(qmv_routed_slots, false, true, 1, true)
+
+qmv_codec_kernel(qmv_routed_bias_p2_slots, true, true, 2, true)
+qmv_codec_kernel(qmv_routed_p2_slots, false, true, 2, true)
 
 #define instantiate_qmv_codec(host, fn, codec, name, itype, gs, b)           \
   template [[host_name(#host "_" #name "_gs_" #gs "_b_" #b)]]                 \
@@ -665,7 +731,8 @@ qmv_codec_kernel(qmv_routed_p2, false, true, 2)
       const constant int&, const constant int&, const constant int&,          \
       const device ExpertPlaneAt*, const device ExpertPlaneAt*,               \
       const device ExpertPlaneAt*, const device ExpertPlaneAt*,               \
-      const constant int&, const constant int&, uint3, uint, uint);
+      const constant int&, const constant int&, device atomic_uint*,          \
+      const constant uint&, uint3, uint, uint);
 
 instantiate_qmv_codec(affine_qmv_tail, qmv_tail, AffineU4, bfloat16, bfloat, 64, 4)
 instantiate_qmv_codec(affine_qmv_tail_bias, qmv_tail_bias, AffineU4, bfloat16, bfloat, 64, 4)
@@ -687,3 +754,16 @@ instantiate_qmv_codec(affine_qmv_tail_bias, qmv_tail_bias, AffineU8, bfloat16, b
 instantiate_qmv_codec(affine_qmv_tail, qmv_tail, AffineU8, bfloat16, bfloat, 64, 8)
 instantiate_qmv_codec(affine_qmv_routed_bias, qmv_routed_bias_p2, AffineU8, bfloat16, bfloat, 64, 8)
 instantiate_qmv_codec(affine_qmv_routed, qmv_routed_p2, AffineU8, bfloat16, bfloat, 64, 8)
+
+instantiate_qmv_codec(affine_qmv_routed_bias_slots, qmv_routed_bias_p2_slots, AffineU4, bfloat16, bfloat, 64, 4)
+instantiate_qmv_codec(affine_qmv_routed_slots, qmv_routed_p2_slots, AffineU4, bfloat16, bfloat, 64, 4)
+instantiate_qmv_codec(affine_qmv_routed_bias_slots, qmv_routed_bias_slots, AffineU2, bfloat16, bfloat, 64, 2)
+instantiate_qmv_codec(affine_qmv_routed_slots, qmv_routed_slots, AffineU2, bfloat16, bfloat, 64, 2)
+instantiate_qmv_codec(affine_qmv_routed_bias_slots, qmv_routed_bias_slots, AffineU2_gs32, bfloat16, bfloat, 32, 2)
+instantiate_qmv_codec(affine_qmv_routed_slots, qmv_routed_slots, AffineU2_gs32, bfloat16, bfloat, 32, 2)
+instantiate_qmv_codec(affine_qmv_routed_bias_slots, qmv_routed_bias_slots, AffineU2_gs128, bfloat16, bfloat, 128, 2)
+instantiate_qmv_codec(affine_qmv_routed_slots, qmv_routed_slots, AffineU2_gs128, bfloat16, bfloat, 128, 2)
+instantiate_qmv_codec(mxfp4_qmv_routed_bias_slots, qmv_routed_bias_slots, Mxfp4, bfloat16, bfloat, 32, 4)
+instantiate_qmv_codec(mxfp4_qmv_routed_slots, qmv_routed_slots, Mxfp4, bfloat16, bfloat, 32, 4)
+instantiate_qmv_codec(affine_qmv_routed_bias_slots, qmv_routed_bias_p2_slots, AffineU8, bfloat16, bfloat, 64, 8)
+instantiate_qmv_codec(affine_qmv_routed_slots, qmv_routed_p2_slots, AffineU8, bfloat16, bfloat, 64, 8)
