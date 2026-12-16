@@ -391,6 +391,7 @@ fn load(
     runtime::bootstrap::note_maps_before_engines();
     runtime::catalog::set_overlay_dir(user_cfg.runtime.models_dir.as_deref())
         .map_err(|e| anyhow!("{}", e.0))?;
+    tracing::info!("{}", runtime::catalog::programs_source());
     poem_compiler::kernels::set_kernel_overlay_dir(user_cfg.engine.kernels_dir.clone());
     let opened = match engine {
         Engine::None => return load_without_engine(user_cfg, builtins, driver),
