@@ -52,6 +52,7 @@ pub mod request;
 pub mod sse;
 pub mod tools;
 pub mod turn;
+pub mod vision;
 
 pub use chat::{
     ChatProtocol, ChatStream, emit_json, parse_chat, parse_chat_as, parse_chat_pictured,

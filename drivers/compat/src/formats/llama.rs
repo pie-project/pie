@@ -12,7 +12,7 @@ use crate::args::Args;
 use crate::{ChatRequest, Message, Role};
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
-use inferlet::pieces::Pieces;
+use inferlet::pieces::{Pieces, Span};
 use serde_json::Value;
 
 pub const BOS: &str = "<|begin_of_text|>";
@@ -157,7 +157,7 @@ impl Variant {
         &self,
         req: &ChatRequest,
         time: u64,
-        spans: &[Vec<Vec<u32>>],
+        spans: &[Vec<Span>],
     ) -> Result<Pieces, String> {
         let mut p = Pieces::new();
         p.control(BOS);
@@ -196,7 +196,7 @@ impl Variant {
                     }
                     let pictures = spans.get(skipped + at).map_or(&[][..], Vec::as_slice);
                     for span in pictures {
-                        p.tokens(span.clone());
+                        p.span(span.clone());
                     }
                     // Text beside a picture is trimmed by either template.
                     let trims = self.markers.trims || !pictures.is_empty();
@@ -512,7 +512,7 @@ mod tests {
             Message::text(Role::System, "s"),
             Message::text(Role::User, " what? "),
         ]);
-        let spans = [vec![], vec![vec![901, 902]]];
+        let spans = [vec![], vec![Span::from(vec![901, 902])]];
         let encoded = variant("llama4")
             .write(&req, 0, &spans)
             .unwrap()

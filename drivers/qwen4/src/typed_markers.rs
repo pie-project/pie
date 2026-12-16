@@ -69,7 +69,10 @@ fn request(body: &Value) -> ChatRequest {
 }
 
 fn written(body: &Value) -> String {
-    let prompt = prompt::build_with(&request(body), encode, |_| Ok((vec![PICTURE], ()))).unwrap();
+    let prompt = prompt::build_with(&request(body), encode, |_| {
+        Ok((inferlet::pieces::Span::from(vec![PICTURE]), ()))
+    })
+    .unwrap();
     shown(&prompt.tokens)
 }
 

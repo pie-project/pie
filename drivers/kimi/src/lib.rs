@@ -161,6 +161,7 @@ impl Model {
             prompt: compat::prompt::Prompt {
                 tokens: prompt.tokens,
                 images: Vec::new(),
+                at: Vec::new(),
                 ends: prompt.ends,
             },
             guide,

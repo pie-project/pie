@@ -7,7 +7,8 @@
 //! straddle two pieces (the space a template writes joins the word after
 //! it), and some tokenizers mark the first word of whatever they are handed.
 //! A run ends where media stands, or where the template says a message
-//! closes ([`Pieces::close`]).
+//! closes ([`Pieces::close`]). Where media stands is kept as it is written
+//! ([`Encoded::media`]), so no token is searched for it.
 
 /// Who wrote a piece.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,11 +67,42 @@ pub fn answer<'a>(text: &'a str, open: &str, close: &str) -> Vec<(Mark, &'a str)
     ]
 }
 
+/// A media span as the template spells it: its tokens, of which the
+/// `count` from `run` on are the run its pixels fill.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    pub tokens: Vec<u32>,
+    pub run: u32,
+}
+
+impl From<Vec<u32>> for Span {
+    /// `tokens`, every one of them the run.
+    fn from(tokens: Vec<u32>) -> Span {
+        Span { tokens, run: 0 }
+    }
+}
+
+impl Span {
+    /// `count` of `pad` between `prefix` and `suffix`.
+    #[must_use]
+    pub fn new(prefix: &[u32], pad: u32, count: u32, suffix: &[u32]) -> Span {
+        let mut tokens = prefix.to_vec();
+        tokens.extend(std::iter::repeat_n(pad, count as usize));
+        tokens.extend_from_slice(suffix);
+        Span {
+            tokens,
+            run: prefix.len() as u32,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Run {
     Text(Vec<(Mark, String)>),
-    /// Tokens no text spells: a picture's span.
+    /// Tokens no text spells.
     Tokens(Vec<u32>),
+    /// A picture's span.
+    Span(Span),
     /// A message ended here.
     Close,
 }
@@ -81,12 +113,15 @@ pub struct Pieces {
     runs: Vec<Run>,
 }
 
-/// A prompt's tokens, and where its messages end.
+/// A prompt's tokens, where its messages end, and where its media's runs
+/// start.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Encoded {
     pub tokens: Vec<u32>,
     /// The prefill's checkpoints.
     pub ends: Vec<u32>,
+    /// Each span's run's first token, in the order the spans were written.
+    pub media: Vec<u32>,
 }
 
 impl Pieces {
@@ -146,6 +181,12 @@ impl Pieces {
         self
     }
 
+    /// A media span, its run kept where it lands ([`Encoded::media`]).
+    pub fn span(&mut self, span: Span) -> &mut Self {
+        self.runs.push(Run::Span(span));
+        self
+    }
+
     /// A message ends here, and what follows opens on a special token, so
     /// the two encode apart as they would together. A template whose next
     /// message opens on plain text does not say this: its prompt then has
@@ -162,7 +203,7 @@ impl Pieces {
             .iter()
             .flat_map(|run| match run {
                 Run::Text(run) => run.as_slice(),
-                Run::Tokens(_) | Run::Close => &[],
+                Run::Tokens(_) | Run::Span(_) | Run::Close => &[],
             })
             .map(|(_, text)| text.as_str())
             .collect()
@@ -180,6 +221,10 @@ impl Pieces {
                     out.tokens.extend(encode(&run));
                 }
                 Run::Tokens(tokens) => out.tokens.extend(tokens),
+                Run::Span(span) => {
+                    out.media.push(out.tokens.len() as u32 + span.run);
+                    out.tokens.extend(&span.tokens);
+                }
                 Run::Close => {
                     let at = out.tokens.len() as u32;
                     if at > 0 && out.ends.last() != Some(&at) {
@@ -284,7 +329,21 @@ mod tests {
             Encoded {
                 tokens: vec![3, 7, 7, 2, 1],
                 ends: vec![1, 4],
+                media: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn a_span_s_run_is_kept_where_it_lands() {
+        let mut p = Pieces::new();
+        p.control("ab ")
+            .span(Span::new(&[8], 9, 3, &[10]))
+            .control("c");
+        p.span(Span::new(&[], 9, 2, &[]));
+        let encoded = p.encode(words);
+        assert_eq!(encoded.tokens, vec![3, 8, 9, 9, 9, 10, 1, 9, 9]);
+        assert_eq!(encoded.media, vec![2, 7]);
+        assert_eq!(p.text(), "ab c");
     }
 }

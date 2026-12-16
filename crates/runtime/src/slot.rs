@@ -29,13 +29,6 @@ impl<T: Clone> Slot<T> {
         self.0.read().unwrap().clone()
     }
 
-    pub fn get_or_init(&self, init: impl FnOnce() -> T) -> T {
-        if let Some(value) = self.get() {
-            return value;
-        }
-        self.0.write().unwrap().get_or_insert_with(init).clone()
-    }
-
     pub fn clear(&self) {
         self.0.write().unwrap().take();
     }

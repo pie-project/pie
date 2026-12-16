@@ -36,6 +36,28 @@ export type Channel = import('./pie-inferlet-channel.js').Channel;
  */
 export type ImageFormat = "png" | "jpeg" | "webp" | "raw-rgb8" | "y4m" | "mp4-h264";
 /**
+ * How `resize` resamples. Every filter but `bilinear-no-antialias` is
+ * Pillow's to the byte: its weights over every source pixel a target one
+ * covers (so a shrunk picture is antialiased), held to 22 bits, a pass
+ * across and then one down, each rounded to bytes.
+ * `bilinear-no-antialias` reads the four source pixels about a target
+ * one's center however many it covers (torch's bilinear `interpolate`).
+ * # Variants
+ * 
+ * ## `"box"`
+ * 
+ * ## `"bilinear"`
+ * 
+ * ## `"hamming"`
+ * 
+ * ## `"bicubic"`
+ * 
+ * ## `"lanczos"`
+ * 
+ * ## `"bilinear-no-antialias"`
+ */
+export type Filter = "box" | "bilinear" | "hamming" | "bicubic" | "lanczos" | "bilinear-no-antialias";
+/**
  * How a `pcm` handle is serialized. `wav` is 16-bit PCM RIFF (the form
  * every player takes); `raw-f32` is the parity format — the samples as
  * little-endian f32, interleaved, no header.
@@ -96,18 +118,19 @@ export class Frames {
   */
   static fromChannel(ch: Channel, width: number, height: number, count: number, fps: number): Frames;
   /**
-  * **THE WAY IN**: decode an encoded still (PNG / JPEG / GIF / WebP) or a
-  * y4m clip (4:2:0; an mp4 is refused with the ffmpeg line to convert it)
-  * held in `b` into a handle, host-side: the encoded bytes never enter
-  * linear memory. The format is SNIFFED from the bytes — a caller
+  * **THE WAY IN**: decode an encoded still (PNG / JPEG / WebP), an
+  * animated GIF (every frame; `fps` the rate its first delay states,
+  * 0 for none) or a y4m clip (4:2:0; an mp4 is refused with the ffmpeg
+  * line to convert it) held in `b` into a handle, host-side: the encoded
+  * bytes never enter linear memory. The format is SNIFFED from the bytes — a caller
   * holding a file holds its magic too, and a stated format that
   * disagreed with the bytes would be one more thing to get wrong.
   * 
   * This is `encode`'s pair, and it is what lets a guest hand a
   * PICTURE to a VAE encode pass: img2img, inpainting, a
-  * reference lane. `media.image` is the other door and the wrong one
-  * here — it patchifies for a vision tower and answers TOKENS, and a
-  * diffusion model has no vision front-end for it to ask.
+  * reference lane. It is the vision tower's way in too: a driver
+  * decodes here, sizes the picture by `resize` and `crop` as its model
+  * reads it, and cuts it by `media.image.from-frames`.
   * 
   * Errors, by name and with the byte count, when the bytes decode to
   * nothing. A picture that did not decode is not a black picture.
@@ -143,6 +166,34 @@ export class Frames {
   * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
   toChannel(ch: Channel): void;
+  /**
+  * Every frame resampled by `filter` to `width` x `height`. A frame
+  * already that size is copied as it is. A zero side is refused.
+  * 
+  * The host sizes nothing: what size a model reads a picture at is
+  * its driver's arithmetic, and this is the pixels' half of it.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+  */
+  resize(width: number, height: number, filter: Filter): Frames;
+  /**
+  * Every frame cut to the `width` x `height` window whose top left is
+  * the pixel (`left`, `top`) of it. A window reaching past the frame
+  * (a negative `left` or `top`, or a side past its edge) reads `fill`
+  * there, as RGB, so a crop pads as well: a picture set on a larger
+  * canvas is the canvas-sized window around it. A zero side is
+  * refused.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+  */
+  crop(left: number, top: number, width: number, height: number, fill: [number, number, number]): Frames;
+  /**
+  * The `index`-th frame, alone: a still out of a clip. Errors past the
+  * last frame.
+  *
+  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
+  */
+  frame(index: number): Frames;
   /**
   * Frame width in pixels.
   */

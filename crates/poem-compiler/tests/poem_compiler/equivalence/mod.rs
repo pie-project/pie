@@ -661,8 +661,9 @@ pub fn gate_program(
     })
 }
 
-/// The sizes of still a media's framing is compared at: in bounds, past
-/// each pixel bound, on the factor and off it, and at the widest aspect.
+/// The sizes of still the older package frames, for the program to cut: in
+/// bounds, past each pixel bound, on the factor and off it, and at the
+/// widest aspect.
 const FRAMED: [(u32, u32); 12] = [
     (480, 640),
     (500, 333),
@@ -679,11 +680,12 @@ const FRAMED: [(u32, u32); 12] = [
 ];
 
 /// Whether the program reads each still as `d` does, the parts compared
-/// named: the patch, block and M-RoPE its package states, the frame it
-/// gives each size (an error, as the older one refuses, alike), and the
-/// markers its package frames a still with, each a special of the program's
-/// tokenizer exactly once, at the id the release's tokenizer (`ids`) spells
-/// it: a driver frames a still with these and finds their ids by name.
+/// named: the patch, block and M-RoPE its package states, the tokens it
+/// counts for each frame the older package gives a still (the frame is now
+/// the driver's), and the markers its package frames a still with, each a
+/// special of the program's tokenizer exactly once, at the id the release's
+/// tokenizer (`ids`) spells it: a driver frames a still with these and finds
+/// their ids by name.
 fn media_difference(
     d: &retired::Older,
     program: &Program,
@@ -697,25 +699,7 @@ fn media_difference(
             poem::star::Media::Image(i) => (part.clone(), i),
         })
         .next();
-    // Where the program widens a still to a least side before it frames it and
-    // the older package does not, the older frame of the still so widened is
-    // the one to agree with.
-    let least = match &image {
-        Some((_, i)) => match i.resize {
-            poem::star::Resize::Smart { min_side, .. } => min_side.unwrap_or(0),
-            _ => 0,
-        },
-        None => 0,
-    };
-    let widened = FRAMED.map(|(h, w)| {
-        let by = |n: u32| (u64::from(n) * u64::from(least) / u64::from(h.min(w))) as u32;
-        if h.min(w) < least {
-            (by(h), by(w))
-        } else {
-            (h, w)
-        }
-    });
-    let was = d.stills(&widened)?;
+    let was = d.stills(&FRAMED)?;
     match (was, image) {
         (None, None) => Ok(Vec::new()),
         (Some(_), None) => Err("the deployment reads stills and the program none".into()),
@@ -730,20 +714,17 @@ fn media_difference(
             if a != b {
                 return Err(format!("`{part}`: (patch, block, mrope) {a:?} vs {b:?}"));
             }
+            // The host counts a still's tokens; an older deployment spends
+            // one a block.
             for ((h, w), old) in FRAMED.into_iter().zip(&was.frames) {
-                let new = is.resize.frame(h, w).map_err(|e| format!("{e:#}"));
-                if new.as_ref().ok() != old.as_ref() {
-                    return Err(format!("`{part}` frames {h} x {w} as {new:?}, not {old:?}"));
-                }
-                // The host counts a still's tokens; an older deployment
-                // spends one a block.
                 if let Some((fh, fw)) = *old {
                     let side = was.patch * was.block;
                     let spent = u64::from(fh / side) * u64::from(fw / side);
-                    let counted = is.tokens(h, w).map_err(|e| format!("`{part}`: {e:#}"))?;
+                    let counted = is.tokens(fh, fw).map_err(|e| format!("`{part}`: {e:#}"))?;
                     if counted != spent {
                         return Err(format!(
-                            "`{part}` counts {counted} tokens for a {h} x {w} still, not {spent}"
+                            "`{part}` counts {counted} tokens for a {h} x {w} still framed \
+                             {fh} x {fw}, not {spent}"
                         ));
                     }
                 }

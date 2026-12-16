@@ -438,6 +438,7 @@ def _make_forward() -> types.ModuleType:
     m.StateGeometry = StateGeometry
     m.MediaSpan_Image = lambda v: ("image", v)
     m.MediaSpan_Audio = lambda v: ("audio", v)
+    m.MediaAt = lambda at, span: (at, span)
 
     def submit(on, slots) -> None:
         ForwardPassStub.submitted.append((on, list(slots)))
@@ -529,11 +530,14 @@ class ImageStub:
     @classmethod
     def from_bytes(cls, data: bytes):
         if not data:
-            raise WitErr("empty image")
+            raise WitErr("empty audio")
         return cls()
 
-    def tokens(self):
-        return [5, 6, 7]
+    @classmethod
+    def from_frames(cls, frames):
+        if frames is None:
+            raise WitErr("no frames")
+        return cls()
 
     def digest(self):
         return b"\x01\x02"
@@ -547,19 +551,12 @@ class ImageStub:
     def grid(self):
         return MergedGridStub(1, 2, 3)
 
-    def prefix_tokens(self):
-        return [5]
-
-    def suffix_tokens(self):
-        return [7]
-
 
 def _make_media() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.media")
     m.MergedGrid = MergedGridStub
     m.Image = ImageStub
     m.Audio = ImageStub
-    m.Video = ImageStub
     return m
 
 
@@ -567,6 +564,7 @@ def _make_frames() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.frames")
     m.ImageFormat = Enum("ImageFormat", "PNG JPEG WEBP RAW_RGB8 Y4M MP4_H264")
     m.AudioFormat = Enum("AudioFormat", "WAV RAW_F32")
+    m.Filter = Enum("Filter", "BOX BILINEAR HAMMING BICUBIC LANCZOS BILINEAR_NO_ANTIALIAS")
     m.Frames = type("Frames", (), {})
     m.Pcm = type("Pcm", (), {})
     return m

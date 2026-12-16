@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use crate::{ChatRequest, Message, Role, Thinking};
-use inferlet::pieces::Pieces;
+use inferlet::pieces::{Encoded, Pieces, Span};
 use inferlet::tokenizer::token_id;
 use serde_json::json;
 
@@ -193,6 +193,14 @@ impl Format {
         }
     }
 
+    /// How the release it names reads a picture, where it reads any: the
+    /// release's own, a miniature's square side not stated.
+    #[must_use]
+    pub fn vision(&self) -> Option<crate::vision::Vision> {
+        let (_, format) = self.name.split_once('/')?;
+        crate::vision::Vision::of(&json!({ "format": format })).ok()?
+    }
+
     /// Its full name, `<driver>/<format>`.
     #[must_use]
     pub fn name(&self) -> &'static str {
@@ -304,7 +312,8 @@ impl Format {
             Some(true) => Thinking::Enabled,
             Some(false) => Thinking::Disabled,
         };
-        self.render(&req, |_| unreachable!("a prompt of text holds no picture"))
+        let encoded = self.render(&req, |_| unreachable!("a prompt of text holds no picture"))?;
+        Ok(encoded.tokens)
     }
 
     /// `req`'s conversation and the cue, as the template writes it, each
@@ -317,8 +326,8 @@ impl Format {
     pub fn render(
         &self,
         req: &ChatRequest,
-        see: impl FnMut(&[u8]) -> Result<Vec<u32>, String>,
-    ) -> Result<Vec<u32>, String> {
+        see: impl FnMut(&[u8]) -> Result<Span, String>,
+    ) -> Result<Encoded, String> {
         let see = RefCell::new(see);
         let see = |bytes: &[u8]| (see.borrow_mut())(bytes);
         if let Some(tokens) = self.encoded_as_written(req, &Tokenizer::model(), &see) {
@@ -340,7 +349,7 @@ impl Format {
                 self.pieces(req, &spans, now)?
             }
         };
-        Ok(prompt::encoded(&pieces, inferlet::pieces::encode_marked).tokens)
+        Ok(prompt::encoded(&pieces, inferlet::pieces::encode_marked))
     }
 
     /// `req` encoded by a template that encodes as it writes (ChatML's,
@@ -351,13 +360,17 @@ impl Format {
         req: &ChatRequest,
         tokenizer: &Tokenizer,
         see: See<'_>,
-    ) -> Option<Result<Vec<u32>, String>> {
+    ) -> Option<Result<Encoded, String>> {
         let chatml = |variant: &chatml::Variant| {
             let specials = chatml::Specials::find(tokenizer.id)?;
             let mut t = chatml::Template::new(tokenizer.marked, specials, variant.clone())?;
             t.bos = tokenizer.bos;
             let built = chatml::prompt::build_with(req, &t, |bytes| Ok((see(bytes)?, ())))?;
-            Ok(built.tokens)
+            Ok(Encoded {
+                tokens: built.tokens,
+                ends: built.ends,
+                media: built.at,
+            })
         };
         let deepseek = |variant: &deepseek::Variant| {
             if req.messages.iter().any(|m| !m.images.is_empty()) {
@@ -366,7 +379,12 @@ impl Format {
             let specials = deepseek::Specials::find(tokenizer.id)?;
             let t = deepseek::Template::new(tokenizer.plain, specials, *variant)?;
             deepseek::prompt::tools_written(req, &t)?;
-            Ok(deepseek::prompt::build(req, &t)?.tokens)
+            let built = deepseek::prompt::build(req, &t)?;
+            Ok(Encoded {
+                tokens: built.tokens,
+                ends: built.ends,
+                media: Vec::new(),
+            })
         };
         match &self.family {
             Family::Chatml(variant) => Some(chatml(variant)),
@@ -384,7 +402,7 @@ impl Format {
     pub fn pieces(
         &self,
         req: &ChatRequest,
-        spans: &[Vec<Vec<u32>>],
+        spans: &[Vec<Span>],
         time: u64,
     ) -> Result<Pieces, String> {
         Ok(match &self.family {
@@ -420,7 +438,7 @@ impl Format {
                     let span = pictures
                         .next()
                         .ok_or_else(|| "a picture past those seen".to_string())?;
-                    p.tokens(span);
+                    p.span(span);
                     Ok(())
                 })?
             }
@@ -429,7 +447,7 @@ impl Format {
 }
 
 /// What reads a picture's bytes: the span it stands as.
-type See<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u32>, String>;
+type See<'a> = &'a dyn Fn(&[u8]) -> Result<Span, String>;
 
 /// The tokenizer a template that encodes as it writes reads: the model's,
 /// or the table's test's recording.

@@ -33,6 +33,8 @@ async fn serve(
 /// What the template says of the loaded model.
 struct Model {
     variant: Variant,
+    /// How it reads a picture, where it does.
+    vision: Option<compat::vision::Vision>,
     /// The tokens that end its turn.
     stops: Vec<u32>,
     /// The tokens that open and close a thinking block.
@@ -63,6 +65,7 @@ impl Model {
             stops: STOPS.iter().map(|s| id(s)).collect::<Result<_, _>>()?,
             think: (id(open)?, id(close)?),
             variant,
+            vision: compat::vision::Vision::of(driver_args)?,
         })
     }
 }
@@ -96,7 +99,7 @@ impl Model {
         // refuses are the request's mistakes, a 400 in its protocol's shape.
         let invalid = |e: String| emit_error(protocol.invalid(e));
         let guide = guide(req, self).map_err(invalid)?;
-        let prompt = prompt::build(req, &self.variant).map_err(invalid)?;
+        let prompt = prompt::build(req, &self.variant, self.vision.as_ref()).map_err(invalid)?;
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
         let thinking = !raw && self.variant.cue_opens(req);
         let guide = past_thinking(req, guide, thinking.then_some(self.think.1));
@@ -154,6 +157,7 @@ mod tests {
     fn read(format: &str, thinking: bool, answer: &[(u32, &str)]) -> compat::turn::Answer {
         let model = Model {
             variant: Variant::of_args(&json!({ "format": format })).unwrap(),
+            vision: None,
             stops: vec![3],
             think: THINK,
         };

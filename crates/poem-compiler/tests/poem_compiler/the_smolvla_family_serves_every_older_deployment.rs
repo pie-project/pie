@@ -67,16 +67,14 @@ fn every_older_smolvla_deployment_is_served_by_its_size_s_program() {
 }
 
 #[test]
-fn a_smolvla_camera_frame_is_stretched_to_its_tower_s_square_and_an_empty_one_refused() {
+fn a_smolvla_camera_frame_is_its_tower_s_square_in_blocks_and_a_ragged_one_refused() {
     let program = Program::open(&Source::dir(models()), "smolvla_base.poem").unwrap();
     let media = program.media(&poem::star::Knobs::default());
     let poem::star::Media::Image(image) = &media["vision"];
-    assert_eq!(image.resize.frame(480, 640).unwrap(), (512, 512));
-    // 32 x 32 patches, 4 x 4 of them a token.
-    assert_eq!(image.tokens(480, 640).unwrap(), 64);
-    // The older package framed an empty still at 512 x 512; the program
-    // refuses it.
-    assert!(image.resize.frame(0, 640).is_err());
+    // 32 x 32 patches of its 512-pixel square, 4 x 4 of them a token.
+    assert_eq!(image.tokens(512, 512).unwrap(), 64);
+    assert!(image.tokens(480, 640).is_err());
+    assert!(image.tokens(0, 512).is_err());
 }
 
 #[test]

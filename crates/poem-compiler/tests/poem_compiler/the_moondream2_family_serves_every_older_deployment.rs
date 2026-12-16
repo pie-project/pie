@@ -72,12 +72,12 @@ fn every_older_moondream2_deployment_is_served_by_its_size_s_program() {
 }
 
 #[test]
-fn a_moondream2_still_is_stretched_to_its_tower_s_square() {
+fn a_moondream2_still_is_its_tower_s_square_in_patches() {
     let program = Program::open(&Source::dir(models()), "moondream2_2b.poem").unwrap();
     let media = program.media(&poem::star::Knobs::default());
     let poem::star::Media::Image(image) = &media["vision"];
-    assert_eq!(image.resize.frame(100, 2000).unwrap(), (378, 378));
-    assert_eq!(image.tokens(100, 2000).unwrap(), 27 * 27);
+    assert_eq!(image.tokens(378, 378).unwrap(), 27 * 27);
+    assert!(image.tokens(380, 378).is_err());
 }
 
 #[test]

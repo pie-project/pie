@@ -98,6 +98,15 @@ export interface MediaSpanAudio {
   val: Audio,
 }
 /**
+ * A media span and where its run stands: `token-offset` is the row,
+ * among the tokens the pass binds the lane, of the run's first token;
+ * the run is the span's `token-count` rows from there.
+ */
+export interface MediaAt {
+  tokenOffset: number,
+  span: MediaSpan,
+}
+/**
  * Where a pass's rows go and what they read. Every field is optional;
  * what is left out takes the default, so a plain prefill or decode binds
  * nothing at all. Each `some` binds that channel to the program's port.
@@ -244,13 +253,14 @@ export class ForwardPass {
   */
   readout(indices: Channel): void;
   /**
-  * The payloads of the media spans lane `lane`'s tokens carry, in
-  * placeholder order; a count or run length that disagrees is refused
-  * at `submit`.
+  * The media spans lane `lane`'s tokens carry, each at its run. The
+  * host reads no token to find a run: what ids fill it is the
+  * caller's. Runs ascend and do not overlap; one that does, or that
+  * reaches past the lane's tokens, is refused at `submit`.
   *
   * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
-  media(lane: number, spans: Array<MediaSpan>): void;
+  media(lane: number, spans: Array<MediaAt>): void;
   /**
   * Attach canonical ETA bytes and channel handles in dense declaration
   * order. Validation checks the program against what each lane reads

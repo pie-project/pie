@@ -66,16 +66,15 @@ fn every_older_pi0_deployment_is_served_by_its_size_s_program() {
 }
 
 #[test]
-fn a_pi0_camera_frame_is_stretched_to_its_tower_s_square_and_an_empty_one_refused() {
+fn a_pi0_camera_frame_is_its_tower_s_square_in_patches_and_a_ragged_one_refused() {
     let program = Program::open(&Source::dir(models()), "pi0_base.poem").unwrap();
     let media = program.media(&poem::star::Knobs::default());
     let poem::star::Media::Image(image) = &media["vision"];
-    assert_eq!(image.resize.frame(480, 640).unwrap(), (224, 224));
-    // 16 x 16 patches, a token each.
-    assert_eq!(image.tokens(480, 640).unwrap(), 256);
-    // The older package framed an empty still at 224 x 224; the program
-    // refuses it.
-    assert!(image.resize.frame(0, 640).is_err());
+    // 16 x 16 patches of its 224-pixel square, a token each.
+    assert_eq!(image.tokens(224, 224).unwrap(), 256);
+    // A frame not cut to whole patches, and an empty one, are refused.
+    assert!(image.tokens(224, 230).is_err());
+    assert!(image.tokens(0, 224).is_err());
 }
 
 #[test]
