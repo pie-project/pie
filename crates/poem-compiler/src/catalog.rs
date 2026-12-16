@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use checkpoint::contract::ModelContract;
+pub use checkpoint::file::formats::artifact_formats;
 use poem::generative::Generative;
 use poem::star::{Deploy, Knobs, Model, Package, Program, Published};
 use poem::{Dtype, Platform, Trace};
@@ -857,46 +858,6 @@ fn logits_width(trace: &Trace) -> Option<u32> {
         },
         poem_ir::Ty::Struct(_) => None,
     }
-}
-
-/// What an artifact's objects state of the weights they are
-/// (`ztensor::format::plane_of`): each one's format, by the object's name;
-/// none where `src` is no artifact stating it (a release's tensors). An
-/// artifact some of whose objects state it and some not, or one stating a
-/// format this build does not spell, is refused.
-pub fn artifact_formats(src: &ztensor::Source) -> Result<Option<BTreeMap<String, Dtype>>, String> {
-    use ztensor::format::plane_of::{PlaneOf, Role};
-    let mut formats = BTreeMap::new();
-    let mut unstated = Vec::new();
-    for name in src.names().filter(|n| !n.starts_with("__meta__/")) {
-        let tensor = src
-            .tensor(name)
-            .map_err(|e| format!("read `{name}`: {e}"))?;
-        match PlaneOf::of(tensor.attributes()).map_err(|e| format!("`{name}`: {e}"))? {
-            None => unstated.push(name.to_string()),
-            Some(PlaneOf { role, .. }) if role != Role::Codes => {}
-            Some(PlaneOf { format, .. }) => {
-                let dtype = Dtype::ALL
-                    .iter()
-                    .copied()
-                    .find(|d| d.spelling() == format)
-                    .ok_or_else(|| {
-                        format!("`{name}` is stored `{format}`, a format this build does not spell")
-                    })?;
-                formats.insert(name.to_string(), dtype);
-            }
-        }
-    }
-    if formats.is_empty() {
-        return Ok(None);
-    }
-    if let Some(first) = unstated.first() {
-        return Err(format!(
-            "the artifact states the format of some planes and not of `{first}` ({} in all)",
-            unstated.len()
-        ));
-    }
-    Ok(Some(formats))
 }
 
 pub fn lowering_of(trace: &Trace, tp: u32) -> poem::Lowering {

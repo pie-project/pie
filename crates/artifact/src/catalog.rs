@@ -584,7 +584,7 @@ pub fn serve_program(
         .and_then(|s| s.to_str())
         .unwrap_or(spec)
         .to_string();
-    let formats = poem_compiler::catalog::artifact_formats(&src)
+    let formats = checkpoint::file::formats::artifact_formats(&src)
         .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
     let deployment = match formats {
         Some(formats) => {
