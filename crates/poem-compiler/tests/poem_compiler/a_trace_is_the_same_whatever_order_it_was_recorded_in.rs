@@ -2,98 +2,68 @@
 //! that records the same ops in another order is the same trace, and one that
 //! computes something else is not.
 
-use poem_compiler::catalog::{one_rank, replacing, trace_of};
-use poem_ir::{Dtype, Platform, canon};
+use poem_ir::{Platform, Trace, canon};
 
-const ID: &str = "llama31-8b";
+use crate::equivalence::family::edited_files;
 
-fn traced(replacement: &str) -> poem_ir::Trace {
-    replacing(ID, "model", replacement)
+const ENTRY: &str = "llama31_8b.poem";
+const DEPLOYMENT: &str = "llama31_8b-bf16-kv-bf16";
+
+/// Llama 3.1 8B's trace, its family's forward edited by `edits`
+/// (`(was, is)` in `lib/llama3.poem`), under the deployment's knobs.
+fn traced(edits: &[(&str, &str)]) -> Trace {
+    let d = poem_compiler::testing::deployment(DEPLOYMENT);
+    let knobs = &d.program().expect("a program serves it").knobs;
+    let edits: Vec<_> = edits
+        .iter()
+        .map(|&(was, is)| ("lib/llama3.poem", was, is))
+        .collect();
+    edited_files(ENTRY, &edits)
         .unwrap_or_else(|why| panic!("{why}"))
-        .trace(ID, &one_rank(Dtype::Bf16, Dtype::Bf16), ID, Platform::Cuda)
+        .trace(&d.name, Platform::Cuda, knobs)
         .unwrap_or_else(|why| panic!("{why:#}"))
 }
 
-/// Llama 3's forward with its dispatch written by hand, its attention plans
-/// made after the embedding rather than before it.
-const PLANS_LATER: &str = r#"
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/mlp.poem", "gating", "glu")
-load("//lib/norm.poem", _rmsnorm = "rmsnorm")
-
-def model(c, deploy):
-    base = whole_model(c, deploy)
-    sm_scale = f32(1.0 / f32(sqrt(c.head_dim)))
-
-    def attention_by_hand(x, inputs, plan, mask, positions, scaling, w):
-        a = w.attn
-        pages = inputs.kv(a.kv)
-        d = c.head_dim
-        q, k, v = ops.linear.matmul(x, a.q), ops.linear.matmul(x, a.k), ops.linear.matmul(x, a.v)
-        q, k = ops.elemwise.rope(q, positions, d, c.theta, rotary.full(), k = k, scaling = scaling)
-        ops.attn.kv_append(k, v, pages, inputs.write_page(a.kv), inputs.write_offset(a.kv))
-
-        o = ops.attn.paged(q, plan, pages, None, d, c.kv_heads, sm_scale, mask = mask)
-        ops.attn.capture_scores(q, inputs, a.kv, c.q_heads, c.kv_heads, d, sm_scale, observe = 32)
-        y = ops.linear.matmul(o, a.o)
-        adapted = fact.adapter
-        h = ops.linear.matmul(o.on(adapted), a.o.lora_a)
-        delta = ops.linear.matmul(h, a.o.lora_b)
-        return merge([residual_add(delta, y.on(adapted)), y.on(~adapted)])
-
-    def forward(s, inputs):
-        mask = inputs.mask()
-        positions = inputs.positions()
-        scaling = rope_scaling({
-            "rope_type": "llama3",
-            "factor": c.rope_factor,
-            "low_freq_factor": c.rope_low_freq_factor,
-            "high_freq_factor": c.rope_high_freq_factor,
-            "original_max_position_embeddings": c.rope_original_max_position,
-        })
-        y = ops.gather.embed(inputs.tokens(), s.embed, c.vocab)
-        plan = ops.attn.plan(inputs, c.q_heads, c.kv_heads, c.head_dim, None)
-
-        for w in s.layers:
-            x = _rmsnorm(y, w.attn_norm.w, c.eps)
-            o = attention_by_hand(x, inputs, plan, mask, positions, scaling, w)
-            y = residual_add(o, y)
-            x = _rmsnorm(y, w.mlp_norm.w, c.eps)
-            f = ops.linear.matmul(glu(ops.linear.matmul(x, w.mlp.gate), gating.swiglu(), up = ops.linear.matmul(x, w.mlp.up)), w.mlp.down)
-            y = residual_add(f, y)
-        x = _rmsnorm(y, s.final_norm.w, c.eps)
-        x = ops.gather.rows(x, inputs.readout_rows())
-        logits = ops.linear.lm_head(x, s.head)
-        proposal = logits.on(fact.drafts)
-        output("mtp.logits", proposal)
-        output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
-        draft_depth(1)
-        output("logits", logits)
-
-    return module(base, forward)
-"#;
+/// The forward's token table read before its positions and their scaling,
+/// rather than after.
+const EMBEDDED_FIRST: (&str, &str) = (
+    "        positions = inputs.positions()\n",
+    "        y = s.embed(inputs.tokens())\n        positions = inputs.positions()\n",
+);
+const EMBEDDED_LATER: (&str, &str) = (
+    "        d = getattr(s, \"mtp\", None)\n        y = s.embed(inputs.tokens())\n",
+    "        d = getattr(s, \"mtp\", None)\n",
+);
 
 #[test]
 fn a_trace_is_the_same_whatever_order_it_was_recorded_in() {
-    let stock = trace_of(ID, Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
+    let stock = poem_compiler::testing::deployment(DEPLOYMENT)
+        .recorded(Platform::Cuda)
+        .unwrap_or_else(|why| panic!("{}", why.0));
     assert_eq!(canon::difference(&stock, &stock), None, "a trace is itself");
-
-    let later = traced(PLANS_LATER);
-    assert_ne!(
-        stock.nodes, later.nodes,
-        "the plans were recorded elsewhere"
-    );
     assert_eq!(
-        canon::difference(&stock, &later),
+        canon::difference(&stock, &traced(&[])),
+        None,
+        "the entry opened beside its library is the deployment's"
+    );
+
+    let earlier = traced(&[EMBEDDED_LATER, EMBEDDED_FIRST]);
+    assert_ne!(stock.nodes, earlier.nodes, "the table was read elsewhere");
+    assert_eq!(
+        canon::difference(&stock, &earlier),
         None,
         "and it is the same trace"
     );
 
     // The final norm at another epsilon is another computation.
-    let unlike = traced(&PLANS_LATER.replace(
-        "x = _rmsnorm(y, s.final_norm.w, c.eps)",
-        "x = _rmsnorm(y, s.final_norm.w, c.eps * 2.0)",
-    ));
+    let unlike = traced(&[
+        EMBEDDED_LATER,
+        EMBEDDED_FIRST,
+        (
+            "final_norm = rmsnorm(c.hidden, eps = c.eps)",
+            "final_norm = rmsnorm(c.hidden, eps = c.eps * 2.0)",
+        ),
+    ]);
     let why = canon::difference(&stock, &unlike).expect("a changed op is a changed trace");
     assert!(
         why.contains("nodes"),

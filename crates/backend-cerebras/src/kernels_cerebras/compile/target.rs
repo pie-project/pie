@@ -703,7 +703,7 @@ pub(crate) const SHIPPING: [&str; 9] = [
     "qwen35_d4b-bf16-kv-bf16",
     "qwen35_d9b-bf16-kv-bf16",
     "qwen3-8b-bf16-kv-bf16",
-    "llama31-8b-bf16-kv-bf16",
+    "llama31_8b-bf16-kv-bf16",
     "gemma4-e2b-bf16-kv-bf16",
     "gemma4-e4b-bf16-kv-bf16",
     "gemma4-12b-bf16-kv-bf16",
@@ -766,7 +766,7 @@ mod tests {
             ("gemma4-e4b-bf16-kv-bf16", KernelSet::Shared),
             ("gemma4-12b-bf16-kv-bf16", KernelSet::Windows),
             ("gpt_oss_20b-bf16-mxfp4-kv-bf16", KernelSet::Experts),
-            ("llama31-8b-bf16-kv-bf16", KernelSet::Own),
+            ("llama31_8b-bf16-kv-bf16", KernelSet::Own),
         ] {
             let p = searched(name).plan;
             assert_eq!(KernelSet::of_shape(&p.shape), set, "{name}");
@@ -814,7 +814,7 @@ mod tests {
     /// stretched: frequencies of their own), eps 1e-5.
     #[test]
     fn llama_plans_from_its_trace() {
-        let p = searched("llama31-8b-bf16-kv-bf16").plan;
+        let p = searched("llama31_8b-bf16-kv-bf16").plan;
         let s = &p.shape;
         assert_eq!(KernelSet::of_shape(&p.shape), KernelSet::Own);
         assert!(!s.attn.qk_norm && !s.attn.output_gate && s.gdn.is_none());
@@ -891,9 +891,9 @@ mod tests {
     /// count of the snake divides.
     #[test]
     fn fit_refuses_what_cannot_serve() {
-        let t = trace("llama31-8b-bf16-kv-bf16");
+        let t = trace("llama31_8b-bf16-kv-bf16");
         let s = shape(&t).unwrap();
-        let at = searched("llama31-8b-bf16-kv-bf16").preset;
+        let at = searched("llama31_8b-bf16-kv-bf16").preset;
         let refused = |set: &str| {
             crate::kernels_cerebras::compile::floorplan::plan(&s, &at.clone().set(set).unwrap())
                 .and_then(|p| Program::build(p).map(|_| ()))

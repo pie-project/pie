@@ -2045,7 +2045,7 @@ mod tests {
         let catalog = crate::catalog::repository();
         for (dep_name, expected_layers) in [
             ("qwen3-0.6b-bf16-kv-bf16", 28u32),
-            ("llama31-8b-bf16-kv-bf16", 32u32),
+            ("llama31_8b-bf16-kv-bf16", 32u32),
             ("gemma4-e4b-bf16-kv-bf16", 42u32),
             ("gemma4-e4b-mini-l6-bf16-kv-bf16", 6u32),
             ("qwen35_d0p8b-vision-mtp-bf16-kv-bf16", 24u32),

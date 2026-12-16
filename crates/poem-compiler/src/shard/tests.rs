@@ -83,7 +83,7 @@ fn a_split_row_reduces_each_projection_once() {
 /// (`score_reductions`), never a layer.
 #[test]
 fn an_inferred_package_reduces_each_projection_once() {
-    let deployment = crate::catalog::deployment("llama31-8b-bf16-kv-bf16-tp2")
+    let deployment = crate::catalog::deployment("llama31_8b-bf16-kv-bf16-tp2")
         .expect("the catalog ships the row");
     let trace = deployment.trace(Platform::Cuda);
     let count = |op: &str| {
@@ -93,7 +93,7 @@ fn an_inferred_package_reduces_each_projection_once() {
             .filter(|node| poem_ir::Operands::name(&node.op) == op)
             .count()
     };
-    let whole = crate::catalog::deployment("llama31-8b-bf16-kv-bf16")
+    let whole = crate::catalog::deployment("llama31_8b-bf16-kv-bf16")
         .expect("the one-rank row")
         .trace(Platform::Cuda);
     assert_eq!(score_reductions(&trace), 1, "the score row, once");

@@ -668,7 +668,7 @@ mod tests {
     #[test]
     fn graph_partition_recovers_blocks_across_architectures() {
         for (name, stream, expected_blocks, expected_stacks) in [
-            ("llama31-8b-bf16-kv-bf16", false, 32u32, 1u32),
+            ("llama31_8b-bf16-kv-bf16", false, 32u32, 1u32),
             ("qwen35_d0p8b-bf16-kv-bf16", false, 24u32, 1u32),
             ("gemma4-e2b-bf16-kv-bf16", false, 35u32, 1u32),
             ("flux2-mini-bf16-kv-bf16", true, 4u32, 2u32),

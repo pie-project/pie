@@ -221,7 +221,7 @@ fn logits(trace: &Trace, joins: &[Join], unjoined: &Trace, tag: &str, prompt: &[
 /// apart (the trace as the package records it) and joined (as it serves).
 const ROWS: [&str; 11] = [
     ROW,
-    "llama33-70b-mini-l4-bf16-kv-bf16",
+    "llama33_70b_mini_l4-bf16-kv-bf16",
     "glm45_air_mini-bf16-kv-bf16",
     "gemma4-e4b-mini-l6-bf16-kv-bf16",
     "hy4_mini-bf16-kv-bf16",

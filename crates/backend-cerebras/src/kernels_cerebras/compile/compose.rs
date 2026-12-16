@@ -449,7 +449,7 @@ mod tests {
     fn a_layer_program_schedules_its_kernels() {
         for (name, nrm, mixk, act, ple, kvs, hg) in [
             ("qwen35_d9b-bf16-kv-bf16", 0, 0, 0, 0, 0, 0),
-            ("llama31-8b-bf16-kv-bf16", 0, 0, 0, 0, 0, 0),
+            ("llama31_8b-bf16-kv-bf16", 0, 0, 0, 0, 0, 0),
             ("gemma4-e4b-bf16-kv-bf16", 1, 1, 1, 1, 1, 0),
             ("gemma4-12b-bf16-kv-bf16", 1, 1, 1, 0, 0, 1),
             ("gpt_oss_20b-bf16-mxfp4-kv-bf16", 2, 2, 0, 0, 0, 0),
@@ -511,7 +511,7 @@ mod tests {
     /// The EtaVm's sockets compose east of the head and emit (`ETA=1`).
     #[test]
     fn the_eta_sockets_compose() {
-        for name in ["llama31-8b-bf16-kv-bf16", "qwen3-8b-bf16-kv-bf16"] {
+        for name in ["llama31_8b-bf16-kv-bf16", "qwen3-8b-bf16-kv-bf16"] {
             let p = searched(name);
             let preset = p.preset.set("ETA=1").unwrap();
             let prog = crate::kernels_cerebras::compile::floorplan::plan(&p.plan.shape, &preset)
