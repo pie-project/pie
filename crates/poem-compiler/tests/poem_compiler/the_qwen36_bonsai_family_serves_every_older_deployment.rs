@@ -107,7 +107,7 @@ fn a_prism_gguf_reads_as_the_older_package_reads_it() {
     let older = retired::older(DEPLOYMENT).unwrap_or_else(|why| panic!("{why}"));
     let old = older.reads("prism-gguf", || {
         let scratch = sparse_gguf::Scratch::new("bonsai-gguf-old");
-        sparse_gguf::reads(
+        older_reads(
             &scratch.0,
             "qwen36-27b-bonsai-2.5",
             poem::Dtype::Ptq1_0,
@@ -187,4 +187,17 @@ fn signs_stored_at_another_width_are_caught() {
 fn a_miniature_against_the_whole_model_is_caught() {
     let why = gate("qwen36-27b-bonsai-2.5-bf16-kv-bf16", MINI_ENTRY, None, None).unwrap_err();
     assert!(why.contains(MINI_ENTRY), "{why}");
+}
+
+/// The reads the older package's model `id` (weights `w`, one rank) asks of
+/// a GGUF stating `kvs`, as `sparse_gguf::sparse_by` grows it.
+fn older_reads(dir: &std::path::Path, id: &str, w: poem::Dtype, kvs: &[(&str, Kv)]) -> Vec<String> {
+    let package = poem_compiler::catalog::package_of(id).expect("a package holds the model");
+    let deploy = poem::star::Deploy {
+        weights: vec![w.into()],
+        ..poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16)
+    };
+    sparse_gguf::reads_by(dir, id, kvs, |src| {
+        package.import(id, &deploy, src, poem::Platform::Metal)
+    })
 }
