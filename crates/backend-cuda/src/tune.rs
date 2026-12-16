@@ -269,12 +269,19 @@ fn plan_of(deployment: &str, chip: &Profile, sms: u32) -> Option<u64> {
         let tuning = crate::kernels_cuda::tuning::Tuning::of(chip);
         crate::narrow::gdn_out_bf16(trace, || tuning.ssm_gdn_out_bf16())
     };
+    // The sole readers, which a load annotates whatever else it generates.
+    let trace = poem_compiler::fuse::select::annotate_specs_where(
+        trace,
+        &catalog,
+        crate::sole_reader,
+        &empty,
+    );
     #[cfg(not(feature = "rocm"))]
     let trace = if !profile.synth_regions {
         poem_compiler::fuse::select::annotate_specs_where(
             trace,
             &catalog,
-            |spec| spec.stage == poem_ir::KernelStage::PostAnchor,
+            |spec| crate::annotates_post_anchor(spec, false),
             &empty,
         )
     } else {

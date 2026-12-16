@@ -1267,18 +1267,17 @@ fn lower_with(trace: &Trace, run: &[u32], escapes: &Escapes, explicit: bool) -> 
                 // `gate_sigmoid_mul_heads`) cannot be read as a full-width row.
                 return None;
             }
-            // (a table of one row read whole: the row every row reads, AttnRes's projection)
-            let one_row = matches!(form, Form::Table { .. })
-                && read.by.is_none()
-                && !read.half
-                && matches!(
-                    &trace.values[v.0 as usize].ty,
-                    Ty::Tensor { shape, .. } if matches!(shape.first(), Some(Dim::Const(1)))
-                );
+            // (a table read whole: one row every row reads, AttnRes's
+            // projection, or a `[G, D]` gain, its rows one after another)
+            let whole =
+                matches!(form, Form::Table { .. }) && read.by.is_none() && !read.half && !read.elem;
+            if whole && !whole_table(trace, v).is_some_and(|n| u64::from(width) % n == 0) {
+                return None;
+            }
             ins.push(In {
                 value: v,
                 dtype: dtype_of(trace, v),
-                shared: matches!(form, Form::Shared { .. }) || one_row,
+                shared: matches!(form, Form::Shared { .. }) || whole,
                 one: matches!(form, Form::One),
                 each: (matches!(form, Form::Each) && !read.half) || read.elem,
                 by: read.by,
@@ -1416,14 +1415,25 @@ fn part(trace: &Trace, run: &[u32], width: u32) -> Option<u32> {
             _ => return None,
         }
         for v in ins_of(op) {
-            if let Some(Form::Shared { width }) = form(trace, v)
-                && Some(width) != part.map(u64::from)
-            {
+            let read = match form(trace, v) {
+                Some(Form::Shared { width }) => Some(width),
+                // a table every row reads whole, its rows one row
+                Some(Form::Table { .. }) => Some(whole_table(trace, v)?),
+                _ => None,
+            };
+            if read.is_some_and(|width| Some(width) != part.map(u64::from)) {
                 return None;
             }
         }
     }
     part.filter(|&head| head > 0 && head < width && width.is_multiple_of(head))
+}
+
+/// The elements of the table `v`, its rows one after another: the row a
+/// `[G, D]` weight is to a row `G * D` wide (`[rows, W] * [G, D]`).
+fn whole_table(trace: &Trace, v: ValueId) -> Option<u64> {
+    let (rows, width) = trace.values[v.0 as usize].ty.table_shape()?;
+    rows.checked_mul(width).filter(|&n| n > 0)
 }
 
 /// A region's ops for a run, one trace op at a time.
