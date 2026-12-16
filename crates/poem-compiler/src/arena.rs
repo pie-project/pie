@@ -171,10 +171,21 @@ pub fn readouts_per_lane(trace: &Trace) -> u32 {
 /// the budget's `readouts_per_lane` rows a lane.
 pub const NARROW_READOUT_ROW_BYTES: u64 = 64 << 10;
 
+/// The rows one fire may read out: the lanes' readouts, at the bucket over
+/// them where the budget states buckets. A fire whose every row is read out
+/// (a drafter's verify) launches at the bucket over its rows, its readouts
+/// with it, and never past the fire's tokens.
 #[must_use]
 pub fn readouts_ceiling(budget: &crate::Budget) -> u64 {
-    (u64::from(budget.max_lanes) * u64::from(budget.readouts_per_lane.max(1)))
-        .min(u64::from(budget.max_tokens))
+    let readouts = u64::from(budget.max_lanes) * u64::from(budget.readouts_per_lane.max(1));
+    let bucket = budget
+        .buckets
+        .iter()
+        .map(|&bucket| u64::from(bucket))
+        .filter(|&bucket| bucket >= readouts)
+        .min()
+        .unwrap_or(readouts);
+    bucket.min(u64::from(budget.max_tokens))
 }
 
 #[must_use]
@@ -1933,6 +1944,28 @@ mod tests {
         a_symbolic_width_is_refused_and_names_the_value();
         a_merge_of_two_sizes_is_refused_rather_than_carved();
         a_capture_row_is_written_in_place_only_through_itself();
+        a_fire_read_out_whole_fits_the_readout_plane_at_its_bucket();
+    }
+
+    /// A fire whose every row is read out (a drafter's verify) launches at
+    /// the bucket over its rows, its readouts with it: the plane holds that
+    /// bucket. One lane drafting five rows a lane fires five rows, launched
+    /// at six.
+    fn a_fire_read_out_whole_fits_the_readout_plane_at_its_bucket() {
+        let mut one = crate::Budget::new(1, 64);
+        one.readouts_per_lane = 5;
+        one.buckets = vec![1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64];
+        assert_eq!(readouts_ceiling(&one), 6);
+        // Readouts on a bucket, or past the fire's tokens, are as they were.
+        one.readouts_per_lane = 4;
+        assert_eq!(readouts_ceiling(&one), 4);
+        one.max_lanes = 16;
+        one.readouts_per_lane = 5;
+        assert_eq!(readouts_ceiling(&one), 64);
+        // No buckets stated: the lanes' readouts alone.
+        let mut bare = crate::Budget::new(1, 64);
+        bare.readouts_per_lane = 5;
+        assert_eq!(readouts_ceiling(&bare), 5);
     }
 
     /// A write in place through a capturing lane's row is that row (an
