@@ -204,6 +204,8 @@ const DIFFERS: &[(&str, &[&str])] = &[
             "unicode",
             "compact_args",
             "results_with_outer_newlines",
+            "thinking_preserved",
+            "thinking_not_preserved",
         ],
     ),
     ("qwen3_coder", &[]),
