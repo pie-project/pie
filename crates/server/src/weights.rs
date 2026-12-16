@@ -241,7 +241,8 @@ pub struct Want<'a> {
 
 impl Want<'_> {
     /// Whether the artifact at `path`, stamped `deployment`, serves what
-    /// the config asks.
+    /// the config asks. A program's drafter is one of its deployment's parts
+    /// (its `mtp` part); a package's, its drafter.
     fn serves(&self, path: &Path, deployment: &str) -> bool {
         let Some(overrides) = self.overrides else {
             return true;
@@ -254,7 +255,9 @@ impl Want<'_> {
             .as_ref()
             .is_none_or(|precision| *precision == stamped.weights)
             && match &overrides.drafter {
-                Some(Some(drafter)) => stamped.drafter.as_ref() == Some(drafter),
+                Some(Some(drafter)) => {
+                    stamped.drafter.as_ref() == Some(drafter) || stamped.parts.contains(drafter)
+                }
                 _ => true,
             }
     }
@@ -674,10 +677,11 @@ mod tests {
     fn two_artifacts_of_one_backend_are_told_apart_by_the_config() {
         use runtime::engine::load::Overrides;
         let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("glm");
+        // Stand-ins carry no package: the catalog's rows tell what they serve.
+        let model = dir.path().join("qwen");
         std::fs::create_dir_all(&model).unwrap();
-        let plain = model.join("glm.glm53-flash-u8g64-u2g64-kv-bf16.vulkan.zt");
-        let mtp = model.join("glm.glm53-flash-mtp-u8g64-u2g64-u4g64-kv-bf16.vulkan.zt");
+        let plain = model.join("qwen.qwen38-flash-next-u4g64-kv-bf16.vulkan.zt");
+        let mtp = model.join("qwen.qwen38-flash-next-mtp-u4g64-u2g128-kv-bf16.vulkan.zt");
         std::fs::write(&plain, b"stand-in").unwrap();
         std::fs::write(&mtp, b"stand-in").unwrap();
 
@@ -686,10 +690,7 @@ mod tests {
             ..Overrides::default()
         };
         let plain_precision = Overrides {
-            precision: Some(vec![
-                poem_ir::Dtype::U8g64.into(),
-                poem_ir::Dtype::U2g64.into(),
-            ]),
+            precision: Some(vec![poem_ir::Dtype::U4g64.into()]),
             ..Overrides::default()
         };
         let want = |overrides| Want {
