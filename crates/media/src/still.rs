@@ -57,7 +57,13 @@ pub fn resize(
             rgb.len()
         )
     })?;
-    let covering = |by| image::imageops::resize(&buf, target_width, target_height, by).into_raw();
+    // A pass at a time, across then down, each rounded to bytes, as Pillow and
+    // torchvision (on bytes) resize: what overshoots at a hard edge is cut off
+    // before the second pass reads it.
+    let covering = |by| {
+        let across = image::imageops::resize(&buf, target_width, height, by);
+        image::imageops::resize(&across, target_width, target_height, by).into_raw()
+    };
     Ok(match filter {
         Filter::Bicubic => covering(FilterType::CatmullRom),
         Filter::Bilinear => covering(FilterType::Triangle),
@@ -116,6 +122,7 @@ mod tests {
     fn still_every_case() {
         a_png_decodes_back_to_the_pixels_it_encoded();
         a_resize_keeps_the_extent_it_was_asked_for();
+        a_covering_resize_rounds_to_bytes_between_its_passes();
         bytes_that_are_no_picture_are_refused_by_name();
         png_round_trips_a_gradient_exactly();
         jpeg_and_webp_carry_the_same_picture();
@@ -151,6 +158,31 @@ mod tests {
         let by = |filter| resize(&lit, 8, 1, 2, 1, filter).expect("resizes");
         assert_eq!(by(Filter::Bilinear4), [0; 6]);
         assert!(by(Filter::Bilinear).iter().all(|&v| v > 0));
+    }
+
+    /// Two white quarters of a 4 x 4 still touching at its center, at 8 x 8:
+    /// the bytes Pillow's bicubic makes of it. Kept unrounded between the
+    /// passes, what overshoots would lie up to 11 off.
+    fn a_covering_resize_rounds_to_bytes_between_its_passes() {
+        let quarters: Vec<u8> = (0..16)
+            .flat_map(|i| [255 * u8::from((i / 8 == 0) == (i % 4 < 2)); 3])
+            .collect();
+        let out = resize(&quarters, 4, 4, 8, 8, Filter::Bicubic).expect("resizes");
+        let red: Vec<u8> = out.iter().step_by(3).copied().collect();
+        let pillow: [[u8; 8]; 8] = [
+            [255, 255, 255, 203, 52, 0, 0, 0],
+            [255, 255, 255, 206, 49, 0, 0, 0],
+            [255, 255, 255, 213, 42, 0, 0, 0],
+            [203, 203, 203, 172, 83, 52, 52, 52],
+            [52, 52, 52, 83, 172, 203, 203, 203],
+            [0, 0, 0, 42, 213, 255, 255, 255],
+            [0, 0, 0, 49, 206, 255, 255, 255],
+            [0, 0, 0, 52, 203, 255, 255, 255],
+        ];
+        for (y, (is, was)) in red.chunks(8).zip(pillow).enumerate() {
+            let near = is.iter().zip(was).all(|(a, b)| a.abs_diff(b) <= 1);
+            assert!(near, "row {y}: {is:?}, not {was:?}");
+        }
     }
 
     fn gradient(w: u32, h: u32) -> Vec<u8> {

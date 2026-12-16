@@ -45,11 +45,8 @@ fn a_still_is_resized_as_paddleocr_vl_resizes_it() {
         let most = *apart.iter().max().unwrap();
         let mean = f64::from(apart.iter().sum::<u32>()) / apart.len() as f64;
         println!("{name}: to {th} x {tw}, most {most}, mean {mean:.4}");
-        // The processor's bicubic clamps and rounds to bytes between its two
-        // passes and the host's does not: where both passes overshoot, at a
-        // hard edge's corner, they part by up to 14.
         assert!(
-            most <= 14 && mean <= 0.09,
+            most <= 2 && mean <= 0.05,
             "{name}: most {most}, mean {mean:.4}"
         );
     }
