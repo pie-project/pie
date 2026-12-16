@@ -33,13 +33,13 @@ pub const PROMPT: &str = "prompt";
 
 /// A completion's prompt text exactly as the client sent it (the compat
 /// gateway sets it for `/v1/completions`): the runtime tokenizes it at
-/// arrival, as the compat inferlet will, to look its prefix up in the cache
+/// arrival, as the driver will, to look its prefix up in the cache
 /// before the process is admitted.
 pub const RAW_PROMPT: &str = "raw-prompt";
 
 /// The tokens a raw prompt runs as: the model's prefix (a chat render's
 /// BOS), then the text's own, unless the text already spells the prefix (as
-/// vLLM and SGLang read it). One rule, for the compat inferlet that runs the
+/// vLLM and SGLang read it). One rule, for the driver that runs the
 /// prompt and the runtime that looks it up while it waits.
 #[must_use]
 pub fn raw_prompt_tokens(prefix: Vec<u32>, body: Vec<u32>) -> Vec<u32> {

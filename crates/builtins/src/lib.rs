@@ -1,6 +1,6 @@
-//! The built-in inferlets: what serves pie's OpenAI / Anthropic / Gemini
-//! interface they were built against. With `test-policies`, also the policies
-//! of `policies/`, for tests.
+//! The built-in inferlets: `prefill`, which a worker runs for a pass another
+//! offloaded to it. The API routes run a driver of `drivers/`, none of these.
+//! With `test-policies`, also the policies of `policies/`, for tests.
 //!
 //! `build.rs` does the compiling, the drivers' of `drivers/` with them, which
 //! pie reads from their files; this crate only holds the built-ins' bytes.
@@ -52,7 +52,7 @@ mod tests {
                 b.name
             );
         }
-        assert_eq!(find("compat-openai").map(|b| b.name), Some("compat-openai"));
+        assert_eq!(find("prefill").map(|b| b.name), Some("prefill"));
         assert!(
             ALL.iter().all(|b| b.source == SOURCE && SOURCE.len() == 16),
             "every built-in states the source fingerprint"

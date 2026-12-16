@@ -1520,7 +1520,7 @@ mod tests {
         let said = format!("{}, so nothing answers this route", client::NO_DRIVER);
         let response = undriven(&said).expect("answered");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        assert!(undriven("no program compat-openai is installed").is_none());
+        assert!(undriven("no program chatml is installed").is_none());
     }
 
     #[test]

@@ -186,18 +186,14 @@ fn runtime_config(
     #[cfg(target_arch = "wasm32")]
     let policy = None;
 
-    // The API routes run the driver configured, and nothing else for a
-    // model a program describes.
-    let served = runtime::catalog::served_program();
-    let program = served.as_ref().is_some_and(|d| d.program().is_some());
-    if driver.is_none() && program {
+    // The API routes run the driver configured, and nothing else.
+    if driver.is_none() {
         tracing::info!(
             "no `[model] driver` is configured: the HTTP API routes answer 404; \
              drivers/README.md lists each model's"
         );
     }
-    let builtin_programs =
-        runtime::inferlet::driver::route(builtin_programs, driver.as_ref(), program);
+    let builtin_programs = runtime::inferlet::driver::route(builtin_programs, driver.as_ref());
     let driver_args = match driver {
         Some(driver) => Some(driver.args),
         None if user.model.driver_args.is_some() => Some(user.model.driver_args_json()?),

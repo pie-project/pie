@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::Result;
-use runtime::inferlet::program::{Language, Program, ProgramHash, ProgramRef, Repository};
+use runtime::inferlet::program::{Language, Program, ProgramRef, Repository};
 
 use crate::ui::{Mark, Palette};
 
@@ -388,41 +388,11 @@ fn check_builtin_inferlets(inferlets_dir: Option<&Path>) -> Checks {
         ),
         None => (
             client::DRIVER.to_string(),
-            format!("the driver `[model] driver` binds serves {what}"),
+            format!("the driver `[model] driver` binds serves {what}; with none, it answers 404"),
             Status::Pass,
         ),
     };
-    let legacy = runtime::inferlet::driver::LEGACY.iter().map(|name| {
-        let builtin = builtins::find(name).map(|builtin| Program {
-            name: name.to_string(),
-            hash: ProgramHash::of(builtin.component),
-        });
-        match (builtin, installed(inferlets_dir, name)) {
-            (Some(builtin), None) => (
-                name.to_string(),
-                format!("{builtin} built in, serves a package's model's requests of its API with no driver bound"),
-                Status::Pass,
-            ),
-            (Some(builtin), Some(overridden)) => (
-                name.to_string(),
-                format!(
-                    "{builtin} built in; {overridden} in `[runtime] inferlets_dir` serves in its place"
-                ),
-                Status::Pass,
-            ),
-            (None, Some(overridden)) => (
-                name.to_string(),
-                format!("{overridden} installed (not built into this binary)"),
-                Status::Pass,
-            ),
-            (None, None) => (
-                name.to_string(),
-                "not built into this binary, so a package's model needs a driver bound".to_string(),
-                Status::Warn,
-            ),
-        }
-    });
-    std::iter::once(driver).chain(legacy).collect()
+    vec![driver]
 }
 
 fn check_models(overlay_dir: Option<&Path>, kernels_dir: Option<&Path>) -> Checks {
@@ -726,21 +696,12 @@ mod tests {
     }
 
     #[test]
-    fn every_legacy_api_program_is_built_in_and_vice_versa() {
-        if builtins::all().is_empty()
-            && std::env::var_os("PIE_BUILTINS").is_some_and(|v| v == "skip")
-        {
-            return;
-        }
-        let legacy = runtime::inferlet::driver::LEGACY;
-        for name in legacy {
-            assert!(builtins::find(name).is_some(), "{name} is not built in");
-        }
+    fn every_built_in_is_one_the_runtime_runs() {
         for builtin in builtins::all() {
-            assert!(
-                legacy.contains(&builtin.name)
-                    || builtin.name == runtime::offload::prefill::PROGRAM,
-                "{} is built in but neither a package's API nor the runtime runs it",
+            assert_eq!(
+                builtin.name,
+                runtime::offload::prefill::PROGRAM,
+                "{} is built in but the runtime runs no such program",
                 builtin.name
             );
         }

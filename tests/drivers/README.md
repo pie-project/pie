@@ -1,14 +1,15 @@
 # Driver regression gate
 
-Until a driver replaces the built-in compat inferlets (Phase 6), it must
-answer as they do. `compare.py` records a fixed set of requests' replies
-from a server; two recordings, one from compat and one from the driver,
-diff to nothing.
+A driver answers as the built-in compat inferlets it replaced did.
+`compare.py` records a fixed set of requests' replies from a server; two
+recordings, one from compat and one from the driver, diff to nothing. pie no
+longer has compat: its recordings are those of a build from before it went
+(with no driver bound, that build ran it on every API route).
 
 ```sh
-# compat (the built-ins) twice, then the driver, each on its own fresh server
-PIE_DRIVER=none   PIE_E2E_RECORD=/tmp/compat1.jsonl bash scripts/ci/driver-e2e.sh
-PIE_DRIVER=none   PIE_E2E_RECORD=/tmp/compat2.jsonl bash scripts/ci/driver-e2e.sh
+# compat (an older build) twice, then the driver, each on its own fresh server
+PIE_DRIVER=none   PIE_E2E_RECORD=/tmp/compat1.jsonl bash scripts/ci/driver-e2e.sh  # the older build
+PIE_DRIVER=none   PIE_E2E_RECORD=/tmp/compat2.jsonl bash scripts/ci/driver-e2e.sh  # the older build
 PIE_DRIVER=chatml PIE_E2E_RECORD=/tmp/chatml.jsonl  bash scripts/ci/driver-e2e.sh
 python3 tests/drivers/compare.py gate /tmp/compat1.jsonl /tmp/compat2.jsonl /tmp/chatml.jsonl
 ```
