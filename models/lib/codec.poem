@@ -164,9 +164,10 @@ def channel_kept(w):
     every 128 along it)."""
     return w != None and w.dtype in [dtype.e4m3g128, dtype.e4m3g128a8]
 
-def factors(reads, name, cols):
+def factors(reads, name, cols, own = False):
     """`name`'s row scales as the f32 factors `[rows, cols / 128]` of its
-    128-wide spans: a bf16 scale widened exactly first."""
+    128-wide spans: a bf16 scale widened exactly first; `own`, an f32 one
+    too spread into a tensor of its own."""
     scale = name[:-len(".weight")] + ".weight_scale"
     if not channel_fp8(name):
         fail("`{}` is read as per-channel FP8, e4m3 codes under one `{}` a row, and is stored {} beside {}".format(
@@ -174,11 +175,11 @@ def factors(reads, name, cols):
     rows, spans = shape(name)[0], (cols + 127) // 128
     wide = scale + ".f32"
     spread = src(scale).gather(1, [0] * spans)
-    # An f32 scale's spread lowers to byte runs, which a bank's join takes;
-    # a bf16 one is widened into a tensor of its own first.
-    if stored(scale) == F32:
+    # An f32 scale's spread lowers to byte runs, one a factor; a bf16 one is
+    # widened into a tensor of its own first.
+    if stored(scale) == F32 and not own:
         return spread
-    reads.push(tensor(wide, spread.cast(F32), F32, shape = [rows, spans], internal = True))
+    reads.push(tensor(wide, spread if stored(scale) == F32 else spread.cast(F32), F32, shape = [rows, spans], internal = True))
     return out(wide)
 
 def channel_fp8_read(reads, w, names):
@@ -204,7 +205,10 @@ def channel_fp8_bank(reads, w, legs):
     for names in legs:
         for name in names:
             codes.append(src(name).transmute([1, per, cols], encoding(dtype.e4m3)))
-            scales.append(factors(reads, name, cols).transmute([1, per, spans], encoding(dtype.f32)))
+            # Each leg's factors a tensor of its own: a bank's join of their
+            # spreads would be a byte run a factor, past what a copy list holds
+            # at a release's width (GLM-4.5-Air's 128 experts: 5.8M).
+            scales.append(factors(reads, name, cols, own = True).transmute([1, per, spans], encoding(dtype.f32)))
     counted = [experts, rows, spans]
     codes = concat(0, codes)
     scales = concat(0, scales)
