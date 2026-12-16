@@ -1656,12 +1656,8 @@ mod tests {
     /// dense `resident_bytes`, matching Metal option B (`d9faa1207`).
     #[test]
     fn a_held_load_states_mxfp8_token_tables_as_rows_shapes() {
-        const NAME: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
-        let trace = poem_compiler::catalog::deployment(NAME)
-            .cloned()
-            .or_else(|| poem_compiler::catalog::repository().parse(NAME))
-            .unwrap_or_else(|| panic!("no package spells `{NAME}`"))
-            .trace(poem_ir::Platform::Cuda);
+        const NAME: &str = "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16";
+        let trace = poem_compiler::testing::deployment(NAME).trace(poem_ir::Platform::Cuda);
         let host = mxfp8_rows(&trace);
         assert!(host.len() >= 2, "{NAME} gathers no MXFP8 table: {host:?}");
         let streamed = streamed_rows(&trace);

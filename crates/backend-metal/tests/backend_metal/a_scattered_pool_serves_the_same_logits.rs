@@ -184,11 +184,7 @@ fn packed(dtype: Dtype) -> bool {
 /// the test kit's import writes from the seeded floats (a load converts
 /// nothing).
 pub(super) fn deployed_fixture(name: &str) -> Fixture {
-    let trace = poem_compiler::catalog::deployment(name)
-        .cloned()
-        .or_else(|| poem_compiler::catalog::repository().parse(name))
-        .unwrap_or_else(|| panic!("no package spells `{name}`"))
-        .trace(Platform::Metal);
+    let trace = poem_compiler::testing::deployment(name).trace(Platform::Metal);
     deployed_fixture_of(trace, name)
 }
 

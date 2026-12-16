@@ -2610,12 +2610,8 @@ mod held_tables {
     /// never whole beside the dense planes.
     #[test]
     fn a_held_load_charges_a_token_id_table_at_its_floor() {
-        const NAME: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
-        let trace = poem_compiler::catalog::deployment(NAME)
-            .cloned()
-            .or_else(|| poem_compiler::catalog::repository().parse(NAME))
-            .unwrap_or_else(|| panic!("no package spells `{NAME}`"))
-            .trace(poem_ir::Platform::Metal);
+        const NAME: &str = "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16";
+        let trace = poem_compiler::testing::deployment(NAME).trace(poem_ir::Platform::Metal);
         let host = mxfp8_rows(&trace);
         assert!(host.len() >= 2, "{NAME} gathers no MXFP8 table: {host:?}");
         let budgets = ceiling_budgets();
@@ -2668,11 +2664,8 @@ mod held_tables {
     #[test]
     fn a_tensor_parallel_rank_streams_its_band_of_a_table_and_its_routed_banks() {
         use poem_compiler::project::{MeshPlan, project_all_stages};
-        const NAME: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
-        let dep = poem_compiler::catalog::deployment(NAME)
-            .cloned()
-            .or_else(|| poem_compiler::catalog::repository().parse(NAME))
-            .unwrap_or_else(|| panic!("no package spells `{NAME}`"));
+        const NAME: &str = "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16";
+        let dep = poem_compiler::testing::deployment(NAME);
         let whole = dep
             .recorded(poem_ir::Platform::Metal)
             .expect("the miniature traces");

@@ -28,6 +28,8 @@ pub mod shard;
 pub mod spatial;
 pub mod stream;
 pub mod temporal;
+#[cfg(all(feature = "star", any(test, feature = "test-support")))]
+pub mod testing;
 pub mod tile;
 mod tree;
 pub mod unit;

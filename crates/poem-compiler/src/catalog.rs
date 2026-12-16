@@ -383,7 +383,7 @@ impl Deployment {
 
     /// The program `program` served under `name` by `knobs`, deployed as
     /// `deploy`: its model's facts the program's.
-    fn of_served(
+    pub(crate) fn of_served(
         program: Arc<Program>,
         name: &str,
         knobs: Knobs,
@@ -2077,9 +2077,13 @@ mod lb1_tests {
             Platform::Xla,
             Platform::Cuda,
         ] {
-            for dep in deployments().filter(|d| {
-                d.name.starts_with("dsv4-flash-mini-") || d.name.starts_with("glm53-flash-mini-")
-            }) {
+            let v4 = ["bf16", "bf16-mxfp4", "fp8b128a8-mxfp4a8"].map(|w| {
+                crate::testing::deployment(&format!("deepseek_v4_flash_mini-{w}-kv-bf16"))
+            });
+            let glm5 = deployments()
+                .filter(|d| d.name.starts_with("glm53-flash-mini-"))
+                .cloned();
+            for dep in v4.into_iter().chain(glm5) {
                 let trace = dep.trace(platform);
                 let hinted = trace
                     .nodes
@@ -2104,7 +2108,7 @@ mod lb1_tests {
         }
         assert!(
             checked >= 8,
-            "expected both deepseek4 and glm5_next mini deployments across 4 platforms, got {checked}"
+            "expected both DeepSeek-V4 and glm5_next mini deployments across 4 platforms, got {checked}"
         );
     }
 
