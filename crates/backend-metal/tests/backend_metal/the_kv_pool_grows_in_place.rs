@@ -30,7 +30,11 @@ fn sparse() -> Option<(Context, std::sync::Arc<Sparse>)> {
 
 fn grow(buffer: &mut elastic::Elastic, bytes: u64) -> backend_metal::Result<()> {
     let mut targets = [Target { buffer, bytes }];
-    elastic::grow_all(&mut targets).map(|_| ())
+    if let Some((from, to)) = elastic::map_all(&mut targets)?[0] {
+        // SAFETY: mapping completed, and nothing is in flight.
+        unsafe { targets[0].buffer.zero(from, to - from)? };
+    }
+    Ok(())
 }
 
 fn shrink(buffer: &mut elastic::Elastic, bytes: u64) -> backend_metal::Result<()> {
@@ -171,7 +175,7 @@ fn asking_for_less_than_is_mapped_costs_nothing(sparse: &std::sync::Arc<Sparse>)
         buffer: &mut buffer,
         bytes: TILE,
     }];
-    let grown = elastic::grow_all(&mut targets).expect("no-op");
+    let grown = elastic::map_all(&mut targets).expect("no-op");
     assert_eq!(grown, vec![None], "nothing had to change");
     assert_eq!(arena.budget(), before, "and nothing was charged");
 }
@@ -212,7 +216,7 @@ fn a_batch_that_does_not_fit_is_refused_before_anything_is_mapped(sparse: &std::
         },
     ];
     assert!(
-        elastic::grow_all(&mut targets).is_err(),
+        elastic::map_all(&mut targets).is_err(),
         "four tiles do not fit in three"
     );
     assert_eq!(a.committed(), 0, "the first buffer was not mapped part-way");
@@ -293,7 +297,7 @@ fn a_batch_across_two_arenas_is_refused_rather_than_priced_against_one(
             bytes: TILE,
         },
     ];
-    let refused = elastic::grow_all(&mut targets).expect_err("two budgets cannot be priced as one");
+    let refused = elastic::map_all(&mut targets).expect_err("two budgets cannot be priced as one");
     assert!(matches!(refused, Fault::Device { .. }), "{refused:?}");
     assert_eq!(a.committed(), 0);
     assert_eq!(b.committed(), 0);

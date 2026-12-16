@@ -628,7 +628,7 @@ impl Elastic {
     }
 
     /// Sets `[from, end)` apart as the top: the bottom grows and shrinks
-    /// below it ([`grow_all`], [`shrink_all`] stop at `from`), and its heaps
+    /// below it ([`map_all`], [`shrink_all`] stop at `from`), and its heaps
     /// are mapped and given back from the end down ([`Elastic::map_top`],
     /// [`Elastic::unmap_top`]). `from` is a whole [`CHUNK`] at or above what
     /// the bottom maps; a buffer has one top. Nothing is mapped yet: a
@@ -846,8 +846,8 @@ impl Elastic {
     /// (it stops at `top_from`). Without this an unmap of the top took that
     /// heap from under live state: the host's copy of it was refused, and a
     /// fire reading it read a tile with no memory behind it. The bytes from
-    /// `fresh` to `end` are newly the bottom's and are zeroed, as a grown
-    /// bottom's are; a held heap the bottom no longer reaches is given back
+    /// newly committed bottom chunks are filled by the pool after mapping.
+    /// A held heap the bottom no longer reaches is given back
     /// unless the top's mapped run holds it.
     ///
     /// # Errors
@@ -856,9 +856,9 @@ impl Elastic {
     ///
     /// # Safety
     ///
-    /// No frame reads the bytes zeroed or the heaps given back: the caller
+    /// No frame reads the heaps given back: the caller
     /// commits or gives back bottom chunks no frame holds.
-    pub unsafe fn hold_low(&mut self, end: u64, fresh: u64) -> Result<()> {
+    pub unsafe fn hold_low(&mut self, end: u64) -> Result<()> {
         if self.top.is_empty() {
             return Ok(());
         }
@@ -872,11 +872,6 @@ impl Elastic {
         if before > after {
             // SAFETY: the caller's contract above.
             unsafe { self.unmap_slots(after, before.min(run))? };
-        }
-        let from = fresh.max(self.top_from);
-        if end > from {
-            // SAFETY: mapped just above, and the caller's contract above.
-            unsafe { self.zero(from, end - from)? };
         }
         Ok(())
     }
@@ -1432,7 +1427,7 @@ fn place_chunk(sparse: &Sparse, bytes: u64) -> Result<Chunk> {
 
 /// Create a sparse buffer of `len` bytes in `arena`.
 ///
-/// The buffer starts with nothing mapped; [`grow_all`] is what attaches
+/// The buffer starts with nothing mapped; [`map_all`] is what attaches
 /// memory. Creating it costs address space and a residency entry, not
 /// memory, which is why the size can be the worst case even when the usage
 /// will not be.
@@ -1495,7 +1490,7 @@ pub fn create(sparse: &Arc<Sparse>, arena: &Arena, len: u64) -> Result<Elastic> 
 /// Returns the newly mapped range, or `None` when nothing had to change.
 /// Idempotent: an ask below what is already mapped costs nothing, which is
 /// what lets a caller ask on every step. The remaps have been issued, not
-/// landed, when this returns -- [`grow_all`] is the caller that flushes.
+/// landed, when this returns -- [`map_all`] is the caller that flushes.
 #[cfg(target_vendor = "apple")]
 fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<(u64, u64)>> {
     if bytes > buffer.len {
@@ -1592,8 +1587,8 @@ pub struct Target<'a> {
 /// rather than mapped part-way and refused at the buffer that broke the
 /// budget. The remaps are then issued together and flushed once, so a
 /// decode that grows every layer's plane by a page costs one signal and one
-/// host wait rather than one per layer. Newly mapped bytes are zeroed
-/// before this returns, because a placement heap's memory is whatever it
+/// host wait rather than one per layer. Callers must initialize new bytes
+/// before reading, because a placement heap's memory is whatever it
 /// was last used for and a kv page that reads stale keys is a wrong answer
 /// nothing downstream can detect.
 ///
@@ -1602,26 +1597,9 @@ pub struct Target<'a> {
 /// # Errors
 ///
 /// [`Fault::Ceiling`] when the batch exceeds the arena's headroom, or names
-/// bytes past a buffer's length; [`Fault::Device`] when a heap or the
-/// mapping queue refuses, or when the batch spans two arenas -- two budgets
+/// bytes past a buffer's length; [`Fault::Refused`] when a heap is refused;
+/// [`Fault::Device`] for mapping queue errors or a batch across two arenas -- two budgets
 /// cannot be priced as one.
-#[cfg(target_vendor = "apple")]
-pub fn grow_all(targets: &mut [Target<'_>]) -> Result<Vec<Option<(u64, u64)>>> {
-    let grown = map_all(targets)?;
-    for (target, range) in targets.iter().zip(&grown) {
-        if let Some((from, to)) = *range {
-            // SAFETY: the tiles were mapped by the flush just waited for,
-            // and no frame has been encoded against them yet -- they did not
-            // exist a moment ago.
-            unsafe { target.buffer.zero(from, to - from)? };
-        }
-    }
-    Ok(grown)
-}
-
-/// [`grow_all`] without the zeroing, for memory no one reads before writing:
-/// a heap's pages are paid on first touch, so what is mapped and not touched
-/// costs an address and nothing else.
 #[cfg(target_vendor = "apple")]
 pub fn map_all(targets: &mut [Target<'_>]) -> Result<Vec<Option<(u64, u64)>>> {
     let mut arena: Option<Arena> = None;
