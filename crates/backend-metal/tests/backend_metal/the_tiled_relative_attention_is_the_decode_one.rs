@@ -6,7 +6,7 @@
 //! over sliding windows and none, short and long bias extents, a log scale,
 //! a user mask, interleaved requests and 16- and 32-token pages.
 
-use crate::common::{bytes, f32s, mask_words, u32s, vals};
+use crate::common::{bytes, f32s, mask_bits, mask_words, u32s, vals};
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
 use backend_metal::kernels_metal::{KvPool, PrefillPlan, RaggedTensor, Tensor, attn};
@@ -180,7 +180,7 @@ fn the_tiled_relative_attention_is_the_decode_one() {
         let po = upload(&u32s(&pos));
         let ow = upload(&u32s(&owners));
         let qp = upload(&u32s(&[0, m as u32]));
-        let mb = upload(&plane);
+        let mb = upload(&mask_bits(&plane, stride));
         let eb = upload(&mask_words(&words));
         let bind = |b: &Buffer| handles.bind(b, 0, b.bytes()).unwrap();
         let tensor =
@@ -201,7 +201,7 @@ fn the_tiled_relative_attention_is_the_decode_one() {
             positions: tensor(&po, m, 1, Dtype::I32),
             last_page_len: tensor(&po, m, 1, Dtype::I32),
             request_of_token: tensor(&ow, m, 1, Dtype::I32),
-            mask: tensor(&mb, m * stride, 1, Dtype::U8),
+            mask: tensor(&mb, m * stride / 8, 1, Dtype::U8),
             mask_enabled: tensor(&eb, m, 1, Dtype::U32),
             mask_stride: stride as u32,
         };

@@ -840,9 +840,12 @@ impl Inputs {
         let readout_positions = take(rows * 4);
         let readout_request_of_token = take(rows * 4);
         let readout_mask_enabled = take(rows * 4);
-        let context = u64::from(paging.pages_per_slot) * u64::from(paging.page_size);
+        // A mask row: a bit a key of the context, whole words of them
+        // (`mask::stage`).
+        let context = (u64::from(paging.pages_per_slot) * u64::from(paging.page_size))
+            .next_multiple_of(crate::mask::COLUMNS_A_WORD);
         let mask_stride = u32::try_from(context).unwrap_or(u32::MAX);
-        let mask_plane_bytes = rows * context;
+        let mask_plane_bytes = rows * crate::mask::row_bytes(mask_stride);
         let mask_planes = take(mask_plane_bytes);
         let mask_enabled = take(rows * 4);
         let page_tables: Vec<TableAt> = (0..page_tables)
@@ -921,8 +924,10 @@ impl Inputs {
             let lists_cap = lanes * page_tables.len().max(1) as u64;
             let planes_cap = 1024u64;
             let pages_cap = pages + lanes * 16 + 64;
-            // A set's rs entries: at most 16 rs pages a kv page (T >= S / 16).
-            let rs_entries_cap = pages_cap * 16;
+            // A set's rs entries: at most 16 rs pages a kv page (T >= S / 16);
+            // none where the load buffers no rs row (`rs::page_ints` 0), as
+            // its fires stage no rs page table (`rs::page_table`).
+            let rs_entries_cap = if rs_page_ints == 0 { 0 } else { pages_cap * 16 };
             BeamAt {
                 groups: take(lanes * std::mem::size_of::<BeamStepRun>() as u64),
                 lists: take(lists_cap * std::mem::size_of::<BeamListRun>() as u64),
@@ -1730,10 +1735,12 @@ impl Inputs {
                 handles.bind(
                     self.store.view(),
                     self.store.at(self.mask_planes),
-                    u64::from(rows) * u64::from(stride),
+                    u64::from(rows) * crate::mask::row_bytes(stride),
                 )?,
                 rows,
-                stride.max(1),
+                u32::try_from(crate::mask::row_bytes(stride))
+                    .unwrap_or(u32::MAX)
+                    .max(1),
                 Dtype::U8,
             ),
             mask_enabled: Tensor::new(

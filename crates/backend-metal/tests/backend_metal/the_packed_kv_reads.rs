@@ -306,7 +306,7 @@ struct Fires {
     // mask-disabled tables (prefill / prefill_lse)
     open_mask: Tensor,
     open_enabled: Tensor,
-    // mask-enabled tables (masked): one keep byte per (row, key), stride N_KV
+    // mask-enabled tables (masked): one keep bit per (row, key), rows of whole bytes
     keep_mask: Tensor,
     keep_enabled: Tensor,
     sm_scale: f32,
@@ -323,10 +323,11 @@ fn build_fires(rig: &mut Rig, head_dim: usize) -> Fires {
     let open_mask = rig.u8s(&mask_words(&[0u32; 4])); // never read while disabled
     let open_enabled = rig.u8s(&mask_words(&[0u32; 4])); // 0 → full causal, mask off
 
-    // A dense all-keep mask, stride N_KV: causal is still enforced by the kernel
-    // (kp > q_pos is rejected independently), so an all-ones mask exercises the
-    // masked kernel's mask-read path while leaving the attended set = causal.
-    let keep_mask = rig.u8s(&[1u8; N_KV * 4]);
+    // A dense all-keep mask, a bit a key, its rows whole bytes: causal is
+    // still enforced by the kernel (kp > q_pos is rejected independently), so
+    // an all-ones mask exercises the masked kernel's mask-read path while
+    // leaving the attended set = causal.
+    let keep_mask = rig.u8s(&[0xffu8; N_KV.div_ceil(8) * 4]);
     let keep_enabled = rig.u8s(&mask_words(&[1u32; 4])); // 1 → apply the mask
 
     // seeded queries, bf16-rounded
@@ -342,7 +343,7 @@ fn build_fires(rig: &mut Rig, head_dim: usize) -> Fires {
         request_of_token: Tensor::new(hreq, rows as u32, 1, Dtype::I32),
         open_mask: Tensor::new(open_mask, rows as u32, 1, Dtype::U8),
         open_enabled: Tensor::new(open_enabled, rows as u32, 1, Dtype::U32),
-        keep_mask: Tensor::new(keep_mask, rows as u32, N_KV as u32, Dtype::U8),
+        keep_mask: Tensor::new(keep_mask, rows as u32, N_KV.div_ceil(8) as u32, Dtype::U8),
         keep_enabled: Tensor::new(keep_enabled, rows as u32, 1, Dtype::U32),
         sm_scale: (head_dim as f32).sqrt().recip(),
         rows,
@@ -386,7 +387,7 @@ fn read_over(rig: &Rig, pool: &KvPool, op: Op, f: &Fires) -> (Vec<f32>, Option<V
             request_of_token: f.request_of_token,
             mask: f.keep_mask,
             mask_enabled: f.keep_enabled,
-            mask_stride: N_KV as u32,
+            mask_stride: N_KV.next_multiple_of(8) as u32,
         },
     );
     let qrag = RaggedTensor {
