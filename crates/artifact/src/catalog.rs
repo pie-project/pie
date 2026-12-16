@@ -64,7 +64,7 @@ static SHIPPED: RwLock<Option<Arc<Shipped>>> = RwLock::new(None);
 /// Where the models shipped with pie are looked for: the directory
 /// `PIE_MODELS_DIR` names alone, where it names one, as for the tests and the
 /// tuners (`poem_compiler::catalog::models_dir`); nowhere in a browser.
-fn models_dirs() -> Vec<PathBuf> {
+pub(crate) fn models_dirs() -> Vec<PathBuf> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         match std::env::var_os("PIE_MODELS_DIR") {

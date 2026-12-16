@@ -22,10 +22,6 @@ pub struct Import<'a> {
 /// its canonical name (the path of its field in the model's state), at the
 /// dtype the program declares it, unplaced: no join, cut or tiling of any
 /// backend.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "`ztensor import` reads a release through it")
-)]
 pub fn contract(import: &Import) -> Result<ModelContract> {
     let dir = import
         .arch

@@ -119,6 +119,24 @@ pub struct SpecTarget {
     pub kv: Option<String>,
     pub parts: Vec<String>,
     pub drafter: Option<String>,
+    /// The importer reading the release onto the architecture
+    /// (`--importer`); none named, the entry's own reads.
+    pub importer: Option<PathBuf>,
+}
+
+/// `args` as a TOML table, each a scalar.
+fn table_of(args: &poem::Args) -> toml::Table {
+    args.iter()
+        .map(|(key, value)| {
+            let value = match value {
+                poem::Arg::Bool(b) => toml::Value::Boolean(*b),
+                poem::Arg::Int(i) => toml::Value::Integer(*i),
+                poem::Arg::Float(f) => toml::Value::Float(*f),
+                poem::Arg::Str(text) => toml::Value::String(text.clone()),
+            };
+            (key.to_string(), value)
+        })
+        .collect()
 }
 
 /// The kv dtype `spec` states.
@@ -178,6 +196,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     // name, what the import's own check serves the artifact by again.
     let mut named = None;
     let mut picked = "named by --arch".to_string();
+    let importer = args.spec.as_ref().and_then(|spec| spec.importer.clone());
     // One stating no weights is read from the checkpoint, once it is open.
     let mut as_stored = None;
     if let Some(spec) = args.spec.take() {
@@ -260,9 +279,27 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         }
     };
     let args = args;
-    let (_, contract) =
-        runtime::engine::load::conversion_contract_named(&opened, &metadata, platform, &deployment)
-            .map_err(|why| anyhow!("{deployment}: {why:#}"))?;
+    let contract = match &importer {
+        Some(importer) => {
+            let (file, program_args) = arch.entry_file().map_err(|why| anyhow!(why.0))?;
+            crate::importer::contract(&crate::importer::Import {
+                arch: &file,
+                args: &table_of(&program_args),
+                importer,
+                source: &opened,
+            })?
+        }
+        None => {
+            runtime::engine::load::conversion_contract_named(
+                &opened,
+                &metadata,
+                platform,
+                &deployment,
+            )
+            .map_err(|why| anyhow!("{deployment}: {why:#}"))?
+            .1
+        }
+    };
     let deployment = deployment.as_str();
     let arch = &arch;
     drop(opened);
@@ -2737,6 +2774,7 @@ MODEL = model(
                     kv: None,
                     parts: Vec::new(),
                     drafter: None,
+                    importer: None,
                 }),
                 out: Some(artifact.clone()),
                 force: true,
@@ -2817,6 +2855,7 @@ MODEL = model(
                         kv: None,
                         parts: Vec::new(),
                         drafter: None,
+                        importer: None,
                     }),
                     out: Some(artifact.clone()),
                     force: true,
@@ -2976,6 +3015,7 @@ MODEL = model(
                         kv: None,
                         parts: Vec::new(),
                         drafter: None,
+                        importer: None,
                     }),
                     out: Some(artifact.clone()),
                     force: true,

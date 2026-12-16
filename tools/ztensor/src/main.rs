@@ -96,8 +96,9 @@ pub struct ImportArgs {
     #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
     pub args: Vec<String>,
 
-    /// The importer script reading the checkpoint (`importers/<stem>.star`
-    /// of `--arch`'s stem, unnamed).
+    /// The importer reading the checkpoint onto `--arch` (`importers/qwen35.star`);
+    /// unnamed, the one beside the installed models of the entry's stem, or
+    /// the entry's own reads.
     #[arg(long, value_name = "PATH", requires = "arch")]
     pub importer: Option<PathBuf>,
 
@@ -411,7 +412,11 @@ fn resolve_platform_choice(
 /// SHIM(v2): the target's precision, parts, drafter and kv dtype are read
 /// from the arguments the parameterized families will take. Remove with
 /// them.
-fn spec_target(arch: Option<&str>, args: &[String]) -> Result<Option<import::SpecTarget>> {
+fn spec_target(
+    arch: Option<&str>,
+    args: &[String],
+    importer: Option<PathBuf>,
+) -> Result<Option<import::SpecTarget>> {
     let Some(file) = arch else {
         return Ok(None);
     };
@@ -427,6 +432,7 @@ fn spec_target(arch: Option<&str>, args: &[String]) -> Result<Option<import::Spe
             .map(|parts| parts.split(',').map(|p| p.trim().to_string()).collect())
             .unwrap_or_default(),
         drafter: arch.word("drafter"),
+        importer,
         arch,
     }))
 }
@@ -449,17 +455,10 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         Command::Import(args) => {
             let platform =
                 resolve_platform_choice(args.platform.as_deref(), cli.config.as_deref())?;
-            if let Some(importer) = &args.importer {
-                anyhow::bail!(
-                    "--importer {}: this build reads a checkpoint by its model entry and \
-                     evaluates no importer script yet; leave it out",
-                    importer.display()
-                );
-            }
             let opts = ImportOptions {
                 source: args.source,
                 aux: args.aux,
-                spec: spec_target(args.arch.as_deref(), &args.args)?,
+                spec: spec_target(args.arch.as_deref(), &args.args, args.importer)?,
                 out: args.out,
                 dry_run: args.dry_run,
                 force: args.force,
@@ -539,7 +538,7 @@ mod tests {
                 assert_eq!(args.out.as_deref(), Some(Path::new("/tmp/qwen.wgpu.zt")));
                 assert_eq!(args.platform.as_deref(), Some("wgpu"));
                 assert_eq!(args.arch.as_deref(), Some("gemma4.poem"));
-                let target = spec_target(args.arch.as_deref(), &args.args)
+                let target = spec_target(args.arch.as_deref(), &args.args, args.importer)
                     .unwrap()
                     .unwrap();
                 assert_eq!(target.arch.args.to_string(), "precision=u4g64 size=e4b");

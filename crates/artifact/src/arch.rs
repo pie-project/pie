@@ -2,7 +2,7 @@
 //! (`[model] arch`, `--arch qwen35.poem`) and its arguments (`[model] args`,
 //! `-a size=4b`), which its entry's `def model(...)` is called with.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use poem::{Arg, Args};
 
@@ -156,23 +156,54 @@ impl Arch {
     /// A file without its `.poem` extension, no such model, or arguments
     /// its entry refuses.
     pub fn open(&self) -> Result<poem::star::Program, Refused> {
+        let (entry, args) = self.entry()?;
+        crate::catalog::open_entry(&entry, &args)
+    }
+
+    /// The entry [`Self::open`] opens, a path or an installed one's stem,
+    /// and the arguments it opens it with.
+    fn entry(&self) -> Result<(String, Args), Refused> {
         if !self.file.ends_with(".poem") {
             return Err(Refused(format!(
                 "--arch {}: name the architecture file with its extension (`{}.poem`)",
                 self.file, self.file
             )));
         }
-        let args = self.program_args();
         if self.is_path() {
-            return crate::catalog::open_entry(&self.file, &args);
+            return Ok((self.file.clone(), self.program_args()));
         }
         crate::catalog::require()?;
         let stem = self.stem();
         if crate::catalog::entries().iter().any(|entry| entry == stem) {
-            return crate::catalog::open_entry(stem, &args);
+            return Ok((stem.to_string(), self.program_args()));
         }
-        let (entry, args) = self.sized()?;
-        crate::catalog::open_entry(&entry, &args)
+        self.sized()
+    }
+
+    /// The file [`Self::open`] reads, on disk, and the arguments it is
+    /// called with: what an importer reads a release onto.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`], or an installed entry no models directory holds
+    /// as a file.
+    pub fn entry_file(&self) -> Result<(PathBuf, Args), Refused> {
+        let (entry, args) = self.entry()?;
+        if self.is_path() {
+            return Ok((PathBuf::from(entry), args));
+        }
+        let file = format!("{entry}.poem");
+        crate::catalog::models_dirs()
+            .into_iter()
+            .map(|dir| dir.join(&file))
+            .find(|path| path.is_file())
+            .map(|path| (path, args))
+            .ok_or_else(|| {
+                Refused(format!(
+                    "--arch {}: no models directory holds `{file}` as a file",
+                    self.file
+                ))
+            })
     }
 
     /// SHIM(v2): until each family is one `models/<family>.poem` taking
