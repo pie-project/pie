@@ -291,7 +291,11 @@ impl Deployment {
     /// `ztensor import --spec` stamps. A part, precision or kv the program
     /// cannot lay out is refused by name, never defaulted. Its layers, if
     /// stated, cut the model short: fewer than its depth.
-    pub fn of_target(program: Program, deploy: Deploy) -> Result<Deployment, Refused> {
+    pub fn of_target(
+        program: impl Into<Arc<Program>>,
+        deploy: Deploy,
+    ) -> Result<Deployment, Refused> {
+        let program: Arc<Program> = program.into();
         let entry = program.entry().to_string();
         let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
         for (stated, what) in [
@@ -365,8 +369,8 @@ impl Deployment {
             }
         }
         let digest = program.digest().map_err(|e| said(&e))?;
-        let served = Deployment::of_served(Arc::new(program), &name, knobs, deploy, digest)
-            .map_err(|e| said(&e.0))?;
+        let served =
+            Deployment::of_served(program, &name, knobs, deploy, digest).map_err(|e| said(&e.0))?;
         // Its activations as the target states them: the model's to state.
         if let Some(act) = target.act {
             let s = served.program().expect("served by a program");
@@ -1853,17 +1857,48 @@ pub fn target(entry: &str, deploy: Deploy) -> Result<&'static Deployment, Refuse
     {
         return Ok(d);
     }
-    let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
-    let file = format!("{entry}.poem");
-    let program = Program::open(&poem::star::Source::dir(Path::new(&dir)), &file)
-        .map_err(|e| Refused(format!("`{file}` does not open: {e:#}")))?;
-    let d: &'static Deployment =
-        Box::leak(Box::new(Deployment::of_target(program, key.1.clone())?));
+    let d: &'static Deployment = Box::leak(Box::new(Deployment::of_target(
+        opened(entry)?,
+        key.1.clone(),
+    )?));
     Ok(*TARGETS
         .lock()
         .expect("the targets' lock is poisoned")
         .entry(key)
         .or_insert(d))
+}
+
+/// The repository's program `models/<entry>.poem`, read once a process: its
+/// targets share it, each tracing it at knobs of its own, and every program
+/// shares the library files it loads.
+fn opened(entry: &str) -> Result<Arc<Program>, Refused> {
+    static PROGRAMS: LazyLock<std::sync::Mutex<BTreeMap<String, Arc<Program>>>> =
+        LazyLock::new(Default::default);
+    // The library files the programs load are evaluated once for them all.
+    static SHELF: LazyLock<std::sync::Mutex<poem::star::Shelf>> = LazyLock::new(|| {
+        let dir = std::env::var("PIE_MODELS_DIR").unwrap_or_else(|_| REPOSITORY.to_string());
+        let source = poem::star::Source::dir(Path::new(&dir));
+        std::sync::Mutex::new(poem::star::Shelf::over(source))
+    });
+    if let Some(program) = PROGRAMS
+        .lock()
+        .expect("the programs' lock is poisoned")
+        .get(entry)
+    {
+        return Ok(program.clone());
+    }
+    let file = format!("{entry}.poem");
+    let program = SHELF
+        .lock()
+        .expect("the shelf's lock is poisoned")
+        .open(&file)
+        .map_err(|e| Refused(format!("`{file}` does not open: {e:#}")))?;
+    Ok(PROGRAMS
+        .lock()
+        .expect("the programs' lock is poisoned")
+        .entry(entry.to_string())
+        .or_insert_with(|| Arc::new(program))
+        .clone())
 }
 
 /// The programs' targets `names` spell ([`deployment`]): a sweep's rows past
