@@ -8,18 +8,22 @@ device, back to back; the host only collects the codes.
 
 ## Run it
 
-Import the checkpoint with its speech tokenizer beside it
-(`speech_tokenizer/model.safetensors` linked as `speech_tokenizer.safetensors`),
-then build the guest and run it:
+Import the release as it is downloaded, its `speech_tokenizer/` folder in
+place, then build the guest and run it:
 
 ```bash
-pie model import <checkpoint> --deployment qwen3-tts-0.6b-u8g64-u4g64-kv-bf16
+ztensor import <checkpoint> --spec qwen3_tts_0p6b --weights u4g64
 cargo build -p qwen3-tts --release   # from examples
 pie run qwen3-tts -o ./out -- --text "Hello there." --speaker ryan --stream
 ```
 
-The deployment `u8g64-u4g64` keeps the talker at 8 bits and the predictor,
-which runs fifteen times a frame, at 4.
+To answer `/v1/audio/speech` instead, serve the model with the speech driver:
+
+```toml
+[model]
+driver = "speech"
+driver_args = { format = "qwen3_tts" }
+```
 
 ## Inputs
 

@@ -31,6 +31,7 @@ pub mod images;
 mod openai;
 pub mod reply;
 pub mod request;
+pub mod speech;
 
 pub use chat::{
     ChatProtocol, ChatStream, emit_json, parse_chat, parse_chat_as, parse_chat_pictured,
