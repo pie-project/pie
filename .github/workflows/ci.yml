@@ -194,6 +194,7 @@ jobs:
           python -m pip install -e ../client dist/*.whl
           python -c "from pie import _engine, server; from pie.config import Config; print(Config().to_toml()); assert all((server._SHARE_DIR / f).is_file() for f in ('policies/default.wasm', 'drivers/chatml.wasm', 'models/qwen35_d0p8b.poem')), 'the wheel ships no share/pie'"
           python -c "import asyncio, pie.server as s; asyncio.run(s.Server(s.Config()).__aenter__())" 2>&1 | grep -q 'config' && echo "a bad config is refused"
+          [ ! -d ../../../importers ] || python -c "from pie import server; assert any((server._SHARE_DIR / 'importers').glob('*.star')), 'the wheel ships no importers'"
 
   # `examples/` is its own workspace, so `cargo build --workspace` never
   # touches the inferlet library's only consumers.

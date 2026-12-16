@@ -94,7 +94,7 @@ jobs:
         run: |
           set -euo pipefail
           bin="${CARGO_TARGET_DIR:-target}/${{ matrix.target.triple }}/dist"
-          # The stock policies, drivers and models: the installers put
+          # The stock policies, drivers, models and importers: the installers put
           # `share/` beside `bin/`, where pie loads them.
           bash scripts/build-share.sh "$bin/share/pie"
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -116,8 +116,8 @@ jobs:
 
   # Pure wasm: one asset per language serves every platform. install.sh
   # extracts them into `<prefix>/share/pie/languages`; the built-in inferlets
-  # need none, being in the binary. The policies, drivers and models are in
-  # each binary archive (`share/pie/{policies,drivers,models}`).
+  # need none, being in the binary. The policies, drivers, models and importers
+  # are in each binary archive (`share/pie/{policies,drivers,models,importers}`).
   languages:
     name: "languages: assets"
     needs: plan
@@ -166,6 +166,7 @@ jobs:
           test -f "$HOME/.local/share/pie/drivers/chatml.wasm"
           test -f "$HOME/.local/share/pie/models/qwen35_d0p8b.poem"
           test -f "$HOME/.local/share/pie/models/lib/codec.poem"
+          [ ! -d importers ] || test -n "$(ls "$HOME/.local/share/pie/importers"/*.star)"
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |

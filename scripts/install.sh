@@ -239,14 +239,17 @@ PIE_PREFIX_DIR="$(cd "${PIE_INSTALL_DIR}/.." && pwd)"
 PIE_SHARE_DIR="${PIE_PREFIX_DIR}/share/pie"
 
 # In the binary archive: the scheduling policies and the drivers
-# (`<name>.wasm`), and the models (`<entry>.poem` and the `lib/` they load).
-for kind in policies drivers models; do
+# (`<name>.wasm`), the models (`<entry>.poem` and the `lib/` they load), and
+# the importers `ztensor import` reads a release by (`<family>.star`).
+for kind in policies drivers models importers; do
   step "Installing ${kind}"
   if [ -d "${tmp}/share/pie/${kind}" ]; then
     mkdir -p "${PIE_SHARE_DIR}/${kind}" || err "could not create ${PIE_SHARE_DIR}/${kind}"
     cp -R "${tmp}/share/pie/${kind}/." "${PIE_SHARE_DIR}/${kind}/" \
       || err "could not install the ${kind} to ${PIE_SHARE_DIR}/${kind}"
     ok "${kind} were installed to ${PIE_SHARE_DIR}/${kind}"
+  elif [ "$kind" = importers ]; then
+    detail "The archive carries no importers"
   elif [ "$kind" = policies ]; then
     warn "the archive carries no policies; pie-server needs ${PIE_SHARE_DIR}/policies/default.wasm (or [runtime] worker_policy naming a .wasm path)"
   else
