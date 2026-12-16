@@ -396,7 +396,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             .count(),
     );
 
-    let tokenizers = compile_tokenizers(&source, &metadata, deployment)?;
+    let tokenizers = compile_tokenizers(&source, deployment)?;
     for (name, canonical) in &tokenizers {
         eprintln!(
             "convert: {name} compiled to {} ({} KiB)",
@@ -1576,34 +1576,12 @@ pub(crate) fn artifact_path(out: &Path, name: &str) -> PathBuf {
     }
 }
 
-/// The tokenizer file beside the weights: in a release's folder, or in the
-/// folder a lone GGUF lies in.
-fn tokenizer_path(source: &Source) -> Option<PathBuf> {
-    let gguf = (source.path.extension()).is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
-    if source.path.is_file() && !gguf {
-        return None;
-    }
-    let base = source.base();
-    for dir in [base.clone(), base.join("tokenizer")] {
-        let json = dir.join("tokenizer.json");
-        if json.exists() {
-            return Some(json);
-        }
-        let tiktoken = dir.join("tiktoken.model");
-        if tiktoken.exists() {
-            return Some(tiktoken);
-        }
-    }
-    None
-}
-
 /// What an import that finds no tokenizer says.
 fn no_tokenizer(source: &Source) -> String {
     format!(
-        "no tokenizer beside the weights: the artifact will carry none, and will serve token \
-         ids alone. To have it read text, put the release's tokenizer.json or tiktoken.model \
-         in {} and import again",
-        source.base().display()
+        "no tokenizer with the weights: the artifact will carry none, and will serve token \
+         ids alone. To have it read text, {} and import again",
+        runtime::model::tokenizers::wanted(&source.path)
     )
 }
 
@@ -1812,7 +1790,10 @@ fn pinned_sibling(
         return None;
     }
     let suffix = chosen.strip_prefix(first.model.id.as_str())?;
-    let tokenizer = tokenizer::Tokenizer::from_file(&tokenizer_path(source)?).ok()?;
+    if source.path.is_file() {
+        return None;
+    }
+    let (tokenizer, _) = (runtime::model::tokenizers::unstated(&source.path).ok()?).found?;
     // A release's own chat template, where it ships one: a sibling whose
     // template takes a reasoning effort is not the release whose template
     // takes none (mlx-community's Qwen3.6 conversions carry Qwen3.8's
@@ -2113,7 +2094,6 @@ fn bundles_beside(path: &Path) -> Vec<String> {
 /// an older package finds beside the weights.
 fn compile_tokenizers(
     source: &Source,
-    metadata: &Metadata,
     deployment: &str,
 ) -> Result<Vec<(String, tokenizer::canonical::CanonicalTokenizer)>> {
     let target = runtime::engine::load::deployment(deployment)?;
@@ -2130,66 +2110,31 @@ fn compile_tokenizers(
             },
         );
     }
-    let one = compile_tokenizer(source, metadata)?;
+    let one = compile_tokenizer(source)?;
     Ok(one
         .map(|one| ("tokenizer".to_string(), one))
         .into_iter()
         .collect())
 }
 
-fn compile_tokenizer(
-    source: &Source,
-    metadata: &Metadata,
-) -> Result<Option<tokenizer::canonical::CanonicalTokenizer>> {
-    let Some(path) = tokenizer_path(source) else {
-        return gguf_tokenizer(source, metadata);
-    };
-
-    let tokenizer = tokenizer::Tokenizer::from_file(&path).map_err(|err| {
+fn compile_tokenizer(source: &Source) -> Result<Option<tokenizer::canonical::CanonicalTokenizer>> {
+    let read = runtime::model::tokenizers::unstated(&source.path).map_err(|err| {
         anyhow!(
-            "cannot compile {}: {err:#}\n\
+            "{err:#}\n\
              pie compiles every tokenizer into one of a small number of modern \
              pipelines, and this one is outside that set. The artifact is not \
-             written, because one without a working tokenizer cannot serve.",
-            path.display()
+             written, because one without a working tokenizer cannot serve."
         )
     })?;
-    tokenizer
-        .to_canonical()
-        .map(Some)
-        .map_err(|err| anyhow!("cannot serialize {}: {err:#}", path.display()))
-}
-
-fn gguf_tokenizer(
-    source: &Source,
-    metadata: &Metadata,
-) -> Result<Option<tokenizer::canonical::CanonicalTokenizer>> {
-    if !metadata
-        .files
-        .iter()
-        .any(|file| file.format == CheckpointFormat::Gguf)
-    {
+    if let Some(why) = &read.unread {
+        eprintln!("convert: WARNING - {why}");
+    }
+    let Some((tokenizer, from)) = read.found else {
         return Ok(None);
-    }
-    let tables = checkpoint::file::read::parse_tokenizer(&source.path)?;
-    if tables.is_empty() {
-        return Ok(None);
-    }
-    let compiled = tokenizer::loader::gguf::from_tables(&tokenizer::loader::gguf::Tables {
-        model: &tables.model,
-        pre: tables.pre.as_deref(),
-        tokens: &tables.tokens,
-        token_types: &tables.token_types,
-        merges: &tables.merges,
-    })
-    .and_then(|tokenizer| tokenizer.to_canonical());
-    match compiled {
-        Ok(canonical) => Ok(Some(canonical)),
-        Err(why) => {
-            eprintln!("convert: WARNING - this GGUF's own tokenizer does not compile: {why:#}");
-            Ok(None)
-        }
-    }
+    };
+    eprintln!("convert: the tokenizer is read from {}", from.display());
+    (tokenizer.to_canonical().map(Some))
+        .map_err(|err| anyhow!("cannot serialize {}: {err:#}", from.display()))
 }
 
 fn staleness(
@@ -3207,6 +3152,9 @@ mod tests {
     /// A program imported to a target (`--spec`) writes an artifact its
     /// entry serves as stored: each object states its format, the stamp
     /// names the entry alone, and the import's own check is that round trip.
+    /// Held by each test that imports a program: a process serves one.
+    static SERVED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A two-matrix program's entry, written in `home` with the libraries it
     /// loads.
     fn tiny_lm(home: &Path) -> PathBuf {
@@ -3273,6 +3221,9 @@ MODEL = model(
 
     #[test]
     fn a_lone_gguf_is_imported_with_the_tokenizer_beside_it() {
+        let _served = SERVED
+            .lock()
+            .expect("another import test failed while serving its program");
         let home = tempfile::tempdir().expect("home");
         let entry = tiny_lm(home.path());
         let folder = home.path().join("gguf");
@@ -3344,6 +3295,9 @@ MODEL = model(
 
     #[test]
     fn a_program_s_target_imports_to_an_artifact_its_entry_serves_as_stored() {
+        let _served = SERVED
+            .lock()
+            .expect("another import test failed while serving its program");
         let home = tempfile::tempdir().expect("home");
         let entry = tiny_lm(home.path());
         let snapshot = home.path().join("snapshot");

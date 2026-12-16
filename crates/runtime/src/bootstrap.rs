@@ -1550,11 +1550,11 @@ fn verify_config(config: &Config) -> Result<()> {
     ensure!(
         model.metadata.tokenizer.is_some()
             || model::states_tokenizers(&model.model_id, &model.tokenizer_path)
-            || model::is_standalone_tokenizer_file(&model.tokenizer_path)
+            || model::tokenizers::may_hold(&model.tokenizer_path)
             || model::deployment_allows_absent_tokenizer(&model.model_id, &model.tokenizer_path),
-        "Model {:?}: tokenizer not found at {:?}",
+        "Model {:?} has no tokenizer: {}",
         model.name,
-        model.tokenizer_path
+        model::tokenizers::wanted(&model.tokenizer_path)
     );
     for (i, dev) in model.engines.iter().enumerate() {
         ensure!(

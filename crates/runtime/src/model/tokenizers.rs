@@ -250,13 +250,18 @@ impl Place<'_> {
         {
             return std::fs::read(path).with_context(|| format!("reading {}", path.display()));
         }
-        let mut bytes = Vec::new();
-        for (name, object) in tokenizer.to_canonical()?.objects() {
-            frame(&mut bytes, name.as_bytes());
-            frame(&mut bytes, object);
-        }
-        Ok(bytes)
+        objects_of(tokenizer)
     }
+}
+
+/// What an artifact would carry of `tokenizer`.
+fn objects_of(tokenizer: &Tokenizer) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for (name, object) in tokenizer.to_canonical()?.objects() {
+        frame(&mut bytes, name.as_bytes());
+        frame(&mut bytes, object);
+    }
+    Ok(bytes)
 }
 
 /// Appends `part` to `bytes` behind its length.
@@ -392,6 +397,147 @@ fn carried(
             .then(|| under(ONLY))
             .flatten()
     })
+}
+
+/// The tokenizer of a model that states none, as [`unstated`] finds it.
+pub struct Unstated {
+    /// It, and the file it was read from; none where nothing holds one.
+    pub found: Option<(Tokenizer, PathBuf)>,
+    /// Why a GGUF's own was passed over, where it has one.
+    pub unread: Option<String>,
+}
+
+impl Unstated {
+    /// What tells it from another: its file's bytes, or, out of a GGUF,
+    /// what an artifact would carry of it.
+    pub(crate) fn identity(&self) -> Result<Vec<u8>> {
+        let Some((tokenizer, from)) = &self.found else {
+            return Ok(b"none".to_vec());
+        };
+        if is_gguf(from)? {
+            return objects_of(tokenizer);
+        }
+        std::fs::read(from).with_context(|| format!("reading {}", from.display()))
+    }
+}
+
+/// The tokenizer of the checkpoint at `weights` (a directory or one
+/// checkpoint file), where the model states none: what an import compiles
+/// and a checkpoint served as it is reads.
+///
+/// A release's folder holds it in a file, else in its GGUF. A lone GGUF
+/// holds its own: the folder it lies in may hold other models' files, so a
+/// file there is taken only where the GGUF has none that can be read.
+pub fn unstated(weights: &Path) -> Result<Unstated> {
+    let lone = weights.is_file();
+    let mut unread = None;
+    if lone && !is_gguf(weights)? {
+        return Ok(Unstated {
+            found: None,
+            unread,
+        });
+    }
+    let beside = || -> Result<Option<(Tokenizer, PathBuf)>> {
+        let Some(path) = file_of(directory(weights)) else {
+            return Ok(None);
+        };
+        let tokenizer = Tokenizer::from_file(&path)
+            .with_context(|| format!("cannot compile {}", path.display()))?;
+        Ok(Some((tokenizer, path)))
+    };
+    let mut own = || -> Result<Option<(Tokenizer, PathBuf)>> {
+        let Some(gguf) = gguf_weights(weights)? else {
+            return Ok(None);
+        };
+        match own_of(&gguf) {
+            Ok(own) => Ok(own.map(|tokenizer| (tokenizer, gguf))),
+            Err(why) => {
+                unread = Some(format!(
+                    "the tokenizer {} holds cannot be read: {why:#}",
+                    gguf.display()
+                ));
+                Ok(None)
+            }
+        }
+    };
+    let found = if lone {
+        match own()? {
+            Some(own) => Some(own),
+            None => beside()?,
+        }
+    } else {
+        match beside()? {
+            Some(file) => Some(file),
+            None => own()?,
+        }
+    };
+    Ok(Unstated { found, unread })
+}
+
+/// The GGUF key under which one keeps its release's `tokenizer.json` whole.
+const WHOLE_JSON: &str = "tokenizer.huggingface.json";
+
+/// The tokenizer `gguf` holds, if it holds one: its release's
+/// `tokenizer.json` whole, else its tables, which state no split and so are
+/// read only as a model states them.
+fn own_of(gguf: &Path) -> Result<Option<Tokenizer>> {
+    let attributes = checkpoint::file::zt::parse_attributes(gguf)?;
+    let tokenizer = match attributes.text(WHOLE_JSON) {
+        Some(json) => tokenizer::loader::huggingface::from_slice(json.as_bytes())
+            .with_context(|| format!("reading its {WHOLE_JSON}"))?,
+        None => {
+            let tables = checkpoint::file::zt::parse_tokenizer_tables(gguf)?;
+            if tables.is_empty() {
+                return Ok(None);
+            }
+            tokenizer::loader::gguf::from_tables(&tokenizer::loader::gguf::Tables {
+                model: &tables.model,
+                pre: tables.pre.as_deref(),
+                tokens: &tables.tokens,
+                token_types: &tables.token_types,
+                merges: &tables.merges,
+            })?
+        }
+    };
+    // One no artifact can carry is none to a served checkpoint either.
+    tokenizer.to_canonical()?;
+    Ok(Some(tokenizer))
+}
+
+/// The GGUF the checkpoint at `weights` is, if it is one: a folder of
+/// safetensors that a GGUF lies in is not.
+fn gguf_weights(weights: &Path) -> Result<Option<PathBuf>> {
+    let safetensors = weights.is_dir()
+        && checkpoint::file::read::discover_safetensors_files(weights)
+            .is_ok_and(|files| !files.is_empty());
+    if safetensors {
+        return Ok(None);
+    }
+    gguf_of(weights)
+}
+
+/// The tokenizer file of the release in `dir`.
+fn file_of(dir: &Path) -> Option<PathBuf> {
+    [dir.to_path_buf(), dir.join("tokenizer")]
+        .iter()
+        .flat_map(|dir| ["tokenizer.json", "tiktoken.model"].map(|file| dir.join(file)))
+        .find(|path| path.is_file())
+}
+
+/// Whether [`unstated`] has anything to read at `weights`, told without
+/// reading it.
+pub(crate) fn may_hold(weights: &Path) -> bool {
+    gguf_weights(weights).is_ok_and(|gguf| gguf.is_some())
+        || (weights.is_dir() && file_of(weights).is_some())
+}
+
+/// Where a tokenizer missing from `weights` is to be put.
+#[must_use]
+pub fn wanted(weights: &Path) -> String {
+    format!(
+        "put the release's tokenizer.json or tiktoken.model in {}",
+        directory(weights).display()
+    )
 }
 
 /// The GGUF file whose metadata `weights` carries: `weights` itself when it
@@ -749,6 +895,36 @@ mod tests {
                 assert_eq!(t.encode(text), read_ones[0].encode(text), "{text:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_lone_gguf_s_own_tokenizer_comes_before_the_file_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        let file = dir.path().join("tokenizer.json");
+        let from = |weights: &Path| {
+            let read = unstated(weights).unwrap_or_else(|e| panic!("{e:#}"));
+            (read.found.map(|(_, from)| from), read.unread.is_some())
+        };
+        // None of its own, and none beside it; then the file beside it.
+        std::fs::write(&path, gguf_holding("general.name", b"tiny")).unwrap();
+        assert_eq!(from(&path), (None, false));
+        assert!(wanted(&path).contains(&dir.path().display().to_string()));
+        std::fs::write(&file, tokenizer_json()).unwrap();
+        assert_eq!(from(&path), (Some(file.clone()), false));
+        // One that cannot be read is passed over, and said to be.
+        std::fs::write(&path, gguf(Some("gpt2"))).unwrap();
+        assert_eq!(from(&path), (Some(file.clone()), true));
+        // Its own: the file may be another model's. A folder named as the
+        // release is one release's, and its file comes first.
+        std::fs::write(&path, gguf_holding(WHOLE_JSON, &tokenizer_json())).unwrap();
+        assert_eq!(from(&path), (Some(path.clone()), false));
+        assert_eq!(from(dir.path()), (Some(file.clone()), false));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(from(dir.path()), (Some(path), false));
+        // A GGUF that lies in a folder of safetensors is not its weights.
+        std::fs::write(dir.path().join("model.safetensors"), b"").unwrap();
+        assert_eq!(from(dir.path()), (None, false));
     }
 
     /// Texts and the ids transformers' `CLIPTokenizer` (5.27.1) spells them

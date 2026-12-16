@@ -59,16 +59,6 @@ fn compiled_tokenizer(metadata: &ModelMetadata) -> Option<Result<Tokenizer>> {
     })())
 }
 
-/// Whether `path` points to a standalone tokenizer file (as opposed to a `.zt`
-/// serving artifact that carries no embedded tokenizer).
-pub(crate) fn is_standalone_tokenizer_file(path: &Path) -> bool {
-    path.is_file()
-        && checkpoint::file::serve::stamp_of(path)
-            .ok()
-            .flatten()
-            .is_none()
-}
-
 /// Whether a model may boot without a tokenizer file: either its vocabulary is
 /// non-LLM (vision, ConvNet, audio codec/CTC, protein, time-series, diffusion:
 /// `vocab <= 2048`), its package declares no tokenizer contract, or it is a
@@ -207,31 +197,38 @@ fn one_input_a_name_a_reading(model: &Model) -> std::result::Result<(), String> 
     Ok(())
 }
 
-/// The tokenizer of an older package's model, read from the one file it is
-/// handed, and the template the package states over it.
+/// The tokenizer of a model that states none, the artifact's or the one its
+/// checkpoint holds, and the template the package states over it.
 fn packaged(
     deployment: &crate::catalog::Deployment,
     model_id: &str,
     metadata: &ModelMetadata,
     tokenizer_path: &Path,
 ) -> Result<(tokenizers::Stated, Option<Arc<dyn Instruct>>)> {
-    let absent_tokenizer =
-        metadata.tokenizer.is_none() && !is_standalone_tokenizer_file(tokenizer_path);
-    let allowed = allows_absent_tokenizer(deployment, tokenizer_path);
-    let mut placeholder = false;
-    let tokenizer = match compiled_tokenizer(metadata) {
-        Some(compiled) => compiled?,
-        None if absent_tokenizer && allowed => {
-            placeholder = true;
+    let (tokenizer, identity) = match compiled_tokenizer(metadata) {
+        Some(compiled) => (Some(compiled?), Vec::new()),
+        None => {
+            let read = tokenizers::unstated(tokenizer_path)?;
+            if let Some(why) = &read.unread {
+                tracing::warn!("{why}");
+            }
+            if let Some((_, from)) = &read.found {
+                tracing::info!("`{model_id}` reads its tokenizer from {}", from.display());
+            }
+            let identity = read.identity()?;
+            (read.found.map(|(tokenizer, _)| tokenizer), identity)
+        }
+    };
+    let placeholder = tokenizer.is_none();
+    let tokenizer = match tokenizer {
+        Some(tokenizer) => tokenizer,
+        None if allows_absent_tokenizer(deployment, tokenizer_path) => {
             Tokenizer::from_vocab(&["</s>".into()])
         }
-        None => Tokenizer::from_file(tokenizer_path)?,
-    };
-    let identity = match &metadata.tokenizer {
-        Some(_) => Vec::new(),
-        None if placeholder => b"none".to_vec(),
-        None => std::fs::read(tokenizer_path)
-            .map_err(|e| anyhow!("read the tokenizer at {}: {e}", tokenizer_path.display()))?,
+        None => anyhow::bail!(
+            "`{model_id}` has no tokenizer: {}",
+            tokenizers::wanted(tokenizer_path)
+        ),
     };
     let tokenizer = Arc::new(tokenizer);
     let named = if placeholder {
@@ -251,7 +248,7 @@ fn packaged(
     };
     let template = template_of(&deployment.model);
     let instruct = match template {
-        Some(mut raw) if absent_tokenizer && allowed => {
+        Some(mut raw) if placeholder => {
             raw.format = "raw".into();
             raw.stop = vec!["</s>".into()];
             Some(build(raw)?)
