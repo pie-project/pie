@@ -28,6 +28,7 @@ load("./codec.poem", "bank", "dequantized", "kept", "land")
 load("./elemwise.poem", "residual_add")
 load("./nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("./peft.poem", "lora")
+load("./qwen3.poem", "turns_at")
 
 # GLM-5's tokenizer (one file in GLM-5, 5.1 and 5.3): GLM-4.5's added
 # tokens after a larger merges' vocabulary.
@@ -354,6 +355,9 @@ def glm5(c, layers = None, experts = None):
         return [checkpoint(
             "hf",
             recognizes = lambda ckpt: has("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
+            # DeepSeek-V3.2 stores the same names, and GLM-5 the same names
+            # at GLM-5.3's extents: the configuration tells them.
+            states = turns_at(c.theta),
             extra = read,
         )]
 

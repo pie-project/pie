@@ -388,6 +388,8 @@ fn load(
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     #[cfg(feature = "net")] mesh: Option<crate::rendezvous::RendezvousMesh>,
 ) -> Result<Loaded> {
+    // A driver that is not there is refused before any weight is read.
+    let driver = translate::configured_driver(&user_cfg.model)?;
     // Before any engine loads: what the sandbox pool leaves the rest of
     // the process to grow by (what an engine maps does not grow after its
     // load).
@@ -396,7 +398,7 @@ fn load(
         .map_err(|e| anyhow!("{}", e.0))?;
     poem_compiler::kernels::set_kernel_overlay_dir(user_cfg.engine.kernels_dir.clone());
     let opened = match engine {
-        Engine::None => return load_without_engine(user_cfg, builtins),
+        Engine::None => return load_without_engine(user_cfg, builtins, driver),
         Engine::Configured => None,
         Engine::Opened(engine) => Some(engine),
     };
@@ -425,7 +427,7 @@ fn load(
         max_lanes: caps.limits.max_lanes,
         max_tokens: caps.limits.max_tokens,
     };
-    let config = translate::build(user_cfg, builtins, engines, metadata)
+    let config = translate::build(user_cfg, builtins, engines, metadata, driver)
         .context("translating to bootstrap::Config")?;
     Ok(Loaded {
         model,
@@ -441,6 +443,7 @@ fn load(
 fn load_without_engine(
     user_cfg: &config::Config,
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
+    driver: Option<runtime::inferlet::driver::Driver>,
 ) -> Result<Loaded> {
     let m = &user_cfg.model;
     let want = weights::Want {
@@ -459,9 +462,15 @@ fn load_without_engine(
             .map(|stamp| stamp.deployment)
             .ok_or_else(|| anyhow!("{} carries no serving stamp", artifact.display()))?,
     };
-    let config =
-        translate::build_without_engine(user_cfg, builtins, &artifact, &deployment, metadata)
-            .context("translating to bootstrap::Config")?;
+    let config = translate::build_without_engine(
+        user_cfg,
+        builtins,
+        &artifact,
+        &deployment,
+        metadata,
+        driver,
+    )
+    .context("translating to bootstrap::Config")?;
     Ok(Loaded {
         model: m.name.clone(),
         kv_handle: None,
@@ -494,24 +503,29 @@ fn served_program(
 ) -> Result<Option<String>> {
     runtime::catalog::clear_program();
     let said = |why: &dyn std::fmt::Display| anyhow!("model {:?}: {why}", m.name);
-    let spec = match &m.spec {
-        Some(spec) => spec.clone(),
-        None => {
-            let Some(entry) = unnamed_entry(checkpoint, platform).map_err(|why| said(&why))? else {
+    let (spec, picked) = match &m.spec {
+        Some(spec) => (spec.clone(), "named by `[model] spec`"),
+        None => match unnamed_entry(checkpoint, platform).map_err(|why| said(&why))? {
+            Unnamed::Entry(entry, picked) => {
+                m.refuse_unserved_keys(&entry)?;
+                (entry, picked)
+            }
+            Unnamed::Package(picked) => {
+                tracing::info!(
+                    model = m.name,
+                    "an older package serves the checkpoint: {picked}"
+                );
                 return Ok(None);
-            };
-            m.refuse_unserved_keys(&entry)?;
-            entry
-        }
+            }
+        },
     };
     let served = runtime::catalog::serve_program(&spec, checkpoint, overrides.kv, platform)
         .map_err(|why| said(&why))?;
-    // A driver this build has not is refused before any weight is read.
-    if let Some(program) = served.program().map(|s| &s.program)
-        && let Some((driver, _)) = program.driver()
+    // With none configured, the entry's driver is refused as early.
+    if m.driver.is_none()
+        && let Some(served) = served.program()
     {
-        runtime::inferlet::driver::find(program.entry(), &driver, &translate::drivers())
-            .map_err(|why| said(&why))?;
+        translate::stated_driver(&served.program).map_err(|why| said(&format_args!("{why:#}")))?;
     }
     tracing::info!(
         model = m.name,
@@ -520,41 +534,51 @@ fn served_program(
         parts = ?served.deploy.parts,
         drafter = ?served.deploy.drafter,
         weights = ?served.deploy.weights,
-        "a program serves the checkpoint as stored"
+        "a model entry serves the checkpoint as stored, {picked}"
     );
     Ok(Some(served.name))
 }
 
-/// The entry serving `checkpoint`, no `spec` naming one: the one an
+/// What serves a checkpoint no `spec` names an entry for, and how it was
+/// picked.
+enum Unnamed {
+    Entry(String, &'static str),
+    Package(String),
+}
+
+/// What serves `checkpoint`, no `spec` naming an entry: the entry an
 /// artifact's stamp names, or the one that reads a checkpoint
-/// ([`runtime::catalog::identify_entry`]); none where a package serves it.
-fn unnamed_entry(checkpoint: &Path, platform: Option<poem_ir::Platform>) -> Result<Option<String>> {
+/// ([`runtime::catalog::identify_entry`]), else a package.
+fn unnamed_entry(checkpoint: &Path, platform: Option<poem_ir::Platform>) -> Result<Unnamed> {
     use runtime::catalog::Unidentified;
     use runtime::engine::load;
     if let Some(stamp) = checkpoint::file::serve::stamp_of(checkpoint)? {
         // An entry this build embeds. Another's (a path's) is the config's
         // to name: the load says so.
-        return Ok(stamp
+        let entry = stamp
             .package
             .strip_suffix(".poem")
-            .filter(|stem| runtime::catalog::entries().contains(stem))
-            .map(str::to_string));
+            .filter(|stem| runtime::catalog::entries().contains(stem));
+        return Ok(match entry {
+            Some(entry) => Unnamed::Entry(entry.to_string(), "named by the artifact's stamp"),
+            None => Unnamed::Package(format!(
+                "`{}` as `{}`, named by the artifact's stamp",
+                stamp.package, stamp.deployment
+            )),
+        });
     }
     let Some(platform) = platform else {
-        return Ok(None);
+        return Ok(Unnamed::Package("no backend to read it for".to_string()));
     };
     let source = load::open_source(checkpoint)?;
     let metadata = load::checkpoint_metadata(checkpoint)?;
     match runtime::catalog::identify_entry(checkpoint, &source, &metadata, platform) {
-        Ok(served) => Ok(Some(served.name)),
+        Ok(served) => Ok(Unnamed::Entry(served.name, "identified by its weights")),
         Err(several @ Unidentified::Several { .. }) => Err(anyhow!(
             "{checkpoint:?}: {}\nor state it in a config, as `[model] spec`",
             several.naming_each(|entry| format!("pie-server {entry} {checkpoint:?}"))
         )),
-        Err(none) => {
-            tracing::info!(?checkpoint, "{none}; trying the catalog's packages");
-            Ok(None)
-        }
+        Err(none) => Ok(Unnamed::Package(format!("the first that fits, as {none}"))),
     }
 }
 

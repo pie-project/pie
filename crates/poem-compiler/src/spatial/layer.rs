@@ -607,6 +607,9 @@ impl Body<'_, '_> {
                 };
                 self.matvec(self.r.resolve(*x), op, experts, &outs)
             }
+            Operation::Attn(Attn::Paged { ahead: Some(_), .. }) if !self.r.stream => {
+                Err(format!("{name}: a window that ends ahead of its row"))
+            }
             Operation::Attn(Attn::Paged {
                 plan,
                 cache,
@@ -1005,7 +1008,7 @@ mod tests {
     /// An op no phase runs is refused by name.
     #[test]
     fn an_op_without_a_phase_is_refused_by_name() {
-        let e = program("dsv4-flash-mini-bf16-kv-bf16").unwrap_err();
+        let e = program("deepseek_v4_flash_mini-bf16-kv-bf16").unwrap_err();
         assert!(
             e.contains("gather.concat_cols has no spatial lowering"),
             "{e}"

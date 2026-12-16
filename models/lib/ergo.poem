@@ -14,6 +14,7 @@ load("./mlp.poem", "relu2")
 load("./nn.poem", "rmsnorm", "rmsnorm_head")
 load("./norm.poem", "rmsnorm_no_scale")
 load("./peft.poem", "lora")
+load("./tokenizers.poem", "TEXT_TAGS", "markup")
 
 # Ergo's tokenizer: SentencePiece-style BPE (byte fallback, no leading space
 # marker), its 262144 pieces, of which the release's 249 added tokens are
@@ -98,6 +99,7 @@ TOKENIZER = tokenizer.sentencepiece_bpe(
     prepend = "none",
     unk_id = 3,
     specials = SPECIALS,
+    text = markup(TEXT_TAGS),
 )
 
 def residual_gate(hidden, scale_w, residual):

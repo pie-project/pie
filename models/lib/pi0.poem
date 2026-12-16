@@ -1,0 +1,307 @@
+# Pi0 (`lerobot/pi0_base`) as a program: `pi0(c)` is the model a size's entry
+# binds, `c` its dimensions. A PaliGemma backbone (a SigLIP vision encoder
+# with a linear projector, the part `vision`, feeding a Gemma decoder) and a
+# Gemma flow-matching action expert, layer by layer, attend jointly over one
+# paged KV cache to denoise action chunks. Its weights state no dtype: the
+# deployment's precisions hold them; imported to a target, the backbone's and
+# the expert's projections take it, and the table, the tower and the
+# policy's projections stay at the compute dtype.
+
+load("./attn.poem", "attend")
+load("./checkpoints.poem", "read_expr", "read_tensor", "read_weight")
+load("./elemwise.poem", "residual_add", "sinusoid")
+load("./nn.poem", "geglu", "layernorm", "rmsnorm")
+load("./reads.poem", "flattened")
+
+# PaliGemma's tokenizer: Gemma's SentencePiece BPE with PaliGemma's location
+# and segmentation tokens, its ends and image placeholder pinned where
+# PaliGemma's processor spells them, `<bos>` before a text as it adds it.
+# `lerobot/pi0_base` ships no tokenizer: PaliGemma's `tokenizer.json` is set
+# beside its weights.
+TOKENIZER = tokenizer.sentencepiece_bpe(
+    vocab = 257153,
+    prepend = "none",
+    unk_id = 3,
+    specials = {
+        "<pad>": 0,
+        "<eos>": 1,
+        "<bos>": 2,
+        "<unk>": 3,
+        "<image>": 257152,
+    },
+    roles = {"bos": "<bos>"},
+)
+
+MEAN = [0.5, 0.5, 0.5]
+STD = [0.5, 0.5, 0.5]
+
+def image(t):
+    """How a camera frame is read: stretched to the tower's square, cut into
+    `t.patch`-pixel patches, a token each."""
+    return media.image(
+        patch = t.patch,
+        block = 1,
+        mrope = False,
+        resize = resize.fixed(height = t.image_size, width = t.image_size),
+        mean = MEAN,
+        std = STD,
+    )
+
+def vision_block(t):
+    """One SigLIP encoder block: pre-LN dense attention + pre-LN GELU-tanh MLP."""
+    th, ti = t.hidden, t.inter
+    hd = th // t.heads
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        norm1 = layernorm(th, eps = t.norm_eps),
+        q_proj = linear(th, th, bias = True, group = "tower"),
+        k_proj = linear(th, th, bias = True, group = "tower"),
+        v_proj = linear(th, th, bias = True, group = "tower"),
+        out_proj = linear(th, th, bias = True, group = "tower"),
+        norm2 = layernorm(th, eps = t.norm_eps),
+        fc1 = linear(th, ti, bias = True, group = "tower"),
+        fc2 = linear(ti, th, bias = True, group = "tower"),
+    )
+
+    def forward(s, y, segments):
+        n = s.norm1(y)
+        o = ops.attn.dense(s.q_proj(n), s.k_proj(n), s.v_proj(n), segments, hd, sm_scale)
+        y = residual_add(s.out_proj(o), y)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.norm2(y)), True)), y)
+
+    return module(s, forward)
+
+def vision_tower(c, t):
+    """PaliGemma SigLIP vision tower and linear multimodal projector."""
+    th = t.hidden
+    patch_w = 3 * t.patch * t.patch
+    grid_side = t.image_size // t.patch
+    positions = grid_side * grid_side
+    s = struct(
+        patch_embed = linear(patch_w, th, bias = True, group = "tower"),
+        pos_embed = weight([positions, th]),
+        blocks = [vision_block(t) for _ in range(t.depth)],
+        post_norm = layernorm(th, eps = t.norm_eps),
+        mm_proj = linear(th, c.hidden, bias = True, group = "tower"),
+    )
+
+    def forward(s, arm):
+        x = ops.gather.pixels(arm.pixels(patch_w), MEAN, STD, "chw", 1)
+        segments = arm.patch_segments()
+        grid = arm.patch_positions()
+        y = s.patch_embed(x)
+        ids, weights = ops.gather.grid_taps(grid, arm.image_grids(), segments, "bilinear", grid_side)
+        y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), y)
+        for blk in s.blocks:
+            y = blk(y, segments)
+        return s.mm_proj(s.post_norm(y))
+
+    return module(s, forward)
+
+def joint_layer(c):
+    """One paired Pi0 layer: PaliGemma VLM stream and Gemma-300M action expert
+    stream sharing the same head geometry and paged KV cache."""
+    hd = c.head_dim
+    q_w = c.q_heads * hd
+    kv_w = c.kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    vh = c.hidden
+    eh = c.expert_hidden
+    s = struct(
+        vlm_attn_norm = rmsnorm(vh, eps = c.eps, plus_one = True),
+        vlm_q = linear(vh, q_w),
+        vlm_k = linear(vh, kv_w),
+        vlm_v = linear(vh, kv_w),
+        vlm_o = linear(q_w, vh),
+        vlm_mlp_norm = rmsnorm(vh, eps = c.eps, plus_one = True),
+        vlm_mlp = geglu(vh, c.inter),
+        exp_attn_norm = rmsnorm(eh, eps = c.eps, plus_one = True),
+        exp_q = linear(eh, q_w),
+        exp_k = linear(eh, kv_w),
+        exp_v = linear(eh, kv_w),
+        exp_o = linear(q_w, eh),
+        exp_mlp_norm = rmsnorm(eh, eps = c.eps, plus_one = True),
+        exp_mlp = geglu(eh, c.expert_inter),
+        kv = state([tokens, 2, c.kv_heads, hd]),
+    )
+
+    def forward(s, y_vlm, y_act, inputs, positions, is_act):
+        vn = s.vlm_attn_norm(y_vlm)
+        an = s.exp_attn_norm(y_act)
+        q = merge([s.vlm_q(vn), s.exp_q(an)])
+        k = merge([s.vlm_k(vn), s.exp_k(an)])
+        v = merge([s.vlm_v(vn), s.exp_v(an)])
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+
+        o_vlm, o_act = o.on(~is_act), o.on(is_act)
+        y_vlm = residual_add(s.vlm_o(o_vlm), y_vlm)
+        y_vlm = residual_add(s.vlm_mlp(s.vlm_mlp_norm(y_vlm)), y_vlm)
+        y_act = residual_add(s.exp_o(o_act), y_act)
+        y_act = residual_add(s.exp_mlp(s.exp_mlp_norm(y_act)), y_act)
+        return (y_vlm, y_act)
+
+    return module(s, forward)
+
+def pick(m, f):
+    return getattr(m, f) if m != None else None
+
+def read_tower(b, t):
+    """The tower `t` (None where the part is cut), from PaliGemma's
+    `vision_tower.vision_model.` and its projector."""
+    tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
+    weight = lambda w, name: read_weight(b, w, name, part = "vision")
+    vp = lambda leaf: "paligemma_with_expert.paligemma.model.vision_tower.vision_model." + leaf
+
+    def ln(m, stem):
+        tensor(pick(m, "w"), stem + ".weight")
+        tensor(pick(m, "bias"), stem + ".bias")
+
+    def biased(m, stem):
+        weight(pick(m, "w"), stem + ".weight")
+        tensor(pick(m, "bias"), stem + ".bias")
+
+    patch = pick(pick(t, "patch_embed"), "w")
+    pkey = vp("embeddings.patch_embedding.weight")
+    read_expr(b, patch, pkey, lambda: flattened(pkey, patch.shape), part = "vision")
+    tensor(pick(pick(t, "patch_embed"), "bias"), vp("embeddings.patch_embedding.bias"))
+    tensor(pick(t, "pos_embed"), vp("embeddings.position_embedding.weight"))
+    ln(pick(t, "post_norm"), vp("post_layernorm"))
+    biased(pick(t, "mm_proj"), "paligemma_with_expert.paligemma.model.multi_modal_projector.linear")
+    for l, blk in enumerate(t.blocks if t != None else []):
+        bn = lambda leaf: vp("encoder.layers.{}.{}".format(l, leaf))
+        ln(blk.norm1, bn("layer_norm1"))
+        biased(blk.q_proj, bn("self_attn.q_proj"))
+        biased(blk.k_proj, bn("self_attn.k_proj"))
+        biased(blk.v_proj, bn("self_attn.v_proj"))
+        biased(blk.out_proj, bn("self_attn.out_proj"))
+        ln(blk.norm2, bn("layer_norm2"))
+        biased(blk.fc1, bn("mlp.fc1"))
+        biased(blk.fc2, bn("mlp.fc2"))
+
+def read_hf(b, s):
+    """LeRobot's release: `paligemma_with_expert.*` and the policy's
+    projections beside. Its `lm_head` is the table, tied; where the table
+    itself is left out of the safetensors, the head holds it. The expert's
+    `lm_head`, an artifact of Gemma's instantiation, is not read."""
+    def biased(m, stem):
+        read_weight(b, m.w, stem + ".weight")
+        b.read(m.bias, stem + ".bias")
+
+    table = "paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
+    head = "paligemma_with_expert.paligemma.lm_head.weight"
+    read_expr(b, s.embed, [table, head], lambda: src(table if has(table) else head))
+    biased(s.state_proj, "state_proj")
+    biased(s.action_in_proj, "action_in_proj")
+    biased(s.action_time_mlp_in, "action_time_mlp_in")
+    biased(s.action_time_mlp_out, "action_time_mlp_out")
+    biased(s.action_out_proj, "action_out_proj")
+
+    v_pfx = "paligemma_with_expert.paligemma.model.language_model."
+    e_pfx = "paligemma_with_expert.gemma_expert.model."
+    b.read(s.vlm_norm.w, v_pfx + "norm.weight")
+    b.read(s.exp_norm.w, e_pfx + "norm.weight")
+    for l, layer in enumerate(s.layers):
+        vn = lambda leaf: "{}layers.{}.{}".format(v_pfx, l, leaf)
+        b.read(layer.vlm_attn_norm.w, vn("input_layernorm.weight"))
+        read_weight(b, layer.vlm_q, vn("self_attn.q_proj.weight"))
+        read_weight(b, layer.vlm_k, vn("self_attn.k_proj.weight"))
+        read_weight(b, layer.vlm_v, vn("self_attn.v_proj.weight"))
+        read_weight(b, layer.vlm_o, vn("self_attn.o_proj.weight"))
+        b.read(layer.vlm_mlp_norm.w, vn("post_attention_layernorm.weight"))
+        read_weight(b, layer.vlm_mlp.gate, vn("mlp.gate_proj.weight"))
+        read_weight(b, layer.vlm_mlp.up, vn("mlp.up_proj.weight"))
+        read_weight(b, layer.vlm_mlp.down, vn("mlp.down_proj.weight"))
+
+        en = lambda leaf: "{}layers.{}.{}".format(e_pfx, l, leaf)
+        b.read(layer.exp_attn_norm.w, en("input_layernorm.weight"))
+        read_weight(b, layer.exp_q, en("self_attn.q_proj.weight"))
+        read_weight(b, layer.exp_k, en("self_attn.k_proj.weight"))
+        read_weight(b, layer.exp_v, en("self_attn.v_proj.weight"))
+        read_weight(b, layer.exp_o, en("self_attn.o_proj.weight"))
+        b.read(layer.exp_mlp_norm.w, en("post_attention_layernorm.weight"))
+        read_weight(b, layer.exp_mlp.gate, en("mlp.gate_proj.weight"))
+        read_weight(b, layer.exp_mlp.up, en("mlp.up_proj.weight"))
+        read_weight(b, layer.exp_mlp.down, en("mlp.down_proj.weight"))
+    read_tower(b, s.tower)
+
+def checkpoints(b, s):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("action_in_proj.weight"),
+            extra = read_hf,
+        ),
+    ]
+
+def pi0(c, layers = None):
+    """The Pi0 policy of dimensions `c`, `layers` deep (`c.layers` if none),
+    its vision tower the part `vision`."""
+    eh = c.expert_hidden
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        tower = vision_tower(c, c.vision),
+        state_proj = linear(c.state_dim, eh, bias = True, group = "policy"),
+        action_in_proj = linear(c.action_dim, eh, bias = True, group = "policy"),
+        action_time_mlp_in = linear(2 * eh, eh, bias = True, group = "policy"),
+        action_time_mlp_out = linear(eh, eh, bias = True, group = "policy"),
+        layers = [joint_layer(c) for _ in range(layers or c.layers)],
+        vlm_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
+        exp_norm = rmsnorm(eh, eps = c.eps, plus_one = True),
+        action_out_proj = linear(eh, c.action_dim, bias = True, group = "policy"),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        dense_dt = s.state_proj.bias.dtype
+        switch("reading", ["vlm", "action"])
+        is_act = fact.switch("reading", "action")
+        vlm_arm = inputs.on(~is_act)
+        act_arm = inputs.on(is_act)
+        positions = inputs.positions()
+
+        towered = s.tower(vlm_arm) if s.tower != None else None
+        y_vlm = s.embed(vlm_arm.tokens()) * f32(sqrt(c.hidden))
+        if towered != None:
+            vlm_media = (~is_act) & fact.media
+            y_vlm = ops.gather.scatter_live_rows(
+                towered.on(vlm_media),
+                vlm_arm.patch_routes().on(vlm_media),
+                y_vlm.on(vlm_media),
+            ).everywhere().on(~is_act)
+
+        act_lanes = act_arm.request_of_token()
+        state_emb = ops.gather.rows(s.state_proj(act_arm.input("state", dense_dt, "lane", c.state_dim)), act_lanes)
+        act_emb = s.action_in_proj(act_arm.input("actions", dense_dt, "row", c.action_dim))
+        t = act_arm.input("timestep", dtype.f32, "lane", 1)
+        t_freq = sinusoid(t, eh, c.max_period / c.min_period, False, 1.0 / c.min_period).cast(dense_dt)
+        time_emb = ops.gather.rows(t_freq, act_lanes)
+        act_time = s.action_time_mlp_out(ops.elemwise.silu(s.action_time_mlp_in(ops.gather.concat_cols([act_emb, time_emb]))))
+        is_state = act_arm.input("is_state", dtype.f32, "row", 1)
+        y_act = is_state.select(state_emb.cast(dtype.f32), act_time.cast(dtype.f32)).cast(dense_dt)
+
+        for layer in s.layers:
+            y_vlm, y_act = layer(y_vlm, y_act, inputs, positions, is_act)
+
+        x_vlm = ops.gather.rows(s.vlm_norm(y_vlm), vlm_arm.readout_rows())
+        output("logits", ops.linear.lm_head(x_vlm, s.embed))
+        x_act = ops.gather.rows(s.exp_norm(y_act), act_arm.readout_rows())
+        output("velocity", s.action_out_proj(x_act))
+
+    # Imported to `target`, as the older package lays the family out: the
+    # backbone's and the expert's projections at the target; the table, the
+    # tower and the policy's projections at the compute dtype.
+    def precisions(target):
+        dense = compute(target)
+        return {"table": dense, "tower": dense, "policy": dense}
+
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        parts = {"vision": "tower"},
+        media = {"vision": image(c.vision)},
+        precisions = precisions,
+    )

@@ -383,7 +383,7 @@ impl Deployment {
 
     /// The program `program` served under `name` by `knobs`, deployed as
     /// `deploy`: its model's facts the program's.
-    fn of_served(
+    pub(crate) fn of_served(
         program: Arc<Program>,
         name: &str,
         knobs: Knobs,
@@ -420,7 +420,9 @@ impl Deployment {
         for (part, media) in program.media(&knobs) {
             let poem::star::Media::Image(image) = media;
             if let Some(m) = image.markers {
-                marked.insert(part, vec![vec![m.prefix, m.placeholder, m.suffix]]);
+                let mut group = vec![m.prefix, m.placeholder, m.suffix];
+                group.retain(|marker| !marker.is_empty());
+                marked.insert(part, vec![group]);
             }
         }
         let id = Path::new(program.entry())
@@ -547,6 +549,8 @@ impl Deployment {
                 patch: image.patch,
                 block: image.block,
                 mrope: image.mrope,
+                row_end: image.row_end,
+                end: image.end,
                 prefix: m.prefix,
                 placeholder: m.placeholder,
                 suffix: m.suffix,
@@ -557,16 +561,24 @@ impl Deployment {
     /// The size an `h` × `w` still is framed to before it is read, under
     /// `budget` (`still` or `video`; a program frames both alike).
     pub fn frame(&self, h: u32, w: u32, budget: &str) -> Result<(u32, u32), Refused> {
-        let framed = match &self.origin {
-            Origin::Package(p) => p.frame(&self.model.id, &self.deploy, h, w, budget),
+        Ok(self.laid(h, w, budget)?.canvas)
+    }
+
+    /// How an `h` × `w` still is laid out on that frame; a package stretches
+    /// it to the whole.
+    pub fn laid(&self, h: u32, w: u32, budget: &str) -> Result<poem::star::Laid, Refused> {
+        let laid = match &self.origin {
+            Origin::Package(p) => p
+                .frame(&self.model.id, &self.deploy, h, w, budget)
+                .map(poem::star::Laid::stretched),
             Origin::Program(s) => {
                 let Some((image, _)) = served_image(s) else {
                     return Err(Refused(format!("`{}` reads no stills", self.name)));
                 };
-                image.resize.frame(h, w)
+                image.resize.laid(h, w)
             }
         };
-        framed.map_err(|why| Refused(format!("{why:#}")))
+        laid.map_err(|why| Refused(format!("{why:#}")))
     }
 
     /// The model admits the deployment and its trace builds and shards.
@@ -2065,9 +2077,12 @@ mod lb1_tests {
             Platform::Xla,
             Platform::Cuda,
         ] {
-            for dep in deployments().filter(|d| {
-                d.name.starts_with("dsv4-flash-mini-") || d.name.starts_with("glm53-flash-mini-")
-            }) {
+            let v4 = ["bf16", "bf16-mxfp4", "fp8b128a8-mxfp4a8"].map(|w| {
+                crate::testing::deployment(&format!("deepseek_v4_flash_mini-{w}-kv-bf16"))
+            });
+            let glm5 = ["bf16", "u4g64"]
+                .map(|w| crate::testing::deployment(&format!("glm53_flash_mini-{w}-kv-bf16")));
+            for dep in v4.into_iter().chain(glm5) {
                 let trace = dep.trace(platform);
                 let hinted = trace
                     .nodes
@@ -2092,7 +2107,7 @@ mod lb1_tests {
         }
         assert!(
             checked >= 8,
-            "expected both deepseek4 and glm5_next mini deployments across 4 platforms, got {checked}"
+            "expected both DeepSeek-V4 and glm5_next mini deployments across 4 platforms, got {checked}"
         );
     }
 
@@ -2107,23 +2122,17 @@ mod lb1_tests {
                 "gemma4_diffusion",
                 "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16",
             ),
-            ("dots3_note", "dots3-note-mini-bf16-kv-bf16"),
             ("flux2", "flux2-mini-bf16-kv-bf16"),
             ("gemma4", "gemma4-sim-bf16-kv-bf16"),
-            ("glm4", "glm47-mini-bf16-kv-bf16"),
-            ("glm5", "glm53-mini-bf16-kv-bf16"),
             ("glm5_next", "glm53-flash-mini-u4g64-u4g64-kv-bf16"),
             ("gpt_oss", "gptoss-20b-mini-bf16-mxfp4-kv-bf16"),
             ("hunyuan3_image", "hunyuanimage3-mini-bf16-kv-bf16"),
-            ("hunyuan4", "hy4-mini-bf16-kv-bf16"),
             ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16"),
             ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
             ("llama3", "llama33-70b-mini-l4-bf16-kv-bf16"),
             ("ltx2", "ltx25-mini-bf16-kv-bf16"),
             ("mimo2", "mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16"),
             ("minimax_h3", "minimax-h3-fl2va-bf16-kv-bf16"),
-            ("minimax_m2", "minimax-m25-e4m3tile128a8-kv-e4m3"),
-            ("minimax_m3", "minimax-m3-mxfp8a8g32-kv-bf16"),
             ("muse_glimmer", "muse-glimmer-30b-mini-l24-bf16-kv-bf16"),
             ("muse_spark", "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-bf16"),
             (
@@ -2137,17 +2146,12 @@ mod lb1_tests {
             ("qwen4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
             ("wan2", "wan22-mini-d128-bf16-kv-bf16"),
             ("z_image", "z-image-mini-bf16-kv-bf16"),
-            ("ergo", "ergo-mini-bf16-kv-bf16"),
             ("minicpm5", "minicpm5-15b-a2.5b-mini-bf16-kv-bf16"),
             ("lfm3", "lfm3-1.7b-mini-bf16-kv-bf16"),
             ("lfm2_moe", "lfm25-24b-a2b-mini-bf16-kv-bf16"),
             ("nanbeige4", "nanbeige43-3b-mini-bf16-kv-bf16"),
-            ("infix", "infix-v1-mini-bf16-kv-bf16"),
-            ("gigachat4", "gigachat4-mini-bf16-kv-bf16"),
-            ("ernie5", "ernie55-flash-mini-bf16-kv-bf16"),
             ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
             ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
-            ("haru", "haru-4b-mini-bf16-kv-bf16"),
             ("fish_drama3", "fish-drama3-mini-bf16-kv-bf16"),
             ("flux3", "flux3-klein-mini-bf16-kv-bf16"),
             ("qwen_image", "qwen-image-2.1-mini-bf16-kv-bf16"),
@@ -2155,9 +2159,7 @@ mod lb1_tests {
             ("cohere_transcribe", "cohere-transcribe-mini-bf16-kv-bf16"),
             ("nemotron_asr", "nemotron35-asr-mini-bf16-kv-bf16"),
             ("zonos3", "zonos3-sim-bf16-kv-bf16"),
-            ("bert", "bert-embed-mini-bf16-kv-bf16"),
             ("chatterbox", "chatterbox-mini-bf16-kv-bf16"),
-            ("deepseek3", "deepseek-v3-mini-bf16-kv-bf16"),
             ("f5_tts", "f5-tts-mini-bf16-kv-bf16"),
             ("florence2", "florence2-mini-bf16-kv-bf16"),
             ("flux", "flux1-mini-bf16-kv-bf16"),
@@ -2167,7 +2169,6 @@ mod lb1_tests {
             ("llama4", "llama4-mini-bf16-kv-bf16"),
             ("mistral3", "mistral3-mini-bf16-kv-bf16"),
             ("moondream2", "moondream2-mini-bf16-kv-bf16"),
-            ("nomic_embed", "nomic-embed-mini-bf16-kv-bf16"),
             ("omnivoice", "omnivoice-mini-bf16-kv-bf16"),
             ("p_image", "p-image-mini-bf16-kv-bf16"),
             ("paddleocr_vl", "paddleocr-vl-mini-bf16-kv-bf16"),
@@ -2181,7 +2182,6 @@ mod lb1_tests {
             ("unlimited_ocr", "unlimited-ocr-mini-bf16-kv-bf16"),
             ("voxcpm2", "voxcpm2-mini-bf16-kv-bf16"),
             ("whisper", "whisper-mini-bf16-kv-bf16"),
-            ("xlm_roberta", "xlm-roberta-embed-mini-bf16-kv-bf16"),
             ("chronos", "chronos-mini-bf16-kv-bf16"),
             ("clip", "clip-mini-bf16-kv-bf16"),
             ("csm", "csm-mini-bf16-kv-bf16"),
@@ -2189,24 +2189,19 @@ mod lb1_tests {
             ("dino2", "dino2-mini-bf16-kv-bf16"),
             ("dino3", "dino3-mini-bf16-kv-bf16"),
             ("esm2", "esm2-mini-bf16-kv-bf16"),
-            ("esm_c", "esm-c-mini-bf16-kv-bf16"),
             ("hunyuan_video", "hunyuan-video-mini-bf16-kv-bf16"),
             ("mimi", "mimi-mini-bf16-kv-bf16"),
-            ("modernbert", "modernbert-mini-bf16-kv-bf16"),
             ("moonshine", "moonshine-mini-bf16-kv-bf16"),
-            ("owl2", "owl2-mini-bf16-kv-bf16"),
             ("pi0", "pi0-mini-bf16-kv-bf16"),
             ("sam2", "sam2-mini-bf16-kv-bf16"),
             ("sd35", "sd35-mini-bf16-kv-bf16"),
             ("siglip2", "siglip2-mini-bf16-kv-bf16"),
             ("smolvla", "smolvla-mini-bf16-kv-bf16"),
             ("stable_audio", "stable-audio-mini-bf16-kv-bf16"),
-            ("t5", "t5-mini-bf16-kv-bf16"),
             ("timesfm2", "timesfm2-mini-bf16-kv-bf16"),
             ("vggt", "vggt-mini-bf16-kv-bf16"),
             ("vjepa2", "vjepa2-mini-bf16-kv-bf16"),
             ("wav2vec2", "wav2vec2-mini-bf16-kv-bf16"),
-            ("bart", "bart-mini-bf16-kv-bf16"),
             ("convnext", "convnext-mini-bf16-kv-bf16"),
             ("falcon", "falcon1-mini-bf16-kv-bf16"),
             ("gemma2", "gemma2-mini-bf16-kv-bf16"),
@@ -2301,8 +2296,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            113,
-            "expected 113 single-file model packages in models/"
+            93,
+            "expected 93 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();

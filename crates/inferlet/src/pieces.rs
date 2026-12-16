@@ -14,8 +14,56 @@
 pub enum Mark {
     /// The template: its special tokens' literals are those tokens.
     Control,
-    /// The request: text, whatever it spells.
+    /// The request: text, whatever it spells. Only a token of whitespace
+    /// alone is matched in it.
     Data,
+}
+
+/// A run's tokens by the model's only tokenizer: what
+/// [`Pieces::encode`] takes in a driver.
+///
+/// # Panics
+///
+/// For a model of no tokenizer or of several, as the host's functions off a
+/// handle trap.
+#[must_use]
+pub fn encode_marked(run: &[(Mark, &str)]) -> Vec<u32> {
+    use crate::pie::inferlet::tokenizer as wit;
+    let run: Vec<wit::Piece> = run
+        .iter()
+        .map(|&(mark, text)| wit::Piece {
+            mark: match mark {
+                Mark::Control => wit::Mark::Control,
+                Mark::Data => wit::Mark::Data,
+            },
+            text: text.to_string(),
+        })
+        .collect();
+    let tokenizer = crate::tokenizer::only().unwrap_or_else(|why| panic!("{why}"));
+    tokenizer.encode_marked(&run)
+}
+
+/// An assistant's `text` as the pieces it was written by: a thinking block
+/// that opens it and is closed has the template's markers around it, which a
+/// client sends back inline. Any other `open` or `close` is text.
+#[must_use]
+pub fn answer<'a>(text: &'a str, open: &str, close: &str) -> Vec<(Mark, &'a str)> {
+    let ahead = text.len() - text.trim_start().len();
+    let start = ahead + open.len();
+    let Some(length) = text[ahead..]
+        .strip_prefix(open)
+        .and_then(|block| block.find(close))
+    else {
+        return vec![(Mark::Data, text)];
+    };
+    let end = start + length;
+    vec![
+        (Mark::Data, &text[..ahead]),
+        (Mark::Control, &text[ahead..start]),
+        (Mark::Data, &text[start..end]),
+        (Mark::Control, &text[end..end + close.len()]),
+        (Mark::Data, &text[end + close.len()..]),
+    ]
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +98,29 @@ impl Pieces {
     /// Text the template writes.
     pub fn control(&mut self, text: &str) -> &mut Self {
         self.push(Mark::Control, text)
+    }
+
+    /// A user's `text`, in which each of `switches` is the token it names
+    /// (GLM's `/nothink`): a release documents them as a user's to write.
+    pub fn user(&mut self, text: &str, switches: &[&str]) -> &mut Self {
+        let mut rest = text;
+        while let Some((at, switch)) = switches
+            .iter()
+            .filter_map(|switch| Some((rest.find(switch)?, *switch)))
+            .min_by_key(|(at, _)| *at)
+        {
+            self.data(&rest[..at]).control(switch);
+            rest = &rest[at + switch.len()..];
+        }
+        self.data(rest)
+    }
+
+    /// An assistant's `text`, its opening thinking block marked ([`answer`]).
+    pub fn answer(&mut self, text: &str, open: &str, close: &str) -> &mut Self {
+        for (mark, text) in answer(text, open, close) {
+            self.push(mark, text);
+        }
+        self
     }
 
     /// Text the request gave.
@@ -97,13 +168,17 @@ impl Pieces {
             .collect()
     }
 
-    /// The prompt, its text through `encode` (the model's).
+    /// The prompt, each run of its text through `encode`
+    /// ([`encode_marked`]).
     #[must_use]
-    pub fn encode(&self, encode: fn(&str) -> Vec<u32>) -> Encoded {
+    pub fn encode(&self, encode: impl Fn(&[(Mark, &str)]) -> Vec<u32>) -> Encoded {
         let mut out = Encoded::default();
         for run in &self.runs {
             match run {
-                Run::Text(run) => out.tokens.extend(encode_run(run, encode)),
+                Run::Text(run) => {
+                    let run: Vec<_> = run.iter().map(|(mark, text)| (*mark, &**text)).collect();
+                    out.tokens.extend(encode(&run));
+                }
                 Run::Tokens(tokens) => out.tokens.extend(tokens),
                 Run::Close => {
                     let at = out.tokens.len() as u32;
@@ -117,23 +192,13 @@ impl Pieces {
     }
 }
 
-/// One run's tokens. Control and data go the same way today, so data that
-/// spells a special token becomes it; an encoder that reads the marks takes
-/// this line's place.
-fn encode_run(run: &[(Mark, String)], encode: fn(&str) -> Vec<u32>) -> Vec<u32> {
-    encode(
-        &run.iter()
-            .map(|(_, text)| text.as_str())
-            .collect::<String>(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A token a word, spaces on the word after, as a tokenizer splits.
-    fn words(text: &str) -> Vec<u32> {
+    fn words(run: &[(Mark, &str)]) -> Vec<u32> {
+        let text: String = run.iter().map(|(_, text)| *text).collect();
         text.split_inclusive(' ').map(|w| w.len() as u32).collect()
     }
 
@@ -141,8 +206,70 @@ mod tests {
     fn a_run_is_encoded_whole() {
         let mut p = Pieces::new();
         p.control("User:").data("hi").control(" ").data("you");
-        assert_eq!(p.encode(words).tokens, words("User:hi you"));
+        assert_eq!(
+            p.encode(words).tokens,
+            words(&[(Mark::Control, "User:hi you")])
+        );
         assert_eq!(p.text(), "User:hi you");
+    }
+
+    #[test]
+    fn a_user_s_switch_is_control_and_the_text_around_it_data() {
+        let runs = |text: &str| {
+            let mut p = Pieces::new();
+            p.user(text, &["/no_think", "/think"]);
+            let seen = std::cell::RefCell::new(String::new());
+            let _ = p.encode(|run| {
+                let mut seen = seen.borrow_mut();
+                for (mark, text) in run {
+                    let open = if *mark == Mark::Control { '<' } else { '(' };
+                    seen.push(open);
+                    seen.push_str(text);
+                }
+                Vec::new()
+            });
+            seen.into_inner()
+        };
+        assert_eq!(runs("a <|x|>"), "(a <|x|>");
+        assert_eq!(runs("a/think b/no_think"), "(a</think( b</no_think");
+    }
+
+    #[test]
+    fn an_answer_s_block_is_marked_where_it_opens_the_text_and_is_closed() {
+        use Mark::{Control, Data};
+        let parts = |text| {
+            let mut parts = answer(text, "<t>", "</t>");
+            parts.retain(|(_, text)| !text.is_empty());
+            parts
+        };
+        assert_eq!(
+            parts("\n<t>a <t> b</t> c</t>"),
+            [
+                (Data, "\n"),
+                (Control, "<t>"),
+                (Data, "a <t> b"),
+                (Control, "</t>"),
+                (Data, " c</t>")
+            ]
+        );
+        for text in ["a <t>b</t>", "<t>a", "a</t>", "", "é"] {
+            assert_eq!(answer(text, "<t>", "</t>"), [(Data, text)]);
+        }
+    }
+
+    #[test]
+    fn a_run_s_marks_reach_the_encoder() {
+        let mut p = Pieces::new();
+        p.control("<").data("a").close().data("b");
+        let runs = std::cell::RefCell::new(Vec::new());
+        let _ = p.encode(|run| {
+            runs.borrow_mut().push(format!("{run:?}"));
+            Vec::new()
+        });
+        assert_eq!(
+            runs.into_inner(),
+            [r#"[(Control, "<"), (Data, "a")]"#, r#"[(Data, "b")]"#]
+        );
     }
 
     #[test]

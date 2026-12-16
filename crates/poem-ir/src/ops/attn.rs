@@ -31,6 +31,11 @@ pub enum Attn {
     /// Unified paged attention over a request's KV cache (`causal`, optional
     /// per-lane `mask`, `selection`, relative `bias`, replay `floor`, `window`,
     /// and optional per-row `lse`). Replaces split `Attn::Decode`/`Prefill`.
+    ///
+    /// The row at position `p` reads the keys from `p - window + 1` (from the
+    /// first where `window` is None) up to `p` where `causal`, up to
+    /// `p + ahead` where not, and up to the last key its lane holds where not
+    /// causal and `ahead` is None.
     Paged {
         #[input]
         q: ValueId,
@@ -46,10 +51,15 @@ pub enum Attn {
         bias: Option<ValueId>,
         #[input(I32)]
         floor: Option<ValueId>,
+        /// The row's own key and those behind it: `window` keys in all.
         window: Option<u32>,
         head_dim: u32,
         kv_heads: u32,
         causal: bool,
+        /// The keys in front of the row's own. None states no bound in front
+        /// of a row that is not causal; a causal row states none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ahead: Option<u32>,
         sm_scale: f32,
         selected: Option<Blocks>,
         rel: Option<Relative>,
@@ -104,6 +114,38 @@ pub enum Attn {
         grid: ValueId,
         segment: VoxelSegment,
         sm_scale: f32,
+        #[output]
+        o: ValueId,
+    },
+    /// Transformer-XL relative-position attention within each clip of
+    /// `grid` (i32), all heads in one: `q`, `k` and `v` are `[voxels, H·d]`,
+    /// `bias_u` and `bias_v` `[H, d]` f32 and `rel_k` `[H·d, H·d]` (out, in).
+    /// A row's position is its raster offset in its clip, and row `i`
+    /// scores key `j` as `sm_scale · ((q_i + u)·k_j + (q_i + v)·R(i − j))`
+    /// per head, where `R(r) = rel_k · P(r)` and `P(r)` is the interleaved
+    /// sinusoid of `r` (`[sin(r·f_m), cos(r·f_m)]`, `f_m = base^(−2m/(H·d))`):
+    /// NeMo's `RelPositionMultiHeadAttention`, its `rel_shift` included.
+    /// With `chunks`, a row reads only the keys of its own chunk and the
+    /// `left` chunks before it.
+    RelPos {
+        #[input]
+        q: ValueId,
+        #[input]
+        k: ValueId,
+        #[input]
+        v: ValueId,
+        #[input(I32)]
+        grid: ValueId,
+        #[input]
+        rel_k: ValueId,
+        #[input(F32)]
+        bias_u: ValueId,
+        #[input(F32)]
+        bias_v: ValueId,
+        heads: u32,
+        sm_scale: f32,
+        base: f32,
+        chunks: Option<Chunks>,
         #[output]
         o: ValueId,
     },
@@ -402,6 +444,31 @@ pub struct Relative {
     pub extent: u32,
     pub log_floor: u32,
     pub log_alpha: f32,
+}
+
+/// The keys [`Attn::RelPos`] reads with chunks: a row's own chunk of
+/// `size` positions and the `left` chunks before it, chunks counted from
+/// the clip's first row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Chunks {
+    pub size: u32,
+    pub left: u32,
+}
+
+impl Chunks {
+    /// The keys `[begin, end)` of a clip of `rows` the row at offset `row`
+    /// reads, or the whole clip without chunks.
+    #[must_use]
+    pub fn bounds(chunks: Option<Chunks>, rows: u32, row: u32) -> (u32, u32) {
+        match chunks {
+            None => (0, rows),
+            Some(Chunks { size, left }) => {
+                let c = row / size.max(1);
+                let begin = c.saturating_sub(left) * size;
+                (begin, ((c + 1) * size).min(rows))
+            }
+        }
+    }
 }
 
 /// How `attn.index_topk` scores a block of keys.

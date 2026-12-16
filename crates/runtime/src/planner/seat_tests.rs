@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use futures::FutureExt;
 
+use crate::inferlet::process::ordered::OrderedSemaphore;
 use crate::inferlet::process::residency::{ProcessResidency, register_residency};
 use crate::store::kv::page_table::PhysicalKvPageId;
 use crate::store::registry::Stores;
@@ -284,4 +285,180 @@ async fn a_pool_with_no_tier_below_the_device_serves() {
         matches!(acquired, super::Acquired::Granted(_)),
         "granted on the device alone"
     );
+}
+
+/// The schedule lock, the table cleared again as it goes, a failing test's
+/// too: a hold left installed would hold every other test's processes.
+struct Alone(#[allow(dead_code)] tokio::sync::RwLockWriteGuard<'static, ()>);
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        crate::policy::schedule::install(None);
+    }
+}
+
+/// A pool of `slots` fixed sets and its planner.
+fn seats(slots: u32) -> Arc<ResidencyPlanner> {
+    Arc::new(ResidencyPlanner::new(Arc::new(GrowingPool {
+        slots: AtomicU32::new(slots),
+        sweeps: AtomicU32::new(0),
+    })))
+}
+
+fn registered<const N: usize>(planner: &ResidencyPlanner) -> [ProcessId; N] {
+    std::array::from_fn(|_| {
+        let pid = ProcessId::new_v4();
+        planner.register(pid);
+        pid
+    })
+}
+
+/// The schedule holds every process but `free`.
+fn hold_all_but(planner: &Arc<ResidencyPlanner>, free: &[ProcessId]) {
+    use crate::policy::schedule::{Table, install};
+    let rows = free.iter().map(|&pid| (pid, false)).collect();
+    install(Some(Table::new(Default::default(), None, rows, Some(true))));
+    planner.reschedule();
+}
+
+/// `pid` from its admission to its start, as a process goes: a seat, the
+/// gate that grants no held one, and the seat again as it starts.
+async fn start(planner: &ResidencyPlanner, gate: &Arc<OrderedSemaphore>, pid: ProcessId) {
+    planner.admit(pid).await;
+    drop(Arc::clone(gate).acquire_owned(pid).await);
+    while !planner.start_state(pid) {
+        planner.admit_state(pid).await;
+    }
+    planner.note_admitted(pid);
+}
+
+/// 24 arrive at once over a pool of 3 seats, the youngest first to run. Once
+/// one has finished, the schedule holds all but the running and the oldest
+/// waiting, 3 in all, as the built-in policy does: all 24 finish.
+#[tokio::test(flavor = "current_thread")]
+async fn a_burst_past_the_state_seats_is_all_answered() {
+    use std::sync::Mutex;
+
+    let _schedule = Alone(crate::policy::schedule::TEST_LOCK.write().await);
+    let planner = seats(3);
+    let gate = OrderedSemaphore::new("test", 256, true);
+    let pids: [ProcessId; 24] = registered(&planner);
+    // Those left, oldest first.
+    let left = Arc::new(Mutex::new(pids.to_vec()));
+    let runs = Arc::new(Mutex::new(Vec::new()));
+    let mut most = 0;
+    let mut tasks = tokio::task::JoinSet::new();
+    for pid in pids.into_iter().rev() {
+        let (planner, gate) = (planner.clone(), gate.clone());
+        let (left, runs) = (left.clone(), runs.clone());
+        tasks.spawn(async move {
+            start(&planner, &gate, pid).await;
+            runs.lock().unwrap().push(pid);
+            let running = runs.lock().unwrap().len();
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            runs.lock().unwrap().retain(|p| *p != pid);
+            left.lock().unwrap().retain(|p| *p != pid);
+            let mut free = runs.lock().unwrap().clone();
+            for &waiting in left.lock().unwrap().iter() {
+                if free.len() < 3 && !free.contains(&waiting) {
+                    free.push(waiting);
+                }
+            }
+            planner.unregister(pid);
+            hold_all_but(&planner, &free);
+            gate.regrant();
+            running
+        });
+    }
+    let all = async {
+        while let Some(running) = tasks.join_next().await {
+            most = most.max(running.unwrap());
+        }
+    };
+    let done = crate::rt::time::timeout(std::time::Duration::from_secs(20), all).await;
+    let left = left.lock().unwrap().len();
+    assert!(done.is_ok(), "{left} of 24 are never answered");
+    assert_eq!(most, 3, "a seat a running process");
+}
+
+/// A seat left is the oldest's, however many younger arrive and are woken
+/// before it: it waits for one to leave, not for a lull.
+#[tokio::test(flavor = "current_thread")]
+async fn a_state_seat_left_is_the_oldest_s_under_steady_arrivals() {
+    let _schedule = Alone(crate::policy::schedule::TEST_LOCK.write().await);
+    let planner = seats(1);
+    let [running, oldest] = registered(&planner);
+    planner.admit(running).await;
+    planner.note_admitted(running);
+    let younger: [ProcessId; 8] = registered(&planner);
+    let mut young: Vec<_> = younger
+        .iter()
+        .map(|&pid| Box::pin(planner.admit(pid)))
+        .collect();
+    for waits in &mut young {
+        assert!(waits.as_mut().now_or_never().is_none());
+    }
+    let mut old = Box::pin(planner.admit(oldest));
+    assert!(old.as_mut().now_or_never().is_none());
+    planner.unregister(running);
+    for waits in &mut young {
+        assert!(waits.as_mut().now_or_never().is_none(), "the oldest's");
+    }
+    assert!(old.as_mut().now_or_never().is_some());
+}
+
+/// A process admitted whose client leaves before it starts gives its seat
+/// to the next.
+#[tokio::test(flavor = "current_thread")]
+async fn a_client_gone_before_the_start_gives_the_state_seat_back() {
+    let _schedule = Alone(crate::policy::schedule::TEST_LOCK.write().await);
+    let planner = seats(1);
+    let [gone, next] = registered(&planner);
+    assert!(planner.admit(gone).now_or_never().is_some());
+    let mut waits = Box::pin(planner.admit(next));
+    assert!(waits.as_mut().now_or_never().is_none());
+    planner.unregister(gone);
+    assert!(waits.as_mut().now_or_never().is_some());
+}
+
+/// A process the schedule holds before it starts keeps no seat: one let go
+/// after it was admitted takes it, and it waits for the next.
+#[tokio::test(flavor = "current_thread")]
+async fn a_process_held_before_it_starts_keeps_no_state_seat() {
+    let _schedule = Alone(crate::policy::schedule::TEST_LOCK.write().await);
+    let planner = seats(1);
+    let [held, free] = registered(&planner);
+    assert!(planner.admit(held).now_or_never().is_some());
+    hold_all_but(&planner, &[free]);
+    assert!(!planner.start_state(held));
+    assert!(planner.admit(free).now_or_never().is_some());
+    assert!(planner.start_state(free));
+    hold_all_but(&planner, &[free, held]);
+    let mut again = Box::pin(planner.admit_state(held));
+    assert!(again.as_mut().now_or_never().is_none(), "the seat is taken");
+    planner.unregister(free);
+    assert!(again.as_mut().now_or_never().is_some());
+    assert!(planner.start_state(held));
+}
+
+/// A running process the schedule pauses gives its seat up once its state is
+/// off the device, and no sooner.
+#[tokio::test(flavor = "current_thread")]
+async fn a_paused_process_off_the_device_keeps_no_state_seat() {
+    let _schedule = Alone(crate::policy::schedule::TEST_LOCK.write().await);
+    let planner = seats(1);
+    let [paused, chosen] = registered(&planner);
+    planner.admit(paused).await;
+    assert!(planner.start_state(paused));
+    planner.note_admitted(paused);
+    hold_all_but(&planner, &[chosen]);
+    let mut waits = Box::pin(planner.admit(chosen));
+    assert!(waits.as_mut().now_or_never().is_none(), "still on it");
+    planner.with_inner(|inner| {
+        let proc = inner.procs.get_mut(&paused).unwrap();
+        proc.state = super::proc::Residency::Evicted;
+        proc.parked = Some(one_slot());
+    });
+    planner.vacate_held_seats();
+    assert!(waits.as_mut().now_or_never().is_some());
 }

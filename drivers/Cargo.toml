@@ -2,9 +2,10 @@
 # Each owns its `main` and generation loop over `inferlet-wire` (the wire
 # formats) and `inferlet::step` (single-round generation). WASI 0.3
 # components, built apart from the host workspace as `examples/` are.
+# `chat` is no driver: the library the chat drivers share.
 [workspace]
 resolver = "2"
-members = ["chatml", "deepseek", "embed", "ergo", "gemma", "glm", "harmony", "hunyuan", "inkling", "inst", "invoke", "kimi", "latent", "lfm", "llama", "mimo", "minimax", "nemotron", "qwen4", "turns"]
+members = ["chat", "chatml", "deepseek", "embed", "ergo", "gemma", "glm", "harmony", "hunyuan", "inkling", "inst", "invoke", "kimi", "latent", "lfm", "llama", "mimo", "minimax", "nemotron", "qwen4", "turns"]
 
 [profile.release]
 lto = true

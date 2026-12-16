@@ -92,6 +92,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["test-support"] }
 backend-cuda = { path = ".", features = ["test-pins", "fault-injection"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 eta-dsl = { package = "pie-eta-dsl", path = "../eta-dsl" }

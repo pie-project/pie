@@ -62,7 +62,7 @@ A refusal throws `PieException.HandleFailed`, whose `code` is a `HandleErrorCode
 ## Build
 
 ```bash
-./build-native.sh                 # core/ → server/src/main/jniLibs/arm64-v8a
+./build-native.sh                 # core/ → server/src/main/jniLibs/arm64-v8a, policies → its resources
 ../../scripts/build-languages.sh  # language components
 ./gradlew test assembleRelease
 ```

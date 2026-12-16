@@ -866,8 +866,14 @@ def read_gguf(b, s, c):
                 b.read(g.in_z, n("attn_gate.weight"))
 
             fused = spelled([n("ssm_beta_alpha.weight")])
+            by_head = spelled([n("ssm_ba.weight")])
             idx = sigma(0, 1)
-            if fused != None and untile:
+            if by_head != None:
+                # Qwen3-Next's, as its release stores it: each key head's
+                # betas, then its alphas.
+                at = lambda leg: [(2 * h + leg) * rep + i for h in range(c.k_heads) for i in range(rep)]
+                read_fused(b, [g.in_b, g.in_a], by_head, rows = at(0) + at(1))
+            elif fused != None and untile:
                 read_fused(b, [g.in_b, g.in_a], fused, rows = idx + [len(idx) + i for i in idx])
             elif fused != None:
                 read_fused(b, [g.in_b, g.in_a], fused)

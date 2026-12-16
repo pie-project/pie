@@ -127,8 +127,9 @@ impl Variant {
             p.control(TURN).control(role);
             match (m.role, self.format) {
                 (Role::Assistant, _) => {
-                    let current = last_user.is_none_or(|last| at > last);
-                    self.assistant(&mut p, m, current)?;
+                    let kept = req.preserve_thinking == Some(true)
+                        || last_user.is_none_or(|last| at > last);
+                    self.assistant(&mut p, m, kept)?;
                 }
                 (Role::Tool, Format::Lfm2) => {
                     p.control("<|tool_response_start|>")
@@ -191,9 +192,9 @@ impl Variant {
         Ok(Some([open.into(), told.join(between), close.into()]))
     }
 
-    /// An assistant's turn; only those of the `current` loop, past the last
-    /// user's, keep their reasoning.
-    fn assistant(&self, p: &mut Pieces, m: &Message, current: bool) -> Result<(), String> {
+    /// An assistant's turn, its reasoning `kept` past the last user's, or
+    /// wherever the request preserves thinking.
+    fn assistant(&self, p: &mut Pieces, m: &Message, kept: bool) -> Result<(), String> {
         let after = |content: &str| match content.rsplit_once(THINK_CLOSE) {
             Some((_, answer)) => answer.trim().to_string(),
             None => content.to_string(),
@@ -202,14 +203,14 @@ impl Variant {
             Format::Lfm2 => {
                 p.data(&m.content);
             }
-            Format::Lfm25 | Format::Lfm3 if current => {
+            Format::Lfm25 | Format::Lfm3 if kept => {
                 let empty = self.format == Format::Lfm3 && !m.content.contains(THINK_CLOSE);
                 if !m.reasoning.is_empty() || empty {
                     p.control(THINK_OPEN)
                         .data(&m.reasoning)
                         .control(THINK_CLOSE);
                 }
-                p.data(&m.content);
+                p.answer(&m.content, THINK_OPEN, THINK_CLOSE);
             }
             Format::Lfm25 => {
                 p.data(&after(&m.content));

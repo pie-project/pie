@@ -1,0 +1,20 @@
+# Qwen2.5-VL 72B (`Qwen/Qwen2.5-VL-72B-Instruct`), its vision tower a part a deployment may serve without.
+
+load("./lib/qwen25_vl.poem", "qwen25_vl")
+
+SIZE = struct(
+    vocab = 152064,
+    hidden = 8192,
+    layers = 80,
+    q_heads = 64,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 29568,
+    tied = False,
+    theta = 1000000.0,
+    eps = 1e-6,
+    mrope_sections = [16, 24, 24],
+    vision = struct(depth = 32, hidden = 1280, heads = 16, inter = 3456, eps = 1e-6),
+)
+
+MODEL = qwen25_vl(SIZE)

@@ -496,8 +496,9 @@ def read_hf(b, m, c, mlx):
         expr(f.bias, n(bias), lambda: first(bias))
         stems = [n("mlp.experts.gate_up_proj"), n("mlp.experts.down_proj")] if mlx else [n("mlp.experts.w13_weight"), n("mlp.experts.w2_weight")]
         if probing:
-            note(f.gate_up, stems[0])
-            note(f.down, stems[1])
+            # Whatever codes the release keeps them in, they are widened.
+            b.reads_leaf(f.gate_up, stems[0], yields = dtype.bf16)
+            b.reads_leaf(f.down, stems[1], yields = dtype.bf16)
             continue
         # Gate and up are stored interleaved row by row: the even rows
         # first, then the odd.

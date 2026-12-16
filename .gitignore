@@ -167,6 +167,8 @@ program_cache/
 .run/
 backend/backend-pytorch
 *.wasm
+# What an embedded server ships, staged by scripts/build-*.sh
+/packages/**/share/
 # logs and temporary files
 logs
 *.log

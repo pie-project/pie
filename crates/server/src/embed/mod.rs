@@ -50,6 +50,10 @@ pub struct Settings {
     /// See [`crate::config::ModelConfig::spec`]: the model entry serving the
     /// artifact as stored, where a program's target was imported to it.
     pub spec: Option<String>,
+    /// The app's `share/pie` directory (`policies/default.wasm` in it), which
+    /// its package ships and no search beside the host's executable finds
+    /// ([`crate::set_share_dir`]).
+    pub share_dir: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -67,6 +71,7 @@ impl Default for Settings {
             verbose: false,
             cache_dir: None,
             spec: None,
+            share_dir: None,
         }
     }
 }

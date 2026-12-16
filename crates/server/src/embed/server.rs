@@ -47,6 +47,9 @@ impl Server {
         } else {
             Engine::None
         };
+        if let Some(share) = &settings.share_dir {
+            crate::set_share_dir(share);
+        }
         Server::start(settings.config(artifact)?, engine)
     }
 

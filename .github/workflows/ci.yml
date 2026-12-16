@@ -179,9 +179,10 @@ jobs:
         working-directory: packages/python/server
         run: |
           python -m pip install maturin
+          bash ../../../scripts/build-policies.sh python/pie/share/pie/policies
           maturin build --no-default-features --out dist
           python -m pip install -e ../client dist/*.whl
-          python -c "from pie import _engine; from pie.config import Config; print(Config().to_toml())"
+          python -c "from pie import _engine, server; from pie.config import Config; print(Config().to_toml()); assert (server._SHARE_DIR / 'policies/default.wasm').is_file(), 'the wheel ships no policies'"
           python -c "import asyncio, pie.server as s; asyncio.run(s.Server(s.Config()).__aenter__())" 2>&1 | grep -q 'config' && echo "a bad config is refused"
 
   # `examples/` is its own workspace, so `cargo build --workspace` never

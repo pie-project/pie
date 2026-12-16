@@ -12,8 +12,7 @@ use crate::common::bake_with;
 
 #[test]
 fn a_dag_schedule_orders_every_wait_after_its_close() {
-    let row = poem_compiler::catalog::deployment("dsv4-flash-fp8b128a8-mxfp4a8-kv-bf16")
-        .expect("the row is in the catalog");
+    let row = poem_compiler::testing::deployment("deepseek_v4_flash-fp8b128a8-mxfp4a8-kv-bf16");
     let catalog =
         poem_compiler::kernels::catalog_for_symbols(&["fused.pool_attention", "fused.lse_sink"]);
     let fused = poem_compiler::fuse::select::annotate_specs(

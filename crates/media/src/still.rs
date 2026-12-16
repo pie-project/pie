@@ -30,7 +30,17 @@ pub fn decode(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     Ok((rgb.into_raw(), width, height))
 }
 
-const RESAMPLE: FilterType = FilterType::CatmullRom;
+/// How a picture's pixels are resampled. The first two read every source
+/// pixel a target one covers, so a shrunk picture is antialiased.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    /// Cubic, Catmull-Rom (a = -1/2).
+    Bicubic,
+    Bilinear,
+    /// Linear between the four source pixels nearest a target one's center,
+    /// however many it covers.
+    Bilinear4,
+}
 
 pub fn resize(
     rgb: &[u8],
@@ -38,6 +48,7 @@ pub fn resize(
     height: u32,
     target_width: u32,
     target_height: u32,
+    filter: Filter,
 ) -> Result<Vec<u8>, String> {
     let owed = width as usize * height as usize * 3;
     let buf = image::RgbImage::from_raw(width, height, rgb.to_vec()).ok_or_else(|| {
@@ -46,7 +57,47 @@ pub fn resize(
             rgb.len()
         )
     })?;
-    Ok(image::imageops::resize(&buf, target_width, target_height, RESAMPLE).into_raw())
+    let covering = |by| image::imageops::resize(&buf, target_width, target_height, by).into_raw();
+    Ok(match filter {
+        Filter::Bicubic => covering(FilterType::CatmullRom),
+        Filter::Bilinear => covering(FilterType::Triangle),
+        Filter::Bilinear4 if owed == 0 => {
+            vec![0; target_width as usize * target_height as usize * 3]
+        }
+        Filter::Bilinear4 => {
+            let (rows, cols) = (nearest(height, target_height), nearest(width, target_width));
+            let at =
+                |y: usize, x: usize, c: usize| f32::from(rgb[(y * width as usize + x) * 3 + c]);
+            let mut out = Vec::with_capacity(rows.len() * cols.len() * 3);
+            for &(y0, y1, fy) in &rows {
+                for &(x0, x1, fx) in &cols {
+                    for c in 0..3 {
+                        let across = |y| at(y, x0, c) * (1.0 - fx) + at(y, x1, c) * fx;
+                        let v = across(y0) * (1.0 - fy) + across(y1) * fy;
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        out.push(v.round().clamp(0.0, 255.0) as u8);
+                    }
+                }
+            }
+            out
+        }
+    })
+}
+
+/// For each of `to` pixels along a side, the two of `from` about its center
+/// and how far it lies from the first to the second.
+fn nearest(from: u32, to: u32) -> Vec<(usize, usize, f32)> {
+    let scale = f64::from(from) / f64::from(to);
+    (0..to)
+        .map(|i| {
+            let center = ((f64::from(i) + 0.5) * scale - 0.5).max(0.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let first = (center as usize).min(from as usize - 1);
+            #[allow(clippy::cast_possible_truncation)]
+            let past = (center - first as f64) as f32;
+            (first, (first + 1).min(from as usize - 1), past)
+        })
+        .collect()
 }
 
 pub fn webp(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
@@ -87,10 +138,19 @@ mod tests {
 
     fn a_resize_keeps_the_extent_it_was_asked_for() {
         let (w, h) = (8u32, 4u32);
-        let out = resize(&gradient(w, h), w, h, 4, 2).expect("a gradient resizes");
+        let out = resize(&gradient(w, h), w, h, 4, 2, Filter::Bicubic).expect("a gradient resizes");
         assert_eq!(out.len(), 4 * 2 * 3, "the pixels the caller asked for");
-        let why = resize(&[0, 0, 0], w, h, 4, 2).expect_err("three bytes are no picture");
+        let why = resize(&[0, 0, 0], w, h, 4, 2, Filter::Bicubic)
+            .expect_err("three bytes are no picture");
         assert!(why.contains("96 bytes and 3 arrived"), "{why}");
+        // Eight columns of which every fourth is lit, shrunk to two: the two
+        // middle ones of each four are read alone, or all four are.
+        let lit: Vec<u8> = (0..8)
+            .flat_map(|x| [255 * u8::from(x % 4 == 0); 3])
+            .collect();
+        let by = |filter| resize(&lit, 8, 1, 2, 1, filter).expect("resizes");
+        assert_eq!(by(Filter::Bilinear4), [0; 6]);
+        assert!(by(Filter::Bilinear).iter().all(|&v| v > 0));
     }
 
     fn gradient(w: u32, h: u32) -> Vec<u8> {

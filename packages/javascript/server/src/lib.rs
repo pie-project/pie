@@ -7,6 +7,7 @@
 //! `shutdown()` still tears the engine down, on a thread of its own so the
 //! collector is not held.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use napi::bindgen_prelude::*;
@@ -210,6 +211,7 @@ impl Task for Shutdown {
 
 pub struct Boot {
     toml: String,
+    share_dir: Option<PathBuf>,
 }
 
 #[napi]
@@ -218,7 +220,7 @@ impl Task for Boot {
     type JsValue = Server;
 
     fn compute(&mut self) -> Result<Server> {
-        boot(&self.toml)
+        boot(&self.toml, self.share_dir.take())
     }
 
     fn resolve(&mut self, _env: Env, server: Server) -> Result<Server> {
@@ -245,8 +247,11 @@ fn failed(what: &str, error: impl std::fmt::Display) -> Error {
     Error::new(Status::GenericFailure, format!("{what}: {error}"))
 }
 
-fn boot(toml_str: &str) -> Result<Server> {
+fn boot(toml_str: &str, share_dir: Option<PathBuf>) -> Result<Server> {
     init_tracing();
+    if let Some(share) = share_dir {
+        server::set_share_dir(share);
+    }
     let config =
         server::Config::parse(toml_str).map_err(|e| invalid("config", format!("{e:#}")))?;
     let server = server::Server::start(config, server::Engine::Configured)
@@ -272,9 +277,10 @@ fn strip_nulls(value: serde_json::Value) -> serde_json::Value {
 }
 
 /// Boot from a config in the shape of `pie-server`'s config file. Resolves once
-/// engines are up and weights are loaded.
+/// engines are up and weights are loaded. `share_dir` is the `share/pie` shipped
+/// beside the addon.
 #[napi(ts_return_type = "Promise<Server>")]
-pub fn start(config: serde_json::Value) -> Result<AsyncTask<Boot>> {
+pub fn start(config: serde_json::Value, share_dir: Option<String>) -> Result<AsyncTask<Boot>> {
     if !config.is_object() {
         return Err(invalid("config", "must be an object (or use startToml)"));
     }
@@ -302,11 +308,17 @@ pub fn start(config: serde_json::Value) -> Result<AsyncTask<Boot>> {
     let toml_val: toml::Value =
         serde_json::from_value(cleaned).map_err(|e| invalid("config", e))?;
     let toml = toml::to_string(&toml_val).map_err(|e| invalid("config", e))?;
-    Ok(AsyncTask::new(Boot { toml }))
+    Ok(AsyncTask::new(Boot {
+        toml,
+        share_dir: share_dir.map(PathBuf::from),
+    }))
 }
 
 /// Boot from the TOML text `pie-server --config` reads.
 #[napi(ts_return_type = "Promise<Server>")]
-pub fn start_toml(config: String) -> AsyncTask<Boot> {
-    AsyncTask::new(Boot { toml: config })
+pub fn start_toml(config: String, share_dir: Option<String>) -> AsyncTask<Boot> {
+    AsyncTask::new(Boot {
+        toml: config,
+        share_dir: share_dir.map(PathBuf::from),
+    })
 }

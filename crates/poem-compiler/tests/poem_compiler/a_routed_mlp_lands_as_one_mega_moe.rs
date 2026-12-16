@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use poem_ir::{Linear, Operation, Platform};
+use poem::{Dtype, Precision};
+use poem_ir::{ActQuant, Linear, Operation, Platform};
 
 /// How a mega-MoE folds its routes: the weights first (the GLU takes them,
 /// the shared row added) or the weighted sum.
@@ -100,17 +101,45 @@ fn a_routed_mlp_lands_as_one_mega_moe() {
 fn a_bank_the_mega_moe_does_not_take_stays_with_the_grouped_experts() {
     let catalog =
         poem_compiler::kernels::catalog_for_symbols(&["fused.moe_mega", "fused.moe_experts"]);
-    for deployment in [
-        "dsv4-flash-bf16-mxfp4-kv-bf16",
-        "glm47-bf16-nvfp4a4-nvfp4-kv-bf16",
+    for (stem, deployment, experts, act) in [
+        (
+            "deepseek_v4_flash",
+            "deepseek_v4_flash-bf16-mxfp4-kv-bf16",
+            Dtype::Mxfp4,
+            None,
+        ),
+        (
+            "glm47",
+            "glm47-bf16-nvfp4a4-kv-bf16",
+            Dtype::Nvfp4,
+            Some(ActQuant::Nvfp4),
+        ),
     ] {
-        let row = poem_compiler::catalog::deployment(deployment)
-            .unwrap_or_else(|| panic!("the catalog states {deployment}"));
-        let fused = poem_compiler::fuse::select::annotate_specs(
-            row.trace(Platform::Cuda),
-            &catalog,
-            &BTreeMap::new(),
-        );
+        // The program's own bf16 target, its routed experts held at
+        // `experts` against `act`: a mix no one target spells.
+        let deploy = poem_compiler::catalog::spelled_deploy(stem, "bf16-kv-bf16")
+            .unwrap_or_else(|| panic!("`{stem}` spells bf16"));
+        let target = poem_compiler::catalog::target(stem, deploy.clone())
+            .unwrap_or_else(|why| panic!("{stem}: {}", why.0));
+        let served = target.program().expect("a target is its program's");
+        let mut knobs = served.knobs.clone();
+        for (name, group) in served.program.groups() {
+            if group == "experts" {
+                knobs
+                    .precisions
+                    .insert(name.clone(), Precision::of(experts));
+            }
+        }
+        knobs
+            .act
+            .extend(act.map(|act| ("experts".to_string(), act)));
+        let trace = served
+            .program
+            .trace(deployment, Platform::Cuda, &knobs)
+            .unwrap_or_else(|why| panic!("{deployment}: {why:#}"));
+        let trace = poem_compiler::catalog::lowered(trace, &deploy)
+            .unwrap_or_else(|why| panic!("{deployment}: {why}"));
+        let fused = poem_compiler::fuse::select::annotate_specs(trace, &catalog, &BTreeMap::new());
         assert!(folds(&fused).is_empty(), "{deployment}");
         assert!(
             fused.covers.iter().any(|c| has_sym(c, "fused.moe_experts")),

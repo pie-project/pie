@@ -3,14 +3,85 @@ use crate::eta::{
     reshape, sqrt,
 };
 use crate::model::{ScheduleFact, ScheduleKind};
+use crate::pieces::{Mark, Pieces};
 use eta_dsl::Tensor;
 
 pub mod prelude {
     pub use super::{
-        DenoiseLoop, Dpm2m, Dpm2mChannels, FlowMatchEuler, ReadSchedule, Trace, apg, at,
-        cfg_combine, dynamic_shift, euler_step, noise, rng_state,
+        DenoiseLoop, Dpm2m, Dpm2mChannels, FlowMatchEuler, PromptTemplate, ReadSchedule, Trace,
+        apg, at, cfg_combine, dynamic_shift, euler_step, noise, rng_state,
     };
     pub use crate::eta::prelude::*;
+}
+
+/// How a model's text encoder reads a prompt: the text its release writes
+/// around one, and how many rows of its own it cuts from the encoder's output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptTemplate {
+    before: String,
+    after: String,
+    /// The leading rows of the encoder's output the denoiser does not read.
+    pub drop: u32,
+}
+
+impl Default for PromptTemplate {
+    /// The prompt's text alone.
+    fn default() -> Self {
+        Self {
+            before: String::new(),
+            after: String::new(),
+            drop: 0,
+        }
+    }
+}
+
+impl PromptTemplate {
+    /// `pattern` is text with one `{}` where the prompt goes.
+    pub fn new(pattern: &str, drop: u32) -> Result<Self, String> {
+        match pattern.split_once("{}") {
+            Some((before, after)) if !after.contains("{}") => Ok(Self {
+                before: before.into(),
+                after: after.into(),
+                drop,
+            }),
+            _ => Err(format!(
+                "a prompt's template is a pattern with one `{{}}` where the prompt goes, not \
+                 {pattern:?}"
+            )),
+        }
+    }
+
+    /// `prompt` as the template writes it, its text the request's.
+    #[must_use]
+    pub fn pieces(&self, prompt: &str) -> Pieces {
+        let mut pieces = Pieces::new();
+        pieces
+            .control(&self.before)
+            .data(prompt)
+            .control(&self.after);
+        pieces
+    }
+
+    /// The tokens the text encoder reads, in those its model states as roles:
+    /// one `bos` first (a pattern may have written it), and `eos` last where
+    /// the pattern writes nothing after the prompt (T5 reads the text alone).
+    /// A role the model does not state adds nothing.
+    #[must_use]
+    pub fn tokens(
+        &self,
+        prompt: &str,
+        (bos, eos): (Option<u32>, Option<u32>),
+        encode: impl Fn(&[(Mark, &str)]) -> Vec<u32>,
+    ) -> Vec<u32> {
+        let written = self.pieces(prompt).encode(encode).tokens;
+        let first = written.first().copied();
+        let mut ids: Vec<u32> = bos.filter(|&bos| first != Some(bos)).into_iter().collect();
+        ids.extend(written);
+        if self.after.is_empty() {
+            ids.extend(eos);
+        }
+        ids
+    }
 }
 
 /// What a sampler hands the host, recorded on request (`"trace": true`)
@@ -263,7 +334,10 @@ pub async fn schedule_sigmas(steps: u32, cells: u32) -> Result<Option<ReadSchedu
     pass.release_on_drop();
     pass.switch(0, "reading", "schedule")?;
     pass.input(0, "steps", &row(steps as f32))?;
-    pass.input(0, "latent_cells", &row(cells as f32))?;
+    // A schedule whose shift is fixed reads no extent, and its lane none.
+    if lane.inputs.iter().any(|i| i.name == "latent_cells") {
+        pass.input(0, "latent_cells", &row(cells as f32))?;
+    }
     let sig = Channel::new([1, width], crate::eta::dtype::f32);
     let ts = timesteps.then(|| Channel::new([1, width], crate::eta::dtype::f32));
     let ex = experts.then(|| Channel::new([1, width], crate::eta::dtype::f32));
@@ -529,6 +603,47 @@ pub struct Dpm2mChannels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A token a character, its code point.
+    fn chars(run: &[(Mark, &str)]) -> Vec<u32> {
+        run.iter()
+            .flat_map(|(_, text)| text.chars().map(u32::from))
+            .collect()
+    }
+
+    #[test]
+    fn a_prompt_ends_as_its_template_does_or_in_one_stated_eos() {
+        let bare = PromptTemplate::default();
+        let eos = (None, Some(1));
+        assert_eq!(PromptTemplate::new("{}", 0).unwrap(), bare);
+        assert_eq!(bare.tokens("ab", eos, chars), [97, 98, 1]);
+        assert_eq!(bare.tokens("", eos, chars), [1]);
+        assert_eq!(bare.tokens("ab", (None, None), chars), [97, 98]);
+        let turn = PromptTemplate::new("<{}>", 0).unwrap();
+        assert_eq!(turn.tokens("ab", eos, chars), [60, 97, 98, 62]);
+    }
+
+    #[test]
+    fn a_prompt_starts_with_one_stated_bos() {
+        let bos = (Some(60), None);
+        let bare = PromptTemplate::default();
+        assert_eq!(bare.tokens("ab", bos, chars), [60, 97, 98]);
+        assert_eq!(bare.tokens("", bos, chars), [60]);
+        // A pattern that writes it already, and one that does not.
+        let wrote = PromptTemplate::new("<{}>", 0).unwrap();
+        assert_eq!(wrote.tokens("a", bos, chars), [60, 97, 62]);
+        let not = PromptTemplate::new("[{}]", 0).unwrap();
+        assert_eq!(not.tokens("a", bos, chars), [60, 91, 97, 93]);
+    }
+
+    #[test]
+    fn a_template_takes_one_prompt_and_the_prompt_s_braces_are_its_text() {
+        for pattern in ["", "no place", "{} and {}"] {
+            assert!(PromptTemplate::new(pattern, 0).is_err(), "{pattern:?}");
+        }
+        let turn = PromptTemplate::new("<{}>", 0).unwrap();
+        assert_eq!(turn.pieces("a {} b").text(), "<a {} b>");
+    }
 
     #[test]
     fn a_stated_timestep_is_read_as_stated_and_skips_with_its_sigma() {

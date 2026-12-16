@@ -82,12 +82,9 @@ fn a_deployment_is_checked_against_its_model() {
         .is_err()
     );
 
-    check(
-        "dsv4-flash",
-        deploy(&[Dtype::Bf16], 8, &[], None),
-        Platform::Cuda,
-    )
-    .expect("dsv4-flash splits eight ways");
+    poem_compiler::testing::deployment("deepseek_v4_flash-bf16-kv-bf16-tp8")
+        .check(Platform::Cuda)
+        .unwrap_or_else(|why| panic!("DeepSeek-V4-Flash splits eight ways: {}", why.0));
 
     for id in ["gptoss-20b", "gptoss-120b"] {
         check(

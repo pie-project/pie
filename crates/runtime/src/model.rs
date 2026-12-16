@@ -1,11 +1,11 @@
 pub mod reload;
 pub mod tokenizers;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use tokenizer::Specials;
+use std::sync::Arc;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 
 use chat_template::Instruct;
 use tokenizer::Tokenizer;
@@ -59,16 +59,6 @@ fn compiled_tokenizer(metadata: &ModelMetadata) -> Option<Result<Tokenizer>> {
     })())
 }
 
-/// Whether `path` points to a standalone tokenizer file (as opposed to a `.zt`
-/// serving artifact that carries no embedded tokenizer).
-pub(crate) fn is_standalone_tokenizer_file(path: &Path) -> bool {
-    path.is_file()
-        && checkpoint::file::serve::stamp_of(path)
-            .ok()
-            .flatten()
-            .is_none()
-}
-
 /// Whether a model may boot without a tokenizer file: either its vocabulary is
 /// non-LLM (vision, ConvNet, audio codec/CTC, protein, time-series, diffusion:
 /// `vocab <= 2048`), its package declares no tokenizer contract, or it is a
@@ -96,6 +86,14 @@ pub(crate) fn deployment_allows_absent_tokenizer(model_id: &str, tokenizer_path:
         .is_ok_and(|d| allows_absent_tokenizer(&d, tokenizer_path))
 }
 
+/// Whether a program serves `model_id` and states its tokenizers: it starts
+/// without one that is missing, and says so.
+pub(crate) fn states_tokenizers(model_id: &str, weights: &Path) -> bool {
+    deployment_of(model_id, weights).is_ok_and(|deployment| {
+        (deployment.program()).is_some_and(|served| !served.program.tokenizers().is_empty())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn register(
     name: String,
@@ -110,59 +108,32 @@ pub fn register(
     metadata: &ModelMetadata,
 ) -> Result<()> {
     let deployment = deployment_of(model_id, &tokenizer_path)?;
-    let absent_tokenizer =
-        metadata.tokenizer.is_none() && !is_standalone_tokenizer_file(&tokenizer_path);
-    let tokenizer = match compiled_tokenizer(metadata) {
-        Some(compiled) => compiled?,
-        None if is_standalone_tokenizer_file(&tokenizer_path) => {
-            Tokenizer::from_file(&tokenizer_path)?
+    // A program states how each of its tokenizers is read; an older package
+    // reads the one file it is handed.
+    let program = (deployment.program()).filter(|served| !served.program.tokenizers().is_empty());
+    let (read, instruct) = match program {
+        Some(served) => {
+            let read = tokenizers::stated(
+                &served.program,
+                metadata.tokenizer.as_deref(),
+                &tokenizer_path,
+            )
+            .with_context(|| format!("`{model_id}` refuses this release's tokenizer"))?;
+            for why in read.missing.values() {
+                tracing::warn!("`{model_id}` serves token ids alone: {why}");
+            }
+            // It states no template, a driver assembling its turns: the host
+            // builds none.
+            (read, None)
         }
-        None if allows_absent_tokenizer(&deployment, &tokenizer_path) => {
-            Tokenizer::from_vocab(&["</s>".into()])
-        }
-        None => Tokenizer::from_file(&tokenizer_path)?,
+        None => packaged(&deployment, model_id, metadata, &tokenizer_path)?,
     };
-    let identity = identity_of(&deployment, metadata, &tokenizer_path)?;
-    let roles = tokenizer::contract::roles(
-        deployment
-            .model
-            .tokenizer
-            .roles
-            .iter()
-            .map(|(role, token)| (role, token)),
-        &tokenizer,
-    )
-    .map_err(|fault| anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}"))?;
-    let tokenizer = Arc::new(tokenizer);
-    // A model a program serves states no template, a driver assembling its
-    // turns: the host builds none.
-    let instruct = if let Some(mut raw) = template_of(&deployment.model)
-        && absent_tokenizer
-        && allows_absent_tokenizer(&deployment, &tokenizer_path)
-    {
-        raw.format = "raw".into();
-        raw.stop = vec!["</s>".into()];
-        Some(
-            chat_template::build(&raw, tokenizer.clone()).map_err(|why| {
-                anyhow!("`{model_id}` states a template this runtime refuses: {why}")
-            })?,
-        )
-    } else {
-        let contract = tokenizer::contract::Contract {
-            markers: deployment.markers(),
-            pinned: deployment.model.tokenizer.pinned.clone(),
-        };
-        contract
-            .verify(&tokenizer)
-            .map_err(|fault| anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}"))?;
-        template_of(&deployment.model)
-            .map(|spec| {
-                chat_template::build(&spec, tokenizer.clone()).map_err(|why| {
-                    anyhow!("`{model_id}` states a template this runtime refuses: {why}")
-                })
-            })
-            .transpose()?
-    };
+    let tokenizers::Stated {
+        named: tokenizers,
+        missing: missing_tokenizers,
+        identity,
+    } = read;
+    let identity = identity_of(&deployment, metadata, &identity);
     let generative = deployment.try_generative().map_err(|why| {
         anyhow!("`{model_id}` states generative facts this runtime refuses: {why}")
     })?;
@@ -180,9 +151,8 @@ pub fn register(
         kv_page_size,
         rs_caps: rs,
         eta_caps: eta,
-        tokenizer,
-        roles,
-        vocab: OnceLock::new(),
+        tokenizers,
+        missing_tokenizers,
         vocab_size: deployment.model.vocab,
         num_layers: deployment.deploy.layers.unwrap_or(deployment.model.layers),
         generative,
@@ -227,13 +197,90 @@ fn one_input_a_name_a_reading(model: &Model) -> std::result::Result<(), String> 
     Ok(())
 }
 
+/// The tokenizer of a model that states none, the artifact's or the one its
+/// checkpoint holds, and the template the package states over it.
+fn packaged(
+    deployment: &crate::catalog::Deployment,
+    model_id: &str,
+    metadata: &ModelMetadata,
+    tokenizer_path: &Path,
+) -> Result<(tokenizers::Stated, Option<Arc<dyn Instruct>>)> {
+    let (tokenizer, identity) = match compiled_tokenizer(metadata) {
+        Some(compiled) => (Some(compiled?), Vec::new()),
+        None => {
+            let read = tokenizers::unstated(tokenizer_path)?;
+            if let Some(why) = &read.unread {
+                tracing::warn!("{why}");
+            }
+            if let Some((_, from)) = &read.found {
+                tracing::info!("`{model_id}` reads its tokenizer from {}", from.display());
+            }
+            let identity = read.identity()?;
+            (read.found.map(|(tokenizer, _)| tokenizer), identity)
+        }
+    };
+    let placeholder = tokenizer.is_none();
+    let tokenizer = match tokenizer {
+        Some(tokenizer) => tokenizer,
+        None if allows_absent_tokenizer(deployment, tokenizer_path) => {
+            Tokenizer::from_vocab(&["</s>".into()])
+        }
+        None => anyhow::bail!(
+            "`{model_id}` has no tokenizer: {}",
+            tokenizers::wanted(tokenizer_path)
+        ),
+    };
+    let tokenizer = Arc::new(tokenizer);
+    let named = if placeholder {
+        BTreeMap::new()
+    } else {
+        let roles = &deployment.model.tokenizer.roles;
+        let named = tokenizers::Named::new(
+            tokenizer.clone(),
+            roles.iter().map(|(role, token)| (role, token)),
+        )
+        .map_err(|fault| anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}"))?;
+        BTreeMap::from([("tokenizer".to_string(), Arc::new(named))])
+    };
+    let build = |spec: chat_template::Spec| {
+        chat_template::build(&spec, tokenizer.clone())
+            .map_err(|why| anyhow!("`{model_id}` states a template this runtime refuses: {why}"))
+    };
+    let template = template_of(&deployment.model);
+    let instruct = match template {
+        Some(mut raw) if placeholder => {
+            raw.format = "raw".into();
+            raw.stop = vec!["</s>".into()];
+            Some(build(raw)?)
+        }
+        template => {
+            let contract = tokenizer::contract::Contract {
+                markers: deployment.markers(),
+                pinned: deployment.model.tokenizer.pinned.clone(),
+            };
+            contract.verify(&tokenizer).map_err(|fault| {
+                anyhow!("`{model_id}` refuses this artifact's tokenizer: {fault}")
+            })?;
+            template.map(build).transpose()?
+        }
+    };
+    let read = tokenizers::Stated {
+        named,
+        missing: BTreeMap::new(),
+        identity,
+    };
+    Ok((read, instruct))
+}
+
 /// What the model is, apart from how this worker serves it. `weights` is the
-/// package's model id until artifacts carry a digest of their source weights.
+/// package's model id until artifacts carry a digest of their source weights;
+/// `tokenizer` is what tells a release's, the objects an artifact carries
+/// telling its own.
 fn identity_of(
     deployment: &crate::catalog::Deployment,
     metadata: &ModelMetadata,
-    tokenizer_path: &Path,
-) -> Result<state::ModelIdentity> {
+    tokenizer: &[u8],
+) -> state::ModelIdentity {
     let mut hasher = blake3::Hasher::new();
     match &metadata.tokenizer {
         Some(objects) => {
@@ -246,25 +293,15 @@ fn identity_of(
                 hasher.update(bytes);
             }
         }
-        None if is_standalone_tokenizer_file(tokenizer_path) => {
-            let bytes = std::fs::read(tokenizer_path)
-                .map_err(|e| anyhow!("read the tokenizer at {}: {e}", tokenizer_path.display()))?;
-            hasher.update(&bytes);
-        }
-        None if allows_absent_tokenizer(deployment, tokenizer_path) => {
-            hasher.update(b"none");
-        }
         None => {
-            let bytes = std::fs::read(tokenizer_path)
-                .map_err(|e| anyhow!("read the tokenizer at {}: {e}", tokenizer_path.display()))?;
-            hasher.update(&bytes);
+            hasher.update(tokenizer);
         }
     }
-    Ok(state::ModelIdentity {
+    state::ModelIdentity {
         model: deployment.model.id.clone(),
         weights: deployment.model.id.clone(),
         tokenizer: hasher.finalize().to_hex().to_string(),
-    })
+    }
 }
 
 /// The template a model's package states, as the template crate reads it.
@@ -340,7 +377,7 @@ pub fn media_pad() -> Option<u32> {
     PAD.get_or_init(|| {
         let m = model();
         let spelling = m.image()?.placeholder.clone();
-        match m.tokenize(&spelling)[..] {
+        match m.tokenizer().ok()?.tokenizer().encode(&spelling)[..] {
             [id] => Some(id),
             _ => None,
         }
@@ -359,10 +396,9 @@ pub struct Model {
     kv_page_size: u32,
     rs_caps: RsCaps,
     eta_caps: EtaCaps,
-    tokenizer: Arc<Tokenizer>,
-    /// Each role the model gives a token, as its id (`tokenizer.role`).
-    roles: std::collections::BTreeMap<String, u32>,
-    vocab: OnceLock<(Vec<u32>, Vec<Vec<u8>>)>,
+    tokenizers: BTreeMap<String, Arc<tokenizers::Named>>,
+    /// The tokenizers it states and was started without, each with why.
+    missing_tokenizers: BTreeMap<String, String>,
     vocab_size: u32,
     num_layers: u32,
     generative: Option<poem::generative::Generative>,
@@ -488,10 +524,9 @@ impl Model {
         self.image.as_ref()
     }
 
-    /// The size a `h` × `w` still is framed to before the tower reads it.
-    pub fn frame(&self, h: u32, w: u32, budget: &str) -> Result<(u32, u32)> {
-        let d = &self.deployment;
-        Ok(d.frame(h, w, budget)?)
+    /// How a `h` × `w` still is laid out before the tower reads it.
+    pub fn laid(&self, h: u32, w: u32, budget: &str) -> Result<poem::star::Laid> {
+        Ok(self.deployment.laid(h, w, budget)?)
     }
 
     /// Its template as the host builds it, where it states one.
@@ -512,70 +547,29 @@ impl Model {
         })
     }
 
-    pub fn tokenizer(&self) -> &Arc<Tokenizer> {
-        &self.tokenizer
+    /// The names the model gives its tokenizers, those it was started without
+    /// among them: none for a model that reads no text.
+    pub fn tokenizer_names(&self) -> impl Iterator<Item = &String> {
+        (self.tokenizers.keys()).chain(self.missing_tokenizers.keys())
+    }
+
+    /// The tokenizer the model names `name`: none where it names none so, and
+    /// an error where the model was started without it.
+    pub fn tokenizer_named(&self, name: &str) -> Result<Option<&Arc<tokenizers::Named>>> {
+        if let Some(why) = self.missing_tokenizers.get(name) {
+            anyhow::bail!("`{}` was started without it: {why}", self.name);
+        }
+        Ok(self.tokenizers.get(name))
+    }
+
+    /// The model's only tokenizer. One of none or of several is refused:
+    /// its tokenizers are asked for by name.
+    pub fn tokenizer(&self) -> Result<&Arc<tokenizers::Named>> {
+        tokenizers::only(&self.name, &self.tokenizers, &self.missing_tokenizers)
     }
 
     pub fn vocab_size(&self) -> u32 {
         self.vocab_size
-    }
-
-    pub fn tokenize(&self, text: &str) -> Vec<u32> {
-        self.tokenizer.encode(text)
-    }
-
-    pub fn detokenize(&self, tokens: &[u32]) -> String {
-        self.tokenizer.decode(tokens, Specials::Keep)
-    }
-
-    /// Every token the vocabulary spells, each with its bytes.
-    pub fn vocabs(&self) -> impl Iterator<Item = (u32, &[u8])> {
-        let (ids, bytes) = self.vocab();
-        ids.iter().copied().zip(bytes.iter().map(Vec::as_slice))
-    }
-
-    fn vocab(&self) -> &(Vec<u32>, Vec<Vec<u8>>) {
-        self.vocab.get_or_init(|| {
-            let size = self.tokenizer.vocab_size();
-            let mut ids = Vec::with_capacity(size);
-            let mut bytes = Vec::with_capacity(size);
-            for id in 0..size as u32 {
-                if let Some(tok_bytes) = self.tokenizer.id_to_text(id) {
-                    ids.push(id);
-                    bytes.push(tok_bytes.into_owned());
-                }
-            }
-            (ids, bytes)
-        })
-    }
-
-    pub fn token_bytes(&self, tokens: &[u32]) -> Vec<Vec<u8>> {
-        tokens
-            .iter()
-            .map(|id| {
-                self.tokenizer
-                    .id_to_text(*id)
-                    .unwrap_or_default()
-                    .into_owned()
-            })
-            .collect()
-    }
-
-    pub fn tokens_with_prefix(&self, prefix: &[u8]) -> Vec<u32> {
-        self.tokenizer.ids_with_prefix(prefix)
-    }
-
-    pub fn split_regex(&self) -> Option<&str> {
-        self.tokenizer.split_regex()
-    }
-
-    pub fn special_tokens(&self) -> impl Iterator<Item = (u32, &[u8])> {
-        self.tokenizer.special_tokens()
-    }
-
-    /// The id of the token the model gives `role`, if it gives one.
-    pub fn role(&self, role: &str) -> Option<u32> {
-        self.roles.get(role).copied()
     }
 
     pub fn facts(&self) -> &poem_ir::Facts {

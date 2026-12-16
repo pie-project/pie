@@ -281,7 +281,7 @@ pub(crate) fn prompt_tokens(props: &Props) -> Option<Vec<u32>> {
     // does, not the host: no tokens are told.
     Some(props::raw_prompt_tokens(
         model.instruct()?.prefix(),
-        model.tokenize(raw),
+        model.tokenizer().ok()?.tokenizer().encode(raw),
     ))
 }
 

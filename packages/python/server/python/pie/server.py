@@ -26,6 +26,12 @@ if TYPE_CHECKING:
     from pie_client import PieClient
 
 
+# What the runtime loads from disk (`policies/default.wasm`), shipped in the
+# wheel. A source build (`maturin develop`) has none staged unless
+# `scripts/build-policies.sh` was run into it.
+_SHARE_DIR = Path(__file__).parent / "share" / "pie"
+
+
 class _InProcessSocket:
     def __init__(self, handle: Any, session: int) -> None:
         self._handle = handle
@@ -88,7 +94,11 @@ class Server:
                 f"pie.server: the embedded engine (pie._engine) did not load: {error}; "
                 "build the wheel with `maturin develop` in packages/python/server"
             ) from error
-        self._handle = await asyncio.to_thread(_engine.bootstrap, self._config.to_toml())
+        self._handle = await asyncio.to_thread(
+            _engine.bootstrap,
+            self._config.to_toml(),
+            str(_SHARE_DIR) if _SHARE_DIR.is_dir() else None,
+        )
         # `pip install "pie-server[python,javascript]"`: a language package that
         # is importable is installed, so its inferlets run.
         for language in ("python", "javascript"):

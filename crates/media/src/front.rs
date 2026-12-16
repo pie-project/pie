@@ -83,9 +83,61 @@ pub struct EncodedSpan {
     pub prefix: Vec<u32>,
     pub placeholder: u32,
     pub suffix: Vec<u32>,
+    /// The tokens closing each of the `grid.h` rows of blocks, and the
+    /// still: rows the tower reads no patch for, the model's own rows.
+    pub row_end: u32,
+    pub end: u32,
 }
 
+/// A token row of a span that is no block of the still: `ROW_END` closes a
+/// row of blocks, `END` the still. A block's row (and a text row) is 0.
+pub const MARK_ROW_END: i32 = 1;
+pub const MARK_END: i32 = 2;
+
 impl EncodedSpan {
+    /// The token row, within the span's run, of its `i`-th block: past the
+    /// `row_end` tokens of each row of blocks before it.
+    #[must_use]
+    pub fn block_row(&self, i: u32) -> u32 {
+        if self.row_end == 0 {
+            return i;
+        }
+        let cols = self.grid.w.max(1);
+        i + (i / cols) * self.row_end
+    }
+
+    /// The span's blocks: its token rows less its marks.
+    #[must_use]
+    pub fn blocks(&self) -> u32 {
+        if !self.is_marked() {
+            return self.token_count;
+        }
+        self.grid.h * self.grid.w
+    }
+
+    /// Each token row of the span's run, its mark: [`MARK_ROW_END`] after
+    /// each row of blocks, [`MARK_END`] at the close, 0 at a block.
+    #[must_use]
+    pub fn marks(&self) -> Vec<i32> {
+        if !self.is_marked() {
+            return vec![0; self.token_count as usize];
+        }
+        let mut out = Vec::with_capacity(self.token_count as usize);
+        for _ in 0..self.grid.h {
+            out.extend(std::iter::repeat_n(0, self.grid.w as usize));
+            out.extend(std::iter::repeat_n(MARK_ROW_END, self.row_end as usize));
+        }
+        out.extend(std::iter::repeat_n(MARK_END, self.end as usize));
+        out.resize(self.token_count as usize, 0);
+        out
+    }
+
+    /// Whether any of the span's token rows is marked.
+    #[must_use]
+    pub fn is_marked(&self) -> bool {
+        self.row_end > 0 || self.end > 0
+    }
+
     #[must_use]
     pub fn tokens(&self) -> Vec<u32> {
         let mut out =
@@ -150,12 +202,15 @@ pub type Result<T> = std::result::Result<T, Fault>;
 
 /// How a model cuts a framed still: `patch` × `patch` pixel patches, taken
 /// in `block` × `block` blocks so the tower's row folds land on them, each
-/// block one token; `mrope` places the tokens on the merged grid.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// block one token; `mrope` places the tokens on the merged grid;
+/// `row_end` tokens close each row of blocks and `end` the still.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Image {
     pub patch: u32,
     pub block: u32,
     pub mrope: bool,
+    pub row_end: u32,
+    pub end: u32,
 }
 
 impl Image {
@@ -181,14 +236,14 @@ impl Image {
         }
         let (gh, gw) = (fh / p, fw / p);
         let (bh, bw) = (gh / b, gw / b);
-        let token_count = bh * bw;
-        if token_count == 0 {
+        if bh * bw == 0 {
             return Err(Fault::Empty(format!(
                 "a {} x {} image framed to a {gh} x {gw} patch grid, fewer than one {b} x {b} \
                  block, so it occupies no token rows",
                 src.h, src.w
             )));
         }
+        let token_count = bh * (bw + self.row_end) + self.end;
         let resized = resample(src, fh, fw);
         let (payload, positions) = cut(&resized.data, fw, p, b, gh, gw);
         Ok(EncodedSpan {
@@ -203,6 +258,8 @@ impl Image {
             prefix: Vec::new(),
             placeholder: 0,
             suffix: Vec::new(),
+            row_end: self.row_end,
+            end: self.end,
         })
     }
 }
@@ -252,6 +309,64 @@ mod tests {
     fn front_every_case() {
         patches_land_in_block_order_with_their_positions();
         a_frame_that_is_no_whole_block_is_refused();
+        a_still_s_row_ends_and_end_are_marked_rows_past_its_blocks();
+        a_still_with_no_row_ends_marks_nothing();
+    }
+
+    fn a_still_s_row_ends_and_end_are_marked_rows_past_its_blocks() {
+        // Unlimited-OCR's base view: 64 x 64 patches of 16, 4 x 4 of them a
+        // block, so 16 x 16 blocks, each row of them closed by a newline and
+        // the still by a separator: 16 x (16 + 1) + 1 = 273 token rows.
+        let image = Image {
+            patch: 16,
+            block: 4,
+            mrope: false,
+            row_end: 1,
+            end: 1,
+        };
+        let span = image
+            .encode(&pixels(1024, 1024), (1024, 1024), |s, _, _| s.clone())
+            .expect("encodes");
+        assert_eq!(span.token_count, 16 * (16 + 1) + 1);
+        assert_eq!(span.token_count, 273);
+        assert_eq!(span.blocks(), 256);
+        assert_eq!(span.rows, 64 * 64);
+        let marks = span.marks();
+        assert_eq!(marks.len(), 273);
+        for (row, &mark) in marks.iter().enumerate() {
+            let want = if row == 272 {
+                MARK_END
+            } else if row % 17 == 16 {
+                MARK_ROW_END
+            } else {
+                0
+            };
+            assert_eq!(mark, want, "row {row}");
+        }
+        // Block 15 closes the first row of blocks; block 16 opens the
+        // second, past the first newline; the last block sits before the
+        // last newline and the separator.
+        assert_eq!(span.block_row(15), 15);
+        assert_eq!(span.block_row(16), 17);
+        assert_eq!(span.block_row(255), 270);
+        let blocks: Vec<u32> = (0..span.blocks()).map(|i| span.block_row(i)).collect();
+        assert!(blocks.iter().all(|&r| marks[r as usize] == 0));
+    }
+
+    fn a_still_with_no_row_ends_marks_nothing() {
+        let image = Image {
+            patch: 2,
+            block: 2,
+            mrope: false,
+            ..Image::default()
+        };
+        let span = image
+            .encode(&pixels(8, 8), (8, 8), |s, _, _| s.clone())
+            .expect("encodes");
+        assert_eq!((span.token_count, span.blocks()), (4, 4));
+        assert!(!span.is_marked());
+        assert_eq!(span.marks(), vec![0; 4]);
+        assert_eq!(span.block_row(3), 3);
     }
 
     fn patches_land_in_block_order_with_their_positions() {
@@ -259,6 +374,7 @@ mod tests {
             patch: 2,
             block: 2,
             mrope: true,
+            ..Image::default()
         };
         let src = pixels(4, 8);
         let span = image
@@ -286,6 +402,7 @@ mod tests {
             patch: 2,
             block: 2,
             mrope: false,
+            ..Image::default()
         };
         let why = image
             .encode(&pixels(4, 4), (4, 6), |s, _, _| s.clone())

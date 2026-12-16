@@ -2403,6 +2403,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "blake3",
  "builtins",
  "bytes",
@@ -2410,6 +2411,7 @@ dependencies = [
  "fabric",
  "futures",
  "ids",
+ "multer",
  "pie-client",
  "rmp-serde",
  "serde",
@@ -3562,6 +3564,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "multer"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
+dependencies = [
+ "bytes",
+ "encoding_rs",
+ "futures-util",
+ "http",
+ "httparse",
+ "memchr",
+ "mime",
+ "spin",
+ "version_check",
+]
+
+[[package]]
 name = "naga"
 version = "30.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4216,9 +4235,11 @@ name = "pie-c"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "libc",
  "serde_json",
  "server",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4363,6 +4384,7 @@ dependencies = [
  "chat-template",
  "checkpoint",
  "pie-poem",
+ "pie-poem-compiler",
  "pie-poem-ir",
  "pie-profile",
  "poem-loop",
@@ -5326,6 +5348,7 @@ dependencies = [
  "chat-template",
  "checkpoint",
  "crossbeam",
+ "daemon",
  "dashmap",
  "engine",
  "eta-compiler",

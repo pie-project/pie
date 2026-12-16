@@ -10,10 +10,11 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
-use tokenizer::{Candidate, Source, Tokenizer, TokenizerSpec};
+use tokenizer::canonical::CanonicalTokenizer;
+use tokenizer::{Candidate, Source, Specials, Tokenizer, TokenizerSpec};
 
 /// Every tokenizer `program` states, by its field's name, read against the
 /// checkpoint at `weights` (a directory or one checkpoint file).
@@ -30,6 +31,88 @@ pub fn read_all(
             Ok((field.clone(), Arc::new(tokenizer)))
         })
         .collect()
+}
+
+/// A tokenizer the model names, as a guest asks it.
+pub struct Named {
+    tokenizer: Arc<Tokenizer>,
+    /// Each role the model gives a token of it, as its id.
+    roles: BTreeMap<String, u32>,
+    vocab: OnceLock<(Vec<u32>, Vec<Vec<u8>>)>,
+}
+
+impl Named {
+    pub fn new<'a>(
+        tokenizer: Arc<Tokenizer>,
+        roles: impl IntoIterator<Item = (&'a String, &'a String)>,
+    ) -> Result<Self, tokenizer::contract::Fault> {
+        let roles = tokenizer::contract::roles(roles, &tokenizer)?;
+        Ok(Named {
+            tokenizer,
+            roles,
+            vocab: OnceLock::new(),
+        })
+    }
+
+    #[must_use]
+    pub fn tokenizer(&self) -> &Arc<Tokenizer> {
+        &self.tokenizer
+    }
+
+    #[must_use]
+    pub fn decode(&self, tokens: &[u32]) -> String {
+        self.tokenizer.decode(tokens, Specials::Keep)
+    }
+
+    /// Every token the vocabulary spells, each with its bytes.
+    pub fn vocabs(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        let (ids, bytes) = self.vocab.get_or_init(|| {
+            let each = 0..self.tokenizer.vocab_size() as u32;
+            each.filter_map(|id| Some((id, self.tokenizer.id_to_text(id)?.into_owned())))
+                .unzip()
+        });
+        ids.iter().copied().zip(bytes.iter().map(Vec::as_slice))
+    }
+
+    #[must_use]
+    pub fn token_bytes(&self, tokens: &[u32]) -> Vec<Vec<u8>> {
+        let text = |&id| self.tokenizer.id_to_text(id).unwrap_or_default();
+        tokens.iter().map(|id| text(id).into_owned()).collect()
+    }
+
+    /// The id of the token the model gives `role`, if it gives one.
+    #[must_use]
+    pub fn role(&self, role: &str) -> Option<u32> {
+        self.roles.get(role).copied()
+    }
+}
+
+/// A guest's hold on one of the model's tokenizers.
+pub struct Handle(pub(crate) Arc<Named>);
+
+/// The one tokenizer of the model `model`, which has `named` and lacks
+/// `missing`: none or several is refused, and one that is missing with why.
+pub(crate) fn only<'a>(
+    model: &str,
+    named: &'a BTreeMap<String, Arc<Named>>,
+    missing: &BTreeMap<String, String>,
+) -> Result<&'a Arc<Named>> {
+    match (named.len(), missing.len()) {
+        (1, 0) => Ok(named.values().next().expect("one")),
+        (0, 0) => bail!("`{model}` has no tokenizer (`tokenizer.list()` names a model's)"),
+        (0, 1) => bail!(
+            "`{model}` reads text with a tokenizer it was started without: {}",
+            missing.values().next().expect("one")
+        ),
+        _ => bail!(
+            "`{model}` has the tokenizers {:?}: ask for one by name (`tokenizer.get(name)`)",
+            {
+                let mut names: Vec<_> = named.keys().chain(missing.keys()).collect();
+                names.sort();
+                names
+            }
+        ),
+    }
 }
 
 /// Whether the checkpoint at `weights` ships a tokenizer `program`'s
@@ -56,75 +139,405 @@ pub fn read(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Resu
 
 /// [`read`], none where the checkpoint holds no candidate.
 fn held(spec: &TokenizerSpec, candidates: &[String], weights: &Path) -> Result<Option<Tokenizer>> {
+    (find(candidates, weights)?)
+        .map(|place| place.read(spec))
+        .transpose()
+}
+
+/// Where a checkpoint holds a tokenizer: the first candidate it has.
+enum Place<'a> {
+    File(PathBuf),
+    VocabMerges {
+        vocab: PathBuf,
+        merges: PathBuf,
+    },
+    CharMap {
+        file: PathBuf,
+        key: &'a str,
+    },
+    GgufJson {
+        gguf: PathBuf,
+        key: &'a str,
+        json: String,
+    },
+    Gguf {
+        gguf: PathBuf,
+        tables: checkpoint::file::TokenizerTables,
+    },
+}
+
+/// The first of `candidates` the checkpoint at `weights` holds.
+fn find<'a>(candidates: &'a [String], weights: &Path) -> Result<Option<Place<'a>>> {
     if candidates.is_empty() {
         bail!(
             "the model's `checkpoints(b, s)` names no candidate to read it from \
              (`b.read_tokenizer(s.tok, [...])`)"
         );
     }
-    let dir = if weights.is_dir() {
-        weights
-    } else {
-        weights.parent().unwrap_or(Path::new("."))
-    };
+    let dir = directory(weights);
     for text in candidates {
-        match Candidate::parse(text)? {
+        let place = match Candidate::parse(text)? {
             Candidate::File(relative) => {
                 let path = dir.join(relative);
-                if path.is_file() {
-                    return Tokenizer::from_spec_file(spec, &path).map(Some);
-                }
+                path.is_file().then_some(Place::File(path))
             }
             Candidate::VocabMerges { vocab, merges } => {
                 let (vocab, merges) = (dir.join(vocab), dir.join(merges));
-                if vocab.is_file() && merges.is_file() {
-                    return Tokenizer::from_spec_pair(spec, &vocab, &merges).map(Some);
-                }
+                (vocab.is_file() && merges.is_file())
+                    .then_some(Place::VocabMerges { vocab, merges })
             }
             Candidate::CharMap { file, key } => {
-                let path = dir.join(file);
-                if path.is_file() {
-                    return Tokenizer::from_spec_char_map(spec, &path, key).map(Some);
+                let file = dir.join(file);
+                file.is_file().then_some(Place::CharMap { file, key })
+            }
+            Candidate::GgufJson(key) => match gguf_of(weights)? {
+                Some(gguf) => {
+                    let attributes = checkpoint::file::zt::parse_attributes(&gguf)
+                        .map_err(|why| anyhow!("reading {}: {why}", gguf.display()))?;
+                    let json = attributes.text(key).map(str::to_string);
+                    json.map(|json| Place::GgufJson { gguf, key, json })
                 }
-            }
-            Candidate::GgufJson(key) => {
-                let Some(gguf) = gguf_of(weights)? else {
-                    continue;
-                };
-                let attributes = checkpoint::file::zt::parse_attributes(&gguf)
-                    .map_err(|why| anyhow!("reading {}: {why}", gguf.display()))?;
-                let Some(json) = attributes.text(key) else {
-                    continue;
-                };
-                return Tokenizer::from_spec(spec, Source::HfJson(json.as_bytes()))
-                    .map(Some)
-                    .with_context(|| format!("reading {}'s {key}", gguf.display()));
-            }
-            Candidate::GgufMetadata => {
-                let Some(gguf) = gguf_of(weights)? else {
-                    continue;
-                };
-                let tables = checkpoint::file::zt::parse_tokenizer_tables(&gguf)
-                    .map_err(|why| anyhow!("reading {}: {why}", gguf.display()))?;
-                if tables.is_empty() {
-                    continue;
+                None => None,
+            },
+            Candidate::GgufMetadata => match gguf_of(weights)? {
+                Some(gguf) => {
+                    let tables = checkpoint::file::zt::parse_tokenizer_tables(&gguf)
+                        .map_err(|why| anyhow!("reading {}: {why}", gguf.display()))?;
+                    (!tables.is_empty()).then_some(Place::Gguf { gguf, tables })
                 }
-                return Tokenizer::from_spec(
-                    spec,
-                    Source::Gguf(tokenizer::loader::gguf::Tables {
-                        model: &tables.model,
-                        pre: tables.pre.as_deref(),
-                        tokens: &tables.tokens,
-                        token_types: &tables.token_types,
-                        merges: &tables.merges,
-                    }),
-                )
-                .with_context(|| format!("reading {}'s tokenizer.ggml tables", gguf.display()))
-                .map(Some);
-            }
+                None => None,
+            },
+        };
+        if place.is_some() {
+            return Ok(place);
         }
     }
     Ok(None)
+}
+
+impl Place<'_> {
+    /// The tokenizer it holds, as `spec` states it.
+    fn read(&self, spec: &TokenizerSpec) -> Result<Tokenizer> {
+        match self {
+            Place::File(path) => Tokenizer::from_spec_file(spec, path),
+            Place::VocabMerges { vocab, merges } => Tokenizer::from_spec_pair(spec, vocab, merges),
+            Place::CharMap { file, key } => Tokenizer::from_spec_char_map(spec, file, key),
+            Place::GgufJson { gguf, key, json } => {
+                Tokenizer::from_spec(spec, Source::HfJson(json.as_bytes()))
+                    .with_context(|| format!("reading {}'s {key}", gguf.display()))
+            }
+            Place::Gguf { gguf, tables } => Tokenizer::from_spec(
+                spec,
+                Source::Gguf(tokenizer::loader::gguf::Tables {
+                    model: &tables.model,
+                    pre: tables.pre.as_deref(),
+                    tokens: &tables.tokens,
+                    token_types: &tables.token_types,
+                    merges: &tables.merges,
+                }),
+            )
+            .with_context(|| format!("reading {}'s tokenizer.ggml tables", gguf.display())),
+        }
+    }
+
+    /// What tells `tokenizer`, read from here, from another: the bytes of a
+    /// `tokenizer.json`, else what an artifact would carry of it.
+    fn identity(&self, tokenizer: &Tokenizer) -> Result<Vec<u8>> {
+        if let Place::File(path) = self
+            && path
+                .file_name()
+                .is_some_and(|name| name == "tokenizer.json")
+        {
+            return std::fs::read(path).with_context(|| format!("reading {}", path.display()));
+        }
+        objects_of(tokenizer)
+    }
+}
+
+/// What an artifact would carry of `tokenizer`.
+fn objects_of(tokenizer: &Tokenizer) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for (name, object) in tokenizer.to_canonical()?.objects() {
+        frame(&mut bytes, name.as_bytes());
+        frame(&mut bytes, object);
+    }
+    Ok(bytes)
+}
+
+/// Appends `part` to `bytes` behind its length.
+fn frame(bytes: &mut Vec<u8>, part: &[u8]) {
+    bytes.extend((part.len() as u64).to_le_bytes());
+    bytes.extend(part);
+}
+
+/// Where the candidates of the checkpoint at `weights` are relative to.
+fn directory(weights: &Path) -> &Path {
+    if weights.is_dir() {
+        weights
+    } else {
+        weights.parent().unwrap_or(Path::new("."))
+    }
+}
+
+/// A program's tokenizers as it boots with them.
+pub struct Stated {
+    pub named: BTreeMap<String, Arc<Named>>,
+    /// Why each of the others is not had. The model runs on token ids all
+    /// the same, and what reads text is refused with it.
+    pub missing: BTreeMap<String, String>,
+    /// What tells them from another release's, of the same model.
+    pub identity: Vec<u8>,
+}
+
+/// The tokenizers `program` states: those an artifact carries as `objects`,
+/// or those the release at `weights` holds. One that neither has is missing;
+/// one it has and `program`'s statement refuses is an error.
+pub fn stated(
+    program: &poem::star::Program,
+    objects: Option<&[(String, Vec<u8>)]>,
+    weights: &Path,
+) -> Result<Stated> {
+    let artifact = objects.is_some()
+        || checkpoint::file::serve::stamp_of(weights)
+            .ok()
+            .flatten()
+            .is_some();
+    let mut stated = Stated {
+        named: BTreeMap::new(),
+        missing: BTreeMap::new(),
+        identity: Vec::new(),
+    };
+    let several = program.tokenizers().len() > 1;
+    for (field, (spec, candidates)) in program.tokenizers() {
+        let of = || format!("the tokenizer `s.{field}`");
+        let files = candidates.join(" or ");
+        let (tokenizer, identity) = if artifact {
+            let Some(canonical) = carried(program, field, objects.unwrap_or_default()) else {
+                let why = format!(
+                    "this artifact carries no tokenizer `{field}`: import it again from a \
+                     release that holds {files}"
+                );
+                stated.missing.insert(field.clone(), why);
+                continue;
+            };
+            let tokenizer = Tokenizer::from_canonical(&canonical)
+                .and_then(|tokenizer| tokenizer.with_text(&spec.text, &spec.roles))
+                .with_context(of)?;
+            (spec.verify(&tokenizer)).with_context(|| format!("{} this artifact carries", of()))?;
+            (tokenizer, Vec::new())
+        } else {
+            let Some(place) = find(candidates, weights).with_context(of)? else {
+                let why = format!(
+                    "{} does not hold the tokenizer `{field}`: it is read from {files}",
+                    directory(weights).display()
+                );
+                stated.missing.insert(field.clone(), why);
+                continue;
+            };
+            let tokenizer = place.read(spec).with_context(of)?;
+            let identity = place.identity(&tokenizer).with_context(of)?;
+            (tokenizer, identity)
+        };
+        if several {
+            frame(&mut stated.identity, field.as_bytes());
+            frame(&mut stated.identity, &identity);
+        } else {
+            stated.identity = identity;
+        }
+        let named = Named::new(Arc::new(tokenizer), &spec.roles)
+            .map_err(|fault| anyhow!("{}: {fault}", of()))?;
+        stated.named.insert(field.clone(), Arc::new(named));
+    }
+    Ok(stated)
+}
+
+/// The tokenizers an artifact of `program` carries, each with the name its
+/// objects go under, read from the release at `weights`: all of them, or an
+/// error naming the files.
+pub fn compiled(
+    program: &poem::star::Program,
+    weights: &Path,
+) -> Result<Vec<(String, CanonicalTokenizer)>> {
+    let several = program.tokenizers().len() > 1;
+    read_all(program, weights)?
+        .into_iter()
+        .map(|(field, tokenizer)| {
+            let canonical = tokenizer
+                .to_canonical()
+                .with_context(|| format!("writing the tokenizer `s.{field}`"))?;
+            let name = if several { field } else { ONLY.to_string() };
+            Ok((name, canonical))
+        })
+        .collect()
+}
+
+/// The name the objects of an artifact's only tokenizer go under, whatever
+/// its field's.
+const ONLY: &str = "tokenizer";
+
+/// The tokenizer `field` of `program` among an artifact's `objects`.
+fn carried(
+    program: &poem::star::Program,
+    field: &str,
+    objects: &[(String, Vec<u8>)],
+) -> Option<CanonicalTokenizer> {
+    let under = |prefix| {
+        CanonicalTokenizer::from_objects_under(prefix, |name| {
+            let (_, bytes) = objects.iter().find(|(have, _)| have == name)?;
+            Some(bytes.clone())
+        })
+        .ok()
+    };
+    let stated = program.tokenizers();
+    // An artifact written when only one was carried has the first there.
+    let first = stated.keys().next().is_some_and(|first| first == field);
+    let named = (stated.len() > 1).then(|| under(field)).flatten();
+    named.or_else(|| {
+        (stated.len() == 1 || (first && !stated.contains_key(ONLY)))
+            .then(|| under(ONLY))
+            .flatten()
+    })
+}
+
+/// The tokenizer of a model that states none, as [`unstated`] finds it.
+pub struct Unstated {
+    /// It, and the file it was read from; none where nothing holds one.
+    pub found: Option<(Tokenizer, PathBuf)>,
+    /// Why a GGUF's own was passed over, where it has one.
+    pub unread: Option<String>,
+}
+
+impl Unstated {
+    /// What tells it from another: its file's bytes, or, out of a GGUF,
+    /// what an artifact would carry of it.
+    pub(crate) fn identity(&self) -> Result<Vec<u8>> {
+        let Some((tokenizer, from)) = &self.found else {
+            return Ok(b"none".to_vec());
+        };
+        if is_gguf(from)? {
+            return objects_of(tokenizer);
+        }
+        std::fs::read(from).with_context(|| format!("reading {}", from.display()))
+    }
+}
+
+/// The tokenizer of the checkpoint at `weights` (a directory or one
+/// checkpoint file), where the model states none: what an import compiles
+/// and a checkpoint served as it is reads.
+///
+/// A release's folder holds it in a file, else in its GGUF. A lone GGUF
+/// holds its own: the folder it lies in may hold other models' files, so a
+/// file there is taken only where the GGUF has none that can be read.
+pub fn unstated(weights: &Path) -> Result<Unstated> {
+    let lone = weights.is_file();
+    let mut unread = None;
+    if lone && !is_gguf(weights)? {
+        return Ok(Unstated {
+            found: None,
+            unread,
+        });
+    }
+    let beside = || -> Result<Option<(Tokenizer, PathBuf)>> {
+        let Some(path) = file_of(directory(weights)) else {
+            return Ok(None);
+        };
+        let tokenizer = Tokenizer::from_file(&path)
+            .with_context(|| format!("cannot compile {}", path.display()))?;
+        Ok(Some((tokenizer, path)))
+    };
+    let mut own = || -> Result<Option<(Tokenizer, PathBuf)>> {
+        let Some(gguf) = gguf_weights(weights)? else {
+            return Ok(None);
+        };
+        match own_of(&gguf) {
+            Ok(own) => Ok(own.map(|tokenizer| (tokenizer, gguf))),
+            Err(why) => {
+                unread = Some(format!(
+                    "the tokenizer {} holds cannot be read: {why:#}",
+                    gguf.display()
+                ));
+                Ok(None)
+            }
+        }
+    };
+    let found = if lone {
+        match own()? {
+            Some(own) => Some(own),
+            None => beside()?,
+        }
+    } else {
+        match beside()? {
+            Some(file) => Some(file),
+            None => own()?,
+        }
+    };
+    Ok(Unstated { found, unread })
+}
+
+/// The GGUF key under which one keeps its release's `tokenizer.json` whole.
+const WHOLE_JSON: &str = "tokenizer.huggingface.json";
+
+/// The tokenizer `gguf` holds, if it holds one: its release's
+/// `tokenizer.json` whole, else its tables, which state no split and so are
+/// read only as a model states them.
+fn own_of(gguf: &Path) -> Result<Option<Tokenizer>> {
+    let attributes = checkpoint::file::zt::parse_attributes(gguf)?;
+    let tokenizer = match attributes.text(WHOLE_JSON) {
+        Some(json) => tokenizer::loader::huggingface::from_slice(json.as_bytes())
+            .with_context(|| format!("reading its {WHOLE_JSON}"))?,
+        None => {
+            let tables = checkpoint::file::zt::parse_tokenizer_tables(gguf)?;
+            if tables.is_empty() {
+                return Ok(None);
+            }
+            tokenizer::loader::gguf::from_tables(&tokenizer::loader::gguf::Tables {
+                model: &tables.model,
+                pre: tables.pre.as_deref(),
+                tokens: &tables.tokens,
+                token_types: &tables.token_types,
+                merges: &tables.merges,
+            })?
+        }
+    };
+    // One no artifact can carry is none to a served checkpoint either.
+    tokenizer.to_canonical()?;
+    Ok(Some(tokenizer))
+}
+
+/// The GGUF the checkpoint at `weights` is, if it is one: a folder of
+/// safetensors that a GGUF lies in is not.
+fn gguf_weights(weights: &Path) -> Result<Option<PathBuf>> {
+    let safetensors = weights.is_dir()
+        && checkpoint::file::read::discover_safetensors_files(weights)
+            .is_ok_and(|files| !files.is_empty());
+    if safetensors {
+        return Ok(None);
+    }
+    gguf_of(weights)
+}
+
+/// The tokenizer file of the release in `dir`.
+fn file_of(dir: &Path) -> Option<PathBuf> {
+    [dir.to_path_buf(), dir.join("tokenizer")]
+        .iter()
+        .flat_map(|dir| ["tokenizer.json", "tiktoken.model"].map(|file| dir.join(file)))
+        .find(|path| path.is_file())
+}
+
+/// Whether [`unstated`] has anything to read at `weights`, told without
+/// reading it.
+pub(crate) fn may_hold(weights: &Path) -> bool {
+    gguf_weights(weights).is_ok_and(|gguf| gguf.is_some())
+        || (weights.is_dir() && file_of(weights).is_some())
+}
+
+/// Where a tokenizer missing from `weights` is to be put.
+#[must_use]
+pub fn wanted(weights: &Path) -> String {
+    format!(
+        "put the release's tokenizer.json or tiktoken.model in {}",
+        directory(weights).display()
+    )
 }
 
 /// The GGUF file whose metadata `weights` carries: `weights` itself when it
@@ -165,7 +578,7 @@ fn is_gguf(path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokenizer::{Kind, Specials};
+    use tokenizer::Kind;
 
     const SPLIT: &str = r"\p{L}+|\p{N}|\s+|[^\s\p{L}\p{N}]+";
 
@@ -199,6 +612,8 @@ mod tests {
             vocab: 259,
             specials: BTreeMap::from([("<|end|>".to_string(), 258)]),
             roles: BTreeMap::new(),
+            text: std::collections::BTreeSet::new(),
+            offset: 0,
         }
     }
 
@@ -400,6 +815,8 @@ mod tests {
             vocab: from_json.vocab_size() as u32,
             specials: specials.clone(),
             roles: BTreeMap::new(),
+            text: std::collections::BTreeSet::new(),
+            offset: 0,
         };
         let (spec, from_json) = [true, false]
             .into_iter()
@@ -476,6 +893,79 @@ mod tests {
         for t in &read_ones[1..] {
             for text in &texts {
                 assert_eq!(t.encode(text), read_ones[0].encode(text), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_lone_gguf_s_own_tokenizer_comes_before_the_file_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        let file = dir.path().join("tokenizer.json");
+        let from = |weights: &Path| {
+            let read = unstated(weights).unwrap_or_else(|e| panic!("{e:#}"));
+            (read.found.map(|(_, from)| from), read.unread.is_some())
+        };
+        // None of its own, and none beside it; then the file beside it.
+        std::fs::write(&path, gguf_holding("general.name", b"tiny")).unwrap();
+        assert_eq!(from(&path), (None, false));
+        assert!(wanted(&path).contains(&dir.path().display().to_string()));
+        std::fs::write(&file, tokenizer_json()).unwrap();
+        assert_eq!(from(&path), (Some(file.clone()), false));
+        // One that cannot be read is passed over, and said to be.
+        std::fs::write(&path, gguf(Some("gpt2"))).unwrap();
+        assert_eq!(from(&path), (Some(file.clone()), true));
+        // Its own: the file may be another model's. A folder named as the
+        // release is one release's, and its file comes first.
+        std::fs::write(&path, gguf_holding(WHOLE_JSON, &tokenizer_json())).unwrap();
+        assert_eq!(from(&path), (Some(path.clone()), false));
+        assert_eq!(from(dir.path()), (Some(file.clone()), false));
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(from(dir.path()), (Some(path), false));
+        // A GGUF that lies in a folder of safetensors is not its weights.
+        std::fs::write(dir.path().join("model.safetensors"), b"").unwrap();
+        assert_eq!(from(dir.path()), (None, false));
+    }
+
+    /// Texts and the ids transformers' `CLIPTokenizer` (5.27.1) spells them
+    /// at (`add_special_tokens = False`) over SDXL's `tokenizer_2`.
+    const CLIP_G_IDS: &[(&str, &[u32])] = &[
+        ("Hello, world!", &[3306, 267, 1002, 0]),
+        ("!!", &[0, 0]),
+        ("wow !! ok", &[2781, 0, 0, 2481]),
+        ("a!b", &[320, 0, 321]),
+        ("what?!", &[768, 286, 0]),
+        ("?!?", &[286, 0, 286]),
+        ("...!", &[678, 0]),
+        ("hi!\n", &[1883, 0]),
+        ("  !  x", &[0, 343]),
+        (
+            "Hello World!!! 안녕!",
+            &[3306, 1002, 0, 0, 0, 16071, 230, 167, 227, 499, 0],
+        ),
+        ("!'s", &[0, 568]),
+        ("no marks", &[871, 5466]),
+    ];
+
+    #[test]
+    #[ignore = "reads SDXL base 1.0's tokenizer folders from the directory SDXL_DIR names"]
+    fn clip_g_spells_its_padding_where_a_prompt_says_it() {
+        let dir = std::env::var("SDXL_DIR").expect("SDXL_DIR names the release");
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        for entry in ["sdxl_base_1p0.poem", "sd35_medium.poem"] {
+            let source = poem::star::Source::dir(&models);
+            let program =
+                poem::star::Program::open(&source, entry).unwrap_or_else(|e| panic!("{e:#}"));
+            let (spec, candidates) = &program.tokenizers()["tokenizer_2"];
+            let released = read(spec, candidates, Path::new(&dir)).unwrap();
+            // As an artifact carries it, too.
+            let baked = Tokenizer::from_canonical(&released.to_canonical().unwrap()).unwrap();
+            for tokenizer in [&released, &baked] {
+                for (text, ids) in CLIP_G_IDS {
+                    assert_eq!(tokenizer.encode(text), *ids, "{entry}: {text:?}");
+                    let said = tokenizer.encode_marked(&[(tokenizer::Mark::Data, *text)]);
+                    assert_eq!(said, *ids, "{entry}, as a prompt: {text:?}");
+                }
             }
         }
     }
@@ -599,6 +1089,8 @@ mod tests {
             vocab: from_file.vocab_size() as u32,
             specials: BTreeMap::new(),
             roles: BTreeMap::new(),
+            text: std::collections::BTreeSet::new(),
+            offset: 0,
         };
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("model.gguf");
@@ -613,6 +1105,97 @@ mod tests {
         for text in released_texts() {
             assert_eq!(held.encode(&text), from_file.encode(&text), "{text:?}");
         }
+    }
+
+    /// Each release's one file, read as an entry states it and as it states
+    /// itself, over every text above and every added token it holds. What the
+    /// statement alone knows (text tokens, an offset) is the only difference.
+    #[test]
+    #[ignore = "needs RELEASE_DIR: where release_goldens.py keeps the releases' tokenizers"]
+    fn a_release_s_tokenizer_reads_as_stated_as_it_does_unstated() {
+        let root = std::env::var("RELEASE_DIR").expect("RELEASE_DIR names the releases' directory");
+        let within = |dir: &Path| {
+            let mut each: Vec<PathBuf> = (std::fs::read_dir(dir).unwrap())
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_dir())
+                .collect();
+            each.sort();
+            each
+        };
+        let releases: Vec<PathBuf> = (within(Path::new(&root)).iter())
+            .flat_map(|repo| within(repo))
+            .collect();
+        let mut statements: Vec<(String, TokenizerSpec, Vec<String>)> = Vec::new();
+        for stem in crate::catalog::entries() {
+            let program = crate::catalog::open_spec(stem).unwrap_or_else(|why| panic!("{}", why.0));
+            for (spec, candidates) in program.tokenizers().values() {
+                let known =
+                    (statements.iter()).any(|(_, have, from)| have == spec && from == candidates);
+                if !known {
+                    statements.push((stem.to_string(), spec.clone(), candidates.clone()));
+                }
+            }
+        }
+        let (mut read, mut unread, mut differs) = (0, Vec::new(), Vec::new());
+        for release in &releases {
+            let name = release.strip_prefix(&root).unwrap().display().to_string();
+            let file = ["tokenizer.json", "tiktoken.model"]
+                .map(|file| release.join(file))
+                .into_iter()
+                .find(|file| file.is_file());
+            let Some(file) = file else { continue };
+            let unstated = Tokenizer::from_file(&file);
+            let mut stated = 0;
+            for (entry, spec, candidates) in &statements {
+                // Another family's, told without reading the file again.
+                let foreign =
+                    spec.offset == 0 && unstated.as_ref().is_ok_and(|t| spec.verify(t).is_err());
+                if foreign {
+                    continue;
+                }
+                let Ok(Some(tokenizer)) = held(spec, candidates, release) else {
+                    continue;
+                };
+                stated += 1;
+                // Kimi K3's ranks, which state no pipeline of their own.
+                let Ok(unstated) = &unstated else {
+                    println!("{name}: read as `{entry}` states it alone");
+                    continue;
+                };
+                let mut texts = released_texts();
+                for token in unstated.added_tokens() {
+                    let t = &token.content;
+                    texts.extend([
+                        t.clone(),
+                        format!("a{t}b"),
+                        format!(" {t} "),
+                        format!("한{t}🌍"),
+                    ]);
+                }
+                texts.extend((1..200).step_by(13).map(|n| format!("a{}b", " ".repeat(n))));
+                texts.extend(["  leading", " 안녕", "\t\tx", " \n \n "].map(str::to_string));
+                let found: Vec<_> = (texts.iter())
+                    .filter(|text| tokenizer.encode(text) != unstated.encode(text))
+                    .collect();
+                if let Some(text) = found.first() {
+                    differs.push(format!(
+                        "{name}: `{entry}` spells {} of {} texts otherwise: {text:?} is {:?}, \
+                         unstated {:?}",
+                        found.len(),
+                        texts.len(),
+                        tokenizer.encode(text),
+                        unstated.encode(text)
+                    ));
+                }
+            }
+            match stated {
+                0 => unread.push(name),
+                _ => read += 1,
+            }
+        }
+        println!("{read} releases read as stated; no entry states {unread:#?}");
+        assert!(read > 0, "no release under {root}");
+        assert!(differs.is_empty(), "{}", differs.join("\n"));
     }
 
     /// A program whose one tokenizer states `vocab` ids and pins `<|end|>`
@@ -638,5 +1221,95 @@ mod tests {
         assert!(refuses(&program(300, 258), &dir), "a larger vocabulary");
         assert!(refuses(&program(259, 257), &dir), "a special elsewhere");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_program_s_tokenizers_are_asked_for_by_name() {
+        // Two named, with the role `end` on another token in each.
+        let entry = format!(
+            "def read(b, s):\n    b.read_tokenizer(s.tokenizer, [\"tokenizer.json\"])\n    \
+             b.read_tokenizer(s.tokenizer_2, [\"tokenizer_2/tokenizer.json\"])\n\
+             def tok(end):\n    return tokenizer.byte_bpe(split = {SPLIT:?}, vocab = 259, \
+             specials = {{\"<|end|>\": 258}}, roles = {{\"end\": end}})\n\
+             MODEL = model(struct(tokenizer = tok(\"<|end|>\"), tokenizer_2 = tok(\"a\")), \
+             lambda s, inputs: None, checkpoints = read)\n"
+        );
+        let source = poem::star::Source::files([("entry.poem", entry.as_str())]).unwrap();
+        let program =
+            poem::star::Program::open(&source, "entry.poem").unwrap_or_else(|e| panic!("{e:#}"));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tokenizer_2")).unwrap();
+        for file in ["tokenizer.json", "tokenizer_2/tokenizer.json"] {
+            std::fs::write(dir.path().join(file), tokenizer_json()).unwrap();
+        }
+        let release = stated(&program, None, dir.path()).unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(release.missing.is_empty(), "{:?}", release.missing);
+        let named = release.named;
+        assert_eq!(
+            named.keys().collect::<Vec<_>>(),
+            ["tokenizer", "tokenizer_2"]
+        );
+        assert_eq!(named["tokenizer"].role("end"), Some(258));
+        let a = named["tokenizer_2"].tokenizer().encode("a");
+        assert_eq!(named["tokenizer_2"].role("end"), Some(a[0]));
+        assert_eq!(named["tokenizer"].role("pad"), None);
+
+        // An artifact carries both, and needs no folder of the release's.
+        let artifact = tempfile::tempdir().unwrap();
+        let objects: Vec<(String, Vec<u8>)> = compiled(&program, dir.path())
+            .unwrap_or_else(|e| panic!("{e:#}"))
+            .iter()
+            .flat_map(|(prefix, canonical)| canonical.objects_under(prefix))
+            .collect();
+        let boot = |objects: &[(String, Vec<u8>)]| {
+            stated(&program, Some(objects), &artifact.path().join("model.zt"))
+                .unwrap_or_else(|e| panic!("{e:#}"))
+        };
+        let carried = boot(&objects);
+        assert!(carried.missing.is_empty(), "{:?}", carried.missing);
+        assert_eq!(carried.named["tokenizer_2"].role("end"), Some(a[0]));
+        assert_eq!(carried.named["tokenizer"].role("end"), Some(258));
+
+        // An older one carries its first tokenizer alone: the other is
+        // missing, and asking for it says how to have it.
+        let older: Vec<_> = objects
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("tokenizer/"))
+            .collect();
+        let carried = boot(&older);
+        assert_eq!(carried.named.keys().collect::<Vec<_>>(), ["tokenizer"]);
+        let why = &carried.missing["tokenizer_2"];
+        assert!(why.contains("tokenizer_2/tokenizer.json"), "{why}");
+        assert!(why.contains("import"), "{why}");
+
+        // A release without its file starts too, and what reads text is
+        // refused with the file's name; an import is refused at once.
+        let bare = tempfile::tempdir().unwrap();
+        let one = self::program(259, 258);
+        let started = stated(&one, None, bare.path()).unwrap_or_else(|e| panic!("{e:#}"));
+        let why = only("m", &started.named, &started.missing).err();
+        let why = why.expect("a missing one").to_string();
+        assert!(why.contains("it is read from tokenizer.json"), "{why}");
+        assert!(compiled(&one, bare.path()).is_err());
+        // Its only tokenizer goes under the names every artifact had, and
+        // its release is told apart by the file's bytes.
+        std::fs::write(bare.path().join("tokenizer.json"), tokenizer_json()).unwrap();
+        assert_eq!(compiled(&one, bare.path()).unwrap()[0].0, "tokenizer");
+        let read = stated(&one, None, bare.path()).unwrap();
+        assert_eq!(read.identity, tokenizer_json());
+
+        // Asked without a name, several are refused with their names, and so
+        // are none.
+        let none = BTreeMap::new();
+        let why = only("m", &named, &none).err().expect("several").to_string();
+        assert!(why.contains(r#"["tokenizer", "tokenizer_2"]"#), "{why}");
+        assert!(why.contains("tokenizer.get(name)"), "{why}");
+        let why = only("m", &BTreeMap::new(), &none)
+            .err()
+            .expect("none")
+            .to_string();
+        assert!(why.contains("has no tokenizer"), "{why}");
+        let one = BTreeMap::from([("tokenizer".to_string(), named["tokenizer"].clone())]);
+        assert!(only("m", &one, &none).is_ok());
     }
 }

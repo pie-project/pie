@@ -1105,8 +1105,8 @@ fn catalog_deployment_leaf_elemwise_census_across_all_6_backends() {
         "qwen35_d0p8b-bf16-kv-bf16",
         "gemma4-e2b-bf16-kv-bf16",
         "gptoss-20b-u4g64-mxfp4-kv-bf16",
-        "dsv41-flash-mini-bf16-mxfp4-kv-bf16",
-        "dsv41-flash-mini-u4g64-mxfp4-kv-bf16",
+        "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16",
+        "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16",
         "inkling2-mini-l12-e16-bf16-kv-bf16",
         "ltx25-mini-bf16-kv-bf16",
         "muse-spark-open-mini-l4-bf16-kv-bf16",
@@ -1123,8 +1123,7 @@ fn catalog_deployment_leaf_elemwise_census_across_all_6_backends() {
         }
         let mut list = Vec::new();
         for dep_id in deployment_ids {
-            let dep = catalog::deployment(dep_id)
-                .unwrap_or_else(|| panic!("deployment `{dep_id}` not found in catalog"));
+            let dep = poem_compiler::testing::deployment(dep_id);
             if let Ok(tr) = dep.try_trace(plat) {
                 list.push((dep_id.to_owned(), tr));
             }

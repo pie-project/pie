@@ -523,7 +523,7 @@ fn check_language(language: Language, configured_dir: Option<&Path>) -> (String,
         };
     }
 
-    let candidates: Vec<PathBuf> = daemon::paths::exe_languages_dirs()
+    let candidates: Vec<PathBuf> = daemon::paths::languages_dirs()
         .into_iter()
         .map(|d| d.join(&file))
         .collect();

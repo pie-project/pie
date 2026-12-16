@@ -238,16 +238,21 @@ ok "Installed ${installed_bins[*]} to ${PIE_INSTALL_DIR}"
 PIE_PREFIX_DIR="$(cd "${PIE_INSTALL_DIR}/.." && pwd)"
 PIE_SHARE_DIR="${PIE_PREFIX_DIR}/share/pie"
 
-# The stock scheduling policies (`<name>.wasm`), in the binary archive.
-step "Installing policies"
-if [ -d "${tmp}/share/pie/policies" ]; then
-  mkdir -p "${PIE_SHARE_DIR}/policies" || err "could not create ${PIE_SHARE_DIR}/policies"
-  cp "${tmp}/share/pie/policies/"*.wasm "${PIE_SHARE_DIR}/policies/" \
-    || err "could not install the policies to ${PIE_SHARE_DIR}/policies"
-  ok "Policies were installed to ${PIE_SHARE_DIR}/policies"
-else
-  warn "the archive carries no policies; pie-server needs ${PIE_SHARE_DIR}/policies/default.wasm (or [runtime] worker_policy naming a .wasm path)"
-fi
+# In the binary archive: the scheduling policies and the drivers
+# (`<name>.wasm`), and the models (`<entry>.poem` and the `lib/` they load).
+for kind in policies drivers models; do
+  step "Installing ${kind}"
+  if [ -d "${tmp}/share/pie/${kind}" ]; then
+    mkdir -p "${PIE_SHARE_DIR}/${kind}" || err "could not create ${PIE_SHARE_DIR}/${kind}"
+    cp -R "${tmp}/share/pie/${kind}/." "${PIE_SHARE_DIR}/${kind}/" \
+      || err "could not install the ${kind} to ${PIE_SHARE_DIR}/${kind}"
+    ok "${kind} were installed to ${PIE_SHARE_DIR}/${kind}"
+  elif [ "$kind" = policies ]; then
+    warn "the archive carries no policies; pie-server needs ${PIE_SHARE_DIR}/policies/default.wasm (or [runtime] worker_policy naming a .wasm path)"
+  else
+    detail "The archive carries no ${kind}: this release has them in its binaries"
+  fi
+done
 
 # Python and JavaScript inferlets run under a language component per
 # language. Each archive extracts into `<prefix>/share/pie/languages/`.

@@ -33,16 +33,18 @@ fn encode(rgb: &Rgb8, budget: Budget) -> Result<EncodedSpan, String> {
         }
         .to_string());
     };
-    let framed = m
-        .frame(rgb.h, rgb.w, budget.word())
+    let how = m
+        .laid(rgb.h, rgb.w, budget.word())
         .map_err(|why| Fault::Frame(format!("{why:#}")).to_string())?;
     let image = media::front::Image {
         patch: spec.patch,
         block: spec.block,
         mrope: spec.mrope,
+        row_end: spec.row_end,
+        end: spec.end,
     };
     let mut span = image
-        .encode(rgb, framed, decode::resize_exact)
+        .encode(&decode::laid(rgb, &how), how.canvas, decode::resize_exact)
         .map_err(|fault| fault.to_string())?;
     spell(&mut span, &spec.prefix, &spec.placeholder, &spec.suffix)?;
     Ok(span)
@@ -54,11 +56,13 @@ fn spell(
     placeholder: &str,
     suffix: &str,
 ) -> Result<(), String> {
+    let model = crate::model::model();
+    let tokenizer = model.tokenizer().map_err(|why| why.to_string())?;
     let encode = |s: &str| -> Vec<u32> {
         if s.is_empty() {
             Vec::new()
         } else {
-            crate::model::model().tokenize(s)
+            tokenizer.tokenizer().encode(s)
         }
     };
     let pad = encode(placeholder);
@@ -92,6 +96,12 @@ pub fn span_digest(span: &EncodedSpan) -> Vec<u8> {
         h.update(&n.to_le_bytes());
     }
     h.update(&[u8::from(span.uses_mrope)]);
+    // A span with marked rows hashes them; one without hashes as it always
+    // has.
+    if span.is_marked() {
+        h.update(&span.row_end.to_le_bytes());
+        h.update(&span.end.to_le_bytes());
+    }
     h.update(&span.payload);
     for p in &span.positions {
         h.update(&p.to_le_bytes());

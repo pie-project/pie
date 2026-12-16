@@ -31,7 +31,7 @@ const PROGRAM_ROWS: &[&str] = &[
 const ROWS: [&str; 3] = [
     "qwen3-30b-a3b-2507-bf16-kv-bf16",
     "gptoss-120b-bf16-mxfp4-kv-bf16",
-    "dsv4-flash-fp8b128a8-mxfp4a8-kv-bf16",
+    "deepseek_v4_flash-fp8b128a8-mxfp4a8-kv-bf16",
 ];
 
 const EP: u32 = 4;
@@ -45,16 +45,9 @@ fn rows(trace: &Trace, v: poem_ir::ValueId) -> Dim {
 
 #[test]
 fn an_expert_parallel_rank_dispatches_its_tokens_to_the_experts() {
-    let catalog = poem_compiler::catalog::repository();
     for row in ROWS {
-        let whole = catalog
-            .deployment(row)
-            .unwrap_or_else(|| panic!("`{row}` is listed"))
-            .trace(Platform::Cuda);
-        let split = catalog
-            .parse(&format!("{row}-ep{EP}"))
-            .unwrap_or_else(|| panic!("`{row}-ep{EP}` parses"));
-        let trace = split
+        let whole = poem_compiler::testing::deployment(row).trace(Platform::Cuda);
+        let trace = poem_compiler::testing::deployment(&format!("{row}-ep{EP}"))
             .try_trace(Platform::Cuda)
             .unwrap_or_else(|why| panic!("`{row}-ep{EP}` lowers: {why}"));
         poem_ir::check::check(&trace).unwrap_or_else(|faults| panic!("`{row}-ep{EP}`: {faults:?}"));

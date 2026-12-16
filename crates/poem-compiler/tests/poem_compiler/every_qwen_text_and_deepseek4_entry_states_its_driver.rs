@@ -31,7 +31,20 @@ fn every_qwen_text_and_deepseek4_entry_states_its_driver() {
         let want = match entry {
             // Older packages, and families other tests hold.
             "qwen3_moe" | "qwen3_embed" | "qwen3_vl" | "qwen3_asr" | "qwen3_tts" => continue,
+            // They hear, speak or see.
+            e if ["qwen3_asr_", "qwen3_tts_", "qwen3_vl_", "qwen25_vl_"]
+                .iter()
+                .any(|family| e.starts_with(family)) =>
+            {
+                continue;
+            }
             "qwen25_vl" | "qwen3_next_80b_a3b" | "qwen3_next_80b_a3b_mini" => continue,
+            e if ["qwen3_asr_", "qwen3_tts_", "qwen3_vl_", "qwen25_vl_"]
+                .iter()
+                .any(|family| e.starts_with(family)) =>
+            {
+                continue;
+            }
             // DeepSeek's turns over Qwen 2.5's graph.
             "r1_distill_qwen_1p5b" => Some((
                 "deepseek".to_string(),

@@ -1,12 +1,30 @@
 //! Token text on the guest side: a special token found by its literal, and
 //! sampled tokens decoded to text as they come.
 //!
-//! `tokenizer.wit` has no name lookup; [`token_id`] finds the token whose
+//! [`token_id`] is of the model's only tokenizer. It finds the token whose
 //! bytes spell a literal: among the special tokens first, then the whole
 //! vocabulary (a template's markers, `<think>` say, are often added tokens
 //! not flagged special).
 
 use std::sync::OnceLock;
+
+/// One of the model's tokenizers, [`get`] by the name the model gives it.
+pub use crate::pie::inferlet::tokenizer::Handle as Tokenizer;
+pub use crate::pie::inferlet::tokenizer::{Piece, get, list};
+
+/// The model's only tokenizer. A model of none or of several is refused,
+/// its tokenizers named.
+pub fn only() -> Result<Tokenizer, String> {
+    let names = list();
+    let [name] = &names[..] else {
+        return Err(if names.is_empty() {
+            "this model has no tokenizer".into()
+        } else {
+            format!("this model has the tokenizers {names:?}: ask for one by name")
+        });
+    };
+    get(name).ok_or_else(|| format!("this model lists the tokenizer `{name}` and gives none"))
+}
 
 /// The id of the one token that spells `literal` (`"<|im_start|>"`,
 /// `"<think>"`), if the model's tokenizer has one: a special token first,

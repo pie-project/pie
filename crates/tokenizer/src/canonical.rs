@@ -25,6 +25,12 @@ pub const OBJECTS: [&str; 5] = [
 
 pub const OPTIONAL_OBJECTS: [&str; 1] = [UNIGRAM_SCORES];
 
+/// The object `name` of the tokenizer that goes by `prefix`.
+#[must_use]
+pub fn under(prefix: &str, name: &str) -> String {
+    format!("{prefix}/{}", name.trim_start_matches("tokenizer/"))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CanonicalTokenizer {
     pub byte_fallback: Vec<u8>,
@@ -67,6 +73,23 @@ impl CanonicalTokenizer {
             vocab_bytes,
             vocab_offsets,
         })
+    }
+
+    /// [`Self::objects`], each under `prefix` in place of `tokenizer`: the
+    /// names one of several tokenizers of an artifact goes by.
+    #[must_use]
+    pub fn objects_under(&self, prefix: &str) -> Vec<(String, Vec<u8>)> {
+        (self.objects().into_iter())
+            .map(|(name, bytes)| (under(prefix, name), bytes.to_vec()))
+            .collect()
+    }
+
+    /// [`Self::from_objects`] of those [`Self::objects_under`] names.
+    pub fn from_objects_under(
+        prefix: &str,
+        mut read: impl FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Self> {
+        Self::from_objects(|name| read(&under(prefix, name)))
     }
 
     pub fn byte_size(&self) -> usize {
@@ -113,6 +136,7 @@ enum DummyPrefixDescriptor {
     #[default]
     None,
     EverySegment,
+    EveryUnmarkedSegment,
     FirstSegment,
 }
 
@@ -135,6 +159,8 @@ enum PipelineDescriptor {
         unk_token_id: Option<u32>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         join_with_space: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space_id: Option<u32>,
     },
     ByteFallbackReplace {
         normalizer_from: String,
@@ -144,6 +170,14 @@ enum PipelineDescriptor {
         dummy_prefix: DummyPrefixDescriptor,
         #[serde(default)]
         strip_decoder_marker: bool,
+        /// The normalizer's steps before spaces become markers; an artifact
+        /// baked before they were kept ran none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        normalizers: Vec<crate::normalize::StepDescriptor>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        split_markers: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        split_cjk: bool,
     },
     Unigram {
         replacement: String,
@@ -182,6 +216,10 @@ struct AddedTokenDescriptor {
     lstrip: bool,
     #[serde(default)]
     rstrip: bool,
+    /// Whether the model states it as text; an artifact baked before it was
+    /// kept states none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    text: bool,
 }
 
 impl Tokenizer {
@@ -264,6 +302,7 @@ impl Tokenizer {
                 special: self.special_token_ids.binary_search(&token.id).is_ok(),
                 lstrip: token.lstrip,
                 rstrip: token.rstrip,
+                text: token.text,
             })
             .collect()
     }
@@ -336,10 +375,12 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
             splitters,
             unk_token_id,
             join_with_space,
+            space_id,
         } => PipelineDescriptor::CharBpe {
             splitters: describe_splitters(splitters),
             unk_token_id: *unk_token_id,
             join_with_space: *join_with_space,
+            space_id: *space_id,
         },
         Pipeline::ByteFallbackReplace {
             normalizer_from,
@@ -347,6 +388,9 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
             unk_token_id,
             dummy_prefix,
             strip_decoder_marker,
+            normalizers,
+            split_markers,
+            split_cjk,
         } => PipelineDescriptor::ByteFallbackReplace {
             normalizer_from: normalizer_from.clone(),
             normalizer_to: normalizer_to.clone(),
@@ -354,9 +398,16 @@ fn describe_pipeline(pipeline: &Pipeline) -> PipelineDescriptor {
             dummy_prefix: match dummy_prefix {
                 DummyPrefix::None => DummyPrefixDescriptor::None,
                 DummyPrefix::EverySegment => DummyPrefixDescriptor::EverySegment,
+                DummyPrefix::EveryUnmarkedSegment => DummyPrefixDescriptor::EveryUnmarkedSegment,
                 DummyPrefix::FirstSegment => DummyPrefixDescriptor::FirstSegment,
             },
             strip_decoder_marker: *strip_decoder_marker,
+            normalizers: normalizers
+                .iter()
+                .map(crate::normalize::Step::describe)
+                .collect(),
+            split_markers: *split_markers,
+            split_cjk: *split_cjk,
         },
         Pipeline::RawChar => PipelineDescriptor::RawChar,
     }
@@ -440,6 +491,7 @@ impl Tokenizer {
                 special: token.special,
                 lstrip: token.lstrip,
                 rstrip: token.rstrip,
+                text: token.text,
             })
             .collect();
         Tokenizer::new(bpe, pipeline, added_tokens)?
@@ -537,10 +589,12 @@ fn rebuild_pipeline(
             splitters,
             unk_token_id,
             join_with_space,
+            space_id,
         } => Pipeline::CharBpe {
             splitters: rebuild_splitters(&splitters)?,
             unk_token_id,
             join_with_space,
+            space_id,
         },
         PipelineDescriptor::ByteFallbackReplace {
             normalizer_from,
@@ -548,6 +602,9 @@ fn rebuild_pipeline(
             unk_token_id,
             dummy_prefix,
             strip_decoder_marker,
+            normalizers,
+            split_markers,
+            split_cjk,
         } => Pipeline::ByteFallbackReplace {
             normalizer_from,
             normalizer_to,
@@ -555,9 +612,16 @@ fn rebuild_pipeline(
             dummy_prefix: match dummy_prefix {
                 DummyPrefixDescriptor::None => DummyPrefix::None,
                 DummyPrefixDescriptor::EverySegment => DummyPrefix::EverySegment,
+                DummyPrefixDescriptor::EveryUnmarkedSegment => DummyPrefix::EveryUnmarkedSegment,
                 DummyPrefixDescriptor::FirstSegment => DummyPrefix::FirstSegment,
             },
             strip_decoder_marker,
+            normalizers: normalizers
+                .iter()
+                .map(crate::normalize::Step::rebuild)
+                .collect::<Result<Vec<_>>>()?,
+            split_markers,
+            split_cjk,
         },
         PipelineDescriptor::WordPiece {
             prefix,

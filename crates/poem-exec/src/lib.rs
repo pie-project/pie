@@ -26,4 +26,4 @@ pub use dispatch::{
     Dispatch, DispatchAttn, DispatchCollective, DispatchConv, DispatchElemwise, DispatchFused,
     DispatchGather, DispatchLinear, DispatchProbe, DispatchSampling, DispatchSsm,
 };
-pub use error::{Error, KernelError, Result};
+pub use error::{Error, KernelError, Result, refuse_ops};

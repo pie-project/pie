@@ -59,11 +59,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 fn is_deterministic_schema_state(mask: &[u32], vocab: u32, digit_tokens: &[u32]) -> bool {
-    if !digit_tokens.is_empty()
-        && digit_tokens
-            .iter()
-            .all(|&t| bit_allowed(mask, t as usize))
-    {
+    if !digit_tokens.is_empty() && digit_tokens.iter().all(|&t| bit_allowed(mask, t as usize)) {
         return false;
     }
     let mut count = 0u32;

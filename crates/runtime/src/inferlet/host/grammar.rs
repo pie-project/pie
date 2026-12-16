@@ -21,9 +21,16 @@ impl std::fmt::Debug for Grammar {
     }
 }
 
-pub(crate) fn grammar_compiler() -> &'static GrammarCompiler {
+/// The compiler of grammars over the model's only tokenizer. One of none or
+/// of several is refused.
+pub(crate) fn grammar_compiler() -> Result<&'static GrammarCompiler> {
     static COMPILER: OnceLock<GrammarCompiler> = OnceLock::new();
-    COMPILER.get_or_init(|| GrammarCompiler::new(crate::model::model().tokenizer().clone()))
+    if let Some(compiler) = COMPILER.get() {
+        return Ok(compiler);
+    }
+    let model = crate::model::model();
+    let tokenizer = model.tokenizer()?.tokenizer().clone();
+    Ok(COMPILER.get_or_init(|| GrammarCompiler::new(tokenizer)))
 }
 
 impl pie::inferlet::grammar::HostGrammar for ProcessCtx {
@@ -31,7 +38,7 @@ impl pie::inferlet::grammar::HostGrammar for ProcessCtx {
         &mut self,
         schema: String,
     ) -> Result<Result<Resource<Grammar>, String>> {
-        match grammar_compiler().compile_json_schema(&schema, &JsonSchemaOptions::default()) {
+        match grammar_compiler()?.compile_json_schema(&schema, &JsonSchemaOptions::default()) {
             Ok(compiled) => {
                 let grammar = Grammar { compiled };
                 Ok(Ok(self.ctx().table.push(grammar)?))
@@ -42,13 +49,13 @@ impl pie::inferlet::grammar::HostGrammar for ProcessCtx {
 
     async fn json(&mut self) -> Result<Resource<Grammar>> {
         let grammar = Grammar {
-            compiled: grammar_compiler().compile_builtin_json()?,
+            compiled: grammar_compiler()?.compile_builtin_json()?,
         };
         Ok(self.ctx().table.push(grammar)?)
     }
 
     async fn from_regex(&mut self, pattern: String) -> Result<Result<Resource<Grammar>, String>> {
-        match grammar_compiler().compile_regex(&pattern) {
+        match grammar_compiler()?.compile_regex(&pattern) {
             Ok(compiled) => {
                 let grammar = Grammar { compiled };
                 Ok(Ok(self.ctx().table.push(grammar)?))
@@ -58,7 +65,7 @@ impl pie::inferlet::grammar::HostGrammar for ProcessCtx {
     }
 
     async fn from_ebnf(&mut self, ebnf: String) -> Result<Result<Resource<Grammar>, String>> {
-        match grammar_compiler().compile_ebnf(&ebnf, "root") {
+        match grammar_compiler()?.compile_ebnf(&ebnf, "root") {
             Ok(compiled) => {
                 let grammar = Grammar { compiled };
                 Ok(Ok(self.ctx().table.push(grammar)?))
@@ -114,7 +121,7 @@ fn sealed_by(template: Option<&dyn chat_template::Instruct>) -> Vec<u32> {
 /// A matcher at the start of what a client wrote.
 pub(crate) fn compile_matcher(source: &client::GrammarSource) -> Result<Matcher> {
     use client::GrammarSource;
-    let compiler = grammar_compiler();
+    let compiler = grammar_compiler()?;
     let compiled = match source {
         GrammarSource::JsonSchema(schema) => {
             compiler.compile_json_schema(schema, &JsonSchemaOptions::default())?

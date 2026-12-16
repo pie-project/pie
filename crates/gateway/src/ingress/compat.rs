@@ -9,6 +9,11 @@
 //!   every message `{"event"?: name, "data": value}` is one SSE frame (a
 //!   string `data` goes out as-is, anything else as JSON).
 //! - `return` — one JSON body, status 200.
+//! - a file (`session.send-file`, `send-pcm`, `send-frames`) — the body is the
+//!   file's bytes, sent as they come, its content type told by the extension
+//!   of its name. The bytes of every later file follow them. A turn that
+//!   fails after that aborts the connection, so a cut-off body is never taken
+//!   for a whole one.
 //! - `error` — `{"status": n, "body": …}` becomes exactly that response;
 //!   any other error text is a 500.
 //!
@@ -49,6 +54,7 @@ use futures::{Stream, StreamExt};
 use ids::TenantId;
 use serde_json::{Value, json};
 
+use super::multipart::{self, Unread};
 use crate::GatewayState;
 use crate::ingress::identity::REQUEST_ID_HEADER;
 use crate::session::{Identity, Resume, SessionError, SessionHandle, TokenRx, TurnInput};
@@ -67,22 +73,31 @@ pub fn route(inferlet: &'static str) -> MethodRouter<GatewayState> {
               body: Result<Bytes, BytesRejection>| async move {
             match body {
                 Ok(body) => relay(state, inferlet, uri, query, headers, body).await,
-                Err(why) => unread(inferlet, &why),
+                Err(why) if why.status() == StatusCode::PAYLOAD_TOO_LARGE => too_large(
+                    inferlet,
+                    multipart::boundary(&headers).map(|_| multipart::largest_file()),
+                ),
+                Err(why) => refused(inferlet, why.status(), &why.body_text()),
             }
         },
     )
 }
 
-/// A body that was not read, for its size or otherwise, in the error shape of
-/// the API `inferlet` speaks.
-fn unread(inferlet: &str, why: &BytesRejection) -> Response {
-    let status = why.status();
+/// A body past the limit: as it came, or, where it is a form, as the JSON it
+/// is read into, which a file of at most `largest` bytes fits.
+fn too_large(inferlet: &str, largest: Option<usize>) -> Response {
+    let mut message = format!("request too large: the limit is {MAX_CLIENT_FRAME_BYTES} bytes");
+    if let Some(largest) = largest {
+        message += &format!(
+            " as JSON, its files in base64; the largest file that fits is {largest} bytes"
+        );
+    }
+    refused(inferlet, StatusCode::PAYLOAD_TOO_LARGE, &message)
+}
+
+/// A body that was not read, in the error shape of the API `inferlet` speaks.
+fn refused(inferlet: &str, status: StatusCode, message: &str) -> Response {
     let large = status == StatusCode::PAYLOAD_TOO_LARGE;
-    let message = if large {
-        format!("request too large: the limit is {MAX_CLIENT_FRAME_BYTES} bytes")
-    } else {
-        why.body_text()
-    };
     let body = match inferlet {
         "compat-anthropic" => {
             let kind = if large {
@@ -337,16 +352,16 @@ fn oversize(message: &str) -> Option<Response> {
     })
 }
 
-/// A route whose model states no driver to run it: nothing a retry changes,
-/// and the answer says what does.
+/// A route no driver is bound to run: the server has no such route until its
+/// operator configures one, and the answer says how.
 fn undriven(message: &str) -> Option<Response> {
     message.starts_with(client::NO_DRIVER).then(|| {
         (
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::NOT_FOUND,
             Json(json!({"error": {
                 "message": message,
                 "type": "invalid_request_error",
-                "param": "model",
+                "param": null,
                 "code": "no_driver",
             }})),
         )
@@ -548,7 +563,20 @@ async fn relay(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let body: Value = if body.is_empty() {
+    let body: Value = if let Some(boundary) = multipart::boundary(&headers) {
+        let read = match boundary {
+            Ok(boundary) => multipart::object(body, boundary).await,
+            Err(why) => Err(why),
+        };
+        match read {
+            Ok(object) => object,
+            Err(Unread::TooLarge { largest }) => return too_large(inferlet, Some(largest)),
+            Err(Unread::Malformed(why)) => {
+                let message = format!("body is not a form: {why}");
+                return refused(inferlet, StatusCode::BAD_REQUEST, &message);
+            }
+        }
+    } else if body.is_empty() {
         Value::Object(Default::default())
     } else {
         match serde_json::from_slice(&body) {
@@ -630,7 +658,15 @@ async fn relay(
                     _ => continue, // stdout / stderr: the inferlet's own noise
                 }
             }
-            Some(Tokens::Chunk(ServerMessage::File { .. })) => continue,
+            Some(Tokens::Chunk(ServerMessage::File {
+                name, chunk_data, ..
+            })) => {
+                let rest = futures::stream::unfold((rx, handle), |(mut rx, handle)| async move {
+                    let token = rx.recv().await?;
+                    Some((token, (rx, handle)))
+                });
+                return file_response(name.as_deref(), chunk_data, rest);
+            }
             Some(Tokens::Eos) => {
                 return error_body(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -655,6 +691,65 @@ async fn relay(
             }
         };
     }
+}
+
+/// A file's content type, by the extension of the name it was sent under.
+fn content_type(name: Option<&str>) -> &'static str {
+    let extension = name
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, extension)| extension.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("wav") => "audio/wav",
+        Some("pcm") => "audio/pcm",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("mp4") => "video/mp4",
+        Some("json") => "application/json",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The reply a file opens: `first`, its first bytes, then those of every file
+/// in `rest` as they come, until the turn returns. A turn that ends any other
+/// way ends the body in an error, which aborts the connection: the status is
+/// sent by then, and nothing else can say the body is not whole.
+fn file_response(
+    name: Option<&str>,
+    first: Vec<u8>,
+    rest: impl Stream<Item = Tokens> + Send + 'static,
+) -> Response {
+    let rest = futures::stream::unfold(Some(Box::pin(rest)), |rest| async move {
+        let mut rest = rest?;
+        loop {
+            let why = match rest.next().await {
+                Some(Tokens::Chunk(ServerMessage::File { chunk_data, .. })) => {
+                    return Some((Ok(Bytes::from(chunk_data)), Some(rest)));
+                }
+                Some(Tokens::Chunk(ServerMessage::ProcessEvent { event, value, .. })) => {
+                    match event.as_str() {
+                        "return" => return None,
+                        "error" => value,
+                        _ => continue, // stdout, stderr and messages are no file's
+                    }
+                }
+                Some(Tokens::Chunk(ServerMessage::Response {
+                    ok: false, result, ..
+                })) => result,
+                Some(Tokens::Chunk(_)) => continue,
+                Some(Tokens::Eos) | None => "the turn ended without returning".to_string(),
+            };
+            tracing::warn!(error = %why, "a reply failed after its first bytes were sent");
+            return Some((Err(std::io::Error::other(why)), None));
+        }
+    });
+    let body = futures::stream::once(async move { Ok(Bytes::from(first)) }).chain(rest);
+    (
+        [(header::CONTENT_TYPE, content_type(name))],
+        axum::body::Body::from_stream(body),
+    )
+        .into_response()
 }
 
 fn body_response(value: &str) -> Response {
@@ -926,6 +1021,81 @@ mod tests {
         }
     }
 
+    fn file(name: &str, bytes: &[u8]) -> Tokens {
+        Tokens::Chunk(ServerMessage::File {
+            process_id: "p".into(),
+            file_hash: String::new(),
+            chunk_index: 0,
+            total_chunks: 1,
+            chunk_data: bytes.to_vec(),
+            name: Some(name.into()),
+        })
+    }
+
+    fn event(event: &str, value: &str) -> Tokens {
+        Tokens::Chunk(ServerMessage::ProcessEvent {
+            process_id: "p".into(),
+            event: event.into(),
+            value: value.into(),
+        })
+    }
+
+    /// The bytes of every file a turn sends are one body, whatever it prints
+    /// between them.
+    #[tokio::test]
+    async fn the_files_a_turn_sends_are_its_reply() {
+        let rest = vec![
+            event("stdout", "decoding"),
+            file("speech.pcm", b"cd"),
+            file("speech.pcm", b"ef"),
+            event("return", ""),
+            file("speech.pcm", b"late"),
+        ];
+        let response = file_response(
+            Some("speech.pcm"),
+            b"ab".to_vec(),
+            futures::stream::iter(rest),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/pcm");
+        let body = axum::body::to_bytes(response.into_body(), 64).await;
+        assert_eq!(&body.unwrap()[..], b"abcdef");
+    }
+
+    /// A body cut off by a failure never ends as a whole one does.
+    #[tokio::test]
+    async fn a_reply_that_fails_after_its_first_bytes_is_aborted() {
+        let refused = Tokens::Chunk(ServerMessage::Response {
+            corr_id: CORR,
+            ok: false,
+            result: "gone".into(),
+        });
+        for end in [
+            Some(event("error", "the codec failed")),
+            Some(refused),
+            Some(Tokens::Eos),
+            None,
+        ] {
+            let said = format!("{end:?}");
+            let rest = [file("a.wav", b"cd")].into_iter().chain(end);
+            let response = file_response(
+                Some("a.wav"),
+                b"ab".to_vec(),
+                futures::stream::iter(rest.collect::<Vec<_>>()),
+            );
+            let body = axum::body::to_bytes(response.into_body(), 64).await;
+            assert!(body.is_err(), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_file_s_content_type_is_its_extension_s() {
+        assert_eq!(content_type(Some("speech.wav")), "audio/wav");
+        assert_eq!(content_type(Some("CLIP.MP4")), "video/mp4");
+        assert_eq!(content_type(Some("file")), "application/octet-stream");
+        assert_eq!(content_type(None), "application/octet-stream");
+    }
+
     #[test]
     fn a_reply_keeps_what_its_frames_covered_and_the_client_never_sees_it() {
         let mut kept = Kept::default();
@@ -1104,10 +1274,9 @@ mod tests {
                 Bytes::from_request(request, &()).await
             };
             assert!(read(MAX_CLIENT_FRAME_BYTES).await.is_ok());
-            let response = unread(
-                inferlet,
-                &read(MAX_CLIENT_FRAME_BYTES + 1).await.unwrap_err(),
-            );
+            let why = read(MAX_CLIENT_FRAME_BYTES + 1).await.unwrap_err();
+            assert_eq!(why.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+            let response = too_large(inferlet, None);
             assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
             let body = axum::body::to_bytes(response.into_body(), 4096)
                 .await
@@ -1138,10 +1307,10 @@ mod tests {
     }
 
     #[test]
-    fn a_model_stating_no_driver_is_the_requests_error() {
-        let said = format!("{}: `q.poem` names none", client::NO_DRIVER);
+    fn a_route_with_no_driver_configured_is_not_found() {
+        let said = format!("{}, so nothing answers this route", client::NO_DRIVER);
         let response = undriven(&said).expect("answered");
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(undriven("no program compat-openai is installed").is_none());
     }
 

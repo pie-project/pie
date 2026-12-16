@@ -42,7 +42,12 @@ pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
     for (at, m) in rest.iter().enumerate() {
         match m.role {
             Role::User | Role::System => {
-                p.control("<|user|>").data(&m.content);
+                p.control("<|user|>");
+                if m.role == Role::User {
+                    p.user(&m.content, &[NO_THINK]);
+                } else {
+                    p.data(&m.content);
+                }
                 if m.role == Role::User && off && !m.content.ends_with(NO_THINK) {
                     p.control(NO_THINK);
                 }

@@ -631,6 +631,32 @@ impl Metal {
         let mut pending = Vec::with_capacity(frame.steps.len());
         let mut refused = None;
         for (index, step) in frame.steps.iter().enumerate() {
+            // An asynchronous frame stops where its next step would wait on
+            // the device, for an arm or for a frame its fence waits out (a
+            // pass of its own instances, or of one sharing their rings, still
+            // to land): waiting here would hold the caller, and with it the
+            // landing of the step it waits on, until this submit returned,
+            // the next frame encoded. The caller lands what lands meanwhile
+            // and submits the rest (`engine::FrameTicket`). A shard serving
+            // alone stops so before its first step too, a ticket of none: a
+            // prompt pass's first token reaches its guest before the decode
+            // staged behind it is encoded. Past its first step, any shard
+            // stops where no arm is free. Every step in flight was fired
+            // with the completion sink, which tells its landing: the caller
+            // waits for that landing as this submit would have.
+            if engine::Completion::asynchronous(self)
+                && self.shell.as_ref().is_some_and(|shell| {
+                    if shell.serves_alone() && self.sink.is_some() {
+                        let instances: Vec<InstanceId> =
+                            step.attachments.iter().map(|a| a.instance).collect();
+                        !shell.step_stages_without_waiting(&instances)
+                    } else {
+                        index > 0 && !shell.stages_without_waiting()
+                    }
+                })
+            {
+                break;
+            }
             if let Some(next) = frame.steps.get(index + 1) {
                 engine::Completion::expect_fire(self, next);
             }
@@ -1180,7 +1206,11 @@ impl Engine for Metal {
             },
             has_lora: true,
             pages_per_lane: false,
-            hold_for_arrivals: false,
+            // A short prompt's fire costs its weights' read whatever its
+            // rows (every expert's, on a MoE): requests arriving together
+            // prefill in one fire, the later ones not waiting out the
+            // first one's (one frame of prompts goes at a time).
+            hold_for_arrivals: true,
             has_attn_page_mask: false,
             draft_block: shell.trace().drafter.map_or(0, |d| d.rows),
             draft_mask_token: shell.trace().drafter.map_or(0, |d| d.mask_token),
@@ -2198,7 +2228,63 @@ fn channel_shape(registration: &ChannelRegistration) -> crate::program::ChannelS
     }
 }
 
-type PipelineKeyText = (String, String, String, Option<[u64; 2]>);
+/// A listed pipeline's file, entrypoint, stamp, page strides and function
+/// constants: what a later boot of the same load builds it by.
+pub(crate) type PipelineKeyText = (
+    String,
+    String,
+    String,
+    Option<[u64; 2]>,
+    Vec<(u32, crate::kernels_metal::encode::FunctionConst)>,
+);
+
+/// A pipeline's function constants as a list line's field: `-` for none,
+/// else `index=` a kind letter and the value, comma-separated.
+fn constants_text(constants: &[(u32, crate::kernels_metal::encode::FunctionConst)]) -> String {
+    use crate::kernels_metal::encode::FunctionConst;
+    if constants.is_empty() {
+        return "-".to_string();
+    }
+    constants
+        .iter()
+        .map(|&(index, value)| match value {
+            FunctionConst::Bool(b) => format!("{index}=b{}", u8::from(b)),
+            FunctionConst::U32(v) => format!("{index}=u{v}"),
+            FunctionConst::I32(v) => format!("{index}=i{v}"),
+            FunctionConst::F32Bits(v) => format!("{index}=f{v}"),
+            FunctionConst::U64(v) => format!("{index}=l{v}"),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// [`constants_text`] read back: `None` where a constant does not parse.
+fn constants_of(text: &str) -> Option<Vec<(u32, crate::kernels_metal::encode::FunctionConst)>> {
+    use crate::kernels_metal::encode::FunctionConst;
+    if text == "-" {
+        return Some(Vec::new());
+    }
+    text.split(',')
+        .map(|one| {
+            let (index, value) = one.split_once('=')?;
+            let index = index.parse().ok()?;
+            let (kind, value) = value.split_at_checked(1)?;
+            let value = match kind {
+                "b" => FunctionConst::Bool(match value {
+                    "0" => false,
+                    "1" => true,
+                    _ => return None,
+                }),
+                "u" => FunctionConst::U32(value.parse().ok()?),
+                "i" => FunctionConst::I32(value.parse().ok()?),
+                "f" => FunctionConst::F32Bits(value.parse().ok()?),
+                "l" => FunctionConst::U64(value.parse().ok()?),
+                _ => return None,
+            };
+            Some((index, value))
+        })
+        .collect()
+}
 
 /// The keys a boot of the load `key` listed at `path`: `None` where there
 /// is no list, it was written for another key, or a line does not parse.
@@ -2221,7 +2307,11 @@ fn read_pipeline_keys(path: &std::path::Path, key: &str) -> Option<Vec<PipelineK
                     Some([k.parse().ok()?, v.parse().ok()?])
                 }
             };
-            Some((file, entry, stamp, strides))
+            // A pipeline specialized by function constants is listed with
+            // them: built without, a fire naming them would find it
+            // unbuilt once the pipelines are sealed.
+            let constants = constants_of(parts.next()?)?;
+            Some((file, entry, stamp, strides, constants))
         })
         .collect()
 }
@@ -2231,9 +2321,12 @@ fn read_pipeline_keys(path: &std::path::Path, key: &str) -> Option<Vec<PipelineK
 /// the next boot a walk.
 fn write_pipeline_keys(path: &std::path::Path, key: &str, keys: &[PipelineKeyText]) {
     let mut text = format!("{key}\n");
-    for (file, entry, stamp, strides) in keys {
+    for (file, entry, stamp, strides, constants) in keys {
         let strides = strides.map_or_else(|| "-".to_string(), |[k, v]| format!("{k},{v}"));
-        text.push_str(&format!("{file}\t{entry}\t{stamp}\t{strides}\n"));
+        let constants = constants_text(constants);
+        text.push_str(&format!(
+            "{file}\t{entry}\t{stamp}\t{strides}\t{constants}\n"
+        ));
     }
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -2320,6 +2413,42 @@ mod pipeline_cache {
                 "other.metalarchive"
             ]
         );
+    }
+
+    /// A listed pipeline comes back with its function constants: built
+    /// without them, a fire naming them finds it unbuilt once sealed.
+    #[test]
+    fn a_listed_pipeline_keeps_its_function_constants() {
+        use crate::kernels_metal::encode::FunctionConst;
+        let path =
+            std::env::temp_dir().join(format!("pie-pipeline-keys-{}.keys", std::process::id()));
+        let key = "metal-pipelines-3|Apple M5|Version 27|1:2|aa|s1";
+        let keys: Vec<PipelineKeyText> = vec![
+            (
+                "a.metal".into(),
+                "plain".into(),
+                String::new(),
+                None,
+                Vec::new(),
+            ),
+            (
+                "b.metal".into(),
+                "specialized".into(),
+                "s".into(),
+                Some([16, 32]),
+                vec![
+                    (12, FunctionConst::Bool(true)),
+                    (13, FunctionConst::U32(7)),
+                    (14, FunctionConst::I32(-3)),
+                    (15, FunctionConst::F32Bits(1.5f32.to_bits())),
+                    (16, FunctionConst::U64(1 << 40)),
+                ],
+            ),
+        ];
+        write_pipeline_keys(&path, key, &keys);
+        let read = read_pipeline_keys(&path, key);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read, Some(keys));
     }
 }
 
@@ -2481,12 +2610,8 @@ mod held_tables {
     /// never whole beside the dense planes.
     #[test]
     fn a_held_load_charges_a_token_id_table_at_its_floor() {
-        const NAME: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
-        let trace = poem_compiler::catalog::deployment(NAME)
-            .cloned()
-            .or_else(|| poem_compiler::catalog::repository().parse(NAME))
-            .unwrap_or_else(|| panic!("no package spells `{NAME}`"))
-            .trace(poem_ir::Platform::Metal);
+        const NAME: &str = "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16";
+        let trace = poem_compiler::testing::deployment(NAME).trace(poem_ir::Platform::Metal);
         let host = mxfp8_rows(&trace);
         assert!(host.len() >= 2, "{NAME} gathers no MXFP8 table: {host:?}");
         let budgets = ceiling_budgets();
@@ -2539,11 +2664,8 @@ mod held_tables {
     #[test]
     fn a_tensor_parallel_rank_streams_its_band_of_a_table_and_its_routed_banks() {
         use poem_compiler::project::{MeshPlan, project_all_stages};
-        const NAME: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
-        let dep = poem_compiler::catalog::deployment(NAME)
-            .cloned()
-            .or_else(|| poem_compiler::catalog::repository().parse(NAME))
-            .unwrap_or_else(|| panic!("no package spells `{NAME}`"));
+        const NAME: &str = "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16";
+        let dep = poem_compiler::testing::deployment(NAME);
         let whole = dep
             .recorded(poem_ir::Platform::Metal)
             .expect("the miniature traces");

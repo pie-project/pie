@@ -1,0 +1,21 @@
+# Mixtral 8x22B (`mistralai/Mixtral-8x22B-Instruct-v0.1`): eight experts, two a row,
+# over Mistral's 32768-id vocabulary.
+
+load("./lib/llama.poem", "llama", "MISTRAL_V3_TOKENIZER")
+
+D8X22B = struct(
+    layers = 56,
+    vocab = 32768,
+    hidden = 6144,
+    q_heads = 48,
+    kv_heads = 8,
+    head_dim = 128,
+    inter = 16384,
+    experts = 8,
+    top_k = 2,
+    theta = 1000000.0,
+    eps = 1e-5,
+    tokenizer = MISTRAL_V3_TOKENIZER,
+)
+
+MODEL = llama(D8X22B, driver = "inst", driver_args = {"format": "v3"})

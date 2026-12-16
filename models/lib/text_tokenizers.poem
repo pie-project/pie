@@ -64,6 +64,27 @@ GEMMA4_TEXT_TOKENIZER = tokenizer.sentencepiece_bpe(
     roles = {"pad": "<pad>"},
 )
 
+# Mistral Small 3.1's (FLUX.2 [dev]'s encoder; the gated release ships the
+# public one's file, its sha256 alike): byte-level BPE over Llama 3's split,
+# a word the vocabulary holds whole its token, its first 1000 ids the added
+# tokens.
+MISTRAL3_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 131072,
+    split = LLAMA3_SPLIT_REGEX,
+    prefer_whole_token = True,
+    specials = {
+        "<unk>": 0,
+        "<s>": 1,
+        "</s>": 2,
+        "[INST]": 3,
+        "[/INST]": 4,
+        "<pad>": 11,
+        "[SYSTEM_PROMPT]": 17,
+        "[/SYSTEM_PROMPT]": 18,
+    },
+    roles = {"bos": "<s>", "pad": "<pad>"},
+)
+
 # T5's (FLUX.1's and SD 3.5's T5-v1.1-XXL encoder): a SentencePiece Unigram,
 # spaces as `▁` and one prepended to the text, its 32000 pieces then the 100
 # `<extra_id_N>` sentinels, which its embedding's 32128 rows pad past.
@@ -90,7 +111,7 @@ UMT5_TOKENIZER = tokenizer.unigram(
 # digit, runs of anything else but spaces.
 CLIP_SPLIT_REGEX = r"<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+"
 
-def clip_tokenizer(pad):
+def clip_tokenizer(pad, specials = {}, text = []):
     """CLIP's, padded with `pad`: byte-level BPE over lowercased text, a
     word's last piece spelled with `</w>`."""
     return tokenizer.byte_bpe(
@@ -100,14 +121,15 @@ def clip_tokenizer(pad):
         collapse_whitespace = True,
         lowercase = True,
         end_of_word = "</w>",
-        specials = {"<|startoftext|>": 49406, "<|endoftext|>": 49407},
+        specials = {"<|startoftext|>": 49406, "<|endoftext|>": 49407} | specials,
         roles = {"bos": "<|startoftext|>", "eos": "<|endoftext|>", "pad": pad},
+        text = text,
     )
 
 # CLIP-L's, and OpenCLIP bigG's (SDXL's and SD 3.5's second encoder): the
-# same files, padded with `!`.
+# same files, padded with `!`, so each `!` a prompt says is the padding's id.
 CLIP_L_TOKENIZER = clip_tokenizer("<|endoftext|>")
-CLIP_G_TOKENIZER = clip_tokenizer("!")
+CLIP_G_TOKENIZER = clip_tokenizer("!", specials = {"!": 0}, text = ["!"])
 
 # Muse's split: letters apart by case, each with its contraction, digits
 # three at a time, a slash kept with the punctuation before it.

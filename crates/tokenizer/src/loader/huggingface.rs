@@ -330,6 +330,7 @@ fn added_tokens_of(root: &serde_json::Value) -> Result<Vec<AddedToken>> {
             special: hf.special,
             lstrip: hf.lstrip,
             rstrip: hf.rstrip,
+            text: false,
         });
     }
     Ok(out)
@@ -424,8 +425,13 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
                     && (!lowercase || token.content.chars().all(|c| !c.is_uppercase()))
             }
             Pipeline::ByteFallbackReplace {
-                normalizer_from, ..
-            } => !token.content.contains(normalizer_from.as_str()),
+                normalizer_from,
+                normalizers,
+                ..
+            } => {
+                !token.content.contains(normalizer_from.as_str())
+                    && crate::normalize::normalize(normalizers, &token.content) == token.content
+            }
             _ => false,
         };
         ensure!(
@@ -440,6 +446,7 @@ fn from_hf(hf: HfTokenizerJson) -> Result<Tokenizer> {
             special: token.special,
             lstrip: token.lstrip,
             rstrip: token.rstrip,
+            text: false,
         });
     }
 
@@ -593,12 +600,14 @@ fn compile_sentencepiece_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
     } else {
         sequence_children(normalizer, "normalizers")?
     };
-    if normalizers
-        .first()
-        .is_some_and(|n| node_type(n) == "Precompiled")
-    {
-        normalizers.remove(0);
-    }
+    let first = normalizers.first().copied();
+    let before_marker = match first.filter(|n| node_type(n) == "Precompiled") {
+        Some(precompiled) => {
+            normalizers.remove(0);
+            crate::normalize::steps_of(Some(precompiled))?
+        }
+        None => Vec::new(),
+    };
 
     let (dummy_prefix, replace_node) = if normalizers.len() == 2 {
         ensure!(
@@ -662,6 +671,9 @@ fn compile_sentencepiece_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
             unk_token_id: Some(unk_token_id),
             dummy_prefix,
             strip_decoder_marker,
+            normalizers: before_marker,
+            split_markers: false,
+            split_cjk: false,
         },
         raw_byte_keys: false,
         normalizes_text: true,
@@ -712,7 +724,7 @@ fn compile_metaspace_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
         .context("Metaspace requires prepend_scheme")?;
     let dummy_prefix = match prepend_scheme {
         "first" => DummyPrefix::FirstSegment,
-        "always" => DummyPrefix::EverySegment,
+        "always" => DummyPrefix::EveryUnmarkedSegment,
         other => bail!("unsupported Metaspace prepend_scheme: {other}"),
     };
     ensure!(
@@ -742,6 +754,12 @@ fn compile_metaspace_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
             unk_token_id: Some(unk_token_id),
             dummy_prefix,
             strip_decoder_marker: true,
+            normalizers: crate::normalize::steps_of(hf.normalizer.as_ref())?,
+            split_markers: pre_tokenizer
+                .get("split")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            split_cjk: false,
         },
         raw_byte_keys: false,
         normalizes_text: true,
@@ -1046,6 +1064,7 @@ fn compile_char_bpe_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile> {
             splitters,
             unk_token_id,
             join_with_space,
+            space_id: None,
         },
         raw_byte_keys: false,
         normalizes_text: false,
@@ -1157,6 +1176,9 @@ fn compile_byte_fallback_profile(hf: &HfTokenizerJson) -> Result<CompiledProfile
             unk_token_id: Some(unk_token_id),
             dummy_prefix: DummyPrefix::None,
             strip_decoder_marker: false,
+            normalizers: Vec::new(),
+            split_markers: false,
+            split_cjk: false,
         },
         raw_byte_keys: false,
         normalizes_text: true,

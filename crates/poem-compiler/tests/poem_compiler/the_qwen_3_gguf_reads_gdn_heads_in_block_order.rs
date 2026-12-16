@@ -4,7 +4,7 @@
 //! spelling of a tower or an MTP head is settled: serving one is refused.
 
 use crate::programs::program;
-use crate::sparse_gguf::{Kv, Scratch, sparse_by};
+use crate::sparse_gguf::{Kv, Scratch, sized_stating, sparse_by};
 use poem::Dtype;
 
 /// What the program `entry` reads at bf16 of a GGUF stating `kvs`, `seed`
@@ -124,6 +124,72 @@ fn a_gguf_s_fused_projections_are_taken_apart() {
             assert!(read.contains(&format!("blk.0.{from}")), "{name}: {read}");
         }
     }
+}
+
+#[test]
+fn qwen3_next_s_betas_and_alphas_are_taken_apart_head_by_head() {
+    let seed: Vec<String> = (0..3).map(|l| format!("blk.{l}.ssm_ba.weight")).collect();
+    let scratch = Scratch::new("qwen3-next-ba");
+    let log = reads(&scratch, "qwen35_tiny.poem", &[arch("qwen3next")], &seed);
+    for (weight, rows) in [
+        ("in_b", "indices: [0, 1, 4, 5, 8, 9, 12, 13]"),
+        ("in_a", "indices: [2, 3, 6, 7, 10, 11, 14, 15]"),
+    ] {
+        let read = read_of(&log, &format!("layers.0.gdn.{weight}"));
+        assert!(
+            read.contains("blk.0.ssm_ba.weight") && read.contains(rows),
+            "{read}"
+        );
+    }
+}
+
+/// Qwen3.5-0.8B's BF16 GGUF (`unsloth/Qwen3.5-0.8B-GGUF`), as its header
+/// names and shapes its tensors: each weight the entry serves is there, at its
+/// shape. Every fourth layer is full attention, the rest gated delta.
+#[test]
+fn a_published_gguf_holds_every_weight_its_entry_reads() {
+    let every: Vec<u64> = (0..24).collect();
+    let attention: Vec<u64> = (3..24).step_by(4).collect();
+    let delta: Vec<u64> = (0..24).filter(|l| l % 4 != 3).collect();
+    let rows: [(&str, &[u64], &[u64]); 20] = [
+        ("attn_norm.weight", &[1024], &every),
+        ("post_attention_norm.weight", &[1024], &every),
+        ("ffn_down.weight", &[1024, 3584], &every),
+        ("ffn_gate.weight", &[3584, 1024], &every),
+        ("ffn_up.weight", &[3584, 1024], &every),
+        ("ssm_a", &[16], &delta),
+        ("ssm_conv1d.weight", &[6144, 4], &delta),
+        ("ssm_dt.bias", &[16], &delta),
+        ("ssm_alpha.weight", &[16, 1024], &delta),
+        ("ssm_beta.weight", &[16, 1024], &delta),
+        ("attn_qkv.weight", &[6144, 1024], &delta),
+        ("attn_gate.weight", &[2048, 1024], &delta),
+        ("ssm_norm.weight", &[128], &delta),
+        ("ssm_out.weight", &[1024, 2048], &delta),
+        ("attn_q.weight", &[4096, 1024], &attention),
+        ("attn_k.weight", &[512, 1024], &attention),
+        ("attn_v.weight", &[512, 1024], &attention),
+        ("attn_q_norm.weight", &[256], &attention),
+        ("attn_k_norm.weight", &[256], &attention),
+        ("attn_output.weight", &[1024, 2048], &attention),
+    ];
+    let mut tensors = vec![
+        ("token_embd.weight".to_string(), vec![248320, 1024], true),
+        ("output_norm.weight".to_string(), vec![1024], true),
+    ];
+    for (name, shape, layers) in rows {
+        tensors.extend(
+            layers
+                .iter()
+                .map(|l| (format!("blk.{l}.{name}"), shape.to_vec(), true)),
+        );
+    }
+    let scratch = Scratch::new("qwen35-0p8b-published");
+    let src = sized_stating(&scratch.0.join("0p8b.gguf"), &[arch("qwen35")], &tensors);
+    let holding = program("qwen35_d0p8b.poem").held_of(&src).unwrap();
+    let holding = holding.expect("a format reads it");
+    assert_eq!(holding.missed, None);
+    assert_eq!(holding.held, holding.weights);
 }
 
 #[test]

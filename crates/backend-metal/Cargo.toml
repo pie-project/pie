@@ -100,6 +100,7 @@ objc2-metal = { version = "0.3", default-features = false, features = [
 cc = "1"
 
 [dev-dependencies]
+poem-compiler = { package = "pie-poem-compiler", path = "../poem-compiler", features = ["test-support"] }
 backend-metal = { path = ".", features = ["fault-injection", "test-limits"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 backend-cpu = { path = "../backend-cpu" }

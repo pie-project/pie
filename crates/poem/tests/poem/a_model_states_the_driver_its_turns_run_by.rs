@@ -1,7 +1,8 @@
 //! A model states the driver a host runs its turns by and the knobs it
 //! reads (`model(..., driver = "chatml", driver_args = {...})`), each knob
-//! a bool, an int or a string: what [`Program::driver`] answers. Anything
-//! else is refused by name when the model is made.
+//! plain data (a bool, an int, a finite float, a string, or a list or a dict
+//! of them): what [`Program::driver`] answers. Anything else is refused by
+//! its path when the model is made.
 
 use poem::star::{Program, Source};
 
@@ -45,15 +46,57 @@ fn a_model_states_its_driver_and_the_plain_knobs_it_reads() {
 }
 
 #[test]
+fn a_knob_nests_lists_and_dicts_whose_order_states_nothing() {
+    let stated = |args: &str| {
+        let program = opened(&format!(r#"driver = "d", driver_args = {args},"#))
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        program.driver().expect("a driver stated").1
+    };
+    let args = stated(
+        r#"{"features": {"hop": 160, "floor": 0.25}, "clip": [[3, 2, 2], []], "scale": 1.0, "axes": {}}"#,
+    );
+    assert_eq!(
+        args,
+        serde_json::json!({
+            "features": {"hop": 160, "floor": 0.25}, "clip": [[3, 2, 2], []], "scale": 1.0, "axes": {}
+        })
+    );
+    let other = stated(
+        r#"{"axes": {}, "scale": 1.0, "clip": [[3, 2, 2], []], "features": {"floor": 0.25, "hop": 160}}"#,
+    );
+    assert_eq!(args.to_string(), other.to_string());
+    assert_eq!(
+        args.to_string(),
+        r#"{"axes":{},"clip":[[3,2,2],[]],"features":{"floor":0.25,"hop":160},"scale":1.0}"#
+    );
+}
+
+#[test]
 fn a_knob_that_is_no_plain_value_or_names_no_driver_is_refused() {
     for (stated, said) in [
         (
-            r#"driver = "chatml", driver_args = {"x": [1]},"#,
-            "the knob `x` is a bool, an int or a string",
+            r#"driver = "chatml", driver_args = {"x": None},"#,
+            "the knob `x` is a bool, an int of 32 bits, a float, a string",
         ),
         (
-            r#"driver = "chatml", driver_args = {"x": 1.5},"#,
-            "the knob `x` is a bool, an int or a string",
+            r#"driver = "chatml", driver_args = {"x": {"y": [1, (2,)]}},"#,
+            "the knob `x.y[1]` is a bool",
+        ),
+        (
+            r#"driver = "chatml", driver_args = {"x": {"y": float("inf")}},"#,
+            "the knob `x.y` is a finite float",
+        ),
+        (
+            r#"driver = "chatml", driver_args = {"x": float("nan")},"#,
+            "the knob `x` is a finite float",
+        ),
+        (
+            r#"driver = "chatml", driver_args = {"x": {1: True}},"#,
+            "a knob of `x` is named",
+        ),
+        (
+            r#"driver = "chatml", driver_args = {"x": [[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]},"#,
+            "nests past 16 levels",
         ),
         (
             r#"driver = "chatml", driver_args = [1],"#,

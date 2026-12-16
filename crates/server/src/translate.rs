@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::Result;
+use runtime::inferlet::driver::Driver;
 
 use crate::backend::ModelEngines;
 use crate::config;
@@ -13,6 +14,7 @@ pub fn build(
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     engines: ModelEngines,
     metadata: runtime::model::ModelMetadata,
+    driver: Option<Driver>,
 ) -> Result<runtime::bootstrap::Config> {
     if engines.groups.is_empty() {
         anyhow::bail!(
@@ -22,7 +24,7 @@ pub fn build(
         );
     }
     let model = build_model(user, engines, metadata)?;
-    runtime_config(user, builtins, model)
+    runtime_config(user, builtins, model, driver)
 }
 
 /// A runtime with no engine over `artifact`, keyed by its stamped `deployment`.
@@ -32,6 +34,7 @@ pub fn build_without_engine(
     artifact: &Path,
     deployment: &str,
     metadata: runtime::model::ModelMetadata,
+    driver: Option<Driver>,
 ) -> Result<runtime::bootstrap::Config> {
     let model = runtime::bootstrap::ModelConfig {
         memory_yield: user.engine.memory.yields()?,
@@ -44,18 +47,119 @@ pub fn build_without_engine(
         scheduler: scheduler(&user.runtime, 0),
         media_device: media_device(&user.engine),
     };
-    runtime_config(user, builtins, model)
+    runtime_config(user, builtins, model, driver)
 }
 
-/// Every driver this build embeds. The browser embeds none.
+/// The driver `[model] driver` binds, where it names one.
+///
+/// # Errors
+///
+/// There is no such driver, or what it names is no component; or
+/// `driver_args` is stated with no driver to read it.
+pub fn configured_driver(model: &config::ModelConfig) -> Result<Option<Driver>> {
+    let Some(name) = &model.driver else {
+        anyhow::ensure!(
+            model.driver_args.is_none(),
+            "model.driver_args: knobs of no driver; name it by `[model] driver` or `--driver`"
+        );
+        return Ok(None);
+    };
+    driver(name, model.driver_args_json()?).map(Some)
+}
+
+/// The driver the entry `program` states (`model(..., driver = ...)`), where
+/// it states one: what serves with none configured.
+///
+/// # Errors
+///
+/// As [`configured_driver`]. A build that embeds no driver and finds none of
+/// the name serves with none.
+pub fn stated_driver(program: &poem::star::Program) -> Result<Option<Driver>> {
+    let Some((name, args)) = program.driver() else {
+        return Ok(None);
+    };
+    match driver(&name, args) {
+        Ok(driver) => Ok(Some(driver)),
+        Err(why) if embeds_drivers() => {
+            Err(why.context(format!("`{}` states the driver `{name}`", program.entry())))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// The driver that serves: the one `configured`, else the one `program`
+/// states.
+fn resolved(
+    configured: Option<Driver>,
+    program: Option<&poem::star::Program>,
+) -> Result<Option<Driver>> {
+    match (configured, program) {
+        (None, Some(program)) => stated_driver(program),
+        (configured, _) => Ok(configured),
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-pub fn drivers() -> Vec<runtime::bootstrap::BuiltinProgram> {
-    builtins::drivers().iter().map(program_of).collect()
+fn embeds_drivers() -> bool {
+    !builtins::drivers().is_empty()
+}
+
+/// The driver `spec` names with `args` as its knobs: a path's component, or a
+/// name's, from an install, the checkout, or (until drivers are packaged)
+/// this binary.
+#[cfg(not(target_arch = "wasm32"))]
+fn driver(spec: &str, args: serde_json::Value) -> Result<Driver> {
+    let embedded = builtins::drivers()
+        .iter()
+        .find(|driver| driver.name == spec);
+    let (component, source, from): (&'static [u8], &'static str, String) =
+        match daemon::paths::driver_component(spec) {
+            Ok((path, bytes)) => {
+                anyhow::ensure!(
+                    bytes.starts_with(b"\0asm\x0d\0\x01\0"),
+                    "driver `{spec}`: {} is not a WebAssembly component",
+                    path.display()
+                );
+                match embedded.filter(|driver| driver.component == bytes) {
+                    Some(same) => (same.component, same.source, path.display().to_string()),
+                    // Both held for the process, which binds one driver.
+                    None => {
+                        let source = blake3::hash(&bytes).to_hex().to_string();
+                        (
+                            Box::leak(bytes.into_boxed_slice()),
+                            Box::leak(source.into_boxed_str()),
+                            path.display().to_string(),
+                        )
+                    }
+                }
+            }
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
+                let Some(embedded) = embedded else {
+                    let names: Vec<&str> = builtins::drivers().iter().map(|d| d.name).collect();
+                    anyhow::bail!("{why}; this pie embeds {names:?}");
+                };
+                (embedded.component, embedded.source, "this binary".into())
+            }
+            Err(why) => return Err(why.into()),
+        };
+    tracing::info!(driver = spec, %from, "the driver of the HTTP API routes");
+    Ok(Driver {
+        name: spec.to_string(),
+        component,
+        source,
+        args,
+    })
+}
+
+/// The browser serves no HTTP route and embeds no driver.
+#[cfg(target_arch = "wasm32")]
+fn driver(spec: &str, _args: serde_json::Value) -> Result<Driver> {
+    anyhow::bail!("driver `{spec}`: the browser's build has no HTTP route to serve by one")
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn drivers() -> Vec<runtime::bootstrap::BuiltinProgram> {
-    Vec::new()
+fn embeds_drivers() -> bool {
+    false
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,6 +182,7 @@ fn runtime_config(
     user: &config::Config,
     builtin_programs: Vec<runtime::bootstrap::BuiltinProgram>,
     model: runtime::bootstrap::ModelConfig,
+    driver: Option<Driver>,
 ) -> Result<runtime::bootstrap::Config> {
     #[cfg(not(target_arch = "wasm32"))]
     let policy = {
@@ -88,13 +193,16 @@ fn runtime_config(
     #[cfg(target_arch = "wasm32")]
     let policy = None;
 
-    // The API routes run the served model's driver, where a program states it.
+    // The API routes run the driver configured, else the one the served
+    // entry states.
     let served = runtime::catalog::served_program();
-    let builtin_programs = runtime::inferlet::driver::route(
-        builtin_programs,
-        &drivers(),
-        served.as_ref().and_then(|d| Some(&*d.program()?.program)),
-    )?;
+    let program = served.as_ref().and_then(|d| Some(&*d.program()?.program));
+    let driver = resolved(driver, program)?;
+    if driver.is_none() && program.is_some() {
+        tracing::info!("no `[model] driver` is configured: the HTTP API routes answer 404");
+    }
+    let builtin_programs =
+        runtime::inferlet::driver::route(builtin_programs, driver.as_ref(), program.is_some());
 
     let cache_dir = user.effective_cache_dir();
     #[cfg(not(target_arch = "wasm32"))]
@@ -115,6 +223,7 @@ fn runtime_config(
             .as_ref()
             .map(|dir| (dir.clone(), user.runtime.snapshot_budget.as_bytes())),
         builtin_programs,
+        driver_args: driver.map(|driver| driver.args),
         verbose: user.server.verbose,
         log_dir: None,
         telemetry: runtime::bootstrap::TelemetryConfig {
@@ -172,16 +281,8 @@ fn build_model(
     let group0_caps = engines.groups[0].caps.clone();
     let snapshot_dir = engines.groups[0].snapshot_dir.clone();
     let engines_facts = engines.groups[0].facts.trace_name.clone();
-    let tokenizer_path = if metadata.tokenizer.is_some() || snapshot_dir.is_file() {
-        snapshot_dir.clone()
-    } else {
-        let tokenizer_json = snapshot_dir.join("tokenizer.json");
-        if tokenizer_json.exists() {
-            tokenizer_json
-        } else {
-            snapshot_dir.join("tiktoken.model")
-        }
-    };
+    // Where its tokenizer is read from, unless the artifact carries it.
+    let tokenizer_path = snapshot_dir.clone();
 
     let engines = engines
         .groups
@@ -283,5 +384,99 @@ fn kept_disk(
             }
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(model: &str) -> config::Config {
+        config::Config::parse(&format!(
+            "[model]\nname = \"m\"\nsource = \"/no/such/weights.zt\"\n{model}\n\
+             [engine]\ntype = \"cpu\"\ndevice = [\"cpu:0\"]\n"
+        ))
+        .unwrap_or_else(|e| panic!("{e:#}"))
+    }
+
+    fn bound(model: &str) -> Result<Option<Driver>> {
+        configured_driver(&config(model).model)
+    }
+
+    #[test]
+    fn a_driver_is_bound_by_name_or_by_path_with_its_args_as_stated() {
+        assert!(bound("").unwrap().is_none());
+        let named = bound("driver = \"chatml\"").unwrap().expect("bound");
+        assert!(named.component.starts_with(b"\0asm"));
+        assert_eq!(named.args, serde_json::json!({}));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mine = dir.path().join("mine.wasm");
+        std::fs::write(&mine, b"\0asm\x0d\0\x01\0").unwrap();
+        let args = "driver_args = { thinks = false, tools = \"xml\", depth = { of = [1, 2.5] } }";
+        let own = bound(&format!("driver = {mine:?}\n{args}"))
+            .unwrap()
+            .expect("bound");
+        assert_eq!(own.component, b"\0asm\x0d\0\x01\0");
+        assert_eq!(
+            own.args,
+            serde_json::json!({"thinks": false, "tools": "xml", "depth": {"of": [1, 2.5]}})
+        );
+        // What is no component is refused, as are knobs with no driver.
+        std::fs::write(&mine, b"(module)").unwrap();
+        let why = bound(&format!("driver = {mine:?}")).unwrap_err();
+        assert!(
+            why.to_string().contains("not a WebAssembly component"),
+            "{why}"
+        );
+        let why = bound(args).unwrap_err().to_string();
+        assert!(why.contains("knobs of no driver"), "{why}");
+    }
+
+    #[test]
+    fn a_missing_driver_is_refused_before_the_weights_are_looked_for() {
+        for (driver, looked) in [
+            ("no_such", "share/pie/drivers/no_such.wasm"),
+            (
+                "no_such",
+                "drivers/target/wasm32-wasip3/release/no_such.wasm",
+            ),
+            ("no_such", "this pie embeds"),
+            ("/no/such.wasm", "/no/such.wasm"),
+        ] {
+            let why = crate::boot::Embedded::load(
+                &config(&format!("driver = {driver:?}")),
+                crate::boot::Engine::None,
+                Vec::new(),
+            )
+            .err()
+            .expect("refused");
+            let why = format!("{why:#}");
+            assert!(
+                why.contains(&format!("no driver `{driver}`")) && why.contains(looked),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_configured_driver_and_args_win_over_an_entrys() {
+        let entry = "MODEL = model(struct(), lambda s, inputs: None, driver = \"latent\", \
+                     driver_args = {\"steps\": 4})\n";
+        let source = poem::star::Source::files([("entry.poem", entry)]).unwrap();
+        let program = poem::star::Program::open(&source, "entry.poem").unwrap();
+        let stated = resolved(None, Some(&program)).unwrap().expect("stated");
+        assert_eq!(
+            (stated.name.as_str(), stated.args),
+            ("latent", serde_json::json!({"steps": 4}))
+        );
+        let configured = bound("driver = \"chatml\"").unwrap();
+        let won = resolved(configured, Some(&program))
+            .unwrap()
+            .expect("bound");
+        assert_eq!(
+            (won.name.as_str(), won.args),
+            ("chatml", serde_json::json!({}))
+        );
     }
 }

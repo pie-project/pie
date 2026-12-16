@@ -140,6 +140,9 @@ pub struct Config {
     /// The built-in inferlets: the system's programs, each under whatever
     /// the operator installs of its name in `inferlets_dir`.
     pub builtin_programs: Vec<BuiltinProgram>,
+    /// The knobs of the driver bound to the API routes, carried to it in each
+    /// request's Envelope (`[model] driver_args`); `None` with none bound.
+    pub driver_args: Option<serde_json::Value>,
     pub verbose: bool,
     pub log_dir: Option<PathBuf>,
     pub telemetry: TelemetryConfig,
@@ -665,6 +668,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     // (`sandbox_pool`), so what those hold is already out of it.
     let wasm_engine = init_wasmtime(&config.runtime)?;
 
+    crate::inferlet::driver::bind(config.driver_args.clone());
     program::spawn(
         &wasm_engine,
         config.inferlets_dir.clone(),
@@ -1147,7 +1151,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
 /// Looked up the home's own cache first, then the covers committed for the
 /// engines' devices (`::engine::Engine::committed_covers`, the same entries
 /// under the same key), then measured; where every engine skips measuring
-/// (`skipped`, `[engine] measure = false`), or the model states no driver to
+/// (`skipped`, `[engine] measure = false`), or no driver is bound to
 /// launch, the estimate in place of the warm runs ([`cover_estimate`]), said by name and kept nowhere.
 async fn host_cover(
     model: &str,
@@ -1167,11 +1171,11 @@ async fn host_cover(
     }
     // What the warm runs launch: the API routes' program. Under
     // `measure = false` one that is not installed (the tab's has none) names
-    // no key; a model that states no driver has none to launch either way.
+    // no key; with no driver bound there is none to launch either way.
     let reference = program::ProgramRef::parse("compat-openai")?;
     let sampler = match program::resolve(None, &reference).await {
         Ok(built) => Some(built),
-        Err(why) if skipped || crate::inferlet::driver::undriven().is_some() => {
+        Err(why) if skipped || !crate::inferlet::driver::is_bound() => {
             tracing::info!(%why, "the host cover's sampler names no key: none is read");
             None
         }
@@ -1189,7 +1193,7 @@ async fn host_cover(
         CoverChoice::Measure => {
             let Some(sampler) = &sampler else {
                 return Ok((
-                    cover_estimate("the model states no driver, so no program runs a warm decode"),
+                    cover_estimate("no driver is bound, so no program runs a warm decode"),
                     false,
                 ));
             };
@@ -1545,11 +1549,12 @@ fn verify_config(config: &Config) -> Result<()> {
     let model = &config.model;
     ensure!(
         model.metadata.tokenizer.is_some()
-            || model::is_standalone_tokenizer_file(&model.tokenizer_path)
+            || model::states_tokenizers(&model.model_id, &model.tokenizer_path)
+            || model::tokenizers::may_hold(&model.tokenizer_path)
             || model::deployment_allows_absent_tokenizer(&model.model_id, &model.tokenizer_path),
-        "Model {:?}: tokenizer not found at {:?}",
+        "Model {:?} has no tokenizer: {}",
         model.name,
-        model.tokenizer_path
+        model::tokenizers::wanted(&model.tokenizer_path)
     );
     for (i, dev) in model.engines.iter().enumerate() {
         ensure!(

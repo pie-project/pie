@@ -16,7 +16,7 @@
 
 load("./attn.poem", "attend_mla", "index_rope")
 load("./checkpoints.poem", "read_expr", "read_stacked_bank", "read_tensor", "read_weight")
-load("./codec.poem", "kept")
+load("./codec.poem", "kept", "land", "mx_widened")
 load("./elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load(
     "./hyper.poem",
@@ -337,7 +337,17 @@ def read_attention(b, a, at, c, part):
     read_weight(b, a.q_b_proj, [at("self_attn.q_b_proj.weight")], rows = q_b_rows(c), quantized = "read", part = part)
     read_weight(b, a.kv_a_proj, [at("self_attn.kv_a_proj_with_mqa.weight")], rows = kv_a_rows(c), quantized = "read", part = part)
     read_tensor(b, a.kv_a_norm.w, at("self_attn.kv_a_layernorm.weight"), part = part)
-    read_weight(b, a.kv_b_proj, at("self_attn.kv_b_proj.weight"), quantized = "widen", part = part)
+    kv_b = at("self_attn.kv_b_proj.weight")
+    if not b.reads_weights:
+        # No latent product reads a release's MXFP8: served as stored, held
+        # bf16 whichever release stores it.
+        b.reads_leaf(a.kv_b_proj, kv_b, yields = dtype.bf16)
+        if part != None:
+            b.reads_part(part, kv_b)
+    elif a.kv_b_proj != None and has(at("self_attn.kv_b_proj.weight_scale")):
+        land(b, a.kv_b_proj, mx_widened(b, kv_b))
+    else:
+        read_tensor(b, a.kv_b_proj, kv_b, part = part)
     read_tensor(b, a.gate, at("self_attn.linear_gate.weight"), part = part)
     read_weight(b, a.o_proj, [at("self_attn.o_proj.weight")], quantized = "read", part = part)
     read_tensor(b, a.sink, at("self_attn.learnable_sink_param"), part = part)

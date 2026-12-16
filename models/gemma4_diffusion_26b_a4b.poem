@@ -1,0 +1,30 @@
+# DiffusionGemma 26B-A4B: Gemma 4 26B-A4B as a block-diffusion text model,
+# self-conditioned through a GeGLU residual gate.
+
+load("./lib/gemma4_diffusion.poem", "diffusion_gemma")
+
+A4B = struct(
+    layers = 30,
+    vocab = 262144,
+    hidden = 2816,
+    q_heads = 16,
+    kv_heads = 8,
+    global_kv_heads = 2,
+    inter = 2112,
+    window = 1024,
+    full_every = 6,
+    head_dim = 256,
+    global_head_dim = 512,
+    global_rotary_dim = 128,
+    theta_local = 10000.0,
+    theta_global = 1000000.0,
+    sm_scale = 1.0,
+    softcap = 30.0,
+    norm_eps = 1e-6,
+    experts = 128,
+    top_k = 8,
+    moe_inter = 704,
+    self_cond_taps = 64,
+)
+
+MODEL = diffusion_gemma(A4B)

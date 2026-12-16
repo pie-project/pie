@@ -425,6 +425,10 @@ pub(crate) struct PendingFill {
     /// Whether the buffer the fence was encoded in faulted (it runs no
     /// further, so its await need not land).
     pub ended: Box<dyn Fn() -> bool + Send>,
+    /// What the reads of the fill's slots wait on, at the head of the
+    /// buffer after its await: released once the fill's host writes are
+    /// done, with its landing.
+    pub release: Option<crate::device::ctx::HostRelease>,
 }
 
 /// What a held fill's ids name of its param.
@@ -851,6 +855,9 @@ impl<'c> Run<'c> {
             }
             if seat && fault.is_none() && reached() {
                 fault = self.seat_held(&front).err();
+            }
+            if let Some(release) = &front.release {
+                release.release();
             }
             crate::device::host_service::land_word(front.landed.0, front.landed.1);
         }
@@ -1427,6 +1434,11 @@ impl<'c> Run<'c> {
         )?;
         let gate_up_table = self.bank_table(bank);
         self.count_bank(gate_up_table, rt)?;
+        // The register kernels read the weight cache's slots through plain
+        // pointers: a ring fill held for them lands first.
+        if gate_up_table.is_some() {
+            self.ctx().await_host_fills()?;
+        }
         moe::register_glu(
             self.ctx(),
             gate_up,
@@ -1695,6 +1707,9 @@ impl<'c> Run<'c> {
         })?;
         let table = self.bank_table(bank);
         self.count_bank(table, self.tensor(routes)?)?;
+        if table.is_some() {
+            self.ctx().await_host_fills()?;
+        }
         crate::kernels_metal::linear::moe::register_down(
             self.ctx(),
             self.planes(bank)?,
@@ -2312,6 +2327,10 @@ impl<'c> Run<'c> {
                     ))
                 })?
             }
+            Def::Input(RuntimeInput::ImageMarks) => Err(run_fault(format!(
+                "value {at} reads this fire's image marks, which this backend does not \
+                 stage; its load refuses a trace that reads them"
+            )))?,
             Def::Input(RuntimeInput::PatchRoutes) => self.fire.patch_routes.ok_or_else(|| {
                 run_fault(format!(
                     "value {at} reads where this fire's tower rows land, which no lane \

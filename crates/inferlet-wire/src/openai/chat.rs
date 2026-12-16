@@ -12,13 +12,15 @@
 //! `temperature`, `top_p`, `top_k`, the penalties, vLLM's `min_tokens` and
 //! `min_p`, `n`, `logprobs`/`top_logprobs`/`logprobs_mode`, vLLM's
 //! `prompt_logprobs` (an integer, unstreamed, text prompts),
-//! `reasoning_effort` (`none` switches thinking off; `low`, `medium` and
-//! `high`/`xhigh` state the effort a template writes) and
-//! `chat_template_kwargs.enable_thinking`, and an assistant message's
+//! `reasoning_effort` (`none` switches thinking off; `minimal`/`low`,
+//! `medium`, `high` and `xhigh`/`max` state the effort a template writes) and
+//! `chat_template_kwargs.enable_thinking`,
+//! `chat_template_kwargs.preserve_thinking` (read where the model's release
+//! template reads it), and an assistant message's
 //! `reasoning_content` replayed.
 //!
-//! Refused with 400: content parts other than text and images, and a
-//! non-empty `logit_bias`. Every other unknown field is ignored, as OpenAI
+//! Refused with 400: content parts other than text and images, a reasoning
+//! effort of another name, and a non-empty `logit_bias`. Every other unknown field is ignored, as OpenAI
 //! does.
 
 use serde::Deserialize;
@@ -28,10 +30,11 @@ use super::{
     PendingIds, chat_logprob, choices, invalid, no_logit_bias, stop_reason, stop_sequences,
     usage_of,
 };
+use crate::chat::Pictures;
 use crate::error::ApiError;
 use crate::frame::Frame;
 use crate::reply::{Finish, Finished, Host, Logprob, Token};
-use crate::request::{ChatRequest, Effort, Message, Role, Thinking, ToolCall, ToolChoice};
+use crate::request::{ChatRequest, Message, Role, Thinking, ToolCall, ToolChoice};
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -65,7 +68,7 @@ struct Body {
     presence_penalty: Option<f32>,
     frequency_penalty: Option<f32>,
     repetition_penalty: Option<f32>,
-    reasoning_effort: Option<String>,
+    reasoning_effort: Option<Value>,
     chat_template_kwargs: Option<Value>,
     logit_bias: Option<Value>,
 }
@@ -150,7 +153,7 @@ fn push_content(
 
 /// The normalized request: its choices, usage chunk and token labels in
 /// [`ChatRequest::options`].
-pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
+pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiError> {
     let body: Body =
         serde_json::from_value(body).map_err(|e| invalid(format!("request body: {e}"), None))?;
     if body.messages.is_empty() {
@@ -186,8 +189,8 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
         };
         let mut message = Message::new(role);
         push_content(&mut message, m.content, &param)?;
-        if !message.images.is_empty() && role != Role::User {
-            return Err(invalid("only user messages may carry images", Some(&param)));
+        if let (false, Some(why)) = (message.images.is_empty(), pictures.refuse(role)) {
+            return Err(invalid(why, Some(&param)));
         }
         if role == Role::Assistant {
             message.reasoning = m.reasoning_content.or(m.reasoning).unwrap_or_default();
@@ -322,23 +325,14 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
     req.stop_token_ids = body.stop_token_ids.unwrap_or_default();
     req.include_stop_str_in_output = body.include_stop_str_in_output;
     let kwargs = body.chat_template_kwargs.as_ref();
-    let effort = body.reasoning_effort.as_deref().or_else(|| {
-        kwargs
-            .and_then(|k| k.get("reasoning_effort"))
-            .and_then(Value::as_str)
-    });
-    req.thinking = match effort {
-        Some("none") => Thinking::Disabled,
-        Some(_) => Thinking::Enabled,
-        None => Thinking::ModelDefault,
-    };
-    req.effort = match effort {
-        None | Some("none") => None,
-        Some("low" | "minimal") => Some(Effort::Low),
-        Some("medium") => Some(Effort::Medium),
-        Some("high") => Some(Effort::High),
-        Some(_) => Some(Effort::Xhigh),
-    };
+    match &body.reasoning_effort {
+        Some(stated) => super::reasoning_effort(&mut req, Some(stated), "reasoning_effort")?,
+        None => super::reasoning_effort(
+            &mut req,
+            kwargs.and_then(|k| k.get("reasoning_effort")),
+            "chat_template_kwargs.reasoning_effort",
+        )?,
+    }
     if let Some(enable) = kwargs
         .and_then(|k| k.get("enable_thinking"))
         .and_then(Value::as_bool)
@@ -349,6 +343,9 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
             Thinking::Disabled
         };
     }
+    req.preserve_thinking = kwargs
+        .and_then(|k| k.get("preserve_thinking"))
+        .and_then(Value::as_bool);
     req.options.n = n;
     req.options.include_usage = body.stream_options.is_some_and(|o| o.include_usage);
     req.options.tokens_as_ids = body.return_tokens_as_token_ids;
@@ -604,7 +601,7 @@ mod tests {
             ]},
             {"role": "assistant", "content": null},
             {"role": "user", "content": "Go"},
-        ]}))
+        ]}), Pictures::User)
         .expect("the parts parse");
         let text = |s: &str| Part::Text(s.into());
         let [system, user, assistant, bare] = &req.messages[..] else {
@@ -625,8 +622,11 @@ mod tests {
     #[test]
     fn a_logit_bias_is_refused_by_name() {
         let messages = json!([{"role": "user", "content": "Hi"}]);
-        let refused = parse(json!({"messages": messages, "logit_bias": {"50256": -100}}))
-            .expect_err("a logit_bias is refused");
+        let refused = parse(
+            json!({"messages": messages, "logit_bias": {"50256": -100}}),
+            Pictures::User,
+        )
+        .expect_err("a logit_bias is refused");
         assert_eq!(refused.status, 400);
         assert!(
             refused
@@ -635,7 +635,13 @@ mod tests {
                 .contains("logit_bias is not supported")
         );
         for bias in [json!(null), json!({})] {
-            assert!(parse(json!({"messages": messages, "logit_bias": bias})).is_ok());
+            assert!(
+                parse(
+                    json!({"messages": messages, "logit_bias": bias}),
+                    Pictures::User
+                )
+                .is_ok()
+            );
         }
     }
 }

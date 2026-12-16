@@ -75,11 +75,11 @@ const MODELS: &[&str] = &[
     // Mamba state beside attention, routed experts.
     "nemotron3-nano-mini",
     // Compressed pools and hash-routed layers.
-    "dsv4-flash-mini",
+    "deepseek_v4_flash_mini",
     // Dots3's normed k.
-    "dots3-note-mini",
+    "dots3_note_prev_mini",
     // Lightning attention beside full, routed experts.
-    "minimax-m3-mini",
+    "minimax_m3_mini",
     // Windowed and full GQA, routed experts.
     "mimo26-flash-mini",
 ];
@@ -308,7 +308,8 @@ fn write_serving(path: &Path, trace: &Trace, model: &str) {
 fn trace_of(model: &str) -> Trace {
     // A catalog deployment by its full name, as it is deployed (its weights'
     // and kv's formats, its drafter); else a model's bf16 trace.
-    if let Some(deployment) = poem_compiler::catalog::deployment(model) {
+    let listed = || poem_compiler::catalog::deployment(model).cloned();
+    if let Some(deployment) = poem_compiler::testing::mixed(model).or_else(listed) {
         return deployment.trace(Platform::Cuda);
     }
     let mut deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
@@ -3205,7 +3206,7 @@ fn golden_rows() {
     }
     let cache = cache_dir();
     let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["dsv4-flash-mini".to_string()], |_| models());
+        .map_or_else(|_| vec!["deepseek_v4_flash_mini".to_string()], |_| models());
     let want = std::env::var_os("PIE_GOLDEN_CHECK").map(|path| {
         std::fs::read_to_string(&path)
             .unwrap_or_else(|why| panic!("{}: {why}", Path::new(&path).display()))
@@ -4131,7 +4132,7 @@ fn golden_staged_experts() {
     }
     let cache = cache_dir();
     let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
-        |_| vec!["dsv4-flash-mini-u4g64-u2g64-kv-bf16".to_string()],
+        |_| vec!["deepseek_v4_flash_mini-u4g64-u2g64-kv-bf16".to_string()],
         |_| models(),
     );
     for model in models {

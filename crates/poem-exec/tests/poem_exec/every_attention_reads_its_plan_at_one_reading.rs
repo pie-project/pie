@@ -14,7 +14,7 @@ use poem_ir::{Attn, Operation};
 
 #[test]
 fn every_attention_reads_its_plan_at_one_reading_minimax() {
-    let row = poem_compiler::catalog::deployment("minimax-m3-mini-bf16-kv-bf16")
+    let row = poem_compiler::catalog::deployment("minimax_m3_mini-bf16-kv-bf16")
         .expect("the catalog lists MiniMax M3 mini");
     let trace = row.trace(Platform::Metal);
 

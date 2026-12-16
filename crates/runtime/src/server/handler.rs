@@ -605,10 +605,10 @@ impl Session {
         let t0 = crate::rt::Instant::now();
         let program = match program::resolve(Some(&self.tenant), &reference).await {
             Ok(program) => program,
-            Err(why) => match driver::undriven().filter(|_| driver::serves_a_route(inferlet)) {
-                Some(entry) => anyhow::bail!("{}", driver::refusal(&entry, inferlet)),
-                None => return Err(why),
-            },
+            Err(_) if driver::serves_a_route(inferlet) && !driver::is_bound() => {
+                anyhow::bail!("{}", driver::refusal())
+            }
+            Err(why) => return Err(why),
         };
         let resolved = t0.elapsed();
         program::load(&program).await?;

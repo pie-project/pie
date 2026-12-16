@@ -73,6 +73,8 @@ struct Reach {
     window: Option<usize>,
     /// Every key of the lane, past the row's position too (an encoder's attention).
     both: bool,
+    /// Of those past the row's position, how many it reads (None: every one).
+    ahead: Option<usize>,
     rel: Option<(Vec<f32>, poem_ir::Relative)>,
 }
 
@@ -1456,6 +1458,7 @@ impl Run<'_> {
                 window,
                 head_dim,
                 causal,
+                ahead,
                 sm_scale,
                 selected: None,
                 rel,
@@ -1469,6 +1472,7 @@ impl Run<'_> {
                 let reach = Reach {
                     window: window.map(|w| w as usize),
                     both: !causal,
+                    ahead: ahead.map(|keys| keys as usize),
                     rel: match (bias, rel) {
                         (Some(b), Some(rel)) => Some((self.floats(b)?.v.to_vec(), rel)),
                         (None, None) => None,
@@ -1535,12 +1539,7 @@ impl Run<'_> {
             for h in 0..heads {
                 let qh = &q.row(t)[h * hd..(h + 1) * hd];
                 let kh = h / group;
-                // (both ways under a window: the keys within half of it, either side)
-                let first = match (reach.both, reach.window) {
-                    (true, Some(w)) => p.saturating_sub(w / 2),
-                    (false, Some(w)) => (p + 1).saturating_sub(w),
-                    (_, None) => 0,
-                };
+                let first = reach.window.map_or(0, |w| (p + 1).saturating_sub(w));
                 let tau = match &reach.rel {
                     Some((_, rel)) if rel.log_alpha != 0.0 && rel.log_floor != 0 => {
                         let ratio = (p + 1) as f32 / rel.log_floor as f32;
@@ -1552,11 +1551,12 @@ impl Run<'_> {
                     }
                     _ => 1.0,
                 };
-                // (both ways: every key the lane holds)
-                let last = match (reach.both, reach.window) {
-                    (true, Some(w)) => lane.k.len().saturating_sub(1).max(p).min(p + w / 2),
-                    (true, None) => lane.k.len().saturating_sub(1).max(p),
-                    (false, _) => p,
+                // (both ways: every key the lane holds, `ahead` of them past the row's own)
+                let last = if reach.both {
+                    let held = lane.k.len().saturating_sub(1).max(p);
+                    reach.ahead.map_or(held, |keys| held.min(p + keys))
+                } else {
+                    p
                 };
                 let mut scores = Vec::with_capacity(last + 1 - first);
                 for at in first..=last {
@@ -2626,6 +2626,7 @@ mod tests {
             layout: ParamLayout::Natural,
             placement: ParamPlacement::Device,
             experts: None,
+            format: None,
         });
         let push_val =
             |trace: &mut Trace, def: Def, rows: Dim, cols: u64, dtype: Dtype| -> ValueId {

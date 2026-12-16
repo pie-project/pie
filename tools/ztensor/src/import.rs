@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use checkpoint::contract::{BiasBy, Expr, ModelContract, ScaleFactor};
+use checkpoint::contract::{BiasBy, Expr, ModelContract, ScaleFactor, TensorContract, TensorType};
 use checkpoint::executor::Progress;
 use checkpoint::executor::sink::TensorSink;
 use checkpoint::file::meta::CONFIG_OBJECT;
@@ -12,7 +12,9 @@ use checkpoint::file::read::{parse_attributes, parse_metadata};
 use checkpoint::file::write::Writer;
 use checkpoint::file::{Attributes, Metadata, RawTensor};
 use checkpoint::plan::{CONVERT_TILE_MAP_MASK, LoadPlan, StorageInstr, StorageTarget};
-use checkpoint::types::{CheckpointFormat, Encoding, FileId, TensorDecl, TensorId, Visibility};
+use checkpoint::types::{
+    CheckpointFormat, DType, Encoding, FileId, TensorDecl, TensorId, Visibility,
+};
 use checkpoint::verify::ContractView;
 use runtime::engine::load::Platform;
 
@@ -171,6 +173,10 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     // The entry as `--spec` names it (a stem or a path), what the import's
     // own check serves the artifact by again.
     let mut spec_entry = None;
+    let mut picked = match &args.deployment {
+        Some(_) => "named by --deployment".to_string(),
+        None => "named by --spec".to_string(),
+    };
     // One stating no weights is read from the checkpoint, once it is open.
     let mut as_stored = None;
     if let Some(spec) = args.spec.take() {
@@ -271,8 +277,12 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             Ok((name, entry)) => {
                 args.deployment = Some(name);
                 spec_entry = Some(entry);
+                picked = "identified by its weights; `--spec` names another".to_string();
             }
-            Err(why) => closest = Some(why),
+            Err(why) => {
+                picked = format!("the first that fits, as {why}");
+                closest = Some(why);
+            }
         }
     }
     let args = args;
@@ -294,6 +304,14 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     };
     let deployment = deployment.as_str();
     drop(opened);
+    let serves = runtime::engine::load::deployment(deployment)?;
+    eprintln!(
+        "{}{}",
+        picked_line(&source.name, &serves, &picked),
+        Widened::over(&contract, &metadata)
+            .map(|w| format!("; {w}"))
+            .unwrap_or_default()
+    );
 
     let stamp = stamp_of_deployment(deployment, platform)?;
     let final_out = specialized_path(&out_file, &source.name, &stamp, args.out.as_deref());
@@ -378,17 +396,16 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             .count(),
     );
 
-    let tokenizer = compile_tokenizer(&source, &metadata)?;
-    match &tokenizer {
-        Some(canonical) => eprintln!(
-            "convert: tokenizer compiled to {} ({} KiB)",
+    let tokenizers = compile_tokenizers(&source, deployment)?;
+    for (name, canonical) in &tokenizers {
+        eprintln!(
+            "convert: {name} compiled to {} ({} KiB)",
             tokenizer::canonical::VERSION,
             canonical.byte_size() / 1024
-        ),
-        None => eprintln!(
-            "convert: no tokenizer beside the weights — the artifact will carry none, \
-             and serving it needs one from elsewhere"
-        ),
+        );
+    }
+    if tokenizers.is_empty() {
+        eprintln!("convert: WARNING - {}", no_tokenizer(&source));
     }
     let config = match carry_config(&source)? {
         Some(bytes) => {
@@ -432,9 +449,9 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     let copy_bytes: u64 = split.copies.iter().map(|copy| copy.raw.span_bytes).sum();
 
     let mut meta: Vec<(String, Vec<u8>)> = Vec::new();
-    if let Some(canonical) = &tokenizer {
-        for (path, bytes) in canonical.objects() {
-            meta.push((meta_name(path), bytes.to_vec()));
+    for (name, canonical) in &tokenizers {
+        for (path, bytes) in canonical.objects_under(name) {
+            meta.push((meta_name(&path), bytes));
         }
     }
     if let Some(config) = &config {
@@ -1559,21 +1576,13 @@ pub(crate) fn artifact_path(out: &Path, name: &str) -> PathBuf {
     }
 }
 
-fn tokenizer_path(source: &Source) -> Option<PathBuf> {
-    if source.path.is_file() {
-        return None;
-    }
-    for dir in [source.path.clone(), source.path.join("tokenizer")] {
-        let json = dir.join("tokenizer.json");
-        if json.exists() {
-            return Some(json);
-        }
-        let tiktoken = dir.join("tiktoken.model");
-        if tiktoken.exists() {
-            return Some(tiktoken);
-        }
-    }
-    None
+/// What an import that finds no tokenizer says.
+fn no_tokenizer(source: &Source) -> String {
+    format!(
+        "no tokenizer with the weights: the artifact will carry none, and will serve token \
+         ids alone. To have it read text, {} and import again",
+        runtime::model::tokenizers::wanted(&source.path)
+    )
 }
 
 fn backend_word(platform: Platform) -> String {
@@ -1612,17 +1621,6 @@ fn identified(
     match runtime::catalog::identify_entry(&source.path, opened, metadata, platform) {
         Ok(served) => {
             let name = served.name.clone();
-            let or = |none: &str, words: Vec<String>| match words.is_empty() {
-                true => none.to_string(),
-                false => words.join("+"),
-            };
-            eprintln!(
-                "{}: the model entry `{name}` reads it (parts {}, drafter {}); `--spec` names \
-                 another",
-                source.name,
-                or("none", served.deploy.parts.clone()),
-                or("none", served.deploy.drafter.iter().cloned().collect()),
-            );
             runtime::catalog::serve(served);
             Ok(Ok((name.clone(), name)))
         }
@@ -1634,6 +1632,114 @@ fn identified(
             )
         }
         Err(none) => Ok(Err(none)),
+    }
+}
+
+/// What imports `source`, in one line: the model entry or the older package,
+/// and `how` it was picked.
+fn picked_line(source: &str, serves: &runtime::catalog::Deployment, how: &str) -> String {
+    let what = if serves.program().is_some() {
+        "the model entry"
+    } else {
+        "the older package"
+    };
+    let or_none = |words: Vec<&str>| match words.is_empty() {
+        true => "none".to_string(),
+        false => words.join("+"),
+    };
+    format!(
+        "{source}: imported by {what} `{}` as `{}` (parts {}, drafter {}), {how}",
+        serves.origin_name(),
+        serves.name,
+        or_none(serves.deploy.parts.iter().map(String::as_str).collect()),
+        or_none(serves.deploy.drafter.iter().map(String::as_str).collect()),
+    )
+}
+
+/// The weights a checkpoint stores as codes that land as wider floats, and
+/// the bytes that adds.
+#[derive(Debug, PartialEq, Eq)]
+struct Widened {
+    weights: usize,
+    added: u64,
+}
+
+impl std::fmt::Display for Widened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} weight(s) stored as codes are decoded to a wider dtype, {} more than stored",
+            self.weights,
+            crate::ui::bytes(self.added)
+        )
+    }
+}
+
+impl Widened {
+    fn over(contract: &ModelContract, metadata: &Metadata) -> Option<Widened> {
+        let declared: BTreeMap<&str, &TensorContract> = contract
+            .tensors
+            .iter()
+            .map(|t| (t.name.as_str(), t))
+            .collect();
+        let held: BTreeMap<&str, &RawTensor> =
+            metadata.weights().map(|t| (t.name.as_str(), t)).collect();
+        let float =
+            |e: &Encoding| matches!(e, Encoding::Raw(DType::F32 | DType::F16 | DType::Bf16));
+        // Each plane landing as floats, and what it reads through the planes
+        // between.
+        let mut planes: Vec<(u64, BTreeSet<&str>)> = Vec::new();
+        for tensor in &contract.tensors {
+            if !tensor.visibility.is_public() || !float(&tensor.encoding) {
+                continue;
+            }
+            let Some(landed) = tensor.shape.as_ref().and_then(|shape| {
+                TensorType::new(shape.clone(), tensor.encoding.clone())
+                    .byte_size()
+                    .ok()
+            }) else {
+                continue;
+            };
+            let mut reads = BTreeSet::new();
+            let mut open = vec![tensor];
+            let mut seen = BTreeSet::new();
+            while let Some(at) = open.pop() {
+                reads.extend(at.expr.sources());
+                for name in at.expr.outputs() {
+                    if seen.insert(name) {
+                        open.extend(declared.get(name));
+                    }
+                }
+            }
+            if reads
+                .iter()
+                .any(|name| held.get(name).is_some_and(|t| !float(&t.encoding)))
+            {
+                planes.push((landed, reads));
+            }
+        }
+        // A tensor several planes read (a bank's rows) is shared among them.
+        let mut readers: BTreeMap<&str, u64> = BTreeMap::new();
+        for (_, reads) in &planes {
+            for name in reads {
+                *readers.entry(name).or_default() += 1;
+            }
+        }
+        let mut widened = Widened {
+            weights: 0,
+            added: 0,
+        };
+        for (landed, reads) in &planes {
+            let stored: u64 = reads
+                .iter()
+                .filter_map(|name| Some(held.get(name)?.span_bytes / readers[name]))
+                .sum();
+            if *landed > stored {
+                widened.weights += 1;
+                widened.added += landed - stored;
+            }
+        }
+        (widened.weights > 0).then_some(widened)
     }
 }
 
@@ -1684,7 +1790,10 @@ fn pinned_sibling(
         return None;
     }
     let suffix = chosen.strip_prefix(first.model.id.as_str())?;
-    let tokenizer = tokenizer::Tokenizer::from_file(&tokenizer_path(source)?).ok()?;
+    if source.path.is_file() {
+        return None;
+    }
+    let (tokenizer, _) = (runtime::model::tokenizers::unstated(&source.path).ok()?).found?;
     // A release's own chat template, where it ships one: a sibling whose
     // template takes a reasoning effort is not the release whose template
     // takes none (mlx-community's Qwen3.6 conversions carry Qwen3.8's
@@ -1854,6 +1963,7 @@ fn yields<'a>(
             .map(|declared| &declared.encoding),
         Expr::Fill { ty, .. } | Expr::Const { ty, .. } => Some(&ty.encoding),
         Expr::Cast { to, .. } => Some(to),
+        Expr::Sum { .. } => Some(&Encoding::Raw(DType::F32)),
         Expr::Transmute { to, .. } | Expr::Repack { to, .. } => Some(&to.encoding),
         Expr::Slice { src, .. }
         | Expr::Stride { src, .. }
@@ -1979,59 +2089,52 @@ fn bundles_beside(path: &Path) -> Vec<String> {
     found
 }
 
-pub(crate) fn compile_tokenizer(
+/// The tokenizers an artifact of `deployment` carries, each with the name
+/// its objects go under: those its program states, all of them, or the one
+/// an older package finds beside the weights.
+fn compile_tokenizers(
     source: &Source,
-    metadata: &Metadata,
-) -> Result<Option<tokenizer::canonical::CanonicalTokenizer>> {
-    let Some(path) = tokenizer_path(source) else {
-        return gguf_tokenizer(source, metadata);
-    };
-
-    let tokenizer = tokenizer::Tokenizer::from_file(&path).map_err(|err| {
-        anyhow!(
-            "cannot compile {}: {err:#}\n\
-             pie compiles every tokenizer into one of a small number of modern \
-             pipelines, and this one is outside that set. The artifact is not \
-             written, because one without a working tokenizer cannot serve.",
-            path.display()
-        )
-    })?;
-    tokenizer
-        .to_canonical()
-        .map(Some)
-        .map_err(|err| anyhow!("cannot serialize {}: {err:#}", path.display()))
+    deployment: &str,
+) -> Result<Vec<(String, tokenizer::canonical::CanonicalTokenizer)>> {
+    let target = runtime::engine::load::deployment(deployment)?;
+    if let Some(served) = target.program()
+        && !served.program.tokenizers().is_empty()
+    {
+        return runtime::model::tokenizers::compiled(&served.program, &source.path).with_context(
+            || {
+                format!(
+                    "{}: the artifact is not written, because one without a working tokenizer \
+                     cannot serve",
+                    source.name
+                )
+            },
+        );
+    }
+    let one = compile_tokenizer(source)?;
+    Ok(one
+        .map(|one| ("tokenizer".to_string(), one))
+        .into_iter()
+        .collect())
 }
 
-fn gguf_tokenizer(
-    source: &Source,
-    metadata: &Metadata,
-) -> Result<Option<tokenizer::canonical::CanonicalTokenizer>> {
-    if !metadata
-        .files
-        .iter()
-        .any(|file| file.format == CheckpointFormat::Gguf)
-    {
+fn compile_tokenizer(source: &Source) -> Result<Option<tokenizer::canonical::CanonicalTokenizer>> {
+    let read = runtime::model::tokenizers::unstated(&source.path).map_err(|err| {
+        anyhow!(
+            "{err:#}\n\
+             pie compiles every tokenizer into one of a small number of modern \
+             pipelines, and this one is outside that set. The artifact is not \
+             written, because one without a working tokenizer cannot serve."
+        )
+    })?;
+    if let Some(why) = &read.unread {
+        eprintln!("convert: WARNING - {why}");
+    }
+    let Some((tokenizer, from)) = read.found else {
         return Ok(None);
-    }
-    let tables = checkpoint::file::read::parse_tokenizer(&source.path)?;
-    if tables.is_empty() {
-        return Ok(None);
-    }
-    let compiled = tokenizer::loader::gguf::from_tables(&tokenizer::loader::gguf::Tables {
-        model: &tables.model,
-        pre: tables.pre.as_deref(),
-        tokens: &tables.tokens,
-        token_types: &tables.token_types,
-        merges: &tables.merges,
-    })
-    .and_then(|tokenizer| tokenizer.to_canonical());
-    match compiled {
-        Ok(canonical) => Ok(Some(canonical)),
-        Err(why) => {
-            eprintln!("convert: WARNING - this GGUF's own tokenizer does not compile: {why:#}");
-            Ok(None)
-        }
-    }
+    };
+    eprintln!("convert: the tokenizer is read from {}", from.display());
+    (tokenizer.to_canonical().map(Some))
+        .map_err(|err| anyhow!("cannot serialize {}: {err:#}", from.display()))
 }
 
 fn staleness(
@@ -2106,7 +2209,7 @@ struct Group {
     tiled: bool,
 }
 
-/// What each plane the trace reads stands for in its weight: the param's
+/// What each plane the trace reads stands for in its weight: the weight's
 /// format by its dtype's spelling, and the plane's role in it. A companion
 /// plane a trace also reads as a param of its own keeps its role.
 fn planes_of(
@@ -2115,7 +2218,7 @@ fn planes_of(
     use ztensor::format::plane_of::{PlaneOf, Role};
     let mut planes = BTreeMap::new();
     let of = |param: &poem::Param, role| PlaneOf {
-        format: param.dtype.spelling().to_string(),
+        format: param.weight_format().spelling().to_string(),
         role,
     };
     for param in &trace.params {
@@ -2567,6 +2670,90 @@ mod tests {
         two_imports_beside_one_output_spool_apart();
         a_consumed_source_leaves_no_index_over_its_shards();
         import_never_deletes_or_consumes_source_without_explicit_flag();
+        what_imports_a_checkpoint_is_said_in_one_line();
+        codes_landing_as_wider_floats_are_counted_with_what_they_add();
+    }
+
+    fn what_imports_a_checkpoint_is_said_in_one_line() {
+        let package = runtime::engine::load::deployment("gemma4-e4b-vision-bf16-kv-bf16").unwrap();
+        let said = picked_line("gemma", &package, "named by --deployment");
+        assert!(
+            said.starts_with("gemma: imported by the older package `")
+                && said.contains("as `gemma4-e4b-vision-bf16-kv-bf16` (parts vision")
+                && said.ends_with(", named by --deployment")
+                && !said.contains('\n'),
+            "{said}"
+        );
+        let entry = runtime::catalog::Deployment::of_target(
+            runtime::catalog::open_spec("qwen35_d0p8b").unwrap(),
+            poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16),
+        )
+        .unwrap();
+        let said = picked_line("qwen", &entry, "identified by its weights");
+        assert!(
+            said.starts_with("qwen: imported by the model entry `qwen35_d0p8b"),
+            "{said}"
+        );
+    }
+
+    /// Six-bit codes decoded to bf16 through a plane between; a plane kept as
+    /// codes, and one stored as floats, add nothing.
+    fn codes_landing_as_wider_floats_are_counted_with_what_they_add() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.zt");
+        let mut writer = ztensor::Writer::create(&path).unwrap();
+        for (name, shape, leaf, bytes) in [
+            ("kept", vec![64u64, 32], ztensor::Leaf::U32, 64 * 32 * 4),
+            ("norm", vec![64], ztensor::Leaf::BF16, 64 * 2),
+            ("table", vec![64, 48], ztensor::Leaf::U32, 64 * 48 * 4),
+            ("table.scales", vec![64, 4], ztensor::Leaf::BF16, 64 * 4 * 2),
+        ] {
+            writer.add(name, shape, leaf, &vec![0u8; bytes]).unwrap();
+        }
+        writer.finish().unwrap();
+        let metadata = runtime::engine::load::checkpoint_metadata(&path).unwrap();
+        let bf16 = Encoding::Raw(DType::Bf16);
+        let between = TensorContract::new(
+            "between",
+            Expr::src("table".to_string()).scale_per_block(Expr::src("table.scales".to_string())),
+            vec![64, 256],
+            bf16.clone(),
+        )
+        .internal();
+        let mut contract = ModelContract {
+            alignment: 64,
+            tensors: vec![
+                TensorContract::new(
+                    "kept",
+                    Expr::src("kept".to_string()),
+                    vec![64, 32],
+                    Encoding::Raw(DType::U32),
+                ),
+                TensorContract::new(
+                    "norm",
+                    Expr::src("norm".to_string()),
+                    vec![64],
+                    bf16.clone(),
+                ),
+            ],
+            groups: Vec::new(),
+        };
+        assert_eq!(Widened::over(&contract, &metadata), None);
+        contract.tensors.push(between);
+        contract.tensors.push(TensorContract::new(
+            "table",
+            Expr::out("between".to_string()),
+            vec![64, 256],
+            bf16,
+        ));
+        let widened = Widened::over(&contract, &metadata).unwrap();
+        assert_eq!(
+            widened,
+            Widened {
+                weights: 1,
+                added: 64 * 256 * 2 - (64 * 48 * 4 + 64 * 4 * 2),
+            }
+        );
     }
 
     fn import_never_deletes_or_consumes_source_without_explicit_flag() {
@@ -2965,10 +3152,13 @@ mod tests {
     /// A program imported to a target (`--spec`) writes an artifact its
     /// entry serves as stored: each object states its format, the stamp
     /// names the entry alone, and the import's own check is that round trip.
-    #[test]
-    fn a_program_s_target_imports_to_an_artifact_its_entry_serves_as_stored() {
-        let home = tempfile::tempdir().expect("home");
-        let lib = home.path().join("lib");
+    /// Held by each test that imports a program: a process serves one.
+    static SERVED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A two-matrix program's entry, written in `home` with the libraries it
+    /// loads.
+    fn tiny_lm(home: &Path) -> PathBuf {
+        let lib = home.join("lib");
         std::fs::create_dir_all(&lib).expect("lib");
         std::fs::write(
             lib.join("checkpoints.poem"),
@@ -2980,7 +3170,7 @@ mod tests {
             include_str!("../../../models/lib/codec.poem"),
         )
         .expect("codec.poem");
-        let entry = home.path().join("tiny_lm.poem");
+        let entry = home.join("tiny_lm.poem");
         std::fs::write(
             &entry,
             r#"
@@ -3001,6 +3191,115 @@ MODEL = model(
 "#,
         )
         .expect("entry");
+        entry
+    }
+
+    /// A GGUF of `tiny_lm`'s two matrices, holding no tokenizer of its own.
+    fn tiny_gguf(path: &Path) {
+        let string = |out: &mut Vec<u8>, s: &str| {
+            out.extend((s.len() as u64).to_le_bytes());
+            out.extend(s.as_bytes());
+        };
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(2u64.to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        string(&mut out, "general.architecture");
+        out.extend(8u32.to_le_bytes());
+        string(&mut out, "tiny");
+        for (at, name) in ["embed.weight", "head.weight"].into_iter().enumerate() {
+            string(&mut out, name);
+            out.extend(2u32.to_le_bytes());
+            out.extend(16u64.to_le_bytes());
+            out.extend(64u64.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            out.extend((at as u64 * 4096).to_le_bytes());
+        }
+        out.resize(out.len().next_multiple_of(32) + 8192, 0);
+        std::fs::write(path, out).expect("gguf");
+    }
+
+    #[test]
+    fn a_lone_gguf_is_imported_with_the_tokenizer_beside_it() {
+        let _served = SERVED
+            .lock()
+            .expect("another import test failed while serving its program");
+        let home = tempfile::tempdir().expect("home");
+        let entry = tiny_lm(home.path());
+        let folder = home.path().join("gguf");
+        std::fs::create_dir(&folder).expect("folder");
+        let gguf = folder.join("tiny.gguf");
+        tiny_gguf(&gguf);
+        let artifact = home.path().join("tiny.zt");
+        let carried = || {
+            let options = ImportOptions {
+                source: gguf.to_string_lossy().into_owned(),
+                spec: Some(SpecTarget {
+                    entry: entry.to_string_lossy().into_owned(),
+                    weights: None,
+                    kv: None,
+                    parts: Vec::new(),
+                    drafter: None,
+                }),
+                out: Some(artifact.clone()),
+                force: true,
+                platform: PlatformChoice::Explicit(Platform::Cuda),
+                ..ImportOptions::default()
+            };
+            run(options, &mut NoopObserver).unwrap_or_else(|why| panic!("{why:#}"));
+            let written = checkpoint::file::read::parse_metadata(&artifact).expect("artifact");
+            (written.meta_objects())
+                .filter(|object| object.name.contains("/tokenizer/"))
+                .count()
+        };
+
+        // None beside it: an artifact without one, and the folder named.
+        assert_eq!(carried(), 0);
+        let source = Source {
+            path: gguf.clone(),
+            name: "tiny".to_string(),
+            origin: String::new(),
+        };
+        let why = no_tokenizer(&source);
+        assert!(why.contains(&folder.display().to_string()), "{why}");
+
+        // GPT-2's spelling of each byte: itself where it prints, else the
+        // next character past the bytes.
+        let mut past = 255;
+        let atoms = (0..=255u8).enumerate().map(|(id, byte)| {
+            let atom = match byte {
+                b'!'..=b'~' | 0xA1..=0xAC | 0xAE.. => char::from(byte),
+                _ => {
+                    past += 1;
+                    char::from_u32(past).expect("a character")
+                }
+            };
+            (atom.to_string(), serde_json::json!(id))
+        });
+        let mut vocab: serde_json::Map<String, serde_json::Value> = atoms.collect();
+        vocab.insert("ab".to_string(), serde_json::json!(256));
+        let tokenizer = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false,
+                "trim_offsets": false, "use_regex": true},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false,
+                "trim_offsets": false, "use_regex": true},
+            "model": {"type": "BPE", "vocab": vocab, "merges": ["a b"]}
+        });
+        std::fs::write(folder.join("tokenizer.json"), tokenizer.to_string()).expect("tokenizer");
+        assert_eq!(carried(), tokenizer::canonical::OBJECTS.len());
+    }
+
+    #[test]
+    fn a_program_s_target_imports_to_an_artifact_its_entry_serves_as_stored() {
+        let _served = SERVED
+            .lock()
+            .expect("another import test failed while serving its program");
+        let home = tempfile::tempdir().expect("home");
+        let entry = tiny_lm(home.path());
         let snapshot = home.path().join("snapshot");
         std::fs::create_dir_all(&snapshot).expect("snapshot");
         let header = r#"{"embed.weight":{"dtype":"BF16","shape":[64,16],"data_offsets":[0,2048]},"head.weight":{"dtype":"BF16","shape":[64,16],"data_offsets":[2048,4096]}}"#;
@@ -3056,6 +3355,155 @@ MODEL = model(
                 served.deploy.weights,
                 vec![poem::Precision::from(poem::Dtype::Bf16)]
             );
+            runtime::catalog::clear_program();
+        }
+        a_weight_of_each_block_format_is_served_from_its_artifact_as_it_was_stored(home.path());
+    }
+
+    /// The artifact of a checkpoint holding one projection in each format
+    /// whose factors are planes of their own states that format of it, and
+    /// its entry plans the artifact by it: the codes of five of them are the
+    /// same raw `e4m3`. (Not MXFP4, whose codes are of its own dtype, and
+    /// which no shared reader takes as a projection.)
+    fn a_weight_of_each_block_format_is_served_from_its_artifact_as_it_was_stored(home: &Path) {
+        use poem::Dtype;
+        let entry = home.join("block_lm.poem");
+        std::fs::write(
+            &entry,
+            r#"
+load("./lib/checkpoints.poem", "read_weight")
+
+def forward(s, inputs):
+    output("logits", s.head(s.proj(s.embed(inputs.tokens()))))
+
+def checkpoints(b, s):
+    read_weight(b, s.embed, "embed.weight")
+    read_weight(b, s.proj, "proj.weight", quantized = "read")
+    read_weight(b, s.head, "head.weight")
+
+MODEL = model(
+    struct(embed = embed(64, 256), proj = linear(256, 128, group = "proj"), head = linear(128, 64), layers = [1]),
+    forward,
+    checkpoints = checkpoints,
+    acts = [dtype.fp8b128a8, dtype.fp8b32a8g32, dtype.mxfp8a8g32],
+)
+"#,
+        )
+        .expect("entry");
+        // Each as a release spells it: the codes, then what scales them.
+        type Plane = (&'static str, &'static str, &'static [u64], u64);
+        let formats: [(Dtype, &[Plane]); 6] = [
+            (
+                Dtype::E4m3tile128,
+                &[
+                    ("proj.weight", "F8_E4M3", &[128, 256], 1),
+                    ("proj.weight_scale_inv", "F32", &[1, 2], 4),
+                ],
+            ),
+            (
+                Dtype::E4m3g128,
+                &[
+                    ("proj.weight", "F8_E4M3", &[128, 256], 1),
+                    ("proj.weight_scale", "F32", &[128, 1], 4),
+                ],
+            ),
+            (
+                Dtype::Fp8b128,
+                &[
+                    ("proj.weight", "F8_E4M3", &[128, 256], 1),
+                    ("proj.scale", "F8_E8M0", &[1, 2], 1),
+                ],
+            ),
+            (
+                Dtype::Fp8b32,
+                &[
+                    ("proj.weight", "F8_E4M3", &[128, 256], 1),
+                    ("proj.scale", "F8_E8M0", &[4, 8], 1),
+                ],
+            ),
+            (
+                Dtype::Mxfp8,
+                &[
+                    ("proj.weight", "F8_E4M3", &[128, 256], 1),
+                    ("proj.weight_scale_inv", "U8", &[128, 8], 1),
+                ],
+            ),
+            (
+                Dtype::Nvfp4,
+                &[
+                    ("proj.weight", "U8", &[128, 128], 1),
+                    ("proj.weight_scale", "F8_E4M3", &[128, 16], 1),
+                    ("proj.weight_scale_2", "F32", &[], 4),
+                    ("proj.input_scale", "F32", &[], 4),
+                ],
+            ),
+        ];
+        for (format, planes) in formats {
+            let dir = home.join(format!("{format:?}"));
+            std::fs::create_dir_all(&dir).expect("snapshot");
+            let mut header = Vec::new();
+            let mut at = 0;
+            let plain: [Plane; 2] = [
+                ("embed.weight", "BF16", &[64, 256], 2),
+                ("head.weight", "BF16", &[64, 128], 2),
+            ];
+            for (name, dtype, shape, width) in plain.iter().chain(planes) {
+                let end = at + shape.iter().product::<u64>() * width;
+                header.push(format!(
+                    r#""{name}":{{"dtype":"{dtype}","shape":{shape:?},"data_offsets":[{at},{end}]}}"#
+                ));
+                at = end;
+            }
+            let header = format!("{{{}}}", header.join(","));
+            let mut file = (header.len() as u64).to_le_bytes().to_vec();
+            file.extend_from_slice(header.as_bytes());
+            file.extend(std::iter::repeat_n(0u8, at as usize));
+            std::fs::write(dir.join("model.safetensors"), file).expect("weights");
+
+            let artifact = home.join(format!("{format:?}.zt"));
+            run(
+                ImportOptions {
+                    source: dir.to_string_lossy().into_owned(),
+                    spec: Some(SpecTarget {
+                        entry: entry.to_string_lossy().into_owned(),
+                        weights: None,
+                        kv: None,
+                        parts: Vec::new(),
+                        drafter: None,
+                    }),
+                    out: Some(artifact.clone()),
+                    force: true,
+                    platform: PlatformChoice::Explicit(Platform::Cuda),
+                    ..ImportOptions::default()
+                },
+                &mut NoopObserver,
+            )
+            .unwrap_or_else(|why| panic!("{format:?}: {why:#}"));
+
+            let src = checkpoint::file::snapshot::open(&artifact).expect("open");
+            let stated = poem_compiler::catalog::artifact_formats(&src)
+                .expect("formats")
+                .expect("stated");
+            assert_eq!(stated["proj"], format);
+            let served = runtime::catalog::serve_program(
+                &entry.to_string_lossy(),
+                &artifact,
+                None,
+                Some(Platform::Cuda),
+            )
+            .unwrap_or_else(|why| panic!("{format:?}: {}", why.0));
+            let trace = served.trace(Platform::Cuda);
+            let proj = trace
+                .params
+                .iter()
+                .find(|p| p.name == "proj")
+                .expect("proj");
+            assert_eq!(proj.weight_format(), format);
+            let contract = runtime::engine::load::contract_for(&trace, &artifact)
+                .unwrap_or_else(|why| panic!("{format:?}: {why}"));
+            let metadata = parse_metadata(&artifact).expect("metadata");
+            checkpoint::plan::compile(&metadata, &contract, decode_target())
+                .unwrap_or_else(|why| panic!("{format:?}: {why}"));
             runtime::catalog::clear_program();
         }
     }

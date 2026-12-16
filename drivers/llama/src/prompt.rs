@@ -44,7 +44,7 @@ pub fn build(req: &ChatRequest, v: &Variant, time: u64, bos: u32) -> Result<Prom
         }
         v.write(req, time, &spans)?
     };
-    let mut encoded = pieces.encode(encode);
+    let mut encoded = pieces.encode(inferlet::pieces::encode_marked);
     // The prefill needs at least one token.
     if encoded.tokens.is_empty() {
         encoded.tokens.push(0);

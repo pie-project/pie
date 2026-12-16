@@ -324,8 +324,7 @@ fn every_deployment_packs_into_chunks_on_both_presets() {
 }
 
 fn planned(name: &str) -> (Trace, ChunkRecipe) {
-    let deployment = catalog::deployment(name).unwrap_or_else(|| panic!("`{name}` is listed"));
-    let trace = deployment.trace(Platform::Cuda);
+    let trace = poem_compiler::testing::deployment(name).trace(Platform::Cuda);
     let recipe = chunk::plan(
         &trace,
         &Budgets::of(Budget::default()),
@@ -458,7 +457,7 @@ fn gemma4_31b_lists_80_kib_a_token_and_800_kib_through_its_window() {
 
 #[test]
 fn dsv4_pro_lists_its_pools_as_one_shape_and_its_window_as_another() {
-    let (_, recipe) = planned("dsv4-pro-bf16-mxfp4-kv-bf16");
+    let (_, recipe) = planned("deepseek_v4_pro-bf16-mxfp4-kv-bf16");
     let list = recipe.list().unwrap();
     // 30 pools of 256 B, 30 index keys of 64 B and 31 pools of 1 KiB a token:
     // every compressed row in one list, its slot a multiple of each ratio.
@@ -478,7 +477,7 @@ fn dsv4_pro_lists_its_pools_as_one_shape_and_its_window_as_another() {
 
 #[test]
 fn dsv41_flash_keeps_its_replay_floor_and_ngram_ids_in_a_slot_a_thousand_share() {
-    let (trace, recipe) = planned("dsv41-flash-fp8b32a8g32-mxfp4a8g32-kv-nvfp4");
+    let (trace, recipe) = planned("deepseek_v41_flash-fp8b32a8g32-mxfp4a8g32-kv-nvfp4");
     let fixed = recipe.fixed().unwrap();
     let SlotLayout::Fixed { record, .. } = fixed else {
         unreachable!()
@@ -502,8 +501,7 @@ fn dsv41_flash_keeps_its_replay_floor_and_ngram_ids_in_a_slot_a_thousand_share()
 }
 
 fn planned_on(name: &str, chunk: ChunkProfile) -> (Trace, ChunkRecipe) {
-    let deployment = catalog::deployment(name).unwrap_or_else(|| panic!("`{name}` is listed"));
-    let trace = deployment.trace(Platform::Cuda);
+    let trace = poem_compiler::testing::deployment(name).trace(Platform::Cuda);
     let recipe = chunk::plan(&trace, &Budgets::of(Budget::default()), &on(chunk)).unwrap();
     (trace, recipe)
 }
@@ -709,7 +707,7 @@ fn gemma4_per_layer_row_tables_have_distinct_gather_site_indices() {
 /// every other backend's floor stays sized for decode, below a layer.
 #[test]
 fn a_routed_floor_holds_a_whole_layer_only_where_the_backend_fills_layers() {
-    let name = "dsv41-flash-fp8b32a8g32-mxfp4a8g32-kv-nvfp4";
+    let name = "deepseek_v41_flash-fp8b32a8g32-mxfp4a8g32-kv-nvfp4";
     for (chunk, whole_layer) in [
         (ChunkProfile::ON_DEVICE_METAL, true),
         (ChunkProfile::SERVER_CUDA, false),

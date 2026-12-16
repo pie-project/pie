@@ -5,6 +5,7 @@
 load("//lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/schedules.poem", "stream_flow_sigmas")
 
 TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
@@ -487,15 +488,29 @@ def model(c, deploy):
     )
 
     def forward(s, inputs):
-        switch("reading", (["text"] if s.te != None else []) + ["denoise"])
+        switch("reading", (["text"] if s.te != None else []) + ["denoise", "schedule"])
         switch("stream", ["context", "latents", "audio", "reference"] if c.has_audio else ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # Ahead of the towers, as FLUX.2's: the schedule its fact states, the
+        # audio and reference streams each on their own grid.
+        sampling_schedule(reading("schedule"), c)
         if s.te != None:
             s.te(reading("text"))
         s.dit(reading("denoise"))
 
     return module(s, forward)
+
+# The schedule its fact states, as a `schedule` reading: FL2VA's video grid
+# at its shift (the fact's pinned grid at `steps - 1` steps), Image's pinned
+# sigmas resampled to the steps asked; each other stream on its own shift.
+
+def sampling_schedule(arm, c):
+    streams = [("audio", c.audio_shift), ("reference", 1.0)] if c.has_audio else [("reference", 1.0)]
+    if c.pinned_sigmas != None:
+        stream_flow_sigmas(arm, 64, c.train_steps, pinned = c.pinned_sigmas, streams = streams)
+    else:
+        stream_flow_sigmas(arm, 64, c.train_steps, shift = c.video_shift, streams = streams)
 
 # Domain metadata: video-audio (or image-only) latent space and shifted flow schedule.
 

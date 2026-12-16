@@ -1,5 +1,6 @@
 // swift-tools-version:6.2
-// `./build-xcframework.sh` builds the PieServerCore binary target;
+// `./build-xcframework.sh` builds the PieServerCore binary target, and the
+// policies it loads into Sources/PieServer/Resources/share/pie;
 // `scripts/build-languages.sh` puts the language components in Resources/.
 
 import PackageDescription
@@ -19,6 +20,7 @@ let package = Package(
         .target(
             name: "PieServer",
             dependencies: ["PieServerCore", "PieClient"],
+            resources: [.copy("Resources")],
             linkerSettings: [
                 .linkedFramework("Metal"),
                 .linkedFramework("Security"),

@@ -1,0 +1,20 @@
+# Gemma 2 as a miniature: four layers at small widths, a 4096-row table.
+
+load("./lib/gemma2.poem", "gemma2")
+
+MINI = struct(
+    vocab = 4096,
+    hidden = 256,
+    layers = 4,
+    q_heads = 4,
+    kv_heads = 2,
+    head_dim = 128,
+    inter = 512,
+    window = 256,
+    query_pre_attn_scalar = 128,
+    theta = 10000.0,
+    softcap = 30.0,
+    norm_eps = 1e-6,
+)
+
+MODEL = gemma2(MINI)

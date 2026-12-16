@@ -45,7 +45,7 @@ impl pie::inferlet::tools::Host for ProcessCtx {
             return Ok(None);
         };
         let compiled =
-            crate::inferlet::host::grammar::grammar_compiler().compile_ebnf(&tg.source, "root")?;
+            crate::inferlet::host::grammar::grammar_compiler()?.compile_ebnf(&tg.source, "root")?;
         let grammar = crate::inferlet::host::grammar::Grammar { compiled };
         Ok(Some(self.ctx().table.push(grammar)?))
     }

@@ -75,7 +75,7 @@ template <typename T, int WIDTH, int KMAX>
   const float beta = gates[fused + size_t(v_heads)];
 
   device float* state =
-      rstate + pie_state_atom(map, slots + size_t(n) * pie_state_pieces(map), uint(hv),
+      pie_state_atom(rstate, map, slots + size_t(n) * pie_state_pieces(map), uint(hv),
                               ulong(dv) * ulong(dk));
   const size_t out = (size_t(n) * size_t(v_heads) + size_t(hv)) * size_t(dv);
 
@@ -154,7 +154,7 @@ template <typename T, int WIDTH, int KMAX>
   const uint pieces = pie_state_pieces(map);
   const ulong head = ulong(dv) * ulong(dk);
   device float* state =
-      rstate + pie_state_atom(map, slots + size_t(begin) * pieces, uint(hv), head);
+      pie_state_atom(rstate, map, slots + size_t(begin) * pieces, uint(hv), head);
   // The rows whose state lands in a slot of its own, ascending; 0 ends them.
   const device int* snap =
       snap_lane0 >= 0
@@ -217,7 +217,7 @@ template <typename T, int WIDTH, int KMAX>
     }
     if (t + 1 == snap_at) {
       device float* landed =
-          rstate + pie_state_atom(map, snap + PIE_RS_SNAPSHOTS + snapped * pieces, uint(hv),
+          pie_state_atom(rstate, map, snap + PIE_RS_SNAPSHOTS + snapped * pieces, uint(hv),
                                   head);
       for (int c = tid; c < dv; c += WIDTH) {
         for (int i = 0; i < dk; ++i) {
@@ -316,7 +316,7 @@ template <typename T, int WIDTH, int KMAX>
   const size_t pitch = 2 * keys + size_t(v_heads) * size_t(dv);
   const float scale = 1.0f / metal::sqrt(float(dk));
   const size_t head = size_t(dv) * size_t(dk);
-  device float* bank = rstate + pie_state_atom(map, ids, uint(hv), ulong(head));
+  device float* bank = pie_state_atom(rstate, map, ids, uint(hv), ulong(head));
   device float* carry =
       work + (size_t(lane0 + r) * size_t(v_heads) + size_t(hv)) * head;
   // A lane that snapshots folds its own rows, none replayed.
@@ -401,7 +401,7 @@ template <typename T, int WIDTH, int KMAX>
             continue;
           }
           device float* landed =
-              rstate + pie_state_atom(map, snap + PIE_RS_SNAPSHOTS + n * int(pieces), uint(hv),
+              pie_state_atom(rstate, map, snap + PIE_RS_SNAPSHOTS + n * int(pieces), uint(hv),
                                       ulong(head)) +
               size_t(c) * size_t(dk);
           for (int j = 0; j < PER; ++j) {

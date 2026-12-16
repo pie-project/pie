@@ -1597,6 +1597,7 @@ mod tests {
             positions: Vec::new(),
             grids: Vec::new(),
             token_positions: Vec::new(),
+            marks: Vec::new(),
         });
         req
     }

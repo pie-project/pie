@@ -273,6 +273,11 @@ impl Encode for Sink<'_> {
     }
 
     #[cfg(target_vendor = "apple")]
+    fn waits_each_fire(&self) -> bool {
+        !self.dry && profiling()
+    }
+
+    #[cfg(target_vendor = "apple")]
     fn commit_ahead(&self) -> Result<(), Error> {
         if self.dry {
             return Err(Error::Unsupported {
@@ -283,6 +288,34 @@ impl Encode for Sink<'_> {
             op: "collective.commit_ahead",
             detail: fault.to_string(),
         })
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn host_fill_ticket(&self) -> Result<crate::device::ctx::HostRelease, Error> {
+        if self.dry {
+            return Err(Error::Unsupported {
+                op: "collective.host_fill_ticket in a dry frame",
+            });
+        }
+        self.device
+            .host_fill_ticket()
+            .map_err(|fault| Error::Backend {
+                op: "collective.host_fill_ticket",
+                detail: fault.to_string(),
+            })
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn await_host_fills(&self) -> Result<(), Error> {
+        if self.dry {
+            return Ok(());
+        }
+        self.frame
+            .await_host_fills(self.device)
+            .map_err(|fault| Error::Backend {
+                op: "collective.await_host_fills",
+                detail: fault.to_string(),
+            })
     }
 
     fn sync_for_host(&self) -> Result<(), Error> {

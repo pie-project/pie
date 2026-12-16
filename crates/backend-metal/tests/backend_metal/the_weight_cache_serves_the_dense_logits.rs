@@ -404,7 +404,7 @@ fn a_row_streamed_per_layer_table_serves_the_dense_logits() {
 #[test]
 fn a_row_streamed_embedding_serves_the_dense_logits() {
     let _device = crate::device_alone();
-    check("dsv4-flash-mini");
+    check("deepseek_v4_flash_mini");
 }
 
 /// Six layers' per-layer tables gathered alike: one rows shape whose slot
@@ -441,7 +441,7 @@ fn experts(model: &str) {
 }
 
 // The other miniatures with dense routed banks do not serve on this engine
-// today, for reasons apart from the cache: dots3-note-mini needs MLA
+// today, for reasons apart from the cache: dots3_note_prev_mini needs MLA
 // prefill, and mimo26-flash-mini's layout reads an experts dtype the bf16
 // fixture does not state.
 
@@ -463,7 +463,7 @@ fn a_mixtures_dense_experts_serve_the_dense_logits_qwen38_flash_next() {
 #[test]
 fn a_mixtures_dense_experts_serve_the_dense_logits_minimax() {
     let _device = crate::device_alone();
-    experts("minimax-m3-mini");
+    experts("minimax_m3_mini");
 }
 
 #[test]
@@ -476,7 +476,7 @@ fn a_mixtures_dense_experts_serve_the_dense_logits_qwen3() {
 #[test]
 fn a_mixtures_dense_experts_serve_the_dense_logits_dsv4() {
     let _device = crate::device_alone();
-    experts("dsv4-flash-mini");
+    experts("deepseek_v4_flash_mini");
 }
 
 /// A quantized deployment's routed banks (their codes, scales, zero points
@@ -514,7 +514,18 @@ fn a_mixtures_quantized_experts_serve_the_whole_logits_affine() {
 #[test]
 fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4() {
     let _device = crate::device_alone();
-    quantized("dsv41-flash-mini-bf16-mxfp4-kv-bf16", WeightKind::Expert);
+    quantized(
+        "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16",
+        WeightKind::Expert,
+    );
+}
+
+/// MXFP4 experts with expert biases (gpt-oss: the gate-up's read by the
+/// select, the down's added by a route-weighted gather, read in place).
+#[test]
+fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4_biased() {
+    let _device = crate::device_alone();
+    quantized("gptoss-20b-mini-bf16-mxfp4-kv-bf16", WeightKind::Expert);
 }
 
 /// MXFP4 experts as released beside u4g64 projections (widened from the
@@ -523,7 +534,7 @@ fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4() {
 #[test]
 fn a_mixtures_released_experts_and_mxfp8_tables_serve_the_whole_logits() {
     let _device = crate::device_alone();
-    const NAME: &str = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
+    const NAME: &str = "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16";
     if backend_metal::device::present() {
         let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(NAME);
         for held in [false, true] {
@@ -616,8 +627,14 @@ fn an_unclaimed_quantized_weight_is_read_whole_in_place() {
     }
     for (name, kind) in [
         ("qwen3-30b-a3b-mini-u4g64-kv-bf16", WeightKind::Expert),
-        ("dsv41-flash-mini-bf16-mxfp4-kv-bf16", WeightKind::Expert),
-        ("dsv41-flash-mini-u4g64-mxfp4-kv-bf16", WeightKind::Rows),
+        (
+            "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16",
+            WeightKind::Expert,
+        ),
+        (
+            "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16",
+            WeightKind::Rows,
+        ),
     ] {
         let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);
         assert!(
@@ -671,7 +688,7 @@ fn a_weight_read_in_place_through_several_windows_serves_the_same_logits() {
     }
     for name in [
         "qwen3-30b-a3b-mini-u4g64-kv-bf16",
-        "dsv41-flash-mini-u4g64-mxfp4-kv-bf16",
+        "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16",
     ] {
         let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);
         assert!(
@@ -727,7 +744,7 @@ fn a_held_load_its_pool_cannot_seat_is_ring_filled_and_states_its_rings_lendable
         eprintln!("skipping: no Metal device");
         return;
     }
-    let (fixture, want, mut ringed) = ring_filled();
+    let (fixture, want, mut ringed) = ring_filled(DSV41);
     let facts = ringed.pool_chunk_facts();
     let lendable: Vec<_> = facts.weights.iter().filter(|w| w.lendable > 0).collect();
     assert!(
@@ -742,6 +759,36 @@ fn a_held_load_its_pool_cannot_seat_is_ring_filled_and_states_its_rings_lendable
     same("a ring at its floor", &decode(&fixture, &mut ringed), &want);
 }
 
+/// A ring-filled load under the kernel profile, which waits for the GPU to
+/// run each dispatch as it fires: each held fill lands before its await is
+/// fired (the await finds it landed and runs on), landing the seated load's
+/// logits. Fired before the fill, the await spun on a landing only the
+/// waiting thread stores until it gave up, and every fire after it failed.
+#[test]
+fn a_ring_filled_load_under_the_kernel_profile_lands_its_fills() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    struct Profiled;
+    impl Drop for Profiled {
+        fn drop(&mut self) {
+            backend_metal::encode::profile_kernels(false);
+            backend_metal::reset_kernel_profile();
+        }
+    }
+    let (fixture, want, mut ringed) = ring_filled(DSV41);
+    assert!(!ringed.weight_rings().is_empty(), "the load ring-fills");
+    let _ = ringed.take_host_bridged();
+    let _profiled = Profiled;
+    backend_metal::encode::profile_kernels(true);
+    let got = decode(&fixture, &mut ringed);
+    let (held, _) = ringed.take_host_bridged();
+    assert!(held > 0, "the profiled fires held their fills");
+    same("a ring under the kernel profile", &got, &want);
+}
+
 /// A held set naming the atoms a load seated whole takes no memory beside
 /// the pool's chunks though a ring-filled cache beside them is never whole:
 /// each cache's own copy goes on its own, none opened for a table read only
@@ -753,7 +800,7 @@ fn a_ring_beside_a_table_held_whole_keeps_no_copy_of_the_table() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let (fixture, want, mut ringed) = ring_filled();
+    let (fixture, want, mut ringed) = ring_filled(DSV41);
     let facts = ringed.pool_chunk_facts();
     let seated: Vec<ResidentWeight> = facts
         .weights
@@ -810,7 +857,7 @@ fn a_ring_grows_into_lent_chunks_and_an_atom_in_a_returned_chunk_is_refilled() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let (fixture, want, mut ringed) = ring_filled();
+    let (fixture, want, mut ringed) = ring_filled(DSV41);
     let facts = ringed.pool_chunk_facts();
     let segment = facts.segment_chunks.max(1);
     let first = ringed.pool_layout().free_chunk().div_ceil(segment) * segment;
@@ -885,11 +932,44 @@ fn a_ring_grows_into_lent_chunks_and_an_atom_in_a_returned_chunk_is_refilled() {
     same("lent again", &decode(&fixture, &mut ringed), &want);
 }
 
-/// The dsv41 miniature held twice: its pool seating every atom (the logits
-/// it lands), and its pool cut to the seats and half the atoms' chunks, so
-/// it ring-fills.
-fn ring_filled() -> (Fixture, Vec<Vec<f32>>, Shell) {
-    let name = "dsv41-flash-mini-u4g64-mxfp4-kv-bf16";
+/// A ring-filled gpt-oss miniature (MXFP4 experts with expert biases, its
+/// banks cut into pieces, a ring smaller than one decode's atoms) lands
+/// the logits of its load seating every atom, bit for bit, decode after
+/// decode.
+#[test]
+fn a_ring_filled_biased_mxfp4_load_lands_the_seated_logits() {
+    let _device = crate::device_alone();
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let (fixture, want, mut ringed) = ring_filled("gptoss-20b-mini-bf16-mxfp4-kv-bf16");
+    assert!(
+        ringed
+            .pool_chunk_facts()
+            .weights
+            .iter()
+            .any(|w| w.kind == WeightKind::Expert && w.lendable > 0),
+        "the experts ring-fill"
+    );
+    // Its decodes refill a slot an earlier layer of the same fire read: a
+    // fill that landed after the reads of its slots were committed was
+    // read stale in about half of a fresh load's decodes.
+    for round in 0..4 {
+        same(
+            &format!("a ring of biased MXFP4 experts, decode {round}"),
+            &decode(&fixture, &mut ringed),
+            &want,
+        );
+    }
+}
+
+const DSV41: &str = "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16";
+
+/// Miniature `name` held twice: its pool seating every atom (the logits it
+/// lands), and its pool cut to the seats and half the atoms' chunks, so it
+/// ring-fills.
+fn ring_filled(name: &str) -> (Fixture, Vec<Vec<f32>>, Shell) {
     let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);
     let boot = |kv_budget: Option<u64>| Boot {
         trace: fixture.trace.clone(),

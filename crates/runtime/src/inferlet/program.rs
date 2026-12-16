@@ -435,22 +435,6 @@ impl ServiceHandler for ProgramService {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn exe_language_dirs() -> Vec<PathBuf> {
-    let Ok(exe) = std::env::current_exe() else {
-        return Vec::new();
-    };
-    let Some(exe_dir) = exe.parent() else {
-        return Vec::new();
-    };
-    let mut dirs = Vec::new();
-    if let Some(prefix) = exe_dir.parent() {
-        dirs.push(prefix.join("share").join("pie").join("languages"));
-    }
-    dirs.push(exe_dir.join("languages"));
-    dirs
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 async fn read_language_file(
     languages_dir: Option<&std::path::Path>,
     language: Language,
@@ -466,7 +450,7 @@ async fn read_language_file(
         })?;
         return Ok((bytes, path.display().to_string()));
     }
-    let candidates: Vec<PathBuf> = exe_language_dirs()
+    let candidates: Vec<PathBuf> = daemon::paths::languages_dirs()
         .into_iter()
         .map(|d| d.join(&file))
         .collect();
@@ -475,15 +459,11 @@ async fn read_language_file(
             return Ok((bytes, path.display().to_string()));
         }
     }
-    let searched = if candidates.is_empty() {
-        "<exe_dir>/../share/pie/languages".to_string()
-    } else {
-        candidates
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let searched = candidates
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     anyhow::bail!(
         "no {language} language component found (searched {searched}); place `{file}` there or set `[runtime] languages_dir` in config.toml"
     )

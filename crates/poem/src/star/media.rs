@@ -40,7 +40,7 @@ pub struct Image {
     pub end: u32,
     /// The tokens the host splices a still's run between
     /// and fills it with (`prefix`, `placeholder`, `suffix`), each a special
-    /// of the model's tokenizer.
+    /// of the model's tokenizer, or an empty `prefix` or `suffix` for none.
     pub markers: Option<Markers>,
 }
 
@@ -78,13 +78,18 @@ impl Image {
 /// How a still's size is chosen before it is cut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resize {
-    /// Each side rounded to a multiple of `factor`, the area then scaled,
-    /// aspect kept, into `min_pixels..=max_pixels` (Qwen's processors'
-    /// `smart_resize`).
+    /// Each side rounded to a multiple of `factor` (halfway, to the even
+    /// one), the area then scaled, aspect kept, into
+    /// `min_pixels..=max_pixels` (Qwen's processors' `smart_resize`). With
+    /// `min_side`, a still with a side under it is first taken as one scaled
+    /// up, aspect kept, to that side, its other side rounded to a pixel
+    /// (PaddleOCR-VL's processor). Sizes alone: the still itself is resized
+    /// once, to the frame.
     Smart {
         factor: u32,
         min_pixels: u64,
         max_pixels: u64,
+        min_side: Option<u32>,
     },
     /// The aspect kept, scaled to fill `max_pixels`, each side then cut down
     /// to a multiple of `factor`; a side cut to nothing is one `factor`, the
@@ -101,17 +106,132 @@ pub enum Resize {
     /// `step` and at most `longest` (Pixtral's processor). An empty still is
     /// refused.
     Fit { longest: u32, step: u32 },
+    /// Each side up to a multiple of `factor`. An area then under
+    /// `min_pixels`: the still scaled to it first, aspect kept, each side up
+    /// to a whole pixel and then to a multiple. One over `max_pixels`: the
+    /// tallest still of its aspect whose sides, so raised, are within it,
+    /// one `factor` square where none is. An empty still is refused.
+    Ceil {
+        factor: u32,
+        min_pixels: u64,
+        max_pixels: u64,
+    },
+    /// Aspect kept: the still scaled to lie within the canvas `canvas`
+    /// frames for it, the rest of the canvas `pad`ded.
+    Pad { canvas: Box<Resize>, pad: Pad },
+}
+
+/// How a still lies on a canvas it does not fill ([`Resize::Pad`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pad {
+    /// A still of fewer pixels than this is scaled up to meet the canvas,
+    /// and any other only ever down; `None`, every still is scaled to it.
+    pub enlarge_below: Option<u64>,
+    pub place: Place,
+    /// Each channel of the canvas past the still, 0 to 255: as it is before
+    /// the channels are normalized.
+    pub fill: [u8; 3],
+    pub round: Round,
+    pub filter: Filter,
+}
+
+/// Where a still lies on its canvas, along both sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// At the top left, the padding after it.
+    Start,
+    Center,
+    /// At the bottom right, the padding before it.
+    End,
+}
+
+/// How a still's scaled sides, and a centered one's offsets, come to whole
+/// pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Round {
+    /// Down, a side being its length times the lesser of canvas over still.
+    Down,
+    /// Down, a side being its length over the greater of still over canvas:
+    /// in floats not always the same pixel (720 x 1280 on 224 x 224 is 126
+    /// rows so, and 125 by `Down`).
+    DownRatio,
+    /// To the nearest, a half to the even one.
+    Nearest,
+}
+
+/// How a still's pixels are resampled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    /// Cubic (Catmull-Rom, a = -1/2), over every source pixel a target one
+    /// covers.
+    Bicubic,
+    /// Linear, over every source pixel a target one covers.
+    Bilinear,
+    /// Linear between the four source pixels nearest a target one's center,
+    /// however many it covers: what shrinks a still without antialiasing.
+    Bilinear4,
+}
+
+/// How a still is laid out before it is cut: resampled by `filter` to
+/// `still`, set at `at` on a `canvas` of `fill`. Sizes are `(height,
+/// width)`, and `at` is `(top, left)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Laid {
+    pub canvas: (u32, u32),
+    pub still: (u32, u32),
+    pub at: (u32, u32),
+    pub fill: [u8; 3],
+    pub filter: Filter,
+}
+
+impl Laid {
+    /// A still stretched to the whole of `canvas`.
+    #[must_use]
+    pub fn stretched(canvas: (u32, u32)) -> Laid {
+        Laid {
+            canvas,
+            still: canvas,
+            at: (0, 0),
+            fill: [0; 3],
+            filter: Filter::Bicubic,
+        }
+    }
 }
 
 impl Resize {
-    /// The `(height, width)` an `h` × `w` still is resized to.
+    /// How an `h` × `w` still is laid out: stretched to its frame, but by a
+    /// `Pad`.
+    pub fn laid(&self, h: u32, w: u32) -> anyhow::Result<Laid> {
+        let canvas = self.frame(h, w)?;
+        Ok(match self {
+            Resize::Pad { pad, .. } => pad.laid(h, w, canvas),
+            _ => Laid::stretched(canvas),
+        })
+    }
+
+    /// The `(height, width)` of what is cut of an `h` × `w` still.
     pub fn frame(&self, h: u32, w: u32) -> anyhow::Result<(u32, u32)> {
         match *self {
+            Resize::Ceil {
+                factor,
+                min_pixels,
+                max_pixels,
+            } => ceil(h, w, factor, min_pixels, max_pixels),
+            Resize::Pad { ref canvas, .. } => {
+                if h == 0 || w == 0 {
+                    anyhow::bail!("a {h} x {w} image is empty");
+                }
+                canvas.frame(h, w)
+            }
             Resize::Smart {
                 factor,
                 min_pixels,
                 max_pixels,
-            } => smart(h, w, factor, min_pixels, max_pixels),
+                min_side,
+            } => {
+                let (h, w) = min_side.map_or((h, w), |side| widened(h, w, side));
+                smart(h, w, factor, min_pixels, max_pixels)
+            }
             Resize::Budget { factor, max_pixels } => budget(h, w, factor, max_pixels),
             Resize::Fixed { height, width } => {
                 if h == 0 || w == 0 {
@@ -135,6 +255,99 @@ impl Resize {
     }
 }
 
+/// `h` by `w` scaled up to `side` where one is under it, as PaddleOCR-VL's
+/// processor rounds the other. An empty still stays empty.
+fn widened(h: u32, w: u32, side: u32) -> (u32, u32) {
+    if h == 0 || w == 0 {
+        return (h, w);
+    }
+    let scaled = |long: u32, short: u32| {
+        (f64::from(long) * f64::from(side) / f64::from(short)).round_ties_even() as u32
+    };
+    let (h, w) = if h < side {
+        (side, scaled(w, h))
+    } else {
+        (h, w)
+    };
+    if w < side {
+        (scaled(h, w), side)
+    } else {
+        (h, w)
+    }
+}
+
+impl Pad {
+    fn laid(&self, h: u32, w: u32, canvas: (u32, u32)) -> Laid {
+        let (ch, cw) = canvas;
+        // As the processors compute it, in floats.
+        let mut scale = (f64::from(ch) / f64::from(h)).min(f64::from(cw) / f64::from(w));
+        let mut ratio = (f64::from(h) / f64::from(ch)).max(f64::from(w) / f64::from(cw));
+        if (self.enlarge_below).is_some_and(|least| u64::from(h) * u64::from(w) >= least) {
+            scale = scale.min(1.0);
+            ratio = ratio.max(1.0);
+        }
+        let whole = |x: f64| match self.round {
+            Round::Down | Round::DownRatio => x.floor(),
+            Round::Nearest => x.round_ties_even(),
+        };
+        let scaled = |x: f64| match self.round {
+            Round::DownRatio => x / ratio,
+            Round::Down | Round::Nearest => x * scale,
+        };
+        let side = |x: u32, most: u32| (whole(scaled(f64::from(x))) as u32).clamp(1, most);
+        let still = (side(h, ch), side(w, cw));
+        let offset = |left: u32| match self.place {
+            Place::Start => 0,
+            Place::Center => whole(f64::from(left) / 2.0) as u32,
+            Place::End => left,
+        };
+        Laid {
+            canvas,
+            still,
+            at: (offset(ch - still.0), offset(cw - still.1)),
+            fill: self.fill,
+            filter: self.filter,
+        }
+    }
+}
+
+fn ceil(
+    h: u32,
+    w: u32,
+    factor: u32,
+    min_pixels: u64,
+    max_pixels: u64,
+) -> anyhow::Result<(u32, u32)> {
+    if h == 0 || w == 0 {
+        anyhow::bail!("a {h} x {w} image is empty");
+    }
+    let (h, w, f) = (u64::from(h), u64::from(w), u64::from(factor));
+    let up = |x: u64| x.div_ceil(f) * f;
+    let (mut th, mut tw) = (up(h), up(w));
+    if th * tw < min_pixels {
+        // As the processor computes it, in floats.
+        let scale = (min_pixels as f64 / (h * w) as f64).sqrt();
+        let scaled = |x: u64| up((x as f64 * scale).ceil().max(1.0) as u64);
+        (th, tw) = (scaled(h), scaled(w));
+    }
+    if th * tw > max_pixels {
+        (th, tw) = (f, f);
+        let (mut low, mut high) = (1, h);
+        while low <= high {
+            let tall = u64::midpoint(low, high);
+            let sides = (up(tall), up((w * tall / h).max(1)));
+            if sides.0 * sides.1 <= max_pixels {
+                (th, tw) = sides;
+                low = tall + 1;
+            } else {
+                high = tall - 1;
+            }
+        }
+    }
+    let side = |x: u64| u32::try_from(x).map_err(|_| anyhow::anyhow!("a side of {x} pixels"));
+    Ok((side(th)?, side(tw)?))
+}
+
 fn smart(
     h: u32,
     w: u32,
@@ -149,7 +362,7 @@ fn smart(
     let f = f64::from(factor);
     // As the processors compute it, in floats, each quotient truncated.
     let whole = |x: f64| (x / f).trunc();
-    let round = |x: f64| (x / f + 0.5).trunc() * f;
+    let round = |x: f64| (x / f).round_ties_even() * f;
     let floor = |x: f64| whole(x) * f;
     let ceil = |x: f64| (whole(x) + if x > whole(x) * f { 1.0 } else { 0.0 }) * f;
     let (hf, wf) = (f64::from(h), f64::from(w));
@@ -223,14 +436,41 @@ impl fmt::Display for ResizeValue {
                 factor,
                 min_pixels,
                 max_pixels,
-            } => write!(f, "resize.smart({factor}, {min_pixels}, {max_pixels})"),
+                min_side,
+            } => {
+                write!(f, "resize.smart({factor}, {min_pixels}, {max_pixels}")?;
+                if let Some(side) = min_side {
+                    write!(f, ", min_side = {side}")?;
+                }
+                write!(f, ")")
+            }
             Resize::Budget { factor, max_pixels } => {
                 write!(f, "resize.budget({factor}, {max_pixels})")
             }
             Resize::Fixed { height, width } => write!(f, "resize.fixed({height}, {width})"),
             Resize::Fit { longest, step } => write!(f, "resize.fit({longest}, {step})"),
+            Resize::Ceil {
+                factor,
+                min_pixels,
+                max_pixels,
+            } => write!(f, "resize.ceil({factor}, {min_pixels}, {max_pixels})"),
+            Resize::Pad { canvas, .. } => {
+                write!(f, "resize.pad({})", ResizeValue((**canvas).clone()))
+            }
         }
     }
+}
+
+/// The value `word` names among `named`, the argument `what` of `resize.pad`.
+fn one_of<T: Copy>(what: &str, word: &str, named: &[(&str, T)]) -> anyhow::Result<T> {
+    let found = named.iter().find(|(name, _)| *name == word);
+    found.map(|(_, value)| *value).ok_or_else(|| {
+        let names: Vec<String> = named.iter().map(|(n, _)| format!("\"{n}\"")).collect();
+        anyhow::anyhow!(
+            "`resize.pad`: `{what}` is one of {}, not \"{word}\"",
+            names.join(", ")
+        )
+    })
 }
 
 #[starlark_value(type = "resize")]
@@ -294,13 +534,19 @@ fn media_namespace(builder: &mut GlobalsBuilder) {
 
 #[starlark_module]
 fn resize_namespace(builder: &mut GlobalsBuilder) {
-    /// Each side rounded to a multiple of `factor`, the area then scaled,
-    /// aspect kept, into `min_pixels..=max_pixels`.
+    /// Each side rounded to a multiple of `factor` (halfway, to the even
+    /// one), the area then scaled, aspect kept, into `min_pixels..=max_pixels`.
+    /// A still with a side under `min_side` is sized as one scaled up to it.
     fn smart(
         #[starlark(require = named)] factor: u32,
         #[starlark(require = named)] min_pixels: u64,
         #[starlark(require = named)] max_pixels: u64,
+        #[starlark(require = named, default = NoneOr::None)] min_side: NoneOr<u32>,
     ) -> anyhow::Result<ResizeValue> {
+        let min_side = min_side.into_option();
+        if min_side == Some(0) {
+            anyhow::bail!("`resize.smart`: `min_side` is above zero");
+        }
         if factor == 0 || min_pixels > max_pixels {
             anyhow::bail!(
                 "`resize.smart`: `factor` is above zero and `min_pixels` at most `max_pixels`"
@@ -310,6 +556,7 @@ fn resize_namespace(builder: &mut GlobalsBuilder) {
             factor,
             min_pixels,
             max_pixels,
+            min_side,
         }))
     }
 
@@ -353,6 +600,95 @@ fn resize_namespace(builder: &mut GlobalsBuilder) {
         }
         Ok(ResizeValue(Resize::Fit { longest, step }))
     }
+
+    /// Each side up to a multiple of `factor`, the area brought into
+    /// `min_pixels..=max_pixels` with the still's aspect; an empty still
+    /// refused.
+    fn ceil(
+        #[starlark(require = named)] factor: u32,
+        #[starlark(require = named)] min_pixels: u64,
+        #[starlark(require = named)] max_pixels: u64,
+    ) -> anyhow::Result<ResizeValue> {
+        if factor == 0
+            || min_pixels > max_pixels
+            || max_pixels < u64::from(factor) * u64::from(factor)
+        {
+            anyhow::bail!(
+                "`resize.ceil`: `factor` is above zero, `max_pixels` one factor square at least \
+                 and `min_pixels` at most that"
+            );
+        }
+        Ok(ResizeValue(Resize::Ceil {
+            factor,
+            min_pixels,
+            max_pixels,
+        }))
+    }
+
+    /// Aspect kept: the still scaled to lie within the frame `canvas` gives
+    /// it, at the canvas's `"start"` (its top left), `"center"` or `"end"`,
+    /// the rest `fill` (a value a channel, 0 to 255, before they are
+    /// normalized). A still of `enlarge_below` pixels or more is never
+    /// scaled up (none stated, every still is). Its sides come to whole
+    /// pixels `"down"` or to the `"nearest"` (a half to the even one), or
+    /// `"down_ratio"`, down from the side divided by the greater ratio of
+    /// still to canvas, not multiplied by the lesser of canvas to still; a
+    /// centered one's offsets come to them alike. Its pixels are by the `filter`
+    /// `"bicubic"`, `"bilinear"`, or `"bilinear4"` (no antialiasing).
+    fn pad(
+        #[starlark(require = named)] canvas: &ResizeValue,
+        #[starlark(require = named)] place: &str,
+        #[starlark(require = named)] fill: UnpackList<u32>,
+        #[starlark(require = named)] round: &str,
+        #[starlark(require = named)] filter: &str,
+        #[starlark(require = named, default = NoneOr::None)] enlarge_below: NoneOr<u64>,
+    ) -> anyhow::Result<ResizeValue> {
+        if matches!(canvas.0, Resize::Pad { .. }) {
+            anyhow::bail!("`resize.pad`: `canvas` is a resize that pads nothing itself");
+        }
+        let fill = (fill.items.iter())
+            .map(|&x| u8::try_from(x).ok())
+            .collect::<Option<Vec<u8>>>()
+            .and_then(|fill| fill.try_into().ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!("`resize.pad`: `fill` is three channels, each 0 to 255")
+            })?;
+        let pad = Pad {
+            enlarge_below: enlarge_below.into_option(),
+            place: one_of(
+                "place",
+                place,
+                &[
+                    ("start", Place::Start),
+                    ("center", Place::Center),
+                    ("end", Place::End),
+                ],
+            )?,
+            fill,
+            round: one_of(
+                "round",
+                round,
+                &[
+                    ("down", Round::Down),
+                    ("down_ratio", Round::DownRatio),
+                    ("nearest", Round::Nearest),
+                ],
+            )?,
+            filter: one_of(
+                "filter",
+                filter,
+                &[
+                    ("bicubic", Filter::Bicubic),
+                    ("bilinear", Filter::Bilinear),
+                    ("bilinear4", Filter::Bilinear4),
+                ],
+            )?,
+        };
+        Ok(ResizeValue(Resize::Pad {
+            canvas: Box::new(canvas.0.clone()),
+            pad,
+        }))
+    }
 }
 
 pub(crate) fn globals(builder: &mut GlobalsBuilder) {
@@ -368,6 +704,7 @@ mod tests {
         factor: 32,
         min_pixels: 65536,
         max_pixels: 16_777_216,
+        min_side: None,
     };
 
     #[test]
@@ -382,6 +719,99 @@ mod tests {
         assert!(u64::from(h) * u64::from(w) <= 16_777_216 && h % 32 == 0 && w % 32 == 0);
         assert!(QWEN.frame(1, 201).is_err());
         assert!(QWEN.frame(0, 10).is_err());
+    }
+
+    /// GLM-5.3-Flash's: whole 28-pixel blocks, between 16 and 8000 of them.
+    fn padded_up() -> Resize {
+        Resize::Pad {
+            canvas: Box::new(Resize::Ceil {
+                factor: 28,
+                min_pixels: 16 * 784,
+                max_pixels: 8000 * 784,
+            }),
+            pad: Pad {
+                enlarge_below: Some(16 * 784),
+                place: Place::Start,
+                fill: [0; 3],
+                round: Round::Down,
+                filter: Filter::Bicubic,
+            },
+        }
+    }
+
+    #[test]
+    fn a_still_is_raised_to_whole_blocks_and_padded_as_its_processor_pads_it() {
+        // The release's processor's grids (transformers 5.27.1's
+        // `Glm5NextImageProcessor`), in patches of 14.
+        for (h, w, grid) in [
+            (56, 56, (8, 8)),
+            (112, 112, (8, 8)),
+            (224, 224, (16, 16)),
+            (336, 448, (24, 32)),
+            (480, 640, (36, 46)),
+            (512, 512, (38, 38)),
+            (720, 1280, (52, 92)),
+            (1080, 1920, (78, 138)),
+            (3000, 4000, (154, 206)),
+        ] {
+            let laid = padded_up().laid(h, w).unwrap();
+            assert_eq!(laid.canvas, (grid.0 * 14, grid.1 * 14), "{h} x {w}");
+            assert_eq!(laid.at, (0, 0));
+            assert!(laid.still.0 <= laid.canvas.0 && laid.still.1 <= laid.canvas.1);
+        }
+        // Scaled neither up nor down: its own pixels, and padding.
+        assert_eq!(padded_up().laid(480, 640).unwrap().still, (480, 640));
+        // Under the least area, scaled up to it; a sliver past the most is
+        // one block.
+        assert_eq!(padded_up().laid(56, 56).unwrap().still, (112, 112));
+        assert_eq!(padded_up().frame(1, 1_000_000).unwrap(), (28, 28));
+        for empty in [(0, 4), (4, 0)] {
+            assert!(padded_up().laid(empty.0, empty.1).is_err());
+        }
+    }
+
+    #[test]
+    fn a_still_lies_on_a_canvas_where_it_is_placed() {
+        let on = |place, round| Resize::Pad {
+            canvas: Box::new(Resize::Fixed {
+                height: 100,
+                width: 100,
+            }),
+            pad: Pad {
+                enlarge_below: None,
+                place,
+                fill: [127; 3],
+                round,
+                filter: Filter::Bilinear,
+            },
+        };
+        // 30 x 40 scales by 2.5 to 75 x 100, 25 rows over.
+        for (place, round, at) in [
+            (Place::Start, Round::Down, (0, 0)),
+            (Place::Center, Round::Down, (12, 0)),
+            (Place::Center, Round::Nearest, (12, 0)),
+            (Place::End, Round::Down, (25, 0)),
+        ] {
+            let laid = on(place, round).laid(30, 40).unwrap();
+            assert_eq!((laid.still, laid.at), ((75, 100), at), "{place:?}");
+        }
+        // 27 over: a half goes to the even row, or down.
+        let (near, down) = (Round::Nearest, Round::Down);
+        let at = |round| on(Place::Center, round).laid(73, 100).unwrap().at;
+        assert_eq!((at(near), at(down)), ((14, 0), (13, 0)));
+        // The same scale, multiplied by and divided by.
+        let rows = |round| {
+            let Resize::Pad { pad, .. } = on(Place::Center, round) else {
+                unreachable!()
+            };
+            pad.laid(720, 1280, (224, 224)).still
+        };
+        assert_eq!(rows(Round::Down), (125, 224));
+        assert_eq!(rows(Round::DownRatio), (126, 224));
+        // A sliver keeps a row.
+        assert_eq!(on(Place::End, down).laid(1, 1000).unwrap().still, (1, 100));
+        // Every other resize stretches.
+        assert_eq!(QWEN.laid(500, 333).unwrap(), Laid::stretched((512, 320)));
     }
 
     /// Gemma 4's still budget: 280 soft tokens of 3x3 pooled 16-pixel

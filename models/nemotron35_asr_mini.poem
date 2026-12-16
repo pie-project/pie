@@ -1,0 +1,25 @@
+# A Nemotron-3.5 ASR miniature: no release, narrow and two layers, no
+# tokenizer.
+
+load("./lib/nemotron_asr.poem", "nemotron_asr")
+
+SIZE = struct(
+    vocab = 4096,
+    enc_dim = 256,
+    enc_heads = 4,
+    enc_ffn = 512,
+    enc_layers = 2,
+    conv_kernel = 9,
+    chunk = 4,
+    left_chunks = 14,
+    conv_ch = 64,
+    sub_bands = 17,
+    dec_dim = 256,
+    dec_layers = 2,
+    eps = 1e-5,
+    prompts = 16,
+    prompt_ffn = 128,
+    prompt = 5,
+)
+
+MODEL = nemotron_asr(SIZE)

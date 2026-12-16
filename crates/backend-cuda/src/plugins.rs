@@ -798,6 +798,7 @@ impl LoadedPacks {
                     "hnd_layout".into(),
                     "has_mask".into(),
                     "chunk_floor_tokens".into(),
+                    "ahead".into(),
                 ],
             });
 
@@ -7077,7 +7078,7 @@ mod rocm_attn_manifest_tests {
             "::pie::attn::pie_paged_prefill_mfma<128, false, true, false>"
         );
 
-        // 3. dsv4-flash-mini wide GQA (hd=512, q_heads=64, kv_heads=1, group=64):
+        // 3. deepseek_v4_flash_mini wide GQA (hd=512, q_heads=64, kv_heads=1, group=64):
         //    prefill routes to `pie_paged_prefill_wide_mfma<512, false, true, false>`
         //    and never selects uncompilable `paged_decode<512, 64, 1>`.
         let mut dsv4_call = decode_call.clone();
@@ -10103,15 +10104,12 @@ mod sm_tma_safeguards {
         let mut checked = HashMap::<String, usize>::new();
 
         for name in [
-            "dsv4-flash-mini-bf16-kv-bf16",
-            "dsv4-flash-mini-fp8b128a8-mxfp4a8-kv-e4m3",
-            "dsv41-flash-mini-bf16-mxfp4-kv-bf16",
+            "deepseek_v4_flash_mini-bf16-kv-bf16",
+            "deepseek_v4_flash_mini-fp8b128a8-mxfp4a8-kv-e4m3",
+            "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16",
             "gptoss-20b-mini-bf16-mxfp4-kv-bf16",
         ] {
-            let Some(dep) = poem_compiler::catalog::deployment(name) else {
-                continue;
-            };
-            let tr = dep.trace(poem_ir::Platform::Cuda);
+            let tr = poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cuda);
             let tr =
                 poem_compiler::fuse::select::annotate_specs_where(tr, &catalog, |_| true, &empty);
             for cover in &tr.covers {

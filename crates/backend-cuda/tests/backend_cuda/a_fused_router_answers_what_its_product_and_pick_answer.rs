@@ -23,8 +23,8 @@ const SPREAD_SHARE: f32 = 0.01;
 /// sigmoid and DeepSeek-V4's biased sqrt-softplus (its hashed layers apart).
 const ROWS: [&str; 3] = [
     "qwen3-30b-a3b-mini-bf16-kv-bf16",
-    "glm45-air-mini-bf16-kv-bf16",
-    "dsv4-flash-mini-bf16-kv-bf16",
+    "glm45_air_mini-bf16-kv-bf16",
+    "deepseek_v4_flash_mini-bf16-kv-bf16",
 ];
 
 struct Scratch(PathBuf);
@@ -154,8 +154,7 @@ fn top(logits: &[f32]) -> usize {
 }
 
 fn check(name: &str) {
-    let row =
-        poem_compiler::catalog::deployment(name).unwrap_or_else(|| panic!("`{name}` is listed"));
+    let row = poem_compiler::testing::deployment(name);
     let trace = row.trace(Platform::Cuda);
     let catalog = poem_compiler::kernels::builtin_catalog(backend_cuda::KERNEL_TARGET);
     let formed = poem_compiler::fuse::select::annotate_specs(

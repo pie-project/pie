@@ -1,7 +1,7 @@
 mod ctx;
 mod driver_args;
 pub(crate) mod gate;
-mod ordered;
+pub(crate) mod ordered;
 mod output;
 pub(crate) mod residency;
 pub(crate) mod teardown;
@@ -645,21 +645,40 @@ pub(crate) async fn ensure_execution_admitted(ctx: &mut ProcessCtx) {
         return;
     }
     let started = Instant::now();
-    let seated = match ADMISSION.get().flatten() {
-        Some(semaphore) => {
-            let _queued = AdmissionQueued::enter(ctx.id());
-            let permit = Arc::clone(&semaphore).acquire_owned(ctx.id()).await;
-            if semaphore.available_permits() == 0 {
-                open_staged_bind_pool();
-            }
-            seats_held().entry(ctx.id()).or_default().exec = Some(permit);
-            crate::scheduler::worker::notify_execution_slot_consumed(ctx.id());
-            true
+    let planner = crate::planner::planner_of(ctx.id());
+    let seated = loop {
+        if let Some(planner) = &planner {
+            planner.admit_state(ctx.id()).await;
         }
-        None => false,
+        let permit = match ADMISSION.get().flatten() {
+            Some(semaphore) => {
+                let queued = AdmissionQueued::enter(ctx.id());
+                let permit = Arc::clone(&semaphore).acquire_owned(ctx.id()).await;
+                Some((semaphore, permit, queued))
+            }
+            None => None,
+        };
+        // The schedule may have held it, or let others ahead of it, since it
+        // was admitted: it waits for a state seat with no permit in hand, as
+        // who has that seat may wait for the permit.
+        if planner
+            .as_ref()
+            .is_some_and(|planner| !planner.start_state(ctx.id()))
+        {
+            continue;
+        }
+        let Some((semaphore, permit, _queued)) = permit else {
+            break false;
+        };
+        if semaphore.available_permits() == 0 {
+            open_staged_bind_pool();
+        }
+        seats_held().entry(ctx.id()).or_default().exec = Some(permit);
+        crate::scheduler::worker::notify_execution_slot_consumed(ctx.id());
+        break true;
     };
     ctx.admit_execution(seated, duration_us(started.elapsed()));
-    if let Some(planner) = crate::planner::planner_of(ctx.id()) {
+    if let Some(planner) = planner {
         planner.note_admitted(ctx.id());
     }
     crate::store::waiting::left(ctx.id());
@@ -1096,6 +1115,7 @@ impl Process {
             }),
         };
         crate::policy::report(crate::policy::Event::Arrived(process_id, arrival));
+        crate::scheduler::worker::notify_process_arrived(process_id);
         crate::store::waiting::arrived(
             process_id,
             &props,

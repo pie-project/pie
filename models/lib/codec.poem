@@ -2,13 +2,14 @@
 # each lands as a weight of the encoding its deployment declares. A package
 # names a weight's legs (`weight`) or a bank's experts' legs (`bank`) and
 # this module reads them as the checkpoint stores them: a release's block
-# FP8 (e4m3 codes beside `*.weight_scale_inv` 128-square block factors, or
-# modelopt's one `.weight_scale`), compressed-tensors' per-channel FP8 (one
-# `.weight_scale` a row), MXFP8 (e4m3 codes beside an e8m0 exponent a 1x32
-# block) and modelopt's NVFP4 (e2m1 pairs, e4m3 scales a 16, a tensor scale
-# and an input scale). A weight the deployment reads plainly is read as
-# stored; a quantized leg of it is refused, left to the importer's own read
-# or dequantized to bf16 first, as its package says (`quantized`).
+# FP8 (e4m3 codes beside 128-square block factors, `*.weight_scale_inv` or
+# compressed-tensors' `.weight_scale`, or modelopt's one `.weight_scale`),
+# compressed-tensors' per-channel FP8 (one `.weight_scale` a row), MXFP8
+# (e4m3 codes beside an e8m0 exponent a 1x32 block) and modelopt's NVFP4
+# (e2m1 pairs, e4m3 scales a 16, a tensor scale and an input scale). A weight
+# the deployment reads plainly is read as stored; a quantized leg of it is
+# refused, left to the importer's own read or dequantized to bf16 first, as
+# its package says (`quantized`).
 
 E4M3 = raw(dtype.e4m3)
 
@@ -39,15 +40,27 @@ def block_factors(reads, name):
     reads.push(tensor(name + ".f32", src(name).cast(raw(dtype.f32)), raw(dtype.f32), internal = True))
     return out(name + ".f32")
 
+def factors_name(name):
+    """Where the 128-square block factors of the FP8 codes `name` are stored:
+    `*.weight_scale_inv`, or compressed-tensors' `*.weight_scale` where it
+    holds one factor a block."""
+    stem = name[:-len(".weight")]
+    scale = stem + ".weight_scale"
+    if not has(stem + ".weight_scale_inv") and has(scale) and stored(scale) in [BF16, F32]:
+        blocks = [(n + 127) // 128 for n in shape(name)]
+        if len(blocks) == 2 and shape(scale) == blocks and blocks[0] * blocks[1] > 1:
+            return scale
+    return stem + ".weight_scale_inv"
+
 def fp8_read(reads, w, names):
     """The projection `w` as the release stores it: its legs' e4m3 codes
-    joined along the rows, and their `*.weight_scale_inv` f32 block factors
-    joined likewise, byte for byte."""
+    joined along the rows, and their f32 block factors joined likewise, byte
+    for byte."""
     rows, cols = w.shape[0], w.shape[1]
     codes = [src(name) for name in names]
     factors = []
     for name in names:
-        factor = name[:-len(".weight")] + ".weight_scale_inv"
+        factor = factors_name(name)
         if modelopt_fp8(name):
             # modelopt's one scale a projection, every 128-square block's
             # factor: the codes are read as they are.
@@ -79,7 +92,7 @@ def fp8_rows(reads, w, names, rows):
         if len(run) != 128 or run[0] % 128 != 0 or run != list(range(run[0], run[0] + 128)):
             fail("`{}`: its rows gather `{}` within its 128-square blocks, which the block factors cannot follow".format(w.name, name))
         blocks.append(run[0] // 128)
-    scale = name[:-len(".weight")] + ".weight_scale_inv"
+    scale = factors_name(name)
     factors = src(scale).gather(0, blocks)
     if stored(scale) != raw(dtype.f32):
         reads.push(tensor(scale + ".f32", factors.cast(raw(dtype.f32)), raw(dtype.f32), internal = True))
@@ -92,9 +105,9 @@ def fp8_rows(reads, w, names, rows):
 
 def modelopt_fp8(name):
     """Whether `name` is stored as modelopt's FP8: e4m3 codes under one
-    `.weight_scale`, not the release's 128-square block factors."""
-    stem = name[:-len(".weight")]
-    return stored(name) == raw(dtype.e4m3) and has(stem + ".weight_scale") and not has(name + "_scale_inv")
+    `.weight_scale`, not a release's 128-square block factors."""
+    scale = name[:-len(".weight")] + ".weight_scale"
+    return stored(name) == raw(dtype.e4m3) and has(scale) and factors_name(name) != scale and not has(name + "_scale_inv")
 
 def released_fp8(w):
     """Whether the bank `w` keeps the release's own FP8: e4m3 codes under
@@ -111,7 +124,7 @@ def fp8_bank(reads, w, legs):
     factors = []
     for names in legs:
         for name in names:
-            factor = name[:-len(".weight")] + ".weight_scale_inv"
+            factor = factors_name(name)
             if not has(factor):
                 fail("`{}`: `{}` holds FP8 codes whose block factors are stored beside it as `{}`, and the checkpoint holds none".format(w.name, name, factor))
             codes.append(src(name).transmute([1, per, cols], encoding(dtype.e4m3)))

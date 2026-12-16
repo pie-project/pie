@@ -94,10 +94,13 @@ jobs:
         run: |
           set -euo pipefail
           bin="${CARGO_TARGET_DIR:-target}/${{ matrix.target.triple }}/dist"
-          # The stock policies, which no binary embeds: the installers put
+          # The stock policies, drivers and models: the installers put
           # `share/` beside `bin/`, where pie loads them.
           rm -rf "$bin/share"
           bash scripts/build-policies.sh "$bin/share/pie/policies"
+          bash scripts/build-drivers.sh "$bin/share/pie/drivers"
+          cp -R models "$bin/share/pie/models"
+          rm "$bin/share/pie/models/README.md"
           if [[ "$RUNNER_OS" == Windows ]]; then
             asset="pie-${{ matrix.target.label }}.zip"
             7z a "$asset" \
@@ -116,8 +119,8 @@ jobs:
 
   # Pure wasm: one asset per language serves every platform. install.sh
   # extracts them into `<prefix>/share/pie/languages`; the built-in inferlets
-  # need none, being in the binary. The policies are in each binary archive
-  # (`share/pie/policies`).
+  # need none, being in the binary. The policies, drivers and models are in
+  # each binary archive (`share/pie/{policies,drivers,models}`).
   languages:
     name: "languages: assets"
     needs: plan
@@ -163,6 +166,9 @@ jobs:
           test -f "$HOME/.local/share/pie/languages/javascript.wasm"
           test -f "$HOME/.local/share/pie/policies/default.wasm"
           test -f "$HOME/.local/share/pie/policies/default-cluster.wasm"
+          test -f "$HOME/.local/share/pie/drivers/chatml.wasm"
+          test -f "$HOME/.local/share/pie/models/qwen35_d0p8b.poem"
+          test -f "$HOME/.local/share/pie/models/lib/codec.poem"
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -182,6 +188,9 @@ jobs:
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\languages\python.wasm")) { throw "missing python.wasm" }
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\languages\javascript.wasm")) { throw "missing javascript.wasm" }
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\policies\default.wasm")) { throw "missing default.wasm" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\drivers\chatml.wasm")) { throw "missing chatml.wasm" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\models\qwen35_d0p8b.poem")) { throw "missing qwen35_d0p8b.poem" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\models\lib\codec.poem")) { throw "missing lib\codec.poem" }
 
   notes:
     name: "release: notes"

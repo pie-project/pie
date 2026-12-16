@@ -62,6 +62,10 @@ pub async fn reload_policy(config: &Config) -> anyhow::Result<()> {
         .map_err(|why| anyhow::anyhow!("reload the worker policy: {why}"))
 }
 
+/// Where an embedding package ships `share/pie`, stated before its first boot,
+/// and where it is looked for.
+#[cfg(not(target_arch = "wasm32"))]
+pub use daemon::paths::{set_share_dir, share_dirs};
 #[cfg(not(target_arch = "wasm32"))]
 pub use embed::Server;
 pub use embed::{

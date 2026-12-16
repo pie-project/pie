@@ -3,8 +3,8 @@
 //! `input` is a string, an array of strings, an array of token ids, or an
 //! array of such arrays. `encoding_format` is `float` (the default) or
 //! `base64` (each vector's little-endian f32 bytes). `dimensions`, where a
-//! request names it, must be the model's own width: nothing here truncates
-//! a vector the model did not train to be cut.
+//! request names it, is the model's own width or a shorter one it trained its
+//! vectors to be cut to ([`Widths`]): cut there and back at length 1 ([`cut`]).
 //!
 //! Beyond OpenAI's fields a request may name a `prefix`, written verbatim
 //! ahead of each text input (an embedder's instruction, `"query: "` or
@@ -124,14 +124,66 @@ pub fn parse(body: &Value) -> Result<EmbeddingRequest, ApiError> {
     })
 }
 
-/// A 400 for a request whose `dimensions` is not the model's `width`.
-pub fn dimensions_fit(asked: Option<u32>, width: u32) -> Result<(), ApiError> {
-    match asked {
-        Some(asked) if asked != width => Err(invalid(
-            format!("this model embeds in {width} dimensions, not {asked}"),
-            "dimensions",
-        )),
-        _ => Ok(()),
+/// The widths under its own a model trained its vectors to be cut to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Widths {
+    /// None stated: a vector is whole.
+    #[default]
+    Whole,
+    /// Any, from this one up.
+    From(u32),
+    /// These.
+    Of(Vec<u32>),
+}
+
+/// A 400 for a request whose `dimensions` is neither the model's `width` nor
+/// one of the `shorter` it supports.
+pub fn dimensions_fit(asked: Option<u32>, width: u32, shorter: &Widths) -> Result<(), ApiError> {
+    let Some(asked) = asked.filter(|&asked| asked != width) else {
+        return Ok(());
+    };
+    let supported = match shorter {
+        Widths::Whole => {
+            return Err(invalid(
+                format!(
+                    "this model's vectors are {width} wide, not {asked}, and no shorter width is \
+                     configured for it (`format` in `[model] driver_args`)"
+                ),
+                "dimensions",
+            ));
+        }
+        Widths::From(least) if (*least..width).contains(&asked) => return Ok(()),
+        Widths::Of(widths) if asked < width && widths.contains(&asked) => return Ok(()),
+        Widths::From(least) => format!("{least} to {width}"),
+        Widths::Of(widths) => {
+            let widths: Vec<String> = widths.iter().map(u32::to_string).collect();
+            format!("{} or {width}", widths.join(", "))
+        }
+    };
+    Err(invalid(
+        format!("this model's `dimensions` is {supported}, not {asked}"),
+        "dimensions",
+    ))
+}
+
+/// `vector`'s first `width` values at length 1, its mean taken off first
+/// where `centered`: a whole vector is as it came.
+pub fn cut(vector: &mut Vec<f32>, width: usize, centered: bool) {
+    if width >= vector.len() {
+        return;
+    }
+    let mean = if centered {
+        vector.iter().map(|&x| f64::from(x)).sum::<f64>() / vector.len() as f64
+    } else {
+        0.0
+    };
+    vector.truncate(width);
+    let values: Vec<f64> = vector.iter().map(|&x| f64::from(x) - mean).collect();
+    let norm = values.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if norm > 0.0 {
+        for (to, x) in vector.iter_mut().zip(values) {
+            *to = (x / norm) as f32;
+        }
     }
 }
 
@@ -217,10 +269,50 @@ mod tests {
             assert_eq!(e.status, 400, "{body}");
         }
         assert!(parse(&json!({"input": vec!["a"; MAX_INPUTS + 1]})).is_err());
-        assert_eq!(dimensions_fit(Some(256), 384).unwrap_err().status, 400);
-        assert!(dimensions_fit(Some(384), 384).is_ok() && dimensions_fit(None, 384).is_ok());
         assert_eq!(input_fits(2, 513, 512).unwrap_err().status, 400);
         assert!(input_fits(0, 513, 0).is_ok());
+    }
+
+    #[test]
+    fn a_width_is_taken_where_the_model_supports_it() {
+        let whole = Widths::Whole;
+        let from = Widths::From(32);
+        let of = Widths::Of(vec![64, 256]);
+        for (asked, shorter, why) in [
+            (None, &whole, None),
+            (Some(384), &whole, None),
+            (Some(256), &whole, Some("`format` in `[model] driver_args`")),
+            (Some(32), &from, None),
+            (Some(383), &from, None),
+            (Some(31), &from, Some("is 32 to 384, not 31")),
+            (Some(385), &from, Some("is 32 to 384, not 385")),
+            (Some(64), &of, None),
+            (Some(384), &of, None),
+            (Some(128), &of, Some("is 64, 256 or 384, not 128")),
+        ] {
+            let fit = dimensions_fit(asked, 384, shorter);
+            match why {
+                None => assert!(fit.is_ok(), "{asked:?} {shorter:?}"),
+                Some(why) => {
+                    let e = fit.unwrap_err();
+                    let message = e.body["error"]["message"].as_str().unwrap();
+                    assert!(e.status == 400 && message.contains(why), "{message}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_vector_is_its_first_values_at_length_one() {
+        let cut = |width, centered| {
+            let mut v = vec![3.0, 4.0, 5.0, 0.0];
+            super::cut(&mut v, width, centered);
+            v
+        };
+        assert_eq!(cut(2, false), [0.6, 0.8]);
+        // Less the mean of all four, 3.
+        assert_eq!(cut(2, true), [0.0, 1.0]);
+        assert_eq!(cut(4, true), [3.0, 4.0, 5.0, 0.0]);
     }
 
     #[test]

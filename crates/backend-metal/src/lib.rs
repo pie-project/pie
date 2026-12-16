@@ -141,7 +141,7 @@ mod tests {
     }
 
     /// Regression checks for the Metal regressions:
-    /// 1. `dsv41-flash-mini-bf16-mxfp4-kv-bf16` must compile cleanly without
+    /// 1. `deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16` must compile cleanly without
     ///    `HeterogeneousCover` across multi-output covers.
     /// 2. `qwen3-0.6b-bf16-kv-bf16` residual stream (`fused.residual_add_rmsnorm`)
     ///    must alias `y_out` in-place onto `y` (0 copies per layer).
@@ -155,10 +155,8 @@ mod tests {
             ..poem_compiler::Budget::default()
         };
         let profile = poem_compiler::DeviceProfile::default();
-        let dsv41 = poem_compiler::catalog::deployments()
-            .into_iter()
-            .find(|r| r.name == "dsv41-flash-mini-bf16-mxfp4-kv-bf16")
-            .expect("dsv41-flash-mini-bf16-mxfp4-kv-bf16 in catalog");
+        let dsv41 =
+            poem_compiler::testing::deployment("deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16");
         let trace = dsv41.trace(poem_ir::Platform::Metal);
         let covered = poem_compiler::fuse::select::annotate_specs(
             trace,
@@ -166,7 +164,7 @@ mod tests {
             &std::collections::BTreeMap::new(),
         );
         let dsv41_compiled = poem_compiler::compile(&covered, &budget, &profile).expect(
-            "dsv41-flash-mini-bf16-mxfp4-kv-bf16 compiles on Metal without HeterogeneousCover",
+            "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16 compiles on Metal without HeterogeneousCover",
         );
         // F1 regression: every non-aliased `BoundCall::outs` of `fused.hc_gates`
         // (including dead outputs like `x = v212` or `post`/`comb`) must receive
@@ -184,7 +182,7 @@ mod tests {
             .collect();
         assert!(
             !hc_gates_covers.is_empty(),
-            "expected fused.hc_gates covers on dsv41-flash-mini-bf16-mxfp4-kv-bf16"
+            "expected fused.hc_gates covers on deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16"
         );
         for cover in &hc_gates_covers {
             for cand in &cover.candidates {

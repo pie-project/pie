@@ -1,8 +1,45 @@
-//! A chat request's reasoning effort as it states it: `high` apart from
-//! `xhigh`, and none where it states none.
+//! A request's reasoning effort as it states it, the same from Chat
+//! Completions and Responses: `high` apart from `xhigh`, none where it
+//! states none, and a value OpenAI's schema does not hold refused.
 
-use inferlet_wire::{ChatProtocol, Effort, Envelope, Thinking, parse_chat_as};
-use serde_json::json;
+use inferlet_wire::{
+    ApiError, ChatProtocol, ChatRequest, Effort, Envelope, Thinking, parse_chat_as,
+};
+use serde_json::{Value, json};
+
+fn read(body: Value, protocol: &ChatProtocol) -> Result<ChatRequest, ApiError> {
+    let envelope = Envelope::parse(&json!({ "body": body }).to_string()).unwrap();
+    parse_chat_as(protocol, &envelope)
+}
+
+/// `stated` as each place a request states an effort.
+fn everywhere(stated: &Value) -> [(&'static str, Result<ChatRequest, ApiError>); 3] {
+    let messages = json!([{"role": "user", "content": "Hi"}]);
+    [
+        (
+            "reasoning_effort",
+            read(
+                json!({"model": "m", "messages": messages, "reasoning_effort": stated}),
+                &ChatProtocol::OpenAiChat,
+            ),
+        ),
+        (
+            "chat_template_kwargs.reasoning_effort",
+            read(
+                json!({"model": "m", "messages": messages,
+                    "chat_template_kwargs": {"reasoning_effort": stated}}),
+                &ChatProtocol::OpenAiChat,
+            ),
+        ),
+        (
+            "reasoning.effort",
+            read(
+                json!({"model": "m", "input": "Hi", "reasoning": {"effort": stated}}),
+                &ChatProtocol::OpenAiResponses,
+            ),
+        ),
+    ]
+}
 
 #[test]
 fn a_request_states_its_reasoning_effort_or_none() {
@@ -14,11 +51,40 @@ fn a_request_states_its_reasoning_effort_or_none() {
         (json!("medium"), Some(Effort::Medium), Thinking::Enabled),
         (json!("high"), Some(Effort::High), Thinking::Enabled),
         (json!("xhigh"), Some(Effort::Xhigh), Thinking::Enabled),
+        (json!("max"), Some(Effort::Xhigh), Thinking::Enabled),
     ] {
-        let body = json!({"model": "m", "reasoning_effort": stated,
-            "messages": [{"role": "user", "content": "Hi"}]});
-        let envelope = Envelope::parse(&json!({ "body": body }).to_string()).unwrap();
-        let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope).unwrap();
-        assert_eq!((req.effort, req.thinking), (effort, thinking), "{stated}");
+        for (at, req) in everywhere(&stated) {
+            let req = req.unwrap();
+            assert_eq!(
+                (req.effort, req.thinking),
+                (effort, thinking),
+                "{at} {stated}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_effort_of_another_name_is_refused() {
+    for stated in [
+        json!("off"),
+        json!("High"),
+        json!(""),
+        json!(3),
+        json!(true),
+    ] {
+        for (at, req) in everywhere(&stated) {
+            let e = req.unwrap_err();
+            let error = &e.body["error"];
+            assert_eq!(
+                (e.status, error["param"].as_str()),
+                (400, Some(at)),
+                "{stated}"
+            );
+            let message = error["message"].as_str().unwrap();
+            for accepted in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+                assert!(message.contains(&format!("`{accepted}`")), "{message}");
+            }
+        }
     }
 }

@@ -7,6 +7,7 @@
 load("//lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("//lib/nn.poem", "conv3d", "layernorm")
 load("//lib/norm.poem", "layernorm_no_scale")
+load("//lib/audio_schedules.poem", "epss_sway_times")
 
 TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
@@ -218,8 +219,10 @@ def model(c, deploy):
     )
 
     def forward(s, inputs):
-        switch("reading", ["text_embed", "conv_pos", "dit"])
+        switch("reading", ["text_embed", "conv_pos", "dit", "schedule"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
+        # The sampling times, F5-TTS's EPSS and sway, 64 wide.
+        epss_sway_times(reading("schedule"), 64)
         s.dit(reading("dit"))
         s.text(reading("text_embed"))
         s.in_emb(reading("conv_pos"))

@@ -11,11 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 fn is_deterministic_schema_state(mask: &[u32], vocab: u32, digit_tokens: &[u32]) -> bool {
-    if !digit_tokens.is_empty()
-        && digit_tokens
-            .iter()
-            .all(|&t| bit_allowed(mask, t as usize))
-    {
+    if !digit_tokens.is_empty() && digit_tokens.iter().all(|&t| bit_allowed(mask, t as usize)) {
         return false;
     }
     let mut count = 0u32;
@@ -98,13 +94,7 @@ struct DecodePass {
 }
 
 impl DecodePass {
-    fn new(
-        len: u32,
-        vocab: u32,
-        words: u32,
-        ws: &WorkingSet,
-        pow2_d: &Channel,
-    ) -> Result<Self> {
+    fn new(len: u32, vocab: u32, words: u32, ws: &WorkingSet, pow2_d: &Channel) -> Result<Self> {
         let token_in = Channel::new([len], dtype::i32);
         let grammar_mask = Channel::new([words], dtype::u32);
         let embed_indptr = Channel::from([0u32, len]);
@@ -218,7 +208,8 @@ async fn main(input: Input) -> Result<String> {
     let mut generated = Vec::with_capacity(input.max_tokens);
     let mut mask = pack_mask(constraint.mask());
     while prompt.len() < 1024 && generated.len() + 1 < input.max_tokens {
-        let Some(forced) = match_deterministic_token(&generated, &mask, vocab, &digit_tokens) else {
+        let Some(forced) = match_deterministic_token(&generated, &mask, vocab, &digit_tokens)
+        else {
             break;
         };
         if stream {
@@ -315,13 +306,17 @@ async fn main(input: Input) -> Result<String> {
                 let pass = pass_1.as_ref().unwrap();
                 pass.token_in.put(chunk);
                 pass.grammar_mask.put(mask);
-                pass.decode.submit(&pipeline).context("JSON-schema decode")?;
+                pass.decode
+                    .submit(&pipeline)
+                    .context("JSON-schema decode")?;
                 pass.token_out.take_host::<i32>().await? as u32
             } else {
                 let pass = DecodePass::new(len, vocab, words, &ws, &pow2_d)?;
                 pass.token_in.put(chunk);
                 pass.grammar_mask.put(mask);
-                pass.decode.submit(&pipeline).context("JSON-schema decode")?;
+                pass.decode
+                    .submit(&pipeline)
+                    .context("JSON-schema decode")?;
                 pass.token_out.take_host::<i32>().await? as u32
             };
             if stream {

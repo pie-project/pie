@@ -240,7 +240,8 @@ static PROGRAM: RwLock<Option<Deployment>> = RwLock::new(None);
 /// The program `spec` names, as `[model] spec` (or the CLI's `<spec>`)
 /// states it: a path where it holds a `/` or ends `.poem`, opened as it is;
 /// else an entry's stem, `<exe>/../share/pie/models/<stem>.poem`, or, in a
-/// workspace build, `<exe>/../../models/<stem>.poem`.
+/// workspace build, `<exe>/../../models/<stem>.poem`, or the one this build
+/// embeds. Under an overlay a stem is the overlaid files' first.
 pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
     // An entry is served bare: `{entry}-{deploy}` is the catalog's test
     // spelling of a target, not a name a server serves.
@@ -256,7 +257,12 @@ pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
     let path = if spec.contains('/') || spec.ends_with(".poem") {
         PathBuf::from(spec)
     } else {
-        let candidates = beside_this(spec)?;
+        if is_overlaid()
+            && let Some(opened) = embedded_entry(spec)
+        {
+            return opened;
+        }
+        let candidates = beside_this(spec);
         match candidates.iter().find(|p| p.is_file()) {
             Some(path) => path.clone(),
             // A host with no models beside it (a browser's) opens the
@@ -280,16 +286,18 @@ pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
         .map_err(|e| Refused(format!("`{spec}` ({path:?}): {e:#}")))
 }
 
-/// Where the entry `stem` is looked for beside this executable.
-fn beside_this(stem: &str) -> Result<[PathBuf; 2], Refused> {
-    let exe = std::env::current_exe()
-        .map_err(|e| Refused(format!("`{stem}`: where this executable is: {e}")))?;
+/// Where the entry `stem` is looked for beside this executable: nowhere on a
+/// host that cannot say where it is (a browser's).
+fn beside_this(stem: &str) -> Vec<PathBuf> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
     let dir = exe.parent().unwrap_or(Path::new("."));
     let file = format!("{stem}.poem");
-    Ok([
+    vec![
         dir.join("../share/pie/models").join(&file),
         dir.join("../../models").join(&file),
-    ])
+    ]
 }
 
 /// The entries this build embeds, each by its stem.
@@ -324,7 +332,8 @@ pub fn entry_replacing(older: &str) -> Option<&'static str> {
 /// GGUF, `source` opened and `metadata` described), serving it as stored, of
 /// those this build embeds: told by its tensors' names and shapes, and, among
 /// entries those do not tell apart, by whether each one's statement of its
-/// tokenizer reads the release's.
+/// tokenizer reads the release's. An entry that does not open (a file being
+/// edited) is passed over with a warning, and named where none is found.
 pub fn identify_entry(
     checkpoint: &Path,
     source: &ztensor::Source,
@@ -334,22 +343,41 @@ pub fn identify_entry(
     // Each entry as `open_spec` opens it: the file beside this executable,
     // else the one embedded.
     let mut shelves: BTreeMap<Option<PathBuf>, Shelf> = BTreeMap::new();
-    let programs = entries().iter().map(|stem| {
-        let beside = beside_this(stem)
-            .ok()
+    let overlaid = is_overlaid();
+    let mut stems: Vec<String> = entries().iter().map(|stem| stem.to_string()).collect();
+    for (path, text) in overlay_files() {
+        if let Some(stem) = path.strip_suffix(".poem")
+            && !stem.contains('/')
+        {
+            stems.retain(|held| held != stem);
+            if poem::star::is_entry(&text) {
+                stems.push(stem.to_string());
+            }
+        }
+    }
+    let mut shut: Vec<(String, String)> = Vec::new();
+    let programs = stems.iter().filter_map(|stem| {
+        let beside = (!overlaid)
+            .then(|| beside_this(stem))
             .and_then(|paths| paths.into_iter().find(|path| path.is_file()))
             .and_then(|path| path.parent().map(Path::to_path_buf));
-        let program = shelves
+        let opened = shelves
             .entry(beside.clone())
             .or_insert_with(|| {
                 Shelf::over(match &beside {
                     Some(dir) => Source::dir(dir),
-                    None => embedded_source(entries()),
+                    None => embedded_source(),
                 })
             })
-            .open(&format!("{stem}.poem"))
-            .unwrap_or_else(|why| panic!("this build's entry `{stem}` does not open: {why:#}"));
-        (*stem, program)
+            .open(&format!("{stem}.poem"));
+        match opened {
+            Ok(program) => Some((stem.as_str(), program)),
+            Err(why) => {
+                tracing::warn!("the model entry `{stem}` does not open, passed over: {why:#}");
+                shut.push((stem.clone(), format!("{why:#}")));
+                None
+            }
+        }
     });
     let found = poem_compiler::identify::identify_entry(
         programs,
@@ -357,7 +385,8 @@ pub fn identify_entry(
         metadata,
         |program| crate::model::tokenizers::refuses(program, checkpoint),
         platform,
-    )?;
+    )
+    .map_err(|why| unread(why, &shut))?;
     for (part, whole) in &found.within {
         tracing::debug!(
             "`{part}` reads {checkpoint:?} too, and only a piece of what `{whole}` reads: left out"
@@ -366,26 +395,69 @@ pub fn identify_entry(
     Ok(found.served)
 }
 
-/// The entries `stems` this build embeds, over the libraries it embeds.
-fn embedded_source(stems: &[&str]) -> Source {
-    let entries = embedded::PACKAGES
-        .iter()
-        .filter(|(name, files)| stems.contains(name) && files.len() == 1)
-        .flat_map(|(_, files)| files.iter().copied());
-    let library = embedded::LIBRARY
-        .iter()
-        .map(|(f, s)| (f.strip_prefix("//").unwrap_or(f), *s));
-    Source::files(entries.chain(library)).expect("the files a build embeds are named apart")
+/// `why` no entry was found, with those of `shut` that did not open: the one
+/// that reads the checkpoint may be among them.
+fn unread(why: Unidentified, shut: &[(String, String)]) -> Unidentified {
+    let (Unidentified::None { closest }, Some((entry, fault))) = (&why, shut.first()) else {
+        return why;
+    };
+    let more = match shut.len() {
+        1 => String::new(),
+        n => format!(" (and {} more do not)", n - 1),
+    };
+    let miss = format!("`{entry}` was passed over, as it does not open{more}: {fault}");
+    Unidentified::None {
+        closest: Some(match closest {
+            Some((near, lacks)) => (near.clone(), format!("{lacks}; {miss}")),
+            None => (entry.clone(), miss),
+        }),
+    }
 }
 
-/// The entry `stem` this build embeds (`models/<stem>.poem`), opened over
-/// the libraries it embeds; none where it embeds no entry so named.
+fn is_overlaid() -> bool {
+    !overlay_files().is_empty()
+}
+
+fn overlay_files() -> Vec<(String, String)> {
+    OVERLAID
+        .read()
+        .expect("the catalog overlay lock poisoned")
+        .as_ref()
+        .map(|o| o.files.clone())
+        .unwrap_or_default()
+}
+
+/// The entries and libraries this build embeds, the overlay's files over
+/// them, as one directory: an entry may load another (a chat tune, its base's
+/// dimensions).
+fn embedded_source() -> Source {
+    let mut files: BTreeMap<String, String> = embedded::PACKAGES
+        .iter()
+        .filter(|(_, files)| files.len() == 1)
+        .flat_map(|(_, files)| files.iter())
+        .chain(embedded::LIBRARY)
+        .map(|(f, s)| {
+            let path = f.strip_prefix("//").unwrap_or(f);
+            (path.to_string(), (*s).to_string())
+        })
+        .collect();
+    files.extend(overlay_files());
+    Source::files(files).expect("the files a build embeds are named apart")
+}
+
+/// The entry `stem` the overlay holds or this build embeds
+/// (`models/<stem>.poem`), opened over the libraries of both; none where
+/// neither holds an entry so named.
 fn embedded_entry(stem: &str) -> Option<Result<poem::star::Program, Refused>> {
     let file = format!("{stem}.poem");
-    embedded::PACKAGES
-        .iter()
-        .find(|(name, files)| *name == stem && files.len() == 1 && files[0].0 == file)?;
-    let opened = poem::star::Program::open(&embedded_source(&[stem]), &file)
+    let overlaid = overlay_files().iter().any(|(path, _)| *path == file);
+    let embeds = |(name, files): &(&str, &[(&str, &str)])| {
+        *name == stem && files.len() == 1 && files[0].0 == file
+    };
+    if !overlaid && !embedded::PACKAGES.iter().any(embeds) {
+        return None;
+    }
+    let opened = poem::star::Program::open(&embedded_source(), &file)
         .map_err(|e| Refused(format!("`{stem}` (embedded): {e:#}")));
     Some(opened)
 }
@@ -503,6 +575,68 @@ mod tests {
     }
 
     #[test]
+    fn every_embedded_entry_opens_by_its_name() {
+        // As a server with no models beside it opens one: each alone, over
+        // what this build embeds.
+        assert!(
+            beside_this("qwen35_tiny").iter().all(|path| !path.exists()),
+            "models lie beside this test"
+        );
+        let shut: Vec<String> = entries()
+            .iter()
+            .filter_map(|stem| open_spec(stem).err().map(|why| why.0))
+            .collect();
+        assert!(shut.is_empty(), "{}", shut.join("\n"));
+        // An older package is no entry.
+        let package = embedded::PACKAGES
+            .iter()
+            .find(|(_, files)| files.len() > 1)
+            .map(|(name, _)| *name);
+        if let Some(name) = package {
+            assert!(embedded_entry(name).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_entry_that_does_not_open_is_named_where_none_is_found() {
+        let none = |closest| Unidentified::None { closest };
+        let shut = [("broken".to_string(), "line 3: no".to_string())];
+        assert_eq!(unread(none(None), &[]).to_string(), none(None).to_string());
+        let why = unread(none(None), &shut).to_string();
+        assert!(
+            why.contains("`broken`") && why.contains("line 3: no"),
+            "{why}"
+        );
+        let near = Some(("near".to_string(), "no `w`".to_string()));
+        let why = unread(none(near), &shut).to_string();
+        assert!(why.contains("`near`") && why.contains("`broken`"), "{why}");
+    }
+
+    #[test]
+    fn an_overlaid_entry_and_library_are_what_a_stem_opens() {
+        let dir = std::env::temp_dir().join(format!("pie-overlaid-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(
+            dir.join("mine.poem"),
+            "load(\"./lib/mine.poem\", \"graph\")\nMODEL = model(struct(), graph)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("lib/mine.poem"),
+            "def graph(s, inputs):\n    return None\n",
+        )
+        .unwrap();
+        set_overlay_dir(Some(&dir)).unwrap();
+        let mine = open_spec("mine").map(|p| p.entry().to_string());
+        let embeds = open_spec("qwen35_tiny").map(|p| p.entry().to_string());
+        set_overlay_dir(None).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(mine.unwrap(), "mine.poem");
+        assert_eq!(embeds.unwrap(), "qwen35_tiny.poem");
+        assert!(open_spec("mine").is_err());
+    }
+
+    #[test]
     fn an_older_deployment_is_replaced_by_the_entry_of_its_size() {
         for (older, entry) in [
             ("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", Some("qwen35_d0p8b")),
@@ -518,6 +652,12 @@ mod tests {
             (
                 "qwen3-next-80b-a3b-bf16-kv-bf16-tp2",
                 Some("qwen3_next_80b_a3b"),
+            ),
+            ("bge-small-en-v1.5-u8g64-kv-bf16", Some("bge_small_en_v1p5")),
+            ("modernbert-base-mlm-bf16-kv-bf16", Some("modernbert_base")),
+            (
+                "snowflake-arctic-embed-l-v2.0-bf16-kv-bf16",
+                Some("snowflake_arctic_embed_l_v2p0"),
             ),
             ("qwen35-d7b-bf16-kv-bf16", None),
             ("", None),

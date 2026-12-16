@@ -74,7 +74,7 @@ template <typename T, int WIDTH, int DMAX>
   const float beta =
       1.0f / (1.0f + metal::exp(-float(b[size_t(n) * size_t(heads) + size_t(h)])));
   device float* state =
-      rstate + pie_state_atom(map, slots + size_t(n) * pie_state_pieces(map), uint(h),
+      pie_state_atom(rstate, map, slots + size_t(n) * pie_state_pieces(map), uint(h),
                               ulong(d) * ulong(d));
   const size_t out = size_t(n) * wide + head;
   const size_t vbase = row + 2 * wide + head;
@@ -139,7 +139,7 @@ template <typename T, int WIDTH, int DMAX>
 
   const float qscale = metal::rsqrt(float(d));
   device float* state =
-      rstate + pie_state_atom(map, slots + size_t(begin) * pie_state_pieces(map), uint(h),
+      pie_state_atom(rstate, map, slots + size_t(begin) * pie_state_pieces(map), uint(h),
                               ulong(d) * ulong(d));
 
   for (int t = begin; t < end; ++t) {
@@ -259,7 +259,7 @@ template <typename T, int WIDTH, int DMAX>
   const float alpha = metal::exp(a_log[h]);
   const float qscale = metal::rsqrt(float(d));
   const size_t cells = size_t(d) * size_t(d);
-  device float* bank = rstate + pie_state_atom(map, ids, uint(h), ulong(cells));
+  device float* bank = pie_state_atom(rstate, map, ids, uint(h), ulong(cells));
   device float* state = work + (size_t(lane0 + r) * size_t(heads) + size_t(h)) * cells;
 
   for (int vi = tid; vi < d; vi += WIDTH) {

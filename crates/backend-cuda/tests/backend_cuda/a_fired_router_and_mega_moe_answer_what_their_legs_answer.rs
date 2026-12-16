@@ -42,14 +42,14 @@ const CEILING: u32 = 256;
 /// kernel's 1024-column chunk, so each of their fires is declined.
 const ROWS: [(&str, bool); 4] = [
     ("qwen3-30b-a3b-mini-bf16-kv-bf16", true),
-    ("glm45-air-mini-bf16-kv-bf16", false),
-    ("dsv4-flash-mini-bf16-kv-bf16", true),
+    ("glm45_air_mini-bf16-kv-bf16", false),
+    ("deepseek_v4_flash_mini-bf16-kv-bf16", true),
     ("qwen3-a3b-micro-bf16-kv-bf16", false),
 ];
 
 /// The row whose fused router is its pair's to the bit, and whose mega-MoE
 /// is held to its apart kernels' own reach under another tuning.
-const CHAOTIC: &str = "dsv4-flash-mini-bf16-kv-bf16";
+const CHAOTIC: &str = "deepseek_v4_flash_mini-bf16-kv-bf16";
 
 /// The share of the flags-off logits' spread a fused leg may move a logit:
 /// the kernels' own bf16 bound, carried through the row.

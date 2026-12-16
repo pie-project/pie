@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the native addon and place it beside index.mjs as
-# pie-server.<platform>-<arch>.node.
+# pie-server.<platform>-<arch>.node, with the share/pie it loads its policies from.
 #
 #   packages/javascript/server/build.sh [release|dev] [--features <list>]
 #
@@ -30,6 +30,7 @@ case "$(uname -s)" in
 esac
 platform="$(node -p 'process.platform + "-" + process.arch')"
 out="packages/javascript/server/pie-server.$platform.node"
-cp "target/$dir/$lib" "$out"
+cp "${CARGO_TARGET_DIR:-target}/$dir/$lib" "$out"
+bash scripts/build-policies.sh packages/javascript/server/share/pie/policies
 ls -la "$out"
 echo "== done"

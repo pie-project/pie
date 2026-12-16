@@ -98,6 +98,12 @@ pub enum Expr {
         src: Box<Expr>,
         op: UnaryOp,
     },
+    /// The operand summed over `axes`, each kept at extent 1; accumulated
+    /// and held in f32 whatever the operand's dtype.
+    Sum {
+        src: Box<Expr>,
+        axes: Vec<u32>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,6 +430,7 @@ impl Expr {
             Expr::Scale { .. } => "Scale",
             Expr::Bias { .. } => "Bias",
             Expr::Unary { .. } => "Unary",
+            Expr::Sum { .. } => "Sum",
             Expr::SrcIndexed(_) => "SrcIndexed",
             Expr::Select { .. } => "Select",
         }
@@ -445,6 +452,7 @@ impl Expr {
             | Expr::Transmute { src, .. }
             | Expr::Repack { src, .. }
             | Expr::Unary { src, .. }
+            | Expr::Sum { src, .. }
             | Expr::Cast { src, .. } => src.is_sharded(),
             Expr::Bias { src, by } => {
                 src.is_sharded()
@@ -574,6 +582,14 @@ impl Expr {
         }
     }
 
+    /// The values summed over `axes`, each kept at extent 1.
+    pub fn sum(self, axes: Vec<u32>) -> Self {
+        Expr::Sum {
+            src: Box::new(self),
+            axes,
+        }
+    }
+
     pub fn bias(self, by: f32) -> Self {
         Expr::Bias {
             src: Box::new(self),
@@ -639,7 +655,8 @@ impl Expr {
             | Expr::Cast { .. }
             | Expr::Scale { .. }
             | Expr::Bias { .. }
-            | Expr::Unary { .. } => false,
+            | Expr::Unary { .. }
+            | Expr::Sum { .. } => false,
         }
     }
 
@@ -684,6 +701,7 @@ impl Expr {
             | Expr::Experts { src, .. }
             | Expr::Select { src, .. }
             | Expr::Unary { src, .. }
+            | Expr::Sum { src, .. }
             | Expr::Cast { src, .. } => src.visit(seen),
             Expr::Bias { src, by } => {
                 src.visit(seen);
@@ -768,6 +786,10 @@ impl Expr {
             Expr::Unary { src, op } => Expr::Unary {
                 src: boxed(src)?,
                 op,
+            },
+            Expr::Sum { src, axes } => Expr::Sum {
+                src: boxed(src)?,
+                axes,
             },
             Expr::Cast { src, to, chunks } => Expr::Cast {
                 src: boxed(src)?,

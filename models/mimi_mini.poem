@@ -1,0 +1,30 @@
+# A Mimi miniature: no release, narrow, two ratios and four codebooks.
+
+load("./lib/mimi.poem", "mimi")
+
+SIZE = struct(
+    layers = 2,
+    vocab = 256,
+    hidden = 128,
+    heads = 2,
+    kv_heads = 2,
+    head_dim = 64,
+    inter = 256,
+    window = 64,
+    theta = 10000.0,
+    eps = 1e-5,
+    audio_ch = 1,
+    num_filters = 32,
+    ratios = [4, 2],
+    compress = 2,
+    kernel_size = 7,
+    last_kernel_size = 3,
+    res_kernel = 3,
+    codebook_dim = 64,
+    codebook_size = 256,
+    semantic_books = 1,
+    acoustic_books = 3,
+    down_stride = 2,
+)
+
+MODEL = mimi(SIZE)

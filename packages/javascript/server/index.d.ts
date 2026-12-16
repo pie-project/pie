@@ -3,6 +3,9 @@ import type { PieClient } from '@pie-project/client';
 /** The native addon file this platform loads, or null when none is built. */
 export function addonPath(): string | null;
 
+/** The `share/pie` directory shipped beside the addon, or null when there is none. */
+export function shareDir(): string | null;
+
 /** `pie serve`'s config: the file's shape, as an object or TOML text. */
 export type Config = string | Record<string, unknown>;
 

@@ -1,0 +1,170 @@
+# The Falcon 1/2 family as a program: `falcon(c)` is the model a size's entry
+# binds (`MODEL = falcon(SIZE)`), `c` its dimensions. Bias-free parallel
+# attention and exact-GELU MLP blocks over full RoPE: one shared
+# `input_layernorm` a block where `c.single_ln`, else `ln_attn` and `ln_mlp`;
+# its head the embedding table where `c.tied`. Read from Hugging Face
+# safetensors under `transformer.`, whose fused QKV is `[Q | K | V]` (Falcon-7B)
+# or grouped kv head by kv head (`c.new_decoder_architecture`), regathered into
+# `[Q | K | V]`. Its weights state no dtype: the deployment's precisions hold
+# them, the table at the compute dtype of the target a deployment imports
+# to (`precisions(target)`).
+
+load("./attn.poem", "attend")
+load("./checkpoints.poem", "read_expr", "read_weight")
+load("./elemwise.poem", "residual_add")
+load("./nn.poem", "layernorm")
+
+# Falcon's byte-level BPE: 65024 ids, `<|endoftext|>` among its first.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 65024,
+    specials = {"<|endoftext|>": 11},
+)
+
+def falcon_attention(c, kv):
+    hd = c.head_dim
+    q_w = c.q_heads * hd
+    kv_w = c.kv_heads * hd
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        qkv = linear(c.hidden, q_w + 2 * kv_w),
+        dense = linear(q_w, c.hidden),
+        kv = kv,
+    )
+
+    def forward(s, x, inputs, positions):
+        q, k, v = ops.gather.split_qkv(s.qkv(x), q_w, kv_w)
+        q, k = ops.elemwise.rope(q, positions, hd, c.theta, rotary.full(), k = k)
+        ops.attn.kv_append(k, v, s.kv)
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        return s.dense(o)
+
+    return module(s, forward)
+
+def falcon_mlp(c):
+    s = struct(
+        dense_h_to_4h = linear(c.hidden, c.inter),
+        dense_4h_to_h = linear(c.inter, c.hidden),
+    )
+
+    def forward(s, x):
+        return s.dense_4h_to_h(ops.elemwise.gelu(s.dense_h_to_4h(x), False))
+
+    return module(s, forward)
+
+def decoder_layer(c):
+    fields = dict(
+        attn = falcon_attention(c, state([tokens, 2, c.kv_heads, c.head_dim])),
+        mlp = falcon_mlp(c),
+    )
+    if not c.single_ln:
+        fields["ln_attn"] = layernorm(c.hidden, eps = c.eps)
+        fields["ln_mlp"] = layernorm(c.hidden, eps = c.eps)
+    else:
+        fields["input_layernorm"] = layernorm(c.hidden, eps = c.eps)
+    s = struct(**fields)
+
+    def forward(s, y, inputs, positions):
+        if not c.single_ln:
+            a = s.attn(s.ln_attn(y), inputs, positions)
+            m = s.mlp(s.ln_mlp(y))
+        else:
+            x = s.input_layernorm(y)
+            a = s.attn(x, inputs, positions)
+            m = s.mlp(x)
+        return residual_add(m, residual_add(a, y))
+
+    return module(s, forward)
+
+def read_ln(b, ln, stem):
+    read_weight(b, ln.w, stem + ".weight")
+    read_weight(b, ln.bias, stem + ".bias")
+
+def grouped_qkv(c, name):
+    """The fused QKV `name` stored kv head by kv head (`[kv_heads, q_per_kv
+    + 2, head_dim, hidden]`), regathered into `[Q | K | V]`."""
+    hd = c.head_dim
+    q_per_kv = c.q_heads // c.kv_heads
+    grp = (q_per_kv + 2) * hd
+    q_slices = [src(name).slice(0, g * grp, q_per_kv * hd) for g in range(c.kv_heads)]
+    k_slices = [src(name).slice(0, g * grp + q_per_kv * hd, hd) for g in range(c.kv_heads)]
+    v_slices = [src(name).slice(0, g * grp + (q_per_kv + 1) * hd, hd) for g in range(c.kv_heads)]
+    return concat(0, q_slices + k_slices + v_slices)
+
+def read_hf(b, s, c):
+    """Transformers' FalconForCausalLM, under `transformer.`."""
+    read_weight(b, s.embed, "transformer.word_embeddings.weight")
+    read_ln(b, s.ln_f, "transformer.ln_f")
+    if s.head != None:
+        read_weight(b, s.head, "lm_head.weight")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "transformer.h.{}.{}".format(l, leaf)
+        if c.single_ln:
+            read_ln(b, w.input_layernorm, n("input_layernorm"))
+        else:
+            read_ln(b, w.ln_attn, n("ln_attn"))
+            read_ln(b, w.ln_mlp, n("ln_mlp"))
+        qkv = n("self_attention.query_key_value.weight")
+        if c.new_decoder_architecture:
+            read_expr(b, w.attn.qkv, qkv, lambda: grouped_qkv(c, qkv))
+        else:
+            read_weight(b, w.attn.qkv, qkv)
+        read_weight(b, w.attn.dense, n("self_attention.dense.weight"))
+        read_weight(b, w.mlp.dense_h_to_4h, n("mlp.dense_h_to_4h.weight"))
+        read_weight(b, w.mlp.dense_4h_to_h, n("mlp.dense_4h_to_h.weight"))
+
+def checkpoints(b, s, c):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: (
+                has("transformer.word_embeddings.weight")
+                and has("transformer.h.0.self_attention.query_key_value.weight")
+                and (
+                    has("transformer.h.0.input_layernorm.weight")
+                    if c.single_ln
+                    else has("transformer.h.0.ln_attn.weight")
+                )
+                and (has("lm_head.weight") if not c.tied else True)
+            ),
+            extra = lambda b, s: read_hf(b, s, c),
+        ),
+    ]
+
+# How a base release is run: it has no chat template, so the `turns` driver
+# completes text and refuses chat.
+COMPLETIONS = {"stop": "<|endoftext|>"}
+
+def falcon(c, layers = None, driver = "turns", driver_args = COMPLETIONS):
+    """The Falcon model of dimensions `c`, `layers` deep (`c.layers` if none).
+    `driver` runs its turns, by the knobs `driver_args`."""
+    layers = layers or c.layers
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = None if c.tied else linear(c.hidden, c.vocab),
+        layers = [decoder_layer(c) for _ in range(layers)],
+        ln_f = layernorm(c.hidden, eps = c.eps),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        positions = inputs.positions()
+        y = s.embed(inputs.tokens())
+        for layer in s.layers:
+            y = layer(y, inputs, positions)
+        x = ops.gather.rows(s.ln_f(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.embed if s.head == None else s.head))
+
+    # Imported to `target`, as the older package lays the family out: the
+    # table at the target's compute dtype.
+    def precisions(target):
+        return {"table": compute(target)}
+
+    return model(
+        s,
+        forward,
+        checkpoints = lambda b, s: checkpoints(b, s, c),
+        precisions = precisions,
+        driver = driver,
+        driver_args = driver_args,
+    )

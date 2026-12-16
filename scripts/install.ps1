@@ -203,16 +203,21 @@ try {
     $prefixDir = Split-Path -Parent $installDir
     $shareDir = Join-Path $prefixDir "share\pie"
 
-    # The stock scheduling policies (`<name>.wasm`), in the binary archive.
-    Write-Step "Installing policies"
-    $policiesSrc = Join-Path $extractDir "share\pie\policies"
-    if (Test-Path $policiesSrc) {
-        $policiesDir = Join-Path $shareDir "policies"
-        New-Item -ItemType Directory -Force -Path $policiesDir | Out-Null
-        Copy-Item -Force -Path (Join-Path $policiesSrc "*.wasm") -Destination $policiesDir
-        Write-Ok "Policies were installed to $policiesDir"
-    } else {
-        Write-Warn "the archive carries no policies; pie-server needs $(Join-Path $shareDir "policies\default.wasm") (or [runtime] worker_policy naming a .wasm path)"
+    # In the binary archive: the scheduling policies and the drivers
+    # (`<name>.wasm`), and the models (`<entry>.poem` and the `lib\` they load).
+    foreach ($kind in @("policies", "drivers", "models")) {
+        Write-Step "Installing $kind"
+        $kindSrc = Join-Path $extractDir "share\pie\$kind"
+        $kindDir = Join-Path $shareDir $kind
+        if (Test-Path $kindSrc) {
+            New-Item -ItemType Directory -Force -Path $kindDir | Out-Null
+            Copy-Item -Force -Recurse -Path (Join-Path $kindSrc "*") -Destination $kindDir
+            Write-Ok "$kind were installed to $kindDir"
+        } elseif ($kind -eq "policies") {
+            Write-Warn "the archive carries no policies; pie-server needs $(Join-Path $kindDir "default.wasm") (or [runtime] worker_policy naming a .wasm path)"
+        } else {
+            Write-Detail "The archive carries no ${kind}: this release has them in its binaries"
+        }
     }
 
     # Python and JavaScript inferlets run under a language component per

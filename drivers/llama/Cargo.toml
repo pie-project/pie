@@ -8,6 +8,7 @@ description = "The Llama driver: Llama 3.1 to 3.3 and Llama 4 chat, its header-d
 crate-type = ["cdylib"]
 
 [dependencies]
+chat = { path = "../chat" }
 inferlet = { path = "../../crates/inferlet" }
 inferlet-wire = { path = "../../crates/inferlet-wire" }
 serde_json = { version = "1.0", features = ["preserve_order"] }

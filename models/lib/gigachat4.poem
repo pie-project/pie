@@ -8,8 +8,9 @@
 # index keys are kept at the deployment's kv dtype. A deployment importing
 # to a quantized dtype lays it on the projections (`proj`) and the routed
 # experts (`experts`); the rest (`dense`: the tables, the router, the shared
-# and dense MLPs, the norms' gates, the latent up-projection and the small
-# projections) stays at the compute dtype.
+# and dense MLPs, the norms' gates and the small projections) stays at the
+# compute dtype. The latent up-projection states bf16: no latent product
+# reads a release's block FP8.
 
 load("./attn.poem", "attend_mla", "index_rope", "logit_softcap")
 load("./checkpoints.poem", "read_expr", "read_weight")
@@ -141,7 +142,7 @@ def mla_mixer(c, kv, ix):
         q_b_proj = linear(c.q_lora_rank, c.mla_heads * qk_head_dim, group = "proj"),
         kv_a_proj = linear(c.hidden, c.kv_lora_rank + rope_dim, group = "proj"),
         kv_a_norm = gated_norm(c.kv_lora_rank, c.eps, c.gate_weight * alpha_kv),
-        kv_b_proj = linear(c.kv_lora_rank, c.mla_heads * (c.qk_nope_head_dim + c.v_head_dim), group = "dense"),
+        kv_b_proj = linear(c.kv_lora_rank, c.mla_heads * (c.qk_nope_head_dim + c.v_head_dim), dtype.bf16),
         gate = linear(c.hidden, v_width, group = "dense"),
         o_proj = linear(v_width, c.hidden, group = "proj"),
         kv = kv,

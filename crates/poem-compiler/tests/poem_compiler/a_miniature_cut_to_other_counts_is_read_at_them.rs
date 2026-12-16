@@ -24,7 +24,8 @@ fn stating(name: &str, config: Vec<(&str, Value)>) -> ztensor::Source {
 
 #[test]
 fn a_miniature_cut_to_other_counts_is_read_at_them() {
-    let listed = poem_compiler::catalog::deployment("glm53-mini-bf16-kv-bf16").expect("listed");
+    let listed =
+        poem_compiler::catalog::deployment("mimo26-flash-mini-bf16-mxfp4-kv-bf16").expect("listed");
 
     let src = stating(
         "deeper",
@@ -36,7 +37,7 @@ fn a_miniature_cut_to_other_counts_is_read_at_them() {
     let cut = listed
         .cut(&src, Platform::Cuda)
         .expect("a cut of other counts");
-    assert_eq!(cut.name, "glm53-mini-bf16-kv-bf16-l8-e16");
+    assert_eq!(cut.name, "mimo26-flash-mini-bf16-mxfp4-kv-bf16-l8-e16");
     let parsed = poem_compiler::catalog::repository()
         .parse(&cut.name)
         .expect("the cut's name parses");
@@ -47,12 +48,12 @@ fn a_miniature_cut_to_other_counts_is_read_at_them() {
         .iter()
         .find(|p| p.name == "layers.7.mlp.router")
         .expect("an eighth layer, routed");
-    assert_eq!(router.shape, vec![16, 6144]);
+    assert_eq!(router.shape, vec![16, 4096]);
 
     let src = stating(
         "listed",
         vec![
-            ("num_hidden_layers", Value::Uint(7)),
+            ("num_hidden_layers", Value::Uint(6)),
             ("n_routed_experts", Value::Uint(8)),
         ],
     );

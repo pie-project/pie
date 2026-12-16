@@ -1,0 +1,279 @@
+# Qwen2.5-VL (`Qwen/Qwen2.5-VL-{3B,7B,32B,72B}-Instruct`) as a program:
+# `qwen25_vl(c)` is the model a size's entry binds (`MODEL = qwen25_vl(SIZE)`),
+# `c` its dimensions. A 32-layer RMSNorm + biased SwiGLU ViT with 2D RoPE and
+# a spatial 2x2 patch merger (the part `vision`) feeds an M-RoPE Qwen2.5
+# trunk with biased Q/K/V projections. Its weights state no dtype: the
+# deployment's precisions hold them; imported to a target, the table, the
+# head and the tower stay at the compute dtype.
+
+load("./attn.poem", "attend")
+load("./checkpoints.poem", "read_expr", "read_tensor", "read_weight")
+load("./elemwise.poem", "residual_add")
+load("./nn.poem", "rmsnorm", "swiglu")
+load("./peft.poem", "residual_lora")
+load("./reads.poem", "flattened")
+load("./tokenizers.poem", "QWEN2_SPLIT_REGEX")
+
+# The Qwen2.5 tokenizer: byte-level BPE, its 151643 merges' vocabulary then
+# 22 added tokens, each pinned where the release spells it.
+TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151665,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = {
+        "<|endoftext|>": 151643,
+        "<|im_start|>": 151644,
+        "<|im_end|>": 151645,
+        "<|object_ref_start|>": 151646,
+        "<|object_ref_end|>": 151647,
+        "<|box_start|>": 151648,
+        "<|box_end|>": 151649,
+        "<|quad_start|>": 151650,
+        "<|quad_end|>": 151651,
+        "<|vision_start|>": 151652,
+        "<|vision_end|>": 151653,
+        "<|vision_pad|>": 151654,
+        "<|image_pad|>": 151655,
+        "<|video_pad|>": 151656,
+        "<tool_call>": 151657,
+        "</tool_call>": 151658,
+        "<|fim_prefix|>": 151659,
+        "<|fim_middle|>": 151660,
+        "<|fim_suffix|>": 151661,
+        "<|fim_pad|>": 151662,
+        "<|repo_name|>": 151663,
+        "<|file_sep|>": 151664,
+    },
+)
+
+# The tower's frames: 14-pixel patches, two frames deep, merged 2x2.
+PATCH = 14
+TEMPORAL = 2
+MERGE = 2
+MEAN = [0.48145466, 0.4578275, 0.40821073]
+STD = [0.26862954, 0.26130258, 0.27577711]
+
+# The chatml driver's knobs, as the release's chat template has it: its own
+# system text where a request has none, no thinking, a message as it came, and
+# no tools.
+CHAT = {
+    "thinks": False,
+    "tools": "none",
+    "reasoning_effort": False,
+    "trims": False,
+    "default_system": "You are a helpful assistant.",
+}
+
+# How a still is read: framed by the processor's resize, cut into 14x14
+# patches in 2x2 merge blocks, its tokens placed by M-RoPE.
+IMAGE = media.image(
+    patch = PATCH,
+    block = MERGE,
+    mrope = True,
+    resize = resize.smart(factor = PATCH * MERGE, min_pixels = 3136, max_pixels = 12845056),
+    mean = MEAN,
+    std = STD,
+    # The tokens the host splices a still between and fills it with, until a
+    # driver assembles a still's tokens itself.
+    markers = ["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"],
+)
+
+def vision_block(th, ti, heads, eps):
+    head_dim = th // heads
+    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
+    s = struct(
+        norm1 = rmsnorm(th, eps = eps),
+        qkv = linear(th, 3 * th, bias = True, group = "tower"),
+        proj = linear(th, th, bias = True, group = "tower"),
+        norm2 = rmsnorm(th, eps = eps),
+        mlp = swiglu(th, ti, bias = True, group = "tower"),
+    )
+
+    def forward(s, y, grid, segments):
+        q, k, v = ops.gather.split_qkv(s.qkv(s.norm1(y)), th, th)
+        q, k = ops.elemwise.rope(
+            q,
+            grid,
+            head_dim,
+            10000.0,
+            rotary.mrope([0, head_dim // 4, head_dim // 4], "blocked", head_dim),
+            k = k,
+        )
+        o = ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
+        y = residual_add(s.proj(o), y)
+        return residual_add(s.mlp(s.norm2(y)), y)
+
+    return module(s, forward)
+
+def vision_merger(th, out, eps):
+    merged = MERGE * MERGE * th
+    s = struct(
+        ln_q = rmsnorm(th, eps = eps),
+        fc1 = linear(merged, merged, bias = True, group = "tower"),
+        fc2 = linear(merged, out, bias = True, group = "tower"),
+    )
+
+    def forward(s, y):
+        folded = ops.gather.merge_rows(s.ln_q(y), MERGE)
+        return s.fc2(ops.elemwise.gelu(s.fc1(folded), False))
+
+    return module(s, forward)
+
+def vision_tower(v, out):
+    th = v.hidden
+    patch_width = 3 * TEMPORAL * PATCH * PATCH
+    s = struct(
+        patch_embed = linear(patch_width, th, group = "tower"),
+        blocks = [vision_block(th, v.inter, v.heads, v.eps) for _ in range(v.depth)],
+        merger = vision_merger(th, out, v.eps),
+    )
+
+    def forward(s, inputs):
+        x = ops.gather.pixels(inputs.pixels(3 * PATCH * PATCH), MEAN, STD, "chw", TEMPORAL)
+        segments = inputs.patch_segments()
+        grid = inputs.patch_positions()
+        y = s.patch_embed(x)
+        for b in s.blocks:
+            y = b(y, grid, segments)
+        return s.merger(y)
+
+    return module(s, forward)
+
+def qwen25_attention(c):
+    hd = c.head_dim
+    sm_scale = f32(1.0 / f32(sqrt(hd)))
+    s = struct(
+        q_proj = linear(c.hidden, c.q_heads * hd, bias = True),
+        k_proj = linear(c.hidden, c.kv_heads * hd, bias = True),
+        v_proj = linear(c.hidden, c.kv_heads * hd, bias = True),
+        o_proj = linear(c.q_heads * hd, c.hidden),
+        kv = state([tokens, 2, c.kv_heads, hd]),
+    )
+
+    def forward(s, x, inputs, positions, vision):
+        mode = rotary.mrope(c.mrope_sections, "blocked", hd) if vision else rotary.full()
+        pages = inputs.kv(s.kv)
+        q, k = ops.elemwise.rope(s.q_proj(x), positions, hd, c.theta, mode, k = s.k_proj(x))
+        ops.attn.kv_append(k, s.v_proj(x), pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
+        o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
+        return s.o_proj(o)
+
+    return module(s, forward)
+
+def decoder_layer(c):
+    s = struct(
+        attn_norm = rmsnorm(c.hidden, eps = c.eps),
+        attn = qwen25_attention(c),
+        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
+        mlp = swiglu(c.hidden, c.inter),
+        lora = residual_lora(c.hidden),
+    )
+
+    def forward(s, y, inputs, positions, vision):
+        x = s.attn_norm(y)
+        o = s.lora(x, s.attn(x, inputs, positions, vision))
+        y = residual_add(o, y)
+        return residual_add(s.mlp(s.mlp_norm(y)), y)
+
+    return module(s, forward)
+
+def read_tower(b, t):
+    """The tower `t` (None where the part is cut) from `visual.`."""
+    v = lambda leaf: "visual." + leaf
+    weight = lambda w, leaf: read_weight(b, w, v(leaf), part = "vision")
+    tensor = lambda w, leaf: read_tensor(b, w, v(leaf), part = "vision")
+    pick = lambda m, f: getattr(m, f) if m != None else None
+    patch = v("patch_embed.proj.weight")
+    pe = pick(t, "patch_embed")
+    read_expr(b, pe, patch, lambda: flattened(patch, pe.shape), part = "vision")
+
+    def biased(p, stem):
+        weight(pick(p, "w"), stem + ".weight")
+        tensor(pick(p, "bias"), stem + ".bias")
+
+    for i, blk in enumerate(t.blocks if t != None else []):
+        n = lambda leaf: "blocks.{}.{}".format(i, leaf)
+        tensor(blk.norm1.w, n("norm1.weight"))
+        biased(blk.qkv, n("attn.qkv"))
+        biased(blk.proj, n("attn.proj"))
+        tensor(blk.norm2.w, n("norm2.weight"))
+        biased(blk.mlp.gate, n("mlp.gate_proj"))
+        biased(blk.mlp.up, n("mlp.up_proj"))
+        biased(blk.mlp.down, n("mlp.down_proj"))
+    mg = pick(t, "merger")
+    tensor(pick(pick(mg, "ln_q"), "w"), "merger.ln_q.weight")
+    biased(pick(mg, "fc1"), "merger.mlp.0")
+    biased(pick(mg, "fc2"), "merger.mlp.2")
+
+def read_hf(b, s):
+    read_weight(b, s.embed, "model.embed_tokens.weight")
+    b.read(s.final_norm.w, "model.norm.weight")
+    if s.head != None:
+        read_weight(b, s.head, "lm_head.weight")
+    for l, w in enumerate(s.layers):
+        n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
+        b.read(w.attn_norm.w, n("input_layernorm.weight"))
+        b.read(w.mlp_norm.w, n("post_attention_layernorm.weight"))
+        for p, stem in [(w.attn.q_proj, "q_proj"), (w.attn.k_proj, "k_proj"), (w.attn.v_proj, "v_proj")]:
+            read_weight(b, p.w, n("self_attn.{}.weight".format(stem)))
+            b.read(p.bias, n("self_attn.{}.bias".format(stem)))
+        read_weight(b, w.attn.o_proj, n("self_attn.o_proj.weight"))
+        read_weight(b, w.mlp.gate, n("mlp.gate_proj.weight"))
+        read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
+        read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
+    read_tower(b, s.tower)
+
+def checkpoints(b, s):
+    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
+    return [
+        checkpoint(
+            "hf",
+            recognizes = lambda ckpt: has("model.layers.0.self_attn.q_proj.bias") and has("visual.blocks.0.mlp.gate_proj.weight"),
+            extra = read_hf,
+        ),
+    ]
+
+def qwen25_vl(c, layers = None):
+    """The Qwen2.5-VL model of dimensions `c`, `layers` deep (`c.layers` if
+    none), its vision tower the part `vision`."""
+    layers = layers or c.layers
+    s = struct(
+        embed = embed(c.vocab, c.hidden, group = "table"),
+        head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
+        layers = [decoder_layer(c) for _ in range(layers)],
+        final_norm = rmsnorm(c.hidden, eps = c.eps),
+        tower = vision_tower(c.vision, c.hidden),
+        tokenizer = TOKENIZER,
+    )
+
+    def forward(s, inputs):
+        vision = s.tower != None
+        towered = s.tower(inputs) if vision else None
+        y = s.embed(inputs.tokens())
+        if towered != None:
+            imaged = y.on(fact.media)
+            y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+        positions = inputs.mrope_positions() if vision else inputs.positions()
+        for layer in s.layers:
+            y = layer(y, inputs, positions, vision)
+        x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
+        output("logits", ops.linear.lm_head(x, s.embed if s.head == None else s.head))
+
+    # Imported to `target`, as the older package lays the family out: the
+    # projections at the target, the rest at the compute dtype.
+    def precisions(target):
+        held = {"table": compute(target), "tower": compute(target)}
+        if not c.tied:
+            held["head"] = compute(target)
+        return held
+
+    return model(
+        s,
+        forward,
+        checkpoints = checkpoints,
+        parts = {"vision": "tower"},
+        media = {"vision": IMAGE},
+        precisions = precisions,
+        driver = "chatml",
+        driver_args = CHAT,
+    )

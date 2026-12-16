@@ -385,7 +385,7 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
             )
         });
         let key = format!(
-            "{}|{quant:?}|{:?}|{:?}|{}|{planes:?}|{:?}|{:?}|{}|{bias:?}",
+            "{}|{quant:?}|{:?}|{:?}|{}|{planes:?}|{:?}|{:?}|{}|{bias:?}|{:?}",
             act.0,
             param.dtype,
             &param.shape[1..],
@@ -393,6 +393,7 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
             node.guard,
             rows_of(&trace.values[y.0 as usize].ty),
             cut(param),
+            param.format,
         );
         keyed.entry(key).or_default().push(at);
     }
@@ -450,13 +451,14 @@ fn groups(trace: &Trace, shape: &[Param]) -> Vec<Group> {
         let mut rest = param.shape.clone();
         rest.remove(1);
         let key = format!(
-            "select|{}|{}|{quantized}|{quant:?}|{scaled}|{:?}|{rest:?}|{planes:?}|{:?}|{:?}|{:?}|{bias:?}",
+            "select|{}|{}|{quantized}|{quant:?}|{scaled}|{:?}|{rest:?}|{planes:?}|{:?}|{:?}|{:?}|{bias:?}|{:?}",
             x.0,
             routes.0,
             param.dtype,
             node.guard,
             rows_of(&trace.values[y.0 as usize].ty),
             cut_along(param),
+            param.format,
         );
         keyed.entry(key).or_default().push(at);
     }

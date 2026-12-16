@@ -12,7 +12,7 @@
 # whole across tensor-parallel ranks.
 
 load("./attn.poem", "attend")
-load("./checkpoints.poem", "read_expr", "read_fused", "read_tensor")
+load("./checkpoints.poem", "read_bank", "read_expr", "read_fused", "read_tensor")
 load("./codec.poem", "nvfp4_bank")
 load("./elemwise.poem", "gate_sigmoid_mul", "ple_gate", "residual_add")
 load("./hyper.poem", "hc_expand", "hc_inject", "hc_mix")
@@ -537,7 +537,7 @@ def read_rows(b, w, name, start, rows, part = None):
 def read_nvfp4_bank(b, w, experts, part = None):
     """The routed bank `w` from each expert's NVFP4 legs: `codec.nvfp4_bank`."""
     if not b.reads_weights:
-        b.reads_leaf(w, experts)
+        b.reads_leaf(w, [[stem + ".weight" for stem in legs] for legs in experts])
         if part != None:
             b.reads_part(part, experts, prefix = True)
         return
@@ -601,6 +601,7 @@ def reader(b, root, part):
         expr = lambda path, name, expr: read_expr(b, w(path), name, expr, part = part),
         rows = lambda path, name, start, rows: read_rows(b, w(path), name, start, rows, part = part),
         fused = lambda paths, name, axis: read_fused(b, [w(p) for p in paths], name, axis = axis, part = part),
+        bank = lambda path, experts: read_bank(b, w(path), experts, part = part),
         nvfp4_bank = lambda path, experts: read_nvfp4_bank(b, w(path), experts, part = part),
     )
 
@@ -627,8 +628,13 @@ def read_gdn(r, n):
 
 def read_routed(r, n, layout, num_experts, probing):
     r.tensor("mlp.router", n("mlp.gate.weight"))
-    if layout.nvfp4:
-        expert = lambda e, leg: n("mlp.experts.{}.{}_proj".format(e, leg))
+    expert = lambda e, leg: n("mlp.experts.{}.{}_proj".format(e, leg))
+    if has(expert(0, "gate") + ".weight_scale_inv"):
+        # The FP8 releases' experts, and the MTP head's in NVFP4 ones: one by
+        # one, under 128-square block factors.
+        for leg in ["gate", "up", "down"]:
+            r.bank("mlp." + leg, [[expert(e, leg) + ".weight"] for e in range(num_experts)])
+    elif layout.nvfp4:
         for leg in ["gate", "up", "down"]:
             r.nvfp4_bank("mlp." + leg, [[expert(e, leg)] for e in range(num_experts)])
     elif layout.mlx:
@@ -751,10 +757,12 @@ def read(b, s, c, layout):
     p = s.ple
     n = lambda tail: trunk("layers.{}.ple.{}".format(c.ple_layer, tail))
     shards = [n("ple_embedding.ngram_embedding.{}.weight".format(layout.shard.format(i))) for i in range(c.ple_split_parts)]
+    table_scale = n("ple_embedding.ngram_embedding.weight_scale")
     if probing:
-        b.reads_leaf(p.table, shards)
-    elif layout.nvfp4:
-        read_e4m3_table(b, p.table, shards, n("ple_embedding.ngram_embedding.weight_scale"))
+        # Every shard's codes lie under the one scale beside them.
+        b.reads_leaf(p.table, shards, yields = dtype.e4m3tensor if has(table_scale) else None)
+    elif has(table_scale):
+        read_e4m3_table(b, p.table, shards, table_scale)
     elif layout.shard == "{}":
         # One table a head, each its prime's rows, the model's padding
         # to a round count left off.

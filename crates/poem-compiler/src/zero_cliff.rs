@@ -473,6 +473,7 @@ mod tests {
                 layout: ParamLayout::default(),
                 placement: poem_ir::ParamPlacement::default(),
                 experts: None,
+                format: None,
             }],
             caches: Vec::new(),
             values,
