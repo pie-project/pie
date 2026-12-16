@@ -1,6 +1,6 @@
 /** @module Interface pie:inferlet/frames@0.3.0 **/
 export type Error = import('./pie-inferlet-types.js').Error;
-export type Blob = import('./pie-inferlet-types.js').Blob;
+export type Blob = import('./pie-inferlet-blob.js').Blob;
 export type Channel = import('./pie-inferlet-channel.js').Channel;
 /**
  * How a `frames` handle is serialized.
@@ -71,7 +71,7 @@ export class Frames {
   *
   * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
-  static fromRgb8(bytes: Blob, width: number, height: number, count: number, fps: number): Frames;
+  static fromRgb8(bytes: Uint8Array, width: number, height: number, count: number, fps: number): Frames;
   /**
   * Build a handle from a channel's committed cell, WITHOUT the pixels
   * entering linear memory. This is the VAE road: a
@@ -98,7 +98,8 @@ export class Frames {
   /**
   * **THE WAY IN**: decode an encoded still (PNG / JPEG / GIF / WebP) or a
   * y4m clip (4:2:0; an mp4 is refused with the ffmpeg line to convert it)
-  * into a handle. The format is SNIFFED from the bytes — a caller
+  * held in `b` into a handle, host-side: the encoded bytes never enter
+  * linear memory. The format is SNIFFED from the bytes — a caller
   * holding a file holds its magic too, and a stated format that
   * disagreed with the bytes would be one more thing to get wrong.
   * 
@@ -113,7 +114,7 @@ export class Frames {
   *
   * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
-  static decode(bytes: Blob): Frames;
+  static decode(b: Blob): Frames;
   /**
   * Join `parts`, in order, into one handle host-side; parts must share
   * width, height and fps, and an empty list is refused.
@@ -160,9 +161,8 @@ export class Frames {
   */
   fps(): number;
   /**
-  * Encode into `format` and return the bytes AS A GUEST VALUE — a copy
-  * into linear memory. Prefer `session.send-frames` when the bytes are
-  * headed for the client and nothing in the guest reads them.
+  * Encode into `format`, as a host-resident blob whose content type is
+  * the format's.
   * 
   * Errors: a still format against a multi-frame handle, `mp4-h264`
   * without an NVIDIA encoder, or an encoder failure — each by name.
@@ -199,7 +199,7 @@ export class Pcm {
   */
   channels(): number;
   /**
-  * Encode into `format` and return the bytes as a guest value. Total,
+  * Encode into `format`, as a host-resident blob. Total,
   * because both formats are a header plus a transcode of samples the
   * handle already holds: there is nothing here that can fail.
   */

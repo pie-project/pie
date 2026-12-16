@@ -1,3 +1,4 @@
+use super::blob::Blob;
 use crate::inferlet::ProcessCtx;
 use crate::inferlet::host::pie;
 use crate::inferlet::host::pie::inferlet::frames::{AudioFormat, ImageFormat};
@@ -336,6 +337,26 @@ pub fn image_extension(format: ImageFormat) -> &'static str {
     }
 }
 
+/// The content type of a file in `format`.
+pub fn image_content_type(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "image/png",
+        ImageFormat::Jpeg => "image/jpeg",
+        ImageFormat::Webp => "image/webp",
+        ImageFormat::RawRgb8 => "application/octet-stream",
+        ImageFormat::Y4m => "video/x-yuv4mpeg",
+        ImageFormat::Mp4H264 => "video/mp4",
+    }
+}
+
+/// The content type of a file in `format`.
+pub fn audio_content_type(format: AudioFormat) -> &'static str {
+    match format {
+        AudioFormat::Wav => "audio/wav",
+        AudioFormat::RawF32 => "application/octet-stream",
+    }
+}
+
 pub fn audio_extension(format: AudioFormat) -> &'static str {
     match format {
         AudioFormat::Wav => "wav",
@@ -397,8 +418,9 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
         }
     }
 
-    async fn decode(&mut self, bytes: Vec<u8>) -> Result<Result<Resource<Frames>, String>> {
-        match Frames::decode(&bytes) {
+    async fn decode(&mut self, b: Resource<Blob>) -> Result<Result<Resource<Frames>, String>> {
+        let decoded = Frames::decode(&self.ctx().table.get(&b)?.data);
+        match decoded {
             Ok(f) => Ok(Ok(self.ctx().table.push(f)?)),
             Err(why) => Ok(Err(why)),
         }
@@ -461,8 +483,14 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
         &mut self,
         this: Resource<Frames>,
         format: ImageFormat,
-    ) -> Result<Result<Vec<u8>, String>> {
-        Ok(self.ctx().table.get(&this)?.encode(format))
+    ) -> Result<Result<Resource<Blob>, String>> {
+        match self.ctx().table.get(&this)?.encode(format) {
+            Ok(bytes) => {
+                let blob = Blob::new(bytes, image_content_type(format));
+                Ok(Ok(self.ctx().table.push(blob)?))
+            }
+            Err(why) => Ok(Err(why)),
+        }
     }
 
     async fn drop(&mut self, this: Resource<Frames>) -> Result<()> {
@@ -492,8 +520,10 @@ impl pie::inferlet::frames::HostPcm for ProcessCtx {
         Ok(self.ctx().table.get(&this)?.channels)
     }
 
-    async fn encode(&mut self, this: Resource<Pcm>, format: AudioFormat) -> Result<Vec<u8>> {
-        Ok(self.ctx().table.get(&this)?.encode(format))
+    async fn encode(&mut self, this: Resource<Pcm>, format: AudioFormat) -> Result<Resource<Blob>> {
+        let bytes = self.ctx().table.get(&this)?.encode(format);
+        let blob = Blob::new(bytes, audio_content_type(format));
+        Ok(self.ctx().table.push(blob)?)
     }
 
     async fn drop(&mut self, this: Resource<Pcm>) -> Result<()> {

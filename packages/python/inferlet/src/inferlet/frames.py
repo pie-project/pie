@@ -23,6 +23,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from componentize_py_types import Err as _WitErr
+from wit_world.imports import blob as _blob
 from wit_world.imports import frames as _frames
 from wit_world.imports import session as _wit_session
 
@@ -97,9 +98,12 @@ class Frames:
         )
 
     @classmethod
-    def decode(cls, data: bytes) -> "Frames":
-        """An encoded still (PNG, JPEG, GIF or WebP), its format read from its bytes."""
-        return cls(_call("decode", _frames.Frames.decode, bytes(data)))
+    def decode(cls, data: "bytes | _blob.Blob") -> "Frames":
+        """An encoded still (PNG, JPEG, GIF or WebP) or y4m clip, its format
+        read from its bytes. A blob is decoded where it is, on the host."""
+        if not isinstance(data, _blob.Blob):
+            data = _blob.Blob.from_bytes(bytes(data), "")
+        return cls(_call("decode", _frames.Frames.decode, data))
 
     @classmethod
     def concat(cls, parts: Sequence["Frames"]) -> "Frames":
@@ -110,10 +114,10 @@ class Frames:
         """Put the pictures on ``ch`` as f32 in [-1, 1], the shape ``from_channel`` takes."""
         _call("to_channel", self._inner.to_channel, ch._wit())
 
-    def encode(self, format: ImageFormat) -> bytes:
-        """The pictures encoded, in the inferlet's memory; ``session.send_frames``
-        sends them without that copy."""
-        return bytes(_call("encode", self._inner.encode, format))
+    def encode(self, format: ImageFormat) -> "_blob.Blob":
+        """The pictures encoded, as a blob held on the host; ``.bytes()`` copies
+        them into the inferlet's memory."""
+        return _call("encode", self._inner.encode, format)
 
     @property
     def width(self) -> int:
@@ -164,8 +168,9 @@ class Pcm:
         """Samples in [-1, 1], ``channels`` interleaved."""
         return cls(_call("from_f32", _frames.Pcm.from_f32, list(samples), rate, channels))
 
-    def encode(self, format: AudioFormat) -> bytes:
-        return bytes(_call("encode", self._inner.encode, format))
+    def encode(self, format: AudioFormat) -> "_blob.Blob":
+        """The sound encoded, as a blob held on the host."""
+        return self._inner.encode(format)
 
     @property
     def rate(self) -> int:
