@@ -126,7 +126,9 @@ pub fn register(
                 metadata.tokenizer.as_deref(),
                 &tokenizer_path,
             )
-            .with_context(|| format!("`{model_id}` refuses this release's tokenizer"))?;
+            .with_context(|| {
+                format!("`{model_id}` does not start with this release's tokenizers")
+            })?;
             for why in read.missing.values() {
                 tracing::warn!("`{model_id}` serves token ids alone: {why}");
             }

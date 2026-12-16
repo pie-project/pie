@@ -1225,6 +1225,31 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_tokenizer_it_cannot_read_stops_boot_and_names_the_file() {
+        // A file the release holds is read: one that is not a tokenizer, or
+        // is another's, stops boot with the field, the file and the cause.
+        // Only one the release lacks lets the model start on token ids.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tokenizer.json");
+        let why = |program: &poem::star::Program| match stated(program, None, dir.path()) {
+            Ok(_) => panic!("a tokenizer it cannot read starts"),
+            Err(why) => format!("{why:#}"),
+        };
+        std::fs::write(&file, b"{not json").unwrap();
+        let broken = why(&program(259, 258));
+        assert!(broken.contains("`s.tok`"), "{broken}");
+        assert!(broken.contains(&file.display().to_string()), "{broken}");
+        assert!(broken.contains("parsing tokenizer JSON"), "{broken}");
+        std::fs::write(&file, tokenizer_json()).unwrap();
+        let another = why(&program(300, 258));
+        assert!(another.contains(&file.display().to_string()), "{another}");
+        assert!(another.contains("300-token vocabulary"), "{another}");
+        std::fs::remove_file(&file).unwrap();
+        let started = stated(&program(259, 258), None, dir.path()).unwrap();
+        assert!(started.missing.contains_key("tok"), "{:?}", started.missing);
+    }
+
+    #[test]
     fn a_program_s_tokenizers_are_asked_for_by_name() {
         // Two named, with the role `end` on another token in each.
         let entry = format!(
