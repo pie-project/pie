@@ -18,19 +18,12 @@ use poem::star::{Knobs, Program, Source};
 use poem_ir::{Platform, Request};
 
 /// What a program of `entry` (its forward reading `x`, `width` wide) beside
-/// every file of `models/lib` writes over the rows of `x`, its weights
-/// `planes` by name.
+/// every file of `models/` an entry may load writes over the rows of `x`,
+/// its weights `planes` by name.
 fn run(entry: &str, width: usize, x: &[f32], planes: &BTreeMap<&str, Vec<f32>>) -> Vec<Output> {
-    let lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/lib");
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     let mut files = vec![("t.poem".to_string(), entry.to_string())];
-    for file in std::fs::read_dir(&lib).expect("models/lib is read") {
-        let path = file.expect("a lib file").path();
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        files.push((
-            format!("lib/{name}"),
-            std::fs::read_to_string(&path).unwrap(),
-        ));
-    }
+    files.extend(poem::star::shared_files(&models).expect("the shared files are read"));
     let program =
         Program::open(&Source::files(files).unwrap(), "t.poem").unwrap_or_else(|e| panic!("{e:#}"));
     let trace = program

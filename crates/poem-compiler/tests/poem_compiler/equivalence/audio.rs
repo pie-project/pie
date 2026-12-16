@@ -9,23 +9,14 @@ use poem::star::{Program, Source, same_lanes};
 
 use super::{Held, knobs, models};
 
-/// The models directory's `lib/` files and the entry `entry` with `from`
+/// The files an entry of the models directory may load and the entry `entry` with `from`
 /// replaced by `to`, as a source held in memory.
 pub fn edited(entry: &str, from: &str, to: &str) -> Source {
     let root = models();
     let text = std::fs::read_to_string(root.join(entry)).expect("the entry is read");
     assert!(text.contains(from), "`{entry}` states no `{from}`");
     let mut files = vec![(entry.to_string(), text.replace(from, to))];
-    for f in std::fs::read_dir(root.join("lib")).expect("lib/ is listed") {
-        let path = f.expect("a lib file").path();
-        if path.extension().is_some_and(|e| e == "poem") {
-            let name = path.file_name().unwrap().to_string_lossy().to_string();
-            files.push((
-                format!("lib/{name}"),
-                std::fs::read_to_string(&path).expect("a lib file is read"),
-            ));
-        }
-    }
+    files.extend(poem::star::shared_files(&root).expect("the shared files are read"));
     Source::files(files).expect("the files are held")
 }
 
@@ -304,14 +295,7 @@ pub fn traced_otherwise(deployment: &str, entry: &str, from: &str, to: &str) -> 
     let text = std::fs::read_to_string(models.join(entry)).expect("the entry is read");
     assert!(text.contains(from), "`{entry}` holds no {from:?}");
     files.insert(entry.to_string(), text.replacen(from, to, 1));
-    for lib in std::fs::read_dir(models.join("lib")).expect("lib is listed") {
-        let path = lib.expect("a lib file").path();
-        let name = format!("lib/{}", path.file_name().unwrap().to_string_lossy());
-        files.insert(
-            name,
-            std::fs::read_to_string(&path).expect("a lib file is read"),
-        );
-    }
+    files.extend(poem::star::shared_files(&models).expect("the shared files are read"));
     let source = Source::files(files).expect("the files are held");
     let program = Program::open(&source, entry).expect("the program opens");
     let d = poem_compiler::catalog::deployment(deployment).expect("the deployment");

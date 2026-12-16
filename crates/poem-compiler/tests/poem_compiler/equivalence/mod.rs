@@ -380,6 +380,16 @@ fn root() -> PathBuf {
     ROOT.with(|r| r.borrow().clone()).unwrap_or_else(models)
 }
 
+/// Writes into the scratch models directory `dir` the files an entry of
+/// `models` may load ([`poem::star::shared_files`]): its `lib/`, and its
+/// families wherever they live.
+pub fn write_shared(dir: &Path, models: &Path) {
+    std::fs::create_dir_all(dir.join("lib")).expect("a scratch lib is made");
+    for (name, text) in poem::star::shared_files(models).expect("the shared files are read") {
+        std::fs::write(dir.join(&name), text).expect("a shared file is written");
+    }
+}
+
 /// `f` run with the gate opening its programs from `dir` (a models
 /// directory of altered entries, [`altered::altered_models`]) rather than
 /// [`models`]: how a family gates its older deployments against a program

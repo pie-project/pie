@@ -347,6 +347,49 @@ pub fn is_entry(text: &str) -> bool {
     bound.contains("MODEL") && !bound.contains("SPECS")
 }
 
+/// The files of the models directory `models` an entry may load: every file
+/// under its `lib/`, keyed `lib/<name>`, and every file at its top that is
+/// neither an entry (binds no `MODEL`) nor an older package (binds no
+/// `SPECS`), keyed by its name: a family's code, wherever it lives. For a test
+/// that opens an entry, its text edited, beside them.
+///
+/// # Errors
+///
+/// A directory or file that cannot be read.
+pub fn shared_files(models: &std::path::Path) -> anyhow::Result<Vec<(String, String)>> {
+    let poems = |dir: &std::path::Path| -> anyhow::Result<Vec<(String, String)>> {
+        let mut files = Vec::new();
+        for file in std::fs::read_dir(dir).map_err(|why| anyhow::anyhow!("{dir:?}: {why}"))? {
+            let path = file?.path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "poem") {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|why| anyhow::anyhow!("{path:?}: {why}"))?;
+                files.push((name, text));
+            }
+        }
+        Ok(files)
+    };
+    let mut files: Vec<(String, String)> = poems(&models.join("lib"))?
+        .into_iter()
+        .map(|(name, text)| (format!("lib/{name}"), text))
+        .collect();
+    for (name, text) in poems(models)? {
+        let shared = AstModule::parse(&name, text.clone(), &Dialect::Extended)
+            .map(|ast| top_level_bindings(&ast))
+            .is_ok_and(|bound| !bound.contains("MODEL") && !bound.contains("SPECS"));
+        if shared {
+            files.push((name, text));
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
 /// The names `ast` binds at its top: by assignment, `def` or `load`.
 pub(crate) fn top_level_bindings(ast: &AstModule) -> BTreeSet<String> {
     use starlark::syntax::ast::{AssignTargetP, StmtP};
