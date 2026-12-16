@@ -127,7 +127,7 @@ async fn run_chat_turn(
 
     let mut process = client
         .launch(
-            "compat-openai".to_string(),
+            client::DRIVER.to_string(),
             body.to_string(),
             Launch {
                 capture_outputs: true,
@@ -136,7 +136,7 @@ async fn run_chat_turn(
             },
         )
         .await
-        .context("launching built-in `compat-openai` chat handler")?;
+        .context("launching the model's driver for a chat")?;
 
     let pid = process.id().to_string();
     let mut reply = String::new();

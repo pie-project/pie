@@ -122,11 +122,9 @@ CONTINUED = ["chat_stream", "chat_stream_tools", "image_chat_stream", "cmpl_echo
 
 
 def inferlet(path: str) -> str:
-    if path.startswith("/v1/messages"):
-        return "compat-anthropic"
-    if path.startswith("/v1beta/"):
-        return "compat-gemini"
-    return "compat-openai"
+    # Every API request runs the program the gateway relays to: the bound
+    # driver, or (a package's model, none bound) the built-in of its API.
+    return "driver"
 
 
 def launch(base: str, tenant: str, path: str, body: dict, continuation: dict | None = None) -> list[tuple[str, str]]:
