@@ -27,7 +27,7 @@ pub fn build(
     runtime_config(user, builtins, model, driver)
 }
 
-/// A runtime with no engine over `artifact`, keyed by its stamped `deployment`.
+/// A runtime with no engine over `artifact`, keyed by the `deployment` its spec serves it as.
 pub fn build_without_engine(
     user: &config::Config,
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
@@ -244,7 +244,6 @@ fn runtime_config(
             service_name: user.telemetry.service_name.clone(),
         },
         runtime: runtime::bootstrap::RuntimeConfig {
-            worker_threads: user.server.worker_threads,
             wasm_max_instances: user.sandbox.max_instances,
             wasm_max_memory_mb: user.sandbox.max_memory.as_mib() as usize,
             wasm_warm_memory_mb: user.sandbox.warm_memory.as_mib() as usize,

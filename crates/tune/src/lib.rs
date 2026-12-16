@@ -115,8 +115,50 @@ pub struct Tuned {
     pub seconds: f64,
 }
 
-/// The check models stamped for `backend`: explicit `.zt` paths or directories
-/// in `req.check`, or matching artifacts under `req.artifacts`.
+/// The deployment a backend's loads of `artifact` read it by: the program
+/// `spec` names (else the entry the artifact's record says it was imported
+/// for) serving it as stored, spelled `<entry>-<deploy>`, as the compiler's
+/// catalog reads a target.
+///
+/// # Errors
+///
+/// An artifact that states no entry where `spec` names none, or one the
+/// entry does not serve.
+pub fn served_as(artifact: &Path, spec: Option<&str>) -> Result<String, String> {
+    let entry = match spec {
+        Some(spec) => spec.to_string(),
+        None => checkpoint::file::serve::source_of(artifact)
+            .map_err(|why| why.to_string())?
+            .map(|source| {
+                Path::new(&source.entry)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or(&source.entry)
+                    .to_string()
+            })
+            .ok_or_else(|| {
+                format!(
+                    "`{}` states no program entry it was imported for; import it again with \
+                     `ztensor import --spec <entry>`",
+                    artifact.display()
+                )
+            })?,
+    };
+    runtime::catalog::clear_program();
+    let served =
+        runtime::catalog::serve_program(&entry, artifact, None, None).map_err(|why| why.0)?;
+    Ok(format!("{}-{}", served.name, served.deploy))
+}
+
+/// Whether `artifact` is laid out for `backend`.
+fn laid_out_for(artifact: &Path, backend: &str) -> Result<bool, String> {
+    let layout = checkpoint::file::serve::layout_of(artifact).map_err(|why| why.to_string())?;
+    Ok(layout.is_some_and(|layout| layout.backend == backend))
+}
+
+/// The check models laid out for `backend`, each with the deployment it
+/// serves as ([`served_as`]): explicit `.zt` paths or directories in
+/// `req.check`, or matching artifacts under `req.artifacts`.
 fn pick_models(
     backend: &str,
     req: &TuneRequest<'_>,
@@ -128,9 +170,9 @@ fn pick_models(
     if req.check.is_empty() {
         if found.is_empty() && req.check_estimate {
             return Err(format!(
-                "a check of the estimate needs a `.zt` model stamped for {backend}; pass one with \
-                 `pie-tune --check-estimate <path/to/model.zt>` (pack one first with \
-                 `ztensor import <checkpoint_dir> -o model.zt`)"
+                "a check of the estimate needs a `.zt` model laid out for {backend}; pass one \
+                 with `pie-tune --check-estimate <path/to/model.zt>` (pack one first with \
+                 `ztensor import <checkpoint_dir> --spec <entry> -o model.zt`)"
             ));
         }
         return Ok(found.into_iter().take(1).collect());
@@ -139,17 +181,13 @@ fn pick_models(
     for name in req.check {
         let candidate = Path::new(name);
         if candidate.is_file() {
-            let stamp = checkpoint::file::serve::stamp_of(candidate)
-                .ok()
-                .flatten()
-                .ok_or_else(|| format!("`{name}` carries no `.zt` serving stamp"))?;
-            if stamp.backend != backend {
+            if !laid_out_for(candidate, backend)? {
                 return Err(format!(
-                    "`{name}` is stamped for `{}`, not `{backend}`; repack with `ztensor import <source> --platform {backend} -o <out.zt>`",
-                    stamp.backend
+                    "`{name}` is no `.zt` artifact laid out for `{backend}`; import it with \
+                     `ztensor import <source> --spec <entry> --platform {backend} -o <out.zt>`"
                 ));
             }
-            picked.push((candidate.to_path_buf(), stamp.deployment));
+            picked.push((candidate.to_path_buf(), served_as(candidate, None)?));
             continue;
         }
         if candidate.is_dir() {
@@ -159,7 +197,7 @@ fn pick_models(
                 continue;
             }
             return Err(format!(
-                "no `.zt` artifact stamped for `{backend}` found under `{name}`"
+                "no `.zt` artifact laid out for `{backend}` found under `{name}`"
             ));
         }
         let hit = found
@@ -171,7 +209,8 @@ fn pick_models(
             })
             .ok_or_else(|| {
                 format!(
-                    "no `.zt` artifact stamped for `{backend}` found at `{name}`; pass an explicit `.zt` file path (packed with `ztensor import`)"
+                    "no `.zt` artifact laid out for `{backend}` found at `{name}`; pass an \
+                     explicit `.zt` file path (packed with `ztensor import`)"
                 )
             })?;
         picked.push(hit.clone());
@@ -179,24 +218,24 @@ fn pick_models(
     Ok(picked)
 }
 
-/// The `.zt` artifacts under `store` (flat or one directory deep) stamped for
-/// `backend`, as `(path, deployment)`, smallest file first.
+/// The `.zt` artifacts under `store` (flat or one directory deep) laid out
+/// for `backend` that serve, as `(path, deployment)`, smallest file first.
 fn artifacts(store: &Path, backend: &str) -> Vec<(std::path::PathBuf, String)> {
     let mut out: Vec<(u64, std::path::PathBuf, String)> = Vec::new();
     let Ok(entries) = std::fs::read_dir(store) else {
         return Vec::new();
     };
     let mut push_file = |path: std::path::PathBuf| {
-        if path.extension().is_none_or(|e| e != "zt") {
+        if path.extension().is_none_or(|e| e != "zt")
+            || !laid_out_for(&path, backend).unwrap_or(false)
+        {
             return;
         }
-        let Some(stamp) = checkpoint::file::serve::stamp_of(&path).ok().flatten() else {
+        let Ok(deployment) = served_as(&path, None) else {
             return;
         };
-        if stamp.backend == backend {
-            let bytes = std::fs::metadata(&path).map_or(u64::MAX, |m| m.len());
-            out.push((bytes, path, stamp.deployment));
-        }
+        let bytes = std::fs::metadata(&path).map_or(u64::MAX, |m| m.len());
+        out.push((bytes, path, deployment));
     };
     for entry in entries.flatten() {
         let path = entry.path();

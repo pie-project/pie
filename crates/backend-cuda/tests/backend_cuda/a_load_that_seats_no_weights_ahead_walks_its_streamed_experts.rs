@@ -212,7 +212,7 @@ fn a_load_that_seats_no_weights_ahead_walks_its_streamed_experts() {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract_of(&floats, &trace),
-        &checkpoint::serving::Stamp::of("cuda", ROW),
+        &checkpoint::layout::Records::of("cuda"),
         &[],
         &artifact,
     )
@@ -245,7 +245,7 @@ fn a_load_whose_pool_cannot_hold_its_experts_walks_them_streamed() {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract_of(&floats, &trace),
-        &checkpoint::serving::Stamp::of("cuda", ROW),
+        &checkpoint::layout::Records::of("cuda"),
         &[],
         &artifact,
     )
@@ -273,7 +273,7 @@ fn a_load_whose_banks_leave_no_rung_room_streams_them() {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract_of(&floats, &trace),
-        &checkpoint::serving::Stamp::of("cuda", ROW),
+        &checkpoint::layout::Records::of("cuda"),
         &[],
         &artifact,
     )

@@ -239,90 +239,42 @@ fn lift_snapshot_config(path: &Path) -> Result<Vec<u8>> {
     Ok(raw.into_bytes())
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Want<'a> {
-    pub backend: Option<&'a str>,
-    /// The config's precision and drafter pick between artifacts of one
-    /// model and backend when `model.source` points at a directory of `.zt` files.
-    pub overrides: Option<&'a runtime::engine::load::Overrides>,
+/// The file `ztensor import` names an artifact of `spec` for `backend`:
+/// `<entry>.<backend>.zt`, an entry by its file's stem.
+#[must_use]
+pub fn artifact_named(spec: &str, backend: &str) -> String {
+    let entry = Path::new(spec)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(spec);
+    format!("{entry}.{backend}.zt")
 }
 
-impl Want<'_> {
-    /// Whether the artifact at `path`, stamped `deployment`, serves what
-    /// the config asks. A program's drafter is one of its deployment's parts
-    /// (its `mtp` part); a package's, its drafter.
-    fn serves(&self, path: &Path, deployment: &str) -> bool {
-        let Some(overrides) = self.overrides else {
-            return true;
-        };
-        let Some(stamped) = runtime::engine::load::deploy_of(path, deployment) else {
-            return false;
-        };
-        overrides
-            .precision
-            .as_ref()
-            .is_none_or(|precision| *precision == stamped.weights)
-            && match &overrides.drafter {
-                Some(Some(drafter)) => {
-                    stamped.drafter.as_ref() == Some(drafter) || stamped.parts.contains(drafter)
-                }
-                _ => true,
-            }
-    }
-}
-
-fn pick(dir: &Path, found: Vec<PathBuf>, want: Want<'_>) -> Result<Option<PathBuf>> {
+/// The artifact of `found`, a directory's `.zt` files, that serves: the
+/// only one, or the one `named`.
+fn one_of(dir: &Path, found: Vec<PathBuf>, named: Option<&str>) -> Result<Option<PathBuf>> {
     if found.len() <= 1 {
         return Ok(found.into_iter().next());
     }
-    let named: Vec<(PathBuf, Option<checkpoint::serving::Name>)> = found
-        .into_iter()
-        .map(|path| {
-            let parsed = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| checkpoint::serving::Name::parse(name).ok());
-            (path, parsed)
-        })
-        .collect();
-
-    let mut wanted: Vec<&(PathBuf, Option<checkpoint::serving::Name>)> = named.iter().collect();
-    if let Some(backend) = want.backend {
-        wanted.retain(|(_, parsed)| parsed.as_ref().is_some_and(|it| it.backend == backend));
-    }
-    if wanted.len() > 1 && want.overrides.is_some() {
-        wanted.retain(|(path, parsed)| {
-            parsed
-                .as_ref()
-                .is_some_and(|it| want.serves(path, &it.deployment))
-        });
-    }
-    if let [(path, _)] = wanted[..] {
+    if let Some(path) = named.and_then(|named| {
+        found
+            .iter()
+            .find(|path| path.file_name().is_some_and(|name| name == named))
+    }) {
         return Ok(Some(path.clone()));
     }
-
-    let candidates = named
+    let candidates = found
         .iter()
-        .filter_map(|(path, _)| path.file_name())
+        .filter_map(|path| path.file_name())
         .map(|name| format!("`{}`", name.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(", ");
-    let picks = want
-        .overrides
-        .is_some_and(|o| o.precision.is_some() || o.drafter.is_some());
-    let asked = match want.backend {
-        Some(backend) if picks && wanted.is_empty() => {
-            format!(" and not one of them serves the config's precision and drafter on {backend}")
-        }
-        Some(backend) => format!(" and {} of them are for {backend}", wanted.len()),
-        None => String::new(),
-    };
+    let none = named.map_or(String::new(), |named| format!(", none of them `{named}`"));
     bail!(
-        "{} holds {} `.zt` artifacts{asked}. Name the file to serve in \
-         `[model] source` — {candidates} — or state `[model] weight_precision` or \
-         `[model] drafter` to pick between artifacts of one backend.",
+        "{} holds {} `.zt` artifacts{none}. Name the file to serve in `[model] source`: \
+         {candidates}.",
         dir.display(),
-        named.len(),
+        found.len(),
     )
 }
 
@@ -336,7 +288,16 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-pub fn resolve(model: &str, want: Want<'_>) -> Result<Model> {
+/// The weights `model` names: a `.zt` artifact, a checkpoint file, or a
+/// directory. A directory with a `config.json` is a checkpoint; else the one
+/// `.zt` artifact it holds, or of several the one `named` (`<entry>.<backend>.zt`,
+/// as `ztensor import` names it), and no other is picked.
+///
+/// # Errors
+///
+/// An empty or missing path, or a directory of several artifacts none of
+/// which is `named`.
+pub fn resolve(model: &str, named: Option<&str>) -> Result<Model> {
     let trimmed = model.trim();
     if trimmed.is_empty() {
         bail!(
@@ -354,7 +315,7 @@ pub fn resolve(model: &str, want: Want<'_>) -> Result<Model> {
     if path.is_dir() {
         if !path.join("config.json").is_file() {
             let zts = checkpoint::file::read::discover_zt_files(&path);
-            if let Some(picked) = pick(&path, zts, want)? {
+            if let Some(picked) = one_of(&path, zts, named)? {
                 return Ok(Model::Artifact(picked));
             }
         }
@@ -613,9 +574,8 @@ mod tests {
     #[test]
     fn weights_every_case() {
         an_artifact_path_resolves_to_itself();
-        a_store_name_finds_the_name_a_stamped_import_wrote();
-        a_store_name_naming_two_shells_resolves_to_the_one_this_build_hosts();
-        two_artifacts_of_one_backend_are_told_apart_by_the_config();
+        a_directory_of_one_artifact_resolves_to_it();
+        a_directory_of_several_artifacts_serves_the_one_named();
         an_artifact_hands_over_its_compiled_metadata();
         every_model_form_produces_the_checkpoints_config();
         a_snapshot_without_a_config_says_so();
@@ -626,120 +586,55 @@ mod tests {
         let artifact = dir.path().join("model.zt");
         std::fs::write(&artifact, b"stand-in for an artifact").unwrap();
         assert_eq!(
-            resolve(artifact.to_str().unwrap(), Want::default()).unwrap(),
+            resolve(artifact.to_str().unwrap(), None).unwrap(),
             Model::Artifact(artifact)
         );
     }
 
-    fn a_store_name_finds_the_name_a_stamped_import_wrote() {
+    fn a_directory_of_one_artifact_resolves_to_it() {
         let dir = tempfile::tempdir().unwrap();
         let model = dir.path().join("deepseek");
         std::fs::create_dir_all(&model).unwrap();
-        let specialized = model.join("deepseek.dsv4-flash-u4g64-u2g64-kv-bf16.metal.zt");
-        std::fs::write(&specialized, b"stand-in").unwrap();
+        let only = model.join("deepseek_v4.metal.zt");
+        std::fs::write(&only, b"stand-in").unwrap();
         assert_eq!(
-            resolve(model.to_str().unwrap(), Want::default()).unwrap(),
-            Model::Artifact(specialized),
+            resolve(model.to_str().unwrap(), Some("deepseek_v4.cuda.zt")).unwrap(),
+            Model::Artifact(only),
+            "the one artifact a directory holds is the one it serves",
         );
     }
 
-    fn a_store_name_naming_two_shells_resolves_to_the_one_this_build_hosts() {
+    fn a_directory_of_several_artifacts_serves_the_one_named() {
         let dir = tempfile::tempdir().unwrap();
         let model = dir.path().join("glm");
         std::fs::create_dir_all(&model).unwrap();
-        let cuda = model.join("glm.glm53-flash-u8g64-u2g64-kv-bf16.cuda.zt");
-        let vulkan = model.join("glm.glm53-flash-u8g64-u2g64-kv-bf16.vulkan.zt");
+        let cuda = model.join("glm53.cuda.zt");
+        let vulkan = model.join("glm53.vulkan.zt");
         std::fs::write(&cuda, b"stand-in").unwrap();
         std::fs::write(&vulkan, b"stand-in").unwrap();
 
-        for (backend, expected) in [("cuda", &cuda), ("vulkan", &vulkan)] {
+        for (named, expected) in [("glm53.cuda.zt", &cuda), ("glm53.vulkan.zt", &vulkan)] {
             assert_eq!(
-                resolve(
-                    model.to_str().unwrap(),
-                    Want {
-                        backend: Some(backend),
-                        overrides: None
-                    }
-                )
-                .unwrap(),
+                resolve(model.to_str().unwrap(), Some(named)).unwrap(),
                 Model::Artifact(expected.clone()),
-                "a {backend} build serves the {backend} artifact"
             );
         }
-
-        let why = resolve(
-            model.to_str().unwrap(),
-            Want {
-                backend: Some("metal"),
-                overrides: None,
-            },
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            why.contains("glm.glm53-flash-u8g64-u2g64-kv-bf16.cuda.zt"),
-            "{why}"
-        );
-        assert!(
-            why.contains("glm.glm53-flash-u8g64-u2g64-kv-bf16.vulkan.zt"),
-            "{why}"
-        );
-
+        for named in [Some("glm53.metal.zt"), None] {
+            let why = resolve(model.to_str().unwrap(), named)
+                .unwrap_err()
+                .to_string();
+            assert!(why.contains("`glm53.cuda.zt`"), "{why}");
+            assert!(why.contains("`glm53.vulkan.zt`"), "{why}");
+            assert!(
+                why.contains("Name the file to serve in `[model] source`"),
+                "{why}"
+            );
+        }
         assert_eq!(
-            resolve(
-                vulkan.to_str().unwrap(),
-                Want {
-                    backend: Some("cuda"),
-                    overrides: None
-                }
-            )
-            .unwrap(),
+            resolve(vulkan.to_str().unwrap(), Some("glm53.cuda.zt")).unwrap(),
             Model::Artifact(vulkan),
-            "naming the explicit `.zt` file overrides backend filtering"
+            "a `.zt` file named in the source is the one served"
         );
-    }
-
-    fn two_artifacts_of_one_backend_are_told_apart_by_the_config() {
-        use runtime::engine::load::Overrides;
-        let dir = tempfile::tempdir().unwrap();
-        // Stand-ins carry no package: the catalog's rows tell what they serve.
-        let model = dir.path().join("qwen");
-        std::fs::create_dir_all(&model).unwrap();
-        let plain = model.join("qwen.qwen38-flash-next-u4g64-kv-bf16.vulkan.zt");
-        let mtp = model.join("qwen.qwen38-flash-next-mtp-u4g64-u2g128-kv-bf16.vulkan.zt");
-        std::fs::write(&plain, b"stand-in").unwrap();
-        std::fs::write(&mtp, b"stand-in").unwrap();
-
-        let drafting = Overrides {
-            drafter: Some(Some("mtp".to_string())),
-            ..Overrides::default()
-        };
-        let plain_precision = Overrides {
-            precision: Some(vec![poem_ir::Dtype::U4g64.into()]),
-            ..Overrides::default()
-        };
-        let want = |overrides| Want {
-            backend: Some("vulkan"),
-            overrides: Some(overrides),
-        };
-        assert_eq!(
-            resolve(model.to_str().unwrap(), want(&drafting)).unwrap(),
-            Model::Artifact(mtp)
-        );
-        assert_eq!(
-            resolve(model.to_str().unwrap(), want(&plain_precision)).unwrap(),
-            Model::Artifact(plain)
-        );
-        let why = resolve(
-            model.to_str().unwrap(),
-            Want {
-                backend: Some("vulkan"),
-                overrides: None,
-            },
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(why.contains("[model] weight_precision"), "{why}");
     }
 
     fn artifact(dir: &Path, config: &[u8], whole_tokenizer: bool) -> Model {

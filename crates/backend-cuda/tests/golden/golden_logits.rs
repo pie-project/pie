@@ -293,7 +293,7 @@ fn write_serving(path: &Path, trace: &Trace, model: &str) {
         .collect();
     emit::write(
         path,
-        &checkpoint::serving::Stamp::of("cuda", model),
+        &checkpoint::layout::Records::of("cuda"),
         &std::collections::BTreeMap::new(),
         4096,
         &objects,
@@ -529,7 +529,7 @@ fn fixture_as(model: &str, cache: &Path, serving: bool) -> Fixture {
             checkpoint::testkit::artifact::import(
                 &floats,
                 &contract,
-                &checkpoint::serving::Stamp::of("cuda", model),
+                &checkpoint::layout::Records::of("cuda"),
                 &tiled,
                 &partial,
             )

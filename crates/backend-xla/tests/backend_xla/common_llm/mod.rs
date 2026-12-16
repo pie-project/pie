@@ -320,7 +320,7 @@ impl Model {
             checkpoint::testkit::artifact::import(
                 &floats,
                 &contract,
-                &checkpoint::serving::Stamp::of("xla", name),
+                &checkpoint::layout::Records::of("xla"),
                 &[],
                 &path,
             )

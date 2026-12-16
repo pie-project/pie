@@ -170,8 +170,6 @@ pub struct BuiltinProgram {
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
-    pub worker_threads: usize,
-
     /// Instances the wasmtime pool holds; `None` holds what this process's
     /// address space fits.
     pub wasm_max_instances: Option<u32>,

@@ -156,6 +156,45 @@ impl Layout {
     }
 }
 
+/// What a serving artifact states of itself, as its writer writes it: the
+/// layout its planes are in, and, for an import of a program's entry, the
+/// entry and the program's digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Records {
+    pub layout: Layout,
+    pub source: Option<Source>,
+}
+
+impl Records {
+    /// The records of an artifact this build lays out for `backend`, of no
+    /// entry.
+    #[must_use]
+    pub fn of(backend: &str) -> Records {
+        Records {
+            layout: Layout::of(backend),
+            source: None,
+        }
+    }
+
+    /// These records, of an import of `entry`, its program's `digest` then.
+    #[must_use]
+    pub fn with_source(mut self, entry: &str, digest: &str) -> Records {
+        self.source = Some(Source {
+            entry: entry.to_string(),
+            digest: digest.to_string(),
+        });
+        self
+    }
+
+    /// Each record, keyed as it is written among a file's attributes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<(Value, Value)> {
+        let mut records = vec![self.layout.encode()];
+        records.extend(self.source.as_ref().map(Source::encode));
+        records
+    }
+}
+
 /// The program entry a serving artifact was imported for, and the
 /// program's digest then.
 #[derive(Debug, Clone, PartialEq, Eq)]

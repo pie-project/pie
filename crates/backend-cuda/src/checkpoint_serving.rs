@@ -373,7 +373,7 @@ pub unsafe fn read_into(refill: &Landings, into: *mut u8) -> Result<(), String> 
 mod tests {
     use super::*;
     use checkpoint::file::emit::{self, Object, Payload};
-    use checkpoint::serving::Stamp;
+    use checkpoint::layout::Records;
     use ztensor::{Leaf, Term};
 
     fn tmp(tag: &str) -> PathBuf {
@@ -438,7 +438,7 @@ mod tests {
         ];
         emit::write(
             &path,
-            &Stamp::of("cuda", "qwen_3"),
+            &Records::of("cuda"),
             &BTreeMap::new(),
             4096,
             &leaves(&planes),
@@ -463,7 +463,7 @@ mod tests {
         let biases = vec![2u8; 8];
         emit::write(
             &path,
-            &Stamp::of("cuda", "qwen_3"),
+            &Records::of("cuda"),
             &BTreeMap::new(),
             4096,
             &[Object {

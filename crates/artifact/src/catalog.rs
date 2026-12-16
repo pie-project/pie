@@ -360,21 +360,6 @@ pub fn entries() -> Vec<String> {
         .collect()
 }
 
-/// The shipped entry that replaced the older package's deployment `older`
-/// (`qwen35-d0.8b-u4g64-kv-bf16`), where its size is one: an entry spells an
-/// older model id with `_` for `-` and `p` for `.`.
-pub fn entry_replacing(older: &str) -> Option<String> {
-    let spelled = older.replace('-', "_").replace('.', "p");
-    entries()
-        .into_iter()
-        .filter(|stem| {
-            spelled
-                .strip_prefix(stem.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
-        })
-        .max_by_key(|stem| stem.len())
-}
-
 /// The entry that reads the checkpoint at `checkpoint` (a directory or a
 /// GGUF, `source` opened and `metadata` described), serving it as stored, of
 /// those shipped or overlaid: told by its tensors' names and shapes, and, among
@@ -506,49 +491,45 @@ fn held_entry(stem: &str) -> Option<Result<poem::star::Program, Refused>> {
 /// (a directory, a GGUF, or an artifact a program's target was imported
 /// to), as the checkpoint stores it, its kv at `kv`, else the model's own:
 /// the deployment every lookup by its name finds from now on. An artifact
-/// is lowered for `platform`, else the backend its stamp names; one a
-/// package's deployment was imported to serves by its stamp, not so, and
-/// one stating another program's entry is refused by name.
+/// is lowered for `platform`, else the backend its layout states; one
+/// imported for another program's entry is refused by name, and one
+/// imported from an edited program serves with a warning.
 pub fn serve_program(
     spec: &str,
     checkpoint: &Path,
     kv: Option<poem::Dtype>,
     platform: Option<poem::Platform>,
 ) -> Result<Deployment, Refused> {
-    let stamp = checkpoint::file::serve::stamp_of(checkpoint).ok().flatten();
-    if let Some(stamp) = &stamp
-        && !stamp.package.ends_with(".poem")
-    {
+    let layout = checkpoint::file::serve::layout_of(checkpoint)
+        .map_err(|e| Refused(format!("`{spec}`: {e}")))?;
+    let source = checkpoint::file::serve::source_of(checkpoint)
+        .map_err(|e| Refused(format!("`{spec}`: {e}")))?;
+    if layout.is_some() && source.is_none() {
         return Err(Refused(format!(
-            "`{spec}` serves a checkpoint (a directory, a GGUF, or an artifact a program's \
-             target was imported to); {checkpoint:?} is a package's artifact, which serves by \
-             its stamp: state no spec to serve it"
+            "{checkpoint:?} states no program entry it was imported for; import it again \
+             with `ztensor import --spec {spec}`"
         )));
     }
     let program = open_spec(spec)?;
-    if let Some(stamp) = &stamp
-        && stamp.package != program.entry()
-    {
-        return Err(Refused(format!(
-            "`{spec}` is the entry `{}`, and {checkpoint:?} was imported from the entry `{}`",
-            program.entry(),
-            stamp.package
-        )));
-    }
-    let src = checkpoint::file::snapshot::open(checkpoint)
-        .map_err(|e| Refused(format!("open the checkpoint {checkpoint:?}: {e}")))?;
     let name = Path::new(program.entry())
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(spec)
         .to_string();
+    if let Some(source) = &source {
+        source
+            .check(&name, "")
+            .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
+    }
+    let src = checkpoint::file::snapshot::open(checkpoint)
+        .map_err(|e| Refused(format!("open the checkpoint {checkpoint:?}: {e}")))?;
     let formats = checkpoint::file::formats::artifact_formats(&src)
         .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
     let deployment = match formats {
         Some(formats) => {
             let platform = platform
                 .or_else(|| {
-                    let backend = stamp.as_ref()?.backend.as_str();
+                    let backend = layout.as_ref()?.backend.as_str();
                     [
                         poem::Platform::Cuda,
                         poem::Platform::Metal,
@@ -563,13 +544,18 @@ pub fn serve_program(
                 .ok_or_else(|| {
                     Refused(format!(
                         "{checkpoint:?} is an artifact, its planes lowered for one platform, \
-                         and neither the boot nor its stamp names which"
+                         and neither the boot nor its layout names which"
                     ))
                 })?;
             Deployment::of_artifact(program, &name, &src, &formats, None, kv, 1, 1, platform)?
         }
         None => Deployment::of_program(program, &name, &src, None, kv, 1, 1)?,
     };
+    if let Some(source) = &source
+        && let Ok(Some(warning)) = source.check(&name, &deployment.digest())
+    {
+        tracing::warn!(?checkpoint, "{warning}");
+    }
     serve(deployment.clone());
     Ok(deployment)
 }
@@ -686,36 +672,6 @@ mod tests {
         assert_eq!(mine.unwrap(), "mine.poem");
         assert_eq!(embeds.unwrap(), "qwen35_tiny.poem");
         assert!(open_spec("mine").is_err());
-    }
-
-    #[test]
-    fn an_older_deployment_is_replaced_by_the_entry_of_its_size() {
-        for (older, entry) in [
-            ("qwen35-d0.8b-vision-mtp-bf16-kv-bf16", Some("qwen35_d0p8b")),
-            ("qwen36-35b-a3b-u4g64-kv-bf16", Some("qwen36_35b_a3b")),
-            (
-                "qwen36-35b-a3b-mini-u4g64-kv-bf16",
-                Some("qwen36_35b_a3b_mini"),
-            ),
-            (
-                "qwen36-35b-a3b-mini64-u4g64-kv-bf16",
-                Some("qwen36_35b_a3b_mini64"),
-            ),
-            (
-                "qwen3-next-80b-a3b-bf16-kv-bf16-tp2",
-                Some("qwen3_next_80b_a3b"),
-            ),
-            ("bge-small-en-v1.5-u8g64-kv-bf16", Some("bge_small_en_v1p5")),
-            ("modernbert-base-mlm-bf16-kv-bf16", Some("modernbert_base")),
-            (
-                "snowflake-arctic-embed-l-v2.0-bf16-kv-bf16",
-                Some("snowflake_arctic_embed_l_v2p0"),
-            ),
-            ("qwen35-d7b-bf16-kv-bf16", None),
-            ("", None),
-        ] {
-            assert_eq!(entry_replacing(older).as_deref(), entry, "{older}");
-        }
     }
 
     #[test]

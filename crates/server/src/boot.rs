@@ -134,15 +134,10 @@ pub(crate) fn load_model_engines(
     let mut embedded_base_opts = crate::backend::build_options(e, flavor)?;
     apply_embedded_verbose(&mut embedded_base_opts, user_cfg.server.verbose);
     let base_overrides = m.overrides()?;
-    let resolved_model = weights::resolve(
-        &m.source,
-        weights::Want {
-            backend: Some(if is_cpu { "cuda" } else { flavor.as_str() }),
-            overrides: Some(&base_overrides),
-        },
-    )
-    .with_context(|| format!("resolving the model for {:?}", m.name))?;
     let backend = if is_cpu { "cuda" } else { flavor.as_str() };
+    let spec = spec_of(m)?;
+    let resolved_model = weights::resolve(&m.source, Some(&weights::artifact_named(spec, backend)))
+        .with_context(|| format!("resolving the model for {:?}", m.name))?;
     let platform = [
         poem_ir::Platform::Cuda,
         poem_ir::Platform::Metal,
@@ -153,7 +148,7 @@ pub(crate) fn load_model_engines(
     ]
     .into_iter()
     .find(|p| p.backend() == backend);
-    served_program(m, resolved_model.path(), &base_overrides, platform)?;
+    served_program(m, spec, resolved_model.path(), &base_overrides, platform)?;
     let lifted = resolved_model
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
@@ -439,29 +434,22 @@ fn load(
     })
 }
 
-/// The runtime with no engine: the deployment is the artifact's serving stamp's.
+/// The runtime with no engine: the deployment is the one `[model] spec`
+/// serves the artifact as.
 fn load_without_engine(
     user_cfg: &config::Config,
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     driver: Option<runtime::inferlet::driver::Driver>,
 ) -> Result<Loaded> {
     let m = &user_cfg.model;
-    let want = weights::Want {
-        backend: None,
-        overrides: Some(&m.overrides()?),
-    };
-    let resolved = weights::resolve(&m.source, want)
+    let spec = spec_of(m)?;
+    let resolved = weights::resolve(&m.source, None)
         .with_context(|| format!("resolving the model for {:?}", m.name))?;
     let artifact = resolved.path().to_path_buf();
     let metadata = resolved
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
-    let deployment = match served_program(m, &artifact, &m.overrides()?, None)? {
-        Some(name) => name,
-        None => checkpoint::file::serve::stamp_of(&artifact)?
-            .map(|stamp| stamp.deployment)
-            .ok_or_else(|| anyhow!("{} carries no serving stamp", artifact.display()))?,
-    };
+    let deployment = served_program(m, spec, &artifact, &m.overrides()?, None)?;
     let config = translate::build_without_engine(
         user_cfg,
         builtins,
@@ -490,37 +478,33 @@ fn load_without_engine(
     })
 }
 
-/// Serves a program over the checkpoint at `checkpoint` (an artifact's
-/// planes lowered for `platform`, the boot's backend): the one `[model] spec`
-/// names, else the one an artifact's stamp names or a checkpoint is read by.
-/// Its deployment's name. None where a package serves: by the artifact's
-/// stamp, or because no entry reads the checkpoint.
+/// The entry `[model] spec` names (or `pie-server <entry> <weights>`): what
+/// serves the weights, which no boot picks for itself.
+fn spec_of(m: &config::ModelConfig) -> Result<&str> {
+    m.spec.as_deref().ok_or_else(|| {
+        let entries = runtime::catalog::entries().join(", ");
+        anyhow!(
+            "model {:?}: name the program that serves {:?}: `[model] spec = \"<entry>\"` in \
+             the config, or `pie-server <entry> <weights>`. The installed entries: {entries}",
+            m.name,
+            m.source,
+        )
+    })
+}
+
+/// Serves the program `spec` names over the checkpoint at `checkpoint` (an
+/// artifact's planes lowered for `platform`, the boot's backend): its
+/// deployment's name.
 fn served_program(
     m: &config::ModelConfig,
+    spec: &str,
     checkpoint: &Path,
     overrides: &runtime::engine::load::Overrides,
     platform: Option<poem_ir::Platform>,
-) -> Result<Option<String>> {
+) -> Result<String> {
     runtime::catalog::clear_program();
-    let said = |why: &dyn std::fmt::Display| anyhow!("model {:?}: {why}", m.name);
-    let (spec, picked) = match &m.spec {
-        Some(spec) => (spec.clone(), "named by `[model] spec`"),
-        None => match unnamed_entry(checkpoint, platform).map_err(|why| said(&why))? {
-            Unnamed::Entry(entry, picked) => {
-                m.refuse_unserved_keys(&entry)?;
-                (entry, picked)
-            }
-            Unnamed::Package(picked) => {
-                tracing::info!(
-                    model = m.name,
-                    "an older package serves the checkpoint: {picked}"
-                );
-                return Ok(None);
-            }
-        },
-    };
-    let served = runtime::catalog::serve_program(&spec, checkpoint, overrides.kv, platform)
-        .map_err(|why| said(&why))?;
+    let served = runtime::catalog::serve_program(spec, checkpoint, overrides.kv, platform)
+        .map_err(|why| anyhow!("model {:?}: {why}", m.name))?;
     tracing::info!(
         model = m.name,
         entry = served.origin_name(),
@@ -528,53 +512,9 @@ fn served_program(
         parts = ?served.deploy.parts,
         drafter = ?served.deploy.drafter,
         weights = ?served.deploy.weights,
-        "a model entry serves the checkpoint as stored, {picked}"
+        "a model entry serves the checkpoint as stored"
     );
-    Ok(Some(served.name))
-}
-
-/// What serves a checkpoint no `spec` names an entry for, and how it was
-/// picked.
-enum Unnamed {
-    Entry(String, &'static str),
-    Package(String),
-}
-
-/// What serves `checkpoint`, no `spec` naming an entry: the entry an
-/// artifact's stamp names, or the one that reads a checkpoint
-/// ([`runtime::catalog::identify_entry`]), else a package.
-fn unnamed_entry(checkpoint: &Path, platform: Option<poem_ir::Platform>) -> Result<Unnamed> {
-    use runtime::catalog::Unidentified;
-    use runtime::engine::load;
-    runtime::catalog::require().map_err(|why| anyhow!("{why}"))?;
-    if let Some(stamp) = checkpoint::file::serve::stamp_of(checkpoint)? {
-        // An entry pie ships. Another's (a path's) is the config's
-        // to name: the load says so.
-        let entry = stamp
-            .package
-            .strip_suffix(".poem")
-            .filter(|stem| runtime::catalog::entries().iter().any(|held| held == stem));
-        return Ok(match entry {
-            Some(entry) => Unnamed::Entry(entry.to_string(), "named by the artifact's stamp"),
-            None => Unnamed::Package(format!(
-                "`{}` as `{}`, named by the artifact's stamp",
-                stamp.package, stamp.deployment
-            )),
-        });
-    }
-    let Some(platform) = platform else {
-        return Ok(Unnamed::Package("no backend to read it for".to_string()));
-    };
-    let source = load::open_source(checkpoint)?;
-    let metadata = load::checkpoint_metadata(checkpoint)?;
-    match runtime::catalog::identify_entry(checkpoint, &source, &metadata, platform) {
-        Ok(served) => Ok(Unnamed::Entry(served.name, "identified by its weights")),
-        Err(several @ Unidentified::Several { .. }) => Err(anyhow!(
-            "{checkpoint:?}: {}\nor state it in a config, as `[model] spec`",
-            several.naming_each(|entry| format!("pie-server {entry} {checkpoint:?}"))
-        )),
-        Err(none) => Ok(Unnamed::Package(format!("the first that fits, as {none}"))),
-    }
+    Ok(served.name)
 }
 
 fn artifact_name(path: &Path) -> String {

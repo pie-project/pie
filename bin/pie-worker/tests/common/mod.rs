@@ -20,10 +20,40 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_CUDA_ZT: &str = "/tmp/pie-bench-home/artifacts/Qwen--Qwen3-0.6B/qwen--qwen3-0-6b.qwen3-0-6b-bf16-kv-bf16.cuda.zt";
+pub const DEFAULT_CUDA_ZT: &str =
+    "/tmp/pie-bench-home/artifacts/Qwen--Qwen3-0.6B/qwen3_0p6b.cuda.zt";
 
 pub fn pie_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pie-worker")
+}
+
+/// The program entry the artifact at `zt` was imported for: what a worker
+/// serves it by (`pie-worker <entry> <zt>`).
+pub fn entry_of(zt: &Path) -> String {
+    checkpoint::file::serve::source_of(zt)
+        .unwrap_or_else(|why| panic!("{}: {why}", zt.display()))
+        .unwrap_or_else(|| {
+            panic!(
+                "{} states no program entry it was imported for: import it again with \
+                 `ztensor import --spec <entry>`",
+                zt.display()
+            )
+        })
+        .entry
+}
+
+/// A worker's arguments with each artifact among them preceded by the entry
+/// it was imported for, the program that serves it.
+pub fn with_entries(args: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len() + 1);
+    for &arg in args {
+        let path = Path::new(arg);
+        if path.extension().is_some_and(|ext| ext == "zt") && path.is_file() {
+            out.push(entry_of(path));
+        }
+        out.push(arg.to_string());
+    }
+    out
 }
 
 /// Writes an isolated stateless `worker.toml` pointing `[runtime] cache_dir`
@@ -424,7 +454,7 @@ pub fn spawn_join_follower(
     let mut cmd = Command::new(pie_bin());
     cmd.arg("-c").arg(&cfg_path);
     if let Some(ckpt) = checkpoint {
-        cmd.arg(ckpt);
+        cmd.args(with_entries(&[&ckpt.display().to_string()]));
     }
     cmd.args(["--join", leader_addr, "--engine", engine]);
     if let Some(tok) = token_file {
@@ -471,7 +501,7 @@ pub fn spawn_joined_shard(
     let mut cmd = Command::new(pie_bin());
     cmd.arg("-c").arg(&cfg_path);
     if let Some(ckpt) = checkpoint {
-        cmd.arg(ckpt);
+        cmd.args(with_entries(&[&ckpt.display().to_string()]));
     }
     cmd.args([
         "--join",
@@ -761,6 +791,10 @@ pub fn build_load_req(
     tp: Option<u32>,
     frames_in_flight: u8,
 ) -> engine::load::LoadRequest {
+    // The artifact's program serves it, as `[model] spec` would name it.
+    runtime::catalog::clear_program();
+    runtime::catalog::serve_program(&entry_of(ckpt), ckpt, None, Some(platform))
+        .unwrap_or_else(|why| panic!("{}: {}", ckpt.display(), why.0));
     let overrides = runtime::engine::load::Overrides {
         tp,
         ..Default::default()
@@ -1020,7 +1054,7 @@ pub fn spawn_serve(
         let cfg_path = write_cache_config(cache_dir, "");
         cmd.arg("-c").arg(&cfg_path);
     }
-    cmd.args(args);
+    cmd.args(with_entries(args));
     ProcessGuard::spawn_and_wait(&mut cmd, marker, label, timeout)
 }
 
@@ -1070,26 +1104,33 @@ pub fn write_user_profile_override(
     path
 }
 
-/// Packs a local Safetensors/GGUF snapshot directory into a stamped serving `.zt`
-/// artifact in-process without spawning external CLI tools.
+/// Imports a local Safetensors/GGUF snapshot directory into a serving `.zt`
+/// for the program `entry` (a model entry's stem, or its path), in-process
+/// as `ztensor import --spec <entry>` does: the program serves the snapshot
+/// as stored, and the artifact states its layout and the entry it was
+/// imported for.
 pub fn pack_snapshot_to_zt(
     snap_dir: &Path,
-    deployment: Option<&str>,
+    entry: &str,
     platform: poem_ir::Platform,
     out_zt: &Path,
 ) {
     let opened = runtime::engine::load::open_source(snap_dir).expect("open snapshot source");
     let metadata =
         checkpoint::file::read::parse_metadata(snap_dir).expect("parse snapshot metadata");
-    let (deployment, contract) = match deployment {
-        Some(name) => {
-            runtime::engine::load::conversion_contract_named(&opened, &metadata, platform, name)
-                .expect("conversion_contract_named")
-        }
-        None => runtime::engine::load::conversion_contract(&opened, &metadata, platform)
-            .map(|(n, c)| (n.to_string(), c))
-            .expect("conversion_contract"),
-    };
+    let stem = Path::new(entry)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(entry)
+        .to_string();
+    let program = runtime::catalog::open_spec(entry).unwrap_or_else(|why| panic!("{}", why.0));
+    let served =
+        runtime::catalog::Deployment::of_program(program, &stem, &opened, None, None, 1, 1)
+            .unwrap_or_else(|why| panic!("{entry}: {}", why.0));
+    runtime::catalog::serve(served);
+    let (deployment, contract) =
+        runtime::engine::load::conversion_contract_named(&opened, &metadata, platform, &stem)
+            .expect("conversion_contract_named");
     drop(opened);
 
     let target = checkpoint::plan::StorageTarget {
@@ -1105,12 +1146,11 @@ pub fn pack_snapshot_to_zt(
     let row = runtime::engine::load::deployment(&deployment).expect("deployment row");
     let trace = runtime::engine::load::trace(&deployment, platform).expect("trace");
     let backend_word = format!("{platform:?}").to_lowercase();
-    let stamp = checkpoint::serving::Stamp::of(&backend_word, &deployment)
-        .with_package(row.origin_name(), &row.digest());
+    let records = checkpoint::layout::Records::of(&backend_word).with_source(&stem, &row.digest());
     let mut writer = checkpoint::file::write::Writer::create_serving(
         out_zt,
         &std::collections::BTreeMap::new(),
-        stamp,
+        records,
     )
     .expect("create serving zt");
 
@@ -1161,5 +1201,8 @@ pub fn pack_snapshot_to_zt(
         writer.add_tensor(decl, bytes).expect("add tensor");
     }
     writer.finish().expect("finish serving zt");
-    runtime::engine::load::verify_artifact(out_zt, platform).expect("verify packed zt");
+    checkpoint::file::serve::Artifact::open(out_zt)
+        .expect("open packed zt")
+        .check(&backend_word)
+        .expect("packed zt is laid out for its backend");
 }

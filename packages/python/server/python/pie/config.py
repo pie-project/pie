@@ -123,33 +123,21 @@ class OffloadConfig:
 
 
 @dataclass
-class RopeScalingConfig:
-    rope_type: str = "yarn"
-    factor: float = 2.0
-    original_max_position_embeddings: Optional[int] = None
-
-
-@dataclass
 class ModelConfig:
     name: str = "default"
     # Path to a `.zt` artifact or a local checkpoint directory.
     source: str | os.PathLike[str] = ""
     # The model program that serves the checkpoint as stored: an entry's name
-    # ("qwen35_d0p8b") or a path to one ("./my_model.poem").
+    # ("qwen35_d0p8b") or a path to one ("./my_model.poem"). Required: the
+    # server serves no checkpoint whose program is unstated.
     spec: Optional[str] = None
     # The driver of the HTTP API routes, a name ("chatml") or a path
     # ("./my_driver.wasm"), and the knobs carried to it as they are. With no
     # driver those routes answer 404.
     driver: Optional[str] = None
     driver_args: Optional[dict] = None
-    # What the deployment changes about the one its checkpoint states:
-    # the precision it expects ("u4g64", "u4g64+u2g64"), the kv dtype, the
-    # parts left unloaded ("vision") and the drafter ("mtp", or "none").
-    weight_precision: Optional[str] = None
+    # The dtype the kv cache is kept at; the checkpoint states the rest.
     kv_dtype: Optional[str] = None
-    skip_parts: list[str] = field(default_factory=list)
-    drafter: Optional[str] = None
-    rope_scaling: Optional[RopeScalingConfig | dict] = None
 
     def __post_init__(self) -> None:
         if isinstance(self.source, os.PathLike):
@@ -211,8 +199,7 @@ class Config:
 
         m = self.model
         model: dict = {"name": m.name, "source": os.fspath(m.source)}
-        for name in ("spec", "weight_precision", "kv_dtype", "drafter", "rope_scaling",
-                     "driver", "driver_args"):
+        for name in ("spec", "kv_dtype", "driver", "driver_args"):
             put(model, name, getattr(m, name))
         memory = _block(self.engine.memory)
         if "budget_host" not in memory:
@@ -223,8 +210,6 @@ class Config:
             env_device = os.environ.get("PIE_BUDGET_DEVICE")
             if env_device:
                 memory["budget_device"] = env_device
-        if m.skip_parts:
-            model["skip_parts"] = list(m.skip_parts)
 
         e = self.engine
         engine: dict = {"type": e.type, "device": e.device}

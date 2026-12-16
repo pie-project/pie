@@ -115,7 +115,7 @@ fn load(lanes: u32, ceiling: u32) -> Option<(backend_cuda::Shell, Trace, String,
     checkpoint::testkit::artifact::import(
         &floats,
         &contract_of(&floats, &trace),
-        &checkpoint::serving::Stamp::of("cuda", &row.name),
+        &checkpoint::layout::Records::of("cuda"),
         &[],
         &artifact,
     )

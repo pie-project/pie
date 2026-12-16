@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use checkpoint::file::write::Writer;
-use checkpoint::serving::Stamp;
+use checkpoint::layout::Records;
 use engine::load::{Budgets, Residency};
 use poem_ir::{Dtype, Platform};
 use runtime::engine::load::{Overrides, contract_for, request};
@@ -126,28 +126,25 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     let why = load(&two, &weights).unwrap_err();
     assert!(format!("{why:#}").contains("one rank"), "{why:#}");
 
-    // A stamped artifact serves by its stamp, not by a program.
-    let artifact = home.path().join("stamped.zt");
-    Writer::create_serving(
-        &artifact,
-        &Default::default(),
-        Stamp::of("cuda", "qwen38-flash-next-mini-bf16-kv-bf16"),
-    )
-    .unwrap()
-    .finish()
-    .unwrap();
+    // An artifact that states no entry it was imported for is imported
+    // again.
+    let artifact = home.path().join("entryless.zt");
+    Writer::create_serving(&artifact, &Default::default(), Records::of("cuda"))
+        .unwrap()
+        .finish()
+        .unwrap();
     let Err(why) = runtime::catalog::serve_program(&spec, &artifact, None, None) else {
-        panic!("a stamped artifact is refused");
+        panic!("an artifact stating no entry is refused");
     };
-    assert!(why.0.contains("package's artifact"), "{}", why.0);
+    assert!(why.0.contains("states no program entry"), "{}", why.0);
 
     // An artifact a target of it was imported to serves as stored: its
-    // objects state their formats, and its stamp names the entry alone.
+    // objects state their formats, and its records its layout and entry.
     let imported = home.path().join("imported.zt");
     let mut writer = Writer::create_serving(
         &imported,
         &Default::default(),
-        Stamp::of("cuda", "").with_package("tiny_lm.poem", ""),
+        Records::of("cuda").with_source("tiny_lm", ""),
     )
     .unwrap();
     for (id, name) in ["embed", "head"].into_iter().enumerate() {
@@ -179,14 +176,14 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     let loaded = load(&Overrides::default(), &imported).unwrap_or_else(|e| panic!("{e:#}"));
     let contract = contract_for(&loaded.trace, &imported).unwrap_or_else(|e| panic!("{e}"));
     assert!(contract.tensors.iter().any(|t| t.name == "head"));
-    // The platform is the stamp's backend where the boot names none.
+    // The platform is the layout's backend where the boot names none.
     runtime::catalog::serve_program(&spec, &imported, None, None).unwrap_or_else(|e| panic!("{e}"));
     // One imported from another entry is refused by name.
     let other = home.path().join("other.zt");
     Writer::create_serving(
         &other,
         &Default::default(),
-        Stamp::of("cuda", "").with_package("qwen35_tiny.poem", ""),
+        Records::of("cuda").with_source("qwen35_tiny", ""),
     )
     .unwrap()
     .finish()
@@ -194,7 +191,11 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     let Err(why) = runtime::catalog::serve_program(&spec, &other, None, None) else {
         panic!("an artifact of another entry is refused");
     };
-    assert!(why.0.contains("`qwen35_tiny.poem`"), "{}", why.0);
+    assert!(
+        why.0.contains("`qwen35_tiny`") && why.0.contains("state `[model] spec = \"qwen35_tiny\"`"),
+        "{}",
+        why.0
+    );
 
     // It registers with no template: a driver assembles its turns, and the
     // host's chat, tools and grammars refuse it by name.
@@ -274,35 +275,23 @@ fn a_bare_entry_opens_from_the_models_shipped() {
     assert!(why.0.contains("no_such_entry.poem"), "{}", why.0);
 }
 
-/// An artifact the Qwen 3.5 family's older package imported: that package is
-/// gone, and the refusal names the entry that serves its size.
+/// An artifact a program's target was imported to serves by that entry,
+/// which the boot states: a load that states none is told which.
 #[test]
-fn an_artifact_of_a_package_that_is_gone_names_the_entry_to_import_it_with() {
+fn an_artifact_names_the_entry_it_serves_by() {
     let home = tempfile::tempdir().unwrap();
-    let stamped = |file: &str, deployment: &str| {
-        let path = home.path().join(file);
-        Writer::create_serving(
-            &path,
-            &Default::default(),
-            Stamp::of("cuda", deployment).with_package("qwen35", ""),
-        )
-        .unwrap()
-        .finish()
-        .unwrap();
-        let Err(why) = runtime::engine::load::carried(&path) else {
-            panic!("the package is gone");
-        };
-        format!("{why:#}")
-    };
-    let why = stamped("known.zt", "qwen35-d0.8b-vision-mtp-bf16-kv-bf16");
+    let path = home.path().join("tiny_lm.cuda.zt");
+    Writer::create_serving(
+        &path,
+        &Default::default(),
+        Records::of("cuda").with_source("tiny_lm", ""),
+    )
+    .unwrap()
+    .finish()
+    .unwrap();
+    let why = runtime::engine::load::identify(&path, Platform::Cuda).unwrap_err();
     assert!(
-        why.contains("the package `qwen35`")
-            && why.contains("`--spec qwen35_d0p8b --weights <PRECISION>`"),
-        "{why}"
-    );
-    let why = stamped("unknown.zt", "yours-bf16-kv-bf16");
-    assert!(
-        why.contains("the package `qwen35`") && !why.contains("--spec"),
-        "{why}"
+        format!("{why:#}").contains("state `[model] spec = \"tiny_lm\"`"),
+        "{why:#}"
     );
 }

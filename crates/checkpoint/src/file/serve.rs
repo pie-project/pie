@@ -5,14 +5,15 @@ use std::path::{Path, PathBuf};
 use ztensor::{DigestAlgorithm, Manifest, Plane};
 
 use crate::error::Error;
-use crate::serving::{self, Blocks, Mismatch, PROFILE, Span, Stamp};
+use crate::layout::{LAYOUT, Layout, Mismatch};
+use crate::serving::{self, Blocks, Span};
 use crate::term::{blob_planes, plane_of};
 
 pub const READERS: usize = 8;
 
 pub struct Artifact {
     path: PathBuf,
-    stamp: Stamp,
+    layout: Layout,
     source: ztensor::Source,
 }
 
@@ -20,7 +21,7 @@ impl std::fmt::Debug for Artifact {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Artifact")
             .field("path", &self.path)
-            .field("stamp", &self.stamp)
+            .field("layout", &self.layout)
             .finish_non_exhaustive()
     }
 }
@@ -40,12 +41,14 @@ impl Artifact {
             .map_err(Error::from)?;
         let attributes = source.attributes().ok_or_else(|| {
             Error::Checkpoint(format!(
-                "{} states no file attributes, so it carries no {PROFILE:?} block \
+                "{} states no file attributes, so it carries no {LAYOUT:?} record \
                  and is not a serving artifact",
                 path.display(),
             ))
         })?;
-        let stamp = Stamp::decode(attributes).map_err(|why| refuse(path, why))?;
+        let layout = Layout::decode(attributes)
+            .map_err(|why| refuse(path, why))?
+            .ok_or_else(|| refuse(path, ordinary(path)))?;
         if source.provenance().as_root().is_none() {
             return Err(Error::Checkpoint(format!(
                 "{} carries no manifest of its own, so nothing in it says where a \
@@ -55,7 +58,7 @@ impl Artifact {
         }
         Ok(Artifact {
             path: path.to_path_buf(),
-            stamp,
+            layout,
             source,
         })
     }
@@ -66,8 +69,8 @@ impl Artifact {
     }
 
     #[must_use]
-    pub fn stamp(&self) -> &Stamp {
-        &self.stamp
+    pub fn layout(&self) -> &Layout {
+        &self.layout
     }
 
     #[must_use]
@@ -88,8 +91,9 @@ impl Artifact {
         self.source.store(ztensor::StoreId(0)).len()
     }
 
-    pub fn check(&self, deployment: &Stamp) -> Result<(), Mismatch> {
-        self.stamp.check(deployment)
+    /// Whether a load on `backend` reads the planes as they are laid out.
+    pub fn check(&self, backend: &str) -> Result<(), Mismatch> {
+        self.layout.check(backend)
     }
 
     #[must_use]
@@ -320,19 +324,6 @@ impl Work<'_> {
     }
 }
 
-pub fn stamp_of(path: &Path) -> Result<Option<Stamp>, Error> {
-    let Ok(Some(manifest)) = ztensor::read::manifest_of(path) else {
-        return Ok(None);
-    };
-    let Some(attributes) = manifest.attributes.as_ref() else {
-        return Ok(None);
-    };
-    if serving::stated_profile(attributes).is_none() {
-        return Ok(None);
-    }
-    Stamp::decode(attributes).map(Some)
-}
-
 /// The layout the file at `path` states: `None` for a file that is no
 /// serving artifact (no manifest, or attributes stating no record), a
 /// refusal naming the path for a record this build does not read.
@@ -357,7 +348,9 @@ pub fn source_of(path: &Path) -> Result<Option<crate::layout::Source>, Error> {
     crate::layout::Source::decode(attributes).map_err(|why| refuse(path, why))
 }
 
-pub fn read_head(path: &Path) -> Result<(Stamp, Manifest), Error> {
+/// The layout an artifact at `path` states, and its manifest, read
+/// without opening its planes.
+pub fn read_head(path: &Path) -> Result<(Layout, Manifest), Error> {
     let manifest = ztensor::read::manifest_of(path)
         .map_err(Error::from)?
         .ok_or_else(|| {
@@ -368,13 +361,24 @@ pub fn read_head(path: &Path) -> Result<(Stamp, Manifest), Error> {
         })?;
     let attributes = manifest.attributes.as_ref().ok_or_else(|| {
         Error::Checkpoint(format!(
-            "{} states no file attributes, so it carries no {PROFILE:?} block and is \
+            "{} states no file attributes, so it carries no {LAYOUT:?} record and is \
              not a serving artifact",
             path.display(),
         ))
     })?;
-    let stamp = Stamp::decode(attributes).map_err(|why| refuse(path, why))?;
-    Ok((stamp, manifest))
+    let layout = Layout::decode(attributes)
+        .map_err(|why| refuse(path, why))?
+        .ok_or_else(|| refuse(path, ordinary(path)))?;
+    Ok((layout, manifest))
+}
+
+/// A file that states no layout record: an ordinary checkpoint.
+fn ordinary(path: &Path) -> Error {
+    Error::Checkpoint(format!(
+        "{} states no {LAYOUT:?} record: it is an ordinary checkpoint, not a serving \
+         artifact.",
+        path.display(),
+    ))
 }
 
 fn refuse(path: &Path, why: Error) -> Error {

@@ -248,7 +248,7 @@ pub fn fixture_deployed(
             checkpoint::testkit::artifact::import(
                 &floats,
                 &contract,
-                &checkpoint::serving::Stamp::of(backend::NAME, model),
+                &checkpoint::layout::Records::of(backend::NAME),
                 &tiled,
                 &aside,
             )

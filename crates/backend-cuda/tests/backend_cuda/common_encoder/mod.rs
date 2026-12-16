@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use backend_cuda::Graphs;
 use checkpoint::contract::ModelContract;
 use checkpoint::file::emit::{self, Object};
-use checkpoint::serving::Stamp;
+use checkpoint::layout::Records;
 use engine::channel::ChannelRegistration;
 use engine::fire::{Attachment, FrameSubmission, InputFeed, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Loaded, Residency};
@@ -216,7 +216,7 @@ impl Weights {
             .collect();
         emit::write(
             &path,
-            &Stamp::of("cuda", NAME),
+            &Records::of("cuda"),
             &BTreeMap::new(),
             4096,
             &objects,

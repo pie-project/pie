@@ -24,7 +24,7 @@ pub(crate) fn pie_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// How an import selects the target backend [`Platform`] to stamp and prepare for.
+/// How an import selects the target backend [`Platform`] to lay out and prepare for.
 #[derive(Debug, Clone, Default)]
 pub enum PlatformChoice {
     /// Default host platform (`metal` on Apple silicon, `cuda` elsewhere).
@@ -40,9 +40,8 @@ pub enum PlatformChoice {
 pub struct ImportOptions {
     pub source: String,
     pub aux: Option<String>,
-    pub deployment: Option<String>,
-    /// A program imported to a target (`--spec`), in place of a deployment
-    /// named.
+    /// The program imported to a target (`--spec`); none named, the entry
+    /// that reads the checkpoint, as it is stored.
     pub spec: Option<SpecTarget>,
     pub out: Option<PathBuf>,
     pub dry_run: bool,
@@ -170,30 +169,17 @@ fn serve_spec(spec: &SpecTarget, weights: &str) -> Result<String> {
 }
 
 pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> {
-    // The entry as `--spec` names it (a stem or a path), what the import's
-    // own check serves the artifact by again.
-    let mut spec_entry = None;
-    let mut picked = match &args.deployment {
-        Some(_) => "named by --deployment".to_string(),
-        None => "named by --spec".to_string(),
-    };
+    // The deployment imported to and the entry as `--spec` names it (a stem
+    // or a path), what the import's own check serves the artifact by again.
+    let mut named = None;
+    let mut picked = "named by --spec".to_string();
     // One stating no weights is read from the checkpoint, once it is open.
     let mut as_stored = None;
     if let Some(spec) = args.spec.take() {
-        if args.deployment.is_some() {
-            bail!("--spec and --deployment each name what to import to: give one");
-        }
         match &spec.weights {
-            Some(weights) => {
-                args.deployment = Some(serve_spec(&spec, weights)?);
-                spec_entry = Some(spec.entry);
-            }
+            Some(weights) => named = Some((serve_spec(&spec, weights)?, spec.entry)),
             None => as_stored = Some(spec),
         }
-    }
-    if let Some(name) = args.deployment.as_deref() {
-        runtime::engine::load::deployment(name)
-            .map_err(|why| anyhow!("--deployment {name}: {why:#}"))?;
     }
     let mut source = resolve_source(&args.source)?;
     if consuming_marker(&source.path).is_file() {
@@ -217,6 +203,13 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         None if onto_artifact => source.path.clone(),
         None => default_out_path(&source.name),
     };
+    if onto_artifact {
+        bail!(
+            "{}: a head is laid over the checkpoint an artifact is imported from, not over the \
+             artifact: import that checkpoint again with `--aux`",
+            crate::ui::short_path(&source.path)
+        );
+    }
     let overlay = match &args.aux {
         Some(spec) => {
             let head = resolve_source(spec)?;
@@ -226,22 +219,6 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         None => None,
     };
     let source = source;
-
-    if let Some(overlay) = overlay.as_ref().filter(|_| {
-        metadata
-            .files
-            .iter()
-            .all(|file| file.format == CheckpointFormat::Zt)
-    }) {
-        if let Some(spec) = &as_stored {
-            bail!(
-                "--spec {}: a head laid over an artifact is imported to a target: give \
-                 `--weights` too",
-                spec.entry
-            );
-        }
-        return overlay_onto_artifact(&args, &source, metadata, overlay, observer);
-    }
 
     if metadata
         .files
@@ -267,42 +244,22 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         merge_metadata(&mut metadata, overlay.metadata.clone());
     }
     let metadata = metadata;
-    let mut closest = None;
     if let Some(spec) = as_stored {
-        args.deployment = Some(serve_spec_as_stored(&spec, &opened)?);
-        spec_entry = Some(spec.entry);
+        named = Some((serve_spec_as_stored(&spec, &opened)?, spec.entry));
     }
-    if args.deployment.is_none() {
-        match identified(&source, &opened, &metadata, platform)? {
-            Ok((name, entry)) => {
-                args.deployment = Some(name);
-                spec_entry = Some(entry);
-                picked = "identified by its weights; `--spec` names another".to_string();
-            }
-            Err(why) => {
-                picked = format!("the first that fits, as {why}");
-                closest = Some(why);
-            }
+    let (deployment, spec_entry) = match named {
+        Some(named) => named,
+        None => {
+            picked = "identified by its weights; `--spec` names another".to_string();
+            identified(&source, &opened, &metadata, platform)?
         }
-    }
-    let args = args;
-    let (deployment, contract) = choose_deployment(
-        args.deployment.as_deref(),
-        &opened,
-        &metadata,
-        platform,
-        &source.path,
-    )
-    .map_err(|why| match closest {
-        Some(closest) => why.context(closest),
-        None => why,
-    })?;
-    let (deployment, contract) = match args.deployment {
-        Some(_) => (deployment, contract),
-        None => pinned_sibling(&deployment, &source, &opened, &metadata, platform)
-            .unwrap_or((deployment, contract)),
     };
+    let args = args;
+    let (_, contract) =
+        runtime::engine::load::conversion_contract_named(&opened, &metadata, platform, &deployment)
+            .map_err(|why| anyhow!("{deployment}: {why:#}"))?;
     let deployment = deployment.as_str();
+    let spec_entry = spec_entry.as_str();
     drop(opened);
     let serves = runtime::engine::load::deployment(deployment)?;
     eprintln!(
@@ -313,8 +270,13 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             .unwrap_or_default()
     );
 
-    let stamp = stamp_of_deployment(deployment, platform)?;
-    let final_out = specialized_path(&out_file, &source.name, &stamp, args.out.as_deref());
+    let records = records_of_deployment(deployment, platform)?;
+    let final_out = specialized_path(
+        &out_file,
+        &entry_of(deployment)?,
+        platform,
+        args.out.as_deref(),
+    );
 
     let clobbered: Vec<&str> = metadata
         .files
@@ -332,12 +294,9 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     }
 
     if final_out.exists() && !args.force {
-        if let Some(reason) = staleness(
-            &final_out,
-            platform,
-            &source.origin,
-            args.deployment.as_deref(),
-        ) {
+        if let Some(reason) =
+            staleness(&final_out, platform, &source.origin, deployment, spec_entry)
+        {
             eprintln!(
                 "{}: rebuilding {} ({reason})",
                 source.name,
@@ -595,7 +554,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         (SOURCE_KEY.to_string(), source.origin.clone()),
         (SOURCE_ENCODING_KEY.to_string(), source_encoding(&metadata)),
     ]);
-    let mut writer = Writer::create_serving(&staging_out, &provenance, stamp.clone())
+    let mut writer = Writer::create_serving(&staging_out, &provenance, records.clone())
         .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
     for group in &groups {
         writer
@@ -644,12 +603,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             return Err(err);
         }
     };
-    let verified = if let Some(entry) = spec_entry.as_deref() {
-        round_trips(deployment, entry, &staging_out, platform)
-    } else {
-        runtime::engine::load::verify_artifact(&staging_out, platform).map(drop)
-    };
-    if let Err(why) = verified {
+    if let Err(why) = round_trips(deployment, spec_entry, &staging_out, platform) {
         let removed = std::fs::remove_file(&staging_out).is_ok();
         bail!(
             "{}: this import wrote an artifact no boot on this box can load ({why:#}).{}",
@@ -686,288 +640,6 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         );
     }
     Ok(Outcome::did(did))
-}
-
-fn overlay_onto_artifact(
-    args: &ImportOptions,
-    source: &Source,
-    mut metadata: Metadata,
-    overlay: &Overlay,
-    observer: &mut dyn Observer,
-) -> Result<Outcome> {
-    if args.out.is_some() {
-        bail!(
-            "an overlay onto an artifact is written in place ({}); `--out` would mean a \
-             second copy of the artifact, which this command does not make",
-            crate::ui::short_path(&source.path)
-        );
-    }
-    if args.delete_source || args.consume_source {
-        bail!("an overlay onto an artifact keeps the artifact; nothing is deleted or consumed");
-    }
-    let platform = resolve_platform(&args.platform)?;
-    let base_file = source.path.clone();
-    let before = checkpoint::file::serve::stamp_of(&base_file)
-        .map_err(|err| anyhow!("cannot read {}: {err}", base_file.display()))?
-        .ok_or_else(|| {
-            anyhow!(
-                "{} carries no serving stamp; an overlay lands on an artifact `ztensor \
-                 import` wrote",
-                crate::ui::short_path(&base_file)
-            )
-        })?;
-
-    let mut opened = runtime::engine::load::open_source(&base_file)?;
-    let head = ztensor::Source::open(&overlay.path)
-        .with_context(|| format!("open {}", overlay.path.display()))?;
-    opened = ztensor::Source::merge(vec![opened, head])
-        .with_context(|| "merge the overlay into the artifact's name space")?;
-    merge_metadata(&mut metadata, overlay.metadata.clone());
-    let metadata = metadata;
-    let (deployment, contract) = choose_deployment(
-        args.deployment.as_deref(),
-        &opened,
-        &metadata,
-        platform,
-        &base_file,
-    )?;
-    let deployment = deployment.as_str();
-    drop(opened);
-    if deployment == before.deployment {
-        bail!(
-            "{} already serves `{deployment}`; the overlay lands on a deployment that reads the head, and \
-             identification chose the one it already was",
-            crate::ui::short_path(&base_file)
-        );
-    }
-    refuse_a_decode_of_packed_codes(deployment, &contract, &metadata)?;
-
-    // The head's tensors: those read from the overlay alone, directly or
-    // through the contract's own intermediates (a widened plane quantized
-    // after, say) that are the head's themselves.
-    let head: BTreeSet<&str> = {
-        let mut head = BTreeSet::new();
-        loop {
-            let before = head.len();
-            for tensor in &contract.tensors {
-                let sources = tensor.expr.sources();
-                let outputs = tensor.expr.outputs();
-                if (!sources.is_empty() || !outputs.is_empty())
-                    && sources.iter().all(|name| name.starts_with(AUX_PREFIX))
-                    && outputs.iter().all(|name| head.contains(name))
-                {
-                    head.insert(tensor.name.as_str());
-                }
-            }
-            if head.len() == before {
-                break head;
-            }
-        }
-    };
-    let is_head = |expr: &Expr| {
-        let sources = expr.sources();
-        let outputs = expr.outputs();
-        (!sources.is_empty() || !outputs.is_empty())
-            && sources.iter().all(|name| name.starts_with(AUX_PREFIX))
-            && outputs.iter().all(|name| head.contains(name))
-    };
-    let landing = checkpoint::plan::compile(&metadata, &contract, decode_target())
-        .map_err(|err| anyhow!("{deployment}: the contract does not fit this artifact: {err}"))?;
-    let split = split_contract(&contract, &landing, &metadata)?;
-    let copies: Vec<Copy<'_>> = split
-        .copies
-        .into_iter()
-        .filter(|copy| copy.raw.name.starts_with(AUX_PREFIX))
-        .collect();
-    let decode = ModelContract {
-        alignment: split.decode.alignment,
-        tensors: split
-            .decode
-            .tensors
-            .iter()
-            .filter(|tensor| is_head(&tensor.expr))
-            .cloned()
-            .collect(),
-        groups: Vec::new(),
-    };
-    let head_planes = copies.len()
-        + decode
-            .tensors
-            .iter()
-            .filter(|t| t.visibility.is_public())
-            .count();
-    let trunk_planes = contract
-        .tensors
-        .iter()
-        .filter(|tensor| !is_head(&tensor.expr))
-        .count();
-    eprintln!(
-        "overlay: {deployment} lands {head_planes} head plane(s) onto {} ({} copied through, {} \
-         transformed here); {trunk_planes} trunk plane(s) stay where they are",
-        crate::ui::short_path(&base_file),
-        copies.len(),
-        decode
-            .tensors
-            .iter()
-            .filter(|t| t.visibility.is_public())
-            .count(),
-    );
-    if head_planes == 0 {
-        bail!("the overlay contributes no plane the deployment `{deployment}` reads");
-    }
-
-    let plan = if decode.tensors.is_empty() {
-        None
-    } else {
-        Some(compile_decode(&metadata, &decode)?)
-    };
-    let decode_bytes: u64 = decode
-        .tensors
-        .iter()
-        .flat_map(|tensor| tensor.expr.sources())
-        .collect::<BTreeSet<&str>>()
-        .into_iter()
-        .filter_map(|name| metadata.tensor_by_name(name))
-        .map(|raw| raw.span_bytes)
-        .sum();
-    let copy_bytes: u64 = copies.iter().map(|copy| copy.raw.span_bytes).sum();
-    let stamp = stamp_of_deployment(deployment, platform)?;
-    let trace = runtime::engine::load::trace(deployment, platform)?;
-    let ranked = poem_compiler::prefetch::serving_sequence(&trace, platform);
-    let groups = groups_of(&landing, &trace)?;
-    let entries = merge_order(plan.as_ref(), &copies, &[], ranked.as_deref(), &groups);
-    let ordered = plan.as_ref().is_none_or(|plan| {
-        let asked: Vec<&str> = entries
-            .iter()
-            .filter(|(_, from)| matches!(from, From::Decoded(_)))
-            .map(|(name, _)| *name)
-            .collect();
-        asked == publish_order(plan)
-    });
-    if args.dry_run {
-        return Ok(Outcome::noop(format!(
-            "dry run: would append {} decoded and {} copied through to {} and restamp it `{deployment}`",
-            crate::ui::bytes(
-                plan.as_ref()
-                    .map_or(0, checkpoint::plan::LoadPlan::published_bytes)
-            ),
-            crate::ui::bytes(copy_bytes),
-            crate::ui::short_path(&base_file)
-        )));
-    }
-
-    let started = std::time::Instant::now();
-    let base = source.base();
-    let mut spool = match &plan {
-        Some(plan) if !ordered => {
-            let mut spool = Spool::create(&base_file)?;
-            checkpoint::executor::Execution::new(plan, &base)
-                .streaming()
-                .sink(&mut spool)
-                .progress(&mut |progress| {
-                    observer.on_convert_progress(&Progress {
-                        read_bytes: progress.read_bytes,
-                        total_read_bytes: decode_bytes + copy_bytes,
-                        finalized: progress.finalized,
-                    });
-                })
-                .run()
-                .map_err(|err| anyhow!("decoding the head failed: {err}"))?;
-            Some(spool)
-        }
-        _ => None,
-    };
-    let held = std::fs::metadata(&base_file)
-        .with_context(|| format!("stat {}", base_file.display()))?
-        .len();
-    let provenance = BTreeMap::from([
-        (VERSION_KEY.to_string(), pie_version().to_string()),
-        (SOURCE_KEY.to_string(), source.origin.clone()),
-    ]);
-    let restore = |why: anyhow::Error| -> anyhow::Error {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .open(&base_file)
-            .and_then(|file| file.set_len(held))
-        {
-            Ok(()) => anyhow!(
-                "{why:#}. {} was cut back to its {} bytes and is as it was.",
-                crate::ui::short_path(&base_file),
-                held
-            ),
-            Err(cut) => anyhow!(
-                "{why:#}. {} could NOT be cut back to its {} bytes ({cut}); truncate it \
-                 by hand to restore the artifact.",
-                crate::ui::short_path(&base_file),
-                held
-            ),
-        }
-    };
-    let outcome = (|| -> Result<u64> {
-        let mut writer = Writer::append_serving(&base_file, &provenance, stamp.clone())
-            .map_err(|err| anyhow!("cannot append to the artifact: {err}"))?;
-        for group in &groups {
-            writer
-                .group(
-                    group.object.clone(),
-                    group.planes.iter().cloned(),
-                    group.tiled,
-                )
-                .map_err(|err| anyhow!("cannot append to the artifact: {err}"))?;
-        }
-        for (name, plane_of) in planes_of(&trace) {
-            writer.plane_of(name, plane_of);
-        }
-        let written = write_artifact(
-            &mut writer,
-            &entries,
-            plan.as_ref(),
-            &base,
-            spool.as_mut(),
-            observer,
-            decode_bytes,
-            copy_bytes,
-            None,
-        )?;
-        writer
-            .finish()
-            .map_err(|err| anyhow!("cannot finish the artifact: {err}"))?;
-        Ok(written)
-    })();
-    drop(spool);
-    let written_bytes = outcome.map_err(restore)?;
-
-    let renamed = match base_file
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| checkpoint::serving::Name::parse(name).ok())
-    {
-        Some(name) => {
-            let renamed = base_file
-                .parent()
-                .unwrap_or(Path::new("."))
-                .join(checkpoint::serving::Name::of(&stamp, &name.slug).render());
-            std::fs::rename(&base_file, &renamed)
-                .with_context(|| format!("cannot rename the artifact to {}", renamed.display()))?;
-            renamed
-        }
-        None => base_file.clone(),
-    };
-    if let Err(why) = runtime::engine::load::verify_artifact(&renamed, platform) {
-        bail!(
-            "{}: the overlaid artifact does not load as `{deployment}` ({why:#}); cut it back to \
-             {held} bytes and rename it for `{}` to restore the artifact",
-            crate::ui::short_path(&renamed),
-            before.deployment
-        );
-    }
-    Ok(Outcome::did(format!(
-        "overlaid {} — {} in {} → {}",
-        overlay.path.display(),
-        crate::ui::bytes(written_bytes),
-        crate::ui::duration(started.elapsed()),
-        crate::ui::short_path(&renamed)
-    )))
 }
 
 struct Overlay {
@@ -1487,20 +1159,15 @@ fn same_file(a: &Path, b: &Path) -> bool {
     canon(a) == canon(b)
 }
 
-/// The stamp an artifact of `deployment` is written with.
-fn stamp_of_deployment(deployment: &str, platform: Platform) -> Result<checkpoint::serving::Stamp> {
+/// The records an artifact of `deployment`, a program's target, is written
+/// with: its layout, and the entry it was imported for.
+fn records_of_deployment(
+    deployment: &str,
+    platform: Platform,
+) -> Result<checkpoint::layout::Records> {
     let row = runtime::engine::load::deployment(deployment)?;
-    // A program's target is served as stored, by the entry the boot names:
-    // its stamp names that entry, a hint a mismatched spec is refused by,
-    // and no deployment.
-    if let Some(served) = row.program() {
-        return Ok(checkpoint::serving::Stamp::of(&backend_word(platform), "")
-            .with_package(served.program.entry(), &row.digest()));
-    }
-    Ok(
-        checkpoint::serving::Stamp::of(&backend_word(platform), deployment)
-            .with_package(row.origin_name(), &row.digest()),
-    )
+    Ok(checkpoint::layout::Records::of(&backend_word(platform))
+        .with_source(&entry_of(deployment)?, &row.digest()))
 }
 
 /// Whether the artifact at `artifact`, a program's target imported to
@@ -1581,10 +1248,27 @@ fn backend_word(platform: Platform) -> String {
     format!("{platform:?}").to_lowercase()
 }
 
+/// The entry `deployment`, a program's target, serves by: its entry file's
+/// stem, as `[model] spec` names it.
+fn entry_of(deployment: &str) -> Result<String> {
+    let row = runtime::engine::load::deployment(deployment)?;
+    let served = row
+        .program()
+        .ok_or_else(|| anyhow!("`{deployment}` is no program's target"))?;
+    let entry = served.program.entry();
+    Ok(Path::new(entry)
+        .file_stem()
+        .map_or(entry, |stem| stem.to_str().unwrap_or(entry))
+        .to_string())
+}
+
+/// Where an import into a directory lands: `<entry>.<backend>.zt` beside
+/// what it wrote, the one artifact of that entry a backend serves there;
+/// an `--out` naming a `.zt` file lands as named.
 fn specialized_path(
     written: &Path,
-    slug: &str,
-    stamp: &checkpoint::serving::Stamp,
+    entry: &str,
+    platform: Platform,
     out: Option<&Path>,
 ) -> PathBuf {
     if out.is_some_and(|out| {
@@ -1594,54 +1278,51 @@ fn specialized_path(
         return written.to_path_buf();
     }
     match written.parent() {
-        Some(directory) => directory.join(checkpoint::serving::Name::of(stamp, slug).render()),
+        Some(directory) => directory.join(format!("{entry}.{}.zt", backend_word(platform))),
         None => written.to_path_buf(),
     }
 }
 
 /// The model entry that reads `opened`, served by this process as the
 /// checkpoint is stored so the import finds it by its name: that name and the
-/// entry. Where none does, why, for a package to be tried; where several read
-/// it alike, the import is refused.
+/// entry. Where none does, or several read it alike, the import is refused.
 fn identified(
     source: &Source,
     opened: &ztensor::Source,
     metadata: &Metadata,
     platform: Platform,
-) -> Result<std::result::Result<(String, String), runtime::catalog::Unidentified>> {
+) -> Result<(String, String)> {
     use runtime::catalog::Unidentified;
     runtime::catalog::require().map_err(|why| anyhow!("{why}"))?;
     match runtime::catalog::identify_entry(&source.path, opened, metadata, platform) {
         Ok(served) => {
             let name = served.name.clone();
             runtime::catalog::serve(served);
-            Ok(Ok((name.clone(), name)))
+            Ok((name.clone(), name))
         }
-        Err(several @ Unidentified::Several { .. }) => {
-            bail!(
-                "{}: {}",
-                crate::ui::short_path(&source.path),
-                several.naming_each(|entry| naming(&source.path, entry, platform))
-            )
-        }
-        Err(none) => Ok(Err(none)),
+        Err(several @ Unidentified::Several { .. }) => bail!(
+            "{}: {}",
+            crate::ui::short_path(&source.path),
+            several.naming_each(|entry| naming(&source.path, entry, platform))
+        ),
+        Err(none) => bail!(
+            "{}: {none}. An import lands the checkpoint as a model entry reads it, so with \
+             none there is nothing to land it as; name the entry with `--spec`, or `ztensor \
+             families` lists those this build ships",
+            crate::ui::short_path(&source.path)
+        ),
     }
 }
 
-/// What imports `source`, in one line: the model entry or the older package,
-/// and `how` it was picked.
+/// What imports `source`, in one line: the model entry, and `how` it was
+/// picked.
 fn picked_line(source: &str, serves: &runtime::catalog::Deployment, how: &str) -> String {
-    let what = if serves.program().is_some() {
-        "the model entry"
-    } else {
-        "the older package"
-    };
     let or_none = |words: Vec<&str>| match words.is_empty() {
         true => "none".to_string(),
         false => words.join("+"),
     };
     format!(
-        "{source}: imported by {what} `{}` as `{}` (parts {}, drafter {}), {how}",
+        "{source}: imported by the model entry `{}` as `{}` (parts {}, drafter {}), {how}",
         serves.origin_name(),
         serves.name,
         or_none(serves.deploy.parts.iter().map(String::as_str).collect()),
@@ -1740,125 +1421,6 @@ impl Widened {
 pub(crate) fn naming(checkpoint: &Path, entry: &str, platform: Platform) -> String {
     let platform = format!("{platform:?}").to_lowercase();
     format!("ztensor import {checkpoint:?} --spec {entry} --platform {platform}")
-}
-
-fn choose_deployment(
-    named: Option<&str>,
-    opened: &ztensor::Source,
-    metadata: &Metadata,
-    platform: Platform,
-    checkpoint: &Path,
-) -> Result<(String, ModelContract)> {
-    let Some(name) = named else {
-        return runtime::engine::load::conversion_contract(opened, metadata, platform)
-            .map(|(name, contract)| (name.to_string(), contract))
-            .ok_or_else(|| refuse_a_source_no_deployment_in_this_build_claims(checkpoint));
-    };
-    runtime::engine::load::conversion_contract_named(opened, metadata, platform, name).map_err(
-        |why| {
-            anyhow!(
-                "--deployment {name}: {why:#}\n\
-                 This import converts for the deployment named and for no other; drop \
-                 `--deployment` to convert {} for the first one whose contract fits it.",
-                crate::ui::short_path(checkpoint),
-            )
-        },
-    )
-}
-
-/// A sibling of `chosen` (the same deployment of another model) whose
-/// tokenizer contract pins markers this checkpoint's tokenizer holds at their
-/// ids, where `chosen` pins none: two releases whose weights and
-/// configuration match (Qwen3.6-27B and Qwen3.8-27B) are told apart by their
-/// tokenizers alone, and the one that pins its own is the more specific.
-fn pinned_sibling(
-    chosen: &str,
-    source: &Source,
-    opened: &ztensor::Source,
-    metadata: &Metadata,
-    platform: Platform,
-) -> Option<(String, ModelContract)> {
-    let first = runtime::catalog::deployment(chosen)?;
-    if !first.model.tokenizer.pinned.is_empty() {
-        return None;
-    }
-    let suffix = chosen.strip_prefix(first.model.id.as_str())?;
-    if source.path.is_file() {
-        return None;
-    }
-    let (tokenizer, _) = (runtime::model::tokenizers::unstated(&source.path).ok()?).found?;
-    // A release's own chat template, where it ships one: a sibling whose
-    // template takes a reasoning effort is not the release whose template
-    // takes none (mlx-community's Qwen3.6 conversions carry Qwen3.8's
-    // tokenizer, pins and all).
-    let shipped = shipped_chat_template(source);
-    runtime::catalog::deployments()
-        .into_iter()
-        .find_map(|other| {
-            let pins = &other.model.tokenizer.pinned;
-            if other.model.id == first.model.id
-                || pins.is_empty()
-                || other.model.arch != first.model.arch
-                || other.name.strip_prefix(other.model.id.as_str()) != Some(suffix)
-            {
-                return None;
-            }
-            let contract = tokenizer::contract::Contract {
-                markers: other.markers(),
-                pinned: pins.clone(),
-            };
-            contract.verify(&tokenizer).ok()?;
-            let effort = |d: &runtime::catalog::Deployment| {
-                d.model
-                    .template
-                    .as_ref()
-                    .is_some_and(|t| t.reasoning_effort)
-            };
-            if effort(&other)
-                && !effort(&first)
-                && shipped
-                    .as_deref()
-                    .is_some_and(|t| !t.contains("reasoning_effort"))
-            {
-                return None;
-            }
-            runtime::engine::load::conversion_contract_named(
-                opened,
-                metadata,
-                platform,
-                &other.name,
-            )
-            .ok()
-            .map(|(name, contract)| (name.to_string(), contract))
-        })
-}
-
-/// The chat template `source` ships: `chat_template.jinja`, or the
-/// `chat_template` string of its `tokenizer_config.json`.
-fn shipped_chat_template(source: &Source) -> Option<String> {
-    if source.path.is_file() {
-        return None;
-    }
-    if let Ok(text) = std::fs::read_to_string(source.path.join("chat_template.jinja")) {
-        return Some(text);
-    }
-    let config = std::fs::read_to_string(source.path.join("tokenizer_config.json")).ok()?;
-    let config: serde_json::Value = serde_json::from_str(&config).ok()?;
-    config
-        .get("chat_template")
-        .and_then(|t| t.as_str())
-        .map(str::to_string)
-}
-
-fn refuse_a_source_no_deployment_in_this_build_claims(checkpoint: &Path) -> anyhow::Error {
-    anyhow!(
-        "{}: no deployment this build ships claims this checkpoint, so nothing here can say \
-         what its planes are. The import performs a deployment's whole landing, so the artifact \
-         would hold the source's own tensors under the source's own names — a file that \
-         converts, verifies and opens, and that no boot on any box with this catalog can \
-         load. `ztensor families` lists supported architectures.",
-        crate::ui::short_path(checkpoint),
-    )
 }
 
 pub fn parse_platform(word: &str) -> Result<Platform> {
@@ -2130,64 +1692,58 @@ fn compile_tokenizer(source: &Source) -> Result<Option<tokenizer::canonical::Can
         .map_err(|err| anyhow!("cannot serialize {}: {err:#}", from.display()))
 }
 
+/// Why the artifact at `artifact` is not the one this import would write,
+/// for `platform`, from `source`, as `deployment` of the entry `entry`;
+/// none where it is.
 fn staleness(
     artifact: &Path,
     platform: Platform,
     source: &str,
-    asked: Option<&str>,
+    deployment: &str,
+    entry: &str,
 ) -> Option<String> {
-    let stamp = match checkpoint::file::serve::stamp_of(artifact) {
-        Ok(Some(stamp)) => stamp,
-        Ok(None) => return Some("it carries no serving stamp".to_string()),
-        Err(err) => return Some(format!("its serving stamp does not read back: {err}")),
+    let layout = match checkpoint::file::serve::layout_of(artifact) {
+        Ok(Some(layout)) => layout,
+        Ok(None) => return Some("it states no serving layout".to_string()),
+        Err(err) => return Some(format!("its layout does not read back: {err}")),
     };
-    if stamp.deployment.is_empty() {
-        return Some(format!(
-            "it was imported to a target of the entry `{}`, which its stamp does not record",
-            stamp.package
-        ));
-    }
-    if let Some(asked) = asked.filter(|asked| *asked != stamp.deployment) {
-        return Some(format!(
-            "it serves `{}` and `--deployment {asked}` was asked for",
-            stamp.deployment
-        ));
-    }
-    let wanted = match stamp_of_deployment(&stamp.deployment, platform) {
-        Ok(wanted) => wanted,
-        Err(_) => {
-            return Some(format!(
-                "this build ships no deployment named `{}`",
-                stamp.deployment
-            ));
-        }
-    };
-    if stamp.package != wanted.package {
-        return Some(format!(
-            "it was imported with the package `{}` and `{}` holds that deployment now",
-            stamp.package, wanted.package
-        ));
-    }
-    if stamp.package_digest != wanted.package_digest {
-        return Some(format!(
-            "the package `{}` changed since it was imported",
-            stamp.package
-        ));
-    }
-    if let Err(mismatch) = stamp.check(&wanted) {
+    if let Err(mismatch) = layout.check(&backend_word(platform)) {
         return Some(mismatch.to_string());
+    }
+    let imported = match checkpoint::file::serve::source_of(artifact) {
+        Ok(Some(imported)) => imported,
+        Ok(None) => return Some("it states no entry it was imported for".to_string()),
+        Err(err) => return Some(format!("its entry does not read back: {err}")),
+    };
+    let wanted = runtime::engine::load::deployment(deployment).ok()?;
+    match imported.check(&entry_stem(entry), &wanted.digest()) {
+        Err(why) => return Some(why),
+        Ok(Some(changed)) => return Some(changed),
+        Ok(None) => {}
     }
     let attributes = match checkpoint::file::zt::read_attributes(artifact) {
         Ok(attributes) => attributes,
         Err(err) => return Some(format!("cannot read its provenance: {err}")),
     };
     match attributes.get(SOURCE_KEY) {
-        None => Some("it records no source".to_string()),
+        None => return Some("it records no source".to_string()),
         Some(recorded) if recorded != source => {
-            Some(format!("the source changed: {recorded} → {source}"))
+            return Some(format!("the source changed: {recorded} → {source}"));
         }
-        Some(_) => None,
+        Some(_) => {}
     }
+    round_trips(deployment, entry, artifact, platform)
+        .err()
+        .map(|why| format!("it does not land as `{deployment}`: {why:#}"))
+}
+
+/// The stem of the entry `entry` names: `qwen35_d0p8b` of itself, or of a
+/// path to its `.poem`.
+fn entry_stem(entry: &str) -> String {
+    Path::new(entry).file_stem().map_or_else(
+        || entry.to_string(),
+        |stem| stem.to_string_lossy().into_owned(),
+    )
 }
 
 enum From<'a> {
@@ -2657,9 +2213,7 @@ mod tests {
         a_destination_that_is_the_source_is_recognized_through_a_symlink();
         #[cfg(unix)]
         remove_cache_file_never_deletes_symlink_target();
-        an_unknown_deployment_name_is_refused_with_the_catalog();
-        a_deployment_that_does_not_read_the_checkpoint_refuses_by_name();
-        the_chosen_row_is_in_the_filename_the_dry_run_reports();
+        an_import_is_named_by_its_entry_and_backend();
         two_imports_beside_one_output_spool_apart();
         a_consumed_source_leaves_no_index_over_its_shards();
         import_never_deletes_or_consumes_source_without_explicit_flag();
@@ -2668,15 +2222,6 @@ mod tests {
     }
 
     fn what_imports_a_checkpoint_is_said_in_one_line() {
-        let package = runtime::engine::load::deployment("gemma4-e4b-vision-bf16-kv-bf16").unwrap();
-        let said = picked_line("gemma", &package, "named by --deployment");
-        assert!(
-            said.starts_with("gemma: imported by the older package `")
-                && said.contains("as `gemma4-e4b-vision-bf16-kv-bf16` (parts vision")
-                && said.ends_with(", named by --deployment")
-                && !said.contains('\n'),
-            "{said}"
-        );
         let entry = runtime::catalog::Deployment::of_target(
             runtime::catalog::open_spec("qwen35_d0p8b").unwrap(),
             poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16),
@@ -2684,7 +2229,9 @@ mod tests {
         .unwrap();
         let said = picked_line("qwen", &entry, "identified by its weights");
         assert!(
-            said.starts_with("qwen: imported by the model entry `qwen35_d0p8b"),
+            said.starts_with("qwen: imported by the model entry `qwen35_d0p8b")
+                && said.ends_with(", identified by its weights")
+                && !said.contains('\n'),
             "{said}"
         );
     }
@@ -2948,83 +2495,21 @@ mod tests {
         assert!(!same_file(&dir.path().join("nowhere.zt"), &real));
     }
 
-    fn an_unknown_deployment_name_is_refused_with_the_catalog() {
-        let why = runtime::engine::load::deployment("gemma4-vision")
-            .map(|_| ())
-            .expect_err("no deployment carries that name")
-            .to_string();
-        assert!(why.contains("gemma4-vision"), "{why}");
-        assert!(
-            why.contains("gemma4-e4b-vision-bf16-kv-bf16"),
-            "the refusal lists the deployments this build ships, which is how an \
-             operator finds the one they meant: {why}"
-        );
-        let listed = runtime::engine::load::deployment("?")
-            .map(|_| ())
-            .expect_err("`?` is not a deployment")
-            .to_string();
-        assert!(
-            listed.contains("gemma4-e4b-vision-bf16-kv-bf16"),
-            "{listed}"
-        );
-    }
-
-    fn a_deployment_that_does_not_read_the_checkpoint_refuses_by_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("stranger.zt");
-        let mut writer = ztensor::Writer::create(&path).unwrap();
-        writer
-            .add(
-                "a.tensor.no.model.in.this.catalog.reads",
-                vec![1u64],
-                ztensor::Leaf::U8,
-                &[0u8],
-            )
-            .unwrap();
-        writer.finish().unwrap();
-
-        let source = ztensor::Source::open(&path).unwrap();
-        let metadata = runtime::engine::load::checkpoint_metadata(&path).unwrap();
-        let asked = "gemma4-e4b-vision-bf16-kv-bf16";
-
-        assert!(
-            choose_deployment(None, &source, &metadata, Platform::Vulkan, &path).is_err(),
-            "a checkpoint of one stranger is claimed by no deployment"
-        );
-
-        let why = format!(
-            "{:#}",
-            choose_deployment(Some(asked), &source, &metadata, Platform::Vulkan, &path)
-                .expect_err("the named deployment does not read this checkpoint")
-        );
-        assert!(
-            why.contains(asked) && why.contains("--deployment"),
-            "the refusal names the deployment that was asked for, and the flag that \
-             asked for it: {why}"
-        );
-        assert!(
-            why.contains("for no other"),
-            "and says plainly that nothing fell back: {why}"
-        );
-    }
-
-    fn the_chosen_row_is_in_the_filename_the_dry_run_reports() {
-        let stamp = checkpoint::serving::Stamp::of("vulkan", "gemma4-e4b-vision-bf16-kv-bf16");
+    fn an_import_is_named_by_its_entry_and_backend() {
         let written = Path::new("/data/models/google--gemma-4-E4B-it/archive.zt");
         assert_eq!(
-            specialized_path(written, "google--gemma-4-E4B-it", &stamp, None),
-            Path::new(
-                "/data/models/google--gemma-4-E4B-it/\
-                 google--gemma-4-e4b-it.gemma4-e4b-vision-bf16-kv-bf16.vulkan.zt"
-            ),
+            specialized_path(written, "gemma4", Platform::Vulkan, None),
+            Path::new("/data/models/google--gemma-4-E4B-it/gemma4.vulkan.zt"),
         );
-        let text = checkpoint::serving::Stamp::of("vulkan", "gemma4-e4b-bf16-kv-bf16");
         assert_ne!(
-            specialized_path(written, "google--gemma-4-E4B-it", &stamp, None),
-            specialized_path(written, "google--gemma-4-E4B-it", &text, None),
+            specialized_path(written, "gemma4", Platform::Vulkan, None),
+            specialized_path(written, "gemma4", Platform::Cuda, None),
         );
         let out = Path::new("/tmp/mine.zt");
-        assert_eq!(specialized_path(out, "whatever", &stamp, Some(out)), out);
+        assert_eq!(
+            specialized_path(out, "whatever", Platform::Vulkan, Some(out)),
+            out
+        );
     }
 
     #[test]
@@ -3120,7 +2605,6 @@ mod tests {
         let answered = run(
             ImportOptions {
                 source: staging.path().to_string_lossy().into_owned(),
-                deployment: None,
                 out: Some(artifact.clone()),
                 ..ImportOptions::default()
             },
@@ -3130,7 +2614,7 @@ mod tests {
             panic!("an import that will prepare wrote an artifact nothing in this build can serve");
         };
         let said = format!("{why:#}");
-        for expected in ["no deployment this build ships claims", "ztensor families"] {
+        for expected in ["nothing to land it as", "`--spec`", "ztensor families"] {
             assert!(
                 said.contains(expected),
                 "the refusal has to name the source, the fact and the fix; it said {said:?}"
@@ -3143,8 +2627,8 @@ mod tests {
     }
 
     /// A program imported to a target (`--spec`) writes an artifact its
-    /// entry serves as stored: each object states its format, the stamp
-    /// names the entry alone, and the import's own check is that round trip.
+    /// entry serves as stored: each object states its format, its source
+    /// record names the entry, and the import's own check is that round trip.
     /// Held by each test that imports a program: a process serves one.
     static SERVED: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -3323,11 +2807,6 @@ MODEL = model(
             )
             .unwrap_or_else(|why| panic!("{why:#}"));
 
-            let stamp = checkpoint::file::serve::stamp_of(&artifact)
-                .expect("stamp")
-                .expect("a stamp");
-            assert_eq!(stamp.package, "tiny_lm.poem");
-            assert_eq!(stamp.deployment, "");
             // Its records: the layout, and the entry it was imported for
             // with the program's digest then.
             let layout = checkpoint::file::serve::layout_of(&artifact)
@@ -3339,7 +2818,6 @@ MODEL = model(
                 .expect("a source");
             assert_eq!(source.entry, "tiny_lm");
             assert!(!source.digest.is_empty());
-            assert_eq!(source.digest, stamp.package_digest);
             // An entry this build ships no program of is named.
             let checked = crate::check::of_zt_file("tiny.zt", &artifact);
             let reason = checked.reason.unwrap_or_default();

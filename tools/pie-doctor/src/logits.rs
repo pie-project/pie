@@ -16,9 +16,10 @@ pub struct LogitsArgs {
     #[arg(long, value_delimiter = ',', num_args = 1..)]
     pub tokens: Vec<u32>,
 
-    /// Explicit catalog deployment name; inferred from the `.zt` serving stamp when omitted.
+    /// The program that serves the artifact: an entry's name or a path to
+    /// one, as `[model] spec` names it.
     #[arg(long)]
-    pub deployment: Option<String>,
+    pub spec: String,
 
     /// Number of leading tokens to run as one prefill step before single-token
     /// teacher-forced decode (default: 1, teacher-forcing every position).
@@ -50,36 +51,18 @@ pub struct LogitsArgs {
     pub dump_logits: Option<PathBuf>,
 }
 
-fn resolve_artifact_and_deployment(
-    model: &Path,
-    explicit_deployment: Option<&str>,
-) -> Result<(PathBuf, String)> {
-    let artifact = if model.is_file() {
-        model.to_path_buf()
-    } else if model.is_dir() {
-        checkpoint::file::read::discover_zt_files(model)
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("no `.zt` artifact found under `{}`", model.display()))?
-    } else {
-        bail!(
-            "model path `{}` does not exist (pack a checkpoint first with `ztensor import <dir> -o model.zt`)",
-            model.display()
-        );
+/// The CUDA artifact `model` names, and the deployment `spec` serves it as.
+fn resolve_artifact_and_deployment(model: &Path, spec: &str) -> Result<(PathBuf, String)> {
+    let named = server::weights::artifact_named(spec, "cuda");
+    let artifact = match server::weights::resolve(&model.to_string_lossy(), Some(&named))? {
+        server::weights::Model::Artifact(path) => path,
+        server::weights::Model::Snapshot(path) => bail!(
+            "`{}` is a checkpoint, not a `.zt` artifact (pack it first with \
+             `ztensor import <dir> --spec {spec} -o {named}`)",
+            path.display()
+        ),
     };
-
-    let deployment = match explicit_deployment {
-        Some(dep) => dep.to_owned(),
-        None => checkpoint::file::serve::stamp_of(&artifact)
-            .with_context(|| format!("reading serving stamp from `{}`", artifact.display()))?
-            .map(|s| s.deployment)
-            .ok_or_else(|| {
-                anyhow!(
-                    "`{}` carries no serving stamp; pass `--deployment <name>` explicitly",
-                    artifact.display()
-                )
-            })?,
-    };
+    let deployment = tune::served_as(&artifact, Some(spec)).map_err(|why| anyhow!("{why}"))?;
     Ok((artifact, deployment))
 }
 
@@ -126,8 +109,7 @@ pub fn run(
         poem_compiler::kernels::set_kernel_overlay_dir(Some(PathBuf::from(dir)));
     }
 
-    let (artifact, deployment) =
-        resolve_artifact_and_deployment(&args.model, args.deployment.as_deref())?;
+    let (artifact, deployment) = resolve_artifact_and_deployment(&args.model, &args.spec)?;
 
     let cfg_profile = cfg_doc
         .as_ref()

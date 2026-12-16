@@ -181,7 +181,7 @@ fn a_drafter_s_experts_of_their_own_count_are_planned_beside_the_trunk_s() {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract_of(&floats, &trace),
-        &checkpoint::serving::Stamp::of("cuda", &row.name),
+        &checkpoint::layout::Records::of("cuda"),
         &[],
         &artifact,
     )

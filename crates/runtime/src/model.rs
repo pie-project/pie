@@ -20,29 +20,17 @@ pub struct ModelMetadata {
 }
 
 /// The deployment `model_id` names: the program served, where it is that;
-/// of the package an artifact's stamp names; or of this build's catalog for
-/// a raw checkpoint.
+/// else of this build's catalog, for a raw checkpoint.
 pub fn deployment_of(model_id: &str, artifact: &Path) -> Result<crate::catalog::Deployment> {
     if let Some(served) = crate::catalog::served_program().filter(|d| d.name == model_id) {
         return Ok(served);
     }
-    if checkpoint::file::serve::stamp_of(artifact)?.is_none() {
-        return crate::catalog::catalog().parse(model_id).ok_or_else(|| {
-            anyhow!("the engine loaded {model_id:?}, which names no deployment this build serves")
-        });
-    }
-    let package = crate::engine::load::carried(artifact)?;
-    let (model, deploy) = package.manifest().parse(model_id).ok_or_else(|| {
+    crate::catalog::catalog().parse(model_id).ok_or_else(|| {
         anyhow!(
-            "the engine loaded {model_id:?}, which the package `{}` names no deployment of",
-            package.name()
+            "the engine loaded {model_id:?} from {artifact:?}, which names no deployment this \
+             build serves"
         )
-    })?;
-    Ok(crate::catalog::Deployment::of(
-        Arc::clone(&package),
-        model,
-        deploy,
-    ))
+    })
 }
 
 fn compiled_tokenizer(metadata: &ModelMetadata) -> Option<Result<Tokenizer>> {
@@ -60,15 +48,15 @@ fn compiled_tokenizer(metadata: &ModelMetadata) -> Option<Result<Tokenizer>> {
 
 /// Whether a model may boot without a tokenizer file: a program, which
 /// starts with the tokenizers it states and without one it states none of;
-/// an older package by [`package_allows_absent_tokenizer`]; or a stamped
-/// `.zt` serving artifact whose source checkpoint carried no tokenizer.
+/// an older package by [`package_allows_absent_tokenizer`]; or a `.zt`
+/// serving artifact whose source checkpoint carried no tokenizer.
 pub(crate) fn allows_absent_tokenizer(
     deployment: &crate::catalog::Deployment,
     tokenizer_path: &Path,
 ) -> bool {
     deployment.program().is_some()
         || package_allows_absent_tokenizer(deployment)
-        || checkpoint::file::serve::stamp_of(tokenizer_path)
+        || checkpoint::file::serve::layout_of(tokenizer_path)
             .ok()
             .flatten()
             .is_some()
