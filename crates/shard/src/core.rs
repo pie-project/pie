@@ -91,11 +91,6 @@ fn lesser_budget(stated: Option<u64>, own: Option<u64>) -> Option<u64> {
 }
 
 impl<D: DeviceDriver> ShardCore<D> {
-    #[cfg(test)]
-    pub(crate) fn pool_and_driver_mut(&mut self) -> (&mut crate::vm_pool::VmPool, &mut D) {
-        (&mut self.vm_pool, &mut self.driver)
-    }
-
     pub fn new(driver: D) -> Self {
         Self {
             driver,
