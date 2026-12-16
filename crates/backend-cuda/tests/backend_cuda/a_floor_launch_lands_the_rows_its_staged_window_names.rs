@@ -89,7 +89,7 @@ fn a_floor_launch_lands_the_rows_its_staged_window_names() {
     let exec = graph.instantiate(device.stream()).expect("instantiate");
 
     let want = |r: usize, c: usize| x[r * WIDTH + c] * y[r * HEADS + c / HEAD];
-    let mut landed = vec![false; PLANE];
+    let mut landed = [false; PLANE];
     // A decoding lane's one row beside eight of a prompt's, then two rows
     // from row 5: the same recording, the window moved.
     for (rows, offset) in [(1u32, 8u32), (2, 5)] {
