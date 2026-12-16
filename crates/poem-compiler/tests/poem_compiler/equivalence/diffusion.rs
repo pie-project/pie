@@ -912,6 +912,10 @@ const FLUX_DIT: &[(&str, &str)] = &[
 /// `vae.`) of the deployment `deployment`'s widths. Each single block's
 /// attention and MLP outputs read the halves of one `proj_out`.
 pub fn flux_release(deployment: &str) -> Tensors {
+    listed(deployment, || flux_spelled(deployment))
+}
+
+fn flux_spelled(deployment: &str) -> Tensors {
     let params = params_of(deployment);
     let mut stems: Vec<(String, String)> = FLUX_DIT
         .iter()
@@ -1203,6 +1207,10 @@ pub fn vae_kl_nested() -> Vec<(String, String)> {
 /// `deployment`'s widths: the VAE's `quant_conv` storing the mean and
 /// log-variance rows both, its batch norm its running statistics.
 pub fn flux3_release(deployment: &str) -> Tensors {
+    listed(deployment, || flux3_spelled(deployment))
+}
+
+fn flux3_spelled(deployment: &str) -> Tensors {
     let params = params_of(deployment);
     let mut exact: Vec<(String, String)> = [
         ("dit.reference_shift", ""),
