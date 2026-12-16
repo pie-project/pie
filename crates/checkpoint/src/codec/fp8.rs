@@ -1,23 +1,19 @@
 use super::e8m0::exp2i;
 
-pub fn decode_fp8_e4m3_elements(bytes: &[u8]) -> Vec<f64> {
-    bytes
-        .iter()
-        .map(|&byte| {
-            let sign = if byte & 0x80 != 0 { -1.0f64 } else { 1.0 };
-            let exponent = i32::from((byte >> 3) & 0x0F);
-            let mantissa = f64::from(byte & 0x07);
-            if exponent == 0x0F && mantissa == 7.0 {
-                return f64::NAN;
-            }
-            let magnitude = if exponent == 0 {
-                mantissa / 8.0 * (-6.0f64).exp2()
-            } else {
-                (1.0 + mantissa / 8.0) * f64::from(exponent - 7).exp2()
-            };
-            sign * magnitude
-        })
-        .collect()
+/// One e4m3 code's value.
+pub fn fp8_e4m3_f64(byte: u8) -> f64 {
+    let sign = if byte & 0x80 != 0 { -1.0f64 } else { 1.0 };
+    let exponent = i32::from((byte >> 3) & 0x0F);
+    let mantissa = f64::from(byte & 0x07);
+    if exponent == 0x0F && mantissa == 7.0 {
+        return f64::NAN;
+    }
+    let magnitude = if exponent == 0 {
+        mantissa / 8.0 * (-6.0f64).exp2()
+    } else {
+        (1.0 + mantissa / 8.0) * f64::from(exponent - 7).exp2()
+    };
+    sign * magnitude
 }
 
 pub fn fp8_e4m3_to_f32(byte: u8) -> f32 {

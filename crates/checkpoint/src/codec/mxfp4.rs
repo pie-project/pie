@@ -1,18 +1,6 @@
 #![allow(unsafe_code)]
 use super::e8m0::{encode_e8m0, exp2_e8m0};
 
-pub fn decode_mxfp4_elements(bytes: &[u8]) -> Vec<f64> {
-    const LUT: [f64; 16] = [
-        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-    ];
-    let mut values = Vec::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        values.push(LUT[(byte & 0xF) as usize]);
-        values.push(LUT[(byte >> 4) as usize]);
-    }
-    values
-}
-
 pub fn encode_mxfp4_group(group: &[f32; 32], out: &mut [u8; 16]) -> u8 {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {

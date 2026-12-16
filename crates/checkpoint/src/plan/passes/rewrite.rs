@@ -74,12 +74,19 @@ pub(super) fn hoist_bulk_extent_writes(program: &mut LoadPlan) -> Result<usize> 
 
     for instr_id in &program.schedule {
         let instr = instr_by_id(&old_instrs, *instr_id)?;
+        // What lies in the arena is seated (and zeroed) before any bulk
+        // write lands in it; a buffer the walk owns stays where the plan
+        // first needs it, so the walk holds it only from there to its last
+        // use, not from the first instruction on.
+        let in_arena = |buffer: &BufferId| -> Result<bool> {
+            Ok(program.buffer(*buffer)?.arena_offset().is_some())
+        };
         if matches!(instr, StorageInstr::BulkExtentWrite { .. }) {
             pending_bulk.push(instr.clone());
-        } else if matches!(
-            instr,
-            StorageInstr::Allocate { .. } | StorageInstr::Fill { .. }
-        ) {
+        } else if let StorageInstr::Allocate { buffer, .. } | StorageInstr::Fill { buffer, .. } =
+            instr
+            && in_arena(buffer)?
+        {
             prologue.push(instr.clone());
         } else {
             rest.push(instr.clone());

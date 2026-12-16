@@ -10,13 +10,11 @@ use std::collections::HashSet;
 
 use super::iq_grid;
 use super::{Progress, Residency};
-use crate::codec::cast::{cast_elements, decode_values, encode_values};
+use crate::codec::cast::{Elements, cast_elements, decode_values, encode_values};
 use crate::codec::e8m0::exp2_e8m0;
-use crate::codec::fp8::{decode_fp8_e4m3_elements, f32_to_fp8_e4m3};
-use crate::codec::int4::decode_int4b8_elements;
-use crate::codec::mlx::decode_mlx_affine_codes;
+use crate::codec::fp8::f32_to_fp8_e4m3;
 use crate::codec::mlx::mlx_affine_group_params_bits;
-use crate::codec::mxfp4::{decode_mxfp4_elements, encode_mxfp4_group};
+use crate::codec::mxfp4::encode_mxfp4_group;
 use crate::codec::rows::{EncodeOperand, encode_rows, fp8_block_grid};
 use crate::consume::SourceLedger;
 use crate::error::Error;
@@ -41,6 +39,91 @@ enum BufferLoc {
         offset: usize,
         len: usize,
     },
+}
+
+/// What an elementwise transform does to each value it reads.
+enum Op {
+    Scale(f32),
+    Bias(f32),
+    Unary(crate::contract::UnaryOp),
+    /// Times (or, `bias`, plus) the factor of the value's block: `factors`
+    /// laid out row-major over the blocks of `shape`, `blocks` wide.
+    PerBlock {
+        factors: Vec<f32>,
+        shape: Vec<i64>,
+        blocks: Vec<i64>,
+        strides: Vec<i64>,
+        bias: bool,
+    },
+}
+
+/// A Scale, Bias or Unary transform over the values it reads, landed as
+/// `to` a value at a time: no value is held wider than the bytes it is
+/// read from and the bytes it lands as.
+struct Elementwise<'b> {
+    elements: Elements<'b>,
+    to: DType,
+    op: Op,
+}
+
+impl Elementwise<'_> {
+    /// The bytes it lands.
+    fn bytes(&self) -> usize {
+        self.elements.len() * self.to.bytes_ceil() as usize
+    }
+
+    /// Lands every value into `out`, which holds exactly [`Self::bytes`].
+    fn run(self, out: &mut [u8]) -> Result<(), Error> {
+        let Self { elements, to, op } = self;
+        match op {
+            Op::Scale(factor) => elements.map_into(to, out, |v| v * factor),
+            Op::Bias(by) => elements.map_into(to, out, |v| v + by),
+            Op::Unary(op) => {
+                let mut undefined = None;
+                let mut at = 0usize;
+                elements.map_into(to, out, |v| {
+                    let value = f64::from(v);
+                    if undefined.is_none() && !op.defined_at(value) {
+                        undefined = Some((at, value));
+                    }
+                    at += 1;
+                    op.apply(value) as f32
+                })?;
+                match undefined {
+                    Some((at, value)) => Err(invalid(format!(
+                        "{op:?} is defined for {} elements and element {at} is {value}; \
+                         the checkpoint does not hold what this contract reads",
+                        op.domain()
+                    ))),
+                    None => Ok(()),
+                }
+            }
+            Op::PerBlock {
+                factors,
+                shape,
+                blocks,
+                strides,
+                bias,
+            } => {
+                let mut coord = vec![0i64; shape.len()];
+                elements.map_into(to, out, |v| {
+                    let mut index = 0i64;
+                    for axis in 0..shape.len() {
+                        index += (coord[axis] / blocks[axis]) * strides[axis];
+                    }
+                    let factor = factors[index as usize];
+                    for axis in (0..shape.len()).rev() {
+                        coord[axis] += 1;
+                        if coord[axis] < shape[axis] {
+                            break;
+                        }
+                        coord[axis] = 0;
+                    }
+                    if bias { v + factor } else { v * factor }
+                })
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -111,11 +194,11 @@ pub(super) fn run(
     if POISONS {
         arena.fill(0, arena_len, POISON)?;
     }
-    let last_use = if stream {
-        last_uses(plan)?
-    } else {
-        HashMap::new()
-    };
+    // Every walk lets a buffer go past its last use, an arena's as a
+    // stream's: what an arena holds lies in it, and what the walk owns
+    // (each transform's operands and results) is the model's widening a
+    // tensor at a time, never all of it at once.
+    let last_use = last_uses(plan)?;
     let mut executor = Walk {
         plan,
         index: PlanIndex::new(plan),
@@ -905,10 +988,8 @@ impl Walk<'_, '_> {
                 }
                 StorageInstr::Finalize { tensor, name, .. } => self.finalize(tensor, &name)?,
             }
-            if self.stream {
-                self.buffers
-                    .retain(|buffer, _| self.last_use.get(buffer) != Some(&position));
-            }
+            self.buffers
+                .retain(|buffer, _| self.last_use.get(buffer) != Some(&position));
             self.read_bytes += consumed;
             (self.progress)(Progress {
                 read_bytes: self.read_bytes,
@@ -1189,63 +1270,87 @@ impl Walk<'_, '_> {
             self.arena.run_tile_map(&op)?;
             return Ok(());
         }
-        let input = if let Some(source) = source {
-            self.read_extent(source)?
-        } else {
-            let input = inputs
-                .first()
-                .ok_or_else(|| invalid("TileMap has no source or input buffer"))?;
-            self.buffer_bytes(*input)?.to_vec()
-        };
-        let output = match kind {
-            TileMapKind::Reblock => input,
-            TileMapKind::Cast => self.cast_bytes(
-                source,
-                inputs.first().copied(),
-                outputs.first().copied(),
-                &input,
-                &transform,
-            )?,
-            TileMapKind::Scale => {
-                self.scale_bytes(source, inputs, outputs.first().copied(), &input, &transform)?
-            }
-            TileMapKind::Bias => {
-                self.bias_bytes(source, inputs, outputs.first().copied(), &input, &transform)?
-            }
-            TileMapKind::Unary => self.unary_bytes(source, inputs, &input, &transform)?,
-            TileMapKind::Gather => permute(
-                &input,
-                transform
-                    .gather
-                    .as_ref()
-                    .ok_or_else(|| invalid("a Gather TileMap states no gather"))?,
-            )?,
-            TileMapKind::Decode => {
-                self.decode_bytes(outputs.first().copied(), &input, &transform)?
-            }
-            TileMapKind::Repack => self.repack_bytes(&input, &transform)?,
-            TileMapKind::Encode if transform.to == Some(QuantScheme::MlxAffineU4) => {
-                let written =
-                    self.encode_mlx_affine_u4(&input, source, inputs, outputs, &transform)?;
-                for (buffer, bytes) in written {
-                    self.write_buffer(buffer, 0, &bytes)?;
-                }
-                return Ok(());
-            }
-            TileMapKind::Encode => {
-                return self.encode_bytes(
+        let elementwise = matches!(
+            kind,
+            TileMapKind::Scale | TileMapKind::Bias | TileMapKind::Unary
+        );
+        if elementwise
+            && self.elementwise_in_place(kind, source, dest, inputs, outputs, &transform)?
+        {
+            return Ok(());
+        }
+        // The input where it lies: a buffer's own bytes, not a copy of them
+        // (but for a transform that writes as it goes, which owns its copy).
+        let output = {
+            let input: Cow<'_, [u8]> = if let Some(source) = source {
+                Cow::Owned(self.read_extent(source)?)
+            } else {
+                let input = inputs
+                    .first()
+                    .ok_or_else(|| invalid("TileMap has no source or input buffer"))?;
+                self.buffer_bytes(*input)?
+            };
+            match kind {
+                TileMapKind::Reblock => input.into_owned(),
+                TileMapKind::Cast => self.cast_bytes(
                     source,
-                    inputs,
-                    outputs,
+                    inputs.first().copied(),
+                    outputs.first().copied(),
                     &input,
                     &transform,
-                    max_tile_bytes,
-                );
-            }
-            other => {
-                return Err(invalid(format!(
-                    "host storage executor does not implement {other:?} transforms"
-                )));
+                )?,
+                TileMapKind::Scale | TileMapKind::Bias | TileMapKind::Unary => {
+                    let op = self.elementwise(
+                        kind,
+                        source,
+                        inputs,
+                        outputs.first().copied(),
+                        &input,
+                        &transform,
+                    )?;
+                    let mut out = vec![0u8; op.bytes()];
+                    op.run(&mut out)?;
+                    out
+                }
+                TileMapKind::Gather => permute(
+                    &input,
+                    transform
+                        .gather
+                        .as_ref()
+                        .ok_or_else(|| invalid("a Gather TileMap states no gather"))?,
+                )?,
+                TileMapKind::Decode => {
+                    self.decode_bytes(outputs.first().copied(), &input, &transform)?
+                }
+                TileMapKind::Repack => {
+                    let input = input.into_owned();
+                    self.repack_bytes(&input, &transform)?
+                }
+                TileMapKind::Encode if transform.to == Some(QuantScheme::MlxAffineU4) => {
+                    let written =
+                        self.encode_mlx_affine_u4(&input, source, inputs, outputs, &transform)?;
+                    drop(input);
+                    for (buffer, bytes) in written {
+                        self.write_buffer(buffer, 0, &bytes)?;
+                    }
+                    return Ok(());
+                }
+                TileMapKind::Encode => {
+                    let input = input.into_owned();
+                    return self.encode_bytes(
+                        source,
+                        inputs,
+                        outputs,
+                        &input,
+                        &transform,
+                        max_tile_bytes,
+                    );
+                }
+                other => {
+                    return Err(invalid(format!(
+                        "host storage executor does not implement {other:?} transforms"
+                    )));
+                }
             }
         };
         let tile = if max_tile_bytes == 0 {
@@ -1290,6 +1395,84 @@ impl Walk<'_, '_> {
             self.write_buffer(output_id, offset * tile, chunk)?;
         }
         Ok(())
+    }
+
+    /// Lands an elementwise transform straight into the buffer it writes
+    /// (its destination, or else its output), where the walk owns that
+    /// buffer and no operand lies in the same allocation: no copy of its
+    /// input, and no result beside the buffer it lands in. False (nothing
+    /// done) where it cannot.
+    fn elementwise_in_place(
+        &mut self,
+        kind: TileMapKind,
+        source: Option<&SourceExtent>,
+        dest: Option<&DestExtent>,
+        inputs: &[BufferId],
+        outputs: &[BufferId],
+        transform: &TransformSpec,
+    ) -> Result<bool, Error> {
+        let (target, at) = match dest {
+            Some(dest) => {
+                if !dest.stride.has_dense_destination() {
+                    return Ok(false);
+                }
+                if transform.scale_blocks.is_empty() {
+                    let source_stride = source.map_or(&dest.stride, |source| &source.stride);
+                    require_same_byte_count(source_stride, &dest.stride)?;
+                }
+                let at = checked_usize(dest.offset)?
+                    .checked_add(checked_usize(dest.stride.base_offset)?)
+                    .ok_or_else(|| invalid("destination offset overflow"))?;
+                (dest.buffer, at)
+            }
+            None => match outputs.first() {
+                Some(&output) => (output, 0),
+                None => return Ok(false),
+            },
+        };
+        let (Root::Owned(root), offset, len) = self.resolve(target, 0, usize::MAX)? else {
+            return Ok(false);
+        };
+        for input in inputs {
+            if matches!(self.resolve(*input, 0, usize::MAX)?.0, Root::Owned(r) if r == root) {
+                return Ok(false);
+            }
+        }
+        let Some(BufferLoc::Owned(mut held)) = self.buffers.remove(&root) else {
+            return Err(invalid("resolved owned buffer is missing"));
+        };
+        let landed = (|| {
+            let input: Cow<'_, [u8]> = match (source, inputs.first()) {
+                (Some(source), _) => Cow::Owned(self.read_extent(source)?),
+                (None, Some(input)) => self.buffer_bytes(*input)?,
+                (None, None) => return Err(invalid("TileMap has no source or input buffer")),
+            };
+            let op = self.elementwise(
+                kind,
+                source,
+                inputs,
+                outputs.first().copied(),
+                &input,
+                transform,
+            )?;
+            let produced = op.bytes();
+            // a destination takes what it is written; an output buffer is
+            // exactly what lands in it
+            let fits = if dest.is_some() {
+                at + produced <= len
+            } else {
+                produced == len
+            };
+            if !fits {
+                return Err(invalid(format!(
+                    "TileMap produced {produced} bytes for {}-byte output buffer",
+                    len - at.min(len)
+                )));
+            }
+            op.run(&mut held[offset + at..offset + at + produced])
+        })();
+        self.buffers.insert(root, BufferLoc::Owned(held));
+        landed.map(|()| true)
     }
 
     fn arena_tile_map_op<'t>(
@@ -1544,96 +1727,49 @@ impl Walk<'_, '_> {
         Ok(out)
     }
 
-    fn bias_bytes(
+    /// A Scale, Bias or Unary transform, ready to land its values: what it
+    /// reads (`bytes`, its source's or first input's), what it lands them
+    /// as, and what it does to each.
+    fn elementwise<'b>(
         &self,
+        kind: TileMapKind,
         source: Option<&SourceExtent>,
         inputs: &[BufferId],
         output: Option<BufferId>,
-        bytes: &[u8],
+        bytes: &'b [u8],
         transform: &TransformSpec,
-    ) -> Result<Vec<u8>, Error> {
-        let dtype = if let Some(source) = source {
-            self.source_dtype(source.tensor_id)?
-        } else if let Some(input) = inputs.first() {
-            self.buffer_dtype(*input)?
-        } else {
-            return Err(invalid("host Bias requires a source or input buffer"));
+    ) -> Result<Elementwise<'b>, Error> {
+        let what = match kind {
+            TileMapKind::Scale => "Scale",
+            TileMapKind::Bias => "Bias",
+            TileMapKind::Unary => "Unary",
+            other => return Err(invalid(format!("{other:?} is no elementwise transform"))),
         };
-        if !transform.scale_blocks.is_empty() {
-            let output =
-                output.ok_or_else(|| invalid("per-block Bias requires an output buffer"))?;
-            let values = decode_values(bytes, dtype)?;
-            return self.fold_per_block(values, inputs, output, transform, "Bias", |v, f| v + f);
-        }
-        let by = f32::from_bits(transform.bias_bits);
-        let mut values = decode_values(bytes, dtype)?;
-        for value in &mut values {
-            *value = f64::from(*value as f32 + by);
-        }
-        encode_values(&values, dtype)
-    }
-
-    fn unary_bytes(
-        &self,
-        source: Option<&SourceExtent>,
-        inputs: &[BufferId],
-        bytes: &[u8],
-        transform: &TransformSpec,
-    ) -> Result<Vec<u8>, Error> {
-        let dtype = if let Some(source) = source {
-            self.source_dtype(source.tensor_id)?
-        } else if let Some(input) = inputs.first() {
-            self.buffer_dtype(*input)?
-        } else {
-            return Err(invalid("host Unary requires a source or input buffer"));
-        };
-        let op = transform
-            .unary
-            .ok_or_else(|| invalid("a Unary transform names no function"))?;
-        let mut values = decode_values(bytes, dtype)?;
-        for (at, value) in values.iter_mut().enumerate() {
-            if !op.defined_at(*value) {
-                return Err(invalid(format!(
-                    "{op:?} is defined for {} elements and element {at} is {value}; \
-                     the checkpoint does not hold what this contract reads",
-                    op.domain()
-                )));
-            }
-            *value = f64::from(op.apply(*value) as f32);
-        }
-        encode_values(&values, dtype)
-    }
-
-    fn scale_bytes(
-        &self,
-        source: Option<&SourceExtent>,
-        inputs: &[BufferId],
-        output: Option<BufferId>,
-        bytes: &[u8],
-        transform: &TransformSpec,
-    ) -> Result<Vec<u8>, Error> {
         let payload = || -> Result<DType, Error> {
             if let Some(source) = source {
                 self.source_dtype(source.tensor_id)
             } else if let Some(input) = inputs.first() {
                 self.buffer_dtype(*input)
             } else {
-                Err(invalid("host Scale requires a source or input buffer"))
+                Err(invalid(format!(
+                    "host {what} requires a source or input buffer"
+                )))
             }
         };
-        if !transform.scale_blocks.is_empty() {
-            let output =
-                output.ok_or_else(|| invalid("per-block Scale requires an output buffer"))?;
-            let elements = match transform.from {
-                None => decode_values(bytes, payload()?)?,
-                Some(QuantScheme::Mxfp4E2M1E8M0 | QuantScheme::Nvfp4E2M1E4M3) => {
-                    decode_mxfp4_elements(bytes)
+        if kind != TileMapKind::Unary && !transform.scale_blocks.is_empty() {
+            let output = output
+                .ok_or_else(|| invalid(format!("per-block {what} requires an output buffer")))?;
+            let elements = match (kind, transform.from) {
+                (TileMapKind::Bias, _) | (_, None) => Elements::plain(bytes, payload()?)?,
+                (
+                    TileMapKind::Scale,
+                    Some(QuantScheme::Mxfp4E2M1E8M0 | QuantScheme::Nvfp4E2M1E4M3),
+                ) => Elements::E2m1(bytes),
+                (TileMapKind::Scale, Some(QuantScheme::Int4B8)) => Elements::Int4B8(bytes),
+                (TileMapKind::Scale, Some(QuantScheme::Fp8E4M3 | QuantScheme::Fp8E4M3Tensor)) => {
+                    Elements::E4m3(bytes)
                 }
-                Some(QuantScheme::Int4B8) => decode_int4b8_elements(bytes),
-                Some(QuantScheme::Fp8E4M3 | QuantScheme::Fp8E4M3Tensor) => {
-                    decode_fp8_e4m3_elements(bytes)
-                }
-                Some(QuantScheme::MlxAffineU4) => {
+                (TileMapKind::Scale, Some(QuantScheme::MlxAffineU4)) => {
                     let total: i64 = self.buffer_shape(output)?.iter().product();
                     let total = usize::try_from(total)
                         .map_err(|_| invalid("per-block Scale output has a negative extent"))?;
@@ -1650,23 +1786,98 @@ impl Walk<'_, '_> {
                             )));
                         }
                     };
-                    decode_mlx_affine_codes(bytes, bits)
+                    Elements::Codes { bytes, bits }
                 }
-                Some(other) => {
+                (_, Some(other)) => {
                     return Err(invalid(format!(
-                        "host Scale does not implement {other:?} elements"
+                        "host {what} does not implement {other:?} elements"
                     )));
                 }
             };
-            return self.scale_per_block(elements, inputs, output, transform);
+            return self.per_block(elements, inputs, output, transform, what, kind);
         }
         let dtype = payload()?;
-        let factor = f32::from_bits(transform.scale_factor_bits);
-        let mut values = decode_values(bytes, dtype)?;
-        for value in &mut values {
-            *value = f64::from(*value as f32 * factor);
+        let op = match kind {
+            TileMapKind::Scale => Op::Scale(f32::from_bits(transform.scale_factor_bits)),
+            TileMapKind::Bias => Op::Bias(f32::from_bits(transform.bias_bits)),
+            _ => Op::Unary(
+                transform
+                    .unary
+                    .ok_or_else(|| invalid("a Unary transform names no function"))?,
+            ),
+        };
+        Ok(Elementwise {
+            elements: Elements::plain(bytes, dtype)?,
+            to: dtype,
+            op,
+        })
+    }
+
+    /// Each element folded with the factor of its block (`transform`'s
+    /// `scale_blocks` of the output's shape), the factors the last input.
+    fn per_block<'b>(
+        &self,
+        elements: Elements<'b>,
+        inputs: &[BufferId],
+        output: BufferId,
+        transform: &TransformSpec,
+        what: &'static str,
+        kind: TileMapKind,
+    ) -> Result<Elementwise<'b>, Error> {
+        let factors = *inputs
+            .last()
+            .ok_or_else(|| invalid(format!("per-block {what} has no factor operand")))?;
+        let factor_bytes = self.buffer_bytes(factors)?;
+        let factor_values = Elements::plain(&factor_bytes, self.buffer_dtype(factors)?)?;
+        let mut factors = Vec::with_capacity(factor_values.len());
+        factor_values.for_each(|factor| factors.push(factor));
+        let shape = self.buffer_shape(output)?.to_vec();
+        let blocks = transform.scale_blocks.clone();
+        if shape.len() != blocks.len() {
+            return Err(invalid(format!(
+                "per-block {what} blocks {blocks:?} do not match output shape {shape:?}"
+            )));
         }
-        encode_values(&values, dtype)
+
+        let mut counts = vec![0i64; shape.len()];
+        let mut strides = vec![0i64; shape.len()];
+        let mut running = 1i64;
+        for axis in (0..shape.len()).rev() {
+            let block = blocks[axis];
+            if block <= 0 || shape[axis] % block != 0 {
+                return Err(invalid(format!(
+                    "per-block {what} block {block} does not divide axis {axis} of {shape:?}"
+                )));
+            }
+            counts[axis] = shape[axis] / block;
+            strides[axis] = running;
+            running *= counts[axis];
+        }
+        let total: i64 = shape.iter().product();
+        if elements.len() as i64 != total {
+            return Err(invalid(format!(
+                "per-block {what} has {} elements but shape {shape:?} needs {total}",
+                elements.len()
+            )));
+        }
+        if factors.len() as i64 != running {
+            return Err(invalid(format!(
+                "per-block {what} has {} factors but blocking {blocks:?} of {shape:?} \
+                 needs {running}",
+                factors.len()
+            )));
+        }
+        Ok(Elementwise {
+            elements,
+            to: self.buffer_dtype(output)?,
+            op: Op::PerBlock {
+                factors,
+                shape,
+                blocks,
+                strides,
+                bias: kind == TileMapKind::Bias,
+            },
+        })
     }
 
     fn encode_mlx_affine_u4(
@@ -1772,85 +1983,6 @@ impl Walk<'_, '_> {
         ])
     }
 
-    fn scale_per_block(
-        &self,
-        values: Vec<f64>,
-        inputs: &[BufferId],
-        output: BufferId,
-        transform: &TransformSpec,
-    ) -> Result<Vec<u8>, Error> {
-        self.fold_per_block(values, inputs, output, transform, "Scale", |v, f| v * f)
-    }
-
-    fn fold_per_block(
-        &self,
-        mut values: Vec<f64>,
-        inputs: &[BufferId],
-        output: BufferId,
-        transform: &TransformSpec,
-        what: &'static str,
-        fold: impl Fn(f32, f32) -> f32,
-    ) -> Result<Vec<u8>, Error> {
-        let factors = *inputs
-            .last()
-            .ok_or_else(|| invalid(format!("per-block {what} has no factor operand")))?;
-        let factors = decode_values(&self.buffer_bytes(factors)?, self.buffer_dtype(factors)?)?;
-        let shape = self.buffer_shape(output)?.to_vec();
-        let blocks = &transform.scale_blocks;
-        if shape.len() != blocks.len() {
-            return Err(invalid(format!(
-                "per-block {what} blocks {blocks:?} do not match output shape {shape:?}"
-            )));
-        }
-
-        let mut counts = vec![0i64; shape.len()];
-        let mut strides = vec![0i64; shape.len()];
-        let mut running = 1i64;
-        for axis in (0..shape.len()).rev() {
-            let block = blocks[axis];
-            if block <= 0 || shape[axis] % block != 0 {
-                return Err(invalid(format!(
-                    "per-block {what} block {block} does not divide axis {axis} of {shape:?}"
-                )));
-            }
-            counts[axis] = shape[axis] / block;
-            strides[axis] = running;
-            running *= counts[axis];
-        }
-        let total: i64 = shape.iter().product();
-        if values.len() as i64 != total {
-            return Err(invalid(format!(
-                "per-block {what} has {} elements but shape {shape:?} needs {total}",
-                values.len()
-            )));
-        }
-        if factors.len() as i64 != running {
-            return Err(invalid(format!(
-                "per-block {what} has {} factors but blocking {blocks:?} of {shape:?} \
-                 needs {running}",
-                factors.len()
-            )));
-        }
-
-        let mut coord = vec![0i64; shape.len()];
-        for value in &mut values {
-            let mut index = 0i64;
-            for axis in 0..shape.len() {
-                index += (coord[axis] / blocks[axis]) * strides[axis];
-            }
-            let factor = factors[index as usize] as f32;
-            *value = f64::from(fold(*value as f32, factor));
-            for axis in (0..shape.len()).rev() {
-                coord[axis] += 1;
-                if coord[axis] < shape[axis] {
-                    break;
-                }
-                coord[axis] = 0;
-            }
-        }
-        encode_values(&values, self.buffer_dtype(output)?)
-    }
-
     fn cast_bytes(
         &self,
         source: Option<&SourceExtent>,
@@ -1881,7 +2013,10 @@ impl Walk<'_, '_> {
         // code; a scale stored once for the whole plane (modelopt's per-tensor
         // FP8) is the contract's own per-block Scale over the result.
         if from == DType::E4m3 && matches!(to, DType::Bf16 | DType::F16 | DType::F32) {
-            return encode_values(&decode_fp8_e4m3_elements(bytes), to);
+            let elements = Elements::E4m3(bytes);
+            let mut out = vec![0u8; elements.len() * to.bytes_ceil() as usize];
+            elements.map_into(to, &mut out, |v| v)?;
+            return Ok(out);
         }
         cast_elements(bytes, from, to)
     }
