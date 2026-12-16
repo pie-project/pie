@@ -1009,11 +1009,8 @@ mod tests {
         let ps = super::imp_page();
         let len = ps + 2 * 2 * (u64::from(N) as usize * 4).next_multiple_of(ps);
         // SAFETY: sizes the descriptor that made the segment.
-        assert_eq!(
-            unsafe { libc::ftruncate(fd, len as libc::off_t) },
-            0,
-            "the creator sizes it"
-        );
+        let sized = unsafe { libc::ftruncate(fd, len as libc::off_t) };
+        assert_eq!(sized, 0, "the creator sizes it");
         assert_eq!(opener.join().unwrap().expect("the later rank attaches"), 2);
         // SAFETY: closes and unlinks what this test made.
         unsafe {
