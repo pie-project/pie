@@ -21,25 +21,6 @@ pub fn deserialize_component(engine: &Engine, precompiled: &[u8]) -> anyhow::Res
 pub mod macos {
     use std::mem::{MaybeUninit, size_of};
 
-    /// `kern.memorystatus_vm_pressure_level`, or `None` if the kernel does
-    /// not answer.
-    pub fn pressure_level() -> Option<u32> {
-        let mut level: u32 = 0;
-        let mut size = size_of::<u32>();
-        // SAFETY: the name is a nul-terminated literal and `level` holds `size`
-        // bytes; the kernel writes at most that.
-        let status = unsafe {
-            libc::sysctlbyname(
-                c"kern.memorystatus_vm_pressure_level".as_ptr(),
-                (&raw mut level).cast(),
-                &raw mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        (status == 0).then_some(level)
-    }
-
     /// The paging counters of `HOST_VM_INFO64`.
     #[derive(Clone, Copy, Debug)]
     pub struct VmCounters {

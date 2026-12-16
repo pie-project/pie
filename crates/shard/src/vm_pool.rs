@@ -3108,7 +3108,7 @@ impl VmPool {
         {
             if self.pressure_source.is_none() {
                 let resolved = if engine.host_room().is_some() {
-                    engine::pressure::Source::of_this_system_beside_own()
+                    engine::pressure::Source::for_host_room()
                         .or_else(|_| engine::pressure::Source::of_this_system())
                 } else {
                     engine::pressure::Source::of_this_system()

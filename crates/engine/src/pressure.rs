@@ -12,13 +12,8 @@
 //! system states ([`host`]). `yield = 0` holds the ceiling whatever the
 //! system says. The rule itself is [`crate::memory::target`].
 //!
-//! Each source is the system's own continuous reading, named with its
-//! documentation; none is thresholded, mapped or smoothed here. Where the
-//! system states none, or its source does not read, a yield above 0 has
-//! nothing to follow: [`Source::of_this_system`] says why, and the load is
-//! refused by name rather than yielding nothing. This module keeps no clock
-//! and logs nothing: a caller reads a source at most once a
-//! [`Source::period`] and names a failed reading itself.
+//! This module keeps no clock and logs nothing. A caller reads a source at
+//! most once a [`Source::period`] and handles failed readings.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -67,13 +62,9 @@ impl Yield {
     }
 }
 
-/// The OS's host-memory pressure now, in `0..=1`, from this system's
-/// [`Source`]; `None` where it states none or the reading failed. A tier
-/// that yields to it refuses its load where [`Source::of_this_system`]
-/// does not answer, as the device governor does. The device tier reads the same: the rule's
-/// pressure is the OS's, whichever tier yields to it. A caller that reads
-/// on a clock keeps a [`Source`] and reads it no more often than
-/// [`Source::period`].
+/// Current pressure in `0..=1` from [`Source::of_this_system`], or `None`
+/// if the source is unavailable or the reading fails. A pool with a host-room
+/// check can use [`Source::for_host_room`] for its pressure reading.
 #[must_use]
 pub fn host() -> Option<f64> {
     Source::of_this_system().ok()?.read().ok()
@@ -88,21 +79,13 @@ pub enum Source {
     /// `some avg10` share of wall time in which at least one task stalled
     /// on memory, a percentage over a hundred ([`psi_some_avg10`]).
     Psi,
-    /// macOS: `kern.memorystatus_level`, the kernel's own continuous
-    /// reading of the memory available, a percentage (xnu
-    /// bsd/kern/kern_memorystatus.c, `memorystatus_level`; what Activity
-    /// Monitor's memory pressure graph shows as its complement), readable
-    /// unprivileged on every macOS pie supports. The reading is
+    /// macOS: `kern.memorystatus_level`, the kernel's continuous reading of
+    /// available memory as a percentage. The pressure is
     /// `1 - level / 100` ([`macos_available`]).
     MacosAvailable,
-    /// macOS, beside this process: `kern.memorystatus_level` with this
-    /// process's own physical footprint counted as available (its pool,
-    /// weights and guests), so the reading is the pressure the rest of the
-    /// system puts on the machine ([`macos_available_beside`]). For a load
-    /// whose engine already holds its pool within the room its own host
-    /// side leaves (`Engine::host_room`): the pool yields to other
-    /// processes, never to its own load.
-    MacosBesideOwn,
+    /// macOS kernel memory pressure state for a pool already bound by Metal's
+    /// host-room check. Loading file-backed weights alone need not cause pressure.
+    MacosPressureState,
     /// Windows: `GlobalMemoryStatusEx`'s physical memory, the share of it
     /// available now (`ullAvailPhys` over `ullTotalPhys`), the level Task
     /// Manager's memory graph shows; read when asked, as macOS's level is.
@@ -142,23 +125,19 @@ impl Source {
         source.checked()
     }
 
-    /// This system's source with this process's own memory discounted
-    /// ([`Source::MacosBesideOwn`]), where the OS's signal allows it (a
-    /// level of available memory, which a footprint can be added back to);
-    /// the test hook where `PIE_PRESSURE_FILE` is set.
+    /// The pressure source for an engine with a host-room check.
     ///
     /// # Errors
-    ///
-    /// This system's signal cannot discount the process (Linux PSI is a
-    /// share of stalled time, not a level), or it does not read.
-    pub fn of_this_system_beside_own() -> Result<Source, String> {
+    /// The system has no separate source, or the test file does not read.
+    pub fn for_host_room() -> Result<Source, String> {
         let source = if let Some(path) = std::env::var_os("PIE_PRESSURE_FILE") {
             Source::File(path.into())
         } else if cfg!(target_os = "macos") {
-            Source::MacosBesideOwn
+            // Let the caller handle failed state reads through its normal tick.
+            return Ok(Source::MacosPressureState);
         } else {
             return Err(format!(
-                "this system's memory pressure cannot discount the process's own memory ({})",
+                "no separate memory pressure source for host room ({})",
                 std::env::consts::OS
             ));
         };
@@ -183,10 +162,7 @@ impl Source {
         match self {
             Source::Psi => "Linux PSI /proc/pressure/memory, some avg10",
             Source::MacosAvailable => "macOS kern.memorystatus_level, 1 - available / 100",
-            Source::MacosBesideOwn => {
-                "macOS kern.memorystatus_level beside this process: 1 - (available + its \
-                 footprint) / 100"
-            }
+            Source::MacosPressureState => "macOS kernel memory pressure state",
             Source::WindowsAvailable => {
                 "Windows GlobalMemoryStatusEx, 1 - available physical / total physical"
             }
@@ -210,7 +186,7 @@ impl Source {
         match self {
             Source::Psi => Some(Duration::from_secs(2)),
             Source::MacosAvailable
-            | Source::MacosBesideOwn
+            | Source::MacosPressureState
             | Source::WindowsAvailable
             | Source::File(_) => None,
         }
@@ -226,9 +202,8 @@ impl Source {
         self.sample().map(|sample| sample.pressure)
     }
 
-    /// The pressure now, beside the source's own value it came from (PSI's
-    /// `some avg10` percentage, macOS's or Windows' percent available, the
-    /// test file's number), for a log that shows both.
+    /// The pressure and its original value, which can be a percentage,
+    /// a macOS pressure state, or a number from the test file.
     ///
     /// # Errors
     ///
@@ -255,16 +230,11 @@ impl Source {
                     pressure,
                 })
             }
-            Source::MacosBesideOwn => {
-                let level = macos::sysctl_u32(macos::AVAILABLE)?;
-                let total = macos::physical_memory()?;
-                let own = macos::footprint()?;
-                let pressure = macos_available_beside(level, own, total).ok_or_else(|| {
-                    format!("kern.memorystatus_level is {level}, not a percentage")
-                })?;
+            Source::MacosPressureState => {
+                let level = macos::sysctl_u32(c"kern.memorystatus_vm_pressure_level")?;
                 Ok(Sample {
                     raw: f64::from(level),
-                    pressure,
+                    pressure: macos_pressure_state(level)?,
                 })
             }
             Source::WindowsAvailable => {
@@ -326,16 +296,13 @@ pub fn macos_available(level: u32) -> Option<f64> {
     (level <= 100).then(|| 1.0 - f64::from(level) / 100.0)
 }
 
-/// [`macos_available`] with `own` bytes of a `total`-byte machine counted as
-/// available too (this process's footprint): `1 - min(100, level + own /
-/// total * 100) / 100`; `None` past 100 or with no total.
-#[must_use]
-pub fn macos_available_beside(level: u32, own: u64, total: u64) -> Option<f64> {
-    if level > 100 || total == 0 {
-        return None;
+fn macos_pressure_state(level: u32) -> Result<f64, String> {
+    match level {
+        1 => Ok(0.0),
+        2 => Ok(0.5),
+        4 => Ok(1.0),
+        _ => Err(format!("unknown macOS memory pressure state {level}")),
     }
-    let available = f64::from(level) + own as f64 / total as f64 * 100.0;
-    Some(1.0 - available.min(100.0) / 100.0)
 }
 
 /// Windows' available physical memory as a reading: `1 - available /
@@ -391,29 +358,6 @@ mod windows {
     }
 }
 
-#[cfg(test)]
-mod beside_tests {
-    use super::macos_available_beside;
-
-    /// The process's own footprint counts as available: 29% available
-    /// with a 14 GiB process on a 32 GiB machine reads as 72.75% available,
-    /// a pressure of 0.2725 where the whole-system reading was 0.71.
-    #[test]
-    fn the_process_s_own_footprint_reads_as_available() {
-        let gib = 1u64 << 30;
-        let p = macos_available_beside(29, 14 * gib, 32 * gib).expect("a reading");
-        assert!((p - 0.2725).abs() < 1e-9, "{p}");
-        assert_eq!(macos_available_beside(29, 0, 32 * gib), Some(0.71));
-        assert_eq!(
-            macos_available_beside(90, 32 * gib, 32 * gib),
-            Some(0.0),
-            "capped at 100%"
-        );
-        assert_eq!(macos_available_beside(101, 0, 32 * gib), None);
-        assert_eq!(macos_available_beside(50, 0, 0), None);
-    }
-}
-
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos {
@@ -449,69 +393,28 @@ mod macos {
         }
         Ok(value)
     }
-
-    /// The machine's physical memory (`hw.memsize`).
-    pub(super) fn physical_memory() -> Result<u64, String> {
-        let mut value: u64 = 0;
-        let mut size = std::mem::size_of::<u64>();
-        // SAFETY: as `sysctl_u32`, for the u64 `hw.memsize`.
-        let status = unsafe {
-            libc::sysctlbyname(
-                c"hw.memsize".as_ptr(),
-                (&raw mut value).cast(),
-                &raw mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if status != 0 || size != std::mem::size_of::<u64>() {
-            return Err(format!("hw.memsize: {}", std::io::Error::last_os_error()));
-        }
-        Ok(value)
-    }
-
-    /// This process's physical footprint (`proc_pid_rusage`,
-    /// `ri_phys_footprint`): what the kernel charges it, its GPU memory
-    /// included on unified memory.
-    pub(super) fn footprint() -> Result<u64, String> {
-        // SAFETY: `info` is the `rusage_info_v2` the RUSAGE_INFO_V2 flavor
-        // writes, owned here for the call.
-        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-        // SAFETY: `info` is a live, writable `rusage_info_v2`, the size the
-        // RUSAGE_INFO_V2 flavor writes, for our own PID.
-        let status = unsafe {
-            libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, (&raw mut info).cast())
-        };
-        if status != 0 {
-            return Err(format!(
-                "proc_pid_rusage: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(info.ri_phys_footprint)
-    }
 }
 
 #[cfg(not(target_os = "macos"))]
 mod macos {
-    pub(super) const AVAILABLE: &str = "kern.memorystatus_level";
+    pub(super) const AVAILABLE: &std::ffi::CStr = c"kern.memorystatus_level";
 
-    pub(super) fn sysctl_u32(name: &str) -> Result<u32, String> {
-        Err(format!("{name} is macOS's"))
-    }
-
-    pub(super) fn physical_memory() -> Result<u64, String> {
-        Err("hw.memsize is macOS's".to_string())
-    }
-
-    pub(super) fn footprint() -> Result<u64, String> {
-        Err("a process footprint is read on macOS only".to_string())
+    pub(super) fn sysctl_u32(name: &std::ffi::CStr) -> Result<u32, String> {
+        Err(format!("{} is macOS's", name.to_string_lossy()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_pressure_uses_the_kernel_state() {
+        assert_eq!(macos_pressure_state(1), Ok(0.0));
+        assert_eq!(macos_pressure_state(2), Ok(0.5));
+        assert_eq!(macos_pressure_state(4), Ok(1.0));
+        assert!(macos_pressure_state(3).is_err());
+    }
 
     #[test]
     fn a_yield_outside_zero_to_one_is_refused_by_name() {
