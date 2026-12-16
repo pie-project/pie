@@ -1615,7 +1615,11 @@ def read_v41(b, s, mlx, onto = False):
     rd.read(s.final_norm.w, "model.norm.weight" if mlx else "norm.weight")
     if s.token_map != None:
         if b.reads_weights and not onto and not has("engram.token_map"):
-            fail("`{}`: Engram hashes tokenizer-compressed ids, and this checkpoint carries no `engram.token_map`; write it beside the weights first (bench/engram_token_map.py in pie-project/benchmarks builds it)".format(s.token_map.name))
+            fail(
+                "this checkpoint carries no `engram.token_map`, and the release publishes none: the table its Engram layers hash tokens by, each token's id to the id its normalized text shares with tokens that read alike. " +
+                "The release's own `inference/engram.py` defines it (`build_compressed_token_map` over its tokenizer). " +
+                "Write it as the tensor `engram.token_map`, int64 of shape [{}], one id a token, in a .safetensors file of its own in the checkpoint's directory (as `engram_token_map.safetensors`), and import again".format(s.token_map.shape[0]),
+            )
         rd.read(s.token_map, "engram.token_map")
 
     for l, w in enumerate(s.layers):
