@@ -101,10 +101,13 @@ jobs:
         run: |
           cargo build --profile dist --target ${{ matrix.target.triple }} -p pie-server-node --no-default-features --features ${{ matrix.target.features }}
           cp "${CARGO_TARGET_DIR:-target}/${{ matrix.target.triple }}/dist/${{ matrix.target.lib }}" packages/javascript/server/npm/${{ matrix.target.npm }}/pie-server.node
+          bash scripts/build-policies.sh packages/javascript/server/npm/${{ matrix.target.npm }}/share/pie/policies
       - uses: actions/upload-artifact@v7
         with:
           name: addon-${{ matrix.target.npm }}
-          path: packages/javascript/server/npm/${{ matrix.target.npm }}/pie-server.node
+          path: |
+            packages/javascript/server/npm/${{ matrix.target.npm }}/pie-server.node
+            packages/javascript/server/npm/${{ matrix.target.npm }}/share
           if-no-files-found: error
 
   publish:
@@ -139,7 +142,7 @@ jobs:
           name: ${{ inputs.package }}
           path: packages/javascript/${{ inputs.package }}
       - if: inputs.package == 'server'
-        run: for d in packages/javascript/server/npm/addon-*; do mv "$d/pie-server.node" "${d/addon-/}/" && rmdir "$d"; done && ls -la packages/javascript/server/npm/*/
+        run: for d in packages/javascript/server/npm/addon-*; do mv "$d"/* "${d/addon-/}/" && rmdir "$d" && test -f "${d/addon-/}/share/pie/policies/default.wasm"; done && ls -la packages/javascript/server/npm/*/
       - run: npm ci --include=dev
         working-directory: packages/javascript
       # The checked-in bindings are an artifact of whatever world they were

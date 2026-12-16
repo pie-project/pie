@@ -35,6 +35,8 @@ public final class PieServer: Sendable {
         /// where it was imported with `ztensor import --spec`; nil serves an
         /// artifact by its stamp.
         public var spec: String? = nil
+        /// The `share/pie` the runtime loads its policies from: the package's.
+        var shareDirectory: URL? = nil
 
         public init() {}
 
@@ -45,6 +47,7 @@ public final class PieServer: Sendable {
             case maxConcurrentProcesses = "max_concurrent_processes"
             case cacheDirectory = "cache_dir"
             case spec
+            case shareDirectory = "share_dir"
         }
 
         public func encode(to encoder: any Encoder) throws {
@@ -55,6 +58,7 @@ public final class PieServer: Sendable {
             try c.encodeIfPresent(maxConcurrentProcesses, forKey: .maxConcurrentProcesses)
             try c.encodeIfPresent(cacheDirectory?.path(percentEncoded: false), forKey: .cacheDirectory)
             try c.encodeIfPresent(spec, forKey: .spec)
+            try c.encodeIfPresent(shareDirectory?.path(percentEncoded: false), forKey: .shareDirectory)
         }
     }
 
@@ -104,6 +108,8 @@ public final class PieServer: Sendable {
         if let dir = configuration.cacheDirectory {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
+        var configuration = configuration
+        configuration.shareDirectory = Bundle.module.url(forResource: "pie", withExtension: nil, subdirectory: "Resources/share")
         let config = try String(decoding: JSONEncoder().encode(configuration), as: UTF8.self)
         let handle = try await blocking {
             var pointer: OpaquePointer?

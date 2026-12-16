@@ -4,7 +4,8 @@
   "description": "The darwin-arm64 native addon of @pie-project/server.",
   "main": "pie-server.node",
   "files": [
-    "pie-server.node"
+    "pie-server.node",
+    "share"
   ],
   "os": [
     "darwin"

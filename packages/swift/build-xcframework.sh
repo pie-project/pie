@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds ../c (pie's C library) for every Apple slice and bundles them, with
 # its include/pie.h as the PieServerCore module, into
-# build/PieServerCore.xcframework, which Package.swift links.
+# build/PieServerCore.xcframework, which Package.swift links. The share/pie the
+# library loads its policies from goes into PieServer's Resources/.
 #
 #   ./build-xcframework.sh [release|dev]
 set -euo pipefail
@@ -45,3 +46,4 @@ done
 xcodebuild -create-xcframework "${args[@]}" -output build/PieServerCore.xcframework >/dev/null
 du -sh build/PieServerCore.xcframework/*/libpie.a
 echo "== build/PieServerCore.xcframework"
+bash "$root/scripts/build-policies.sh" "$PWD/Sources/PieServer/Resources/share/pie/policies"

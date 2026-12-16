@@ -7,7 +7,7 @@ In-process C ABI (`include/pie.h`) wrapping `worker::Server`.
 
 pie_server *server = NULL;
 char *error = NULL;
-if (pie_server_start("qwen.vulkan.zt", NULL, "/var/lib/myapp/pie", NULL, &server, &error) != PIE_OK) {
+if (pie_server_start("qwen.vulkan.zt", NULL, &server, &error) != PIE_OK) {
     fprintf(stderr, "%s\n", error);
     pie_string_free(error);
     return 1;
@@ -26,3 +26,17 @@ pie_server_free(server);
 cargo build --release -p pie-c                    # macOS/iOS (Metal), Android (Vulkan)
 cargo build --release -p pie-c --features vulkan  # Linux, Windows (or cuda, wgpu)
 ```
+
+## Install
+
+The library loads its policies from `share/pie`, and does not boot without them. Laid out under one prefix, it finds them from where it was loaded:
+
+```bash
+prefix=/usr/local
+mkdir -p "$prefix/lib" "$prefix/include"
+cp target/release/libpie.so "$prefix/lib/"   # libpie.dylib on macOS; pie.dll into bin/ on Windows
+cp packages/c/include/pie.h "$prefix/include/"
+scripts/build-policies.sh "$prefix/share/pie/policies"
+```
+
+An app that links `libpie.a`, or copies the library out of that layout, ships `share/pie` itself and names it in the config: `{"share_dir": "/opt/myapp/share/pie"}`.

@@ -68,7 +68,7 @@ ztensor import /path/to/Qwen3.5-0.8B --platform metal --spec qwen35_d0p8b --weig
 and serve it by that entry (`Configuration.spec = "qwen35_d0p8b"`), as stored.
 
 ```bash
-./build-xcframework.sh                  # ../c → build/PieServerCore.xcframework
+./build-xcframework.sh                  # ../c → build/PieServerCore.xcframework, policies → Resources
 ../../scripts/build-languages.sh        # language components
 swift test
 ```
