@@ -1,7 +1,9 @@
 use crate::kernels_metal::error::Error;
 use dtype::Dtype;
 
-use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated};
+use crate::kernels_metal::encode::{
+    Arg, Ctx, Fire, FunctionConst, Grid, dtype_dispatch, nonzero, refuse, stated,
+};
 use crate::kernels_metal::tensor::{Bank, Tensor};
 
 const ROUTER_MAX_EXPERTS: u32 = 1024;
@@ -516,7 +518,7 @@ pub fn matmul_grouped(
     let x = Tensor::new(x.buf, rows, x.width / groups_nz, x.dtype);
     let y = Tensor::new(y.buf, rows, y.width / groups_nz, y.dtype);
     match plane {
-        GroupedPlane::Bank(bank) => matmul_select_quant(ctx, x, bank, None, routes, y),
+        GroupedPlane::Bank(bank) => matmul_select_quant(ctx, x, bank, None, routes, y, None),
         GroupedPlane::Dense(dense) => matmul_select(ctx, x, dense, routes, y),
     }
 }
@@ -793,19 +795,40 @@ pub fn band_routes(ctx: &Ctx<'_>, routes: Tensor, start: u32, local: u32) -> Res
     )
 }
 
-fn routed_point(op: &'static str, bank: Bank, biased: bool) -> Result<&'static str, Error> {
+fn routed_point(
+    op: &'static str,
+    bank: Bank,
+    biased: bool,
+    slots: bool,
+) -> Result<&'static str, Error> {
+    // Over the weight cache's slots, the variant reading them through a
+    // system-coherent pointer (`qmv.metal`'s `SlotRead`).
     match (bank.affine(), bank.group, bank.bits) {
+        (true, 64, 8) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_64_b_8"),
         (true, 64, 8) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_8"),
+        (true, 64, 8) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_64_b_8"),
         (true, 64, 8) => Ok("affine_qmv_routed_bfloat16_gs_64_b_8"),
+        (true, 64, 4) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_64_b_4"),
         (true, 64, 4) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_4"),
+        (true, 64, 4) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_64_b_4"),
         (true, 64, 4) => Ok("affine_qmv_routed_bfloat16_gs_64_b_4"),
+        (true, 64, 2) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_64_b_2"),
         (true, 64, 2) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_2"),
+        (true, 64, 2) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_64_b_2"),
         (true, 64, 2) => Ok("affine_qmv_routed_bfloat16_gs_64_b_2"),
+        (true, 32, 2) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_32_b_2"),
         (true, 32, 2) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_32_b_2"),
+        (true, 32, 2) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_32_b_2"),
         (true, 32, 2) => Ok("affine_qmv_routed_bfloat16_gs_32_b_2"),
+        (true, 128, 2) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_128_b_2"),
         (true, 128, 2) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_128_b_2"),
+        (true, 128, 2) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_128_b_2"),
         (true, 128, 2) => Ok("affine_qmv_routed_bfloat16_gs_128_b_2"),
+        (false, MXFP4_BLOCK, 4) if biased && slots => {
+            Ok("mxfp4_qmv_routed_bias_slots_bfloat16_gs_32_b_4")
+        }
         (false, MXFP4_BLOCK, 4) if biased => Ok("mxfp4_qmv_routed_bias_bfloat16_gs_32_b_4"),
+        (false, MXFP4_BLOCK, 4) if slots => Ok("mxfp4_qmv_routed_slots_bfloat16_gs_32_b_4"),
         (false, MXFP4_BLOCK, 4) => Ok("mxfp4_qmv_routed_bfloat16_gs_32_b_4"),
         (affine, group, bits) => Err(refuse(
             op,
@@ -818,6 +841,35 @@ fn routed_point(op: &'static str, bank: Bank, biased: bool) -> Result<&'static s
         )),
     }
 }
+
+type RoutedHitsArgs = (
+    &'static [(u32, FunctionConst)],
+    Vec<crate::kernels_metal::encode::ArgValue>,
+);
+
+/// The use-record arguments of a routed qmv (`hits`, `hits_n`) and the
+/// constant stating them (`qmv_fc_counts`): the select counts each route
+/// against its expert where `hits` is given (as [`count_routes`] does, in the
+/// same launch); where it is not (a bank read in place), the kernel is
+/// specialized without the count, its arguments or its branch.
+fn hits_args(op: &'static str, hits: Option<Tensor>) -> Result<RoutedHitsArgs, Error> {
+    const COUNTS: &[(u32, FunctionConst)] = &[(QMV_FC_COUNTS, FunctionConst::Bool(true))];
+    const NO_COUNTS: &[(u32, FunctionConst)] = &[(QMV_FC_COUNTS, FunctionConst::Bool(false))];
+    Ok(match hits {
+        Some(hits) => (
+            COUNTS,
+            vec![
+                hits.arg_mut(),
+                stated(op, hits.rows.saturating_mul(hits.width))?.arg(),
+            ],
+        ),
+        None => (NO_COUNTS, Vec::new()),
+    })
+}
+
+/// `qmv_fc_counts`'s index (`kernels/metal/linear/qmv.metal`), past the kv
+/// layout's (`pie_layout.h`).
+const QMV_FC_COUNTS: u32 = 12;
 
 fn routed_bank(op: &'static str, x: Tensor, bank: Bank) -> Result<(), Error> {
     // A routed kernel steps an expert's rows at the contraction (its `ld`
@@ -846,6 +898,7 @@ fn routed_bank(op: &'static str, x: Tensor, bank: Bank) -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn matmul_select_bias(
     ctx: &Ctx<'_>,
     x: Tensor,
@@ -854,21 +907,25 @@ pub fn matmul_select_bias(
     bias: Tensor,
     routes: Tensor,
     y: Tensor,
+    hits: Option<Tensor>,
 ) -> Result<(), Error> {
     const OP: &str = "linear.indexed_matmul";
     dtype_dispatch!(OP, x.dtype, { Bf16 => () });
-    let entry = routed_point(OP, bank, true)?;
+    let entry = routed_point(OP, bank, true, experts.is_some())?;
     debug_assert_eq!(
         bias.dtype, x.dtype,
         "the expert bias rides the activation's dtype"
     );
     let fan = selected(OP, x, routes, y)?;
     routed_bank(OP, x, bank)?;
+    let (counts, hits) = hits_args(OP, hits)?;
     ctx.fire(
-        Fire::at("linear/qmv.metal", entry).apply(Grid::of(
-            routed_qmv_grid(OP, fan.tokens, y.width, fan.top_k)?,
-            QMV_GROUP,
-        )),
+        Fire::at("linear/qmv.metal", entry)
+            .apply(Grid::of(
+                routed_qmv_grid(OP, fan.tokens, y.width, fan.top_k)?,
+                QMV_GROUP,
+            ))
+            .function_constants(counts),
         &[
             bank.codes.arg(),
             bank.scales.arg(),
@@ -885,6 +942,7 @@ pub fn matmul_select_bias(
         ]
         .into_iter()
         .chain(table_args(ctx, OP, experts)?)
+        .chain(hits)
         .collect::<Vec<_>>(),
     )
 }
@@ -896,17 +954,21 @@ pub fn matmul_select_quant(
     experts: Option<BankTable>,
     routes: Tensor,
     y: Tensor,
+    hits: Option<Tensor>,
 ) -> Result<(), Error> {
     const OP: &str = "linear.indexed_matmul";
     dtype_dispatch!(OP, x.dtype, { Bf16 => () });
-    let entry = routed_point(OP, bank, false)?;
+    let entry = routed_point(OP, bank, false, experts.is_some())?;
     let fan = selected(OP, x, routes, y)?;
     routed_bank(OP, x, bank)?;
+    let (counts, hits) = hits_args(OP, hits)?;
     ctx.fire(
-        Fire::at("linear/qmv.metal", entry).apply(Grid::of(
-            routed_qmv_grid(OP, fan.tokens, y.width, fan.top_k)?,
-            QMV_GROUP,
-        )),
+        Fire::at("linear/qmv.metal", entry)
+            .apply(Grid::of(
+                routed_qmv_grid(OP, fan.tokens, y.width, fan.top_k)?,
+                QMV_GROUP,
+            ))
+            .function_constants(counts),
         &[
             bank.codes.arg(),
             bank.scales.arg(),
@@ -923,6 +985,7 @@ pub fn matmul_select_quant(
         ]
         .into_iter()
         .chain(table_args(ctx, OP, experts)?)
+        .chain(hits)
         .collect::<Vec<_>>(),
     )
 }
@@ -1206,6 +1269,11 @@ pub fn matmul_select_batched(
         scratch.x.rows >= padded && scratch.y.rows >= padded,
         "`{op}`'s sorted stack is `sorted_rows` deep"
     );
+    // Its kernels read the weight cache's slots through plain pointers: a
+    // ring fill held for them lands first.
+    if experts_at.is_some() {
+        ctx.await_host_fills()?;
+    }
 
     let gather_fan = if fan.x_slot_stride == 0 { fan.top_k } else { 1 };
     let sort = [

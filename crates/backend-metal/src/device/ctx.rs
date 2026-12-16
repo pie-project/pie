@@ -135,6 +135,17 @@ pub struct Context {
     /// The thread that runs host-bridged collectives' exchanges
     /// ([`super::host_service`]), started on first use.
     host_service: std::cell::OnceCell<super::host_service::HostService>,
+    /// What the reads of a held fill's slots wait on where they read them
+    /// through plain pointers, and the ticket it last handed out
+    /// ([`Context::host_fill_ticket`]): the host signals each once the
+    /// fill's slot writes are done.
+    #[cfg(target_vendor = "apple")]
+    host_fills: std::cell::OnceCell<Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>>,
+    #[cfg(target_vendor = "apple")]
+    host_fills_value: std::cell::Cell<u64>,
+    /// The last ticket a frame was held behind ([`Frame::await_host_fills`]).
+    #[cfg(target_vendor = "apple")]
+    host_fills_awaited: std::cell::Cell<u64>,
     /// Buffers kernels reach through an address in another (the pool's
     /// buffers past the first): every compute pass declares them
     /// (`useResource`), so Metal orders their writes and reads as it does a
@@ -227,6 +238,9 @@ impl Context {
                 host_landed_value: std::cell::Cell::new(0),
                 host_filled_value: std::cell::Cell::new(0),
                 host_service: std::cell::OnceCell::new(),
+                host_fills: std::cell::OnceCell::new(),
+                host_fills_value: std::cell::Cell::new(0),
+                host_fills_awaited: std::cell::Cell::new(0),
                 indirect: RefCell::new(Vec::new()),
                 empty: std::cell::OnceCell::new(),
             };
@@ -1091,6 +1105,26 @@ impl Frame {
         }
     }
 
+    /// Holds the work encoded after this point until every held fill's
+    /// ticket handed out so far ([`Context::host_fill_ticket`]) is
+    /// released: host writes reach the GPU's reads through the shared
+    /// event's signal, whether the buffer was committed before them or not.
+    /// Nothing is encoded where no ticket is outstanding.
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn await_host_fills(&self, context: &Context) -> Result<()> {
+        let issued = context.host_fills_value.get();
+        if issued <= context.host_fills_awaited.get() {
+            return Ok(());
+        }
+        let event = context.host_fills.get().ok_or(Fault::Device {
+            call: "await_host_fills",
+            why: "a ticket was handed out with no event".to_string(),
+        })?;
+        self.fence(ProtocolObject::from_ref(&**event), issued, false)?;
+        context.host_fills_awaited.set(issued);
+        Ok(())
+    }
+
     /// Closes any open blit/compute pass and encodes a GPU-side
     /// `MTLSharedEvent` signal on the current command buffer (e.g., right after
     /// `Collective::Send` blit copies into unified staging), advancing `ev`.
@@ -1135,6 +1169,32 @@ impl Frame {
     }
 }
 
+/// A held fill's ticket. Reads of its slots through plain pointers wait
+/// until the host releases it.
+pub struct HostRelease {
+    #[cfg(target_vendor = "apple")]
+    event: Retained<ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
+    #[cfg(target_vendor = "apple")]
+    value: u64,
+}
+
+// SAFETY: `MTLSharedEvent` is Metal's cross-thread event: its signaled
+// value is set from any thread.
+unsafe impl Send for HostRelease {}
+
+impl HostRelease {
+    /// Lets the GPU past the wait, once the host's writes its reads after
+    /// it take are done. Releases are made in the order the waits were
+    /// encoded (the value only rises).
+    pub(crate) fn release(&self) {
+        #[cfg(target_vendor = "apple")]
+        {
+            use objc2_metal::MTLSharedEvent as _;
+            self.event.setSignaledValue(self.value);
+        }
+    }
+}
+
 /// The most unfinished command buffers a context's queue holds: opening one
 /// more waits until one finishes ([`Frame::queue_full`]).
 #[cfg(target_vendor = "apple")]
@@ -1158,6 +1218,25 @@ impl Context {
     /// The shared word a host read's fence kernel publishes to, its host
     /// address, and the next value to publish: the frames of this context
     /// run in queue order, so the word only rises (wrapping).
+    /// The next ticket for a held fill's host writes: released (signalled)
+    /// once they are done. A frame's work is held behind it only where
+    /// [`Frame::await_host_fills`] is encoded.
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn host_fill_ticket(&self) -> Result<HostRelease> {
+        use objc2_metal::MTLDevice as _;
+        if self.host_fills.get().is_none() {
+            let event = self.device().newSharedEvent().ok_or(Fault::Device {
+                call: "newSharedEvent",
+                why: "the device would not make a shared event".to_string(),
+            })?;
+            let _ = self.host_fills.set(event);
+        }
+        let event = self.host_fills.get().expect("seated above").clone();
+        let value = self.host_fills_value.get() + 1;
+        self.host_fills_value.set(value);
+        Ok(HostRelease { event, value })
+    }
+
     pub(crate) fn host_fence(
         &self,
     ) -> Result<(&super::alloc::Buffer, std::ptr::NonNull<u32>, u32)> {
