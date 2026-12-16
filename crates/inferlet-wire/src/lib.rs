@@ -20,6 +20,7 @@
 //! Everything here builds natively and for `wasm32-wasip3` alike.
 
 mod anthropic;
+pub mod args;
 mod chat;
 pub mod embeddings;
 pub mod envelope;
