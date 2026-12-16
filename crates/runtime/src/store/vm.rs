@@ -32,6 +32,11 @@ pub type VmEvictionHandler = Arc<dyn Fn(PageKind, &[u32]) + Send + Sync>;
 /// Callback invoked whenever `pinned_pages > target_capacity_pages` (active-pin debt).
 pub type VmDebtHandler = Arc<dyn Fn(u32, CapacityUpdate) + Send + Sync>;
 
+/// Callback invoked whenever the shard's stated `target_capacity_pages`
+/// moves: the room the shared pool leaves under it moved with it
+/// ([`crate::store::slots::SlotPool::budget_moved`]).
+pub type VmCapacityListener = Arc<dyn Fn(CapacityUpdate) + Send + Sync>;
+
 /// Compact dense bitset for logical KV page IDs (`O(1)` lookup/insert/remove,
 /// zero per-element hashing or allocation).
 #[derive(Default)]
@@ -97,6 +102,7 @@ struct VmState {
     last_applied_budget: Option<(Option<u64>, f32)>,
     eviction_handler: Option<VmEvictionHandler>,
     debt_handler: Option<VmDebtHandler>,
+    capacity_listeners: Vec<VmCapacityListener>,
     alloc_ops: u64,
     unpin_ops: u64,
     pin_ops: u64,
@@ -235,6 +241,9 @@ pub struct VmTracker {
     budget_ops: AtomicU64,
     last_budget_gen: AtomicU64,
     state: Mutex<VmState>,
+    /// Shared by every take of pages ([`Self::kv_take`]), held alone across
+    /// a guest take ([`guest_take`]): see there.
+    take_gate: RwLock<()>,
 }
 
 impl std::fmt::Debug for VmTracker {
@@ -272,7 +281,14 @@ impl VmTracker {
             budget_ops: AtomicU64::new(0),
             last_budget_gen: AtomicU64::new(0),
             state: Mutex::new(VmState::default()),
+            take_gate: RwLock::new(()),
         }
+    }
+
+    /// Held from a pool's check of the target to its [`Self::note_alloc`]:
+    /// no guest take runs between them ([`guest_take`]).
+    pub fn kv_take(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.take_gate.read().unwrap()
     }
 
     /// Number of `ShardMutation::UpdateBudget` transitions enacted from `policy::budgets`.
@@ -289,6 +305,12 @@ impl VmTracker {
     /// Registers a handler notified when `pinned_pages > target_capacity_pages` (Worker PLEX preemption).
     pub fn set_debt_handler(&self, handler: VmDebtHandler) {
         self.state.lock().unwrap().debt_handler = Some(handler);
+    }
+
+    /// Adds a listener told each time the stated target moves (a shared
+    /// pool bound by it: its room moved, [`crate::store::slots::SlotPool::budget_moved`]).
+    pub fn add_capacity_listener(&self, listener: VmCapacityListener) {
+        self.state.lock().unwrap().capacity_listeners.push(listener);
     }
 
     /// The kv pages the shard last stated it can hand out (`0`: none stated).
@@ -571,8 +593,9 @@ impl VmTracker {
     }
 
     pub fn on_capacity(&self, update: CapacityUpdate) {
-        self.target_capacity_pages
-            .store(update.target_capacity_pages, Ordering::Release);
+        let before = self
+            .target_capacity_pages
+            .swap(update.target_capacity_pages, Ordering::AcqRel);
         self.pinned_pages
             .store(update.pinned_pages, Ordering::Release);
         if update.max_fire_tokens > 0 {
@@ -590,6 +613,14 @@ impl VmTracker {
             let handler = self.state.lock().unwrap().debt_handler.clone();
             if let Some(cb) = handler {
                 cb(debt, update);
+            }
+        }
+        // The target moved: the room the pools bound by it leave moved
+        // with it, and no take or give of theirs tells that.
+        if before != update.target_capacity_pages {
+            let listeners = self.state.lock().unwrap().capacity_listeners.clone();
+            for listener in listeners {
+                listener(update);
             }
         }
     }
@@ -1010,6 +1041,45 @@ pub fn flush_before_fire(
         return Ok(());
     };
     t.flush_before_fire(engine, submission)
+}
+
+/// Runs `take`, a guest take on the shard (a channel's ring, an instance's
+/// state), with every page the runtime has taken on the shard before it and
+/// none taken while it runs.
+///
+/// The shard lays guest state in chunks it finds free, and its kv target
+/// falls by what that takes. A page the runtime took against the target
+/// whose alloc had not yet reached the shard left its chunk looking free:
+/// the guest took it, the target fell under what the runtime had handed
+/// out, and the fires holding those pages were refused room with no one
+/// left to give it (the 2 GiB Qwen3-30B-A3B stall). So takes of pages wait
+/// here ([`VmTracker::kv_take`]), what is pending goes to the shard first
+/// (frees and unpins alone when the rest is refused), and the target the
+/// take leaves is stated before a page is taken against it again: a shard
+/// tells its capacity events from inside the apply, and a remote one writes
+/// them ahead of the apply's reply on the one stream, which its client's
+/// reader tells before it hands the reply over
+/// (`shard::remote` `a_remote_apply_returns_after_the_target_it_states_is_told`).
+pub fn guest_take<T>(
+    engine_idx: usize,
+    engine: &mut ShardGroup,
+    take: impl FnOnce(&mut ShardGroup) -> T,
+) -> T {
+    let Some(t) = tracker(engine_idx) else {
+        return take(engine);
+    };
+    let _alone = t.take_gate.write().unwrap();
+    if let Err(error) = t.flush_pending_ops(engine) {
+        tracing::debug!(
+            %error,
+            engine_idx,
+            "guest take: pending vm ops refused; frees and unpins alone"
+        );
+        if let Err(error) = t.flush_reclaim_ops(engine) {
+            tracing::warn!(%error, engine_idx, "guest take: flush_reclaim_ops failed");
+        }
+    }
+    take(engine)
 }
 
 pub fn flush_pending_ops(engine_idx: usize, engine: &mut ShardGroup) -> Result<usize> {
@@ -1498,5 +1568,54 @@ mod tests {
             seen.lock().unwrap().is_empty(),
             "fully cancelled prefix hit must emit zero shard mutations"
         );
+    }
+
+    #[test]
+    fn a_guest_take_waits_for_a_take_of_pages_and_lands_its_alloc_first() {
+        // The 2 GiB Qwen3-30B-A3B stall: a guest take ran between a pool's
+        // take of a kv page and that alloc reaching the shard, laid guest
+        // state in the page's chunk, and the shard's target fell under what
+        // the runtime had handed out.
+        let engine_idx = 9_731;
+        let tracker = Arc::new(VmTracker::new(64));
+        register_tracker(engine_idx, Arc::clone(&tracker));
+        let (mut engine, _, seen) = open_mock_vm_group(false);
+        tracker.note_alloc(PageKind::Kv, &[1]);
+
+        let (taking, taken) = std::sync::mpsc::channel();
+        let pool = Arc::clone(&tracker);
+        let take = std::thread::spawn(move || {
+            let _taking = pool.kv_take();
+            taking.send(()).unwrap();
+            // The pool checked the target; its alloc is noted a while after.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            pool.note_alloc(PageKind::Kv, &[2]);
+        });
+        taken.recv().unwrap();
+        let laid = guest_take(engine_idx, &mut engine, |_| {
+            // No page is taken while the guest's is.
+            assert!(tracker.take_gate.try_read().is_err());
+            seen.lock().unwrap().clone()
+        });
+        take.join().unwrap();
+        unregister_tracker(engine_idx);
+
+        let allocs: Vec<u32> = laid
+            .iter()
+            .filter_map(|op| match op {
+                ShardMutation::AllocPages {
+                    kind: PageKind::Kv,
+                    pages,
+                } => Some(pages.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(
+            allocs,
+            vec![1, 2],
+            "the shard holds every page taken before the guest lays its state"
+        );
+        assert!(tracker.take_gate.try_read().is_ok());
     }
 }

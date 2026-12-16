@@ -144,8 +144,8 @@ inline void sdpa_paged_mma_body(
           const int kp = base + kk;
           const uint page = kv_page_indices[page_base + kp / page_size];
           const size_t off = size_t(kp % page_size) * kv_row + size_t(kv_head) * D + d;
-          ktile[d * KT + kk] = half(float(k_pages[pie_page_at(page, k_page, sizeof(T)) + off]));
-          vtile[e] = half(float(v_pages[pie_page_at(page, v_page, sizeof(T)) + off]));
+          ktile[d * KT + kk] = half(float(pie_page(k_pages, page, k_page, sizeof(T))[off]));
+          vtile[e] = half(float(pie_page(v_pages, page, v_page, sizeof(T))[off]));
         } else {
 
           ktile[d * KT + kk] = half(0);
@@ -390,9 +390,9 @@ METAL_FUNC void sdpa_wide_fetch(
     if (kk < cnt) {
       const int kp = base + kk;
       const uint page = kv_page_indices[page_base + kp / page_size];
-      const size_t cell = pie_page_at(page, page_elems, sizeof(bfloat)) +
-                          size_t(kp % page_size) * size_t(n_kv_heads) * size_t(D);
-      w[l] = *reinterpret_cast<const device uint4*>(pages + cell + size_t(kv_head) * D + d0);
+      const size_t cell = size_t(kp % page_size) * size_t(n_kv_heads) * size_t(D);
+      w[l] = *reinterpret_cast<const device uint4*>(pie_page(pages, page, page_elems, sizeof(bfloat)) +
+                                                     cell + size_t(kv_head) * D + d0);
     }
   }
 }

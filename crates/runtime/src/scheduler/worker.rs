@@ -157,6 +157,12 @@ pub(crate) fn notify_execution_slot_consumed(pid: ProcessId) {
     broadcast(|| SchedulerItem::ExecutionSlotConsumed(pid));
 }
 
+/// A process was started: a frame with the device idle may wait a moment
+/// for its first fire ([`super::frame::FramePolicy::on_process_arrived`]).
+pub(crate) fn notify_process_arrived(pid: ProcessId) {
+    broadcast(|| SchedulerItem::ProcessArrived(pid));
+}
+
 #[cfg_attr(
     target_arch = "wasm32",
     allow(dead_code, reason = "no policy runs in the browser")
@@ -191,6 +197,9 @@ pub(crate) struct PendingRequest {
     pub(crate) prelaunch_state_copy: Option<StateCopy>,
     pub(crate) frame: Option<FrameStamp>,
     pub(crate) lora_program: bool,
+    /// Held short of device room once ([`crate::planner::RoomHeldFire`]):
+    /// its process is no victim until the fire lands or goes.
+    pub(crate) room_held: Option<crate::planner::RoomHeldFire>,
 }
 
 impl PendingRequest {
@@ -225,6 +234,7 @@ impl PendingRequest {
             prelaunch_state_copy,
             frame,
             lora_program,
+            room_held: None,
         }
     }
 
@@ -289,6 +299,8 @@ enum SchedulerItem {
     ExecutionSlotReleased(ProcessId),
     ProcessQuiesced(ProcessId),
     ExecutionSlotConsumed(ProcessId),
+    /// A process was started, ahead of its instance and its first fire.
+    ProcessArrived(ProcessId),
     AdmissionQueued(ProcessId),
     AdmissionDequeued(ProcessId),
     ProcessResume(ProcessId),

@@ -5,12 +5,12 @@ using namespace metal;
 #include "../prim/nax_frag.h"
 
 // O += P V for one 32-key step: P's two 16-key fragments, V's 32 rows from
-// `at[f]` (fragment f's first key), `stride` elements a key. With `TAIL`, the
-// rows past `last` read as zero.
+// `at[f]` (fragment f's first key's cell), `stride` elements a key. With
+// `TAIL`, the rows past `last` read as zero.
 template <int TD, bool TAIL>
 __attribute__((always_inline)) inline void
 nax_pv(thread nax_frag<float> (&of)[TD], const thread nax_frag<bfloat> &p0,
-       const thread nax_frag<bfloat> &p1, const device bfloat *plane, const thread ulong (&at)[2],
+       const thread nax_frag<bfloat> &p1, const device bfloat *const thread (&at)[2],
        ulong stride, short2 sc, int base, int last) {
 #pragma unroll
   for (short d = 0; d < TD; d += 2) {
@@ -25,9 +25,8 @@ nax_pv(thread nax_frag<float> (&of)[TD], const thread nax_frag<bfloat> &p0,
 #pragma unroll
       for (short i = 0; i < 2; ++i) {
         const ulong cell = ulong(sc.y + 8 * i) * stride + d * 16 + sc.x;
-        vec<bfloat, 4> a = *reinterpret_cast<const device vec<bfloat, 4> *>(plane + at[f] + cell);
-        vec<bfloat, 4> b =
-            *reinterpret_cast<const device vec<bfloat, 4> *>(plane + at[f] + cell + 16);
+        vec<bfloat, 4> a = *reinterpret_cast<const device vec<bfloat, 4> *>(at[f] + cell);
+        vec<bfloat, 4> b = *reinterpret_cast<const device vec<bfloat, 4> *>(at[f] + cell + 16);
         if (TAIL && base + 16 * f + sc.y + 8 * i > last) {
           a = 0;
           b = 0;
@@ -156,14 +155,14 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
       constexpr bool GENERIC = decltype(generic)::value;
       // Each 16-key fragment's first key: a fragment wholly past `last` reads the
       // first one's cells (its scores are dropped, its values zeroed).
-      ulong k_at[2], v_at[2];
+      const device bfloat *k_at[2], *v_at[2];
 #pragma unroll
       for (short f = 0; f < 2; ++f) {
         const int key = (f == 0 || base + 16 <= last) ? base + 16 * f : base;
         const uint physical = pages[page0 + key / P];
         const ulong in_page = ulong(key % P) * kstride + ulong(kv) * D + share;
-        k_at[f] = pie_page_at(physical, k_page_stride / sizeof(bfloat), sizeof(bfloat)) + in_page;
-        v_at[f] = pie_page_at(physical, v_page_stride / sizeof(bfloat), sizeof(bfloat)) + in_page;
+        k_at[f] = pie_page(kplane, physical, k_page_stride / sizeof(bfloat), sizeof(bfloat)) + in_page;
+        v_at[f] = pie_page(vplane, physical, v_page_stride / sizeof(bfloat), sizeof(bfloat)) + in_page;
       }
       nax_frag<float> s0 = 0, s1 = 0;
 #pragma unroll
@@ -175,9 +174,9 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
               *reinterpret_cast<const device vec<bfloat, 4> *>(qrow[i] + d * 16);
           const ulong cell = ulong(sc.y + 8 * i) * kstride + d * 16 + sc.x;
           const vec<bfloat, 4> a = *reinterpret_cast<const device vec<bfloat, 4> *>(
-              kplane + k_at[0] + cell);
+              k_at[0] + cell);
           const vec<bfloat, 4> b = *reinterpret_cast<const device vec<bfloat, 4> *>(
-              kplane + k_at[1] + cell);
+              k_at[1] + cell);
 #pragma unroll
           for (short j = 0; j < 4; ++j) {
             qf[i * 4 + j] = qv[j];
@@ -278,7 +277,7 @@ sdpa_nax(const device bfloat *q [[buffer(0)]], const device bfloat *keys [[buffe
             of[d][i * 4 + j] *= factor[i];
       // V cells past `last` were never written: a NaN there times a zero
       // probability is not zero, so a generic step reads those rows as zero.
-      nax_pv<TD, GENERIC>(of, p0, p1, vplane, v_at, kstride, sc, base, last);
+      nax_pv<TD, GENERIC>(of, p0, p1, v_at, kstride, sc, base, last);
     };
     // The unmasked steps, [from, to) where the run is plain, walked in a loop of their own.
     int from = ((latest + 31) / 32) * 32, to = ((least + 1) / 32) * 32;

@@ -25,6 +25,8 @@ mod victim;
 mod wait;
 
 #[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
 mod pressure_tests;
 #[cfg(test)]
 mod seat_tests;
@@ -38,14 +40,17 @@ mod starvation_race_tests;
 pub use acquire::{Acquired, BindRoomWait};
 pub use departure::{Departure, DepartureWatch, follow_restart};
 pub use diagnostics::{PlannerDiagnostics, PlannerQueueEntry};
-pub use error::{ADMISSION_REFUSED, PlannerError, STARVED, StarveCause, TIERS_FULL};
+pub use error::{
+    ADMISSION_REFUSED, CONTEXT_EXCEEDED, NEVER_FITS, PlannerError, STARVED, StarveCause,
+    TIERS_FULL, lead_code,
+};
 pub(crate) use global::reset;
 pub use global::{
     assign, engine_of, init_planner, lane_state_pages, lead_result, place, planner, planner_for,
     planner_of, planners, rekey_holders, release, to_end_facts, wake,
 };
 pub use grant::{AllocationGrant, Demand};
-pub use in_flight::FireInFlight;
+pub use in_flight::{FireInFlight, RoomHeldFire};
 pub use pool::{ChunkMap, ChunkStats, PoolPort, RegistryPool, RiseRoom};
 pub use residency_planner::ResidencyPlanner;
 pub use stats::PlannerStats;
