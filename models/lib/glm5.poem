@@ -286,7 +286,7 @@ def read_mtp(b, s, hidden):
         # read, as a checkpoint holding it spells them.
         return
     for w, name in named(m.attn, at):
-        read_tensor(b, w, name, part = "mtp")
+        read_weight(b, w, name, quantized = "widen", part = "mtp")
     read_moe(b, at, m.mlp, part = "mtp")
     t(m.norm.w, "shared_head.norm.weight")
 

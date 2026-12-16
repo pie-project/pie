@@ -142,6 +142,41 @@ fn glm53_drafts_by_its_mtp_head_where_its_checkpoint_holds_it() {
     assert!(format!("{why:#}").contains("mtp"), "{why:#}");
 }
 
+/// GLM-5.3's release in its own FP8, its draft head stored beside it: the
+/// head's attention, shared expert and experts e4m3 as the trunk's, `eh_proj`
+/// bf16.
+#[test]
+fn glm53_drafts_from_its_fp8_release_as_stored() {
+    let dir = Scratch::new("glm53-mtp-fp8");
+    let src = glm5_checkpoint(dir.path(), &GLM53, Glm5Layout::Fp8);
+    let program = poem::star::Program::open(
+        &poem::star::Source::dir(crate::equivalence::models()),
+        "glm53.poem",
+    )
+    .unwrap();
+    let d =
+        poem_compiler::catalog::Deployment::of_program(program, "glm53", &src, None, None, 1, 1)
+            .unwrap_or_else(|e| panic!("{e}"));
+    let served = d.program().expect("served by a program");
+    assert!(
+        served
+            .knobs
+            .parts
+            .as_ref()
+            .is_some_and(|p| p.contains("mtp")),
+        "{:?}",
+        served.knobs.parts
+    );
+    for name in ["mtp.attn.q_a_proj", "mtp.attn.o_proj", "mtp.mlp.down"] {
+        assert_eq!(
+            served.knobs.precisions[name].dtype,
+            poem::Dtype::E4m3tile128,
+            "{name}"
+        );
+    }
+    crate::equivalence::loads(&d, &src).unwrap_or_else(|e| panic!("{e}"));
+}
+
 #[test]
 fn a_program_serving_its_draft_head_where_the_deployment_does_not_is_caught() {
     let why = gate_with(
