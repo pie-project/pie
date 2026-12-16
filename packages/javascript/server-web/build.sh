@@ -42,6 +42,19 @@ fs.writeFileSync(out, `export default ${JSON.stringify(models)};\n`);
 console.log(`${files.length} files`);
 JS
 
+echo "== drivers"
+# Each a file beside the bundle, fetched by name when a boot binds it.
+rm -rf packages/javascript/server-web/pkg/drivers
+scripts/build-drivers.sh packages/javascript/server-web/pkg/drivers
+node - packages/javascript/server-web/pkg/drivers packages/javascript/server-web/pkg/drivers.mjs <<'JS'
+// The drivers' names, which the runtime refuses any other by.
+const fs = require("node:fs");
+const [dir, out] = process.argv.slice(2);
+const names = fs.readdirSync(dir).filter((file) => file.endsWith(".wasm")).map((file) => file.slice(0, -5)).sort();
+fs.writeFileSync(out, `export default ${JSON.stringify(names)};\n`);
+console.log(`${names.length} drivers`);
+JS
+
 echo "== bundle"
 [ -x packages/javascript/node_modules/.bin/esbuild ] || npm --prefix packages/javascript install --include=dev --no-audit --no-fund
 npm --prefix packages/javascript/server-web run -s bundle

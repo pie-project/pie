@@ -73,14 +73,11 @@ pub fn configured_driver(model: &config::ModelConfig) -> Result<Option<Driver>> 
 ///
 /// # Errors
 ///
-/// As [`configured_driver`]. The browser serves with none.
+/// As [`configured_driver`].
 pub fn stated_driver(program: &poem::star::Program) -> Result<Option<Driver>> {
     let Some((name, args)) = program.driver() else {
         return Ok(None);
     };
-    if cfg!(target_arch = "wasm32") {
-        return Ok(None);
-    }
     driver(&name, args)
         .map(Some)
         .with_context(|| format!("`{}` states the driver `{name}`", program.entry()))
@@ -103,26 +100,86 @@ fn resolved(
 #[cfg(not(target_arch = "wasm32"))]
 fn driver(spec: &str, args: serde_json::Value) -> Result<Driver> {
     let (path, component) = daemon::paths::driver_component(spec)?;
-    anyhow::ensure!(
-        component.starts_with(b"\0asm\x0d\0\x01\0"),
-        "driver `{spec}`: {} is not a WebAssembly component",
-        path.display()
-    );
-    let source = blake3::hash(&component).to_hex().to_string();
+    let (component, source) = held(spec, component, &path.display())?;
     tracing::info!(driver = spec, path = %path.display(), "the driver of the HTTP API routes");
     Ok(Driver {
         name: spec.to_string(),
-        // Both held for the process, which binds one driver.
-        component: component.leak(),
-        source: source.leak(),
+        component,
+        source,
         args,
     })
 }
 
-/// The browser serves no HTTP route and has no driver.
+/// `component`, read from `from` for the driver `spec`, held for the process
+/// with its digest: a process binds one driver.
+fn held(
+    spec: &str,
+    component: Vec<u8>,
+    from: &dyn std::fmt::Display,
+) -> Result<(&'static [u8], &'static str)> {
+    anyhow::ensure!(
+        component.starts_with(b"\0asm\x0d\0\x01\0"),
+        "driver `{spec}`: {from} is not a WebAssembly component"
+    );
+    let source = blake3::hash(&component).to_hex().to_string();
+    Ok((component.leak(), source.leak()))
+}
+
+/// The drivers a browser's bundle ships as files beside it, by name, and
+/// what fetches one of them for a boot that binds it.
 #[cfg(target_arch = "wasm32")]
-fn driver(spec: &str, _args: serde_json::Value) -> Result<Driver> {
-    anyhow::bail!("driver `{spec}`: the browser's build has no HTTP route to serve by one")
+type Shipped = (Vec<String>, fn(&str) -> Result<Vec<u8>, String>);
+
+#[cfg(target_arch = "wasm32")]
+static SHIPPED: std::sync::Mutex<Option<Shipped>> = std::sync::Mutex::new(None);
+
+/// The browser's drivers: `names`, each fetched by `fetch` once a boot binds
+/// it, and only then.
+#[cfg(target_arch = "wasm32")]
+pub fn ship_drivers(names: Vec<String>, fetch: fn(&str) -> Result<Vec<u8>, String>) {
+    *SHIPPED.lock().expect("the drivers' lock is poisoned") = Some((names, fetch));
+}
+
+/// The driver the bundle ships by the name `spec`, fetched the first time a
+/// boot binds it.
+#[cfg(target_arch = "wasm32")]
+fn driver(spec: &str, args: serde_json::Value) -> Result<Driver> {
+    type Fetched = std::collections::BTreeMap<String, (&'static [u8], &'static str)>;
+    static FETCHED: std::sync::Mutex<Fetched> = std::sync::Mutex::new(Fetched::new());
+    let (names, fetch) = SHIPPED
+        .lock()
+        .expect("the drivers' lock is poisoned")
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("driver `{spec}`: the page ships no drivers"))?;
+    anyhow::ensure!(
+        names.iter().any(|name| name == spec),
+        "driver `{spec}`: no such driver; the page ships {}",
+        names.join(", ")
+    );
+    let known = FETCHED
+        .lock()
+        .expect("the drivers' lock is poisoned")
+        .get(spec)
+        .copied();
+    let (component, source) = match known {
+        Some(held) => held,
+        None => {
+            let component = fetch(spec).map_err(|why| anyhow::anyhow!("driver `{spec}`: {why}"))?;
+            let fetched = held(spec, component, &format_args!("{spec}.wasm"))?;
+            FETCHED
+                .lock()
+                .expect("the drivers' lock is poisoned")
+                .insert(spec.to_string(), fetched);
+            fetched
+        }
+    };
+    tracing::info!(driver = spec, "the driver of the API routes");
+    Ok(Driver {
+        name: spec.to_string(),
+        component,
+        source,
+        args,
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
