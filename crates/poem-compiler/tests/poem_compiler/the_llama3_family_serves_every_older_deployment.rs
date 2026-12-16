@@ -11,7 +11,7 @@ use poem::star::{Program, Source};
 
 use crate::equivalence::closure::{Gated, gate_family};
 use crate::equivalence::llama::{Llama, LlamaLayout, llama_checkpoint, llama_checkpoint_with};
-use crate::equivalence::{Scratch, gate, gate_as_stored, gate_with, models};
+use crate::equivalence::{Scratch, gate, gate_as_stored, gate_with, models, serves_release};
 
 const fn dims(
     layers: u64,
@@ -206,4 +206,21 @@ fn the_released_tokenizer_s_markers_are_pinned() {
     assert_eq!(spec.vocab, 128_256);
     assert_eq!(spec.specials["<|eot_id|>"], 128_009);
     assert_eq!(spec.specials["<|begin_of_text|>"], 128_000);
+}
+
+/// compressed-tensors' block FP8 (one bf16 factor a 128x128 block, under the
+/// name its per-channel FP8 gives a factor a row) is served as stored by the
+/// deployments keeping 128-square tiles, and never as MXFP8.
+#[test]
+fn the_block_fp8_release_is_served_as_stored() {
+    let deployments = [
+        "llama31-8b-e4m3tile128a8-kv-bf16",
+        "llama31-8b-e4m3tile128a8-kv-e4m3",
+    ];
+    serves_release(
+        "llama31-8b-fp8-block",
+        "llama31_8b.poem",
+        &deployments,
+        None,
+    );
 }

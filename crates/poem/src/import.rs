@@ -1139,7 +1139,8 @@ fn stored_raw(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
 
 /// Whether `name` holds e4m3 codes beside the block exponents (or factors)
 /// a cast straight from it reads them through: DeepSeek's `{stem}.scale`
-/// (e8m0), or a `{name}_scale_inv` beside.
+/// (e8m0), a `{name}_scale_inv` beside, or compressed-tensors' block factors
+/// at `{stem}.weight_scale`.
 fn stored_fp8_scaled(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
     if stored_encoding(src, name)? != Encoding::Raw(DType::E4m3) {
         return Ok(false);
@@ -1149,8 +1150,24 @@ fn stored_fp8_scaled(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
     });
     let scale = name.strip_suffix(".weight").is_some_and(|stem| {
         stored_encoding(src, &format!("{stem}.scale")).ok() == Some(Encoding::Raw(DType::E8m0))
+            || holds_block_factors(src, name, &format!("{stem}.weight_scale"))
     });
     Ok(inv || scale)
+}
+
+/// Whether `scale` holds one plain factor a 128x128 block of the codes
+/// `name` (compressed-tensors' block FP8), more than the one of a tensor
+/// scaled whole.
+fn holds_block_factors(src: &ztensor::Source, name: &str, scale: &str) -> bool {
+    let (Some(codes), Some(held)) = (stored_shape(src, name), stored_shape(src, scale)) else {
+        return false;
+    };
+    let plain = matches!(
+        stored_encoding(src, scale),
+        Ok(Encoding::Raw(DType::Bf16 | DType::F32))
+    );
+    let blocks: Vec<i64> = codes.iter().map(|n| (n + 127) / 128).collect();
+    plain && codes.len() == 2 && held == blocks && held.iter().product::<i64>() > 1
 }
 
 /// `w`, a quantized weight read from block-scaled fp8 legs `parts`: each leg
@@ -3447,8 +3464,16 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
                 if shape.len() == 2 && Some(shape[0]) == rows && shape[1] == 1 {
                     return Ok(Dtype::E4m3g128);
                 }
+                if holds_block_factors(src, name, scale) {
+                    return Ok(Dtype::E4m3tile128);
+                }
             }
-            if has(&format!("{name}_scale")) {
+            // MXFP8 is told by its exponents, not by their name: factors
+            // under the same name (block FP8's, at another block) are not.
+            if matches!(
+                stored_encoding(src, &format!("{name}_scale")),
+                Ok(Encoding::Raw(DType::U8 | DType::E8m0))
+            ) {
                 return Ok(Dtype::Mxfp8);
             }
             // DeepSeek-V4's: e8m0 exponents at `{stem}.scale`, one a block,
@@ -4014,6 +4039,7 @@ mod tests {
         a_tensor_rank_loads_its_block_of_a_bank_cut_by_its_experts();
         mxfp4_codes_are_told_as_mxfp4_however_they_are_spelled();
         deepseek_s_planes_are_told_by_the_blocks_their_exponents_scale();
+        block_factors_are_told_from_exponents_under_the_same_name();
         codes_whose_scales_are_not_found_are_refused();
     }
 
@@ -4035,6 +4061,44 @@ mod tests {
         }
         writer.finish().expect("the container closes");
         ztensor::Source::open(&path).expect("it reads back")
+    }
+
+    /// e4m3 codes beside `{stem}.weight_scale` are told by what it holds: one
+    /// plain factor a 128x128 block is block FP8 (compressed-tensors'), one a
+    /// row per-channel FP8, bytes a 32 MXFP8; factors of no such block are
+    /// refused, under whatever name.
+    fn block_factors_are_told_from_exponents_under_the_same_name() {
+        use ztensor::Leaf;
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let src = planes_of(
+            dir.path(),
+            &[
+                ("block.weight", &[256, 512], Leaf::E4M3, 1),
+                ("block.weight_scale", &[2, 4], Leaf::BF16, 2),
+                ("row.weight", &[256, 512], Leaf::E4M3, 1),
+                ("row.weight_scale", &[256, 1], Leaf::BF16, 2),
+                ("one.weight", &[256, 512], Leaf::E4M3, 1),
+                ("one.weight_scale", &[1], Leaf::BF16, 2),
+                ("mx.weight", &[256, 512], Leaf::E4M3, 1),
+                ("mx.weight_scale", &[256, 16], Leaf::U8, 1),
+                ("bank", &[2, 256, 512], Leaf::E4M3, 1),
+                ("bank_scale", &[2, 256, 16], Leaf::U8, 1),
+                ("odd.weight", &[256, 512], Leaf::E4M3, 1),
+                ("odd.weight_scale", &[4, 8], Leaf::BF16, 2),
+            ],
+        );
+        let w = Weight::sym("w", [256, 512], Dtype::Bf16);
+        for (name, want) in [
+            ("block.weight", Dtype::E4m3tile128),
+            ("row.weight", Dtype::E4m3g128),
+            ("one.weight", Dtype::E4m3tile128),
+            ("mx.weight", Dtype::Mxfp8),
+            ("bank", Dtype::Mxfp8),
+        ] {
+            assert_eq!(stored_dtype(&src, &w, name).expect("told"), want, "{name}");
+        }
+        let why = stored_dtype(&src, &w, "odd.weight").expect_err("no block is told");
+        assert!(why.to_string().contains("odd.weight"), "{why}");
     }
 
     /// Bytes are codes: NVFP4 where their scales are beside them, however a
