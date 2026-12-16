@@ -329,7 +329,7 @@ impl ResidencyPlanner {
     /// the stalled head, as the victim set's picks are ([`Self::victim_room`]):
     /// evicted for it, its restore waits until that head is served. Whether
     /// its eviction began.
-    fn suspend_for_head(
+    pub(super) fn suspend_for_head(
         self: &Arc<Self>,
         victim: ProcessId,
         expected: super::reclaim::Reclaim,
@@ -344,6 +344,7 @@ impl ResidencyPlanner {
             let proc = inner.procs.get(&victim)?;
             if proc.state != Residency::Resident
                 || inner.killing.contains(&victim)
+                || (proc.holder && !proc.idle)
                 || (proc.holder && inner.prepare_blocked.contains(&victim))
             {
                 return None;

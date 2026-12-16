@@ -1350,7 +1350,7 @@ impl ResidencyPlanner {
         Some(victims)
     }
 
-    fn commit_evictions(
+    pub(super) fn commit_evictions(
         self: &Arc<Self>,
         head_key: EntryKey,
         picks: Vec<(ProcessId, Reclaim)>,
@@ -1387,7 +1387,8 @@ impl ResidencyPlanner {
                 let yields = proc.idle || proc.held || proc.bind_waiting || quiet || !proc.firing();
                 if proc.state != Residency::Resident
                     || proc.room_held > 0
-                    || (snapshot && !(proc.holder && proc.idle))
+                    || (proc.holder && !proc.idle)
+                    || (snapshot && !proc.holder)
                     || inner.bind_served(pid)
                     || inner.evicted_for_by(head_pid, pid)
                     || inner.unfired_protects(pid)

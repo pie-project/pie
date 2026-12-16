@@ -1419,6 +1419,55 @@ fn a_process_that_took_sets_off_the_device_owes_them_as_one_ask() {
     });
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn an_eviction_picked_before_a_saved_chat_is_claimed_cannot_start() {
+    use super::budget_tests::{kv_holder, process};
+    use crate::store::registry::register_model_with_swap;
+
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let mut moved = Vec::new();
+    for full_tiers in [false, true] {
+        let model = register_model_with_swap(16, &[2], &[2], &[0], &[], &[]);
+        let planner = Arc::new(ResidencyPlanner::new(Arc::new(RegistryPool::new(
+            model, 0, true,
+        ))));
+        let (holder, _held) = kv_holder(&planner, model, 2);
+        planner.register_holder(holder, None);
+        let (head, _residency) = process(&planner);
+        let head = planner.with_inner(|inner| {
+            inner.enqueue(
+                head,
+                allocation(Demand {
+                    kv_pages: 1,
+                    ..Demand::default()
+                }),
+            )
+        });
+        let victims = planner.victim_set().unwrap();
+        let (picks, _) = planner.quote_and_pick(
+            victims.candidates(true),
+            victims.deficit,
+            planner.swap_room(),
+            0,
+            model,
+            0,
+        );
+        assert_eq!(picks.len(), 1);
+        assert_eq!(picks[0].0, holder);
+
+        planner.claim_holder(holder);
+        planner.wait_not_moving(holder).await;
+        let started = if full_tiers {
+            planner.suspend_for_head(holder, picks[0].1)
+        } else {
+            planner.commit_evictions(head, picks, true)
+        };
+        assert_eq!(planner.holder_moving(holder), started);
+        moved.push(started);
+    }
+    assert_eq!(moved, [false, false], "normal and full-tier eviction");
+}
+
 #[test]
 fn a_handle_at_rest_off_the_device_is_no_contention() {
     let planner = Arc::new(ResidencyPlanner::new(Arc::new(RacePool::new(8))));
