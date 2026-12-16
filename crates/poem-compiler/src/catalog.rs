@@ -2253,7 +2253,6 @@ mod lb1_tests {
             ("dino2", "dino2-mini-bf16-kv-bf16"),
             ("dino3", "dino3-mini-bf16-kv-bf16"),
             ("esm2", "esm2-mini-bf16-kv-bf16"),
-            ("hunyuan_video", "hunyuan-video-mini-bf16-kv-bf16"),
             ("mimi", "mimi-mini-bf16-kv-bf16"),
             ("moonshine", "moonshine-mini-bf16-kv-bf16"),
             ("pi0", "pi0-mini-bf16-kv-bf16"),
@@ -2358,8 +2357,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            82,
-            "expected 82 single-file model packages in models/"
+            81,
+            "expected 81 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
