@@ -4,7 +4,9 @@ use tokenizer::Specials;
 use tokenizer::{Tokenizer, TokenizerDecoder};
 
 use crate::decode::{GenericChatDecoder, ThinkingDecoder};
-use crate::{ChatDecoder, Instruct, ReasoningDecoder, ToolDecoder, ToolEvent, special, specials};
+use crate::{
+    ChatDecoder, Effort, Instruct, ReasoningDecoder, ToolDecoder, ToolEvent, special, specials,
+};
 
 pub const STOP_TOKENS: &[&str] = &["<|endoftext|>", "<|return|>", "<|call|>"];
 
@@ -14,6 +16,7 @@ const CALL_ENDS: &[&str] = &["<|call|>", "<|end|>", "<|return|>"];
 
 pub struct Harmony {
     tokenizer: Arc<Tokenizer>,
+    system_prefix: Vec<u32>,
     developer_prefix: Vec<u32>,
     user_prefix: Vec<u32>,
     assistant_final_prefix: Vec<u32>,
@@ -59,6 +62,7 @@ impl Harmony {
         generation_prefix.extend(tokenizer.encode("assistant"));
 
         Ok(Self {
+            system_prefix: role_prefix("system"),
             developer_prefix: role_prefix("developer"),
             user_prefix: role_prefix("user"),
             assistant_final_prefix: channel_prefix("final"),
@@ -146,7 +150,7 @@ fn typescript_type(spec: &serde_json::Value) -> String {
 
 impl Instruct for Harmony {
     fn system(&self, msg: &str) -> Vec<u32> {
-        self.wrap(&self.developer_prefix, msg)
+        self.open(Some(msg), &[], None)
     }
 
     fn user(&self, msg: &str) -> Vec<u32> {
@@ -165,14 +169,39 @@ impl Instruct for Harmony {
         self.stop_ids.clone()
     }
 
-    fn equip(&self, tools: &[String]) -> Vec<u32> {
-        if tools.is_empty() {
-            return Vec::new();
+    fn system_thinking(&self, msg: Option<&str>, effort: Effort) -> Vec<u32> {
+        self.open(msg, &[], Some(effort))
+    }
+
+    fn open(&self, system: Option<&str>, tools: &[String], effort: Option<Effort>) -> Vec<u32> {
+        let effort = match effort.unwrap_or(Effort::Medium) {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::Xhigh => "high",
+        };
+        let mut prompt = format!(
+            "You are ChatGPT, a large language model trained by OpenAI.\n\
+             Knowledge cutoff: 2024-06\n\nReasoning: {effort}\n\n\
+             # Valid channels: analysis, commentary, final. Channel must be included for every message."
+        );
+        if !tools.is_empty() {
+            prompt
+                .push_str("\nCalls to these tools must go to the commentary channel: 'functions'.");
+        }
+        let mut tokens = self.wrap(&self.system_prefix, &prompt);
+        prompt.clear();
+        if let Some(system) = system.filter(|system| !system.is_empty()) {
+            prompt.push_str(&format!("# Instructions\n\n{system}\n\n"));
         }
 
-        let mut prompt = String::from(" # Tools\n\n");
-        prompt.push_str(" ## functions\n\n");
-        prompt.push_str("namespace functions {\n\n");
+        if tools.is_empty() {
+            if !prompt.is_empty() {
+                tokens.extend(self.wrap(&self.developer_prefix, &prompt));
+            }
+            return tokens;
+        }
+
+        prompt.push_str("# Tools\n\n## functions\n\nnamespace functions {\n\n");
         for tool in tools {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(tool) {
                 let function = parsed.get("function").unwrap_or(&parsed);
@@ -219,7 +248,17 @@ impl Instruct for Harmony {
             }
         }
         prompt.push_str("} // namespace functions");
-        self.wrap(&self.developer_prefix, &prompt)
+        tokens.extend(self.wrap(&self.developer_prefix, &prompt));
+        tokens
+    }
+
+    fn equip(&self, tools: &[String]) -> Vec<u32> {
+        // Keep only the developer turn when adding tools to an existing opening.
+        self.open(None, tools, None)
+            .into_iter()
+            .skip_while(|&token| token != self.end)
+            .skip(1)
+            .collect()
     }
 
     /// An earlier reply and its calls as the reference template writes them:
@@ -390,5 +429,62 @@ impl ToolDecoder for HarmonyToolDecoder {
         self.decoder.reset();
         self.accumulated.clear();
         self.calling = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn template() -> Harmony {
+        let vocabulary: Vec<_> = STOP_TOKENS
+            .iter()
+            .copied()
+            .chain(["<|start|>", "<|channel|>", "<|message|>", "<|end|>"])
+            .map(String::from)
+            .collect();
+        Harmony::try_new(Arc::new(Tokenizer::from_vocab(&vocabulary))).unwrap()
+    }
+
+    #[test]
+    fn opens_with_system_and_one_developer_message() {
+        let harmony = template();
+        let tools = [r#"{"name":"read","description":"Read a file."}"#.to_string()];
+        assert_eq!(
+            harmony.tokenizer.decode(
+                &harmony.open(Some("Read locally."), &tools, Some(Effort::Low)),
+                Specials::Keep
+            ),
+            "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\n\
+             Knowledge cutoff: 2024-06\n\nReasoning: low\n\n\
+             # Valid channels: analysis, commentary, final. Channel must be included for every message.\n\
+             Calls to these tools must go to the commentary channel: 'functions'.<|end|>\
+             <|start|>developer<|message|># Instructions\n\nRead locally.\n\n\
+             # Tools\n\n## functions\n\nnamespace functions {\n\n\
+             // Read a file.\ntype read = () => any;\n\n} // namespace functions<|end|>"
+        );
+        assert_eq!(
+            harmony
+                .tokenizer
+                .decode(&harmony.equip(&tools), Specials::Keep),
+            "<|start|>developer<|message|># Tools\n\n## functions\n\nnamespace functions {\n\n\
+             // Read a file.\ntype read = () => any;\n\n} // namespace functions<|end|>"
+        );
+    }
+
+    #[test]
+    fn chooses_effort_and_omits_an_empty_developer_message() {
+        let harmony = template();
+        for (effort, label) in [
+            (None, "medium"),
+            (Some(Effort::Medium), "medium"),
+            (Some(Effort::Xhigh), "high"),
+        ] {
+            let tokens = harmony.open(None, &[], effort);
+            let prompt = harmony.tokenizer.decode(&tokens, Specials::Keep);
+            assert!(prompt.contains(&format!("Reasoning: {label}\n\n")));
+            assert_eq!(prompt.matches("<|start|>").count(), 1);
+            assert!(!prompt.contains("Calls to these tools"));
+        }
     }
 }
