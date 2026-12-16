@@ -18,6 +18,8 @@ mod a_beam_reads_up_to_its_slot_what_its_mask_admits;
 mod a_beam_step_answers_what_the_interpreter_answers;
 mod a_bidirectional_attention_adds_its_relative_bias_through_the_engine;
 mod a_bound_guest_holds_its_scratch_as_state;
+#[cfg(feature = "cuda")]
+mod a_bounded_replay_serves_under_generated_regions;
 mod a_buffer_asked_after_ready_is_refused_by_name;
 mod a_buffer_frees_after_another_context_closes;
 mod a_capability_typed_abi_enforces_capture_safety_and_sanitizer;
