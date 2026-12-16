@@ -228,10 +228,13 @@ impl Rows {
     }
 
     /// The chunks a sequence holds by ref. Folded window rows live in the
-    /// record's fixed ring, with one window buffer chunk for unfolded rows.
+    /// fixed rings, with one window buffer chunk for unfolded rows.
     pub(crate) fn sequence_chunks(&self, paging: Paging) -> u32 {
+        let window = self.ring.as_ref().map_or(0, |ring| {
+            Layout::least_record_slots(ring.pieces).saturating_add(1)
+        });
         self.least_chunks(paging.pages_per_slot)
-            .saturating_add(self.ring.as_ref().map_or(0, |ring| ring.pieces + 1))
+            .saturating_add(window)
     }
 
     pub(crate) fn window_chunks(&self, pages: impl Iterator<Item = u32>) -> u32 {
@@ -262,8 +265,7 @@ impl Rows {
         })
     }
 
-    /// The bytes one token takes across every kv row, and a working set's
-    /// state rows, unaligned: an estimate before any recipe.
+    /// Test-only estimate of one token across every KV row and unaligned state.
     pub fn estimate(trace: &Trace, page_size: u32) -> Result<(u64, u64, u64)> {
         let facts = Facts::default();
         let mut token = 0u64;

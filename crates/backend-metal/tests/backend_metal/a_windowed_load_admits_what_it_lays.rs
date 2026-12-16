@@ -74,7 +74,7 @@ fn a_windowed_load_admits_what_it_lays() {
 
     // End the global KV list at the last slot of a chunk and the state at a
     // segment boundary, so one more page needs room below the activation.
-    let fixed = 1 + layout.tables + layout.ring_pieces + 1;
+    let fixed = 1 + layout.tables + 2 * layout.ring_pieces + 1;
     let bottom = (fixed + 2).next_multiple_of(layout.segment_chunks);
     let context = (bottom - fixed) * list.per_chunk * layout.page_size;
     let probe = load(context, 256 << 20).expect("the fire at the test context");
@@ -95,6 +95,7 @@ fn a_windowed_load_admits_what_it_lays() {
     let ledger = shell.ledger();
     assert!(ledger.bytes(Class::Model) + ledger.bytes(Class::Fire) <= placed);
     assert!(placed <= allowance);
+
     drop(shell);
 
     assert!(
