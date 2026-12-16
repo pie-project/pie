@@ -385,7 +385,7 @@ mod tests {
             }
         }
         let tmp = Gone(dir.clone());
-        let mini = poem_compiler::catalog::parse("flux2-mini-bf16-kv-bf16")
+        let mini = poem_compiler::catalog::parse("flux2_mini-bf16-kv-bf16")
             .expect("flux2-mini parses")
             .trace(poem_ir::Platform::Cerebras);
         let o = crate::kernels_cerebras::compile::stream::Options {

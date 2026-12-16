@@ -1108,7 +1108,7 @@ fn catalog_deployment_leaf_elemwise_census_across_all_6_backends() {
         "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16",
         "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16",
         "inkling2-mini-l12-e16-bf16-kv-bf16",
-        "ltx25-mini-bf16-kv-bf16",
+        "ltx25_mini-bf16-kv-bf16",
         "muse-spark-open-mini-l4-bf16-kv-bf16",
         "qwen3-tts-0.6b-bf16-kv-bf16",
     ];

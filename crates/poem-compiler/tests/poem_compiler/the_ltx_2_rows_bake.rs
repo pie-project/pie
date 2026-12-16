@@ -1,14 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ltx_2_dims::{self as model, Dims};
-use poem::generative::ScheduleKind;
 use poem::{
     Attn, Def, Dim, Dtype, Elemwise, GeomKind, Operands, Operation, Platform, RaggedMask, Request,
     RopeForm, RuntimeInput, Selection, Trace, Ty, ValueId,
 };
 
 const FLAGSHIP: &str = "ltx25-bf16-kv-bf16";
-const MINI: &str = "ltx25-mini-bf16-kv-bf16";
+const MINI: &str = "ltx25_mini-bf16-kv-bf16";
 const ROWS: [&str; 2] = [FLAGSHIP, MINI];
 
 const PLATFORMS: [Platform; 4] = [
@@ -18,15 +17,8 @@ const PLATFORMS: [Platform; 4] = [
     Platform::Vulkan,
 ];
 
-fn row(deployment: &str) -> &'static poem_compiler::catalog::Deployment {
-    poem_compiler::catalog::repository()
-        .deployment(deployment)
-        .unwrap_or_else(|| {
-            let names: Vec<&str> = poem_compiler::catalog::deployments()
-                .map(|row| row.name.as_str())
-                .collect();
-            panic!("this build ships no `{deployment}`; rows are {names:#?}")
-        })
+fn row(deployment: &str) -> poem_compiler::catalog::Deployment {
+    poem_compiler::testing::deployment(deployment)
 }
 
 fn trace(deployment: &str, platform: Platform) -> Trace {
@@ -309,9 +301,17 @@ fn every_rope_is_one_ladder_across_the_row() {
     }
 }
 
+/// The whole number the deployment's facts state under `name`.
+fn fact(facts: &poem::facts::Facts, name: &str) -> i64 {
+    match facts.iter().find(|(n, _)| n == name) {
+        Some((_, poem::facts::FactValue::Int(v))) => *v,
+        other => panic!("`{name}` is no stated whole number: {other:?}"),
+    }
+}
+
 fn the_generative_facts_state_the_readings_the_latent_and_the_schedule() {
     for deployment in ROWS {
-        let facts = row(deployment).generative().expect("facts");
+        let facts = row(deployment).facts().expect("facts");
         let d = dims(deployment);
         let names = trace(deployment, Platform::Cuda)
             .facts
@@ -327,22 +327,43 @@ fn the_generative_facts_state_the_readings_the_latent_and_the_schedule() {
             names, want,
             "{deployment}: the decode reading iff the row carries the VAE"
         );
-        let latent = facts.latent.expect("a latent space");
-        assert_eq!(latent.channels, d.channels, "{deployment}");
         assert_eq!(
-            (latent.spatial_compression, latent.temporal_compression),
+            fact(&facts, "latent.channels"),
+            i64::from(d.channels),
+            "{deployment}"
+        );
+        assert_eq!(
+            (
+                fact(&facts, "latent.spatial_compression"),
+                fact(&facts, "latent.temporal_compression")
+            ),
             (32, 8)
         );
-        let schedule = facts.schedule.as_ref().expect("a schedule");
-        assert_eq!(schedule.kind, ScheduleKind::Flow);
-        assert_eq!(schedule.train_steps, model::TRAIN_STEPS);
-        assert_eq!(schedule.boundary, None, "one backbone");
-        assert_eq!(
-            schedule.pinned_sigmas,
-            model::DISTILLED_SIGMAS.to_vec(),
-            "{deployment}: the distilled row pins eight sigmas for BOTH modalities"
+        // The program runs its flow schedule as its `schedule` reading over
+        // the distilled sigmas its library binds, one backbone for both
+        // modalities, and states none as a fact.
+        assert!(
+            !facts.iter().any(|(n, _)| n.starts_with("schedule.")),
+            "{deployment}"
         );
     }
+    let lib = std::fs::read_to_string(poem_compiler::catalog::models_dir().join("lib/ltx2.poem"))
+        .expect("the library reads");
+    let distilled: Vec<f32> = (lib.lines())
+        .find_map(|line| line.strip_prefix("DISTILLED = ["))
+        .expect("the library binds its distilled sigmas")
+        .trim_end_matches(']')
+        .split(',')
+        .map(|sigma| sigma.trim().parse().expect("a sigma"))
+        .collect();
+    assert_eq!(distilled, model::DISTILLED_SIGMAS.to_vec());
+    let schedule = format!("DISTILLED, {})", model::TRAIN_STEPS);
+    assert!(
+        lib.lines()
+            .any(|line| line.contains("pinned_flow_sigmas(") && line.contains(&schedule)),
+        "the schedule reading pins the distilled sigmas over {} steps",
+        model::TRAIN_STEPS
+    );
 }
 
 fn every_block_table_folds_into_a_copy_of_the_vector_the_stack_shares() {

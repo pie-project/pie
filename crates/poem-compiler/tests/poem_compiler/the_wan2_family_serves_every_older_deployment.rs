@@ -42,13 +42,14 @@ fn each_minimum_fault_is_caught() {
 }
 
 /// A14B's two experts compile to one stretch of token rows and one of
-/// voxels, in the older package as in the program: the gate compares the
-/// two traces, and a script that returns to an axis is alike in both.
+/// voxels in the program, as in the older package while it was here: the
+/// gate compares the two traces, and a script that returns to an axis is
+/// alike in both.
 #[test]
 fn both_experts_compile_as_one_stretch_of_each_axis() {
-    let older = poem_compiler::catalog::deployment("wan22-t2v-a14b-bf16-kv-bf16")
-        .expect("the catalog serves A14B")
-        .trace(poem::Platform::Cuda);
+    let older = (poem_compiler::catalog::repository())
+        .deployment("wan22-t2v-a14b-bf16-kv-bf16")
+        .map(|d| d.trace(poem::Platform::Cuda));
     let program = poem::star::Program::open(
         &poem::star::Source::dir(crate::equivalence::models()),
         "wan22_t2v_a14b.poem",
@@ -57,7 +58,9 @@ fn both_experts_compile_as_one_stretch_of_each_axis() {
     .expect("the program traces");
     let budgets = poem_compiler::Budgets::of(poem_compiler::Budget::new(4, 64))
         .with_voxels(poem_compiler::VoxelLadder::new(64, 1));
-    for (from, trace) in [("the older package", &older), ("the program", &program)] {
+    let traces =
+        (older.iter().map(|trace| ("the older package", trace))).chain([("the program", &program)]);
+    for (from, trace) in traces {
         let velocities = trace.outputs.iter().filter(|o| o.name == "velocity");
         assert_eq!(velocities.count(), 2, "{from}: a velocity an expert");
         poem_compiler::compile_axes(trace, &budgets, &poem_compiler::DeviceProfile::default())

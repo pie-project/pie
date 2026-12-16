@@ -102,13 +102,13 @@ pub fn of_artifact(
 
 #[cfg(test)]
 pub fn of(deployment: Option<&str>) -> Option<GenerativeFacts> {
-    let deployment = runtime::catalog::catalog().parse(deployment?)?;
+    let deployment = poem_compiler::catalog::parse(deployment?)?;
     from_deployment(&deployment)
 }
 
 #[cfg(test)]
 pub fn traced(deployment: &str) -> Option<poem::Trace> {
-    let deployment = runtime::catalog::catalog().parse(deployment)?;
+    let deployment = poem_compiler::catalog::parse(deployment)?;
     deployment.try_trace(poem::Platform::Cuda).ok()
 }
 
@@ -194,7 +194,7 @@ impl Schedule {
 mod tests {
     use super::*;
 
-    const FLUX2_KLEIN: &str = "flux2-klein-4b-bf16-kv-bf16";
+    const FLUX2_KLEIN: &str = "flux2_klein_4b-bf16-kv-bf16";
 
     #[test]
     fn facts_every_case() {
@@ -215,10 +215,21 @@ mod tests {
             "{:?}",
             facts.switches
         );
-        let latent = facts.latent.expect("a denoiser has a latent space");
-        assert_eq!(latent.spatial_compression, 8);
-        let schedule = facts.schedule.expect("a denoiser has a schedule");
-        assert_eq!(schedule.kind, "flow");
+        // A program states its latent space as named facts, and computes its
+        // schedule in its `schedule` reading, stating none.
+        assert!(facts.latent.is_none() && facts.schedule.is_none());
+        assert!(
+            facts
+                .facts
+                .contains(&"latent.spatial_compression = 8".to_string()),
+            "{:?}",
+            facts.facts
+        );
+        assert!(
+            !facts.facts.iter().any(|f| f.starts_with("schedule.")),
+            "{:?}",
+            facts.facts
+        );
         assert!(
             facts.inputs.contains(&"latents[voxel, 32]".to_string()),
             "{:?}",

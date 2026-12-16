@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use backend_cerebras::reading::{Denoise, Reading};
+use backend_cerebras::reading::Reading;
 use backend_cpu::Forward;
 use backend_cpu::forward::{Captured, Output, StreamStep, Values};
 use poem_ir::{Request, Trace};
@@ -180,8 +180,7 @@ fn flux_2_minis_denoise_loop_answers_diffusers() {
     compile(&trace, &gold, &prog);
     let reading = Reading::open(&prog).expect("host.json states the reading");
     let mut host = Forward::host(trace.clone());
-    let image_rows = grid()[1] * grid()[2] / 4;
-    let d = Denoise::of(MINI, 2, Some(image_rows)).expect("the poem states a flow schedule");
+    let d = common::denoise(&trace, 2);
     eprintln!("sigmas {:?}", d.sigmas);
     let (latent, _) = d
         .run(&mut inputs, reading.classes.len(), |_, ins| {

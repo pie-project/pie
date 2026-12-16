@@ -338,13 +338,9 @@ fn inkling_splits_through_its_convolutions_and_biased_attention() {
 /// are cut with its heads.
 #[test]
 fn a_diffusion_transformers_q_and_k_norm_their_shares() {
-    for row in ["wan22-mini-d128-bf16-kv-bf16", "ltx25-mini-bf16-kv-bf16"] {
-        let whole = crate::catalog::deployment(row)
-            .expect("the one-rank row")
-            .trace(Platform::Cuda);
-        let split = crate::catalog::deployment(&format!("{row}-tp2"))
-            .expect("the row splits two ways")
-            .trace(Platform::Cuda);
+    for row in ["wan22_mini_d128-bf16-kv-bf16", "ltx25_mini-bf16-kv-bf16"] {
+        let whole = crate::testing::deployment(row).trace(Platform::Cuda);
+        let split = crate::testing::deployment(&format!("{row}-tp2")).trace(Platform::Cuda);
         let count = |trace: &poem_ir::Trace, op: &str| {
             (trace.nodes.iter())
                 .filter(|node| poem_ir::Operands::name(&node.op) == op)

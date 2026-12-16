@@ -9,7 +9,7 @@ mod common;
 use std::path::Path;
 
 use backend_cpu::Forward;
-use common::{MINI, rows};
+use common::rows;
 use engine::channel::{ChannelId, ChannelRegistration};
 use engine::fire::{Attachment, FrameSubmission, Lane, Readout, Step};
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
@@ -305,8 +305,7 @@ fn host_loop(steps: u32, context: &[f32]) -> Vec<Vec<f32>> {
     })
     .expect("flux2-mini loads");
     let image_rows = common::grid()[1] * common::grid()[2] / 4;
-    let d = backend_cerebras::reading::Denoise::of(MINI, steps, Some(image_rows))
-        .expect("a flow schedule");
+    let d = common::denoise(&trace, steps);
     let mut inputs = common::inputs();
     let mut ctx = context.to_vec();
     ctx.resize((rows() + image_rows as usize) * HIDDEN, 0.0);

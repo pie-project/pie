@@ -2179,12 +2179,10 @@ mod lb1_tests {
                 "gemma4_diffusion",
                 "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16",
             ),
-            ("flux2", "flux2-mini-bf16-kv-bf16"),
             ("gemma4", "gemma4-sim-bf16-kv-bf16"),
             ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16"),
             ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
             ("llama3", "llama33-70b-mini-l4-bf16-kv-bf16"),
-            ("ltx2", "ltx25-mini-bf16-kv-bf16"),
             ("mimo2", "mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16"),
             ("minimax_h3", "minimax-h3-fl2va-bf16-kv-bf16"),
             ("muse_glimmer", "muse-glimmer-30b-mini-l24-bf16-kv-bf16"),
@@ -2194,7 +2192,6 @@ mod lb1_tests {
             ("qwen3_moe", "qwen3-30b-a3b-mini-bf16-kv-bf16"),
             ("qwen3_tts", "qwen3-tts-0.6b-bf16-kv-bf16"),
             ("qwen4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
-            ("wan2", "wan22-mini-d128-bf16-kv-bf16"),
             ("lfm3", "lfm3-1.7b-mini-bf16-kv-bf16"),
             ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
             ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
@@ -2218,7 +2215,6 @@ mod lb1_tests {
             ("phi4", "phi4-mini-sim-bf16-kv-bf16"),
             ("qwen25_vl", "qwen25-vl-mini-bf16-kv-bf16"),
             ("qwen3_vl", "qwen3-vl-mini-bf16-kv-bf16"),
-            ("qwen25", "qwen25-mini-bf16-kv-bf16"),
             ("unlimited_ocr", "unlimited-ocr-mini-bf16-kv-bf16"),
             ("voxcpm2", "voxcpm2-mini-bf16-kv-bf16"),
             ("whisper", "whisper-mini-bf16-kv-bf16"),
@@ -2308,8 +2304,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            74,
-            "expected 74 single-file model packages in models/"
+            70,
+            "expected 70 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();

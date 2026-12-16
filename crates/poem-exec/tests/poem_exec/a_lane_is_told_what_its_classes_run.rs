@@ -59,7 +59,7 @@ type Told<'a> = (&'a [(&'a str, &'a str)], (bool, bool, &'a [&'a str]));
 fn a_lane_is_told_what_its_classes_run_every_case() {
     let rows: [(&str, &[Told]); 5] = [
         (
-            "flux2-klein-4b-bf16-kv-bf16",
+            "flux2_klein_4b-bf16-kv-bf16",
             &[
                 (&[("reading", "text")], (true, true, &["hidden"])),
                 (
@@ -88,7 +88,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "flux2-mini-bf16-kv-bf16",
+            "flux2_mini-bf16-kv-bf16",
             &[
                 (
                     &[("reading", "denoise"), ("stream", "latents")],
@@ -101,7 +101,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "wan22-mini-nano-bf16-kv-bf16",
+            "wan22_mini_nano-bf16-kv-bf16",
             &[
                 (
                     &[("reading", "denoise"), ("stream", "latents")],
