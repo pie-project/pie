@@ -9,17 +9,7 @@ use serde_json::Value;
 
 use crate::template::{CLOSE, OPEN, SEP};
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Event {
-    /// A chunk of the model's reasoning.
-    Reasoning(String),
-    /// The reasoning ended.
-    ReasoningEnd,
-    /// A chunk of content.
-    Text(String),
-    /// A complete tool call.
-    ToolCall(ToolCall),
-}
+pub use chat::serve::Event;
 
 /// The ids of the tokens a tag is written with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +249,26 @@ fn object(arguments: &[(String, String, String)]) -> String {
         })
         .collect();
     format!("{{{}}}", items.join(","))
+}
+
+impl chat::serve::Read for Demux {
+    fn feed(&mut self, token: u32) -> Vec<Event> {
+        Demux::feed(self, token)
+    }
+
+    /// What was held: read whether it goes out or not, so the calls and the
+    /// reasoning are the whole answer's.
+    fn finish(&mut self, _cut: bool, _finish: Option<inferlet_wire::Finish>) -> Vec<Event> {
+        Demux::finish(self)
+    }
+
+    fn reasoning(&mut self) -> String {
+        std::mem::take(&mut self.reasoning_text)
+    }
+
+    fn tool_calls(&mut self, _sent: Vec<ToolCall>) -> Vec<ToolCall> {
+        std::mem::take(&mut self.tool_calls)
+    }
 }
 
 #[cfg(test)]

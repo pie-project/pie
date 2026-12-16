@@ -168,6 +168,20 @@ impl Demux {
     }
 }
 
+impl chat::serve::Unnamed for Demux {
+    fn feed(&mut self, token: u32) -> Vec<Event> {
+        Demux::feed(self, token)
+    }
+
+    fn finish(&mut self, stopped: bool) -> Vec<Event> {
+        Demux::finish(self, stopped)
+    }
+
+    fn reasoning(&mut self) -> String {
+        std::mem::take(&mut self.reasoning_text)
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
