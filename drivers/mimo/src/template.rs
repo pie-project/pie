@@ -69,8 +69,10 @@ impl Variant {
                 p.control(THINK_OPEN)
                     .data(&m.reasoning)
                     .control(THINK_CLOSE);
+                p.answer(&m.content, THINK_OPEN, THINK_CLOSE);
+            } else {
+                p.data(&m.content);
             }
-            p.data(&m.content);
             for call in &m.tool_calls {
                 p.control("<tool_call><function=").data(&call.name);
                 p.control(">");

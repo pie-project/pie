@@ -607,6 +607,9 @@ impl Body<'_, '_> {
                 };
                 self.matvec(self.r.resolve(*x), op, experts, &outs)
             }
+            Operation::Attn(Attn::Paged { ahead: Some(_), .. }) if !self.r.stream => {
+                Err(format!("{name}: a window that ends ahead of its row"))
+            }
             Operation::Attn(Attn::Paged {
                 plan,
                 cache,

@@ -111,7 +111,7 @@ def nemotron_asr(c):
         return [
             checkpoint(
                 "hf",
-                recognizes = lambda ckpt: has("encoder_projector.weight") and has("joint.head.weight") and has("decoder.lstm.weight_ih_l0"),
+                recognizes = lambda ckpt: has("prompt_projector.linear_1.weight") and has("joint.head.weight") and has("decoder.lstm.weight_ih_l0"),
                 extra = lambda b, s: read_hf(b, s, c),
             ),
         ]

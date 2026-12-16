@@ -579,3 +579,11 @@ that behavior.
 - Checkpoint exprs gain `.sum(axes)` (keepdim, f32 accumulation) for weight-norm (wav2vec2, HiFi-GAN vocoders).
 - Pre-existing fidelity bugs get fixed after the family commit and are checked against HF; the old gate rows are marked intended divergences.
 - Machine rules: no pattern kills; full-release tests run under /root/pie-targets/bigmem.lock (shared 50 GB cgroup).
+- Open, left as it is: Llama 1's raw prompts that spell a marker beside a word. Its normalizer
+  also prepends `▁`, so Hugging Face reads `</s>` in `a</s>b` as text, and in `a </s><s>b` reads
+  `</s>` as the token and `<s>` as text; ours reads each as its token. A raw prompt's spelled
+  marker means the token. Chat text is the marked encode's (control against data), where a typed
+  `</s>` stays text.
+- **Open: two window differences from the references, left as they are.**
+  - DFlash: SGLang keeps the keys at a distance `<= W` behind a row; ours keeps `<= W - 1`.
+  - DiffusionGemma: in Transformers every canvas row reads the same last `W - 1` cached keys and the whole canvas; in ours the window slides with each row.

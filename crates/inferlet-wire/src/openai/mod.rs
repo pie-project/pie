@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 use crate::envelope::Envelope;
 use crate::error::ApiError;
 use crate::reply::{Finished, Logprob, Token};
-use crate::request::{LogprobsMode, MAX_TOP_LOGPROBS, ResponseFormat, StructuralTag, Structure};
+use crate::request::{
+    ChatRequest, Effort, LogprobsMode, MAX_TOP_LOGPROBS, ResponseFormat, StructuralTag, Structure,
+    Thinking,
+};
 
 pub mod chat;
 pub mod completions;
@@ -119,6 +122,43 @@ pub(crate) fn vllm_prompt_logprobs(prompt: &[(Token, Option<Logprob>)], top: usi
         Value::Object(row)
     });
     Value::Array(rows.collect())
+}
+
+/// Reads a stated reasoning effort into `req`: OpenAI's values, the same in
+/// both of its APIs (`none` switches thinking off; `max` is the highest, as
+/// `xhigh`), and any other is refused. `param` is where the request states it.
+fn reasoning_effort(
+    req: &mut ChatRequest,
+    stated: Option<&Value>,
+    param: &str,
+) -> Result<(), ApiError> {
+    let Some(stated) = stated.filter(|stated| !stated.is_null()) else {
+        return Ok(());
+    };
+    let effort = match stated.as_str() {
+        Some("none") => None,
+        Some("minimal" | "low") => Some(Effort::Low),
+        Some("medium") => Some(Effort::Medium),
+        Some("high") => Some(Effort::High),
+        Some("xhigh" | "max") => Some(Effort::Xhigh),
+        _ => {
+            return Err(invalid(
+                format!(
+                    "`{param}` is `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`, \
+                     not {stated}"
+                ),
+                Some(param),
+            ));
+        }
+    };
+    req.effort_none = effort.is_none();
+    req.thinking = if req.effort_none {
+        Thinking::Disabled
+    } else {
+        Thinking::Enabled
+    };
+    req.effort = effort;
+    Ok(())
 }
 
 fn logprobs_mode(mode: Option<String>) -> Result<LogprobsMode, ApiError> {

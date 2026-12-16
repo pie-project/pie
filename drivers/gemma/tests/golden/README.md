@@ -18,6 +18,10 @@ Google's Gemma 2 and 3 repos are gated, so those are mirrors.
 - `render.expected.json`: for each, the text the release's template renders
   and the tokens its tokenizer encodes that to, or the words the template
   refuses the conversation in.
+- `marked.json`: the rows whose messages spell a marker. The release makes
+  that marker of them and the driver does not: each row names the markers
+  and holds the driver's tokens, the release's staying beside them in
+  `render.expected.json`. `GOLDEN_WRITE=1` writes it anew.
 
 `src/golden.rs` checks both. The text needs nothing on hand; the tokens, and
 a forced call spelled in them, need the releases' tokenizers:
@@ -63,7 +67,8 @@ Gemma 4 without tools or thinking is otherwise unchanged.
 - A result that follows no call is dropped, as Gemma 4's template drops it.
 - Gemma 3's template takes the first part alone of a system message of several.
   The driver writes them all.
-- The template's `preserve_thinking` is not read: past thoughts are written
-  only after the last user message.
+- Past thoughts are written only after the last user message; with
+  `chat_template_kwargs.preserve_thinking`, a turn that made calls keeps its
+  own too, as Gemma 4's template does.
 
 DiffusionGemma is not this driver's: it draws a block at a time.

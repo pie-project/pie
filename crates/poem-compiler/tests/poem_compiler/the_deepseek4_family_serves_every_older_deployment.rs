@@ -3,21 +3,20 @@
 //! program, gated weight by weight and, where it states one dtype, imported
 //! to it as its target; its kv rows by the kv dtype; its draft heads (V4's
 //! MTP, V4.1's DSpark) parts a checkpoint may ship; DeepSeek's releases,
-//! the small base's transformers names and its GGUF read as the older
-//! package reads them; and a program that drafts, quantizes or keeps its
+//! the small base's transformers names read as the older package reads
+//! them; and a program that drafts, quantizes or keeps its
 //! rows otherwise caught.
 
 use std::collections::BTreeSet;
 
-use poem::star::{Program, Source};
+use poem::star::{Fit, Program, Shelf, Source};
 
 use crate::equivalence::deepseek4::{
-    Experts, ds4_base_gguf, ds4_base_hf, ds4_release, released_fp8, v4_flash, v4_flash_mini,
-    v41_flash_mini,
+    Experts, ds4_base_hf, ds4_release, released_fp8, v4_flash, v4_flash_mini, v41_flash_mini,
 };
 use crate::equivalence::qwen::closure;
 use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, gate_with, models};
-use crate::sparse_gguf;
+use crate::sparse_gguf::{self, Kv};
 
 /// Each size's model id and the entry serving it.
 const MOVED: [(&str, &str); 8] = [
@@ -298,16 +297,71 @@ fn the_small_base_reads_its_transformers_names() {
     assert!(alike.contract, "{alike:?}");
 }
 
+/// What every block of llama.cpp's DeepSeek-V4 GGUFs holds, V4's and V4.1's
+/// alike (`huihui-ai/Huihui-DeepSeek-V4-Flash-0731-abliterated-GGUF` at
+/// `a8dfba9c`, `antirez/deepseek-v4.1-flash-gguf` at `d87feb39`), from their
+/// headers.
+const GGUF_BLOCK: [&str; 23] = [
+    "attn_kv.weight",
+    "attn_kv_a_norm.weight",
+    "attn_norm.weight",
+    "attn_output_a.weight",
+    "attn_output_b.weight",
+    "attn_q_a.weight",
+    "attn_q_a_norm.weight",
+    "attn_q_b.weight",
+    "attn_sinks.weight",
+    "ffn_down_exps.weight",
+    "ffn_down_shexp.weight",
+    "ffn_gate_exps.weight",
+    "ffn_gate_inp.weight",
+    "ffn_gate_shexp.weight",
+    "ffn_norm.weight",
+    "ffn_up_exps.weight",
+    "ffn_up_shexp.weight",
+    "hc_attn_base.weight",
+    "hc_attn_fn.weight",
+    "hc_attn_scale.weight",
+    "hc_ffn_base.weight",
+    "hc_ffn_fn.weight",
+    "hc_ffn_scale.weight",
+];
+
 #[test]
-fn the_small_base_s_gguf_reads_as_the_older_package_reads_it() {
-    let scratch = Scratch::new("ds4-base-gguf");
-    let src = sparse_gguf::sized(&scratch.path().join("model.gguf"), &ds4_base_gguf());
-    let alike = gate(
-        "dsv4-base-bf16-kv-bf16",
-        "deepseek_v4_base.poem",
-        Some(&src),
-        None,
-    )
-    .unwrap_or_else(|e| panic!("{e}"));
-    assert!(alike.contract, "{alike:?}");
+fn a_published_gguf_is_refused_by_name_and_read_by_no_family() {
+    let dir = Scratch::new("ds4-gguf");
+    let mut shelf = Shelf::over(Source::dir(models()));
+    for (arch, blocks) in [("deepseek4", 43), ("deepseek41", 40)] {
+        let mut names: Vec<String> = ["token_embd.weight", "output_norm.weight", "output.weight"]
+            .map(str::to_string)
+            .to_vec();
+        for l in 0..blocks {
+            names.extend(GGUF_BLOCK.iter().map(|leaf| format!("blk.{l}.{leaf}")));
+        }
+        let path = dir.path().join(format!("{arch}.gguf"));
+        let kvs = [("general.architecture", Kv::Str(arch.into()))];
+        sparse_gguf::write(&path, &kvs, &names);
+        let src = ztensor_compat::index(&path).unwrap();
+        let mut refusing = BTreeSet::new();
+        for stem in poem_compiler::catalog::entries() {
+            let entry = format!("{stem}.poem");
+            let program = shelf.open(&entry).unwrap();
+            let fit = program.fits(&src);
+            if !program.files().any(|f| f == "lib/deepseek4.poem") {
+                assert!(matches!(fit, Fit::Foreign), "{arch}: {entry} recognizes it");
+                continue;
+            }
+            let Fit::Misfit(why) = fit else {
+                panic!("{arch}: {entry} takes the GGUF for its own");
+            };
+            assert!(
+                why.contains("DeepSeek-V4's GGUF format is not supported"),
+                "{entry}: {why}"
+            );
+            refusing.insert(entry);
+        }
+        for (_, entry) in MOVED {
+            assert!(refusing.contains(entry), "{arch}: {entry}");
+        }
+    }
 }

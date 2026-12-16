@@ -16,6 +16,8 @@ pub const COMPAT_ROUTES: &[(&str, &str)] = &[
     ("/v1/responses", "compat-openai"),
     ("/v1/embeddings", "compat-openai"),
     ("/v1/images/generations", "compat-openai"),
+    ("/v1/audio/transcriptions", "compat-openai"),
+    ("/v1/audio/translations", "compat-openai"),
     ("/v1/messages", "compat-anthropic"),
     ("/v1beta/models/{model}", "compat-gemini"),
 ];

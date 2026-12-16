@@ -13,10 +13,7 @@ const MINI: &str = "owl2_mini.poem";
 #[test]
 fn every_older_deployment_is_served_by_its_size_s_program() {
     let mut gated = (0, 0);
-    for d in poem_compiler::catalog::repository()
-        .deployments()
-        .filter(|d| d.package().is_some_and(|p| p.name() == "owl2"))
-    {
+    for d in crate::equivalence::retired::older_of("owl2") {
         let (entry, c) = match d.model.id.as_str() {
             "owlv2-base-patch16-ensemble" => ("owlv2_base_patch16_ensemble.poem", OWLV2_BASE),
             "owlv2-large-patch14-ensemble" => ("owlv2_large_patch14_ensemble.poem", OWLV2_LARGE),

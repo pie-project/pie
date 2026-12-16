@@ -153,7 +153,6 @@ def text_encoder(c, kv):
     s = struct(
         embed = embed(c.te_vocab, c.te_hidden, group = "proj"),
         layers = [te_layer(c, kv) for _ in range(c.te_layers)],
-        norm = rmsnorm(c.te_hidden, eps = c.te_eps),
     )
 
     def forward(s, arm):
@@ -162,9 +161,10 @@ def text_encoder(c, kv):
         y = s.embed(arm.tokens())
         for layer in s.layers:
             y = layer(y, arm, plan, positions)
-        h = s.norm(y)
-        output("hidden", h)
-        return h
+        # Before the encoder's final norm: the rows the denoiser was trained on
+        # (diffusers' `QwenImage21Pipeline` takes its norm out for the call).
+        output("hidden", y)
+        return y
 
     return module(s, forward)
 
@@ -333,7 +333,6 @@ def checkpoints_of(c):
             reads.read(w.mlp.gate, n("mlp.gate_proj.weight"))
             reads.read(w.mlp.up, n("mlp.up_proj.weight"))
             reads.read(w.mlp.down, n("mlp.down_proj.weight"))
-        reads.read(te.norm.w, prefix + "norm.weight")
 
     def read_dit(reads, d, p):
         reads.read(d.img_in, p + "img_in.weight")
@@ -407,4 +406,9 @@ def qwen_image(c):
         checkpoints = checkpoints,
         latent = latent_space(channels = 64, spatial_compression = 16, temporal_compression = 1, first_frames = 1),
         driver = "latent",
+        # diffusers' `QwenImage21Pipeline`: its system turn's rows are cut.
+        driver_args = {
+            "prompt": "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+            "drop": 14,
+        },
     )

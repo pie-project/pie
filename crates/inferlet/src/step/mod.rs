@@ -786,9 +786,42 @@ pub fn stop(run: &mut Run) {
     }
 }
 
+/// A choice's generation: plain fires, or a block drafter's rounds.
+pub enum Generation {
+    Plain(Box<Run>),
+    Drafted {
+        m: Box<Dflash>,
+        /// The last token: the next round drafts after it.
+        anchor: u32,
+        /// The prefill's token is not yet handed out.
+        first: bool,
+    },
+}
+
+/// How a fire refused because the host stopped the process reads: this,
+/// then the reason. The runtime's `policy::STOPPED`.
+const STOPPED: &str = "stopped by policy: ";
+
+/// The host's reason for stopping the process, where that is what `error`
+/// says.
+#[must_use]
+pub fn stopped(error: &str) -> Option<String> {
+    let (_, reason) = error.split_once(STOPPED)?;
+    Some(reason.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_s_stop_is_told_from_an_error_by_its_words() {
+        assert_eq!(
+            stopped("submit: stopped by policy: over budget").as_deref(),
+            Some("over budget")
+        );
+        assert_eq!(stopped("submit: out of memory"), None);
+    }
 
     #[test]
     fn a_prompt_fits_up_to_what_a_sequence_holds() {

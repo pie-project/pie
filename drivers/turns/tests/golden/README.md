@@ -15,6 +15,10 @@ driver is held to the release and not to what pie served before it.
   turn marker, empty turns).
 - `render.expected.json`: for each, the text the release's template renders
   and the tokens its tokenizer encodes that to.
+- `marked.json`: the rows whose messages spell a marker. The release makes
+  that marker of them and the driver does not: each row names the markers
+  and holds the driver's tokens, the release's staying beside them in
+  `render.expected.json`. `GOLDEN_WRITE=1` writes it anew.
 
 `src/golden.rs` checks both. The text needs nothing on hand; the tokens need
 the releases' tokenizers:

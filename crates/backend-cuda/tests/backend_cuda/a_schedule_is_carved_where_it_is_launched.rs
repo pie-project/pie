@@ -61,7 +61,7 @@ impl ForwardHybrid for TokensAndLatents {
         let plan = ops::attn::plan(&txt, HEADS, HEADS, HEAD_DIM, None);
         let o = ops::attn::paged(
             &q, &plan, pages, None, HEAD_DIM, HEADS, SM_SCALE, false, None, true, None, None, None,
-            false, None, None, None,
+            false, None, None, None, None,
         )
         .0;
         let h = ops::linear::matmul(&o, &w("txt.o", WIDTH, HEAD_DIM));

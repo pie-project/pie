@@ -134,6 +134,7 @@ impl Build {
                 head_dim: 4,
                 kv_heads: 1,
                 causal: true,
+                ahead: None,
                 sm_scale: 1.0,
                 o,
                 selection: None,

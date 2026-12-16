@@ -66,6 +66,7 @@ fn the_minimax_h3_rows_bake_every_case() {
     the_modulation_is_a_lane_vector_and_every_gated_fold_folds_its_residual();
     the_gather_merges_four_lane_shaped_arms_back_onto_the_reading();
     the_positions_are_computed_in_the_graph_unless_given();
+    the_schedule_reading_reads_out_each_stream_s_grid();
 }
 
 fn the_positions_are_computed_in_the_graph_unless_given() {
@@ -406,9 +407,9 @@ fn the_generative_facts_state_the_readings_the_latent_and_two_shifts() {
         assert_eq!(
             names,
             if is_flagship(deployment) {
-                vec!["text", "denoise"]
+                vec!["text", "denoise", "schedule"]
             } else {
-                vec!["denoise"]
+                vec!["denoise", "schedule"]
             },
             "`{deployment}`: the readings a guest may name"
         );
@@ -616,5 +617,125 @@ fn the_video_and_reference_latents_are_patched_in_the_graph() {
                     == [Dim::Voxels, Dim::Const(u64::from(model::LATENT_CHANNELS))]),
             "`{deployment}`: the velocity reads out in the latent's own voxels"
         );
+    }
+}
+
+/// The rows the `schedule` lane of `plan` reads out as `name`, its `steps`
+/// input bound to `steps`: the traced nodes themselves, evaluated in f32.
+fn scheduled(plan: &Trace, name: &str, steps: u32) -> Vec<f32> {
+    fn at(plan: &Trace, id: poem_ir::ValueId, steps: u32, seen: &mut Seen) -> Vec<f32> {
+        if let Some(row) = seen.get(&id.0) {
+            return row.clone();
+        }
+        let row = match &plan.values[id.0 as usize].def {
+            Def::Input(RuntimeInput::Guest { id, .. }) => {
+                assert_eq!(plan.inputs[*id as usize].name, "steps");
+                vec![steps as f32]
+            }
+            Def::Op(node) => {
+                let Operation::Elemwise(op) = &plan.nodes[*node as usize].op else {
+                    panic!(
+                        "a schedule is elementwise: {:?}",
+                        plan.nodes[*node as usize]
+                    );
+                };
+                let mut of = |id| at(plan, id, steps, seen);
+                let zip = |x: Vec<f32>, y: Vec<f32>, f: &dyn Fn(f32, f32) -> f32| {
+                    (0..x.len().max(y.len()))
+                        .map(|i| f(x[i % x.len()], y[i % y.len()]))
+                        .collect::<Vec<f32>>()
+                };
+                match *op {
+                    Elemwise::Iota { width, .. } => (0..width).map(|i| i as f32).collect(),
+                    Elemwise::Fill { width, value, .. } => vec![value; width as usize],
+                    Elemwise::Cast { x, .. } => of(x),
+                    Elemwise::Unary { x, op, .. } => match op {
+                        poem_ir::UnaryOp::Floor => of(x).into_iter().map(f32::floor).collect(),
+                        poem_ir::UnaryOp::Neg => of(x).into_iter().map(|v| -v).collect(),
+                        other => panic!("a schedule takes no {other:?}"),
+                    },
+                    Elemwise::Binary { x, y, op, .. } => {
+                        use poem_ir::BinaryOp::{Add, Div, Eq, Lt, Max, Min, Mul, Sub};
+                        let f: &dyn Fn(f32, f32) -> f32 = match op {
+                            Add => &|a, b| a + b,
+                            Sub => &|a, b| a - b,
+                            Mul => &|a, b| a * b,
+                            Div => &|a, b| a / b,
+                            Max => &f32::max,
+                            Min => &f32::min,
+                            Lt => &|a, b| f32::from(u8::from(a < b)),
+                            Eq => &|a, b| f32::from(u8::from(a == b)),
+                            other => panic!("a schedule takes no {other:?}"),
+                        };
+                        zip(of(x), of(y), f)
+                    }
+                    Elemwise::Select { cond, a, b, .. } => {
+                        let (cond, a, b) = (of(cond), of(a), of(b));
+                        (0..cond.len().max(a.len()).max(b.len()))
+                            .map(|i| {
+                                let arm = if cond[i % cond.len()] != 0.0 { &a } else { &b };
+                                arm[i % arm.len()]
+                            })
+                            .collect()
+                    }
+                    ref other => panic!("a schedule takes no {other:?}"),
+                }
+            }
+            other => panic!("a schedule reads no {other:?}"),
+        };
+        seen.insert(id.0, row.clone());
+        row
+    }
+    type Seen = BTreeMap<u32, Vec<f32>>;
+    let out = plan
+        .outputs
+        .iter()
+        .find(|o| o.name == name)
+        .unwrap_or_else(|| panic!("the schedule reads out no `{name}`"));
+    at(plan, out.value, steps, &mut Seen::new())
+}
+
+/// The `schedule` lane, evaluated: `sigmas` is the fact's pinned grid point
+/// for point at the steps it pins, and 0 past them; each other stream's
+/// rows are its own shift's grid; every timestep is its sigma
+/// (`train_steps` is 1).
+fn the_schedule_reading_reads_out_each_stream_s_grid() {
+    for (deployment, steps, streams) in [
+        (FLAGSHIP, 49, &[("audio", 3.0), ("reference", 1.0)][..]),
+        (MINI, 49, &[("audio", 3.0), ("reference", 1.0)]),
+        ("minimax-h3-image-bf16-kv-bf16", 6, &[("reference", 1.0)]),
+        (
+            "minimax-h3-image-mini-bf16-kv-bf16",
+            6,
+            &[("reference", 1.0)],
+        ),
+    ] {
+        let plan = trace(deployment, Platform::Cuda);
+        let facts = row(deployment).generative().expect("facts");
+        let pinned = facts.schedule.expect("a schedule").pinned_sigmas;
+        assert_eq!(pinned.len(), steps);
+        let alike = |name: &str, want: &[f32]| {
+            let got = scheduled(&plan, name, steps as u32);
+            assert_eq!(got.len(), 64, "`{deployment}`: `{name}`");
+            for (i, got) in got.iter().enumerate() {
+                let want = want.get(i).copied().unwrap_or(0.0);
+                assert!(
+                    (got - want).abs() <= 2.0 * f32::EPSILON,
+                    "`{deployment}`: `{name}` {i} is {got}, not {want}"
+                );
+            }
+        };
+        alike("sigmas", &pinned);
+        alike("timesteps", &pinned);
+        for (stream, shift) in streams {
+            let grid: Vec<f32> = (0..steps)
+                .map(|i| {
+                    let t = 1.0 - i as f64 / steps as f64;
+                    (shift * t / (1.0 + (shift - 1.0) * t)) as f32
+                })
+                .collect();
+            alike(&format!("{stream}.sigmas"), &grid);
+            alike(&format!("{stream}.timesteps"), &grid);
+        }
     }
 }

@@ -65,6 +65,10 @@ mod tests {
         );
         assert!(find("nobody").is_none());
         assert!(DRIVERS.iter().any(|b| b.name == "chatml"));
+        assert!(
+            DRIVERS.iter().all(|b| b.name != "chat"),
+            "the library the drivers share is no driver"
+        );
         for b in DRIVERS {
             assert!(
                 b.component.starts_with(b"\0asm"),

@@ -807,11 +807,12 @@ def wan2(c):
             b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
         return checkpoints_of(c)
 
+    # No `driver`: a Wan model draws a clip, and the latent driver answers
+    # /v1/images/generations with pictures alone; `examples/text-to-media`
+    # serves it, its prompt read as written (`template = "{}"`).
     return model(
         s,
         forward,
         checkpoints = checkpoints,
         latent = latent_space(channels = c.channels, spatial_compression = c.spatial_compression, temporal_compression = 4, first_frames = 1),
-        # A denoiser with no text encoder beside it is no clip from a prompt.
-        driver = "latent" if s.te != None else None,
     )

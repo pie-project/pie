@@ -3,8 +3,8 @@
 //! qwen35 GGUF's tiled v-heads are gathered back into block order. No GGUF
 //! spelling of a tower or an MTP head is settled: serving one is refused.
 
-use crate::equivalence::program;
-use crate::sparse_gguf::{Kv, Scratch, sparse_by};
+use crate::programs::program;
+use crate::sparse_gguf::{Kv, Scratch, sized_stating, sparse_by};
 use poem::Dtype;
 
 /// What the program `entry` reads at bf16 of a GGUF stating `kvs`, `seed`
@@ -123,6 +123,61 @@ fn a_gguf_s_fused_projections_are_taken_apart() {
             let read = read_of(&log, &format!("layers.0.gdn.{weight}"));
             assert!(read.contains(&format!("blk.0.{from}")), "{name}: {read}");
         }
+    }
+}
+
+#[test]
+fn qwen3_next_s_betas_and_alphas_are_taken_apart_head_by_head() {
+    let seed: Vec<String> = (0..3).map(|l| format!("blk.{l}.ssm_ba.weight")).collect();
+    let scratch = Scratch::new("qwen3-next-ba");
+    let log = reads(&scratch, "qwen35_tiny.poem", &[arch("qwen3next")], &seed);
+    for (weight, rows) in [
+        ("in_b", "indices: [0, 1, 4, 5, 8, 9, 12, 13]"),
+        ("in_a", "indices: [2, 3, 6, 7, 10, 11, 14, 15]"),
+    ] {
+        let read = read_of(&log, &format!("layers.0.gdn.{weight}"));
+        assert!(
+            read.contains("blk.0.ssm_ba.weight") && read.contains(rows),
+            "{read}"
+        );
+    }
+}
+
+/// The names, shapes and architecture of published releases, read from their
+/// files' headers: each weight the entry serves is there, at its shape.
+#[test]
+fn a_published_gguf_holds_every_weight_its_entry_reads() {
+    let releases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("../fixtures/qwen35_gguf_headers.json")).unwrap();
+    let scratch = Scratch::new("qwen3-published");
+    for (i, release) in releases.iter().enumerate() {
+        let file = release["file"].as_str().unwrap();
+        let mut tensors = Vec::new();
+        for t in release["tensors"].as_array().unwrap() {
+            let name = t["name"].as_str().unwrap();
+            let shape: Vec<u64> = serde_json::from_value(t["shape"].clone()).unwrap();
+            match t["blocks"].as_array() {
+                None => tensors.push((name.to_string(), shape, true)),
+                Some(blocks) => tensors.extend(
+                    blocks
+                        .iter()
+                        .map(|l| (format!("blk.{l}.{name}"), shape.clone(), true)),
+                ),
+            }
+        }
+        let facts = &release["facts"];
+        let mut kvs = vec![arch(facts["general.architecture"].as_str().unwrap())];
+        // What tells a Bonsai release from Qwen 3.5's own.
+        if facts["prism.hadamard.block_size"].is_u64() {
+            kvs.push(("prism.hadamard.sign_values", Kv::I32s(vec![1])));
+            kvs.push(("prism.hadamard.gdn_v_grouped", Kv::Bool(true)));
+        }
+        let src = sized_stating(&scratch.0.join(format!("{i}.gguf")), &kvs, &tensors);
+        let program = program(&format!("{}.poem", release["entry"].as_str().unwrap()));
+        let holding = program.held_of(&src).unwrap();
+        let holding = holding.unwrap_or_else(|| panic!("{file}: no format reads it"));
+        assert_eq!(holding.missed, None, "{file}");
+        assert_eq!(holding.held, holding.weights, "{file}");
     }
 }
 

@@ -77,35 +77,58 @@ pub fn open(effort: &str, tools: &[String]) -> Vec<Piece> {
     out
 }
 
-pub fn system(text: &str) -> Vec<Piece> {
-    vec![
-        control("<|im_start|>system\n"),
-        data(text),
-        control(TURN_END),
-    ]
+/// A system message: each of its texts is a piece of its own, as in every
+/// turn.
+pub fn system<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<Piece> {
+    let mut out = vec![control("<|im_start|>system\n")];
+    out.extend(texts.map(data));
+    out.push(control(TURN_END));
+    out
 }
 
-/// A user turn's head, text and end; its pictures go between the head and
-/// the text.
-pub fn user(text: &str) -> [Piece; 3] {
-    [control("<|im_start|>user\n"), data(text), control(TURN_END)]
+/// A user turn's head and end; its texts ([`text`]) and pictures go between
+/// them in the order sent.
+pub fn user() -> [Piece; 2] {
+    [control("<|im_start|>user\n"), control(TURN_END)]
+}
+
+pub fn text(text: &str) -> Piece {
+    data(text)
 }
 
 /// One tool result.
-pub fn result(text: &str) -> Vec<Piece> {
-    vec![
-        control("<|im_start|>tool\n"),
-        data(text),
-        control(format!("\n{TURN_END}")),
-    ]
+pub fn result<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<Piece> {
+    let mut out = vec![control("<|im_start|>tool\n")];
+    out.extend(texts.map(data));
+    out.push(control(format!("\n{TURN_END}")));
+    out
+}
+
+/// An answer's texts without the spaces around the whole: a text of spaces
+/// alone at either end is emptied, and the next one trimmed.
+fn trimmed<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut texts: Vec<&str> = texts.collect();
+    for text in texts.iter_mut() {
+        *text = text.trim_start();
+        if !text.is_empty() {
+            break;
+        }
+    }
+    for text in texts.iter_mut().rev() {
+        *text = text.trim_end();
+        if !text.is_empty() {
+            break;
+        }
+    }
+    texts
 }
 
 /// An assistant turn: its reasoning (an empty block where it had none), its
 /// answer and its calls, each a name and its arguments' JSON; an error names
 /// a call whose arguments are not a JSON object.
-pub fn assistant(
+pub fn assistant<'a>(
     reasoning: &str,
-    answer: &str,
+    answer: impl Iterator<Item = &'a str>,
     calls: &[(&str, &str)],
 ) -> Result<Vec<Piece>, String> {
     let mut out = vec![
@@ -113,8 +136,8 @@ pub fn assistant(
         control("<think>"),
         data(reasoning.trim()),
         control("</think>"),
-        data(answer.trim()),
     ];
+    out.extend(trimmed(answer).into_iter().map(data));
     for (name, arguments) in calls {
         out.extend([
             control(format!("{TOOL_CALL_OPEN}\n")),

@@ -1,4 +1,4 @@
-use super::{Paged, PrefillPlan};
+use super::{Front, Paged, PrefillPlan};
 use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid};
 use crate::kernels_metal::error::Error;
 use crate::kernels_metal::tensor::{KvPool, Tensor};
@@ -77,7 +77,7 @@ pub fn try_paged(
     plan: &PrefillPlan,
     mask: Tensor,
     window: Option<u32>,
-    causal: bool,
+    front: Front,
     head_dim: u32,
     scale: f32,
     out: Tensor,
@@ -98,7 +98,7 @@ pub fn try_paged(
             mask_stride: plan.mask_stride,
         },
         window,
-        causal,
+        front,
         head_dim,
         scale,
         out,
@@ -119,7 +119,7 @@ pub fn try_tables(
     pool: &KvPool,
     plan: &Tables,
     window: Option<u32>,
-    causal: bool,
+    front: Front,
     head_dim: u32,
     scale: f32,
     out: Tensor,
@@ -157,7 +157,7 @@ pub fn try_tables(
     {
         return Ok(false);
     }
-    let shape = Paged::of("attn.split", q, pool, window, causal, head_dim)?;
+    let shape = Paged::of("attn.split", q, pool, window, front, head_dim)?;
     let entries = if head_dim == 128 {
         point_d128(shape.gqa)
     } else {

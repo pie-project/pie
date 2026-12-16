@@ -12,7 +12,8 @@ fn is_cjk(c: char) -> bool {
             | 0x20000..=0x2A6DF
             | 0x2A700..=0x2B73F
             | 0x2B740..=0x2B81F
-            | 0x2B820..=0x2CEAF
+            // As BERT's normalizers have it, not the block's own 0x2B820.
+            | 0x2B920..=0x2CEAF
             | 0xF900..=0xFAFF
             | 0x2F800..=0x2FA1F
     )
@@ -22,7 +23,16 @@ fn is_bert_control(c: char) -> bool {
     if matches!(c, '\t' | '\n' | '\r') {
         return false;
     }
-    c.is_control()
+    // Control, format (a zero-width space, a soft hyphen, a byte order mark)
+    // and private-use characters.
+    static OTHER: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    if c.is_ascii() {
+        return c.is_control();
+    }
+    let re = OTHER
+        .get_or_init(|| fancy_regex::Regex::new(r"^[\p{Cc}\p{Cf}\p{Co}]$").expect("valid regex"));
+    let mut buf = [0u8; 4];
+    re.is_match(c.encode_utf8(&mut buf)).unwrap_or(false)
 }
 
 fn is_bert_whitespace(c: char) -> bool {
@@ -67,11 +77,11 @@ pub(crate) fn bert_normalize(
                 ch = ' ';
             }
         }
-        if handle_chinese_chars && is_cjk(ch) {
+        // Spaced, and folded as any other: a compatibility ideograph is its
+        // unified one once accents are stripped.
+        let spaced = handle_chinese_chars && is_cjk(ch);
+        if spaced {
             out.push(' ');
-            out.push(ch);
-            out.push(' ');
-            continue;
         }
         if lowercase {
             for lc in ch.to_lowercase() {
@@ -93,6 +103,9 @@ pub(crate) fn bert_normalize(
             }
         } else {
             out.push(ch);
+        }
+        if spaced {
+            out.push(' ');
         }
     }
     out
@@ -181,4 +194,39 @@ pub(crate) fn wordpiece_decode_cleanup(text: String) -> String {
         .replace(" 's", "'s")
         .replace(" 've", "'ve")
         .replace(" 're", "'re")
+}
+
+#[cfg(test)]
+mod tests {
+    use tokenizers::{NormalizedString, Normalizer, normalizers::bert::BertNormalizer};
+
+    /// Characters later Unicode versions gave another category or a
+    /// decomposition, read by two tables of different versions: rare scripts'
+    /// vowel signs.
+    const NEWER: [u32; 15] = [
+        0x1734, 0x105C9, 0x105E4, 0x11383, 0x11385, 0x1138E, 0x11391, 0x113C5, 0x113C7, 0x113C8,
+        0x1171E, 0x11938, 0x16D68, 0x16D69, 0x16D6A,
+    ];
+
+    /// A character `tokenizers` drops, spaces or folds and we do not (or the
+    /// other way about) makes the word holding it another word, `[UNK]` at
+    /// worst. Its table of categories is Unicode 8's: a mark or a format
+    /// character assigned since is one to us and a letter to it.
+    #[test]
+    fn every_character_is_cleaned_as_tokenizers_cleans_it() {
+        let theirs = BertNormalizer::new(true, true, Some(true), true);
+        let differs: Vec<String> = ('\0'..=char::MAX)
+            .filter(|c| !NEWER.contains(&(*c as u32)))
+            .filter_map(|c| {
+                let text = format!("a{c}b");
+                let mut want = NormalizedString::from(text.as_str());
+                theirs.normalize(&mut want).unwrap();
+                let got = super::bert_normalize(&text, true, true, true, true);
+                let since = (super::is_combining_mark(c) || super::is_bert_control(c))
+                    && want.get().contains(c);
+                (got != want.get() && !since).then(|| format!("U+{:04X}", c as u32))
+            })
+            .collect();
+        assert!(differs.is_empty(), "{}: {differs:?}", differs.len());
+    }
 }

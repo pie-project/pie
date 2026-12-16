@@ -323,7 +323,9 @@ impl SlotPool {
                 range.end.min(limit).saturating_sub(range.start)
             })
             .sum();
-        added.min(self.growable_chunks().saturating_sub(self.free_chunks()))
+        added
+            .min(self.growable_chunks().saturating_sub(self.free_chunks()))
+            .min(self.budget_room().saturating_sub(self.free_chunks()))
     }
 
     /// The lowest uncommitted segments to commit so `bytes` of headroom
@@ -331,7 +333,7 @@ impl SlotPool {
     /// more than there are.
     pub fn commit_ahead(&self, bytes: u64) -> Vec<u32> {
         let want = bytes.div_ceil(self.chunk_bytes.max(1));
-        let mut room = u64::from(self.headroom());
+        let mut room = u64::from(self.committed_headroom());
         let mut segments = Vec::new();
         for segment in self
             .segments

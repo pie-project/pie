@@ -3661,7 +3661,7 @@ kernel(
             "gemma4-e2b-bf16-kv-bf16",
             "gptoss-20b-u4g64-mxfp4-kv-bf16",
             "gptoss-20b-bf16-kv-bf16",
-            "dots3-note-mini-bf16-kv-bf16",
+            "dots3_note_prev_mini-bf16-kv-bf16",
         ];
         let targets = [
             (

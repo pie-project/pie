@@ -798,6 +798,7 @@ impl LoadedPacks {
                     "hnd_layout".into(),
                     "has_mask".into(),
                     "chunk_floor_tokens".into(),
+                    "ahead".into(),
                 ],
             });
 

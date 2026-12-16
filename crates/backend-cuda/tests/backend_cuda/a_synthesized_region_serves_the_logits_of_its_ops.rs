@@ -351,7 +351,7 @@ const DECODES: usize = 4;
 const MODELS: [&str; 5] = [
     "qwen3-micro-text",
     "gemma4-e4b-mini-l1",
-    "dots3-note-mini",
+    "dots3_note_prev_mini",
     "gemma4-e4b-mini-l30",
     "gemma4-e4b-mini-l36",
 ];
@@ -412,7 +412,7 @@ fn a_synthesized_region_serves_the_logits_of_its_ops() {
         let against = format!("{model}'s unfused ops");
         // dots3 routes: at one decode step of five its eighth expert is not
         // the ops', and that step alone is past `close`'s bound.
-        if model == "dots3-note-mini" {
+        if model == "dots3_note_prev_mini" {
             close_past_routing(&synth, &ops, &carry, &against);
         } else {
             close(&synth, &ops, &carry, &against);
@@ -494,7 +494,7 @@ fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
     const ROWS_OFF: &str = "[compiler]\nsynth_regions = false\n";
     for (model, routed, kvs) in [
         ("gemma4-e4b-mini-l1", false, &[Dtype::Bf16, Dtype::E4m3][..]),
-        ("glm45-air-mini", true, &[Dtype::Bf16, Dtype::E4m3]),
+        ("glm45_air_mini", true, &[Dtype::Bf16, Dtype::E4m3]),
         ("qwen3-micro-text", false, &[Dtype::Bf16]),
     ] {
         for &kv in kvs {
@@ -599,8 +599,8 @@ const REORDERED: &str =
 /// and whether it routes its rows to experts.
 #[cfg(feature = "cuda")]
 const ANCHORED: [(&str, &[u32], bool); 4] = [
-    ("glm45-air-mini", &[37, 100], true),
-    ("glm47-mini", &[37, 100], true),
+    ("glm45_air_mini", &[37, 100], true),
+    ("glm47_mini", &[37, 100], true),
     ("gemma4-e4b-mini-l1", &[37, 100], false),
     ("qwen3-micro-text", &[37, 100], false),
 ];

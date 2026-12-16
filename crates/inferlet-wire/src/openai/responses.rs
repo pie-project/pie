@@ -10,7 +10,7 @@
 //! `function_call_output` items (a user message's `input_image` parts as
 //! base64 `data:` URLs), `instructions`, function `tools`,
 //! `tool_choice`, `text.format` (`text`/`json_object`/`json_schema`),
-//! `reasoning.effort` (`none` switches thinking off), `max_output_tokens`,
+//! `reasoning.effort` (read as Chat Completions' `reasoning_effort`), `max_output_tokens`,
 //! `temperature`, `top_p`, `top_k`, `stream`.
 //!
 //! Refused with 400: `previous_response_id` (this server keeps no
@@ -21,10 +21,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::invalid;
+use crate::chat::Pictures;
 use crate::error::ApiError;
 use crate::frame::Frame;
 use crate::reply::{Finish, Finished, Host};
-use crate::request::{ChatRequest, Message, ResponseFormat, Role, Thinking, ToolCall, ToolChoice};
+use crate::request::{ChatRequest, Message, ResponseFormat, Role, ToolCall, ToolChoice};
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -101,7 +102,13 @@ fn push_content(message: &mut Message, content: &Value, what: &str) -> Result<()
     Ok(())
 }
 
-pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
+/// Whether a call's output is parts, a picture among them.
+fn pictured(output: &Value) -> bool {
+    let is = |part: &Value| part.get("type").and_then(Value::as_str) == Some("input_image");
+    output.as_array().is_some_and(|parts| parts.iter().any(is))
+}
+
+pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiError> {
     let body: Body =
         serde_json::from_value(body).map_err(|e| invalid(format!("request body: {e}"), None))?;
     if body.previous_response_id.is_some() {
@@ -145,11 +152,10 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
                             item.get("content").unwrap_or(&Value::Null),
                             &what,
                         )?;
-                        if !message.images.is_empty() && role != Role::User {
-                            return Err(invalid(
-                                format!("{what}: only user messages may carry images"),
-                                Some("input"),
-                            ));
+                        if let (false, Some(why)) =
+                            (message.images.is_empty(), pictures.refuse(role))
+                        {
+                            return Err(invalid(format!("{what}: {why}"), Some("input")));
                         }
                         messages.push(message);
                     }
@@ -188,12 +194,17 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
                     }
                     Some("function_call_output") => {
                         let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
-                        let output = match item.get("output") {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(other) => other.to_string(),
-                            None => String::new(),
-                        };
-                        let mut m = Message::text(Role::Tool, output);
+                        let mut m = Message::new(Role::Tool);
+                        match item.get("output") {
+                            Some(parts)
+                                if pictures.refuse(Role::Tool).is_none() && pictured(parts) =>
+                            {
+                                push_content(&mut m, parts, &what)?
+                            }
+                            Some(Value::String(s)) => m.push_text(s.as_str()),
+                            Some(other) => m.push_text(other.to_string()),
+                            None => m.push_text(""),
+                        }
                         m.tool_name = call_names
                             .iter()
                             .find(|(id, _)| id == call_id)
@@ -308,16 +319,11 @@ pub(crate) fn parse(body: Value) -> Result<ChatRequest, ApiError> {
             ));
         }
     };
-    req.thinking = match body
-        .reasoning
-        .as_ref()
-        .and_then(|r| r.get("effort"))
-        .and_then(Value::as_str)
-    {
-        Some("none") => Thinking::Disabled,
-        Some(_) => Thinking::Enabled,
-        None => Thinking::ModelDefault,
-    };
+    super::reasoning_effort(
+        &mut req,
+        body.reasoning.as_ref().and_then(|r| r.get("effort")),
+        "reasoning.effort",
+    )?;
     if let Some(max) = body.max_output_tokens {
         if max == 0 {
             return Err(invalid(
@@ -635,7 +641,10 @@ mod tests {
     use crate::request::Part;
 
     fn turn(role: &str, content: Value) -> Result<ChatRequest, ApiError> {
-        parse(json!({"input": [{"type": "message", "role": role, "content": content}]}))
+        parse(
+            json!({"input": [{"type": "message", "role": role, "content": content}]}),
+            Pictures::User,
+        )
     }
 
     #[test]

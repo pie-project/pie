@@ -10,3 +10,15 @@ QWEN4_SPLIT_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}
 
 # The GGUF `qwen2` pre-tokenizer's split.
 QWEN2_SPLIT_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+# The markup tags the Gemma vocabulary (Ergo's too) adds as tokens, which are
+# ordinary text: HTML a request holds is read as a release reads it.
+TEXT_TAGS = [
+    "table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td",
+    "h1", "h2", "h3", "h4", "h5", "h6", "blockquote",
+    "strong", "em", "b", "i", "u", "s", "sub", "sup", "code",
+]
+
+def markup(tags):
+    """The opening and closing tag of each of `tags`."""
+    return ["<{}{}>".format(slash, tag) for tag in tags for slash in ["", "/"]]

@@ -42,7 +42,7 @@ const CEILING: u32 = 256;
 /// kernel's 1024-column chunk, so each of their fires is declined.
 const ROWS: [(&str, bool); 4] = [
     ("qwen3-30b-a3b-mini-bf16-kv-bf16", true),
-    ("glm45-air-mini-bf16-kv-bf16", false),
+    ("glm45_air_mini-bf16-kv-bf16", false),
     ("dsv4-flash-mini-bf16-kv-bf16", true),
     ("qwen3-a3b-micro-bf16-kv-bf16", false),
 ];

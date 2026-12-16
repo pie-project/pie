@@ -153,7 +153,7 @@ def checkpoints(b, s):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     layout = lambda kind, trunk: checkpoint(
         kind,
-        recognizes = lambda ckpt: has(trunk + "embedding_norm.weight") and has(trunk + "layers.0.operator_norm.weight"),
+        recognizes = lambda ckpt: has(trunk + "embedding_norm.weight") and has(trunk + "layers.0.post_operator_norm.weight"),
         extra = lambda b, s: read_trunk(b, s, trunk),
     )
     return [

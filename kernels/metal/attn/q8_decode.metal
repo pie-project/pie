@@ -53,7 +53,7 @@ inline void q8_decode_body(const device T *queries, const device T *k_pages,
 
   const int mask_word = int((attention_mask_enabled[row] & 3u));
   const bool wide = window < 0 || mask_word == 2;
-  const int extent = window < 0 ? (-window - 1) : window;
+  const int extent = pie_window_extent(window);
   const int kv_start = (extent > 0 && q_pos >= extent) ? (q_pos - extent + 1) : 0;
   const int page_base = int(kv_page_indptr[r]);
 
@@ -73,10 +73,12 @@ inline void q8_decode_body(const device T *queries, const device T *k_pages,
 
   auto absorb = [&](uint page, uint off) {
     const ulong at = (ulong(off) * n_kv_heads + kv_head_idx) * ulong(2 * D);
-    const device char *kb = reinterpret_cast<const device char *>(k_pages) + kvl.k_offset +
-                            pie_page_at(page, kvl.k_page, 1) + at;
-    const device char *vb = reinterpret_cast<const device char *>(v_pages) + kvl.v_offset +
-                            pie_page_at(page, kvl.v_page, 1) + at;
+    const device char *kb =
+        pie_page(reinterpret_cast<const device char *>(k_pages) + kvl.k_offset, page, kvl.k_page, 1) +
+        at;
+    const device char *vb =
+        pie_page(reinterpret_cast<const device char *>(v_pages) + kvl.v_offset, page, kvl.v_page, 1) +
+        at;
     const float ks = *reinterpret_cast<const device float *>(kb + D);
     const float vs = *reinterpret_cast<const device float *>(vb + D);
     for (int j = 0; j < qk_per_thread; ++j)
@@ -100,7 +102,9 @@ inline void q8_decode_body(const device T *queries, const device T *k_pages,
 
   const int stride = page_size;
 
-  const int last_kp = wide ? int(kv_page_indptr[r + 1] - uint(page_base)) * stride - 1 : q_pos;
+  const int last_kp =
+      wide ? pie_window_last(window, q_pos, int(kv_page_indptr[r + 1] - uint(page_base)) * stride - 1)
+           : q_pos;
   const int first_page = kv_start / stride;
   const int last_page = last_kp / stride;
 
@@ -270,10 +274,11 @@ q8_vector_gqa(const device bfloat *queries [[buffer(0)]], const device bfloat *k
   const int req = owners[row], pos = positions[row], flag = int(enabled[row] & 3u);
   const uint origin = enabled[row] >> 2;
   const bool wide = window < 0 || flag == 2;
-  const int extent = window < 0 ? -window - 1 : window;
+  const int extent = pie_window_extent(window);
   const int start = extent > 0 && pos >= extent ? pos - extent + 1 : 0;
   const int pagebase = ptr[req];
-  const int last = wide ? int(ptr[req + 1] - uint(pagebase)) * page_size - 1 : pos;
+  const int last =
+      wide ? pie_window_last(window, pos, int(ptr[req + 1] - uint(pagebase)) * page_size - 1) : pos;
   const int firstpage = start / page_size, lastpage = last / page_size;
   float q[GH][PER], o[GH][PER], maxima[GH], totals[GH];
 #pragma unroll
@@ -289,9 +294,10 @@ q8_vector_gqa(const device bfloat *queries [[buffer(0)]], const device bfloat *k
   auto absorb = [&](uint page, uint off) {
     const size_t at = (size_t(off) * kv_heads + kv) * 2 * D;
     const device char *kb =
-        reinterpret_cast<const device char *>(keys) + k_offset + pie_page_at(page, k_page_stride, 1) + at;
-    const device char *vb = reinterpret_cast<const device char *>(values) + v_offset +
-                            pie_page_at(page, v_page_stride, 1) + at;
+        pie_page(reinterpret_cast<const device char *>(keys) + k_offset, page, k_page_stride, 1) + at;
+    const device char *vb =
+        pie_page(reinterpret_cast<const device char *>(values) + v_offset, page, v_page_stride, 1) +
+        at;
     const float ks = *reinterpret_cast<const device float *>(kb + D);
     const float vs = *reinterpret_cast<const device float *>(vb + D);
     float k[PER], v[PER];

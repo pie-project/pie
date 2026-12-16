@@ -187,9 +187,9 @@ impl Variant {
             }
             p.data(&system.unwrap_or_default());
             for tool in &req.tools {
-                p.control("<|tool>")
-                    .data(&notation::declaration(tool)?)
-                    .control("<tool|>");
+                p.control("<|tool>");
+                notation::declaration(&mut p, tool)?;
+                p.control("<tool|>");
             }
             p.control("<turn|>\n").close();
         }
@@ -209,7 +209,8 @@ impl Variant {
             if !(model && previous == Some(Role::Assistant)) {
                 p.control("<|turn>").control(role(m)).control("\n");
             }
-            if !m.reasoning.is_empty() && last_user.is_none_or(|user| at > user) {
+            let preserved = req.preserve_thinking == Some(true) && !m.tool_calls.is_empty();
+            if !m.reasoning.is_empty() && (preserved || last_user.is_none_or(|user| at > user)) {
                 p.control(CHANNEL_OPEN)
                     .control("thought\n")
                     .data(&m.reasoning)
@@ -217,9 +218,9 @@ impl Variant {
                     .control(CHANNEL_CLOSE);
             }
             for call in &m.tool_calls {
-                p.control(CALL_OPEN)
-                    .data(&notation::call(&call.name, &call.arguments)?)
-                    .control(CALL_CLOSE);
+                p.control(CALL_OPEN);
+                notation::call(&mut p, &call.name, &call.arguments)?;
+                p.control(CALL_CLOSE);
             }
             called = !m.tool_calls.is_empty();
             let results = if called {
@@ -425,7 +426,11 @@ mod tests {
             ("gemma4", "<|turn>user\nsee", "what?<turn|>"),
         ] {
             let (pieces, _) = variant(format).write(&req, &spans).unwrap();
-            let encoded = pieces.encode(|text| text.bytes().map(u32::from).collect());
+            let encoded = pieces.encode(|run| {
+                run.iter()
+                    .flat_map(|(_, text)| text.bytes().map(u32::from))
+                    .collect()
+            });
             let at = encoded.tokens.iter().position(|&t| t == 901).unwrap();
             let bytes = |text: &str| text.bytes().map(u32::from).collect::<Vec<_>>();
             assert!(encoded.tokens[..at].ends_with(&bytes(before)), "{format}");

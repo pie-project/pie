@@ -102,6 +102,25 @@ describe('tokenizer', () => {
   it('returns the split regex', () => {
     expect(tokenizer.splitRegex()).toBe('\\w+');
   });
+
+  it('is asked for by name', () => {
+    expect(tokenizer.names()).toEqual(['tokenizer', 'tokenizer_2']);
+    expect(tokenizer.get('other')).toBeUndefined();
+    const tok = tokenizer.get('tokenizer_2')!;
+    expect(Array.from(tok.encode('a<eos>'))).toEqual([97, 256]);
+    expect(tok.decode([97, 256])).toBe('a<eos>');
+    expect([tok.tokenId('<eos>'), tok.role('eos'), tok.role('pad')]).toEqual([256, 256, undefined]);
+    expect(tok.tokenBytes([97]).map((b) => Array.from(b))).toEqual([[97]]);
+    expect(Array.from(tok.tokensWithPrefix(Uint8Array.of(97, 98)))).toEqual([97, 98]);
+    expect(Array.from(tok.specialTokens()[0])).toEqual([256]);
+    expect(tok.vocabSize()).toBe(257);
+  });
+
+  it('matches added tokens of a marked run in control alone', () => {
+    const run = [tokenizer.control('<eos>'), tokenizer.data('<eos>')];
+    const ids = tokenizer.get('tokenizer')!.encodeMarked(run);
+    expect(Array.from(ids)).toEqual([256, 60, 101, 111, 115, 62]);
+  });
 });
 
 describe('session', () => {

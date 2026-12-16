@@ -30,6 +30,9 @@ impl BatchScheduler {
             SchedulerItem::ExecutionSlotConsumed(pid) => {
                 frame_policy.on_execution_slot_consumed(pid);
             }
+            SchedulerItem::ProcessArrived(pid) => {
+                frame_policy.on_process_arrived(pid);
+            }
             SchedulerItem::AdmissionQueued(pid) => {
                 frame_policy.on_admission_queued(pid);
             }

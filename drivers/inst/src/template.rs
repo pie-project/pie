@@ -663,10 +663,11 @@ mod tests {
     fn pictures_stand_ahead_of_their_messages_text() {
         let req = request(&[(Role::User, "a"), (Role::User, "b"), (Role::User, "c")]);
         let spans = [vec![], vec![vec![901, 902]], vec![]];
-        let encoded = variant("v7")
-            .write(&req, 0, &spans)
-            .unwrap()
-            .encode(|text| text.bytes().map(u32::from).collect());
+        let encoded = variant("v7").write(&req, 0, &spans).unwrap().encode(|run| {
+            run.iter()
+                .flat_map(|(_, text)| text.bytes().map(u32::from))
+                .collect()
+        });
         let mut want: Vec<u32> = "<s>[INST]a".bytes().map(u32::from).collect();
         want.extend([901, 902]);
         want.extend("b\n\nc[/INST]".bytes().map(u32::from));

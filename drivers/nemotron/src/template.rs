@@ -4,7 +4,7 @@
 //! `<think>` block ahead of every answer, empty where the reasoning is not
 //! kept.
 
-use inferlet::pieces::Pieces;
+use inferlet::pieces::{Mark, Pieces, answer};
 use inferlet_wire::{ChatRequest, Effort, Message, Role, Thinking};
 use serde_json::{Map, Value};
 
@@ -174,27 +174,33 @@ impl Variant {
 
     /// An assistant's turn; one `past` a later user's has its reasoning cut.
     fn assistant(&self, p: &mut Pieces, m: &Message, past: bool) -> Result<(), String> {
-        let said = if !m.reasoning.trim().is_empty() {
+        let parts = if !m.reasoning.trim().is_empty() {
             let close = if self.tight_reasoning {
                 "</think>"
             } else {
                 "\n</think>\n"
             };
-            format!("<think>\n{}{close}{}", m.reasoning, m.content)
+            vec![
+                (Mark::Control, "<think>\n"),
+                (Mark::Data, &m.reasoning),
+                (Mark::Control, close),
+                (Mark::Data, &m.content),
+            ]
         } else if m.content.contains(THINK_OPEN) || m.content.contains(THINK_CLOSE) {
-            m.content.clone()
+            answer(&m.content, THINK_OPEN, THINK_CLOSE)
         } else {
-            format!("{NO_THOUGHT}{}", m.content)
+            vec![(Mark::Control, NO_THOUGHT), (Mark::Data, &m.content)]
         };
+        let said: String = parts.iter().map(|(_, text)| *text).collect();
         p.control(TURN).control("assistant\n");
         if m.tool_calls.is_empty() {
-            let said = match said.rsplit_once(THINK_CLOSE) {
+            match said.rsplit_once(THINK_CLOSE) {
                 Some((_, answer)) if past && said.contains(THINK_OPEN) => {
-                    format!("{NO_THOUGHT}{answer}")
+                    p.control(NO_THOUGHT).data(answer.trim_end());
                 }
-                _ => said,
-            };
-            p.data(said.trim()).control(TURN_END).close();
+                _ => trimmed(p, parts),
+            }
+            p.control(TURN_END).close();
             return Ok(());
         }
         if past {
@@ -210,7 +216,7 @@ impl Variant {
             };
             p.control(NO_THOUGHT).data(answer);
         } else {
-            p.data(said.trim());
+            trimmed(p, parts);
         }
         p.control("\n");
         for call in &m.tool_calls {
@@ -431,6 +437,25 @@ fn tojson(value: &Value) -> String {
             format!("{{{}}}", items.join(", "))
         }
         scalar => scalar.to_string(),
+    }
+}
+
+/// Writes `parts`, the whitespace around them all left out.
+fn trimmed(p: &mut Pieces, mut parts: Vec<(Mark, &str)>) {
+    for (_, text) in &mut parts {
+        *text = text.trim_start();
+        if !text.is_empty() {
+            break;
+        }
+    }
+    for (_, text) in parts.iter_mut().rev() {
+        *text = text.trim_end();
+        if !text.is_empty() {
+            break;
+        }
+    }
+    for (mark, text) in parts {
+        p.push(mark, text);
     }
 }
 

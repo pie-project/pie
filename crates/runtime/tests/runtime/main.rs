@@ -1,5 +1,6 @@
 //! runtime's integration tests, one binary: each module was a test file.
 
+mod a_padded_still_is_its_processor_s;
 mod every_frames_format_says_what_it_encoded;
 mod every_listed_model_states_its_depth_and_arch;
 mod media_pipe_is_the_pinned_preprocessing;

@@ -2,8 +2,60 @@ interface tokenizer {
 
     use types.{error};
 
-    // The tokenizer half of the former `model` interface: global functions over
-    // the single bound model's tokenizer (no resource handle).
+    // Who wrote a piece of a prompt.
+    enum mark {
+        // The inferlet's template: the added tokens it spells are those
+        // tokens.
+        control,
+        // The request: text, whatever it spells.
+        data,
+    }
+
+    record piece {
+        mark: mark,
+        text: string,
+    }
+
+    // One of the model's tokenizers.
+    resource handle {
+        // The ids of `text`, every added token it spells matched.
+        encode: func(text: string) -> list<u32>;
+
+        // The ids of `run`'s pieces as one text. An added token is matched
+        // where its whole literal is control, so data opens and closes no
+        // turn; one of whitespace alone is matched anywhere. Where data
+        // spells none, these are `encode`'s ids of the joined text.
+        //
+        // A run is encoded whole because a token may straddle two pieces,
+        // and some tokenizers mark the first word of what they are given.
+        encode-marked: func(run: list<piece>) -> list<u32>;
+
+        decode: func(tokens: list<u32>) -> result<string, error>;
+
+        // The id of the token `literal` spells.
+        token-id: func(literal: string) -> option<u32>;
+
+        // As the functions of these names below.
+        token-bytes: func(tokens: list<u32>) -> list<list<u8>>;
+        tokens-with-prefix: func(prefix: list<u8>) -> list<u32>;
+        special-tokens: func() -> list<token>;
+
+        // How many ids it has.
+        vocab-size: func() -> u32;
+
+        // The id of the token the model gives `name` in this tokenizer.
+        role: func(name: string) -> option<u32>;
+    }
+
+    // The tokenizer the model names `name`, none where it names no such.
+    get: func(name: string) -> option<handle>;
+
+    // The names of the model's tokenizers, in order: empty for a model that
+    // reads no text.
+    %list: func() -> list<string>;
+
+    // What follows answers for the model's only tokenizer, and fails for a
+    // model of none or of several, which are asked for by name (`get`).
 
     // Converts input text into a list of token IDs
     encode: func(text: string) -> list<u32>;
