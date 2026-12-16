@@ -364,6 +364,66 @@ pub fn gate_as_stored(
     )
 }
 
+/// Each of `deployments` served by `entry` over the published release
+/// `release` (its list in `pins/releases/`): imported as the older package
+/// imports it ([`gate`]), and served as it is stored ([`gate_as_stored`]).
+pub fn serves_release(release: &str, entry: &str, deployments: &[&str], ids: Option<&Ids>) {
+    let dir = Scratch::new(release);
+    let src = retired::release(release).write(dir.path());
+    for &deployment in deployments {
+        for alike in [
+            gate(deployment, entry, Some(&src), ids),
+            gate_as_stored(deployment, entry, &src, ids),
+        ] {
+            let alike = alike.unwrap_or_else(|e| panic!("{release}: {e}"));
+            assert!(alike.contract, "{release}: {deployment}: {alike:?}");
+        }
+    }
+}
+
+/// Each of `deployments` served by `entry` over the published release
+/// `release`, whose codes it widens to the dtype it states: as the older
+/// package reads it ([`gate`]), as the program's one target
+/// ([`gate_by_target`]) and as stored ([`gate_as_stored`]).
+pub fn widens_release(release: &str, entry: &str, deployments: &[&str]) {
+    let dir = Scratch::new(release);
+    let src = retired::release(release).write(dir.path());
+    for &deployment in deployments {
+        for alike in [
+            gate(deployment, entry, Some(&src), None),
+            gate_by_target(deployment, entry, Some(&src), None),
+            gate_as_stored(deployment, entry, &src, None),
+        ] {
+            let alike = alike.unwrap_or_else(|e| panic!("{release}: {e}"));
+            assert!(alike.contract, "{release}: {deployment}: {alike:?}");
+        }
+    }
+}
+
+/// Imports `src` into `entry` as it is stored and plans its load: the dtype
+/// each weight is told to be held at, for a release no older deployment
+/// reads.
+pub fn imports_as_stored(
+    src: &ztensor::Source,
+    entry: &str,
+) -> Result<BTreeMap<String, poem::Dtype>, String> {
+    let program =
+        Program::open(&poem::star::Source::dir(models()), entry).map_err(|e| format!("{e:#}"))?;
+    let precisions = (program.stored_precisions(src)).map_err(|e| format!("{e:#}"))?;
+    let told = precisions
+        .iter()
+        .map(|(n, p)| (n.clone(), p.dtype))
+        .collect();
+    let knobs = Knobs {
+        precisions,
+        ..Knobs::default()
+    };
+    let is = (program.import(src, Platform::Cuda, &knobs))
+        .map_err(|e| format!("`{entry}` does not import the checkpoint: {e}"))?;
+    planned(src, &is).map_err(|e| format!("`{entry}` {e}"))?;
+    Ok(told)
+}
+
 fn gated(
     deployment: &str,
     entry: &str,
@@ -438,7 +498,10 @@ pub fn gate_program(
     let is = d.same_contract(src, entry, || {
         program
             .import(src, Platform::Cuda, &knobs)
-            .or_else(|_| {
+            .or_else(|first| {
+                if !retired::reads_joined(deployment) {
+                    return Err(first);
+                }
                 let lowering = poem_compiler::catalog::lowering_of(&new, d.deploy.tp);
                 program.import_lowered(src, Platform::Cuda, &knobs, &retired::joined(lowering))
             })

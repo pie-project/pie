@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Bound;
 
 use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
@@ -1602,6 +1603,7 @@ impl Program {
                 self.entry
             );
         }
+        let stored: BTreeSet<&str> = src.names().collect();
         let mut held = BTreeMap::new();
         for (name, (w, names, yields)) in leaves {
             // A weight stating its dtype holds it, whatever is stored.
@@ -1633,6 +1635,25 @@ impl Program {
                     ),
                     Some(_) => {}
                 }
+            }
+            // A read noted under a name that only begins its tensors' names
+            // would leave the weight untold, and so held at the compute dtype
+            // whatever is stored.
+            if first.is_none()
+                && let Some((stem, held)) = names.iter().find_map(|n| {
+                    let below = format!("{n}.");
+                    let next = (stored
+                        .range::<str, _>((Bound::Included(below.as_str()), Bound::Unbounded)))
+                    .next()?;
+                    next.starts_with(&below).then(|| (n, next.to_string()))
+                })
+            {
+                anyhow::bail!(
+                    "`{}`: `{name}` is noted as reading `{stem}`, which the checkpoint holds as \
+                     no tensor but as the stem of `{held}`: the read names the tensor whose \
+                     dtype it is held at",
+                    self.entry
+                );
             }
             if let Some((_, dtype)) = first
                 && !matches!(dtype, Dtype::F32 | Dtype::F16)
