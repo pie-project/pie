@@ -8891,6 +8891,73 @@ async fn replay_a_quiet_refusal_standing_in_its_placement_leaves_no_head_waiting
         .unwrap();
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn full_tiers_leave_a_saved_chat_registered_and_end_the_wait() {
+    saved_chat_stall(true).await;
+    saved_chat_stall(false).await;
+}
+
+async fn saved_chat_stall(copy_fails: bool) {
+    use super::budget_tests::{kv_holder, process};
+    use crate::scheduler::worker::test_lane::TestLane;
+    use crate::store::registry::register_model_with_swap;
+    use futures::FutureExt;
+
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let model = register_model_with_swap(16, &[2], &[2], &[0], &[], &[]);
+    let port = Arc::new(RegistryPool::new(model, 0, true));
+    let planner = Arc::new(ResidencyPlanner::new(port.clone()));
+    let (holder, _held) = kv_holder(&planner, model, 2);
+    let demand = Demand {
+        kv_pages: 1,
+        ..Demand::default()
+    };
+    planner.register_holder(holder, (!copy_fails).then_some(demand));
+    let (head, _residency) = process(&planner);
+    assert_eq!(port.device_stats().0, 0);
+
+    let mut lane = TestLane::install(0);
+    planner.arm_drain_task();
+    let mut waiting = Box::pin(planner.acquire(head, head, demand));
+    assert!(waiting.as_mut().now_or_never().is_none());
+    planner.with_inner(|inner| {
+        assert!(inner.truly_wedged());
+        inner.host_swap_blocked.insert(holder);
+    });
+    planner.dump_stall();
+
+    let mut copies = 0;
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            tokio::task::yield_now().await;
+            for copy in lane.take(&mut |_| Ok(())) {
+                copies += 1;
+                copy.fail("test eviction copy failure");
+            }
+            if let Some(result) = waiting.as_mut().now_or_never() {
+                break result;
+            }
+        }
+    })
+    .await;
+    planner.with_inner(|inner| {
+        assert!(inner.procs[&holder].holder);
+        assert!(
+            !inner.killing.contains(&holder),
+            "saved chat is stuck in killing; request still waiting: {}",
+            result.is_err()
+        );
+    });
+    assert_eq!(copies, usize::from(copy_fails), "eviction copy was retried");
+    assert!(matches!(
+        result,
+        Ok(Err(PlannerError::Starved {
+            cause: StarveCause::SoleHolder,
+            ..
+        }))
+    ));
+}
+
 /// Every tier full, the head with no move left: the victim (here named,
 /// as an eviction whose copy found the tier below full names it) fails by
 /// name with every tier's room ([`PlannerError::TiersFull`]), its waits

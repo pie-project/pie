@@ -22,6 +22,10 @@ impl LaneCopy {
         self.completion.resolve(&Ok(()));
     }
 
+    pub(crate) fn fail(self, why: &str) {
+        self.completion.resolve(&Err(anyhow::anyhow!("{why}")));
+    }
+
     /// The copy did not land (`engine::Landing::Failed`): its
     /// destination is not to be trusted, its sources hold what they
     /// held.

@@ -11,16 +11,17 @@ use super::{ProcessId, ResidencyPlanner};
 
 impl ResidencyPlanner {
     /// Every tier full, the stall's head with no move left (its victims'
-    /// moves found no room below, nothing in flight): the would-be victim,
-    /// the lowest of the residents but the head in the policy's order
+    /// moves found no room below, nothing in flight): the lowest resident
+    /// process other than the head in the policy's order
     /// (priority, then first come), fails by name with every tier's room
     /// ([`PlannerError::TiersFull`]), its room freed for the others; with
-    /// none resident, the lowest of the parked (their room below frees for
+    /// no resident process, the lowest parked process (its room below frees for
     /// the moves). Over-demand with room below waits and moves; only no
     /// room anywhere ends a process (the simulation's Metal seed 74 and
     /// field seed 401: the disk full of the evicted, every candidate's move
     /// refused below, all processes stalled for good). `chosen`: the victim
-    /// already named (an eviction whose copy below found the tier full).
+    /// already named (an eviction whose copy below found the tier full), if
+    /// it is a process. Saved holders are eligible for suspension.
     /// First every resident's move is read against the room below
     /// ([`Self::victim_room`]): one that fits is suspended for the head,
     /// and no one fails. Each failure logs its census (each tier's room,
@@ -109,6 +110,7 @@ impl ResidencyPlanner {
                     .filter(|(pid, proc)| {
                         Some(**pid) != head
                             && proc.admitted
+                            && !proc.holder
                             && holding.contains(*pid)
                             && !inner.killing.contains(*pid)
                             && (proc.state == Residency::Resident) == resident
@@ -117,6 +119,7 @@ impl ResidencyPlanner {
                     .map(|(pid, _)| *pid)
             };
             chosen
+                .filter(|pid| inner.procs.get(pid).is_some_and(|proc| !proc.holder))
                 .filter(|pid| !inner.killing.contains(pid))
                 .or_else(|| lowest(true))
                 .or_else(|| lowest(false))
@@ -158,7 +161,9 @@ impl ResidencyPlanner {
                     return None;
                 }
             }
-            if inner.killing.contains(&victim) {
+            if inner.killing.contains(&victim)
+                || inner.procs.get(&victim).is_some_and(|proc| proc.holder)
+            {
                 return None;
             }
             inner.killing.insert(victim);
@@ -337,7 +342,10 @@ impl ResidencyPlanner {
                     && !matches!(waiter.kind, WaitKind::Restore { .. })
             });
             let proc = inner.procs.get(&victim)?;
-            if proc.state != Residency::Resident || inner.killing.contains(&victim) {
+            if proc.state != Residency::Resident
+                || inner.killing.contains(&victim)
+                || (proc.holder && inner.prepare_blocked.contains(&victim))
+            {
                 return None;
             }
             let wake = inner.begin_eviction(victim, expected);
