@@ -123,8 +123,8 @@ pub fn declared_context(config: &[u8], stretch: Option<(f64, Option<f64>)>) -> O
         config.get(format!("{arch}.context_length"))?.as_f64()
     };
     let stated = length(text).or_else(|| length(&config)).or_else(gguf)?;
-    if let Some((factor, original)) = stretch {
-        return whole(original.unwrap_or(stated) * factor);
+    if stretch.is_some() {
+        return stretched(stated, stretch);
     }
     let mut context = stated;
     let scalings = ["rope_scaling", "rope_parameters"]
@@ -162,9 +162,7 @@ pub fn declared_context(config: &[u8], stretch: Option<(f64, Option<f64>)>) -> O
             })
             .filter_map(|rope| rope.get("factor").and_then(serde_json::Value::as_f64))
             .next_back();
-        if let Some(factor) = factor
-            && config.get("model_type").and_then(serde_json::Value::as_str) != Some("gemma3")
-        {
+        if let Some(factor) = factor {
             context *= factor;
             break;
         }
@@ -183,6 +181,16 @@ pub fn declared_context(config: &[u8], stretch: Option<(f64, Option<f64>)>) -> O
         }
     }
     whole(context)
+}
+
+/// The context `stated`, a model's own, stretched by `stretch` as
+/// [`declared_context`] stretches a config's.
+#[must_use]
+pub fn stretched(stated: f64, stretch: Option<(f64, Option<f64>)>) -> Option<u32> {
+    match stretch {
+        Some((factor, original)) => whole(original.unwrap_or(stated) * factor),
+        None => whole(stated),
+    }
 }
 
 fn whole(context: f64) -> Option<u32> {
@@ -580,6 +588,23 @@ mod tests {
         let gguf = br#"{"general.architecture": "qwen35", "qwen35.context_length": 262144}"#;
         assert_eq!(declared_context(gguf, None), Some(262_144));
         assert_eq!(declared_context(br#"{"hidden_size": 8}"#, None), None);
+    }
+
+    /// A config is read the same whatever family wrote it: one whose
+    /// length its linear scaling already reaches (Gemma 3's) reads as
+    /// stretched, which the program's stated context stands in for.
+    #[test]
+    fn a_stated_context_stands_in_for_the_config_s() {
+        let gemma3 = br#"{"model_type": "gemma3", "text_config": {"model_type": "gemma3_text",
+            "max_position_embeddings": 131072,
+            "rope_scaling": {"rope_type": "linear", "factor": 8.0}}}"#;
+        assert_eq!(declared_context(gemma3, None), Some(1_048_576));
+        assert_eq!(stretched(131_072.0, None), Some(131_072));
+        assert_eq!(stretched(131_072.0, Some((4.0, None))), Some(524_288));
+        assert_eq!(
+            stretched(131_072.0, Some((4.0, Some(32768.0)))),
+            Some(131_072)
+        );
     }
 
     #[test]
