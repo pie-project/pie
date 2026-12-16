@@ -976,11 +976,11 @@ impl Run<'_> {
                             .to_string(),
                     });
                 }
-                if attn::compressed::decode::ds_rows(&self.pool(*cache)) {
+                if attn::compressed::decode::quantized_rows(&self.pool(*cache)) {
                     return Err(crate::kernels_cuda::Error::Backend {
                         op: "attn.paged",
-                        detail: "the cache holds DeepSeek's quantized rows, which only the fused \
-                                 `fused.pool_attention` and `fused.lse_sink` read"
+                        detail: "the cache holds compressed rows quantized on the way in, which \
+                                 only the fused `fused.pool_attention` and `fused.lse_sink` read"
                             .to_string(),
                     });
                 }
@@ -1090,8 +1090,8 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                if attn::compressed::decode::ds_rows(&pool) {
-                    // DeepSeek's quantized rows, quantized on the way in.
+                if attn::compressed::decode::quantized_rows(&pool) {
+                    // Quantized MLA rows, quantized on the way in.
                     attn::compressed::kv_fp8::append(
                         self.ctx(),
                         self.ragged_lanes(*plane).data,
@@ -1991,7 +1991,7 @@ impl Run<'_> {
                         return Ok(());
                     }
                 }
-                if attn::compressed::decode::ds_rows(&pool) {
+                if attn::compressed::decode::quantized_rows(&pool) {
                     attn::compressed::kv_fp8::store_entries(
                         self.ctx(),
                         self.tensor(*entries),

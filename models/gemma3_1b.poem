@@ -16,6 +16,7 @@ D1B = struct(
     theta_local = 10000.0,
     theta_global = 1000000.0,
     norm_eps = 1e-6,
+    context = 32768,
 )
 
 MODEL = gemma3(D1B)

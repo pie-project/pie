@@ -309,6 +309,10 @@ def gemma3(c, layers = None):
         fields["tower"] = vision_tower(c, t)
     s = struct(**fields)
     rope_factor = getattr(c, "rope_factor", None)
+    # The context the release serves, where the size states it: its
+    # config states the length its global layers' linear scaling already
+    # reaches, which a reading of the config alone would stretch again.
+    context = getattr(c, "context", None)
 
     def forward(s, inputs):
         positions = inputs.positions()
@@ -344,4 +348,5 @@ def gemma3(c, layers = None):
         precisions = precisions,
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
+        facts = {"context.max": context} if context != None else {},
     )

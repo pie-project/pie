@@ -32,10 +32,10 @@ impl Rows {
     }
 }
 
-/// Whether `pool` holds DeepSeek's quantized rows of any format, a row a
-/// position or compact.
+/// Whether `pool` holds quantized MLA rows (a `KvRows` format) of any
+/// format, a row a position or compact.
 #[must_use]
-pub fn ds_rows(pool: &KvPool) -> bool {
+pub fn quantized_rows(pool: &KvPool) -> bool {
     pool.keys.dtype == Dtype::U8
         && pool.layout == 0
         && pool.seq_stride > 0
