@@ -97,14 +97,7 @@ pub fn edited_files(entry: &str, edits: &[(&str, &str, &str)]) -> Result<Program
         entry.to_string(),
         std::fs::read_to_string(root.join(entry)).map_err(|e| format!("{entry}: {e}"))?,
     )];
-    for lib in std::fs::read_dir(root.join("lib")).map_err(|e| e.to_string())? {
-        let path = lib.map_err(|e| e.to_string())?.path();
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
-        files.push((
-            format!("lib/{name}"),
-            std::fs::read_to_string(&path).map_err(|e| e.to_string())?,
-        ));
-    }
+    files.extend(poem::star::shared_files(&root).map_err(|e| e.to_string())?);
     for &(file, was, is) in edits {
         let (_, text) = files
             .iter_mut()

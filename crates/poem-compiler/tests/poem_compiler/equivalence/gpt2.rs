@@ -81,14 +81,7 @@ pub fn program_edited(entry: &str, from: &str, to: &str) -> poem::star::Program 
         "`{entry}` states `{from}` once"
     );
     let mut files = vec![(entry.to_string(), text.replacen(from, to, 1))];
-    for lib in std::fs::read_dir(root.join("lib")).expect("the library is listed") {
-        let path = lib.expect("a library file").path();
-        let name = format!("lib/{}", path.file_name().unwrap().to_string_lossy());
-        files.push((
-            name,
-            std::fs::read_to_string(&path).expect("a library file is read"),
-        ));
-    }
+    files.extend(poem::star::shared_files(&root).expect("the shared files are read"));
     let source = poem::star::Source::files(files).expect("the files are held");
     poem::star::Program::open(&source, entry).unwrap_or_else(|e| panic!("{e:#}"))
 }

@@ -314,13 +314,7 @@ fn source(f: &Family, from: &str, to: &str) -> Source {
     let read = |p: &std::path::Path| std::fs::read_to_string(p).expect("a model file is read");
     let entry = read(&root.join(f.entry)).replace(from, to);
     let mut files = vec![(f.entry.to_string(), entry)];
-    for file in std::fs::read_dir(root.join("lib")).expect("lib/ is listed") {
-        let path = file.expect("a lib file").path();
-        if path.extension().is_some_and(|e| e == "poem") {
-            let name = path.file_name().unwrap().to_string_lossy().to_string();
-            files.push((format!("lib/{name}"), read(&path)));
-        }
-    }
+    files.extend(poem::star::shared_files(&root).expect("the shared files are read"));
     Source::files(files).expect("the files are held")
 }
 

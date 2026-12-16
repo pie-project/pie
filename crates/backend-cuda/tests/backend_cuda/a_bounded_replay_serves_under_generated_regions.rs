@@ -49,13 +49,7 @@ fn program() -> Program {
         entry = entry.replace(from, to);
     }
     let mut files = vec![(ENTRY.to_string(), entry)];
-    for lib in std::fs::read_dir(models.join("lib")).expect("models/lib is read") {
-        let path = lib.expect("a lib file").path();
-        if path.is_file() {
-            let name = path.file_name().expect("its name").to_string_lossy();
-            files.push((format!("lib/{name}"), read(&path)));
-        }
-    }
+    files.extend(poem::star::shared_files(&models).expect("the shared files are read"));
     let source = Source::files(files).expect("the files are held");
     Program::open(&source, ENTRY).unwrap_or_else(|why| panic!("{why:#}"))
 }

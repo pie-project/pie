@@ -23,12 +23,7 @@ fn cuts(entry: &str, precision: Option<&str>, tp: u32) -> Vec<(String, Vec<u64>,
     static AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let at = AT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = crate::equivalence::Scratch::new(&format!("quantized-cut-{at}"));
-    let lib = dir.path().join("lib");
-    std::fs::create_dir_all(&lib).unwrap();
-    for file in std::fs::read_dir(crate::equivalence::models().join("lib")).unwrap() {
-        let file = file.unwrap();
-        std::fs::copy(file.path(), lib.join(file.file_name())).unwrap();
-    }
+    crate::equivalence::write_shared(dir.path(), &crate::equivalence::models());
     std::fs::write(dir.path().join("m.poem"), entry).unwrap();
     let program = Program::open(&Source::dir(dir.path()), "m.poem").unwrap();
     let mut knobs = Knobs::default();

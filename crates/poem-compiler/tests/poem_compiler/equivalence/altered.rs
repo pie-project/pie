@@ -1,8 +1,8 @@
 //! A program entry altered from its committed text, set against an older
 //! deployment lane by lane: how a family's negative tests show that a wrong
 //! width in an entry is caught. The entry is copied, edited, beside a copy of
-//! the models directory's `lib/` (the one [`super::within`] names, if any),
-//! and opened from there.
+//! the files the models directory's entries load (the one [`super::within`]
+//! names, if any), and opened from there.
 
 use poem::Platform;
 use poem::star::{Program, Source};
@@ -19,12 +19,7 @@ pub fn altered_gate(
 ) -> Result<usize, String> {
     let d = older(deployment)?;
     let dir = Scratch::new("altered");
-    let lib = dir.path().join("lib");
-    std::fs::create_dir_all(&lib).expect("a scratch lib is made");
-    for file in std::fs::read_dir(root().join("lib")).expect("models/lib is read") {
-        let file = file.expect("a lib file");
-        std::fs::copy(file.path(), lib.join(file.file_name())).expect("a lib file is copied");
-    }
+    super::write_shared(dir.path(), &root());
     let text = std::fs::read_to_string(root().join(entry)).expect("the entry is read");
     std::fs::write(dir.path().join(entry), edit(text)).expect("the altered entry is written");
     let program = Program::open(&Source::dir(dir.path()), entry)
@@ -74,18 +69,13 @@ pub fn acts_set_apart(
     Ok(poem_ir::canon::difference(&plain, &traced(&knobs)?))
 }
 
-/// A models directory for [`super::within`]: a copy of `lib/` beside the
-/// entries `entries`, each `(entry, was, is)` of `edits` replacing `was`
-/// with `is` in its entry's text. An edit whose `was` its entry does not
-/// hold panics.
+/// A models directory for [`super::within`]: the files an entry loads
+/// ([`super::write_shared`]) beside the entries `entries`, each
+/// `(entry, was, is)` of `edits` replacing `was` with `is` in its entry's
+/// text. An edit whose `was` its entry does not hold panics.
 pub fn altered_models(entries: &[&str], edits: &[(&str, &str, &str)]) -> Scratch {
     let dir = Scratch::new("altered-models");
-    let lib = dir.path().join("lib");
-    std::fs::create_dir_all(&lib).expect("a scratch lib is made");
-    for file in std::fs::read_dir(models().join("lib")).expect("models/lib is read") {
-        let file = file.expect("a lib file");
-        std::fs::copy(file.path(), lib.join(file.file_name())).expect("a lib file is copied");
-    }
+    super::write_shared(dir.path(), &models());
     let mut texts: Vec<(&str, String)> = (entries.iter())
         .map(|&entry| {
             let text = std::fs::read_to_string(models().join(entry)).expect("the entry is read");

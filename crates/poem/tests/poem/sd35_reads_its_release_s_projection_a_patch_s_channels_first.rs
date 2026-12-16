@@ -31,20 +31,11 @@ MODEL = model(
 )
 "#;
 
-/// The entry beside every file of models/lib, which it loads from.
+/// The entry beside every file of models/ an entry may load.
 fn source() -> Source {
-    let lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/lib");
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     let mut files = vec![("probe.poem".to_string(), ENTRY.to_string())];
-    for f in std::fs::read_dir(&lib).expect("models/lib is listed") {
-        let path = f.expect("a lib file").path();
-        if path.extension().is_some_and(|e| e == "poem") {
-            let name = path.file_name().unwrap().to_string_lossy().to_string();
-            files.push((
-                format!("lib/{name}"),
-                std::fs::read_to_string(&path).expect("a lib file is read"),
-            ));
-        }
-    }
+    files.extend(poem::star::shared_files(&models).expect("the shared files are read"));
     Source::files(files).expect("the files are held")
 }
 

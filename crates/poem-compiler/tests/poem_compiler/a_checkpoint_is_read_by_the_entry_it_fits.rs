@@ -1036,9 +1036,10 @@ fn misrecognized(releases: Vec<Release>) {
         }
         writer.finish().unwrap();
         let src = ztensor::Source::open(&path).unwrap();
+        // A family's file, under `lib/` or beside the entries.
         let libraries: Vec<String> = family
             .split_whitespace()
-            .map(|family| format!("lib/{family}.poem"))
+            .flat_map(|family| [format!("lib/{family}.poem"), format!("{family}.poem")])
             .collect();
         let mut read = false;
         for program in &programs {
