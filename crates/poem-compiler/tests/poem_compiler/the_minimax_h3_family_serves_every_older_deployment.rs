@@ -7,6 +7,7 @@
 //! encoder), its bare transformer as well. Both sides read out the same
 //! `schedule` lane: the video grid and each other stream's own.
 
+use crate::equivalence::family::edited;
 use crate::equivalence::minimax_h3::{h3_checkpoint, h3_checkpoint_with};
 use crate::equivalence::{Scratch, gate, gate_as_stored, gate_by_target, knobs};
 use poem::star::same_lanes;
@@ -44,7 +45,7 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
         let layouts: &[bool] = if mini { &[false, true] } else { &[true] };
         for &pipeline in layouts {
             let dir = Scratch::new("minimax-h3");
-            let src = h3_checkpoint(dir.path(), &d.name, pipeline);
+            let src = h3_checkpoint(dir.path(), entry, pipeline);
             for (kind, alike) in [
                 ("gate", gate(&d.name, entry, Some(&src), None)),
                 (
@@ -82,7 +83,7 @@ fn an_fl2va_program_against_an_image_deployment_is_caught() {
 fn a_width_stored_otherwise_is_caught_naming_the_tensor() {
     let dir = Scratch::new("minimax-h3-misshapen");
     let name = "blocks.1.attn.q_norm.weight";
-    let src = h3_checkpoint_with(dir.path(), MINI, false, |t| {
+    let src = h3_checkpoint_with(dir.path(), "minimax_h3_mini.poem", false, |t| {
         t.iter_mut().find(|t| t.0 == name).unwrap().1 = vec![32];
     });
     let why = gate(MINI, "minimax_h3_mini.poem", Some(&src), None).unwrap_err();
@@ -93,7 +94,9 @@ fn a_width_stored_otherwise_is_caught_naming_the_tensor() {
 fn a_release_missing_a_weight_is_refused() {
     let dir = Scratch::new("minimax-h3-missing");
     let name = "blocks.1.mlp.fc2.weight";
-    let src = h3_checkpoint_with(dir.path(), MINI, false, |t| t.retain(|t| t.0 != name));
+    let src = h3_checkpoint_with(dir.path(), "minimax_h3_mini.poem", false, |t| {
+        t.retain(|t| t.0 != name)
+    });
     let why = gate(MINI, "minimax_h3_mini.poem", Some(&src), None).unwrap_err();
     assert!(why.contains(name), "{why}");
 }
@@ -134,7 +137,7 @@ fn an_f16_release_as_stored_is_the_bf16_deployment() {
     // A weight stored f32 or f16 is read over at load to the dtype the
     // deployment computes in.
     let dir = Scratch::new("minimax-h3-f16");
-    let src = h3_checkpoint_with(dir.path(), MINI, false, |t| {
+    let src = h3_checkpoint_with(dir.path(), "minimax_h3_mini.poem", false, |t| {
         for t in t.iter_mut().filter(|t| t.2 == "BF16") {
             t.2 = "F16";
         }
@@ -167,5 +170,18 @@ fn the_projections_are_one_group_and_the_rope_constants_none() {
             .iter()
             .any(|(name, _)| name == "latent.channels"),
         "it states its latent space"
+    );
+}
+
+#[test]
+fn rotary_axes_wider_than_a_head_are_refused() {
+    // A head 64 wide: three axes of `2 * rope_freqs` each.
+    let entry = "minimax_h3_mini.poem";
+    let of = |freqs: &str| edited(entry, "rope_freqs = 8,", freqs).map(drop);
+    of("rope_freqs = 10,").unwrap_or_else(|e| panic!("60 of 64: {e}"));
+    let why = of("rope_freqs = 11,").unwrap_err();
+    assert!(
+        why.contains("the three rotary axes cover 66 of a 64-wide head"),
+        "{why}"
     );
 }
