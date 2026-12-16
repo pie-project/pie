@@ -40,7 +40,8 @@ pub(super) async fn acquire_grant<C: FireContext>(
     if !demand.is_zero() {
         for unit in alone()? {
             if let Some(error) = planner.past_device(unit) {
-                return Err(format!("pipeline: KV capacity: {error}"));
+                let error = planner.hand(pid, Err::<(), _>(error)).unwrap_err();
+                return Err(error.lead(format!("pipeline: KV capacity: {error}")));
             }
         }
     }

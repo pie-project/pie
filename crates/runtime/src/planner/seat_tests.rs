@@ -384,4 +384,11 @@ async fn an_ask_that_fits_meets_the_same_answer_idle_and_loaded_whatever_the_con
         "an ask past the device is refused by the ask: {:?}",
         refused.map(|r| r.err())
     );
+    // The kind of that refusal is kept as handed to the process: its
+    // result leads with the code, however the guest wraps the words, and
+    // the gateway reads it as the client's to shorten (a 400).
+    let error = planner.handed(idle).expect("handed");
+    assert_eq!(error.code(), Some(super::NEVER_FITS), "{error}");
+    let led = error.lead(format!("prefill submit: pipeline: KV capacity: {error}"));
+    assert!(led.starts_with("[never_fits] prefill submit: "), "{led}");
 }

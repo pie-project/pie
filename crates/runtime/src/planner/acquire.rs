@@ -183,7 +183,7 @@ impl ResidencyPlanner {
         if matches!(acquired, Ok(Acquired::Granted(_))) {
             self.note_peak(pid, demand);
         }
-        acquired
+        self.hand(pid, acquired)
     }
 
     /// `pid`'s ask of `pages` kv pages for an activation rise that cannot
@@ -204,7 +204,8 @@ impl ResidencyPlanner {
             kv_pages: pages,
             rs: crate::store::rs::RsUnits::default(),
         };
-        self.acquire_inner(pid, Some(quorum_id), demand, true).await
+        let acquired = self.acquire_inner(pid, Some(quorum_id), demand, true).await;
+        self.hand(pid, acquired)
     }
 
     /// A saved load takes its grant after queued draws and can move only idle holders.
@@ -593,6 +594,11 @@ impl ResidencyPlanner {
     }
 
     pub async fn wait_resident(self: &Arc<Self>, pid: ProcessId) -> Result<(), PlannerError> {
+        let resident = self.wait_resident_inner(pid).await;
+        self.hand(pid, resident)
+    }
+
+    async fn wait_resident_inner(self: &Arc<Self>, pid: ProcessId) -> Result<(), PlannerError> {
         let mut left_pipeline = false;
         loop {
             let (signal, asked) = {
@@ -752,19 +758,25 @@ impl ResidencyPlanner {
         // once. Any other bind waits for its runs, however long.
         let total = self.device_pages_most();
         if pages > total {
-            return Err(PlannerError::PastDevice {
-                need: pages,
-                total,
-                runs: Some((run.max(1), pieces)),
-            });
+            return self.hand(
+                pid,
+                Err(PlannerError::PastDevice {
+                    need: pages,
+                    total,
+                    runs: Some((run.max(1), pieces)),
+                }),
+            );
         }
         // A run longer than any segment lays for state: never laid.
         let longest = self.port.longest_run_most();
         if pieces > 0 && run.max(1) > longest {
-            return Err(PlannerError::RunPastPool {
-                run: run.max(1),
-                longest,
-            });
+            return self.hand(
+                pid,
+                Err(PlannerError::RunPastPool {
+                    run: run.max(1),
+                    longest,
+                }),
+            );
         }
         self.wait_room(pid, (run, pieces, singles), pages, None, false)
             .await
@@ -806,6 +818,19 @@ impl ResidencyPlanner {
     /// name, at once ([`PlannerError::PastRung`]). `Ok(None)` where `pid`
     /// is being evicted meanwhile (its frames leave with it).
     pub async fn fund_rise<T, F>(
+        self: &Arc<Self>,
+        pid: ProcessId,
+        rung: u32,
+        take: impl FnOnce() -> F,
+    ) -> Result<Option<T>, PlannerError>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let funded = self.fund_rise_inner(pid, rung, take).await;
+        self.hand(pid, funded)
+    }
+
+    async fn fund_rise_inner<T, F>(
         self: &Arc<Self>,
         pid: ProcessId,
         rung: u32,
