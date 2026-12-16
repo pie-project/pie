@@ -45,6 +45,9 @@ pub enum ToolSyntax {
     /// assistant's text and reasoning whatever it keeps of others, and
     /// refuses a system message past the first.
     HermesXml,
+    /// `"none"`: the template writes no tools, calls or results (Qwen2.5-VL),
+    /// so a request with any is refused.
+    None,
 }
 
 impl ToolSyntax {
@@ -54,22 +57,23 @@ impl ToolSyntax {
             Some("xml") => Ok(Self::Xml),
             Some("coder") => Ok(Self::Coder),
             Some("hermes_xml") => Ok(Self::HermesXml),
+            Some("none") => Ok(Self::None),
             _ => Err(format!(
-                "`driver_args.tools` is \"json\", \"xml\", \"coder\" or \"hermes_xml\", not \
-                 {value}"
+                "`driver_args.tools` is \"json\", \"xml\", \"coder\", \"hermes_xml\" or \
+                 \"none\", not {value}"
             )),
         }
     }
 
     /// Whether calls are XML, not Hermes JSON.
     pub fn xml_calls(self) -> bool {
-        self != Self::Json
+        !matches!(self, Self::Json | Self::None)
     }
 }
 
 /// Where the ChatML releases differ, as a deployment's `driver_args` state
 /// it: `{ preserve_thinking, tools, reasoning_effort, think_cue, thinks,
-/// default_system, default_tools_system, trims }`.
+/// default_system, default_tools_system, trims, later_systems }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     /// Every past assistant turn is replayed with its reasoning (Qwen 3.6's
@@ -95,6 +99,9 @@ pub struct Variant {
     /// A message is written without its outer spaces; otherwise as it came
     /// (Qwen 2.5, Qwen 3 and its 2507 Instructs, Qwen3-Coder).
     pub trims: bool,
+    /// A system message past the first is a turn of its own; otherwise the
+    /// template writes the first alone (Qwen3-VL).
+    pub later_systems: bool,
 }
 
 impl Default for Variant {
@@ -109,6 +116,7 @@ impl Default for Variant {
             default_system: None,
             default_tools_system: None,
             trims: true,
+            later_systems: true,
         }
     }
 }
@@ -151,6 +159,7 @@ impl Variant {
                 "think_cue" => variant.think_cue = flag(key, value)?,
                 "thinks" => variant.thinks = flag(key, value)?,
                 "trims" => variant.trims = flag(key, value)?,
+                "later_systems" => variant.later_systems = flag(key, value)?,
                 "default_system" => variant.default_system = Some(text(key, value)?),
                 "default_tools_system" => {
                     variant.default_tools_system = Some(text(key, value)?);
@@ -159,7 +168,8 @@ impl Variant {
                     return Err(format!(
                         "the ChatML driver reads `preserve_thinking`, `tools`, \
                          `reasoning_effort`, `think_cue`, `thinks`, `default_system`, \
-                         `default_tools_system` and `trims` from `driver_args`, not `{other}`"
+                         `default_tools_system`, `trims` and `later_systems` from `driver_args`, \
+                         not `{other}`"
                     ));
                 }
             }
@@ -532,7 +542,8 @@ impl Template {
         let syntax = self.variant.tools;
         let (head, tail) = match syntax {
             ToolSyntax::Xml | ToolSyntax::Coder => (XML_TOOLS_HEAD, XML_TOOLS_TAIL),
-            ToolSyntax::Json => (HERMES_TOOLS_HEAD, HERMES_TOOLS_TAIL),
+            // With none, nothing to write gets here: the request is refused.
+            ToolSyntax::Json | ToolSyntax::None => (HERMES_TOOLS_HEAD, HERMES_TOOLS_TAIL),
             ToolSyntax::HermesXml => (HERMES_TOOLS_HEAD, HERMES_XML_TOOLS_TAIL),
         };
         let mut block = String::from(head);
@@ -551,7 +562,7 @@ impl Template {
     /// writes them however the client spaced them.
     fn call_text(&self, name: &str, arguments: &str) -> String {
         match self.variant.tools {
-            ToolSyntax::Json => format!(
+            ToolSyntax::Json | ToolSyntax::None => format!(
                 "<tool_call>\n{{\"name\": \"{name}\", \"arguments\": {}}}\n</tool_call>",
                 retojson(arguments)
             ),
@@ -878,6 +889,14 @@ mod tests {
             Ok(Variant {
                 tools: ToolSyntax::Json,
                 think_cue: false,
+                ..Variant::default()
+            })
+        );
+        assert_eq!(
+            Variant::of_args(&serde_json::json!({"tools": "none", "later_systems": false})),
+            Ok(Variant {
+                tools: ToolSyntax::None,
+                later_systems: false,
                 ..Variant::default()
             })
         );

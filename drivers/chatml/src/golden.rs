@@ -183,6 +183,29 @@ const DIFFERS: &[(&str, &[&str])] = &[
     ("qwen25", &[]),
     ("qwen3", &[]),
     ("qwen3_2507", &[]),
+    ("qwen3_vl", &[]),
+    // Its template passes over tools and calls in silence; the driver refuses
+    // them.
+    (
+        "qwen25_vl",
+        &[
+            "tools_offered",
+            "tools_system",
+            "tools_empty_system",
+            "tools_effort_low",
+            "tools_thinking_off",
+            "tool_round",
+            "tool_round_no_text",
+            "tool_round_no_text_reasoning",
+            "two_calls_two_results",
+            "earlier_loop_then_new_query",
+            "loop_continues",
+            "nested_args",
+            "unicode",
+            "compact_args",
+            "results_with_outer_newlines",
+        ],
+    ),
     ("qwen3_coder", &[]),
     // Reasoning is read from `reasoning_content` alone: spelled inline, it stays
     // in the content behind an empty block.
@@ -221,9 +244,8 @@ fn a_prompt_is_the_tokens_of_each_releases_template_but_where_known() {
             let envelope = Envelope::parse(&json!({"body": scenario["body"]}).to_string()).unwrap();
             let req = parse_chat_as(&ChatProtocol::OpenAiChat, &envelope)
                 .unwrap_or_else(|e| panic!("{release}/{name}: {e:?}"));
-            let prompt = prompt::build(&req, &t).unwrap();
             // The template's text is encoded whole, as the release encodes it.
-            if prompt.tokens != encode(text) {
+            if !prompt::build(&req, &t).is_ok_and(|prompt| prompt.tokens == encode(text)) {
                 found.push(name);
             }
         }
