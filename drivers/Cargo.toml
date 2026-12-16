@@ -2,10 +2,11 @@
 # Each owns its `main` over `compat` (the HTTP API codecs, the chat formats
 # and a turn's leaf helpers) and `inferlet::step` (single-round generation).
 # WASI 0.3 components, built apart from the host workspace as `examples/`
-# are. `compat` is no driver: the library the drivers share.
+# are. `compat` is no driver: the library the drivers share. Nor is
+# `inferlet-prefill`: the runtime's own inferlet, launched as `prefill`.
 [workspace]
 resolver = "2"
-members = ["asr", "chatml", "compat", "deepseek", "embed", "ergo", "gemma", "glm", "golden", "harmony", "hunyuan", "inkling", "inst", "invoke", "kimi", "latent", "lfm", "llama", "mimo", "minimax", "nemotron", "qwen4", "tts", "turns"]
+members = ["asr", "chatml", "compat", "deepseek", "embed", "ergo", "gemma", "glm", "golden", "harmony", "hunyuan", "inferlet-prefill", "inkling", "inst", "invoke", "kimi", "latent", "lfm", "llama", "mimo", "minimax", "nemotron", "qwen4", "tts", "turns"]
 
 [profile.release]
 lto = true

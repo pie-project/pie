@@ -2090,9 +2090,12 @@ mod lb1_tests {
             Platform::Xla,
             Platform::Cuda,
         ] {
-            let v4 = ["bf16", "bf16-mxfp4", "fp8b128a8-mxfp4a8"].map(|w| {
-                crate::testing::deployment(&format!("deepseek_v4_flash_mini-{w}-kv-bf16"))
-            });
+            let v4 = [
+                "bf16-kv-bf16",
+                "bf16-mxfp4-kv-bf16@experts=mxfp4",
+                "fp8b128a8-mxfp4a8-kv-bf16@proj=fp8b128a8,experts=mxfp4a8",
+            ]
+            .map(|w| crate::testing::deployment(&format!("deepseek_v4_flash_mini-{w}")));
             let glm5 = ["bf16", "u4g64", "e4m3tile128a8"]
                 .map(|w| crate::testing::deployment(&format!("glm53_flash_mini-{w}-kv-bf16")));
             for dep in v4.into_iter().chain(glm5) {

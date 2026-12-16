@@ -159,8 +159,7 @@ pub struct Config {
 pub struct BuiltinProgram {
     pub name: &'static str,
     pub component: &'static [u8],
-    /// What it was built from, by content (`builtins::SOURCE`): the same in
-    /// any tree of the same source, where `component`'s bytes are not.
+    /// What it is, by content: the digest of the component read.
     pub source: &'static str,
 }
 

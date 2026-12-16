@@ -2624,8 +2624,8 @@ fn an_exit_and_a_live_one(
 
 /// A built-in policy, run over `events` and enacted.
 fn run_policy(name: &str, events: Vec<crate::policy::Event>) {
-    let policy = builtins::policy(name).expect("a built-in policy");
-    crate::policy::port::testing::enact(name, policy.component, events);
+    let policy = ::policy::testing::component(name);
+    crate::policy::port::testing::enact(name, &policy, events);
 }
 
 /// Under the shipped `default` policy the cache an exited process left is

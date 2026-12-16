@@ -282,9 +282,13 @@ impl Model {
         };
         let deploy = poem::star::Deploy { layers, ..base };
         // A program held at a mix of precisions no one target is (gpt-oss's
-        // MXFP4 experts beside its trunk's): spelled by the tests' mixes, its
-        // cut stated in the name.
-        let cut = layers.map_or_else(|| name.to_string(), |l| format!("{name}-l{l}"));
+        // MXFP4 experts beside its trunk's): its groups stated after
+        // the name's `@`, its cut before it.
+        let cut = match (layers, name.split_once('@')) {
+            (Some(l), Some((named, groups))) => format!("{named}-l{l}@{groups}"),
+            (Some(l), None) => format!("{name}-l{l}"),
+            (None, _) => name.to_string(),
+        };
         let trace = match poem_compiler::testing::mixed(&cut) {
             Some(mixed) => mixed.trace(Platform::Xla),
             None => poem_compiler::catalog::traced(model_id, &deploy, name, Platform::Xla)

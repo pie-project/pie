@@ -111,6 +111,12 @@ jobs:
       # search of minutes each that the one process keeps for every later
       # test. Under nextest, a process to a test, each searched them again:
       # 4 to 8 minutes a test.
+      # A build of pie builds no wasm: the tests that boot on a stock policy
+      # or read a driver read these, staged in the checkout.
+      - name: drivers and policies
+        run: |
+          bash scripts/build-drivers.sh
+          bash scripts/build-policies.sh
       - name: cargo test
         run: |
           cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --no-fail-fast \
@@ -161,6 +167,8 @@ jobs:
       - shell: bash
         run: |
           cargo build -p pie -p pie-controller -p pie-gateway -p pie-pool -p ztensor-cli
+          bash scripts/build-drivers.sh
+          bash scripts/build-policies.sh
           cargo test -p pie
           cargo test -p server --no-default-features
 

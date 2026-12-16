@@ -7478,8 +7478,8 @@ async fn the_test_pause_policy_parks_a_set_in_its_window_and_resumes_it_after() 
         manual: true,
         ..Config::default()
     });
-    let component = builtins::policy("test-pause").expect("built with test-policies");
-    let imports = host.load("test-pause", component.component).unwrap();
+    let component = ::policy::testing::component("test-pause");
+    let imports = host.load("test-pause", &component).unwrap();
     assert!(
         imports.iter().any(|i| i == ::policy::tables::SCHEDULE_HOLD),
         "it writes schedule/hold: {imports:?}"

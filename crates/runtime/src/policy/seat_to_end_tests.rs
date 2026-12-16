@@ -44,9 +44,9 @@ fn events(running: &[ProcessId], waiting: &[ProcessId], exits: &[ProcessId]) -> 
 }
 
 fn run(worker: &Worker, events: Vec<Event>) {
-    let policy = builtins::policy("default").expect("the built-in default policy");
+    let policy = ::policy::testing::component("default");
     schedule::install(None);
-    enact_on("default", policy.component, worker, events);
+    enact_on("default", &policy, worker, events);
 }
 
 /// The schedule lock, the table cleared again as it goes: a hold default

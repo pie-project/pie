@@ -79,10 +79,9 @@ pub fn share_dirs(kind: &str) -> Vec<PathBuf> {
 /// Where the checkouts [`share_dirs`] knows of keep `share/pie/<kind>`.
 fn checkout_dirs(kind: &str) -> Vec<PathBuf> {
     let built = match kind {
-        // Filled by `scripts/build-policies.sh`, and by any build of
-        // `builtins` with `test-policies` (the policy hosts' tests).
+        // Filled by `scripts/build-policies.sh`.
         "policies" => "policies/target/components",
-        // Filled by `scripts/build-drivers.sh`, and by any build of `builtins`.
+        // Filled by `scripts/build-drivers.sh`.
         "drivers" => "drivers/target/wasm32-wasip3/release",
         "models" => "models",
         _ => return Vec::new(),

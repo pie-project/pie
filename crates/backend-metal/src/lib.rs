@@ -155,8 +155,9 @@ mod tests {
             ..poem_compiler::Budget::default()
         };
         let profile = poem_compiler::DeviceProfile::default();
-        let dsv41 =
-            poem_compiler::testing::deployment("deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16");
+        let dsv41 = poem_compiler::testing::deployment(
+            "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        );
         let trace = dsv41.trace(poem_ir::Platform::Metal);
         let covered = poem_compiler::fuse::select::annotate_specs(
             trace,
