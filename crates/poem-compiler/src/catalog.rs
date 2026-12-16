@@ -2210,7 +2210,6 @@ mod lb1_tests {
             ("qwen3_tts", "qwen3-tts-0.6b-bf16-kv-bf16"),
             ("qwen4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
             ("wan2", "wan22-mini-d128-bf16-kv-bf16"),
-            ("z_image", "z-image-mini-bf16-kv-bf16"),
             ("lfm3", "lfm3-1.7b-mini-bf16-kv-bf16"),
             ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
             ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
@@ -2324,8 +2323,8 @@ mod lb1_tests {
         files.sort();
         assert_eq!(
             files.len(),
-            75,
-            "expected 75 single-file model packages in models/"
+            74,
+            "expected 74 single-file model packages in models/"
         );
 
         let mut violations = Vec::new();
