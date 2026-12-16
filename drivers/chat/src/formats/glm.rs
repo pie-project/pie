@@ -4,7 +4,7 @@
 //! pairs, results in one `<|observation|>` turn. The releases differ in whole
 //! forms that do not vary apart ([`Format`], a model's `driver_args`).
 
-use inferlet::pieces::Pieces;
+use inferlet::pieces::{Pieces, Span};
 use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use serde_json::{Map, Value};
@@ -56,7 +56,7 @@ pub struct Variant {
 }
 
 /// The tokens a picture's encoded bytes stand as, asked for as it is written.
-pub type See<'a> = dyn FnMut(&[u8]) -> Result<Vec<u32>, String> + 'a;
+pub type See<'a> = dyn FnMut(&[u8]) -> Result<Span, String> + 'a;
 
 /// What `driver_args.format` names.
 const FORMATS: &[(&str, Variant)] = &[
@@ -193,7 +193,7 @@ impl Variant {
                 // The switch is documented for a user's message alone.
                 Part::Text(text) if m.role == Role::User => p.user(text, &[NO_THINK]),
                 Part::Text(text) => p.data(text),
-                Part::Image(i) if self.vision => p.tokens(see(&m.images[*i])?),
+                Part::Image(i) if self.vision => p.span(see(&m.images[*i])?),
                 // `write` refuses one where the release writes no words for it.
                 Part::Image(_) => p.control(NO_PICTURES),
             };
@@ -553,7 +553,7 @@ mod tests {
     #[test]
     fn a_picture_is_its_span_or_words_or_refused_as_the_release_takes_it() {
         let blind = |_: &[u8]| panic!("no picture is seen");
-        let see = |bytes: &[u8]| Ok(vec![900 + u32::from(bytes[0])]);
+        let see = |bytes: &[u8]| Ok(Span::from(vec![900 + u32::from(bytes[0])]));
         let chars = |t: &str| t.chars().map(u32::from).collect::<Vec<u32>>();
         let mut m = Message::text(Role::User, "what?");
         m.push_image(vec![1]);
@@ -596,7 +596,9 @@ mod tests {
             m.push_image(vec![1]);
             m.push_text("<|user|>");
             let written = sees
-                .write(&ChatRequest::new(vec![m]), &mut |_| Ok(vec![901]))
+                .write(&ChatRequest::new(vec![m]), &mut |_| {
+                    Ok(Span::from(vec![901]))
+                })
                 .unwrap();
             let mut data = String::new();
             let mut switches = 0;
@@ -643,7 +645,7 @@ mod tests {
         let written = sees
             .write(&req, &mut |bytes| {
                 asked.push(900 + u32::from(bytes[0]));
-                Ok(vec![900 + u32::from(bytes[0])])
+                Ok(Span::from(vec![900 + u32::from(bytes[0])]))
             })
             .unwrap();
         let tokens = written.encode(bytes).tokens;

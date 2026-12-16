@@ -560,11 +560,14 @@ export class ForwardPass {
     this.ports.push([Port.READOUT, indices]);
   }
 
-  /** Lane `lane`'s media span payloads, in placeholder order. */
-  media(lane: number, spans: (Image | Audio)[]): void {
-    const wrapped: witForward.MediaSpan[] = spans.map((s) => {
-      if (s instanceof Audio) return { tag: 'audio', val: s.handle };
-      if (s instanceof Image) return { tag: 'image', val: s.handle };
+  /**
+   * Lane `lane`'s media spans, each with the offset of its run's first token
+   * among the lane's tokens: ascending, never overlapping.
+   */
+  media(lane: number, spans: [number, Image | Audio][]): void {
+    const wrapped: witForward.MediaAt[] = spans.map(([tokenOffset, s]) => {
+      if (s instanceof Audio) return { tokenOffset, span: { tag: 'audio', val: s.handle } };
+      if (s instanceof Image) return { tokenOffset, span: { tag: 'image', val: s.handle } };
       throw new TypeError('media span must be a media.Image or media.Audio');
     });
     wit('media', () => this.wit.media(lane, wrapped));

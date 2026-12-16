@@ -1,8 +1,8 @@
 use crate::inferlet::ProcessCtx;
 use crate::inferlet::host::pie;
-use crate::inferlet::host::pie::inferlet::frames::{AudioFormat, ImageFormat};
+use crate::inferlet::host::pie::inferlet::frames::{AudioFormat, Filter, ImageFormat};
 use anyhow::Result;
-use media::{mp4, still, wav, y4m};
+use media::{gif, mp4, still, wav, y4m};
 use std::sync::Arc;
 use wasmtime::component::Resource;
 use wasmtime_wasi::WasiView;
@@ -102,6 +102,8 @@ impl Frames {
         }
         let (rgb, width, height, count, fps) = if bytes.starts_with(b"YUV4MPEG2 ") {
             y4m::decode(bytes)?
+        } else if bytes.starts_with(b"GIF8") {
+            Self::gif(bytes)?
         } else {
             let (rgb, width, height) = still::decode(bytes)?;
             (rgb, width, height, 1, 0.0)
@@ -113,6 +115,100 @@ impl Frames {
             count,
             fps,
         })
+    }
+
+    /// An animated GIF's frames, at the rate its first delay states (0 for
+    /// none); a still GIF is one frame.
+    #[allow(clippy::type_complexity)]
+    fn gif(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32, u32, f32), String> {
+        let frames = gif::frames(bytes)?;
+        let (width, height) = (frames[0].width, frames[0].height);
+        if let Some(odd) = frames
+            .iter()
+            .find(|f| (f.width, f.height) != (width, height))
+        {
+            return Err(format!(
+                "a GIF of {width}x{height} frames holds one of {}x{}",
+                odd.width, odd.height
+            ));
+        }
+        let fps = match frames.get(1) {
+            Some(next) if next.timestamp > 0.0 => 1.0 / next.timestamp,
+            _ => 0.0,
+        };
+        let count = u32::try_from(frames.len()).map_err(|_| "a GIF of too many frames")?;
+        let rgb = frames.into_iter().flat_map(|f| f.rgb).collect();
+        Ok((rgb, width, height, count, fps))
+    }
+
+    /// Each frame, as `each` makes it of a frame's `Rgb8`, into a handle of
+    /// `width` x `height` frames.
+    fn each(
+        &self,
+        (width, height): (u32, u32),
+        each: impl Fn(&media::front::Rgb8) -> media::front::Rgb8,
+    ) -> Result<Self, String> {
+        let one = self.width as usize * self.height as usize * 3;
+        let mut bytes =
+            Vec::with_capacity(width as usize * height as usize * 3 * self.count as usize);
+        for frame in self.rgb8()?.chunks_exact(one) {
+            let rgb = media::front::Rgb8 {
+                h: self.height,
+                w: self.width,
+                data: frame.to_vec(),
+            };
+            bytes.extend(each(&rgb).data);
+        }
+        Self::from_rgb8(bytes, width, height, self.count, self.fps)
+    }
+
+    /// Every frame resampled by `filter` to `width` x `height`.
+    pub fn resize(&self, width: u32, height: u32, filter: still::Filter) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err(format!(
+                "frames.resize: to {width}x{height}, which is no picture"
+            ));
+        }
+        self.each((width, height), |rgb| {
+            super::media::decode::resized(rgb, (height, width), filter)
+        })
+    }
+
+    /// Every frame cut to the `width` x `height` window at `(left, top)`,
+    /// `fill` past it.
+    pub fn crop(
+        &self,
+        (left, top): (i32, i32),
+        (width, height): (u32, u32),
+        fill: [u8; 3],
+    ) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err(format!(
+                "frames.crop: to {width}x{height}, which is no picture"
+            ));
+        }
+        self.each((width, height), |rgb| {
+            super::media::decode::cropped(
+                rgb,
+                (i64::from(top), i64::from(left)),
+                (height, width),
+                fill,
+            )
+        })
+    }
+
+    /// The `index`-th frame alone.
+    pub fn frame(&self, index: u32) -> Result<Self, String> {
+        if index >= self.count {
+            return Err(format!(
+                "frames.frame: frame {index} of {} frames",
+                self.count
+            ));
+        }
+        let one = self.width as usize * self.height as usize * 3;
+        let at = index as usize * one;
+        let bytes = self.rgb8()?[at..at + one].to_vec();
+        Self::from_rgb8(bytes, self.width, self.height, 1, 0.0)
     }
 
     pub fn concat(parts: &[&Frames]) -> Result<Self, String> {
@@ -439,6 +535,59 @@ impl pie::inferlet::frames::HostFrames for ProcessCtx {
             .put_ref(&bytes)
             .map_err(|error| format!("frames.to-channel: {error}"));
         Ok(result)
+    }
+
+    async fn resize(
+        &mut self,
+        this: Resource<Frames>,
+        width: u32,
+        height: u32,
+        filter: Filter,
+    ) -> Result<Result<Resource<Frames>, String>> {
+        let filter = match filter {
+            Filter::Box => still::Filter::Box,
+            Filter::Bilinear => still::Filter::Bilinear,
+            Filter::Hamming => still::Filter::Hamming,
+            Filter::Bicubic => still::Filter::Bicubic,
+            Filter::Lanczos => still::Filter::Lanczos,
+            Filter::BilinearNoAntialias => still::Filter::BilinearNoAntialias,
+        };
+        match self.ctx().table.get(&this)?.resize(width, height, filter) {
+            Ok(f) => Ok(Ok(self.ctx().table.push(f)?)),
+            Err(why) => Ok(Err(why)),
+        }
+    }
+
+    async fn crop(
+        &mut self,
+        this: Resource<Frames>,
+        left: i32,
+        top: i32,
+        width: u32,
+        height: u32,
+        fill: (u8, u8, u8),
+    ) -> Result<Result<Resource<Frames>, String>> {
+        let fill = [fill.0, fill.1, fill.2];
+        match self
+            .ctx()
+            .table
+            .get(&this)?
+            .crop((left, top), (width, height), fill)
+        {
+            Ok(f) => Ok(Ok(self.ctx().table.push(f)?)),
+            Err(why) => Ok(Err(why)),
+        }
+    }
+
+    async fn frame(
+        &mut self,
+        this: Resource<Frames>,
+        index: u32,
+    ) -> Result<Result<Resource<Frames>, String>> {
+        match self.ctx().table.get(&this)?.frame(index) {
+            Ok(f) => Ok(Ok(self.ctx().table.push(f)?)),
+            Err(why) => Ok(Err(why)),
+        }
     }
 
     async fn width(&mut self, this: Resource<Frames>) -> Result<u32> {

@@ -270,11 +270,12 @@ export const grammarStub = { Grammar: GrammarStub, Matcher: MatcherStub };
 
 class ImageStub {
   static fromBytes(data: Uint8Array) {
-    if (data.length === 0) throw witErr('empty image');
+    if (data.length === 0) throw witErr('empty audio');
     return new ImageStub();
   }
-  tokens() {
-    return Uint32Array.from([5, 6, 7]);
+  static fromFrames(frames: unknown) {
+    if (frames == null) throw witErr('no frames');
+    return new ImageStub();
   }
   digest() {
     return new Uint8Array([1, 2]);
@@ -288,12 +289,6 @@ class ImageStub {
   grid() {
     return { t: 1, h: 2, w: 3 };
   }
-  prefixTokens() {
-    return Uint32Array.from([5]);
-  }
-  suffixTokens() {
-    return Uint32Array.from([7]);
-  }
 }
 
-export const mediaStub = { Image: ImageStub, Audio: ImageStub, Video: ImageStub };
+export const mediaStub = { Image: ImageStub, Audio: ImageStub };

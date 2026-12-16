@@ -27,6 +27,8 @@ async fn main(input: String) -> Result<String, String> {
 /// What the template says of the loaded model.
 struct Model {
     variant: Variant,
+    /// How it reads a picture, where it does.
+    vision: Option<chat::vision::Vision>,
     /// The tokens that end its turn.
     stops: Vec<u32>,
     bos: u32,
@@ -67,6 +69,7 @@ impl Model {
             channel,
             stand_ins,
             variant,
+            vision: chat::vision::Vision::of(driver_args)?,
         })
     }
 }
@@ -116,7 +119,7 @@ impl Family for Model {
         // A grammar that cannot be built is the request's mistake, a 400 in
         // its protocol's shape; what the template cannot hold is too.
         let guide = guide(req, self).map_err(|e| emit_error(protocol.invalid(e)))?;
-        let prompt = prompt::build(req, &self.variant, self.bos)
+        let prompt = prompt::build(req, &self.variant, self.vision.as_ref(), self.bos)
             .map_err(|e| emit_error(protocol.invalid(e)))?;
         let close = self
             .channel
@@ -138,6 +141,7 @@ impl Family for Model {
             prompt: chat::prompt::Prompt {
                 tokens: prompt.tokens,
                 images: prompt.images,
+                at: prompt.at,
                 ends: prompt.ends,
             },
             guide,

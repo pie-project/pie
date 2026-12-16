@@ -1000,24 +1000,6 @@ impl Program {
             }
         }
         let media = declared_media(&model);
-        // A still's markers, which the host splices, are
-        // each one token of the model's tokenizer, pinned at its id.
-        for (part, Media::Image(image)) in &media {
-            let Some(m) = &image.markers else { continue };
-            // A release that marks no start or end states an empty one.
-            let around = [&m.prefix, &m.suffix].into_iter().filter(|s| !s.is_empty());
-            for marker in around.chain([&m.placeholder]) {
-                if !tokenizers
-                    .values()
-                    .any(|(spec, _)| spec.specials.contains_key(marker))
-                {
-                    anyhow::bail!(
-                        "`{key}`: the part `{part}`'s media marks a still with {marker:?}, which \
-                         no tokenizer of the model pins as one token"
-                    );
-                }
-            }
-        }
         // Of an in-memory source, the files it is made of alone.
         let source = match source {
             Source::Files(files) => Source::Files(

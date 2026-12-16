@@ -1,12 +1,13 @@
-//! PaddleOCR-VL's program resizes a still as its release's processor does,
-//! a line of text a pixel high and a still under 28 pixels a side included:
-//! the size, and every pixel within what the two bicubics differ by, against
-//! what `tests/fixtures/stills_paddleocr_vl/record.py` recorded.
+//! The host resizes a still as PaddleOCR-VL's release's processor does, a
+//! line of text a pixel high and a still under 28 pixels a side included:
+//! every pixel within what the two bicubics differ by, against what
+//! `tests/fixtures/stills_paddleocr_vl/record.py` recorded. The size each is
+//! read at is the chat drivers' `vision`'s, held to the same stills there.
 
 use std::path::PathBuf;
 
 use media::front::Rgb8;
-use poem::star::{Knobs, Media, Program, Source};
+use media::still::Filter;
 use runtime::inferlet::media_decode as decode;
 
 /// The still `record.py` draws.
@@ -26,19 +27,12 @@ fn still(h: u32, w: u32) -> Rgb8 {
 #[test]
 fn a_still_is_resized_as_paddleocr_vl_resizes_it() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let models = Source::dir(root.join("../../models"));
-    let program = Program::open(&models, "paddleocr_vl_1p8.poem").unwrap();
-    let media = program.media(&Knobs::default());
-    let Some(Media::Image(image)) = media.get("vision") else {
-        panic!("PaddleOCR-VL reads stills");
-    };
     for (h, w) in [(1, 148), (148, 1), (27, 27), (28, 28), (120, 200)] {
         let name = format!("{h}x{w}");
         let png = root.join(format!("tests/fixtures/stills_paddleocr_vl/{name}.png"));
         let was = decode::decode(&std::fs::read(png).unwrap()).unwrap();
-        let (th, tw) = image.resize.frame(h, w).unwrap();
-        assert_eq!((th, tw), (was.h, was.w), "{name}");
-        let is = decode::resize_exact(&still(h, w), th, tw);
+        let (th, tw) = (was.h, was.w);
+        let is = decode::resized(&still(h, w), (th, tw), Filter::Bicubic);
         let apart: Vec<u32> = (is.data.iter().zip(&was.data))
             .map(|(a, b)| u32::from(a.abs_diff(*b)))
             .collect();

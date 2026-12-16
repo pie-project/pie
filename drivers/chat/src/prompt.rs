@@ -4,14 +4,18 @@
 //! take. A family's template writes the rest ([`crate::formats`]).
 
 use inferlet::media;
-use inferlet::pieces::{Encoded, Mark, Pieces};
+use inferlet::pieces::{Encoded, Mark, Pieces, Span};
 use inferlet_wire::ChatRequest;
+
+use crate::vision::Vision;
 
 /// A request rendered to tokens.
 pub struct Prompt<P = media::Image> {
     pub tokens: Vec<u32>,
     /// Each picture, in the order its span sits in `tokens`.
     pub images: Vec<P>,
+    /// Where each picture's run starts in `tokens`.
+    pub at: Vec<u32>,
     /// Where each message ends: the prefill's checkpoints.
     pub ends: Vec<u32>,
 }
@@ -33,6 +37,7 @@ pub fn build(
     Ok(Prompt {
         tokens: encoded.tokens,
         images,
+        at: encoded.media,
         ends: encoded.ends,
     })
 }
@@ -68,10 +73,15 @@ pub fn after_bos(raw: &str, bos: Option<u32>, encode: impl FnOnce(&str) -> Vec<u
     pieces
 }
 
-/// The picture of `bytes`, kept in `images`: the span its handle spells.
-pub fn picture(bytes: &[u8], images: &mut Vec<media::Image>) -> Result<Vec<u32>, String> {
-    let image = media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
-    let span = image.tokens();
+/// The picture of `bytes` as `vision` reads it, kept in `images`: its span.
+/// A model that reads no pictures refuses it.
+pub fn picture(
+    vision: Option<&Vision>,
+    bytes: &[u8],
+    images: &mut Vec<media::Image>,
+) -> Result<Span, String> {
+    let vision = vision.ok_or("this model reads no pictures")?;
+    let (span, image) = vision.picture(bytes)?;
     images.push(image);
     Ok(span)
 }
@@ -79,15 +89,16 @@ pub fn picture(bytes: &[u8], images: &mut Vec<media::Image>) -> Result<Vec<u32>,
 /// Each message's pictures as their spans, message by message, each kept
 /// in `images` in that order.
 pub fn pictures(
+    vision: Option<&Vision>,
     req: &ChatRequest,
     images: &mut Vec<media::Image>,
-) -> Result<Vec<Vec<Vec<u32>>>, String> {
+) -> Result<Vec<Vec<Span>>, String> {
     req.messages
         .iter()
         .map(|m| {
             m.images
                 .iter()
-                .map(|bytes| picture(bytes, images))
+                .map(|bytes| picture(vision, bytes, images))
                 .collect()
         })
         .collect()

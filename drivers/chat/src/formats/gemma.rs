@@ -5,7 +5,7 @@
 
 pub mod notation;
 
-use inferlet::pieces::Pieces;
+use inferlet::pieces::{Pieces, Span};
 use inferlet::stand_in::{CHARS, literal};
 use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Message, Part, Role, Thinking, ToolChoice};
@@ -61,6 +61,9 @@ impl Variant {
         let mut args = Args::of("Gemma", args)?;
         let mut variant = args.format(FORMATS)?;
         args.flag("thought_cue", &mut variant.thought_cue)?;
+        // A miniature's square, which its pictures are read at
+        // ([`crate::vision::Vision::of`]).
+        args.take("image_size");
         args.finish()?;
         if variant.thought_cue && variant.format != Format::Gemma4 {
             return Err("`driver_args.thought_cue`: this `format` has no thought channel".into());
@@ -84,11 +87,7 @@ impl Variant {
 
     /// The conversation and the cue, and whether the cue left a thought
     /// open. `spans` are each message's pictures, as tokens.
-    pub fn write(
-        &self,
-        req: &ChatRequest,
-        spans: &[Vec<Vec<u32>>],
-    ) -> Result<(Pieces, bool), String> {
+    pub fn write(&self, req: &ChatRequest, spans: &[Vec<Span>]) -> Result<(Pieces, bool), String> {
         match self.format {
             Format::Gemma4 => self.gemma4(req, spans),
             _ => Ok((self.turns(req, spans)?, false)),
@@ -96,7 +95,7 @@ impl Variant {
     }
 
     /// Gemma 2 and 3: a user's turn, then the model's, and so on.
-    fn turns(&self, req: &ChatRequest, spans: &[Vec<Vec<u32>>]) -> Result<Pieces, String> {
+    fn turns(&self, req: &ChatRequest, spans: &[Vec<Span>]) -> Result<Pieces, String> {
         if !req.tools.is_empty() && req.tool_choice != ToolChoice::None {
             return Err("`tools` are given, but this model's template describes none".into());
         }
@@ -140,7 +139,7 @@ impl Variant {
                         // The release's processor sets a picture apart.
                         Part::Image(i) => p
                             .control("\n\n")
-                            .tokens(span(spans, skipped + at, *i))
+                            .span(span(spans, skipped + at, *i))
                             .control("\n\n"),
                     };
                 }
@@ -151,7 +150,7 @@ impl Variant {
         Ok(p)
     }
 
-    fn gemma4(&self, req: &ChatRequest, spans: &[Vec<Vec<u32>>]) -> Result<(Pieces, bool), String> {
+    fn gemma4(&self, req: &ChatRequest, spans: &[Vec<Span>]) -> Result<(Pieces, bool), String> {
         let thinks = req.thinking == Thinking::Enabled;
         let mut p = Pieces::new();
         p.control(BOS);
@@ -244,7 +243,7 @@ impl Variant {
                     }
                     Part::Image(i) => {
                         empty = false;
-                        p.tokens(span(spans, skipped + at, *i));
+                        p.span(span(spans, skipped + at, *i));
                     }
                 }
             }
@@ -333,7 +332,7 @@ fn role(m: &Message) -> &'static str {
 }
 
 /// The tokens of picture `i` of message `at`.
-fn span(spans: &[Vec<Vec<u32>>], at: usize, i: usize) -> Vec<u32> {
+fn span(spans: &[Vec<Span>], at: usize, i: usize) -> Span {
     let span = spans.get(at).and_then(|message| message.get(i));
     span.cloned().unwrap_or_default()
 }
@@ -404,7 +403,7 @@ mod tests {
         user.push_image(vec![0]);
         user.push_text(" what? ");
         let req = ChatRequest::new(vec![Message::text(Role::System, "s"), user]);
-        let spans = [vec![], vec![vec![901, 902]]];
+        let spans = [vec![], vec![Span::from(vec![901, 902])]];
         for (format, before, after) in [
             ("gemma3", "user\ns\n\nsee\n\n", "\n\nwhat?<end_of_turn>"),
             ("gemma4", "<|turn>user\nsee", "what?<turn|>"),

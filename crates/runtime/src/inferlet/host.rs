@@ -56,7 +56,6 @@ wasmtime::component::bindgen!({
         "pie:inferlet/forward.forward-pass": forward::ForwardPass,
         "pie:inferlet/pipeline.pipeline": pipeline::Pipeline,
         "pie:inferlet/media.image": media::Image,
-        "pie:inferlet/media.video": media::Video,
         "pie:inferlet/media.audio": media::Audio,
         "pie:inferlet/frames.frames": frames::Frames,
         "pie:inferlet/frames.pcm": frames::Pcm,

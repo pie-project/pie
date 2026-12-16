@@ -159,6 +159,7 @@ impl Family for Model {
             prompt: chat::prompt::Prompt {
                 tokens: prompt.tokens,
                 images: Vec::new(),
+                at: Vec::new(),
                 ends: prompt.ends,
             },
             guide,

@@ -32,6 +32,8 @@ struct Model {
     stops: Vec<u32>,
     /// The token its tokenizer opens a text on, if any.
     bos: Option<u32>,
+    /// How it reads a picture, where it does.
+    vision: Option<chat::vision::Vision>,
 }
 
 /// How many tokens [`prompt::build`] puts ahead of a completion's text.
@@ -66,6 +68,7 @@ impl Family for Model {
             stops: template.stop_ids(inferlet::tokenizer::token_id)?,
             template,
             bos: inferlet::model::role("bos"),
+            vision: chat::vision::Vision::of(&envelope.driver_args)?,
         })
     }
 
@@ -94,6 +97,7 @@ impl Family for Model {
             req,
             &self.template,
             self.bos,
+            self.vision.as_ref(),
             inferlet::pieces::encode_marked,
         )
         .map_err(|e| emit_error(protocol.invalid(e)))?;

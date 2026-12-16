@@ -1,18 +1,21 @@
 //! A request rendered to tokens: the opening system turn (the system
 //! message and the tools), the conversation, then the generation cue. A
 //! user turn's pictures stand where the client put them among its texts, each
-//! as the span its handle spells.
+//! as the span its family spells.
 
 use inferlet::media;
-use inferlet::pieces::Pieces;
+use inferlet::pieces::{Pieces, Span};
 use inferlet_wire::{ChatRequest, Effort, Message, Part, Role, Thinking};
 
 use super::{Template, ToolSyntax};
+use crate::vision::Vision;
 
 pub struct Prompt<P = media::Image> {
     pub tokens: Vec<u32>,
     /// Each picture, in the order its span sits in `tokens`.
     pub images: Vec<P>,
+    /// Where each picture's run starts in `tokens`.
+    pub at: Vec<u32>,
     /// Where each message ends: the prefill's checkpoints.
     pub ends: Vec<u32>,
     /// It ends inside a thinking block the cue opened.
@@ -31,18 +34,19 @@ fn effort(req: &ChatRequest) -> Option<Effort> {
     thinks(req).then(|| req.effort.unwrap_or(Effort::Xhigh))
 }
 
-pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
+/// The prompt, each picture read as `vision` reads it: a model that reads
+/// none refuses one.
+pub fn build(req: &ChatRequest, t: &Template, vision: Option<&Vision>) -> Result<Prompt, String> {
     build_with(req, t, |bytes| {
-        let image = media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
-        Ok((image.tokens(), image))
+        vision.ok_or("this model reads no pictures")?.picture(bytes)
     })
 }
 
-/// The prompt, each picture read by `see`: its span's tokens and its handle.
+/// The prompt, each picture read by `see`: its span and its handle.
 pub fn build_with<P>(
     req: &ChatRequest,
     t: &Template,
-    see: impl Fn(&[u8]) -> Result<(Vec<u32>, P), String>,
+    see: impl Fn(&[u8]) -> Result<(Span, P), String>,
 ) -> Result<Prompt<P>, String> {
     let mut p = Pieces::new();
     let mut images = Vec::new();
@@ -99,7 +103,7 @@ pub fn build_with<P>(
                             }
                             Run::Picture(bytes) => {
                                 let (span, image) = see(bytes)?;
-                                p.tokens(span);
+                                p.span(span);
                                 images.push(image);
                             }
                         }
@@ -134,6 +138,7 @@ pub fn build_with<P>(
     Ok(Prompt {
         tokens: encoded.tokens,
         images,
+        at: encoded.media,
         ends: encoded.ends,
         thinking,
     })
@@ -188,7 +193,7 @@ mod tests {
         )
         .unwrap();
         let asked = || ChatRequest::new(vec![Message::text(Role::User, "hi")]);
-        let thinking = |req: &ChatRequest| build(req, &t).unwrap().thinking;
+        let thinking = |req: &ChatRequest| build(req, &t, None).unwrap().thinking;
         assert!(thinking(&asked()), "the cue opens the block");
         let mut raw = asked();
         raw.raw_prompt = Some("1 + 1 =".into());
@@ -214,15 +219,15 @@ mod tests {
         .unwrap();
         let mut req = ChatRequest::new(Vec::new());
         req.raw_prompt = Some("ab".into());
-        assert_eq!(build(&req, &t).unwrap().tokens, [97, 98]);
+        assert_eq!(build(&req, &t, None).unwrap().tokens, [97, 98]);
         t.bos = Some(7);
-        assert_eq!(build(&req, &t).unwrap().tokens, [7, 97, 98]);
+        assert_eq!(build(&req, &t, None).unwrap().tokens, [7, 97, 98]);
         t.bos = Some(97);
-        assert_eq!(build(&req, &t).unwrap().tokens, [97, 98]);
+        assert_eq!(build(&req, &t, None).unwrap().tokens, [97, 98]);
         // A prompt of tokens is the client's own.
         req.prompt_tokens = Some(vec![5]);
         t.bos = Some(7);
-        assert_eq!(build(&req, &t).unwrap().tokens, [5]);
+        assert_eq!(build(&req, &t, None).unwrap().tokens, [5]);
     }
 
     /// Qwen 3.5's template but for `args`, over the bytes of a text.
@@ -262,7 +267,7 @@ mod tests {
         m.push_text(" b");
         m.push_image(vec![8]);
         let req = ChatRequest::new(vec![m]);
-        let see = |bytes: &[u8]| Ok((vec![9000 + u32::from(bytes[0])], bytes[0]));
+        let see = |bytes: &[u8]| Ok((Span::from(vec![9000 + u32::from(bytes[0])]), bytes[0]));
         let prompt = build_with(&req, &t, see).unwrap();
         assert_eq!(prompt.images, [7, 8]);
         let text = spelled(&prompt.tokens);
@@ -270,6 +275,13 @@ mod tests {
             text.contains("<|im_start|>user\na [7] b[8]<|im_end|>"),
             "{text}"
         );
+        // Each run is kept where it was written, never searched for.
+        let runs: Vec<u32> = prompt
+            .at
+            .iter()
+            .map(|&at| prompt.tokens[at as usize])
+            .collect();
+        assert_eq!(runs, [9007, 9008]);
     }
 
     #[test]
@@ -283,7 +295,7 @@ mod tests {
         ]);
         let written = |later: bool| {
             let t = stated(serde_json::json!({"thinks": false, "later_systems": later}));
-            spelled(&build(&req, &t).unwrap().tokens)
+            spelled(&build(&req, &t, None).unwrap().tokens)
         };
         let all = written(true);
         assert!(all.contains("two") && all.contains("three"), "{all}");
@@ -299,11 +311,11 @@ mod tests {
     fn a_template_of_no_tools_refuses_tools_and_results() {
         let t = stated(serde_json::json!({"thinks": false, "tools": "none"}));
         let mut req = ChatRequest::new(vec![Message::text(Role::User, "hi")]);
-        assert!(build(&req, &t).is_ok());
+        assert!(build(&req, &t, None).is_ok());
         req.tools = vec![r#"{"type":"function","function":{"name":"f"}}"#.into()];
-        assert!(build(&req, &t).is_err());
+        assert!(build(&req, &t, None).is_err());
         req.tools.clear();
         req.messages.push(Message::text(Role::Tool, "7"));
-        assert!(build(&req, &t).is_err());
+        assert!(build(&req, &t, None).is_err());
     }
 }

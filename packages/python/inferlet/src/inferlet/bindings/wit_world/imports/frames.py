@@ -90,6 +90,22 @@ class ImageFormat(Enum):
     Y4M = 4
     MP4_H264 = 5
 
+class Filter(Enum):
+    """
+    How `resize` resamples. Every filter but `bilinear-no-antialias` is
+    Pillow's to the byte: its weights over every source pixel a target one
+    covers (so a shrunk picture is antialiased), held to 22 bits, a pass
+    across and then one down, each rounded to bytes.
+    `bilinear-no-antialias` reads the four source pixels about a target
+    one's center however many it covers (torch's bilinear `interpolate`).
+    """
+    BOX = 0
+    BILINEAR = 1
+    HAMMING = 2
+    BICUBIC = 3
+    LANCZOS = 4
+    BILINEAR_NO_ANTIALIAS = 5
+
 class AudioFormat(Enum):
     """
     How a `pcm` handle is serialized. `wav` is 16-bit PCM RIFF (the form
@@ -151,17 +167,18 @@ class Frames:
     @classmethod
     def decode(cls, bytes: bytes) -> Self:
         """
-        **THE WAY IN**: decode an encoded still (PNG / JPEG / GIF / WebP) or a
-        y4m clip (4:2:0; an mp4 is refused with the ffmpeg line to convert it)
-        into a handle. The format is SNIFFED from the bytes — a caller
+        **THE WAY IN**: decode an encoded still (PNG / JPEG / WebP), an
+        animated GIF (every frame; `fps` the rate its first delay states,
+        0 for none) or a y4m clip (4:2:0; an mp4 is refused with the ffmpeg
+        line to convert it) into a handle. The format is SNIFFED from the bytes — a caller
         holding a file holds its magic too, and a stated format that
         disagreed with the bytes would be one more thing to get wrong.
         
         This is `encode`'s pair, and it is what lets a guest hand a
         PICTURE to a VAE encode pass: img2img, inpainting, a
-        reference lane. `media.image` is the other door and the wrong one
-        here — it patchifies for a vision tower and answers TOKENS, and a
-        diffusion model has no vision front-end for it to ask.
+        reference lane. It is the vision tower's way in too: a driver
+        decodes here, sizes the picture by `resize` and `crop` as its model
+        reads it, and cuts it by `media.image.from-frames`.
         
         Errors, by name and with the byte count, when the bytes decode to
         nothing. A picture that did not decode is not a black picture.
@@ -196,6 +213,37 @@ class Frames:
         channel a pass binds as an INPUT, seeded exactly once, and not
         one an epilogue writes. A channel whose declared shape is not
         this many f32 is refused by name with both figures.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def resize(self, width: int, height: int, filter: Filter) -> Self:
+        """
+        Every frame resampled by `filter` to `width` x `height`. A frame
+        already that size is copied as it is. A zero side is refused.
+        
+        The host sizes nothing: what size a model reads a picture at is
+        its driver's arithmetic, and this is the pixels' half of it.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def crop(self, left: int, top: int, width: int, height: int, fill: Tuple[int, int, int]) -> Self:
+        """
+        Every frame cut to the `width` x `height` window whose top left is
+        the pixel (`left`, `top`) of it. A window reaching past the frame
+        (a negative `left` or `top`, or a side past its edge) reads `fill`
+        there, as RGB, so a crop pads as well: a picture set on a larger
+        canvas is the canvas-sized window around it. A zero side is
+        refused.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
+        """
+        raise NotImplementedError
+    def frame(self, index: int) -> Self:
+        """
+        The `index`-th frame, alone: a still out of a clip. Errors past the
+        last frame.
         
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """

@@ -570,6 +570,7 @@ async fn generate<F: Family>(
                     step::Prompt {
                         tokens: &prompt.tokens,
                         images: &prompt.images,
+                        at: &prompt.at,
                         ends: &prompt.ends,
                     },
                     s,

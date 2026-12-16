@@ -209,6 +209,7 @@ pub mod grammar {
 }
 
 pub mod media {
-    pub use crate::pie::inferlet::forward::MediaSpan as Span;
-    pub use crate::pie::inferlet::media::{Audio, Image, Video};
+    pub use crate::pie::inferlet::forward::{MediaAt as At, MediaSpan as Span};
+    pub use crate::pie::inferlet::frames::{Filter, Frames};
+    pub use crate::pie::inferlet::media::{Audio, Image};
 }

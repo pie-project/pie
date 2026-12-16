@@ -185,12 +185,10 @@ fn an_unlimited_ocr_still_is_273_rows_its_blocks_and_their_ends() {
     let media = program.media(&Knobs::default());
     let Media::Image(image) = &media["vision"];
     assert_eq!((image.row_end, image.end), (1, 1));
-    for (h, w) in [(1024, 1024), (480, 640), (20000, 100), (1, 1)] {
-        assert_eq!(image.resize.frame(h, w).unwrap(), (1024, 1024));
-        assert_eq!(image.tokens(h, w).unwrap(), 16 * (16 + 1) + 1);
-        assert_eq!(image.tokens(h, w).unwrap(), 273);
-    }
-    assert!(image.resize.frame(0, 10).is_err());
+    // Its 1024-pixel square: 16 x 16 blocks, each row's end, and the end.
+    assert_eq!(image.tokens(1024, 1024).unwrap(), 16 * (16 + 1) + 1);
+    assert_eq!(image.tokens(1024, 1024).unwrap(), 273);
+    assert!(image.tokens(1000, 1024).is_err());
     // The older package's count, the gate's one refusal of the whole
     // program: the layout, and nothing before it.
     let why = gate(

@@ -2,7 +2,7 @@
 //! recorded by `tests/drivers/release_goldens.py`): the text of every
 //! prompt, and its tokens where the releases' tokenizers are on hand.
 
-use inferlet::pieces::Mark;
+use inferlet::pieces::{Mark, Span};
 use inferlet_wire::{ChatRequest, Envelope, parse_chat_pictured};
 use serde_json::{Value, json};
 
@@ -53,7 +53,7 @@ fn a_prompt_is_the_text_the_releases_template_writes() {
         let at = format!("{}/{}", want["release"], want["name"]);
         // Characters for tokens, so that a picture's place shows.
         let chars = |t: &str| t.chars().map(u32::from).collect::<Vec<u32>>();
-        let written = variant.write(&req, &mut |_| Ok(chars(PICTURE)));
+        let written = variant.write(&req, &mut |_| Ok(Span::from(chars(PICTURE))));
         if want["refused"].is_string() {
             assert!(written.is_err(), "{at}: {}", want["refused"]);
             continue;
@@ -90,7 +90,7 @@ fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
             loaded = release["name"].clone();
         }
         goldens.check(held.as_ref().unwrap(), &want, &want["tokens"], |encode| {
-            let mut picture = |_: &[u8]| Ok(encode(&[(Mark::Control, PICTURE)]));
+            let mut picture = |_: &[u8]| Ok(Span::from(encode(&[(Mark::Control, PICTURE)])));
             let prompt = variant.write(&req, &mut picture).unwrap().encode(encode);
             assert!(!prompt.ends.is_empty());
             prompt.tokens

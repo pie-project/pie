@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use inferlet::pieces::Span;
 use inferlet::stand_in::{CHARS, StandIns};
 use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, parse_chat_as};
 use serde_json::{Value, json};
@@ -56,8 +57,8 @@ fn picture(variant: &Variant) -> (&'static str, String) {
 }
 
 /// `span` for each picture of `req`.
-fn spans(req: &ChatRequest, span: &[u32]) -> Vec<Vec<Vec<u32>>> {
-    let pictures = |n: usize| vec![span.to_vec(); n];
+fn spans(req: &ChatRequest, span: &[u32]) -> Vec<Vec<Span>> {
+    let pictures = |n: usize| vec![Span::from(span.to_vec()); n];
     req.messages
         .iter()
         .map(|m| pictures(m.images.len()))

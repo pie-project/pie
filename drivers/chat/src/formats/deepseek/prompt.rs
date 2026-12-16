@@ -1,17 +1,13 @@
 //! A request rendered to tokens: the conversation's opening (BOS, the
 //! system message and the tools), the conversation, then the generation
-//! cue. A user turn's pictures go just ahead of its text, each as the span
-//! its handle spells.
+//! cue. The releases read no pictures.
 
-use inferlet::media;
 use inferlet_wire::{ChatRequest, Message, Role, Thinking};
 
 use super::{THINK_CLOSE, THINK_OPEN, Template, ThinkCue, ToolSyntax};
 
 pub struct Prompt {
     pub tokens: Vec<u32>,
-    /// Each picture, in the order its span sits in `tokens`.
-    pub images: Vec<media::Image>,
     /// Where each message ends: the prefill's checkpoints.
     pub ends: Vec<u32>,
     /// It ends inside a thinking block the cue opened.
@@ -45,7 +41,6 @@ pub fn tools_written(req: &ChatRequest, t: &Template) -> Result<(), String> {
 
 pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
     let mut tokens = Vec::new();
-    let mut images = Vec::new();
     let mut ends = Vec::new();
     let mut thinking = false;
     if let Some(ids) = &req.prompt_tokens {
@@ -90,15 +85,10 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
                     } else {
                         t.first_user(&m.content)
                     };
-                    let text_at = text_at(t, &turn, &m.content);
-                    tokens.extend(&turn[..text_at]);
-                    for bytes in &m.images {
-                        let image =
-                            media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
-                        tokens.extend(image.tokens());
-                        images.push(image);
+                    if !m.images.is_empty() {
+                        return Err("this model reads no pictures".into());
                     }
-                    tokens.extend(&turn[text_at..]);
+                    tokens.extend(turn);
                     seen_user = true;
                 }
                 Role::Assistant => {
@@ -134,29 +124,9 @@ pub fn build(req: &ChatRequest, t: &Template) -> Result<Prompt, String> {
     }
     Ok(Prompt {
         tokens,
-        images,
         ends,
         thinking,
     })
-}
-
-/// Where `text` begins in its rendered `turn`, so pictures sit inside the
-/// turn ahead of it; the turn's start if it cannot be found.
-fn text_at(t: &Template, turn: &[u32], text: &str) -> usize {
-    let find = |turn: &[u32], body: &[u32]| {
-        (!body.is_empty())
-            .then(|| turn.windows(body.len()).position(|w| w == body))
-            .flatten()
-    };
-    if let Some(at) = find(turn, &t.encode(text)) {
-        return at;
-    }
-    // An empty text: the turn ends with the closing a probe turn has after its text.
-    let probe = t.encode("x");
-    let probed = t.user("x");
-    find(&probed, &probe)
-        .map(|at| turn.len().saturating_sub(probed.len() - at - probe.len()))
-        .unwrap_or(0)
 }
 
 /// An assistant turn's text with the reasoning it carried in front, inside

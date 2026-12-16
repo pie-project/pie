@@ -970,7 +970,7 @@ impl ProcessCtx {
         &mut self,
         this: Resource<ForwardPass>,
         lane: u32,
-        spans: Vec<pie::inferlet::forward::MediaSpan>,
+        spans: Vec<pie::inferlet::forward::MediaAt>,
     ) -> Anyhow<Result<(), String>> {
         use pie::inferlet::forward::MediaSpan;
         let lane = match lane_index(lane) {
@@ -978,8 +978,8 @@ impl ProcessCtx {
             Err(error) => return Ok(Err(error)),
         };
         let mut attached = Vec::with_capacity(spans.len());
-        for span in &spans {
-            let encoded = match span {
+        for at in &spans {
+            let encoded = match &at.span {
                 MediaSpan::Image(image) => {
                     let handle: Resource<crate::inferlet::host::media::Image> =
                         Resource::new_borrow(image.rep());
@@ -991,7 +991,10 @@ impl ProcessCtx {
                     std::sync::Arc::clone(&self.ctx().table.get(&handle)?.span)
                 }
             };
-            attached.push(encoded);
+            attached.push(crate::pipeline::media::Bound {
+                at: at.token_offset,
+                span: encoded,
+            });
         }
         let pass = self.ctx().table.get_mut(&this)?;
         Ok(attach_lane_media(pass, lane, attached))
@@ -1897,7 +1900,7 @@ impl pie::inferlet::forward::HostForwardPass for ProcessCtx {
         &mut self,
         this: Resource<ForwardPass>,
         lane: u32,
-        spans: Vec<pie::inferlet::forward::MediaSpan>,
+        spans: Vec<pie::inferlet::forward::MediaAt>,
     ) -> Anyhow<Result<(), String>> {
         self.core_media(this, lane, spans).await
     }
@@ -1992,7 +1995,7 @@ impl pie::inferlet::forward::HostForwardPass for ProcessCtx {
 fn attach_lane_media(
     pass: &mut ForwardPass,
     lane: usize,
-    attached: Vec<Arc<media::front::EncodedSpan>>,
+    attached: Vec<crate::pipeline::media::Bound>,
 ) -> Result<(), String> {
     if pass.is_bound() {
         return Err("forward pass program is already attached".to_string());
@@ -2401,14 +2404,18 @@ mod tests {
             payload: vec![0u8; 4096],
             rows: 4096,
             positions: Vec::new(),
-            prefix: vec![1],
-            placeholder: 151_655,
-            suffix: vec![2],
             row_end: 0,
             end: 0,
         });
         assert_eq!(
-            attach_lane_media(&mut pass, 0, vec![Arc::clone(&huge)]),
+            attach_lane_media(
+                &mut pass,
+                0,
+                vec![crate::pipeline::media::Bound {
+                    at: 4,
+                    span: Arc::clone(&huge)
+                }]
+            ),
             Ok(()),
             "core_media must attach the span so admit_pass_media owns refusal"
         );
@@ -2437,7 +2444,7 @@ mod tests {
             0,
             vec![0],
         ));
-        let matched = vec![crate::pipeline::media::MatchedRun {
+        let matched = vec![crate::pipeline::media::BoundRun {
             lane: 0,
             anchor: 4,
             rows: 1024,

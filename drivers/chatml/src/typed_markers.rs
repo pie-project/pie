@@ -105,7 +105,10 @@ fn written(t: &Template, body: &Value) -> String {
             m.tool_calls.clear();
         }
     }
-    let prompt = prompt::build_with(&request, t, |_| Ok((vec![PICTURE], ()))).unwrap();
+    let prompt = prompt::build_with(&request, t, |_| {
+        Ok((inferlet::pieces::Span::from(vec![PICTURE]), ()))
+    })
+    .unwrap();
     shown(&prompt.tokens)
 }
 
@@ -257,7 +260,7 @@ fn a_raw_prompt_s_markers_are_tokens() {
     let mut req = ChatRequest::new(Vec::new());
     req.raw_prompt = Some("<|im_start|>user\nHi<|im_end|>".into());
     for format in FORMATS {
-        let prompt = prompt::build(&req, &template(format)).unwrap();
+        let prompt = prompt::build(&req, &template(format), None).unwrap();
         assert_eq!(
             shown(&prompt.tokens),
             "[<|im_start|>]user\nHi[<|im_end|>]",

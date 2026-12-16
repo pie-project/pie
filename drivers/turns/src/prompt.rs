@@ -1,8 +1,8 @@
 //! A request rendered to tokens: a completion's prompt as it came, or a
 //! chat by the template.
 
-use inferlet::media;
-use inferlet::pieces::{Mark, Pieces};
+use chat::vision::Vision;
+use inferlet::pieces::{Mark, Pieces, Span};
 use inferlet_wire::ChatRequest;
 
 use crate::template::Template;
@@ -16,21 +16,21 @@ pub fn build(
     req: &ChatRequest,
     t: &Template,
     bos: Option<u32>,
+    vision: Option<&Vision>,
     encode: impl Fn(&[(Mark, &str)]) -> Vec<u32>,
 ) -> Result<Prompt, String> {
     build_with(req, t, bos, encode, |bytes| {
-        let image = media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
-        Ok((image.tokens(), image))
+        vision.ok_or("this model reads no pictures")?.picture(bytes)
     })
 }
 
-/// The prompt, each picture read by `see`: its span's tokens and its handle.
+/// The prompt, each picture read by `see`: its span and its handle.
 pub fn build_with<P>(
     req: &ChatRequest,
     t: &Template,
     bos: Option<u32>,
     encode: impl Fn(&[(Mark, &str)]) -> Vec<u32>,
-    see: impl Fn(&[u8]) -> Result<(Vec<u32>, P), String>,
+    see: impl Fn(&[u8]) -> Result<(Span, P), String>,
 ) -> Result<Prompt<P>, String> {
     let mut images = Vec::new();
     let text = |raw: &str| chat::prompt::after_bos(raw, bos, |raw| encode(&[(Mark::Control, raw)]));
@@ -39,7 +39,7 @@ pub fn build_with<P>(
         None => match &t.chat {
             Some(chat) => chat.write(req, |pieces, bytes| {
                 let (span, image) = see(bytes)?;
-                pieces.tokens(span);
+                pieces.span(span);
                 images.push(image);
                 Ok(())
             })?,
@@ -50,6 +50,7 @@ pub fn build_with<P>(
     Ok(Prompt {
         tokens: prompt.tokens,
         images,
+        at: prompt.media,
         ends: prompt.ends,
     })
 }
@@ -70,8 +71,9 @@ mod tests {
         let t = Template::of_args(&json!({"stop": "</s>"})).unwrap();
         let mut req = ChatRequest::new(Vec::new());
         req.raw_prompt = Some("ab".into());
-        let built =
-            |req: &ChatRequest, bos| build_with(req, &t, bos, bytes, |_| Ok((vec![], ()))).unwrap();
+        let built = |req: &ChatRequest, bos| {
+            build_with(req, &t, bos, bytes, |_| Ok((Span::default(), ()))).unwrap()
+        };
         assert_eq!(built(&req, Some(1)).tokens, vec![1, 97, 98]);
         assert_eq!(built(&req, Some(1)).ends, vec![3]);
         assert_eq!(built(&req, Some(97)).tokens, vec![97, 98]);

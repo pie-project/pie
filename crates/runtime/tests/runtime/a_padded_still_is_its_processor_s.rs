@@ -1,12 +1,14 @@
-//! A still laid on a padded canvas is the one its reference processor lays:
-//! the size of the canvas and every pixel of it, against what
+//! A still the host resizes and lays on a padded canvas is the one its
+//! reference processor lays: every pixel of the canvas, against what
 //! `tests/fixtures/stills/record.py` recorded. Where the still is not
 //! scaled, exactly; where it is, within what the two resamplers differ by.
+//! The canvas each is laid on is the fixture's (GLM-5.3-Flash's is the chat
+//! drivers' `vision`'s, held to the same stills there).
 
 use std::path::PathBuf;
 
 use media::front::Rgb8;
-use poem::star::{Filter, Knobs, Media, Pad, Place, Program, Resize, Round, Source};
+use media::still::Filter;
 use runtime::inferlet::media_decode as decode;
 
 fn root(path: &str) -> PathBuf {
@@ -27,30 +29,59 @@ fn still(h: u32, w: u32) -> Rgb8 {
     Rgb8::new(h, w, data).unwrap()
 }
 
-/// GLM-5.3-Flash's resize, as its program states it.
-fn glm5_next() -> Resize {
-    let program = Program::open(&Source::dir(root("../../models")), "glm53_flash.poem").unwrap();
-    let mut media = program.media(&Knobs::default());
-    let Some(Media::Image(image)) = media.remove("vision") else {
-        panic!("GLM-5.3-Flash reads stills");
-    };
-    image.resize
+/// Where a still lies on its canvas.
+#[derive(Clone, Copy)]
+enum Place {
+    Start,
+    Center,
+    End,
 }
 
-fn on_a_square(side: u32, place: Place, fill: u8, round: Round, filter: Filter) -> Resize {
-    Resize::Pad {
-        canvas: Box::new(Resize::Fixed {
-            height: side,
-            width: side,
-        }),
-        pad: Pad {
-            enlarge_below: None,
-            place,
-            fill: [fill; 3],
-            round,
-            filter,
-        },
+/// How a scaled side, and a centered offset, come to whole pixels: down,
+/// the side its length times the lesser of canvas over still (`Down`) or
+/// over the greater of still over canvas (`DownRatio`); or to the nearest,
+/// a half to the even one.
+#[derive(Clone, Copy)]
+enum Round {
+    Down,
+    DownRatio,
+    Nearest,
+}
+
+/// How each processor lays an `h` x `w` still on its `canvas`, as the chat
+/// drivers' `vision` lays GLM-5.3-Flash's: the scaled still's size and its
+/// `(top, left)`. A still of `least` pixels or more is only ever scaled
+/// down.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn laid(
+    (h, w): (u32, u32),
+    (ch, cw): (u32, u32),
+    least: Option<u64>,
+    place: Place,
+    round: Round,
+) -> ((u32, u32), (u32, u32)) {
+    let mut scale = (f64::from(ch) / f64::from(h)).min(f64::from(cw) / f64::from(w));
+    let mut ratio = (f64::from(h) / f64::from(ch)).max(f64::from(w) / f64::from(cw));
+    if least.is_some_and(|least| u64::from(h) * u64::from(w) >= least) {
+        scale = scale.min(1.0);
+        ratio = ratio.max(1.0);
     }
+    let whole = |x: f64| match round {
+        Round::Down | Round::DownRatio => x.floor(),
+        Round::Nearest => x.round_ties_even(),
+    };
+    let scaled = |x: u32| match round {
+        Round::DownRatio => f64::from(x) / ratio,
+        Round::Down | Round::Nearest => f64::from(x) * scale,
+    };
+    let side = |x: u32, most: u32| (whole(scaled(x)) as u32).clamp(1, most);
+    let still = (side(h, ch), side(w, cw));
+    let offset = |left: u32| match place {
+        Place::Start => 0,
+        Place::Center => whole(f64::from(left) / 2.0) as u32,
+        Place::End => left,
+    };
+    (still, (offset(ch - still.0), offset(cw - still.1)))
 }
 
 #[test]
@@ -66,19 +97,43 @@ fn a_padded_still_is_its_processor_s() {
             let of = |i: usize| u32::try_from(row[key][i].as_u64().unwrap()).unwrap();
             (of(0), of(1))
         };
-        let side = pair("canvas").0;
-        let resize = match name.rsplit_once('_').unwrap().0 {
-            "glm5_next" => glm5_next(),
-            "openpi" => on_a_square(side, Place::Center, 0, Round::DownRatio, Filter::Bilinear4),
-            "lerobot" => on_a_square(side, Place::End, 0, Round::DownRatio, Filter::Bilinear4),
-            "pil" => on_a_square(side, Place::Center, 127, Round::Nearest, Filter::Bicubic),
+        let (least, place, fill, round, filter) = match name.rsplit_once('_').unwrap().0 {
+            "glm5_next" => (
+                Some(16 * 28 * 28),
+                Place::Start,
+                0,
+                Round::Down,
+                Filter::Bicubic,
+            ),
+            "openpi" => (
+                None,
+                Place::Center,
+                0,
+                Round::DownRatio,
+                Filter::BilinearNoAntialias,
+            ),
+            "lerobot" => (
+                None,
+                Place::End,
+                0,
+                Round::DownRatio,
+                Filter::BilinearNoAntialias,
+            ),
+            "pil" => (None, Place::Center, 127, Round::Nearest, Filter::Bicubic),
             other => panic!("`{other}`"),
         };
         let (h, w) = pair("still");
-        let laid = resize.laid(h, w).unwrap();
-        assert_eq!(laid.canvas, pair("canvas"), "{name}");
-        let is = decode::laid(&still(h, w), &laid);
-        assert_eq!((is.h, is.w), laid.canvas, "{name}");
+        let canvas = pair("canvas");
+        let (scaled_to, (top, left)) = laid((h, w), canvas, least, place, round);
+        let is = still(h, w);
+        let is = if scaled_to == (h, w) {
+            is
+        } else {
+            decode::resized(&is, scaled_to, filter)
+        };
+        let at = (-i64::from(top), -i64::from(left));
+        let is = decode::cropped(&is, at, canvas, [fill; 3]);
+        assert_eq!((is.h, is.w), canvas, "{name}");
         let is: Vec<u8> = match row["blocks"].as_array() {
             None => is.data,
             Some(blocks) => (blocks.iter())
@@ -102,14 +157,13 @@ fn a_padded_still_is_its_processor_s() {
         let most = *apart.iter().max().unwrap();
         let mean = f64::from(apart.iter().sum::<u32>()) / apart.len() as f64;
         println!(
-            "{name}: scaled {:?} to {:?}, most {most}, mean {mean:.4}",
+            "{name}: scaled {:?} to {scaled_to:?}, most {most}, mean {mean:.4}",
             (h, w),
-            laid.still
         );
-        let (allowed, on_average) = if laid.still == (h, w) {
+        let (allowed, on_average) = if scaled_to == (h, w) {
             (0, 0.0)
         } else {
-            scaled(laid.filter)
+            scaled(filter)
         };
         if most > allowed || mean > on_average {
             far.push(format!("{name}: most {most}, mean {mean:.4}"));
@@ -127,6 +181,7 @@ fn a_padded_still_is_its_processor_s() {
 fn scaled(filter: Filter) -> (u32, f64) {
     match filter {
         Filter::Bicubic => (2, 0.05),
-        Filter::Bilinear | Filter::Bilinear4 => (1, 0.02),
+        Filter::Bilinear | Filter::BilinearNoAntialias => (1, 0.02),
+        other => panic!("no processor here scales by {other:?}"),
     }
 }

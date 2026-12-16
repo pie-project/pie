@@ -36,6 +36,8 @@ fn guide(req: &ChatRequest, stops: [u32; 2], xml: bool) -> Result<Option<Guide>,
 struct Model {
     t: Template,
     stops: [u32; 2],
+    /// How it reads a picture, where it does.
+    vision: Option<chat::vision::Vision>,
 }
 
 impl Family for Model {
@@ -52,7 +54,8 @@ impl Family for Model {
         })?;
         t.bos = inferlet::model::role("bos");
         let stops = t.specials.stops();
-        Ok(Self { t, stops })
+        let vision = chat::vision::Vision::of(&envelope.driver_args)?;
+        Ok(Self { t, stops, vision })
     }
 
     fn stops(&self) -> &[u32] {
@@ -70,7 +73,7 @@ impl Family for Model {
         // refuses are the request's mistakes, a 400 in its protocol's shape.
         let invalid = |e: String| emit_error(protocol.invalid(e));
         let guide = guide(req, self.stops, t.variant.tools.xml_calls()).map_err(invalid)?;
-        let prompt = prompt::build(req, t).map_err(invalid)?;
+        let prompt = prompt::build(req, t, self.vision.as_ref()).map_err(invalid)?;
         let close = t.think.filter(|_| prompt.thinking).map(|(_, close)| close);
         let guide = past_thinking(req, guide, close);
         let mut demux = Demux::new(
@@ -92,6 +95,7 @@ impl Family for Model {
             prompt: chat::prompt::Prompt {
                 tokens: prompt.tokens,
                 images: prompt.images,
+                at: prompt.at,
                 ends: prompt.ends,
             },
             guide,

@@ -8,7 +8,7 @@ pub mod system;
 
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
-use inferlet::pieces::Pieces;
+use inferlet::pieces::{Pieces, Span};
 use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Message, Role, ToolCall, ToolChoice};
 use serde_json::{Value, json};
@@ -79,7 +79,7 @@ pub struct Variant {
 struct Turn<'a> {
     role: Role,
     /// Text, each stretch after its pictures.
-    parts: Vec<(&'a [Vec<u32>], String)>,
+    parts: Vec<(&'a [Span], String)>,
     calls: Vec<&'a ToolCall>,
     message: &'a Message,
 }
@@ -155,7 +155,7 @@ impl Variant {
         &self,
         req: &ChatRequest,
         time: u64,
-        spans: &[Vec<Vec<u32>>],
+        spans: &[Vec<Span>],
     ) -> Result<Pieces, String> {
         if let Some(why) = self.refuses(req) {
             return Err(why.into());
@@ -293,7 +293,7 @@ impl Variant {
                     p.control("[INST]");
                     for (pictures, text) in &turn.parts {
                         for span in *pictures {
-                            p.tokens(span.clone());
+                            p.span(span.clone());
                         }
                         p.data(text);
                     }
@@ -370,7 +370,7 @@ impl Turn<'_> {
 
 /// `messages` with each run of one role's as one turn, their texts a blank
 /// line apart; system messages and results stay apart.
-fn turns<'a>(messages: &'a [Message], spans: &'a [Vec<Vec<u32>>]) -> Vec<Turn<'a>> {
+fn turns<'a>(messages: &'a [Message], spans: &'a [Vec<Span>]) -> Vec<Turn<'a>> {
     let mut turns: Vec<Turn> = Vec::new();
     for (at, m) in messages.iter().enumerate() {
         let pictures = spans.get(at).map_or(&[][..], Vec::as_slice);
@@ -652,7 +652,7 @@ mod tests {
     #[test]
     fn pictures_stand_ahead_of_their_messages_text() {
         let req = request(&[(Role::User, "a"), (Role::User, "b"), (Role::User, "c")]);
-        let spans = [vec![], vec![vec![901, 902]], vec![]];
+        let spans = [vec![], vec![Span::from(vec![901, 902])], vec![]];
         let encoded = variant("v7").write(&req, 0, &spans).unwrap().encode(|run| {
             run.iter()
                 .flat_map(|(_, text)| text.bytes().map(u32::from))

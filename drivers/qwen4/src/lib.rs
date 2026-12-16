@@ -146,6 +146,7 @@ impl Family for Model {
             prompt: chat::prompt::Prompt {
                 tokens: prompt.tokens,
                 images: prompt.images,
+                at: prompt.at,
                 ends: prompt.ends,
             },
             guide,

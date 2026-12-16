@@ -1,9 +1,9 @@
 //! A request rendered to tokens: the opening turn, the conversation, then
 //! the generation cue. A user turn's pictures stand where the client
-//! put them among its texts, each as the span its handle spells.
+//! put them among its texts, each as the span Qwen's vision spells.
 
 use inferlet::media;
-use inferlet::pieces::Mark;
+use inferlet::pieces::{Mark, Span};
 use inferlet_wire::{ChatRequest, Effort, Message, Part, Role, Thinking};
 
 use crate::template::{self, Encode, Piece};
@@ -12,6 +12,8 @@ pub struct Prompt<P = media::Image> {
     pub tokens: Vec<u32>,
     /// Each picture, in the order its span sits in `tokens`.
     pub images: Vec<P>,
+    /// Where each picture's run starts in `tokens`.
+    pub at: Vec<u32>,
     /// Where each message ends: the prefill's checkpoints.
     pub ends: Vec<u32>,
 }
@@ -50,10 +52,8 @@ fn effort(req: &ChatRequest) -> Result<&'static str, String> {
 }
 
 pub fn build(req: &ChatRequest, encode: Encode) -> Result<Prompt, String> {
-    build_with(req, encode, |bytes| {
-        let image = media::Image::from_bytes(bytes).map_err(|e| format!("image: {e:?}"))?;
-        Ok((image.tokens(), image))
-    })
+    let vision = chat::vision::Vision::qwen();
+    build_with(req, encode, |bytes| vision.picture(bytes))
 }
 
 /// A message's texts, in order.
@@ -64,15 +64,16 @@ fn texts(m: &Message) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The prompt, each picture read by `see`: its span's tokens and its handle.
+/// The prompt, each picture read by `see`: its span and its handle.
 pub fn build_with<P>(
     req: &ChatRequest,
     encode: Encode,
-    see: impl Fn(&[u8]) -> Result<(Vec<u32>, P), String>,
+    see: impl Fn(&[u8]) -> Result<(Span, P), String>,
 ) -> Result<Prompt<P>, String> {
     let mut out = Prompt {
         tokens: Vec::new(),
         images: Vec::new(),
+        at: Vec::new(),
         ends: Vec::new(),
     };
     if let Some(ids) = &req.prompt_tokens {
@@ -102,7 +103,8 @@ pub fn build_with<P>(
                             Part::Text(text) => out.push(&[template::text(text)], encode),
                             Part::Image(i) => {
                                 let (span, image) = see(&m.images[*i])?;
-                                out.tokens.extend(span);
+                                out.at.push(out.tokens.len() as u32 + span.run);
+                                out.tokens.extend(span.tokens);
                                 out.images.push(image);
                             }
                         }
