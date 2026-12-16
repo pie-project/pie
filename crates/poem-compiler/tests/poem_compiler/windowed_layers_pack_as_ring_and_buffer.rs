@@ -6,7 +6,6 @@
 //! left. The facts an engine states from it hold together as the engine
 //! crate's `ChunkFacts::validate` checks them.
 
-use poem_compiler::catalog;
 use poem_compiler::chunk::{
     self, ChunkProfile, ChunkRecipe, RingLayout, RingPlacement, RingRegion, RowId, SlotLayout,
     WindowBufferSlot, WindowedRow,
@@ -22,9 +21,7 @@ fn on(chunk: ChunkProfile) -> DeviceProfile {
 }
 
 fn trace(name: &str) -> Trace {
-    catalog::deployment(name)
-        .unwrap_or_else(|| panic!("{name} is in the catalog"))
-        .trace(Platform::Cuda)
+    poem_compiler::testing::deployment(name).trace(Platform::Cuda)
 }
 
 /// An engine indexing per-layer rings: the plain form.
@@ -202,7 +199,7 @@ fn a_gemma_window_lies_in_the_record_beside_its_global_kv_list() {
 
 #[test]
 fn each_rank_holds_each_layer_ring_at_its_own_layers_cut() {
-    let trace = trace("gptoss-20b-mini-bf16-mxfp4-kv-bf16");
+    let trace = trace("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16");
     let recipe = plan(&trace, &Plain(256));
     let windowed = recipe.windowed.as_ref().unwrap();
     let whole = windowed.rank_layer_bytes(&recipe, 1);

@@ -73,7 +73,7 @@ const MODELS: &[&str] = &[
     // Gated delta net state beside full attention.
     "qwen35_tiny",
     // Mamba state beside attention, routed experts.
-    "nemotron3-nano-mini",
+    "nemotron_h_nano_mini",
     // Compressed pools and hash-routed layers.
     "deepseek_v4_flash_mini",
     // Dots3's normed k.
@@ -2060,7 +2060,7 @@ fn rs_page(shell: &mut Shell) -> u32 {
 
 /// The model the buffered probes serve: a chunked recurrence whose rows a
 /// lane may buffer unfolded, gated delta net state by default, another
-/// (`nemotron3-nano-mini`'s Mamba-2) by `PIE_GOLDEN_BUFFERED`.
+/// (`nemotron_h_nano_mini`'s Mamba-2) by `PIE_GOLDEN_BUFFERED`.
 fn buffered_model() -> String {
     std::env::var("PIE_GOLDEN_BUFFERED").unwrap_or_else(|_| "qwen35_tiny".to_string())
 }
@@ -3422,7 +3422,7 @@ fn golden_held_small() {
     }
     let cache = cache_dir();
     let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["nemotron3-nano-mini".to_string()], |_| models());
+        .map_or_else(|_| vec!["nemotron_h_nano_mini".to_string()], |_| models());
     let pool = std::env::var("PIE_GOLDEN_KV_MIB")
         .ok()
         .and_then(|mib| mib.parse::<u64>().ok())
@@ -3470,7 +3470,7 @@ fn golden_held_small_against_cached() {
     }
     let cache = cache_dir();
     let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["nemotron3-nano-mini".to_string()], |_| models());
+        .map_or_else(|_| vec!["nemotron_h_nano_mini".to_string()], |_| models());
     let pool = std::env::var("PIE_GOLDEN_KV_MIB")
         .ok()
         .and_then(|mib| mib.parse::<u64>().ok())
@@ -3550,7 +3550,7 @@ fn golden_experts() {
     }
     let cache = cache_dir();
     let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["nemotron3-nano-mini".to_string()], |_| models());
+        .map_or_else(|_| vec!["nemotron_h_nano_mini".to_string()], |_| models());
     let want = std::env::var_os("PIE_GOLDEN_CHECK").map(|path| {
         std::fs::read_to_string(&path)
             .unwrap_or_else(|why| panic!("{}: {why}", Path::new(&path).display()))

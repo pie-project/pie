@@ -2054,7 +2054,7 @@ mod tests {
                 "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",
                 8u32,
             ),
-            ("gptoss-20b-mini-bf16-mxfp4-kv-bf16", 5u32),
+            ("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16", 5u32),
         ] {
             let whole = crate::testing::deployment(dep_name)
                 .recorded(Platform::Cuda)
@@ -2127,16 +2127,12 @@ mod tests {
                 "PP cuts need 8 recovered blocks, found 6",
             ),
             (
-                "nemotron3-super-mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
+                "nemotron_h_super_mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
                 "PP cuts need 9 recovered blocks, found 5",
             ),
         ] {
-            let dep = catalog.deployment(dep_name).unwrap();
-            let whole = dep
-                .package()
-                .unwrap()
-                .trace(&dep.model.id, &dep.deploy, &dep.name, Platform::Cuda)
-                .unwrap();
+            let dep = crate::testing::deployment(dep_name);
+            let whole = dep.trace(Platform::Cuda);
             let expected = dep.deploy.layers.unwrap_or(dep.model.layers);
             let err = project_all_stages(
                 &whole,

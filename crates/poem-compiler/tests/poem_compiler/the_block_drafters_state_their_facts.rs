@@ -5,9 +5,15 @@ const PLATFORMS: [Platform; 2] = [Platform::Metal, Platform::Cuda];
 
 /// The deployment `name` spells, else the first listed whose name starts
 /// with it.
-fn row(name: &str) -> &'static poem_compiler::catalog::Deployment {
-    poem_compiler::catalog::deployment(name)
-        .or_else(|| poem_compiler::catalog::deployments().find(|row| row.name.starts_with(name)))
+fn row(name: &str) -> poem_compiler::catalog::Deployment {
+    poem_compiler::testing::mixed(name)
+        .or_else(|| {
+            poem_compiler::catalog::deployment(name)
+                .or_else(|| {
+                    poem_compiler::catalog::deployments().find(|row| row.name.starts_with(name))
+                })
+                .cloned()
+        })
         .unwrap_or_else(|| panic!("this build ships no `{name}*` row"))
 }
 
@@ -69,7 +75,10 @@ fn every_drafter_states_its_block() {
         ),
         ("qwen38_27b-dspark-u4g64-kv-bf16", drafter(15, 248_200, 0)),
         ("gemma4-26b-a4b-dflash-", drafter(16, 4, 1)),
-        ("gptoss-20b-dflash-", drafter(8, 200_000, 1)),
+        (
+            "gpt_oss_20b-dflash-u4g64-mxfp4-kv-bf16",
+            drafter(8, 200_000, 1),
+        ),
     ];
     for (prefix, want) in table {
         for platform in PLATFORMS {
@@ -148,7 +157,7 @@ fn a_drafter_head_reads_its_block_both_ways() {
             "the head's full layer is the one non-causal read",
         ),
         (
-            "gptoss-20b-dflash-",
+            "gpt_oss_20b-dflash-u4g64-mxfp4-kv-bf16",
             8,
             "every layer of this head is full attention over the block",
         ),

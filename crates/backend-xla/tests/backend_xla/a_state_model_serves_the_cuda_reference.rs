@@ -27,7 +27,7 @@ use crate::common_llm::{Model, Refs, Seq};
 
 /// The models: Mamba-2 mixers beside attention and routed experts; KDA
 /// linear attention beside full.
-const MODELS: &[&str] = &["nemotron3-nano-mini", "glm53-flash-mini"];
+const MODELS: &[&str] = &["nemotron_h_nano_mini", "glm53-flash-mini"];
 
 /// The probe's context.
 const CONTEXT: u32 = 1024;
