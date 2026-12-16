@@ -1664,6 +1664,8 @@ impl Shell {
                 .map_or(0, |planes| planes.len()),
             // A stretch a packing an attention stating a mask reads.
             stated_feeds.len(),
+            // A fire's beam work names no more pages than the pool seats.
+            pools.seatable_pages(),
         )?;
 
         let exports = Exports::of(&boot.trace, &compiled, boot.context, boot.page_size)?;
