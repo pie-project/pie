@@ -667,7 +667,8 @@ pub struct ModelConfig {
     #[serde(default)]
     pub driver: Option<String>,
     /// The driver's own knobs, carried to it with every request and read by
-    /// nothing else.
+    /// nothing else. In the browser they need no `driver`: they are for the
+    /// program its page installs.
     #[serde(default)]
     pub driver_args: Option<toml::Table>,
     /// Dtype weights are materialized in.

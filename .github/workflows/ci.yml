@@ -354,7 +354,8 @@ jobs:
           node tests/browser/tools/headless.mjs . --timeout 1800000 \
             "tests/browser/transport.html?n=20&model=models/tiny.wgpu.zt&spec=qwen35_tiny" \
             "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.wgpu.zt&spec=qwen35_tiny&config=budget_device%20%3D%20%221GiB%22%2C%20measure%20%3D%20false" \
-            "tests/browser/server.html?model=models/tiny.wgpu.zt&spec=qwen35_tiny&measure=false"
+            "tests/browser/server.html?model=models/tiny.wgpu.zt&spec=qwen35_tiny&measure=false" \
+            "tests/browser/chat.html?model=models/tiny.wgpu.zt&spec=qwen35_tiny&measure=false"
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
 

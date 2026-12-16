@@ -48,7 +48,14 @@ export { registerLanguage, registeredLanguages, attachLanguages } from "./src/la
 export interface StartOptions extends LoadOptions {
   /** The URL of the `.wgpu.zt` artifact, served with Range support. */
   model: string;
-  /** The boot config: an object, or TOML text. */
+  /**
+   * The boot config: an object, or TOML text. `driver` names the driver that
+   * runs the API routes' programs (`compat-openai`, ...) and `driver_args`
+   * carries its knobs, as `[model] driver` and `driver_args` do for
+   * `pie serve`; with none named, the one the model's entry states. The
+   * drivers lie beside the bundle (`drivers/<name>.wasm`), and only the one
+   * bound is fetched; a name of none of them is refused with their list.
+   */
   config?: Record<string, unknown> | string;
   /**
    * Poem files over the ones this package ships, as `[runtime] models_dir`
