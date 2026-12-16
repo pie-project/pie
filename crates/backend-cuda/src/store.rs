@@ -354,6 +354,10 @@ pub struct Pools {
     /// Whether the runtime holds the weights' resident set for the load's
     /// life (`WeightResidency::held`).
     weights_held: bool,
+    /// A size-only walk reads the expert tables as streamed: the walk of a
+    /// load that does not seat its weights before it arms, whose fires read
+    /// them streamed until the runtime holds them ([`Pools::expert_tables`]).
+    walk_streamed: bool,
     /// Whether the host copies the caches fill from are gone
     /// ([`Pools::drop_weight_hosts`]).
     hosts_dropped: bool,
@@ -700,6 +704,7 @@ impl Pools {
             use_record: None,
             windows_of,
             weights_held: false,
+            walk_streamed: false,
             hosts_dropped: false,
             weights_filed: false,
             lanes: Vec::new(),

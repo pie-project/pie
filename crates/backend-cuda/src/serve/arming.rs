@@ -425,20 +425,28 @@ impl Shell {
     /// lattice fired once, size-only (`crate::sizing`), in arming's order.
     /// Nothing launches, copies or commits; the slabs are laid at what the
     /// walk asked before any fire runs, and none is allocated later.
-    pub(super) fn size_arming(&mut self) -> Result<Option<crate::sizing::Footprint>> {
+    /// `preseats`: the load seats its weights before it arms
+    /// ([`Shell::preseats`]); where it does not, its fires read the experts
+    /// streamed until the runtime holds them, and each composition is
+    /// walked both ways.
+    pub(super) fn size_arming(
+        &mut self,
+        preseats: bool,
+    ) -> Result<Option<crate::sizing::Footprint>> {
+        let both = !preseats && self.pools.walk_finds_held();
         // The walk names the dynamic entries arming will ask for, compiled
         // after it one module a source (`LoadedPacks::flush_deferred`); an
         // entry the compiler declines there (a ROCm scratch spill) leaves
         // the walk to size its fallback, so it walks again.
         self.packs.begin_deferring();
-        let walked = self.size_arming_walk();
+        let walked = self.size_arming_walk(both);
         if self.packs.flush_deferred() && walked.is_ok() {
-            return self.size_arming_walk();
+            return self.size_arming_walk(both);
         }
         walked
     }
 
-    fn size_arming_walk(&mut self) -> Result<Option<crate::sizing::Footprint>> {
+    fn size_arming_walk(&mut self, both: bool) -> Result<Option<crate::sizing::Footprint>> {
         let targets = self
             .lattice_targets()
             .map_or_else(Vec::new, |lattice| lattice.targets);
@@ -447,13 +455,35 @@ impl Shell {
         }
         crate::sizing::begin();
         let mut walked = Ok(());
+        for streamed in [false, true] {
+            if streamed && !both {
+                break;
+            }
+            self.pools.walk_streamed(streamed);
+            walked = self.walk_targets(&targets);
+            self.pools.walk_streamed(false);
+            if walked.is_err() {
+                break;
+            }
+        }
+        if walked.is_ok() {
+            walked = self.size_voxels();
+        }
+        let footprint = crate::sizing::end();
+        walked.map(|()| Some(footprint))
+    }
+
+    /// Each of `targets` fired once, size-only, and the stated arms
+    /// resolved: [`Shell::size_arming_walk`]'s pass over the compositions.
+    fn walk_targets(&mut self, targets: &[(u32, BodySynth, Treatment)]) -> Result<()> {
+        let mut walked = Ok(());
         // Where the load seats adapters, each composition is walked once
         // more with every lane it can adapt adapted: the lattice names the
         // plain classes, and a lane with an adapter runs kernels they do
         // not (the correction's waist, a slab a lane), which a fire must
         // find laid like any other.
         let adapts = self.adapters().slots().seats() > 0;
-        'targets: for (bucket, target, treatment) in &targets {
+        'targets: for (bucket, target, treatment) in targets {
             self.arm_rs = treatment.rs;
             let (lanes, media) = target.lanes();
             let adapted: Vec<LaneRows> = lanes
@@ -495,11 +525,7 @@ impl Shell {
         if walked.is_ok() {
             walked = self.resolve_stated_arms();
         }
-        if walked.is_ok() {
-            walked = self.size_voxels();
-        }
-        let footprint = crate::sizing::end();
-        walked.map(|()| Some(footprint))
+        walked
     }
 
     /// Runs [`Shell::resolve_stated_arms`] alone inside a `crate::sizing`

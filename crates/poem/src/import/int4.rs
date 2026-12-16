@@ -247,7 +247,7 @@ pub(super) fn int4_planes(
         codes.push(Expr::out(leg("codes")));
     }
     holds_the_declared_rectangle(w, axis, &legs)?;
-    let counted = divided(&declared, pairing.channel_axis, pairing.group_size, &w.name);
+    let counted = divided(&declared, pairing.channel_axis, pairing.group_size, &w.name)?;
     let bf16 = encoding(Dtype::Bf16);
     out.push(TensorContract::inferred(
         w.name.clone(),

@@ -738,12 +738,15 @@ fn holds_planes(w: &Weight, pushed: &[&TensorContract]) -> Option<bool> {
         }
         Dtype::E4m3tile128 | Dtype::E4m3g128 => {
             let pairing = crate::import::scaling(w);
-            let counted = crate::import::divided(
+            // Extents no whole number of blocks: no planes hold them.
+            let Ok(counted) = crate::import::divided(
                 &crate::import::extents(w),
                 pairing.channel_axis,
                 pairing.group_size,
                 &w.name,
-            );
+            ) else {
+                return Some(false);
+            };
             codes.encoding == Encoding::Raw(checkpoint::types::DType::E4m3)
                 && scales.is_some_and(|s| {
                     s.encoding == Encoding::Raw(checkpoint::types::DType::F32)
@@ -1507,7 +1510,7 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
     /// blocks.
     fn scales_shape<'v>(#[starlark(require = pos)] w: Value<'v>) -> anyhow::Result<Vec<i64>> {
         let w = weight(w)?;
-        crate::star::forward::dsl("scales_shape", || {
+        Ok(crate::star::forward::dsl("scales_shape", || {
             let pairing = crate::import::scaling(&w);
             crate::import::divided(
                 &crate::import::extents(&w),
@@ -1515,7 +1518,7 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
                 pairing.group_size,
                 &w.name,
             )
-        })
+        })??)
     }
 
     /// The name the scales of the weight `name` are held under.
