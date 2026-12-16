@@ -4,12 +4,15 @@
 //! working set, append distinct text, and are each forked again into two leaves.
 //! Generation then continues independently from all four shared-prefix leaves.
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_num_tokens")]
     num_tokens: usize,
 }
@@ -39,6 +42,7 @@ async fn append_tokens(ws: &WorkingSet, pipeline: &Pipeline, tokens: &[u32]) -> 
 }
 
 async fn generate(
+    template: &Format,
     ws: &WorkingSet,
     pipeline: &Pipeline,
     first_token: i32,
@@ -49,10 +53,10 @@ async fn generate(
     }
 
     let mut generated = Vec::with_capacity(max_tokens);
-    if !chat::is_stop(first_token as u32) {
+    if !template.is_stop(first_token as u32) {
         generated.push(first_token as u32);
     }
-    if generated.len() >= max_tokens || chat::is_stop(first_token as u32) {
+    if generated.len() >= max_tokens || template.is_stop(first_token as u32) {
         return Ok(generated);
     }
 
@@ -72,7 +76,7 @@ async fn generate(
     let budget = max_tokens.saturating_sub(generated.len());
     run_ahead(pipeline, &fwd, budget, async || {
         let token = token_out.take_host::<i32>().await? as u32;
-        if chat::is_stop(token) {
+        if template.is_stop(token) {
             return Ok(ControlFlow::Break(()));
         }
         generated.push(token);
@@ -89,6 +93,7 @@ struct Branch {
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<String> {
+    let template = Format::asked(input.format.as_deref())?;
     let root = WorkingSet::new();
 
     let root_tokens = model::encode("Write a short scene set");
@@ -127,7 +132,7 @@ async fn main(input: Input) -> Result<String> {
     let mut outputs = Vec::with_capacity(leaves.len());
     for (label, ws, first) in leaves {
         let leaf_pipeline = Pipeline::new();
-        let generated = generate(&ws, &leaf_pipeline, first, input.num_tokens).await?;
+        let generated = generate(&template, &ws, &leaf_pipeline, first, input.num_tokens).await?;
         outputs.push(format!("{label}: {}", model::decode(&generated)?));
     }
     Ok(outputs.join("\n"))

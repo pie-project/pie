@@ -130,19 +130,6 @@ impl Drop for Scratch {
     }
 }
 
-/// The reads the older package's model `id` (weights `w`, one rank) asks of
-/// a GGUF stating `kvs`, as [`sparse_by`] grows it.
-pub fn reads(dir: &Path, id: &str, w: poem::Dtype, kvs: &[(&str, Kv)]) -> Vec<String> {
-    let package = poem_compiler::catalog::package_of(id).expect("a package holds the model");
-    let deploy = poem::star::Deploy {
-        weights: vec![w.into()],
-        ..poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16)
-    };
-    reads_by(dir, id, kvs, |src| {
-        package.import(id, &deploy, src, poem::Platform::Metal)
-    })
-}
-
 /// The reads `import` asks of a GGUF stating `kvs`, as [`sparse_by`] grows
 /// it.
 pub fn reads_by<T>(

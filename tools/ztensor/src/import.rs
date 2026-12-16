@@ -1495,7 +1495,7 @@ fn stamp_of_deployment(deployment: &str, platform: Platform) -> Result<checkpoin
     // and no deployment.
     if let Some(served) = row.program() {
         return Ok(checkpoint::serving::Stamp::of(&backend_word(platform), "")
-            .with_package(served.program.entry(), ""));
+            .with_package(served.program.entry(), &row.digest()));
     }
     Ok(
         checkpoint::serving::Stamp::of(&backend_word(platform), deployment)
@@ -3328,7 +3328,22 @@ MODEL = model(
                 .expect("a stamp");
             assert_eq!(stamp.package, "tiny_lm.poem");
             assert_eq!(stamp.deployment, "");
-            assert_eq!(stamp.package_digest, "");
+            // Its records: the layout, and the entry it was imported for
+            // with the program's digest then.
+            let layout = checkpoint::file::serve::layout_of(&artifact)
+                .expect("layout")
+                .expect("a layout");
+            assert_eq!(layout, checkpoint::layout::Layout::of("cuda"));
+            let source = checkpoint::file::serve::source_of(&artifact)
+                .expect("source")
+                .expect("a source");
+            assert_eq!(source.entry, "tiny_lm");
+            assert!(!source.digest.is_empty());
+            assert_eq!(source.digest, stamp.package_digest);
+            // An entry this build ships no program of is named.
+            let checked = crate::check::of_zt_file("tiny.zt", &artifact);
+            let reason = checked.reason.unwrap_or_default();
+            assert!(reason.contains("`tiny_lm`"), "{reason}");
             let src = checkpoint::file::snapshot::open(&artifact).expect("open");
             let formats = poem_compiler::catalog::artifact_formats(&src)
                 .expect("formats")

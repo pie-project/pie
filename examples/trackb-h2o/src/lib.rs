@@ -117,7 +117,7 @@ async fn main(input: Input) -> Result<Output> {
     }
 
     // As `naive-baseline` opens, since the all-keep arm is compared against it.
-    let mut prompt = inferlet::chat::prefix();
+    let mut prompt = inferlet::model::role("bos").into_iter().collect::<Vec<_>>();
     prompt.extend(model::encode(&input.prompt));
     if prompt.is_empty() {
         prompt.push(0);

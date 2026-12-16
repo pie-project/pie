@@ -99,8 +99,9 @@ async def main(input: dict) -> str:
     if input.get("prompt_tokens") is not None:
         prompt = [int(t) for t in input["prompt_tokens"]]
     else:
-        prompt = list(chat.system_user(input.get("system", DEFAULT_SYSTEM), input.get("prompt", DEFAULT_PROMPT)))
-        prompt += list(chat.cue_thinking(not input.get("no_think", False)))
+        fmt = chat.Format.asked(input.get("format"))
+        system, asked = input.get("system", DEFAULT_SYSTEM), input.get("prompt", DEFAULT_PROMPT)
+        prompt = fmt.prompt(system, asked, not input.get("no_think", False))
     if not prompt:
         raise ValueError("empty prompt")
     n = len(prompt)

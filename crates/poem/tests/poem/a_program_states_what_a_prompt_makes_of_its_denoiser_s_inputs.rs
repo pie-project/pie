@@ -12,9 +12,9 @@ fn entry(conditions: &str) -> String {
 def forward(s, inputs):
     output("velocity", s.proj(inputs.input("latents", dtype.bf16, "row", 64)))
 
-LATENT = latent_space(channels = 16, spatial_compression = 8, temporal_compression = 1, first_frames = 1)
+LATENT = {{"latent.channels": 16, "latent.spatial_compression": 8, "latent.temporal_compression": 1, "latent.first_frames": 1}}
 
-MODEL = model(struct(proj = linear(64, 64)), forward, latent = LATENT{conditions})
+MODEL = model(struct(proj = linear(64, 64)), forward, facts = LATENT{conditions})
 "#
     )
 }
@@ -120,7 +120,7 @@ fn a_condition_stated_otherwise_is_refused_by_what_it_is() {
 #[test]
 fn conditions_without_a_latent_space_are_refused() {
     let text = entry(r#", conditions = {"pooled": condition([[encoded("clip", tokenizer = "t", tokens = 77)]])}"#)
-        .replace(", latent = LATENT", "");
+        .replace(", facts = LATENT", "");
     let why = why(&text);
-    assert!(why.contains("state `latent`"), "{why}");
+    assert!(why.contains("state its latent space"), "{why}");
 }

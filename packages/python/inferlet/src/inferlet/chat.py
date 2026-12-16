@@ -1,220 +1,164 @@
 """
-Chat-template templating + parsing.
+Chat formats: the prompt a release's template writes, by the format's name.
 
-Two halves:
+A model's chat format is named as ``drivers/README.md`` names it,
+``<driver>/<format>`` (``chatml/qwen3``); a bare format names the one driver
+that has it. The formats are the drivers' own (``drivers/chat`` in the Pie
+repository), written out as data in ``formats.json`` beside this module. A
+test there checks this table against them::
 
-1. **Fillers** (:func:`system`, :func:`user`, :func:`assistant`,
-   :func:`cue`, :func:`seal`) produce token sequences for the model's
-   chat template. The :class:`Context` calls them through its
-   ``system`` / ``user`` / ``cue`` / ``seal`` methods; for inferlets
-   building prompts manually (no Context buffering), these are the
-   public entry points.
+    from inferlet import chat
 
-2. **Decoder** (:class:`Decoder`, :class:`Event`) parses the model's
-   generated tokens back into visible text + structural events.
+    fmt = chat.Format.named(input["format"])
+    prompt = fmt.prompt("You are terse.", "Count from one.")
+    stops = set(fmt.stop_tokens())
 
-Both halves wrap the host's ``pie:inferlet/chat`` interface — chat
-template knowledge lives in the Pie runtime, not in the inferlet library.
+A raw completion prompt is ``fmt.prefix() + model.encode(text)``.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Sequence, Union
+import datetime
+import json
+import pathlib
 
-from wit_world.imports import chat as _chat
-from wit_world.imports.chat import (
-    Event_Delta as _RawDelta,
-    Event_Done as _RawDone,
-    Event_Interrupt as _RawInterrupt,
+from . import tokenizer as _tokenizer
+from .tokenizer import control, data
+
+_TABLE: dict = json.loads(
+    pathlib.Path(__file__).with_name("formats.json").read_text(encoding="utf-8")
 )
 
-
-# =============================================================================
-# Template fillers
-# =============================================================================
+#: Every chat format, ``<driver>/<format>``.
+NAMES: list[str] = sorted(_TABLE["formats"])
 
 
-def prefix() -> list[int]:
-    """The model's opening tokens (`<bos>` where it has one) — what goes
-    before raw text in a non-chat prompt."""
-    return list(_chat.prefix())
+def resolve(name: str) -> str:
+    """The full name ``name`` stands for: itself, or the one full name a bare
+    format has. Raises :class:`ValueError` for a name no format has, or a bare
+    one two drivers share, listing the names it might be."""
+    if name in _TABLE["formats"]:
+        return name
+    bare = [full for full in NAMES if full.split("/", 1)[1] == name]
+    if len(bare) == 1:
+        return bare[0]
+    if not bare:
+        raise ValueError(f"no chat format is named `{name}`; the formats are {', '.join(NAMES)}")
+    raise ValueError(f"`{name}` is a format of more than one driver: name one of {', '.join(bare)}")
 
 
-def system(message: str) -> list[int]:
-    """Token sequence for a system-role message."""
-    return list(_chat.system(message))
+def _only() -> _tokenizer.Tokenizer:
+    names = _tokenizer.names()
+    if len(names) != 1:
+        raise ValueError(f"a chat format reads one tokenizer, and the model has {len(names)}")
+    return _tokenizer.get(names[0])
 
 
-def user(message: str) -> list[int]:
-    """Token sequence for a user-role message."""
-    return list(_chat.user(message))
+def _date(spec: str, slot: str, when: datetime.date) -> str:
+    day = when - datetime.timedelta(days=1) if slot == "yesterday" else when
+    return day.strftime(spec)
 
 
-def first_user(message: str) -> list[int]:
-    """Token sequence for the FIRST user turn (templates that fold the
-    system slot into it)."""
-    return list(_chat.first_user(message))
+def _trim(text: str, how: str) -> str:
+    """``text`` as the template trims a message's."""
+    return {"start": text.lstrip, "end": text.rstrip, "both": text.strip}.get(how, lambda: text)()
 
 
-def open(  # noqa: A001 — the WIT name
-    system: str | None = None,
-    tools: Sequence[str] = (),
-    effort: str | None = None,
-) -> list[int]:
-    """The system turn a conversation opens with, as the model's template
-    writes it from the system message, the tools (JSON specs) and, for a
-    request the model answers with thinking, its reasoning ``effort``
-    (``"xhigh"``, the template's default, ``"medium"`` or ``"low"``). Some
-    templates fold the tools or the effort into the system turn, so this is
-    the one way to open with them."""
-    level = _chat.ReasoningEffort[effort.upper()] if effort is not None else None
-    return list(_chat.open(system, list(tools), level))
+class Format:
+    """A chat format: what a release's template writes, by name."""
+
+    __slots__ = ("_name", "_row", "_stops")
+
+    def __init__(self, name: str) -> None:
+        self._name = resolve(name)
+        self._row = _TABLE["formats"][self._name]
+        self._stops: list[int] | None = None
+
+    @classmethod
+    def named(cls, name: str) -> "Format":
+        """The format ``name`` names (see :func:`resolve`)."""
+        return cls(name)
+
+    @classmethod
+    def asked(cls, name: str | None) -> "Format":
+        """The format an inferlet's input names; ``None`` is refused with the
+        names."""
+        if name is None:
+            raise ValueError(f"name the model's chat format (`format`), one of {', '.join(NAMES)}")
+        return cls(name)
+
+    @property
+    def name(self) -> str:
+        """Its full name, ``<driver>/<format>``."""
+        return self._name
+
+    def prefix(self) -> list[int]:
+        """What a raw completion prompt opens on: the model's ``<bos>`` where
+        the template writes one, else nothing."""
+        bos = self._row["bos"]
+        if bos is None:
+            return []
+        if "role" in bos:
+            got = _tokenizer.role(bos["role"])
+        else:
+            got = _only().token_id(bos["literal"])
+        return [] if got is None else [got]
+
+    def stop_tokens(self) -> list[int]:
+        """The model's tokens that end its turn. Raises :class:`ValueError` for
+        one the model's tokenizer has no token for: the format is not the
+        model's."""
+        if self._stops is None:
+            tok = _only()
+            stops = []
+            for literal in self._row["stops"]:
+                got = tok.token_id(literal)
+                if got is None:
+                    raise ValueError(
+                        f"the model has no token `{literal}`, which `{self._name}` ends a "
+                        "turn on: it is not this model's format"
+                    )
+                stops.append(got)
+            for literal in self._row["optional_stops"]:
+                got = tok.token_id(literal)
+                if got is not None:
+                    stops.append(got)
+            self._stops = stops
+        return list(self._stops)
+
+    def is_stop(self, token: int) -> bool:
+        """Whether ``token`` ends the model's turn."""
+        return token in self.stop_tokens()
+
+    def prompt(self, system: str | None, user: str, thinking: bool | None = None) -> list[int]:
+        """A system message (``None`` for none) and a user's, then the cue:
+        thinking as ``thinking`` asks, the model's default where it is
+        ``None``. Raises :class:`ValueError` for what the template refuses."""
+        said = "user" if system is None else "system"
+        asked = {None: "default", True: "thinking", False: "no_thinking"}[thinking]
+        written = self._row["prompts"][said][asked]
+        if "refused" in written:
+            raise ValueError(f"`{self._name}`: {written['refused']}")
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        slots = {"system": system or "", "user": user}
+        tok = _only()
+        tokens: list[int] = []
+        for run in written["runs"]:
+            pieces = []
+            for piece in run:
+                if "control" in piece:
+                    pieces.append(control(piece["control"]))
+                elif "data" in piece:
+                    pieces.append(data(piece["data"]))
+                else:
+                    slot = piece["slot"]
+                    if "date" in piece:
+                        text = _date(piece["date"], slot, today)
+                    else:
+                        text = _trim(slots[slot], piece["trim"])
+                    pieces.append(control(text) if piece["mark"] == "control" else data(text))
+            tokens += tok.encode_marked(pieces)
+        return tokens or [0]
 
 
-def system_user(system: str, message: str) -> list[int]:
-    """A system message, then the first user turn: :func:`open` with the
-    message and no tools, then :func:`user` (or :func:`first_user` where the
-    template opened with nothing)."""
-    tokens = open(system)
-    return tokens + (user(message) if tokens else first_user(message))
-
-
-def assistant(message: str) -> list[int]:
-    """Token sequence for an assistant-role message (history replay)."""
-    return list(_chat.assistant(message))
-
-
-def cue() -> list[int]:
-    """Token sequence for the generation cue (tells the model "your turn")."""
-    return list(_chat.cue())
-
-
-def cue_without_thinking() -> list[int]:
-    """:func:`cue` for a turn the model answers without thinking: an empty
-    thinking block where the model has one, as its template renders
-    ``enable_thinking: false``."""
-    return list(_chat.cue_without_thinking())
-
-
-def cue_thinking(think: bool) -> list[int]:
-    """:func:`cue`, or :func:`cue_without_thinking` when ``think`` is false."""
-    return cue() if think else cue_without_thinking()
-
-
-def seal() -> list[int]:
-    """Token sequence that seals the current turn (inserts a stop token)."""
-    return list(_chat.seal())
-
-
-def stop_tokens() -> list[int]:
-    """Stop-token IDs for the model's chat template — pass to
-    :meth:`Generator.stop` for explicit termination control."""
-    return list(_chat.stop_tokens())
-
-
-# =============================================================================
-# Events
-# =============================================================================
-#
-# Per ``feed``, exactly one event fires. ``Idle`` is the no-op signal —
-# the batch was consumed but didn't cross a semantic boundary worth
-# surfacing (e.g. landed on a token whose visible text is empty, or
-# inside a region this decoder doesn't report on like a reasoning block).
-
-
-class Event:
-    """Discriminated union of chat-decoder events. Match with
-    ``match`` / ``case``::
-
-        match decoder.feed(tokens):
-            case chat.Event.Delta(text=t): print(t, end="")
-            case chat.Event.Done(text=full): break
-            case _: pass
-    """
-
-    __slots__ = ()
-
-    @dataclass(frozen=True, slots=True)
-    class Idle:
-        """No semantic boundary crossed in this batch."""
-
-    @dataclass(frozen=True, slots=True)
-    class Delta:
-        """Streamed text chunk (post-detokenization, post-template-strip).
-        Always non-empty."""
-
-        text: str
-
-    @dataclass(frozen=True, slots=True)
-    class Done:
-        """End-of-turn reached — ``text`` is the full accumulated text
-        since the last ``reset()``."""
-
-        text: str
-
-    @dataclass(frozen=True, slots=True)
-    class Interrupt:
-        """The model emitted a special / control token that the chat
-        template recognized but didn't lower to visible text. The id is
-        surfaced raw so the caller can decide what to do.
-
-        Common cases this fires for:
-
-        * Tool-call boundary markers (e.g. ``<|tool_call|>`` in some
-          templates) — useful as an early-stop hint when you don't have
-          :class:`tools.Decoder` attached.
-        * Custom control tokens injected by fine-tuned models.
-        * Format markers (turn boundaries, role separators) the host
-          template chose to expose rather than swallow.
-
-        Most callers ignore this branch.
-        """
-
-        token: int
-
-
-AnyEvent = Union[
-    Event.Idle,
-    Event.Delta,
-    Event.Done,
-    Event.Interrupt,
-]
-
-
-# =============================================================================
-# Decoder
-# =============================================================================
-
-
-class Decoder:
-    """Stateful chat decoder. Feed token batches in order; one event per
-    call. ``reset()`` returns the decoder to its initial state."""
-
-    __slots__ = ("_inner",)
-
-    def __init__(self) -> None:
-        self._inner = _chat.Decoder()
-
-    def feed(self, tokens: list[int]) -> AnyEvent:
-        """Feed a token batch and get back the event that fired (one per
-        call). Returns :class:`Event.Idle` when nothing semantically
-        happened — e.g. the batch landed on a token whose visible text
-        is empty, or inside a region this decoder doesn't report on."""
-        ev = self._inner.feed(tokens)
-        if isinstance(ev, _RawDelta):
-            # Empty delta means tokens consumed produced no visible character —
-            # surface as Idle, not Delta("") so the user doesn't need a
-            # ``if text:`` guard.
-            if not ev.value:
-                return Event.Idle()
-            return Event.Delta(ev.value)
-        if isinstance(ev, _RawDone):
-            return Event.Done(ev.value)
-        if isinstance(ev, _RawInterrupt):
-            return Event.Interrupt(ev.value)
-        return Event.Idle()
-
-    def reset(self) -> None:
-        """Reset to initial state."""
-        self._inner.reset()
+__all__ = ["NAMES", "Format", "resolve"]

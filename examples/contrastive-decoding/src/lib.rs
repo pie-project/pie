@@ -6,12 +6,15 @@
 //! `log p_expert - lambda * log p_amateur`, restricted to tokens whose expert
 //! probability is at least `alpha` times the expert's maximum probability.
 
-use inferlet::chat;
+use chat::formats::named::Format;
 use inferlet::eta::prelude::*;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 struct Input {
+    /// The model's chat format, `<driver>/<format>` as `drivers/README.md`
+    /// names it (`chatml/qwen3`).
+    format: Option<String>,
     #[serde(default = "default_prompt")]
     prompt: String,
     #[serde(default = "default_max_tokens")]
@@ -67,6 +70,7 @@ fn contrastive_pick(
 
 #[inferlet::main]
 async fn main(input: Input) -> Result<String> {
+    let template = Format::asked(input.format.as_deref())?;
     if input.amateur_window == 0 {
         return Err("amateur_window must be at least 1".into());
     }
@@ -84,8 +88,7 @@ async fn main(input: Input) -> Result<String> {
         u32::try_from(input.max_tokens).map_err(|_| "max_tokens exceeds the u32 range")?;
     let vocab = model::output_vocab_size();
 
-    let mut prompt = chat::system_user("You are a helpful assistant.", &input.prompt);
-    prompt.extend(chat::cue());
+    let mut prompt = template.prompt(Some("You are a helpful assistant."), &input.prompt, None)?;
     if prompt.is_empty() {
         prompt.push(0);
     }
@@ -137,10 +140,10 @@ async fn main(input: Input) -> Result<String> {
     let first = read_expert_token(&first_out).await?;
 
     let mut generated = Vec::with_capacity(input.max_tokens);
-    if !chat::is_stop(first) {
+    if !template.is_stop(first) {
         generated.push(first);
     }
-    if generated.len() >= input.max_tokens || chat::is_stop(first) {
+    if generated.len() >= input.max_tokens || template.is_stop(first) {
         return model::decode(&generated);
     }
 
@@ -183,7 +186,7 @@ async fn main(input: Input) -> Result<String> {
     let budget = input.max_tokens.saturating_sub(generated.len());
     run_ahead(&pipeline, &decode, budget, async || {
         let token = read_expert_token(&out).await?;
-        if chat::is_stop(token) {
+        if template.is_stop(token) {
             return Ok(ControlFlow::Break(()));
         }
         generated.push(token);

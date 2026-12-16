@@ -11,7 +11,6 @@ export function name(): string;
  * Returns the model architecture identifier (e.g. "gemma4", "qwen3_6")
  */
 export function architecture(): string;
-export function draftBlock(): BlockDrafter | undefined;
 /**
  * How many tokens the model's own draft head proposes in one pass, each
  * fed the one before it: the leading entries of the `mtp.drafts` output
@@ -30,8 +29,16 @@ export function switches(): Array<SwitchDecl>;
  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
  */
 export function lane(switches: Array<[string, string]>): LaneDecl;
-export function latent(): LatentSpace | undefined;
-export function schedule(): ScheduleFact | undefined;
+/**
+ * Each input a prompt makes, in the order the model states them; empty
+ * where it states none, its prompt the `text` reading's `hidden` rows.
+ */
+export function conditions(): Array<Condition>;
+/**
+ * Every fact the bound model states, in name order; empty for one that
+ * states none.
+ */
+export function facts(): Array<Fact>;
 /**
  * The most rows one pass may bind, across all its lanes. Static.
  */
@@ -104,24 +111,6 @@ export function framesInFlight(): number;
 export function rsStateSize(): bigint;
 export type Dtype = import('./pie-inferlet-types.js').Dtype;
 export type Error = import('./pie-inferlet-types.js').Error;
-/**
- * What a guest needs to seed a BLOCK drafter's draft pass: the rows one
- * pass carries (the anchor and `rows - 1` mask slots) and the id every
- * row but the first carries in. Facts the head was trained
- * at, not policy: which rows to verify, and whether to draft at all, stay
- * the guest's. `none` for a model with no block drafter (a chained head
- * reads its drafts out as an output). Static.
- */
-export interface BlockDrafter {
-  rows: number,
-  maskToken: number,
-  /**
-   * The first row whose readout is a proposal: 1 when the anchor row
-   * proposes nothing, 0 when every row does (the anchor's row then
-   * predicts the token after it).
-   */
-  proposalsFrom: number,
-}
 /**
  * A switch the model declares and the values `forward-pass.switch` may
  * set it to, the first its default.
@@ -197,63 +186,65 @@ export interface LaneDecl {
   outputs: Array<OutputDecl>,
 }
 /**
- * ── Generative facts ────────────────────────────────────────────────
- * A text model answers `none` to each.
- * The VAE's `[t, h, w, channels]` latent; latent frame 0 covers
- * `first-frames` pixel frames, each later one `temporal-compression`.
+ * A prompt as the text reading `reading` writes it: tokenized by the
+ * model's tokenizer `tokenizer` (`tokenizer.get`), cut or padded to
+ * `tokens` ids, its output `output` read out: only the row of its last
+ * token where `end-row` (where a CLIP pools), else every row.
  */
-export interface LatentSpace {
-  channels: number,
-  spatialCompression: number,
-  temporalCompression: number,
-  firstFrames: number,
+export interface Encoding {
+  reading: string,
+  tokenizer: string,
+  output: string,
+  tokens: number,
+  endRow: boolean,
 }
 /**
- * The prediction target a schedule's velocity is.
- * # Variants
- * 
- * ## `"flow"`
- * 
- * Rectified flow: `x <- x + (sigma' - sigma) · v`.
- * ## `"epsilon"`
- * 
- * Epsilon prediction.
- * ## `"v"`
- * 
- * v-prediction.
+ * What the denoiser's input `input` is made of from a prompt: `blocks`
+ * of rows one after another, each block's encodings side by side and
+ * zero-padded to `width` columns where one is given.
  */
-export type ScheduleKind = "flow" | "epsilon" | "v";
-/**
- * The noise schedule the denoiser was trained under: `shift` is the
- * trained timestep shift (1.0 = none; a flow model's base `mu` when it
- * shifts by token count), `train-steps` scales the timestep axis,
- * `boundary` is the sigma a two-backbone family hands over at (`none`
- * for one backbone), `pinned-sigmas` a distilled model's fixed sigma
- * list, descending, without the final 0 (empty when the guest builds
- * its own), and `stream-shifts` names the per-modality shifts of a
- * family that runs several schedules at once. The library's
- * `latent::FlowMatchEuler` is built from this.
- * `none` when the model does not denoise.
- */
-export interface StreamShift {
-  /**
-   * A `stream` switch value (`stream` is a WIT keyword).
-   */
-  lane: string,
-  shift: number,
+export interface Condition {
+  input: string,
+  blocks: Array<Array<Encoding>>,
+  width?: number,
 }
-export interface ScheduleFact {
-  kind: ScheduleKind,
-  shift: number,
-  trainSteps: number,
-  boundary?: number,
-  pinnedSigmas: Float32Array,
-  /**
-   * The shift each STREAM's own sigma grid is built at, for a family
-   * whose modalities advance on different schedules inside ONE
-   * evaluation (MiniMax H3 runs video at 12 and audio at 3). Empty
-   * when `shift` serves every lane, which is every other family; a
-   * stream absent from the list takes `shift`.
-   */
-  streamShifts: Array<StreamShift>,
+/**
+ * ── Stated facts ────────────────────────────────────────────────────
+ * A value the model states.
+ */
+export type FactValue = FactValueFlag | FactValueInt | FactValueFloat | FactValueText | FactValueInts | FactValueFloats;
+export interface FactValueFlag {
+  tag: 'flag',
+  val: boolean,
+}
+export interface FactValueInt {
+  tag: 'int',
+  val: bigint,
+}
+export interface FactValueFloat {
+  tag: 'float',
+  val: number,
+}
+export interface FactValueText {
+  tag: 'text',
+  val: string,
+}
+export interface FactValueInts {
+  tag: 'ints',
+  val: BigInt64Array,
+}
+export interface FactValueFloats {
+  tag: 'floats',
+  val: Float64Array,
+}
+/**
+ * One fact the model states, by the name its guests read it by: what
+ * its program states (`model(..., facts = ...)`: a diffusion model's
+ * `latent.channels`, `latent.spatial_compression`, ...) and the block
+ * drafter the engine seeds (`draft.rows`, `draft.mask_token`,
+ * `draft.proposals_from`). The host reads none of them. Static.
+ */
+export interface Fact {
+  name: string,
+  value: FactValue,
 }

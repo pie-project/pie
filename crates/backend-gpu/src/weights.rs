@@ -9,7 +9,6 @@ use checkpoint::file::read::parse_metadata;
 use checkpoint::file::serve;
 use checkpoint::file::zt;
 use checkpoint::plan::{LoadPlan, StorageInstr, StorageTarget, compile, compile_streaming};
-use checkpoint::serving::Stamp;
 use checkpoint::types::{ScaleForm, TensorId};
 use engine::load::Tiers;
 use poem_ir::{Dtype, Trace};
@@ -206,7 +205,7 @@ impl<B: GpuApi> Weights<B> {
     ) -> Result<Weights<B>> {
         readable_plane_orders(trace)?;
 
-        serves_this_deployment(path, trace.platform.backend(), &trace.name)?;
+        serves_this_deployment(path, trace.platform.backend())?;
 
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
@@ -880,49 +879,17 @@ pub fn readable_plane_orders(trace: &Trace) -> Result<()> {
     }
 }
 
-fn mesh_free(mut deployment: &str) -> &str {
-    loop {
-        if let Some((base, rest)) = deployment.rsplit_once("-pp")
-            && let Some((stage, total)) = rest.split_once("of")
-            && !stage.is_empty()
-            && !total.is_empty()
-            && stage.bytes().all(|b| b.is_ascii_digit())
-            && total.bytes().all(|b| b.is_ascii_digit())
-        {
-            deployment = base;
-            continue;
-        }
-        if let Some((base, width)) = deployment.rsplit_once("-tp")
-            && !width.is_empty()
-            && width.bytes().all(|b| b.is_ascii_digit())
-        {
-            deployment = base;
-            continue;
-        }
-        if let Some((base, width)) = deployment.rsplit_once("-ep")
-            && !width.is_empty()
-            && width.bytes().all(|b| b.is_ascii_digit())
-        {
-            deployment = base;
-            continue;
-        }
-        return deployment;
-    }
-}
-
-pub fn serves_this_deployment(path: &Path, backend: &str, deployment: &str) -> Result<()> {
+pub fn serves_this_deployment(path: &Path, backend: &str) -> Result<()> {
     if path.is_dir() {
         return Ok(());
     }
-    let artifact = match serve::stamp_of(path) {
+    let layout = match serve::layout_of(path) {
         Ok(None) => return Ok(()),
-        Ok(Some(stamp)) => stamp,
-
+        Ok(Some(layout)) => layout,
         Err(why) => return Err(Fault::Recipe(format!("checkpoint: {why}"))),
     };
-    let wanted = Stamp::of(backend, mesh_free(deployment));
-    artifact
-        .check(&wanted)
+    layout
+        .check(backend)
         .map_err(|mismatch| Fault::Recipe(mismatch.refuse(&path.display().to_string())))
 }
 

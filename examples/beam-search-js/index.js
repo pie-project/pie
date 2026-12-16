@@ -85,10 +85,8 @@ export function main(input) {
   if (input.prompt_tokens != null) {
     prompt = input.prompt_tokens.map(Number);
   } else {
-    prompt = [
-      ...chat.systemUser(input.system ?? DEFAULT_SYSTEM, input.prompt ?? DEFAULT_PROMPT),
-      ...chat.cueThinking(!(input.no_think ?? false)),
-    ];
+    const fmt = chat.Format.asked(input.format);
+    prompt = fmt.prompt(input.system ?? DEFAULT_SYSTEM, input.prompt ?? DEFAULT_PROMPT, !(input.no_think ?? false));
   }
   if (prompt.length === 0) throw new Error('empty prompt');
   const n = prompt.length;

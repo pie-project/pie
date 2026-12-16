@@ -43,10 +43,12 @@ async def append_tokens(ws: WorkingSet, pipeline: Pipeline, tokens: list[int]) -
     return await next_token.take_scalar()
 
 
-async def generate(ws: WorkingSet, pipeline: Pipeline, first_token: int, max_tokens: int) -> list[int]:
+async def generate(
+    fmt: chat.Format, ws: WorkingSet, pipeline: Pipeline, first_token: int, max_tokens: int
+) -> list[int]:
     if max_tokens == 0:
         return []
-    stop_tokens = set(chat.stop_tokens())
+    stop_tokens = set(fmt.stop_tokens())
     generated: list[int] = []
     if first_token not in stop_tokens:
         generated.append(first_token)
@@ -82,6 +84,7 @@ async def generate(ws: WorkingSet, pipeline: Pipeline, first_token: int, max_tok
 
 async def main(input: dict) -> str:
     num_tokens = int(input.get("num_tokens", 32))
+    fmt = chat.Format.asked(input.get("format"))
     root = WorkingSet()
 
     root_tokens = model.encode("Write a short scene set")
@@ -110,6 +113,6 @@ async def main(input: dict) -> str:
     outputs = []
     for label, ws, first in leaves:
         leaf_pipeline = Pipeline()
-        generated = await generate(ws, leaf_pipeline, first, num_tokens)
+        generated = await generate(fmt, ws, leaf_pipeline, first, num_tokens)
         outputs.append(f"{label}: {model.decode(generated)}")
     return "\n".join(outputs)

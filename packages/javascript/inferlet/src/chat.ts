@@ -1,207 +1,175 @@
-// Chat-template templating + parsing.
+// Chat formats: the prompt a release's template writes, by the format's name.
 //
-// Two halves:
+// A model's chat format is named as `drivers/README.md` names it,
+// `<driver>/<format>` (`chatml/qwen3`); a bare format names the one driver
+// that has it. The formats are the drivers' own (`drivers/chat` in the Pie
+// repository), written out as data in `formats.json` beside this module; a
+// test there checks this table against them.
 //
-// 1. **Fillers** (`system`, `user`, `assistant`, `cue`, `seal`,
-//    `stopTokens`) produce token sequences for the model's chat template.
-//    The `Context` calls them through its `system` / `user` / `cue` /
-//    `seal` methods; for inferlets that build prompts manually (no
-//    Context buffering), these are the public entry points.
+//   const fmt = chat.Format.named(input.format);
+//   const prompt = fmt.prompt('You are terse.', 'Count from one.');
+//   const stops = new Set(fmt.stopTokens());
 //
-// 2. **Decoder** (`Decoder`, `Event`) parses the model's generated tokens
-//    back into visible text + structural events.
-//
-// Both halves wrap the host's `pie:inferlet/chat` interface — chat
-// template knowledge lives in the Pie runtime, not in the inferlet library.
+// A raw completion prompt is `[...fmt.prefix(), ...model.encode(text)]`.
 
-import * as _chat from 'pie:inferlet/chat@0.3.0';
+import table from './formats.json' with { type: 'json' };
+import * as tokenizer from './tokenizer.js';
+import { control, data, type Piece } from './tokenizer.js';
 
-// =============================================================================
-// Template fillers
-// =============================================================================
-
-/** The model's opening tokens (`<bos>` where it has one) — what goes before
- *  raw text in a non-chat prompt. */
-export function prefix(): Uint32Array {
-  return _chat.prefix();
+type Mark = 'control' | 'data';
+type Slot =
+  | { slot: 'system' | 'user'; mark: Mark; trim: 'none' | 'start' | 'end' | 'both' }
+  | { slot: 'today' | 'yesterday'; mark: Mark; date: string };
+type TablePiece = { control: string } | { data: string } | Slot;
+type Written = { runs: TablePiece[][] } | { refused: string };
+interface Row {
+  bos: { literal: string } | { role: string } | null;
+  stops: string[];
+  optional_stops: string[];
+  prompts: Record<'system' | 'user', Record<'default' | 'thinking' | 'no_thinking', Written>>;
 }
 
-/** Token sequence for a system-role message. */
-export function system(message: string): Uint32Array {
-  return _chat.system(message);
+const FORMATS = (table as { formats: Record<string, Row> }).formats;
+
+/** Every chat format, `<driver>/<format>`. */
+export const NAMES: readonly string[] = Object.keys(FORMATS).sort();
+
+/** The full name `name` stands for: itself, or the one full name a bare format
+ *  has. Throws for a name no format has, or a bare one two drivers share,
+ *  listing the names it might be. */
+export function resolve(name: string): string {
+  if (Object.hasOwn(FORMATS, name)) return name;
+  const bare = NAMES.filter((full) => full.slice(full.indexOf('/') + 1) === name);
+  if (bare.length === 1) return bare[0];
+  if (bare.length === 0) {
+    throw new Error(`no chat format is named \`${name}\`; the formats are ${NAMES.join(', ')}`);
+  }
+  throw new Error(`\`${name}\` is a format of more than one driver: name one of ${bare.join(', ')}`);
 }
 
-/** Token sequence for a user-role message. */
-export function user(message: string): Uint32Array {
-  return _chat.user(message);
+function only(): tokenizer.Tokenizer {
+  const names = tokenizer.names();
+  if (names.length !== 1) {
+    throw new Error(`a chat format reads one tokenizer, and the model has ${names.length}`);
+  }
+  return tokenizer.get(names[0])!;
 }
 
-/** Token sequence for the FIRST user turn (templates that fold the system
- *  slot into it). */
-export function firstUser(message: string): Uint32Array {
-  return _chat.firstUser(message);
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** `day` (UTC) as `pattern` writes it: `%d`, `%b`, `%m`, `%Y`. */
+function dated(pattern: string, day: Date): string {
+  const two = (n: number) => String(n).padStart(2, '0');
+  return pattern
+    .replace('%d', two(day.getUTCDate()))
+    .replace('%b', MONTHS[day.getUTCMonth()])
+    .replace('%m', two(day.getUTCMonth() + 1))
+    .replace('%Y', String(day.getUTCFullYear()).padStart(4, '0'));
 }
 
-/**
- * A system message, then the first user turn: `open` with the message and
- * no tools, then `user` (or `firstUser` where the template opened with
- * nothing).
- */
-export function systemUser(system: string, message: string): Uint32Array {
-  const opened = open(system);
-  const turn = opened.length ? user(message) : firstUser(message);
-  const tokens = new Uint32Array(opened.length + turn.length);
-  tokens.set(opened);
-  tokens.set(turn, opened.length);
-  return tokens;
+/** `text` as the template trims a message's. */
+function trimmed(text: string, how: string): string {
+  switch (how) {
+    case 'start':
+      return text.trimStart();
+    case 'end':
+      return text.trimEnd();
+    case 'both':
+      return text.trim();
+    default:
+      return text;
+  }
 }
 
-/** Token sequence for an assistant-role message (history replay). */
-export function assistant(message: string): Uint32Array {
-  return _chat.assistant(message);
-}
+/** A chat format: what a release's template writes, by name. */
+export class Format {
+  readonly name: string;
+  private readonly row: Row;
+  private stops?: number[];
 
-/** Token sequence for the generation cue (tells the model "your turn"). */
-export function cue(): Uint32Array {
-  return _chat.cue();
-}
-
-/**
- * `cue` for a turn the model answers without thinking: an empty thinking
- * block where the model has one, as its template renders
- * `enable_thinking: false`.
- */
-export function cueWithoutThinking(): Uint32Array {
-  return _chat.cueWithoutThinking();
-}
-
-/** The reasoning effort a thinking request names; `'xhigh'` is the template's default. */
-export type ReasoningEffort = _chat.ReasoningEffort;
-
-/**
- * The system turn a conversation opens with, as the model's template writes
- * it from the system message, the tools (JSON specs) and, for a request the
- * model answers with thinking, its reasoning `effort`. Some templates fold
- * the tools or the effort into the system turn, so this is the one way to
- * open with them.
- */
-export function open(system?: string, tools: string[] = [], effort?: ReasoningEffort): Uint32Array {
-  return _chat.open(system, tools, effort);
-}
-
-/** `cue`, or `cueWithoutThinking` when `think` is false. */
-export function cueThinking(think: boolean): Uint32Array {
-  return think ? cue() : cueWithoutThinking();
-}
-
-/** Token sequence that seals the current turn (inserts a stop token). */
-export function seal(): Uint32Array {
-  return _chat.seal();
-}
-
-/** Stop-token IDs for the model's chat template — pass to
- *  `Generator.stop()` for explicit termination control. */
-export function stopTokens(): Uint32Array {
-  return _chat.stopTokens();
-}
-
-// =============================================================================
-// Events
-// =============================================================================
-//
-// Per `feed()`, exactly one event fires. `Event.Idle` is the no-op
-// signal — the batch was consumed but didn't cross a semantic boundary
-// worth surfacing (e.g. landed on a token whose visible text is empty,
-// or inside a region this decoder doesn't report on like a reasoning
-// block).
-
-/** Discriminated union of chat-decoder events. Match on `event.type`. */
-export type Event =
-  | EventIdle
-  | EventDelta
-  | EventDone
-  | EventInterrupt;
-
-/** No semantic boundary crossed in this batch. */
-export interface EventIdle {
-  readonly type: 'idle';
-}
-
-/** Streamed text chunk (post-detokenization, post-template-strip).
- *  Always non-empty. */
-export interface EventDelta {
-  readonly type: 'delta';
-  readonly text: string;
-}
-
-/** End-of-turn reached — `text` is the full accumulated text since the
- *  last `reset()`. */
-export interface EventDone {
-  readonly type: 'done';
-  readonly text: string;
-}
-
-/** The model emitted a special / control token that the chat template
- *  recognized but didn't lower to visible text. The id is surfaced raw
- *  so the caller can decide what to do.
- *
- *  Common cases this fires for:
- *  - Tool-call boundary markers (e.g. `<|tool_call|>` in some templates)
- *    — useful as an early-stop hint when you don't have `tools.Decoder`
- *    attached.
- *  - Custom control tokens injected by fine-tuned models.
- *  - Format markers (turn boundaries, role separators) the host template
- *    chose to expose rather than swallow.
- *
- *  Most callers ignore this branch. */
-export interface EventInterrupt {
-  readonly type: 'interrupt';
-  readonly token: number;
-}
-
-// ─── Constructors ─────────────────────────────────────────────────────────
-
-export const Event = {
-  Idle: (): EventIdle => ({ type: 'idle' }),
-  Delta: (text: string): EventDelta => ({ type: 'delta', text }),
-  Done: (text: string): EventDone => ({ type: 'done', text }),
-  Interrupt: (token: number): EventInterrupt => ({ type: 'interrupt', token }),
-} as const;
-
-// =============================================================================
-// Decoder
-// =============================================================================
-
-/** Stateful chat decoder. Feed token batches in order; one event per call.
- *  `reset()` returns the decoder to its initial state. */
-export class Decoder {
-  readonly #inner: _chat.Decoder;
-
-  constructor() {
-    this.#inner = new _chat.Decoder();
+  private constructor(name: string) {
+    this.name = resolve(name);
+    this.row = FORMATS[this.name];
   }
 
-  /** Feed a token batch and get back the event that fired (one per call).
-   *  Returns `Event.Idle()` when nothing semantically happened — e.g. the
-   *  batch landed on a token whose visible text is empty, or inside a
-   *  region this decoder doesn't report on. */
-  feed(tokens: ArrayLike<number>): Event {
-    const ev = this.#inner.feed(Uint32Array.from(tokens));
-    switch (ev.tag) {
-      case 'delta':
-        // Empty delta means tokens consumed produced no visible character —
-        // surface as Idle, not Delta(''), so the user doesn't need an
-        // `if (text)` guard.
-        return ev.val ? Event.Delta(ev.val) : Event.Idle();
-      case 'done':
-        return Event.Done(ev.val);
-      case 'interrupt':
-        return Event.Interrupt(ev.val);
+  /** The format `name` names (see {@link resolve}). */
+  static named(name: string): Format {
+    return new Format(name);
+  }
+
+  /** The format an inferlet's input names; none is refused with the names. */
+  static asked(name: string | undefined | null): Format {
+    if (name == null) {
+      throw new Error(`name the model's chat format (\`format\`), one of ${NAMES.join(', ')}`);
     }
+    return new Format(name);
   }
 
-  /** Reset to initial state. */
-  reset(): void {
-    this.#inner.reset();
+  /** What a raw completion prompt opens on: the model's `<bos>` where the
+   *  template writes one, else nothing. */
+  prefix(): number[] {
+    const bos = this.row.bos;
+    if (bos === null) return [];
+    const got = 'role' in bos ? tokenizer.role(bos.role) : only().tokenId(bos.literal);
+    return got === undefined ? [] : [got];
+  }
+
+  /** The model's tokens that end its turn. Throws for one the model's
+   *  tokenizer has no token for: the format is not the model's. */
+  stopTokens(): number[] {
+    if (this.stops === undefined) {
+      const tok = only();
+      const stops = this.row.stops.map((literal) => {
+        const got = tok.tokenId(literal);
+        if (got === undefined) {
+          throw new Error(
+            `the model has no token \`${literal}\`, which \`${this.name}\` ends a turn on: it ` +
+              "is not this model's format",
+          );
+        }
+        return got;
+      });
+      for (const literal of this.row.optional_stops) {
+        const got = tok.tokenId(literal);
+        if (got !== undefined) stops.push(got);
+      }
+      this.stops = stops;
+    }
+    return [...this.stops];
+  }
+
+  /** Whether `token` ends the model's turn. */
+  isStop(token: number): boolean {
+    return this.stopTokens().includes(token);
+  }
+
+  /** A system message (`undefined` for none) and a user's, then the cue:
+   *  thinking as `thinking` asks, the model's default where it is
+   *  `undefined`. Throws for what the template refuses. */
+  prompt(system: string | undefined, user: string, thinking?: boolean): number[] {
+    const said = system === undefined ? 'user' : 'system';
+    const asked = thinking === undefined ? 'default' : thinking ? 'thinking' : 'no_thinking';
+    const written = this.row.prompts[said][asked];
+    if ('refused' in written) throw new Error(`\`${this.name}\`: ${written.refused}`);
+    const now = new Date();
+    const texts = { system: system ?? '', user };
+    const tok = only();
+    const tokens: number[] = [];
+    for (const run of written.runs) {
+      const pieces: Piece[] = run.map((piece) => {
+        if ('control' in piece) return control(piece.control);
+        if ('data' in piece) return data(piece.data);
+        let text: string;
+        if ('date' in piece) {
+          const day = new Date(now.getTime() - (piece.slot === 'yesterday' ? 86_400_000 : 0));
+          text = dated(piece.date, day);
+        } else {
+          text = trimmed(texts[piece.slot], piece.trim);
+        }
+        return piece.mark === 'control' ? control(text) : data(text);
+      });
+      tokens.push(...tok.encodeMarked(pieces));
+    }
+    return tokens.length ? tokens : [0];
   }
 }

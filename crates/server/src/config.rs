@@ -672,13 +672,6 @@ pub struct ModelConfig {
     /// program its page installs.
     #[serde(default)]
     pub driver_args: Option<toml::Table>,
-    /// Dtype weights are materialized in.
-    #[serde(default = "default_weight_dtype")]
-    pub weight_dtype: String,
-}
-
-fn default_weight_dtype() -> String {
-    "bfloat16".to_string()
 }
 
 impl ModelConfig {

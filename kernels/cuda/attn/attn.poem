@@ -253,6 +253,18 @@ pattern_def(
         _pat_pool_attention(False, True, False),
         _pat_pool_attention(True, False, False),
         _pat_pool_attention(False, False, False),
+    ],
+    ins = ["q", "plan", "cache", "positions", "requests", "entries", "sink", "selection", "floor"],
+    outs = ["o_rot", "o_out"],
+    priority = 250,
+)
+
+# The same attention over a window held above a replay floor (a bounded
+# replay's decoder layers): no other kernel reads the floor, so a load
+# annotates it wherever it matches, generated regions or not.
+pattern_def(
+    symbol = "fused.pool_attention_floored",
+    patterns = [
         _pat_pool_attention(True, True, True),
         _pat_pool_attention(False, True, True),
         _pat_pool_attention(True, False, True),
@@ -4266,6 +4278,17 @@ def _fused_pool_attention(call, dev):
 
 kernel(
     "fused.pool_attention",
+    target = "cuda",
+    stage = "post_anchor",
+    ins = ["q", "plan", "cache", "positions", "requests", "entries", "sink", "selection", "floor"],
+    outs = ["o_rot", "o_out"],
+    variants = [
+        variant(when = {"q.dtype": dtype.bf16}, configure = _fused_pool_attention),
+    ],
+)
+
+kernel(
+    "fused.pool_attention_floored",
     target = "cuda",
     stage = "post_anchor",
     ins = ["q", "plan", "cache", "positions", "requests", "entries", "sink", "selection", "floor"],

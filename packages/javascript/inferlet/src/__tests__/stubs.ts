@@ -18,7 +18,7 @@ export const modelStub = {
   channelCapacity: () => 8,
   rsStateSize: () => 4096n,
   runAheadWindow: () => 4,
-  draftBlock: () => undefined,
+  facts: (): Array<{ name: string; value: unknown }> => [],
   draftDepth: () => 0,
   switches: () => [{ name: 'mode', values: ['encode', 'denoise'] }],
   lane: (switches: Array<[string, string]>) => ({
@@ -35,7 +35,9 @@ export const modelStub = {
 
 // Byte-identity codec: keeps assertions readable while still exercising the
 // Uint32Array marshalling.
-const tokenizers = ['tokenizer', 'tokenizer_2'];
+export const tokenizers = ['tokenizer', 'tokenizer_2'];
+/** Ids `tokenId` answers past `<eos>`'s, for a test to set. */
+export const tokenIds: Record<string, number> = {};
 export const tokenizerStub = {
   list: () => tokenizers,
   // The codec with one added token, `<eos>`.
@@ -56,7 +58,7 @@ export const tokenizerStub = {
       encode: (text: string) => encodeMarked([{ mark: 'control', text }]),
       encodeMarked,
       decode,
-      tokenId: (literal: string) => (literal === '<eos>' ? 256 : undefined),
+      tokenId: (literal: string) => (literal === '<eos>' ? 256 : tokenIds[literal]),
       tokenBytes: (tokens: Uint32Array) =>
         Array.from(tokens, (t) => new TextEncoder().encode(decode(Uint32Array.of(t)))),
       tokensWithPrefix: (prefix: Uint8Array) => Uint32Array.from(prefix),

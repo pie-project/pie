@@ -15,5 +15,6 @@ pub mod latent;
 pub mod lfm;
 pub mod llama;
 pub mod minimax;
+pub mod named;
 pub mod nemotron;
 pub mod turns;

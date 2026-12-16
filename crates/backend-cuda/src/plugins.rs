@@ -3131,7 +3131,10 @@ impl LoadedPacks {
             } else {
                 0
             };
-            let kv_pool_mode = if call.symbol == "fused.pool_attention" {
+            let kv_pool_mode = if matches!(
+                call.symbol.as_str(),
+                "fused.pool_attention" | "fused.pool_attention_floored"
+            ) {
                 KvPoolMode::Whole
             } else {
                 KvPoolMode::Auto
@@ -10121,6 +10124,7 @@ mod sm_tma_safeguards {
                         call.symbol.as_str(),
                         "fused.moe_mega"
                             | "fused.pool_attention"
+                            | "fused.pool_attention_floored"
                             | "fused.matmul_moe_route"
                             | "fused.hc_fold_pre"
                     ) {
@@ -10145,7 +10149,7 @@ mod sm_tma_safeguards {
                             assert_ne!(snap.dtypes.get("bank"), Some(&Dtype::I32));
                             assert_ne!(snap.dtypes.get("down"), Some(&Dtype::I32));
                         }
-                        "fused.pool_attention" => {
+                        "fused.pool_attention" | "fused.pool_attention_floored" => {
                             assert_eq!(snap.dtypes.get("q"), Some(&Dtype::Bf16));
                             assert_eq!(snap.dtypes.get("positions"), Some(&Dtype::I32));
                             assert_eq!(snap.dtypes.get("requests"), Some(&Dtype::I32));
