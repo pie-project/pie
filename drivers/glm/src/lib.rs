@@ -12,12 +12,8 @@ pub use chat::formats::glm as template;
 use chat::serve::{Family, Held, Named, Opened, past_thinking};
 
 use inferlet::demux::{Demux, Protocol, Text};
-use inferlet::grammar::Grammar;
 use inferlet::guide::Guide;
-use inferlet::trigger::{self, Trigger};
-use inferlet_wire::{
-    ChatProtocol, ChatRequest, Envelope, Host, ResponseFormat, ToolChoice, emit_error,
-};
+use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 
 use crate::template::{self as form, STOPS, Variant};
 
@@ -66,52 +62,14 @@ impl Model {
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.stops.as_slice();
-    let forced = req.forces_tool_call();
-    let formatted = req.response_format != ResponseFormat::Text;
-    if forced && formatted {
-        return Err(
-            "a forced tool call and a response_format cannot both constrain one response".into(),
-        );
-    }
-    if forced {
-        let callable = req.callable_tools();
-        if callable.is_empty() {
-            return Err("tool_choice names a tool that is not in `tools`".into());
-        }
-        // A tool named is called once; `required` may call several times.
-        let one = matches!(req.tool_choice, ToolChoice::Named(_));
+    chat::guide::guide(req, stops, |callable, one| {
         let source = model
             .variant
-            .tool_call_grammar(&callable, one)
+            .tool_call_grammar(callable, one)
             .ok_or("tool_choice forces a call, but no tool in `tools` has a name")?;
-        let grammar = Grammar::from_ebnf(&source).map_err(|e| format!("tool grammar: {e:?}"))?;
-        return Ok(Some(Guide::whole(&grammar, stops)));
-    }
-    let grammar = match &req.response_format {
-        ResponseFormat::Text => return Ok(None),
-        ResponseFormat::StructuralTag(tag) => {
-            tag.validate()?;
-            let structures = tag
-                .structures
-                .iter()
-                .map(|s| trigger::Structure {
-                    begin: s.begin.clone(),
-                    schema: s.schema.clone(),
-                    end: s.end.clone(),
-                })
-                .collect();
-            // A grammar could end where the turn could: at a stop token
-            // (the host's list named each stop twice, as its stops and its seal).
-            let mut ends = stops.to_vec();
-            ends.extend(stops);
-            let tag = Trigger::new(structures, tag.triggers.clone(), ends);
-            return Ok(Some(Guide::by(tag)));
-        }
-        ResponseFormat::JsonObject => Grammar::json(),
-        ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
-            .map_err(|e| format!("response_format schema: {e:?}"))?,
-    };
-    Ok(Some(Guide::whole(&grammar, stops)))
+        let grammar = chat::guide::calls(&source)?;
+        Ok(Guide::whole(&grammar, stops))
+    })
 }
 
 impl Family for Model {

@@ -14,13 +14,9 @@ pub use chat::formats::turns as template;
 
 use chat::serve::{Event, Family, Opened, Read};
 
-use inferlet::grammar::Grammar;
 use inferlet::guide::Guide;
 use inferlet::tokenizer::TextDecoder;
-use inferlet::trigger::{self, Trigger};
-use inferlet_wire::{
-    ChatProtocol, ChatRequest, Envelope, Finish, Host, ResponseFormat, emit_error,
-};
+use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Finish, Host, emit_error};
 
 use crate::template::Template;
 
@@ -48,31 +44,7 @@ fn prefix_tokens(req: &ChatRequest, model: &Model) -> usize {
 
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, stops: &[u32]) -> Result<Option<Guide>, String> {
-    let grammar = match &req.response_format {
-        ResponseFormat::Text => return Ok(None),
-        ResponseFormat::StructuralTag(tag) => {
-            tag.validate()?;
-            let structures = tag
-                .structures
-                .iter()
-                .map(|s| trigger::Structure {
-                    begin: s.begin.clone(),
-                    schema: s.schema.clone(),
-                    end: s.end.clone(),
-                })
-                .collect();
-            // A grammar could end where the turn could: at a stop token
-            // (the host's list named each stop twice, as its stops and its seal).
-            let mut ends = stops.to_vec();
-            ends.extend(stops);
-            let tag = Trigger::new(structures, tag.triggers.clone(), ends);
-            return Ok(Some(Guide::by(tag)));
-        }
-        ResponseFormat::JsonObject => Grammar::json(),
-        ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
-            .map_err(|e| format!("response_format schema: {e:?}"))?,
-    };
-    Ok(Some(Guide::whole(&grammar, stops)))
+    chat::guide::formatted(req, stops)
 }
 
 /// What the template cannot hold is the request's mistake: a 400 in its

@@ -9,7 +9,6 @@
 
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::guide::Hold;
-use inferlet_wire::ChatRequest;
 
 use crate::demux::Marks;
 use crate::template::{NAMESPACE, signatures};
@@ -183,12 +182,8 @@ impl Walk {
 }
 
 /// The schema a forced call's arguments keep, by tool.
-pub fn callable(req: &ChatRequest) -> Result<Vec<(String, serde_json::Value)>, String> {
-    let tools = req.callable_tools();
-    if tools.is_empty() {
-        return Err("tool_choice names a tool that is not in `tools`".into());
-    }
-    let tools = signatures(&tools);
+pub fn callable(tools: &[String]) -> Result<Vec<(String, serde_json::Value)>, String> {
+    let tools = signatures(tools);
     if tools.is_empty() {
         return Err("tool_choice forces a call, but no tool in `tools` has a name".into());
     }

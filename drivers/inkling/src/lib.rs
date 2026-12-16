@@ -17,10 +17,7 @@ use chat::serve::{Family, Named, Opened};
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::guide::{Guide, Hold};
 use inferlet::tokenizer::token_id;
-use inferlet::trigger::{self, Trigger};
-use inferlet_wire::{
-    ChatProtocol, ChatRequest, Envelope, Host, ResponseFormat, ToolChoice, emit_error,
-};
+use inferlet_wire::{ChatProtocol, ChatRequest, Envelope, Host, emit_error};
 
 use crate::demux::{Demux, Marks};
 use crate::frame::{Framing, Held, Kind, Need};
@@ -154,21 +151,16 @@ fn only(ids: &[u32], words: usize) -> Vec<u32> {
 
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
+    use chat::guide::Format as Answer;
     let stops = model.stops.as_slice();
     let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
     let framed = |kind, grammars| {
         let frame = Framing::new(model.marks, kind, model.format.cues());
         Framed::new(frame, grammars, model.marks.end).map(|framed| Some(Guide::by(framed)))
     };
-    if req.forces_tool_call() {
-        if req.response_format != ResponseFormat::Text {
-            return Err(
-                "a forced tool call and a response_format cannot both constrain one response"
-                    .into(),
-            );
-        }
-        let names: Vec<String> = req
-            .callable_tools()
+    if let Some(forced) = chat::guide::forced(req)? {
+        let names: Vec<String> = forced
+            .callable
             .iter()
             .filter_map(|tool| {
                 let tool: serde_json::Value = serde_json::from_str(tool).ok()?;
@@ -181,34 +173,19 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
         }
         let grammars = std::iter::once(frame::names_grammar(&names))
             .chain(names.iter().map(|name| frame::call_grammar(name)))
-            .map(|source| Grammar::from_ebnf(&source).map_err(|e| format!("tool grammar: {e:?}")))
+            .map(|source| chat::guide::calls(&source))
             .collect::<Result<_, _>>()?;
-        // A tool named is called once; `required` may call several times.
-        let one = matches!(req.tool_choice, ToolChoice::Named(_));
+        let one = forced.one;
         return framed(Kind::Calls { names, one }, grammars);
     }
-    let grammar = match &req.response_format {
-        ResponseFormat::Text => return Ok(None),
-        ResponseFormat::StructuralTag(tag) => {
-            tag.validate()?;
-            let structures = tag
-                .structures
-                .iter()
-                .map(|s| trigger::Structure {
-                    begin: s.begin.clone(),
-                    schema: s.schema.clone(),
-                    end: s.end.clone(),
-                })
-                .collect();
-            // A grammar could end where a message or the turn could.
-            let mut ends = stops.to_vec();
-            ends.push(model.marks.end);
-            let tag = Trigger::new(structures, tag.triggers.clone(), ends);
-            return Ok(Some(Guide::by(tag)));
+    let grammar = match chat::guide::format(req)? {
+        Answer::Text => return Ok(None),
+        // A grammar could end where a message or the turn could.
+        Answer::Tag(tag) => {
+            let ends = [stops, &[model.marks.end]].concat();
+            return Ok(Some(chat::guide::tag(tag, ends)));
         }
-        ResponseFormat::JsonObject => Grammar::json(),
-        ResponseFormat::JsonSchema(schema) => Grammar::from_json_schema(schema)
-            .map_err(|e| format!("response_format schema: {e:?}"))?,
+        Answer::Document(grammar) => grammar,
     };
     if !raw {
         return framed(Kind::Answer, vec![grammar]);
