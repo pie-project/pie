@@ -1254,6 +1254,7 @@ mod tests {
                 health: Health::Healthy,
                 coarse_load: Default::default(),
                 ep_group: None,
+                routes: Vec::new(),
             }],
         };
         let host = Host::start(
@@ -1289,6 +1290,7 @@ mod tests {
                 health: Health::Healthy,
                 coarse_load: Default::default(),
                 ep_group: None,
+                routes: Vec::new(),
             }],
         };
         let host = Host::start(

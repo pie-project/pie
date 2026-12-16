@@ -2,11 +2,9 @@
 //! answer itself goes, as it came, to the driver of the model it names.
 //!
 //! The gateway knows no API's routes here. Every request launches
-//! [`client::DRIVER`] on a worker serving the model the request names (a JSON
-//! body's `model`, a form's `model` field, the model a `/v1beta/models/...`
-//! path names; none, or `pie`/`default`, is any model), and arrives there as
-//! `{"method", "path", "query", "headers", "body", "time"}`: a JSON body as
-//! itself, a form as the object [`multipart`] reads it into, no body as `{}`.
+//! [`client::DRIVER`] on a worker serving the model [`model::pick`] picks for
+//! it, and arrives there as `{"method", "path", "query", "headers", "body",
+//! "time"}`: a JSON body as itself, no body as `{}`.
 //! The driver answers the paths it serves and refuses the rest (a 404 in its
 //! API's shape). Its events come back as the HTTP response, decided by the
 //! first event it emits:
@@ -60,7 +58,7 @@ use futures::{Stream, StreamExt};
 use ids::TenantId;
 use serde_json::{Value, json};
 
-use super::multipart::{self, Unread};
+use crate::route::model::{self, Asked};
 use crate::GatewayState;
 use crate::ingress::identity::REQUEST_ID_HEADER;
 use crate::session::{Identity, Resume, SessionError, SessionHandle, TokenRx, TurnInput};
@@ -79,10 +77,7 @@ pub async fn relay_request(
     let dialect = Dialect::of(uri.path(), &headers);
     match body {
         Ok(body) => relay(state, dialect, method, uri, query, headers, body).await,
-        Err(why) if why.status() == StatusCode::PAYLOAD_TOO_LARGE => too_large(
-            dialect,
-            multipart::boundary(&headers).map(|_| multipart::largest_file()),
-        ),
+        Err(why) if why.status() == StatusCode::PAYLOAD_TOO_LARGE => too_large(dialect),
         Err(why) => refused(dialect, why.status(), &why.body_text()),
     }
 }
@@ -111,15 +106,9 @@ impl Dialect {
     }
 }
 
-/// A body past the limit: as it came, or, where it is a form, as the JSON it
-/// is read into, which a file of at most `largest` bytes fits.
-fn too_large(dialect: Dialect, largest: Option<usize>) -> Response {
-    let mut message = format!("request too large: the limit is {MAX_CLIENT_FRAME_BYTES} bytes");
-    if let Some(largest) = largest {
-        message += &format!(
-            " as JSON, its files in base64; the largest file that fits is {largest} bytes"
-        );
-    }
+/// A body past the limit.
+fn too_large(dialect: Dialect) -> Response {
+    let message = format!("request too large: the limit is {MAX_CLIENT_FRAME_BYTES} bytes");
     refused(dialect, StatusCode::PAYLOAD_TOO_LARGE, &message)
 }
 
@@ -226,11 +215,10 @@ fn completion_token_ids(body: &Value) -> Option<Value> {
 /// a completion's token ids as `prompt-tokens`. Whatever a client set is
 /// dropped, so no client can state a cached prefix its request does not
 /// have. A completion's text is looked up by no one: its driver prefixes it. A completion is told by its
-/// body, not its path: a JSON `prompt` with no `messages` (a chat request
-/// states neither, and a form's `prompt`, a transcription's hint, is none).
-fn state_prompt(body: &Value, form: bool, props: &mut Props) {
+/// body, not its path: a JSON `prompt` with no `messages`.
+fn state_prompt(body: &Value, props: &mut Props) {
     props.remove(client::props::PROMPT_TOKENS);
-    if form || body.get("messages").is_some() {
+    if body.get("messages").is_some() {
         return;
     }
     if let Some(ids) = completion_token_ids(body) {
@@ -601,25 +589,6 @@ impl Kept {
     }
 }
 
-/// Extracts the explicit target model from an OpenAI/Anthropic/Gemini request.
-/// Generic placeholders (`"pie"`, `"default"`, or empty) return `None` so
-/// single-model clients keep working without knowing the exact artifact id.
-fn extract_want_model(path: &str, body: &Value) -> Option<String> {
-    let raw = body
-        .get("model")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            path.strip_prefix("/v1beta/models/")
-                .map(|rest| rest.split(':').next().unwrap_or(rest))
-        })?
-        .trim();
-    if raw.is_empty() || raw.eq_ignore_ascii_case("pie") || raw.eq_ignore_ascii_case("default") {
-        None
-    } else {
-        Some(raw.to_string())
-    }
-}
-
 /// Relay one request to the driver of the model it names and answer with
 /// what it emits. The session handle lives as long as the response does:
 /// dropping it cancels the turn, which is what a client going away
@@ -634,22 +603,21 @@ async fn relay(
     body: Bytes,
 ) -> Response {
     let inferlet = client::DRIVER;
-    let form = multipart::boundary(&headers);
-    let is_form = form.is_some();
-    let body: Value = if let Some(boundary) = form {
-        let read = match boundary {
-            Ok(boundary) => multipart::object(body, boundary).await,
-            Err(why) => Err(why),
-        };
-        match read {
-            Ok(object) => object,
-            Err(Unread::TooLarge { largest }) => return too_large(dialect, Some(largest)),
-            Err(Unread::Malformed(why)) => {
-                let message = format!("body is not a form: {why}");
-                return refused(dialect, StatusCode::BAD_REQUEST, &message);
-            }
-        }
-    } else if body.is_empty() {
+    let asked = Asked {
+        path: uri.path(),
+        header: headers
+            .get(model::MODEL_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        content_type: headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        body: &body,
+    };
+    let want_model = match model::pick(&state.routing.table_watch().borrow(), asked) {
+        Ok(want_model) => want_model,
+        Err(why) => return refused(dialect, StatusCode::BAD_REQUEST, &why.to_string()),
+    };
+    let body: Value = if body.is_empty() {
         Value::Object(Default::default())
     } else {
         match serde_json::from_slice(&body) {
@@ -658,8 +626,7 @@ async fn relay(
         }
     };
     let mut props = props(&headers, &body);
-    state_prompt(&body, is_form, &mut props);
-    let want_model = extract_want_model(uri.path(), &body);
+    state_prompt(&body, &mut props);
     let launch = Launch {
         state,
         identity: identity(&headers),
@@ -1412,7 +1379,7 @@ mod tests {
             ),
         ] {
             assert_eq!(Dialect::of(path, &headers), dialect, "{path}");
-            let response = too_large(dialect, None);
+            let response = too_large(dialect);
             assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
             let body = axum::body::to_bytes(response.into_body(), 4096)
                 .await
@@ -1509,21 +1476,17 @@ mod tests {
         let faked =
             || -> Props { serde_json::from_value(json!({"prompt-tokens": [1, 2, 3]})).unwrap() };
         let mut props = faked();
-        state_prompt(&json!({"prompt": "abc"}), false, &mut props);
+        state_prompt(&json!({"prompt": "abc"}), &mut props);
         assert!(props.is_empty(), "a completion's text states none");
         let mut props = faked();
-        state_prompt(&json!({"prompt": [5, 6]}), false, &mut props);
+        state_prompt(&json!({"prompt": [5, 6]}), &mut props);
         assert_eq!(props.get("prompt-tokens"), Some(&json!([5, 6])));
         let mut props = faked();
-        state_prompt(&json!({"messages": []}), false, &mut props);
+        state_prompt(&json!({"messages": []}), &mut props);
         assert!(props.is_empty());
-        // A chat body with a `prompt` beside its messages, and a form's
-        // `prompt` (a transcription's hint), state none.
+        // A chat body with a `prompt` beside its messages states none.
         let mut props = faked();
-        state_prompt(&json!({"messages": [], "prompt": "x"}), false, &mut props);
-        assert!(props.is_empty());
-        let mut props = faked();
-        state_prompt(&json!({"prompt": "names: Ana"}), true, &mut props);
+        state_prompt(&json!({"messages": [], "prompt": "x"}), &mut props);
         assert!(props.is_empty());
     }
 }

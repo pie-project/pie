@@ -196,6 +196,7 @@ async fn setup_rig(emit_chunks: usize) -> TestRig {
             addr: "127.0.0.1:1".to_string(),
             prior: None,
             ep_group: None,
+            routes: Vec::new(),
         })
         .await;
     ctrl.report_worker(worker_id, WorkerStatus::default()).await;

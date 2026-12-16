@@ -18,6 +18,8 @@ pub struct Worker {
     pub health: Health,
     /// Coupled EP fault domain (`None` for independent `--dp` replicas).
     pub ep_group: Option<EpGroupMember>,
+    /// The path prefixes it serves.
+    pub routes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +98,7 @@ impl Cluster {
                 health: Health::Healthy,
                 load: WorkerStatus::default(),
                 ep_group: None,
+                routes: Vec::new(),
             },
         );
         id
