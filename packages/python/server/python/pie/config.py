@@ -25,6 +25,8 @@ class ServerConfig:
     max_upload_mb: Optional[int] = None
     # False: clients run only the built-ins and what the operator installed.
     allow_upload: Optional[bool] = None
+    # True: a client may write new weights over the served model's.
+    allow_weight_reload: Optional[bool] = None
 
 
 @dataclass
@@ -107,7 +109,6 @@ class EngineConfig:
     # The longest sequence one lane holds; omit for the model's own context.
     max_context: Optional[int] = None
     measure: Optional[bool] = None
-    allow_weight_reload: Optional[bool] = None
     profile: Optional[str | os.PathLike[str]] = None
     kernels_dir: Optional[str | os.PathLike[str]] = None
     memory: MemoryConfig = field(default_factory=MemoryConfig)
@@ -230,7 +231,6 @@ class Config:
         put(engine, "tensor_parallel_size", e.tensor_parallel_size)
         put(engine, "max_context", e.max_context)
         put(engine, "measure", e.measure)
-        put(engine, "allow_weight_reload", e.allow_weight_reload)
         put(engine, "profile", e.profile)
         put(engine, "kernels_dir", e.kernels_dir)
         for key, value in e.options.items():
