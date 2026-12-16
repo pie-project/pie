@@ -356,13 +356,13 @@ mod tests {
             ("content-type", "application/json"),
             ("content-length", "12"),
             ("x-plex-tenant", "acme"),
-            ("anthropic-version", "2023-06-01"),
+            ("x-api-version", "2023-06-01"),
         ]);
         assert_eq!(
             forwarded(&given),
             [
                 ("content-type".to_string(), "application/json".to_string()),
-                ("anthropic-version".to_string(), "2023-06-01".to_string()),
+                ("x-api-version".to_string(), "2023-06-01".to_string()),
             ]
         );
     }
