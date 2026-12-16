@@ -26,9 +26,9 @@ use serde_json::{Value, json};
 
 use crate::chat::Pictures;
 use crate::error::ApiError;
-use crate::sse::SseEvent;
 use crate::reply::{Finish, Finished, Host};
 use crate::request::{ChatRequest, Message, ResponseFormat, Role, Thinking, ToolCall, ToolChoice};
+use crate::sse::SseEvent;
 
 fn error(code: u16, status: &str, message: impl Into<String>) -> ApiError {
     ApiError::gemini(code, status, message)
@@ -552,7 +552,10 @@ mod tests {
             "`audio/wav` is not supported",
         );
         let bad = json!([{"parts": [{"inlineData": {"mimeType": "image/png", "data": "*"}}]}]);
-        refused(&contents(bad, Pictures::User).unwrap_err(), "not valid base64");
+        refused(
+            &contents(bad, Pictures::User).unwrap_err(),
+            "not valid base64",
+        );
         let file = json!([{"parts": [{"fileData": {"mimeType": "image/png", "fileUri": "gs://a/b.png"}}]}]);
         refused(&contents(file, Pictures::User).unwrap_err(), "`fileData`");
     }

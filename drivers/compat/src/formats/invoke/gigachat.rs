@@ -4,8 +4,8 @@
 //! TypeScript in a turn of their own; each past assistant turn with a
 //! thinking block; and a turn's results in the order of its calls.
 
-use inferlet::pieces::Pieces;
 use crate::{ChatRequest, Message, Role, Thinking};
+use inferlet::pieces::Pieces;
 use serde_json::Value;
 
 use super::calls::{Shape, arguments, tojson};

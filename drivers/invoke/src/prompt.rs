@@ -1,8 +1,8 @@
 //! A request rendered to tokens: a completion's prompt as it is, or a chat by
 //! the template.
 
-use inferlet::tokenizer::token_id;
 use compat::ChatRequest;
+use inferlet::tokenizer::token_id;
 
 pub use compat::prompt::Prompt;
 

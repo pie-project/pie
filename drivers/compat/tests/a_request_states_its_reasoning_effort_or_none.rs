@@ -2,9 +2,7 @@
 //! Completions and Responses: `high` apart from `xhigh`, none where it
 //! states none, and a value OpenAI's schema does not hold refused.
 
-use compat::{
-    ApiError, ChatProtocol, ChatRequest, Effort, Incoming, Thinking, parse_chat_as,
-};
+use compat::{ApiError, ChatProtocol, ChatRequest, Effort, Incoming, Thinking, parse_chat_as};
 use serde_json::{Value, json};
 
 fn read(body: Value, protocol: &ChatProtocol) -> Result<ChatRequest, ApiError> {

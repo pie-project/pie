@@ -3,8 +3,8 @@
 //! cue. A user turn's pictures go just ahead of its text, each as the span
 //! its handle spells.
 
-use inferlet::media;
 use crate::{ChatRequest, Message, Role, Thinking};
+use inferlet::media;
 
 use super::{THINK_CLOSE, THINK_OPEN, Template, ThinkCue, ToolSyntax};
 

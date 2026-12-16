@@ -6,9 +6,9 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
+use crate::{ChatRequest, Message, Role, Thinking};
 use inferlet::pieces::Pieces;
 use inferlet::tokenizer::token_id;
-use crate::{ChatRequest, Message, Role, Thinking};
 use serde_json::json;
 
 use crate::prompt;

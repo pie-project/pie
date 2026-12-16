@@ -4,9 +4,9 @@
 //! `<think>` block ahead of every answer, empty where the reasoning is not
 //! kept.
 
-use inferlet::pieces::{Mark, Pieces, answer};
 use crate::args::Args;
 use crate::{ChatRequest, Effort, Message, Role, Thinking};
+use inferlet::pieces::{Mark, Pieces, answer};
 use serde_json::{Map, Value};
 
 pub const THINK_OPEN: &str = "<think>";

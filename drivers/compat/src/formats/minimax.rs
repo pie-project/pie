@@ -5,10 +5,10 @@
 //! turn of its own, ahead of the request's, and writes a call's arguments as
 //! elements under a marker ([`Format`], a model's `driver_args`).
 
-use inferlet::demux::{CallList, Opens, TurnCalls};
-use inferlet::pieces::Pieces;
 use crate::args::Args;
 use crate::{ChatRequest, Effort, Message, Role, Thinking};
+use inferlet::demux::{CallList, Opens, TurnCalls};
+use inferlet::pieces::Pieces;
 use serde_json::{Map, Value};
 
 /// The literals of the tokens that end the model's turn (each release's

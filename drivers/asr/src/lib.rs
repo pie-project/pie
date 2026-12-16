@@ -109,7 +109,8 @@ async fn answer(ask: &Transcription<'_>, args: &Args) -> Result<Response, OpenAi
         temperature: ask.temperature,
     };
     if ask.stream {
-        let mut sse = Response::sse().map_err(|_| OpenAiError::server("the host opens no stream"))?;
+        let mut sse =
+            Response::sse().map_err(|_| OpenAiError::server("the host opens no stream"))?;
         let heard = program
             .transcribe(&samples, language, context, sampling, &mut |piece| {
                 sse.send_json(None, &format::delta(piece));

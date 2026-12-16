@@ -4,13 +4,12 @@
 //! a TypeScript namespace; then the turns, each `<|start|>` who `<|message|>`
 //! text `<|end|>`, an assistant's on the channel it was written to.
 
-
 pub mod demux;
 pub mod forced;
 
+use crate::{ChatRequest, Effort, Message, Role, ToolCall};
 use inferlet::date::ymd;
 use inferlet::pieces::Pieces;
-use crate::{ChatRequest, Effort, Message, Role, ToolCall};
 use serde_json::Value;
 
 /// The tokens that end a turn, the one that calls a tool among them.

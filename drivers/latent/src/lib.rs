@@ -12,9 +12,9 @@
 
 use std::collections::BTreeMap;
 
+use compat::{ApiError, Incoming, emit_error, images};
 use inferlet::frames::ImageFormat;
 use inferlet::latent::prelude::*;
-use compat::{ApiError, Incoming, emit_error, images};
 
 use compat::formats::latent as template;
 

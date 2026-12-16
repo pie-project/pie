@@ -14,8 +14,8 @@
 use std::path::{Path, PathBuf};
 
 use compat::{
-    ApiError, ChatProtocol, ChatRequest, ChatStream, Effort, Incoming, Finish, Finished, SseEvent,
-    Host, Logprob, ResponseFormat, Role, Thinking, Token, ToolCall, ToolChoice, emit_error,
+    ApiError, ChatProtocol, ChatRequest, ChatStream, Effort, Finish, Finished, Host, Incoming,
+    Logprob, ResponseFormat, Role, SseEvent, Thinking, Token, ToolCall, ToolChoice, emit_error,
     emit_json, parse_chat, sse_content, sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs,
     sse_prompt_tokens, sse_reasoning, sse_reasoning_end, sse_start, sse_tokens, sse_tool_call,
 };

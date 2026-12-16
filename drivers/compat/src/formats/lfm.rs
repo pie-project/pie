@@ -5,10 +5,10 @@
 
 pub use crate::tools::pythonic;
 
-use inferlet::demux::CallList;
-use inferlet::pieces::Pieces;
 use crate::args::Args;
 use crate::{ChatRequest, Message, Role, Thinking};
+use inferlet::demux::CallList;
+use inferlet::pieces::Pieces;
 use serde_json::{Map, Value};
 
 pub const THINK_OPEN: &str = "<think>";

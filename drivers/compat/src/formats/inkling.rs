@@ -6,13 +6,12 @@
 //! `<|content_model_end_sampling|>`. The releases are two forms
 //! ([`Format`], a model's `driver_args`).
 
-
 pub mod demux;
 pub mod frame;
 
-use inferlet::pieces::Pieces;
 use crate::args::Args;
 use crate::{ChatRequest, Effort, Message, Role, Thinking};
+use inferlet::pieces::Pieces;
 use serde_json::{Map, Value, json};
 
 pub const MODEL: &str = "<|message_model|>";

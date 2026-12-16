@@ -80,7 +80,10 @@ impl From<ApiError> for inferlet::Response {
 pub fn refusal(why: String) -> inferlet::Response {
     match serde_json::from_str::<Value>(&why) {
         Ok(v) if is_emitted(&why) => {
-            let status = v["status"].as_u64().and_then(|s| u16::try_from(s).ok()).unwrap_or(500);
+            let status = v["status"]
+                .as_u64()
+                .and_then(|s| u16::try_from(s).ok())
+                .unwrap_or(500);
             inferlet::Response::json(status, &v["body"])
         }
         _ => ApiError::openai_server(why).into(),

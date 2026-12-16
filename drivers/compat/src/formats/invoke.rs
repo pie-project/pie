@@ -11,10 +11,10 @@ pub mod marked;
 pub mod minicpm;
 pub mod typescript;
 
-use inferlet::demux::{CallList, Opens, TurnCalls};
-use inferlet::pieces::Pieces;
 use crate::args::Args;
 use crate::{ChatRequest, Message, Role, Thinking};
+use inferlet::demux::{CallList, Opens, TurnCalls};
+use inferlet::pieces::Pieces;
 use serde_json::Value;
 
 /// A release's form of the template.

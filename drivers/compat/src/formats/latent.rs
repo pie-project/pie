@@ -3,8 +3,8 @@
 //! the prompt goes, and `drop`, how many leading rows of the encoder's output
 //! are the template's own and cut (none).
 
-use inferlet::latent::PromptTemplate;
 use crate::args::{Args, TABLE, one_of};
+use inferlet::latent::PromptTemplate;
 use serde_json::Value;
 
 /// What `driver_args.format` names: the release's `prompt` and its `drop`.

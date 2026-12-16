@@ -8,9 +8,9 @@
 //! generic marker the host's demux held for every template: DeepSeek's own
 //! call markup streams out as content, as it did.
 
+use crate::{ToolCall, call_id};
 pub use inferlet::demux::Text;
 use inferlet::demux::{self, Protocol};
-use crate::{ToolCall, call_id};
 
 use crate::formats::deepseek::{TOOL_CALL_BEGIN, TOOL_CALL_END, parse_call};
 

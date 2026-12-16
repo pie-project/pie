@@ -4,8 +4,8 @@
 //! past assistant turn with a thinking block, and a turn's calls in one
 //! block.
 
-use inferlet::pieces::Pieces;
 use crate::{ChatRequest, Effort, Message, Role, Thinking};
+use inferlet::pieces::Pieces;
 use serde_json::Value;
 
 use super::calls::{Shape, arguments, spelled, tojson};

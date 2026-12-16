@@ -123,7 +123,10 @@ fn release(name: &str) -> PathBuf {
         .unwrap_or_else(|e| panic!("{}: {e}", sources().display()))
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .find(|path| path.file_name().is_some_and(|f| f.to_string_lossy().ends_with(&suffix)))
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|f| f.to_string_lossy().ends_with(&suffix))
+        })
         .unwrap_or_else(|| panic!("no source of `{name}` in {}", sources().display()))
 }
 

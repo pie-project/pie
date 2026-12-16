@@ -1,8 +1,8 @@
 //! What a request types stays text: a marker spelled in any of its fields
 //! gives the prompt a plain word there gives.
 
-use inferlet::pieces::Mark;
 use compat::{ChatProtocol, ChatRequest, Incoming, parse_chat_as};
+use inferlet::pieces::Mark;
 use serde_json::{Value, json};
 
 use crate::prompt;

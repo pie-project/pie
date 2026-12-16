@@ -20,10 +20,10 @@ pub use compat::formats::invoke::typescript;
 
 use compat::turn::{Held, Named, Opened, past_thinking};
 
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::guide::{Guide, Hold};
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 
 use crate::marked::{Marked, Need, Tags};
 use crate::template::{Forced, Format};

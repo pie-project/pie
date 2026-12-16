@@ -34,9 +34,9 @@ use super::{
     usage_of,
 };
 use crate::error::ApiError;
-use crate::sse::SseEvent;
 use crate::reply::{Finish, Finished, Host, Logprob, Token};
 use crate::request::{ChatRequest, Options};
+use crate::sse::SseEvent;
 
 #[derive(Deserialize, Default)]
 #[serde(default)]

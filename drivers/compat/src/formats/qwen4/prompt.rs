@@ -2,9 +2,9 @@
 //! the generation cue. A user turn's pictures stand where the client
 //! put them among its texts, each as the span its handle spells.
 
+use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use inferlet::media;
 use inferlet::pieces::Mark;
-use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 
 use crate::formats::qwen4::{self as template, Encode, Piece};
 

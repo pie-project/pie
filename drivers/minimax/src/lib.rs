@@ -12,9 +12,9 @@ pub use compat::formats::minimax as template;
 
 use compat::turn::{Held, Named, Opened, Unnamed, past_thinking};
 
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 use inferlet::demux::{Demux, Event, Protocol, Text};
 use inferlet::guide::Guide;
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 
 use crate::template::{self as form, STOPS, Variant};
 

@@ -10,10 +10,10 @@ pub use compat::formats::ergo as template;
 
 use compat::turn::{Named, Opened, past_thinking};
 
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::guide::{Guide, Hold};
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 
 use crate::template::{self as form, STOPS};
 

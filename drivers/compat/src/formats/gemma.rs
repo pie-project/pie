@@ -3,15 +3,14 @@
 //! 3), or between `<|turn>` and `<turn|>` with a thought channel and tools
 //! (Gemma 4). The model's role is `model`.
 
-
 pub mod demux;
 
 pub mod notation;
 
-use inferlet::pieces::Pieces;
-use inferlet::stand_in::{CHARS, literal};
 use crate::args::Args;
 use crate::{ChatRequest, Message, Part, Role, Thinking, ToolChoice};
+use inferlet::pieces::Pieces;
+use inferlet::stand_in::{CHARS, literal};
 use serde_json::Value;
 
 pub const BOS: &str = "<bos>";

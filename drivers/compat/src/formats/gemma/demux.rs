@@ -4,9 +4,9 @@
 //! calls between `<|tool_call>` and `<tool_call|>`. Gemma 2 and 3 have
 //! neither. Each call made is named here, by the response's short id.
 
+use crate::{ToolCall, call_id};
 pub use inferlet::demux::Text;
 use inferlet::demux::{self, Protocol};
-use crate::{ToolCall, call_id};
 
 use crate::formats::gemma::notation::parse_call;
 use crate::formats::gemma::{CALL_CLOSE, CALL_OPEN, THOUGHT};

@@ -12,9 +12,9 @@ pub mod prompt;
 pub use compat::formats::gemma as template;
 
 use compat::turn::{Opened, past_thinking};
+use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 use inferlet::guide::Guide;
 use inferlet::stand_in::StandIns;
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
 
 use crate::demux::{Demux, Text};
 use crate::template::{BOS, CHANNEL_CLOSE, CHANNEL_OPEN, Variant};

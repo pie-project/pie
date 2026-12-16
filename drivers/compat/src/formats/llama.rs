@@ -8,11 +8,11 @@
 
 pub use crate::tools::pythonic;
 
+use crate::args::Args;
+use crate::{ChatRequest, Message, Role};
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
 use inferlet::pieces::Pieces;
-use crate::args::Args;
-use crate::{ChatRequest, Message, Role};
 use serde_json::Value;
 
 pub const BOS: &str = "<|begin_of_text|>";
