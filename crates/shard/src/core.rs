@@ -288,7 +288,8 @@ impl<D: DeviceDriver> ShardCore<D> {
         write: Option<Vec<Vec<Vec<u8>>>>,
     ) -> Result<Vec<Vec<Vec<u8>>>> {
         self.run_vm(|vm, driver, events| {
-            let (units, pinned) = vm.pin_units(driver, &share.slots, events)?;
+            let saved = write.as_deref().unwrap_or_default();
+            let (units, pinned) = vm.pin_units(driver, &share.slots, saved, events)?;
             let moved = (|| -> Result<Vec<Vec<Vec<u8>>>> {
                 let slots: Vec<_> = units.iter().flatten().copied().collect();
                 match write {
