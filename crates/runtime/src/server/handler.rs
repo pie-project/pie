@@ -524,6 +524,17 @@ impl Session {
                 .await;
             return;
         }
+        // The start check is the worker's own launch: a client's is refused
+        // as a route no one serves.
+        if crate::inferlet::driver::asks_for_the_check(&input) {
+            self.send_response(
+                corr_id,
+                false,
+                format!("launch refused: no route serves `{}`", client::DRIVER_CHECK),
+            )
+            .await;
+            return;
+        }
         // The gateway's cluster policy speaks for itself, under its prefix.
         props.extend(
             cluster_props

@@ -18,6 +18,12 @@ pub use props::Props;
 /// the bound driver's place.
 pub const DRIVER: &str = "driver";
 
+/// The path a worker launches its bound driver with once at start, before
+/// it reports ready, so the driver reads its `driver_args` and refuses what
+/// it cannot serve then, not at the first request. The worker's alone: no
+/// route serves it, and a client's launch naming it is refused.
+pub const DRIVER_CHECK: &str = "/driver/check";
+
 /// How a worker's answer begins where an API request has nothing to run
 /// because no driver is bound: the gateway answers it as a 404.
 pub const NO_DRIVER: &str = "no `[model] driver` is configured";

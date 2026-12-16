@@ -115,6 +115,10 @@ fn encode(
 #[inferlet::main]
 async fn main(input: String) -> Result<String> {
     let envelope = Envelope::parse(&input).map_err(|e| emit_error(ApiError::openai(e, None)))?;
+    // The host's start check: the args read as a request reads them.
+    if let Some(answer) = envelope.checked(|args| template::of_args(args).map(drop)) {
+        return Ok(answer);
+    }
     envelope
         .asks_for("/v1/images/generations")
         .map_err(emit_error)?;
