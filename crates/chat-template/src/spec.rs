@@ -13,6 +13,7 @@ pub const FORMATS: &[&str] = &[
     "chatml",
     "harmony",
     "gemma",
+    "gigachat",
     "deepseek",
     "dots",
     "ergo",
@@ -45,6 +46,8 @@ pub struct Spec {
     pub tools: bool,
     pub xml_tools: bool,
     pub generation_suffix: String,
+    /// ChatML: the assistant header's tail when thinking is off.
+    pub quiet_suffix: String,
     /// MiniMax-M2: the identity its default system turn states.
     pub identity: String,
     /// ChatML, lines, raw.
@@ -83,6 +86,9 @@ impl Spec {
         if !self.generation_suffix.is_empty() {
             set.push("generation_suffix");
         }
+        if !self.quiet_suffix.is_empty() {
+            set.push("quiet_suffix");
+        }
         if !self.identity.is_empty() {
             set.push("identity");
         }
@@ -107,6 +113,7 @@ impl Spec {
                 "tools",
                 "xml_tools",
                 "generation_suffix",
+                "quiet_suffix",
                 "stop",
             ],
             "gemma" | "hy" => &["thinking"],
@@ -115,7 +122,7 @@ impl Spec {
             "raw" => &["stop"],
             "harmony" | "deepseek" | "dots" | "ergo" | "glm" | "glm47" | "glm45" | "kimi"
             | "kimi3" | "inkling" | "atem" | "atem_open" | "mimo" | "minimax" | "llama"
-            | "qwen3_coder" => &[],
+            | "qwen3_coder" | "gigachat" => &[],
             other => {
                 return Err(format!(
                     "`{other}` names no template format; this build ships {}",
@@ -157,11 +164,13 @@ pub fn build(spec: &Spec, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn Instruct>
                 tools: spec.tools,
                 xml_tools: spec.xml_tools,
                 generation_suffix: spec.generation_suffix.clone(),
+                quiet_suffix: spec.quiet_suffix.clone(),
                 stop_tokens: spec.stop.clone(),
             },
         )?),
         "harmony" => Arc::new(crate::harmony::Harmony::try_new(tokenizer)?),
         "gemma" => Arc::new(crate::gemma::Gemma::try_new(tokenizer, spec.thinking)?),
+        "gigachat" => Arc::new(crate::gigachat::GigaChat::try_new(tokenizer)?),
         "deepseek" => Arc::new(crate::deepseek::DeepSeek::try_new(tokenizer)?),
         "dots" => Arc::new(crate::dots::Dots::try_new(tokenizer)?),
         "ergo" => Arc::new(crate::ergo::Ergo::try_new(tokenizer)?),

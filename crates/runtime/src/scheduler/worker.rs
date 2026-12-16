@@ -157,6 +157,12 @@ pub(crate) fn notify_execution_slot_consumed(pid: ProcessId) {
     broadcast(|| SchedulerItem::ExecutionSlotConsumed(pid));
 }
 
+/// A process was started: a frame with the device idle may wait a moment
+/// for its first fire ([`super::frame::FramePolicy::on_process_arrived`]).
+pub(crate) fn notify_process_arrived(pid: ProcessId) {
+    broadcast(|| SchedulerItem::ProcessArrived(pid));
+}
+
 #[cfg_attr(
     target_arch = "wasm32",
     allow(dead_code, reason = "no policy runs in the browser")
@@ -289,6 +295,8 @@ enum SchedulerItem {
     ExecutionSlotReleased(ProcessId),
     ProcessQuiesced(ProcessId),
     ExecutionSlotConsumed(ProcessId),
+    /// A process was started, ahead of its instance and its first fire.
+    ProcessArrived(ProcessId),
     AdmissionQueued(ProcessId),
     AdmissionDequeued(ProcessId),
     ProcessResume(ProcessId),
@@ -373,6 +381,8 @@ pub(crate) enum PoolOp {
     /// what an aborted move waits for before it gives back slots a copy may
     /// still be writing.
     SettleCopies,
+    /// Runs the shard's normal memory tick between frames.
+    ReadMemory,
     /// The engine's chunk table (`Pool::chunk_table`) checked against the
     /// runtime's logical to physical map, by logical chunk: refused naming
     /// the first chunk they place apart. What a refused evacuation is
@@ -398,6 +408,7 @@ impl PoolOp {
             Self::ReleaseSpan(_) => "release span",
             Self::Evacuate(_) => "evacuate",
             Self::Rebind(_) => "rebind",
+            Self::ReadMemory => "read memory",
             Self::SettleCopies => "settle copies (waits every copy landed)",
             Self::CheckTable(_) => "check chunk table",
             Self::FlushVm => "flush vm ops",

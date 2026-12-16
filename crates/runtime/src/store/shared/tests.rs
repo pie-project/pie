@@ -38,7 +38,7 @@ fn shape(id: EngineShape, kind: SlotKind, slot_bytes: u64) -> Facts {
 
 /// 64 chunks of 16 MiB in segments of 8, the lowest two committed; the
 /// largest rung's 12 chunks put segments 6 and 7 under activation.
-pub(super) fn facts() -> ChunkFacts {
+pub(crate) fn facts() -> ChunkFacts {
     let facts = ChunkFacts {
         chunk_bytes: CHUNK,
         total_chunks: TOTAL,
@@ -84,7 +84,7 @@ pub(super) fn facts() -> ChunkFacts {
     facts
 }
 
-pub(super) fn pool() -> SharedPool {
+pub(crate) fn pool() -> SharedPool {
     SharedPool::new(&facts(), 256).unwrap()
 }
 
@@ -436,7 +436,7 @@ fn beam_lanes_leave_their_rows_unfolded_in_rs_list_slots() {
 mod programs;
 mod span;
 mod tiers;
-mod windowed;
+pub(crate) mod windowed;
 
 /// What a grow waiter is short of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

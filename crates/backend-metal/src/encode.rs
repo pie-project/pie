@@ -171,18 +171,27 @@ impl Encode for Sink<'_> {
                 .at(self.device.device(), fire)
                 .map_err(|fault| Sink::refuse(fire, fault))?;
             if profiling() {
-                let refuse = |fault: Fault| Sink::refuse(fire, fault);
-                let own = self.device.frame().map_err(refuse)?;
-                {
-                    let encoder = own.encoder();
-                    encoder.setComputePipelineState(&pipeline);
-                    for (at, arg) in args.iter().enumerate() {
-                        self.bind(&encoder, fire, at, *arg)?;
-                    }
-                    self.dispatch(&encoder, &pipeline, fire)?;
+                // Timed in the frame's own order: the frame's work so far is
+                // committed ahead of it, its later work after. A buffer of
+                // its own, committed at once, would run ahead of what the
+                // frame encoded before it and read its inputs unwritten.
+                let (fired, seconds) = self
+                    .frame
+                    .timed(|| {
+                        let encoder = self.frame.encoder();
+                        encoder.setComputePipelineState(&pipeline);
+                        Ok((|| {
+                            for (at, arg) in args.iter().enumerate() {
+                                self.bind(&encoder, fire, at, *arg)?;
+                            }
+                            self.dispatch(&encoder, &pipeline, fire)
+                        })())
+                    })
+                    .map_err(|fault| Sink::refuse(fire, fault))?;
+                fired?;
+                if let Some(seconds) = seconds {
+                    record_kernel(&profile_key(fire.entrypoint, args), seconds);
                 }
-                let seconds = own.commit_timed().map_err(refuse)?;
-                record_kernel(&profile_key(fire.entrypoint, args), seconds);
                 return Ok(());
             }
             {
@@ -264,6 +273,11 @@ impl Encode for Sink<'_> {
     }
 
     #[cfg(target_vendor = "apple")]
+    fn waits_each_fire(&self) -> bool {
+        !self.dry && profiling()
+    }
+
+    #[cfg(target_vendor = "apple")]
     fn commit_ahead(&self) -> Result<(), Error> {
         if self.dry {
             return Err(Error::Unsupported {
@@ -274,6 +288,34 @@ impl Encode for Sink<'_> {
             op: "collective.commit_ahead",
             detail: fault.to_string(),
         })
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn host_fill_ticket(&self) -> Result<crate::device::ctx::HostRelease, Error> {
+        if self.dry {
+            return Err(Error::Unsupported {
+                op: "collective.host_fill_ticket in a dry frame",
+            });
+        }
+        self.device
+            .host_fill_ticket()
+            .map_err(|fault| Error::Backend {
+                op: "collective.host_fill_ticket",
+                detail: fault.to_string(),
+            })
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn await_host_fills(&self) -> Result<(), Error> {
+        if self.dry {
+            return Ok(());
+        }
+        self.frame
+            .await_host_fills(self.device)
+            .map_err(|fault| Error::Backend {
+                op: "collective.await_host_fills",
+                detail: fault.to_string(),
+            })
     }
 
     fn sync_for_host(&self) -> Result<(), Error> {
@@ -473,6 +515,18 @@ impl Sink<'_> {
             ArgValue::U32(v) => self.scalar(encoder, &v, at),
             ArgValue::F32(v) => self.scalar(encoder, &v, at),
             ArgValue::Usize(v) => self.scalar(encoder, &v, at),
+            ArgValue::F32s(table) => {
+                // SAFETY: the table is 'static and `setBytes:length:` copies
+                // out of it before returning.
+                unsafe {
+                    encoder.setBytes_length_atIndex(
+                        std::ptr::NonNull::from(table).cast(),
+                        std::mem::size_of_val(table),
+                        at,
+                    );
+                }
+                Ok(())
+            }
         }
     }
 

@@ -53,7 +53,7 @@ export async function ensureLanguage(language) {
   if (!languages.has(language)) {
     languages.set(language, (async () => {
       const r = await fetch(`languages/${language}.wasm`);
-      if (!r.ok) throw new Error(`no ${language} language component beside the page (languages/${language}.wasm); tools/inferlets.sh copies it from ~/.pie/languages`);
+      if (!r.ok) throw new Error(`no ${language} language component beside the page (languages/${language}.wasm); tools/inferlets.sh copies it from target/languages`);
       await pie.installLanguage(language, new Uint8Array(await r.arrayBuffer()));
     })());
   }

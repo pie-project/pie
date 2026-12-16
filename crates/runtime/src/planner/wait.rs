@@ -72,6 +72,8 @@ pub(super) enum IdleWait {
 pub(super) struct Waiter {
     pub(super) pid: ProcessId,
     pub(super) kind: WaitKind,
+    /// Memory reading: not asked (0), pending (1), answered (2), or replanning (3).
+    pub(super) stall_read: Arc<std::sync::atomic::AtomicU8>,
     /// When it was queued: a wait past [`LONG_WAIT`] is said with what
     /// woke the pass that served it.
     pub(super) since: crate::rt::Instant,
@@ -80,7 +82,6 @@ pub(super) struct Waiter {
     /// wait, so a wait served by a poke names the lack the room signal
     /// did not measure. `"behind the head"` where it never headed.
     pub(super) lacked: &'static str,
-    pub(super) rs_wait: std::cell::Cell<bool>, // Kept while another head is tried.
     /// The wants published for it then (the device's free chunks, the kv
     /// list's free slots, the swap tiers' free slots; `u64::MAX` for none)
     /// and the free chunks and pages standing then: set beside the counts

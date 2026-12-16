@@ -210,7 +210,6 @@ impl Task for Shutdown {
 
 pub struct Boot {
     toml: String,
-    home: String,
 }
 
 #[napi]
@@ -219,7 +218,7 @@ impl Task for Boot {
     type JsValue = Server;
 
     fn compute(&mut self) -> Result<Server> {
-        boot(&self.toml, &self.home)
+        boot(&self.toml)
     }
 
     fn resolve(&mut self, _env: Env, server: Server) -> Result<Server> {
@@ -246,34 +245,68 @@ fn failed(what: &str, error: impl std::fmt::Display) -> Error {
     Error::new(Status::GenericFailure, format!("{what}: {error}"))
 }
 
-fn boot(toml_str: &str, home: &str) -> Result<Server> {
+fn boot(toml_str: &str) -> Result<Server> {
     init_tracing();
     let config =
         server::Config::parse(toml_str).map_err(|e| invalid("config", format!("{e:#}")))?;
-    let server = server::Server::start(
-        config,
-        std::path::Path::new(home),
-        server::Engine::Configured,
-    )
-    .map_err(|e| failed("start", format!("{e:#}")))?;
+    let server = server::Server::start(config, server::Engine::Configured)
+        .map_err(|e| failed("start", format!("{e:#}")))?;
     Ok(Server {
         live: Mutex::new(Some(Arc::new(server))),
     })
 }
 
-/// Boot from a config in the shape of `pie serve`'s config file, keeping the
-/// runtime's files under `home`. Resolves once engines are up and weights are loaded.
+fn strip_nulls(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k, strip_nulls(v)))
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(strip_nulls).collect())
+        }
+        other => other,
+    }
+}
+
+/// Boot from a config in the shape of `pie-server`'s config file. Resolves once
+/// engines are up and weights are loaded.
 #[napi(ts_return_type = "Promise<Server>")]
-pub fn start(config: serde_json::Value, home: String) -> Result<AsyncTask<Boot>> {
+pub fn start(config: serde_json::Value) -> Result<AsyncTask<Boot>> {
     if !config.is_object() {
         return Err(invalid("config", "must be an object (or use startToml)"));
     }
-    let toml = toml::to_string(&config).map_err(|e| invalid("config", e))?;
-    Ok(AsyncTask::new(Boot { toml, home }))
+    let mut cleaned = strip_nulls(config);
+    if let Some(obj) = cleaned.as_object_mut() {
+        let default_kind = server::backend::flavor::compiled_embedded()
+            .iter()
+            .find(|(_, on)| *on)
+            .map_or("cpu", |(name, _)| *name);
+        let eng_entry = obj
+            .entry("engine".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let Some(eng) = eng_entry.as_object_mut() {
+            let kind = eng
+                .entry("type".to_string())
+                .or_insert_with(|| serde_json::Value::String(default_kind.to_string()))
+                .as_str()
+                .unwrap_or(default_kind)
+                .to_string();
+            eng.entry("device".to_string()).or_insert_with(|| {
+                serde_json::Value::Array(vec![serde_json::Value::String(format!("{kind}:0"))])
+            });
+        }
+    }
+    let toml_val: toml::Value =
+        serde_json::from_value(cleaned).map_err(|e| invalid("config", e))?;
+    let toml = toml::to_string(&toml_val).map_err(|e| invalid("config", e))?;
+    Ok(AsyncTask::new(Boot { toml }))
 }
 
-/// Boot from the TOML text `pie serve --config` reads.
+/// Boot from the TOML text `pie-server --config` reads.
 #[napi(ts_return_type = "Promise<Server>")]
-pub fn start_toml(config: String, home: String) -> AsyncTask<Boot> {
-    AsyncTask::new(Boot { toml: config, home })
+pub fn start_toml(config: String) -> AsyncTask<Boot> {
+    AsyncTask::new(Boot { toml: config })
 }

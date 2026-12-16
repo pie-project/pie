@@ -142,3 +142,42 @@ template <typename T>
       const constant float&, const constant int&, uint3, uint3);
 
 instantiate_rope_neox_yarn_mb(bfloat16, bfloat)
+
+// A rotation at the frequencies a checkpoint states (its rope_scaling:
+// llama3, longrope, linear, dynamic NTK): pair i turns at inv_freq[i], cos and
+// sin scaled by mscale. Pair i is (i, i + span), or (2i, 2i + 1) interleaved;
+// the first grid.x pairs of each head turn.
+template <typename T>
+[[kernel]] void rope_neox_table_mb(
+    device T* x                       [[buffer(0)]],
+    const device int* position        [[buffer(1)]],
+    const constant float* inv_freq    [[buffer(2)]],
+    const constant int& head_dim      [[buffer(3)]],
+    const constant int& span          [[buffer(4)]],
+    const constant int& interleaved   [[buffer(5)]],
+    const constant float& mscale      [[buffer(6)]],
+    uint3 pos  [[thread_position_in_grid]],
+    uint3 grid [[threads_per_grid]]) {
+  const int i = int(pos.x);
+  const int h = int(pos.y);
+  const int m = int(pos.z);
+  const float theta = float(position[m]) * inv_freq[i];
+  const float costheta = fast::cos(theta) * mscale;
+  const float sintheta = fast::sin(theta) * mscale;
+  const long row_base = (long(m) * long(grid.y) + h) * head_dim;
+  const long i1 = interleaved != 0 ? row_base + 2 * i : row_base + i;
+  const long i2 = interleaved != 0 ? i1 + 1 : i1 + span;
+  const float x1 = static_cast<float>(x[i1]);
+  const float x2 = static_cast<float>(x[i2]);
+  x[i1] = static_cast<T>(x1 * costheta - x2 * sintheta);
+  x[i2] = static_cast<T>(x1 * sintheta + x2 * costheta);
+}
+
+#define instantiate_rope_neox_table_mb(name, itype)              \
+  template [[host_name("neox_table_mb_" #name)]]                 \
+  [[kernel]] void rope_neox_table_mb<itype>(                     \
+      device itype*, const device int*, const constant float*,   \
+      const constant int&, const constant int&,                  \
+      const constant int&, const constant float&, uint3, uint3);
+
+instantiate_rope_neox_table_mb(bfloat16, bfloat)

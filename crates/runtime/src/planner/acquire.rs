@@ -24,10 +24,10 @@ enum Collect {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct SnapshotRequest<'a>(&'a Arc<ResidencyPlanner>, ProcessId);
+pub(crate) struct SnapshotRequest(Arc<ResidencyPlanner>, ProcessId);
 
 #[cfg(not(target_arch = "wasm32"))]
-impl Drop for SnapshotRequest<'_> {
+impl Drop for SnapshotRequest {
     fn drop(&mut self) {
         self.0.unregister(self.1);
     }
@@ -87,7 +87,7 @@ impl ResidencyPlanner {
                 let reserve =
                     self.lock_inner()
                         .seating_reserve(pid, self.rs_growth(), demand.rs, rs_total);
-                if !rs_free.covers(demand.rs.add(reserve)) {
+                if !self.port.rs_fits(rs_free, demand.rs.add(reserve)) {
                     return None;
                 }
             }
@@ -213,16 +213,16 @@ impl ResidencyPlanner {
         self: &Arc<Self>,
         pid: ProcessId,
         demand: Demand,
-    ) -> Option<AllocationGrant> {
+    ) -> Option<(AllocationGrant, SnapshotRequest)> {
         self.with_inner(|inner| {
             let mut proc = super::proc::Proc::new(u64::MAX);
             proc.key = i64::MIN;
             proc.snapshot = true;
             inner.procs.insert(pid, proc);
         });
-        let _request = SnapshotRequest(self, pid);
+        let request = SnapshotRequest(self.clone(), pid);
         match self.acquire_inner(pid, None, demand, false).await {
-            Ok(Acquired::Granted(grant)) => Some(grant),
+            Ok(Acquired::Granted(grant)) => Some((grant, request)),
             _ => None,
         }
     }
@@ -521,6 +521,9 @@ impl ResidencyPlanner {
                         && let Some(proc) = inner.procs.get_mut(&pid)
                     {
                         proc.seated = true;
+                        if proc.snapshot {
+                            proc.state = Residency::Restoring;
+                        }
                     }
                     Collect::Ready(outcome)
                 }

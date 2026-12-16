@@ -628,7 +628,7 @@ impl Elastic {
     }
 
     /// Sets `[from, end)` apart as the top: the bottom grows and shrinks
-    /// below it ([`grow_all`], [`shrink_all`] stop at `from`), and its heaps
+    /// below it ([`map_all`], [`shrink_all`] stop at `from`), and its heaps
     /// are mapped and given back from the end down ([`Elastic::map_top`],
     /// [`Elastic::unmap_top`]). `from` is a whole [`CHUNK`] at or above what
     /// the bottom maps; a buffer has one top. Nothing is mapped yet: a
@@ -688,7 +688,7 @@ impl Elastic {
     ///
     /// # Errors
     ///
-    /// As [`make_chunk`].
+    /// As [`place_chunk`].
     pub fn back_whole_top(&mut self) -> Result<()> {
         let (from, end) = (self.top_from, self.virtual_bytes);
         for slot in 0..self.top.len() {
@@ -846,8 +846,8 @@ impl Elastic {
     /// (it stops at `top_from`). Without this an unmap of the top took that
     /// heap from under live state: the host's copy of it was refused, and a
     /// fire reading it read a tile with no memory behind it. The bytes from
-    /// `fresh` to `end` are newly the bottom's and are zeroed, as a grown
-    /// bottom's are; a held heap the bottom no longer reaches is given back
+    /// newly committed bottom chunks are filled by the pool after mapping.
+    /// A held heap the bottom no longer reaches is given back
     /// unless the top's mapped run holds it.
     ///
     /// # Errors
@@ -856,9 +856,9 @@ impl Elastic {
     ///
     /// # Safety
     ///
-    /// No frame reads the bytes zeroed or the heaps given back: the caller
+    /// No frame reads the heaps given back: the caller
     /// commits or gives back bottom chunks no frame holds.
-    pub unsafe fn hold_low(&mut self, end: u64, fresh: u64) -> Result<()> {
+    pub unsafe fn hold_low(&mut self, end: u64) -> Result<()> {
         if self.top.is_empty() {
             return Ok(());
         }
@@ -872,11 +872,6 @@ impl Elastic {
         if before > after {
             // SAFETY: the caller's contract above.
             unsafe { self.unmap_slots(after, before.min(run))? };
-        }
-        let from = fresh.max(self.top_from);
-        if end > from {
-            // SAFETY: mapped just above, and the caller's contract above.
-            unsafe { self.zero(from, end - from)? };
         }
         Ok(())
     }
@@ -936,7 +931,7 @@ impl Elastic {
     ///
     /// The sparse buffer itself is private, because it is a page table and a
     /// page table has no contents. The memory is in the placement heaps, and
-    /// `make_chunk` makes those `Shared` for exactly this reason -- what lets
+    /// `place_chunk` makes those `Shared` for exactly this reason -- what lets
     /// the host stage into a KV page without a second copy.
     ///
     /// The address is only valid while the span stays mapped. A shrink past
@@ -1082,11 +1077,23 @@ impl Elastic {
     /// addressable, not host owned -- between frames the host owns them
     /// outright, during one it does not.
     pub unsafe fn zero(&self, offset: u64, bytes: u64) -> Result<()> {
+        if bytes < ZERO_SPLIT {
+            return self.walk_spans(offset, bytes, |span, _, take| {
+                // SAFETY: `host_span` returned `take` writable bytes there.
+                unsafe { std::ptr::write_bytes(span.as_ptr(), 0, usize_of(take)) };
+                Ok(())
+            });
+        }
+        // A pool's growth maps gigabytes at once, more than one core clears
+        // at the rate the memory takes them: the spans are cleared on as many
+        // threads as the host has, each a contiguous run of them.
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         self.walk_spans(offset, bytes, |span, _, take| {
-            // SAFETY: `host_span` returned `take` writable bytes there.
-            unsafe { std::ptr::write_bytes(span.as_ptr(), 0, usize_of(take)) };
+            spans.push((span.as_ptr() as usize, usize_of(take)));
             Ok(())
-        })
+        })?;
+        clear_spans(&spans);
+        Ok(())
     }
 
     /// Test builds (`test-slot-fill`): `bytes` from `offset` set to 0xFF (NaN in
@@ -1319,7 +1326,7 @@ impl std::fmt::Debug for Elastic {
 }
 
 thread_local! {
-    /// Heaps [`make_chunk`] made on this thread: what a test reads to see
+    /// Heaps [`place_chunk`] made on this thread: what a test reads to see
     /// that a walk of the backed top made none (per thread, so tests beside
     /// it count their own).
     static HEAPS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1331,13 +1338,44 @@ pub fn heaps_made() -> u64 {
     HEAPS_MADE.with(std::cell::Cell::get)
 }
 
-/// Make a placement heap of `bytes` named in the residency set.
+/// The bytes from which [`Elastic::zero`] clears on several threads.
 #[cfg(target_vendor = "apple")]
-fn make_chunk(sparse: &Sparse, bytes: u64) -> Result<Chunk> {
-    let mut chunk = place_chunk(sparse, bytes)?;
-    chunk.reside(sparse, true);
-    sparse.residency().commit();
-    Ok(chunk)
+const ZERO_SPLIT: u64 = 32 * 1024 * 1024;
+
+/// Zero each `(address, length)` span, the spans shared out over the host's
+/// threads in contiguous runs of about equal bytes.
+#[cfg(target_vendor = "apple")]
+fn clear_spans(spans: &[(usize, usize)]) {
+    let total: usize = spans.iter().map(|&(_, len)| len).sum();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(spans.len())
+        .max(1);
+    let share = total.div_ceil(threads);
+    let mut runs: Vec<&[(usize, usize)]> = Vec::with_capacity(threads);
+    let (mut from, mut held) = (0, 0);
+    for (at, &(_, len)) in spans.iter().enumerate() {
+        held += len;
+        if held >= share {
+            runs.push(&spans[from..=at]);
+            (from, held) = (at + 1, 0);
+        }
+    }
+    if from < spans.len() {
+        runs.push(&spans[from..]);
+    }
+    std::thread::scope(|scope| {
+        for run in runs {
+            scope.spawn(move || {
+                for &(at, len) in run {
+                    // SAFETY: each span is `len` writable host bytes of a
+                    // mapped chunk ([`Elastic::host_span`]), no two alike,
+                    // and the caller of `zero` holds them from the GPU.
+                    unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
+                }
+            });
+        }
+    });
 }
 
 /// Make a placement heap of `bytes` and a buffer aliasing all of it, not yet
@@ -1389,7 +1427,7 @@ fn place_chunk(sparse: &Sparse, bytes: u64) -> Result<Chunk> {
 
 /// Create a sparse buffer of `len` bytes in `arena`.
 ///
-/// The buffer starts with nothing mapped; [`grow_all`] is what attaches
+/// The buffer starts with nothing mapped; [`map_all`] is what attaches
 /// memory. Creating it costs address space and a residency entry, not
 /// memory, which is why the size can be the worst case even when the usage
 /// will not be.
@@ -1452,7 +1490,7 @@ pub fn create(sparse: &Arc<Sparse>, arena: &Arena, len: u64) -> Result<Elastic> 
 /// Returns the newly mapped range, or `None` when nothing had to change.
 /// Idempotent: an ask below what is already mapped costs nothing, which is
 /// what lets a caller ask on every step. The remaps have been issued, not
-/// landed, when this returns -- [`grow_all`] is the caller that flushes.
+/// landed, when this returns -- [`map_all`] is the caller that flushes.
 #[cfg(target_vendor = "apple")]
 fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<(u64, u64)>> {
     if bytes > buffer.len {
@@ -1477,6 +1515,7 @@ fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<(u64, u64)>> {
     // A refcount bump so the sparse buffer can be handed to the mapping
     // queue while `buffer.chunks` is borrowed mutably.
     let target_buffer = buffer.buffer.clone();
+    let mut resided = false;
     while buffer.committed < target {
         if buffer
             .chunks
@@ -1485,9 +1524,19 @@ fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<(u64, u64)>> {
         {
             let offset = buffer.chunks.len() as u64 * CHUNK;
             let size = CHUNK.min(buffer.virtual_bytes - offset);
-            match make_chunk(&sparse, size) {
-                Ok(chunk) => buffer.chunks.push(chunk),
+            // Named in the residency set now, the set committed once after
+            // the loop: a growth of gigabytes makes hundreds of heaps, and a
+            // commit each cost a third of the growth.
+            match place_chunk(&sparse, size) {
+                Ok(mut chunk) => {
+                    chunk.reside(&sparse, true);
+                    resided = true;
+                    buffer.chunks.push(chunk);
+                }
                 Err(error) => {
+                    if resided {
+                        sparse.residency().commit();
+                    }
                     // Un-charge only what has not been mapped. The tiles that
                     // did land are real and still owed for.
                     let mut state = state.lock().expect("state lock poisoned");
@@ -1517,6 +1566,9 @@ fn grow(buffer: &mut Elastic, bytes: u64) -> Result<Option<(u64, u64)>> {
         state.budget.committed += grow;
         state.budget.high_water = state.budget.high_water.max(state.budget.committed);
     }
+    if resided {
+        sparse.residency().commit();
+    }
     Ok(Some((from, buffer.committed)))
 }
 
@@ -1535,8 +1587,8 @@ pub struct Target<'a> {
 /// rather than mapped part-way and refused at the buffer that broke the
 /// budget. The remaps are then issued together and flushed once, so a
 /// decode that grows every layer's plane by a page costs one signal and one
-/// host wait rather than one per layer. Newly mapped bytes are zeroed
-/// before this returns, because a placement heap's memory is whatever it
+/// host wait rather than one per layer. Callers must initialize new bytes
+/// before reading, because a placement heap's memory is whatever it
 /// was last used for and a kv page that reads stale keys is a wrong answer
 /// nothing downstream can detect.
 ///
@@ -1545,26 +1597,9 @@ pub struct Target<'a> {
 /// # Errors
 ///
 /// [`Fault::Ceiling`] when the batch exceeds the arena's headroom, or names
-/// bytes past a buffer's length; [`Fault::Device`] when a heap or the
-/// mapping queue refuses, or when the batch spans two arenas -- two budgets
+/// bytes past a buffer's length; [`Fault::Refused`] when a heap is refused;
+/// [`Fault::Device`] for mapping queue errors or a batch across two arenas -- two budgets
 /// cannot be priced as one.
-#[cfg(target_vendor = "apple")]
-pub fn grow_all(targets: &mut [Target<'_>]) -> Result<Vec<Option<(u64, u64)>>> {
-    let grown = map_all(targets)?;
-    for (target, range) in targets.iter().zip(&grown) {
-        if let Some((from, to)) = *range {
-            // SAFETY: the tiles were mapped by the flush just waited for,
-            // and no frame has been encoded against them yet -- they did not
-            // exist a moment ago.
-            unsafe { target.buffer.zero(from, to - from)? };
-        }
-    }
-    Ok(grown)
-}
-
-/// [`grow_all`] without the zeroing, for memory no one reads before writing:
-/// a heap's pages are paid on first touch, so what is mapped and not touched
-/// costs an address and nothing else.
 #[cfg(target_vendor = "apple")]
 pub fn map_all(targets: &mut [Target<'_>]) -> Result<Vec<Option<(u64, u64)>>> {
     let mut arena: Option<Arena> = None;

@@ -551,6 +551,25 @@ impl RsStore {
             || self.wpages.vm_tracker().is_some()
     }
 
+    pub(crate) fn short_chunks(&self, need: RsUnits) -> u32 {
+        let Some(shared) = self
+            .slots
+            .shared_pool()
+            .or_else(|| self.pages.shared_pool())
+        else {
+            return 0;
+        };
+        let shared = shared.lock().unwrap();
+        // The pool's free chunks are bounded by the device budget already
+        // (`SlotPool::headroom`): the one bound every take reads.
+        let pool = shared.pool();
+        let free = pool.free_chunks();
+        let needed = pool
+            .chunks_for(&shared.state_takes(need))
+            .expect("pool state shapes");
+        u32::try_from(needed.saturating_sub(u64::from(free))).unwrap_or(u32::MAX)
+    }
+
     /// The rows of `writes` a fire on `ws` buffers, `(rs, window)`: the
     /// rs list's and the window buffer's (CONTRACT-BC 19, 21). A store of
     /// recurrent layers alone buffers every row in its rs list; one of

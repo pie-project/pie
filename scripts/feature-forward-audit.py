@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Every feature of `runtime` reaches `worker`, and every feature of `worker`
-reaches `pie`: a flavor a library offers is only real once the binary can
-select it, and the forwards are copied by hand across three manifests. Read
-from `cargo metadata`, so this sees what Cargo resolved."""
+"""Every feature of `runtime` reaches `server`, every feature of `server`
+reaches `pie-server` and `pie-worker`, and every feature of `tune` reaches
+`pie-tune` and `pie-doctor`: a flavor a library offers is only real once the
+binaries can select it, and the forwards are copied by hand across manifests.
+Read from `cargo metadata`, so this sees what Cargo resolved."""
 
 import json
 import subprocess
@@ -10,11 +11,21 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-FORWARDS = [("runtime", "server"), ("server", "pie"), ("pool", "pie-pool")]
+FORWARDS = [
+    ("runtime", "server"),
+    ("server", "pie-server"),
+    ("server", "pie-worker"),
+    ("tune", "pie-tune"),
+    ("tune", "pie-doctor"),
+    ("pool", "pie-pool"),
+]
 # `feature -> why it is not forwarded`; an entry that stops being true fails.
 EXCUSED = {
-    ("server", "pie"): {
-        "net": "the CLI depends on `server` with default features (`net`) unconditionally; it is no flag for the CLI to offer",
+    ("server", "pie-server"): {
+        "net": "the daemon depends on `server` with default features (`net`) unconditionally; it is no flag for the daemon to offer",
+    },
+    ("server", "pie-worker"): {
+        "net": "the daemon depends on `server` with default features (`net`) unconditionally; it is no flag for the daemon to offer",
     },
 }
 

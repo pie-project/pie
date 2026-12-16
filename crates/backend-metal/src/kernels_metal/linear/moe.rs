@@ -1,7 +1,9 @@
 use crate::kernels_metal::error::Error;
 use dtype::Dtype;
 
-use crate::kernels_metal::encode::{Arg, Ctx, Fire, Grid, dtype_dispatch, nonzero, refuse, stated};
+use crate::kernels_metal::encode::{
+    Arg, Ctx, Fire, FunctionConst, Grid, dtype_dispatch, nonzero, refuse, stated,
+};
 use crate::kernels_metal::tensor::{Bank, Tensor};
 
 const ROUTER_MAX_EXPERTS: u32 = 1024;
@@ -65,10 +67,38 @@ fn router_lanes(op: &'static str, experts: u32) -> Result<u32, Error> {
     Ok(experts.min(1024).div_ceil(32) * 32)
 }
 
+/// The one threadgroup `route_sort` runs on: its widest, whatever the expert count, since
+/// its passes walk the routes a lane at a time (sized by the expert count, a 32-expert bank
+/// walked a prompt's thousands of routes 32 lanes wide).
+const SORT_LANES: u32 = 1024;
+
 fn route_rows(op: &'static str, width: u32, rows: u32) -> Result<Grid, Error> {
     nonzero(op, "width", width)?;
     nonzero(op, "rows", rows)?;
     Ok(Grid::of([width, rows, 1], [width.min(256), 1, 1]))
+}
+
+/// `route_gather` or `route_scatter` over `rows` rows of `width`: eight a lane where the
+/// width is whole eights.
+fn route_copy(
+    op: &'static str,
+    kernel: &'static str,
+    width: u32,
+    rows: u32,
+) -> Result<Fire, Error> {
+    if width.is_multiple_of(8) {
+        nonzero(op, "rows", rows)?;
+        let lanes = width / 8;
+        let wide = if kernel == "route_gather" {
+            "route_gather8"
+        } else {
+            "route_scatter8"
+        };
+        return Ok(
+            Fire::at(ROUTE_FILE, wide).apply(Grid::of([lanes, rows, 1], [lanes.min(256), 1, 1]))
+        );
+    }
+    Ok(Fire::at(ROUTE_FILE, kernel).apply(route_rows(op, width, rows)?))
 }
 
 fn ranked_planes(op: &'static str, logits: Tensor, top_k: u32, routes: Tensor, weights: Tensor) {
@@ -488,7 +518,7 @@ pub fn matmul_grouped(
     let x = Tensor::new(x.buf, rows, x.width / groups_nz, x.dtype);
     let y = Tensor::new(y.buf, rows, y.width / groups_nz, y.dtype);
     match plane {
-        GroupedPlane::Bank(bank) => matmul_select_quant(ctx, x, bank, None, routes, y),
+        GroupedPlane::Bank(bank) => matmul_select_quant(ctx, x, bank, None, routes, y, None),
         GroupedPlane::Dense(dense) => matmul_select(ctx, x, dense, routes, y),
     }
 }
@@ -620,6 +650,15 @@ pub fn matmul_select_tabled(
     let entry = dtype_dispatch!(OP, x.dtype, { Bf16 => "select_gemv" });
     debug_assert_eq!(bank.dtype, x.dtype, "the bank rides the activation's dtype");
     let fan = selected(OP, x, routes, y)?;
+    // Whole eights of inputs, each row on 16 bytes: eight a load.
+    let entry = if x.width.is_multiple_of(8)
+        && fan.x_row_stride.is_multiple_of(8)
+        && fan.x_slot_stride.is_multiple_of(8)
+    {
+        "select_gemv8"
+    } else {
+        entry
+    };
     let (expert_at, pieces, piece_rows, hits, counting) = match experts {
         None => (ctx.absent()?, 0i32, 0i32, ctx.absent()?, 0i32),
         Some(table) => (
@@ -756,19 +795,40 @@ pub fn band_routes(ctx: &Ctx<'_>, routes: Tensor, start: u32, local: u32) -> Res
     )
 }
 
-fn routed_point(op: &'static str, bank: Bank, biased: bool) -> Result<&'static str, Error> {
+fn routed_point(
+    op: &'static str,
+    bank: Bank,
+    biased: bool,
+    slots: bool,
+) -> Result<&'static str, Error> {
+    // Over the weight cache's slots, the variant reading them through a
+    // system-coherent pointer (`qmv.metal`'s `SlotRead`).
     match (bank.affine(), bank.group, bank.bits) {
+        (true, 64, 8) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_64_b_8"),
         (true, 64, 8) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_8"),
+        (true, 64, 8) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_64_b_8"),
         (true, 64, 8) => Ok("affine_qmv_routed_bfloat16_gs_64_b_8"),
+        (true, 64, 4) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_64_b_4"),
         (true, 64, 4) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_4"),
+        (true, 64, 4) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_64_b_4"),
         (true, 64, 4) => Ok("affine_qmv_routed_bfloat16_gs_64_b_4"),
+        (true, 64, 2) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_64_b_2"),
         (true, 64, 2) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_64_b_2"),
+        (true, 64, 2) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_64_b_2"),
         (true, 64, 2) => Ok("affine_qmv_routed_bfloat16_gs_64_b_2"),
+        (true, 32, 2) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_32_b_2"),
         (true, 32, 2) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_32_b_2"),
+        (true, 32, 2) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_32_b_2"),
         (true, 32, 2) => Ok("affine_qmv_routed_bfloat16_gs_32_b_2"),
+        (true, 128, 2) if biased && slots => Ok("affine_qmv_routed_bias_slots_bfloat16_gs_128_b_2"),
         (true, 128, 2) if biased => Ok("affine_qmv_routed_bias_bfloat16_gs_128_b_2"),
+        (true, 128, 2) if slots => Ok("affine_qmv_routed_slots_bfloat16_gs_128_b_2"),
         (true, 128, 2) => Ok("affine_qmv_routed_bfloat16_gs_128_b_2"),
+        (false, MXFP4_BLOCK, 4) if biased && slots => {
+            Ok("mxfp4_qmv_routed_bias_slots_bfloat16_gs_32_b_4")
+        }
         (false, MXFP4_BLOCK, 4) if biased => Ok("mxfp4_qmv_routed_bias_bfloat16_gs_32_b_4"),
+        (false, MXFP4_BLOCK, 4) if slots => Ok("mxfp4_qmv_routed_slots_bfloat16_gs_32_b_4"),
         (false, MXFP4_BLOCK, 4) => Ok("mxfp4_qmv_routed_bfloat16_gs_32_b_4"),
         (affine, group, bits) => Err(refuse(
             op,
@@ -781,6 +841,35 @@ fn routed_point(op: &'static str, bank: Bank, biased: bool) -> Result<&'static s
         )),
     }
 }
+
+type RoutedHitsArgs = (
+    &'static [(u32, FunctionConst)],
+    Vec<crate::kernels_metal::encode::ArgValue>,
+);
+
+/// The use-record arguments of a routed qmv (`hits`, `hits_n`) and the
+/// constant stating them (`qmv_fc_counts`): the select counts each route
+/// against its expert where `hits` is given (as [`count_routes`] does, in the
+/// same launch); where it is not (a bank read in place), the kernel is
+/// specialized without the count, its arguments or its branch.
+fn hits_args(op: &'static str, hits: Option<Tensor>) -> Result<RoutedHitsArgs, Error> {
+    const COUNTS: &[(u32, FunctionConst)] = &[(QMV_FC_COUNTS, FunctionConst::Bool(true))];
+    const NO_COUNTS: &[(u32, FunctionConst)] = &[(QMV_FC_COUNTS, FunctionConst::Bool(false))];
+    Ok(match hits {
+        Some(hits) => (
+            COUNTS,
+            vec![
+                hits.arg_mut(),
+                stated(op, hits.rows.saturating_mul(hits.width))?.arg(),
+            ],
+        ),
+        None => (NO_COUNTS, Vec::new()),
+    })
+}
+
+/// `qmv_fc_counts`'s index (`kernels/metal/linear/qmv.metal`), past the kv
+/// layout's (`pie_layout.h`).
+const QMV_FC_COUNTS: u32 = 12;
 
 fn routed_bank(op: &'static str, x: Tensor, bank: Bank) -> Result<(), Error> {
     // A routed kernel steps an expert's rows at the contraction (its `ld`
@@ -809,6 +898,7 @@ fn routed_bank(op: &'static str, x: Tensor, bank: Bank) -> Result<(), Error> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn matmul_select_bias(
     ctx: &Ctx<'_>,
     x: Tensor,
@@ -817,21 +907,25 @@ pub fn matmul_select_bias(
     bias: Tensor,
     routes: Tensor,
     y: Tensor,
+    hits: Option<Tensor>,
 ) -> Result<(), Error> {
     const OP: &str = "linear.indexed_matmul";
     dtype_dispatch!(OP, x.dtype, { Bf16 => () });
-    let entry = routed_point(OP, bank, true)?;
+    let entry = routed_point(OP, bank, true, experts.is_some())?;
     debug_assert_eq!(
         bias.dtype, x.dtype,
         "the expert bias rides the activation's dtype"
     );
     let fan = selected(OP, x, routes, y)?;
     routed_bank(OP, x, bank)?;
+    let (counts, hits) = hits_args(OP, hits)?;
     ctx.fire(
-        Fire::at("linear/qmv.metal", entry).apply(Grid::of(
-            routed_qmv_grid(OP, fan.tokens, y.width, fan.top_k)?,
-            QMV_GROUP,
-        )),
+        Fire::at("linear/qmv.metal", entry)
+            .apply(Grid::of(
+                routed_qmv_grid(OP, fan.tokens, y.width, fan.top_k)?,
+                QMV_GROUP,
+            ))
+            .function_constants(counts),
         &[
             bank.codes.arg(),
             bank.scales.arg(),
@@ -848,6 +942,7 @@ pub fn matmul_select_bias(
         ]
         .into_iter()
         .chain(table_args(ctx, OP, experts)?)
+        .chain(hits)
         .collect::<Vec<_>>(),
     )
 }
@@ -859,17 +954,21 @@ pub fn matmul_select_quant(
     experts: Option<BankTable>,
     routes: Tensor,
     y: Tensor,
+    hits: Option<Tensor>,
 ) -> Result<(), Error> {
     const OP: &str = "linear.indexed_matmul";
     dtype_dispatch!(OP, x.dtype, { Bf16 => () });
-    let entry = routed_point(OP, bank, false)?;
+    let entry = routed_point(OP, bank, false, experts.is_some())?;
     let fan = selected(OP, x, routes, y)?;
     routed_bank(OP, x, bank)?;
+    let (counts, hits) = hits_args(OP, hits)?;
     ctx.fire(
-        Fire::at("linear/qmv.metal", entry).apply(Grid::of(
-            routed_qmv_grid(OP, fan.tokens, y.width, fan.top_k)?,
-            QMV_GROUP,
-        )),
+        Fire::at("linear/qmv.metal", entry)
+            .apply(Grid::of(
+                routed_qmv_grid(OP, fan.tokens, y.width, fan.top_k)?,
+                QMV_GROUP,
+            ))
+            .function_constants(counts),
         &[
             bank.codes.arg(),
             bank.scales.arg(),
@@ -886,6 +985,7 @@ pub fn matmul_select_quant(
         ]
         .into_iter()
         .chain(table_args(ctx, OP, experts)?)
+        .chain(hits)
         .collect::<Vec<_>>(),
     )
 }
@@ -934,7 +1034,10 @@ fn mpp_point(
 
 /// The MPP point of a routed MXFP4 matmul, as `(row tile, column tile, simdgroups)`: the
 /// codes are decoded into threadgroup bfloat a 64-wide slice at a time, so a row tile is
-/// the sorted tile, inside one expert's rows.
+/// the sorted tile, inside one expert's rows. A 16-row tile takes it too: over a decode wave
+/// of distinct prompts on gpt-oss-20b (16 and 32 rows, 2 to 4 routes an expert) its routed
+/// matmuls take 20.5 and 26.1 ms a step on an M5 Max where the simdgroup kernel took 34.8
+/// and 41.0.
 fn mxfp4_mpp_point(
     x: Tensor,
     bank: Bank,
@@ -950,10 +1053,39 @@ fn mxfp4_mpp_point(
         && bank.group == MXFP4_BLOCK
         && bank.bits == 4
         && whole
-        && tile >= 32
+        && tile >= 16
         && x.width.is_multiple_of(64)
         && y.width.is_multiple_of(64);
     fits.then_some((tile, 64, 4))
+}
+
+/// The row tile of a routed matmul the simdgroup tensor-op kernel (`linear/moe/qmm_nax.metal`)
+/// multiplies: a 64-row sorted tile of a 4-bit affine bank of 64-wide groups or of an MXFP4
+/// bank, either with or without an expert bias.
+fn nax_point(
+    x: Tensor,
+    bank: Bank,
+    y: Tensor,
+    tile: u32,
+    tuning: &crate::kernels_metal::Tuning,
+) -> Option<u32> {
+    // A bank lays an expert's codes out as `y.width` rows of `x.width` or as one row (of
+    // codes, or of their bytes).
+    let plane = u64::from(y.width) * u64::from(x.width);
+    let whole = bank.ld == x.width || [plane, plane / 2].contains(&u64::from(bank.ld));
+    let affine = bank.affine()
+        && bank.bits == 4
+        && bank.group == 64
+        && bank.scales.dtype == Dtype::Bf16
+        && bank.biases.is_some_and(|zeros| zeros.dtype == Dtype::Bf16);
+    let mxfp4 = !bank.affine() && bank.bits == 4 && bank.group == MXFP4_BLOCK;
+    let fits = tuning.moe_nax()
+        && whole
+        && (affine || mxfp4)
+        && tile == MOE_TILE_ROWS[3]
+        && x.width.is_multiple_of(64)
+        && y.width.is_multiple_of(64);
+    fits.then_some(tile)
 }
 
 fn batched_point(
@@ -1033,6 +1165,9 @@ pub fn mpp_sums_tile(
         tile = MOE_TILE_ROWS[1];
     }
     let tile = bank_tile(x, bank, y, tile, tuning);
+    if nax_point(x, bank, y, tile, tuning).is_some() {
+        return None;
+    }
     let padded = stack_rows(y.rows, experts, tile);
     let sums_fit = sums.dtype == Dtype::F32
         && u64::from(sums.rows) * u64::from(sums.width)
@@ -1059,8 +1194,9 @@ pub fn sorted_stack(
     })
 }
 
-/// A 64-row tile only where the MXFP4 MPP kernel multiplies it whole; any other kernel
-/// multiplies at most 32 rows at a time, and the wider tile would only pad more.
+/// A 64-row tile only where the MXFP4 MPP kernel or the simdgroup tensor-op kernel multiplies
+/// it whole; any other kernel multiplies at most 32 rows at a time, and the wider tile would
+/// only pad more.
 fn bank_tile(
     x: Tensor,
     bank: Bank,
@@ -1068,7 +1204,10 @@ fn bank_tile(
     tile: u32,
     tuning: &crate::kernels_metal::Tuning,
 ) -> u32 {
-    if tile == MOE_TILE_ROWS[3] && mxfp4_mpp_point(x, bank, y, tile, tuning).is_none() {
+    if tile == MOE_TILE_ROWS[3]
+        && mxfp4_mpp_point(x, bank, y, tile, tuning).is_none()
+        && nax_point(x, bank, y, tile, tuning).is_none()
+    {
         MOE_TILE_ROWS[2]
     } else {
         tile
@@ -1114,19 +1253,27 @@ pub fn matmul_select_batched(
     let sums_fit = sums.dtype == Dtype::F32
         && u64::from(sums.rows) * u64::from(sums.width)
             >= u64::from(padded) * u64::from(x.width / 64);
-    let mpp = mpp_point(x, bank, bias.is_some(), y, tile, tuning).filter(|_| sums_fit);
-    let mxfp4 = mxfp4_mpp_point(x, bank, y, tile, tuning);
-    let point = match mpp.or(mxfp4) {
-        Some(_) => None,
-        None => match batched_point(op, bank, bias.is_some(), tile, bn, fp16)? {
+    let nax = nax_point(x, bank, y, tile, tuning);
+    let mpp =
+        mpp_point(x, bank, bias.is_some(), y, tile, tuning).filter(|_| sums_fit && nax.is_none());
+    let mxfp4 = mxfp4_mpp_point(x, bank, y, tile, tuning).filter(|_| nax.is_none());
+    let point = if mpp.is_some() || mxfp4.is_some() || nax.is_some() {
+        None
+    } else {
+        match batched_point(op, bank, bias.is_some(), tile, bn, fp16)? {
             Some(point) => Some(point),
             None => return Ok(false),
-        },
+        }
     };
     debug_assert!(
         scratch.x.rows >= padded && scratch.y.rows >= padded,
         "`{op}`'s sorted stack is `sorted_rows` deep"
     );
+    // Its kernels read the weight cache's slots through plain pointers: a
+    // ring fill held for them lands first.
+    if experts_at.is_some() {
+        ctx.await_host_fills()?;
+    }
 
     let gather_fan = if fan.x_slot_stride == 0 { fan.top_k } else { 1 };
     let sort = [
@@ -1143,7 +1290,8 @@ pub fn matmul_select_batched(
         x.width.arg(),
         0u32.arg(),
     ];
-    let lanes = router_lanes(op, experts)?;
+    router_lanes(op, experts)?;
+    let lanes = SORT_LANES;
     // The MPP kernel's group sums ride the gather, which has the rows in hand.
     let gathered_sums = !sorted.input && mpp.is_some() && x.width.is_multiple_of(64);
     if !sorted.input {
@@ -1169,7 +1317,7 @@ pub fn matmul_select_batched(
         )?;
     } else if !sorted.input {
         ctx.fire(
-            Fire::at(ROUTE_FILE, "route_gather").apply(route_rows(op, x.width, padded)?),
+            route_copy(op, "route_gather", x.width, padded)?,
             &[
                 x.arg(),
                 scratch.x.arg_mut(),
@@ -1185,7 +1333,45 @@ pub fn matmul_select_batched(
         )?;
     }
 
-    if let Some((m, n, simdgroups)) = mxfp4 {
+    if let Some(bm) = nax {
+        const FILE: &str = "linear/moe/qmm_nax.metal";
+        let (mxfp4, biased) = (!bank.affine(), bias.is_some());
+        let entry = crate::kernels_metal::linear::qmm::symbol(&format!(
+            "routed_qmm_nax_m{bm}_f{}_b{}",
+            u8::from(mxfp4),
+            u8::from(biased)
+        ));
+        let stamp = crate::kernels_metal::linear::qmm::symbol(&format!(
+            "PIE_ROUTED_NAX_POINT(\"{entry}\",{bm},{mxfp4},{biased})"
+        ));
+        ctx.fire(
+            Fire::at(FILE, entry).stamp(stamp).apply(Grid::of(
+                [2 * bm * y.width.div_ceil(128), padded / bm, 1],
+                [2 * bm, 1, 1],
+            )),
+            &[
+                bank.codes.arg(),
+                bank.scales.arg(),
+                zero_points(ctx, bank)?,
+                scratch.x.arg(),
+                scratch.y.arg_mut(),
+                stated(op, x.width)?.arg(),
+                stated(op, y.width)?.arg(),
+                match bias {
+                    Some(bias) => bias.arg(),
+                    None => ctx.absent()?,
+                },
+                scratch.tile_expert.arg(),
+                scratch.perm.arg(),
+                ctx.absent()?,
+                ctx.absent()?,
+                ctx.absent()?,
+            ]
+            .into_iter()
+            .chain(table_args(ctx, op, experts_at)?)
+            .collect::<Vec<_>>(),
+        )?;
+    } else if let Some((m, n, simdgroups)) = mxfp4 {
         const FILE: &str = "linear/qmm_mpp.metal";
         let biased = bias.is_some();
         let entry = crate::kernels_metal::linear::qmm::symbol(&format!(
@@ -1259,7 +1445,7 @@ pub fn matmul_select_batched(
                 stated(op, y.width)?.arg(),
                 scratch.sums.arg(),
                 scratch.tile_expert.arg(),
-                ctx.absent()?,
+                scratch.perm.arg(),
                 ctx.absent()?,
                 ctx.absent()?,
                 ctx.absent()?,
@@ -1316,7 +1502,7 @@ pub fn matmul_select_batched(
         return Ok(true);
     }
     ctx.fire(
-        Fire::at(ROUTE_FILE, "route_scatter").apply(route_rows(op, y.width, pairs)?),
+        route_copy(op, "route_scatter", y.width, pairs)?,
         &[
             scratch.y.arg(),
             y.arg_mut(),
@@ -1327,6 +1513,216 @@ pub fn matmul_select_batched(
         ],
     )?;
     Ok(true)
+}
+
+/// [`matmul_select_tabled`] as one sorted, batched matmul a row tile: the
+/// routed rows sorted by expert into `scratch.x`, each tile of
+/// `tile_rows` rows multiplied by its expert's dense (bf16) plane, the rows
+/// scattered back. `false` where the batch does not apply (too few rows a
+/// tile, an output not a whole number of column tiles); the caller then takes
+/// the per-route path. A prefill's routed MLP reads each expert's plane once
+/// a tile rather than once a routed row.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_select_dense_batched(
+    ctx: &Ctx<'_>,
+    x: Tensor,
+    bank: Tensor,
+    experts_at: Option<ExpertTable>,
+    routes: Tensor,
+    experts: u32,
+    scratch: RoutedScratch,
+    y: Tensor,
+    tuning: &crate::kernels_metal::Tuning,
+) -> Result<bool, Error> {
+    const OP: &str = "linear.indexed_matmul";
+    const FILE: &str = "linear/gemm.metal";
+    const BN: u32 = 32;
+    if x.dtype != Dtype::Bf16 || bank.dtype != Dtype::Bf16 || experts == 0 {
+        return Ok(false);
+    }
+    let fan = selected(OP, x, routes, y)?;
+    let pairs = y.rows;
+    // A column tile reads its expert's rows through its first row's piece,
+    // so a cut table's pieces must hold whole tiles.
+    let pieces_hold = |bn: u32| {
+        !experts_at.is_some_and(|table| {
+            table.pieces > 1 && table.piece_rows < y.width && !table.piece_rows.is_multiple_of(bn)
+        })
+    };
+    let tile = tile_rows(pairs, experts, tuning);
+    let mpp = dense_mpp_point(x.width, y.width, tile, tuning, pieces_hold);
+    let tile = if mpp.is_some() {
+        tile
+    } else {
+        tile.min(MOE_TILE_ROWS[2])
+    };
+    if tile <= 1 || !y.width.is_multiple_of(BN) || !pieces_hold(BN) {
+        return Ok(false);
+    }
+    let (fire, columns, group) = match (mpp, tile) {
+        (Some((bm, bn)), _) => (
+            dense_mpp_fire(bm, bn),
+            bn,
+            [32 * DENSE_MPP_SIMDGROUPS, 1, 1],
+        ),
+        (None, 8) => (
+            Fire::at(FILE, "dense_gemm_t_routed_bfloat16_bm_8_bk_64_bn_32"),
+            BN,
+            [32, 1, 2],
+        ),
+        (None, 16) => (
+            Fire::at(FILE, "dense_gemm_t_routed_bfloat16_bm_16_bk_32_bn_32"),
+            BN,
+            [32, 1, 2],
+        ),
+        (None, 32) => (
+            Fire::at(FILE, "dense_gemm_t_routed_bfloat16_bm_32_bk_32_bn_32"),
+            BN,
+            [32, 2, 2],
+        ),
+        _ => return Ok(false),
+    };
+    let padded = stack_rows(pairs, experts, tile);
+    if scratch.x.rows < padded
+        || scratch.y.rows < padded
+        || u64::from(scratch.x.rows) * u64::from(scratch.x.width)
+            < u64::from(padded) * u64::from(x.width)
+        || u64::from(scratch.y.rows) * u64::from(scratch.y.width)
+            < u64::from(padded) * u64::from(y.width)
+    {
+        return Ok(false);
+    }
+    if let Some(hits) = experts_at.and_then(|table| table.hits) {
+        count_routes(ctx, routes, hits)?;
+    }
+    let gather_fan = if fan.x_slot_stride == 0 { fan.top_k } else { 1 };
+    router_lanes(OP, experts)?;
+    let lanes = SORT_LANES;
+    ctx.fire(
+        Fire::at(ROUTE_FILE, "route_sort").apply(Grid::of([lanes, 1, 1], [lanes, 1, 1])),
+        &[
+            routes.arg(),
+            scratch.perm.arg_mut(),
+            scratch.row_expert.arg_mut(),
+            scratch.tile_expert.arg_mut(),
+            scratch.inv.arg_mut(),
+            pairs.arg(),
+            experts.arg(),
+            fan.top_k.arg(),
+            tile.arg(),
+            padded.arg(),
+            x.width.arg(),
+            0u32.arg(),
+        ],
+    )?;
+    ctx.fire(
+        route_copy(OP, "route_gather", x.width, padded)?,
+        &[
+            x.arg(),
+            scratch.x.arg_mut(),
+            scratch.perm.arg(),
+            pairs.arg(),
+            experts.arg(),
+            gather_fan.arg(),
+            tile.arg(),
+            padded.arg(),
+            x.width.arg(),
+            0u32.arg(),
+        ],
+    )?;
+    let (w, codes_at, pieces, piece_rows) = match experts_at {
+        None => (bank.arg(), ctx.absent()?, 0i32, 0i32),
+        Some(table) => (
+            ctx.absent()?,
+            table.at.arg(),
+            stated(OP, nonzero(OP, "pieces an expert", table.pieces)?)?,
+            stated(OP, nonzero(OP, "rows a piece", table.piece_rows)?)?,
+        ),
+    };
+    let mut args = vec![
+        w,
+        scratch.x.arg(),
+        scratch.y.arg_mut(),
+        stated(OP, x.width)?.arg(),
+        stated(OP, y.width)?.arg(),
+    ];
+    for _ in 5..12 {
+        args.push(ctx.absent()?);
+    }
+    args.extend([
+        scratch.tile_expert.arg(),
+        codes_at,
+        ctx.absent()?,
+        ctx.absent()?,
+        ctx.absent()?,
+        pieces.arg(),
+        piece_rows.arg(),
+    ]);
+    ctx.fire(
+        fire.apply(Grid::of(
+            [
+                (y.width / columns) * group[0],
+                (padded / tile) * group[1],
+                group[2],
+            ],
+            group,
+        )),
+        &args,
+    )?;
+    ctx.fire(
+        route_copy(OP, "route_scatter", y.width, pairs)?,
+        &[
+            scratch.y.arg(),
+            y.arg_mut(),
+            scratch.inv.arg(),
+            pairs.arg(),
+            y.width.arg(),
+            0u32.arg(),
+        ],
+    )?;
+    Ok(true)
+}
+
+/// The simdgroups of the routed tensor-op tile (`dense_gemm_mpp_routed`).
+const DENSE_MPP_SIMDGROUPS: u32 = 4;
+
+/// The routed tensor-op tile `(rows, columns)` a dense (bf16) routed matmul
+/// over `width` inputs into `out` columns takes at `tile` rows an expert,
+/// where the GPU has tensor ops and the contraction is whole 64-wide steps:
+/// the sorted tile's rows by the widest of 128, 64 or 32 columns, at most
+/// twice the rows, that tiles `out`, where `holds` 32 columns (a cut bank's pieces hold whole 32s; a
+/// tile across a piece's edge lands 32 columns at a time). On
+/// an M5 Max the simdgroup tiles it replaces run a prompt's routed experts at
+/// a quarter of the tensor ops' rate.
+fn dense_mpp_point(
+    width: u32,
+    out: u32,
+    tile: u32,
+    tuning: &crate::kernels_metal::Tuning,
+    holds: impl Fn(u32) -> bool,
+) -> Option<(u32, u32)> {
+    let fits =
+        tuning.tensor_ops() && MOE_TILE_ROWS[1..].contains(&tile) && width.is_multiple_of(64);
+    if !fits {
+        return None;
+    }
+    // At most twice the tile's rows: a decode's few rows an expert spread
+    // over more threadgroups, a prompt's reuse each weight row it reads.
+    let bn = [128, 64, 32]
+        .into_iter()
+        .find(|&bn| bn <= 2 * tile && out.is_multiple_of(bn))?;
+    holds(32).then_some((tile, bn))
+}
+
+/// The routed tensor-op tile's pipeline for a `bm` x `bn` tile.
+fn dense_mpp_fire(bm: u32, bn: u32) -> Fire {
+    let entry = crate::kernels_metal::linear::qmm::symbol(&format!(
+        "dense_gemm_mpp_routed_m{bm}_n{bn}_s{DENSE_MPP_SIMDGROUPS}"
+    ));
+    let stamp = crate::kernels_metal::linear::qmm::symbol(&format!(
+        "PIE_DENSE_MPP_ROUTED_POINT(\"{entry}\",{bm},{bn},{DENSE_MPP_SIMDGROUPS})"
+    ));
+    Fire::at("linear/gemm_mpp.metal", entry).stamp(stamp)
 }
 
 /// A pass whose input a chain left sorted cannot fall back to the per-route

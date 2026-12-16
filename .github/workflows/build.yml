@@ -85,8 +85,8 @@ jobs:
           cache-key: build-${{ matrix.target.label }}
       - shell: bash
         run: |
-          cargo build --profile dist --target ${{ matrix.target.triple }} -p pie --features ${{ matrix.target.features }}
-          cargo build --profile dist --target ${{ matrix.target.triple }} -p pie-controller -p pie-gateway -p pie-pool
+          cargo build --profile dist --target ${{ matrix.target.triple }} -p pie-server -p pie-worker -p pie-tune -p pie-doctor --features ${{ matrix.target.features }}
+          cargo build --profile dist --target ${{ matrix.target.triple }} -p pie -p pie-controller -p pie-gateway -p pie-pool -p ztensor-cli
       - name: Package and upload
         shell: bash
         env:
@@ -96,17 +96,22 @@ jobs:
           bin="${CARGO_TARGET_DIR:-target}/${{ matrix.target.triple }}/dist"
           if [[ "$RUNNER_OS" == Windows ]]; then
             asset="pie-${{ matrix.target.label }}.zip"
-            7z a "$asset" "$bin/pie.exe" "$bin/pie-controller.exe" "$bin/pie-gateway.exe" "$bin/pie-pool.exe"
+            7z a "$asset" \
+              "$bin/pie.exe" "$bin/pie-server.exe" "$bin/pie-worker.exe" \
+              "$bin/pie-controller.exe" "$bin/pie-gateway.exe" "$bin/pie-pool.exe" \
+              "$bin/ztensor.exe" "$bin/pie-tune.exe" "$bin/pie-doctor.exe"
           else
             asset="pie-${{ matrix.target.label }}.tar.gz"
-            tar -C "$bin" -czf "$asset" pie pie-controller pie-gateway pie-pool
+            tar -C "$bin" -czf "$asset" \
+              pie pie-server pie-worker pie-controller pie-gateway pie-pool \
+              ztensor pie-tune pie-doctor
           fi
           ls -la "$asset"
           bash scripts/ci/release.sh upload "${{ inputs.tag }}" "$asset"
 
   # Pure wasm: one asset per language serves every platform. install.sh
-  # extracts them into PIE_HOME; the built-in inferlets need none, being
-  # in the binary.
+  # extracts them into `<prefix>/share/pie/languages`; the built-in inferlets
+  # need none, being in the binary.
   languages:
     name: "languages: assets"
     needs: plan
@@ -144,9 +149,12 @@ jobs:
         run: |
           PIE_VERSION="${{ inputs.tag }}" PIE_FLAVOR="${{ runner.os == 'macOS' && 'metal' || 'wgpu' }}" bash scripts/install.sh
           export PATH="$HOME/.local/bin:$PATH"
-          pie --version && pie-controller --version && pie-gateway --version && pie-pool --version
-          pie doctor || true
-          pie language list
+          pie --version && pie-server --version && pie-worker --version && pie-controller --version && pie-gateway --version && pie-pool --version
+          ztensor --version && pie-tune --version && pie-doctor --version
+          pie-doctor || true
+          ztensor families >/dev/null
+          test -f "$HOME/.local/share/pie/languages/python.wasm"
+          test -f "$HOME/.local/share/pie/languages/javascript.wasm"
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -154,10 +162,17 @@ jobs:
           ./scripts/install.ps1
           $env:PATH = "$env:LOCALAPPDATA\Pie\bin;$env:PATH"
           pie --version
+          pie-server --version
+          pie-worker --version
           pie-controller --version
           pie-gateway --version
           pie-pool --version
-          pie language list
+          ztensor --version
+          pie-tune --version
+          pie-doctor --version
+          ztensor families | Out-Null
+          if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\languages\python.wasm")) { throw "missing python.wasm" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\languages\javascript.wasm")) { throw "missing javascript.wasm" }
 
   notes:
     name: "release: notes"

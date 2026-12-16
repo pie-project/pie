@@ -51,27 +51,26 @@ fn admits(trace: &Trace, compiled: &CompiledModel, at: usize, profile: &DevicePr
 /// not, and no collective is elided.
 #[test]
 fn every_row_bakes_on_every_platform() {
-    every_row_bakes_on_every_platform_over(
-        poem_compiler::catalog::deployments().chain(poem_compiler::catalog::split_sample()),
-    );
+    every_row_bakes_on_every_platform_over(poem_compiler::catalog::sample());
 }
 
-/// [`every_row_bakes_on_every_platform`] over every split the catalog builds, not a sample of them.
+/// [`every_row_bakes_on_every_platform`] over every row and split the catalog builds, not a sample of them.
 #[test]
-#[ignore = "every split: the nightly sweep"]
-fn every_row_bakes_on_every_platform_every_split() {
-    every_row_bakes_on_every_platform_over(poem_compiler::catalog::splits());
+#[ignore = "every row: the nightly sweep"]
+fn every_row_bakes_on_every_platform_every_row() {
+    every_row_bakes_on_every_platform_over(poem_compiler::catalog::every());
 }
 
 fn every_row_bakes_on_every_platform_over(
     rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
 ) {
+    let rows: Vec<_> = rows.collect();
     let mut wrong: Vec<String> = Vec::new();
 
-    for row in rows {
-        let deployment = row.name.as_str();
-        for platform in PLATFORMS {
-            let trace = row.trace(platform);
+    for platform in PLATFORMS {
+        let swept = crate::common::sweep_each(&rows, platform, |row, trace| {
+            let deployment = row.name.as_str();
+            let mut wrong: Vec<String> = Vec::new();
             for profile in [DeviceProfile::default(), forced()] {
                 let compiled = bake_with(&trace, &profile)
                     .unwrap_or_else(|why| panic!("{deployment} on {platform:?} bakes: {why}"));
@@ -120,7 +119,9 @@ fn every_row_bakes_on_every_platform_over(
                     ));
                 }
             }
-        }
+            wrong
+        });
+        wrong.extend(swept.into_iter().flatten());
     }
 
     assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));

@@ -46,30 +46,30 @@ struct Bank {
 /// The catalog's quantised bank shapes, `(n, k, banks)`, heaviest
 /// (`n * k * banks`) first; `the_census_is_the_catalogs` keeps it current.
 const CENSUS: &[(u32, u32, u32)] = &[
-    (34816, 5120, 777),
+    (34816, 5120, 846),
     (59136, 8192, 240),
     (43008, 5376, 394),
-    (5120, 17408, 845),
+    (5120, 17408, 914),
     (57344, 8192, 160),
-    (24576, 4096, 593),
+    (24576, 4096, 625),
     (8192, 29568, 240),
+    (16384, 5120, 660),
     (55296, 5120, 192),
-    (16384, 5120, 612),
     (65536, 5120, 150),
-    (4096, 4096, 2950),
+    (4096, 4096, 2982),
     (20480, 4096, 589),
     (5376, 21504, 394),
     (36864, 8192, 142),
     (8192, 28672, 160),
     (8192, 8192, 549),
+    (14336, 5120, 474),
     (4096, 8192, 1010),
     (10240, 8192, 404),
-    (14336, 5120, 458),
     (44032, 8192, 80),
     (5120, 27648, 192),
     (6144, 16384, 269),
-    (8192, 16384, 193),
-    (5120, 32768, 150),
+    (5120, 6144, 854),
+    (4096, 12288, 517),
 ];
 
 struct Grid {
@@ -107,7 +107,7 @@ impl Grid {
                 // Small shapes too: a crossover learned on large banks alone
                 // misplaces small ones.
                 shapes: shapes(
-                    [0, 2, 3, 5, 8, 10, 11, 16]
+                    [0, 2, 3, 5, 7, 10, 11, 17]
                         .iter()
                         .map(|&i| CENSUS[i])
                         .collect(),
@@ -171,7 +171,7 @@ fn weight(grid: &Grid, rows: u32, n: u32, k: u32, bank: Bank, fp16_on: bool) -> 
 /// A spread of constants, and every rung value `base` holds, that a GPU of
 /// `family` answers right on.
 fn candidates(base: &Profile, family: u32) -> Vec<Qmm> {
-    let mut out = vec![Qmm::Mpp];
+    let mut out = vec![Qmm::Mpp, Qmm::Nax];
     for crossover_tg in [64, 96, 128, 160, 256] {
         out.push(Qmm::Tiled { crossover_tg });
     }
@@ -196,6 +196,7 @@ fn candidates(base: &Profile, family: u32) -> Vec<Qmm> {
 fn body(q: &Qmm) -> String {
     match *q {
         Qmm::Mpp => "use = \"mpp\"".to_string(),
+        Qmm::Nax => "use = \"nax\"".to_string(),
         Qmm::Staged => "use = \"staged\"".to_string(),
         Qmm::Register => "use = \"register\"".to_string(),
         Qmm::Tiled { crossover_tg } => format!("use = \"tiled\", crossover_tg = {crossover_tg}"),
@@ -226,16 +227,19 @@ fn ran(files: &[&str], q: &Qmm) -> bool {
     let has = |name: &str| files.iter().any(|f| f.contains(name));
     match q {
         Qmm::Mpp => has("linear/qmm_mpp.metal"),
+        Qmm::Nax => has("linear/qmm_nax.metal"),
         Qmm::Staged => has("linear/qmm_staged.metal"),
         Qmm::Register => has("linear/qmm_sg.metal"),
         Qmm::Tiled { .. } => {
             !has("linear/qmm_mpp.metal")
+                && !has("linear/qmm_nax.metal")
                 && !has("linear/qmm_staged.metal")
                 && !has("linear/qmm_sg.metal")
                 && has("linear/qmm_t.metal")
         }
         Qmm::Qmv { .. } => {
             !has("linear/qmm_mpp.metal")
+                && !has("linear/qmm_nax.metal")
                 && !has("linear/qmm_staged.metal")
                 && !has("linear/qmm_sg.metal")
                 && !has("linear/qmm_t.metal")
@@ -728,6 +732,7 @@ fn patch_ladder(trace: &poem_ir::Trace) -> Option<poem_compiler::PatchLadder> {
         &engine::load::Budgets {
             max_lanes: *LANES.iter().max().expect("lanes") as u32,
             max_tokens: CONTEXT,
+            max_patches: Some(CONTEXT),
             ..engine::load::Budgets::default()
         },
     )
@@ -1573,7 +1578,7 @@ impl engine::load::check::Loaded for CheckLoad<'_> {
     fn weighed(&self) -> Result<engine::load::check::Weighed, String> {
         let weighed = self.shell.weighed().ok_or_else(|| {
             format!(
-                "{} has no [rates] in its profile to estimate by: run `pie tune --rates`",
+                "{} has no [rates] in its profile to estimate by: run `pie-tune metal --rates`",
                 self.model
             )
         })?;
@@ -1735,7 +1740,7 @@ mod tests {
                     let times = candidates
                         .iter()
                         .map(|q| match *q {
-                            Qmm::Mpp | Qmm::Staged | Qmm::Register => None,
+                            Qmm::Mpp | Qmm::Nax | Qmm::Staged | Qmm::Register => None,
                             Qmm::Tiled { crossover_tg } => {
                                 (rows >= 4).then(|| 12.0 + f64::from(crossover_tg) / 1000.0)
                             }

@@ -108,6 +108,14 @@ fn read_only_by(trace: &Trace, at: usize, reads: impl Fn(&Operation) -> bool) ->
     read
 }
 
+/// Whether param `at` is read, and only by nodes other than a routed
+/// select ([`poem_ir::Linear::IndexedMatmul`]).
+fn read_off_the_selects(trace: &Trace, at: usize) -> bool {
+    read_only_by(trace, at, |op| {
+        !matches!(op, Operation::Linear(poem_ir::Linear::IndexedMatmul { .. }))
+    })
+}
+
 /// The tables of `trace` this engine streams by their rows, in every load
 /// (the runtime then holds or streams them as it does routed banks): read
 /// only by the embedding gather, out of the checkpoint (as `backend-cuda`'s
@@ -667,7 +675,12 @@ impl Shape {
                 let held = &trace.params[param];
                 // A scalar an expert no routed arm reads (an NVFP4 bank's
                 // input scales) is not streamed: it stays a dense weight.
-                if held.shape.len() < 2 && !streamed.contains(&param) {
+                // Nor is a plane no routed select reads at all (gpt-oss's
+                // `down_bias`, which a route-weighted gather adds after the
+                // sum): it is read whole, in place, beside the slots.
+                if !streamed.contains(&param)
+                    && (held.shape.len() < 2 || read_off_the_selects(trace, param))
+                {
                     continue;
                 }
                 if !streamed.contains(&param) || held.shape.first().copied() != Some(experts) {
@@ -681,13 +694,9 @@ impl Shape {
                 if row * experts * rows != full {
                     return None;
                 }
-                // As the recipe cuts it: a layer holding a packed plane on
-                // whole tiles of every routed arm.
-                let grain = if layer_quantized {
-                    poem_compiler::chunk::weights::PIECE_ROW_GRAIN
-                } else {
-                    1
-                };
+                // As the recipe cuts it: on whole column tiles of every
+                // routed arm that reads the layer's planes.
+                let grain = poem_compiler::chunk::weights::piece_grain(layer_quantized);
                 let piece_rows =
                     poem_compiler::chunk::weights::piece_rows(rows, u64::from(pieces), grain);
                 let piece = piece_rows * row;

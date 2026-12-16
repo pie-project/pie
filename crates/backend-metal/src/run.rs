@@ -425,6 +425,10 @@ pub(crate) struct PendingFill {
     /// Whether the buffer the fence was encoded in faulted (it runs no
     /// further, so its await need not land).
     pub ended: Box<dyn Fn() -> bool + Send>,
+    /// What the reads of the fill's slots wait on, at the head of the
+    /// buffer after its await: released once the fill's host writes are
+    /// done, with its landing.
+    pub release: Option<crate::device::ctx::HostRelease>,
 }
 
 /// What a held fill's ids name of its param.
@@ -852,6 +856,9 @@ impl<'c> Run<'c> {
             if seat && fault.is_none() && reached() {
                 fault = self.seat_held(&front).err();
             }
+            if let Some(release) = &front.release {
+                release.release();
+            }
             crate::device::host_service::land_word(front.landed.0, front.landed.1);
         }
         fault.map_or(Ok(()), Err)
@@ -1202,6 +1209,18 @@ impl<'c> Run<'c> {
         })
     }
 
+    /// Whether the activation of `packed` into `hidden` is a routed chain's
+    /// step, which only [`Run::chain_swiglu`] or [`Run::tiles_swiglu`] runs: a
+    /// sorted chain's gate-up left `packed` unwritten (its rows lie sorted in
+    /// the routed scratch), a register chain's gate-up landed `hidden` already.
+    pub(crate) fn glu_in_chain(&self, packed: ValueId, hidden: ValueId) -> bool {
+        self.chain.get().is_some_and(|chain| {
+            chain.step == ChainStep::GateUp && chain.packed == packed && chain.hidden == hidden
+        }) || self.tiles.get().is_some_and(|tiled| {
+            tiled.step == TiledStep::GateUp && tiled.packed == packed && tiled.hidden == hidden
+        })
+    }
+
     /// The sorted gate-up rows, where their swiglu lands and which rows are
     /// padding, when `packed` is the chain's gate-up output.
     pub(crate) fn chain_swiglu(
@@ -1415,6 +1434,11 @@ impl<'c> Run<'c> {
         )?;
         let gate_up_table = self.bank_table(bank);
         self.count_bank(gate_up_table, rt)?;
+        // The register kernels read the weight cache's slots through plain
+        // pointers: a ring fill held for them lands first.
+        if gate_up_table.is_some() {
+            self.ctx().await_host_fills()?;
+        }
         moe::register_glu(
             self.ctx(),
             gate_up,
@@ -1683,6 +1707,9 @@ impl<'c> Run<'c> {
         })?;
         let table = self.bank_table(bank);
         self.count_bank(table, self.tensor(routes)?)?;
+        if table.is_some() {
+            self.ctx().await_host_fills()?;
+        }
         crate::kernels_metal::linear::moe::register_down(
             self.ctx(),
             self.planes(bank)?,

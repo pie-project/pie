@@ -275,6 +275,25 @@ def _pat_mul_scalar(is_f32):
         p.export("y", ops.elemwise.scale(p.f32("s"), x))
     return trace
 
+# A bf16 value a model computes through f32, its operands cast up and the
+# result cast back (LFM2's gated short conv: `(b.cast(f32) * x.cast(f32))
+# .cast(bf16)`): one bf16 pass that reads the operands in f32 and rounds
+# once, what the casts and the f32 op land, with no f32 plane between them.
+def _pat_mul_rounded(p):
+    a = p.rows("a", W)
+    b = p.rows("b", W)
+    p.export("y", (a.cast(dtype.f32) * b.cast(dtype.f32)).cast(dtype.bf16))
+
+def _pat_scale_rounded(p):
+    x = p.rows("x", W)
+    p.export("y", ops.elemwise.scale(p.f32("s"), x.cast(dtype.f32)).cast(dtype.bf16))
+
+def _pat_add_scaled_rounded(p):
+    a = p.rows("a", W)
+    b = p.rows("b", W)
+    y = a.cast(dtype.f32) + ops.elemwise.scale(p.f32("s"), b.cast(dtype.f32))
+    p.export("y", y.cast(dtype.bf16))
+
 def _pat_silu_scaled(is_f32):
     def trace(p):
         x = p.tensor("x", ["tokens", W], dtype.f32) if is_f32 else p.rows("x", W)
@@ -503,6 +522,32 @@ pattern_def(
     outs = ["y"],
     attrs = ["s"],
     priority = 40,
+)
+
+pattern_def(
+    symbol = "fused.mul_rounded",
+    patterns = [_pat_mul_rounded],
+    ins = ["a", "b"],
+    outs = ["y"],
+    priority = 60,
+)
+
+pattern_def(
+    symbol = "fused.scale_rounded",
+    patterns = [_pat_scale_rounded],
+    ins = ["x"],
+    outs = ["y"],
+    attrs = ["s"],
+    priority = 60,
+)
+
+pattern_def(
+    symbol = "fused.add_scaled_rounded",
+    patterns = [_pat_add_scaled_rounded],
+    ins = ["a", "b"],
+    outs = ["y"],
+    attrs = ["s"],
+    priority = 65,
 )
 
 pattern_def(
@@ -970,6 +1015,52 @@ kernel(
         variant(when = {"x.dtype": dtype.bf16}, configure = _metal_mul_scalar_bf16),
         variant(when = {"x.dtype": dtype.f32}, configure = _metal_mul_scalar_f32),
     ],
+)
+
+# fused.mul_rounded / fused.scale_rounded / fused.add_scaled_rounded: the
+# bf16 kernels compute in f32 and round once, as the casts around the f32 op
+# they replace do.
+def _metal_rounded(call, entry, ins, scalar):
+    w = call.cols("y")
+    if w <= 0:
+        return None
+    g, b = _flat(w * _rows(call))
+    args = [IN(name) for name in ins] + [OUT("y")]
+    if scalar:
+        args.append(call.attr("s", 1.0))
+    return launch(source = "pointwise.metal", entry = entry, grid = g, block = b, args = args)
+
+def _metal_mul_rounded(call, dev):
+    return _metal_rounded(call, "binary_mul_bfloat16", ["a", "b"], False)
+
+def _metal_scale_rounded(call, dev):
+    return _metal_rounded(call, "mul_scalar_stated_bfloat16", ["x"], True)
+
+def _metal_add_scaled_rounded(call, dev):
+    return _metal_rounded(call, "add_scaled_stated_bfloat16", ["a", "b"], True)
+
+kernel(
+    "fused.mul_rounded",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"a.dtype": dtype.bf16}, configure = _metal_mul_rounded)],
+)
+
+kernel(
+    "fused.scale_rounded",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"x.dtype": dtype.bf16}, configure = _metal_scale_rounded)],
+)
+
+kernel(
+    "fused.add_scaled_rounded",
+    target = "metal",
+    stage = "post_chain",
+    unconditional = True,
+    variants = [variant(when = {"a.dtype": dtype.bf16}, configure = _metal_add_scaled_rounded)],
 )
 
 kernel(
@@ -2420,7 +2511,7 @@ def _metal_hadamard(call, dev):
         entry = entry,
         grid = [nblocks, 1, 1],
         block = [threads, 1, 1],
-        args = [OUT("y"), IN("signs", offset = False), signs_width],
+        args = [OUT("y"), IN("signs", offset = False), signs_width, IN("x")],
     )
 
 kernel(
@@ -2430,7 +2521,6 @@ kernel(
     ins = ["x", "signs"],
     outs = ["y"],
     attrs = ["block"],
-    inplace = {"y": "x"},
     variants = [
         variant(when = {"x.dtype": dtype.bf16}, configure = _metal_hadamard),
         variant(when = {"x.dtype": dtype.f32}, configure = _metal_hadamard),

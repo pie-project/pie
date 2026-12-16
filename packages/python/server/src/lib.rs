@@ -132,22 +132,15 @@ fn init_tracing() {
         .try_init();
 }
 
-/// Boot from the TOML text `pie serve --config` reads, keeping the runtime's
-/// files under `home`. Blocks, with the GIL released, until engines are up
-/// and weights are loaded.
+/// Boot from the TOML text `pie-server --config` reads. Blocks, with the GIL
+/// released, until engines are up and weights are loaded.
 #[pyfunction]
-fn bootstrap(py: Python<'_>, toml_str: &str, home: &str) -> PyResult<PyEngineHandle> {
+fn bootstrap(py: Python<'_>, toml_str: &str) -> PyResult<PyEngineHandle> {
     init_tracing();
     let config = server::Config::parse(toml_str)
         .map_err(|e| PyValueError::new_err(format!("config: {e:#}")))?;
     let server = py
-        .detach(|| {
-            server::Server::start(
-                config,
-                std::path::Path::new(home),
-                server::Engine::Configured,
-            )
-        })
+        .detach(|| server::Server::start(config, server::Engine::Configured))
         .map_err(|e| PyRuntimeError::new_err(format!("start: {e:#}")))?;
     Ok(PyEngineHandle {
         live: Mutex::new(Some(Arc::new(server))),

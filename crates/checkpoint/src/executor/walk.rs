@@ -1630,18 +1630,22 @@ impl Walk<'_, '_> {
                     decode_mxfp4_elements(bytes)
                 }
                 Some(QuantScheme::Int4B8) => decode_int4b8_elements(bytes),
-                Some(QuantScheme::Fp8E4M3) => decode_fp8_e4m3_elements(bytes),
+                Some(QuantScheme::Fp8E4M3 | QuantScheme::Fp8E4M3Tensor) => {
+                    decode_fp8_e4m3_elements(bytes)
+                }
                 Some(QuantScheme::MlxAffineU4) => {
                     let total: i64 = self.buffer_shape(output)?.iter().product();
                     let total = usize::try_from(total)
                         .map_err(|_| invalid("per-block Scale output has a negative extent"))?;
-                    let bits = match (bytes.len() * 2 == total, bytes.len() == total) {
-                        (true, false) => 4,
-                        (false, true) => 8,
+                    let bits = match bytes.len() * 8 {
+                        n if n == total * 4 => 4,
+                        n if n == total * 8 => 8,
+                        n if n == total * 6 => 6,
+                        n if n == total * 2 => 2,
                         _ => {
                             return Err(invalid(format!(
                                 "{} bytes of MLX affine codes fill {total} elements at \
-                                 neither four nor eight bits",
+                                 neither two, four, six nor eight bits",
                                 bytes.len()
                             )));
                         }

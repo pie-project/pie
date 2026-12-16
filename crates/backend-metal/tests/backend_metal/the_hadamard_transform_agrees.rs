@@ -89,9 +89,10 @@ fn blockwise_h_signed(x: &[f32], block: usize, signs: Option<&[f32]>) -> Vec<f32
     out
 }
 
-/// Run the Metal op over `rows x width` f32 values held row-major, in place,
-/// and read the result back. An optional ±1 sign diagonal is bound as a second
-/// buffer.
+/// Run the Metal op over `rows x width` f32 values held row-major, in place
+/// or (`apart`) from them into a second buffer, and read the result back; a
+/// turn apart must leave its source as it was. An optional ±1 sign diagonal
+/// is bound as a further buffer.
 #[allow(clippy::too_many_arguments)]
 fn run(
     device: &Context,
@@ -102,12 +103,22 @@ fn run(
     block: u32,
     data: &[f32],
     signs: Option<&[f32]>,
+    apart: bool,
 ) -> Vec<f32> {
     let bytes = u64::from(rows) * u64::from(width) * 4;
     let mut buf = Buffer::zeroed(device, bytes).expect("a buffer");
     buf.write(0, &f32_bytes(data)).expect("write x");
     let handle = handles.bind(&buf, 0, buf.bytes()).expect("a handle");
     let x = Tensor::new(handle, rows, width, Dtype::F32);
+    let out_buf = Buffer::zeroed(device, bytes).expect("an output buffer");
+    let out_handle = handles
+        .bind(&out_buf, 0, out_buf.bytes())
+        .expect("an output handle");
+    let (y, y_handle) = if apart {
+        (Tensor::new(out_handle, rows, width, Dtype::F32), out_handle)
+    } else {
+        (x, handle)
+    };
 
     // Keep the sign buffer alive for the whole frame.
     let sign_hold = signs.map(|s| {
@@ -123,10 +134,19 @@ fn run(
     {
         let frame = device.frame().expect("a frame");
         let sink = Sink::new(device, &frame, pipelines, handles);
-        pointwise::hadamard(&sink, x, block, signs_tensor).expect("the launch");
+        pointwise::hadamard_into(&sink, x, y, block, signs_tensor).expect("the launch");
         frame.commit().expect("the commit");
     }
-    f32_floats(&handles.read(handle, bytes).expect("read x"))
+    if apart {
+        let src = f32_floats(&handles.read(handle, bytes).expect("read x"));
+        assert!(
+            src.iter()
+                .zip(data)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "a turn apart wrote its source"
+        );
+    }
+    f32_floats(&handles.read(y_handle, bytes).expect("read y"))
 }
 
 fn close(got: f32, want: f32, at: &str) {
@@ -150,10 +170,18 @@ fn agrees(
     let n = u64::from(rows) * u64::from(width);
     let salt = (u64::from(rows) << 32) ^ (u64::from(width) << 8) ^ u64::from(block);
     let x: Vec<f32> = (0..n).map(|at| unit(at ^ salt)).collect();
-    let got = run(device, handles, pipelines, rows, width, block, &x, None);
     let want = blockwise_h_signed(&x, block as usize, None);
-    for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
-        close(g, w, &format!("[{rows}x{width}] block {block} element {i}"));
+    for apart in [false, true] {
+        let got = run(
+            device, handles, pipelines, rows, width, block, &x, None, apart,
+        );
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            close(
+                g,
+                w,
+                &format!("[{rows}x{width}] block {block} apart {apart} element {i}"),
+            );
+        }
     }
 }
 
@@ -171,23 +199,28 @@ fn agrees_signed(
     let salt = (u64::from(rows) << 32) ^ (u64::from(width) << 8) ^ u64::from(block);
     let x: Vec<f32> = (0..n).map(|at| unit(at ^ salt ^ 0x5157_u64)).collect();
     let signs = signs_of(signs_width, 0xF00D ^ u64::from(block));
-    let got = run(
-        device,
-        handles,
-        pipelines,
-        rows,
-        width,
-        block,
-        &x,
-        Some(&signs),
-    );
     let want = blockwise_h_signed(&x, block as usize, Some(&signs));
-    for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
-        close(
-            g,
-            w,
-            &format!("signed [{rows}x{width}] block {block} sw {signs_width} element {i}"),
+    for apart in [false, true] {
+        let got = run(
+            device,
+            handles,
+            pipelines,
+            rows,
+            width,
+            block,
+            &x,
+            Some(&signs),
+            apart,
         );
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            close(
+                g,
+                w,
+                &format!(
+                    "signed [{rows}x{width}] block {block} sw {signs_width} apart {apart} element {i}"
+                ),
+            );
+        }
     }
 }
 
@@ -218,6 +251,8 @@ fn the_hadamard_transform_agrees() {
     // Signed path `H·(S·x)`, bit-exact against the host reference. A full-width
     // diagonal (signs_width == width) and a block-wide diagonal that repeats
     // block-wise across the row are both exercised, on both pipelines.
+    // Bonsai's turn: 1024-blocks under a diagonal as wide as the row.
+    agrees_signed(&device, &handles, &pipelines, 3, 1024 * 5, 1024, 1024 * 5);
     for &block in &[128u32, 256, 512] {
         agrees_signed(
             &device,
@@ -250,7 +285,17 @@ fn the_hadamard_transform_agrees() {
         let k = 3usize;
         let mut x = vec![0.0f32; bl * 2];
         x[bl + k] = 1.0;
-        let got = run(&device, &handles, &pipelines, 1, block * 2, block, &x, None);
+        let got = run(
+            &device,
+            &handles,
+            &pipelines,
+            1,
+            block * 2,
+            block,
+            &x,
+            None,
+            false,
+        );
         for (i, &g) in got.iter().take(bl).enumerate() {
             close(g, 0.0, &format!("probe block0 (n={block}) entry {i}"));
         }
@@ -277,8 +322,12 @@ fn the_hadamard_transform_agrees() {
         let x: Vec<f32> = (0..n)
             .map(|at| unit(at ^ 0xABCD ^ u64::from(block)))
             .collect();
-        let once = run(&device, &handles, &pipelines, 1, width, block, &x, None);
-        let twice = run(&device, &handles, &pipelines, 1, width, block, &once, None);
+        let once = run(
+            &device, &handles, &pipelines, 1, width, block, &x, None, true,
+        );
+        let twice = run(
+            &device, &handles, &pipelines, 1, width, block, &once, None, false,
+        );
         for (i, (&t, &orig)) in twice.iter().zip(x.iter()).enumerate() {
             close(t, orig, &format!("round-trip (n={block}) element {i}"));
         }

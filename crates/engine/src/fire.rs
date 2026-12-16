@@ -3,7 +3,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use crate::channel::ChannelId;
-use crate::chunk::{ChunkFacts, ChunkRun, ShapeId, SlotKind, SlotShape};
+use crate::chunk::{ChunkFacts, ChunkRun, ShapeId, SlotKind, SlotRole, SlotShape};
 use crate::error::{Error, Result};
 use crate::program::{InstanceId, ScratchPlace};
 
@@ -653,8 +653,20 @@ impl Lane {
                 let Some((_, refs)) = snap.fixed.iter().find(|(id, _)| *id == shape.id) else {
                     return Err(incomplete());
                 };
+                // A grown ring ([`ChunkFacts::ring_grows`]) holds the pieces
+                // its rows reach and is padded to its shape's pieces by its
+                // first: distinct up to the padding, the padding its first.
+                let held = if facts.ring_grows && shape.role == SlotRole::Ring {
+                    refs.iter()
+                        .skip(1)
+                        .position(|slot| Some(slot) == refs.first())
+                        .map_or(refs.len(), |at| at + 1)
+                } else {
+                    refs.len()
+                };
                 if refs.len() != pieces as usize
-                    || refs
+                    || refs[held..].iter().any(|slot| Some(slot) != refs.first())
+                    || refs[..held]
                         .iter()
                         .enumerate()
                         .any(|(at, slot)| refs[..at].contains(slot))
@@ -1695,7 +1707,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_names_every_fixed_shape_and_piece() {
-        use crate::chunk::{ChunkRun, Pinned, Reserved, ReservedRun, SlotRole, SlotShape};
+        use crate::chunk::{ChunkRun, Pinned, Reserved, ReservedRun, SlotShape};
 
         let ring = ShapeId(4);
         let state = ShapeId(1);
@@ -1753,6 +1765,59 @@ mod tests {
             lane.rs_snapshots[0].fixed = malformed;
             assert!(lane.validate_for(serves).is_err(), "{lane:?}");
         }
+    }
+
+    #[test]
+    fn a_grown_ring_snapshots_padded_by_its_first_piece() {
+        use crate::chunk::{ChunkRun, Pinned, SlotShape};
+
+        let ring = ShapeId(4);
+        let mut facts = ChunkFacts {
+            total_chunks: 10,
+            shapes: vec![SlotShape {
+                id: ring,
+                kind: SlotKind::Fixed { pieces: 3 },
+                slot_bytes: 4096,
+                slots_per_chunk: 1,
+                sets_per_working_set: 1,
+                pinned: Some(Pinned {
+                    device: ChunkRun {
+                        first: 1,
+                        chunks: 3,
+                    },
+                    ..Pinned::default()
+                }),
+                rows: Vec::new(),
+                role: SlotRole::Ring,
+            }],
+            ring_grows: true,
+            ..ChunkFacts::default()
+        };
+        let mut lane = Lane::decode(0, 0, 0, 0);
+        lane.tokens.push(1);
+        lane.rs_snapshots.push(RsSnapshot {
+            row: 1,
+            fixed: Vec::new(),
+        });
+        let mut check = |facts: &ChunkFacts, pieces: Vec<u32>| {
+            lane.rs_snapshots[0].fixed = vec![(ring, pieces)];
+            lane.validate_for(Serves {
+                rs_snapshots: 1,
+                chunks: Some(facts),
+                ..Serves::NONE
+            })
+            .is_ok()
+        };
+        assert!(check(&facts, vec![1, 2, 3]));
+        assert!(check(&facts, vec![1, 1, 1]), "one piece, padded");
+        assert!(check(&facts, vec![2, 1, 2]), "two pieces, padded");
+        assert!(!check(&facts, vec![1, 2, 2]), "padding is the first piece");
+        assert!(!check(&facts, vec![1, 1, 2]), "no piece past the padding");
+        facts.ring_grows = false;
+        assert!(
+            !check(&facts, vec![1, 1, 1]),
+            "a full ring names distinct pieces"
+        );
     }
 
     #[test]

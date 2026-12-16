@@ -86,6 +86,7 @@ jobs:
       # A whole-workspace build needs more disk than the image leaves free.
       - name: free disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - run: bash scripts/ci/disable-microsoft-apt-source.sh
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build python3-yaml
       # slangc: a workspace build compiles kernels-slang's modules.
       - uses: ./.github/actions/toolchain
@@ -127,6 +128,7 @@ jobs:
           cargo check -p backend-cuda --tests
       - name: audits
         run: |
+          python3 scripts/dag-audit.py
           python3 scripts/mod-reachability-audit.py
           python3 scripts/feature-forward-audit.py
           python3 scripts/workflow-ref-audit.py
@@ -148,7 +150,8 @@ jobs:
           cache-key: ${{ runner.os }}-no-engine
       - shell: bash
         run: |
-          cargo build -p pie --no-default-features
+          cargo build -p pie -p pie-controller -p pie-gateway -p pie-pool -p ztensor-cli
+          cargo test -p pie
           cargo test -p server --no-default-features
 
   pie-server:
@@ -313,6 +316,7 @@ jobs:
       - run: bash scripts/ci/tokenizer.sh ~/qwen35-tokenizer
       - run: npm ci --include=dev --ignore-scripts
         working-directory: packages/javascript
+      - run: bash scripts/ci/disable-microsoft-apt-source.sh
       - run: |
           npm install --prefix tests/browser/tools playwright@1.63.0
           npx --prefix tests/browser/tools playwright install --with-deps chromium
@@ -325,17 +329,18 @@ jobs:
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
       # The tab boots a random-weight miniature on SwiftShader; the artifact
-      # is what a wgpu `pie` imports.
+      # is what `ztensor import --platform wgpu` packs.
       - name: serve in Chromium
         run: |
           [[ -x ~/.cargo/bin/wasm-bindgen ]] || cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
-          cargo build --release -p pie --features wgpu
+          cargo build --release -p ztensor-cli
           python3 scripts/tiny_qwen35.py "$RUNNER_TEMP/snapshot" --tokenizer ~/qwen35-tokenizer
-          PIE_HOME="$RUNNER_TEMP/home" target/release/pie model import "$RUNNER_TEMP/snapshot" --deployment qwen35-tiny-u4g64-kv-bf16 --keep-source
-          mkdir -p tests/browser/models && cp "$(find "$RUNNER_TEMP/home/artifacts" -name '*.wgpu.zt' | head -1)" tests/browser/models/tiny.wgpu.zt
+          mkdir -p tests/browser/models
+          target/release/ztensor import "$RUNNER_TEMP/snapshot" --platform wgpu --deployment qwen35-tiny-u4g64-kv-bf16 --out tests/browser/models/tiny.wgpu.zt
           ./packages/javascript/server-web/build.sh release
-          for l in python javascript; do tar xzf "$RUNNER_TEMP/languages/pie-language-$l.tar.gz" -C "$RUNNER_TEMP/home"; done
-          PIE_HOME="$RUNNER_TEMP/home" ./tests/browser/tools/inferlets.sh
+          mkdir -p "$RUNNER_TEMP/lang-root"
+          for l in python javascript; do tar xzf "$RUNNER_TEMP/languages/pie-language-$l.tar.gz" -C "$RUNNER_TEMP/lang-root"; done
+          ./tests/browser/tools/inferlets.sh "$RUNNER_TEMP/lang-root/languages"
           # SwiftShader is too slow to time the roofline rates on (a measuring
           # tab ran past the 900 s timeout): the tabs measure nothing
           # (`measure = false`, each rate served by the estimate), so their
@@ -366,6 +371,7 @@ jobs:
         with:
           node-version: 22
       - uses: astral-sh/setup-uv@v7
+      - run: bash scripts/ci/disable-microsoft-apt-source.sh
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
       - uses: actions/cache@v6
         with:
@@ -396,6 +402,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+      - run: bash scripts/ci/disable-microsoft-apt-source.sh
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
       - uses: actions/cache@v6
         with:
@@ -449,8 +456,9 @@ jobs:
       - run: bash scripts/ci/cuda-e2e.sh
       - name: no CUDA shared library is linked
         run: |
-          ldd "${CARGO_TARGET_DIR:-target}/debug/pie"
-          ! ldd "${CARGO_TARGET_DIR:-target}/debug/pie" | grep -E "libcudart|libcublas|libcublasLt"
+          ldd "${CARGO_TARGET_DIR:-target}/debug/pie-worker"
+          ! ldd "${CARGO_TARGET_DIR:-target}/debug/pie-worker" | grep -E "libcudart|libcublas|libcublasLt"
+          ! ldd "${CARGO_TARGET_DIR:-target}/debug/pie-server" | grep -E "libcudart|libcublas|libcublasLt"
 
   cuda-down:
     name: "cuda: stop the pod"

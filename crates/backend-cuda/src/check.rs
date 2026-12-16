@@ -127,7 +127,7 @@ impl CheckLoad {
 impl Loaded for CheckLoad {
     fn weighed(&self) -> Result<Weighed, String> {
         let weighed = self.shell.weighed().ok_or_else(|| {
-            "this device has no rates in its profile to estimate by: run `pie tune --rates`"
+            "this device has no rates in its profile to estimate by: run `pie-tune cuda --rates`"
                 .to_string()
         })?;
         Ok(Weighed {

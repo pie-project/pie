@@ -1494,6 +1494,31 @@ impl Run<'_> {
                         self.tensor(*y)?,
                     );
                 }
+                // Its kernels read the weight cache's slots through plain
+                // pointers: a ring fill held for them lands first.
+                if self.expert_table(*bank).is_some() {
+                    self.ctx().await_host_fills()?;
+                }
+                // A prefill's routes, sorted and batched a tile of rows an
+                // expert; a decode's few, a routed row at a time.
+                if let Some(scratch) = self.routed_rooms()?
+                    && linear::moe::matmul_select_dense_batched(
+                        self.ctx(),
+                        self.tensor(*x)?,
+                        self.tensor(*bank)?,
+                        self.expert_table(*bank),
+                        self.tensor(*routes)?,
+                        self.experts(*routes),
+                        scratch,
+                        self.tensor(*y)?,
+                        self.tuning(),
+                    )?
+                {
+                    // The batched pass ran over the routed rooms, which the
+                    // precast room overlaps.
+                    self.knock_table();
+                    return Ok(());
+                }
                 linear::moe::matmul_select_tabled(
                     self.ctx(),
                     self.tensor(*x)?,
@@ -1515,7 +1540,6 @@ impl Run<'_> {
             } => {
                 const OP: &str = "linear.indexed_matmul";
                 let table = self.bank_table(*bank);
-                self.count_bank(table, self.tensor(*routes)?)?;
                 if let Some(scratch) = self.routed_rooms()? {
                     let sorted = self.chain_select(*x, *bank, *routes, *y)?;
                     if linear::moe::matmul_select_batched(
@@ -1535,7 +1559,7 @@ impl Run<'_> {
                         // The batched pass ran over the routed rooms, which
                         // the precast room overlaps.
                         self.knock_table();
-                        return Ok(());
+                        return self.count_bank(table, self.tensor(*routes)?);
                     }
                     debug_assert!(
                         !sorted.input && !sorted.output,
@@ -1543,6 +1567,7 @@ impl Run<'_> {
                     );
                     self.chain_clear();
                 }
+                // The select counts its routes for the use record itself.
                 linear::moe::matmul_select_bias(
                     self.ctx(),
                     self.tensor(*x)?,
@@ -1551,6 +1576,7 @@ impl Run<'_> {
                     self.tensor(*bias)?,
                     self.tensor(*routes)?,
                     self.tensor(*y)?,
+                    table.and_then(|table| table.hits),
                 )
             }
             Linear::IndexedMatmul {
@@ -1571,7 +1597,6 @@ impl Run<'_> {
                     return Ok(());
                 }
                 let table = self.bank_table(*bank);
-                self.count_bank(table, self.tensor(*routes)?)?;
                 if let Some(scratch) = self.routed_rooms()? {
                     let sorted = self.chain_select(*x, *bank, *routes, *y)?;
                     if linear::moe::matmul_select_batched(
@@ -1591,7 +1616,7 @@ impl Run<'_> {
                         // The batched pass ran over the routed rooms, which
                         // the precast room overlaps.
                         self.knock_table();
-                        return Ok(());
+                        return self.count_bank(table, self.tensor(*routes)?);
                     }
                     debug_assert!(
                         !sorted.input && !sorted.output,
@@ -1599,6 +1624,7 @@ impl Run<'_> {
                     );
                     self.chain_clear();
                 }
+                // The select counts its routes for the use record itself.
                 linear::moe::matmul_select_quant(
                     self.ctx(),
                     self.tensor(*x)?,
@@ -1606,6 +1632,7 @@ impl Run<'_> {
                     table,
                     self.tensor(*routes)?,
                     self.tensor(*y)?,
+                    table.and_then(|table| table.hits),
                 )
             }
             // The forms no builder makes.
@@ -1926,6 +1953,33 @@ impl Run<'_> {
             U32,
         );
         let ended = self.ctx().watch_open()?;
+        let fill = crate::run::PendingFill {
+            fence: (fence_at, fence_value),
+            landed: (landed_at, landed_value),
+            routes: (staged_at, bytes),
+            param,
+            held,
+            ended,
+            release: None,
+        };
+        if self.ctx().waits_each_fire() {
+            // An encode that runs each dispatch as it fires (the kernel
+            // profile) would wait on the await at once, and only this thread
+            // lands it: the await spins until it gives up, which fails every
+            // fire after it. The fill lands first, once the fence has run
+            // (committed here, where it is not yet), and the await then
+            // finds it landed.
+            self.hold_fill(fill);
+            self.ctx().commit_ahead()?;
+            self.drain_fills(true)?;
+            return self.fire_fill_await(
+                seated,
+                t,
+                Tensor::new(fence_word, 1, 1, U32),
+                landed,
+                landed_value,
+            );
+        }
         self.fire_fill_await(
             seated,
             t,
@@ -1933,15 +1987,27 @@ impl Run<'_> {
             landed,
             landed_value,
         )?;
+        // The fill's slots are written on the host once the GPU reaches the
+        // fence, after the buffer holding their reads may be committed (the
+        // next fill's, or the frame's head flush): a ring slot refilled
+        // since an earlier layer read it could be read with its old bytes,
+        // a line that read left in a GPU cache answering in place of the
+        // host's. A routed select's qmv reads the slots through a
+        // system-coherent pointer, as `host_take` reads the host's bytes,
+        // and waits on nothing but the await; every other reader of them
+        // (the batched and register paths, a table's gather) is held first
+        // behind the fill's ticket, which its landing releases once the
+        // writes are done (`Encode::await_host_fills`).
+        self.ctx().commit_ahead()?;
+        let release = self.ctx().host_fill_ticket()?;
+        if matches!(held, crate::run::Held::Rows { .. }) {
+            self.ctx().await_host_fills()?;
+        }
         self.hold_fill(crate::run::PendingFill {
-            fence: (fence_at, fence_value),
-            landed: (landed_at, landed_value),
-            routes: (staged_at, bytes),
-            param,
-            held,
-            ended,
+            release: Some(release),
+            ..fill
         });
-        self.ctx().commit_ahead()
+        Ok(())
     }
 
     /// The await a ring-filled read is held behind ([`Run::hold_fill_on`]),

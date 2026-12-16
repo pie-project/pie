@@ -25,6 +25,10 @@ mod victim;
 mod wait;
 
 #[cfg(test)]
+mod budget_tests;
+#[cfg(test)]
+mod lone_waiter_tests;
+#[cfg(test)]
 mod pressure_tests;
 #[cfg(test)]
 mod seat_tests;
@@ -32,8 +36,6 @@ mod seat_tests;
 mod service_order_tests;
 #[cfg(test)]
 mod sim_tests;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod snapshot_tests;
 #[cfg(test)]
 mod starvation_race_tests;
 

@@ -2147,7 +2147,7 @@ pub fn shapes_at_load<B: Serve, T: Tactics + ?Sized>(
             for curve in &served {
                 tracing::info!(
                     "rates: gemm curve {curve}: served by the curve stored under its stale key \
-                     (not timed again by this load: the export round or `pie tune` measures it)"
+                     (not timed again by this load: the export round or `pie-tune` measures it)"
                 );
             }
             tuned.rates = with.clone();

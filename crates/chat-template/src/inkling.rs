@@ -3,7 +3,9 @@ use std::sync::Arc;
 use tokenizer::Tokenizer;
 
 use crate::decode::{GenericChatDecoder, NoopToolDecoder, ThinkingDecoder};
-use crate::{ChatDecoder, Effort, Instruct, ReasoningDecoder, ToolDecoder, special, specials};
+use crate::{
+    ChatDecoder, ChatEvent, Effort, Instruct, ReasoningDecoder, ToolDecoder, special, specials,
+};
 
 pub const STOP_TOKENS: &[&str] = &["<|content_model_end_sampling|>", "<|endoftext|>"];
 
@@ -113,10 +115,10 @@ impl Instruct for Inkling {
     }
 
     fn chat_decoder(&self) -> Box<dyn ChatDecoder> {
-        Box::new(GenericChatDecoder::new(
-            self.tokenizer.clone(),
-            self.stop_ids.clone(),
-        ))
+        Box::new(Unframed {
+            inner: GenericChatDecoder::new(self.tokenizer.clone(), self.stop_ids.clone()),
+            framing: vec![self.model_prefix[0], self.content_text, self.end_message],
+        })
     }
 
     fn reasoning_decoder(&self) -> Box<dyn ReasoningDecoder> {
@@ -129,5 +131,28 @@ impl Instruct for Inkling {
 
     fn tool_decoder(&self) -> Box<dyn ToolDecoder> {
         Box::new(NoopToolDecoder)
+    }
+}
+
+/// The model's reply is framed as a message of its own
+/// (`<|message_model|><|content_text|>…<|end_message|>`) after its thinking:
+/// the frame is the template's, not the reply's text.
+struct Unframed {
+    inner: GenericChatDecoder,
+    framing: Vec<u32>,
+}
+
+impl ChatDecoder for Unframed {
+    fn feed(&mut self, tokens: &[u32]) -> Vec<ChatEvent> {
+        let kept: Vec<u32> = tokens
+            .iter()
+            .copied()
+            .filter(|token| !self.framing.contains(token))
+            .collect();
+        self.inner.feed(&kept)
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
     }
 }

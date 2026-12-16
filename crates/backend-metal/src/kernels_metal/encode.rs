@@ -8,6 +8,9 @@ pub enum ArgValue {
     U32(u32),
     F32(f32),
     Usize(u64),
+    /// A small table of f32s the shader reads as a `constant float*`
+    /// (copied in with `setBytes`, so at most 4 KiB).
+    F32s(&'static [f32]),
 }
 
 impl ArgValue {
@@ -20,6 +23,7 @@ impl ArgValue {
             Self::U32(_) => "a u32",
             Self::F32(_) => "an f32",
             Self::Usize(_) => "a usize",
+            Self::F32s(_) => "an f32 table",
         }
     }
 }
@@ -108,12 +112,37 @@ pub trait Encode {
         false
     }
 
+    /// Whether [`Encode::fire`] waits for the GPU to run each dispatch
+    /// before it returns (the kernel profile times each one so): a kernel
+    /// that spins on a word only the encoding thread stores must find it
+    /// stored before it is fired, or the fire never returns to store it.
+    fn waits_each_fire(&self) -> bool {
+        false
+    }
+
     /// Commits work encoded so far without waiting for it, going on in a
     /// fresh buffer. Only a live encode can.
     fn commit_ahead(&self) -> Result<(), Error> {
         Err(Error::Unsupported {
             op: "collective.commit_ahead",
         })
+    }
+
+    /// A ticket for a held fill's host writes: released once they are done
+    /// ([`crate::device::ctx::HostRelease::release`]). Nothing waits on it
+    /// until [`Encode::await_host_fills`]. Only a live encode can.
+    fn host_fill_ticket(&self) -> Result<crate::device::ctx::HostRelease, Error> {
+        Err(Error::Unsupported {
+            op: "collective.host_fill_ticket",
+        })
+    }
+
+    /// Holds the work encoded after this until every ticket issued so far
+    /// is released: a kernel reading weight cache slots through plain
+    /// pointers sees the host's writes past it. Nothing to wait on where no
+    /// ticket is outstanding.
+    fn await_host_fills(&self) -> Result<(), Error> {
+        Ok(())
     }
 
     /// Commits work encoded so far and waits for GPU completion so unified-memory

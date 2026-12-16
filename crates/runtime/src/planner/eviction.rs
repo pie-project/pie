@@ -1199,15 +1199,11 @@ impl ResidencyPlanner {
             let ask = need.add(inner.seating_reserve(waiter.pid, rs_growth, need, rs_total));
             let chunks = self.port.rs_short_chunks(ask.sub(expected.rs));
             let state_pages = self.port.chunks_as_pages(chunks);
-            let mut rs = ask.sub(rs_free.add(expected.rs));
-            if chunks > 0 && state_pages == 0 && rs.is_zero() {
-                rs = ask.sub(expected.rs);
-            }
             let deficit = Reclaim {
                 pages: missing
                     .saturating_sub(expected.pages.saturating_add(free))
                     .saturating_add(room),
-                rs,
+                rs: ask.sub(rs_free.add(expected.rs)),
             };
             if deficit == Reclaim::default() && state_pages == 0 {
                 return None;

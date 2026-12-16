@@ -340,9 +340,9 @@ impl Inner {
             Waiter {
                 pid,
                 kind,
+                stall_read: Arc::default(),
                 since: crate::rt::Instant::now(),
                 lacked: "behind the head",
-                rs_wait: std::cell::Cell::new(false),
                 wanted: ([u64::MAX; 3], [0; 2]),
             },
         );
@@ -642,7 +642,7 @@ impl Inner {
     pub(super) fn queued_quantum(&self) -> u32 {
         self.queue
             .values()
-            .filter(|waiter| waiter.is_unmet())
+            .filter(|waiter| waiter.is_unmet() && !waiter.is_snapshot())
             .filter(|waiter| {
                 matches!(&waiter.kind, WaitKind::Allocation { demand, .. } if demand.kv_pages == 1)
             })

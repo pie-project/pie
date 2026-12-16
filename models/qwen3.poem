@@ -12,6 +12,10 @@ load("//lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("//lib/rope.poem", "yarn")
 
 TEMPLATE = template("chatml", thinking = True, tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
+# The 2507 Instruct releases: no thinking block, not even the empty one the
+# hybrid template writes for `enable_thinking: false` (after it they answer
+# nothing, or open a turn of their own).
+TEMPLATE_2507 = template("chatml", tools = True, stop = ["<|im_end|>", "<|endoftext|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>", "<|endoftext|>"]])
 
 SPECS = [
@@ -84,7 +88,7 @@ SPECS = [
     ),
     spec(
         "qwen3-4b-2507",
-        template = TEMPLATE,
+        template = TEMPLATE_2507,
         tokenizer = TOKENIZER,
         arch = "qwen3",
         layers = 36,

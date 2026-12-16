@@ -244,9 +244,19 @@ impl ResidencyPlanner {
         // full and nothing runnable is then a named failure,
         // [`Self::fail_tiers_full`], never a wait on an answer that
         // cannot come).
+        // Idle cache and checkpoints are what the planner's own reclaim
+        // lets go: once it found none to let go since room last moved
+        // ([`Self::reclaim_idle_once`]), no wait on them is a wait on
+        // anything (a stall's one tier full of checkpoints no reclaim
+        // drops waited on the policy for good).
+        if resting {
+            return true;
+        }
+        if self.idle_reclaim_exhausted.load(Ordering::Acquire) {
+            return false;
+        }
         let (model, engine) = self.port.locus();
-        resting
-            || self.port.idle_room() > 0
+        self.port.idle_room() > 0
             || crate::store::registry::try_get(model, engine)
                 .is_some_and(|stores| stores.rs.lock().unwrap().holds_checkpoints())
     }
@@ -676,14 +686,15 @@ impl ResidencyPlanner {
                         .procs
                         .get(&waiter.pid)
                         .is_some_and(|proc| proc.roles_short.is_some()),
-                    waiter.rs_wait.get(),
+                    waiter.rs_need(),
                 )
             })
         });
-        let Some((key, kv_missing, refused, rs_short)) = head else {
+        let Some((key, kv_missing, refused, rs_need)) = head else {
             self.returns.want_nothing();
             return;
         };
+        let rs_short = !rs_need.is_zero() && !self.port.rs_fits(self.port.rs_stats().0, rs_need);
         // What it lacks, as the pass's step reads it (kv, then state slots,
         // then runs): said with its wait if that runs long.
         self.with_inner(|inner| {
@@ -2607,7 +2618,6 @@ impl ResidencyPlanner {
         if need.is_zero() {
             return Some(RsSlotReservation::empty());
         }
-        (self.port.rs_short_chunks(need) == 0).then_some(())?;
         let grant = self.port.reserve_rs(need)?;
         Some(RsSlotReservation::new(
             grant,

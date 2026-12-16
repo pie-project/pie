@@ -1442,15 +1442,6 @@ impl SharedPool {
         takes
     }
 
-    /// How many more chunks the whole state request needs under both limits.
-    pub fn state_short_chunks(&self, rs: crate::store::rs::RsUnits, target_kv_pages: u32) -> u32 {
-        let target = (target_kv_pages > 0).then(|| self.vm_combined_free_chunks(target_kv_pages));
-        let free = self.pool.free_chunks().min(target.unwrap_or(u32::MAX));
-        let takes = self.state_takes(rs);
-        let needed = self.pool.chunks_for(&takes).expect("pool state shapes");
-        u32::try_from(needed.saturating_sub(u64::from(free))).unwrap_or(u32::MAX)
-    }
-
     /// The kv list slots whose chunks, let go whole, hold `rs` of the state
     /// shapes: the rs list's slots (`pages`), the window buffer's (`wbuf`)
     /// and whole records (`slots`). Any
@@ -1637,36 +1628,23 @@ impl SharedPool {
         chunks.saturating_mul(spc)
     }
 
+    /// Binds the pool's room to the device budget `tracker` states, in kv
+    /// pages counted by the list shape's chunks
+    /// ([`crate::store::slots::SlotPool::set_budget`]); whether it took
+    /// (a pool bound already keeps its budget).
+    pub fn attach_budget(&mut self, tracker: std::sync::Arc<crate::store::vm::VmTracker>) -> bool {
+        let per_chunk = self
+            .list
+            .and_then(|l| self.pool.shape(l.pool))
+            .map_or(1, |s| s.slots_per_chunk.max(1));
+        self.pool
+            .set_budget(crate::store::slots::StateBudget { tracker, per_chunk })
+    }
+
     /// Total state chunks currently open across ALL shapes (KV + RS records + RS/window buffers).
     #[must_use]
     pub fn used_state_chunks(&self) -> u32 {
         self.pool.state_chunks()
-    }
-
-    /// Remaining free chunks under a combined VM target (`target_kv_pages` converted
-    /// to chunks) shared across KV and RS pools simultaneously so they cannot overcommit.
-    #[must_use]
-    pub fn vm_combined_free_chunks(&self, target_kv_pages: u32) -> u32 {
-        self.kv_chunks_for_pages(target_kv_pages)
-            .saturating_sub(self.used_state_chunks())
-    }
-
-    /// KV pages available under a combined VM target (`target_kv_pages`), charging
-    /// every chunk currently opened by non-KV shapes (RS records / RS & window buffers)
-    /// against the same `target_kv_pages` budget while preserving sub-chunk precision.
-    #[must_use]
-    pub fn vm_kv_available_pages(&self, kv_shape: ShapeId, target_kv_pages: u32) -> usize {
-        let spc = self
-            .pool
-            .shape(kv_shape)
-            .map_or(1, |s| s.slots_per_chunk.max(1));
-        let demand = self.pool.shape_demand(kv_shape);
-        let kv_out = demand.live.saturating_add(demand.cached);
-        let kv_chunks = self.pool.shape_chunks(kv_shape);
-        let non_kv_chunks = self.pool.state_chunks().saturating_sub(kv_chunks);
-        let non_kv_as_pages = u64::from(non_kv_chunks).saturating_mul(u64::from(spc));
-        let kv_budget = u64::from(target_kv_pages).saturating_sub(non_kv_as_pages);
-        usize::try_from(kv_budget.saturating_sub(kv_out)).unwrap_or(usize::MAX)
     }
 
     /// Chunks one working set takes at `context` tokens: its list slots, its

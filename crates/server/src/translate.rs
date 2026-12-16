@@ -10,7 +10,6 @@ pub const ENGINELESS_PAGE_SIZE: u32 = 16;
 
 pub fn build(
     user: &config::Config,
-    home: &Path,
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     engines: ModelEngines,
     metadata: runtime::model::ModelMetadata,
@@ -23,13 +22,12 @@ pub fn build(
         );
     }
     let model = build_model(user, engines, metadata)?;
-    runtime_config(user, home, builtins, model)
+    runtime_config(user, builtins, model)
 }
 
 /// A runtime with no engine over `artifact`, keyed by its stamped `deployment`.
 pub fn build_without_engine(
     user: &config::Config,
-    home: &Path,
     builtins: Vec<runtime::bootstrap::BuiltinProgram>,
     artifact: &Path,
     deployment: &str,
@@ -46,7 +44,7 @@ pub fn build_without_engine(
         scheduler: scheduler(&user.runtime, 0),
         media_device: media_device(&user.engine),
     };
-    runtime_config(user, home, builtins, model)
+    runtime_config(user, builtins, model)
 }
 
 /// Every built-in inferlet, as `pie serve` registers them. The browser
@@ -65,7 +63,6 @@ pub fn builtins() -> Vec<runtime::bootstrap::BuiltinProgram> {
 
 fn runtime_config(
     user: &config::Config,
-    home: &Path,
     builtin_programs: Vec<runtime::bootstrap::BuiltinProgram>,
     model: runtime::bootstrap::ModelConfig,
 ) -> Result<runtime::bootstrap::Config> {
@@ -77,17 +74,28 @@ fn runtime_config(
     // The browser runs no policy.
     #[cfg(target_arch = "wasm32")]
     let policy = None;
+
+    let cache_dir = user.effective_cache_dir();
+    #[cfg(not(target_arch = "wasm32"))]
+    let compile_cache_dir = Some(cache_dir.join("wasmtime"));
+    #[cfg(target_arch = "wasm32")]
+    let compile_cache_dir = {
+        let _ = cache_dir;
+        None
+    };
+
     Ok(runtime::bootstrap::Config {
         host: user.server.listen.ip().to_string(),
         port: user.server.listen.port(),
-        cache_dir: home.join("inferlets"),
-        snapshots: Some((
-            crate::disk::saved_states_dir(home),
-            user.runtime.snapshot_budget.as_bytes(),
-        )),
+        inferlets_dir: user.runtime.inferlets_dir.clone(),
+        snapshots: user
+            .runtime
+            .snapshot_dir
+            .as_ref()
+            .map(|dir| (dir.clone(), user.runtime.snapshot_budget.as_bytes())),
         builtin_programs,
         verbose: user.server.verbose,
-        log_dir: Some(home.join("logs")),
+        log_dir: None,
         telemetry: runtime::bootstrap::TelemetryConfig {
             enabled: user.telemetry.endpoint.is_some(),
             endpoint: user.telemetry.endpoint.clone().unwrap_or_default(),
@@ -107,8 +115,8 @@ fn runtime_config(
             allow_upload: user.server.allow_upload,
             allow_weight_reload: user.server.allow_weight_reload,
             prefix_caching: user.runtime.prefix_caching,
-            languages_dir: home.join("languages"),
-            compile_cache_dir: Some(home.join("cache").join("wasmtime")),
+            languages_dir: user.runtime.languages_dir.clone(),
+            compile_cache_dir,
         },
         model,
         skip_tracing: true,

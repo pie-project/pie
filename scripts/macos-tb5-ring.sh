@@ -1,6 +1,6 @@
 #!/bin/sh
 # Persistently set up one Mac of a Thunderbolt 5 ring for
-# `pie serve --rendezvous` / `pie serve --join` over TCP and macOS RDMA over TB5.
+# `pie-worker --rendezvous` / `pie-worker --join` over TCP and macOS RDMA over TB5.
 # Run once per host; the settings live in the network preferences and survive reboots.
 #
 #   sudo scripts/macos-tb5-ring.sh "Thunderbolt 1=10.77.1.1/24" "Thunderbolt 2=10.77.2.1/24"
@@ -13,7 +13,7 @@
 # The names are hardware ports (`networksetup -listallhardwareports`);
 # `system_profiler SPThunderboltDataType` shows which receptacle reaches
 # which peer. Start the leader with `--rendezvous 0.0.0.0:9300` and each
-# follower with `pie serve --join <leader_ip>:9300`; pull-rendezvous auto-probes
+# follower with `pie-worker --join <leader_ip>:9300`; pull-rendezvous auto-probes
 # every shared TB5 subnet and active `rdma_enN` verbs device automatically.
 #
 # What it does (the same shape as exo's Thunderbolt setup, with static
@@ -31,7 +31,7 @@
 # Undo: restore the printed preferences.plist backup and reboot, or remove
 # the "PIE Thunderbolt N" services and re-enable "Thunderbolt Bridge".
 #
-# Keep `pie serve` attached to a live login or ssh session:
+# Keep `pie-worker` attached to a live login or ssh session:
 # macOS Local Network privacy refuses TCP to the TB subnets from a process
 # detached from its session ("No route to host (os error 65)") unless the
 # terminal has Local Network access.
