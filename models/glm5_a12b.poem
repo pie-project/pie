@@ -38,4 +38,5 @@ SIZE = struct(
     tokenizer = None,
 )
 
-MODEL = glm5(SIZE)
+def model(kv_dtype = None):
+    return glm5(SIZE, kv_dtype = kv_dtype)
