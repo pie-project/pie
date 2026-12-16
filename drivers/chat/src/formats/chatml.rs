@@ -926,7 +926,60 @@ pub fn retojson(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::typed_markers::{encode, shown};
+
+    /// The added tokens of a ChatML tokenizer the tests' byte tokenizer takes.
+    const ADDED: &[&str] = &[
+        "<|im_start|>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<tool_response>",
+        "</tool_response>",
+        "<|vision_start|>",
+        "<|image_pad|>",
+        "<|vision_end|>",
+    ];
+    const FIRST: u32 = 1000;
+
+    /// A tokenizer of bytes that takes an added token only where the whole of
+    /// its literal is control, as [`inferlet::pieces::encode_marked`] does.
+    fn encode(run: &[(Mark, &str)]) -> Vec<u32> {
+        let text: String = run.iter().map(|(_, text)| *text).collect();
+        let control: Vec<bool> = run
+            .iter()
+            .flat_map(|(mark, text)| std::iter::repeat_n(*mark == Mark::Control, text.len()))
+            .collect();
+        let mut tokens = Vec::new();
+        let mut at = 0;
+        while at < text.len() {
+            let added = ADDED.iter().position(|literal| {
+                text.as_bytes()[at..].starts_with(literal.as_bytes())
+                    && control[at..at + literal.len()].iter().all(|c| *c)
+            });
+            if let Some(i) = added {
+                tokens.push(FIRST + i as u32);
+                at += ADDED[i].len();
+            } else {
+                tokens.push(text.as_bytes()[at].into());
+                at += 1;
+            }
+        }
+        tokens
+    }
+
+    /// `tokens` as text, an added token between `[` and `]`.
+    fn shown(tokens: &[u32]) -> String {
+        let bytes = tokens.iter().flat_map(|&token| match token {
+            token if token >= FIRST => {
+                format!("[{}]", ADDED[(token - FIRST) as usize]).into_bytes()
+            }
+            byte => vec![byte as u8],
+        });
+        String::from_utf8(bytes.collect()).unwrap()
+    }
     use inferlet_wire::{Role, ToolCall};
 
     /// What `write` writes, as plain text.

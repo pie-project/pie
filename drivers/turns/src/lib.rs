@@ -12,7 +12,7 @@
 //! content. Nothing calls back into it.
 
 pub mod prompt;
-pub mod template;
+pub use chat::formats::turns as template;
 
 use std::cell::RefCell;
 

@@ -5,7 +5,7 @@
 use inferlet::pieces::Pieces;
 use inferlet_wire::{ChatRequest, Message, Role, Thinking};
 
-use crate::calls::{CDATA, CDATA_END, Shape, arguments, definition, spelled};
+use super::calls::{CDATA, CDATA_END, Shape, arguments, definition, spelled};
 
 /// What a user writes to turn thinking on or off, tokens of their own.
 const SWITCHES: [&str; 2] = ["/think", "/no_think"];
@@ -33,7 +33,7 @@ const TOOLS_TAIL: &str = "\n</tools>\n\nTool usage guidelines:\n- You may call z
 
 pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
     let mut p = Pieces::new();
-    let (system, rest) = super::template::split_system(req);
+    let (system, rest) = super::split_system(req);
     p.control(BOS);
     if system.is_some() || !req.tools.is_empty() {
         p.control("<|im_start|>system\n");
@@ -97,7 +97,7 @@ pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
 
 /// An assistant turn up to its end marker.
 fn assistant(p: &mut Pieces, m: &Message) -> Result<(), String> {
-    let (reasoning, content) = super::template::reasoned(m);
+    let (reasoning, content) = super::reasoned(m);
     p.control("<|im_start|>assistant\n");
     if reasoning.is_empty() && (content.contains("<think>") || content.contains("</think>")) {
         p.data(content);

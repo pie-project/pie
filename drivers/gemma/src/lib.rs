@@ -9,9 +9,9 @@
 //! stream functions answer. Nothing calls back into it.
 
 pub mod demux;
-pub mod notation;
+pub use chat::formats::gemma::notation;
 pub mod prompt;
-pub mod template;
+pub use chat::formats::gemma as template;
 
 use std::cell::RefCell;
 

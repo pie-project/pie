@@ -8,8 +8,8 @@ use inferlet::pieces::Pieces;
 use inferlet_wire::{ChatRequest, Message, Role, Thinking};
 use serde_json::Value;
 
-use crate::calls::{Shape, arguments, tojson};
-use crate::typescript;
+use super::calls::{Shape, arguments, tojson};
+use super::typescript;
 
 pub const CALLS: &str = "<｜GCML｜tool_calls>";
 pub const SHAPE: Shape = Shape {
@@ -28,14 +28,14 @@ const DEFAULT_SYSTEM: &str = "Ты — GigaChat 4. Соответствуешь 
 /// Whether the template writes a cue: it writes none past an assistant's
 /// message, nor where a system message is all there is.
 pub fn cues(req: &ChatRequest) -> bool {
-    let (_, rest) = super::template::split_system(req);
+    let (_, rest) = super::split_system(req);
     rest.last().is_some_and(|m| m.role != Role::Assistant)
 }
 
 pub fn write(req: &ChatRequest) -> Result<Pieces, String> {
     let off = req.thinking == Thinking::Disabled;
     let mut p = Pieces::new();
-    let (system, rest) = super::template::split_system(req);
+    let (system, rest) = super::split_system(req);
     p.control(BOS).control("system").control(ROLE_END);
     match system {
         Some(system) => p.data(system),

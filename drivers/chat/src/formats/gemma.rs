@@ -3,13 +3,13 @@
 //! 3), or between `<|turn>` and `<turn|>` with a thought channel and tools
 //! (Gemma 4). The model's role is `model`.
 
+pub mod notation;
+
 use inferlet::pieces::Pieces;
 use inferlet::stand_in::{CHARS, literal};
 use inferlet_wire::args::Args;
 use inferlet_wire::{ChatRequest, Message, Part, Role, Thinking, ToolChoice};
 use serde_json::Value;
-
-use crate::notation;
 
 pub const BOS: &str = "<bos>";
 /// Gemma 4's channel of thought, its name on the line the first opens.

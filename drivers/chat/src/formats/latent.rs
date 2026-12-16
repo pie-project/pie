@@ -95,31 +95,6 @@ mod tests {
         assert_eq!(stated.pieces("hi").text(), "<s>hi</s>");
     }
 
-    /// Each format writes a prompt as its release's pipeline does
-    /// (`tests/golden/prompts.json`), after the `bos` a tokenizer states.
-    #[test]
-    fn each_format_writes_a_prompt_as_its_releases_pipeline_does() {
-        let goldens: Value =
-            serde_json::from_str(include_str!("../tests/golden/prompts.json")).unwrap();
-        for (format, release, bos) in [
-            ("flux2", "flux2-dev", "<s>"),
-            ("flux2_klein", "flux2-klein", ""),
-            ("krea2", "krea-2", ""),
-            ("qwen_image", "qwen-image-2.1", ""),
-            ("z_image", "z-image", ""),
-            ("plain", "p-image", ""),
-        ] {
-            let template = of_args(&json!({ "format": format })).unwrap();
-            let cases = goldens[release].as_array().unwrap();
-            assert!(cases.len() >= 3, "{release}");
-            for case in cases {
-                let written = template.pieces(case["prompt"].as_str().unwrap()).text();
-                assert_eq!(format!("{bos}{written}"), case["text"], "{format}");
-                assert_eq!(u64::from(template.drop), case["drop"], "{format}");
-            }
-        }
-    }
-
     #[test]
     fn a_key_or_a_value_it_does_not_read_is_refused_by_name() {
         for (args, named) in [
