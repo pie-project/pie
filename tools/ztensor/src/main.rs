@@ -46,11 +46,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Convert a local Safetensors/GGUF checkpoint into a stamped `.zt` serving artifact.
+    /// Convert a local Safetensors/GGUF checkpoint into a `.zt` serving artifact of a model entry.
     #[command(visible_alias = "pack")]
     Import(ImportArgs),
 
-    /// Inspect a `.zt` serving artifact's stamp, provenance, tensors, and generative metadata.
+    /// Inspect a `.zt` serving artifact: its layout, entry, provenance, tensors, and generative metadata.
     #[command(visible_alias = "inspect")]
     Info {
         /// Path to a `.zt` serving artifact (or directory containing one).
@@ -80,10 +80,6 @@ pub struct ImportArgs {
     /// Optional auxiliary head checkpoint directory (`mtp`, `dflash`, `eagle`, ...).
     #[arg(long, value_name = "PATH")]
     pub aux: Option<String>,
-
-    /// Explicit deployment name (`--deployment '?'` lists all deployments).
-    #[arg(long, short = 'd', value_name = "NAME", conflicts_with = "spec")]
-    pub deployment: Option<String>,
 
     /// A model's program, by its entry (`qwen35_d0p8b`, or a `.poem` path),
     /// imported to the target `--weights` states, or as the checkpoint is
@@ -248,9 +244,8 @@ struct ArtifactInfo {
     shards: usize,
     bytes: u64,
     tensors: usize,
-    deployment: Option<String>,
     backend: Option<String>,
-    package: Option<String>,
+    entry: Option<String>,
     written_by: Option<String>,
     source: Option<String>,
     generative: Option<facts::GenerativeFacts>,
@@ -261,16 +256,11 @@ impl ui::Report for ArtifactInfo {
         println!("{}", palette.bold(ui::short_path(&self.path)));
         let mut table = Table::new([Align::Left, Align::Left], 1);
         let mut row = |k: &str, v: String| table.push(Row::new(Mark::Plain, [k.to_string(), v]));
-        if let Some(deployment) = self.deployment.as_ref().filter(|d| !d.is_empty()) {
-            row("deployment", deployment.clone());
+        if let Some(entry) = &self.entry {
+            row("entry", entry.clone());
         }
         if let Some(backend) = &self.backend {
             row("backend", backend.clone());
-        }
-        if let Some(pkg) = &self.package
-            && !pkg.is_empty()
-        {
-            row("package", pkg.clone());
         }
         row("size", ui::bytes(self.bytes));
         row("tensors", self.tensors.to_string());
@@ -362,17 +352,15 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
         .sum();
     let tensors = metadata.weights().count();
-    let stamp = checkpoint::file::serve::stamp_of(&root)?;
-    let deployment = stamp.as_ref().map(|s| s.deployment.clone());
-    let backend = stamp.as_ref().map(|s| s.backend.clone());
-    let package = stamp.as_ref().map(|s| s.package.clone());
+    let backend = checkpoint::file::serve::layout_of(&root)?.map(|layout| layout.backend);
+    let entry = checkpoint::file::serve::source_of(&root)?.map(|source| source.entry);
     let written_by = read_meta(&metadata, VERSION_KEY)?.and_then(|b| String::from_utf8(b).ok());
     let source = read_meta(&metadata, SOURCE_KEY)?.and_then(|b| String::from_utf8(b).ok());
     let trace_platform = backend
         .as_deref()
         .and_then(|b| import::parse_platform(b).ok())
         .unwrap_or_else(import::default_host_platform);
-    let generative = facts::of_artifact(&root, deployment.as_deref(), trace_platform);
+    let generative = facts::of_artifact(&root, entry.as_deref(), trace_platform);
 
     Ok(ArtifactInfo {
         path: root,
@@ -380,9 +368,8 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         files,
         bytes,
         tensors,
-        deployment,
         backend,
-        package,
+        entry,
         written_by,
         source,
         generative,
@@ -448,7 +435,6 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             let opts = ImportOptions {
                 source: args.source,
                 aux: args.aux,
-                deployment: args.deployment,
                 spec: args.spec.map(|entry| import::SpecTarget {
                     entry,
                     weights: args.weights,
@@ -522,18 +508,15 @@ mod tests {
             "/tmp/qwen.wgpu.zt",
             "--platform",
             "wgpu",
-            "--deployment",
-            "gemma4-e4b-vision-bf16-kv-bf16",
+            "--spec",
+            "gemma4_e4b",
         ]);
         match parsed.command {
             Command::Import(args) => {
                 assert_eq!(args.source, "/models/qwen");
                 assert_eq!(args.out.as_deref(), Some(Path::new("/tmp/qwen.wgpu.zt")));
                 assert_eq!(args.platform.as_deref(), Some("wgpu"));
-                assert_eq!(
-                    args.deployment.as_deref(),
-                    Some("gemma4-e4b-vision-bf16-kv-bf16")
-                );
+                assert_eq!(args.spec.as_deref(), Some("gemma4_e4b"));
             }
             other => panic!("unexpected command: {other:?}"),
         }

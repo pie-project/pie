@@ -66,34 +66,18 @@ fn from_deployment(deployment: &runtime::catalog::Deployment) -> Option<Generati
     })
 }
 
-fn resolve_artifact_deployment(
-    artifact: &Path,
-    name: &str,
-) -> Option<runtime::catalog::Deployment> {
-    if let Some(d) = runtime::catalog::catalog().parse(name) {
-        return Some(d);
-    }
-    let pkg = runtime::engine::load::carried(artifact).ok()?;
-    let (model, deploy) = pkg.manifest().parse(name)?;
-    Some(runtime::catalog::Deployment::of(
-        std::sync::Arc::clone(&pkg),
-        model,
-        deploy,
-    ))
-}
-
+/// What the artifact at `artifact`, imported for the entry `entry`, serves
+/// as on `platform`: that entry serving it as stored.
 pub fn of_artifact(
     artifact: &Path,
-    deployment: Option<&str>,
+    entry: Option<&str>,
     platform: poem::Platform,
 ) -> Option<GenerativeFacts> {
-    let name = deployment?;
-    let resolved = resolve_artifact_deployment(artifact, name)?;
-    let mut facts = from_deployment(&resolved)?;
-    if let Ok(trace) = resolved
-        .try_trace(platform)
-        .or_else(|_| resolved.try_trace(poem::Platform::Cuda))
-    {
+    let served = runtime::catalog::serve_program(entry?, artifact, None, Some(platform));
+    runtime::catalog::clear_program();
+    let served = served.ok()?;
+    let mut facts = from_deployment(&served)?;
+    if let Ok(trace) = served.try_trace(platform) {
         facts.inputs = inputs(&trace);
         facts.switches = switches(&trace);
     }
