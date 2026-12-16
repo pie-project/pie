@@ -240,14 +240,14 @@ pub struct Want<'a> {
 }
 
 impl Want<'_> {
-    /// Whether the artifact at `path`, stamped `deployment`, serves what
-    /// the config asks. A program's drafter is one of its deployment's parts
-    /// (its `mtp` part); a package's, its drafter.
-    fn serves(&self, path: &Path, deployment: &str) -> bool {
+    /// Whether an artifact stamped `deployment` serves what the config asks.
+    /// A program's drafter is one of its deployment's parts (its `mtp`
+    /// part); a package's, its drafter.
+    fn serves(&self, deployment: &str) -> bool {
         let Some(overrides) = self.overrides else {
             return true;
         };
-        let Some(stamped) = runtime::engine::load::deploy_of(path, deployment) else {
+        let Some(stamped) = runtime::engine::load::deploy_of(deployment) else {
             return false;
         };
         overrides
@@ -283,10 +283,10 @@ fn pick(dir: &Path, found: Vec<PathBuf>, want: Want<'_>) -> Result<Option<PathBu
         wanted.retain(|(_, parsed)| parsed.as_ref().is_some_and(|it| it.backend == backend));
     }
     if wanted.len() > 1 && want.overrides.is_some() {
-        wanted.retain(|(path, parsed)| {
+        wanted.retain(|(_, parsed)| {
             parsed
                 .as_ref()
-                .is_some_and(|it| want.serves(path, &it.deployment))
+                .is_some_and(|it| want.serves(&it.deployment))
         });
     }
     if let [(path, _)] = wanted[..] {

@@ -1,11 +1,9 @@
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use checkpoint::contract::ModelContract;
 use checkpoint::file::Metadata;
 use checkpoint::file::read::parse_metadata;
-use checkpoint::file::serve::stamp_of;
 use checkpoint::file::zt;
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 
@@ -65,56 +63,11 @@ pub struct Overrides {
     /// for replicas of the busiest.
     pub expert_replicas: Option<u32>,
     /// A YaRN factor to stretch the model's native context by, where its
-    /// package turns one; unstated, the factor the checkpoint's config.json
-    /// states, where its package does not already scale its rotation.
+    /// model turns one.
     pub yarn: Option<u32>,
     /// The native context `yarn` stretches, where the config states it; else
     /// the length the checkpoint's config.json declares.
     pub yarn_original: Option<u32>,
-}
-
-/// The YaRN factor the config.json `config` states (`rope_scaling` or
-/// `rope_parameters`, whole), if it states one that stretches.
-#[must_use]
-pub fn yarn_of(config: &[u8]) -> Option<u32> {
-    let config: serde_json::Value = serde_json::from_slice(config).ok()?;
-    let text = config
-        .get("text_config")
-        .filter(|t| t.is_object())
-        .unwrap_or(&config);
-    let rope = ["rope_scaling", "rope_parameters"]
-        .iter()
-        .find_map(|key| text.get(*key).or_else(|| config.get(*key)))?;
-    let kind = rope
-        .get("rope_type")
-        .or_else(|| rope.get("type"))
-        .and_then(serde_json::Value::as_str)?;
-    let factor = rope.get("factor").and_then(serde_json::Value::as_f64)?;
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a whole factor past one, checked below"
-    )]
-    (kind == "yarn" && factor > 1.0 && factor.fract() == 0.0 && factor < 1024.0)
-        .then_some(factor as u32)
-}
-
-/// Whether some rotation of `trace` is scaled already: at stated
-/// frequencies, or by a package's own YaRN.
-fn scales_its_rotation(trace: &Trace) -> bool {
-    use poem_ir::{Elemwise, Operation, Turn};
-    trace.nodes.iter().any(|node| {
-        matches!(
-            &node.op,
-            Operation::Elemwise(
-                Elemwise::Rope { freqs: Some(_), .. }
-                    | Elemwise::Rope {
-                        turn: Turn::Yarn { .. } | Turn::Last { yarn: Some(_), .. },
-                        ..
-                    }
-            )
-        )
-    })
 }
 
 /// The config.json an artifact carries, if any.
@@ -216,110 +169,11 @@ fn composed(
     Ok(deploy)
 }
 
-/// The package the artifact's stamp names, from the catalog: what serves it.
-pub fn carried(path: &Path) -> Result<Arc<poem::star::Package>> {
-    let stamp = stamp_of(path)?.ok_or_else(|| anyhow!("{path:?} carries no serving stamp"))?;
-    if stamp.package.is_empty() {
-        return Err(anyhow!(
-            "{path:?} names no model package; import the checkpoint again with this build"
-        ));
-    }
-    if let Some(stem) = stamp.package.strip_suffix(".poem") {
-        return Err(anyhow!(
-            "{path:?} was imported to a target of the model entry `{}`: serve it by that \
-             entry, as stored (`[model] spec = \"{stem}\"`)",
-            stamp.package
-        ));
-    }
-    let package = crate::catalog::package(&stamp.package).ok_or_else(|| {
-        anyhow!(
-            "{path:?} was imported with the package `{}`, which pie's models do not \
-             hold{}{}",
-            stamp.package,
-            match crate::catalog::overlay_path() {
-                Some(models) => format!(" (it reads {models:?} over what pie ships)"),
-                None => match crate::catalog::require() {
-                    Ok(()) => String::new(),
-                    Err(why) => format!(" ({why})"),
-                },
-            },
-            match crate::catalog::entry_replacing(&stamp.deployment) {
-                Some(entry) => format!(
-                    ": `{}` is served by the model entry `{entry}` now; import the checkpoint \
-                     again with `--spec {entry} --weights <PRECISION>`",
-                    stamp.deployment
-                ),
-                None => String::new(),
-            }
-        )
-    })?;
-    Ok(package)
-}
-
-/// What `artifact` serves under `overrides`: name, rank count and trace, all
-/// from the package its stamp names.
-pub fn packaged(
-    artifact: &Path,
-    overrides: &Overrides,
-    platform: Platform,
-) -> Result<(String, u32, Trace)> {
-    packaged_inner(artifact, overrides, platform, true)
-}
-
-fn packaged_inner(
-    artifact: &Path,
-    overrides: &Overrides,
-    platform: Platform,
-    lower: bool,
-) -> Result<(String, u32, Trace)> {
-    let package = carried(artifact)?;
-    let stamp =
-        stamp_of(artifact)?.ok_or_else(|| anyhow!("{artifact:?} carries no serving stamp"))?;
-    if package.digest() != stamp.package_digest {
-        tracing::warn!(
-            ?artifact,
-            package = stamp.package,
-            "the package differs from the one the artifact was imported with; it serves if its \
-             layout is the same, and `ztensor import` writes the artifact again if not"
-        );
-    }
-    let (model, base) = package.manifest().parse(&stamp.deployment).ok_or_else(|| {
-        anyhow!(
-            "{artifact:?} was imported as `{}`, which its package `{}` names no deployment of",
-            stamp.deployment,
-            package.name()
-        )
-    })?;
-    let deploy = composed(&stamp.deployment, base, overrides)?;
-    model.admits(&deploy)?;
-    let name = model.name(&deploy);
-    let trace = package
-        .trace(&model.id, &deploy, &name, platform)
-        .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why:#}"))?;
-    if !lower {
-        return Ok((name, deploy.tp, trace));
-    }
-    let replicas = overrides.expert_replicas.unwrap_or(0);
-    let trace = poem_compiler::catalog::lowered_with(trace, &deploy, replicas).map_err(|why| {
-        anyhow!(
-            "`{name}` does not split across {} tensor and {} expert ranks: {why}",
-            deploy.tp,
-            deploy.ep
-        )
-    })?;
-    Ok((name, deploy.tp, trace))
-}
-
-/// How the deployment `name` of `artifact` is served, by name through the
-/// catalog or else through the artifact's package: what a config picks by.
+/// How the deployment `name` is served, where this build serves one so
+/// named: what a config picks by.
 #[must_use]
-pub fn deploy_of(artifact: &Path, name: &str) -> Option<poem::star::Deploy> {
-    if let Ok(deployment) = deployment(name) {
-        return Some(deployment.deploy);
-    }
-    let package = carried(artifact).ok()?;
-    let (_, deploy) = package.manifest().parse(name)?;
-    Some(deploy)
+pub fn deploy_of(name: &str) -> Option<poem::star::Deploy> {
+    deployment(name).ok().map(|deployment| deployment.deploy)
 }
 
 pub fn open_source(checkpoint: &Path) -> Result<ztensor::Source> {
@@ -327,10 +181,29 @@ pub fn open_source(checkpoint: &Path) -> Result<ztensor::Source> {
         .with_context(|| format!("open the checkpoint {checkpoint:?}"))
 }
 
-pub fn identify(checkpoint: &Path, platform: Platform) -> Result<String> {
-    if stamp_of(checkpoint)?.is_some() {
-        return verify_artifact(checkpoint, platform);
+/// Refuses an artifact `ztensor import` wrote where no program is served:
+/// one serves by the program entry it was imported for, which the boot
+/// states.
+fn refuse_an_artifact_no_program_serves(checkpoint: &Path) -> Result<()> {
+    if checkpoint::file::serve::layout_of(checkpoint)?.is_none() {
+        return Ok(());
     }
+    Err(match checkpoint::file::serve::source_of(checkpoint)? {
+        Some(source) => anyhow!(
+            "{checkpoint:?} was imported for the entry `{}`: state `[model] spec = \"{}\"` \
+             to serve it",
+            source.entry,
+            source.entry
+        ),
+        None => anyhow!(
+            "{checkpoint:?} states no program entry it was imported for; import it again \
+             with `ztensor import --spec <entry>`"
+        ),
+    })
+}
+
+pub fn identify(checkpoint: &Path, platform: Platform) -> Result<String> {
+    refuse_an_artifact_no_program_serves(checkpoint)?;
     let source = open_source(checkpoint)?;
     let metadata = checkpoint_metadata(checkpoint)?;
     let cat = catalog();
@@ -410,39 +283,6 @@ fn unread(metadata: &Metadata, contract: &ModelContract) -> usize {
         .weights()
         .filter(|tensor| !read.contains(tensor.name.as_str()))
         .count()
-}
-
-pub fn verify_artifact(artifact: &Path, platform: Platform) -> Result<String> {
-    let (name, tp, trace) = packaged(artifact, &Overrides::default(), platform)?;
-    let source = open_source(artifact)?;
-    let metadata = checkpoint_metadata(artifact)?;
-    let contract =
-        poem::import::own_contract(&source, &trace.params, tp, platform).map_err(|why| {
-            if let poem::import::Error::Missing(ref missing) = why {
-                let stale_digest = checkpoint::file::serve::stamp_of(artifact)
-                    .ok()
-                    .flatten()
-                    .and_then(|stamp| {
-                        let pkg = crate::catalog::package(&stamp.package)?;
-                        Some(
-                            !stamp.package_digest.is_empty()
-                                && stamp.package_digest != pkg.digest(),
-                        )
-                    })
-                    .unwrap_or(false);
-                if stale_digest || poem::import::is_older_layout_plane(&source, missing) {
-                    return anyhow!(
-                        "this package was imported with an older layout; re-import with \
-                         `ztensor import --force -d {name}` ({artifact:?} misses `{missing}`)"
-                    );
-                }
-            }
-            anyhow!("{artifact:?} does not hold every plane of `{name}`: {why}")
-        })?;
-    let target = checkpoint::plan::StorageTarget::for_backend(backend_of(platform), 0, 1);
-    checkpoint::plan::compile(&metadata, &contract, target)
-        .map_err(|why| anyhow!("{artifact:?} does not land as `{name}`: {why}"))?;
-    Ok(name)
 }
 
 fn backend_of(platform: Platform) -> checkpoint::types::BackendKind {
@@ -636,9 +476,6 @@ pub fn contract_for(
     trace: &Trace,
     checkpoint: &Path,
 ) -> std::result::Result<ModelContract, String> {
-    // an artifact whose package the catalog lacks: refused here, naming the
-    // models directory the catalog reads; one it holds is read by that
-    // package alone, no other loaded
     // The program served reads the checkpoint it was made over.
     if let Some(served) = crate::catalog::served_program().filter(|d| d.name == trace.name) {
         let source = checkpoint::file::snapshot::open(checkpoint)
@@ -650,14 +487,7 @@ pub fn contract_for(
             )
         });
     }
-    if let Ok(Some(stamp)) = stamp_of(checkpoint) {
-        let package = carried(checkpoint).map_err(|error| format!("{error:#}"))?;
-        let source = checkpoint::file::snapshot::open(checkpoint)
-            .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
-        return poem_compiler::catalog::stamped_contract(
-            &package, &stamp, &source, trace, checkpoint,
-        );
-    }
+    refuse_an_artifact_no_program_serves(checkpoint).map_err(|why| format!("{why:#}"))?;
     catalog().contract_for(trace, checkpoint)
 }
 
@@ -747,38 +577,6 @@ fn request_inner(
             served.recorded(platform)
         }
         .map_err(|why| anyhow!("`{}` does not serve on {platform:?}: {why}", served.name))?
-    } else if stamp_of(checkpoint)?.is_some() {
-        let (mut name, _, mut trace) = packaged_inner(checkpoint, overrides, platform, lower)?;
-        // A YaRN the checkpoint's config.json states and its package does
-        // not turn on its own is served as the deployment's stretch, where
-        // the package takes one; never twice.
-        if overrides.yarn.is_none()
-            && let Some(factor) = carried_config(checkpoint).as_deref().and_then(yarn_of)
-            && !scales_its_rotation(&trace)
-        {
-            let stretched = Overrides {
-                yarn: Some(factor),
-                ..overrides.clone()
-            };
-            match packaged_inner(checkpoint, &stretched, platform, lower) {
-                Ok((n, _, t)) => {
-                    tracing::info!(
-                        deployment = n,
-                        factor,
-                        "the checkpoint's config.json stretches its context by YaRN"
-                    );
-                    (name, trace) = (n, t);
-                }
-                Err(why) => tracing::warn!(
-                    deployment = name,
-                    factor,
-                    "the checkpoint's config.json states a YaRN this package does not turn \
-                     ({why:#}); serving its native rotation"
-                ),
-            }
-        }
-        tracing::info!(deployment = name, ?checkpoint, "serving its package");
-        trace
     } else {
         let base = identify(checkpoint, platform)?;
         let name = compose(&base, overrides, platform)?;

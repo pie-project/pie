@@ -298,7 +298,7 @@ pub fn stated(
     weights: &Path,
 ) -> Result<Stated> {
     let artifact = objects.is_some()
-        || checkpoint::file::serve::stamp_of(weights)
+        || checkpoint::file::serve::layout_of(weights)
             .ok()
             .flatten()
             .is_some();
