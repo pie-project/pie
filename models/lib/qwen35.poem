@@ -1101,6 +1101,7 @@ def qwen35(c, layers = None):
         s,
         forward,
         checkpoints = lambda b, s: checkpoints(b, s, c, variants),
+        dims = c,
         parts = parts,
         media = media,
         exclusive = [drafters] if len(drafters) > 1 else [],
