@@ -8,6 +8,7 @@ description = "The Hunyuan driver: Hy4 chat, its reasoning mode and its calls as
 crate-type = ["cdylib"]
 
 [dependencies]
+chat = { path = "../chat" }
 inferlet = { path = "../../crates/inferlet" }
 inferlet-wire = { path = "../../crates/inferlet-wire" }
 serde_json = { version = "1.0", features = ["preserve_order"] }

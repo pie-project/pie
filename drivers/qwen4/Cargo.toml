@@ -8,6 +8,7 @@ description = "The Qwen 4 driver: chat in the release's own turn protocol, with 
 crate-type = ["cdylib"]
 
 [dependencies]
+chat = { path = "../chat" }
 inferlet = { path = "../../crates/inferlet" }
 inferlet-wire = { path = "../../crates/inferlet-wire" }
 serde_json = { version = "1.0", features = ["preserve_order"] }

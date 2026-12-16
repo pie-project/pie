@@ -8,6 +8,7 @@ description = "The LFM driver: LFM2, LFM2.5 and LFM3 chat, their calls as Python
 crate-type = ["cdylib"]
 
 [dependencies]
+chat = { path = "../chat" }
 inferlet = { path = "../../crates/inferlet" }
 inferlet-wire = { path = "../../crates/inferlet-wire" }
 serde_json = { version = "1.0", features = ["preserve_order"] }

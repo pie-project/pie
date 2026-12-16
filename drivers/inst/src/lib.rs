@@ -10,31 +10,27 @@
 
 pub mod ids;
 pub mod prompt;
-pub mod relay;
 pub mod template;
 
 use std::cell::RefCell;
 
+use chat::relay::Relay;
+use chat::reply::{logprob, sampling, token};
 use inferlet::demux::{Demux, Event, Protocol, Text};
 use inferlet::eta::Pipeline;
 use inferlet::grammar::Grammar;
 use inferlet::guide::Guide;
 use inferlet::holdback::HoldBack;
-use inferlet::step;
+use inferlet::step::{self, Generation};
 use inferlet::trigger::{self, Trigger};
 use inferlet_wire::{
     ApiError, ChatProtocol, ChatRequest, ChatStream, Envelope, Finish, Finished, Frame, Host,
-    Logprob, LogprobsMode, ResponseFormat, Token, ToolCall, ToolChoice, call_id, emit_error,
-    emit_json, parse_chat, sse_content, sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs,
+    Logprob, ResponseFormat, Token, ToolCall, ToolChoice, call_id, emit_error, emit_json,
+    parse_chat, sse_content, sse_done, sse_finish, sse_logprobs, sse_prompt_logprobs,
     sse_prompt_tokens, sse_start, sse_tokens, sse_tool_call,
 };
 
-use crate::relay::Relay;
 use crate::template::{BOS, Variant};
-
-/// How a fire refused because the host stopped the process reads: this,
-/// then the reason. The runtime's `policy::STOPPED`.
-const STOPPED: &str = "stopped by policy: ";
 
 #[inferlet::main]
 async fn main(input: String) -> Result<String, String> {
@@ -68,7 +64,7 @@ async fn main(input: String) -> Result<String, String> {
     let relay = RefCell::new(Relay::new(continuable, continues.as_ref(), short_id));
     let continued = continues.map(|c| c.tokens).unwrap_or_default();
 
-    let outcomes = join_all((0..n).map(|index| {
+    let outcomes = chat::join_all((0..n).map(|index| {
         let choice = req.choice_request(index);
         let (protocol, host, model, relay) = (&protocol, &host, &model, &relay);
         let continued = &continued;
@@ -128,42 +124,6 @@ fn prefix_tokens(req: &ChatRequest, model: &Model) -> usize {
     })
 }
 
-/// The model's text for one token, as a logprob names it.
-fn token(id: u32) -> Token {
-    let (text, bytes) = inferlet::tokenizer::token_text(id);
-    Token::new(id, text, bytes)
-}
-
-fn logprob(lp: step::Logprob) -> Logprob {
-    Logprob {
-        logprob: lp.logprob,
-        top: lp.top.into_iter().map(|(id, p)| (token(id), p)).collect(),
-        rank: lp.rank,
-    }
-}
-
-fn sampling(req: &ChatRequest) -> step::Sampling {
-    let s = &req.sampling;
-    step::Sampling {
-        temperature: s.temperature,
-        top_p: s.top_p,
-        top_k: s.top_k,
-        seed: s.seed.unwrap_or_else(step::fresh_seed),
-        presence_penalty: s.presence_penalty,
-        frequency_penalty: s.frequency_penalty,
-        repetition_penalty: s.repetition_penalty,
-        min_p: s.min_p,
-        logprobs: s.logprobs,
-        logprobs_mode: match s.logprobs_mode {
-            LogprobsMode::RawLogprobs => step::LogprobsMode::RawLogprobs,
-            LogprobsMode::RawLogits => step::LogprobsMode::RawLogits,
-            LogprobsMode::ProcessedLogprobs => step::LogprobsMode::ProcessedLogprobs,
-            LogprobsMode::ProcessedLogits => step::LogprobsMode::ProcessedLogits,
-        },
-        prompt_logprobs: s.prompt_logprobs,
-    }
-}
-
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.stops.as_slice();
@@ -212,18 +172,6 @@ fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
             .map_err(|e| format!("response_format schema: {e:?}"))?,
     };
     Ok(Some(Guide::whole(&grammar, stops)))
-}
-
-/// A choice's generation: plain fires, or a block drafter's rounds.
-enum Generation {
-    Plain(Box<step::Run>),
-    Drafted {
-        m: Box<step::Dflash>,
-        /// The last token: the next round drafts after it.
-        anchor: u32,
-        /// The prefill's token is not yet handed out.
-        first: bool,
-    },
 }
 
 /// Content on its way out passes the stop-sequence filter; what the filter
@@ -462,7 +410,7 @@ async fn generate(
             }
             return Ok(());
         }
-        let s = sampling(&req);
+        let s = sampling(&req.sampling);
         let pipe = Pipeline::new();
         // Drafting where it pays: greedy (or sampled under
         // `speculative_sampled`, by temperature alone), with nothing a
@@ -586,8 +534,8 @@ async fn generate(
     // Stopped by the host, it ends here with what it sampled.
     let mut stop_reason = None;
     if let Err(e) = ran {
-        match e.find(STOPPED) {
-            Some(at) => stop_reason = Some(e[at + STOPPED.len()..].to_string()),
+        match step::stopped(&e) {
+            Some(reason) => stop_reason = Some(reason),
             None => return Err(e),
         }
     }
@@ -621,34 +569,6 @@ async fn generate(
         sink.send(frames);
     }
     Ok(outcome)
-}
-
-/// Runs `futures` side by side to their ends, their outputs in order: the
-/// `n` choices of one request, each its own generation, fly together.
-async fn join_all<F: std::future::Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
-    let mut futures: Vec<_> = futures.into_iter().map(|f| Some(Box::pin(f))).collect();
-    let mut outputs: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
-    std::future::poll_fn(|cx| {
-        let mut pending = false;
-        for (slot, out) in futures.iter_mut().zip(outputs.iter_mut()) {
-            if let Some(future) = slot {
-                match future.as_mut().poll(cx) {
-                    std::task::Poll::Ready(value) => {
-                        *out = Some(value);
-                        *slot = None;
-                    }
-                    std::task::Poll::Pending => pending = true,
-                }
-            }
-        }
-        if pending {
-            std::task::Poll::Pending
-        } else {
-            std::task::Poll::Ready(())
-        }
-    })
-    .await;
-    outputs.into_iter().flatten().collect()
 }
 
 #[cfg(test)]
