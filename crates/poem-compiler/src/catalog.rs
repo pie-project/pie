@@ -420,7 +420,9 @@ impl Deployment {
         for (part, media) in program.media(&knobs) {
             let poem::star::Media::Image(image) = media;
             if let Some(m) = image.markers {
-                marked.insert(part, vec![vec![m.prefix, m.placeholder, m.suffix]]);
+                let mut group = vec![m.prefix, m.placeholder, m.suffix];
+                group.retain(|marker| !marker.is_empty());
+                marked.insert(part, vec![group]);
             }
         }
         let id = Path::new(program.entry())
@@ -547,6 +549,8 @@ impl Deployment {
                 patch: image.patch,
                 block: image.block,
                 mrope: image.mrope,
+                row_end: image.row_end,
+                end: image.end,
                 prefix: m.prefix,
                 placeholder: m.placeholder,
                 suffix: m.suffix,

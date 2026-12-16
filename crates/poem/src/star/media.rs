@@ -38,10 +38,9 @@ pub struct Image {
     pub std: Vec<f64>,
     pub row_end: u32,
     pub end: u32,
-    /// TRANSITIONAL: the tokens today's host splices a still's run between
+    /// The tokens the host splices a still's run between
     /// and fills it with (`prefix`, `placeholder`, `suffix`), each a special
-    /// of the model's tokenizer. Phase 4 deletes it: media.wit hands a
-    /// driver the patches and the driver assembles the still's tokens.
+    /// of the model's tokenizer, or an empty `prefix` or `suffix` for none.
     pub markers: Option<Markers>,
 }
 
