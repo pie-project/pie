@@ -363,18 +363,15 @@ impl Older {
                 return Ok(is);
             }
         };
-        // Each imported as it stands. A side a plain import cannot read (a
-        // reader taking one plane apart into a join's legs reads only under
-        // that join) is imported again with the joins the compiler makes of
-        // its own trace, as a load imports it. Tiling and cuts lay the planes
-        // out otherwise, and the contract read is not theirs to change; nor
-        // are the joins where a side reads without them, so no gate a plain
-        // import passes or fails turns on them (and a join's materialized
-        // legs cost a full-size fixture its weight in memory).
+        // Each imported as it stands, but for the deployments a plain import
+        // cannot read ([`JOINED`]).
         let package = d.package().expect("an older deployment's package");
         let was = package
             .import(&d.model.id, &d.deploy, src, Platform::Cuda)
-            .or_else(|_| {
+            .or_else(|first| {
+                if !reads_joined(name) {
+                    return Err(first);
+                }
                 let joins = joined(d.lowering(Platform::Cuda));
                 package.import_lowered(&d.model.id, &d.deploy, src, Platform::Cuda, &joins)
             });
@@ -395,6 +392,33 @@ impl Older {
 
 /// What a checkpoint the older package refused is pinned as.
 const REFUSED: &str = "refused";
+
+/// The older deployments whose checkpoint a plain import cannot read on one
+/// side or the other: a reader takes one plane (a bank of MXFP4 or NVFP4
+/// experts, gate and up stored together) apart into a join's legs, and reads
+/// only under that join. They are imported again with the joins the compiler
+/// makes of their own trace, as a load imports them. Every other deployment's
+/// refusal stands as it was first given. Tiling and cuts lay the planes out
+/// otherwise, and the contract read is not theirs to change.
+const JOINED: [&str; 12] = [
+    "gptoss-120b-bf16-mxfp4-kv-bf16",
+    "gptoss-120b-bf16-mxfp4-kv-e4m3",
+    "gptoss-120b-mini-e64-bf16-mxfp4-kv-bf16",
+    "gptoss-20b-bf16-mxfp4-kv-bf16",
+    "gptoss-20b-bf16-mxfp4-kv-e4m3",
+    "gptoss-20b-mini-bf16-mxfp4-kv-bf16",
+    "muse-spark-open-bf16-nvfp4-kv-bf16",
+    "muse-spark-open-bf16-nvfp4a4-kv-bf16",
+    "muse-spark-open-bf16-nvfp4a4-kv-e4m3",
+    "muse-spark-open-mini-l8-bf16-nvfp4-kv-bf16",
+    "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-bf16",
+    "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-e4m3",
+];
+
+/// Whether `deployment` is read only under its trace's joins.
+pub fn reads_joined(deployment: &str) -> bool {
+    JOINED.contains(&deployment)
+}
 
 /// A lowering's joins and no more of it.
 pub fn joined(lowering: poem::Lowering) -> poem::Lowering {

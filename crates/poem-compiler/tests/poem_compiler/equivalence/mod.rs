@@ -438,7 +438,10 @@ pub fn gate_program(
     let is = d.same_contract(src, entry, || {
         program
             .import(src, Platform::Cuda, &knobs)
-            .or_else(|_| {
+            .or_else(|first| {
+                if !retired::reads_joined(deployment) {
+                    return Err(first);
+                }
                 let lowering = poem_compiler::catalog::lowering_of(&new, d.deploy.tp);
                 program.import_lowered(src, Platform::Cuda, &knobs, &retired::joined(lowering))
             })
