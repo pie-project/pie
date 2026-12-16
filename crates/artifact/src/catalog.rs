@@ -1,5 +1,6 @@
 //! The model catalog this process serves: the models shipped with pie
-//! (`share/pie/models`, as `daemon::paths::share_dirs` finds it, read once),
+//! (`share/pie/models`, as `daemon::paths::share_dirs` finds it, read once;
+//! the directory `PIE_MODELS_DIR` names in its place),
 //! with an explicit overlay directory ([`overlay_dir`], `[runtime]
 //! models_dir`) or explicit files ([`overlay`]) over them. A browser has no
 //! files: its page gives the models shipped too ([`ship`]).
@@ -60,11 +61,16 @@ impl Shipped {
 /// (`daemon::paths::set_share_dir`) or one appears.
 static SHIPPED: RwLock<Option<Arc<Shipped>>> = RwLock::new(None);
 
-/// Where the models shipped with pie are looked for: nowhere in a browser.
+/// Where the models shipped with pie are looked for: the directory
+/// `PIE_MODELS_DIR` names alone, where it names one, as for the tests and the
+/// tuners (`poem_compiler::catalog::models_dir`); nowhere in a browser.
 fn models_dirs() -> Vec<PathBuf> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        daemon::paths::share_dirs("models")
+        match std::env::var_os("PIE_MODELS_DIR") {
+            Some(dir) => vec![dir.into()],
+            None => daemon::paths::share_dirs("models"),
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -121,10 +127,34 @@ pub fn require() -> Result<(), Refused> {
         "no models: the page gave none".to_string()
     } else {
         format!(
-            "no models: none of {} holds any. They ship beside pie as `share/pie/models`",
+            "no models: none of {} holds any. They ship beside pie as `share/pie/models`; \
+             PIE_MODELS_DIR names a directory of them in its place",
             looked.join(", ")
         )
     }))
+}
+
+/// Where the programs this process serves are read from, for its log: the
+/// models directory, and the overlay over it.
+#[must_use]
+pub fn programs_source() -> String {
+    let shipped = shipped();
+    let mut said = match (&shipped.dir, shipped.tree.packages.is_empty()) {
+        (Some(dir), _) => format!("programs from {}", dir.display()),
+        (None, false) => "programs the page gave".to_string(),
+        (None, true) => "no programs shipped".to_string(),
+    };
+    let overlaid = OVERLAID
+        .read()
+        .expect("the catalog overlay lock poisoned")
+        .as_ref()
+        .map(|o| (o.dir.clone(), o.files.len()));
+    match overlaid {
+        Some((Some(dir), _)) => said += &format!(", {} over them", dir.display()),
+        Some((None, files)) => said += &format!(", {files} files the page gave over them"),
+        None => {}
+    }
+    said
 }
 
 struct ActiveOverlay {
