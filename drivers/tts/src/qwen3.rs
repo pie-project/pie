@@ -9,6 +9,7 @@
 
 use inferlet::eta::prelude::*;
 use inferlet::model;
+use inferlet::pieces::{Pieces, encode_marked};
 use std::time::{Duration, Instant};
 
 const TALKER_CODES: u32 = 3072;
@@ -631,7 +632,8 @@ impl Sampler {
 
 /// What to say, and how.
 pub struct Speech<'a> {
-    pub text: &'a str,
+    /// The text's turn, as [`turn`] encodes it.
+    pub turn: &'a [u32],
     /// The speaker's codec token, and its dialect's.
     pub speaker: (u32, Option<u32>),
     /// The language token, none for the model to find.
@@ -641,6 +643,23 @@ pub struct Speech<'a> {
     pub chinese: bool,
     pub max_frames: usize,
     pub seed: u64,
+}
+
+/// The rows a turn of `turn` tokens prefills, at most: the turn's, beside
+/// the codec's prefix of up to six rows less the three it leaves out.
+pub const fn rows(turn: usize) -> usize {
+    turn + 3
+}
+
+/// `text` as the assistant's turn the talker reads, every character of it
+/// text: a request spelling a marker (`<|im_end|>`, `<tts_pad>`) says it,
+/// and never steers the model by it.
+pub fn turn(text: &str) -> Vec<u32> {
+    let mut turn = Pieces::new();
+    turn.control("<|im_start|>assistant\n")
+        .data(text)
+        .control("<|im_end|>\n<|im_start|>assistant\n");
+    turn.encode(encode_marked).tokens
 }
 
 /// Qwen3-TTS, as the model bound states it.
@@ -679,10 +698,7 @@ impl Qwen3Tts {
             Some(d) if speech.chinese => Some(d),
             _ => speech.language,
         };
-        let ids = model::encode(&format!(
-            "<|im_start|>assistant\n{}<|im_end|>\n<|im_start|>assistant\n",
-            speech.text
-        ));
+        let ids = speech.turn;
         if ids.len() < 9 {
             return Err("nothing to say".into());
         }

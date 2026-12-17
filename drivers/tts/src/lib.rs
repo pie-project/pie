@@ -89,6 +89,32 @@ pub fn max_frames(args: &Args, input: &str) -> usize {
     args.max_frames.unwrap_or(100 + 4 * input.chars().count())
 }
 
+/// The frames a request prefilling `rows` speaks, at most `frames`, where
+/// one pass carries `pass` rows and a sequence `most` (each 0: unbounded):
+/// a text the pass cannot hold, or the sequence leaves no frame after, is
+/// refused as too long.
+pub fn fits(rows: usize, frames: usize, pass: usize, most: usize) -> Result<usize, OpenAiError> {
+    let too_long = |room: usize| {
+        OpenAiError::invalid(
+            format!(
+                "`input` is too long for this model: it reads as {rows} rows, and the model \
+                 holds {room}"
+            ),
+            Some("input"),
+        )
+    };
+    if pass > 0 && rows > pass {
+        return Err(too_long(pass));
+    }
+    if most == 0 {
+        return Ok(frames);
+    }
+    match most.saturating_sub(rows).min(frames) {
+        0 => Err(too_long(most)),
+        frames => Ok(frames),
+    }
+}
+
 #[inferlet::driver]
 async fn serve(req: Request, args: Args) -> Result<Response, OpenAiError> {
     if !matches!(req.method, Method::Post) {
@@ -116,12 +142,19 @@ async fn serve(req: Request, args: Args) -> Result<Response, OpenAiError> {
             "this model has no speech program the tts driver reads (Qwen3-TTS's): {why}"
         ))
     })?;
+    let turn = qwen3::turn(&ask.input);
+    let max_frames = fits(
+        qwen3::rows(turn.len()),
+        max_frames(&args, &ask.input),
+        inferlet::model::max_pass_rows() as usize,
+        inferlet::model::max_sequence_tokens() as usize,
+    )?;
     let speech = qwen3::Speech {
-        text: &ask.input,
+        turn: &turn,
         speaker,
         language,
         chinese,
-        max_frames: max_frames(&args, &ask.input),
+        max_frames,
         seed: seed(),
     };
     let headers = [(
@@ -211,6 +244,14 @@ mod tests {
             language(&ask(Some("xx"))).unwrap_err().param,
             Some("language")
         );
+    }
+
+    #[test]
+    fn a_text_the_model_cannot_hold_is_refused_and_its_frames_bounded() {
+        assert_eq!(fits(50, 300, 0, 0).unwrap(), 300);
+        assert_eq!(fits(50, 300, 64, 200).unwrap(), 150);
+        assert_eq!(fits(65, 300, 64, 0).unwrap_err().param, Some("input"));
+        assert_eq!(fits(200, 300, 0, 200).unwrap_err().param, Some("input"));
     }
 
     #[test]
