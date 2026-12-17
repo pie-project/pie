@@ -112,10 +112,15 @@ impl Evaluated {
                 .or_default()
                 .extend(load.symbols.keys().map(|local| (*local).to_string()));
             let relative = load.module_id.starts_with("./") || load.module_id.starts_with("../");
-            if strict && !relative {
+            // The shared helpers under `lib/` load each other as `//lib/…`:
+            // the kernel manifests evaluate them under that prefix. A
+            // program's own files load relatively.
+            let shared = is_library(file) && load.module_id.starts_with("//lib/");
+            if strict && !relative && !shared {
                 anyhow::bail!(
                     "`{label}/{file}` loads `{}`: a program's file loads by a path relative \
-                     to itself, starting `./` or `../`",
+                     to itself, starting `./` or `../` (`//lib/…` is for the shared helpers \
+                     under `lib/`)",
                     load.module_id
                 );
             }
@@ -154,6 +159,12 @@ impl Evaluated {
         self.order.push(file.to_string());
         Ok(())
     }
+}
+
+/// Whether the file at `key` is a library's: a helper, whose names are never
+/// a package's entries.
+pub(crate) fn is_library(key: &str) -> bool {
+    key.starts_with("lib/")
 }
 
 /// Whether `text` is a program's entry: a file that defines `model` taking

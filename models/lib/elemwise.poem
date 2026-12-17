@@ -1,5 +1,5 @@
 # Pure-math elementwise, residual, modulation, and Hadamard helpers shared
-# across all model packages and fusion patterns (`load("./elemwise.poem", ...)`).
+# across all model packages and fusion patterns (`load("//lib/elemwise.poem", ...)`).
 
 def residual_add(x, y):
     """Residual sum `y + x` accumulated in F32 and rounded to `y`'s dtype."""

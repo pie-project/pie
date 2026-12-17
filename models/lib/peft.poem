@@ -1,7 +1,7 @@
 # Composable single-request PEFT modules over `adapter_weight` (`Def::Bank`, reloadable).
 # Zero slot counts, page tables, or routing indices in model code.
 
-load("./elemwise.poem", "residual_add")
+load("//lib/elemwise.poem", "residual_add")
 
 DEFAULT_RANK = 16
 

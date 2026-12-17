@@ -4,8 +4,8 @@
 # (`dflash`), which drafts a block of rows on a lane of its own. A family
 # hands in what is its own: its attention, its MLP, its norm.
 
-load("./elemwise.poem", "residual_add")
-load("./nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 
 def mtp(c, attn, mlp, norm, eagle = False, dtype = None):
     """A single-step draft head over the trunk's hidden states and logits:

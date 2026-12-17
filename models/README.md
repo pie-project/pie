@@ -2,8 +2,8 @@
 
 Each `.poem` file (or directory of `.poem` files) here is a model package,
 written in Starlark against [`crates/poem`](../crates/poem). Shared helpers
-live in [`lib/`](lib); a file loads another by a path relative to itself
-(`./lib/nn.poem`).
+live in [`lib/`](lib) and load each other as `//lib/…`; a program's own files
+load by a path relative to themselves (`./lib/nn.poem`).
 
 | Entry | Purpose |
 |---|---|

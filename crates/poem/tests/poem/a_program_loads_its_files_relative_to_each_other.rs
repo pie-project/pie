@@ -1,6 +1,7 @@
 //! A program's entry and what it loads, by paths relative to each file, from
 //! a directory or an in-memory map; each file evaluated once, a cycle refused
-//! with its chain, no path out of the root.
+//! with its chain, no path out of the root; the shared helpers under `lib/`
+//! load each other as `//lib/…`.
 
 use poem::star::{Program, Source, is_entry};
 
@@ -133,8 +134,8 @@ fn a_program_file_loads_only_by_a_relative_path() {
 }
 
 #[test]
-fn a_shared_helper_under_lib_loads_the_others_relatively() {
-    // The models' own helpers: `nn.poem` loads `./attn.poem` and more.
+fn a_shared_helper_under_lib_loads_the_others_by_the_library_prefix() {
+    // The models' own helpers: `nn.poem` loads `//lib/attn.poem` and more.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("lib")).unwrap();
