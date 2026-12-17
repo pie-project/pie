@@ -528,8 +528,8 @@ class MergedGridStub:
 
 class ImageStub:
     @classmethod
-    def from_bytes(cls, data: bytes):
-        if not data:
+    def decode(cls, b):
+        if not b.data:
             raise WitErr("empty audio")
         return cls()
 
@@ -572,8 +572,17 @@ def _make_frames() -> types.ModuleType:
 
 def _make_blob() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.blob")
-    m.Blob = type("Blob", (), {})
+    m.Blob = BlobStub
     return m
+
+
+class BlobStub:
+    def __init__(self, data: bytes = b"") -> None:
+        self.data = data
+
+    @classmethod
+    def from_bytes(cls, data: bytes, content_type: str):
+        return cls(bytes(data))
 
 
 # ---------------------------------------------------------------------------

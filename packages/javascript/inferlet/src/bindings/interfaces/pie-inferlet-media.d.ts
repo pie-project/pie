@@ -1,5 +1,6 @@
 /** @module Interface pie:inferlet/media@0.3.0 **/
 export type Error = import('./pie-inferlet-types.js').Error;
+export type Blob = import('./pie-inferlet-blob.js').Blob;
 export type Frames = import('./pie-inferlet-frames.js').Frames;
 /**
  * A visual span's extent in merged-token units.
@@ -22,13 +23,14 @@ export class Audio {
    */
   private constructor();
   /**
-  * Encoded audio (WAV / RIFF). The host decodes to mono PCM, resamples to
-  * the model's rate, and computes its log-mel features. Errors if the
-  * model has no audio front-end or the bytes don't decode.
+  * Encoded audio (WAV / RIFF) held in `b`, decoded where it is: the
+  * host decodes to mono PCM, resamples to the model's rate, and
+  * computes its log-mel features. Errors if the model has no audio
+  * front-end or the bytes don't decode.
   *
   * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
   */
-  static fromBytes(bytes: Uint8Array): Audio;
+  static decode(b: Blob): Audio;
   /**
   * A stable content hash of the PREPROCESSED clip — log-mel features,
   * not source bytes. The cache statute in this interface's header binds

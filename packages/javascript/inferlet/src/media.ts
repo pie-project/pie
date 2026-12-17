@@ -6,6 +6,7 @@
 // its run is spelled with, are the driver's. The handle crosses again beside
 // the tokens at its run's offset (`fwd.media(0, [[offset, img]])`).
 
+import * as _blob from 'pie:inferlet/blob@0.3.0';
 import * as _media from 'pie:inferlet/media@0.3.0';
 import type * as _frames from 'pie:inferlet/frames@0.3.0';
 
@@ -59,8 +60,10 @@ export class Audio {
   /** @internal */
   constructor(readonly handle: _media.Audio) {}
 
-  static fromBytes(data: Uint8Array): Audio {
-    return new Audio(wit('audio', () => _media.Audio.fromBytes(data)));
+  /** Encoded audio (WAV), decoded on the host; a blob where it is. */
+  static decode(data: Uint8Array | _blob.Blob): Audio {
+    const blob = data instanceof Uint8Array ? _blob.Blob.fromBytes(data, '') : data;
+    return new Audio(wit('audio', () => _media.Audio.decode(blob)));
   }
 
   digest(): Uint8Array {

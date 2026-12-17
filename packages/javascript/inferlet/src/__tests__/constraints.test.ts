@@ -77,9 +77,14 @@ describe('media', () => {
     expect(() => media.Image.fromFrames(still(null))).toThrow(media.MediaError);
   });
 
+  it('decodes audio from a blob', () => {
+    expect(media.Audio.decode(new Uint8Array([2])).tokenCount()).toBe(3);
+    expect(() => media.Audio.decode(new Uint8Array())).toThrow(media.MediaError);
+  });
+
   it('ForwardPass.media hands the pass the WIT resources, tagged, at their offsets', () => {
     const img = media.Image.fromFrames(still());
-    const aud = media.Audio.fromBytes(new Uint8Array([2]));
+    const aud = media.Audio.decode(new Uint8Array([2]));
     const fwd = new ForwardPass();
     fwd.media(0, [
       [2, img],
