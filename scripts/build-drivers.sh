@@ -2,8 +2,6 @@
 # Build the drivers (`drivers/`) as components, for a pie installation's
 # `<prefix>/share/pie/drivers/<name>.wasm`, where pie loads a driver named by
 # name (`crates/daemon/src/paths.rs`), with `drivers/README.md` beside them.
-# `inferlet-prefill`, the runtime's own inferlet, is built and shipped beside
-# them.
 #
 #   scripts/build-drivers.sh [OUT_DIR]
 #     OUT_DIR   where the `<name>.wasm` go (default:

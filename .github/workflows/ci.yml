@@ -113,9 +113,10 @@ jobs:
       # 4 to 8 minutes a test.
       # A build of pie builds no wasm: the tests that boot on a stock policy
       # or read a driver read these, staged in the checkout.
-      - name: drivers and policies
+      - name: drivers, inferlets and policies
         run: |
           bash scripts/build-drivers.sh
+          bash scripts/build-inferlets.sh
           bash scripts/build-policies.sh
       - name: cargo test
         run: |
@@ -168,6 +169,7 @@ jobs:
         run: |
           cargo build -p pie -p pie-controller -p pie-gateway -p pie-pool -p ztensor-cli
           bash scripts/build-drivers.sh
+          bash scripts/build-inferlets.sh
           bash scripts/build-policies.sh
           cargo test -p pie
           cargo test -p server --no-default-features

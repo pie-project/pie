@@ -1,5 +1,5 @@
-# Sourced by build-drivers.sh and build-policies.sh: builds a wasm cargo
-# workspace and stages each of its components as `<crate dir>.wasm`.
+# Sourced by build-drivers.sh, build-policies.sh and build-inferlets.sh: builds
+# a wasm cargo workspace and stages each of its components as `<crate dir>.wasm`.
 #
 #   build_workspace WORKSPACE TARGET STAGED
 #
@@ -35,7 +35,9 @@ build_workspace() {
   )
   mkdir -p "$staged"
   for name in $(wasm_components "$workspace"); do
-    local built="$target_dir/$target/release/${name//-/_}.wasm"
+    local package
+    package="$(sed -n 's/^name *= *"\(.*\)"/\1/p' "$workspace/$name/Cargo.toml" | head -n 1)"
+    local built="$target_dir/$target/release/${package//-/_}.wasm"
     [ -f "$built" ] || { echo "$name was not built ($built)" >&2; return 1; }
     if [ "$built" != "$staged/$name.wasm" ]; then
       cp "$built" "$staged/$name.wasm"

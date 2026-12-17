@@ -42,7 +42,7 @@ pub fn set_share_dir(dir: impl Into<PathBuf>) {
 }
 
 /// Where pie looks for the files of `share/pie/<kind>` (`models`, `drivers`,
-/// `policies`, `languages`), in order:
+/// `inferlets`, `policies`, `languages`), in order:
 /// 1. the directory [`set_share_dir`] stated, and then nowhere else;
 /// 2. `<exe_dir>/../share/pie/<kind>` (of the executable as invoked, then
 ///    with its links resolved): an install's, and what a checkout's scripts
@@ -83,6 +83,8 @@ fn checkout_dirs(kind: &str) -> Vec<PathBuf> {
         "policies" => "policies/target/components",
         // Filled by `scripts/build-drivers.sh`.
         "drivers" => "drivers/target/wasm32-wasip3/release",
+        // Filled by `scripts/build-inferlets.sh`.
+        "inferlets" => "inferlets/target/wasm32-wasip3/release",
         "models" => "models",
         _ => return Vec::new(),
     };
@@ -206,6 +208,12 @@ pub fn driver_component(spec: &str) -> std::io::Result<(PathBuf, Vec<u8>)> {
     component("drivers", "driver", spec)
 }
 
+/// The runtime's own inferlet `name` (`share/pie/inferlets/<name>.wasm`, as
+/// [`share_dirs`] finds it), and the file it was read from.
+pub fn inferlet_component(name: &str) -> std::io::Result<(PathBuf, Vec<u8>)> {
+    component("inferlets", "inferlet", name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,7 +230,7 @@ mod tests {
     fn a_kind_is_looked_for_beside_the_executable_then_in_the_checkout() {
         let exe = std::env::current_exe().unwrap();
         let prefix = exe.parent().and_then(Path::parent).unwrap();
-        for kind in ["models", "drivers", "policies", "languages"] {
+        for kind in ["models", "drivers", "inferlets", "policies", "languages"] {
             let dirs = share_dirs(kind);
             assert_eq!(dirs[0], prefix.join("share").join("pie").join(kind));
         }
@@ -237,6 +245,8 @@ mod tests {
         let why = driver_component("no-such-driver").unwrap_err().to_string();
         assert!(why.contains("no driver `no-such-driver`"), "{why}");
         assert!(why.contains("scripts/build-drivers.sh"), "{why}");
+        let why = inferlet_component("no-such").unwrap_err().to_string();
+        assert!(why.contains("scripts/build-inferlets.sh"), "{why}");
     }
 
     #[test]

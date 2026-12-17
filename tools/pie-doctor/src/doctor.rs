@@ -380,11 +380,11 @@ fn absent_because(name: &str) -> String {
     }
 }
 
-/// The runtime's own `prefill` inferlet, read as a driver is.
+/// The runtime's own `prefill` inferlet, read where the server reads it.
 fn check_prefill() -> Checks {
     let name = runtime::offload::prefill::PROGRAM.to_string();
     vec![
-        match daemon::paths::driver_component(server::translate::PREFILL_COMPONENT) {
+        match daemon::paths::inferlet_component(server::translate::PREFILL_COMPONENT) {
             Ok((path, _)) => (
                 name,
                 format!(

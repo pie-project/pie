@@ -178,10 +178,10 @@ fn driver(spec: &str) -> Result<(&'static [u8], &'static str)> {
     }
 }
 
-/// The file the runtime's own `prefill` inferlet is built as
-/// (`drivers/inferlet-prefill`), found as a driver is.
+/// The file the runtime's own `prefill` inferlet (`inferlets/prefill`) is
+/// shipped as: `share/pie/inferlets/prefill.wasm`.
 #[cfg(not(target_arch = "wasm32"))]
-pub const PREFILL_COMPONENT: &str = "inferlet-prefill";
+pub const PREFILL_COMPONENT: &str = "prefill";
 
 /// Every built-in inferlet, as `pie serve` registers them: the runtime's
 /// `prefill`, read once a process where [`daemon::paths::share_dirs`] finds
@@ -193,7 +193,7 @@ pub fn builtins() -> Vec<runtime::bootstrap::BuiltinProgram> {
     static PREFILL: std::sync::OnceLock<Option<runtime::bootstrap::BuiltinProgram>> =
         std::sync::OnceLock::new();
     let prefill = PREFILL.get_or_init(|| {
-        let read = daemon::paths::driver_component(PREFILL_COMPONENT)
+        let read = daemon::paths::inferlet_component(PREFILL_COMPONENT)
             .map_err(anyhow::Error::from)
             .and_then(|(path, component)| held(PREFILL_COMPONENT, component, &path.display()));
         match read {
