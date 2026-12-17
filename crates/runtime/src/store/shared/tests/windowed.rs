@@ -24,7 +24,7 @@ const WB_POOL: ShapeId = 2;
 
 /// The facts' kv list, the one-piece record (`CONV`) holding two windowed
 /// layers' rings (8 rows each), and the window buffer.
-fn windowed_facts() -> ChunkFacts {
+pub(crate) fn windowed_facts() -> ChunkFacts {
     let mut facts = facts();
     facts
         .shapes
@@ -587,7 +587,7 @@ fn the_stale_ref_check_reads_window_ids_through_their_credits() {
                 ..Default::default()
             });
             assert!(rs.holds_unfolded());
-            assert_eq!(rs.checkpoint_room(), apart == 0);
+            assert_eq!(rs.checkpoint_short(1, &[], 0) == 0, apart == 0);
             rs.truncate(ws, cut).unwrap();
             assert_eq!(rs.buffer_size(ws), Ok(pages));
         }

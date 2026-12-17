@@ -380,7 +380,7 @@ fn a_snapshot_resumes_at_its_row() {
     let mut prepared = s
         .prepare_group(ws, true, false, Some(10), None, None)
         .unwrap();
-    s.prepare_snapshots(&mut prepared, &[4], None).unwrap();
+    s.prepare_snapshots(&mut prepared, &[4]).unwrap();
     let published = s.publish_prepared(prepared).unwrap();
     let [snap] = published.snapshots() else {
         panic!("one snapshot a row")

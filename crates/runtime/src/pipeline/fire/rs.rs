@@ -130,7 +130,6 @@ pub fn demand(
                         .group_demand_split(ws, write_state, fresh, writes, wwrites)
                         .map_err(|e| e.to_string())?,
                 );
-                total.slots += group.snapshots.len() as u32;
             }
         }
     }
@@ -160,7 +159,6 @@ pub fn demand_of_lanes(
                         .group_demand_split(ws, write_state, fresh, writes, wwrites)
                         .map_err(|e| e.to_string())?,
                 );
-                total.slots += group.snapshots.len() as u32;
             }
         }
     }
@@ -530,14 +528,8 @@ pub fn prepare_many(
                             granted.as_deref_mut(),
                         )
                         .map_err(|error| error.to_string())?;
-                    if let Err(error) = store.prepare_snapshots(
-                        &mut write,
-                        &group.snapshots,
-                        granted.as_deref_mut(),
-                    ) {
-                        store.cancel_prepared(write);
-                        return Err(error.to_string());
-                    }
+                    // Cache: with no record left for them, none is kept.
+                    let _ = store.prepare_snapshots(&mut write, &group.snapshots);
                     Ok(write)
                 });
         let write = match write {
