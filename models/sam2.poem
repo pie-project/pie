@@ -110,6 +110,9 @@ def mask_decoder_tokens(c):
     def forward(s, arm):
         perm = arm.row_permutation()
         segs = arm.lane_indptr()
+        # Its driver encodes clicks and boxes at f32 and rounds only the
+        # encoded rows to bf16: one rounded or encoded at bf16 (853 reads as
+        # 852) moves the click, and the mask with it.
         y = arm.input("tokens", dtype.bf16, "row", d)
         posf = arm.positions().cast(dtype.f32)
         z = fill_like(y, 0.0)
