@@ -227,6 +227,9 @@ const RETIME_ROUNDS: usize = 21;
 const STREAM_BYTES: u64 = 256 << 20;
 /// The most one shape's weight copies take.
 const SHAPE_BYTES: u64 = 1 << 30;
+/// Where each weight copy starts in the buffer that holds them all: a
+/// whole number of these bytes, as a kernel's operand offset wants.
+const WEIGHT_ALIGN: u64 = 256;
 
 /// Time every candidate that runs as itself, and right, at each row count
 /// over each shape.
@@ -309,13 +312,21 @@ fn measure_at(
         let copies = STREAM_BYTES
             .div_ceil(weight_bytes)
             .clamp(1, (SHAPE_BYTES / weight_bytes).max(1));
-        let mut buffers = Vec::new();
+        // The copies in one buffer, each bound at its own offset: a small
+        // weight streams through thousands of them, and a buffer each left
+        // the driver holding memory for every one made after the load.
+        let stride = weight_bytes.next_multiple_of(WEIGHT_ALIGN);
+        let mut streamed = alloc(stride * copies)?;
         let mut weights = Vec::new();
-        for _ in 0..copies {
-            let mut b = alloc(weight_bytes)?;
-            b.write(0, &w_bytes).map_err(|e| e.to_string())?;
-            weights.push(handles.bind(&b, 0, b.bytes()).map_err(|e| e.to_string())?);
-            buffers.push(b);
+        for copy in 0..copies {
+            streamed
+                .write(copy * stride, &w_bytes)
+                .map_err(|e| e.to_string())?;
+            weights.push(
+                handles
+                    .bind(&streamed, copy * stride, weight_bytes)
+                    .map_err(|e| e.to_string())?,
+            );
         }
         drop(w_bytes);
         let bind = |b: &Buffer| handles.bind(b, 0, b.bytes()).map_err(|e| e.to_string());
@@ -425,7 +436,7 @@ fn measure_at(
                 }
             }
         }
-        drop(buffers);
+        drop(streamed);
         say(&format!(
             "  kernel.dense: {}/{} shapes ({n} x {k})",
             at + 1,

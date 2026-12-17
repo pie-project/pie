@@ -15,20 +15,25 @@ pub const ALIGN: u64 = 64 << 10;
 /// A fire's activation: the top of the pool's range, the
 /// activation span the runtime keeps state out of at each rung.
 ///
-/// The kernel scratch plane takes the span's top `scratch` bytes for every
-/// fire; under it, a fire carves the smallest rung's arena that holds it,
-/// laid so it ends where the plane starts. A rung's activation is the plane
-/// and its carve, so a lower rung touches only the span's top and state may
-/// take the chunks under it. The place each carve takes is fixed, so a fire
-/// stays good at every rung it fits.
+/// The kernel scratch plane takes the span's top bytes, laid for the
+/// rung's rows; under it, a fire carves the smallest rung's arena that holds
+/// it, laid so it ends where the plane starts. A rung's activation is the
+/// plane and its carve, so a lower rung touches only the span's top and
+/// state may take the chunks under it. The place each carve takes is fixed,
+/// so a fire stays good at every rung it fits.
+///
+/// What a rung's bytes hold is reserved: the runtime keeps state out of
+/// them. What is mapped is what fires touch ([`Arena::touched`]): a fire's
+/// own rows of its carve, its plane, its rs scratch, and what it stages.
 #[derive(Debug)]
 pub struct Arena {
     /// The pool's buffer.
     store: Buffer,
     /// The span's end in the pool's buffer, where the plane ends.
     end: u64,
-    /// The bytes the kernel scratch plane takes at the span's top.
-    scratch: u64,
+    /// Each rung's kernel scratch plane, at the span's top: laid for the
+    /// rung's rows.
+    scratch: Vec<u64>,
     /// For fires of up to so many tokens (and lanes), the carve laid for
     /// them, ascending; the last the whole arena, for every fire.
     rungs: Vec<(u32, ArenaMap)>,
@@ -68,7 +73,7 @@ pub fn io_room((inputs, readout): (u64, u64)) -> u64 {
 #[must_use]
 pub fn act_chunks(
     rungs: &[(u32, ArenaMap)],
-    scratch: u64,
+    scratch: &[u64],
     io: &[(u64, u64)],
     rs: &[u64],
     arms: u64,
@@ -78,7 +83,8 @@ pub fn act_chunks(
         .iter()
         .zip(io)
         .zip(rs)
-        .map(|(((tokens, map), &io), &rs)| {
+        .zip(scratch)
+        .map(|((((tokens, map), &io), &rs), &scratch)| {
             let bytes = room(scratch) + arms * io_room(io) + room(rs) + room(map.bytes);
             (
                 *tokens,
@@ -94,7 +100,7 @@ pub fn act_chunks(
 
 impl Arena {
     /// The arena over the span `[offset, offset + bytes)` of `store`, the
-    /// pool's buffer: `scratch` plane bytes at its top, then each rung's
+    /// pool's buffer: each rung's `scratch` plane bytes at its top, then its
     /// staged regions (`io`, `arms` frames' of them), its rs scratch (`rs`)
     /// and then its carve, the last rung the whole arena. It starts at the
     /// smallest rung.
@@ -102,7 +108,7 @@ impl Arena {
     pub fn over(
         store: Buffer,
         (offset, bytes): (u64, u64),
-        scratch: u64,
+        scratch: Vec<u64>,
         rungs: Vec<(u32, ArenaMap)>,
         io: Vec<(u64, u64)>,
         rs: Vec<u64>,
@@ -111,7 +117,7 @@ impl Arena {
         Arena {
             store,
             end: offset + bytes,
-            scratch: room(scratch),
+            scratch: scratch.into_iter().map(room).collect(),
             rungs,
             io,
             arms: arms.max(1),
@@ -128,10 +134,11 @@ impl Arena {
         self
     }
 
-    /// The bytes the kernel scratch plane takes at the span's top.
+    /// The bytes rung `index`'s kernel scratch plane takes at the span's
+    /// top.
     #[must_use]
-    pub fn scratch_room(&self) -> u64 {
-        self.scratch
+    pub fn scratch_room(&self, index: usize) -> u64 {
+        self.scratch.get(index).copied().unwrap_or(0)
     }
 
     /// Every rung's tokens, narrowest first.
@@ -198,7 +205,7 @@ impl Arena {
     pub fn rs_region(&self) -> (u64, u64) {
         let bytes = self.rs.get(self.current).copied().unwrap_or(0);
         (
-            self.scratch_at() - self.io_total(self.current) - room(bytes),
+            self.scratch_at_of(self.current) - self.io_total(self.current) - room(bytes),
             bytes,
         )
     }
@@ -209,14 +216,23 @@ impl Arena {
     #[must_use]
     pub fn regions(&self, index: usize, arm: u64) -> ((u64, u64), (u64, u64)) {
         let (inputs, readout) = self.io.get(index).copied().unwrap_or((0, 0));
-        let at = self.scratch_at() - self.io_total(index) + arm * io_room((inputs, readout));
+        let at =
+            self.scratch_at_of(index) - self.io_total(index) + arm * io_room((inputs, readout));
         ((at, inputs), (at + room(inputs), readout))
     }
 
-    /// Where the kernel scratch plane starts in the span's buffer.
+    /// Where the current rung's kernel scratch plane starts in the span's
+    /// buffer.
     #[must_use]
     pub fn scratch_at(&self) -> u64 {
-        self.end - self.scratch
+        self.scratch_at_of(self.current)
+    }
+
+    /// Where rung `index`'s kernel scratch plane starts in the span's
+    /// buffer.
+    #[must_use]
+    pub fn scratch_at_of(&self, index: usize) -> u64 {
+        self.end - self.scratch_room(index)
     }
 
     /// The pool's buffer, every carve's.
@@ -283,7 +299,7 @@ impl Arena {
     #[must_use]
     pub fn reach(&self, rows: FireRows) -> u64 {
         self.beyond
-            + self.scratch
+            + self.scratch_room(self.current)
             + self.over_carve(self.current)
             + room(self.carve_for(rows).bytes)
     }
@@ -294,7 +310,7 @@ impl Arena {
     pub fn rung_reach(&self, tokens: u32) -> u64 {
         let index = self.index(tokens);
         self.beyond
-            + self.scratch
+            + self.scratch_room(index)
             + self.over_carve(index)
             + self.rungs.get(index).map_or(0, |(_, map)| room(map.bytes))
     }
@@ -304,6 +320,24 @@ impl Arena {
     #[must_use]
     pub fn floor_reach(&self) -> u64 {
         self.rung_reach(0)
+    }
+
+    /// What a fire of `rows` touches on the GPU at the current rung, in the
+    /// span's buffer: its rows of every value its carve lays (a value's
+    /// rect, as [`carve`] binds it) and the rung's rs scratch. Merged and
+    /// ascending. Its kernel scratch plane's and its staged regions' are the
+    /// caller's ([`crate::scratch::Scratch::touched`],
+    /// [`crate::inputs::Inputs::touched`]).
+    #[must_use]
+    pub fn touched(&self, rows: FireRows) -> Vec<(u64, u64)> {
+        let map = self.carve_for(rows);
+        let base = self.carve_top() - room(map.bytes);
+        let mut ranges: Vec<(u64, u64)> = (0..map.placements.len())
+            .filter_map(|value| rect(map, ValueId(value as u32), rows))
+            .map(|rect| (base + rect.offset, rect.bytes))
+            .collect();
+        ranges.push(self.rs_region());
+        merged(ranges)
     }
 
     /// A fire's slots: [`Arena::carve_for`]'s carve, laid ending where the
@@ -318,6 +352,24 @@ impl Arena {
             rows,
         )
     }
+}
+
+/// `ranges` `(at, bytes)` ascending, those that meet or touch joined and
+/// empty ones dropped.
+#[must_use]
+pub fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|&(_, bytes)| bytes > 0);
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (at, bytes) in ranges {
+        match out.last_mut() {
+            Some((from, len)) if at <= *from + *len => {
+                *len = (*len).max(at + bytes - *from);
+            }
+            _ => out.push((at, bytes)),
+        }
+    }
+    out
 }
 
 /// `map`'s rectangles for `fire`, laid from `base` in `store`.
@@ -371,6 +423,16 @@ pub fn capacities(map: &ArenaMap) -> Vec<u32> {
 mod tests {
     use super::*;
 
+    /// A fire's ranges join where they meet or overlap, ascending, and
+    /// empty ones go.
+    #[test]
+    fn merged_joins_ranges_that_meet() {
+        assert_eq!(
+            merged(vec![(10, 5), (0, 4), (4, 2), (12, 10), (30, 0), (40, 1)]),
+            vec![(0, 6), (10, 12), (40, 1)]
+        );
+    }
+
     /// A wider rung whose carve the packer laid in less than a narrower
     /// one's (gpt-oss-20b: 1767 MB at 8192 tokens, 1731 MB at 15025) takes
     /// the narrower's chunks: the runtime's rungs ascend.
@@ -389,7 +451,7 @@ mod tests {
             (512, map(3 << 20)),
             (1024, map(2 << 20)),
         ];
-        let chunks = act_chunks(&rungs, 0, &[(0, 0); 3], &[0; 3], 1, 1 << 20);
+        let chunks = act_chunks(&rungs, &[0; 3], &[(0, 0); 3], &[0; 3], 1, 1 << 20);
         assert_eq!(
             chunks.iter().map(|&(t, _)| t).collect::<Vec<_>>(),
             vec![256, 512, 1024]

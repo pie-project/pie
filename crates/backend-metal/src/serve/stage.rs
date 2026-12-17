@@ -131,6 +131,7 @@ impl Shell {
                 }
                 let slot = self.own_used;
                 self.own_used += 1;
+                self.own_reach = self.own_reach.max(slot / per_chunk + 1);
                 let (byte, id) =
                     self.pools
                         .window_slot_at(k, first + slot / per_chunk, slot % per_chunk)?;
@@ -925,6 +926,7 @@ impl Shell {
         let window_lists = self.pools.layout().window_lists().count();
         // A fire's windowed own-row pages, fills and folds start afresh.
         self.own_used = 0;
+        self.own_reach = 0;
         // Rings two or more of this fire's lanes write (a beam group on one
         // record, unforked): none of them writes its own rows into it
         // directly, since a sibling's queries still read the rows it would
@@ -1818,6 +1820,10 @@ impl Shell {
                 have: readouts_ceiling,
             });
         }
+        let mask_bytes = staged
+            .as_ref()
+            .map_or(0, |staged| staged.bytes.len() as u64);
+        self.touch_staged(arm, rows, lane_count, mask_bytes)?;
         let bound = self.inputs[self.arena.current()][arm].write(
             &self.handles,
             &crate::inputs::Fire {
@@ -1890,6 +1896,49 @@ impl Shell {
             });
         }
         let slots = self.arena.fire_slots(&self.handles, fire)?;
+        // What the fire touches on the device: its rows of the carve, its
+        // rung's planes, and the own-row chunks its windowed lanes took.
+        let mut touched = self.arena.touched(fire);
+        // Of the rung's kernel scratch plane, what the plane laid for the
+        // fire's own rows takes of each room.
+        let tokens = self.arena.current_tokens();
+        let key = super::scratch_bucket(
+            fire.tokens,
+            fire.lanes,
+            tokens,
+            tokens.min(self.budgets.tokens.max_lanes),
+        );
+        if !self.scratch_shadows.contains_key(&key) {
+            let budgets = Budgets {
+                tokens: Budget {
+                    max_tokens: key.0,
+                    max_lanes: key.1,
+                    ..self.budgets.tokens.clone()
+                },
+                ..self.budgets.clone()
+            };
+            let shadow = Scratch::reserve(
+                &self.device,
+                &self.trace,
+                self.weights.table(),
+                &self.compiled,
+                &budgets,
+                self.scratch_paging,
+                &self.tuning,
+            )?;
+            self.scratch_shadows.insert(key, shadow);
+        }
+        let plane = &self.scratch[self.arena.current()];
+        let shadow = &self.scratch_shadows[&key];
+        touched.extend(plane.touched(shadow));
+        plane.limit_to(shadow);
+        if self.own_reach > 0 {
+            let bytes = self.pools.chunk_bytes();
+            touched.push((
+                self.pools.span_local(u64::from(self.own_top.0) * bytes),
+                u64::from(self.own_reach) * bytes,
+            ));
+        }
         let caches = self.pools.table(
             &self.handles,
             &self.inputs[self.arena.current()][arm].seats(
@@ -2044,7 +2093,24 @@ impl Shell {
             caches,
             bindings,
             demand,
+            touched,
         })
+    }
+
+    /// Maps what a fire of `rows` token rows over `lanes` lanes and a mask
+    /// plane of `mask` bytes stages in arm `arm`'s regions of the current
+    /// rung, and hosts what is mapped of
+    /// them: only what it writes is backed. A heap the region shares with
+    /// another (an arm's, the readout's) may have been mapped for that one,
+    /// so the region is hosted again whatever this touch mapped.
+    fn touch_staged(&mut self, arm: usize, rows: u32, lanes: u32, mask: u64) -> Result<()> {
+        let index = self.arena.current();
+        let ranges = self.inputs[index][arm].touched(rows, lanes, mask);
+        self.pools.touch(&ranges)?;
+        let region = self.inputs[index][arm].store_mut();
+        let (at, bytes) = region.extent();
+        region.host_at(super::span_host(&self.pools, at, bytes)?);
+        Ok(())
     }
 
     /// Each capturing lane of `composition`, in lane order, given the key
@@ -2823,7 +2889,7 @@ impl Shell {
                 p.bindings.clone(),
                 &p.windows,
                 &place,
-                &self.scratch,
+                &self.scratch[self.arena.current()],
                 &self.tuning,
             )
             .with_ane(self.ane.as_ref().filter(|_| form != Form::DryAlone), dry)

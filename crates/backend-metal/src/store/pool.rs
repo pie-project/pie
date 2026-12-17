@@ -281,9 +281,6 @@ impl Pool {
                 if at + 1 == parts && act > 0 {
                     let top = top_first(total_chunks, segment_chunks, act);
                     store.reserve_top(pinned_from(top, first, chunk_bytes))?;
-                    // The whole top backed now: a raise, a lower or a span
-                    // commit after ready moves these heaps, makes none.
-                    store.back_whole_top()?;
                 }
                 built.push(Part {
                     first,
@@ -582,8 +579,11 @@ impl Pool {
         carve.min(span).max(self.pinned_from())
     }
 
-    /// Backs the top `bytes` of the range for the rung's carve, on a raise;
-    /// a narrower `bytes` is no change ([`Pool::narrow`] gives back). A
+    /// Sets the top `bytes` of the range apart for the rung's carve, on a
+    /// raise; a narrower `bytes` is no change ([`Pool::narrow`] gives back).
+    /// Nothing of the carve is mapped here: a fire maps what it touches
+    /// ([`Pool::touch`]), inside the bytes the runtime keeps state out of
+    /// and the ledger's fire class holds reserved. A
     /// carve past the activation span the load set aside is refused by
     /// name, the carve unchanged: what it counts (the rung's model carve and
     /// its guests' terms) has nowhere to lie, and backing less than counted
@@ -661,6 +661,74 @@ impl Pool {
             // SAFETY: the caller's contract above.
             unsafe { part.store.unmap_top(want)? };
         }
+        // SAFETY: as above: no frame reads the carve.
+        unsafe { self.untouch() }
+    }
+
+    /// Where the carve starts, in bytes from the last buffer's start (the
+    /// coordinates of the span's view).
+    fn carve_local(&self) -> u64 {
+        self.bytes()
+            .saturating_sub(self.carve)
+            .saturating_sub(self.last_start())
+    }
+
+    /// Maps what a fire touches of the carve: `ranges`, in bytes from the
+    /// last buffer's start (the span's view), each inside the carve. A
+    /// range past it is refused by name: the runtime keeps state out of the
+    /// carve alone. Answers whether a heap was mapped, so the caller hosts
+    /// its staged regions again.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault::Program`] for a range outside the carve; a heap the system
+    /// refuses as [`Elastic::map_top`](crate::device::elastic::Elastic::map_top).
+    pub fn touch(&mut self, ranges: &[(u64, u64)]) -> Result<bool> {
+        let (carve, end) = (self.carve_local(), self.bytes() - self.last_start());
+        if let Some(&(at, len)) = ranges
+            .iter()
+            .find(|&&(at, len)| len > 0 && (at < carve || at.saturating_add(len) > end))
+        {
+            return Err(Fault::program(
+                "store::pool",
+                format!(
+                    "a fire touches {len} bytes at {at} of the span's buffer, outside the \
+                     carve [{carve}, {end}) the runtime keeps state out of"
+                ),
+            ));
+        }
+        #[cfg(target_vendor = "apple")]
+        {
+            let part = self
+                .parts
+                .last_mut()
+                .expect("a pool has one buffer at least");
+            part.store.map_ranges(ranges)
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            Ok(false)
+        }
+    }
+
+    /// Gives back every heap the fires mapped in the carve: a rung moved
+    /// (its regions lie elsewhere) or lowered, the next fire maps what it
+    /// touches afresh.
+    ///
+    /// # Safety
+    ///
+    /// No frame reads the carve: the caller has drained every frame.
+    pub unsafe fn untouch(&mut self) -> Result<()> {
+        #[cfg(target_vendor = "apple")]
+        {
+            let carve = self.carve_local();
+            let part = self
+                .parts
+                .last_mut()
+                .expect("a pool has one buffer at least");
+            // SAFETY: the caller's contract above.
+            unsafe { part.store.unmap_above(carve)? };
+        }
         Ok(())
     }
 
@@ -710,23 +778,27 @@ impl Pool {
         Ok(())
     }
 
-    /// Backs the top down to [`Pool::top_want`]. Its bytes are reserved
-    /// from the load (the ledger's fire class), so the budget never refuses
-    /// it; a heap the system refuses is [`Fault::Refused`], which the
-    /// runtime takes as a refused raise or lend, never a fault mid-fire.
+    /// Backs the span the runtime lends state, from [`Pool::top_want`] to
+    /// the carve; the carve is mapped as fires touch it ([`Pool::touch`]).
+    /// A heap the system refuses is [`Fault::Refused`], which the runtime
+    /// takes as a refused lend, never a fault mid-fire.
     fn back_top(&mut self) -> Result<()> {
         #[cfg(target_vendor = "apple")]
         {
             let want = self.top_want() - self.last_start();
+            let carve = self.carve_local().max(want);
             let part = self
                 .parts
                 .last_mut()
                 .expect("a pool has one buffer at least");
-            let need = part.store.top_mapped_from().saturating_sub(want);
-            part.store.map_top(want).map_err(|fault| match fault {
-                Fault::Ceiling { .. } => Fault::Refused { bytes: need },
-                other => other,
-            })?;
+            part.store
+                .map_ranges(&[(want, carve - want)])
+                .map_err(|fault| match fault {
+                    Fault::Ceiling { .. } => Fault::Refused {
+                        bytes: carve - want,
+                    },
+                    other => other,
+                })?;
         }
         Ok(())
     }
@@ -758,8 +830,8 @@ impl Pool {
         }
     }
 
-    /// The bytes of the heaps kept spare for the top: the device holds them,
-    /// mapped or not.
+    /// The bytes of the heaps an unmap gave back whose unmap has yet to
+    /// land: the device holds them until it has.
     #[must_use]
     pub fn top_spare_bytes(&self) -> u64 {
         #[cfg(target_vendor = "apple")]
@@ -1144,6 +1216,38 @@ impl Pool {
                     let here = local + piece;
                     let run = (take - piece).min(elastic::CHUNK - here % elastic::CHUNK);
                     runs.push((done + piece, run, part.store.host_span(here, run)?));
+                    piece += run;
+                }
+                Ok(())
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                let _ = (part, local, done, take, &mut runs);
+                Err(Fault::Deviceless)
+            }
+        })?;
+        Ok(runs)
+    }
+
+    /// As [`Pool::host_runs`], the runs a heap is mapped under alone: a
+    /// staged region of the carve, whose heaps a fire maps as it touches
+    /// them ([`Pool::touch`]), hosts what is mapped of it.
+    pub fn mapped_runs(
+        &self,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<(u64, u64, std::ptr::NonNull<u8>)>> {
+        let mut runs = Vec::new();
+        self.walk(offset, len, |part, local, done, take| {
+            #[cfg(target_vendor = "apple")]
+            {
+                let mut piece = 0;
+                while piece < take {
+                    let here = local + piece;
+                    let run = (take - piece).min(elastic::CHUNK - here % elastic::CHUNK);
+                    if part.store.mapped_over(here, run) {
+                        runs.push((done + piece, run, part.store.host_span(here, run)?));
+                    }
                     piece += run;
                 }
                 Ok(())
