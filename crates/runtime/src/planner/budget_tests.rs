@@ -880,3 +880,48 @@ fn settle_asks(
         }
     }
 }
+
+/// The field's lone-lane hang (a lane of an agentic loop, the budget moving
+/// under pressure), held still: a lane and a neighbour each hold two
+/// chunks of kv, the budget stating just what they hold. The budget
+/// shrinks by a chunk under them, and the lane asks a record (two chunks).
+/// Even with the neighbour's kv moved off, one chunk is left: no step
+/// serves the lane, and nothing is in flight to land. It fails by name
+/// within bounded passes. Before, the neighbour's kv read as room the
+/// policy might still free, and the lane waited for good with nothing in
+/// flight ("no pick: the policy is asked"). The random run below found it
+/// (seed 14); without a neighbour, a lane already ended.
+#[tokio::test(flavor = "current_thread")]
+async fn a_lane_beside_a_neighbour_on_the_device_ends_when_the_budget_shrinks_under_it() {
+    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
+    let tracker = Arc::new(VmTracker::new(64));
+    let model = budgeted_model(&tracker, None);
+    let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
+    let held: u32 = 2;
+    tracker.on_capacity(stated(2 * held));
+    let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+    let (lane, _lane_residency) = kv_holder(&planner, model, u64::from(held * LIST));
+    let (_neighbour, _neighbour_residency) = kv_holder(&planner, model, u64::from(held * LIST));
+    assert_eq!(port.free_chunks(), 0, "the budget holds what they hold");
+
+    tracker.on_capacity(stated(2 * held - 1));
+    let mut ask: Ask<'_> = Box::pin(planner.acquire(lane, lane, one_record()));
+    let ended = beat(&planner, &mut ask, PASSES).await.unwrap_or_else(|| {
+        panic!(
+            "ended within {PASSES} passes; nothing in flight: {}; plan: {}",
+            planner.with_inner(|inner| inner.nothing_in_flight()),
+            head_end(&planner)
+        )
+    });
+    match ended {
+        Err(PlannerError::Starved {
+            cause: StarveCause::SoleHolder,
+            ..
+        }) => {}
+        other => panic!(
+            "failed by name as the device's sole holder, not {}",
+            said(&other)
+        ),
+    }
+    assert!(planner.with_inner(|inner| inner.unmet_head().is_none()));
+}
