@@ -50,7 +50,7 @@ fn padded(trace: &Trace, v: ValueId) -> bool {
 
 #[test]
 fn gemma_4_reads_a_picture_s_per_layer_rows_at_the_pad_id() {
-    let trace = trace("gemma4_e2b.poem");
+    let trace = trace("gemma4.poem");
     let tables: Vec<u32> = (trace.params.iter().enumerate())
         .filter(|(_, p)| p.name.starts_with("ple.per_layer.") && p.name.ends_with(".table"))
         .map(|(at, _)| at as u32)

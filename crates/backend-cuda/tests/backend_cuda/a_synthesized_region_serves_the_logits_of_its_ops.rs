@@ -350,10 +350,10 @@ const DECODES: usize = 4;
 /// The models served: Qwen3's residual norms, Gemma 4's sandwich norms.
 const MODELS: [&str; 5] = [
     "qwen3-micro-text",
-    "gemma4-e4b-mini-l1",
+    "gemma4(layers=1,size=e4b,vision=false)",
     "dots3_note_prev_mini",
-    "gemma4-e4b-mini-l30",
-    "gemma4-e4b-mini-l36",
+    "gemma4(layers=30,size=e4b,vision=false)",
+    "gemma4(layers=36,size=e4b,vision=false)",
 ];
 
 /// `fixture` served under `overrides`: a prefill's logits, then each greedy
@@ -493,7 +493,11 @@ fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
     }
     const ROWS_OFF: &str = "[compiler]\nsynth_regions = false\n";
     for (model, routed, kvs) in [
-        ("gemma4-e4b-mini-l1", false, &[Dtype::Bf16, Dtype::E4m3][..]),
+        (
+            "gemma4(layers=1,size=e4b,vision=false)",
+            false,
+            &[Dtype::Bf16, Dtype::E4m3][..],
+        ),
         ("glm45_air_mini", true, &[Dtype::Bf16, Dtype::E4m3]),
         ("qwen3-micro-text", false, &[Dtype::Bf16]),
     ] {
@@ -601,7 +605,7 @@ const REORDERED: &str =
 const ANCHORED: [(&str, &[u32], bool); 4] = [
     ("glm45_air_mini", &[37, 100], true),
     ("glm47_mini", &[37, 100], true),
-    ("gemma4-e4b-mini-l1", &[37, 100], false),
+    ("gemma4(layers=1,size=e4b,vision=false)", &[37, 100], false),
     ("qwen3-micro-text", &[37, 100], false),
 ];
 

@@ -54,12 +54,12 @@ fn refuses_split_mrope(op: &poem_ir::ops::Operation) -> bool {
 const CANNOT_SERVE: &[(&str, &[&str])] = &[];
 #[cfg(not(feature = "rocm"))]
 const CANNOT_SERVE: &[(&str, &[&str])] = &[
-    ("gemma4-26b-a4b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-31b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-e2b-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-e2b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-e4b-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
-    ("gemma4-e4b-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=26b_a4b)-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=31b)-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=e2b)-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=e2b)-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=e4b)-vision-bf16-kv-bf16", &[SPLIT_MROPE]),
+    ("gemma4(size=e4b)-vision-u4g64-kv-bf16", &[SPLIT_MROPE]),
 ];
 
 /// Each row, traced once: its name, the ops it names (the

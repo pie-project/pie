@@ -49,7 +49,7 @@ fn columns(trace: &Trace, v: ValueId) -> Vec<usize> {
 
 #[test]
 fn gemma_4_s_tower_turns_a_head_s_first_half_by_the_column() {
-    let trace = trace("gemma4_e2b.poem");
+    let trace = trace("gemma4.poem");
     let turned: Vec<ValueId> = (trace.nodes.iter())
         .filter_map(|node| match &node.op {
             Operation::Elemwise(Elemwise::Rope {

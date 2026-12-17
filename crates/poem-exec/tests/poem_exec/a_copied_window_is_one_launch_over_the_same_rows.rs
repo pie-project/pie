@@ -17,7 +17,7 @@ use poem_ir::{
 /// A deployment whose bake, as Metal states it, withdraws masks a copy
 /// carries, over both a prepare and a capture region. (Qwen3.5's withdrawn
 /// masks write rows no copy scatters back: they split at every bucket.)
-const DEPLOYMENT: &str = "gemma4-e2b-bf16-kv-bf16";
+const DEPLOYMENT: &str = "gemma4(size=e2b)-bf16-kv-bf16";
 
 fn budget() -> Budget {
     Budget {

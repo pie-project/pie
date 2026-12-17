@@ -259,9 +259,9 @@ mod tests {
             "qwen35(size=d0p8b)-bf16-kv-bf16",
             "qwen3-8b-bf16-kv-bf16",
             "llama31_8b-bf16-kv-bf16",
-            "gemma4-e2b-bf16-kv-bf16",
-            "gemma4-e4b-bf16-kv-bf16",
-            "gemma4-12b-bf16-kv-bf16",
+            "gemma4(size=e2b)-bf16-kv-bf16",
+            "gemma4(size=e4b)-bf16-kv-bf16",
+            "gemma4(size=12b)-bf16-kv-bf16",
             "gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4",
             "qwen3-30b-a3b-mini-bf16-kv-bf16",
         ] {

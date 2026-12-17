@@ -450,8 +450,8 @@ mod tests {
         for (name, nrm, mixk, act, ple, kvs, hg) in [
             ("qwen35(size=d9b)-bf16-kv-bf16", 0, 0, 0, 0, 0, 0),
             ("llama31_8b-bf16-kv-bf16", 0, 0, 0, 0, 0, 0),
-            ("gemma4-e4b-bf16-kv-bf16", 1, 1, 1, 1, 1, 0),
-            ("gemma4-12b-bf16-kv-bf16", 1, 1, 1, 0, 0, 1),
+            ("gemma4(size=e4b)-bf16-kv-bf16", 1, 1, 1, 1, 1, 0),
+            ("gemma4(size=12b)-bf16-kv-bf16", 1, 1, 1, 0, 0, 1),
             (
                 "gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4",
                 2,
