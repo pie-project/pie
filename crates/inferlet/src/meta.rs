@@ -262,13 +262,13 @@ pub fn draft_depth() -> u32 {
 }
 
 /// The bound model's block drafter, where it states one and its deployment
-/// serves it (its `block_draft` switch is declared); `None` for a model with
+/// serves it (its `reading` switch reads a `draft`); `None` for a model with
 /// no block drafter (a chained head reads its drafts out as an output).
 #[must_use]
 pub fn draft_block() -> Option<BlockDrafter> {
     let served = crate::pie::inferlet::model::switches()
         .iter()
-        .any(|s| s.name == "block_draft");
+        .any(|s| s.name == "reading" && s.values.iter().any(|v| v == "draft"));
     served.then(|| BlockDrafter::of(&meta_value())).flatten()
 }
 

@@ -661,7 +661,7 @@ def decoder_layer(
             # The correction lands on every row it is read for: a replaying
             # layer's, the decoder's (a DSpark deployment's trunk's).
             if dspark:
-                o = o.on(~fact.switch("block_draft", "on"))
+                o = o.on(~fact.switch("reading", "draft"))
             o = o.on(~fact.encode)
         streams = hc_fold(o, streams, post_mix, comb_mix)
 
@@ -801,7 +801,7 @@ def dspark_head(c):
         # that ends at the block's last, however its rows are laid out.
         ends = ops.attn.kv_ends(inputs.request_of_token(), inputs.kv(s.stages[0].attn.kv))
 
-        drafting = fact.switch("block_draft", "on")
+        drafting = fact.switch("reading", "draft")
         drafted = inputs.on(drafting)
         d_ids = drafted.tokens()
         d_streams = hc_expand(embed_mod(d_ids), c.streams)
@@ -1121,19 +1121,19 @@ def deepseek4(c, kv_dtype = None):
         # runs every other lane, its plans and tokens theirs.
         drafts = s.dspark != None
         if drafts:
-            switch("block_draft", ["off", "on"])
-        trunk = inputs.on(~fact.switch("block_draft", "on")) if drafts else inputs
+            switch("reading", ["trunk", "draft"])
+        trunk = inputs.on(~fact.switch("reading", "draft")) if drafts else inputs
         positions = inputs.positions()
         plan = ops.attn.plan(trunk, c.heads, kvh, c.head_dim, c.window)
         ids = inputs.tokens()
         if drafts:
-            ids = ids.on(~fact.switch("block_draft", "on"))
+            ids = ids.on(~fact.switch("reading", "draft"))
         streams = hc_expand(s.embed(ids), c.streams)
         floor = None
         replay_plan = None
         if decoder != None:
             skipped = fact.encode
-            enc_pos = positions.on(~fact.switch("block_draft", "on")) if drafts else positions
+            enc_pos = positions.on(~fact.switch("reading", "draft")) if drafts else positions
             ops.attn.replay_floor(enc_pos.on(skipped), s.replay, True)
             floor = ops.attn.replay_floor(enc_pos.on(~skipped), s.replay, False)
             # The decoder's rows are its own classes': a plan of their own.

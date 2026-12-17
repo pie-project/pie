@@ -85,8 +85,10 @@ class BlockDrafter:
 
 def draft_block() -> BlockDrafter | None:
     """The bound model's block drafter (its meta's ``draft.block``), where
-    it states one and its deployment serves it (declares ``block_draft``)."""
-    if switch("block_draft") is None:
+    it states one and its deployment serves it (its ``reading`` switch reads
+    a ``draft``)."""
+    reading = switch("reading")
+    if reading is None or "draft" not in reading.values:
         return None
     block = _at(meta(), "draft", "block")
     if not isinstance(block, dict):

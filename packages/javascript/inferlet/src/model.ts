@@ -54,9 +54,10 @@ export interface BlockDrafter {
 }
 
 /** The bound model's block drafter (its meta's `draft.block`), where it
- *  states one and its deployment serves it (declares `block_draft`). */
+ *  states one and its deployment serves it (its `reading` switch reads a
+ *  `draft`). */
 export function draftBlock(): BlockDrafter | undefined {
-  if (switchDecl('block_draft') === undefined) return undefined;
+  if (!switchDecl('reading')?.values.includes('draft')) return undefined;
   const block = at(meta(), 'draft', 'block');
   const rows = int(at(block, 'rows'));
   const maskToken = int(at(block, 'mask_token'));

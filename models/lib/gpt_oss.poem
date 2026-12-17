@@ -381,8 +381,8 @@ def gpt_oss(c, layers = None, experts = None):
     def forward(s, inputs):
         dr = s.dflash
         if dr != None:
-            switch("block_draft", ["off", "on"])
-            block_draft = fact.switch("block_draft", "on")
+            switch("reading", ["trunk", "draft"])
+            block_draft = fact.switch("reading", "draft")
             trunk_inputs = inputs.on(~block_draft)
         else:
             block_draft = None

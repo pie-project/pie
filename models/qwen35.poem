@@ -889,8 +889,8 @@ def qwen35(c, layers = None, drafters = None, reads = True):
             fail("this size's MTP head drafts over text alone: serve `mtp` without `vision`")
         block_draft = None
         if dr != None:
-            switch("block_draft", ["off", "on"])
-            block_draft = fact.switch("block_draft", "on")
+            switch("reading", ["trunk", "draft"])
+            block_draft = fact.switch("reading", "draft")
         trunk_inputs = inputs.on(~block_draft) if dr != None else inputs
         towered = s.tower(inputs) if vision else None
         y = s.embed(inputs.tokens())
