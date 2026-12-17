@@ -1,21 +1,20 @@
-# XLM-RoBERTa embedders and rerankers as a program: `xlm_roberta(c)` is the
-# model a size's entry binds, `c` its dimensions. A post-LayerNorm
-# bidirectional encoder, its attention unmasked over each lane's rows kept at
-# the deployment's kv dtype, learned positions offset past the padding id
+# XLM-RoBERTa embedders and rerankers as a program: `def model(size, ...)` is
+# the program its arguments name (`-a size=multilingual_e5_large`),
+# `xlm_roberta(c)` the model of dimensions `c`. A post-LayerNorm bidirectional
+# encoder, its attention unmasked over each lane's rows kept at the
+# deployment's kv dtype, learned positions offset past the padding id
 # (`c.pos_offset`), an exact-GELU FFN. It emits, where `c.labels` states a
 # sequence-classification head (a reranker), that head's `"logits"` over each
 # lane's pooled row; else `"embeddings"` (each lane's rows pooled as
 # `c.pooling` states, then L2-normalized) and, where served, BGE-M3's
 # multi-vector `"colbert"` rows (the part `colbert`) and sparse
-# `"lexical_weights"` (the part `sparse`), each part a size names in
-# `c.parts`.
+# `"lexical_weights"` (the part `sparse`), each part a size names in `c.parts`.
 #
 # Its weights state no dtype: the deployment's precisions hold them. The group
 # `proj` is every projection of the encoder; `table` the token table and
 # `head` the heads beside it (the classifier, ColBERT's and the sparse
 # projection), at the compute dtype whatever an import's target.
 
-load("./lib/checkpoints.poem", "read_expr", "read_tensor", "read_weight")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm")
 load("./lib/pool.poem", "pooled", "pooled_embedding")
@@ -54,7 +53,7 @@ def bidirectional_attention(c):
         k = linear(c.hidden, c.hidden, bias = True, group = "proj"),
         v = linear(c.hidden, c.hidden, bias = True, group = "proj"),
         o = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        kv = state([tokens, 2, c.heads, c.head_dim]),
+        kv = state([tokens, 2, c.heads, c.head_dim], getattr(c, "kv", None)),
     )
 
     def forward(s, x, inputs):
@@ -94,64 +93,6 @@ def classification_head(hidden, labels):
         return s.out_proj(h)
 
     return module(s, forward)
-
-def read_linear(b, w, stem, part = None):
-    read_weight(b, w.w if w != None else None, stem + ".weight", part = part)
-    read_tensor(b, w.bias if w != None else None, stem + ".bias", part = part)
-
-def read_norm(b, w, stem):
-    read_tensor(b, w.w, stem + ".weight")
-    read_tensor(b, w.bias, stem + ".bias")
-
-def read_hf(b, s, c, p):
-    """A Transformers XLM-RoBERTa under the prefix `p` (`roberta.` for
-    `XLMRobertaForSequenceClassification`, its classifier beside), and
-    BGE-M3's ColBERT and sparse projections merged in beside it."""
-    read_weight(b, s.word_embed, p + "embeddings.word_embeddings.weight")
-    pos = p + "embeddings.position_embeddings.weight"
-    read_expr(b, s.pos_embed, pos, lambda: src(pos).slice(0, c.pos_offset, c.max_pos - c.pos_offset))
-    tt = p + "embeddings.token_type_embeddings.weight"
-
-    def token_type():
-        rows = src(tt) if shape(tt)[0] == 1 else src(tt).slice(0, 0, 1)
-        return rows.transmute([c.hidden], stored(tt))
-
-    read_expr(b, s.tok_type_bias, tt, token_type)
-    read_norm(b, s.emb_norm, p + "embeddings.LayerNorm")
-    for l, w in enumerate(s.layers):
-        n = lambda leaf: "{}encoder.layer.{}.{}".format(p, l, leaf)
-        read_linear(b, w.attn.q, n("attention.self.query"))
-        read_linear(b, w.attn.k, n("attention.self.key"))
-        read_linear(b, w.attn.v, n("attention.self.value"))
-        read_linear(b, w.attn.o, n("attention.output.dense"))
-        read_norm(b, w.attn_norm, n("attention.output.LayerNorm"))
-        read_linear(b, w.fc1, n("intermediate.dense"))
-        read_linear(b, w.fc2, n("output.dense"))
-        read_norm(b, w.ffn_norm, n("output.LayerNorm"))
-    if s.classifier != None:
-        read_linear(b, s.classifier.dense, "classifier.dense")
-        read_linear(b, s.classifier.out_proj, "classifier.out_proj")
-    if hasattr(s, "colbert"):
-        read_linear(b, s.colbert, "colbert_linear", part = "colbert")
-    if hasattr(s, "sparse"):
-        read_linear(b, s.sparse, "sparse_linear", part = "sparse")
-
-def checkpoints(b, s, c):
-    """A bare `XLMRobertaModel`, or `XLMRobertaForSequenceClassification`
-    under `roberta.`."""
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("embeddings.word_embeddings.weight") and has("encoder.layer.0.attention.self.query.weight"),
-            extra = lambda b, s: read_hf(b, s, c, ""),
-        ),
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("roberta.embeddings.word_embeddings.weight") and has("roberta.encoder.layer.0.attention.self.query.weight"),
-            extra = lambda b, s: read_hf(b, s, c, "roberta."),
-        ),
-    ]
 
 def xlm_roberta(c, layers = None):
     """The XLM-RoBERTa encoder of dimensions `c`, `layers` deep (`c.layers`
@@ -205,13 +146,94 @@ def xlm_roberta(c, layers = None):
             return {"table": compute(target), "head": compute(target)}
         return {"table": compute(target)}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints(b, s, c),
+        dims = c,
         parts = {p: p for p in heads},
         precisions = precisions,
         # An embedder pools each lane to one normalized vector, which is what
         # `/v1/embeddings` asks; a classifier reads out a score instead, and
         # no API route of this build serves it.
     )
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # BGE-M3 (`BAAI/bge-m3`): 24 XLM-RoBERTa layers at 1024 wide, 8192 positions,
+    # pooled at `<s>`; its ColBERT and sparse projections parts.
+    "bge_m3": struct(
+        layers = 24,
+        vocab = 250002,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        max_pos = 8194,
+        pos_offset = 2,
+        eps = 1e-5,
+        pooling = "cls",
+        parts = ["colbert", "sparse"],
+    ),
+    # BGE reranker v2 M3 (`BAAI/bge-reranker-v2-m3`): BGE-M3's encoder under a
+    # one-label sequence-classification head reading the `<s>` row.
+    "bge_reranker_v2_m3": struct(
+        layers = 24,
+        vocab = 250002,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        max_pos = 8194,
+        pos_offset = 2,
+        eps = 1e-5,
+        pooling = "cls",
+        labels = 1,
+    ),
+    # multilingual-e5-large (`intfloat/multilingual-e5-large`): 24 XLM-RoBERTa
+    # layers at 1024 wide, 512 positions, its rows mean-pooled.
+    "multilingual_e5_large": struct(
+        layers = 24,
+        vocab = 250002,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        max_pos = 514,
+        pos_offset = 2,
+        eps = 1e-5,
+        pooling = "mean",
+    ),
+    # An XLM-RoBERTa embedder at a test fixture's miniature width: two layers, a
+    # 4096-id table, pooled at `<s>`.
+    "mini": struct(
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        max_pos = 514,
+        pos_offset = 2,
+        eps = 1e-5,
+        pooling = "cls",
+    ),
+}
+
+def model(size = "multilingual_e5_large", layers = None, kv_dtype = None):
+    """XLM-RoBERTa of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers); its kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("XLM-RoBERTa is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if layers != None:
+        c = amended(c, layers = layers)
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return xlm_roberta(c, layers = layers)

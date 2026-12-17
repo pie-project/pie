@@ -11,7 +11,7 @@ const NO_TEXT: &[&str] = &[
     "bart_base",
     "bart_large",
     "bart_mini",
-    "bge_reranker_v2_m3",
+    "xlm_roberta(size=bge_reranker_v2_m3)",
     "chatterbox_0p5b",
     "chatterbox_mini",
     "chronos_bolt_base",

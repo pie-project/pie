@@ -94,7 +94,7 @@ template of its own.
 | `bert(size=mini)` | `driver = "embed"` | |
 | `bert(size=bge_base_en_v1p5)` | `driver = "embed"` | |
 | `bert(size=bge_large_en_v1p5)` | `driver = "embed"` | |
-| `bge_m3` | `driver = "embed"` | |
+| `xlm_roberta(size=bge_m3)` | `driver = "embed"` | |
 | `bert(size=bge_small_en_v1p5)` | `driver = "embed"` | |
 | `deepseek_r1` | `driver = "deepseek"` | `driver_args = { format = "r1" }` |
 | `deepseek_v3` | `driver = "deepseek"` | `driver_args = { format = "v3" }` |
@@ -246,7 +246,7 @@ template of its own.
 | `modernbert(size=modernbert_base)` | `driver = "embed"` | |
 | `modernbert(size=modernbert_large)` | `driver = "embed"` | |
 | `modernbert(size=mini)` | `driver = "embed"` | |
-| `multilingual_e5_large` | `driver = "embed"` | |
+| `xlm_roberta(size=multilingual_e5_large)` | `driver = "embed"` | |
 | `nanbeige43_3b` | `driver = "chatml"` | `driver_args = { format = "nanbeige43" }` |
 | `nanbeige43_3b_mini` | `driver = "chatml"` | `driver_args = { format = "nanbeige43" }` |
 | `nemotron_h_nano` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
@@ -333,7 +333,7 @@ template of its own.
 | `qwen_image_2p1_mini` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
 | `r1_distill_qwen_1p5b` | `driver = "deepseek"` | `driver_args = { format = "r1_distill" }` |
 | `snowflake_arctic_embed_l_v2p0` | `driver = "embed"` | `driver_args = { format = "arctic_v2" }` |
-| `xlm_roberta_embed_mini` | `driver = "embed"` | |
+| `xlm_roberta(size=mini)` | `driver = "embed"` | |
 | `z_image_turbo` | `driver = "latent"` | `driver_args = { format = "z_image" }` |
 
 Where a release could not be held to its template:

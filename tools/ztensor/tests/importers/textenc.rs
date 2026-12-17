@@ -54,3 +54,32 @@ fn modernbert_reads_its_release_whole() {
     t.put("decoder.bias", &[vocab]);
     reads_whole("modernbert.poem", &["size=mini"], &t.release());
 }
+
+/// A Transformers (XLM-)RoBERTa encoder under `p`: one token type, learned
+/// positions, post-LayerNorm layers.
+fn roberta(t: &mut Tensors, vocab: usize, h: usize, layers: usize, inter: usize, pos: usize) {
+    t.put("embeddings.word_embeddings.weight", &[vocab, h]);
+    t.put("embeddings.position_embeddings.weight", &[pos, h]);
+    t.put("embeddings.token_type_embeddings.weight", &[1, h]);
+    t.norm("embeddings.LayerNorm", h);
+    for l in 0..layers {
+        let n = |leaf: &str| format!("encoder.layer.{l}.{leaf}");
+        for x in ["query", "key", "value"] {
+            t.biased(n(&format!("attention.self.{x}")), h, h);
+        }
+        t.biased(n("attention.output.dense"), h, h);
+        t.norm(n("attention.output.LayerNorm"), h);
+        t.biased(n("intermediate.dense"), inter, h);
+        t.biased(n("output.dense"), h, inter);
+        t.norm(n("output.LayerNorm"), h);
+    }
+}
+
+/// A bare `XLMRobertaModel`, as `xlm_roberta(size=mini)`'s release names
+/// it: two layers at 256 wide, 514 positions.
+#[test]
+fn xlm_roberta_reads_its_release_whole() {
+    let mut t = Tensors::new("");
+    roberta(&mut t, 4096, 256, 2, 512, 514);
+    reads_whole("xlm_roberta.poem", &["size=mini"], &t.release());
+}

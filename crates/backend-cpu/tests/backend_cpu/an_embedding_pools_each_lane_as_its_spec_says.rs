@@ -142,9 +142,9 @@ const SHIPPED: &[(&str, &str, Pooling)] = &[
     ("bert(size=mini)", "embeddings", Pooling::First),
     ("qwen3_embed_mini", "embeddings", Pooling::Last),
     ("nomic_embed_mini", "embeddings", Pooling::Mean),
-    ("xlm_roberta_embed_mini", "embeddings", Pooling::First),
+    ("xlm_roberta(size=mini)", "embeddings", Pooling::First),
     ("modernbert(size=mini)", "embeddings", Pooling::Mean),
-    ("bge_reranker_v2_m3", "logits", Pooling::First),
+    ("xlm_roberta(size=bge_reranker_v2_m3)", "logits", Pooling::First),
     ("qwen3_reranker_0p6b", "logits", Pooling::Last),
 ];
 
