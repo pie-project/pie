@@ -835,8 +835,10 @@ impl Session {
             let tables = [(); 4].map(|()| placed.next().expect("four tables a stage"));
             let args = placed.next().expect("a stage's step uniforms");
             let reads = device_puts(package, at)?;
-            let values: Vec<u32> =
-                (0..u32::try_from(resolved.descriptors.len()).unwrap_or(u32::MAX)).collect();
+            let values = backend_gpu::guest::session::heap_values(
+                &plans[at],
+                u32::try_from(resolved.descriptors.len()).unwrap_or(u32::MAX),
+            );
             values_in_heap(&values, &resolved.offsets, &resolved.descriptors, heap.2)
                 .and_then(|()| {
                     values_in_heap(&reads, &resolved.offsets, &resolved.descriptors, heap.2)
@@ -1836,6 +1838,9 @@ fn build_stage(
         heap,
     })
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod top_k_tests;
 
 #[cfg(test)]
 mod tests {

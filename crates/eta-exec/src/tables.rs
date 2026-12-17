@@ -10,7 +10,7 @@
 //! take, fixed by the stage's value and op counts.
 
 use eta_compiler::codegen::launch::LaunchStagePlan;
-use eta_compiler::codegen::{wgsl, wgsl_analysis, wgsl_rows};
+use eta_compiler::codegen::{steps, wgsl, wgsl_analysis, wgsl_rows};
 use eta_ir::op::tags;
 
 use crate::{
@@ -91,9 +91,10 @@ pub fn seat_window(at: u32, end: u32, dtype: u32) -> Vec<u8> {
 pub struct Stepping {
     /// The nodes the WGSL launches ([`wgsl::launched_nodes`]).
     pub launched: Vec<u32>,
-    /// Each launched node's tag and first argument, what it keeps in the
+    /// Each launched node's tag, first argument and whether it selects
+    /// every row ([`steps::Ladder::SelectRows`]), what it keeps in the
     /// temporary area is stated over ([`wgsl::temporary_bytes`]).
-    pub runs: Vec<(u8, Option<u32>)>,
+    pub runs: Vec<(u8, Option<u32>, bool)>,
     /// The other nodes: boundary ops and reshapes their source covers.
     pub idle: Vec<u32>,
     /// What the host may write before the first launch: an output's, a
@@ -162,8 +163,11 @@ impl Stepping {
             .collect();
         stepping.runs = launched
             .iter()
-            .filter_map(|&node| plan.ops.get(node as usize))
-            .map(|op| (op.tag, op.args.first().copied()))
+            .filter_map(|&node| Some((node as usize, plan.ops.get(node as usize)?)))
+            .map(|(node, op)| {
+                let rows = steps::ladder_of(plan, node, op.tag) == steps::Ladder::SelectRows;
+                (op.tag, op.args.first().copied(), rows)
+            })
             .collect();
         stepping.launched = launched;
         stepping
@@ -173,16 +177,23 @@ impl Stepping {
     /// node that keeps something in the temporary area keeping an area of
     /// its own, alive while it runs: what the runtime keeps there for it
     /// ([`wgsl::temporary_bytes`] of its first argument), with the one-row
-    /// select's state below it where it runs the select ([`wgsl::selects`]).
-    /// No area is the stage's.
+    /// select's state below it where it runs the select ([`wgsl::selects`]);
+    /// a select of every row each row's state ([`wgsl::SELECT_WORDS`]) and
+    /// nothing below. No area is the stage's.
     #[must_use]
     pub fn launches(&self, descriptors: &[ValueDesc]) -> Launches<'_> {
-        let keeps = |&(tag, argument): &(u8, Option<u32>)| {
-            let bytes = argument
-                .and_then(|argument| descriptors.get(argument as usize))
-                .map_or(0, |argument| {
-                    wgsl::temporary_bytes(tag, u64::from(argument.len), u64::from(argument.rows))
+        let keeps = |&(tag, argument, rows): &(u8, Option<u32>, bool)| {
+            let argument = argument.and_then(|argument| descriptors.get(argument as usize));
+            if rows {
+                let rows = argument.map_or(1, |argument| u64::from(argument.rows.max(1)));
+                return Some(Keeps {
+                    reserve: 0,
+                    bytes: rows * u64::from(wgsl::SELECT_WORDS) * 4,
                 });
+            }
+            let bytes = argument.map_or(0, |argument| {
+                wgsl::temporary_bytes(tag, u64::from(argument.len), u64::from(argument.rows))
+            });
             let reserve = if wgsl::selects(tag) {
                 SELECT_RESERVE
             } else {
