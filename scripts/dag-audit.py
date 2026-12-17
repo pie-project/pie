@@ -15,7 +15,7 @@ Checks:
    `&'static` borrows, or raw pointers (`*const`/`*mut`) inside any serialized `pub struct`/`pub enum`.
 5. Zero vendor names (`openai`, `anthropic`, `gemini`, any case) in any file under
    `crates/` but the working files a PR does not carry (`SCRUBBED`), always enforced.
-6. The v2 invariants, report-only until their tracks land (`--v2-strict` fails on them):
+6. The v2 invariants, enforced (`--v2-report` prints them without failing):
    - zero `driver`, `driver_args` or `ROUTES` in any `.poem`;
    - zero checkpoint mapping (`checkpoints`) in `models/**/*.poem`;
    - no `.poem` under `models/` but parameterized families (`models/<family>.poem` defining
@@ -563,18 +563,18 @@ def run_v2():
 
 def main() -> int:
     args = set(sys.argv[1:])
-    unknown = args - {"--v2-strict", "--v2-only"}
+    unknown = args - {"--v2-report", "--v2-only"}
     if unknown:
         print(f"dag-audit: unknown argument(s) {sorted(unknown)}", file=sys.stderr)
         return 2
-    strict = "--v2-strict" in args
+    strict = "--v2-report" not in args
     vendors = check_vendor_names()
     for p in vendors:
         print(f"dag-audit: {p}", file=sys.stderr)
     print(f"dag-audit: {len(vendors)} vendor-name files in crates/")
     v2 = run_v2()
     if v2 and not strict:
-        print("dag-audit v2: report-only (`--v2-strict` fails on these)")
+        print("dag-audit v2: report-only (`--v2-report`); without it these fail")
     if "--v2-only" in args:
         return 1 if vendors or (strict and v2) else 0
     graph, pkgs = load_workspace_graph()
