@@ -246,8 +246,8 @@
  {
   "source": "baidu/Unlimited-OCR, baidu/Unlimited-SVG tokenizer.json",
   "entries": [
-   "unlimited_ocr_3b.poem",
-   "unlimited_svg_3b.poem"
+   "unlimited_ocr(size=3b).poem",
+   "unlimited_ocr(size=svg_3b).poem"
   ],
   "vocab": 128827,
   "kind": "byte_bpe",
