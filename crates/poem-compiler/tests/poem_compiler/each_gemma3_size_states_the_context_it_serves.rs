@@ -1,5 +1,5 @@
-//! Each Gemma 3 size states the context its release serves
-//! (`poem::facts::CONTEXT`): its config's length, which the global layers'
+//! Each Gemma 3 size publishes the context its release serves
+//! (`poem::meta::CONTEXT`): its config's length, which the global layers'
 //! linear scaling already reaches, where a reading of the config alone
 //! would stretch it by the factor. A miniature states none.
 
@@ -9,7 +9,7 @@ fn stated(entry: &str) -> Option<i64> {
         entry,
     )
     .unwrap_or_else(|e| panic!("{entry}: {e}"));
-    poem::facts::context(&program.stated_facts())
+    poem::meta::context(&program.meta())
 }
 
 #[test]

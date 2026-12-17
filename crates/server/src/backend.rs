@@ -357,7 +357,7 @@ fn default_disk_kv_dir(
 
 /// The context the model at `snapshot_dir` declares, stretched by the yarn
 /// factor a deployment turns at past the config: the one the served
-/// program states ([`poem::facts::CONTEXT`]), else its config's.
+/// program publishes ([`poem::meta::CONTEXT`]), else its config's.
 #[cfg_attr(
     not(any(feature = "backend-cuda", feature = "net")),
     allow(
@@ -373,8 +373,7 @@ fn declared_context(
         .yarn
         .map(|factor| (f64::from(factor), overrides.yarn_original.map(f64::from)));
     let stated = runtime::catalog::served_program()
-        .and_then(|served| served.facts().ok())
-        .and_then(|facts| poem::facts::context(&facts))
+        .and_then(|served| poem::meta::context(&served.meta()))
         .and_then(|stated| u32::try_from(stated).ok());
     if let Some(stated) = stated {
         return crate::weights::stretched(f64::from(stated), stretch);

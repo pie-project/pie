@@ -348,5 +348,5 @@ def gemma3(c, layers = None):
         precisions = precisions,
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
-        facts = {"context.max": context} if context != None else {},
+        meta = {"context": context} if context != None else {},
     )

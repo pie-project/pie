@@ -1047,6 +1047,17 @@ def gemma4(c):
             held["tower"] = compute(target)
         return held
 
+    # What a guest drafts by: a chained head's depth (an assistant's or
+    # EAGLE's), and a block drafter's shape (DFlash's).
+    draft = {}
+    if "mtp" in drafters or "eagle" in drafters:
+        draft["depth"] = 1
+    if "dflash" in drafters:
+        draft["block"] = {
+            "rows": c.dflash.block,
+            "mask_token": c.dflash.mask_token,
+            "proposals_from": c.dflash.proposals_from,
+        }
     return model(
         s,
         forward,
@@ -1055,6 +1066,7 @@ def gemma4(c):
         media = media,
         exclusive = [drafters] if len(drafters) > 1 else [],
         precisions = precisions,
+        meta = {"draft": draft} if draft else {},
         # Over an NVFP4 export's routed experts, NVFP4 activations, as its config
         # states; over its MLP, bf16.
         acts = {"experts": dtype.nvfp4a4} if moe_ != None else {},

@@ -372,6 +372,7 @@ def glm5(c, layers = None, experts = None, kv_dtype = None):
         forward,
         checkpoints = checkpoints,
         parts = {"mtp": "mtp"} if drafts else {},
+        meta = {"draft": {"depth": 1}} if drafts else {},
         # Over FP8, e4m3 activations in 1x128 blocks; over an NVFP4 export's
         # routed experts, NVFP4 ones, as its config states.
         acts = dict(

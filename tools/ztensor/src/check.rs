@@ -127,7 +127,10 @@ pub fn families() -> Families {
         let generative = catalog
             .deployments()
             .filter(|deployment| deployment.model.id == model.id)
-            .any(|deployment| deployment.try_generative().ok().flatten().is_some());
+            .any(|deployment| {
+                serde_json::from_str::<serde_json::Value>(&deployment.meta())
+                    .is_ok_and(|meta| meta.get("latent").is_some())
+            });
         match families
             .iter_mut()
             .find(|f| f.model_type == model.arch && f.package == package.name())

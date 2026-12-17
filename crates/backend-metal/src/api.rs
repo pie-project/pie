@@ -1212,9 +1212,6 @@ impl Engine for Metal {
             // first one's (one frame of prompts goes at a time).
             hold_for_arrivals: true,
             has_attn_page_mask: false,
-            draft_block: shell.trace().drafter.map_or(0, |d| d.rows),
-            draft_mask_token: shell.trace().drafter.map_or(0, |d| d.mask_token),
-            draft_proposals_from: shell.trace().drafter.map_or(1, |d| d.proposals_from),
             ports: PortMask::DEVICE_GEOMETRY
                 .with(Port::AttnMask)
                 .with(Port::Fold)

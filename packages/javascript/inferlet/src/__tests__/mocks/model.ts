@@ -2,10 +2,11 @@
 export * from '../stubs.js';
 import { modelStub } from '../stubs.js';
 export const {
-  name, architecture,
+  name,
   outputVocabSize, kvPageSize, frameSize, channelCapacity,
   rsStateSize,
-  runAheadWindow, draftDepth, switches, lane,
+  runAheadWindow, lane,
 } = modelStub;
-// Read through, so a test may state the model's facts.
-export const facts = () => modelStub.facts();
+// Read through, so a test may state the model's meta and switches.
+export const meta = () => modelStub.meta();
+export const switches = () => modelStub.switches();

@@ -8,17 +8,13 @@
  */
 export function name(): string;
 /**
- * Returns the model architecture identifier (e.g. "gemma4", "qwen3_6")
+ * What the model publishes of itself to its guests, as one JSON object:
+ * its program's `model(..., meta = {...})` (a draft head's depth, a
+ * block drafter's shape, a diffusion model's latent space and what a
+ * prompt makes of its inputs, ...), `{}` where it states none. The host
+ * passes it on unread. Static.
  */
-export function architecture(): string;
-/**
- * How many tokens the model's own draft head proposes in one pass, each
- * fed the one before it: the leading entries of the `mtp.drafts` output
- * that are a chain, whatever width that output has. A guest drafting from
- * the head drafts at most this many a round. 0 for a model whose text
- * states no draft head. Static.
- */
-export function draftDepth(): number;
+export function meta(): string;
 /**
  * Every switch the bound model declares; empty for a one-path model.
  */
@@ -29,16 +25,6 @@ export function switches(): Array<SwitchDecl>;
  * @throws {Error} To return the error of the result, throw it, or an `Error` that has it as its `payload`.
  */
 export function lane(switches: Array<[string, string]>): LaneDecl;
-/**
- * Each input a prompt makes, in the order the model states them; empty
- * where it states none, its prompt the `text` reading's `hidden` rows.
- */
-export function conditions(): Array<Condition>;
-/**
- * Every fact the bound model states, in name order; empty for one that
- * states none.
- */
-export function facts(): Array<Fact>;
 /**
  * The most rows one pass may bind, across all its lanes. Static.
  */
@@ -184,67 +170,4 @@ export interface LaneDecl {
   state: boolean,
   embeds: boolean,
   outputs: Array<OutputDecl>,
-}
-/**
- * A prompt as the text reading `reading` writes it: tokenized by the
- * model's tokenizer `tokenizer` (`tokenizer.get`), cut or padded to
- * `tokens` ids, its output `output` read out: only the row of its last
- * token where `end-row` (where a CLIP pools), else every row.
- */
-export interface Encoding {
-  reading: string,
-  tokenizer: string,
-  output: string,
-  tokens: number,
-  endRow: boolean,
-}
-/**
- * What the denoiser's input `input` is made of from a prompt: `blocks`
- * of rows one after another, each block's encodings side by side and
- * zero-padded to `width` columns where one is given.
- */
-export interface Condition {
-  input: string,
-  blocks: Array<Array<Encoding>>,
-  width?: number,
-}
-/**
- * ── Stated facts ────────────────────────────────────────────────────
- * A value the model states.
- */
-export type FactValue = FactValueFlag | FactValueInt | FactValueFloat | FactValueText | FactValueInts | FactValueFloats;
-export interface FactValueFlag {
-  tag: 'flag',
-  val: boolean,
-}
-export interface FactValueInt {
-  tag: 'int',
-  val: bigint,
-}
-export interface FactValueFloat {
-  tag: 'float',
-  val: number,
-}
-export interface FactValueText {
-  tag: 'text',
-  val: string,
-}
-export interface FactValueInts {
-  tag: 'ints',
-  val: BigInt64Array,
-}
-export interface FactValueFloats {
-  tag: 'floats',
-  val: Float64Array,
-}
-/**
- * One fact the model states, by the name its guests read it by: what
- * its program states (`model(..., facts = ...)`: a diffusion model's
- * `latent.channels`, `latent.spatial_compression`, ...) and the block
- * drafter the engine seeds (`draft.rows`, `draft.mask_token`,
- * `draft.proposals_from`). The host reads none of them. Static.
- */
-export interface Fact {
-  name: string,
-  value: FactValue,
 }

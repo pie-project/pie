@@ -767,6 +767,7 @@ def glm5_next(c, kv_dtype = None):
         parts = parts,
         media = media,
         precisions = precisions,
+        meta = {"draft": {"depth": 1}} if drafts else {},
         # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
         # config states.
         acts = [dtype.e4m3tile128a8, dtype.mxfp4a8],

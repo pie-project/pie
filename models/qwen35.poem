@@ -950,6 +950,28 @@ def qwen35(c, layers = None, drafters = None, reads = True):
     # layer's rows alone) is a drafter too, last: a checkpoint shipping a
     # trained head serves it, one shipping none drafts by itself.
     drafters = heads + [v.name for v in variants] + (["self"] if ends_in_attn else [])
+    # What a guest drafts by: a head's depth (MTP's or EAGLE's), and the
+    # block drafter's shape (DFlash's); where its variants draft blocks
+    # unalike, each one's by its part.
+    draft = {}
+    if heads:
+        draft["depth"] = 1
+    blocks = {
+        v.name: {
+            "rows": v.config.block,
+            "mask_token": v.config.mask_token,
+            "proposals_from": v.config.proposals_from,
+        }
+        for v in variants
+    }
+    shapes = []
+    for b in blocks.values():
+        if b not in shapes:
+            shapes.append(b)
+    if len(shapes) == 1:
+        draft["block"] = shapes[0]
+    elif shapes:
+        draft["blocks"] = blocks
     # Imported to `target`, as the older package lays the family out: under
     # FP8 the table, the head, the router and the recurrences' beta and alpha
     # stay at the compute dtype; under 4-bit codes, the router 8-bit; the
@@ -978,6 +1000,7 @@ def qwen35(c, layers = None, drafters = None, reads = True):
         forward,
         checkpoints = (lambda b, s: checkpoints(b, s, c, variants)) if reads else None,
         dims = c,
+        meta = {"draft": draft} if draft else {},
         parts = parts,
         media = media,
         exclusive = [drafters] if len(drafters) > 1 or (named and drafters) else [],

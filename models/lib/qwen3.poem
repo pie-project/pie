@@ -274,6 +274,7 @@ def qwen3(c, layers = None, yarn = None):
         parts = parts,
         exclusive = [["mtp", "self"]] if drafts else [],
         precisions = precisions,
+        meta = {"draft": {"depth": 1}},
         # Over FP8, e4m3 activations in 1x128 blocks, as the FP8 releases' configs
         # state; over NVFP4, bf16.
         acts = [dtype.e4m3tile128a8, dtype.e4m3g128a8],

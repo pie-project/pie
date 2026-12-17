@@ -16,6 +16,14 @@ load("./schedules.poem", "pinned_flow_sigmas", "resolution_shifted_flow_sigmas")
 load("./staged.poem", "via")
 load("./text_tokenizers.poem", "CLIP_L_TOKENIZER", "T5_TOKENIZER")
 
+def encoding(reading, tokenizer, tokens, output = "hidden", rows = "all"):
+    """A prompt as the text reading `reading` writes it, for a guest to
+    make a denoiser input of (`meta["conditions"]`): tokenized by the
+    tokenizer the state's field `tokenizer` holds, cut or padded to `tokens`
+    ids, its `output` read out: every row, or the row of its last token
+    (`rows = "end"`), where a CLIP pools."""
+    return {"reading": reading, "tokenizer": tokenizer, "output": output, "tokens": tokens, "rows": rows}
+
 def embedder(in_dim, dim):
     """Two-layer SiLU embedder for timestep, pooled CLIP vector, or guidance."""
     s = struct(
@@ -705,19 +713,22 @@ def flux(c):
     # CLIP-L's pooled at its end of text: each read in its own tokenizer, so
     # a miniature, which has none, states neither.
     reads_text = s.tokenizer != None and s.tokenizer_2 != None
-    conditions = {
-        "context": condition([[encoded("text", tokenizer = "tokenizer_2", tokens = c.prompt_tokens)]]),
-        "pooled": condition([[encoded("clip", tokenizer = "tokenizer", tokens = c.clip_max_pos, rows = "end")]]),
+    meta = {
+        "latent": {
+            "channels": c.latent_ch,
+            "spatial_compression": 8,
+            "temporal_compression": 1,
+            "first_frames": 1,
+        },
     }
+    if reads_text:
+        meta["conditions"] = [
+            {"input": "context", "blocks": [[encoding("text", "tokenizer_2", c.prompt_tokens)]]},
+            {"input": "pooled", "blocks": [[encoding("clip", "tokenizer", c.clip_max_pos, rows = "end")]]},
+        ]
     return model(
         s,
         forward,
         checkpoints = checkpoints,
-        facts = {
-            "latent.channels": c.latent_ch,
-            "latent.spatial_compression": 8,
-            "latent.temporal_compression": 1,
-            "latent.first_frames": 1,
-        },
-        conditions = conditions if reads_text else None,
+        meta = meta,
     )
