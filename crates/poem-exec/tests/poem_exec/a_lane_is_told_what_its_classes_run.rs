@@ -101,7 +101,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "wan22_mini_nano-bf16-kv-bf16",
+            "wan2(size=mini_nano)-bf16-kv-bf16",
             &[
                 (
                     &[("reading", "denoise"), ("stream", "latents")],

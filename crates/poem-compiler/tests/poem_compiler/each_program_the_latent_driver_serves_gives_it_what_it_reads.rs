@@ -93,11 +93,11 @@ const APART: [&str; 20] = [
     "sd15(size=base)",
     "sd35(size=large)",
     "sdxl(size=base_1p0)",
-    "wan21_t2v_1p3b.poem",
-    "wan22_mini_d128.poem",
-    "wan22_mini_nano.poem",
-    "wan22_t2v_a14b.poem",
-    "wan22_ti2v_5b.poem",
+    "wan2(size=t2v_1p3b)",
+    "wan2(size=mini_d128)",
+    "wan2(size=mini_nano)",
+    "wan2(size=t2v_a14b)",
+    "wan2(size=ti2v_5b)",
     "z_image(size=mini)",
 ];
 
