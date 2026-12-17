@@ -9,15 +9,14 @@ use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 
 pub use poem_ir::{Platform, Trace};
 
-use crate::catalog::{Deployment, catalog};
+use crate::catalog::Deployment;
 
+/// The deployment `name` names: the program served, which is the one
+/// deployment a process serves.
 pub fn deployment(name: &str) -> Result<Deployment> {
-    if let Some(served) = crate::catalog::served_program().filter(|d| d.name == name) {
-        return Ok(served);
-    }
-    catalog()
-        .parse(name)
-        .ok_or_else(|| anyhow!("{}", no_such_deployment(name)))
+    crate::catalog::served_program()
+        .filter(|d| d.name == name)
+        .ok_or_else(|| anyhow!("{name:?} names no deployment: no program serves it"))
 }
 
 /// The trace each rank of the deployment `name` runs.
@@ -25,17 +24,6 @@ pub fn trace(name: &str, platform: Platform) -> Result<Trace> {
     deployment(name)?
         .try_trace(platform)
         .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why}"))
-}
-
-fn no_such_deployment(name: &str) -> String {
-    format!(
-        "{name:?} names no deployment of a model this build ships; it lists:\n  {}",
-        catalog()
-            .deployments()
-            .map(|deployment| deployment.name.as_str())
-            .collect::<Vec<_>>()
-            .join("\n  ")
-    )
 }
 
 /// What a deployment config changes about the deployment its checkpoint
@@ -232,174 +220,6 @@ pub(crate) fn not_an_artifact(checkpoint: &Path) -> anyhow::Error {
     )
 }
 
-/// How many of the tensors `metadata` lists no plane of `contract` reads.
-///
-/// A deployment that fits a checkpoint while leaving some of its tensors
-/// unread is a weaker reading of it than one that reads them: a 12-layer
-/// encoder fits a 6-layer deployment of the same width (it reads layers
-/// 0..6 and drops the rest), and nothing but the count of what is left over
-/// tells the two apart when no configuration states the depth. Leftovers are
-/// not refused outright: releases carry tensors no deployment reads (a BERT
-/// pooler, a `position_ids` buffer, a vision tower a text deployment skips).
-fn unread(metadata: &Metadata, contract: &ModelContract) -> usize {
-    let read: std::collections::HashSet<&str> = contract
-        .tensors
-        .iter()
-        .flat_map(|tensor| tensor.expr.sources())
-        .collect();
-    metadata
-        .weights()
-        .filter(|tensor| !read.contains(tensor.name.as_str()))
-        .count()
-}
-
-#[must_use]
-pub fn conversion_contract(
-    source: &ztensor::Source,
-    metadata: &Metadata,
-    platform: Platform,
-) -> Option<(String, ModelContract)> {
-    let target = convert_target();
-    let cat = catalog();
-    // A deployment that lands the checkpoint's own codes is preferred; one
-    // that re-quantizes some plane of it, or widens its codes to a float
-    // plane, is taken only when none does (a quantized release at a grouping
-    // no deployment ships as stored), the one re-coding the fewest first.
-    // Among those alike, the one leaving the fewest of the checkpoint's
-    // tensors unread (`unread`) wins, the catalog's order breaking ties: a
-    // deployment that reads a prefix of the layers is not taken over one
-    // that reads them all.
-    let mut best: Option<((usize, usize), String, ModelContract)> = None;
-    for deployment in cat.candidates().into_iter().cloned() {
-        let contract = match deployment.contract(source, platform) {
-            Ok(contract) => contract,
-            Err(why) => {
-                tracing::debug!(
-                    deployment = %deployment.name,
-                    "identify: does not read this source: {why}"
-                );
-                continue;
-            }
-        };
-        let requantized = requantized_planes(&contract) + widened_planes(source, &contract);
-        if best
-            .as_ref()
-            .is_some_and(|((fewest, _), _, _)| *fewest < requantized)
-        {
-            continue;
-        }
-        if requantized > 0 {
-            tracing::debug!(
-                deployment = %deployment.name,
-                "identify: reads it only by re-coding {requantized} quantized plane(s); kept as a fallback"
-            );
-        }
-        match checkpoint::plan::compile(metadata, &contract, target.clone()) {
-            Ok(_) => {
-                let key = (requantized, unread(metadata, &contract));
-                if key == (0, 0) {
-                    return Some((deployment.name, contract));
-                }
-                if best.as_ref().is_none_or(|(fewest, _, _)| key < *fewest) {
-                    if key.1 > 0 {
-                        tracing::debug!(
-                            deployment = %deployment.name,
-                            "identify: leaves {} of the checkpoint's tensors unread; kept \
-                             unless another reads more of them",
-                            key.1
-                        );
-                    }
-                    best = Some((key, deployment.name, contract));
-                }
-            }
-            Err(why) => {
-                tracing::debug!(
-                    deployment = %deployment.name,
-                    "identify: reads it but does not compile: {why}"
-                );
-            }
-        }
-    }
-    best.map(|(_, name, contract)| (name, contract))
-}
-
-/// How many of `contract`'s float planes decode MLX affine codes the
-/// checkpoint stores: a bf16 deployment reads a 4-bit release only by
-/// widening it, where a 4-bit one lands its codes.
-fn widened_planes(source: &ztensor::Source, contract: &ModelContract) -> usize {
-    use checkpoint::types::Encoding;
-    use std::collections::{HashMap, HashSet};
-    let by_name: HashMap<&str, &checkpoint::contract::TensorContract> = contract
-        .tensors
-        .iter()
-        .map(|t| (t.name.as_str(), t))
-        .collect();
-    let codes = |name: &str| {
-        name.strip_suffix(".weight").is_some_and(|stem| {
-            source.get(&format!("{stem}.scales")).is_some()
-                && source.get(&format!("{stem}.biases")).is_some()
-        })
-    };
-    // Whether `t` reads MLX codes, directly or through the planes it reads.
-    let reads_codes = |t: &checkpoint::contract::TensorContract| {
-        let mut seen = HashSet::new();
-        let mut stack = vec![t];
-        while let Some(t) = stack.pop() {
-            if !seen.insert(t.name.as_str()) {
-                continue;
-            }
-            if t.expr.sources().iter().any(|name| codes(name)) {
-                return true;
-            }
-            stack.extend(
-                t.expr
-                    .outputs()
-                    .iter()
-                    .filter_map(|name| by_name.get(name).copied()),
-            );
-        }
-        false
-    };
-    contract
-        .tensors
-        .iter()
-        .filter(|t| matches!(t.visibility, checkpoint::contract::Visibility::Public))
-        .filter(|t| matches!(t.encoding, Encoding::Raw(_)))
-        .filter(|t| reads_codes(t))
-        .count()
-}
-
-/// How many of `contract`'s published planes are quantized from codes the
-/// checkpoint stores quantized otherwise: the fallback re-quantizing the
-/// fewest stays closest to the release.
-fn requantized_planes(contract: &ModelContract) -> usize {
-    use checkpoint::types::Encoding;
-    contract
-        .tensors
-        .iter()
-        .filter(|stored| {
-            stored.name.strip_suffix(".stored").is_some_and(|name| {
-                matches!(stored.encoding, Encoding::Quant(_))
-                    && contract
-                        .tensors
-                        .iter()
-                        .any(|t| t.name == name && matches!(t.encoding, Encoding::Quant(_)))
-            })
-        })
-        .count()
-        + usize::from(
-            poem_compiler::catalog::requantizes(contract).is_some()
-                && !contract.tensors.iter().any(|t| t.name.ends_with(".stored")),
-        )
-}
-
-fn convert_target() -> checkpoint::plan::StorageTarget {
-    checkpoint::plan::StorageTarget {
-        tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,
-        ..checkpoint::plan::StorageTarget::default()
-    }
-}
-
 pub fn checkpoint_metadata(checkpoint: &Path) -> Result<Metadata> {
     if checkpoint.is_dir() {
         parse_metadata(checkpoint).map_err(|error| anyhow!("reading {checkpoint:?}: {error}"))
@@ -408,8 +228,8 @@ pub fn checkpoint_metadata(checkpoint: &Path) -> Result<Metadata> {
     }
 }
 
-/// The contract `trace`'s params land from `checkpoint` by, as this build's
-/// catalog reads it (`Catalog::contract_for`).
+/// The contract `trace`'s params land from `checkpoint` by: the served
+/// program's, over the artifact it was made over.
 pub fn contract_for(
     trace: &Trace,
     checkpoint: &Path,
@@ -562,19 +382,6 @@ mod tests {
         assert_eq!(draft_depth_of("not json"), 0);
     }
 
-    fn a_checkpoint_no_row_reads(path: &Path) {
-        let mut writer = ztensor::Writer::create(path).expect("create the checkpoint");
-        writer
-            .add(
-                "a.tensor.no.model.in.this.catalog.reads",
-                vec![1u64],
-                ztensor::Leaf::U8,
-                &[0u8],
-            )
-            .expect("write the stranger");
-        writer.finish().expect("finish the checkpoint");
-    }
-
     /// A sparse safetensors snapshot of a Hugging Face BertModel 384 wide
     /// and `layers` deep (all-MiniLM-L6-v2's and bge-small-en-v1.5's
     /// geometry), its pooler included and no config.json beside it: only
@@ -649,6 +456,27 @@ mod tests {
             .expect("leave the data a hole");
     }
 
+    /// How many of the tensors `metadata` lists no plane of `contract` reads.
+    ///
+    /// A deployment that fits a checkpoint while leaving some of its tensors
+    /// unread is a weaker reading of it than one that reads them: a 12-layer
+    /// encoder fits a 6-layer deployment of the same width (it reads layers
+    /// 0..6 and drops the rest), and nothing but the count of what is left over
+    /// tells the two apart when no configuration states the depth. Leftovers are
+    /// not refused outright: releases carry tensors no deployment reads (a BERT
+    /// pooler, a `position_ids` buffer, a vision tower a text deployment skips).
+    fn unread(metadata: &Metadata, contract: &ModelContract) -> usize {
+        let read: std::collections::HashSet<&str> = contract
+            .tensors
+            .iter()
+            .flat_map(|tensor| tensor.expr.sources())
+            .collect();
+        metadata
+            .weights()
+            .filter(|tensor| !read.contains(tensor.name.as_str()))
+            .count()
+    }
+
     #[test]
     fn a_deeper_checkpoint_is_not_read_as_a_shallower_entry_of_its_width() {
         for (layers, expected) in [(12, "bge_small_en_v1p5"), (6, "all_minilm_l6_v2")] {
@@ -669,30 +497,5 @@ mod tests {
                 "`{expected}` leaves only the pooler unread"
             );
         }
-    }
-
-    #[test]
-    fn load_every_case() {
-        the_unnamed_door_still_answers_nothing_for_a_checkpoint_no_row_reads();
-        the_rows_first_fits_wins_hides_are_reachable_by_name();
-    }
-
-    fn the_unnamed_door_still_answers_nothing_for_a_checkpoint_no_row_reads() {
-        let dir = tempfile::tempdir().expect("a scratch directory");
-        let path = dir.path().join("stranger.zt");
-        a_checkpoint_no_row_reads(&path);
-        let source = ztensor::Source::open(&path).expect("open the checkpoint");
-        let metadata = checkpoint_metadata(&path).expect("read the checkpoint");
-
-        assert!(conversion_contract(&source, &metadata, Platform::Cuda).is_none());
-    }
-
-    fn the_rows_first_fits_wins_hides_are_reachable_by_name() {
-        let name = "gemma4-e4b-vision-bf16-kv-bf16";
-        assert!(
-            catalog().deployment(name).is_some(),
-            "`{name}` is the row this override exists to reach, and the \
-             catalog no longer ships it under that name"
-        );
     }
 }

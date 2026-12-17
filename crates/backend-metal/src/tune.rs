@@ -1813,42 +1813,6 @@ mod tests {
     }
 
     #[test]
-    fn the_census_is_the_catalogs() {
-        use std::collections::BTreeMap;
-        let mut by: BTreeMap<(u64, u64), u64> = BTreeMap::new();
-        for d in poem_compiler::catalog::deployments() {
-            let Ok(trace) = d.try_trace(poem::Platform::Metal) else {
-                continue;
-            };
-            for p in &trace.params {
-                let quantised = format!("{:?}", p.dtype);
-                if quantised.starts_with('U') && quantised.contains('g') && p.shape.len() == 2 {
-                    let (n, k) = (p.shape[0], p.shape[1]);
-                    if (256..100_000).contains(&n) && k >= 256 {
-                        *by.entry((n, k)).or_default() += 1;
-                    }
-                }
-            }
-        }
-        let mut heaviest: Vec<((u64, u64), u64)> = by.into_iter().collect();
-        heaviest.sort_by_key(|((n, k), c)| std::cmp::Reverse(n * k * c));
-        let want: Vec<(u32, u32, u32)> = heaviest
-            .iter()
-            .take(CENSUS.len())
-            .map(|((n, k), c)| (*n as u32, *k as u32, *c as u32))
-            .collect();
-        assert_eq!(
-            CENSUS,
-            want.as_slice(),
-            "the catalog's heaviest bank shapes moved; `CENSUS` should read:\n{}",
-            want.iter()
-                .map(|(n, k, c)| format!("    ({n}, {k}, {c}),"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-    }
-
-    #[test]
     fn measurements_read_back_as_written() {
         let (base, _) = crate::chip::resolve(
             "Apple M4 Max",

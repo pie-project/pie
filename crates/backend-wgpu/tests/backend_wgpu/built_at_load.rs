@@ -21,7 +21,7 @@ fn build(shell: &Shell, name: &str) -> Vec<&'static str> {
 
 #[test]
 fn the_bind_walks_builds_are_the_loads_and_any_other_is_counted() {
-    let Some(mut shell) = load(&fixture("qwen3-micro-text", None), CONTEXT) else {
+    let Some(mut shell) = load(&fixture("qwen3(size=sim)", None), CONTEXT) else {
         return;
     };
     shell.built_serving();
