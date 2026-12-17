@@ -140,8 +140,8 @@ def qwen25(c, layers = None, yarn = None):
         logits = ops.linear.lm_head(x, s.embed if s.head == None else s.head)
         output("logits", logits)
 
-    # Imported to `target`, as the older package lays the family out: the
-    # table and the head at the compute dtype, the projections at `target`.
+    # Imported to `target`: the table and the head at the compute dtype, the
+    # projections at `target`.
     def precisions(target):
         held = {"table": compute(target)}
         if not c.tied:

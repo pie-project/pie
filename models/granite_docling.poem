@@ -238,9 +238,8 @@ def granite_docling(c, layers = None, drafter = None):
             mx = ops.gather.rows(mh, inputs.readout_rows())
             output("draft_logits", ops.elemwise.scale(1.0 / c.logits_scaling, ops.linear.lm_head(mx, s.embed)))
 
-    # Imported to `target`, as the older package lays the family out: the
-    # trunk's projections at the target; the table, the tower and the draft
-    # head at the compute dtype.
+    # Imported to `target`: the trunk's projections at the target; the table,
+    # the tower and the draft head at the compute dtype.
     def precisions(target):
         held = {"table": compute(target), "tower": compute(target)}
         if drafter == "mtp":

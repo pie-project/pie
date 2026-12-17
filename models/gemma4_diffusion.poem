@@ -208,8 +208,8 @@ def diffusion_gemma(c, layers = None, experts = None):
         logits = logit_softcap(ops.linear.lm_head(x, s.embed), c.softcap)
         output("logits", logits)
 
-    # Imported to `target`, as the older package lays the model out: the
-    # embedding at the compute dtype, the router 8-bit under 4-bit codes.
+    # Imported to `target`: the embedding at the compute dtype, the router
+    # 8-bit under 4-bit codes.
     def precisions(target):
         return {
             "table": compute(target),

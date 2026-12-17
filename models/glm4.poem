@@ -143,9 +143,8 @@ def glm4(c, layers = None, experts = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`, as the older package lays the family out: the
-    # router at the compute dtype; under a release's own encoding (FP8,
-    # NVFP4) the table and the head too.
+    # Imported to `target`: the router at the compute dtype; under a release's
+    # own encoding (FP8, NVFP4) the table and the head too.
     def precisions(target):
         released = [dtype.e4m3tile128, dtype.e4m3tile128a8, dtype.e4m3g128, dtype.e4m3g128a8, dtype.nvfp4, dtype.nvfp4a4]
         table = compute(target) if target in released else target

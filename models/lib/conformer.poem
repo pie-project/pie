@@ -14,8 +14,7 @@
 load("./elemwise.poem", "residual_add")
 load("./nn.poem", "conv3d", "layernorm")
 
-# A subsampler's convolutions, by the field names the older packages gave
-# them: the stem, then each depthwise one and its pointwise.
+# A subsampler's convolutions, by their field names: the stem, then each depthwise one and its pointwise.
 CONVS = ["conv0", "dw0", "pw0", "dw1", "pw1"]
 
 def subsampler(c, names = CONVS, causal = False):

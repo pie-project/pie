@@ -218,8 +218,7 @@ def qwen3_asr(c):
         s.audio.encoder(reading("audio.encode"))
         return s.text(reading("text"))
 
-    # Imported to `target`, as the older package lays it out: the audio
-    # tower always computes.
+    # Imported to `target`: the audio tower always computes.
     def precisions(target):
         return {"tower": compute(target)}
 

@@ -122,8 +122,8 @@ def bert(c, layers = None):
             y = layer(y, inputs, rows, rel_table)
         output("embeddings", pooled_embedding(y, inputs, c.pooling))
 
-    # Imported to `target`, as the older package lays it out: the table at
-    # the compute dtype, the projections at the target.
+    # Imported to `target`: the table at the compute dtype, the projections at
+    # the target.
     def precisions(target):
         return {"table": compute(target)}
 

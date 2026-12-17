@@ -253,8 +253,8 @@ def gpt_oss(c, layers = None, experts = None):
             output("mtp.drafts", ops.sampling.argmax([dlogits]))
         output("logits", logits)
 
-    # Imported to `target`, as the older package lays the family out: the
-    # router 8-bit under 4-bit codes; the experts MXFP4 whatever the target.
+    # Imported to `target`: the router 8-bit under 4-bit codes; the experts
+    # MXFP4 whatever the target.
     def precisions(target):
         four = target in [dtype.u4g64, dtype.u4g32]
         return {"router": dtype.u8g64 if four else target, "experts": dtype.mxfp4}

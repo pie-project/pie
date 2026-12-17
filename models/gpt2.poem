@@ -81,8 +81,7 @@ def gpt2(c, layers = None):
         x = ops.gather.rows(s.ln_f(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.wte))
 
-    # Imported to `target`, as the older package lays GPT-2 out: its table
-    # stays at the compute dtype.
+    # Imported to `target`: its table stays at the compute dtype.
     def precisions(target):
         return {"table": compute(target)}
 

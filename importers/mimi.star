@@ -35,8 +35,8 @@ def read_tf(b, tf, pfx):
 def read_codebooks(b, codes, books, c):
     """Each codebook its `embed_sum` over its `cluster_usage`, stacked."""
     # Derived from running statistics (kept f32 by the release), the table
-    # is no weight stored at a dtype: it holds its group's precision, as the
-    # older package held it at its deployment's, so the survey of stored
+    # is no weight stored at a dtype: it holds its group's precision, so the
+    # survey of stored
     # dtypes does not note it.
     if not b.reads_weights:
         return

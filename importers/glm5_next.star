@@ -2,9 +2,8 @@
 # `models/glm5_next.poem` makes: Transformers' names
 # (`model.language_model.`, the tower under `model.visual.`, the draft head
 # the layer after the last), the release's FP8 (128-square blocks beside
-# `*_scale_inv`) or mlx's codes. The older package's overlay of an imported
-# artifact (`aux.`) is no source a program reads: an artifact is refused
-# until it can be. Each weight is read under its canonical name, the path of
+# `*_scale_inv`) or mlx's codes. An artifact's overlay (`aux.`) is no source
+# a program reads: such an artifact is refused. Each weight is read under its canonical name, the path of
 # its field in the model's state.
 
 load("./lib/codec.star", "bank", "dequantized", "flattened", "kept", "land", "product", "read_expr", "read_tensor", "read_weight", "squeezed")
@@ -22,9 +21,9 @@ def one(b, r, w, name, part = None):
     read_weight(b, w, name, quantized = "read", part = part)
 
 def leg(b, r, w, name, part = None):
-    """A projection the older package joins with its siblings: from the
-    release, as stored where `w` keeps its encoding, else dequantized to
-    bf16 and encoded to `w`'s dtype; from mlx, as stored."""
+    """A projection: from the release, as stored where `w` keeps its
+    encoding, else dequantized to bf16 and encoded to `w`'s dtype; from mlx,
+    as stored."""
     if not b.reads_weights:
         b.reads_leaf(w, name)
         if part != None:

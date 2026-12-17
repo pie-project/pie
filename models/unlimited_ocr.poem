@@ -497,10 +497,9 @@ def unlimited_ocr(c, layers = None, experts = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`, as the older package lays the family out: the
-    # attention and dense projections and the routed experts at the target;
-    # the table, the head, the router, the shared experts and the tower at
-    # the compute dtype.
+    # Imported to `target`: the attention and dense projections and the routed
+    # experts at the target; the table, the head, the router, the shared
+    # experts and the tower at the compute dtype.
     def precisions(target):
         dense = compute(target)
         return {"table": dense, "head": dense, "router": dense, "shared": dense, "tower": dense}

@@ -86,8 +86,7 @@ def gpt_neox(c, layers = None):
         x = ops.gather.rows(s.final_layer_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`, as the older package lays GPT-NeoX out: its
-    # table and head stay at the compute dtype.
+    # Imported to `target`: its table and head stay at the compute dtype.
     def precisions(target):
         return {"table": compute(target), "head": compute(target)}
 

@@ -545,7 +545,7 @@ def gemma4(c):
         fail("the trunk has a layer of each reading")
 
     # The drafters this size has, in the order a deployment naming none
-    # would be served the first: none of them, as the older package served.
+    # would be served the first: none of them.
     drafters = []
     fields = dict(
         embed = embed(c.vocab, c.hidden, group = "table"),
@@ -724,8 +724,8 @@ def gemma4(c):
             assistant(s.embed, inputs, positions, x, logits)
         output("logits", logits)
 
-    # Imported to `target`, as the older package lays the family out: the
-    # router 8-bit under 4-bit codes, the vision encoder at the compute dtype.
+    # Imported to `target`: the router 8-bit under 4-bit codes, the vision
+    # encoder at the compute dtype.
     def precisions(target):
         held = {}
         if moe_ != None:

@@ -313,10 +313,10 @@ def inkling2(c, experts = "widened"):
         x = s.final_norm(blend(c, normed(c, h), blocks, s.out_q, s.ones))
         output("logits", logit_softcap(ops.linear.lm_head(x, s.unembed), c.logit_cap))
 
-    # Imported to `target`, as the older package lays the family out: the
-    # message gates, the router and the experts (widened from the release's
-    # codes) at the compute dtype, packed experts in their layers' formats;
-    # the attention projections, the embedding and the head at the target.
+    # Imported to `target`: the message gates, the router and the experts
+    # (widened from the release's codes) at the compute dtype, packed experts
+    # in their layers' formats; the attention projections, the embedding and
+    # the head at the target.
     def precisions(target):
         held = compute(target)
         if packed:

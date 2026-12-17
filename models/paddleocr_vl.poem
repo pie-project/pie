@@ -183,8 +183,8 @@ def paddleocr_vl(c, layers = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`, as the older package lays the family out: the
-    # trunk's projections at the target, the rest at the compute dtype.
+    # Imported to `target`: the trunk's projections at the target, the rest at
+    # the compute dtype.
     def precisions(target):
         return {"table": compute(target), "head": compute(target), "tower": compute(target)}
 

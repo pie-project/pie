@@ -132,8 +132,8 @@ def llama(c, layers = None, experts = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    # Imported to `target`, as the older packages lay the family out: the
-    # table, the head and a router at the target's compute dtype.
+    # Imported to `target`: the table, the head and a router at the target's
+    # compute dtype.
     def precisions(target):
         held = {"table": compute(target), "head": compute(target)}
         if routed:

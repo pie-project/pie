@@ -1,9 +1,8 @@
 # An importer's reads, staged: `reads(b)` is a handle whose methods read as
 # `b`'s own do where weights are read, and only note each weight's tensors
 # where the reads are probed (`b.reads_weights` False), as the readers of
-# `./codec.star` do. A reader written against an older package's `reads`
-# (its `read`, `read_expr`, `read_over`, `push`, `extend`) keeps its shape;
-# a call whose tensors its arguments do not name names them (`names = ...`),
+# `./codec.star` do. Its methods are `read`, `read_expr`, `read_over`, `push`
+# and `extend`; a call whose tensors its arguments do not name names them (`names = ...`),
 # and `w`, the weight they land, where it is no `tensor`'s. `note(w, names)`
 # notes a weight's tensors where the reads are probed, and tells whether they
 # are: a reader that reads nothing then returns.
