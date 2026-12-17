@@ -478,8 +478,10 @@ pub fn contract_for(
     trace: &Trace,
     checkpoint: &Path,
 ) -> std::result::Result<ModelContract, String> {
-    // The program served reads the checkpoint it was made over.
-    if let Some(served) = crate::catalog::served_program().filter(|d| d.name == trace.name) {
+    // The program served reads the checkpoint it was made over, each
+    // pipeline stage of it too.
+    let (base, _) = crate::catalog::strip_pp_suffix(&trace.name);
+    if let Some(served) = crate::catalog::served_program().filter(|d| d.name == base) {
         let source = checkpoint::file::snapshot::open(checkpoint)
             .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
         return served.contract(&source, trace.platform).map_err(|error| {
@@ -553,10 +555,14 @@ fn request_inner(
     lower: bool,
 ) -> Result<LoadRequest> {
     let trace = if let Some(served) = crate::catalog::served_program() {
-        // A program serves its checkpoint as stored, on one rank: of a
-        // config, its kv alone.
+        // A program serves its checkpoint as stored, on one rank but for a
+        // canonical artifact's: of a config, its kv and ranks alone.
         let deploy = composed(&served.name, served.deploy.clone(), overrides)?;
-        if deploy.tp != 1 || deploy.ep != 1 {
+        // A canonical artifact's ranks each cut their share of it at load.
+        let canonical = served
+            .program()
+            .is_some_and(|s| s.stored() == crate::catalog::Stored::Canonical);
+        if !canonical && (deploy.tp != 1 || deploy.ep != 1) {
             return Err(anyhow!(
                 "`{}` serves a checkpoint on one rank; {} tensor and {} expert ranks band \
                  their shares out of an artifact",
@@ -601,6 +607,7 @@ fn request_inner(
         // The step builder's rules: the engine computes the set of step
         // compositions it will be sent from them before its arm walk.
         steps: ::engine::StepRules::runtime(),
+        contract: None,
     })
 }
 

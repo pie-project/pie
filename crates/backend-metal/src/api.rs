@@ -875,6 +875,7 @@ impl Engine for Metal {
             ordinal,
             frames_in_flight,
             steps,
+            contract: _,
         } = request;
 
         if ordinal > 0 {

@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use poem::star::{Package, Shelf, Source};
-pub use poem_compiler::catalog::{Catalog, Deployment, Refused, Tree, requantizes};
+pub use poem_compiler::catalog::{
+    Catalog, Deployment, Refused, Stored, Tree, requantizes, strip_pp_suffix,
+};
 pub use poem_compiler::identify::Unidentified;
 
 /// The models one directory ships, as first read from it.
@@ -559,6 +561,16 @@ pub fn serve_program(
     let formats = checkpoint::file::formats::artifact_formats(&src)
         .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
     let deployment = match formats {
+        // A canonical artifact states no layout: each platform lays its
+        // weights out, and each rank cuts its share, at load.
+        Some(formats) if layout.is_none() => {
+            let platform = platform.ok_or_else(|| {
+                Refused(format!(
+                    "{checkpoint:?} is a canonical artifact, laid out for the platform it is                      served on, and the boot names none"
+                ))
+            })?;
+            Deployment::of_canonical(program, &name, &src, &formats, None, kv, 1, 1, platform)?
+        }
         Some(formats) => {
             let platform = platform
                 .or_else(|| {

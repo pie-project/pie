@@ -96,6 +96,7 @@ fn load(engine: &mut backend_cerebras::CerebrasEngine, ckpt: &Path) -> engine::c
             ordinal: 0,
             frames_in_flight: 1,
             steps: Default::default(),
+            contract: None,
         })
         .expect("flux2-mini loads, its stream programs compiled on load")
         .caps

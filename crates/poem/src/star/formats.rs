@@ -866,6 +866,10 @@ thread_local! {
     /// The weights whose readers stated, while a checkpoint is read, the
     /// dtype their read yields, each at it: checked against what it lands.
     pub(crate) static YIELDED: RefCell<Vec<Weight>> = const { RefCell::new(Vec::new()) };
+    /// Set while a program's declared weights are listed
+    /// (`Program::declared_weights`): the weights an own read lands, in
+    /// place of landing them.
+    pub(crate) static DECLARING: RefCell<Option<Vec<Weight>>> = const { RefCell::new(None) };
     /// The weights the compiler joins for the deployment being read.
     pub(crate) static JOINS: RefCell<Vec<crate::Join>> = const { RefCell::new(Vec::new()) };
     /// The weights the compiler lays out tiled for the deployment being read.
@@ -928,6 +932,21 @@ pub(crate) fn resolved(mut w: Weight) -> Weight {
         });
     }
     w
+}
+
+/// Each weight below `value` (a program's named state) read as an artifact
+/// of the program holds it: by its own name, this rank's share, cut as the
+/// deployment being read cuts it.
+pub(crate) fn own_reads(value: Value<'_>, out: &mut Vec<Read>) {
+    if let Some(w) = value.downcast_ref::<crate::star::values::WeightValue>() {
+        out.push(Read::Own(resolved(w.0.clone())));
+    } else if let Some(m) = crate::star::module::Module::from_value(value) {
+        own_reads(m.state, out);
+    } else if let Some(s) = starlark::values::structs::StructRef::from_value(value) {
+        s.iter().for_each(|(_, v)| own_reads(v, out));
+    } else if let Some(l) = starlark::values::list::ListRef::from_value(value) {
+        l.iter().for_each(|v| own_reads(v, out));
+    }
 }
 
 /// The weight `value` is, cut as the deployment being read cuts it.

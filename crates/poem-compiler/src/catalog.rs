@@ -31,9 +31,29 @@ pub struct Served {
     pub program: Arc<Program>,
     pub knobs: Knobs,
     digest: String,
-    /// Whether it serves an artifact, its planes as the lowered trace names
-    /// them, not a release its formats read.
-    artifact: bool,
+    /// What it serves: a release, or an artifact.
+    stored: Stored,
+}
+
+impl Served {
+    /// What it serves.
+    #[must_use]
+    pub fn stored(&self) -> Stored {
+        self.stored
+    }
+}
+
+/// What a program serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stored {
+    /// A release, which its formats read.
+    Release,
+    /// An artifact, its planes as one platform's lowered trace names them.
+    Lowered,
+    /// A canonical artifact: each weight by its canonical name at its
+    /// declared dtype, which each platform lays out, and each rank cuts its
+    /// share of, at load.
+    Canonical,
 }
 
 /// One deployment of one model, under the name it is served by.
@@ -151,6 +171,64 @@ impl Deployment {
         ep: u32,
         platform: Platform,
     ) -> Result<Deployment, Refused> {
+        Deployment::of_stored(
+            program,
+            name,
+            src,
+            formats,
+            drafter,
+            kv,
+            tp,
+            ep,
+            platform,
+            Stored::Lowered,
+        )
+    }
+
+    /// The program `program` serving the canonical artifact `src` (each
+    /// weight by its canonical name, at the format `formats` states it), as
+    /// [`Deployment::of_artifact`] serves a lowered one: its weights laid out
+    /// for `platform`, each of its `tp` tensor and `ep` expert ranks cutting
+    /// its share at load.
+    #[allow(clippy::too_many_arguments)]
+    pub fn of_canonical(
+        program: Program,
+        name: &str,
+        src: &ztensor::Source,
+        formats: &BTreeMap<String, Dtype>,
+        drafter: Option<&str>,
+        kv: Option<Dtype>,
+        tp: u32,
+        ep: u32,
+        platform: Platform,
+    ) -> Result<Deployment, Refused> {
+        Deployment::of_stored(
+            program,
+            name,
+            src,
+            formats,
+            drafter,
+            kv,
+            tp,
+            ep,
+            platform,
+            Stored::Canonical,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn of_stored(
+        program: Program,
+        name: &str,
+        src: &ztensor::Source,
+        formats: &BTreeMap<String, Dtype>,
+        drafter: Option<&str>,
+        kv: Option<Dtype>,
+        tp: u32,
+        ep: u32,
+        platform: Platform,
+        kind: Stored,
+    ) -> Result<Deployment, Refused> {
         let program = Arc::new(program);
         let entry = program.entry().to_string();
         let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
@@ -197,7 +275,9 @@ impl Deployment {
                 parts: Some(serving.clone()),
                 ..Knobs::default()
             };
+            // A canonical artifact stores each weight under its own name.
             let joins = match program.trace(name, platform, &nominal) {
+                Ok(_) if kind == Stored::Canonical => Vec::new(),
                 Ok(trace) => lowering_of(&trace, tp).joins,
                 Err(why) => {
                     tried.push(format!("{candidate:?}: {why:#}"));
@@ -255,14 +335,28 @@ impl Deployment {
                 }
             };
             if let Origin::Program(s) = &mut served.origin {
-                Arc::get_mut(s).expect("one owner yet").artifact = true;
+                Arc::get_mut(s).expect("one owner yet").stored = kind;
             }
-            let read: BTreeSet<String> = served
-                .lowering(platform)
-                .read
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+            // What the served weights read: a canonical artifact's by their
+            // canonical names, a lowered one's by its trace's.
+            let read: BTreeSet<String> = match kind {
+                Stored::Canonical => match served.program() {
+                    Some(s) => s
+                        .program
+                        .declared_weights(&s.knobs)
+                        .map_err(|e| said(&e))?
+                        .into_iter()
+                        .map(|w| w.name)
+                        .collect(),
+                    None => BTreeSet::new(),
+                },
+                _ => served
+                    .lowering(platform)
+                    .read
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect(),
+            };
             let unread: Vec<&str> = objects
                 .iter()
                 .filter(|o| !read.contains(**o))
@@ -481,7 +575,7 @@ impl Deployment {
                 program,
                 knobs,
                 digest,
-                artifact: false,
+                stored: Stored::Release,
             })),
             model,
             deploy,
@@ -505,7 +599,7 @@ impl Deployment {
                         ..s.knobs.clone()
                     },
                     digest: s.digest.clone(),
-                    artifact: s.artifact,
+                    stored: s.stored,
                 })),
             ),
         };
@@ -636,6 +730,17 @@ impl Deployment {
         src: &ztensor::Source,
         platform: Platform,
     ) -> Result<ModelContract, poem::import::Error> {
+        if let Origin::Program(s) = &self.origin
+            && s.stored == Stored::Canonical
+        {
+            return s.program.import_own(
+                src,
+                platform,
+                &s.knobs,
+                &self.lowering(platform),
+                self.deploy.tp,
+            );
+        }
         whole(self.deploy.tp)?;
         match &self.origin {
             Origin::Package(p) => {
@@ -643,7 +748,7 @@ impl Deployment {
                     self.lowering(platform)
                 })
             }
-            Origin::Program(s) if s.artifact => {
+            Origin::Program(s) if s.stored == Stored::Lowered => {
                 let trace =
                     self.try_trace(platform)
                         .map_err(|why| poem::import::Error::Illegible {
@@ -1385,7 +1490,11 @@ impl Catalog {
     }
 }
 
-fn strip_pp_suffix(name: &str) -> (&str, Option<u32>) {
+/// The deployment a pipeline stage's trace (`{name}-pp{stage}of{stages}`,
+/// a `-tp{n}` after where the stage cuts its own ranks) is of, and the
+/// stage's tensor ranks where it states them.
+#[must_use]
+pub fn strip_pp_suffix(name: &str) -> (&str, Option<u32>) {
     let (without_tp, stage_tp) = if let Some((prefix, tp_str)) = name.rsplit_once("-tp")
         && !tp_str.is_empty()
         && tp_str.bytes().all(|b| b.is_ascii_digit())

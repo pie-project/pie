@@ -584,6 +584,7 @@ impl Engine for Xla {
             ordinal,
             frames_in_flight,
             steps,
+            contract: _,
         } = request;
         let mut boot = self.boot.clone();
         // A fire's inputs wait in the staging ring until it runs: one slot

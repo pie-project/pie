@@ -48,7 +48,7 @@ fn resolve_or_import_artifact(
         "wgpu" => poem_ir::Platform::Wgpu,
         other => panic!("unsupported backend {other}"),
     };
-    pack_snapshot_to_zt(hf_snap, "qwen3_0p6b", platform, &out);
+    pack_snapshot_to_zt(hf_snap, "qwen3_0p6b", &out);
     out
 }
 

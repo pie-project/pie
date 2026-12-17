@@ -2828,6 +2828,7 @@ mod tests {
                 ordinal: 0,
                 frames_in_flight: 2,
                 steps: engine::StepRules::default(),
+                contract: None,
             },
             comm: comm::CommConfig::default(),
             global_analysis: None,
@@ -3201,6 +3202,7 @@ mod tests {
             ordinal: 0,
             frames_in_flight: 1,
             steps: engine::StepRules::default(),
+            contract: None,
         };
         let get_folds = |snap: &BTreeMap<u32, ShardLiveSnapshot>, sid: u32| -> u64 {
             snap[&sid]
@@ -3554,6 +3556,7 @@ mod tests {
                 ordinal: 0,
                 frames_in_flight: 1,
                 steps: engine::StepRules::default(),
+                contract: None,
             },
             comm: comm::CommConfig::default(),
             global_analysis: None,
@@ -3673,6 +3676,7 @@ mod tests {
             ordinal: 0,
             frames_in_flight: 1,
             steps: engine::StepRules::default(),
+            contract: None,
         };
         let make_plan = |tp_rank: u32| ShardLoadPlan {
             handshake: engine::wire::ShardHandshake::default(),

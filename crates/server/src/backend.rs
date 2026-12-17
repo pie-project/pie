@@ -1917,6 +1917,17 @@ pub(crate) fn create_cpu_shard_group(
             }
             let mut req = base_request.clone();
             req.trace = stage_traces[&(s, t)].clone();
+            // A joined process holds no program to lay its stage out by: it
+            // is sent the contract.
+            if endpoint != "local"
+                && let engine::load::Checkpoint::Path(path) = &req.checkpoint
+                && let Ok(contract) = runtime::engine::load::contract_for(&req.trace, path)
+            {
+                req.contract = Some(
+                    serde_json::to_string(&contract)
+                        .map_err(|e| anyhow!("the stage {s} contract does not encode: {e}"))?,
+                );
+            }
             shard_plans.insert(
                 shard_id,
                 ShardLoadPlan {
@@ -1942,6 +1953,7 @@ pub(crate) fn create_cpu_shard_group(
                 if let Some(tok) = &auth_token {
                     cpu = cpu.with_auth_token(tok.clone());
                 }
+                let cpu = cpu.with_contract(runtime::engine::load::contract_for);
                 shard::Shard::loopback(Box::new(cpu))
             } else {
                 mesh.prejoined

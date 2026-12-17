@@ -93,6 +93,7 @@ fn load_req(trace: Trace, pp: u32) -> LoadRequest {
         ordinal: 0,
         frames_in_flight: u8::try_from(pp.max(1)).unwrap_or(1),
         steps: StepRules::default(),
+        contract: None,
     }
 }
 

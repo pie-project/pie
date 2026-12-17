@@ -389,6 +389,7 @@ impl Model {
                 ordinal: 0,
                 frames_in_flight: u8::try_from(knob("FRAMES", 1)).unwrap_or(1),
                 steps: Default::default(),
+                contract: None,
             })
             .unwrap_or_else(|why| {
                 // (the checkpoint goes with a load that fails too)
