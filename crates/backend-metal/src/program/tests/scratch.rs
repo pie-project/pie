@@ -187,7 +187,7 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
     let input = Channel::seeded([ROWS * width], dtype::f32);
     input.note_host_put();
     let output = Channel::new([ROWS], if argmax { dtype::i32 } else { dtype::f32 });
-    let taps = [(); 2].map(|()| Channel::new([ROWS, 2], dtype::u32));
+    let taps = [(); 2].map(|()| Channel::new([ROWS, 2], dtype::f32));
     let mut builder = Builder::new(width, 256);
     builder.stage(Stage::Epilogue, || {
         // Two leading dimensions keep the view and reduction in one region.
@@ -201,8 +201,8 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
         output.put(reshape(result, [ROWS]));
         if argmax {
             let values = reshape(values, [ROWS, width]);
-            taps[0].put(top_k(&values * 2.0f32, 2).1);
-            taps[1].put(top_k(&values * -2.0f32, 2).1);
+            taps[0].put(top_k(&values * 2.0f32, 2).0);
+            taps[1].put(top_k(&values * -2.0f32, 2).0);
         }
     });
     let trace = builder.build().unwrap();
@@ -252,7 +252,8 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
         instance: &instance,
         rings: &rings,
     };
-    let mut values = vec![0.0_f32; (ROWS * width) as usize];
+    let floor = if argmax { 0.5_f32 } else { 0.0 };
+    let mut values = vec![floor; (ROWS * width) as usize];
     let mut expected = Vec::new();
     for row in 0..ROWS {
         let index = row % (width - 1);
@@ -287,14 +288,13 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
         for (tap, channel) in [2, 3].into_iter().enumerate() {
             let expected: Vec<_> = (0..ROWS)
                 .flat_map(|row| {
-                    let peak = row % (width - 1);
                     if tap == 0 {
-                        [peak, width - 1]
+                        [2.0 * (row + 2) as f32, 2.0]
                     } else {
-                        [u32::from(peak == 0), 1 + u32::from(peak <= 1)]
+                        [-1.0, -1.0]
                     }
                 })
-                .flat_map(u32::to_le_bytes)
+                .flat_map(f32::to_le_bytes)
                 .collect();
             let actual = plane.instance_mut(instance).unwrap().take(channel).unwrap();
             assert_eq!(actual.as_deref(), Some(expected.as_slice()));
