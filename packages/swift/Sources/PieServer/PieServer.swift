@@ -34,7 +34,7 @@ public final class PieServer: Sendable {
         /// The architecture serving the artifact (`qwen35.poem`), as it was
         /// imported with `ztensor import --arch`.
         public var arch: String? = nil
-        /// The architecture's arguments (`["size": "0.8b"]`), each as `-a`
+        /// The architecture's arguments (`["size": "d0p8b"]`), each as `-a`
         /// states it in text.
         public var args: [String: String]? = nil
         /// The driver mounted at `/`: a name (`chatml`, shipped in the

@@ -21,7 +21,7 @@ pub struct LogitsArgs {
     #[arg(long, value_name = "FILE|PATH")]
     pub arch: Option<String>,
 
-    /// One of the architecture's arguments (`-a size=0.8b`), as `[model]
+    /// One of the architecture's arguments (`-a size=d0p8b`), as `[model]
     /// args`. Repeatable.
     #[arg(short = 'a', long = "arg", value_name = "KEY=VAL")]
     pub args: Vec<String>,

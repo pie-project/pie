@@ -61,7 +61,7 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
          * imported with `ztensor import --arch`.
          */
         @SerialName("arch") public var arch: String? = null
-        /** The architecture's arguments (`{"size": "0.8b"}`), as `-a` states each. */
+        /** The architecture's arguments (`{"size": "d0p8b"}`), as `-a` states each. */
         @SerialName("args") public var args: JsonObject? = null
         /**
          * The driver mounted at `/`: a name (`chatml`, shipped in

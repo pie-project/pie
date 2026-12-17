@@ -50,7 +50,7 @@ export interface StartOptions extends LoadOptions {
   model: string;
   /**
    * The boot config: an object, or TOML text. `arch` and `args` name the
-   * architecture serving the artifact (`qwen35.poem`, `{ size: "0.8b" }`), as
+   * architecture serving the artifact (`qwen35.poem`, `{ size: "d0p8b" }`), as
    * `[model] arch` and `args` do for `pie serve`. `driver` names the driver
    * mounted at `/` (`chatml`) and `driver_args` carries its knobs, as
    * `[routes."/"]` does (drivers/README.md gives each model's); with none

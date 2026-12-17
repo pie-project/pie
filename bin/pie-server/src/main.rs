@@ -350,7 +350,7 @@ mod tests {
             "--arch",
             "qwen35.poem",
             "-a",
-            "size=0.8b",
+            "size=d0p8b",
             "--arg",
             "layers=2",
             "-a",
@@ -366,7 +366,7 @@ mod tests {
         assert_eq!(cfg.model.name, "qwen35");
         let arch = cfg.model.arch().unwrap();
         assert_eq!(arch.file, "qwen35.poem");
-        assert_eq!(arch.args.to_string(), "layers=2 size=0.8b vision=false");
+        assert_eq!(arch.args.to_string(), "layers=2 size=d0p8b vision=false");
         assert_eq!(cfg.routes["/"].driver(), "chatml.wasm");
         // `-a` and `--driver` win over the file's; its other keys and
         // routes stand.
@@ -381,7 +381,7 @@ mod tests {
         ])
         .unwrap();
         let file = "[model]\nname = \"mine\"\nweights = \"x.zt\"\narch = \"qwen35.poem\"\n\
-                    args = { size = \"0.8b\", kv_dtype = \"e4m3\" }\n\
+                    args = { size = \"d0p8b\", kv_dtype = \"e4m3\" }\n\
                     [routes]\n\"/\" = \"chatml.wasm\"\n\"/v1/embeddings\" = \"embed.wasm\"\n";
         let cfg = build_config(file, None, &cli.common_overrides()).expect("valid config");
         assert_eq!(cfg.model.weights, "m.zt");
@@ -399,6 +399,6 @@ mod tests {
             assert!(build_config("", None, &cli.common_overrides()).is_err());
         }
         // The positional forms are gone.
-        assert!(Cli::try_parse_from(["pie-server", "qwen35_d0p8b", "/tmp/w"]).is_err());
+        assert!(Cli::try_parse_from(["pie-server", "qwen35(size=d0p8b)", "/tmp/w"]).is_err());
     }
 }

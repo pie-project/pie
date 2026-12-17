@@ -8,12 +8,15 @@ use poem::{Arg, Args};
 
 use crate::catalog::Refused;
 
-/// The arguments no program reads today: the kv dtype the deployment takes,
-/// and the target an import lands at (`precision`, `parts`, `drafter`).
+/// The arguments of the target an import lands at, which no program reads:
+/// its weights' precision and the parts it carries.
+const IMPORT_ONLY: [&str; 2] = ["precision", "parts"];
+
+/// The arguments a per-size entry does not read: the import's, and the kv
+/// dtype and drafter a family's `def model(...)` takes.
 ///
-/// SHIM(v2): each is a keyword argument of the parameterized families' `def
-/// model(...)`. Remove with the per-size entries.
-const NOT_PROGRAM: [&str; 4] = ["kv_dtype", "precision", "parts", "drafter"];
+/// SHIM(v2): remove with the per-size entries.
+const NOT_PER_SIZE: [&str; 4] = ["kv_dtype", "precision", "parts", "drafter"];
 
 /// An architecture file and the arguments it is served or imported under.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -138,12 +141,12 @@ impl Arch {
         })
     }
 
-    /// The arguments the program is opened with: all but those it does not
-    /// read ([`NOT_PROGRAM`]).
+    /// The arguments an entry's `def model(...)` is called with: all but
+    /// the import's ([`IMPORT_ONLY`]).
     fn program_args(&self) -> Args {
         self.args
             .iter()
-            .filter(|(key, _)| !NOT_PROGRAM.contains(key))
+            .filter(|(key, _)| !IMPORT_ONLY.contains(key))
             .map(|(key, value)| (key, value.clone()))
             .collect()
     }
@@ -207,9 +210,10 @@ impl Arch {
     }
 
     /// SHIM(v2): until each family is one `models/<family>.poem` taking
-    /// `def model(size=..., ...)`, `--arch qwen35.poem -a size=0.8b` opens the
-    /// per-size entry `qwen35_d0p8b` (or `qwen35_0p8b`) with the other
-    /// arguments. Remove with the per-size entries.
+    /// `def model(size=..., ...)` (as `qwen35.poem` is), `--arch
+    /// qwen38.poem -a size=27b` opens the per-size entry `qwen38_27b` (or
+    /// `qwen38_d27b`) with the other arguments. Remove with the per-size
+    /// entries.
     fn sized(&self) -> Result<(String, Args), Refused> {
         let stem = self.stem();
         let entries = crate::catalog::entries();
@@ -250,9 +254,9 @@ impl Arch {
                 ))
             })?;
         let args = self
-            .program_args()
+            .args
             .iter()
-            .filter(|(key, _)| *key != "size")
+            .filter(|(key, _)| *key != "size" && !NOT_PER_SIZE.contains(key))
             .map(|(key, value)| (key, value.clone()))
             .collect();
         Ok((entry, args))
@@ -332,27 +336,25 @@ mod tests {
     }
 
     #[test]
-    fn the_shim_opens_todays_per_size_entries() {
+    fn a_family_is_called_with_its_arguments_and_the_shim_opens_a_per_size_entry() {
         let why = named("qwen35", &[]).open().unwrap_err().0;
         assert!(why.contains("qwen35.poem"), "{why}");
-        // Today's entries bind `MODEL`, which takes no arguments.
-        assert!(
-            named("qwen35.poem", &["size=0.8b", "layers=2"])
-                .open()
-                .is_err()
-        );
-        assert!(named("qwen3_sim.poem", &[]).open().is_ok());
-        // A size selects today's per-size entry; the kv dtype is the boot's.
-        let opened = |arch: Arch| {
-            let program = arch.open().unwrap_or_else(|why| panic!("{}", why.0));
-            program.entry().to_string()
-        };
+        let opened = |arch: Arch| arch.open().unwrap_or_else(|why| panic!("{}", why.0));
+        // A family's `def model(...)` takes its arguments, the import's
+        // (`precision`) left out; bare, its defaults.
+        let program = opened(named(
+            "qwen35.poem",
+            &["size=d0p8b", "drafter=mtp", "precision=u4g64"],
+        ));
+        assert_eq!(program.entry(), "qwen35.poem");
+        assert_eq!(program.args().to_string(), "drafter=mtp size=d0p8b");
+        assert_eq!(opened(named("qwen35.poem", &[])).entry(), "qwen35.poem");
+        let why = named("qwen35.poem", &["size=0.8b"]).open().unwrap_err().0;
+        assert!(why.contains("d0p8b"), "{why}");
+        // SHIM: a family not yet one program opens its per-size entry; the
+        // kv dtype is the boot's.
         assert_eq!(
-            opened(named("qwen35.poem", &["size=0.8b"])),
-            "qwen35_d0p8b.poem"
-        );
-        assert_eq!(
-            opened(named("qwen3.poem", &["size=0.6b", "kv_dtype=bf16"])),
+            opened(named("qwen3.poem", &["size=0.6b", "kv_dtype=bf16"])).entry(),
             "qwen3_0p6b.poem"
         );
         let why = named("qwen3.poem", &["size=99b"]).open().unwrap_err().0;

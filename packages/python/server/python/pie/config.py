@@ -129,7 +129,7 @@ class ModelConfig:
     # of share/pie/models) or a path to one ("./my_model.poem"). Required: the
     # server serves no artifact whose architecture is unstated.
     arch: Optional[str] = None
-    # Its arguments ({"size": "0.8b", "kv_dtype": "e4m3"}), as `-a` states each.
+    # Its arguments ({"size": "d0p8b", "kv_dtype": "e4m3"}), as `-a` states each.
     args: Optional[dict] = None
     # The `.zt` artifact served, as `ztensor import` wrote it.
     weights: str | os.PathLike[str] = ""

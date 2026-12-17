@@ -1331,7 +1331,7 @@ mod tests {
         let why = unstated.model.arch().unwrap_err().to_string();
         assert!(why.contains("--arch"), "{why}");
         for (key, line) in [
-            ("spec", "spec = \"qwen35_d0p8b\""),
+            ("spec", "spec = \"qwen35(size=d0p8b)\""),
             ("source", "source = \"./x.zt\""),
             ("driver", "driver = \"chatml\""),
             ("driver_args", "driver_args = { thinks = false }"),

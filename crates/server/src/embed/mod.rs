@@ -51,7 +51,7 @@ pub struct Settings {
     /// artifact (`qwen35.poem`), as it was imported for.
     pub arch: Option<String>,
     /// See [`crate::config::ModelConfig::args`]: its arguments
-    /// (`{"size": "0.8b"}`).
+    /// (`{"size": "d0p8b"}`).
     #[serde(deserialize_with = "knobs")]
     pub args: Option<toml::Table>,
     /// The app's `share/pie` directory (`policies/default.wasm` in it), which
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn a_driver_and_its_knobs_are_the_root_route() {
         let settings = Settings::parse(
-            r#"{"arch": "qwen35.poem", "args": {"size": "0.8b"},
+            r#"{"arch": "qwen35.poem", "args": {"size": "d0p8b"},
                 "driver": "chatml", "driver_args": {"thinks": false, "depth": [1, 2.5]}}"#,
         )
         .unwrap();
@@ -289,7 +289,7 @@ mod tests {
         let args = serde_json::json!({"thinks": false, "depth": [1, 2.5]});
         assert_eq!(root.args_json("args").unwrap(), args);
         assert_eq!(config.model.arch.as_deref(), Some("qwen35.poem"));
-        assert_eq!(config.model.args["size"].as_str(), Some("0.8b"));
+        assert_eq!(config.model.args["size"].as_str(), Some("d0p8b"));
         assert_eq!(config.model.weights, "model.zt");
         // TOML states the same knobs.
         let settings = Settings::parse(

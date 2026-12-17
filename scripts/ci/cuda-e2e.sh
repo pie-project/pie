@@ -34,11 +34,11 @@ bash scripts/build-drivers.sh   # the route below serves chatml from drivers/tar
 # and `ztensor import` rebuilds a cached one whose records (pie.source/2,
 # its layout) are not this import's.
 snap="$cache_root/sources/Qwen--Qwen3.5-0.8B"
-artifact="$cache_root/Qwen--Qwen3.5-0.8B.qwen35-size=0.8b.cuda.zt"
+artifact="$cache_root/Qwen--Qwen3.5-0.8B.qwen35-size=d0p8b.cuda.zt"
 if [ ! -f "$snap/config.json" ]; then
     uvx --from huggingface_hub hf download Qwen/Qwen3.5-0.8B --local-dir "$snap"
 fi
-"$ztensor" import --arch qwen35.poem -a size=0.8b "$snap" --platform cuda --out "$artifact"
+"$ztensor" import --arch qwen35.poem -a size=d0p8b "$snap" --platform cuda --out "$artifact"
 "$ztensor" info "$artifact"
 
 cat > "$work/config.toml" <<TOML
@@ -47,7 +47,7 @@ listen = "127.0.0.1:$port"
 [model]
 name = "default"
 arch = "qwen35.poem"
-args = { size = "0.8b" }
+args = { size = "d0p8b" }
 weights = "$artifact"
 [runtime]
 cache_dir = "$work/cache"

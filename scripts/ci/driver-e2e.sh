@@ -19,7 +19,7 @@
 #   PIE_E2E_PROBE='python3 probe.py' ...     # also run a command, given the base URL
 #   PIE_E2E_BOOT_SECS=900 ...               # wait longer for the server to come up (default 240)
 #   PIE_E2E_ARTIFACT=model.zt ...            # serve this artifact instead of Qwen3.5-0.8B
-#   PIE_E2E_ARCH="qwen35.poem -a size=0.8b"  # the architecture serving it (`--arch`, `-a`)
+#   PIE_E2E_ARCH="qwen35.poem -a size=d0p8b"  # the architecture serving it (`--arch`, `-a`)
 #   PIE_E2E_INSTALL="name=file.wasm ..." ... # also install programs (system) under names
 #   PIE_E2E_SUITE=0 ...                      # skip the compat API suite
 #   PIE_E2E_RELEASE=1 ...                    # the daemons built --release (for timing)
@@ -67,7 +67,7 @@ for pair in ${PIE_E2E_INSTALL:-}; do
     echo "== $wasm ($hash) installed as $name"
 done
 
-arch="${PIE_E2E_ARCH:-qwen35.poem -a size=0.8b}"
+arch="${PIE_E2E_ARCH:-qwen35.poem -a size=d0p8b}"
 artifact="${PIE_E2E_ARTIFACT:-}"
 if [ -z "$artifact" ]; then
     snap="$cache_root/sources/Qwen--Qwen3.5-0.8B"
@@ -82,7 +82,7 @@ if [ -z "$artifact" ]; then
     # shellcheck disable=SC2086
     "$ztensor" import --arch $arch "$snap" --platform cuda --out "$artifact"
 fi
-# `qwen35.poem -a size=0.8b` as `[model]`'s keys.
+# `qwen35.poem -a size=d0p8b` as `[model]`'s keys.
 arch_file="${arch%% *}"
 arch_args=$(printf '%s\n' "${arch#"$arch_file"}" | grep -o -- '-a [^ ]*' | sed 's/^-a //' |
     awk -F= 'BEGIN { ORS = "" } {

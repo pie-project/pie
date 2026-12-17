@@ -10,8 +10,8 @@ from pie.server import Server
 async def main():
     cfg = Config(
         server=ServerConfig(listen="127.0.0.1:0"),
-        # ztensor import --arch qwen35.poem -a size=0.8b ./Qwen3.5-0.8B -o ./qwen35-0.8b.zt
-        model=ModelConfig(arch="qwen35.poem", args={"size": "0.8b"}, weights="./qwen35-0.8b.zt"),
+        # ztensor import --arch qwen35.poem -a size=d0p8b ./Qwen3.5-0.8B -o ./qwen35-0.8b.zt
+        model=ModelConfig(arch="qwen35.poem", args={"size": "d0p8b"}, weights="./qwen35-0.8b.zt"),
         routes={"/": Route(driver="chatml.wasm", args={"format": "qwen35"})},
         engine=EngineConfig(type="cuda", device=["cuda:0"]),
     )
