@@ -98,8 +98,6 @@ const NO_TEXT: &[&str] = &[
     "owl2_mini",
     "owlv2_base_patch16_ensemble",
     "owlv2_large_patch14_ensemble",
-    "parakeet_mini",
-    "parakeet_tdt_0p6b_v3",
     "pi0_base",
     "pi0_mini",
     "qwen3_reranker_0p6b",

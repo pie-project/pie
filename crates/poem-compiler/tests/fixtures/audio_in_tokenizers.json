@@ -142,7 +142,7 @@
  {
   "source": "nvidia/parakeet-tdt-0.6b-v3 tokenizer.json",
   "entries": [
-   "parakeet_tdt_0p6b_v3.poem"
+   "parakeet(size=tdt_0p6b_v3).poem"
   ],
   "vocab": 8193,
   "kind": "sentencepiece_bpe",

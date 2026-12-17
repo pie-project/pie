@@ -290,3 +290,137 @@ fn wav2vec2_reads_a_release_whole() {
     t.biased("lm_head", vocab, h);
     reads_whole("wav2vec2.poem", &["size=mini"], &t.release());
 }
+
+/// How a release names a FastConformer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// Transformers' `ParakeetForTDT`.
+    Parakeet,
+    /// Transformers' Nemotron ASR (a LayerNorm in the convolution).
+    Nemotron,
+    /// NeMo's own names, every projection biased (Cohere Transcribe).
+    Cohere,
+}
+
+/// A FastConformer encoder of `layers` layers, `d` wide, its subsampler's
+/// `ch` channels over `bands` bands, as `layout` names it.
+fn conformer(t: &mut Tensors, layout: Layout, layers: usize, d: usize, ch: usize, bands: usize) {
+    let heads = 4;
+    let ffn = 2 * d;
+    let (sub, stems, out) = match layout {
+        Layout::Parakeet => (
+            "encoder.subsampling.",
+            ["layers.0", "layers.2", "layers.3", "layers.5", "layers.6"],
+            "linear",
+        ),
+        Layout::Nemotron => (
+            "encoder.subsampling.",
+            [
+                "conv_in",
+                "layers.0.depthwise_conv",
+                "layers.0.pointwise_conv",
+                "layers.1.depthwise_conv",
+                "layers.1.pointwise_conv",
+            ],
+            "linear",
+        ),
+        Layout::Cohere => (
+            "encoder.pre_encode.",
+            ["conv.0", "conv.2", "conv.3", "conv.5", "conv.6"],
+            "out",
+        ),
+    };
+    for (i, stem) in stems.iter().enumerate() {
+        let shape = if i == 2 || i == 4 {
+            [ch, ch, 1, 1]
+        } else {
+            [ch, 1, 3, 3]
+        };
+        t.put(format!("{sub}{stem}.weight"), &shape);
+        t.put(format!("{sub}{stem}.bias"), &[ch]);
+    }
+    t.biased(format!("{sub}{out}"), d, ch * bands);
+    let cohere = layout == Layout::Cohere;
+    let (attn, pos, biases) = if cohere {
+        (
+            ["linear_q", "linear_k", "linear_v", "linear_out"],
+            "linear_pos",
+            ["pos_bias_u", "pos_bias_v"],
+        )
+    } else {
+        (
+            ["q_proj", "k_proj", "v_proj", "o_proj"],
+            "relative_k_proj",
+            ["bias_u", "bias_v"],
+        )
+    };
+    let proj = |t: &mut Tensors, stem: String, o: usize, i: usize| {
+        if cohere {
+            t.biased(stem, o, i);
+        } else {
+            t.linear(stem, o, i);
+        }
+    };
+    for l in 0..layers {
+        let p = format!("encoder.layers.{l}.");
+        for norm in [
+            "norm_feed_forward1",
+            "norm_self_att",
+            "norm_conv",
+            "norm_feed_forward2",
+            "norm_out",
+        ] {
+            t.norm(format!("{p}{norm}"), d);
+        }
+        for ff in ["feed_forward1", "feed_forward2"] {
+            proj(t, format!("{p}{ff}.linear1"), ffn, d);
+            proj(t, format!("{p}{ff}.linear2"), d, ffn);
+        }
+        for a in attn {
+            proj(t, format!("{p}self_attn.{a}"), d, d);
+        }
+        t.linear(format!("{p}self_attn.{pos}"), d, d);
+        for bias in biases {
+            t.put(format!("{p}self_attn.{bias}"), &[heads, d / heads]);
+        }
+        t.conv1d(format!("{p}conv.pointwise_conv1"), 2 * d, d, 1, cohere);
+        t.conv1d(format!("{p}conv.depthwise_conv"), d, 1, 9, cohere);
+        t.conv1d(format!("{p}conv.pointwise_conv2"), d, d, 1, cohere);
+        match layout {
+            Layout::Nemotron => t.norm(format!("{p}conv.norm"), d),
+            Layout::Parakeet | Layout::Cohere => {
+                let bn = if cohere {
+                    "conv.batch_norm"
+                } else {
+                    "conv.norm"
+                };
+                for leaf in ["weight", "bias", "running_mean", "running_var"] {
+                    t.put(format!("{p}{bn}.{leaf}"), &[d]);
+                }
+            }
+        }
+    }
+}
+
+/// A transducer's LSTM prediction network and joint head, as Transformers
+/// names them: `vocab` embedded, `outs` scored, `dd` wide.
+fn transducer(t: &mut Tensors, d: usize, dd: usize, vocab: usize, outs: usize) {
+    t.biased("encoder_projector", dd, d);
+    t.put("decoder.embedding.weight", &[vocab, dd]);
+    for i in 0..2 {
+        for leg in ["ih", "hh"] {
+            t.put(format!("decoder.lstm.weight_{leg}_l{i}"), &[4 * dd, dd]);
+            t.put(format!("decoder.lstm.bias_{leg}_l{i}"), &[4 * dd]);
+        }
+    }
+    t.biased("decoder.decoder_projector", dd, dd);
+    t.biased("joint.head", outs, dd);
+}
+
+#[test]
+fn parakeet_reads_a_release_whole() {
+    let mut t = Tensors::new("");
+    conformer(&mut t, Layout::Parakeet, 2, 256, 64, 16);
+    transducer(&mut t, 256, 256, 4096, 4096 + 5);
+    reads_whole("parakeet.poem", &["size=mini"], &t.release());
+}
