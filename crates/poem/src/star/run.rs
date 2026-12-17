@@ -17,11 +17,10 @@ use crate::star::forward::{TRAIL, Trail, hold_input};
 use crate::star::package::Package;
 use crate::star::values::{DtypeValue, alloc_precision};
 
-/// How a deployment reads a still: cut into `patch` × `patch` patches in
-/// `block` × `block` blocks, its tokens placed by mrope or in sequence,
-/// spelled between `prefix` and `suffix` (each empty for none) as
-/// `placeholder` tokens: one a block, `row_end` more after each row of
-/// blocks and `end` more after the last.
+/// How a deployment cuts a still: into `patch` × `patch` patches in
+/// `block` × `block` blocks, its tokens placed by mrope or in sequence, one
+/// a block, `row_end` more after each row of blocks and `end` more after the
+/// last.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageSpec {
     pub patch: u32,
@@ -29,9 +28,6 @@ pub struct ImageSpec {
     pub mrope: bool,
     pub row_end: u32,
     pub end: u32,
-    pub prefix: String,
-    pub placeholder: String,
-    pub suffix: String,
 }
 
 impl ImageSpec {
@@ -41,12 +37,6 @@ impl ImageSpec {
                 .get_attr(name, heap)
                 .map_err(error)?
                 .ok_or_else(|| anyhow::anyhow!("the image front end states no `{name}`"))
-        };
-        let text = |name: &str| -> anyhow::Result<String> {
-            field(name)?
-                .unpack_str()
-                .map(str::to_string)
-                .ok_or_else(|| anyhow::anyhow!("`{name}` is a string"))
         };
         let int = |name: &str| -> anyhow::Result<u32> {
             field(name)?
@@ -61,9 +51,6 @@ impl ImageSpec {
             // A package states neither: its stills are their blocks.
             row_end: 0,
             end: 0,
-            prefix: text("prefix")?,
-            placeholder: text("placeholder")?,
-            suffix: text("suffix")?,
         })
     }
 }
@@ -211,8 +198,27 @@ impl Package {
         self.with_image(id, deploy, |_, heap, image| ImageSpec::of(image, heap))
     }
 
+    /// The tokens `id`'s deployment `deploy` spelled a still between and
+    /// filled it with, `[prefix, placeholder, suffix]` (each empty for none),
+    /// where it reads stills. The host reads none of them: a driver spells a
+    /// still, and these are its package's record of what it spelled.
+    pub fn markers(&self, id: &str, deploy: &Deploy) -> anyhow::Result<Option<[String; 3]>> {
+        self.with_image(id, deploy, |_, heap, image| {
+            let text = |name: &str| -> anyhow::Result<String> {
+                image
+                    .get_attr(name, heap)
+                    .map_err(error)?
+                    .and_then(|v| v.unpack_str().map(str::to_string))
+                    .ok_or_else(|| anyhow::anyhow!("the image front end states no `{name}` text"))
+            };
+            Ok([text("prefix")?, text("placeholder")?, text("suffix")?])
+        })
+    }
+
     /// The size a `h` × `w` still is framed to before `id`'s deployment
-    /// `deploy` reads it, under `budget` (`still` or `video`).
+    /// `deploy` reads it, under `budget` (`still` or `video`), as its package
+    /// frames it. The host frames none: a driver lays a still out, and this
+    /// is its package's record of how.
     pub fn frame(
         &self,
         id: &str,

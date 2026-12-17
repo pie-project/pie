@@ -37,14 +37,11 @@ MERGE = 2
 MEAN = [0.5, 0.5, 0.5]
 STD = [0.5, 0.5, 0.5]
 
-# How a still is read: framed to multiples of a merge block, cut into 16x16
-# patches in 2x2 merge blocks, framed by `<fake_token_around_image>` around
-# its `<image>` placeholders.
+# How a still is cut: into 16x16 patches in 2x2 merge blocks.
 IMAGE = media.image(
     patch = PATCH,
     block = MERGE,
     mrope = False,
-    resize = resize.smart(factor = PATCH * MERGE, min_pixels = 65536, max_pixels = 8388608),
     mean = MEAN,
     std = STD,
 )

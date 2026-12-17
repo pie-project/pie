@@ -10,7 +10,6 @@ use anyhow::{Context, Result, anyhow};
 use tokenizer::Tokenizer;
 
 static MODEL: crate::slot::Slot<Arc<Model>> = crate::slot::Slot::new();
-static PAD: crate::slot::Slot<Option<u32>> = crate::slot::Slot::new();
 static COVER_FINGERPRINT: crate::slot::Slot<String> = crate::slot::Slot::new();
 
 #[derive(Clone, Debug)]
@@ -313,20 +312,8 @@ pub fn cover_fingerprint() -> Option<String> {
 /// Clears what [`register`] set, for [`crate::bootstrap::reset`].
 pub(crate) fn reset() {
     MODEL.clear();
-    PAD.clear();
     COVER_FINGERPRINT.clear();
     reload::reset();
-}
-
-pub fn media_pad() -> Option<u32> {
-    PAD.get_or_init(|| {
-        let m = model();
-        let spelling = m.image()?.placeholder.clone();
-        match m.tokenizer().ok()?.tokenizer().encode(&spelling)[..] {
-            [id] => Some(id),
-            _ => None,
-        }
-    })
 }
 
 pub struct Model {
@@ -459,11 +446,6 @@ impl Model {
     /// How this model reads a still, if it does.
     pub fn image(&self) -> Option<&poem::star::ImageSpec> {
         self.image.as_ref()
-    }
-
-    /// How a `h` × `w` still is laid out before the tower reads it.
-    pub fn laid(&self, h: u32, w: u32, budget: &str) -> Result<poem::star::Laid> {
-        Ok(self.deployment.laid(h, w, budget)?)
     }
 
     /// The names the model gives its tokenizers, those it was started without

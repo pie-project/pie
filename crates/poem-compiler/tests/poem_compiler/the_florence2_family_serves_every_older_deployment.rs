@@ -76,14 +76,13 @@ fn every_older_florence2_deployment_is_served_by_its_size_s_program() {
 }
 
 #[test]
-fn a_florence2_still_is_stretched_to_its_tower_s_square() {
+fn a_florence2_still_is_its_tower_s_square_in_patches() {
     let program = Program::open(&Source::dir(models()), "florence2_base.poem").unwrap();
     let media = program.media(&poem::star::Knobs::default());
     let poem::star::Media::Image(image) = &media["vision"];
-    // 768 pixels a side cut into 7-pixel patches: 109 a side.
-    assert_eq!(image.resize.frame(480, 640).unwrap(), (763, 763));
-    assert_eq!(image.tokens(480, 640).unwrap(), 109 * 109);
-    assert!(image.resize.frame(0, 640).is_err());
+    // 768 pixels a side cut into whole 7-pixel patches: 109 a side.
+    assert_eq!(image.tokens(763, 763).unwrap(), 109 * 109);
+    assert!(image.tokens(768, 768).is_err());
 }
 
 #[test]

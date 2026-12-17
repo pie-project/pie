@@ -48,14 +48,12 @@ MEAN = [0.48145466, 0.4578275, 0.40821073]
 STD = [0.26862954, 0.26130258, 0.27577711]
 
 def image(t):
-    """A still fit within `t.image_size` on its longer side, each side a
-    multiple of a merged block, cut into `t.patch`-pixel patches merged
-    `t.merge` x `t.merge`."""
+    """How a still is cut: into `t.patch`-pixel patches merged `t.merge` x
+    `t.merge`."""
     return media.image(
         patch = t.patch,
         block = t.merge,
         mrope = False,
-        resize = resize.fit(longest = t.image_size, step = t.patch * t.merge),
         mean = MEAN,
         std = STD,
     )

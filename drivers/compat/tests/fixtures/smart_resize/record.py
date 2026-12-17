@@ -12,8 +12,8 @@ import pathlib
 from transformers.models.paddleocr_vl.image_processing_paddleocr_vl import smart_resize as paddle
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
 
-# The rule, then factor, min_pixels, max_pixels and min_side: what a program in
-# `models/` states.
+# The rule, then factor, min_pixels, max_pixels and min_side: what the chat
+# drivers' `vision` frames a family's still by.
 KINDS = [
     (smart_resize, 32, 65536, 16777216, None),
     (smart_resize, 28, 3136, 12845056, None),

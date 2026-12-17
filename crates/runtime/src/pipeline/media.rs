@@ -1,40 +1,37 @@
 use media::front::EncodedSpan;
 use std::sync::Arc;
 
+/// A media span a pass binds a lane, at the row its run starts: where the
+/// guest says it stands, never where a token is found.
+#[derive(Clone, Debug)]
+pub struct Bound {
+    pub at: u32,
+    pub span: Arc<EncodedSpan>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    RunCount {
-        runs: usize,
-        spans: usize,
-    },
-    RunLength {
+    /// Span `index`'s run starts at `at`, before the run ahead of it ends.
+    Overlap {
         index: usize,
-        run_rows: u32,
-        span_rows: u32,
+        at: u32,
+        ahead_ends: u32,
     },
-    OrphanSpans {
-        spans: usize,
-    },
-    OrphanRuns {
-        runs: usize,
-    },
+    /// Span `index`'s run ends at row `end`, past the lane's `rows`.
+    PastLane { index: usize, end: u64, rows: u32 },
 }
 
 impl Refusal {
     #[must_use]
     #[allow(
         dead_code,
-        reason = "the point of a named refusal is that a test can name the \
-                  disagreement it provoked instead of matching on prose that \
-                  will be reworded; every variant is asserted by name in this \
-                  module's tests, and MD-C's wiring reads it at the seam"
+        reason = "a test names the disagreement it provoked by name instead of \
+                  matching on prose that will be reworded"
     )]
     pub const fn name(&self) -> &'static str {
         match self {
-            Refusal::RunCount { .. } => "MediaRunCount",
-            Refusal::RunLength { .. } => "MediaRunLength",
-            Refusal::OrphanSpans { .. } => "MediaOrphanSpans",
-            Refusal::OrphanRuns { .. } => "MediaOrphanRuns",
+            Refusal::Overlap { .. } => "MediaOverlap",
+            Refusal::PastLane { .. } => "MediaPastLane",
         }
     }
 }
@@ -42,31 +39,19 @@ impl Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Refusal::RunCount { runs, spans } => write!(
-                f,
-                "MediaRunCount: the tokens carry {runs} media runs and the pass \
-                 attached {spans} spans"
-            ),
-            Refusal::RunLength {
+            Refusal::Overlap {
                 index,
-                run_rows,
-                span_rows,
+                at,
+                ahead_ends,
             } => write!(
                 f,
-                "MediaRunLength: run {index} is {run_rows} rows and span {index} \
-                 occupies {span_rows}"
+                "MediaOverlap: span {index}'s run starts at row {at}, and the run ahead of it \
+                 ends at {ahead_ends}: runs ascend and do not overlap"
             ),
-            Refusal::OrphanSpans { spans } => write!(
+            Refusal::PastLane { index, end, rows } => write!(
                 f,
-                "MediaOrphanSpans: the pass attached {spans} spans and the tokens \
-                 carry no media run — a span enters the sequence as the run \
-                 `tokens()` answers, and nothing else puts it there"
-            ),
-            Refusal::OrphanRuns { runs } => write!(
-                f,
-                "MediaOrphanRuns: the tokens carry {runs} media runs and the pass \
-                 attached no spans — the run is the ledger entry and the handle \
-                 is the payload; neither stands alone"
+                "MediaPastLane: span {index}'s run ends at row {end}, past the lane's {rows} \
+                 tokens"
             ),
         }
     }
@@ -74,8 +59,9 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+/// A span's run on a lane: its first row `anchor`, `rows` long.
 #[derive(Clone, Debug)]
-pub struct MatchedRun {
+pub struct BoundRun {
     pub lane: u32,
     pub anchor: u32,
     pub rows: u32,
@@ -86,81 +72,36 @@ pub use engine::fire::StepMedia as LaneMedia;
 
 const PATCH_ROUTE_DROP: i32 = -1;
 
-fn runs_of(tokens: &[u32], pad: u32) -> Vec<(u32, u32)> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < tokens.len() {
-        if tokens[i] != pad {
-            i += 1;
-            continue;
+/// Lane `lane`'s `bound` spans as runs over its `rows` tokens, refused where
+/// two overlap or one reaches past the lane.
+pub fn bind(lane: u32, rows: u32, bound: &[Bound]) -> Result<Vec<BoundRun>, Refusal> {
+    let mut ahead_ends = 0u32;
+    let mut out = Vec::with_capacity(bound.len());
+    for (index, b) in bound.iter().enumerate() {
+        let end = u64::from(b.at) + u64::from(b.span.token_count);
+        if end > u64::from(rows) {
+            return Err(Refusal::PastLane { index, end, rows });
         }
-        let start = i;
-        while i < tokens.len() && tokens[i] == pad {
-            i += 1;
-        }
-        out.push((start as u32, (i - start) as u32));
-    }
-    out
-}
-
-pub fn scan(lanes: &[&[u32]], spans: &[Arc<EncodedSpan>]) -> Result<Vec<MatchedRun>, Refusal> {
-    if spans.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut found: Vec<MatchedRun> = Vec::new();
-    let mut pads: Vec<u32> = spans.iter().map(|s| s.placeholder).collect();
-    pads.sort_unstable();
-    pads.dedup();
-    for (lane, tokens) in lanes.iter().enumerate() {
-        let mut here: Vec<(u32, u32)> = Vec::new();
-        for &pad in &pads {
-            here.extend(runs_of(tokens, pad));
-        }
-        here.sort_unstable();
-        for (anchor, rows) in here {
-            found.push(MatchedRun {
-                lane: lane as u32,
-                anchor,
-                rows,
-                span: Arc::clone(&spans[0]),
+        if index > 0 && b.at < ahead_ends {
+            return Err(Refusal::Overlap {
+                index,
+                at: b.at,
+                ahead_ends,
             });
         }
-    }
-
-    if found.is_empty() {
-        return Err(Refusal::OrphanSpans { spans: spans.len() });
-    }
-    if found.len() != spans.len() {
-        return Err(Refusal::RunCount {
-            runs: found.len(),
-            spans: spans.len(),
+        ahead_ends = b.at + b.span.token_count;
+        out.push(BoundRun {
+            lane,
+            anchor: b.at,
+            rows: b.span.token_count,
+            span: Arc::clone(&b.span),
         });
     }
-    for (index, (run, span)) in found.iter_mut().zip(spans).enumerate() {
-        if run.rows != span.token_count {
-            return Err(Refusal::RunLength {
-                index,
-                run_rows: run.rows,
-                span_rows: span.token_count,
-            });
-        }
-        run.span = Arc::clone(span);
-    }
-    Ok(found)
-}
-
-pub fn refuse_orphan_runs(lanes: &[&[u32]], pad: Option<u32>) -> Result<(), Refusal> {
-    let Some(pad) = pad else { return Ok(()) };
-    let runs: usize = lanes.iter().map(|tokens| runs_of(tokens, pad).len()).sum();
-    if runs == 0 {
-        Ok(())
-    } else {
-        Err(Refusal::OrphanRuns { runs })
-    }
+    Ok(out)
 }
 
 #[must_use]
-pub fn lane_media(matched: &[MatchedRun], lane_rows: &[u32], lane_base: &[u32]) -> Vec<LaneMedia> {
+pub fn lane_media(matched: &[BoundRun], lane_rows: &[u32], lane_base: &[u32]) -> Vec<LaneMedia> {
     let mut out: Vec<LaneMedia> = Vec::new();
     for run in matched {
         let slot = match out.iter().position(|m| m.lane == run.lane) {
@@ -231,7 +172,7 @@ pub fn lane_media(matched: &[MatchedRun], lane_rows: &[u32], lane_base: &[u32]) 
             continue;
         }
         let rows = lane_rows.get(m.lane as usize).copied().unwrap_or(0);
-        let mut runs: Vec<&MatchedRun> = matched.iter().filter(|r| r.lane == m.lane).collect();
+        let mut runs: Vec<&BoundRun> = matched.iter().filter(|r| r.lane == m.lane).collect();
         runs.sort_by_key(|r| r.anchor);
 
         m.token_positions = Vec::with_capacity(3 * rows as usize);
@@ -275,8 +216,6 @@ mod tests {
     use super::*;
     use media::front::Grid;
 
-    const PAD: u32 = 151_655;
-
     fn span(rows: u32) -> Arc<EncodedSpan> {
         Arc::new(EncodedSpan {
             token_count: rows,
@@ -287,24 +226,24 @@ mod tests {
             payload: vec![128; rows as usize],
             rows,
             positions: Vec::new(),
-            prefix: vec![1],
-            placeholder: PAD,
-            suffix: vec![2],
             row_end: 0,
             end: 0,
         })
     }
 
+    fn at(at: u32, span: &Arc<EncodedSpan>) -> Bound {
+        Bound {
+            at,
+            span: Arc::clone(span),
+        }
+    }
+
     #[test]
     fn media_every_case() {
-        a_matching_submission_scans_to_its_runs();
-        two_spans_match_two_runs_in_order();
-        more_runs_than_spans_is_refused_by_name();
-        more_spans_than_runs_is_refused_by_name();
-        a_half_sliced_run_is_refused_on_length();
-        a_span_with_no_run_anywhere_is_an_orphan_by_name();
-        a_run_with_no_span_is_an_orphan_by_name();
-        a_run_in_the_second_lane_is_found_and_stays_lane_relative();
+        a_bound_span_runs_from_its_offset();
+        two_spans_bind_two_runs_in_order();
+        overlapping_runs_are_refused_by_name();
+        a_run_past_the_lane_is_refused_by_name();
         a_still_s_blocks_route_past_its_marked_rows();
         a_span_marking_nothing_leaves_the_lane_unmarked();
     }
@@ -320,20 +259,16 @@ mod tests {
             end: 1,
         };
         let rgb = media::front::Rgb8::new(64, 64, vec![0; 64 * 64 * 3]).expect("a frame");
-        let mut span = image
-            .encode(&rgb, (64, 64), |s, _, _| s.clone())
-            .expect("encodes");
-        span.spell_with(vec![1], PAD, vec![2]);
-        Arc::new(span)
+        Arc::new(image.cut(&rgb).expect("cuts"))
     }
 
     fn a_still_s_blocks_route_past_its_marked_rows() {
         let s = marked_span();
         assert_eq!(s.token_count, 16 * (16 + 1) + 1);
-        let toks: Vec<u32> = [&[10][..], &s.tokens(), &[12][..]].concat();
-        let matched = scan(&[&toks], &[Arc::clone(&s)]).expect("matches");
+        // A text row, the still's opening marker, its run, its closing one.
+        let lane_rows = 1 + 1 + 273 + 1;
+        let matched = bind(0, lane_rows, &[at(2, &s)]).expect("binds");
         assert_eq!((matched[0].anchor, matched[0].rows), (2, 273));
-        let lane_rows = toks.len() as u32;
         let media = lane_media(&matched, &[lane_rows], &[0]);
         let m = &media[0];
         // 256 blocks land on token rows, the 4096 - 256 patch rows past them
@@ -364,91 +299,63 @@ mod tests {
 
     fn a_span_marking_nothing_leaves_the_lane_unmarked() {
         let s = span(3);
-        let toks: Vec<u32> = [&[10, 11][..], &s.tokens(), &[12][..]].concat();
-        let matched = scan(&[&toks], &[Arc::clone(&s)]).expect("matches");
-        let media = lane_media(&matched, &[toks.len() as u32], &[0]);
+        let matched = bind(0, 8, &[at(3, &s)]).expect("binds");
+        let media = lane_media(&matched, &[8], &[0]);
         assert!(media[0].marks.is_empty());
         assert_eq!(media[0].routes, vec![3, 4, 5]);
     }
 
-    fn a_matching_submission_scans_to_its_runs() {
+    fn a_bound_span_runs_from_its_offset() {
         let s = span(3);
-        let toks: Vec<u32> = [&[10, 11][..], &s.tokens(), &[12][..]].concat();
-        assert_eq!(toks, vec![10, 11, 1, PAD, PAD, PAD, 2, 12]);
-        let matched = scan(&[&toks], &[Arc::clone(&s)]).expect("matches");
-        assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].lane, 0);
-        assert_eq!(matched[0].anchor, 3, "the run starts after the delimiter");
-        assert_eq!(matched[0].rows, 3);
-    }
-
-    fn two_spans_match_two_runs_in_order() {
-        let a = span(2);
-        let b = span(4);
-        let toks: Vec<u32> = [&a.tokens()[..], &[9][..], &b.tokens()[..]].concat();
-        let matched = scan(&[&toks], &[Arc::clone(&a), Arc::clone(&b)]).expect("matches");
-        assert_eq!(matched.len(), 2);
-        assert_eq!((matched[0].anchor, matched[0].rows), (1, 2));
-        assert_eq!((matched[1].anchor, matched[1].rows), (6, 4));
-    }
-
-    fn more_runs_than_spans_is_refused_by_name() {
-        let a = span(2);
-        let toks: Vec<u32> = [&a.tokens()[..], &[9][..], &a.tokens()[..]].concat();
-        let err = scan(&[&toks], &[Arc::clone(&a)]).unwrap_err();
-        assert_eq!(err.name(), "MediaRunCount");
-        assert_eq!(err, Refusal::RunCount { runs: 2, spans: 1 });
-        assert!(err.to_string().contains("2 media runs"), "{err}");
-        assert!(err.to_string().contains("1 spans"), "{err}");
-    }
-
-    fn more_spans_than_runs_is_refused_by_name() {
-        let a = span(2);
-        let toks = a.tokens();
-        let err = scan(&[&toks], &[Arc::clone(&a), Arc::clone(&a)]).unwrap_err();
-        assert_eq!(err.name(), "MediaRunCount");
-        assert_eq!(err, Refusal::RunCount { runs: 1, spans: 2 });
-    }
-
-    fn a_half_sliced_run_is_refused_on_length() {
-        let a = span(4);
-        let toks = vec![1, PAD, PAD, 2];
-        let err = scan(&[&toks], &[Arc::clone(&a)]).unwrap_err();
-        assert_eq!(err.name(), "MediaRunLength");
-        assert_eq!(
-            err,
-            Refusal::RunLength {
-                index: 0,
-                run_rows: 2,
-                span_rows: 4
-            }
-        );
-        assert!(err.to_string().contains("run 0 is 2 rows"), "{err}");
-        assert!(err.to_string().contains("occupies 4"), "{err}");
-    }
-
-    fn a_span_with_no_run_anywhere_is_an_orphan_by_name() {
-        let a = span(2);
-        let err = scan(&[&[10, 11, 12]], &[Arc::clone(&a)]).unwrap_err();
-        assert_eq!(err.name(), "MediaOrphanSpans");
-        assert!(err.to_string().contains("no media run"), "{err}");
-    }
-
-    fn a_run_with_no_span_is_an_orphan_by_name() {
-        let toks = vec![1, PAD, PAD, 2];
-        let err = refuse_orphan_runs(&[&toks], Some(PAD)).unwrap_err();
-        assert_eq!(err.name(), "MediaOrphanRuns");
-        assert_eq!(err, Refusal::OrphanRuns { runs: 1 });
-        assert!(err.to_string().contains("attached no spans"), "{err}");
-    }
-
-    fn a_run_in_the_second_lane_is_found_and_stays_lane_relative() {
-        let a = span(2);
-        let lane0 = vec![7, 8, 9];
-        let lane1 = a.tokens();
-        let matched = scan(&[&lane0, &lane1], &[Arc::clone(&a)]).expect("matches");
+        let matched = bind(1, 8, &[at(3, &s)]).expect("binds");
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].lane, 1);
-        assert_eq!(matched[0].anchor, 1, "an anchor is its own lane's offset");
+        assert_eq!((matched[0].anchor, matched[0].rows), (3, 3));
+    }
+
+    fn two_spans_bind_two_runs_in_order() {
+        let (a, b) = (span(2), span(4));
+        let matched = bind(0, 9, &[at(1, &a), at(5, &b)]).expect("binds");
+        assert_eq!((matched[0].anchor, matched[0].rows), (1, 2));
+        assert_eq!((matched[1].anchor, matched[1].rows), (5, 4));
+        // Abutting runs are two runs.
+        assert!(bind(0, 9, &[at(1, &a), at(3, &b)]).is_ok());
+    }
+
+    fn overlapping_runs_are_refused_by_name() {
+        let (a, b) = (span(2), span(4));
+        let err = bind(0, 9, &[at(1, &a), at(2, &b)]).unwrap_err();
+        assert_eq!(err.name(), "MediaOverlap");
+        assert_eq!(
+            err,
+            Refusal::Overlap {
+                index: 1,
+                at: 2,
+                ahead_ends: 3
+            }
+        );
+        // Out of order is an overlap of the one ahead.
+        let err = bind(0, 9, &[at(5, &a), at(0, &a)]).unwrap_err();
+        assert_eq!(err.name(), "MediaOverlap");
+        assert!(err.to_string().contains("ends at 7"), "{err}");
+    }
+
+    fn a_run_past_the_lane_is_refused_by_name() {
+        let a = span(4);
+        let err = bind(0, 6, &[at(3, &a)]).unwrap_err();
+        assert_eq!(err.name(), "MediaPastLane");
+        assert_eq!(
+            err,
+            Refusal::PastLane {
+                index: 0,
+                end: 7,
+                rows: 6
+            }
+        );
+        assert!(
+            err.to_string().contains("past the lane's 6 tokens"),
+            "{err}"
+        );
+        assert!(bind(0, 7, &[at(3, &a)]).is_ok());
     }
 }

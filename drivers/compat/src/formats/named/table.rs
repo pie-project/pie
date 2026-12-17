@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use crate::{ChatRequest, Message, Role, Thinking};
 use inferlet::date::ymd;
-use inferlet::pieces::Mark;
+use inferlet::pieces::{Mark, Span};
 use serde_json::{Map, Value, json};
 
 use super::{Bos, Format, NAMES, Tokenizer};
@@ -132,9 +132,9 @@ fn runs(format: &Format, req: &ChatRequest, time: u64) -> Result<Runs, String> {
         id: literal_id,
         bos: None,
     };
-    let no_picture = |_: &[u8]| -> Result<Vec<u32>, String> { unreachable!("no picture") };
-    if let Some(tokens) = format.encoded_as_written(req, &recording, &no_picture) {
-        return Ok(spelled(&tokens?));
+    let no_picture = |_: &[u8]| -> Result<Span, String> { unreachable!("no picture") };
+    if let Some(encoded) = format.encoded_as_written(req, &recording, &no_picture) {
+        return Ok(spelled(&encoded?.tokens));
     }
     let spans = vec![Vec::new(); req.messages.len()];
     let pieces = format.pieces(req, &spans, time)?;

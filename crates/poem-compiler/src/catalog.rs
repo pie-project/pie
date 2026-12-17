@@ -525,15 +525,6 @@ impl Deployment {
             .trace(name, Platform::Cuda, &knobs)
             .map_err(|e| Refused(format!("{e:#}")))?;
         let vocab = logits_width(&traced).unwrap_or(spelled);
-        let mut marked = std::collections::BTreeMap::new();
-        for (part, media) in program.media(&knobs) {
-            let poem::star::Media::Image(image) = media;
-            if let Some(m) = image.markers {
-                let mut group = vec![m.prefix, m.placeholder, m.suffix];
-                group.retain(|marker| !marker.is_empty());
-                marked.insert(part, vec![group]);
-            }
-        }
         // A program's model is named by its entry's stem and its arguments
         // (`qwen35(size=d4b)`), as a test spells a target of it.
         let stem = Path::new(program.entry())
@@ -560,7 +551,7 @@ impl Deployment {
                 markers: Vec::new(),
                 pinned,
                 roles,
-                parts: marked,
+                parts: std::collections::BTreeMap::new(),
             },
             arch: id,
             layers: knobs.layers.or(program.depth()).unwrap_or(0),
@@ -648,48 +639,20 @@ impl Deployment {
         }
     }
 
-    /// How it reads a still, where it reads stills. A program's still
-    /// marked by no tokens (`media.image(..., markers = ...)`) is read by no
-    /// host splice: none, here.
+    /// How it cuts a still, where it reads stills.
     pub fn image(&self) -> Result<Option<poem::star::ImageSpec>, Refused> {
         match &self.origin {
             Origin::Package(p) => p
                 .image(&self.model.id, &self.deploy)
                 .map_err(|why| Refused(format!("{why:#}"))),
-            Origin::Program(s) => Ok(served_image(s).map(|(image, m)| poem::star::ImageSpec {
+            Origin::Program(s) => Ok(served_image(s).map(|image| poem::star::ImageSpec {
                 patch: image.patch,
                 block: image.block,
                 mrope: image.mrope,
                 row_end: image.row_end,
                 end: image.end,
-                prefix: m.prefix,
-                placeholder: m.placeholder,
-                suffix: m.suffix,
             })),
         }
-    }
-
-    /// The size an `h` × `w` still is framed to before it is read, under
-    /// `budget` (`still` or `video`; a program frames both alike).
-    pub fn frame(&self, h: u32, w: u32, budget: &str) -> Result<(u32, u32), Refused> {
-        Ok(self.laid(h, w, budget)?.canvas)
-    }
-
-    /// How an `h` × `w` still is laid out on that frame; a package stretches
-    /// it to the whole.
-    pub fn laid(&self, h: u32, w: u32, budget: &str) -> Result<poem::star::Laid, Refused> {
-        let laid = match &self.origin {
-            Origin::Package(p) => p
-                .frame(&self.model.id, &self.deploy, h, w, budget)
-                .map(poem::star::Laid::stretched),
-            Origin::Program(s) => {
-                let Some((image, _)) = served_image(s) else {
-                    return Err(Refused(format!("`{}` reads no stills", self.name)));
-                };
-                image.resize.laid(h, w)
-            }
-        };
-        laid.map_err(|why| Refused(format!("{why:#}")))
     }
 
     /// The model admits the deployment and its trace builds and shards.
@@ -850,14 +813,16 @@ impl Deployment {
     }
 }
 
-/// The still a served program reads and the tokens marking it, where it
-/// reads marked stills.
-fn served_image(s: &Served) -> Option<(poem::star::Image, poem::star::Markers)> {
-    s.program.media(&s.knobs).into_values().find_map(|media| {
-        let poem::star::Media::Image(image) = media;
-        let markers = image.markers.clone()?;
-        Some((image, markers))
-    })
+/// The still a served program reads, where it reads one.
+fn served_image(s: &Served) -> Option<poem::star::Image> {
+    s.program
+        .media(&s.knobs)
+        .into_values()
+        .map(|media| {
+            let poem::star::Media::Image(image) = media;
+            image
+        })
+        .next()
 }
 
 /// The refusal of a deployment no format of which takes a checkpoint by

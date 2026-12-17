@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 ImageFormat = _frames.ImageFormat
 AudioFormat = _frames.AudioFormat
+Filter = _frames.Filter
 
 
 class FramesError(Exception):
@@ -99,11 +100,33 @@ class Frames:
 
     @classmethod
     def decode(cls, data: "bytes | _blob.Blob") -> "Frames":
-        """An encoded still (PNG, JPEG, GIF or WebP) or y4m clip, its format
-        read from its bytes. A blob is decoded where it is, on the host."""
+        """An encoded picture (PNG, JPEG, GIF or WebP) or y4m clip, its format
+        read from its bytes; an animated GIF is every frame. A blob is decoded
+        where it is, on the host."""
         if not isinstance(data, _blob.Blob):
             data = _blob.Blob.from_bytes(bytes(data), "")
         return cls(_call("decode", _frames.Frames.decode, data))
+
+    def resize(self, width: int, height: int, filter: Filter) -> "Frames":
+        """Every frame resampled to ``width`` x ``height`` by ``filter``, as
+        Pillow resamples (``BILINEAR_NO_ANTIALIAS``: torch's bilinear)."""
+        return Frames(_call("resize", self._inner.resize, width, height, filter))
+
+    def crop(
+        self,
+        left: int,
+        top: int,
+        width: int,
+        height: int,
+        fill: tuple[int, int, int] = (0, 0, 0),
+    ) -> "Frames":
+        """The ``width`` x ``height`` window of every frame whose top left is
+        ``(left, top)``; past the picture, ``fill``. A negative offset pads."""
+        return Frames(_call("crop", self._inner.crop, left, top, width, height, fill))
+
+    def frame(self, index: int) -> "Frames":
+        """Frame ``index`` alone, a still."""
+        return Frames(_call("frame", self._inner.frame, index))
 
     @classmethod
     def concat(cls, parts: Sequence["Frames"]) -> "Frames":

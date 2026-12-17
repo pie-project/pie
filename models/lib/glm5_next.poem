@@ -40,28 +40,14 @@ MEAN = [0.48145466, 0.4578275, 0.40821073]
 STD = [0.26862954, 0.26130258, 0.27577711]
 
 def image(c):
-    """A still as the release's processor reads it: each side up to whole
-    merged patches, between 16 and 8000 tokens of them; the still at its own
-    size at the top left, or scaled, aspect kept, where it is too small or
-    too large; the rest black."""
-    block = c.vision_patch * c.vision_merge
-    least = 16 * block * block
+    """How a still is cut: into `c.vision_patch`-pixel patches merged
+    `c.vision_merge` x `c.vision_merge`."""
     return media.image(
         patch = c.vision_patch,
         block = c.vision_merge,
         mrope = False,
-        resize = resize.pad(
-            canvas = resize.ceil(factor = block, min_pixels = least, max_pixels = 8000 * block * block),
-            enlarge_below = least,
-            place = "start",
-            fill = [0, 0, 0],
-            round = "down",
-            filter = "bicubic",
-        ),
         mean = MEAN,
         std = STD,
-        # The tokens the host splices a still between and fills it with.
-        markers = ["<|begin_of_image|>", "<|image|>", "<|end_of_image|>"],
     )
 
 # The dtype the layers compute at: every deployment's.

@@ -325,6 +325,9 @@ impl Older {
             }
         };
         let package = d.package().expect("an older deployment's package");
+        let markers = package
+            .markers(&d.model.id, &d.deploy)
+            .map_err(|e| format!("the deployment's markers: {e:#}"))?;
         let stills = package
             .image(&d.model.id, &d.deploy)
             .map_err(|e| format!("the deployment's image: {e:#}"))?
@@ -332,7 +335,7 @@ impl Older {
                 patch: image.patch,
                 block: image.block,
                 mrope: image.mrope,
-                markers: [image.prefix, image.placeholder, image.suffix],
+                markers: markers.unwrap_or_default(),
                 frames: sizes
                     .iter()
                     .map(|&(h, w)| package.frame(&d.model.id, &d.deploy, h, w, "still").ok())

@@ -77,7 +77,7 @@ fn a_prompt_is_the_tokens_the_releases_encoder_writes() {
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let prompt = prompt::build_with(&req, marked, |_| {
             let span = encode("<|vision_start|><|image_pad|><|vision_end|>");
-            Ok((span, ()))
+            Ok((inferlet::pieces::Span::from(span), ()))
         });
         if let Some(why) = want["refused"].as_str() {
             assert!(prompt.is_err(), "{name}: the encoder refuses it: {why}");

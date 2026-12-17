@@ -49,15 +49,13 @@ TOKENIZER = tokenizer.byte_bpe(
 )
 
 def image(v):
-    """How a still is read: stretched to the base view, cut into
-    `v.patch`-pixel patches, `v.block`² of them a token, each row of tokens
-    closed by a newline row and the still by a separator row."""
-    side = v.grid * v.patch
+    """How a still is cut: into `v.patch`-pixel patches, `v.block`² of them
+    a token, each row of tokens closed by a newline row and the still by a
+    separator row."""
     return media.image(
         patch = v.patch,
         block = v.block,
         mrope = False,
-        resize = resize.fixed(height = side, width = side),
         mean = [0.5, 0.5, 0.5],
         std = [0.5, 0.5, 0.5],
         row_end = 1,
