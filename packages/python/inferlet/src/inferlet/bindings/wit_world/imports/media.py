@@ -39,6 +39,7 @@ from abc import abstractmethod
 import weakref
 
 from componentize_py_types import Result, Ok, Err, Some
+from ..imports import blob
 from ..imports import frames
 import componentize_py_async_support
 from componentize_py_async_support.streams import StreamReader, StreamWriter, ByteStreamReader, ByteStreamWriter
@@ -117,11 +118,12 @@ class Audio:
     """
     
     @classmethod
-    def from_bytes(cls, bytes: bytes) -> Self:
+    def decode(cls, b: blob.Blob) -> Self:
         """
-        Encoded audio (WAV / RIFF). The host decodes to mono PCM, resamples to
-        the model's rate, and computes its log-mel features. Errors if the
-        model has no audio front-end or the bytes don't decode.
+        Encoded audio (WAV / RIFF) held in `b`, decoded where it is: the
+        host decodes to mono PCM, resamples to the model's rate, and
+        computes its log-mel features. Errors if the model has no audio
+        front-end or the bytes don't decode.
         
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """

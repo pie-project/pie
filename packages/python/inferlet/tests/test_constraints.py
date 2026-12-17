@@ -66,11 +66,16 @@ class TestMedia:
         with pytest.raises(media.MediaError):
             media.Image.from_frames(_Still(None))
 
+    def test_audio_is_decoded_from_a_blob(self):
+        assert media.Audio.decode(b"wav").token_count() == 3
+        with pytest.raises(media.MediaError):
+            media.Audio.decode(b"")
+
     def test_forward_pass_media_wraps_handles(self):
         from inferlet.eta import ForwardPass
 
         img = media.Image.from_frames(_Still())
-        aud = media.Audio.from_bytes(b"wav")
+        aud = media.Audio.decode(b"wav")
         fwd = ForwardPass()
         fwd.media(0, [(2, img), (9, aud)])
         # The stub lowers `MediaSpan_*` to `(tag, resource)` and `MediaAt` to

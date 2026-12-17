@@ -267,8 +267,8 @@ export class MatcherStub {
 export const grammarStub = { Grammar: GrammarStub, Matcher: MatcherStub };
 
 class ImageStub {
-  static fromBytes(data: Uint8Array) {
-    if (data.length === 0) throw witErr('empty audio');
+  static decode(b: { data: Uint8Array }) {
+    if (b.data.length === 0) throw witErr('empty audio');
     return new ImageStub();
   }
   static fromFrames(frames: unknown) {

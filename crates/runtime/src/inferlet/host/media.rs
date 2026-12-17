@@ -1,5 +1,6 @@
 pub mod decode;
 
+use super::blob::Blob;
 use crate::inferlet::ProcessCtx;
 use crate::inferlet::host::pie;
 use anyhow::Result;
@@ -127,7 +128,8 @@ impl pie::inferlet::media::HostImage for ProcessCtx {
 }
 
 impl pie::inferlet::media::HostAudio for ProcessCtx {
-    async fn from_bytes(&mut self, _bytes: Vec<u8>) -> Result<Result<Resource<Audio>, String>> {
+    async fn decode(&mut self, b: Resource<Blob>) -> Result<Result<Resource<Audio>, String>> {
+        self.ctx().table.get(&b)?;
         Ok(Err(Fault::NoAudioFrontEnd {
             model: crate::model::model().name().to_string(),
         }

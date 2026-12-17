@@ -30,6 +30,7 @@
 interface media {
 
     use types.{error};
+    use blob.{blob};
     use frames.{frames};
 
     // A visual span's extent in merged-token units.
@@ -76,11 +77,11 @@ interface media {
     // KV.
     resource audio {
 
-        // Encoded audio (WAV / RIFF). The host decodes to mono PCM, resamples to
-        // the model's rate, and computes its log-mel features. Errors if the
-        // model has no audio front-end or the bytes don't decode.
-        from-bytes: static func(bytes: list<u8>)
-            -> result<audio, error>;
+        // Encoded audio (WAV / RIFF) held in `b`, decoded where it is: the
+        // host decodes to mono PCM, resamples to the model's rate, and
+        // computes its log-mel features. Errors if the model has no audio
+        // front-end or the bytes don't decode.
+        decode: static func(b: borrow<blob>) -> result<audio, error>;
 
         // A stable content hash of the PREPROCESSED clip — log-mel features,
         // not source bytes. The cache statute in this interface's header binds

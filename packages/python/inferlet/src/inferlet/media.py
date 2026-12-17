@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from componentize_py_types import Err as _WitErr
+from wit_world.imports import blob as _blob
 from wit_world.imports import media as _media
 
 
@@ -73,8 +74,11 @@ class Image(_Span):
 
 class Audio(_Span):
     @classmethod
-    def from_bytes(cls, data: bytes) -> "Audio":
+    def decode(cls, data: "bytes | _blob.Blob") -> "Audio":
+        """Encoded audio (WAV), decoded on the host; a blob where it is."""
+        if not isinstance(data, _blob.Blob):
+            data = _blob.Blob.from_bytes(bytes(data), "")
         try:
-            return cls(_media.Audio.from_bytes(bytes(data)))
+            return cls(_media.Audio.decode(data))
         except _WitErr as e:
             raise MediaError(f"audio: {e.value}") from None
