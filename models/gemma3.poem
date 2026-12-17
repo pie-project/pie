@@ -11,9 +11,11 @@ load("//lib/mlp.poem", "gating", "glu")
 load("//lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head")
 load("//lib/reads.poem", "flattened")
 
-TEMPLATE = template("lines", bos = "<bos>", eos = "<end_of_turn>", stop = ["<end_of_turn>", "<eos>"])
+# `<start_of_turn>{role}` … `<end_of_turn>` turns, the system message folded
+# into the first user turn, as the checkpoints' `chat_template` writes them.
+TEMPLATE = template("gemma3")
 TOKENIZER = tokenizer(
-    markers = [["<end_of_turn>", "<eos>"]],
+    markers = [["<end_of_turn>", "<eos>"], ["<bos>", "<start_of_turn>"]],
     parts = {"vision": [["<start_of_image>", "<image_soft_token>", "<end_of_image>"]]},
 )
 

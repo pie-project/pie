@@ -297,6 +297,14 @@ def _make_chat() -> types.ModuleType:
     m.assistant = lambda message: [5, *(ord(c) for c in message)]
     m.cue = lambda: [6]
     m.cue_without_thinking = lambda: [6, 7]
+    m.SystemPlace = enum.Enum("SystemPlace", ["TURN", "FIRST_USER", "LAST_USER"])
+    m.place = m.SystemPlace.TURN
+    m.place_of_system = lambda: m.place
+    m.user_with_system = lambda system, message: [
+        4,
+        *(ord(c) for c in system),
+        *(ord(c) for c in message),
+    ]
     m.ReasoningEffort = enum.Enum("ReasoningEffort", ["XHIGH", "MEDIUM", "LOW"])
     m.open = lambda system, tools, effort: [
         1,

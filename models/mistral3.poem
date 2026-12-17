@@ -11,9 +11,12 @@ load("//lib/nn.poem", "rmsnorm", "swiglu")
 load("//lib/reads.poem", "flattened")
 load("//lib/rope.poem", "yarn")
 
-TEMPLATE = template("lines", bos = "<s>", eos = "</s>", stop = ["</s>"])
+# `[INST]` … `[/INST]` turns; the vocabulary says where the system message
+# goes (`[SYSTEM_PROMPT]` where it has one: Small 3.1, Devstral; folded into
+# the last user turn where not: Ministral 8B).
+TEMPLATE = template("mistral")
 TOKENIZER = tokenizer(
-    markers = [["</s>"], ["<s>"]],
+    markers = [["</s>"], ["<s>"], ["[INST]", "[/INST]"]],
     parts = {"vision": [["[IMG]"]]},
 )
 

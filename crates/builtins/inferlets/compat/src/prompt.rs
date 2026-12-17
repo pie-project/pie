@@ -54,7 +54,26 @@ pub fn build(req: &Request) -> Result<Prompt, String> {
             .first()
             .filter(|_| lead > 0)
             .map(|m| m.content.clone());
-        tokens.extend(chat::open(system.as_deref(), &req.tools, effort(req)));
+        // A template without a system turn writes the system message inside
+        // the user turn `fold_at`, or (no such turn) nowhere, as it does.
+        let place = chat::place_of_system();
+        let fold_at = match place {
+            chat::SystemPlace::Turn => None,
+            chat::SystemPlace::FirstUser => messages
+                .iter()
+                .skip(lead)
+                .position(|m| m.role == Role::User)
+                .map(|at| at + lead),
+            chat::SystemPlace::LastUser => messages
+                .last()
+                .filter(|m| m.role == Role::User && messages.len() > lead)
+                .map(|_| messages.len() - 1),
+        };
+        let opening = match place {
+            chat::SystemPlace::Turn => system.as_deref(),
+            _ => None,
+        };
+        tokens.extend(chat::open(opening, &req.tools, effort(req)));
         if !tokens.is_empty() {
             ends.push(tokens.len() as u32);
         }
@@ -75,7 +94,11 @@ pub fn build(req: &Request) -> Result<Prompt, String> {
             match m.role {
                 Role::System => tokens.extend(chat::system(&m.content)),
                 Role::User => {
-                    let turn = if seen_user {
+                    let turn = if let Some(system) = system.as_deref().filter(|_| fold_at == Some(at)) {
+                        let mut turn = if seen_user { Vec::new() } else { chat::prefix() };
+                        turn.extend(chat::user_with_system(system, &m.content));
+                        turn
+                    } else if seen_user {
                         chat::user(&m.content)
                     } else {
                         chat::first_user(&m.content)

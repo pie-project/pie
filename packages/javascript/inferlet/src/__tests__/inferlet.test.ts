@@ -13,7 +13,7 @@ import * as chat from '../chat.js';
 import * as reasoning from '../reasoning.js';
 import * as inferlet from '../index.js';
 import { Channel, ForwardPass, Pipeline, Port, WorkingSet, dtype } from '../eta/index.js';
-import { ForwardPassStub, chatScript, reasoningScript, sessionSpy } from './stubs.js';
+import { ForwardPassStub, chatPlace, chatScript, reasoningScript, sessionSpy } from './stubs.js';
 
 describe('package surface', () => {
   it('exports only the live modules', () => {
@@ -154,6 +154,16 @@ describe('chat fillers', () => {
   it('opens a conversation as the template writes it', () => {
     expect(Array.from(chat.open('s', ['t1', 't2'], 'medium'))).toEqual([1, 115, 2, 1]);
     expect(Array.from(chat.systemUser('s', 'u'))).toEqual([1, 115, 0, 0, 3, 117]);
+  });
+
+  it('folds the system message where the template has no system turn', () => {
+    expect(chat.placeOfSystem()).toBe('turn');
+    chatPlace.place = 'first-user';
+    try {
+      expect(Array.from(chat.systemUser('s', 'u'))).toEqual([0, 4, 115, 117]);
+    } finally {
+      chatPlace.place = 'turn';
+    }
   });
 });
 

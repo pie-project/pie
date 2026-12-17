@@ -219,6 +219,8 @@ export const chatScript: { events: Variant[]; last?: ScriptedDecoder } = {
   events: [],
 };
 
+export const chatPlace: { place: 'turn' | 'first-user' | 'last-user' } = { place: 'turn' };
+
 export const chatStub = {
   prefix: () => Uint32Array.from([0]),
   system: (m: string) => Uint32Array.from([1, ...[...m].map((c) => c.charCodeAt(0))]),
@@ -227,6 +229,9 @@ export const chatStub = {
   open: (s: string | undefined, tools: string[], effort?: string) =>
     Uint32Array.from([1, ...[...(s ?? '')].map((c) => c.charCodeAt(0)), tools.length, effort ? 1 : 0]),
   assistant: (m: string) => Uint32Array.from([5, ...[...m].map((c) => c.charCodeAt(0))]),
+  placeOfSystem: () => chatPlace.place,
+  userWithSystem: (s: string, m: string) =>
+    Uint32Array.from([4, ...[...s].map((c) => c.charCodeAt(0)), ...[...m].map((c) => c.charCodeAt(0))]),
   cue: () => Uint32Array.from([6]),
   seal: () => Uint32Array.from([7]),
   stopTokens: () => Uint32Array.from([8, 9]),

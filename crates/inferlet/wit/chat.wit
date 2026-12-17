@@ -36,6 +36,27 @@ interface chat {
     /// the system turn, so this is the one way to open with them.
     open: func(system: option<string>, tools: list<string>, effort: option<reasoning-effort>) -> list<u32>;
 
+    /// Where the template writes a conversation's leading system message.
+    enum system-place {
+        /// In a turn of its own: `open` writes it.
+        turn,
+        /// Inside the conversation's first user turn (Gemma 2 and 3).
+        first-user,
+        /// Inside the conversation's last message when that is a user turn,
+        /// and nowhere otherwise (Mistral's V3 templates).
+        last-user,
+    }
+
+    /// Where the template writes the leading system message. For `turn`,
+    /// `open` writes it; otherwise open with none, and write the user turn
+    /// this names with `user-with-system`.
+    place-of-system: func() -> system-place;
+
+    /// A user turn that carries the conversation's system message, as a
+    /// template that folds it into one writes them together; without the
+    /// conversation's `prefix`.
+    user-with-system: func(system: string, message: string) -> list<u32>;
+
     /// Cue the model to generate (fills generation header)
     cue: func() -> list<u32>;
 

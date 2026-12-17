@@ -72,10 +72,29 @@ def open(  # noqa: A001 — the WIT name
     return list(_chat.open(system, list(tools), level))
 
 
+def place_of_system() -> str:
+    """Where the model's template writes a conversation's leading system
+    message: ``"turn"`` (:func:`open` writes it), ``"first_user"`` or
+    ``"last_user"`` (inside that user turn, written by
+    :func:`user_with_system`)."""
+    return _chat.place_of_system().name.lower()
+
+
+def user_with_system(system: str, message: str) -> list[int]:
+    """A user turn that carries the conversation's system message, as a
+    template that folds it into one writes them together; without the
+    conversation's :func:`prefix`."""
+    return list(_chat.user_with_system(system, message))
+
+
 def system_user(system: str, message: str) -> list[int]:
     """A system message, then the first user turn: :func:`open` with the
     message and no tools, then :func:`user` (or :func:`first_user` where the
-    template opened with nothing)."""
+    template opened with nothing); where the template folds the system
+    message into the user turn (:func:`place_of_system`), :func:`prefix` then
+    :func:`user_with_system`."""
+    if place_of_system() != "turn":
+        return prefix() + user_with_system(system, message)
     tokens = open(system)
     return tokens + (user(message) if tokens else first_user(message))
 

@@ -55,6 +55,22 @@ impl pie::inferlet::chat::Host for ProcessCtx {
             .open(system.as_deref(), &tools, effort))
     }
 
+    async fn place_of_system(&mut self) -> Result<pie::inferlet::chat::SystemPlace> {
+        use chat_template::SystemPlace as P;
+        use pie::inferlet::chat::SystemPlace as W;
+        Ok(match crate::model::model().instruct().system_place() {
+            P::Turn => W::Turn,
+            P::FirstUser => W::FirstUser,
+            P::LastUser => W::LastUser,
+        })
+    }
+
+    async fn user_with_system(&mut self, system: String, message: String) -> Result<Vec<u32>> {
+        Ok(crate::model::model()
+            .instruct()
+            .user_with_system(&system, &message))
+    }
+
     async fn cue(&mut self) -> Result<Vec<u32>> {
         Ok(crate::model::model().instruct().cue())
     }
