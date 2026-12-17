@@ -118,8 +118,6 @@ const NO_TEXT: &[&str] = &[
     "siglip_so400m_patch14_384",
     "smolvla_base",
     "smolvla_mini",
-    "stable_audio_mini",
-    "stable_audio_open_1p0",
     "t5_mini",
     "timesfm2_mini",
     "timesfm_2p0_500m",

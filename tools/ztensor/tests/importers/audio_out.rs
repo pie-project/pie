@@ -8,5 +8,6 @@ mod fish_drama3;
 mod kokoro;
 mod mimi;
 mod omnivoice;
+mod stable_audio;
 mod voxcpm2;
 mod zonos3;
