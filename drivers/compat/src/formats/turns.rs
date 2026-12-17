@@ -110,6 +110,16 @@ const FORMATS: &[Named] = &[
             "pictures": "first",
         })
     }),
+    ("unlimited_ocr", || {
+        json!({
+            "open": "<｜begin▁of▁sentence｜>",
+            "user": "{}",
+            "assistant": "{}<｜end▁of▁sentence｜>",
+            "cue": "",
+            "stop": "<｜end▁of▁sentence｜>",
+            "pictures": "first",
+        })
+    }),
     ("granite_docling", || {
         json!({
             "system": "<|start_of_role|>system<|end_of_role|>{}<|end_of_text|>\n",

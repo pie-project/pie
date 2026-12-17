@@ -120,7 +120,6 @@ const NO_TEXT: &[&str] = &[
     "timesfm_2p0_500m",
     "timesfm_2p5_200m",
     "umt5_xxl",
-    "unlimited_ocr",
     "vggt_1b",
     "vggt_mini",
     "vit_base_patch16_224",

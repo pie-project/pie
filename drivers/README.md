@@ -291,6 +291,7 @@ template of its own.
 | `qwen_image_2p1` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
 | `qwen_image_2p1_mini` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
 | `snowflake_arctic_embed_l_v2p0` | `driver = "embed"` | `driver_args = { format = "arctic_v2" }` |
+| `unlimited_ocr` | `driver = "turns"` | `driver_args = { format = "unlimited_ocr" }` |
 | `xlm_roberta_embed_mini` | `driver = "embed"` | |
 | `z_image_turbo` | `driver = "latent"` | `driver_args = { format = "z_image" }` |
 
