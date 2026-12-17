@@ -6,7 +6,6 @@ pub use ztensor::DigestAlgorithm;
 use ztensor::{Manifest, Object};
 
 use crate::error::Error;
-use crate::file::meta::META_PREFIX;
 pub use crate::term::{MMA_TILED, plane_name};
 
 pub const PROFILE_FAMILY: &str = "pie.serving/";
@@ -191,8 +190,8 @@ impl Span<'_> {
 }
 
 #[must_use]
-pub fn is_serving(name: &str) -> bool {
-    !name.starts_with(META_PREFIX)
+pub fn is_serving(object: &Object) -> bool {
+    ztensor::vocab::profile_of(object).is_none()
 }
 
 #[must_use]
@@ -214,7 +213,7 @@ pub fn spans(manifest: &Manifest) -> Vec<Span<'_>> {
     let mut out: Vec<(usize, u64, Span<'_>)> = manifest
         .objects
         .iter()
-        .filter(|(name, _)| is_serving(name))
+        .filter(|(_, object)| is_serving(object))
         .map(|(name, object)| {
             let shard = object.blob.shard.as_deref();
             let index = shard.map_or(0, |it| shards.get(it).copied().unwrap_or(usize::MAX));

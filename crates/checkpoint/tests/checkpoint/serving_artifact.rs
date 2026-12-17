@@ -92,7 +92,11 @@ impl Fixture {
             banked("layer.0.expert_down_bank", &self.codes, &self.scales),
             leaf("layer.0.norm", &self.norm),
             leaf("head", &self.embed),
-            leaf("__meta__/model/descriptor", b"{\"deployment\":\"qwen_3\"}"),
+            Object::profiled(
+                ztensor::vocab::CONFIG,
+                "model/config",
+                b"{\"deployment\":\"qwen_3\"}",
+            ),
         ];
         emit::write(
             path,
@@ -117,11 +121,11 @@ impl Drop for Fixture {
 fn provenance() -> BTreeMap<String, String> {
     BTreeMap::from([
         (
-            checkpoint::file::meta::VERSION_KEY.to_string(),
+            checkpoint::file::serve::VERSION_KEY.to_string(),
             "0.4.0".to_string(),
         ),
         (
-            checkpoint::file::meta::SOURCE_KEY.to_string(),
+            checkpoint::file::serve::SOURCE_KEY.to_string(),
             "qwen/qwen3-30b-a3b".to_string(),
         ),
     ])
@@ -531,7 +535,11 @@ fn a_tp1_artifact_stripped_of_its_serving_key_is_an_ordinary_checkpoint() {
         after.attributes.is_none() || serving_keys(after.attributes.as_ref().unwrap()).is_empty(),
     );
     let attributes = after.attributes.as_ref().unwrap();
-    assert!(attributes.get(checkpoint::file::meta::SOURCE_KEY).is_some());
+    assert!(
+        attributes
+            .get(checkpoint::file::serve::SOURCE_KEY)
+            .is_some()
+    );
     assert_eq!(
         after.objects["layer.0.expert_down_bank"]
             .term

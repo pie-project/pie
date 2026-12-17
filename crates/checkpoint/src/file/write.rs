@@ -97,14 +97,24 @@ struct Sharding {
     current_bytes: u64,
     index: u32,
     done: Vec<(String, PathBuf)>,
-    meta: Vec<(String, Vec<u8>)>,
+    profiled: Vec<(String, String, Vec<u8>)>,
 }
 
-fn write_meta_object(writer: &mut ztensor::Writer, name: &str, bytes: &[u8]) -> Result<(), Error> {
+fn write_profiled(
+    writer: &mut ztensor::Writer,
+    profile: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    let attributes = Value::Map(vec![(
+        Value::Text(ztensor::vocab::PROFILE.to_string()),
+        Value::Text(profile.to_string()),
+    )]);
     writer
         .object(name, |o| {
             o.shape(vec![bytes.len() as u64])
                 .term(Leaf::U8)
+                .attributes(attributes)
                 .bytes(bytes)
         })
         .map_err(Error::from)
@@ -208,6 +218,14 @@ impl Writer {
         records: Option<Records>,
     ) -> Result<Self, Error> {
         let mut writer = match &records {
+            // A canonical artifact's planes sit at the page floor: a backend
+            // maps one where it serves the plane as stored.
+            Some(records) if records.layout.is_none() => ztensor::Writer::options()
+                .canonical(false)
+                .align(ztensor::format::ALIGN_FLOOR)
+                .blocks(serving::BLOCK_BYTES)
+                .publish(path)
+                .map_err(Error::from)?,
             Some(_) => ztensor::Writer::options()
                 .canonical(false)
                 .blocks(serving::BLOCK_BYTES)
@@ -262,7 +280,7 @@ impl Writer {
                 current_bytes: 0,
                 index: 1,
                 done: Vec::new(),
-                meta: Vec::new(),
+                profiled: Vec::new(),
             }),
         })
     }
@@ -325,7 +343,6 @@ impl Writer {
     }
 
     pub fn begin_tensor(&mut self, decl: &TensorDecl, nbytes: u64) -> Result<(), Error> {
-        crate::file::meta::reject_reserved(&decl.name)?;
         if let Some(open) = &mut self.open {
             let next = match open.at {
                 At::Inside { plane, .. } => {
@@ -506,14 +523,18 @@ impl Writer {
         self.end_tensor()
     }
 
-    pub fn add_meta(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
-        self.nothing_open("a metadata object")?;
+    /// Adds the object `name` of `bytes`, which the profile `profile`
+    /// (`ztensor::vocab::TOKENIZER`, `CONFIG`) names: no tensor of the
+    /// model's.
+    pub fn add_profiled(&mut self, profile: &str, name: &str, bytes: &[u8]) -> Result<(), Error> {
+        self.nothing_open("a profiled object")?;
         if let Some(sharding) = &mut self.sharding {
-            sharding.meta.push((path.to_string(), bytes.to_vec()));
+            sharding
+                .profiled
+                .push((profile.to_string(), name.to_string(), bytes.to_vec()));
             return Ok(());
         }
-        let name = crate::file::meta::meta_name(path);
-        write_meta_object(self.writer(), &name, bytes)
+        write_profiled(self.writer(), profile, name, bytes)
     }
 
     fn nothing_open(&self, what: &str) -> Result<(), Error> {
@@ -586,9 +607,8 @@ impl Writer {
                     .map_err(Error::from)?;
             }
         }
-        for (path, bytes) in &sharding.meta {
-            let name = crate::file::meta::meta_name(path);
-            write_meta_object(&mut root, &name, bytes)?;
+        for (profile, name, bytes) in &sharding.profiled {
+            write_profiled(&mut root, profile, name, bytes)?;
         }
         root.finish().map_err(Error::from)?;
         Ok(())

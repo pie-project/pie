@@ -726,6 +726,34 @@ impl Deployment {
         }
     }
 
+    /// How a release lands as this deployment's canonical artifact: each
+    /// weight the program declares under its own name, at its declared
+    /// dtype, laid out for no platform. A package imports for a platform
+    /// alone, so it has none.
+    pub fn canonical_contract(
+        &self,
+        src: &ztensor::Source,
+    ) -> Result<ModelContract, poem::import::Error> {
+        match &self.origin {
+            Origin::Program(s) => s.program.import_canonical(src, &s.knobs, None),
+            Origin::Package(_) => Err(poem::import::Error::Illegible {
+                name: self.name.clone(),
+                detail: "a package's deployment imports for a platform, not canonically; \
+                         serve it by a program entry"
+                    .to_string(),
+            }),
+        }
+    }
+
+    /// The weights this deployment's canonical artifact stores, each by its
+    /// name at its declared dtype; none for a package's.
+    pub fn declared_weights(&self) -> Result<Vec<poem::Weight>, poem::import::Error> {
+        match &self.origin {
+            Origin::Program(s) => s.program.declared_weights(&s.knobs),
+            Origin::Package(_) => Ok(Vec::new()),
+        }
+    }
+
     /// What the compiler decides of this deployment's weights that its
     /// import stores so: nothing where it does not trace. It costs a trace
     /// and follows from the deployment's description alone, so each is

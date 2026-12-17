@@ -414,7 +414,6 @@ pub fn identify_entry(
     checkpoint: &Path,
     source: &ztensor::Source,
     metadata: &checkpoint::file::Metadata,
-    platform: poem::Platform,
 ) -> Result<Deployment, Unidentified> {
     let mut shelf = Shelf::over(held_source());
     let mut stems = entries();
@@ -440,13 +439,9 @@ pub fn identify_entry(
             }
         }
     });
-    let found = poem_compiler::identify::identify_entry(
-        programs,
-        source,
-        metadata,
-        |program| crate::tokenizers::refuses(program, checkpoint),
-        platform,
-    )
+    let found = poem_compiler::identify::identify_entry(programs, source, metadata, |program| {
+        crate::tokenizers::refuses(program, checkpoint)
+    })
     .map_err(|why| unread(why, &shut))?;
     for (part, whole) in &found.within {
         tracing::debug!(

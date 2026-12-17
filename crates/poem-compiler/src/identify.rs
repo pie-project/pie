@@ -5,7 +5,6 @@
 use std::collections::BTreeSet;
 
 use checkpoint::file::Metadata;
-use poem::Platform;
 use poem::star::{Fit, Program, Shared};
 
 use crate::catalog::Deployment;
@@ -99,7 +98,6 @@ pub fn identify_entry<'a>(
     source: &ztensor::Source,
     metadata: &Metadata,
     ruled_out: impl Fn(&Program) -> bool,
-    platform: Platform,
 ) -> Result<Identified, Unidentified> {
     let _shared = Shared::over(source);
     let mut reading: Vec<Reading> = Vec::new();
@@ -111,7 +109,7 @@ pub fn identify_entry<'a>(
         match program.fits(source) {
             Fit::Foreign => {}
             Fit::Misfit(_) => unfit.push((entry, program)),
-            Fit::Likely => match read_whole(entry, program, source, metadata, platform) {
+            Fit::Likely => match read_whole(entry, program, source, metadata) {
                 Ok(read) => reading.push(read),
                 Err(why) => {
                     refused.get_or_insert((entry.to_string(), why));
@@ -195,7 +193,6 @@ fn read_whole(
     program: Program,
     source: &ztensor::Source,
     metadata: &Metadata,
-    platform: Platform,
 ) -> Result<Reading, String> {
     let of_a_part: Vec<String> = program
         .parts()
@@ -211,7 +208,7 @@ fn read_whole(
     let served =
         Deployment::of_program(program, entry, source, None, None, 1, 1).map_err(|why| why.0)?;
     let contract = served
-        .contract(source, platform)
+        .canonical_contract(source)
         .map_err(|why| why.to_string())?;
     checkpoint::plan::compile(metadata, &contract, importing()).map_err(|why| why.to_string())?;
     let reads = contract

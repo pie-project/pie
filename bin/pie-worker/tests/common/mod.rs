@@ -1211,8 +1211,12 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
 
     let cfg_bytes = std::fs::read(snap_dir.join("config.json")).unwrap_or_else(|_| b"{}".to_vec());
     writer
-        .add_meta(checkpoint::file::meta::CONFIG_OBJECT, &cfg_bytes)
-        .expect("add config meta");
+        .add_profiled(
+            ztensor::vocab::CONFIG,
+            checkpoint::file::serve::CONFIG_OBJECT,
+            &cfg_bytes,
+        )
+        .expect("add config");
 
     let tok_path = snap_dir.join("tokenizer.json");
     if tok_path.exists() {
@@ -1221,7 +1225,9 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
             .to_canonical()
             .expect("canonical tokenizer");
         for (path, bytes) in canonical.objects() {
-            writer.add_meta(path, bytes).expect("add tokenizer meta");
+            writer
+                .add_profiled(ztensor::vocab::TOKENIZER, path, bytes)
+                .expect("add tokenizer");
         }
     }
 

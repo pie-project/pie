@@ -72,15 +72,15 @@ artifact="${PIE_E2E_ARTIFACT:-}"
 if [ -z "$artifact" ]; then
     snap="$cache_root/sources/Qwen--Qwen3.5-0.8B"
     # Named by the architecture and arguments it is imported for; `ztensor
-    # import` rebuilds a cached one whose records (pie.source/2, its layout)
+    # import` rebuilds a cached one whose record (pie.source/2)
     # are not this import's, and leaves one that is.
     key=$(printf '%s' "$arch" | sed 's/\.poem//; s/ -a /-/g' | tr -c 'A-Za-z0-9._=-' '_')
-    artifact="$cache_root/Qwen--Qwen3.5-0.8B.$key.cuda.zt"
+    artifact="$cache_root/Qwen--Qwen3.5-0.8B.$key.zt"
     if [ ! -f "$snap/config.json" ]; then
         uvx --from huggingface_hub hf download Qwen/Qwen3.5-0.8B --local-dir "$snap"
     fi
     # shellcheck disable=SC2086
-    "$ztensor" import --arch $arch "$snap" --platform cuda --out "$artifact"
+    "$ztensor" import --arch $arch "$snap" --out "$artifact"
 fi
 # `qwen35.poem -a size=d0p8b` as `[model]`'s keys.
 arch_file="${arch%% *}"
