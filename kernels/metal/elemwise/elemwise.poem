@@ -2518,6 +2518,10 @@ kernel(
     "fused.hadamard",
     target = "metal",
     stage = "pre",
+    # The backend turns every row it is handed (`hadamard_into` refuses a
+    # shape it cannot turn rather than declining), so the butterfly's f32
+    # intermediates never need arena rows of their own.
+    unconditional = True,
     ins = ["x", "signs"],
     outs = ["y"],
     attrs = ["block"],
