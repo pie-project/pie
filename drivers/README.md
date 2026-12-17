@@ -170,21 +170,13 @@ template of its own.
 | `gpt_neox_pythia_410m` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `gpt_neox_pythia_6p9b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `gpt_neox_pythia_70m` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_oss_120b` | `driver = "harmony"` | |
-| `gpt_oss_120b_mini_e64` | `driver = "harmony"` | |
-| `gpt_oss_20b` | `driver = "harmony"` | |
-| `gpt_oss_20b_mini` | `driver = "harmony"` | |
+| `gpt_oss` | `driver = "harmony"` | |
 | `gte_multilingual_base` | `driver = "embed"` | `driver_args = { format = "gte" }` |
 | `hy4_mini` | `driver = "hunyuan"` | |
 | `hy4_preview` | `driver = "hunyuan"` | |
 | `infix_v1` | `driver = "turns"` | `driver_args = { stop = "<｜end▁of▁sentence｜>" }` |
-| `inkling2_mini` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
-| `inkling2_mini_l12_e16` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
-| `inkling2_mini_l24_e16` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
-| `inkling_l66` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
-| `inkling_mini_l7_e8` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
-| `inkling_small` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
-| `inkling_small_mini_l7_e8` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
+| `inkling2` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
+| `inkling` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
 | `kimi_k31_pro` | `driver = "kimi"` | |
 | `kimi_k31_pro_mini` | `driver = "kimi"` | |
 | `kimi_k3_2p8t` | `driver = "kimi"` | |
@@ -192,11 +184,9 @@ template of its own.
 | `kimi_k3_mini` | `driver = "kimi"` | |
 | `krea2_mini` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
 | `krea_2` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
-| `lfm2_moe_24b_a2b` | `driver = "lfm"` | `driver_args = { format = "lfm25" }` |
-| `lfm2_moe_24b_a2b_mini` | `driver = "lfm"` | `driver_args = { format = "lfm25" }` |
-| `lfm2_moe_8b_a1b` | `driver = "lfm"` | `driver_args = { format = "lfm2" }` |
-| `lfm3_1p7b` | `driver = "lfm"` | `driver_args = { format = "lfm3" }` |
-| `lfm3_1p7b_mini` | `driver = "lfm"` | `driver_args = { format = "lfm3" }` |
+| `lfm2_moe(size=8b_a1b)` | `driver = "lfm"` | `driver_args = { format = "lfm2" }` |
+| `lfm2_moe(size=24b_a2b)` | `driver = "lfm"` | `driver_args = { format = "lfm25" }` |
+| `lfm3` | `driver = "lfm"` | `driver_args = { format = "lfm3" }` |
 | `llama1_13b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
 | `llama1_30b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
 | `llama1_65b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
@@ -249,14 +239,11 @@ template of its own.
 | `multilingual_e5_large` | `driver = "embed"` | |
 | `nanbeige43_3b` | `driver = "chatml"` | `driver_args = { format = "nanbeige43" }` |
 | `nanbeige43_3b_mini` | `driver = "chatml"` | `driver_args = { format = "nanbeige43" }` |
-| `nemotron_h_nano` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
-| `nemotron_h_nano_4b` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
-| `nemotron_h_nano_4b_mini` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
-| `nemotron_h_nano_mini` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
-| `nemotron_h_super` | `driver = "nemotron"` | `driver_args = { format = "super" }` |
-| `nemotron_h_super_mini` | `driver = "nemotron"` | `driver_args = { format = "super" }` |
-| `nemotron_h_ultra` | `driver = "nemotron"` | `driver_args = { format = "ultra" }` |
-| `nemotron_h_ultra_mini` | `driver = "nemotron"` | `driver_args = { format = "ultra" }` |
+| `nemotron_h(size=nano)` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
+| `nemotron_h(size=nano_4b)` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
+| `nemotron_h(size=nano_4b_mini)` | `driver = "nemotron"` | `driver_args = { format = "nano" }` |
+| `nemotron_h(size=super)` | `driver = "nemotron"` | `driver_args = { format = "super" }` |
+| `nemotron_h(size=ultra)` | `driver = "nemotron"` | `driver_args = { format = "ultra" }` |
 | `nomic_embed_mini` | `driver = "embed"` | `driver_args = { format = "nomic_v1p5" }` |
 | `nomic_embed_text_v1p5` | `driver = "embed"` | `driver_args = { format = "nomic_v1p5" }` |
 | `ornith15` | `driver = "chatml"` | `driver_args = { format = "qwen38_max" }` |

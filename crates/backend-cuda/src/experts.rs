@@ -842,7 +842,7 @@ mod tests {
     use super::*;
 
     fn gpt_oss() -> Trace {
-        poem_compiler::testing::deployment("gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4")
+        poem_compiler::testing::deployment("gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4")
             .trace(Platform::Cuda)
     }
 

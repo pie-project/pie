@@ -226,11 +226,11 @@ const ROWS: [&str; 11] = [
     "gemma4-e4b-mini-l6-bf16-kv-bf16",
     "hy4_mini-bf16-kv-bf16",
     "minimax_m3_mini-bf16-kv-bf16",
-    "nemotron_h_nano_mini-bf16-kv-bf16",
+    "nemotron_h(experts=16,layers=6,size=nano)-bf16-kv-bf16",
     "qwen3-30b-a3b-mini-bf16-kv-bf16",
     "qwen35(size=d0p8b)-bf16-kv-bf16",
     "dots3_note_prev_mini-bf16-kv-bf16",
-    "inkling-mini-l7-e8-bf16-kv-bf16",
+    "inkling(experts=8,layers=7,size=l66)-bf16-kv-bf16",
 ];
 
 /// Rows whose legs apart this engine does not yet answer as joined: the
@@ -239,7 +239,7 @@ const ROWS: [&str; 11] = [
 /// does with its qkv write unfused: its unit-RMS q and k heads, unscaled,
 /// score keys 3.9 apart under its softmax scale, and its eight layers carry
 /// a last-place rounding 5% of the spread.
-const APART_OPEN: [&str; 1] = ["muse-glimmer-30b-mini-l8-bf16-kv-bf16"];
+const APART_OPEN: [&str; 1] = ["muse_glimmer(layers=8,size=30b)-bf16-kv-bf16"];
 
 #[test]
 #[ignore = "the engine's apart forms of these rows are open"]

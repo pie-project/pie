@@ -127,7 +127,7 @@ fn the_split_experts_of_mlx_lm_are_recognized() {
     });
     let found = identify_entry(programs, &src, &metadata, |_| false)
         .unwrap_or_else(|why| panic!("no entry reads the mlx_lm checkpoint: {why}"));
-    assert_eq!(found.served.name, "gpt_oss_20b");
+    assert_eq!(found.served.name, "gpt_oss");
     assert!(
         found.served.deploy.parts.is_empty(),
         "{:?}",

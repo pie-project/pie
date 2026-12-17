@@ -7,7 +7,7 @@
 },
 {
   "releases": ["LiquidAI/LFM2-8B-A1B"],
-  "entries": ["lfm2_moe_8b_a1b"],
+  "entries": ["lfm2_moe(size=8b_a1b)"],
   "text": ["Mathias", "python"],
   "markers": ["<|tool_call_end|>", "<|tool_call_start|>"]
 },

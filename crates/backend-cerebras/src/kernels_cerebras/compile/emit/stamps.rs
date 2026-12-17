@@ -180,7 +180,7 @@ mod tests {
     fn a_stamping_build_probes_every_unit_and_its_phases() {
         for file in [
             "llama31_8b-bf16-kv-bf16",
-            "gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4",
+            "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
         ] {
             let prog =
                 Program::of(crate::kernels_cerebras::compile::target::searched(file).plan).unwrap();

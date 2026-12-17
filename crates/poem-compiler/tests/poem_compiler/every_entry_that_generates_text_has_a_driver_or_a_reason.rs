@@ -185,14 +185,7 @@ const NO_TEMPLATE: &[&str] = &[
 const SPEECH: &[&str] = &["haru_4b", "haru_4b_mini"];
 
 /// Waiting for the `atem` driver, which writes the Muse releases' turns.
-const WAITING_FOR_ATEM: &[&str] = &[
-    "muse_glimmer_30b",
-    "muse_glimmer_30b_mini_l24",
-    "muse_glimmer_30b_mini_l8",
-    "muse_spark_open",
-    "muse_spark_open_mini_l4",
-    "muse_spark_open_mini_l8",
-];
+const WAITING_FOR_ATEM: &[&str] = &["muse_glimmer", "muse_spark"];
 
 fn root() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
@@ -243,9 +236,15 @@ fn every_entry_that_generates_text_has_a_driver_or_a_reason() {
     let entries = entries();
     let table = table();
     let mut said = BTreeSet::new();
+    let mut rows = BTreeSet::new();
     for (entry, driver, args) in &table {
-        assert!(entries.contains(entry), "the table's `{entry}` is no entry");
-        assert!(said.insert(entry.clone()), "`{entry}` has two rows");
+        // A family's row names it, or one of its sizes (`lfm2_moe(size=8b_a1b)`).
+        let stem = entry
+            .split_once('(')
+            .map_or(entry.as_str(), |(stem, _)| stem);
+        assert!(entries.contains(stem), "the table's `{entry}` is no entry");
+        assert!(rows.insert(entry.clone()), "`{entry}` has two rows");
+        said.insert(stem.to_string());
         assert!(
             root()
                 .join("drivers")
