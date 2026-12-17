@@ -151,11 +151,11 @@ impl DriverWorker {
                     reason: "the driver trapped".into(),
                 },
             ],
-            other => vec![ServerMessage::Response {
-                corr_id,
-                ok: false,
-                result: format!("no route serves `{other}`"),
-            }],
+            other => vec![
+                head(404, "text/plain"),
+                chunk(format!("no route serves `{other}`").as_bytes()),
+                end,
+            ],
         }
     }
 }
@@ -547,10 +547,23 @@ async fn the_gateway_s_own_paths_are_under_pie() {
         text.contains("the gateway serves nothing at `/_pie/no/such`"),
         "{text}"
     );
+    for root in ["/_pie", "/_pie/"] {
+        let reply = send(&rig, "GET", root, &[], b"").await;
+        assert_eq!(reply.status, 404, "{root}");
+    }
     assert!(
         rig.served.lock().unwrap().is_empty(),
         "a driver saw a /_pie path"
     );
+}
+
+/// A method outside those a driver serves is the gateway's 405.
+#[tokio::test]
+async fn a_method_no_driver_serves_is_a_405() {
+    let rig = rig(&["alpha"]).await;
+    let reply = send(&rig, "TRACE", "/v1/models", &[], b"").await;
+    assert_eq!(reply.status, 405);
+    assert!(rig.served.lock().unwrap().is_empty());
 }
 
 /// `/_pie/health` is ready once a worker is linked: 503 before, 200 and the

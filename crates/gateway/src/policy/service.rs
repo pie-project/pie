@@ -267,7 +267,8 @@ impl Cluster {
         let id = req.req_id.0;
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let (props, session) = match &req.message {
-            ClientMessage::LaunchProcess { props, session, .. } => (props.clone(), session.clone()),
+            ClientMessage::LaunchProcess { props, session, .. }
+            | ClientMessage::Serve { props, session, .. } => (props.clone(), session.clone()),
             _ => Default::default(),
         };
         // The prompt goes as the blocks its text hashes to.

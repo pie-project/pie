@@ -11,6 +11,7 @@ import json as _json
 from typing import Any
 
 import wit_world.imports.session as _session
+from wit_world.imports import blob as _blob
 from componentize_py_types import Err as _WitErr
 
 from .frames import AudioFormat, Frames, FramesError, ImageFormat, Pcm
@@ -50,7 +51,7 @@ async def receive() -> str:
 def send_file(data: bytes, name: str | None = None) -> None:
     """Send binary file data to the client, under a suggested file ``name``
     if given (a name, not a path: the client keeps its last part)."""
-    _session.send_file(data, name)
+    _session.send_file(_blob.Blob.from_bytes(data, ""), name)
 
 
 def send_frames(
@@ -77,10 +78,11 @@ async def receive_file() -> bytes:
     result = await _session.receive_file()
     if result is None:
         raise RuntimeError("Session receive_file failed")
-    return result
+    return result.bytes()
 
 
 def file(name: str) -> bytes | None:
     """The file the client attached to this run under `name`
     (`pie run --file name=path`), or None."""
-    return _session.file(name)
+    held = _session.file(name)
+    return None if held is None else held.bytes()

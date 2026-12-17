@@ -180,7 +180,7 @@ def record(base: str, out: str) -> None:
             # Each case in its own tenant: the prefix cache is the tenant's, so
             # no case reads another's (or the suite's) cached rows, whose
             # numerics would hang on what ran before it.
-            headers = {"content-type": "application/json", "x-plex-tenant": f"compare-{name}"}
+            headers = {"content-type": "application/json", "x-pie-identity": f"compare-{name}/compare"}
             req = urllib.request.Request(base + path, data=json.dumps(body).encode(), headers=headers)
             try:
                 with urllib.request.urlopen(req, timeout=300) as resp:
@@ -211,7 +211,7 @@ def timed(base: str, prompt: str, tokens: int, speculative: bool, tenant: str, s
             "ignore_eos": True, "speculative": speculative, "stream": stream}
     if stream:
         body["stream_options"] = {"include_usage": True}
-    headers = {"content-type": "application/json", "x-plex-tenant": tenant}
+    headers = {"content-type": "application/json", "x-pie-identity": f"{tenant}/compare"}
     req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(), headers=headers)
     start = time.monotonic()
     first = None

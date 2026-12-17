@@ -130,8 +130,7 @@ pub enum Served {
     End,
     /// The body was cut short, with why.
     Abort(String),
-    /// No driver took the request (no route serves its path, or the launch
-    /// was refused), with why.
+    /// No launch took the request, with why.
     Refused(String),
 }
 
@@ -412,6 +411,8 @@ impl Client {
             body: ServeBody::inline(body),
             props,
             session: None,
+            cluster_props: Props::default(),
+            executors: Vec::new(),
         })?;
         Ok(stream)
     }

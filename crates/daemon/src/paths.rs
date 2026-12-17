@@ -22,9 +22,6 @@ pub fn default_profiles_dir() -> PathBuf {
     default_cache_dir().join("profiles")
 }
 
-/// The worker policy a worker runs when its configuration names none.
-pub const DEFAULT_WORKER_POLICY: &str = "default";
-
 /// The cluster policy a controller runs when its configuration names none.
 pub const DEFAULT_CLUSTER_POLICY: &str = "default-cluster";
 
@@ -143,26 +140,32 @@ pub fn languages_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Whether `spec` is a path to a component (one with a `/` or `\\`, or
-/// ending `.wasm`) and not a stock one's name.
+/// Whether `spec` is a path to a component (one with a `/` or `\\`) and
+/// not a stock one's name: `./mine.wasm` is a file, `mine.wasm` a stock
+/// driver and `mine` a stock policy.
 #[must_use]
 pub fn names_a_path(spec: &str) -> bool {
-    spec.contains('/') || spec.contains('\\') || spec.ends_with(".wasm")
+    spec.contains('/') || spec.contains('\\')
 }
 
 /// The component `spec` names among `share/pie/<kind>`'s, and the file it was
 /// read from: a path ([`names_a_path`]) is that file; anything else is a
-/// stock one's name, read from the first of [`share_dirs`] holding
-/// `<name>.wasm`. `what` is what an error calls it. `NotFound` where no such
-/// file is, naming the places looked; the read's own error where one is there
-/// and cannot be read.
-fn component(kind: &str, what: &str, spec: &str) -> std::io::Result<(PathBuf, Vec<u8>)> {
+/// stock one, read from the first of [`share_dirs`] holding the file `file`.
+/// `what` is what an error calls it. `NotFound` where no such file is,
+/// naming the places looked; the read's own error where one is there and
+/// cannot be read.
+fn component(
+    kind: &str,
+    what: &str,
+    spec: &str,
+    file: &str,
+) -> std::io::Result<(PathBuf, Vec<u8>)> {
     let candidates: Vec<PathBuf> = if names_a_path(spec) {
         vec![PathBuf::from(spec)]
     } else {
         share_dirs(kind)
             .into_iter()
-            .map(|dir| dir.join(format!("{spec}.wasm")))
+            .map(|dir| dir.join(file))
             .collect()
     };
     for path in &candidates {
@@ -186,7 +189,7 @@ fn component(kind: &str, what: &str, spec: &str) -> std::io::Result<(PathBuf, Ve
         String::new()
     } else {
         format!(
-            " (in a checkout, `scripts/build-{kind}.sh <dir>` fills one; a {what} of your own is named by its `.wasm` path)"
+            " (in a checkout, `scripts/build-{kind}.sh <dir>` fills one; a {what} of your own is named by its path, `./<name>.wasm`)"
         )
     };
     Err(std::io::Error::new(
@@ -195,23 +198,30 @@ fn component(kind: &str, what: &str, spec: &str) -> std::io::Result<(PathBuf, Ve
     ))
 }
 
-/// The policy `spec` names: a `.wasm` path, or a stock policy's name
+/// The policy `spec` names: a path ([`names_a_path`]), or a stock policy's name
 /// (`share/pie/policies/<name>.wasm`, as [`share_dirs`] finds it).
 pub fn policy_component(spec: &str) -> std::io::Result<Vec<u8>> {
-    component("policies", "policy", spec).map(|(_, bytes)| bytes)
+    component("policies", "policy", spec, &format!("{spec}.wasm")).map(|(_, bytes)| bytes)
 }
 
-/// The driver `spec` names, and the file it was read from: a `.wasm` path, or
-/// a stock driver's name (`share/pie/drivers/<name>.wasm`, as [`share_dirs`]
-/// finds it).
+/// The driver `spec` names, and the file it was read from: a path
+/// ([`names_a_path`]), or a stock driver's file exactly
+/// (`share/pie/drivers/<name>.wasm`, as [`share_dirs`] finds it). A name
+/// without its `.wasm` is refused.
 pub fn driver_component(spec: &str) -> std::io::Result<(PathBuf, Vec<u8>)> {
-    component("drivers", "driver", spec)
+    if !names_a_path(spec) && !spec.ends_with(".wasm") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("driver `{spec}`: a driver is named by its file, `{spec}.wasm`"),
+        ));
+    }
+    component("drivers", "driver", spec, spec)
 }
 
 /// The runtime's own inferlet `name` (`share/pie/inferlets/<name>.wasm`, as
 /// [`share_dirs`] finds it), and the file it was read from.
 pub fn inferlet_component(name: &str) -> std::io::Result<(PathBuf, Vec<u8>)> {
-    component("inferlets", "inferlet", name)
+    component("inferlets", "inferlet", name, &format!("{name}.wasm"))
 }
 
 #[cfg(test)]
@@ -243,7 +253,11 @@ mod tests {
         #[cfg(debug_assertions)]
         assert!(drivers_readme().is_some_and(|readme| readme.ends_with("README.md")));
         let why = driver_component("no-such-driver").unwrap_err().to_string();
-        assert!(why.contains("no driver `no-such-driver`"), "{why}");
+        assert!(why.contains("`no-such-driver.wasm`"), "{why}");
+        let why = driver_component("no-such-driver.wasm")
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("no driver `no-such-driver.wasm`"), "{why}");
         assert!(why.contains("scripts/build-drivers.sh"), "{why}");
         let why = inferlet_component("no-such").unwrap_err().to_string();
         assert!(why.contains("scripts/build-inferlets.sh"), "{why}");

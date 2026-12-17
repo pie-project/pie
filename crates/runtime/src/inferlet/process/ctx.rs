@@ -68,6 +68,8 @@ pub struct ProcessCtx {
     serve_sink: Option<crate::inferlet::host::serve::ServeSink>,
     /// Whether the served response's body stream is opened.
     serve_opened: bool,
+    /// Whether the opened body stream was finished whole.
+    serve_finished: bool,
 }
 
 /// How a process's working sets key what they share.
@@ -281,6 +283,7 @@ impl ProcessCtx {
             live: Some(super::teardown::Live::new()),
             serve_sink: None,
             serve_opened: false,
+            serve_finished: false,
             limits: wasmtime::StoreLimitsBuilder::new()
                 .memory_size(policy.memory_limit)
                 .build(),
@@ -378,6 +381,16 @@ impl ProcessCtx {
     /// Whether the served response's body stream is opened: its head went out.
     pub(crate) fn serve_opened(&self) -> bool {
         self.serve_opened
+    }
+
+    /// Whether the opened body stream was finished whole.
+    pub(crate) fn serve_finished(&self) -> bool {
+        self.serve_finished
+    }
+
+    /// Marks the opened body stream finished whole.
+    pub(crate) fn finish_serve_stream(&mut self) {
+        self.serve_finished = true;
     }
 
     /// Marks the served response's body stream opened: false where it was.

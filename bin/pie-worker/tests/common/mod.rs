@@ -419,6 +419,7 @@ impl TestCluster {
                     listen: gateway_http_addr,
                     worker_listen: gateway_worker_addr,
                     controller: controller_addr.to_string(),
+                    advertise: None,
                 })
                 .await
                 .expect("start TestCluster gateway");

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use inferlet::frames::{Blob, Frames, ImageFormat};
+use inferlet::frames::{Frames, ImageFormat};
 use inferlet::latent::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -184,10 +184,9 @@ fn parse_rect(text: &str) -> Result<[u32; 4]> {
 }
 
 fn picture(name: &str, width: u32, height: u32) -> Result<Option<Frames>> {
-    let Some(bytes) = inferlet::session::file(name) else {
+    let Some(file) = inferlet::session::file(name) else {
         return Ok(None);
     };
-    let file = Blob::from_bytes(&bytes, "");
     let media = Frames::decode(&file).map_err(|why| format!("file `{name}`: {why}"))?;
     if media.width() != width || media.height() != height {
         return Err(format!(

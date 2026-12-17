@@ -136,8 +136,9 @@ async fn run_chat_turn(
         .context("sending the chat request")?;
 
     let mut status = 0u16;
-    // The SSE stream's unread tail, or a failed answer's body.
-    let mut held = String::new();
+    // The SSE stream's unread tail, or a failed answer's body, as bytes: a
+    // chunk may end inside a character.
+    let mut held: Vec<u8> = Vec::new();
     let mut reply = String::new();
     let mut printed_any = false;
     let mut say = |text: &str, reply: Option<&mut String>| {
@@ -161,14 +162,15 @@ async fn run_chat_turn(
         match part {
             Some(Served::Head { status: head, .. }) => status = head,
             Some(Served::Chunk(bytes)) => {
-                held.push_str(&String::from_utf8_lossy(&bytes));
+                held.extend_from_slice(&bytes);
                 if status >= 400 {
                     continue;
                 }
                 // Each complete SSE event: `data: <json>` lines, ended by a
                 // blank line.
-                while let Some(end) = held.find("\n\n") {
-                    let event: String = held.drain(..end + 2).collect();
+                while let Some(end) = held.windows(2).position(|pair| pair == b"\n\n") {
+                    let event: Vec<u8> = held.drain(..end + 2).collect();
+                    let event = String::from_utf8_lossy(&event);
                     for data in event.lines().filter_map(|line| line.strip_prefix("data:")) {
                         let data = data.trim();
                         if data == "[DONE]" {
@@ -204,6 +206,7 @@ async fn run_chat_turn(
                 return Ok((reply, ExitCode::SUCCESS));
             }
             Some(Served::End) => {
+                let held = String::from_utf8_lossy(&held).into_owned();
                 let said = serde_json::from_str::<serde_json::Value>(&held)
                     .ok()
                     .and_then(|body| {
