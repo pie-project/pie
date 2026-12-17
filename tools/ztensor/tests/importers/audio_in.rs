@@ -247,3 +247,46 @@ fn moonshine_reads_a_release_whole() {
     t.put("norm.weight", &[d]);
     reads_whole("moonshine.poem", &["size=mini"], &t.release());
 }
+
+#[test]
+fn wav2vec2_reads_a_release_whole() {
+    let (h, ffn, groups, kernel, vocab) = (256, 512, 4, 16, 32);
+    let mut t = Tensors::new("wav2vec2.");
+    let mut cin = 1;
+    for (i, k) in [10, 3, 2].into_iter().enumerate() {
+        let p = format!("feature_extractor.conv_layers.{i}.");
+        t.put(format!("{p}conv.weight"), &[64, cin, k]);
+        // Group-normed: only the first layer holds a norm.
+        if i == 0 {
+            t.norm(format!("{p}layer_norm"), 64);
+        }
+        cin = 64;
+    }
+    t.norm("feature_projection.layer_norm", cin);
+    t.biased("feature_projection.projection", h, cin);
+    // Weight-normed, as Transformers' current releases name it.
+    let pos = "encoder.pos_conv_embed.conv.";
+    t.put(
+        format!("{pos}parametrizations.weight.original1"),
+        &[h, h / groups, kernel],
+    );
+    t.put(
+        format!("{pos}parametrizations.weight.original0"),
+        &[1, 1, kernel],
+    );
+    t.put(format!("{pos}bias"), &[h]);
+    t.norm("encoder.layer_norm", h);
+    for l in 0..2 {
+        let p = format!("encoder.layers.{l}.");
+        t.norm(format!("{p}layer_norm"), h);
+        t.norm(format!("{p}final_layer_norm"), h);
+        for x in ["q", "k", "v", "out"] {
+            t.biased(format!("{p}attention.{x}_proj"), h, h);
+        }
+        t.biased(format!("{p}feed_forward.intermediate_dense"), ffn, h);
+        t.biased(format!("{p}feed_forward.output_dense"), h, ffn);
+    }
+    t.under("");
+    t.biased("lm_head", vocab, h);
+    reads_whole("wav2vec2.poem", &["size=mini"], &t.release());
+}
