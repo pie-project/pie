@@ -175,13 +175,8 @@ template of its own.
 | `hy4_mini` | `driver = "hunyuan"` | |
 | `hy4_preview` | `driver = "hunyuan"` | |
 | `infix_v1` | `driver = "turns"` | `driver_args = { stop = "<｜end▁of▁sentence｜>" }` |
-| `inkling2_mini` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
-| `inkling2_mini_l12_e16` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
-| `inkling2_mini_l24_e16` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
-| `inkling_l66` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
-| `inkling_mini_l7_e8` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
-| `inkling_small` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
-| `inkling_small_mini_l7_e8` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
+| `inkling2` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
+| `inkling` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
 | `kimi_k31_pro` | `driver = "kimi"` | |
 | `kimi_k31_pro_mini` | `driver = "kimi"` | |
 | `kimi_k3_2p8t` | `driver = "kimi"` | |
