@@ -1,8 +1,8 @@
-# V-JEPA 2 as a program: `vjepa2(c)` is the model a size's entry binds
-# (`MODEL = vjepa2(SIZE)`), `c` its dimensions. A self-supervised video
-# world model: a 3D tubelet patch embedding, a 3D factorized axial-RoPE
-# pre-LN ViT encoder, and a narrow masked-latent predictor with learned mask
-# tokens, read from Hugging Face `VJEPA2Model` safetensors.
+# V-JEPA 2 as a program: `model(size)` is the family at one of its `SIZES`. A
+# self-supervised video world model: a 3D tubelet patch embedding, a 3D
+# factorized axial-RoPE pre-LN ViT encoder, and a narrow masked-latent
+# predictor with learned mask tokens, read from Hugging Face `VJEPA2Model`
+# safetensors.
 #
 # Its weights state no dtype: the deployment's precisions hold them. The
 # blocks' projections are the group `proj`; the patch embedding and the
@@ -12,7 +12,6 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm")
-load("./lib/reads.poem", "flattened")
 
 def vit_block(dim, head_dim, inter, rope_dims, rotary_dim, theta, eps):
     """Pre-LN ViT block with 3D factorized RoPE and exact GELU MLP."""
@@ -106,49 +105,6 @@ def latent_predictor(c, n_layers):
 
     return module(s, forward)
 
-def read_ln(b, ln, stem):
-    b.read(ln.w, stem + ".weight")
-    b.read(ln.bias, stem + ".bias")
-
-def read_b(b, proj, stem):
-    b.read(proj.w, stem + ".weight")
-    b.read(proj.bias, stem + ".bias")
-
-def read_block(b, blk, stem):
-    read_ln(b, blk.norm1, stem + ".norm1")
-    read_b(b, blk.q, stem + ".attention.query")
-    read_b(b, blk.k, stem + ".attention.key")
-    read_b(b, blk.v, stem + ".attention.value")
-    read_b(b, blk.proj, stem + ".attention.proj")
-    read_ln(b, blk.norm2, stem + ".norm2")
-    read_b(b, blk.fc1, stem + ".mlp.fc1")
-    read_b(b, blk.fc2, stem + ".mlp.fc2")
-
-def read_hf(b, s, c):
-    """Transformers' `VJEPA2Model`: `encoder.` and `predictor.`."""
-    enc = s.encoder
-    pw = "encoder.embeddings.patch_embeddings.proj.weight"
-    patch_w = c.in_chans * c.tubelet_size * c.patch_size * c.patch_size
-    b.read_expr(
-        enc.patch_embed.w,
-        # Patchify lays a patch out channel-major, as the conv stores it.
-        src(pw).transmute([c.hidden, patch_w], stored(pw)),
-    )
-    b.read(enc.patch_embed.bias, "encoder.embeddings.patch_embeddings.proj.bias")
-    for l, blk in enumerate(enc.layers):
-        read_block(b, blk, "encoder.layer.{}".format(l))
-    read_ln(b, enc.norm, "encoder.layernorm")
-    pred = s.predictor
-    b.read_expr(
-        pred.mask_tokens,
-        flattened("predictor.embeddings.mask_tokens", [c.pred_mask_tokens, c.pred_hidden]),
-    )
-    read_b(b, pred.in_proj, "predictor.embeddings.predictor_embeddings")
-    for l, blk in enumerate(pred.layers):
-        read_block(b, blk, "predictor.layer.{}".format(l))
-    read_ln(b, pred.norm, "predictor.layernorm")
-    read_b(b, pred.out_proj, "predictor.proj")
-
 def vjepa2(c, layers = None):
     """The V-JEPA 2 of dimensions `c`: its encoder `layers` deep and its
     predictor at most so (their own depths if none)."""
@@ -165,18 +121,99 @@ def vjepa2(c, layers = None):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = lambda b, s: [
-            checkpoint(
-                "hf",
-                recognizes = lambda ckpt: (
-                    has("encoder.embeddings.patch_embeddings.proj.weight")
-                    and has("predictor.embeddings.mask_tokens")
-                ),
-                extra = lambda b, s: read_hf(b, s, c),
-            ),
-        ],
+        dims = c,
         precisions = precisions,
     )
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # vjepa2-vitl-fpc64-256: the release's dimensions.
+    "vitl": struct(
+        layers = 24,
+        vocab = 10,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        in_chans = 3,
+        patch_size = 16,
+        tubelet_size = 2,
+        image_size = 256,
+        frames_per_clip = 64,
+        rope_dims = [20, 20, 20, 0],
+        rotary_dim = 60,
+        rope_theta = 10000.0,
+        pred_hidden = 384,
+        pred_layers = 12,
+        pred_heads = 12,
+        pred_head_dim = 32,
+        pred_inter = 1536,
+        pred_mask_tokens = 10,
+        pred_rope_dims = [10, 10, 10, 0],
+        pred_rotary_dim = 30,
+        eps = 1e-6,
+    ),
+    # vjepa2-vitg-fpc64-256: the release's dimensions.
+    "vitg": struct(
+        layers = 40,
+        vocab = 10,
+        hidden = 1408,
+        heads = 22,
+        head_dim = 64,
+        inter = 6144,
+        in_chans = 3,
+        patch_size = 16,
+        tubelet_size = 2,
+        image_size = 256,
+        frames_per_clip = 64,
+        rope_dims = [20, 20, 20, 0],
+        rotary_dim = 60,
+        rope_theta = 10000.0,
+        pred_hidden = 384,
+        pred_layers = 12,
+        pred_heads = 12,
+        pred_head_dim = 32,
+        pred_inter = 1536,
+        pred_mask_tokens = 10,
+        pred_rope_dims = [10, 10, 10, 0],
+        pred_rotary_dim = 30,
+        eps = 1e-6,
+    ),
+    # vjepa2-mini: a miniature of the family at test widths.
+    "mini": struct(
+        layers = 2,
+        vocab = 10,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        in_chans = 3,
+        patch_size = 16,
+        tubelet_size = 2,
+        image_size = 64,
+        frames_per_clip = 4,
+        rope_dims = [20, 20, 20, 0],
+        rotary_dim = 60,
+        rope_theta = 10000.0,
+        pred_hidden = 128,
+        pred_layers = 2,
+        pred_heads = 4,
+        pred_head_dim = 32,
+        pred_inter = 256,
+        pred_mask_tokens = 10,
+        pred_rope_dims = [10, 10, 10, 0],
+        pred_rotary_dim = 30,
+        eps = 1e-6,
+    ),
+}
+
+def model(size = "vitl", layers = None):
+    """The vjepa2 model at the size `size` names (`vitl`, `vitg`, `mini`),
+    `layers` deep where it is given (a miniature reading its checkpoint's
+    first layers)."""
+    if size not in SIZES:
+        fail("vjepa2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return vjepa2(SIZES[size], layers)

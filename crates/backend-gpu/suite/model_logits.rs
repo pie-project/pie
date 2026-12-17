@@ -160,11 +160,11 @@ pub fn fixture(model: &str, layers: Option<u32>) -> Fixture {
     fixture_in(None, model, layers, "")
 }
 
-/// [`fixture`] traced out of `package` (else the model as the catalog
-/// holds it: a package's, or a program's by its entry stem), its checkpoint
-/// file named apart by `variant`.
+/// [`fixture`] traced out of `program` (else the model as the catalog
+/// holds it: a program's by its entry stem), its checkpoint file named
+/// apart by `variant`.
 pub fn fixture_in(
-    package: Option<&poem::star::Package>,
+    program: Option<&poem::star::Program>,
     model: &str,
     layers: Option<u32>,
     variant: &str,
@@ -173,7 +173,7 @@ pub fn fixture_in(
         layers,
         ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
     };
-    fixture_deployed(package, model, &deploy, variant)
+    fixture_deployed(program, model, &deploy, variant)
 }
 
 /// [`fixture_in`] under `deploy`. A deployment serving a plane in another
@@ -182,15 +182,23 @@ pub fn fixture_in(
 /// imported into one (`checkpoint::testkit::artifact::import`) for this
 /// platform.
 pub fn fixture_deployed(
-    package: Option<&poem::star::Package>,
+    program: Option<&poem::star::Program>,
     model: &str,
     deploy: &poem::star::Deploy,
     variant: &str,
 ) -> Fixture {
-    let trace = match package {
-        Some(package) => package
-            .trace(model, deploy, model, backend::PLATFORM)
-            .map_err(|why| format!("{why:#}")),
+    let trace = match program {
+        Some(program) => {
+            let knobs = poem::star::Knobs {
+                weights: Some(Dtype::Bf16),
+                kv: Some(deploy.kv),
+                layers: deploy.layers,
+                ..poem::star::Knobs::default()
+            };
+            program
+                .trace(model, backend::PLATFORM, &knobs)
+                .map_err(|why| format!("{why:#}"))
+        }
         None => poem_compiler::catalog::traced(model, deploy, model, backend::PLATFORM)
             .map_err(|why| why.0),
     }
@@ -1365,7 +1373,7 @@ fn a_windowed_layer_answers_what_one_dense_fire_does() {
 /// its windows taken out, fed the same rows in the same fires (all inside
 /// its window).
 fn same_cut_check(model: &str, layers: Option<u32>, page: u32, budget: Option<u64>, steps: usize) {
-    let windowed = fixture_in(None, model, layers, "");
+    let windowed = fixture_in(Some(&entry(model, None)), model, layers, "");
     let window = poem_exec::store::kv::declared_window(&windowed.trace).unwrap_or(0);
     let prompt = windowed_prompt();
     assert!(
@@ -1413,29 +1421,32 @@ fn a_shared_tail_answers_what_plain_attention_does() {
 /// states them (a Starlark expression of `win` and the layer `l`), in its
 /// attention and its readout tail's alike, or none (`"None"`).
 fn narrowed(model: &str, layers: Option<u32>, rule: &str, variant: &str) -> Fixture {
-    let package = poem_compiler::catalog::package_of(model).expect("the model is listed");
-    let target = "    win = None if is_global else c.window\n";
-    let mut matched = false;
-    let files: Vec<(String, String)> = package
-        .files()
-        .map(|(name, text)| {
-            let patched = if text.contains(target) {
+    fixture_in(Some(&entry(model, Some(rule))), model, layers, variant)
+}
+
+/// The program of the entry `models/{model}.poem`, its sliding layers'
+/// windows as `rule` states them where one is given ([`narrowed`]).
+fn entry(model: &str, rule: Option<&str>) -> poem::star::Program {
+    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let file = format!("{model}.poem");
+    let text = std::fs::read_to_string(models.join(&file)).expect("the entry is read");
+    let mut files = poem::star::shared_files(&models).expect("the shared files are read");
+    files.retain(|(name, _)| *name != file);
+    files.push((file.clone(), text));
+    if let Some(rule) = rule {
+        let target = "    win = None if is_global else c.window\n";
+        let mut matched = false;
+        for (_, text) in &mut files {
+            if text.contains(target) {
                 matched = true;
-                text.replace(target, &format!("{target}    win = {rule}\n"))
-            } else {
-                text.to_string()
-            };
-            (name.to_string(), patched)
-        })
-        .collect();
-    assert!(matched, "{model}'s package states `{target:?}`");
-    let refs: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(n, s)| (n.as_str(), s.as_str()))
-        .collect();
-    let narrowed = poem::star::Package::new(package.name(), &refs)
-        .unwrap_or_else(|why| panic!("the narrowed package loads: {why:#}"));
-    fixture_in(Some(&narrowed), model, layers, variant)
+                *text = text.replace(target, &format!("{target}    win = {rule}\n"));
+            }
+        }
+        assert!(matched, "{model}'s family states `{target:?}`");
+    }
+    let source = poem::star::Source::files(files).expect("the files are held");
+    poem::star::Program::open(&source, &file)
+        .unwrap_or_else(|why| panic!("the entry `{file}` opens: {why:#}"))
 }
 
 /// Slot refs of one shape `id` the runtime would hand out: slot `k` of

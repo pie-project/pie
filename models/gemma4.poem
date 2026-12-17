@@ -377,7 +377,6 @@ def eagle_drafter(c, kv):
         draft = logit_softcap(ops.linear.lm_head(final_norm(dy), trunk_embed), c.softcap)
         output("mtp.logits", draft)
         output("mtp.drafts", ops.sampling.argmax([draft]))
-        draft_depth(1)
 
     return module(s, forward)
 
@@ -434,7 +433,6 @@ def assistant_drafter(c, a, sliding_kv, global_kv):
         draft = ops.linear.lm_head(s.norm(y), s.embed)
         output("mtp.logits", draft)
         output("mtp.drafts", ops.sampling.argmax([draft]))
-        draft_depth(1)
 
     return module(s, forward)
 

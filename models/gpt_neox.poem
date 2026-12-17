@@ -1,18 +1,18 @@
-# The GPT-NeoX / Pythia family as a program: `gpt_neox(c)` is the model a
-# size's entry binds (`MODEL = gpt_neox(SIZE)`), `c` its dimensions.
+# The GPT-NeoX / Pythia family as a program: `model(size)` is GPT-NeoX or
+# Pythia of a size (`SIZES`), `gpt_neox(c)` the model of dimensions `c`.
 # Pre-LayerNorm parallel residual blocks (`y + attn(ln1(y)) + mlp(ln2(y))`),
 # partial RoPE, an exact-GELU MLP and an untied head (`embed_out`). Its
 # projections (the group `proj`), its table (`table`) and its head (`head`)
 # state no dtype: the deployment's precisions hold them, or its `weights`
 # knob as `precisions(target)` lays them out. Its norms and biases compute in
 # the deployment's compute dtype; its kv rows are kept at the deployment's kv
-# dtype. Read from Hugging Face safetensors, whose fused QKV is interleaved
-# head by head (`[heads, 3, head_dim]`) and read apart into `[Q | K | V]`.
+# dtype, or at `c.kv` where it states one. Read from Hugging Face
+# safetensors by `importers/gpt_neox.star`.
 
 load("./lib/attn.poem", "attend")
-load("./lib/checkpoints.poem", "read_expr", "read_tensor")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 # The GPT-NeoX-20B tokenizer Pythia shares: byte-level BPE over NFC text,
 # 50254 merges' tokens and 23 added runs of spaces after them, its two
@@ -29,7 +29,7 @@ def neox_attention(c):
     s = struct(
         qkv = linear(c.hidden, 3 * c.hidden, bias = True, group = "proj"),
         dense = linear(c.hidden, c.hidden, bias = True, group = "proj"),
-        kv = state([tokens, 2, c.heads, hd]),
+        kv = state([tokens, 2, c.heads, hd], getattr(c, "kv", None)),
     )
 
     def forward(s, x, inputs, positions):
@@ -67,48 +67,6 @@ def decoder_layer(c):
 
     return module(s, forward)
 
-def read_hf(b, s, c):
-    def read_ln(ln, stem):
-        read_tensor(b, ln.w, stem + ".weight")
-        read_tensor(b, ln.bias, stem + ".bias")
-
-    def read_biased(proj, stem):
-        read_tensor(b, proj.w, stem + ".weight")
-        read_tensor(b, proj.bias, stem + ".bias")
-
-    def uninterleaved(name):
-        hd = c.head_dim
-        return concat(0, [src(name).slice(0, (h * 3 + slot) * hd, hd) for slot in range(3) for h in range(c.heads)])
-
-    read_tensor(b, s.embed, "gpt_neox.embed_in.weight")
-    read_ln(s.final_layer_norm, "gpt_neox.final_layer_norm")
-    read_tensor(b, s.head, "embed_out.weight")
-    for l, w in enumerate(s.layers):
-        n = lambda leaf: "gpt_neox.layers.{}.{}".format(l, leaf)
-        read_ln(w.input_layernorm, n("input_layernorm"))
-        read_ln(w.post_attention_layernorm, n("post_attention_layernorm"))
-        qkv = n("attention.query_key_value")
-        read_expr(b, w.attn.qkv.w, qkv + ".weight", lambda: uninterleaved(qkv + ".weight"))
-        read_expr(b, w.attn.qkv.bias, qkv + ".bias", lambda: uninterleaved(qkv + ".bias"))
-        read_biased(w.attn.dense, n("attention.dense"))
-        read_biased(w.mlp.dense_h_to_4h, n("mlp.dense_h_to_4h"))
-        read_biased(w.mlp.dense_4h_to_h, n("mlp.dense_4h_to_h"))
-
-def checkpoints(b, s, c):
-    """Hugging Face's safetensors under `gpt_neox.`, the head `embed_out`."""
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: (
-                has("gpt_neox.embed_in.weight") and
-                has("gpt_neox.layers.0.attention.query_key_value.weight") and
-                has("embed_out.weight")
-            ),
-            extra = lambda b, s: read_hf(b, s, c),
-        ),
-    ]
-
 def gpt_neox(c, layers = None):
     """The GPT-NeoX model of dimensions `c`, `layers` deep (`c.layers` if none)."""
     layers = layers or c.layers
@@ -133,9 +91,117 @@ def gpt_neox(c, layers = None):
     def precisions(target):
         return {"table": compute(target), "head": compute(target)}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints(b, s, c),
+        dims = c,
         precisions = precisions,
     )
+
+# The sizes: GPT-NeoX-20B (`EleutherAI/gpt-neox-20b`); Pythia
+# (`EleutherAI/pythia-*`) at 70M, 410M, 1B, 2.8B, 6.9B and 12B; and a
+# miniature, two layers at its own small widths, for tests.
+SIZES = {
+    "20b": struct(
+        layers = 44,
+        vocab = 50432,
+        hidden = 6144,
+        heads = 64,
+        head_dim = 96,
+        rotary_dim = 24,
+        inter = 24576,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+    "pythia_70m": struct(
+        layers = 6,
+        vocab = 50304,
+        hidden = 512,
+        heads = 8,
+        head_dim = 64,
+        rotary_dim = 16,
+        inter = 2048,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+    "pythia_410m": struct(
+        layers = 24,
+        vocab = 50304,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        rotary_dim = 16,
+        inter = 4096,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+    "pythia_1b": struct(
+        layers = 16,
+        vocab = 50304,
+        hidden = 2048,
+        heads = 8,
+        head_dim = 256,
+        rotary_dim = 64,
+        inter = 8192,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+    "pythia_2p8b": struct(
+        layers = 32,
+        vocab = 50304,
+        hidden = 2560,
+        heads = 32,
+        head_dim = 80,
+        rotary_dim = 20,
+        inter = 10240,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+    "pythia_6p9b": struct(
+        layers = 32,
+        vocab = 50432,
+        hidden = 4096,
+        heads = 32,
+        head_dim = 128,
+        rotary_dim = 32,
+        inter = 16384,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+    "pythia_12b": struct(
+        layers = 36,
+        vocab = 50688,
+        hidden = 5120,
+        heads = 40,
+        head_dim = 128,
+        rotary_dim = 32,
+        inter = 20480,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+    "mini": struct(
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        rotary_dim = 16,
+        inter = 1024,
+        max_position = 2048,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+}
+
+def model(size = "20b", layers = None, kv_dtype = None):
+    """GPT-NeoX of the size `size` names (`SIZES`), `layers` deep where
+    given (a miniature reading its checkpoint's first layers), its kv rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return gpt_neox(sized("GPT-NeoX", SIZES, size, layers = layers, kv_dtype = kv_dtype))

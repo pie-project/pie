@@ -1,9 +1,8 @@
-# DINOv3 as a program: `dino3(c)` is the model a size's entry binds
-# (`MODEL = dino3(SIZE)`), `c` its dimensions. A pre-LayerNorm Vision
-# Transformer over a Conv2d patch stem, a CLS token and register tokens,
-# axial 2D RoPE (no position table), a fused biasless QKV, per-block
-# LayerScale and an exact-GELU or (`c.use_swiglu`) SwiGLU MLP, read from
-# timm safetensors.
+# DINOv3 as a program: `model(size)` is the family at one of its `SIZES`. A
+# pre-LayerNorm Vision Transformer over a Conv2d patch stem, a CLS token and
+# register tokens, axial 2D RoPE (no position table), a fused biasless QKV,
+# per-block LayerScale and an exact-GELU or (`c.use_swiglu`) SwiGLU MLP, read
+# from timm safetensors.
 #
 # Its weights state no dtype but the stem's and the LayerScales': the
 # deployment's precisions hold them, the encoder's projections the group
@@ -12,7 +11,6 @@
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm")
-load("./lib/reads.poem", "flattened")
 
 def patch_stem(c):
     shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
@@ -131,60 +129,6 @@ def dinov3_encoder(c, n_layers):
 
     return module(s, forward)
 
-def read_ln(b, ln, stem):
-    b.read(ln.w, stem + ".weight")
-    b.read(ln.bias, stem + ".bias")
-
-def read_b(b, proj, stem):
-    b.read(proj.w, stem + ".weight")
-    b.read(proj.bias, stem + ".bias")
-
-def read_timm(b, s, c):
-    """timm's DINOv3: `patch_embed.proj`, `cls_token`, `reg_token`,
-    `blocks.{l}`, `norm`; a SwiGLU MLP as `mlp.w12`/`mlp.w3`,
-    `mlp.fc1_g`/`mlp.fc1_x`/`mlp.fc2` or `mlp.fc1`/`mlp.fc2`."""
-    pw = "patch_embed.proj.weight"
-    b.read_expr(s.stem.proj.w, src(pw).transmute(s.stem.proj.w.shape, stored(pw)))
-    b.read(s.stem.proj.bias, "patch_embed.proj.bias")
-    enc = s.encoder
-    b.read_expr(enc.cls_token, flattened("cls_token", [c.hidden]))
-    b.read_expr(enc.reg_token, flattened("reg_token", [c.num_register_tokens, c.hidden]))
-    for l, w in enumerate(enc.blocks):
-        bp = "blocks.{}.".format(l)
-        read_ln(b, w.norm1, bp + "norm1")
-        b.read(w.qkv, bp + "attn.qkv.weight")
-        read_b(b, w.proj, bp + "attn.proj")
-        b.read(w.gamma_1, bp + "gamma_1")
-        read_ln(b, w.norm2, bp + "norm2")
-        # While probed, every spelling: the checkpoint holds one.
-        probing = not b.reads_weights
-        w12 = has(bp + "mlp.w12.weight")
-        apart = not w12 and has(bp + "mlp.fc1_g.weight")
-        if probing or w12:
-            read_b(b, w.mlp.fc1, bp + "mlp.w12")
-            read_b(b, w.mlp.fc2, bp + "mlp.w3")
-        if probing or apart:
-            # timm's own SwiGLU: the gate and the value apart.
-            legs = [bp + "mlp.fc1_g", bp + "mlp.fc1_x"]
-            b.read_concat(w.mlp.fc1.w, [leg + ".weight" for leg in legs])
-            b.read_concat(w.mlp.fc1.bias, [leg + ".bias" for leg in legs])
-            read_b(b, w.mlp.fc2, bp + "mlp.fc2")
-        if probing or not (w12 or apart):
-            read_b(b, w.mlp.fc1, bp + "mlp.fc1")
-            read_b(b, w.mlp.fc2, bp + "mlp.fc2")
-        b.read(w.gamma_2, bp + "gamma_2")
-    read_ln(b, enc.norm, "norm")
-
-def recognizes(c):
-    """Whether the checkpoint holds timm's DINOv3, its MLP's kind as `c`
-    states it."""
-    if not (has("patch_embed.proj.weight") and has("blocks.0.gamma_1") and has("blocks.0.attn.qkv.weight") and has("reg_token")):
-        return False
-    swi = has("blocks.0.mlp.w12.weight") or has("blocks.0.mlp.fc1_g.weight") or (
-        has("blocks.0.mlp.fc1.weight") and shape("blocks.0.mlp.fc1.weight")[0] == 2 * c.inter
-    )
-    return c.use_swiglu == swi
-
 def dino3(c, layers = None):
     """The DINOv3 of dimensions `c`, `layers` deep (`c.layers` if none)."""
     if c.heads * c.head_dim != c.hidden:
@@ -200,14 +144,95 @@ def dino3(c, layers = None):
         s.stem(reading("patch"))
         s.encoder(reading("encode"))
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = lambda b, s: [
-            checkpoint(
-                "hf",
-                recognizes = lambda ckpt: recognizes(c),
-                extra = lambda b, s: read_timm(b, s, c),
-            ),
-        ],
+        dims = c,
     )
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # dinov3-vit-small-patch16: the release's dimensions.
+    "small": struct(
+        layers = 12,
+        hidden = 384,
+        heads = 6,
+        head_dim = 64,
+        inter = 1536,
+        patch = 16,
+        image_size = 256,
+        grid_side = 16,
+        num_register_tokens = 4,
+        use_swiglu = False,
+        rope_theta = 100.0,
+        eps = 1e-5,
+    ),
+    # dinov3-vit-base-patch16: the release's dimensions.
+    "base": struct(
+        layers = 12,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        patch = 16,
+        image_size = 256,
+        grid_side = 16,
+        num_register_tokens = 4,
+        use_swiglu = False,
+        rope_theta = 100.0,
+        eps = 1e-5,
+    ),
+    # dinov3-vit-large-patch16: the release's dimensions.
+    "large": struct(
+        layers = 24,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        patch = 16,
+        image_size = 256,
+        grid_side = 16,
+        num_register_tokens = 4,
+        use_swiglu = False,
+        rope_theta = 100.0,
+        eps = 1e-5,
+    ),
+    # dinov3-vit-giant-patch16: the release's dimensions.
+    "giant": struct(
+        layers = 40,
+        hidden = 4096,
+        heads = 32,
+        head_dim = 128,
+        inter = 8192,
+        patch = 16,
+        image_size = 256,
+        grid_side = 16,
+        num_register_tokens = 4,
+        use_swiglu = True,
+        rope_theta = 100.0,
+        eps = 1e-5,
+    ),
+    # dino3-mini: a miniature of the family at test widths.
+    "mini": struct(
+        layers = 2,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        patch = 16,
+        image_size = 128,
+        grid_side = 8,
+        num_register_tokens = 4,
+        use_swiglu = False,
+        rope_theta = 100.0,
+        eps = 1e-5,
+    ),
+}
+
+def model(size = "base", layers = None):
+    """The dino3 model at the size `size` names (`small`, `base`, `large`,
+    `giant`, `mini`), `layers` deep where it is given (a miniature reading
+    its checkpoint's first layers)."""
+    if size not in SIZES:
+        fail("dino3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return dino3(SIZES[size], layers)

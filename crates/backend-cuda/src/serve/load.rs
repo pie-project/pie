@@ -2332,17 +2332,7 @@ impl Shell {
 }
 
 fn patch_fold(trace: &poem_ir::Trace) -> u32 {
-    trace
-        .nodes
-        .iter()
-        .filter_map(|node| match &node.op {
-            poem_ir::Operation::Gather(
-                poem_ir::Gather::MergeRows { side, .. } | poem_ir::Gather::PoolRows { side, .. },
-            ) => Some(side.saturating_mul(*side)),
-            _ => None,
-        })
-        .fold(1u32, |fold, side| fold.saturating_mul(side))
-        .max(1)
+    trace.patch_fold()
 }
 
 fn adapter_fact(classes: &poem_ir::ClassTable, corrected: &poem_ir::ClassSet) -> Option<u32> {

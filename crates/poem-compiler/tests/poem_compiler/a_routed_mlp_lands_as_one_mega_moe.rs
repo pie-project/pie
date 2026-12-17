@@ -119,7 +119,7 @@ fn a_bank_the_mega_moe_does_not_take_stays_with_the_grouped_experts() {
             .unwrap_or_else(|| panic!("`{stem}` spells bf16"));
         let target = poem_compiler::catalog::target(stem, deploy.clone())
             .unwrap_or_else(|why| panic!("{stem}: {}", why.0));
-        let served = target.program().expect("a target is its program's");
+        let served = target.program();
         let mut knobs = served.knobs.clone();
         for (name, group) in served.program.groups() {
             if group == "experts" {

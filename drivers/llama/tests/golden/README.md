@@ -46,11 +46,13 @@ Intended: the host's templates were not the releases'.
 
 - Llama 3 describes tools in the first user turn, the template's default. The
   host described them in the system turn.
-- Llama 3.2 writes the request's own date. The host wrote 26 Jul 2024.
+- Llama 3.1, 3.2 and 3.3 write the request's own date. The host wrote 26 Jul
+  2024, as 3.1's and 3.3's templates do given no date; their goldens hand the
+  templates the scenario's (`dated` in releases.json).
 - Llama 4 was `User: …` and `Assistant:` lines. Its tools and their results
   were dropped.
 
-Llama 3.1 and 3.3 without tools are unchanged.
+Llama 3.1 and 3.3 without tools are unchanged but for the date.
 
 ## Where the driver goes past a template
 

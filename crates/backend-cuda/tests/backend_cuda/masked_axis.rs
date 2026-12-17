@@ -19,12 +19,6 @@ const ROWS: &[&str] = &[
     "qwen38(drafter=dspark,size=27b)-dspark-u4g64-kv-bf16",
 ];
 
-fn carries_a_head(deployment: &str) -> bool {
-    poem_compiler::catalog::repository()
-        .published()
-        .any(|p| p.deployment == deployment)
-}
-
 fn masked_arms(trace: &Trace) -> usize {
     trace
         .nodes
@@ -110,16 +104,17 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
         "qwen36-",
         // The programs, by their entries.
         "glm4(",
-        "llama31_",
-        "llama33_",
+        "llama3(layers=4,size=70b)-",
+        "llama3(size=70b)-",
+        "llama3(size=8b)-",
         "minimax_m2(size=m25)",
         "minimax_m2(size=m27)-",
         "minimax_m3(",
-        "ornith15_",
-        "qwen3_next_",
-        "qwen35_",
-        "qwen36_",
-        "qwen38_",
+        "ornith15(",
+        "qwen3_next(",
+        "qwen35(",
+        "qwen36(",
+        "qwen38(",
     ];
     const GAPPED: [&str; 3] = ["deepseek4(", "glm5(size=a12b)", "kimik3-"];
 
@@ -177,7 +172,7 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
     for family in GAPPED {
         let grew: Vec<&(String, usize)> = declaring
             .iter()
-            .filter(|(deployment, _)| deployment.starts_with(family) && !carries_a_head(deployment))
+            .filter(|(deployment, _)| deployment.starts_with(family))
             .collect();
         assert!(
             grew.is_empty(),

@@ -2012,7 +2012,7 @@ mod tests {
     fn partition_based_layer_counts_and_explicit_cuts_without_node_layer() {
         for (dep_name, expected_layers) in [
             ("qwen3(size=0p6b)-bf16-kv-bf16", 28u32),
-            ("llama31_8b-bf16-kv-bf16", 32u32),
+            ("llama3(size=8b)-bf16-kv-bf16", 32u32),
             ("gemma4(size=e4b)-bf16-kv-bf16", 42u32),
             ("gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16", 6u32),
             (

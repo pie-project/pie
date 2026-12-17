@@ -372,26 +372,32 @@ fn absent_because(name: &str) -> String {
     }
 }
 
-/// The runtime's own `prefill` inferlet, read where the server reads it.
+/// The runtime's own inferlets, each read where the server reads it.
 fn check_prefill() -> Checks {
-    let name = runtime::offload::prefill::PROGRAM.to_string();
-    vec![
-        match daemon::paths::inferlet_component(server::translate::PREFILL_COMPONENT) {
-            Ok((path, _)) => (
-                name,
-                format!(
-                    "{} runs the passes other workers offload here",
-                    crate::ui::short_path(&path)
+    server::translate::RUNTIME_INFERLETS
+        .iter()
+        .map(|&(file, name)| {
+            let (does, without) = if file == "warm" {
+                (
+                    "times the host cover before ready",
+                    "the host cover is the estimate, measured by no warm run",
+                )
+            } else {
+                (
+                    "runs the passes other workers offload here",
+                    "this worker runs no pass another offloads to it",
+                )
+            };
+            match daemon::paths::inferlet_component(file) {
+                Ok((path, _)) => (
+                    name.to_string(),
+                    format!("{} {does}", crate::ui::short_path(&path)),
+                    Status::Pass,
                 ),
-                Status::Pass,
-            ),
-            Err(why) => (
-                name,
-                format!("{why}; this worker runs no pass another offloads to it"),
-                Status::Warn,
-            ),
-        },
-    ]
+                Err(why) => (name.to_string(), format!("{why}; {without}"), Status::Warn),
+            }
+        })
+        .collect()
 }
 
 /// The drivers `[routes]` mounts, each where it is mounted: the HTTP paths
@@ -424,19 +430,11 @@ fn check_routes(config: Option<&server::Config>) -> Checks {
 fn check_models(overlay_dir: Option<&Path>, kernels_dir: Option<&Path>) -> Checks {
     let mut out = Checks::new();
     match runtime::catalog::require() {
-        Ok(()) => {
-            let shipped = runtime::catalog::shipped_catalog();
-            out.push((
-                "shipped".to_string(),
-                format!(
-                    "{} model entries, {} packages, {} deployments",
-                    runtime::catalog::entries().len(),
-                    shipped.packages().len(),
-                    shipped.deployments().count()
-                ),
-                Status::Pass,
-            ));
-        }
+        Ok(()) => out.push((
+            "shipped".to_string(),
+            format!("{} model entries", runtime::catalog::entries().len()),
+            Status::Pass,
+        )),
         Err(why) => out.push(("shipped".to_string(), why.to_string(), Status::Fail)),
     }
     for why in runtime::catalog::shipped_faults() {

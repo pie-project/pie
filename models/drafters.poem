@@ -7,15 +7,16 @@
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 
-def mtp(c, attn, mlp, norm, eagle = False):
+def mtp(c, attn, mlp, norm, eagle = False, dtype = None):
     """A single-step draft head over the trunk's hidden states and logits:
     MTP's, or, where `eagle`, EAGLE's (no `pre_fc` norms, no final `norm`).
     `attn` is the family's attention over the head's own kv, `mlp` its MLP,
-    `norm()` a norm of `c.hidden` columns."""
+    `norm()` a norm of `c.hidden` columns; its `fc` projections declared at
+    `dtype` where one is given, as released where none."""
     s = struct(
         pre_fc = None if eagle else struct(embedding = norm(), hidden = norm()),
-        fc_embed = linear(c.hidden, c.hidden),
-        fc_hidden = linear(c.hidden, c.hidden),
+        fc_embed = linear(c.hidden, c.hidden, dtype),
+        fc_hidden = linear(c.hidden, c.hidden, dtype),
         mixer_norm = norm(),
         attn = attn,
         mlp_norm = norm(),
@@ -40,7 +41,6 @@ def mtp(c, attn, mlp, norm, eagle = False):
         proposal = ops.linear.lm_head(read, head)
         output("mtp.logits", proposal)
         output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
-        draft_depth(1)
 
     return module(s, forward)
 

@@ -1153,7 +1153,7 @@ mod tests {
         let models = [
             "qwen35(size=d0p8b)-bf16-kv-bf16",
             "qwen35(size=d9b)-bf16-kv-bf16",
-            "llama31_8b-bf16-kv-bf16",
+            "llama3(size=8b)-bf16-kv-bf16",
             "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
             // one unit on the band
             "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",

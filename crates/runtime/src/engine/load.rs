@@ -183,20 +183,28 @@ pub fn open_source(checkpoint: &Path) -> Result<ztensor::Source> {
         .with_context(|| format!("open the checkpoint {checkpoint:?}"))
 }
 
-/// Refuses an artifact `ztensor import` wrote where no program is served:
-/// one serves by the architecture and arguments it was imported for, which
-/// the boot states.
-fn refuse_an_artifact_no_program_serves(checkpoint: &Path) -> Result<()> {
-    let artifact = || {
-        checkpoint::file::snapshot::open(checkpoint)
+/// Whether `checkpoint` is a `.zt` artifact `ztensor import` wrote: a file
+/// whose objects state each plane's format.
+pub(crate) fn is_artifact(checkpoint: &Path) -> bool {
+    checkpoint.is_file()
+        && checkpoint::file::snapshot::open(checkpoint)
             .ok()
             .and_then(|src| checkpoint::file::formats::artifact_formats(&src).ok())
             .flatten()
             .is_some()
-    };
-    Err(match checkpoint::file::serve::source_of(checkpoint)? {
-        None if !artifact() => return Ok(()),
-        Some(source) => {
+}
+
+/// Why `checkpoint` is not served where no program serves it: it is no
+/// `.zt` artifact (pie serves artifacts alone), or one whose architecture
+/// the boot does not state (one serves by the architecture and arguments it
+/// was imported for).
+fn refuse_an_artifact_no_program_serves(checkpoint: &Path) -> anyhow::Error {
+    if !is_artifact(checkpoint) {
+        return not_an_artifact(checkpoint);
+    }
+    match checkpoint::file::serve::source_of(checkpoint) {
+        Err(why) => why.into(),
+        Ok(Some(source)) => {
             let args: String = source
                 .args
                 .iter()
@@ -208,73 +216,20 @@ fn refuse_an_artifact_no_program_serves(checkpoint: &Path) -> Result<()> {
                 source.arch
             )
         }
-        None => anyhow!(
+        Ok(None) => anyhow!(
             "{checkpoint:?} states no architecture it was imported for; import it again \
              with `ztensor import --arch <file.poem>`"
         ),
-    })
-}
-
-pub fn identify(checkpoint: &Path, platform: Platform) -> Result<String> {
-    refuse_an_artifact_no_program_serves(checkpoint)?;
-    let source = open_source(checkpoint)?;
-    let metadata = checkpoint_metadata(checkpoint)?;
-    let cat = catalog();
-    first_fit(&metadata, platform, cat.fits(&source, platform)).map_err(|misses| {
-        anyhow!(
-            "{checkpoint:?} matches no deployment this build ships:\n  {}",
-            misses.join("\n  ")
-        )
-    })
-}
-
-/// The first of `fits` (each deployment, in catalog order, and how it reads
-/// the checkpoint `metadata` describes) that lands on this platform and
-/// leaves the fewest of its tensors unread; else why each does not.
-fn first_fit(
-    metadata: &Metadata,
-    platform: Platform,
-    fits: impl Iterator<
-        Item = (
-            Deployment,
-            std::result::Result<ModelContract, poem::import::Error>,
-        ),
-    >,
-) -> std::result::Result<String, Vec<String>> {
-    let target = checkpoint::plan::StorageTarget::for_backend(backend_of(platform), 0, 1);
-    let mut misses: Vec<String> = Vec::new();
-    let mut best: Option<(usize, String)> = None;
-    for (deployment, read) in fits {
-        // Metal multiplies activations as they are: a deployment that quantizes them is CUDA's.
-        if platform == Platform::Metal && deployment.deploy.weights.iter().any(|w| w.act.is_some())
-        {
-            misses.push(format!(
-                "{}: quantizes its activations, which Metal does not",
-                deployment.name
-            ));
-            continue;
-        }
-        let contract = match read {
-            Ok(contract) => contract,
-            Err(why) => {
-                misses.push(format!("{}: {why}", deployment.name));
-                continue;
-            }
-        };
-        match checkpoint::plan::compile(metadata, &contract, target.clone()) {
-            Ok(_) => {
-                let left = unread(metadata, &contract);
-                if left == 0 {
-                    return Ok(deployment.name.clone());
-                }
-                if best.as_ref().is_none_or(|(fewest, _)| left < *fewest) {
-                    best = Some((left, deployment.name.clone()));
-                }
-            }
-            Err(why) => misses.push(format!("{}: {why}", deployment.name)),
-        }
     }
-    best.map(|(_, name)| name).ok_or(misses)
+}
+
+/// Why `checkpoint`, no `.zt` artifact, is not served.
+pub(crate) fn not_an_artifact(checkpoint: &Path) -> anyhow::Error {
+    anyhow!(
+        "{checkpoint:?} is no `.zt` artifact, and pie serves artifacts alone: import it with \
+         `ztensor import --arch <file.poem> {} -o <out.zt>`",
+        checkpoint.display()
+    )
 }
 
 /// How many of the tensors `metadata` lists no plane of `contract` reads.
@@ -298,17 +253,6 @@ fn unread(metadata: &Metadata, contract: &ModelContract) -> usize {
         .count()
 }
 
-fn backend_of(platform: Platform) -> checkpoint::types::BackendKind {
-    match platform {
-        Platform::Metal => checkpoint::types::BackendKind::Metal,
-        Platform::Vulkan => checkpoint::types::BackendKind::Vulkan,
-        Platform::Wgpu => checkpoint::types::BackendKind::Wgpu,
-        Platform::Xla => checkpoint::types::BackendKind::Xla,
-        Platform::Cerebras => checkpoint::types::BackendKind::Cerebras,
-        Platform::Cuda => checkpoint::types::BackendKind::Cuda,
-    }
-}
-
 #[must_use]
 pub fn conversion_contract(
     source: &ztensor::Source,
@@ -326,7 +270,7 @@ pub fn conversion_contract(
     // deployment that reads a prefix of the layers is not taken over one
     // that reads them all.
     let mut best: Option<((usize, usize), String, ModelContract)> = None;
-    for deployment in cat.candidates_of(source, platform) {
+    for deployment in cat.candidates().into_iter().cloned() {
         let contract = match deployment.contract(source, platform) {
             Ok(contract) => contract,
             Err(why) => {
@@ -470,7 +414,10 @@ pub fn contract_for(
     trace: &Trace,
     checkpoint: &Path,
 ) -> std::result::Result<ModelContract, String> {
-    // The program served reads the checkpoint it was made over, each
+    if !is_artifact(checkpoint) {
+        return Err(format!("{:#}", not_an_artifact(checkpoint)));
+    }
+    // The program served reads the artifact it was made over, each
     // pipeline stage of it too.
     let (base, _) = crate::catalog::strip_pp_suffix(&trace.name);
     if let Some(served) = crate::catalog::served_program().filter(|d| d.name == base) {
@@ -483,8 +430,10 @@ pub fn contract_for(
             )
         });
     }
-    refuse_an_artifact_no_program_serves(checkpoint).map_err(|why| format!("{why:#}"))?;
-    catalog().contract_for(trace, checkpoint)
+    Err(format!(
+        "{:#}",
+        refuse_an_artifact_no_program_serves(checkpoint)
+    ))
 }
 
 /// The load of the deployment `checkpoint` states, under the config's
@@ -550,18 +499,11 @@ fn request_inner(
         // A program serves its checkpoint as stored, on one rank but for a
         // canonical artifact's: of a config, its kv and ranks alone.
         let deploy = composed(&served.name, served.deploy.clone(), overrides)?;
-        // A canonical artifact's ranks each cut their share of it at load.
-        let canonical = served
-            .program()
-            .is_some_and(|s| s.stored() == crate::catalog::Stored::Canonical);
-        if !canonical && (deploy.tp != 1 || deploy.ep != 1) {
-            return Err(anyhow!(
-                "`{}` serves a checkpoint on one rank; {} tensor and {} expert ranks band \
-                 their shares out of an artifact",
-                served.name,
-                deploy.tp,
-                deploy.ep
-            ));
+        // A program serves a canonical artifact alone, whose ranks each cut
+        // their share of it at load.
+        let canonical = served.program().stored() == crate::catalog::Stored::Canonical;
+        if !canonical || !is_artifact(checkpoint) {
+            return Err(not_an_artifact(checkpoint));
         }
         let served = served.with(deploy);
         crate::catalog::serve(served.clone());
@@ -579,17 +521,7 @@ fn request_inner(
         .map_err(|why| anyhow!("`{}` does not serve on {platform:?}: {why}", served.name))?;
         (trace, served.meta())
     } else {
-        let base = identify(checkpoint, platform)?;
-        let name = compose(&base, overrides, platform)?;
-        tracing::info!(deployment = name, identified = base, ?checkpoint, "serving");
-        let dep = deployment(&name)?;
-        let trace = if lower {
-            self::trace(&name, platform)?
-        } else {
-            dep.recorded(platform)
-                .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why}"))?
-        };
-        (trace, dep.meta())
+        return Err(refuse_an_artifact_no_program_serves(checkpoint));
     };
     Ok(LoadRequest {
         trace,

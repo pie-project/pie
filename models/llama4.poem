@@ -1,7 +1,5 @@
-# TRANSITION ONLY: the Llama 4 family sits under `lib/` (the shared helpers' place) while `../llama4.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/llama4.poem`.
-#
-# The Llama 4 family as a program: `llama4(c)` is the model a size's entry
-# binds (`MODEL = llama4(SIZE)`), `c` its dimensions. Interleaved RoPE /
+# The Llama 4 family as a program: `model(size, experts)` is Llama 4 of a
+# size (`SIZES`), `llama4(c)` the model of dimensions `c`. Interleaved RoPE /
 # NoPE grouped-query attention (iRoPE: every `c.no_rope_every`-th layer
 # global, without rotation, its queries temperature-tuned by position; the
 # rest chunked, rotated, their queries and keys L2-normed where
@@ -9,19 +7,17 @@
 # `c.moe_step`-th layer's MLP routed (top-k sigmoid among `c.experts`, beside
 # a shared expert), the rest dense; and, where `c.vision` states one, the
 # Llama 4 ViT with its pixel-shuffle adapter: the part `vision`. Read from
-# Hugging Face safetensors, multimodal (`language_model.model.`,
-# `vision_model.`, `multi_modal_projector.`) or text-only (`model.`), its
-# experts stacked (as released, gate and up fused) or expert by expert. Its
-# weights state no dtype but the router's (bf16): the deployment's
-# precisions hold them, the table, the head and the tower at the compute
-# dtype of the target a deployment imports to (`precisions(target)`).
+# Hugging Face safetensors by `importers/llama4.star`. Its weights state no
+# dtype but the router's (bf16): the deployment's precisions hold them, the
+# table, the head and the tower at the compute dtype of the target a
+# deployment imports to (`precisions(target)`).
 
 load("./lib/attn.poem", "attend")
-load("./lib/checkpoints.poem", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("./lib/norm.poem", "rmsnorm_no_scale")
 load("./lib/peft.poem", "residual_lora")
+load("./lib/sizes.poem", "amended", "sized")
 
 # Llama 4's byte-level BPE: 200000 merges' ids then its specials.
 SPLIT_REGEX = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -106,7 +102,7 @@ def decoder_layer(l, c, experts, top_k):
     is_moe = (l + 1) % c.moe_step == 0
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        attn = attention(c, is_nope, state([tokens, 2, c.kv_heads, c.head_dim])),
+        attn = attention(c, is_nope, state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None))),
         mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         mlp = (
             moe(
@@ -197,136 +193,11 @@ def vision_tower(c, t):
 
     return module(s, forward)
 
-def at(x, path):
-    """The field at `path` below `x`, None where a step is None."""
-    for part in path.split("."):
-        if x == None:
-            return None
-        x = x[int(part)] if part.isdigit() else getattr(x, part)
-    return x
-
-def read_moe(b, f, n, c):
-    """A routed layer's router, shared expert and experts: stacked (gate
-    and up fused, as released, stored `[experts, hidden, 2 * inter]` or
-    already `[experts, 2 * inter, hidden]`) or expert by expert."""
-    read_weight(b, f.router, n("feed_forward.router.weight"))
-    read_weight(b, f.shared.gate, n("feed_forward.shared_expert.gate_proj.weight"))
-    read_weight(b, f.shared.up, n("feed_forward.shared_expert.up_proj.weight"))
-    read_weight(b, f.shared.down, n("feed_forward.shared_expert.down_proj.weight"))
-    gu_name = n("feed_forward.experts.gate_up_proj")
-    dn_name = n("feed_forward.experts.down_proj")
-    count = f.gate.shape[0]
-    probing = not b.reads_weights
-    stacked = has(gu_name)
-    upright = stacked and shape(gu_name)[1] == 2 * c.moe_inter and shape(gu_name)[2] == c.hidden
-    if probing or (stacked and upright):
-        read_fused(b, [f.gate, f.up], gu_name, axis = 1)
-        read_tensor(b, f.down, dn_name)
-    if probing or (stacked and not upright):
-        inter, hidden = c.moe_inter, c.hidden
-
-        def leg(name, at, width, rows, cols):
-            enc = stored(name)
-            per = lambda e: src(name).slice(0, e, 1)
-            if at != None:
-                per = lambda e: src(name).slice(0, e, 1).slice(2, at, width)
-            return lambda: concat(0, [per(e).permute([1, rows, cols], [0, 2, 1], enc) for e in range(count)])
-
-        read_expr(b, f.gate, gu_name, leg(gu_name, 0, inter, hidden, inter))
-        read_expr(b, f.up, gu_name, leg(gu_name, inter, inter, hidden, inter))
-        read_expr(b, f.down, dn_name, leg(dn_name, None, None, inter, hidden))
-    if probing or not stacked:
-        e = lambda i, leaf: n("feed_forward.experts.{}.{}.weight".format(i, leaf))
-        read_bank(b, f.gate, [[e(i, "gate_proj")] for i in range(count)])
-        read_bank(b, f.up, [[e(i, "up_proj")] for i in range(count)])
-        read_bank(b, f.down, [[e(i, "down_proj")] for i in range(count)])
-
-def read_tower(b, t, depth):
-    """The tower under `vision_model.` and `multi_modal_projector.`, read as
-    the part `vision`; `t` None where the part is cut."""
-    tensor = lambda path, name: read_weight(b, at(t, path), name, part = "vision")
-    tensor("patch_embed", "vision_model.patch_embedding.linear.weight")
-    pos_name = "vision_model.positional_embedding_vlm"
-    pos = at(t, "pos_embed")
-
-    def positions():
-        # Stored with a class token's row first, which no patch reads.
-        rows = pos.shape[0]
-        if shape(pos_name)[0] == rows + 1:
-            return src(pos_name).slice(0, 1, rows)
-        return src(pos_name)
-
-    read_expr(b, pos, pos_name, positions, part = "vision")
-    tensor("ln_pre.w", "vision_model.layernorm_pre.weight")
-    tensor("ln_pre.bias", "vision_model.layernorm_pre.bias")
-    tensor("ln_post.w", "vision_model.layernorm_post.weight")
-    tensor("ln_post.bias", "vision_model.layernorm_post.bias")
-    tensor("adapter_fc1", "vision_model.vision_adapter.mlp.fc1.weight")
-    tensor("adapter_fc2", "vision_model.vision_adapter.mlp.fc2.weight")
-    tensor("mm_proj", "multi_modal_projector.linear_1.weight")
-    for l in range(depth):
-        n = lambda leaf: "vision_model.model.layers.{}.{}".format(l, leaf)
-        p = lambda leaf: "blocks.{}.{}".format(l, leaf)
-        for path, name in [
-            ("norm1", "input_layernorm"),
-            ("q_proj", "self_attn.q_proj"),
-            ("k_proj", "self_attn.k_proj"),
-            ("v_proj", "self_attn.v_proj"),
-            ("o_proj", "self_attn.o_proj"),
-            ("norm2", "post_attention_layernorm"),
-            ("fc1", "mlp.fc1"),
-            ("fc2", "mlp.fc2"),
-        ]:
-            tensor(p(path + ".w"), n(name + ".weight"))
-            tensor(p(path + ".bias"), n(name + ".bias"))
-
-def read_safetensors(b, s, c, trunk, head_name, tower = None):
-    read_weight(b, s.embed, trunk + "embed_tokens.weight")
-    read_weight(b, s.final_norm.w, trunk + "norm.weight")
-    read_weight(b, s.head, head_name)
-    for l, w in enumerate(s.layers):
-        n = lambda leaf: "{}layers.{}.{}".format(trunk, l, leaf)
-        read_weight(b, w.attn_norm.w, n("input_layernorm.weight"))
-        read_weight(b, w.attn.q, n("self_attn.q_proj.weight"))
-        read_weight(b, w.attn.k, n("self_attn.k_proj.weight"))
-        read_weight(b, w.attn.v, n("self_attn.v_proj.weight"))
-        read_weight(b, w.attn.o, n("self_attn.o_proj.weight"))
-        read_weight(b, w.mlp_norm.w, n("post_attention_layernorm.weight"))
-        f = w.mlp
-        if hasattr(f, "router"):
-            read_moe(b, f, n, c)
-        else:
-            read_weight(b, f.gate, n("feed_forward.gate_proj.weight"))
-            read_weight(b, f.up, n("feed_forward.up_proj.weight"))
-            read_weight(b, f.down, n("feed_forward.down_proj.weight"))
-    if tower != None:
-        read_tower(b, getattr(s, "tower", None), tower.depth)
-
-def routed_at(trunk):
-    return has(trunk + "layers.0.feed_forward.router.weight") or has(trunk + "layers.1.feed_forward.router.weight")
-
-def checkpoints(b, s, c):
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    t = getattr(c, "vision", None)
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: routed_at("language_model.model."),
-            extra = lambda b, s: read_safetensors(b, s, c, "language_model.model.", "language_model.lm_head.weight", tower = t),
-        ),
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: routed_at("model."),
-            extra = lambda b, s: read_safetensors(b, s, c, "model.", "lm_head.weight"),
-        ),
-    ]
-
-def llama4(c, layers = None, experts = None):
-    """The Llama 4 model of dimensions `c`, `layers` deep and its MLPs routed
-    among `experts` (`c.layers` and `c.experts` if none: a miniature reads its
-    checkpoint's first ones); with the ViT where `c.vision` states one."""
-    layers = layers or c.layers
-    experts = experts or c.experts
+def llama4(c):
+    """The Llama 4 model of dimensions `c`, its MLPs routed among
+    `c.experts`; with the ViT where `c.vision` states one."""
+    layers = c.layers
+    experts = c.experts
     top_k = min(c.top_k, experts)
     t = getattr(c, "vision", None)
     fields = dict(
@@ -367,11 +238,140 @@ def llama4(c, layers = None, experts = None):
             held["tower"] = compute(target)
         return held
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints(b, s, c),
+        dims = c,
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
         precisions = precisions,
     )
+
+# The sizes: Llama 4 Scout (`meta-llama/Llama-4-Scout-17B-16E-Instruct`),
+# sixteen experts in every layer, one a row, its RoPE layers' queries and
+# keys L2-normed, its rotation llama3-scaled; Llama 4 Maverick
+# (`meta-llama/Llama-4-Maverick-17B-128E-Instruct`), 128 experts in every
+# other layer, one a row, its rotation unscaled; each with its ViT, the part
+# `vision`. And a miniature: four layers, eight experts in every other one,
+# and a two-block ViT, at a test fixture's widths.
+SIZES = {
+    "scout": struct(
+        layers = 48,
+        vocab = 202048,
+        hidden = 5120,
+        q_heads = 40,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 16384,
+        moe_inter = 8192,
+        shared_inter = 8192,
+        experts = 16,
+        top_k = 1,
+        moe_step = 1,
+        no_rope_every = 4,
+        use_qk_norm = True,
+        chunk_size = 8192,
+        attn_scale = 0.1,
+        floor_scale = 8192.0,
+        theta = 500000.0,
+        rope_factor = 16.0,
+        rope_low_freq_factor = 1.0,
+        rope_high_freq_factor = 1.0,
+        rope_original_max_position = 8192,
+        norm_eps = 1e-5,
+        vision = struct(
+            depth = 34,
+            hidden = 1408,
+            heads = 16,
+            inter = 5632,
+            patch = 14,
+            image_size = 336,
+            merge = 2,
+            adapter_dim = 4096,
+            theta = 10000.0,
+            norm_eps = 1e-5,
+        ),
+    ),
+    "maverick": struct(
+        layers = 48,
+        vocab = 202048,
+        hidden = 5120,
+        q_heads = 40,
+        kv_heads = 8,
+        head_dim = 128,
+        inter = 16384,
+        moe_inter = 8192,
+        shared_inter = 8192,
+        experts = 128,
+        top_k = 1,
+        moe_step = 2,
+        no_rope_every = 4,
+        use_qk_norm = False,
+        chunk_size = 8192,
+        attn_scale = 0.1,
+        floor_scale = 8192.0,
+        theta = 500000.0,
+        norm_eps = 1e-5,
+        vision = struct(
+            depth = 34,
+            hidden = 1408,
+            heads = 16,
+            inter = 5632,
+            patch = 14,
+            image_size = 336,
+            merge = 2,
+            adapter_dim = 4096,
+            theta = 10000.0,
+            norm_eps = 1e-5,
+        ),
+    ),
+    "mini": struct(
+        layers = 4,
+        vocab = 32768,
+        hidden = 1024,
+        q_heads = 8,
+        kv_heads = 2,
+        head_dim = 128,
+        inter = 2048,
+        moe_inter = 1024,
+        shared_inter = 1024,
+        experts = 8,
+        top_k = 1,
+        moe_step = 2,
+        no_rope_every = 4,
+        use_qk_norm = True,
+        chunk_size = 512,
+        attn_scale = 0.1,
+        floor_scale = 512.0,
+        theta = 500000.0,
+        rope_factor = 16.0,
+        rope_low_freq_factor = 1.0,
+        rope_high_freq_factor = 1.0,
+        rope_original_max_position = 8192,
+        norm_eps = 1e-5,
+        vision = struct(
+            depth = 2,
+            hidden = 512,
+            heads = 8,
+            inter = 1024,
+            patch = 14,
+            image_size = 224,
+            merge = 2,
+            adapter_dim = 512,
+            theta = 10000.0,
+            norm_eps = 1e-5,
+        ),
+    ),
+}
+
+def model(size = "scout", experts = None, layers = None, kv_dtype = None):
+    """Llama 4 of the size `size` names (`SIZES`), `layers` deep and its
+    MLPs routed among `experts` where they are given (a miniature reading
+    its checkpoint's first layers and experts); its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    c = sized("Llama 4", SIZES, size, layers = layers, kv_dtype = kv_dtype)
+    if experts != None:
+        if experts < 1 or experts > c.experts:
+            fail("Llama 4 `{}` routes {} experts: a cut keeps 1 to {}, not {}".format(size, c.experts, c.experts, experts))
+        c = amended(c, experts = experts)
+    return llama4(c)

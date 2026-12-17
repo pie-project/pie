@@ -17,9 +17,9 @@ use crate::common::fnv;
 use crate::common_encoder::contract_for;
 use backend_cuda::{AdapterPlane, AdapterSource, Boot, Graphs, Lane, Seated, Shell};
 use engine::fire::Readout;
-use poem::star::{Deploy, Package};
+use poem::star::{Knobs, Program, Source};
 use poem_compiler::Budget;
-use poem_ir::{Dtype, Platform, Request, Trace};
+use poem_ir::{Platform, Request, Trace};
 
 const MODEL: &str = "peft-gpu-micro";
 const VOCAB: u32 = 64;
@@ -32,64 +32,47 @@ const PROMPT: [u32; 6] = [5, 19, 31, 47, 11, 23];
 fn peft_trace() -> Trace {
     let src = format!(
         r#"
-load("//lib/peft.poem", "lora", "dora", "ia3")
+load("./lib/peft.poem", "lora", "dora", "ia3")
 
-SPECS = [spec(
-    "{MODEL}",
-    template = template("raw", stop = ["<eos>"]),
-    tokenizer = tokenizer(markers = [["<eos>"]]),
-    vocab = {VOCAB},
-    layers = 1,
-    hidden = {HIDDEN},
-    inter = {INTER},
-    schema = [schema(weights = dtype.bf16, kv = dtype.bf16)],
-)]
+s = struct(
+    embed = embed({VOCAB}, {HIDDEN}, dtype.bf16),
+    layers = [
+        struct(
+            p_std = lora(linear({HIDDEN}, {HIDDEN}, dtype.bf16), rank = {BANK_RANK}),
+            p_scaled = dora(linear({HIDDEN}, {HIDDEN}, dtype.bf16), rank = {BANK_RANK}, alpha = 24),
+            p_ia3 = ia3(linear({HIDDEN}, {INTER}, dtype.bf16)),
+            p_down = linear({INTER}, {HIDDEN}, dtype.bf16),
+        )
+    ],
+    head = linear({HIDDEN}, {VOCAB}, dtype.bf16),
+)
 
-def model(c, deploy):
-    s = struct(
-        embed = embed(c.vocab, c.hidden, dtype.bf16),
-        layers = [
-            struct(
-                p_std = lora(linear(c.hidden, c.hidden, dtype.bf16), rank = {BANK_RANK}),
-                p_scaled = dora(linear(c.hidden, c.hidden, dtype.bf16), rank = {BANK_RANK}, alpha = 24),
-                p_ia3 = ia3(linear(c.hidden, c.inter, dtype.bf16)),
-                p_down = linear(c.inter, c.hidden, dtype.bf16),
-            )
-        ],
-        head = linear(c.hidden, c.vocab, dtype.bf16),
-    )
+def forward(s, inputs):
+    x = s.embed(inputs.tokens())
+    for l in s.layers:
+        x = l.p_std(x)
+        x = l.p_scaled(x)
+        x = l.p_down(ops.elemwise.silu(l.p_ia3(x)))
+    output("logits", s.head(x))
 
-    def forward(s, inputs):
-        x = s.embed(inputs.tokens())
-        for l in s.layers:
-            x = l.p_std(x)
-            x = l.p_scaled(x)
-            x = l.p_down(ops.elemwise.silu(l.p_ia3(x)))
-        output("logits", s.head(x))
-
-    return module(s, forward)
-
-def checkpoints(m):
-    return []
+MODEL = model(s, forward)
 "#
     );
     let files = [
         (
-            "//lib/elemwise.poem",
+            "lib/elemwise.poem",
             include_str!("../../../../models/lib/elemwise.poem"),
         ),
         (
-            "//lib/peft.poem",
+            "lib/peft.poem",
             include_str!("../../../../models/lib/peft.poem"),
         ),
         ("peft_gpu.poem", src.as_str()),
     ];
-    let pkg = Package::new("peft_gpu_micro", &files).expect("peft gpu package loads");
-    let deploy = Deploy {
-        ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
-    };
-    pkg.trace(MODEL, &deploy, MODEL, Platform::Cuda)
-        .expect("peft gpu traces")
+    let source = Source::files(files).unwrap();
+    Program::open(&source, "peft_gpu.poem")
+        .and_then(|p| p.trace(MODEL, Platform::Cuda, &Knobs::default()))
+        .unwrap_or_else(|e| panic!("{e:#}"))
 }
 
 fn write_weights(path: &Path, trace: &Trace) -> HashMap<String, Vec<f32>> {

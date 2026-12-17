@@ -153,7 +153,7 @@ pub fn identify_entry<'a>(
     if found.len() > 1 {
         let kept: Vec<Deployment> = found
             .iter()
-            .filter(|served| !served.program().is_some_and(|s| ruled_out(&s.program)))
+            .filter(|served| !ruled_out(&served.program().program))
             .cloned()
             .collect();
         if !kept.is_empty() {

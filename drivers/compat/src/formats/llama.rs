@@ -88,10 +88,10 @@ pub struct Variant {
     /// `"start_header_id"` (Llama 3) or `"header_start"` (Llama 4): the
     /// markers, and with them whether messages are trimmed.
     pub markers: Markers,
-    /// What the system turn gives as today's date: a date as it is
-    /// (Llama 3.1's and 3.3's `26 Jul 2024`), `"today"` for the request's
-    /// (3.2), or `""` for no dates, and then no system turn but the
-    /// request's own (Llama 4).
+    /// What the system turn gives as today's date: `"today"` for the
+    /// request's (Llama 3.1, 3.2 and 3.3), a date as it is (`"26 Jul 2024"`,
+    /// what 3.1's and 3.3's templates write given none), or `""` for no
+    /// dates, and then no system turn but the request's own (Llama 4).
     pub date: String,
     /// Tools are described in the system turn and called as Python
     /// (Llama 4); otherwise in the first user turn, and called with JSON.
@@ -103,10 +103,11 @@ type Named = (&'static str, fn() -> Variant);
 
 /// What `driver_args.format` names.
 const FORMATS: &[Named] = &[
-    // Llama 3.3's too.
+    // Llama 3.3's too. Its template writes 26 Jul 2024 given no date; the
+    // request's is written, as 3.2's writes it.
     ("llama31", || Variant {
         markers: START_HEADER_ID,
-        date: "26 Jul 2024".into(),
+        date: "today".into(),
         pythonic_tools: false,
     }),
     ("llama32", || Variant {
@@ -470,8 +471,9 @@ mod tests {
     #[test]
     fn a_variant_is_read_from_driver_args_and_refused_by_name() {
         assert_eq!(variant("llama4").markers, HEADER_START);
-        let dated = json!({"format": "llama31", "date": "today"});
-        assert_eq!(Variant::of_args(&dated), Ok(variant("llama32")));
+        assert_eq!(variant("llama31"), variant("llama32"));
+        let pinned = json!({"format": "llama31", "date": "26 Jul 2024"});
+        assert_eq!(Variant::of_args(&pinned).unwrap().date, "26 Jul 2024");
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
         for none in [json!({}), Value::Null, json!({"date": "today"})] {
             assert!(refused(none).contains("needs `driver_args.format`"));

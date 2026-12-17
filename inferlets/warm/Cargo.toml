@@ -1,0 +1,13 @@
+[package]
+name = "inferlet-warm"
+version = "0.1.0"
+edition = "2024"
+description = "The runtime's own inferlet, no driver: decodes from a prompt of token ids with the guest's ordinary step loop, which is how a boot times a decode frame against the guest's turnaround (the host cover). The runtime launches it as `warm`; no route mounts it."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+inferlet = { path = "../../crates/inferlet" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"

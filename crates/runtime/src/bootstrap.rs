@@ -894,11 +894,9 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
             dir,
             engines: prints.join(";"),
             deployment: model_id.clone(),
-            sampler_builtin: crate::inferlet::routes::route(WARM_PATH).and_then(|mount| {
-                (config.builtin_programs.iter())
-                    .find(|b| b.name == mount.program)
-                    .map(|b| (program::ProgramHash::of(b.component), b.source))
-            }),
+            sampler_builtin: (config.builtin_programs.iter())
+                .find(|b| b.name == WARM_PROGRAM)
+                .map(|b| (program::ProgramHash::of(b.component), b.source)),
             committed: engine_configs
                 .iter()
                 .flat_map(|d| d.engine_backend.committed_covers().iter().copied())
@@ -1078,7 +1076,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     // The host cover, measured through the ordinary pipeline before ready,
     // or read where an earlier boot measured it under the same key.
     match host_cover(
-        &name,
         warm_context,
         cover_cache.as_ref(),
         cover_skipped,
@@ -1117,7 +1114,8 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
 }
 
 /// The host cover (`scheduler::host_cover`), measured before ready on warm
-/// runs of the standard sampler through the ordinary pipeline at one frame
+/// runs of the runtime's `warm` inferlet ([`WARM_PROGRAM`]), launched as a
+/// program is and decoding through the guest's step loop, at one frame
 /// in flight: the cover is a lane's guest turnaround (its frame landing to
 /// its next frame's submit, the quorum probes' turnaround) over one frame's
 /// device time (the fires' launch to retire, at depth 1 nothing queued),
@@ -1142,10 +1140,10 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
 /// Looked up the home's own cache first, then the covers committed for the
 /// engines' devices (`::engine::Engine::committed_covers`, the same entries
 /// under the same key), then measured; where every engine skips measuring
-/// (`skipped`, `[engine] measure = false`), or no driver is bound to
-/// launch, the estimate in place of the warm runs ([`cover_estimate`]), said by name and kept nowhere.
+/// (`skipped`, `[engine] measure = false`), or the runtime's `warm`
+/// inferlet is not installed, the estimate in place of the warm runs
+/// ([`cover_estimate`]), said by name and kept nowhere.
 async fn host_cover(
-    model: &str,
     context: usize,
     cache: Option<&CoverCache>,
     skipped: bool,
@@ -1160,21 +1158,15 @@ async fn host_cover(
             false,
         ));
     }
-    // What the warm runs launch: the driver the route of a completion
-    // request mounts. With none mounted there is none to launch; under
-    // `measure = false` one that is not installed names no key.
-    let resolve =
-        async |name: &str| program::resolve(None, &program::ProgramRef::parse(name)?).await;
-    let sampler = match crate::inferlet::routes::route(WARM_PATH) {
-        None => None,
-        Some(mount) => match resolve(&mount.program).await {
-            Ok(built) => Some(built),
-            Err(why) if skipped => {
-                tracing::info!(%why, "the host cover's sampler names no key: none is read");
-                None
-            }
-            Err(why) => return Err(why),
-        },
+    // What the warm runs launch: the runtime's own `warm` inferlet, on the
+    // path a launched program runs (no driver, no HTTP). One not installed
+    // names no key, and runs no warm decode.
+    let sampler = match program::resolve(None, &program::ProgramRef::parse(WARM_PROGRAM)?).await {
+        Ok(built) => Some(built),
+        Err(why) => {
+            tracing::info!(%why, "no `{WARM_PROGRAM}` inferlet: the host cover is keyed by none");
+            None
+        }
     };
     let keyed = cache
         .zip(sampler.as_ref())
@@ -1188,22 +1180,11 @@ async fn host_cover(
         CoverChoice::Measure => {
             let Some(sampler) = &sampler else {
                 return Ok((
-                    cover_estimate("no route mounts a driver, so no program runs a warm decode"),
+                    cover_estimate("the runtime's `warm` inferlet is not installed"),
                     false,
                 ));
             };
-            let (cover, frame_us, turnaround_us) =
-                match measure_host_cover(model, sampler, context).await {
-                    Ok(measured) => measured,
-                    Err(why) if why.is::<Declined>() => {
-                        tracing::warn!("{why}");
-                        return Ok((
-                            cover_estimate("the API routes' program declined the warm run"),
-                            false,
-                        ));
-                    }
-                    Err(why) => return Err(why),
-                };
+            let (cover, frame_us, turnaround_us) = measure_host_cover(sampler, context).await?;
             if let Some((cache, (key, path))) = &keyed {
                 let held = serde_json::json!({
                     "key": key,
@@ -1367,22 +1348,9 @@ fn cover_estimate(why: &str) -> usize {
     cover
 }
 
-/// The warm run's request, answered with a refusal (a 4xx) by the program
-/// serving the API routes: it serves no raw prompt, which is no fault of the
-/// engine's.
-#[derive(Debug)]
-struct Declined(String);
-
-impl std::fmt::Display for Declined {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the warm run was declined: {}", self.0)
-    }
-}
-
-impl std::error::Error for Declined {}
-
-/// The path the warm runs ask: a completion of a raw prompt of token ids.
-const WARM_PATH: &str = "/v1/completions";
+/// The runtime's own inferlet the warm runs launch (`inferlets/warm`):
+/// it decodes from a prompt of token ids through the guest's step loop.
+pub const WARM_PROGRAM: &str = "warm";
 
 /// Each mounted route's program, loaded and built for `world driver`.
 async fn check_routes() -> Result<()> {
@@ -1397,62 +1365,36 @@ async fn check_routes() -> Result<()> {
     Ok(())
 }
 
-/// Why a warm run failed, of the status its response had: a 4xx is the
-/// driver declining the request, not a failure of the engine.
-fn warm_failure(status: u16, body: &[u8]) -> anyhow::Error {
-    let why = format!("{status}: {}", String::from_utf8_lossy(body));
-    if (400..500).contains(&status) {
-        Declined(why).into()
-    } else {
-        anyhow::anyhow!("the warm run failed: {why}")
-    }
-}
-
-/// One warm run: `sampler` serving `body` at [`WARM_PATH`], to its end.
-async fn warm_run(sampler: &program::Program, body: serde_json::Value) -> Result<()> {
-    use crate::inferlet::host::serve::ServeEvent;
-    let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let served = process::Served {
-        request: process::ServedRequest {
-            method: crate::inferlet::host::pie::inferlet::serve::Method::Post,
-            path: WARM_PATH.to_string(),
-            query: String::new(),
-            headers: vec![("content-type".into(), "application/json".into())],
-            body: bytes::Bytes::from(body.to_string()),
-        },
-        args: crate::inferlet::routes::route(WARM_PATH)
-            .map_or_else(|| "{}".to_string(), |mount| mount.args.to_string()),
-        sink,
-    };
-    process::spawn_served(
+/// One warm run: `sampler` decoding as `input` asks, launched as a program
+/// is (`pie run`'s path), to its end.
+async fn warm_run(sampler: &program::Program, input: serde_json::Value) -> Result<()> {
+    let (sent, answered) = tokio::sync::oneshot::channel();
+    process::spawn(
         "pie".to_string(),
         sampler.clone(),
-        served,
+        input.to_string(),
+        std::sync::Arc::new(client::Files::new()),
+        None,
+        false,
+        Some(sent),
+        None,
         crate::policy::Arrival::default(),
+        Vec::new(),
     )?;
-    let mut status = 0u16;
-    let mut said = Vec::new();
-    while let Some(event) = events.recv().await {
-        match event {
-            ServeEvent::Head { status: head, .. } => status = head,
-            ServeEvent::Chunk(chunk) if status >= 400 => said.extend_from_slice(&chunk),
-            ServeEvent::Chunk(_) => {}
-            ServeEvent::End if status < 400 => return Ok(()),
-            ServeEvent::End => return Err(warm_failure(status, &said)),
-            ServeEvent::Abort => anyhow::bail!("the warm run's response was cut short"),
-        }
+    match answered.await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(why)) => anyhow::bail!("the warm run failed: {why}"),
+        Err(_) => anyhow::bail!("the warm run ended unanswered"),
     }
-    anyhow::bail!("the warm run ended unanswered")
 }
 
 async fn measure_host_cover(
-    model: &str,
     sampler: &program::Program,
     context: usize,
 ) -> Result<(usize, f64, f64)> {
     let depth = crate::scheduler::configured_dispatch_depth();
     crate::scheduler::set_dispatch_depth(1);
-    let measured = warm_runs(model, sampler, context).await;
+    let measured = warm_runs(sampler, context).await;
     crate::scheduler::set_dispatch_depth(depth);
     let (cover, frame_us, turnaround_us) = measured?;
     tracing::info!(
@@ -1466,11 +1408,7 @@ async fn measure_host_cover(
 }
 
 /// [`measure_host_cover`]'s runs, at the dispatch depth it set.
-async fn warm_runs(
-    model: &str,
-    sampler: &program::Program,
-    context: usize,
-) -> Result<(usize, f64, f64)> {
+async fn warm_runs(sampler: &program::Program, context: usize) -> Result<(usize, f64, f64)> {
     program::load(sampler).await?;
     let frame = crate::scheduler::configured_frame_size().max(1);
     let mut tokens = frame;
@@ -1480,16 +1418,14 @@ async fn warm_runs(
     let mut prev: Option<(u64, u64, u64, u64)> = None;
     loop {
         let before = crate::scheduler::get_stats().await;
-        // A raw prompt of token ids: no chat template, no tokenizer.
-        let body = serde_json::json!({
-            "model": model,
-            "prompt": [1, 2, 3, 4, 5, 6, 7, 8],
-            "ignore_eos": true,
+        // A prompt of token ids: no tokenizer, no template.
+        let input = serde_json::json!({
+            "tokens": [1, 2, 3, 4, 5, 6, 7, 8],
             "max_tokens": tokens,
             "temperature": 0.8,
             "top_p": 0.9,
         });
-        warm_run(sampler, body).await?;
+        warm_run(sampler, input).await?;
         let after = crate::scheduler::get_stats().await;
         let fires = after.total_batches.saturating_sub(before.total_batches);
         let device_us = after
@@ -1536,7 +1472,7 @@ async fn warm_runs(
                 frame_us,
                 turnaround_us,
                 cover,
-                "a warm run of the standard sampler, measuring the host cover"
+                "a warm run of the `warm` inferlet, measuring the host cover"
             );
             most = most.max(cover);
             if last == Some(cover) || past_context {
@@ -2042,20 +1978,5 @@ mod sandbox_refusal_tests {
             super::sandbox_refusal(&other),
             "failed to parse: magic header not detected"
         );
-    }
-}
-
-#[cfg(test)]
-mod warm_run_tests {
-    use super::{Declined, warm_failure};
-
-    #[test]
-    fn a_declined_warm_run_is_no_failure_of_the_engine() {
-        assert!(warm_failure(400, br#"{"error":"no such route"}"#).is::<Declined>());
-        for (status, body) in [(500, &b"{}"[..]), (503, &b"busy"[..])] {
-            let why = warm_failure(status, body);
-            assert!(!why.is::<Declined>(), "{why}");
-            assert!(why.to_string().starts_with("the warm run failed"), "{why}");
-        }
     }
 }

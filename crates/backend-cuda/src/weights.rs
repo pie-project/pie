@@ -615,13 +615,13 @@ impl Weights {
         let total = places.last().map_or(0, |p| p.offset + p.reserved);
         let mut store = Buffer::zeroed(usize::try_from(total).unwrap_or(usize::MAX))?;
         let serving = crate::checkpoint_serving::Serving::open(path, trace, contract);
-        // A serving artifact lays out every expert: a rank holding some
-        // of a bank's slots reads its own from the checkpoint.
-        let restorable = target.tp_size == 1
-            && trace.params.iter().all(|param| param.experts.is_none())
-            && serving
-                .as_ref()
-                .is_some_and(|serving| serving.covers(&plan.host_layout()).is_ok());
+        let restorable = restorable(
+            target.tp_size,
+            trace,
+            serving.as_ref(),
+            &plan.host_layout(),
+            &places,
+        );
         let source = match plan.spill_demand() > 0 {
             true => serving.clone().map(crate::experts::Spill),
             false => None,
@@ -1838,6 +1838,32 @@ fn packed(
     ))
 }
 
+/// Whether the load restores its device store from `serving`'s own planes.
+/// A serving artifact lays out every expert: a rank holding some of a
+/// bank's slots reads its own from the checkpoint. It restores the store
+/// only where it holds each param placed there as served; a canonical
+/// artifact's joined or re-encoded weights land.
+fn restorable(
+    tp_size: u32,
+    trace: &Trace,
+    serving: Option<&crate::checkpoint_serving::Serving>,
+    host_layout: &[(u64, u64, u64, u64)],
+    places: &[Place],
+) -> bool {
+    let placed: Vec<usize> = places
+        .iter()
+        .enumerate()
+        .filter(|(param, place)| place.reserved > 0 && trace.params.get(*param).is_some())
+        .map(|(param, _)| param)
+        .collect();
+    let bytes: Vec<u64> = places.iter().map(|place| place.bytes).collect();
+    tp_size == 1
+        && trace.params.iter().all(|param| param.experts.is_none())
+        && serving.is_some_and(|serving| {
+            serving.covers(host_layout).is_ok() && serving.holds(&placed, &bytes)
+        })
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Place {
     offset: u64,
@@ -2511,6 +2537,70 @@ mod tests {
     use poem::Platform;
 
     use super::*;
+
+    /// A canonical artifact stores `q`, `k` and `v` apart; a trace that
+    /// places them joined finds no plane for `qkv`, so its store lands
+    /// rather than being restored from the artifact.
+    #[test]
+    fn a_store_is_restored_only_from_an_artifact_holding_each_placed_plane() {
+        use checkpoint::file::emit::{self, Object};
+        use checkpoint::layout::Records;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.zt");
+        let planes: Vec<(&str, Vec<u8>)> = ["embed", "q", "k", "v"]
+            .into_iter()
+            .map(|name| (name, vec![1u8; 4096]))
+            .collect();
+        let objects: Vec<Object> = planes
+            .iter()
+            .map(|(name, data)| {
+                Object::leaf(name, vec![data.len() as u64], ztensor::Leaf::U8, data)
+            })
+            .collect();
+        emit::write(
+            &path,
+            &Records::canonical(),
+            &BTreeMap::new(),
+            4096,
+            &objects,
+            |o, p, _| panic!("{o}/{p} is not streamed"),
+        )
+        .unwrap();
+        let trace_of = |names: &[&str]| {
+            let mut trace = poem_compiler::catalog::deployment("qwen35(size=d0p8b)-bf16-kv-bf16")
+                .expect("the catalog ships the deployment")
+                .trace(Platform::Cuda);
+            let mut param = trace.params[0].clone();
+            param.experts = None;
+            trace.params = names
+                .iter()
+                .map(|name| poem_ir::Param {
+                    name: (*name).to_string(),
+                    ..param.clone()
+                })
+                .collect();
+            trace
+        };
+        let place = |at: u64| Place {
+            offset: at * 4096,
+            bytes: 4096,
+            reserved: 4096,
+            rows: 1,
+            width: 4096,
+            dtype: Dtype::U8,
+        };
+        let check = |names: &[&str]| {
+            let trace = trace_of(names);
+            let serving =
+                crate::checkpoint_serving::Serving::open(&path, &trace, &ModelContract::default())
+                    .expect("a serving artifact opens");
+            let places: Vec<Place> = (0..names.len() as u64).map(place).collect();
+            restorable(1, &trace, Some(&serving), &[], &places)
+        };
+        assert!(check(&["embed", "q"]), "each placed plane is held");
+        assert!(!check(&["embed", "qkv"]), "the joined plane is not held");
+    }
 
     #[cfg(feature = "cuda")]
     #[test]

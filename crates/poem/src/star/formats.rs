@@ -883,9 +883,6 @@ thread_local! {
     /// checkpoint stores its weights at: the tensors each weight reads, by
     /// the weight's name.
     pub(crate) static LEAVES: RefCell<Option<LeafReads>> = const { RefCell::new(None) };
-    /// Set while a deployment's formats are recognized without its lowering
-    /// (`Package::may_read`): whether anything read the lowering.
-    pub(crate) static UNLOWERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Set whenever `joined(...)` is queried during an import probe so the
     /// caller knows whether the lowering's join list could affect source lookups.
     pub(crate) static JOINED_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -909,21 +906,10 @@ fn flat_names(v: Value<'_>, out: &mut Vec<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A read of the deployment's lowering: noted where a recognition runs
-/// without one, whose verdict then rests on nothing it skipped.
-fn lowering_read() {
-    UNLOWERED.with(|u| {
-        if u.get().is_some() {
-            u.set(Some(true));
-        }
-    });
-}
-
 /// `w` as the deployment being read cuts it: as it states, else as the
 /// compiler inferred, else whole.
 pub(crate) fn resolved(mut w: Weight) -> Weight {
     if w.shard == crate::Split::Inferred {
-        lowering_read();
         w.shard = CUTS.with(|cuts| {
             cuts.borrow()
                 .iter()
@@ -1376,7 +1362,6 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] path: &str,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
-        lowering_read();
         JOINED_READ.with(|j| j.set(true));
         Ok(JOINS.with(|joins| {
             joins

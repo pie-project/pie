@@ -4,7 +4,7 @@
 # `drivers/` are, by scripts/build-inferlets.sh.
 [workspace]
 resolver = "2"
-members = ["prefill"]
+members = ["prefill", "warm"]
 
 [profile.release]
 lto = true

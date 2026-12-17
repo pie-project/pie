@@ -198,6 +198,15 @@ impl Vision {
                     ("<start_of_image>", "<image_soft_token>", "<end_of_image>"),
                 )
             }
+            // One 512-pixel tile of 16-pixel patches in 2 x 2 blocks, the
+            // still stretched to it (the processor's `crop_to_patches` off).
+            "granite_docling" => Vision::marked(
+                Frame::Fixed {
+                    height: 512,
+                    width: 512,
+                },
+                ("<fake_token_around_image><row_1_col_1>", "<image>", "\n"),
+            ),
             // 280 soft tokens of 3 x 3 pooled 16-pixel patches.
             "gemma4" | "gemma4_e" => Vision::marked(
                 Frame::Budget {
