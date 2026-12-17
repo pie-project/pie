@@ -2590,6 +2590,104 @@ MODEL = model(
         entry
     }
 
+    /// A routed bank imports stacked as its program declares it, `[E, N, K]`
+    /// (experts, out rows, in columns), each expert's rows at its own index
+    /// along the leading axis: the importer stacks a release's per-expert
+    /// matrices, and nothing past the import stacks or permutes them.
+    #[test]
+    fn a_routed_bank_is_stored_stacked_experts_by_out_by_in() {
+        let _served = SERVED
+            .lock()
+            .expect("another import test failed while serving its program");
+        let home = tempfile::tempdir().expect("home");
+        tiny_lm(home.path());
+        let entry = home.path().join("tiny_moe.poem");
+        std::fs::write(
+            &entry,
+            r#"
+load("./lib/checkpoints.poem", "read_weight", "read_stack")
+
+def forward(s, inputs):
+    output("logits", s.head(s.embed(inputs.tokens())))
+
+def checkpoints(b, s):
+    read_weight(b, s.embed, "embed.weight")
+    read_weight(b, s.head, "head.weight")
+    read_stack(b, s.bank, [["experts.{}.w".format(e)] for e in range(4)])
+
+MODEL = model(
+    struct(embed = embed(64, 16), head = linear(16, 64), bank = expert_bank(4, 8, 16)),
+    forward,
+    checkpoints = checkpoints,
+)
+"#,
+        )
+        .expect("entry");
+
+        // Each expert's [8, 16] bf16 matrix, every byte its index plus one.
+        let (experts, rows, cols) = (4usize, 8usize, 16usize);
+        let leg = rows * cols * 2;
+        let mut header = serde_json::Map::new();
+        let mut at = 0usize;
+        let mut place = |name: String, shape: Vec<usize>, len: usize| {
+            header.insert(
+                name,
+                serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [at, at + len]}),
+            );
+            at += len;
+        };
+        place("embed.weight".into(), vec![64, 16], 2048);
+        place("head.weight".into(), vec![64, 16], 2048);
+        for e in 0..experts {
+            place(format!("experts.{e}.w"), vec![rows, cols], leg);
+        }
+        let header = serde_json::Value::Object(header).to_string();
+        let mut data = vec![0u8; 4096];
+        for e in 0..experts {
+            data.extend(std::iter::repeat_n(e as u8 + 1, leg));
+        }
+        let snapshot = home.path().join("snapshot");
+        std::fs::create_dir_all(&snapshot).expect("snapshot");
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend(data);
+        std::fs::write(snapshot.join("model.safetensors"), file).expect("weights");
+
+        let artifact = home.path().join("tiny_moe.zt");
+        run(
+            ImportOptions {
+                source: snapshot.to_string_lossy().into_owned(),
+                spec: Some(SpecTarget {
+                    arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
+                    weights: None,
+                    kv: None,
+                    parts: Vec::new(),
+                    drafter: None,
+                    importer: None,
+                }),
+                out: Some(artifact.clone()),
+                force: true,
+                ..ImportOptions::default()
+            },
+            &mut NoopObserver,
+        )
+        .unwrap_or_else(|why| panic!("{why:#}"));
+
+        let src = ztensor::Source::open(&artifact).expect("the artifact opens");
+        let bank = src
+            .tensor("bank")
+            .expect("the bank is stored under its own name");
+        assert_eq!(bank.shape(), [experts as u64, rows as u64, cols as u64]);
+        let bytes = bank.map().expect("the bank maps");
+        assert_eq!(bytes.len(), experts * leg);
+        for (e, expert) in bytes.chunks(leg).enumerate() {
+            assert!(
+                expert.iter().all(|&byte| byte == e as u8 + 1),
+                "expert {e}'s rows are not at index {e} of the leading axis"
+            );
+        }
+    }
+
     /// A GGUF of `tiny_lm`'s two matrices, holding no tokenizer of its own.
     fn tiny_gguf(path: &Path) {
         let string = |out: &mut Vec<u8>, s: &str| {
