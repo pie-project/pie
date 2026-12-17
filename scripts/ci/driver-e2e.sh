@@ -123,7 +123,7 @@ keep="${PIE_E2E_KEEP_LOGS:-}"
 trap 'kill $serve $gw_pid $ctrl_pid 2>/dev/null || true; [ -n "$keep" ] && cp "$log" "$keep" || true; rm -rf "$work"' EXIT
 for _ in $(seq 1 $(( ${PIE_E2E_BOOT_SECS:-240} / 2 ))); do grep -q "Cluster runtime ready\|✗" "$log" && break; sleep 2; done
 grep -q "Cluster runtime ready" "$log" || { echo "the server did not come up"; tail -30 "$log"; tail -20 "$gw_log"; exit 1; }
-for _ in $(seq 1 30); do curl -fsS "http://127.0.0.1:$port/v1/models" 2>/dev/null | grep -q '"id"' && break; sleep 0.5; done
+for _ in $(seq 1 30); do curl -fsS "http://127.0.0.1:$port/_pie/health" 2>/dev/null | grep -q ok && break; sleep 0.5; done
 
 base="http://127.0.0.1:$port"
 status=0
