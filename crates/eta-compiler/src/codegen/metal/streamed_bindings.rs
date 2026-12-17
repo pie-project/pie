@@ -12,6 +12,7 @@ pub(super) fn argument() -> String {
     format!("    const device uint* region_refs [[buffer({STREAMED_BINDINGS_BUFFER})]],\n")
 }
 
+/// Split the dispatch and node words from the region's binding table.
 pub fn split_streamed_bindings(steps: &[u32]) -> (&[u32], &[u32]) {
     match steps.iter().position(|&word| word == BINDINGS) {
         Some(at) => (&steps[..at], &steps[at + 1..]),
@@ -30,6 +31,7 @@ pub(super) fn finish(source: String, mut steps: Vec<u32>) -> (String, Vec<u32>) 
     let (mut values, mut params, mut names) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     let (mut value_ids, mut param_ids) = (Vec::new(), Vec::new());
     let mut rest = source.as_str();
+    // @v and @p read value and parameter slots. @n and @r name node and value locals.
     while let Some((prefix, marker)) = rest.split_once('@') {
         output.push_str(prefix);
         let digits = &marker[1..];
