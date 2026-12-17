@@ -824,25 +824,23 @@ fn red_combine(kind : u32, l : f32, r : f32) -> f32 {
 
 const PTIR_REDUCE_LEVELS : u32 = 7u;
 
-// The lanes a job of a reduction's first level folds: 32, but 8 for a
-// gumbel_argmax, whose lanes each hash the rng and take two logs, so a row
-// spreads over four times the invocations (eta_compiler::codegen::steps::
-// first_fan). Every level above folds 32.
-fn red_fan0(kind : u32) -> u32 { return select(32u, 8u, kind == RED_GUMBEL); }
+// The partials a reduction's first level leaves of a row: the row in
+// RED_PARTS runs, each a workgroup's job (red_level0), so the level above
+// folds a row's in one job of its 32 (eta_compiler::codegen::steps::
+// FIRST_PARTS); a row shorter, an element a run.
+const RED_PARTS : u32 = 32u;
 
 // The groups of a row the first level writes, which the levels above read:
 // the reduction's temporary cells a row (wgsl::temporary_bytes).
 fn red_stride_k(len : u32, kind : u32) -> u32 {
-  let fan = red_fan0(kind);
-  return (len + fan - 1u) / fan;
+  return min(len, RED_PARTS);
 }
 
 // The values a row has left before level `level`.
 fn red_n_in(len : u32, kind : u32, level : u32) -> u32 {
   var n = len;
   for (var l : u32 = 0u; l < level; l = l + 1u) {
-    let fan = select(32u, red_fan0(kind), l == 0u);
-    n = (n + fan - 1u) / fan;
+    if (l == 0u) { n = min(n, RED_PARTS); } else { n = (n + 31u) / 32u; }
   }
   return n;
 }
@@ -855,16 +853,92 @@ fn red_read_buf(level : u32) -> u32 { return level % 2u; }
 
 fn red_write_buf(level : u32) -> u32 { return (level + 1u) % 2u; }
 
+// No index: a lane of a first-level job past its row's elements.
+const RED_NONE : u32 = 0xFFFFFFFFu;
+
+// Whether an argmax fold takes (rv, ri) over (lv, li): the larger value,
+// of equal ones the smaller index, a number over a NaN, anything over no
+// index. Alike in whatever order the elements meet, so a fold in any
+// order finds the index a fold in index order does.
+fn red_arg_over(lv : f32, li : u32, rv : f32, ri : u32) -> bool {
+  if (ri == RED_NONE) { return false; }
+  if (li == RED_NONE) { return true; }
+  let lnan = f32_is_nan(lv);
+  let rnan = f32_is_nan(rv);
+  if (rnan) { return lnan && ri < li; }
+  if (lnan) { return true; }
+  return rv > lv || (rv == lv && ri < li);
+}
+
+// Folds workgroup slot `src` into slot `dst` (sel_wg_key, sel_wg_idx).
+fn red_fold_slot(kind : u32, arg : bool, dst : u32, src : u32) {
+  let lv = bitcast<f32>(sel_wg_key[dst]);
+  let rv = bitcast<f32>(sel_wg_key[src]);
+  if (!arg) {
+    sel_wg_key[dst] = bitcast<u32>(red_combine(kind, lv, rv));
+  } else if (red_arg_over(lv, sel_wg_idx[dst], rv, sel_wg_idx[src])) {
+    sel_wg_key[dst] = bitcast<u32>(rv);
+    sel_wg_idx[dst] = sel_wg_idx[src];
+  }
+}
+
+// A reduction's first level. A job is a workgroup's: a run of a row, its
+// elements strided over the invocations (a pass of the workgroup reads
+// PTIR_WG in a run), then the workgroup's invocations folded by a tree in
+// workgroup memory; the grid's workgroups walk the jobs, RED_PARTS a row. Every bound a
+// barrier sits under is uniform (rows_uniform, rows_grid).
+fn red_level0(p : u32, kind : u32) {
+  let a = p_a0(p);
+  let rows = rows_uniform(max(rows_of(a), 1u));
+  let len = rows_uniform(d_len(a) / rows);
+  let grid = rows_grid();
+  if (len <= 1u) { return; }
+  let n_out = red_stride_k(len, kind);
+  let arg = kind == RED_ARGMAX || kind == RED_GUMBEL;
+  var seed : U64;
+  if (kind == RED_GUMBEL) { seed = gumbel_seed(p); }
+  for (var job : u32 = grid.x; job < rows * n_out; job = job + grid.y) {
+    let row = job / n_out;
+    let c = job - row * n_out;
+    let span = (len + n_out - 1u) / n_out;
+    let hi = min((c + 1u) * span, len);
+    var v = red_identity(kind);
+    var ix = RED_NONE;
+    for (var i : u32 = c * span + sel_lt; i < hi; i = i + PTIR_WG) {
+      var x : f32;
+      if (kind == RED_GUMBEL) { x = gumbel_lane(p, seed, row * len + i); }
+      else { x = ld_f(a, row * len + i); }
+      if (!arg) { v = red_combine(kind, v, x); }
+      else if (red_arg_over(v, ix, x, i)) { v = x; ix = i; }
+    }
+    sel_wg_key[sel_lt] = bitcast<u32>(v);
+    sel_wg_idx[sel_lt] = ix;
+    workgroupBarrier();
+    for (var off : u32 = PTIR_WG / 2u; off > 0u; off = off / 2u) {
+      if (sel_lt < off) { red_fold_slot(kind, arg, sel_lt, sel_lt + off); }
+      workgroupBarrier();
+    }
+    if (sel_lt == 0u) {
+      let cell = tmp_v(row, n_out, c, red_write_buf(0u), rows * n_out);
+      hst(cell, sel_wg_key[0]);
+      hst(cell + 1u, sel_wg_idx[0]);
+    }
+    workgroupBarrier();
+  }
+}
+
 fn op_reduce_level(p : u32, kind : u32, level : u32) {
+  if (level == 0u) {
+    red_level0(p, kind);
+    return;
+  }
   let a = p_a0(p);
   let rows = rows_of(a);
   let len = d_len(a) / max(rows, 1u);
   let stride = red_stride_k(len, kind);
   let n_in = red_n_in(len, kind, level);
   if (n_in <= 1u) { return; }
-  var seed : U64;
-  if (kind == RED_GUMBEL && level == 0u) { seed = gumbel_seed(p); }
-  let fan = select(32u, red_fan0(kind), level == 0u);
+  let fan = 32u;
   let n_out = (n_in + fan - 1u) / fan;
   let total = rows * n_out;
   for (var job : u32 = tid; job < total; job = job + lanes) {
@@ -878,17 +952,9 @@ fn op_reduce_level(p : u32, kind : u32, level : u32) {
       ix[k] = 0u;
       if (k < count) {
         let at = c * fan + k;
-        if (level == 0u && kind == RED_GUMBEL) {
-          vs[k] = gumbel_lane(p, seed, row * len + at);
-          ix[k] = at;
-        } else if (level == 0u) {
-          vs[k] = ld_f(a, row * len + at);
-          ix[k] = at;
-        } else {
-          let cell = tmp_v(row, stride, at, red_read_buf(level), rows * stride);
-          vs[k] = bitcast<f32>(hld(cell));
-          ix[k] = hld(cell + 1u);
-        }
+        let cell = tmp_v(row, stride, at, red_read_buf(level), rows * stride);
+        vs[k] = bitcast<f32>(hld(cell));
+        ix[k] = hld(cell + 1u);
       }
     }
 
@@ -2718,8 +2784,10 @@ fn ptir_step(p : u32) {
   }
 }
 
+// The tag read uniform: a first level's job is a workgroup's, under
+// barriers (red_level0).
 fn ptir_reduce_level(p : u32, level : u32) {
-  let tag = p_tag(p);
+  let tag = rows_uniform(p_tag(p));
   switch (tag) {
     case 0x30u: { op_reduce_level(p, RED_SUM, level); }
     case 0x31u: { op_reduce_level(p, RED_MAX, level); }

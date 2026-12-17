@@ -17,11 +17,11 @@ use eta_dsl::prelude::*;
 use eta_ir::op::tags;
 use eta_ir::registry::{Axis, EngineCaps, OutputDecl, Port};
 
-fn leak(channel: Channel) -> &'static Channel {
+pub(super) fn leak(channel: Channel) -> &'static Channel {
     Box::leak(Box::new(channel))
 }
 
-fn logits(vocab: u32) -> Vec<Vec<OutputDecl>> {
+pub(super) fn logits(vocab: u32) -> Vec<Vec<OutputDecl>> {
     vec![vec![OutputDecl {
         name: "logits".into(),
         axis: Axis::Row,
@@ -51,7 +51,7 @@ fn top_k_program(rows: u32, vocab: u32, k: u32) -> Traced {
     b.build().expect("the top-k epilogue traces")
 }
 
-fn package(traced: &Traced, vocab: u32) -> LaunchPackage {
+pub(super) fn package(traced: &Traced, vocab: u32) -> LaunchPackage {
     let caps = EngineCaps {
         lora: true,
         attn_page_mask: true,
@@ -95,7 +95,7 @@ pub(super) struct Bench {
     pipelines: Vec<wgpu::ComputePipeline>,
     groups: Vec<u32>,
     records: Vec<u64>,
-    /// Which steps are the top-k node's.
+    /// Which steps are the benched node's.
     top: Vec<bool>,
     status: u64,
     heap: u64,
@@ -103,8 +103,10 @@ pub(super) struct Bench {
     input: u32,
     outputs: (u32, u32),
     pub scratch: u64,
-    /// The ladder the top-k node takes.
+    /// The ladder the benched node takes.
     pub ladder: eta_compiler::codegen::steps::Ladder,
+    /// Its steps' grids, workgroups each.
+    pub grids: Vec<u32>,
 }
 
 fn up(at: u64, align: u64) -> u64 {
@@ -116,13 +118,19 @@ impl Bench {
     /// there is none. `resident` is the workgroups the device holds at once,
     /// as the load measures them (`rates`'s `resident_workgroups`).
     pub(super) fn new(rows: u32, vocab: u32, k: u32, resident: u32) -> Option<Bench> {
+        Bench::of(&top_k_program(rows, vocab, k), vocab, tags::TOP_K, resident)
+    }
+
+    /// The epilogue `traced` over rows of `vocab`, its first node of `tag`
+    /// the one benched: its first argument the input, its results the
+    /// outputs read.
+    pub(super) fn of(traced: &Traced, vocab: u32, tag: u8, resident: u32) -> Option<Bench> {
         if !present() {
             return None;
         }
-        let traced = top_k_program(rows, vocab, k);
-        let package = package(&traced, vocab);
+        let package = package(traced, vocab);
         let plan = &package.plans[0];
-        let compiled = Compiled::of(&package).expect("the top-k stage lowers");
+        let compiled = Compiled::of(&package).expect("the stage lowers");
         let steps = &compiled.stage(0).expect("one stage").steps;
         let tables = eta_exec::tables::stage_tables(plan, &eta_exec::Extents::default())
             .expect("the stage lays out");
@@ -183,13 +191,19 @@ impl Bench {
         let node = plan
             .ops
             .iter()
-            .position(|op| op.tag == tags::TOP_K)
-            .expect("a top-k node");
+            .position(|op| op.tag == tag)
+            .expect("a node of the tag");
         let top_steps = steps
             .iter()
             .map(|step| step.node as usize == node)
             .collect();
         let top = &plan.ops[node];
+        let grids = groups
+            .iter()
+            .zip(steps)
+            .filter(|(_, step)| step.node as usize == node)
+            .map(|(&groups, _)| groups)
+            .collect();
         // Its results' ids: each op's results follow every earlier op's.
         let first: u32 = plan.ops[..node]
             .iter()
@@ -212,7 +226,8 @@ impl Bench {
             input,
             outputs: (first, first + 1),
             scratch: tables.scratch,
-            ladder: eta_compiler::codegen::steps::ladder_of(plan, node, tags::TOP_K),
+            ladder: eta_compiler::codegen::steps::ladder_of(plan, node, tag),
+            grids,
         })
     }
 
@@ -296,6 +311,15 @@ impl Bench {
             .collect()
     }
 
+    /// The status's first word, and the first result's first `n` words.
+    pub(super) fn read_first(&self, n: usize) -> (u32, Vec<u32>) {
+        let status = self.words(self.status, 1)[0];
+        (
+            status,
+            self.words(self.heap + self.offsets[self.outputs.0 as usize], n),
+        )
+    }
+
     /// The status's first word, and the values and indices the pass put.
     pub(super) fn read(&self, n: usize) -> (u32, Vec<u32>, Vec<u32>) {
         let status = self.words(self.status, 1)[0];
@@ -307,9 +331,9 @@ impl Bench {
 
 /// The workgroups this test's device holds at once, as the load measured
 /// them on it (`rates`: `resident_workgroups`, 131 on an M5 Max).
-const RESIDENT: u32 = 131;
+pub(super) const RESIDENT: u32 = 131;
 
-fn rows_of(rows: u32, vocab: u32, seed: u64, shape: &str) -> Vec<f32> {
+pub(super) fn rows_of(rows: u32, vocab: u32, seed: u64, shape: &str) -> Vec<f32> {
     let mut state = seed;
     let mut unit = move || {
         state = state
