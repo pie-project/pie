@@ -8,7 +8,7 @@ pub mod snapshot;
 pub mod write;
 pub mod zt;
 
-pub use zt::encoding_of;
+pub use zt::{encoding_of, plane_in};
 
 use crate::types::{CheckpointFormat, DType, Encoding, FileId, TensorId};
 

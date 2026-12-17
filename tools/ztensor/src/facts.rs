@@ -22,7 +22,7 @@ fn from_deployment(deployment: &runtime::catalog::Deployment) -> Option<ServedFa
     })
 }
 
-/// What the artifact at `artifact`, imported for the architecture `arch`,
+/// What the artifact at `artifact`, under the architecture `arch`,
 /// serves as on `platform`: that architecture serving it as stored.
 pub fn of_artifact(
     artifact: &Path,

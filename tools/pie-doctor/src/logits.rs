@@ -17,7 +17,7 @@ pub struct LogitsArgs {
     pub tokens: Vec<u32>,
 
     /// The architecture serving the artifact (`qwen35.poem`), as `[model]
-    /// arch`; else the one the artifact records it was imported for.
+    /// arch`.
     #[arg(long, value_name = "FILE|PATH")]
     pub arch: Option<String>,
 
@@ -56,8 +56,7 @@ pub struct LogitsArgs {
     pub dump_logits: Option<PathBuf>,
 }
 
-/// The artifact `weights` names, and the deployment `arch` (else the one
-/// it records) serves it as.
+/// The artifact `weights` names, and the deployment `arch` serves it as.
 fn resolve_artifact_and_deployment(
     weights: &Path,
     arch: Option<&str>,
@@ -77,8 +76,14 @@ fn resolve_artifact_and_deployment(
     let artifact = server::weights::resolve(&weights.to_string_lossy(), arch.as_ref())?
         .path()
         .to_path_buf();
-    let deployment =
-        tune::served_as(&artifact, arch.as_ref(), "cuda").map_err(|why| anyhow!("{why}"))?;
+    let arch = arch.ok_or_else(|| {
+        anyhow!(
+            "{} is served by the architecture that reads it: state it with `--arch` \
+             and its `-a` arguments",
+            artifact.display()
+        )
+    })?;
+    let deployment = tune::served_as(&artifact, &arch, "cuda").map_err(|why| anyhow!("{why}"))?;
     Ok((artifact, deployment))
 }
 

@@ -294,12 +294,7 @@ pub fn stated(
     objects: Option<&[(String, Vec<u8>)]>,
     weights: &Path,
 ) -> Result<Stated> {
-    let artifact = objects.is_some()
-        || checkpoint::file::snapshot::open(weights)
-            .ok()
-            .and_then(|src| checkpoint::file::formats::artifact_formats(&src).ok())
-            .flatten()
-            .is_some();
+    let artifact = objects.is_some() || checkpoint::file::serve::is_artifact(weights);
     let mut stated = Stated {
         named: BTreeMap::new(),
         missing: BTreeMap::new(),

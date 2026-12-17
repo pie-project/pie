@@ -171,44 +171,23 @@ pub fn open_source(checkpoint: &Path) -> Result<ztensor::Source> {
         .with_context(|| format!("open the checkpoint {checkpoint:?}"))
 }
 
-/// Whether `checkpoint` is a `.zt` artifact `ztensor import` wrote: a file
-/// whose objects state each plane's format.
+/// Whether `checkpoint` is a `.zt` container, whose tensors a program
+/// binds by name.
 pub(crate) fn is_artifact(checkpoint: &Path) -> bool {
-    checkpoint.is_file()
-        && checkpoint::file::snapshot::open(checkpoint)
-            .ok()
-            .and_then(|src| checkpoint::file::formats::artifact_formats(&src).ok())
-            .flatten()
-            .is_some()
+    checkpoint::file::serve::is_artifact(checkpoint)
 }
 
 /// Why `checkpoint` is not served where no program serves it: it is no
-/// `.zt` artifact (pie serves artifacts alone), or one whose architecture
-/// the boot does not state (one serves by the architecture and arguments it
-/// was imported for).
+/// `.zt` container (pie serves those alone), or the boot names no program
+/// to bind its tensors (`[model] arch` and `args`).
 fn refuse_an_artifact_no_program_serves(checkpoint: &Path) -> anyhow::Error {
     if !is_artifact(checkpoint) {
         return not_an_artifact(checkpoint);
     }
-    match checkpoint::file::serve::source_of(checkpoint) {
-        Err(why) => why.into(),
-        Ok(Some(source)) => {
-            let args: String = source
-                .args
-                .iter()
-                .map(|(key, value)| format!(" -a {key}={value}"))
-                .collect();
-            anyhow!(
-                "{checkpoint:?} was imported for `--arch {}{args}`: serve it so \
-                 (`[model] arch` and `args`)",
-                source.arch
-            )
-        }
-        Ok(None) => anyhow!(
-            "{checkpoint:?} states no architecture it was imported for; import it again \
-             with `ztensor import --arch <file.poem>`"
-        ),
-    }
+    anyhow!(
+        "{checkpoint:?} is served by the program that reads it: state it (`[model] arch` \
+         and `args`)"
+    )
 }
 
 /// Why `checkpoint`, no `.zt` artifact, is not served.

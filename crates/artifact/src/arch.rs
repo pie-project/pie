@@ -52,25 +52,13 @@ impl Arch {
         Ok(Arch::new(file, args))
     }
 
-    /// The architecture an artifact records it was imported for, by its file
-    /// name among the installed models.
-    #[must_use]
-    pub fn recorded(source: &checkpoint::layout::Source) -> Arch {
-        let args = source
-            .args
-            .iter()
-            .map(|(key, literal)| (key.as_str(), Arg::parse(literal)))
-            .collect();
-        Arch::new(&source.arch, args)
-    }
-
     /// Whether `file` names a path rather than an installed model.
     #[must_use]
     pub fn is_path(&self) -> bool {
         self.file.contains('/') || self.file.contains('\\')
     }
 
-    /// The file's name, as an artifact records it (`qwen35.poem`).
+    /// The file's name (`qwen35.poem`).
     #[must_use]
     pub fn file_name(&self) -> &str {
         Path::new(&self.file)
@@ -86,16 +74,6 @@ impl Arch {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or(&self.file)
-    }
-
-    /// The arguments as an artifact records them: each value as `-a` takes
-    /// it back.
-    #[must_use]
-    pub fn recorded_args(&self) -> checkpoint::layout::Args {
-        self.args
-            .iter()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect()
     }
 
     /// `-a key=value` of each argument, as a command line states them.
@@ -240,30 +218,12 @@ mod tests {
     }
 
     #[test]
-    fn an_arch_records_its_file_name_and_literal_args() {
+    fn an_arch_states_its_file_name_and_literal_args() {
         let arch = named("./models/qwen35.poem", &["size=4b", "layers=2"]);
         assert!(arch.is_path());
         assert_eq!(arch.file_name(), "qwen35.poem");
         assert_eq!(arch.stem(), "qwen35");
         assert_eq!(arch.flags(), " -a layers=2 -a size=4b");
-        assert_eq!(
-            arch.recorded_args(),
-            checkpoint::layout::Args::from([
-                ("layers".to_string(), "2".to_string()),
-                ("size".to_string(), "4b".to_string()),
-            ])
-        );
-    }
-
-    #[test]
-    fn a_recorded_arch_reads_back_as_it_was_stated() {
-        let arch = named("qwen35.poem", &["size=4b", "layers=2", "name=\"2\""]);
-        let source = checkpoint::layout::Source {
-            arch: arch.file_name().to_string(),
-            args: arch.recorded_args(),
-            digest: String::new(),
-        };
-        assert_eq!(Arch::recorded(&source), arch);
     }
 
     #[test]

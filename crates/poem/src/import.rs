@@ -3870,14 +3870,14 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
 }
 
 pub(crate) fn stored_encoding(src: &ztensor::Source, name: &str) -> Result<Encoding, Error> {
-    let Some(tensor) = src.get(name) else {
-        return Err(Error::Missing(name.to_string()));
-    };
-    let illegible = |why: &dyn std::fmt::Display| Error::Illegible {
-        name: name.to_string(),
-        detail: why.to_string(),
-    };
-    checkpoint::file::encoding_of(&tensor).map_err(|why| illegible(&why))
+    match checkpoint::file::plane_in(src, name) {
+        None => Err(Error::Missing(name.to_string())),
+        Some(Ok((encoding, _))) => Ok(encoding),
+        Some(Err(why)) => Err(Error::Illegible {
+            name: name.to_string(),
+            detail: why.to_string(),
+        }),
+    }
 }
 
 fn ladder(name: &str, expr: Expr, stored: &Encoding, want: &Encoding) -> Result<Expr, Error> {
@@ -4025,14 +4025,8 @@ fn padded(
 
 /// The shape the file stores `name` in, if it holds it.
 fn stored_shape(src: &ztensor::Source, name: &str) -> Option<Vec<i64>> {
-    let tensor = src.get(name)?;
-    Some(
-        tensor
-            .shape()
-            .iter()
-            .map(|extent| i64::try_from(*extent).expect("an extent no i64 holds"))
-            .collect(),
-    )
+    let (_, shape) = checkpoint::file::plane_in(src, name)?.ok()?;
+    Some(shape)
 }
 
 pub fn extents(w: &Weight) -> Vec<i64> {
