@@ -150,7 +150,9 @@ pub fn stage_temporaries(
                 match kind {
                     ValueTemporary::Rows(bytes) => rows.checked_mul(bytes),
                     ValueTemporary::Last(bytes) => last.checked_mul(bytes),
-                    ValueTemporary::RowReduction => (8 * reduction_chunks(last)).checked_mul(rows),
+                    ValueTemporary::RowReduction => {
+                        (8 * reduction_chunks(reduction_chunks(last))).checked_mul(rows)
+                    }
                     ValueTemporary::SplitReduction(planes) => {
                         let pitch = 4 * reduction_chunks(u64::from(desc.len));
                         pitch.next_multiple_of(16).checked_mul(planes)
@@ -511,9 +513,11 @@ mod tests {
 
     #[test]
     fn reduction_workspaces_use_their_input_and_plane_layout() {
-        let mut input = desc(2 * 65);
+        // Rows of 2100: a dispatch folding two levels leaves 3 words a row
+        // (2100 / 32 / 32, rounded up), in each of two planes.
+        let mut input = desc(2 * 2100);
         input.rows = 2;
-        input.last = 65;
+        input.last = 2100;
         let row = TemporaryNeed::for_value(0, ValueTemporary::RowReduction);
         let split = TemporaryNeed {
             fixed: 64,
@@ -521,8 +525,8 @@ mod tests {
         };
         let plain = TemporaryNeed::for_value(0, ValueTemporary::Last(8));
         assert_eq!(stage_temporaries(&[input], &[row]), Ok(2 * 3 * 8));
-        assert_eq!(stage_temporaries(&[input], &[row, split]), Ok(64 + 3 * 32));
-        assert_eq!(stage_temporaries(&[input], &[plain]), Ok(65 * 8));
+        assert_eq!(stage_temporaries(&[input], &[row, split]), Ok(64 + 3 * 528));
+        assert_eq!(stage_temporaries(&[input], &[plain]), Ok(2100 * 8));
     }
 
     fn life(def: u32, last: u32) -> Lifetime {

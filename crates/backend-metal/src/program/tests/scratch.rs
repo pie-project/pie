@@ -215,12 +215,15 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
     let needs = streamed_temporary_needs(plan, region.region_index as usize, steps);
     let reserved = eta_exec::stage_temporaries(&descs, &needs).unwrap();
     let rows = u64::from(ROWS);
-    let pitch = u64::from(width.div_ceil(32));
-    // Argmax writes one candidate per row. Sum writes two words at the last row of plane two.
+    // A dispatch of the sum folds two levels, leaving a word a row every
+    // 32 * 32 elements; dispatches write two such planes in turn.
+    let pitch = u64::from(width.div_ceil(32 * 32));
+    // Argmax writes one candidate per row. Sum writes up to the last row of
+    // plane two.
     let needed = if argmax {
         16 * rows
     } else {
-        4 * ((2 * rows - 1) * pitch + 2)
+        4 * 2 * rows * pitch
     };
     assert!(reserved >= needed, "{kind:?}: {reserved} < {needed} bytes");
 
@@ -262,4 +265,77 @@ fn check_reshaped_rows(width: u32, kind: StepKind) {
     assert_eq!(fired, Fired::Committed);
     let actual = plane.instance_mut(instance).unwrap().take(1).unwrap();
     assert_eq!(actual.as_deref(), Some(expected.as_slice()));
+}
+
+/// A prompt's scoring epilogue, as the compat inferlet writes it: each
+/// row's log-softmax, the target's logprob and rank among the row, and the
+/// row's likeliest tokens. Every `[rows, vocab]` value of it is read where
+/// it lies (the logits the readout landed, and what is computed of them a
+/// row's element at a time), so a pass takes scratch a row, not a row's
+/// vocabulary: a long prompt's pass fits the segment its run lies in.
+#[test]
+fn a_scoring_epilogue_writes_no_plane_of_its_vocabulary() {
+    // Qwen3.6's and GigaChat4's vocabularies, and a short and a long pass.
+    for vocab in [248_320u32, 128_256] {
+        for read in [40u32, 512] {
+            let Some(scratch) = score_scratch(vocab, read) else {
+                eprintln!("no device: skipping");
+                return;
+            };
+            let plane = u64::from(read) * u64::from(vocab) * 4;
+            assert!(
+                scratch < plane,
+                "{read} rows of {vocab}: {scratch} bytes of scratch, a plane is {plane}"
+            );
+            assert!(
+                scratch <= crate::store::pool::SEGMENT_BYTES,
+                "{read} rows of {vocab}: {scratch} bytes pass a segment"
+            );
+        }
+    }
+}
+
+/// The scratch a lane takes for the compat inferlet's scoring epilogue of
+/// `read` rows over `vocab`. `None` without a device.
+fn score_scratch(vocab: u32, read: u32) -> Option<u64> {
+    let context = Context::bind().ok()?;
+    let outputs = vec![vec![OutputDecl {
+        name: "logits".into(),
+        axis: Axis::Row,
+        width: vocab,
+        dtype: dtype::f32,
+        layers: 0,
+        readout: true,
+    }]];
+    let readout = Channel::seeded([read], dtype::u32);
+    let targets = Channel::seeded([read], dtype::i32);
+    let chosen_out = Channel::new([read], dtype::f32);
+    let rank_out = Channel::new([read], dtype::f32);
+    let values = Channel::new([read, 20], dtype::f32);
+    let ids = Channel::new([read, 20], dtype::i32);
+    let mut builder = Builder::new(vocab, 256);
+    builder.outputs(outputs.clone());
+    builder.bind_port(Port::Readout, &readout);
+    builder.stage(Stage::Epilogue, || {
+        let len = read;
+        let lp = log_softmax(reshape(intrinsics::output(0, "logits"), [len, vocab]));
+        let chosen = scalar_gather(&lp, targets.take());
+        let likelier = gt(&lp, broadcast(reshape(&chosen, [len, 1]), [len, vocab]));
+        rank_out.put(reduce_sum(cast(&likelier, dtype::f32)) + 1.0f32);
+        chosen_out.put(&chosen);
+        let (top_values, top_ids) = top_k(&lp, 20);
+        values.put(&top_values);
+        ids.put(cast(&top_ids, dtype::i32));
+    });
+    let trace = builder.build().expect("the epilogue traces");
+    let bound = bind(trace.container().clone(), outputs, EngineCaps::default()).unwrap();
+    let mut plane = Plane::new();
+    plane.set_flight(1, 1, read);
+    let id = register(&mut plane, &context, &bound);
+    let compiled = &plane.program(id).unwrap().compiled;
+    let extents = Extents {
+        sampled_rows: read,
+        ..Extents::default()
+    };
+    Some(session::Session::scratch_for(compiled, &extents).expect("the pass is described"))
 }

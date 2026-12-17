@@ -15,6 +15,7 @@ use super::fused::{
 };
 use super::intrinsics::{M3_INTRINSIC_TABLE_BUFFER, addressed_slot};
 use super::preamble::{RUNTIME_TEMPLATE, grouped_preamble};
+use super::rows::Rows;
 use super::validate::{library_region_valid, outputs_bindable, used_channel_slots};
 use crate::codegen::alias::AliasTable;
 use crate::codegen::fault::M3_THREADS_EXCEEDED;
@@ -59,6 +60,11 @@ pub const STEP_VIEW: u32 = 0xF2;
 /// never written. It is not one of the step's nodes: its results take no
 /// bytes, and what it reads is held to the step ([`StepNodes::folded`]).
 pub const STEP_FOLD: u32 = 0xF3;
+/// The low byte of a step table word `(node << 8) | STEP_ROWS`, after every
+/// step's nodes: a node whose result is read where it lies
+/// ([`super::rows`]), which only the streamed form computes. A stage whose
+/// table names one runs every region streamed, or not at all.
+pub const STEP_ROWS: u32 = 0xF4;
 
 /// What a streamed kernel publishes beside its dispatch words: the nodes
 /// each step computes, in step order, and the nodes it computes in none
@@ -71,6 +77,8 @@ pub struct StepNodes {
     /// that stands for it: in no step's list, its results take no bytes,
     /// and what it reads is held through that step.
     pub folded: Vec<(u32, u32)>,
+    /// The nodes published as read where they lie ([`STEP_ROWS`]).
+    pub rows: Vec<u32>,
 }
 
 /// A streamed region's step table split into its dispatch words and, where
@@ -81,7 +89,12 @@ pub struct StepNodes {
 pub fn step_node_table(table: &[u32]) -> (&[u32], Option<StepNodes>) {
     let split = table
         .iter()
-        .position(|&word| matches!(word & 0xFF, STEP_NODES | STEP_NODE | STEP_VIEW | STEP_FOLD))
+        .position(|&word| {
+            matches!(
+                word & 0xFF,
+                STEP_NODES | STEP_NODE | STEP_VIEW | STEP_FOLD | STEP_ROWS
+            )
+        })
         .unwrap_or(table.len());
     let (steps, trailer) = table.split_at(split);
     if trailer.is_empty() {
@@ -91,6 +104,7 @@ pub fn step_node_table(table: &[u32]) -> (&[u32], Option<StepNodes>) {
         steps: Vec::with_capacity(steps.len()),
         views: Vec::new(),
         folded: Vec::new(),
+        rows: Vec::new(),
     };
     for &word in trailer {
         let nodes = &mut published.steps;
@@ -106,6 +120,7 @@ pub fn step_node_table(table: &[u32]) -> (&[u32], Option<StepNodes>) {
                 published.folded.push((step, word >> 8));
             }
             STEP_VIEW => published.views.push(word >> 8),
+            STEP_ROWS => published.rows.push(word >> 8),
             _ => return (steps, None),
         }
     }
@@ -182,7 +197,7 @@ pub fn op_step_kind(tag: u8, pred_tag: u8, argmax_over_f32: bool) -> StepKind {
     }
 }
 
-fn wire_dtype(value_types: &[SymbolicType], value: u32) -> Option<u8> {
+pub(super) fn wire_dtype(value_types: &[SymbolicType], value: u32) -> Option<u8> {
     value_types
         .get(value as usize)
         .and_then(|ty| eta_ir::types::to_wire(ty.dtype))
@@ -211,7 +226,7 @@ fn computed(dtype: u8) -> u8 {
     if dtype == BF16 { 0 } else { dtype }
 }
 
-fn msl_type(dtype: u8) -> &'static str {
+pub(super) fn msl_type(dtype: u8) -> &'static str {
     match dtype {
         0 | BF16 => "float",
         1 => "int",
@@ -251,7 +266,7 @@ fn typed_from_bits(want: u8, bits: &str, own: u8) -> String {
     }
 }
 
-fn bits_of(ty: u8, value: &str) -> String {
+pub(super) fn bits_of(ty: u8, value: &str) -> String {
     match ty {
         0 => format!("as_type<uint>({value})"),
         BF16 => format!("as_type<uint>(m1_round_bf16({value}))"),
@@ -261,15 +276,15 @@ fn bits_of(ty: u8, value: &str) -> String {
     }
 }
 
-struct DirectCode {
-    pre: String,
-    decl: String,
-    compute: String,
-    store: String,
+pub(super) struct DirectCode {
+    pub(super) pre: String,
+    pub(super) decl: String,
+    pub(super) compute: String,
+    pub(super) store: String,
 }
 
 #[allow(clippy::too_many_lines)]
-fn direct_wide(
+pub(super) fn direct_wide(
     op: &OpView,
     node: usize,
     base: u32,
@@ -704,8 +719,12 @@ pub fn streamed_temporary_needs(
     // A split reduction may share a Wide dispatch. Bound those planes by the
     // number of eligible op tags, including any that the emitter ran as Reduce.
     // m4_plane_bytes divides the available space into equal aligned planes.
+    // A region splits a reduction only in a Partial step: one whose steps
+    // name none splits nothing and takes no plane.
+    let steps: Vec<(StepKind, u32)> = steps.collect();
+    let splits = steps.iter().any(|&(kind, _)| kind == StepKind::Partial);
     let reductions = ops
-        .filter(|op| is_plane_reduce(op.tag))
+        .filter(|op| splits && is_plane_reduce(op.tag))
         .filter_map(|op| op.args.first().copied())
         .collect::<Vec<_>>();
     let planes = reductions.len().min(MAX_SPLIT_REDUCTIONS) as u64;
@@ -713,7 +732,7 @@ pub fn streamed_temporary_needs(
         fixed: select_bytes,
         ..TemporaryNeed::for_value(value, ValueTemporary::SplitReduction(planes))
     }));
-    needs.extend(steps.filter_map(|(kind, input)| {
+    needs.extend(steps.into_iter().filter_map(|(kind, input)| {
         let need = match kind {
             StepKind::Reduce => ValueTemporary::RowReduction,
             StepKind::Argmax => {
@@ -1204,6 +1223,7 @@ pub fn emit_streamed_region(
     function_name: &str,
     stage: &CompiledStage,
     region: &Region,
+    rows: &Rows,
 ) -> Result<(String, Vec<u32>), EmitError> {
     if !library_region_valid(stage, region) {
         return Err(EmitError::LibraryRegionAbiInvalid(RegionForm::GroupedFused));
@@ -1228,6 +1248,35 @@ pub fn emit_streamed_region(
         ""
     };
     let mut source = kernel_head(function_name, stage, channel_count, extra);
+
+    // The values read where they lie ([`Rows`]) this region computes, and
+    // each node of it reading one with the chain it evaluates.
+    let owned: Vec<usize> = region
+        .nodes
+        .iter()
+        .map(|node| node.index())
+        .filter(|&node| rows.computes(node))
+        .collect();
+    let reading: Vec<(usize, u32, Vec<usize>)> = region
+        .nodes
+        .iter()
+        .map(|node| node.index())
+        .filter(|&node| !rows.computes(node))
+        .filter_map(|node| {
+            let first = *ops.get(node)?.args.first()?;
+            rows.read_in_place(first)?;
+            Some((node, first, rows.chain(stage, first)))
+        })
+        .collect();
+    let read_chain: Vec<usize> = reading
+        .iter()
+        .flat_map(|(_, _, chain)| chain.iter().copied())
+        .collect::<BTreeSet<usize>>()
+        .into_iter()
+        .collect();
+    if !read_chain.is_empty() {
+        source.push_str(&rows.kernel_lines(stage, &read_chain));
+    }
 
     let escapes = crate::codegen::alias::escaping_values(region);
     let covers =
@@ -1286,7 +1335,12 @@ pub fn emit_streamed_region(
             elided_gather.insert(producer);
         }
     }
-    let region_nodes: Vec<usize> = region.nodes.iter().map(|n| n.index()).collect();
+    let region_nodes: Vec<usize> = region
+        .nodes
+        .iter()
+        .map(|n| n.index())
+        .filter(|&node| !rows.computes(node))
+        .collect();
     let log_softmax = match_log_softmax(
         &region_nodes,
         &ops,
@@ -1382,6 +1436,63 @@ pub fn emit_streamed_region(
             return Err(EmitError::RegionNodeOutOfRange(RegionForm::GroupedFused));
         };
         let base = bases[node];
+        if rows.computes(node) {
+            continue;
+        }
+        if let Some(&(_, input, ref chain)) = reading.iter().find(|(reader, _, _)| *reader == node)
+        {
+            let node_u32 = u32::try_from(node)
+                .map_err(|_| EmitError::RegionNodeOutOfRange(RegionForm::GroupedFused))?;
+            let from = rows
+                .read_in_place(input)
+                .ok_or(EmitError::RegionNodesUnordered(RegionForm::GroupedFused))?;
+            let slots = Slots::of(op, base, |value| value_ptr(alias.resolve(value)));
+            let plan = match op.tag {
+                tags::REDUCE_SUM | tags::REDUCE_MAX | tags::REDUCE_MIN => Plan::Reduce {
+                    tag: op.tag,
+                    dtype: wire_dtype(value_types, input).unwrap_or(0),
+                    input,
+                    result: base,
+                    len: key_of(input),
+                    split: false,
+                    // Its level-0 load evaluates the chain where it lies.
+                    two_level: format!(
+                        "    m4_reduce_two_levels_by({}u, M4Load{from}{{m4_rows}}, {}, temporary, descriptors[{input}], step.level, m4_group.x, m3_tid, m3_threads, m3_tgbuf, m4_simd_lane, m4_simd_id);\n",
+                        op.tag, slots.o0
+                    ),
+                },
+                tags::GATHER_ROW => {
+                    // The runtime's row gather (`0x61`), its element read
+                    // where it lies.
+                    let index = *op
+                        .args
+                        .get(1)
+                        .ok_or(EmitError::RegionNodesUnordered(RegionForm::GroupedFused))?;
+                    let store = if wire_dtype(value_types, base) == Some(3) {
+                        format!("m1_store_b(go, r, ok && m4_r{from}(m4_rows, r, uint(c)))")
+                    } else {
+                        format!(
+                            "m1_store_fd(go, r, ok ? float(m4_r{from}(m4_rows, r, uint(c))) : 0.0f, descriptors[{base}].dtype)"
+                        )
+                    };
+                    let mut reads = rows.roots(stage, chain);
+                    reads.push(alias.resolve(index));
+                    Plan::Generic {
+                        text: format!(
+                            "    {{ const M1ValueDesc gd = descriptors[{input}]; const uint gx = descriptors[{index}].dtype; device uchar* go = {};\n      for (uint r = m4_gtid; r < gd.dims[0]; r += m4_gthreads) {{ const long c = m1_load_index({}, r, gx); const bool ok = c >= 0 && uint(c) < gd.dims[1]; {store}; }} }}\n",
+                            slots.o0, slots.a1
+                        ),
+                        reads,
+                        writes: base,
+                        len: key_of(base),
+                        cross: true,
+                    }
+                }
+                _ => return Err(EmitError::RegionNodesUnordered(RegionForm::GroupedFused)),
+            };
+            planned.push((node_u32, plan));
+            continue;
+        }
         if elided_gather.contains(&node) || is_view_reshape(node) || folded.contains(&node) {
             continue;
         }
@@ -2032,6 +2143,13 @@ pub fn emit_streamed_region(
         }
     }
     sched.flush_pending();
+    // A region all of whose nodes are read where they lie dispatches one
+    // empty step, which stands for them.
+    if !owned.is_empty() && sched.step_nodes.is_empty() {
+        let _ = writeln!(sched.cases, "  case {}u: {{", sched.steps.len());
+        sched.cases.push_str("    return;\n  }\n");
+        sched.push_step(streamed_step(0, StepKind::Single), Vec::new(), Vec::new());
+    }
 
     source.push_str("  switch (m4_step_index(step.index)) {\n");
     source.push_str(&sched.cases);
@@ -2062,6 +2180,29 @@ pub fn emit_streamed_region(
             }
         }
     }
+    // A reader of a chain read where it lies stands for the chain: none of
+    // it takes bytes, and what it reads is held through the reader's step.
+    for (reader, _, chain) in &reading {
+        let reader = u32::try_from(*reader).unwrap_or(u32::MAX);
+        if let Some(step) = sched
+            .step_nodes
+            .iter()
+            .position(|nodes| nodes.contains(&reader))
+        {
+            folded_in[step].extend(chain.iter().map(|&node| node as u32));
+        }
+    }
+    // What this region computes of such a chain and reads nowhere in it,
+    // its first step stands for.
+    let stood_for: BTreeSet<u32> = folded_in.iter().flatten().copied().collect();
+    let loose: Vec<u32> = owned
+        .iter()
+        .map(|&node| node as u32)
+        .filter(|node| !stood_for.contains(node))
+        .collect();
+    if let Some(first) = folded_in.first_mut() {
+        first.extend(loose);
+    }
     for (step, nodes) in sched.step_nodes.iter().enumerate() {
         table.push((u32::try_from(step).unwrap_or(u32::MAX) << 8) | STEP_NODES);
         table.extend(nodes.iter().map(|&node| (node << 8) | STEP_NODE));
@@ -2080,6 +2221,30 @@ pub fn emit_streamed_region(
             .filter(|&node| is_view_reshape(node))
             .map(|node| ((node as u32) << 8) | STEP_VIEW),
     );
+    let in_place: BTreeSet<usize> = owned.iter().chain(&read_chain).copied().collect();
+    table.extend(
+        in_place
+            .iter()
+            .map(|&node| ((node as u32) << 8) | STEP_ROWS),
+    );
+    if !read_chain.is_empty() {
+        let loads: Vec<usize> = reading
+            .iter()
+            .filter(|(reader, _, _)| {
+                matches!(
+                    ops[*reader].tag,
+                    tags::REDUCE_SUM | tags::REDUCE_MAX | tags::REDUCE_MIN
+                )
+            })
+            .filter_map(|(_, input, _)| rows.read_in_place(*input))
+            .collect::<BTreeSet<usize>>()
+            .into_iter()
+            .collect();
+        let at = source
+            .find("kernel void ")
+            .ok_or(EmitError::RegionNodesUnordered(RegionForm::GroupedFused))?;
+        source.insert_str(at, &rows.functions(stage, &read_chain, &loads));
+    }
     Ok((source, table))
 }
 
