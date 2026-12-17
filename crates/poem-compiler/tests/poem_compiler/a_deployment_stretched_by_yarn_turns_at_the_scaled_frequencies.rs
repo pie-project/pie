@@ -113,8 +113,8 @@ fn stated_forms(trace: &poem_ir::Trace) -> Vec<&'static str> {
 fn qwen_3_5_and_later_stretch_their_partial_rotation() {
     let slowest = 10_000_000f64.powf(-62.0 / 64.0) / 4.0;
     for (name, form) in [
-        ("qwen35_d0p8b-bf16-kv-bf16", "partial"),
-        ("qwen35_d0p8b-vision-bf16-kv-bf16", "mrope"),
+        ("qwen35(size=d0p8b)-bf16-kv-bf16", "partial"),
+        ("qwen35(size=d0p8b)-vision-bf16-kv-bf16", "mrope"),
         ("qwen38-flash-next-mini-bf16-kv-bf16", "partial"),
     ] {
         let stretched = format!("{name}-yarn4");

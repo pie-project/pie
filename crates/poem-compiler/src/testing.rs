@@ -78,9 +78,12 @@ pub fn mixed(name: &str) -> Option<Deployment> {
 /// The repository's program `entry` served as `deploy` states under `name`,
 /// each of `groups` held at its precision.
 fn of_groups(name: &str, entry: &str, deploy: Deploy, groups: &[(&str, &str)]) -> Deployment {
-    let program = Program::open(
+    let (stem, args) =
+        catalog::spelled_program(entry).unwrap_or_else(|| panic!("`{entry}` spells no program"));
+    let program = Program::open_with_args(
         &Source::dir(catalog::models_dir()),
-        &format!("{entry}.poem"),
+        &format!("{stem}.poem"),
+        &args,
     )
     .unwrap_or_else(|why| panic!("`{entry}` does not open: {why:#}"));
     let mut knobs = Knobs {

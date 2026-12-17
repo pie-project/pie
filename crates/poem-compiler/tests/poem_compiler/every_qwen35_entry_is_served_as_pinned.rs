@@ -9,6 +9,9 @@
 //! ModelOpt's NVFP4 experts against bf16 an older package's recipe, and no
 //! release storing 8-bit affine codes, pin nothing), but for Qwen 3.8 27B's
 //! DFlash2 beside its tower, compared and pinned when the package gained it.
+//! The traces of the rows naming no drafter were pinned again when a
+//! program came to declare only the drafter its arguments name: they no
+//! longer draft by themselves, their contracts as they were.
 //! The package is gone; each row names the older deployment it stands for
 //! by the id the package spelled it, the checkpoint (its dimensions and
 //! layout) and what was asked of the program.
@@ -23,7 +26,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use poem::Dtype;
-use poem::star::{Program, Source};
+use poem::star::Source;
 use poem_compiler::catalog::{Deployment, one_rank};
 use poem_ir::Platform;
 
@@ -33,6 +36,7 @@ use crate::equivalence::{Dflash, Layout, Qwen35, Readout, Scratch, models, qwen3
 pub(crate) struct Pin {
     /// The older deployment it stands for.
     pub(crate) older: &'static str,
+    /// The program, its arguments naming its size and drafter.
     pub(crate) entry: &'static str,
     /// The checkpoint: how it spells its tensors, and its dimensions.
     pub(crate) layout: Layout,
@@ -57,7 +61,7 @@ fn served(pin: &Pin) -> Result<(String, String), String> {
     let why = |what: &str| format!("`{}` (`{}`): {what}", pin.older, pin.entry);
     let dir = Scratch::new(&format!("pinned-{}", pin.older));
     let src = qwen35_checkpoint(dir.path(), &pin.dims, pin.layout);
-    let program = Program::open(&Source::dir(models()), pin.entry)
+    let program = poem_compiler::catalog::open_spelled(&Source::dir(models()), pin.entry)
         .map_err(|e| why(&format!("does not open: {e:#}")))?;
     let d = match pin.target {
         None => Deployment::of_program(
@@ -810,7 +814,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d0.8b-u4g64-kv-bf16",
-        entry: "qwen35_d0p8b.poem",
+        entry: "qwen35(size=d0p8b).poem",
         layout: Layout::MlxU4,
         dims: Qwen35 {
             vocab: 248320,
@@ -840,7 +844,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d0.8b-bf16-kv-e4m3",
-        entry: "qwen35_d0p8b.poem",
+        entry: "qwen35(size=d0p8b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -870,7 +874,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d0.8b-eagle-bf16-kv-bf16",
-        entry: "qwen35_d0p8b.poem",
+        entry: "qwen35(drafter=eagle,size=d0p8b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -900,7 +904,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d0.8b-mtp-bf16-kv-bf16",
-        entry: "qwen35_d0p8b.poem",
+        entry: "qwen35(drafter=mtp,size=d0p8b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -930,7 +934,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d0.8b-vision-mtp-bf16-kv-bf16",
-        entry: "qwen35_d0p8b.poem",
+        entry: "qwen35(drafter=mtp,size=d0p8b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -960,7 +964,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d0.8b-bf16-kv-bf16",
-        entry: "qwen35_d0p8b.poem",
+        entry: "qwen35(size=d0p8b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -990,7 +994,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d0.8b-vision-eagle-bf16-kv-bf16",
-        entry: "qwen35_d0p8b.poem",
+        entry: "qwen35(drafter=eagle,size=d0p8b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1020,7 +1024,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d0.8b-vision-u4g64-kv-bf16",
-        entry: "qwen35_d0p8b.poem",
+        entry: "qwen35(size=d0p8b).poem",
         layout: Layout::MlxU4,
         dims: Qwen35 {
             vocab: 248320,
@@ -1050,7 +1054,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d0.8b-vision-bf16-kv-bf16",
-        entry: "qwen35_d0p8b.poem",
+        entry: "qwen35(size=d0p8b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1080,7 +1084,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d2b-u4g64-kv-bf16",
-        entry: "qwen35_d2b.poem",
+        entry: "qwen35(size=d2b).poem",
         layout: Layout::MlxU4,
         dims: Qwen35 {
             vocab: 248320,
@@ -1110,7 +1114,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d2b-vision-u4g64-kv-bf16",
-        entry: "qwen35_d2b.poem",
+        entry: "qwen35(size=d2b).poem",
         layout: Layout::MlxU4,
         dims: Qwen35 {
             vocab: 248320,
@@ -1140,7 +1144,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d3b-bf16-kv-bf16",
-        entry: "qwen35_d3b.poem",
+        entry: "qwen35(size=d3b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 151936,
@@ -1170,7 +1174,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d4b-u4g64-kv-bf16",
-        entry: "qwen35_d4b.poem",
+        entry: "qwen35(size=d4b).poem",
         layout: Layout::MlxU4,
         dims: Qwen35 {
             vocab: 248320,
@@ -1200,7 +1204,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d4b-vision-u4g64-kv-bf16",
-        entry: "qwen35_d4b.poem",
+        entry: "qwen35(size=d4b).poem",
         layout: Layout::MlxU4,
         dims: Qwen35 {
             vocab: 248320,
@@ -1230,7 +1234,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d4b-vision-bf16-kv-bf16",
-        entry: "qwen35_d4b.poem",
+        entry: "qwen35(size=d4b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1260,7 +1264,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d4b-mtp-bf16-kv-bf16",
-        entry: "qwen35_d4b.poem",
+        entry: "qwen35(drafter=mtp,size=d4b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1290,7 +1294,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d4b-vision-mtp-bf16-kv-bf16",
-        entry: "qwen35_d4b.poem",
+        entry: "qwen35(drafter=mtp,size=d4b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1320,7 +1324,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d4b-bf16-kv-bf16",
-        entry: "qwen35_d4b.poem",
+        entry: "qwen35(size=d4b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1350,7 +1354,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-a3b-bf16-kv-bf16",
-        entry: "qwen35_a3b.poem",
+        entry: "qwen35(size=a3b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1380,7 +1384,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d9b-dflash-u4g64-kv-bf16",
-        entry: "qwen35_d9b.poem",
+        entry: "qwen35(drafter=dflash,size=d9b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1419,7 +1423,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d9b-u4g64-kv-bf16",
-        entry: "qwen35_d9b.poem",
+        entry: "qwen35(size=d9b).poem",
         layout: Layout::MlxU4,
         dims: Qwen35 {
             vocab: 248320,
@@ -1449,7 +1453,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d9b-vision-u4g64-kv-bf16",
-        entry: "qwen35_d9b.poem",
+        entry: "qwen35(size=d9b).poem",
         layout: Layout::MlxU4,
         dims: Qwen35 {
             vocab: 248320,
@@ -1479,7 +1483,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d9b-vision-bf16-kv-bf16",
-        entry: "qwen35_d9b.poem",
+        entry: "qwen35(size=d9b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1509,7 +1513,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d9b-mtp-bf16-kv-bf16",
-        entry: "qwen35_d9b.poem",
+        entry: "qwen35(drafter=mtp,size=d9b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1539,7 +1543,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d9b-vision-mtp-bf16-kv-bf16",
-        entry: "qwen35_d9b.poem",
+        entry: "qwen35(drafter=mtp,size=d9b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1569,7 +1573,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-d9b-bf16-kv-bf16",
-        entry: "qwen35_d9b.poem",
+        entry: "qwen35(size=d9b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -1977,7 +1981,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-397b-a17b-u4g64-kv-bf16",
-        entry: "qwen35_397b_a17b.poem",
+        entry: "qwen35(size=397b_a17b).poem",
         layout: Layout::MlxU4,
         dims: Qwen35 {
             vocab: 248320,
@@ -2007,7 +2011,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-397b-a17b-bf16-kv-bf16",
-        entry: "qwen35_397b_a17b.poem",
+        entry: "qwen35(size=397b_a17b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -2037,7 +2041,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-397b-a17b-e4m3tile128a8-kv-bf16",
-        entry: "qwen35_397b_a17b.poem",
+        entry: "qwen35(size=397b_a17b).poem",
         layout: Layout::HfFp8,
         dims: Qwen35 {
             vocab: 248320,
@@ -2067,7 +2071,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-397b-a17b-vision-u4g64-kv-bf16",
-        entry: "qwen35_397b_a17b.poem",
+        entry: "qwen35(size=397b_a17b).poem",
         layout: Layout::MlxU4,
         dims: Qwen35 {
             vocab: 248320,
@@ -2097,7 +2101,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-122b-a10b-bf16-kv-bf16",
-        entry: "qwen35_122b_a10b.poem",
+        entry: "qwen35(size=122b_a10b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -2127,7 +2131,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-122b-a10b-e4m3tile128a8-kv-bf16",
-        entry: "qwen35_122b_a10b.poem",
+        entry: "qwen35(size=122b_a10b).poem",
         layout: Layout::HfFp8,
         dims: Qwen35 {
             vocab: 248320,
@@ -2157,7 +2161,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-122b-a10b-u4g64-kv-bf16",
-        entry: "qwen35_122b_a10b.poem",
+        entry: "qwen35(size=122b_a10b).poem",
         layout: Layout::MlxU4,
         dims: Qwen35 {
             vocab: 248320,
@@ -2187,7 +2191,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-122b-a10b-vision-bf16-kv-bf16",
-        entry: "qwen35_122b_a10b.poem",
+        entry: "qwen35(size=122b_a10b).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -2217,7 +2221,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-122b-a10b-vision-u4g64-kv-bf16",
-        entry: "qwen35_122b_a10b.poem",
+        entry: "qwen35(size=122b_a10b).poem",
         layout: Layout::MlxU4,
         dims: Qwen35 {
             vocab: 248320,
@@ -2247,7 +2251,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-122b-a10b-mini-bf16-kv-bf16",
-        entry: "qwen35_122b_a10b_mini.poem",
+        entry: "qwen35(experts=16,layers=8,size=122b_a10b,vision=false).poem",
         layout: Layout::Hf,
         dims: Qwen35 {
             vocab: 248320,
@@ -2277,7 +2281,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-122b-a10b-mini-e4m3tile128a8-kv-bf16",
-        entry: "qwen35_122b_a10b_mini.poem",
+        entry: "qwen35(experts=16,layers=8,size=122b_a10b,vision=false).poem",
         layout: Layout::HfFp8,
         dims: Qwen35 {
             vocab: 248320,
@@ -2877,7 +2881,7 @@ pub(crate) const PINS: &[Pin] = &[
     },
     Pin {
         older: "qwen35-tiny-u4g64-kv-bf16",
-        entry: "qwen35_tiny.poem",
+        entry: "qwen35(size=tiny).poem",
         layout: Layout::MlxU4,
         dims: Qwen35 {
             vocab: 248320,

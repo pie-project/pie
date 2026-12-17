@@ -147,7 +147,7 @@ jobs:
           name: ${{ inputs.package }}
           path: packages/javascript/${{ inputs.package }}
       - if: inputs.package == 'server'
-        run: for d in packages/javascript/server/npm/addon-*; do mv "$d"/* "${d/addon-/}/" && rmdir "$d" && test -f "${d/addon-/}/share/pie/policies/default.wasm" && test -f "${d/addon-/}/share/pie/drivers/chatml.wasm" && test -f "${d/addon-/}/share/pie/models/qwen35_d0p8b.poem"; done && ls -la packages/javascript/server/npm/*/
+        run: for d in packages/javascript/server/npm/addon-*; do mv "$d"/* "${d/addon-/}/" && rmdir "$d" && test -f "${d/addon-/}/share/pie/policies/default.wasm" && test -f "${d/addon-/}/share/pie/drivers/chatml.wasm" && test -f "${d/addon-/}/share/pie/models/qwen35.poem"; done && ls -la packages/javascript/server/npm/*/
       - run: npm ci --include=dev
         working-directory: packages/javascript
       # The checked-in bindings are an artifact of whatever world they were

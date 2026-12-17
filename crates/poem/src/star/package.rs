@@ -245,6 +245,17 @@ impl Evaluated {
         order
     }
 
+    /// Keeps the libraries' files, and each file one of them loads (a
+    /// library may load an entry's file, as a family over another's does),
+    /// for the programs evaluated next; drops the rest.
+    pub(crate) fn keep_libraries(&mut self) {
+        let kept: BTreeSet<String> = (self.modules.keys())
+            .filter(|file| is_library(file))
+            .flat_map(|file| self.order_of(file))
+            .collect();
+        self.modules.retain(|file, _| kept.contains(file));
+    }
+
     /// Evaluate the file at `file` (a key of `source`) and what it loads, in
     /// `stage`, each file once; `loading` is the chain of loads that led here.
     pub(crate) fn freeze(
@@ -350,10 +361,11 @@ pub fn is_entry(text: &str) -> bool {
 }
 
 /// The files of the models directory `models` an entry may load: every file
-/// under its `lib/`, keyed `lib/<name>`, and every file at its top that is
-/// neither an entry (binds no `MODEL`) nor an older package (binds no
-/// `SPECS`), keyed by its name: a family's code, wherever it lives. For a test
-/// that opens an entry, its text edited, beside them.
+/// under its `lib/`, keyed `lib/<name>`, and every file at its top that
+/// binds neither `MODEL` nor `SPECS` (an older package), keyed by its name: a
+/// family's code, wherever it lives, a family's `def model(...)` entry among
+/// them, since another entry may load it. For a test that opens an entry,
+/// its text edited, beside them.
 ///
 /// # Errors
 ///

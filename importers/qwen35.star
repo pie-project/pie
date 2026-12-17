@@ -194,7 +194,8 @@ def read_drafts(b, s, hidden, eagle):
     dflash = has("aux.hidden_norm.weight")
     aux = not dflash and (has("aux.fc.weight") or has("aux.fc_embed.weight"))
     probing = not b.reads_weights
-    if probing or (d != None and d.pre_fc != None):
+    # A model drafting by EAGLE alone holds no MTP head to probe for.
+    if (probing and (d == None or d.pre_fc != None)) or (d != None and d.pre_fc != None):
         read_head(b, d, "mtp", "aux" if aux else "mtp", True, hidden)
     if (probing and eagle and not dflash) or (d != None and d.pre_fc == None):
         read_head(b, d, "eagle", "aux", False, hidden)

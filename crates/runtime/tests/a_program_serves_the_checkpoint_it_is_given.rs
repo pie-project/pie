@@ -183,7 +183,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     Writer::create_serving(
         &other,
         &Default::default(),
-        Records::of("cuda").with_source("qwen35_tiny", ""),
+        Records::of("cuda").with_source("qwen35(size=tiny)", ""),
     )
     .unwrap()
     .finish()
@@ -192,7 +192,10 @@ fn a_program_serves_the_checkpoint_it_is_given() {
         panic!("an artifact of another entry is refused");
     };
     assert!(
-        why.0.contains("`qwen35_tiny`") && why.0.contains("state `[model] spec = \"qwen35_tiny\"`"),
+        why.0.contains("`qwen35(size=tiny)`")
+            && why
+                .0
+                .contains("state `[model] spec = \"qwen35(size=tiny)\"`"),
         "{}",
         why.0
     );
@@ -257,17 +260,18 @@ fn a_program_serves_the_checkpoint_it_is_given() {
 
 #[test]
 fn a_server_serves_a_bare_entry_and_refuses_a_target_s_test_spelling() {
-    let Err(why) = runtime::catalog::open_spec("qwen35_d0p8b-vision-bf16-kv-bf16") else {
+    let Err(why) = runtime::catalog::open_spec("qwen35(size=d0p8b)-vision-bf16-kv-bf16") else {
         panic!("a server serves the catalog's test spelling of a target")
     };
     assert!(why.0.contains("test spelling"), "{}", why.0);
-    assert!(why.0.contains("`qwen35_d0p8b`"), "{}", why.0);
+    assert!(why.0.contains("`qwen35(size=d0p8b)`"), "{}", why.0);
 }
 
 #[test]
 fn a_bare_entry_opens_from_the_models_shipped() {
-    let program = runtime::catalog::open_spec("qwen35_tiny").unwrap_or_else(|e| panic!("{}", e.0));
-    assert_eq!(program.entry(), "qwen35_tiny.poem");
+    let program =
+        runtime::catalog::open_spec("qwen35(size=tiny)").unwrap_or_else(|e| panic!("{}", e.0));
+    assert_eq!(program.identity(), "qwen35.poem size=tiny");
     assert_eq!(program.depth(), Some(4));
     let Err(why) = runtime::catalog::open_spec("no_such_entry") else {
         panic!("an entry pie does not ship is refused");

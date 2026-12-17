@@ -57,7 +57,7 @@ const A3B_MINI: Qwen35 = Qwen35 {
 fn a_release_s_bf16_is_served_as_bf16() {
     let dir = Scratch::new("stored-bf16");
     let src = qwen35_checkpoint(dir.path(), &D0P8B, Layout::Hf);
-    let d = served("qwen35_d0p8b.poem", &src).unwrap_or_else(|e| panic!("{e}"));
+    let d = served("qwen35(drafter=mtp,size=d0p8b).poem", &src).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(d.deploy.weights, [Dtype::Bf16]);
     assert_eq!(d.deploy.parts, ["vision"]);
     assert_eq!(d.deploy.drafter.as_deref(), Some("mtp"));
@@ -73,7 +73,7 @@ fn mlx_s_affine_codes_are_served_as_u4g64() {
         ..D0P8B
     };
     for (entry, c) in [
-        ("qwen35_d0p8b.poem", &text),
+        ("qwen35(size=d0p8b).poem", &text),
         ("qwen36_35b_a3b_mini.poem", &A3B_MINI),
     ] {
         let dir = Scratch::new("stored-mlx");

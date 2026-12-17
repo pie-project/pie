@@ -9,11 +9,11 @@ const TARGETS: &[(poem_ir::Dtype, poem_ir::Dtype)] = &[
 /// A split, a part and each kind of drafter, each on a small program that
 /// has it.
 const ROWS: &[&str] = &[
-    "qwen35_d9b-u4g64-kv-bf16-tp2",
-    "qwen35_d9b-vision-u4g64-kv-bf16",
-    "qwen35_d9b-mtp-u4g64-kv-bf16",
-    "qwen35_d9b-dflash-u4g64-kv-bf16",
-    "qwen35_d0p8b-eagle-u4g64-kv-bf16",
+    "qwen35(size=d9b)-u4g64-kv-bf16-tp2",
+    "qwen35(size=d9b)-vision-u4g64-kv-bf16",
+    "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
+    "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
+    "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
     "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
     "qwen38_27b-dspark-u4g64-kv-bf16",
 ];
@@ -51,13 +51,14 @@ fn every_head_output_states_a_depth_every_row() {
 }
 
 /// Qwen3.5's head is one MTP layer, not chained: its `mtp.drafts` holds four
-/// copies of the one proposal (`models/lib/qwen35.poem`), and the depth a guest
+/// copies of the one proposal (`models/lib/drafters.poem`), and the depth a guest
 /// reads is 1.
 fn one_unchained_layer_drafts_one() {
     for platform in [Platform::Cuda, Platform::Metal] {
-        let trace = poem_compiler::catalog::deployment("qwen35_d0p8b-mtp-bf16-kv-bf16")
-            .expect("the target is spelled")
-            .trace(platform);
+        let trace =
+            poem_compiler::catalog::deployment("qwen35(drafter=mtp,size=d0p8b)-mtp-bf16-kv-bf16")
+                .expect("the target is spelled")
+                .trace(platform);
         assert_eq!(trace.facts.draft_depth, Some(1), "{platform:?}");
     }
 }

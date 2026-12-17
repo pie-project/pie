@@ -576,7 +576,7 @@ fn a_dense_miniature_serves_two_lanes() {
 
 #[test]
 fn a_hybrid_miniature_serves_two_lanes() {
-    seats("qwen35_tiny", None);
+    seats("qwen35(size=tiny)", None);
 }
 
 #[test]
@@ -593,7 +593,11 @@ fn a_windowed_miniature_serves_two_lanes() {
 fn every_fire_is_served_from_what_the_load_built() {
     use engine::fire::{FoldLen, Lineage, RsVerb};
     let tokens: Vec<u32> = (0..CONTEXT).map(|at| (at * 37 + 11) % 256).collect();
-    for model in ["qwen3-micro-text", "qwen35_tiny", "gemma4-e4b-mini-l1"] {
+    for model in [
+        "qwen3-micro-text",
+        "qwen35(size=tiny)",
+        "gemma4-e4b-mini-l1",
+    ] {
         let fixture = fixture(model, None);
         let Some(mut shell) = load(&fixture, CONTEXT) else {
             return;
@@ -1194,7 +1198,7 @@ fn a_scattered_dense_pool_serves_the_same_logits() {
 
 #[test]
 fn a_scattered_hybrid_pool_serves_the_same_logits() {
-    scattered("qwen35_tiny");
+    scattered("qwen35(size=tiny)");
 }
 
 #[test]
@@ -1207,12 +1211,12 @@ fn a_scattered_windowed_pool_serves_the_same_logits() {
 /// record in one slot, its pieces scattered and evacuated as above.
 #[test]
 fn a_record_in_pieces_serves_the_same_logits() {
-    let whole = scattered("qwen35_tiny");
+    let whole = scattered("qwen35(size=tiny)");
     let chunk = std::env::var(backend::CHUNK)
         .map_or(64 << 10, |bytes| bytes.parse().expect("the chunk is bytes"));
-    let pieces = scattered_at("qwen35_tiny", Some(chunk));
+    let pieces = scattered_at("qwen35(size=tiny)", Some(chunk));
     same(
-        "qwen35_tiny: a record in pieces against one whole",
+        "qwen35(size=tiny): a record in pieces against one whole",
         &pieces,
         &whole,
     );
@@ -1663,7 +1667,7 @@ fn a_tier_round_trip_is_bit_exact_for_every_parked_shape() {
     use backend_gpu::backend::Buffer as _;
     use engine::chunk::{SlotCopy, SlotShape};
     use engine::transfer::MemoryDomain;
-    let fixture = fixture("qwen35_tiny", None);
+    let fixture = fixture("qwen35(size=tiny)", None);
     let Some(mut shell) = load_with(
         &fixture,
         PAGE,
@@ -1834,7 +1838,7 @@ const POISON_SEATS: usize = 8;
 /// seats and on seats another lane held.
 #[test]
 fn a_hybrid_miniature_over_a_poisoned_pool_answers_finite() {
-    const MODEL: &str = "qwen35_tiny";
+    const MODEL: &str = "qwen35(size=tiny)";
     let fixture = fixture(MODEL, None);
     let Some(mut shell) = load_lanes(&fixture, PAGE, CONTEXT, POISON_SEATS as u32, 256) else {
         return;

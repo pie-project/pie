@@ -1,6 +1,6 @@
 # Qwen 3.8 Max's miniature, reading the release's first layers and experts.
 
-load("./lib/qwen35.poem", "qwen35", "QWEN38_TOKENIZER")
+load("./qwen35.poem", "qwen35", "QWEN38_TOKENIZER")
 
 MAX_MINI = struct(
     layers = 5,

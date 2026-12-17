@@ -1,6 +1,6 @@
 # Ornith-1.5 397B: Qwen 3.5 397B-A17B's configuration, its own release.
 
-load("./lib/qwen35.poem", "qwen35")
+load("./qwen35.poem", "qwen35")
 
 ORNITH = struct(
     layers = 60,

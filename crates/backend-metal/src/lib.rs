@@ -101,10 +101,10 @@ mod tests {
     /// A part and each kind of drafter, each on a small program that has it. No
     /// split: this backend has one device, and refuses the collectives one names.
     const ROWS: &[&str] = &[
-        "qwen35_d9b-vision-u4g64-kv-bf16",
-        "qwen35_d9b-mtp-u4g64-kv-bf16",
-        "qwen35_d9b-dflash-u4g64-kv-bf16",
-        "qwen35_d0p8b-eagle-u4g64-kv-bf16",
+        "qwen35(size=d9b)-vision-u4g64-kv-bf16",
+        "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
+        "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
+        "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
         "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
         "qwen38_27b-dspark-u4g64-kv-bf16",
     ];
@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn ane_mlp_weights_are_found_and_excluded_from_plain_projections() {
         let catalog = super::catalog();
-        let row = poem_compiler::catalog::deployment("qwen35_d0p8b-u4g64-kv-bf16")
+        let row = poem_compiler::catalog::deployment("qwen35(size=d0p8b)-u4g64-kv-bf16")
             .expect("the 0.8B at u4g64");
         let covered = poem_compiler::fuse::select::annotate_specs(
             row.trace(poem_ir::Platform::Metal),

@@ -39,4 +39,5 @@ SIZE = struct(
     draft_experts = 384,
 )
 
-MODEL = deepseek4(SIZE)
+def model(kv_dtype = None):
+    return deepseek4(SIZE, kv_dtype = kv_dtype)

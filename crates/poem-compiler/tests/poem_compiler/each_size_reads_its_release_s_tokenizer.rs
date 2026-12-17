@@ -11,7 +11,7 @@ use tokenizer::{Kind, TokenizerSpec};
 
 /// The tokenizer `entry`'s program states.
 fn stated(entry: &str) -> TokenizerSpec {
-    let program = poem::star::Program::open(
+    let program = poem_compiler::catalog::open_spelled(
         &poem::star::Source::dir(crate::equivalence::models()),
         entry,
     )
@@ -59,7 +59,7 @@ fn assert_states(entry: &str, release: &Value) {
 #[test]
 fn qwen_3_s_tokenizer_is_stated_where_a_size_keeps_it() {
     // Qwen 3.5 3B; Qwen3-Next's release ships the same file.
-    assert_states("qwen35_d3b.poem", &released("qwen3_tokenizer"));
+    assert_states("qwen35(size=d3b).poem", &released("qwen3_tokenizer"));
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn infix_s_tokenizer_splits_in_three_steps() {
 
 #[test]
 fn qwen_3_5_s_tokenizer_pins_its_added_tokens() {
-    let spec = stated("qwen35_d0p8b.poem");
+    let spec = stated("qwen35(size=d0p8b).poem");
     let ids = crate::equivalence::added_tokens("qwen35_added_tokens");
     assert_eq!(spec.specials, ids.into_iter().collect::<BTreeMap<_, _>>());
     assert_eq!(spec.vocab, 248_070);
@@ -97,7 +97,7 @@ fn qwen_3_5_s_tokenizer_pins_its_added_tokens() {
 
 #[test]
 fn the_family_reads_its_tokenizer_from_a_release_s_json_else_a_gguf_s_tables() {
-    let program = crate::equivalence::program("qwen35_d2b.poem");
+    let program = crate::equivalence::program("qwen35(size=d2b).poem");
     let candidates: Vec<&Vec<String>> = (program.tokenizers().values())
         .map(|(_, read)| read)
         .collect();

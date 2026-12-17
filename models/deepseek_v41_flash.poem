@@ -60,4 +60,5 @@ SIZE = struct(
     dspark_rank = 256,
 )
 
-MODEL = deepseek4(SIZE)
+def model(kv_dtype = None):
+    return deepseek4(SIZE, kv_dtype = kv_dtype)

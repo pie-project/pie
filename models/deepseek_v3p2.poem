@@ -34,4 +34,5 @@ SIZE = struct(
     tokenizer = V32_TOKENIZER,
 )
 
-MODEL = deepseek3(SIZE)
+def model(kv_dtype = None):
+    return deepseek3(SIZE, kv_dtype = kv_dtype)

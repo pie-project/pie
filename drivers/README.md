@@ -284,16 +284,7 @@ template of its own.
 | `qwen25_vl_72b` | `driver = "chatml"` | `driver_args = { format = "qwen25_vl" }` |
 | `qwen25_vl_7b` | `driver = "chatml"` | `driver_args = { format = "qwen25_vl" }` |
 | `qwen25_vl_mini` | `driver = "chatml"` | `driver_args = { format = "qwen25_vl" }` |
-| `qwen35_122b_a10b` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
-| `qwen35_122b_a10b_mini` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
-| `qwen35_397b_a17b` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
-| `qwen35_a3b` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
-| `qwen35_d0p8b` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
-| `qwen35_d2b` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
-| `qwen35_d3b` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
-| `qwen35_d4b` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
-| `qwen35_d9b` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
-| `qwen35_tiny` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
+| `qwen35` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
 | `qwen36_27b` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
 | `qwen36_27b_bonsai_2p5` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |
 | `qwen36_27b_bonsai_mini` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |

@@ -35,4 +35,5 @@ HY4_MINI = struct(
     norm_eps = 1e-5,
 )
 
-MODEL = hunyuan4(HY4_MINI)
+def model(kv_dtype = None):
+    return hunyuan4(HY4_MINI, kv_dtype = kv_dtype)
