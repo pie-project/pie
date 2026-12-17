@@ -200,4 +200,28 @@ mod tests {
             }
         }
     }
+
+    /// The packer a TQ1_0 transcode lands its halves with writes every block
+    /// the fork's own quantizer wrote back byte for byte.
+    #[test]
+    fn the_tq1_0_transcode_packs_as_the_fork_does() {
+        for fb in FORK_BLOCKS {
+            let d = [fb.bytes[26], fb.bytes[27]];
+            let scale = half::f16::from_bits(u16::from_le_bytes(d)).to_f32();
+            if scale == 0.0 {
+                continue;
+            }
+            let trits: Vec<u8> = decode_block(&fb.bytes)
+                .iter()
+                .map(|v| (v / scale + 1.0) as u8)
+                .collect();
+            assert_eq!(
+                super::super::tq1_0::ptq1_0_block(&trits, d),
+                fb.bytes,
+                "{} block {}",
+                fb.tensor,
+                fb.block_index
+            );
+        }
+    }
 }

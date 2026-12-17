@@ -3,9 +3,9 @@ use poem_ir::Turn;
 
 pub use super::compat::elemwise::{
     ModulateForm, add_bias, copy, gated_residual_add, hadamard, hadamard_plain, hadamard_signed,
-    hc_collapse, hc_expand, hc_fold, hc_gates, hc_project, hc_rmsnorm_f32, layernorm_no_scale,
-    modulate, residual_add, rmsnorm, rmsnorm_no_scale, rmsnorm_per_head, rmsnorm_per_head_plus_one,
-    sinusoid,
+    hadamard_signed_after, hc_collapse, hc_expand, hc_fold, hc_gates, hc_project, hc_rmsnorm_f32,
+    layernorm_no_scale, modulate, residual_add, rmsnorm, rmsnorm_no_scale, rmsnorm_per_head,
+    rmsnorm_per_head_plus_one, sinusoid,
 };
 pub use poem_ir::ops::elemwise::Yarn;
 
