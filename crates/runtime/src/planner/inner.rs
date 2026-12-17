@@ -21,6 +21,7 @@ pub(super) struct Inner {
     /// in turn without end; restored alone, a bind competes only with the
     /// residents.
     pub(super) bind_restoring: Option<ProcessId>,
+    pub(super) last_landing: Option<crate::rt::Instant>,
     pub(super) next_seq: u64,
     next_id: u64,
     pub(super) procs: super::PidMap<Proc>,
@@ -340,7 +341,6 @@ impl Inner {
             Waiter {
                 pid,
                 kind,
-                stall_read: Arc::default(),
                 since: crate::rt::Instant::now(),
                 lacked: "behind the head",
                 wanted: ([u64::MAX; 3], [0; 2]),
@@ -398,7 +398,9 @@ impl Inner {
         let released: Vec<(ProcessId, Demand)> = self
             .procs
             .iter_mut()
-            .filter(|(_, p)| !p.held && !p.idle && !p.seatless && p.state == Residency::Evicted)
+            .filter(|(_, p)| {
+                !p.holder && !p.held && !p.idle && !p.seatless && p.state == Residency::Evicted
+            })
             .filter_map(|(pid, p)| Some((*pid, p.parked.take()?)))
             .collect();
         for (pid, demand) in released {
@@ -415,6 +417,13 @@ impl Inner {
             .map(|((was, pid), notify)| ((rank(&pid, was), pid), notify))
             .collect();
         true
+    }
+
+    pub(super) fn stall_expired(&self, head: &Waiter) -> bool {
+        head.since
+            .max(self.last_landing.unwrap_or(head.since))
+            .elapsed()
+            >= super::plan::STALL_LIMIT
     }
 
     pub(super) fn unmet_head(&self) -> Option<(EntryKey, &Waiter)> {

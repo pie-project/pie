@@ -50,32 +50,32 @@ impl ResidencyPlanner {
         self.eviction_failed_inner(pid, false, false);
     }
 
-    /// A failed eviction copy ends a process with the copy's error. A saved
-    /// holder keeps its state, with the eviction blocked until room changes.
+    /// An eviction whose copy to the host failed: `pid`'s state could not
+    /// be moved, and a second try moves it no more than the first, so it is
+    /// never tried again. The process is failed by name, the copy's reason
+    /// given; it stands among the kills in flight, which are no victims and
+    /// free its pages as it ends, and the planner looks for the next one.
     pub(super) fn eviction_copy_failed(self: &Arc<Self>, pid: ProcessId, error: &str) {
+        if self.with_counts(|inner| inner.procs.get(&pid).is_some_and(|proc| proc.holder)) {
+            self.stats.eviction_faults.fetch_add(1, Ordering::Relaxed);
+            return self.eviction_failed_inner(pid, false, true);
+        }
         let signal = self.with_inner(|inner| {
             // One that left meanwhile is settled by its departure.
-            let Some(proc) = inner.procs.get_mut(&pid) else {
-                return Ok(None);
-            };
-            if proc.holder {
-                return Err(());
+            if !inner.procs.contains_key(&pid) {
+                return None;
             }
+            inner.settle_eviction(pid);
+            inner.killing.insert(pid);
+            let proc = inner.procs.get_mut(&pid)?;
             if proc.state == Residency::Evicting {
                 proc.state = Residency::Resident;
                 // Never parked: its bind goes again as it stands.
                 proc.bind_room = None;
             }
-            let signal = proc.signal.clone();
-            inner.settle_eviction(pid);
-            inner.killing.insert(pid);
-            Ok(Some(signal))
+            Some(proc.signal.clone())
         });
         self.stats.eviction_faults.fetch_add(1, Ordering::Relaxed);
-        let Ok(signal) = signal else {
-            self.eviction_failed_inner(pid, false, true);
-            return;
-        };
         crate::scheduler::worker::notify_process_resume(pid);
         if let Some(signal) = signal {
             signal.notify_waiters();

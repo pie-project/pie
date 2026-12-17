@@ -108,6 +108,8 @@ thread_local! {
     pub(super) static PROGRESS_STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+pub(super) const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
 impl ResidencyPlanner {
     pub fn plan(self: &Arc<Self>) {
         if crate::policy::retention::take_idle_cache_new() {
@@ -582,6 +584,7 @@ impl ResidencyPlanner {
             });
             return;
         }
+        let room_changes = self.port.room_changes();
         let gives = self.port.room_gives();
         let stalled = self.with_inner(|inner| {
             let Some((key, waiter)) = inner.unmet_head() else {
@@ -804,10 +807,8 @@ impl ResidencyPlanner {
                  flight (a planner bug: no step found)"
             );
         }
-        // A planner bug, never the head's: it waits on the next room, rung
-        // or arrival event, never refused (only a need past the pool alone
-        // is), and a debug build stops on it by name. The simulation's
-        // progress invariant fails a run on it instead.
+        // A debug build stops on this by name. The simulation's progress
+        // invariant fails a run on it instead.
         if cfg!(all(debug_assertions, not(test))) {
             panic!(
                 "planner bug: the queue's head {pid} ({kind}) fits the pool alone and is \
@@ -847,31 +848,8 @@ impl ResidencyPlanner {
             again
         });
         if forced_here {
-            if self.force_moves.load(Ordering::Acquire) {
-                return;
-            }
-            let read = self.with_inner(|inner| {
-                let head = inner.queue.get(&inner.locate(key)?)?;
-                (self.returns.drain.get().is_some()
-                    && matches!(head.kind, WaitKind::Allocation { rise: false, .. }))
-                .then(|| head.stall_read.clone())
-            });
-            match read.map(|read| (read.load(Ordering::Acquire), read)) {
-                Some((0, read)) => {
-                    read.store(1, Ordering::Release);
-                    let planner = self.clone();
-                    crate::rt::spawn(async move {
-                        use crate::scheduler::worker::PoolOp;
-                        let _ = crate::scheduler::pool(planner.locus().1, PoolOp::ReadMemory).await;
-                        read.store(2, Ordering::Release);
-                        planner.poke();
-                    });
-                    return;
-                }
-                Some((1, _)) => return,
-                Some((2, read)) => read.store(3, Ordering::Release),
-                _ => return self.end_stall(key, pid, kv_missing),
-            }
+            self.end_stall(key, pid, kv_missing, room_changes);
+            return;
         }
         self.with_inner(|inner| {
             inner.host_swap_blocked.clear();
@@ -886,11 +864,20 @@ impl ResidencyPlanner {
         }
     }
 
-    /// After the forced pass finds no step, reclaim idle room and wait for
-    /// any room already on its way back. A normal allocation then ends by
-    /// name. Binds and restores can need runs of chunks, and rises need
-    /// room for a rung. Those waits keep the sole-holder check.
-    fn end_stall(self: &Arc<Self>, key: EntryKey, pid: ProcessId, kv_missing: u32) {
+    /// Ends the head when its stall expires. A sole holder's idle room goes first.
+    fn end_stall(
+        self: &Arc<Self>,
+        key: EntryKey,
+        pid: ProcessId,
+        kv_missing: u32,
+        room_changes: u64,
+    ) {
+        let expired = self.with_inner(|inner| {
+            inner
+                .queue
+                .get(&key)
+                .is_some_and(|head| inner.stall_expired(head))
+        });
         let short = IdleShort {
             kv_pages: kv_missing.max(self.port.chunks_as_pages(1)).max(1),
             rs: true,
@@ -900,19 +887,15 @@ impl ResidencyPlanner {
         let holds = super::holdings::held_page_count(pid, model, engine) > 0
             || !super::holdings::held_rs_units(pid, model, engine).is_zero()
             || self.port.holds_device_room(pid);
-        let allocation = self.with_inner(|inner| {
-            inner.unmet_head().is_some_and(|(_, head)| {
-                head.pid == pid && matches!(head.kind, WaitKind::Allocation { rise: false, .. })
-            })
-        });
-        if !allocation && (!holds || !self.alone_on_device(pid)) {
+        if !expired && (!holds || !self.alone_on_device(pid)) {
             return;
         }
-        match self.reclaim_idle_once(short) {
-            IdleOutcome::Freed => return self.poke(),
-            // On its way back: its landing plans again.
-            IdleOutcome::Returning => return,
-            IdleOutcome::Nothing => {}
+        if self.reclaim_idle_once(short) != IdleOutcome::Nothing {
+            self.poke();
+            return;
+        }
+        if !expired {
+            return;
         }
         let (free, total) = self.port.device_stats();
         let (rs_free, rs_total) = self.port.rs_stats();
@@ -920,8 +903,7 @@ impl ResidencyPlanner {
             .with_inner(|inner| {
                 inner
                     .queue
-                    .values()
-                    .find(|waiter| waiter.pid == pid && waiter.is_unmet())
+                    .get(&key)
                     .map(|waiter| (waiter.kv_need(), waiter.rs_need()))
             })
             .unwrap_or_default();
@@ -933,6 +915,10 @@ impl ResidencyPlanner {
             cause,
             state: (!rs_free.covers(rs)).then_some((rs, rs_free, rs_total)),
         };
+        if self.port.room_changes() != room_changes {
+            self.poke();
+            return;
+        }
         if !self.end_process(pid, error, Some(key)) {
             return;
         }

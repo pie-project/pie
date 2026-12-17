@@ -22,10 +22,6 @@ impl LaneCopy {
         self.completion.resolve(&Ok(()));
     }
 
-    pub(crate) fn fail(self, why: &str) {
-        self.completion.resolve(&Err(anyhow::anyhow!("{why}")));
-    }
-
     /// The copy did not land (`engine::Landing::Failed`): its
     /// destination is not to be trusted, its sources hold what they
     /// held.
@@ -66,14 +62,6 @@ impl TestLane {
         };
         crate::scheduler::set_test_handle(engine, Some(handle));
         Self { engine, rx }
-    }
-
-    pub(crate) async fn memory_read(&mut self) -> tokio::sync::oneshot::Sender<Result<()>> {
-        let Some(SchedulerItem::Pool { op, response }) = self.rx.recv().await else {
-            panic!("expected a memory read on the engine lane");
-        };
-        assert_eq!(op.name(), "read memory");
-        response
     }
 
     /// The copies submitted since the last take, in order; every pool

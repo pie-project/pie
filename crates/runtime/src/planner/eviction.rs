@@ -1350,7 +1350,7 @@ impl ResidencyPlanner {
         Some(victims)
     }
 
-    pub(super) fn commit_evictions(
+    fn commit_evictions(
         self: &Arc<Self>,
         head_key: EntryKey,
         picks: Vec<(ProcessId, Reclaim)>,

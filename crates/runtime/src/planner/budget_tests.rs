@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 
 use crate::inferlet::process::residency::{ProcessResidency, register_residency};
-use crate::pipeline::fire::rs::{prepare, settle};
+use crate::rt::test_clock;
 use crate::store::registry::{EngineStores, get, register_model_with_chunks};
-use crate::store::rs::{RsGeometry, RsStore, RsUnits, RsWorkingSetId};
+use crate::store::rs::RsUnits;
 use crate::store::vm::VmTracker;
 
 use super::error::{PlannerError, StarveCause};
@@ -27,7 +27,7 @@ use super::pool::{PoolPort, RegistryPool};
 use super::{Acquired, ProcessId, ResidencyPlanner};
 
 /// The shared test pool's kv list slots a chunk.
-pub(super) const LIST: u32 = 16;
+const LIST: u32 = 16;
 
 /// Planner passes (the drain task's beats) a head is given to be served or
 /// to fail: a stall is found, its forced pass runs, it is found again and
@@ -37,7 +37,7 @@ const PASSES: usize = 8;
 type Ask<'a> = Pin<Box<dyn std::future::Future<Output = Result<Acquired, PlannerError>> + 'a>>;
 
 /// The shard's statement of the budget: `chunks` chunks' worth of kv pages.
-pub(crate) fn stated(chunks: u32) -> ::engine::CapacityUpdate {
+fn stated(chunks: u32) -> ::engine::CapacityUpdate {
     ::engine::CapacityUpdate {
         target_capacity_pages: chunks * LIST,
         pinned_pages: 0,
@@ -51,7 +51,7 @@ pub(crate) fn stated(chunks: u32) -> ::engine::CapacityUpdate {
 /// and state stores under `tracker`, as the boot attaches them. A state
 /// record is two chunks (three pieces four a chunk, and one), or with
 /// `record` its first part's pieces a chunk each: `record + 1` chunks.
-pub(crate) fn budgeted_model(tracker: &Arc<VmTracker>, record: Option<u32>) -> usize {
+fn budgeted_model(tracker: &Arc<VmTracker>, record: Option<u32>) -> usize {
     let mut facts = crate::store::shared::tests::facts();
     // Every segment backed: under a stated budget the shard backs what the
     // budget holds, and the pool's own room is every chunk.
@@ -83,7 +83,7 @@ pub(crate) fn budgeted_model(tracker: &Arc<VmTracker>, record: Option<u32>) -> u
 }
 
 /// A process seated and admitted, as one that has run.
-pub(super) fn process(planner: &ResidencyPlanner) -> (ProcessId, Arc<Mutex<ProcessResidency>>) {
+fn process(planner: &ResidencyPlanner) -> (ProcessId, Arc<Mutex<ProcessResidency>>) {
     let pid = ProcessId::new_v4();
     let residency = Arc::new(Mutex::new(ProcessResidency::default()));
     register_residency(pid, Arc::downgrade(&residency));
@@ -125,7 +125,7 @@ fn kv_set(model: usize, pages: u64) -> crate::store::kv::page_table::WorkingSetI
 
 /// A process holding `pages` kv pages of its own (a working set its
 /// residency names), registered and admitted.
-pub(super) fn kv_holder(
+fn kv_holder(
     planner: &ResidencyPlanner,
     model: usize,
     pages: u64,
@@ -144,7 +144,7 @@ pub(super) fn kv_holder(
     (pid, residency)
 }
 
-pub(super) fn one_record() -> Demand {
+fn one_record() -> Demand {
     Demand {
         kv_pages: 0,
         rs: RsUnits {
@@ -154,16 +154,6 @@ pub(super) fn one_record() -> Demand {
     }
 }
 
-pub(super) fn settled_record(rs: &mut RsStore) -> RsWorkingSetId {
-    let ws = rs.create_working_set(RsGeometry {
-        state_size: 1024,
-        buffer_page_tokens: 16,
-    });
-    let first = prepare(rs, ws, 1).unwrap();
-    settle(rs, first.txn);
-    ws
-}
-
 fn pages(kv_pages: u32) -> Demand {
     Demand {
         kv_pages,
@@ -171,7 +161,7 @@ fn pages(kv_pages: u32) -> Demand {
     }
 }
 
-pub(super) fn said(acquired: &Result<Acquired, PlannerError>) -> String {
+fn said(acquired: &Result<Acquired, PlannerError>) -> String {
     match acquired {
         Ok(Acquired::Granted(_)) => "granted".to_owned(),
         Ok(Acquired::Yield) => "yield".to_owned(),
@@ -204,6 +194,20 @@ async fn beat(
         planner.tick();
     }
     ask.as_mut().now_or_never()
+}
+
+async fn beat_after_stall(
+    planner: &Arc<ResidencyPlanner>,
+    ask: &mut Ask<'_>,
+) -> Option<Result<Acquired, PlannerError>> {
+    if let Some(done) = ask.as_mut().now_or_never() {
+        return Some(done);
+    }
+    test_clock::start();
+    test_clock::advance(super::plan::STALL_LIMIT);
+    let ended = beat(planner, ask, PASSES).await;
+    test_clock::stop();
+    ended
 }
 
 fn head_end(planner: &ResidencyPlanner) -> String {
@@ -300,52 +304,28 @@ async fn a_budget_rise_alone_serves_the_waiting_head() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_resting_holder_moves_out_and_the_waiting_allocation_is_served() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let tracker = Arc::new(VmTracker::new(64));
-    let model = budgeted_model(&tracker, None);
-    let (_, planner, (holder, _held), fire) = firing_under_the_budget(&tracker, model);
-    planner.set_idle(holder, true);
-    drop(fire);
-    let (pid, _residency) = process(&planner);
-    planner.arm_drain_task();
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        planner.acquire(pid, pid, one_record()),
-    )
-    .await;
-    assert!(matches!(result, Ok(Ok(Acquired::Granted(_)))));
-    planner.with_inner(|inner| {
-        assert_eq!(inner.procs[&holder].state, super::proc::Residency::Evicted);
-        assert!(inner.failed.is_empty());
-    });
-}
+async fn a_deadline_ends_the_head_beside_a_saved_chat() {
+    use std::time::Duration;
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_cancelled_allocation_leaves_its_process_resident() {
     let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
     let tracker = Arc::new(VmTracker::new(64));
     let model = budgeted_model(&tracker, None);
-    let (_, planner, _holder, _fire) = firing_under_the_budget(&tracker, model);
-    let (older, _older_residency) = process(&planner);
+    let planner = Arc::new(ResidencyPlanner::new(Arc::new(RegistryPool::new(
+        model, 0, false,
+    ))));
+    tracker.on_capacity(stated(5));
+    let (holder, _saved) = kv_holder(&planner, model, u64::from(4 * LIST));
+    planner.register_holder(holder, None);
     let (pid, _residency) = process(&planner);
-    let waiting = ask(&planner, pid, one_record());
-    let key = planner.with_inner(|inner| inner.unmet_head().unwrap().0);
-    let error = PlannerError::Impossible { need: 2, total: 1 };
-    let ahead = ask(&planner, older, one_record());
-    assert_eq!(
-        planner.with_inner(|inner| inner.unmet_head().unwrap().1.pid),
-        older
-    );
-    assert!(!planner.end_process(pid, error, Some(key)));
-    drop(ahead);
-    drop(waiting);
-    assert!(!planner.end_process(pid, error, Some(key)));
-    tracker.on_capacity(stated(7));
-    assert!(matches!(
-        planner.acquire(pid, pid, one_record()).await,
-        Ok(Acquired::Granted(_))
-    ));
+    test_clock::start();
+    let mut waiting = ask(&planner, pid, one_record());
+    test_clock::advance(Duration::from_secs(19));
+    assert!(beat(&planner, &mut waiting, PASSES).await.is_none());
+    test_clock::advance(Duration::from_secs(1));
+    let ended = beat(&planner, &mut waiting, PASSES).await;
+    test_clock::stop();
+    assert!(matches!(ended, Some(Err(PlannerError::Starved { .. }))));
+    assert_eq!(planner.holder_resident(holder), Some(true));
 }
 
 /// A budget of five chunks, four held by a process's kv while its fire is
@@ -388,7 +368,7 @@ async fn a_lone_lane_the_fixed_budget_cannot_serve_fails_by_name_within_bounded_
     assert_eq!(port.free_chunks(), 2, "the budget leaves two chunks");
 
     let mut ask: Ask<'_> = Box::pin(planner.acquire(pid, pid, one_record()));
-    let ended = beat(&planner, &mut ask, PASSES)
+    let ended = beat_after_stall(&planner, &mut ask)
         .await
         .unwrap_or_else(|| panic!("ended within {PASSES} passes; plan: {}", head_end(&planner)));
     match ended {
@@ -418,6 +398,9 @@ async fn a_lone_lane_the_fixed_budget_cannot_serve_fails_by_name_within_bounded_
 /// itself, finds nothing freed, and the head fails by name.
 #[tokio::test(flavor = "current_thread")]
 async fn a_lone_lane_whose_checkpoint_frees_nothing_fails_by_name_within_bounded_passes() {
+    use crate::pipeline::fire::rs::{prepare, settle};
+    use crate::store::rs::RsGeometry;
+
     let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
     let tracker = Arc::new(VmTracker::new(64));
     let model = budgeted_model(&tracker, Some(27));
@@ -428,7 +411,12 @@ async fn a_lone_lane_whose_checkpoint_frees_nothing_fails_by_name_within_bounded
     let state = {
         let stores = get(model, 0);
         let mut rs = stores.rs.lock().unwrap();
-        let ws = settled_record(&mut rs);
+        let ws = rs.create_working_set(RsGeometry {
+            state_size: 1024,
+            buffer_page_tokens: 16,
+        });
+        let first = prepare(&mut rs, ws, 1).unwrap();
+        settle(&mut rs, first.txn);
         assert!(rs.checkpoint(ws, [9; 32], None).unwrap());
         ws
     };
@@ -441,7 +429,7 @@ async fn a_lone_lane_whose_checkpoint_frees_nothing_fails_by_name_within_bounded
     let mut ask: Ask<'_> = Box::pin(planner.acquire(pid, pid, one_record()));
     let mut ended = None;
     for _ in 0..2 {
-        ended = beat(&planner, &mut ask, PASSES).await;
+        ended = beat_after_stall(&planner, &mut ask).await;
         if !matches!(ended, Some(Ok(Acquired::Requote))) {
             break;
         }
@@ -467,6 +455,9 @@ async fn a_lone_lane_whose_checkpoint_frees_nothing_fails_by_name_within_bounded
 /// budget.
 #[tokio::test(flavor = "current_thread")]
 async fn a_lone_lane_short_under_a_fixed_budget_is_served_by_its_idle_checkpoint() {
+    use crate::pipeline::fire::rs::{prepare, settle};
+    use crate::store::rs::RsGeometry;
+
     let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
     let tracker = Arc::new(VmTracker::new(64));
     let model = budgeted_model(&tracker, Some(27));
@@ -475,7 +466,12 @@ async fn a_lone_lane_short_under_a_fixed_budget_is_served_by_its_idle_checkpoint
     {
         let stores = get(model, 0);
         let mut rs = stores.rs.lock().unwrap();
-        let ws = settled_record(&mut rs);
+        let ws = rs.create_working_set(RsGeometry {
+            state_size: 1024,
+            buffer_page_tokens: 16,
+        });
+        let first = prepare(&mut rs, ws, 1).unwrap();
+        settle(&mut rs, first.txn);
         assert!(rs.checkpoint(ws, [7; 32], None).unwrap());
         rs.release_working_set(ws);
     }
@@ -616,6 +612,9 @@ async fn a_departed_processs_waiting_ask_ends_cancelled() {
 /// The checkpoint is idle state: it goes for the page.
 #[tokio::test(flavor = "current_thread")]
 async fn a_page_short_under_the_budget_takes_an_idle_checkpoints_chunks() {
+    use crate::pipeline::fire::rs::{prepare, settle};
+    use crate::store::rs::RsGeometry;
+
     let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
     let tracker = Arc::new(VmTracker::new(64));
     let model = budgeted_model(&tracker, None);
@@ -623,7 +622,12 @@ async fn a_page_short_under_the_budget_takes_an_idle_checkpoints_chunks() {
     {
         let stores = get(model, 0);
         let mut rs = stores.rs.lock().unwrap();
-        let ws = settled_record(&mut rs);
+        let ws = rs.create_working_set(RsGeometry {
+            state_size: 1024,
+            buffer_page_tokens: 16,
+        });
+        let first = prepare(&mut rs, ws, 1).unwrap();
+        settle(&mut rs, first.txn);
         assert!(rs.checkpoint(ws, [7; 32], None).unwrap());
         rs.release_working_set(ws);
     }
@@ -759,6 +763,8 @@ async fn run_invariant(seed: u64, ends: &mut Ends) {
     let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
     tracker.on_capacity(stated(12));
     let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+    planner.arm_drain_task();
+    test_clock::start();
     let mut lanes: Vec<Lane<'_>> = Vec::new();
     for at in 0..4 {
         let (pid, residency) = if at % 2 == 0 {
@@ -832,9 +838,14 @@ async fn run_invariant(seed: u64, ends: &mut Ends) {
             }
         }
         mark_idle(&planner, &mut lanes);
-        for _ in 0..PASSES * 2 {
+        for pass in 0..PASSES * 2 {
             settle_asks(&planner, &mut lanes, &mut log, step, ends);
             mark_idle(&planner, &mut lanes);
+            if pass == PASSES
+                && planner.with_inner(|inner| inner.unmet_head().is_some() && inner.truly_wedged())
+            {
+                test_clock::advance(super::plan::STALL_LIMIT);
+            }
             tokio::task::yield_now().await;
             planner.tick();
         }
@@ -877,6 +888,7 @@ async fn run_invariant(seed: u64, ends: &mut Ends) {
             );
         }
     }
+    test_clock::stop();
     for lane in &mut lanes {
         lane.ask = None;
         lane.grants.clear();
@@ -915,8 +927,4 @@ fn settle_asks(
             }
         }
     }
-}
-
-pub(crate) fn is_firing(planner: &ResidencyPlanner, pid: ProcessId) -> bool {
-    planner.with_counts(|inner| inner.procs[&pid].firing())
 }

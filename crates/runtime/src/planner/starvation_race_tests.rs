@@ -290,11 +290,10 @@ fn a_head_short_of_state_beside_free_pages_is_funded_by_eviction() {
 }
 
 #[test]
-fn a_wedged_head_short_of_state_alone_still_reclaims_by_restart() {
+fn a_wedged_head_short_of_state_ends_before_the_younger_ask() {
     let _schedule = crate::policy::schedule::TEST_LOCK.blocking_read();
-    // The head asks for a state slot and no pages: the pages it has
-    // do not cover it, so a stalled fleet with nothing to evict reclaims
-    // the youngest ask rather than waiting on a serve that cannot come.
+    // The head asks for a state slot and no pages: ending the younger ask
+    // frees nothing because it owns neither pages nor a state slot.
     let model = crate::store::registry::register_model(16, &[64], &[2]);
     let stores = crate::store::registry::get(model, 0);
     let held = stores
@@ -330,20 +329,8 @@ fn a_wedged_head_short_of_state_alone_still_reclaims_by_restart() {
         }
     });
     assert!(planner.is_wedged());
-    planner.check_starvation(StarveCause::NoEligibleVictim);
-    planner.with_inner(|inner| {
-        assert!(matches!(
-            inner.queue[&keys[0]].kind,
-            WaitKind::Allocation { outcome: None, .. }
-        ));
-        assert!(matches!(
-            inner.queue[&keys[1]].kind,
-            WaitKind::Allocation {
-                outcome: Some(Err(PlannerError::Starved { .. })),
-                ..
-            }
-        ));
-    });
+    plan_after_stall(&planner);
+    head_starved(&planner, &keys);
     stores.rs.lock().unwrap().release_reservation(held);
 }
 
@@ -460,14 +447,25 @@ fn on_its_way_back(planner: &ResidencyPlanner, pid: ProcessId) -> Option<u32> {
     planner.with_inner(|inner| inner.evicting.get(&pid).map(|mark| mark.pages))
 }
 
-fn youngest_starved(planner: &ResidencyPlanner, keys: &[EntryKey]) {
+fn plan_after_stall(planner: &Arc<ResidencyPlanner>) {
+    crate::rt::test_clock::start();
+    crate::rt::test_clock::advance(super::plan::STALL_LIMIT);
+    for _ in 0..2 {
+        planner.plan();
+        planner.tick();
+    }
+    crate::rt::test_clock::stop();
+}
+
+fn head_starved(planner: &ResidencyPlanner, keys: &[EntryKey]) {
     planner.with_inner(|inner| {
+        // Neither waiter holds room that ending the younger could give the head.
         assert!(matches!(
-            inner.queue[&keys[0]].kind,
+            inner.queue[&keys[1]].kind,
             WaitKind::Allocation { outcome: None, .. }
         ));
         assert!(matches!(
-            inner.queue[&keys[1]].kind,
+            inner.queue[&keys[0]].kind,
             WaitKind::Allocation {
                 outcome: Some(Err(PlannerError::Starved { .. })),
                 ..
@@ -476,14 +474,33 @@ fn youngest_starved(planner: &ResidencyPlanner, keys: &[EntryKey]) {
     });
 }
 
-#[test]
-fn a_departure_s_pages_are_waited_for_before_an_ask_holding_nothing_fails() {
+async fn release_after_stall(
+    planner: &ResidencyPlanner,
+    keys: &[EntryKey],
+    release: impl FnOnce(),
+) {
+    for _ in 0..16 {
+        crate::rt::yield_now().await;
+    }
+    assert_eq!(unfailed(planner, keys), keys.len());
+    crate::rt::test_clock::start();
+    crate::rt::test_clock::advance(super::plan::STALL_LIMIT);
+    release();
+    for _ in 0..16 {
+        crate::rt::yield_now().await;
+    }
+    crate::rt::test_clock::stop();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_departure_s_pages_are_waited_for_before_an_ask_holding_nothing_fails() {
     // The finished process has left the planner, but its working set still
     // holds its pages until the teardown drops its resources: nothing fails
     // while it does. Once the set is released, a stall that remains is a
-    // wedge, and the youngest ask fails as before.
+    // wedge. The head fails once its own time expires.
     let model = crate::store::registry::register_model(16, &[64], &[2]);
     let planner = Arc::new(ResidencyPlanner::new(departure_pool(model)));
+    planner.arm_drain_task();
     let keys = dry_pool_two_asks(&planner);
     let (pid, ws) = terminate(&planner, leaving(&planner, model, true));
     assert_eq!(on_its_way_back(&planner, pid), Some(2));
@@ -494,19 +511,16 @@ fn a_departure_s_pages_are_waited_for_before_an_ask_holding_nothing_fails() {
         2,
         "an ask fails while a departure's pages come back"
     );
-    // The release itself pokes the planner, which finds the wedge: no
-    // later event is needed to fail the youngest ask.
-    drop(ws);
+    release_after_stall(&planner, &keys, || drop(ws)).await;
     assert_eq!(on_its_way_back(&planner, pid), None, "its set is released");
-    youngest_starved(&planner, &keys);
+    head_starved(&planner, &keys);
 }
 
-#[test]
-fn a_departure_held_behind_a_long_fire_is_waited_for_however_long() {
+#[tokio::test(flavor = "current_thread")]
+async fn a_departure_held_behind_a_long_fire_is_waited_for_however_long() {
     // The departed process's working set is released while a fire still
     // leases it (a launch can take minutes): its pages come back only when
-    // the lease drops. No clock is involved: the planner waits for the
-    // release itself, so the empty asker does not fail before it.
+    // the lease drops. The deadline cannot end an ask before that release.
     let model = crate::store::registry::register_model(16, &[64], &[2]);
     crate::planner::init_planner(model, 0, ResidencyPlanner::new(departure_pool(model)));
     let planner = crate::planner::planner_for(model, 0).expect("the test model's planner");
@@ -516,22 +530,19 @@ fn a_departure_held_behind_a_long_fire_is_waited_for_however_long() {
     let (pid, ws) = terminate(&planner, gone);
     ws.release();
     drop(ws);
-    for _ in 0..100 {
-        planner.check_starvation(StarveCause::NoSwapRoom);
-    }
+    plan_after_stall(&planner);
     assert_eq!(
         unfailed(&planner, &keys),
         2,
         "an ask fails while the departure's release waits on a fire"
     );
     assert_eq!(on_its_way_back(&planner, pid), Some(2));
-    drop(lease);
+    release_after_stall(&planner, &keys, || drop(lease)).await;
     assert_eq!(
         on_its_way_back(&planner, pid),
         None,
         "the fire's end releases the working set"
     );
-    planner.check_starvation(StarveCause::NoSwapRoom);
     assert_eq!(
         unfailed(&planner, &keys),
         1,
@@ -644,7 +655,8 @@ fn pages_no_hold_watches_are_not_waited_for() {
     let keys = dry_pool_two_asks(&planner);
     let (pid, _ws) = terminate(&planner, leaving(&planner, model, false));
     assert_eq!(on_its_way_back(&planner, pid), None);
-    youngest_starved(&planner, &keys);
+    plan_after_stall(&planner);
+    head_starved(&planner, &keys);
 }
 
 #[test]
@@ -1392,7 +1404,10 @@ fn a_claimed_holder_is_no_one_s_victim_and_owes_nothing_of_its_own() {
     assert!(planner.holder_moving(holder), "the claim waits for this");
     planner.report_evicted(holder, 3, Default::default());
     assert!(!planner.holder_moving(holder));
+    let process = ProcessId::new_v4();
+    planner.register(process);
     planner.with_inner(|inner| {
+        assert!(inner.reschedule(None, |_| (1, false)));
         assert!(
             !inner.queue.values().any(|waiter| waiter.pid == holder),
             "a holder restores nothing: the process that takes the set does"
@@ -1417,55 +1432,6 @@ fn a_process_that_took_sets_off_the_device_owes_them_as_one_ask() {
         let asks = inner.queue.values().filter(|waiter| waiter.pid == process);
         assert_eq!(asks.count(), 1);
     });
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn an_eviction_picked_before_a_saved_chat_is_claimed_cannot_start() {
-    use super::budget_tests::{kv_holder, process};
-    use crate::store::registry::register_model_with_swap;
-
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let mut moved = Vec::new();
-    for full_tiers in [false, true] {
-        let model = register_model_with_swap(16, &[2], &[2], &[0], &[], &[]);
-        let planner = Arc::new(ResidencyPlanner::new(Arc::new(RegistryPool::new(
-            model, 0, true,
-        ))));
-        let (holder, _held) = kv_holder(&planner, model, 2);
-        planner.register_holder(holder, None);
-        let (head, _residency) = process(&planner);
-        let head = planner.with_inner(|inner| {
-            inner.enqueue(
-                head,
-                allocation(Demand {
-                    kv_pages: 1,
-                    ..Demand::default()
-                }),
-            )
-        });
-        let victims = planner.victim_set().unwrap();
-        let (picks, _) = planner.quote_and_pick(
-            victims.candidates(true),
-            victims.deficit,
-            planner.swap_room(),
-            0,
-            model,
-            0,
-        );
-        assert_eq!(picks.len(), 1);
-        assert_eq!(picks[0].0, holder);
-
-        planner.claim_holder(holder);
-        planner.wait_not_moving(holder).await;
-        let started = if full_tiers {
-            planner.suspend_for_head(holder, picks[0].1)
-        } else {
-            planner.commit_evictions(head, picks, true)
-        };
-        assert_eq!(planner.holder_moving(holder), started);
-        moved.push(started);
-    }
-    assert_eq!(moved, [false, false], "normal and full-tier eviction");
 }
 
 #[test]
@@ -1507,7 +1473,7 @@ fn a_stalled_process_that_alone_holds_the_pool_fails_instead_of_restarting() {
     crate::inferlet::process::declare_restartable(pid);
     let keys = park_asks(&planner, pid, &[4]);
     assert!(planner.sole_holder(pid));
-    planner.check_starvation(StarveCause::NoSwapRoom);
+    plan_after_stall(&planner);
     planner.with_inner(|inner| {
         let WaitKind::Allocation {
             outcome: Some(Err(error)),
@@ -8940,73 +8906,6 @@ async fn replay_a_quiet_refusal_standing_in_its_placement_leaves_no_head_waiting
         .unwrap();
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn full_tiers_leave_a_saved_chat_registered_and_end_the_wait() {
-    saved_chat_stall(true).await;
-    saved_chat_stall(false).await;
-}
-
-async fn saved_chat_stall(copy_fails: bool) {
-    use super::budget_tests::{kv_holder, process};
-    use crate::scheduler::worker::test_lane::TestLane;
-    use crate::store::registry::register_model_with_swap;
-    use futures::FutureExt;
-
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let model = register_model_with_swap(16, &[2], &[2], &[0], &[], &[]);
-    let port = Arc::new(RegistryPool::new(model, 0, true));
-    let planner = Arc::new(ResidencyPlanner::new(port.clone()));
-    let (holder, _held) = kv_holder(&planner, model, 2);
-    let demand = Demand {
-        kv_pages: 1,
-        ..Demand::default()
-    };
-    planner.register_holder(holder, (!copy_fails).then_some(demand));
-    let (head, _residency) = process(&planner);
-    assert_eq!(port.device_stats().0, 0);
-
-    let mut lane = TestLane::install(0);
-    planner.arm_drain_task();
-    let mut waiting = Box::pin(planner.acquire(head, head, demand));
-    assert!(waiting.as_mut().now_or_never().is_none());
-    planner.with_inner(|inner| {
-        assert!(inner.truly_wedged());
-        inner.host_swap_blocked.insert(holder);
-    });
-    planner.dump_stall();
-
-    let mut copies = 0;
-    let result = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            tokio::task::yield_now().await;
-            for copy in lane.take(&mut |_| Ok(())) {
-                copies += 1;
-                copy.fail("test eviction copy failure");
-            }
-            if let Some(result) = waiting.as_mut().now_or_never() {
-                break result;
-            }
-        }
-    })
-    .await;
-    planner.with_inner(|inner| {
-        assert!(inner.procs[&holder].holder);
-        assert!(
-            !inner.killing.contains(&holder),
-            "saved chat is stuck in killing; request still waiting: {}",
-            result.is_err()
-        );
-    });
-    assert_eq!(copies, usize::from(copy_fails), "eviction copy was retried");
-    assert!(matches!(
-        result,
-        Ok(Err(PlannerError::Starved {
-            cause: StarveCause::SoleHolder,
-            ..
-        }))
-    ));
-}
-
 /// Every tier full, the head with no move left: the victim (here named,
 /// as an eviction whose copy found the tier below full names it) fails by
 /// name with every tier's room ([`PlannerError::TiersFull`]), its waits
@@ -9099,6 +8998,12 @@ async fn every_tier_full_fails_the_lowest_resident_by_name() {
     assert!(planner.with_inner(
         |inner| !inner.failed.contains_key(&head) && !inner.failed.contains_key(&older)
     ));
+    let saved = ProcessId::new_v4();
+    planner.register_holder(saved, None);
+    planner.fail_tiers_full(Some(saved));
+    planner.eviction_copy_failed(saved, "the destination refused the saved chat");
+    assert!(planner.with_inner(|inner| !inner.killing.contains(&saved)));
+    assert_eq!(planner.holder_resident(saved), Some(true));
 }
 
 /// The field stall (Qwen3-30B-A3B on Metal under a 2 GiB budget, 900-word

@@ -11,17 +11,16 @@ use super::{ProcessId, ResidencyPlanner};
 
 impl ResidencyPlanner {
     /// Every tier full, the stall's head with no move left (its victims'
-    /// moves found no room below, nothing in flight): the lowest resident
-    /// process other than the head in the policy's order
+    /// moves found no room below, nothing in flight): the would-be victim,
+    /// the lowest of the residents but the head in the policy's order
     /// (priority, then first come), fails by name with every tier's room
     /// ([`PlannerError::TiersFull`]), its room freed for the others; with
-    /// no resident process, the lowest parked process (its room below frees for
+    /// none resident, the lowest of the parked (their room below frees for
     /// the moves). Over-demand with room below waits and moves; only no
     /// room anywhere ends a process (the simulation's Metal seed 74 and
     /// field seed 401: the disk full of the evicted, every candidate's move
     /// refused below, all processes stalled for good). `chosen`: the victim
-    /// already named (an eviction whose copy below found the tier full), if
-    /// it is a process. Saved holders are eligible for suspension.
+    /// already named (an eviction whose copy below found the tier full).
     /// First every resident's move is read against the room below
     /// ([`Self::victim_room`]): one that fits is suspended for the head,
     /// and no one fails. Each failure logs its census (each tier's room,
@@ -157,13 +156,14 @@ impl ResidencyPlanner {
         let Some((signal, notify)) = self.with_inner(|inner| {
             if let Some(key) = request {
                 let (head, waiter) = inner.unmet_head()?;
-                if head.1 != key.1 || waiter.pid != victim {
+                if (head.1, waiter.pid) != (key.1, victim)
+                    || !inner.truly_wedged()
+                    || !inner.stall_expired(waiter)
+                {
                     return None;
                 }
             }
-            if inner.killing.contains(&victim)
-                || inner.procs.get(&victim).is_some_and(|proc| proc.holder)
-            {
+            if inner.killing.contains(&victim) {
                 return None;
             }
             inner.killing.insert(victim);
@@ -329,7 +329,7 @@ impl ResidencyPlanner {
     /// the stalled head, as the victim set's picks are ([`Self::victim_room`]):
     /// evicted for it, its restore waits until that head is served. Whether
     /// its eviction began.
-    pub(super) fn suspend_for_head(
+    fn suspend_for_head(
         self: &Arc<Self>,
         victim: ProcessId,
         expected: super::reclaim::Reclaim,
@@ -344,8 +344,7 @@ impl ResidencyPlanner {
             let proc = inner.procs.get(&victim)?;
             if proc.state != Residency::Resident
                 || inner.killing.contains(&victim)
-                || (proc.holder && !proc.idle)
-                || (proc.holder && inner.prepare_blocked.contains(&victim))
+                || (proc.holder && (!proc.idle || inner.prepare_blocked.contains(&victim)))
             {
                 return None;
             }
@@ -521,7 +520,7 @@ impl ResidencyPlanner {
                 .get(&victim_key)
                 .map(|victim| victim.kv_need() <= total)
         });
-        if cause != StarveCause::SoleHolder && victim_fits_alone == Some(true) {
+        if victim_fits_alone == Some(true) {
             return;
         }
         let (rs_free, rs_total) = self.port.rs_stats();
