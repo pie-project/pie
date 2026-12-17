@@ -77,8 +77,6 @@ const NO_TEXT: &[&str] = &[
     "hunyuanimage3_mini",
     "kandinsky_imagesr_2p0",
     "kandinsky_imagesr_2p0_mini",
-    "kokoro_82m",
-    "kokoro_mini",
     "ltx25",
     "ltx25_mini",
     "minimax_h3_fl2va",

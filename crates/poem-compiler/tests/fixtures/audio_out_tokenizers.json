@@ -178,7 +178,7 @@
  {
   "source": "hexgrad/Kokoro-82M config.json's `vocab` and `n_token`",
   "entries": [
-   "kokoro_82m.poem"
+   "kokoro(size=82m)"
   ],
   "vocab": 178,
   "kind": {

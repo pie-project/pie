@@ -2,4 +2,5 @@
 //! its miniature, named as its published release names its tensors.
 
 mod csm;
+mod kokoro;
 mod mimi;
