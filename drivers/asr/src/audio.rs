@@ -55,7 +55,10 @@ pub fn wav(bytes: &[u8], rate: u32) -> Result<Vec<f32>, OpenAiError> {
         // A streamed file's data chunk states no length (0xffffffff): it
         // runs to the end, and on a 32-bit target the next chunk's offset
         // would not fit.
-        match (at + 8).checked_add(size).and_then(|n| n.checked_add(size & 1)) {
+        match (at + 8)
+            .checked_add(size)
+            .and_then(|n| n.checked_add(size & 1))
+        {
             Some(next) => at = next,
             None => break,
         }

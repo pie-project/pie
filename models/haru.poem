@@ -316,7 +316,7 @@ def haru(c):
         held = compute(target)
         return {"dense": held, "audio": held}
 
-    return model(
+    return program(
         s,
         forward,
         parts = {"audio": ["head", "codec"]} if audio else {},

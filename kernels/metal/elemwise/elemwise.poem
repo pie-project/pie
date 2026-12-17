@@ -2322,7 +2322,7 @@ def _metal_elemwise_rope(call, dev):
             ),
         ])
 
-    if mode in ("mrope_interleaved", "mrope_blocked", "mrope_split"):
+    if mode in ("mrope_interleaved", "mrope_blocked", "mrope_split", "mrope_sections"):
         if not has_k or call.cols("positions") != 3:
             return None
         if rotary_dim <= 0 or rotary_dim > head_dim or rotary_dim % 2 != 0:
@@ -2333,6 +2333,9 @@ def _metal_elemwise_rope(call, dev):
         if mode == "mrope_interleaved":
             pairs = rotary_dim // 2
             entry = "rope_mrope_interleaved_bfloat16"
+        elif mode == "mrope_sections":
+            pairs = rotary_dim // 2
+            entry = "rope_mrope_sections_bfloat16"
         else:
             if total <= 0:
                 return None

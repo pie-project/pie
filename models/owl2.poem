@@ -199,7 +199,7 @@ def owl2(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return model(s, forward, dims = c, precisions = precisions)
+    return program(s, forward, dims = c, precisions = precisions)
 
 # The sizes `model(size)` names, each the dimensions `owl2(c)` is made of.
 SIZES = {

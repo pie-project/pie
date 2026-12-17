@@ -4038,6 +4038,13 @@ kernel(
             &mrope_b,
             "::pie::elemwise::rope_mrope_blocked<::pie::bf16>",
         );
+        let mut mrope_s = rope_base("mrope_sections", true);
+        set_slot(&mut mrope_s, "positions", Dtype::I32, 16, 3);
+        assert_entry(
+            "elemwise.rope",
+            &mrope_s,
+            "::pie::elemwise::rope_mrope_sections<::pie::bf16>",
+        );
         assert_entry(
             "elemwise.rope",
             &rope_base("last", false),

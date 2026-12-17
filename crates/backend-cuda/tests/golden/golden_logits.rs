@@ -33,7 +33,7 @@
 //!
 //! It prints one `golden <model> <step> <hash> <argmax>` line a step and one
 //! `golden <model> all <hash>` line a model. `PIE_GOLDEN_MODELS` (a comma
-//! list) picks and orders the models; `PIE_GOLDEN_OUT` writes the lines to a
+//! list, [`spelled_list`]) picks and orders the models; `PIE_GOLDEN_OUT` writes the lines to a
 //! file; `PIE_GOLDEN_CHECK` compares them with such a file and fails on the
 //! first model whose hash moved, unless `PIE_GOLDEN_AGAINST` names the
 //! earlier run's `PIE_GOLDEN_LOGITS` rows and each of this run's lies within
@@ -73,7 +73,7 @@ const MODELS: &[&str] = &[
     // Gated delta net state beside full attention.
     "qwen35(size=tiny)",
     // Mamba state beside attention, routed experts.
-    "nemotron_h_nano_mini",
+    "nemotron_h(experts=16,layers=6,size=nano)",
     // Compressed pools and hash-routed layers.
     "deepseek4(size=v4_flash_mini)",
     // Dots3's normed k.
@@ -81,8 +81,61 @@ const MODELS: &[&str] = &[
     // Lightning attention beside full, routed experts.
     "minimax_m3(experts=8,layers=6,size=m3)",
     // Windowed and full GQA, routed experts.
-    "mimo26-flash-mini",
+    "mimo2(size=flash_mini)",
 ];
+
+/// The deployments a comma list spells. A comma inside a family's
+/// arguments (`gemma4(layers=6,size=e4b)`) is the spelling's own, as is one
+/// between the `key=dtype` options after its `@`.
+fn spelled_list(list: &str) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let (mut depth, mut start) = (0i32, 0);
+    for (at, c) in list.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                pieces.push(&list[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    pieces.push(&list[start..]);
+    let mut out: Vec<String> = Vec::new();
+    for piece in pieces.into_iter().map(str::trim).filter(|p| !p.is_empty()) {
+        // A deployment's name holds `=` only inside parentheses: a bare
+        // `key=dtype` continues the options of the one before it.
+        let bare_option = piece
+            .split('(')
+            .next()
+            .is_some_and(|head| head.contains('='));
+        match out.last_mut() {
+            Some(last) if bare_option && last.contains('@') => {
+                last.push(',');
+                last.push_str(piece);
+            }
+            _ => out.push(piece.to_string()),
+        }
+    }
+    out
+}
+
+#[test]
+fn a_spelled_list_keeps_each_spelling_whole() {
+    assert_eq!(
+        spelled_list(
+            "gemma4(layers=6,size=e4b,vision=false), qwen35(size=tiny),\
+             deepseek4(size=v4_flash_mini)-u4g64-kv-bf16@proj=u4g64,experts=u2g64,mimo2(size=flash_mini)"
+        ),
+        [
+            "gemma4(layers=6,size=e4b,vision=false)",
+            "qwen35(size=tiny)",
+            "deepseek4(size=v4_flash_mini)-u4g64-kv-bf16@proj=u4g64,experts=u2g64",
+            "mimo2(size=flash_mini)",
+        ]
+    );
+}
 
 /// One step of the script: a prefill of so many rows, or a greedy decode.
 #[derive(Clone, Copy)]
@@ -1213,13 +1266,7 @@ fn served_by_refs(fixture: &Fixture, cache: &Path) -> Vec<(u64, u32)> {
 fn models() -> Vec<String> {
     std::env::var("PIE_GOLDEN_MODELS").map_or_else(
         |_| MODELS.iter().map(|m| (*m).to_string()).collect(),
-        |list| {
-            list.split(',')
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-                .map(str::to_string)
-                .collect()
-        },
+        |list| spelled_list(&list),
     )
 }
 
@@ -2056,7 +2103,7 @@ fn rs_page(shell: &mut Shell) -> u32 {
 
 /// The model the buffered probes serve: a chunked recurrence whose rows a
 /// lane may buffer unfolded, gated delta net state by default, another
-/// (`nemotron_h_nano_mini`'s Mamba-2) by `PIE_GOLDEN_BUFFERED`.
+/// (`nemotron_h(experts=16,layers=6,size=nano)`'s Mamba-2) by `PIE_GOLDEN_BUFFERED`.
 fn buffered_model() -> String {
     std::env::var("PIE_GOLDEN_BUFFERED").unwrap_or_else(|_| "qwen35(size=tiny)".to_string())
 }
@@ -3420,8 +3467,10 @@ fn golden_held_small() {
         return;
     }
     let cache = cache_dir();
-    let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["nemotron_h_nano_mini".to_string()], |_| models());
+    let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
+        |_| vec!["nemotron_h(experts=16,layers=6,size=nano)".to_string()],
+        |_| models(),
+    );
     let pool = std::env::var("PIE_GOLDEN_KV_MIB")
         .ok()
         .and_then(|mib| mib.parse::<u64>().ok())
@@ -3468,8 +3517,10 @@ fn golden_held_small_against_cached() {
         return;
     }
     let cache = cache_dir();
-    let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["nemotron_h_nano_mini".to_string()], |_| models());
+    let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
+        |_| vec!["nemotron_h(experts=16,layers=6,size=nano)".to_string()],
+        |_| models(),
+    );
     let pool = std::env::var("PIE_GOLDEN_KV_MIB")
         .ok()
         .and_then(|mib| mib.parse::<u64>().ok())
@@ -3548,8 +3599,10 @@ fn golden_experts() {
         return;
     }
     let cache = cache_dir();
-    let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["nemotron_h_nano_mini".to_string()], |_| models());
+    let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
+        |_| vec!["nemotron_h(experts=16,layers=6,size=nano)".to_string()],
+        |_| models(),
+    );
     let want = std::env::var_os("PIE_GOLDEN_CHECK").map(|path| {
         std::fs::read_to_string(&path)
             .unwrap_or_else(|why| panic!("{}: {why}", Path::new(&path).display()))
@@ -4302,7 +4355,7 @@ fn golden_windowed_arms() {
         |_| {
             vec![
                 "gemma4(layers=6,size=e4b,vision=false)".to_string(),
-                "mimo26-flash-mini".to_string(),
+                "mimo2(size=flash_mini)".to_string(),
             ]
         },
         |_| models(),

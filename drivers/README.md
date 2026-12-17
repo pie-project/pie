@@ -157,7 +157,6 @@ template of its own.
 | `krea2(size=mini)` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
 | `lfm2_moe(size=8b_a1b)` | `driver = "lfm"` | `driver_args = { format = "lfm2" }` |
 | `lfm2_moe(size=24b_a2b)` | `driver = "lfm"` | `driver_args = { format = "lfm25" }` |
-| `lfm2_moe(size=8b_a1b)` | `driver = "lfm"` | `driver_args = { format = "lfm2" }` |
 | `lfm3` | `driver = "lfm"` | `driver_args = { format = "lfm3" }` |
 | `llama` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
 | `llama(size=2_13b_instruct)` | `driver = "inst"` | `driver_args = { format = "sys" }` |
@@ -246,6 +245,7 @@ template of its own.
 | `qwen4(size=35b_a3b_mini)` | `driver = "qwen4"` | |
 | `qwen_image(size=2p1)` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
 | `qwen_image(size=2p1_mini)` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
+| `unlimited_ocr` | `driver = "turns"` | `driver_args = { format = "unlimited_ocr" }` |
 | `xlm_roberta(size=mini)` | `driver = "embed"` | |
 | `z_image(size=turbo)` | `driver = "latent"` | `driver_args = { format = "z_image" }` |
 

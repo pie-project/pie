@@ -168,7 +168,8 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // section layout. Interleaved, axes cycle t, h, w over the first `3 * s1`
 // and `3 * s2` pairs; blocked (`PIE_BLOCKED`), the sections tile one ladder
 // in order; split (`PIE_SPLIT`), each section is its own halves-rotation
-// over its own columns. Pairs may sit a bf16 half apart from a neighbour's,
+// over its own columns; sections (`PIE_SECTIONS`), the section holding a
+// pair names its axis, the pair turning at the head's own frequency. Pairs may sit a bf16 half apart from a neighbour's,
 // so a lane writes its two values through atomics on their words.
 
 [[vk::binding(0)]] RWStructuredBuffer<Atomic<uint>> x;
@@ -228,6 +229,16 @@ void main(uint3 gid : SV_DispatchThreadID) {
     inv_freq = exp2(-(2.0 * float(within) / float(params.s0 + params.s1 + params.s2)) * params.base);
     i1 = row + uint(i);
     i2 = i1 + uint(params.head_dim / 2);
+#elif defined(PIE_SECTIONS)
+    axis_pos = pos.x;
+    if (i >= params.s0 && i < params.s0 + params.s1) {
+        axis_pos = pos.y;
+    } else if (i >= params.s0 + params.s1 && i < params.s0 + params.s1 + params.s2) {
+        axis_pos = pos.z;
+    }
+    inv_freq = exp2(-(2.0 * float(i) / float(2 * params.pairs)) * params.base);
+    i1 = row + uint(i);
+    i2 = i1 + uint(params.pairs);
 #elif defined(PIE_SPLIT)
     int within = i;
     int before = 0;
@@ -407,5 +418,6 @@ void main(uint3 gid : SV_DispatchThreadID) {
 // pie:instantiate elemwise_rope_mrope_interleaved_bf16 PIE_MROPE=1 PIE_GROUP_X=64
 // pie:instantiate elemwise_rope_mrope_blocked_bf16 PIE_MROPE=1 PIE_GROUP_X=64 PIE_BLOCKED=1
 // pie:instantiate elemwise_rope_mrope_split_bf16 PIE_MROPE=1 PIE_GROUP_X=64 PIE_SPLIT=1
+// pie:instantiate elemwise_rope_mrope_sections_bf16 PIE_MROPE=1 PIE_GROUP_X=64 PIE_SECTIONS=1
 // pie:instantiate elemwise_rope_axes_bf16 PIE_AXES=1 PIE_GROUP_X=256
 // pie:instantiate elemwise_rope_axes_f32 PIE_AXES=1 PIE_GROUP_X=256 PIE_ACT_F32=1

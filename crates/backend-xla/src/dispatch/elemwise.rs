@@ -684,6 +684,48 @@ impl Run<'_> {
                 turn:
                     poem_ir::Turn::Mrope {
                         sections,
+                        form: MropeForm::Sections,
+                        rotary_dim,
+                        ..
+                    },
+                ..
+            } => crate::lower::lower(self.ctx(), |l| {
+                let q_v = l.read(self.tensor(*q))?;
+                let k_v = l.read(self.tensor(*k))?;
+                let positions_v = l.read(self.tensor(*positions))?;
+                let o_q = self.tensor(*q);
+                let o_k = self.tensor(*k);
+                let vs = elemwise::rope_mrope::sections(
+                    l.f(),
+                    q_v,
+                    k_v,
+                    positions_v,
+                    *sections,
+                    *rotary_dim,
+                    *head_dim,
+                    *theta,
+                )?;
+                if let Some(v) = vs[0] {
+                    l.land(o_q, v)?;
+                }
+                if let Some(v) = vs[1] {
+                    l.land(o_k, v)?;
+                }
+                Ok(())
+            }),
+
+            Elemwise::Rope {
+                q,
+                k: Some(k),
+                positions,
+                head_dim,
+                theta,
+                freqs: None,
+                q_out: _,
+                k_out: _,
+                turn:
+                    poem_ir::Turn::Mrope {
+                        sections,
                         form: MropeForm::Blocked,
                         rotary_dim,
                         ..
