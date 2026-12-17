@@ -5,7 +5,7 @@
 # exponents), and the DFlash drafter's weights under `aux.`. Each weight is
 # read under its canonical name, the path of its field in the model's state.
 
-load("./lib/codec.star", "read_expr", "read_tensor")
+load("./lib/codec.star", "read_expr", "read_tensor", "read_wb")
 
 # How it is laid out. Transformers banks each layer's
 # experts as `gate_up_proj_blocks` bytes; mlx_lm splits them into
@@ -151,13 +151,10 @@ def read_release(b, s, codes):
         read_tensor(b, layer.mlp_norm.w, ck("post_attention_layernorm.weight"))
         for x in ["q", "k", "v"]:
             proj = getattr(attn, x)
-            read_tensor(b, proj.w, ck("self_attn.{}_proj.weight".format(x)))
-            read_tensor(b, proj.bias, ck("self_attn.{}_proj.bias".format(x)))
-        read_tensor(b, attn.o_proj.w, ck("self_attn.o_proj.weight"))
-        read_tensor(b, attn.o_proj.bias, ck("self_attn.o_proj.bias"))
+            read_wb(b, proj, ck("self_attn.{}_proj".format(x)))
+        read_wb(b, attn.o_proj, ck("self_attn.o_proj"))
         read_tensor(b, attn.sinks, ck("self_attn.sinks"))
-        read_tensor(b, mlp.router.w, ck("mlp.router.weight"))
-        read_tensor(b, mlp.router.bias, ck("mlp.router.bias"))
+        read_wb(b, mlp.router, ck("mlp.router"))
         read_experts(b, mlp, ck, codes)
     read_dflash(b, s)
 

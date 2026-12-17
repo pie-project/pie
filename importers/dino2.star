@@ -2,15 +2,7 @@
 # `models/dino2.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.star", "flattened")
-
-def read_ln(b, ln, stem):
-    b.read(ln.w, stem + ".weight")
-    b.read(ln.bias, stem + ".bias")
-
-def read_b(b, proj, stem):
-    b.read(proj.w, stem + ".weight")
-    b.read(proj.bias, stem + ".bias")
+load("./lib/codec.star", "flattened", "read_wb")
 
 def read_hf(b, s, c, p):
     """`Dinov2Model` (`p` empty) or one under `dinov2.` (`p`)."""
@@ -28,21 +20,21 @@ def read_hf(b, s, c, p):
     b.read_expr(enc.pos_embed, flattened(p + "embeddings.position_embeddings", [max_pos, c.hidden]))
     for l, w in enumerate(enc.layers):
         n = lambda leaf: "{}encoder.layer.{}.{}".format(p, l, leaf)
-        read_ln(b, w.norm1, n("norm1"))
-        read_b(b, w.q, n("attention.attention.query"))
-        read_b(b, w.k, n("attention.attention.key"))
-        read_b(b, w.v, n("attention.attention.value"))
-        read_b(b, w.o, n("attention.output.dense"))
+        read_wb(b, w.norm1, n("norm1"))
+        read_wb(b, w.q, n("attention.attention.query"))
+        read_wb(b, w.k, n("attention.attention.key"))
+        read_wb(b, w.v, n("attention.attention.value"))
+        read_wb(b, w.o, n("attention.output.dense"))
         b.read(w.ls1, n("layer_scale1.lambda1"))
-        read_ln(b, w.norm2, n("norm2"))
+        read_wb(b, w.norm2, n("norm2"))
         if c.use_swiglu:
-            read_b(b, w.mlp.weights_in, n("mlp.weights_in"))
-            read_b(b, w.mlp.weights_out, n("mlp.weights_out"))
+            read_wb(b, w.mlp.weights_in, n("mlp.weights_in"))
+            read_wb(b, w.mlp.weights_out, n("mlp.weights_out"))
         else:
-            read_b(b, w.mlp.fc1, n("mlp.fc1"))
-            read_b(b, w.mlp.fc2, n("mlp.fc2"))
+            read_wb(b, w.mlp.fc1, n("mlp.fc1"))
+            read_wb(b, w.mlp.fc2, n("mlp.fc2"))
         b.read(w.ls2, n("layer_scale2.lambda1"))
-    read_ln(b, enc.layernorm, p + "layernorm")
+    read_wb(b, enc.layernorm, p + "layernorm")
 
 def recognizes(c, p):
     """Whether the checkpoint holds this size's encoder under `p`: its

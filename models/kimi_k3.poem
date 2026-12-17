@@ -11,7 +11,7 @@
 # the deployment's kv dtype.
 #
 # `def model(size, ...)` is the program its arguments name (`-a
-# size=k31_pro`); a release is read onto it by importers/kimi_k3.star.
+# size=k3p1_pro`); a release is read onto it by importers/kimi_k3.star.
 
 load("./lib/attn.poem", "attend_mla", "mla_latents")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add", _res_blend = "res_blend")
@@ -19,6 +19,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "causal_conv", "layernorm", "rmsnorm")
 load("./lib/norm.poem", "rmsnorm_gated_by")
 load("./lib/peft.poem", "residual_lora")
+load("./lib/sizes.poem", "amended", "sized")
 load("./lib/text_tokenizers.poem", "KIMI_SPLIT_REGEX")
 
 # Kimi's token ids: its tiktoken ranks, then the reserved tail its
@@ -344,7 +345,7 @@ def kimi_k3(c, layers = None, experts = None):
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Kimi-K3 2.8T: the released model.
-    "k3_2p8t": struct(
+    "2p8t": struct(
         layers = 93,
         vocab = 163840,
         hidden = 7168,
@@ -380,7 +381,7 @@ SIZES = {
         norm_eps = 1e-5,
     ),
     # Kimi-K3.1 Pro: Kimi-K3 with a DSA indexer on its MLA layers.
-    "k31_pro": struct(
+    "k3p1_pro": struct(
         layers = 93,
         vocab = 163840,
         hidden = 7168,
@@ -418,119 +419,8 @@ SIZES = {
         situ_cap = 25.0,
         norm_eps = 1e-5,
     ),
-    # Kimi-K3's miniature: eight layers, 32 experts, AttnRes blocks of four.
-    "k3_mini": struct(
-        layers = 8,
-        vocab = 163840,
-        hidden = 7168,
-        dense_layers = 1,
-        full_attn_every = 4,
-        last_full_layer = 92,
-        res_block = 4,
-        attn_res = "every",
-        gate_floor = -5.0,
-        mla_heads = 96,
-        q_lora_rank = 1536,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        kda_heads = 96,
-        kda_head_dim = 128,
-        kda_f_rank = 128,
-        kda_conv_kernel = 4,
-        kda_norm_eps = 1e-5,
-        experts = 32,
-        top_k = 16,
-        routed_scaling = 1.0,
-        moe_inter = 3072,
-        shared_inter = 6144,
-        moe_latent = 3584,
-        moe_latent_norm = True,
-        moe_bias = True,
-        moe_renorm = True,
-        dense_inter = 33792,
-        situ_beta = 4.0,
-        situ_cap = 25.0,
-        norm_eps = 1e-5,
-    ),
-    # Kimi-K3.1 Pro's miniature: eight layers, 32 experts, AttnRes blocks of four.
-    "k31_pro_mini": struct(
-        layers = 8,
-        vocab = 163840,
-        hidden = 7168,
-        dense_layers = 1,
-        full_attn_every = 4,
-        last_full_layer = 92,
-        res_block = 4,
-        attn_res = "every",
-        gate_floor = -5.0,
-        mla_heads = 96,
-        q_lora_rank = 1536,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        index_heads = 32,
-        index_head_dim = 128,
-        index_top_k = 2048,
-        kda_heads = 96,
-        kda_head_dim = 128,
-        kda_f_rank = 128,
-        kda_conv_kernel = 4,
-        kda_norm_eps = 1e-5,
-        experts = 32,
-        top_k = 16,
-        routed_scaling = 1.0,
-        moe_inter = 3072,
-        shared_inter = 6144,
-        moe_latent = 3584,
-        moe_latent_norm = True,
-        moe_bias = True,
-        moe_renorm = True,
-        dense_inter = 33792,
-        situ_beta = 4.0,
-        situ_cap = 25.0,
-        norm_eps = 1e-5,
-    ),
-    # Kimi-K3's first four layers with every expert (a per-layer reading against other engines), AttnRes blocks of two.
-    "k3_l4": struct(
-        layers = 4,
-        vocab = 163840,
-        hidden = 7168,
-        dense_layers = 1,
-        full_attn_every = 4,
-        last_full_layer = 92,
-        res_block = 2,
-        attn_res = "every",
-        gate_floor = -5.0,
-        mla_heads = 96,
-        q_lora_rank = 1536,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        kda_heads = 96,
-        kda_head_dim = 128,
-        kda_f_rank = 128,
-        kda_conv_kernel = 4,
-        kda_norm_eps = 1e-5,
-        experts = 896,
-        top_k = 16,
-        routed_scaling = 1.0,
-        moe_inter = 3072,
-        shared_inter = 6144,
-        moe_latent = 3584,
-        moe_latent_norm = True,
-        moe_bias = True,
-        moe_renorm = True,
-        dense_inter = 33792,
-        situ_beta = 4.0,
-        situ_cap = 25.0,
-        norm_eps = 1e-5,
-    ),
     # `kimik3`: a small fixture of Kimi-K3's architecture (2048 wide, 64 experts).
-    "k3_fixture": struct(
+    "fixture": struct(
         layers = 8,
         vocab = 163840,
         hidden = 2048,
@@ -566,7 +456,7 @@ SIZES = {
         norm_eps = 1e-5,
     ),
     # `kimik3-tiny`: the simulator's gate (kda_tiny.py's), one KDA layer at hidden 256.
-    "k3_tiny": struct(
+    "tiny": struct(
         layers = 1,
         vocab = 512,
         hidden = 256,
@@ -603,10 +493,17 @@ SIZES = {
     ),
 }
 
-def model(size = "k3_2p8t", layers = None, experts = None):
+# Kimi-K3's miniature: eight layers, 32 experts, AttnRes blocks of four.
+SIZES["mini"] = amended(SIZES["2p8t"], layers = 8, res_block = 4, experts = 32)
+
+# Kimi-K3.1 Pro's miniature: eight layers, 32 experts, AttnRes blocks of four.
+SIZES["k3p1_pro_mini"] = amended(SIZES["k3p1_pro"], layers = 8, res_block = 4, experts = 32)
+
+# Kimi-K3's first four layers with every expert (a per-layer reading against other engines), AttnRes blocks of two.
+SIZES["l4"] = amended(SIZES["2p8t"], layers = 4, res_block = 2)
+
+def model(size = "2p8t", layers = None, experts = None):
     """Kimi-K3 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts)."""
-    if size not in SIZES:
-        fail("Kimi-K3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return kimi_k3(SIZES[size], layers = layers, experts = experts)
+    return kimi_k3(sized("Kimi-K3", SIZES, size, layers = layers), experts = experts)

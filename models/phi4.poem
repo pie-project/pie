@@ -70,13 +70,12 @@ def decoder_layer(c):
 
     return module(s, forward)
 
-def phi4(c, layers = None):
-    """The Phi-4 model of dimensions `c`, `layers` deep (`c.layers` if none)."""
-    layers = layers or c.layers
+def phi4(c):
+    """The Phi-4 model of dimensions `c`."""
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
-        layers = [decoder_layer(c) for _ in range(layers)],
+        layers = [decoder_layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = c.tokenizer,
     )

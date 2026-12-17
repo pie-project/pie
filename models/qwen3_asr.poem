@@ -13,6 +13,7 @@
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/sizes.poem", "amended", "sized")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # The release's added tokens a clip and a transcript are framed with.
@@ -224,12 +225,6 @@ def qwen3_asr(c):
 
     return program(s, forward, precisions = precisions, dims = c)
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
-
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Qwen3-ASR 0.6B (`Qwen/Qwen3-ASR-0.6B`).
@@ -286,13 +281,7 @@ def model(size = "0p6b", layers = None, audio_layers = None, kv_dtype = None):
     reading its checkpoint's first layers: `size=1p7b`, `layers=2`,
     `audio_layers=2` is the 1.7B miniature); its kv rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Qwen3-ASR is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
+    c = sized("Qwen3-ASR", SIZES, size, layers = layers, kv_dtype = kv_dtype)
     if audio_layers != None:
         c = amended(c, audio_layers = audio_layers)
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
     return qwen3_asr(c)

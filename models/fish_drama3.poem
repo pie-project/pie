@@ -11,6 +11,7 @@ load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/nn.poem", "causal_conv", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated")
+load("./lib/sizes.poem", "amended", "sized")
 load("./lib/ssm.poem", "gdn_gates")
 load("./lib/text_tokenizers.poem", "QWEN4_SPLIT_REGEX")
 
@@ -252,49 +253,18 @@ SIZES = {
             inter = 6144,
         ),
     ),
-    # A miniature: few layers and experts at narrow widths, for tests.
-    "mini": struct(
-        layers = 4,
-        vocab = 32768,
-        hidden = 2048,
-        attn_every = 4,
-        q_heads = 16,
-        kv_heads = 2,
-        head_dim = 256,
-        rotary_dim = 64,
-        k_heads = 16,
-        v_heads = 32,
-        k_dim = 128,
-        v_dim = 128,
-        conv_kernel = 4,
-        experts = 16,
-        top_k = 8,
-        moe_inter = 512,
-        shared_inter = 512,
-        theta = 10000000.0,
-        eps = 1e-6,
-        audio = struct(
-            codebooks = 10,
-            cb_vocab = 4096,
-            shared_layers = 1,
-            mtp_layers = 2,
-            inter = 2048,
-        ),
-    ),
 }
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+# A miniature: few layers and experts at narrow widths, for tests.
+SIZES["mini"] = amended(
+    SIZES["35b_a3b"],
+    layers = 4,
+    vocab = 32768,
+    experts = 16,
+    audio = amended(SIZES["35b_a3b"].audio, shared_layers = 1, mtp_layers = 2, inter = 2048),
+)
 
 def model(size = "35b_a3b", kv_dtype = None):
     """Fish Drama-3 of the size `size` names (`SIZES`), its kv rows at the
     dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Fish Drama-3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return fish_drama3(c)
+    return fish_drama3(sized("Fish Drama-3", SIZES, size, kv_dtype = kv_dtype))

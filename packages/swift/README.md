@@ -62,7 +62,7 @@ A refusal throws `PieError.handleFailed(code, reason)`, whose `code` is a `Handl
 Import Qwen3.5 0.8B at 4-bit weights:
 
 ```bash
-ztensor import /path/to/Qwen3.5-0.8B --arch qwen35.poem -a size=d0p8b -a dtype=u4g64 -o qwen35-0.8b-u4.zt
+ztensor import /path/to/Qwen3.5-0.8B --arch qwen35.poem -a size=d0p8b -a trunk_dtype=u4g64 -o qwen35-0.8b-u4.zt
 ```
 
 and serve it by the same architecture and arguments (`Configuration.arch =

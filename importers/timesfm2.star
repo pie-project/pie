@@ -2,14 +2,12 @@
 # `models/timesfm2.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-def read_b(b, proj, stem):
-    b.read(proj.w, stem + ".weight")
-    b.read(proj.bias, stem + ".bias")
+load("./lib/codec.star", "read_wb")
 
 def read_res_b(b, blk, stem, hidden_leaf):
-    read_b(b, blk.hidden_layer, stem + "." + hidden_leaf)
-    read_b(b, blk.output_layer, stem + ".output_layer")
-    read_b(b, blk.residual_layer, stem + ".residual_layer")
+    read_wb(b, blk.hidden_layer, stem + "." + hidden_leaf)
+    read_wb(b, blk.output_layer, stem + ".output_layer")
+    read_wb(b, blk.residual_layer, stem + ".residual_layer")
 
 def read_res(b, blk, stem, hidden_leaf):
     b.read(blk.hidden_layer, stem + "." + hidden_leaf + ".weight")
@@ -46,15 +44,14 @@ def read_v20(b, s):
     for l, w in enumerate(s.layers):
         n = lambda leaf: "decoder.layers.{}.{}".format(l, leaf)
         b.read(w.pre_attn_norm.w, n("input_layernorm.weight"))
-        read_b(b, w.attn.q, n("self_attn.q_proj"))
-        read_b(b, w.attn.k, n("self_attn.k_proj"))
-        read_b(b, w.attn.v, n("self_attn.v_proj"))
-        read_b(b, w.attn.o, n("self_attn.o_proj"))
+        read_wb(b, w.attn.q, n("self_attn.q_proj"))
+        read_wb(b, w.attn.k, n("self_attn.k_proj"))
+        read_wb(b, w.attn.v, n("self_attn.v_proj"))
+        read_wb(b, w.attn.o, n("self_attn.o_proj"))
         b.read(w.attn.scaling, n("self_attn.scaling"))
-        b.read(w.pre_ff_norm.w, n("mlp.layer_norm.weight"))
-        b.read(w.pre_ff_norm.bias, n("mlp.layer_norm.bias"))
-        read_b(b, w.fc1, n("mlp.gate_proj"))
-        read_b(b, w.fc2, n("mlp.down_proj"))
+        read_wb(b, w.pre_ff_norm, n("mlp.layer_norm"))
+        read_wb(b, w.fc1, n("mlp.gate_proj"))
+        read_wb(b, w.fc2, n("mlp.down_proj"))
     read_res_b(b, s.point_head, "horizon_ff_layer", "input_layer")
 
 def checkpoints(b, s, m):

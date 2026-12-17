@@ -12,10 +12,11 @@
 # transformer.
 
 load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
-load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "layernorm", "rmsnorm", conv_3d = "conv3d")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
-load("./lib/schedules.poem", "experts_by_boundary", "shifted_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "experts_by_boundary", "shifted_flow_sigmas")
+load("./lib/sizes.poem", "amended", "sized")
+load("./lib/text_encoders.poem", "t5_encoder")
 load("./lib/text_tokenizers.poem", "UMT5_TOKENIZER")
 
 def embedder(in_dim, dim, act = "silu"):
@@ -190,71 +191,21 @@ def denoiser(c):
 
     return module(s, forward)
 
-def text_layer(hidden, heads, head_dim, inter, buckets, max_tokens):
-    """UMT5-XXL encoder layer: relative-bucket self-attention and GeGLU FFN."""
-    inner = heads * head_dim
-    eps = 1e-6
-    s = struct(
-        attn_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, inner, group = "proj"),
-        k = linear(hidden, inner, group = "proj"),
-        v = linear(hidden, inner, group = "proj"),
-        o = linear(inner, hidden, group = "proj"),
-        rel_bias = weight([buckets, heads]),
-        ffn_norm = rmsnorm(hidden, eps = eps),
-        wi_0 = linear(hidden, inter, group = "proj"),
-        wi_1 = linear(hidden, inter, group = "proj"),
-        wo = linear(inter, hidden, group = "proj"),
-    )
-
-    def forward(s, y, arm, rows):
-        table = ops.elemwise.relative_bucket_bias(arm, s.rel_bias, max_tokens, buckets, 128.0, True)
-        x = s.attn_norm(y)
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(s.q(x), rows.perm),
-            ops.gather.pack_rows(s.k(x), rows.perm),
-            ops.gather.pack_rows(s.v(x), rows.perm),
-            rows.csr,
-            rows.csr,
-            head_dim,
-            1.0,
-            ops.attn.relative_bias(table, max_tokens),
-        )
-        y = residual_add(s.o(ops.gather.unpack_rows(o, rows.perm)), y)
-
-        x = s.ffn_norm(y)
-        act = glu(s.wi_0(x), gating.geglu_tanh(), up = s.wi_1(x))
-        return residual_add(s.wo(act), y)
-
-    return module(s, forward)
-
 def text_encoder():
-    """UMT5-XXL text encoder."""
-    hidden = 4096
-    vocab = 256384
-    heads = 64
-    head_dim = 64
-    inter = 10240
-    layers = 24
-    buckets = 32
-    max_tokens = 512
-    eps = 1e-6
-    s = struct(
-        embed = embed(vocab, hidden, dtype.bf16),
-        layers = [text_layer(hidden, heads, head_dim, inter, buckets, max_tokens) for _ in range(layers)],
-        final_norm = rmsnorm(hidden, eps = eps),
+    """UMT5-XXL text encoder, each layer its own relative bias."""
+    return t5_encoder(
+        vocab = 256384,
+        hidden = 4096,
+        heads = 64,
+        head_dim = 64,
+        inter = 10240,
+        layers = 24,
+        buckets = 32,
+        max_tokens = 512,
+        eps = 1e-6,
+        per_layer = True,
+        embed_dtype = dtype.bf16,
     )
-
-    def forward(s, arm):
-        rows = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
-        y = s.embed(arm.tokens())
-        for layer in s.layers:
-            y = layer(y, arm, rows)
-        out = s.final_norm(y)
-        output("hidden", out)
-        return out
-
-    return module(s, forward)
 
 def vae_resnet(c_in, c_out, plane, vdt):
     """Causal 3D VAE residual block with per-conv frame cache."""
@@ -549,9 +500,9 @@ def wan2(c):
         switch("stream", ["latents", "context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        sigmas = shifted_flow_sigmas(reading("schedule"), 64, c.shift, 1000)
+        sigmas = shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS)
         if s.dit2 != None:
-            experts_by_boundary(sigmas, c.boundary, 1000)
+            experts_by_boundary(sigmas, c.boundary, TRAIN_STEPS)
         if s.te != None:
             s.te(reading("text"))
         # Every expert's token rows, then every expert's voxels: each axis is
@@ -651,26 +602,11 @@ SIZES = {
         spatial_compression = 16,
         whole = False,
     ),
-    # A Wan 2.2 miniature: its denoiser alone, 48 wide.
-    "mini_nano": struct(
-        layers = 2,
-        vocab = 0,
-        dim = 48,
-        heads = 2,
-        head_dim = 24,
-        ffn = 128,
-        dit_layers = 2,
-        channels = 16,
-        text_dim = 64,
-        freq_dim = 32,
-        shift = 5.0,
-        spatial_compression = 16,
-        whole = False,
-    ),
 }
+
+# A Wan 2.2 miniature: its denoiser alone, 48 wide.
+SIZES["mini_nano"] = amended(SIZES["mini_d128"], dim = 48, head_dim = 24, ffn = 128, freq_dim = 32)
 
 def model(size = "t2v_1p3b"):
     """Wan of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("Wan is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return wan2(SIZES[size])
+    return wan2(sized("Wan", SIZES, size))

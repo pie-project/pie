@@ -12,6 +12,7 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def patch_stem(c):
     shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
@@ -175,6 +176,4 @@ def model(size = "base", layers = None):
     """The vit model at the size `size` names (`base`, `large`, `huge`,
     `mini`), `layers` deep where it is given (a miniature reading its
     checkpoint's first layers)."""
-    if size not in SIZES:
-        fail("vit is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return vit(SIZES[size], layers)
+    return vit(sized("vit", SIZES, size, layers = layers), layers)

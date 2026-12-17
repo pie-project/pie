@@ -12,38 +12,16 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "QWEN25_SPECIALS", "QWEN2_SPLIT_REGEX")
 
 # The Qwen2.5 tokenizer: byte-level BPE, its 151643 merges' vocabulary then
-# 22 added tokens, each pinned where the release spells it.
+# 22 added tokens.
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 151665,
     split = QWEN2_SPLIT_REGEX,
     nfc = True,
-    specials = {
-        "<|endoftext|>": 151643,
-        "<|im_start|>": 151644,
-        "<|im_end|>": 151645,
-        "<|object_ref_start|>": 151646,
-        "<|object_ref_end|>": 151647,
-        "<|box_start|>": 151648,
-        "<|box_end|>": 151649,
-        "<|quad_start|>": 151650,
-        "<|quad_end|>": 151651,
-        "<|vision_start|>": 151652,
-        "<|vision_end|>": 151653,
-        "<|vision_pad|>": 151654,
-        "<|image_pad|>": 151655,
-        "<|video_pad|>": 151656,
-        "<tool_call>": 151657,
-        "</tool_call>": 151658,
-        "<|fim_prefix|>": 151659,
-        "<|fim_middle|>": 151660,
-        "<|fim_suffix|>": 151661,
-        "<|fim_pad|>": 151662,
-        "<|repo_name|>": 151663,
-        "<|file_sep|>": 151664,
-    },
+    specials = QWEN25_SPECIALS,
 )
 
 # The tower's frames: 14-pixel patches, two frames deep, merged 2x2.
@@ -211,14 +189,13 @@ def decoder_layer(c):
 
     return module(s, forward)
 
-def qwen25_vl(c, layers = None):
-    """The Qwen2.5-VL model of dimensions `c`, `layers` deep (`c.layers` if
-    none), its vision tower the part `vision`."""
-    layers = layers or c.layers
+def qwen25_vl(c):
+    """The Qwen2.5-VL model of dimensions `c`, its vision tower the part
+    `vision`."""
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
-        layers = [decoder_layer(c) for _ in range(layers)],
+        layers = [decoder_layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tower = vision_tower(c.vision, c.hidden),
         tokenizer = TOKENIZER,
@@ -337,9 +314,4 @@ def model(size = "3b", layers = None, kv_dtype = None):
     """Qwen2.5-VL of the size `size` names (`SIZES`), `layers` deep where
     given (a miniature reading its checkpoint's first ones), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Qwen2.5-VL is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
-    return qwen25_vl(c, layers = layers)
+    return qwen25_vl(sized("Qwen2.5-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype))

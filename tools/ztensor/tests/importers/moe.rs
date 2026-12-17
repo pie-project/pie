@@ -192,7 +192,7 @@ mod kimi_k3 {
     #[test]
     fn kimi_k3_reads_a_release_of_its_smallest_size_whole() {
         let release = written(tiny());
-        reads_whole("kimi_k3.poem", &["size=k3_tiny"], &release);
+        reads_whole("kimi_k3.poem", &["size=tiny"], &release);
     }
 }
 
@@ -246,7 +246,7 @@ mod glm4 {
         let release = written(air_mini());
         reads_whole(
             "glm4.poem",
-            &["experts=16", "layers=4", "size=v45_air"],
+            &["experts=16", "layers=4", "size=v4p5_air"],
             &release,
         );
     }
@@ -384,7 +384,7 @@ mod glm5 {
         let release = written(glm5(&GLM53_MINI));
         reads_whole(
             "glm5.poem",
-            &["experts=8", "layers=7", "size=v53"],
+            &["experts=8", "layers=7", "size=v5p3"],
             &release,
         );
     }
@@ -534,7 +534,7 @@ mod glm5_next {
     #[test]
     fn glm5_next_reads_a_release_of_its_smallest_size_whole() {
         let release = written(glm5_next());
-        reads_whole("glm5_next.poem", &["size=v53_flash_mini"], &release);
+        reads_whole("glm5_next.poem", &["size=v5p3_flash_mini"], &release);
     }
 }
 
@@ -622,7 +622,7 @@ mod minimax_m2 {
                 "experts=16",
                 "experts_dtype=e4m3tile128",
                 "layers=4",
-                "size=m25",
+                "size=m2p5",
             ],
             &release,
         );

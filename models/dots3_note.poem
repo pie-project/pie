@@ -17,6 +17,7 @@ load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/sizes.poem", "amended", "sized")
 
 # Dots3 NOTE's tokenizer: Qwen 2's byte-level BPE (NFC, its split), its
 # 151643 merges' vocabulary then 85 added tokens, each pinned where the
@@ -306,23 +307,15 @@ SIZES = {
     ),
 }
 
-def amended(c, **fields):
-    """`c` with `fields` in place of its own."""
-    kept = {k: getattr(c, k) for k in dir(c)}
-    kept.update(fields)
-    return struct(**kept)
-
 def model(size = "prev", layers = None, experts = None):
     """Dots3 NOTE of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given: a miniature reading
     its checkpoint's first layers and experts (`layers = 6, experts = 16`:
     two full layers, the dense one first, three sliding ones, then a full
     one), its routers as wide as its experts."""
-    if size not in SIZES:
-        fail("Dots3 NOTE is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
+    c = sized("Dots3 NOTE", SIZES, size, layers = layers)
     if layers != None:
-        c = amended(c, layers = layers, full_layers = [l for l in c.full_layers if l < layers])
+        c = amended(c, full_layers = [l for l in c.full_layers if l < layers])
     if experts != None:
         c = amended(c, experts = experts)
     return dots3_note(c)

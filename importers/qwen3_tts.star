@@ -2,7 +2,7 @@
 # `models/qwen3_tts.poem` makes: Transformers' safetensors of the talker and
 # code predictor, beside the speech tokenizer's codec (`decoder.`).
 
-load("./lib/codec.star", "at_path", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.star", "at_path", "read_expr", "read_tensor", "read_wb", "read_weight")
 
 def cast_to(expr, held, want):
     """`expr`, held as `held`, read as `want`: cast only where they differ (a
@@ -65,10 +65,6 @@ def checkpoints(b, s, m):
 
     def as_plane(name, shape):
         return src(name).transmute(shape, stored(name))
-
-    def read_linear(reads, w, stem):
-        read_tensor(reads, w.w, stem + ".weight")
-        read_tensor(reads, w.bias, stem + ".bias")
 
     def read_causal_conv(reads, conv_mod, stem, shape):
         read_expr(reads, conv_mod.w, stem + ".weight", lambda: as_plane(stem + ".weight", shape))
@@ -187,8 +183,8 @@ def checkpoints(b, s, m):
 
     def read(reads, m):
         read_tensor(reads, m.text_embed, "talker.model.text_embedding.weight")
-        read_linear(reads, m.text_fc1, "talker.text_projection.linear_fc1")
-        read_linear(reads, m.text_fc2, "talker.text_projection.linear_fc2")
+        read_wb(reads, m.text_fc1, "talker.text_projection.linear_fc1")
+        read_wb(reads, m.text_fc2, "talker.text_projection.linear_fc2")
         table = ["talker.model.codec_embedding.weight"]
         table += ["talker.code_predictor.model.codec_embedding.{}.weight".format(j) for j in range(c.pred_books)]
         read_expr(reads, m.codec_embed, table, lambda: concat(0, [src(name) for name in table] + [fill(0.0, [1, c.hidden], stored(table[0]))]))
@@ -196,7 +192,7 @@ def checkpoints(b, s, m):
         heads = ["talker.code_predictor.lm_head.{}.weight".format(j) for j in range(c.pred_books)]
         read_expr(reads, m.books_head, heads, lambda: concat(0, [as_plane(name, [1, c.book_size, c.pred_hidden]) for name in heads] + [fill(0.0, [1, c.book_size, c.pred_hidden], stored(heads[0]))]))
         if m.pred_proj != None:
-            read_linear(reads, m.pred_proj, "talker.code_predictor.small_to_mtp_projection")
+            read_wb(reads, m.pred_proj, "talker.code_predictor.small_to_mtp_projection")
         read_rows(reads, m.talker, under("talker.model.", stack_rows))
         read_rows(reads, m.predictor, under("talker.code_predictor.model.", stack_rows))
         read_codec(reads, m.codec)

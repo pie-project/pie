@@ -158,17 +158,16 @@ def vision_tower(c, t):
 
     return module(s, forward)
 
-def mistral3(c, layers = None):
-    """The Mistral 3 model of dimensions `c`, `layers` deep (`c.layers` if
-    none); with Pixtral's tower where `c.vision` states one."""
-    layers = layers or c.layers
+def mistral3(c):
+    """The Mistral 3 model of dimensions `c`; with Pixtral's tower where
+    `c.vision` states one."""
     t = getattr(c, "vision", None)
     window = getattr(c, "window", None)
     full_at = lambda l: window == None or l % c.full_every == 0
     fields = dict(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = linear(c.hidden, c.vocab, group = "head"),
-        layers = [decoder_layer(c, full_at(l)) for l in range(layers)],
+        layers = [decoder_layer(c, full_at(l)) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = TOKENIZER,
     )

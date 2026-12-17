@@ -15,6 +15,7 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("./lib/peft.poem", "lora")
+load("./lib/sizes.poem", "amended", "sized")
 
 # Inkling's tokenizer: byte-level BPE under its split, its 199998 merges'
 # vocabulary then 60 added tokens, each pinned where the release spells it.
@@ -290,14 +291,5 @@ def model(size = "small", layers = None, experts = None, kv_dtype = None):
     routed experts wide where they are given (a miniature reading a prefix
     of the whole checkpoint: `layers = 7, experts = 8`); its kv rows at the
     dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Inkling is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    fields = {k: getattr(c, k) for k in dir(c)}
-    if layers != None:
-        fields["layers"] = layers
-    if experts != None:
-        fields["experts"] = experts
-    if kv_dtype != None:
-        fields["kv"] = getattr(dtype, kv_dtype)
-    return inkling(struct(**fields))
+    c = sized("Inkling", SIZES, size, layers = layers, kv_dtype = kv_dtype)
+    return inkling(amended(c, experts = experts) if experts != None else c)

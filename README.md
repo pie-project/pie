@@ -45,7 +45,7 @@ alike, as Qwen 3.6 and Qwen 3.8 27B do, the import lists them, and you name
 one:
 
 ```bash
-pie model import Qwen/Qwen3.8-27B --arch qwen38.poem -a size=27b
+pie model import Qwen/Qwen3.8-27B --arch qwen35.poem -a size=3p8_27b
 ```
 
 See the [install guide](https://pie-project.org/docs/install) for manual

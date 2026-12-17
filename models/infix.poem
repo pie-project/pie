@@ -14,6 +14,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/peft.poem", "residual_lora")
+load("./lib/sizes.poem", "amended", "sized")
 
 # InfiX-V1's tokenizer: byte-level BPE, its 128000 merges' vocabulary then
 # 1280 added tokens, each pinned where the release spells it (800 numbered
@@ -266,43 +267,30 @@ SIZES = {
         swiglu_limit = 16.0,
         eps = 1e-5,
     ),
-    # InfiX-V1's miniature: four layers at narrower widths, the first full
-    # attention and dense, the rest sliding over sixteen routed experts, eight a
-    # token, the last clamped. Its checkpoint is synthetic: it ships no
-    # tokenizer of its own vocabulary.
-    "v1_mini": struct(
-        vocab = 32768,
-        hidden = 2048,
-        layers = 4,
-        q_heads = 16,
-        kv_heads = 4,
-        head_dim = 128,
-        swa_q_heads = 16,
-        swa_kv_heads = 4,
-        swa_qk_dim = 192,
-        swa_v_dim = 128,
-        swa_padded = 256,
-        rotary_dim = 64,
-        theta = 10000000.0,
-        swa_theta = 50000.0,
-        window = 512,
-        full_layers = [0],
-        dense_layers = 1,
-        dense_inter = 4096,
-        experts = 16,
-        top_k = 8,
-        moe_inter = 512,
-        shared_inter = 512,
-        scaling = 2.0,
-        limit_from_layer = 3,
-        swiglu_limit = 16.0,
-        eps = 1e-5,
-        tokenizer = None,
-    ),
 }
+
+# InfiX-V1's miniature: four layers at narrower widths, the first full
+# attention and dense, the rest sliding over sixteen routed experts, eight a
+# token, the last clamped. Its checkpoint is synthetic: it ships no
+# tokenizer of its own vocabulary.
+SIZES["v1_mini"] = amended(
+    SIZES["v1"],
+    vocab = 32768,
+    hidden = 2048,
+    layers = 4,
+    q_heads = 16,
+    swa_q_heads = 16,
+    swa_kv_heads = 4,
+    full_layers = [0],
+    dense_inter = 4096,
+    experts = 16,
+    top_k = 8,
+    moe_inter = 512,
+    shared_inter = 512,
+    limit_from_layer = 3,
+    tokenizer = None,
+)
 
 def model(size = "v1"):
     """InfiX-V1 of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("InfiX-V1 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return infix(SIZES[size])
+    return infix(sized("InfiX-V1", SIZES, size))

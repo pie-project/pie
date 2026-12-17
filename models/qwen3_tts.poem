@@ -11,6 +11,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "copy", "residual_add", _snake = "snake")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "standardize")
+load("./lib/sizes.poem", "amended", "sized")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # Qwen3-TTS's tokenizer, Qwen's: byte-level BPE over its `vocab.json` and
@@ -361,12 +362,6 @@ def qwen3_tts(c):
 
     return program(s, forward, precisions = precisions, dims = c)
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
-
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Qwen3-TTS 0.6B (12 Hz): the talker, its code predictor and the codec decoder.
@@ -459,11 +454,7 @@ def model(size = "0p6b", layers = None, pred_layers = None, codec_layers = None)
     deep where they are given (a miniature reading its checkpoint's first
     layers: `size=1p7b`, each 2, is the 1.7B miniature). Its kv rows are
     held bf16."""
-    if size not in SIZES:
-        fail("Qwen3-TTS is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
+    c = sized("Qwen3-TTS", SIZES, size, layers = layers)
     if pred_layers != None:
         c = amended(c, pred_layers = pred_layers)
     if codec_layers != None:

@@ -13,6 +13,7 @@ load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "layernorm")
 load("./lib/peft.poem", "residual_lora")
+load("./lib/sizes.poem", "sized")
 
 # The tokenizer the release's code loads, `moondream/starmie-v1`: byte-level
 # BPE, its split left unchecked. Its end is 0, and the tokens the release
@@ -131,13 +132,12 @@ def phi_layer(c):
 
     return module(s, forward)
 
-def moondream2(c, layers = None):
-    """The Moondream 2 model of dimensions `c`, `layers` deep (`c.layers` if
-    none), its vision tower the part `vision`."""
-    layers = layers or c.layers
+def moondream2(c):
+    """The Moondream 2 model of dimensions `c`, its vision tower the part
+    `vision`."""
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
-        layers = [phi_layer(c) for _ in range(layers)],
+        layers = [phi_layer(c) for _ in range(c.layers)],
         post_ln = layernorm(c.hidden, eps = c.eps),
         head = linear(c.hidden, c.vocab, bias = True, group = "head"),
         tower = vision_tower(c.vision, c.hidden),
@@ -212,9 +212,4 @@ def model(size = "2b", layers = None, kv_dtype = None):
     """Moondream 2 of the size `size` names (`SIZES`), `layers` deep where
     given (a miniature reading its checkpoint's first ones), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Moondream 2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
-    return moondream2(c, layers = layers)
+    return moondream2(sized("Moondream 2", SIZES, size, layers = layers, kv_dtype = kv_dtype))

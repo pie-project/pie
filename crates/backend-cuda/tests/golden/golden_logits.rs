@@ -4047,7 +4047,7 @@ fn bf16_apart(a: &[u8], b: &[u8]) -> f64 {
 /// (Qwen4, Qwen3.8-Flash-Next) commits as it runs, the partial state holds
 /// that conv's row as the whole window left it, and so stands nearer the
 /// whole fold than the kept one. `PIE_GOLDEN_PARTIAL` names the model
-/// (`qwen38_flash_next(size=micro)` by default; `qwen35(size=tiny)` for GDN alone).
+/// (`qwen4(size=micro)` by default; `qwen35(size=tiny)` for GDN alone).
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_partial_fold_keeps_its_rows() {
@@ -4056,8 +4056,8 @@ fn golden_partial_fold_keeps_its_rows() {
         return;
     }
     let cache = cache_dir();
-    let model = std::env::var("PIE_GOLDEN_PARTIAL")
-        .unwrap_or_else(|_| "qwen38_flash_next(size=micro)".to_string());
+    let model =
+        std::env::var("PIE_GOLDEN_PARTIAL").unwrap_or_else(|_| "qwen4(size=micro)".to_string());
     let fixture = fixture(&model, &cache);
     let tokens: Vec<u32> = (0..6).map(|t| (t * 7 + 11) % 1000).collect();
     let next: Vec<u32> = (6..9).map(|t| (t * 7 + 11) % 1000).collect();

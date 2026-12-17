@@ -16,6 +16,7 @@
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def spelled_tokenizer(ids):
     """The multilingual tokenizer of `ids` ids: byte-level BPE, the added
@@ -214,12 +215,6 @@ def whisper(c):
 
     return program(s, forward, precisions = precisions, dims = c)
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
-
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Whisper base (`openai/whisper-base`).
@@ -296,9 +291,4 @@ SIZES = {
 def model(size = "base", kv_dtype = None):
     """Whisper of the size `size` names (`SIZES`); its kv rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Whisper is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return whisper(c)
+    return whisper(sized("Whisper", SIZES, size, kv_dtype = kv_dtype))

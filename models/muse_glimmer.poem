@@ -14,6 +14,7 @@ load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./lib/nn.poem", "rmsnorm", "swiglu")
 load("./lib/norm.poem", "rmsnorm_no_scale")
 load("./lib/peft.poem", "lora")
+load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "MUSE_GLIMMER_TOKENIZER")
 
 def layer(l, c):
@@ -58,15 +59,13 @@ def layer(l, c):
 
     return module(s, forward)
 
-def muse_glimmer(c, layers = None):
-    """The Muse Glimmer model of dimensions `c`, `layers` deep (`c.layers`
-    if none: a miniature reads its checkpoint's first layers)."""
-    layers = layers or c.layers
+def muse_glimmer(c):
+    """The Muse Glimmer model of dimensions `c`."""
     s = struct(
         tokenizer = MUSE_GLIMMER_TOKENIZER,
         embed = embed(c.vocab, c.hidden, group = "table"),
         lm_head = linear(c.hidden, c.vocab, group = "head"),
-        layers = [layer(l, c) for l in range(layers)],
+        layers = [layer(l, c) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
     )
 
@@ -108,11 +107,4 @@ def model(size = "30b", layers = None, kv_dtype = None):
     """Muse Glimmer of the size `size` names (`SIZES`), `layers` deep where
     given (a miniature reading the release's first layers); its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Muse Glimmer is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        fields = {k: getattr(c, k) for k in dir(c)}
-        fields["kv"] = getattr(dtype, kv_dtype)
-        c = struct(**fields)
-    return muse_glimmer(c, layers = layers)
+    return muse_glimmer(sized("Muse Glimmer", SIZES, size, layers = layers, kv_dtype = kv_dtype))

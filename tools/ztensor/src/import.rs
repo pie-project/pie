@@ -2729,10 +2729,11 @@ MODEL = model(
     /// for no deployment. Qwen 3.5's `dtype` declares its trunk's so.
     #[test]
     fn a_projection_declared_u4g64_is_imported_to_a_u4g64_plane() {
-        let declared = poem_compiler::catalog::parse("qwen35(size=tiny,dtype=u4g64)-bf16-kv-bf16")
-            .expect("qwen35 takes a dtype")
-            .declared_weights()
-            .expect("declared");
+        let declared =
+            poem_compiler::catalog::parse("qwen35(size=tiny,trunk_dtype=u4g64)-bf16-kv-bf16")
+                .expect("qwen35 takes a dtype")
+                .declared_weights()
+                .expect("declared");
         let at = |name: &str| {
             declared
                 .iter()

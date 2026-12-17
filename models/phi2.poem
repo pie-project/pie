@@ -72,12 +72,11 @@ def decoder_layer(c):
 
     return module(s, forward)
 
-def phi2(c, layers = None):
-    """The Phi-2 model of dimensions `c`, `layers` deep (`c.layers` if none)."""
-    layers = layers or c.layers
+def phi2(c):
+    """The Phi-2 model of dimensions `c`."""
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
-        layers = [decoder_layer(c) for _ in range(layers)],
+        layers = [decoder_layer(c) for _ in range(c.layers)],
         final_layernorm = layernorm(c.hidden, eps = c.eps),
         head = linear(c.hidden, c.vocab, bias = True, group = "head"),
         tokenizer = TOKENIZER,

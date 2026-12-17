@@ -3,7 +3,7 @@
 # is read under its canonical name, the path of its field in the model's
 # state.
 
-load("./lib/codec.star", "read_expr")
+load("./lib/codec.star", "read_expr", "read_wb")
 
 def as_plane(name, shape):
     return src(name).transmute(shape, stored(name))
@@ -14,20 +14,16 @@ def read_conv(b, cv, stem, biased = True):
     if biased:
         b.read(cv.bias, stem + ".bias")
 
-def read_ln(b, ln, stem):
-    b.read(ln.w, stem + ".weight")
-    b.read(ln.bias, stem + ".bias")
-
 def read_tf(b, tf, pfx):
     for l, layer in enumerate(tf.layers):
         lp = "{}layers.{}.".format(pfx, l)
-        read_ln(b, layer.attn_norm, lp + "input_layernorm")
+        read_wb(b, layer.attn_norm, lp + "input_layernorm")
         b.read(layer.q, lp + "self_attn.q_proj.weight")
         b.read(layer.k, lp + "self_attn.k_proj.weight")
         b.read(layer.v, lp + "self_attn.v_proj.weight")
         b.read(layer.o, lp + "self_attn.o_proj.weight")
         b.read(layer.attn_scale, lp + "self_attn_layer_scale.scale")
-        read_ln(b, layer.mlp_norm, lp + "post_attention_layernorm")
+        read_wb(b, layer.mlp_norm, lp + "post_attention_layernorm")
         b.read(layer.fc1, lp + "mlp.fc1.weight")
         b.read(layer.fc2, lp + "mlp.fc2.weight")
         b.read(layer.mlp_scale, lp + "mlp_layer_scale.scale")

@@ -17,8 +17,8 @@ const ROWS: &[&str] = &[
     "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
     "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
     "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
-    "qwen36(drafter=dflash2,size=35b_a3b)-dflash2-u4g64-kv-bf16",
-    "qwen38(drafter=dspark,size=27b)-dspark-u4g64-kv-bf16",
+    "qwen35(drafter=dflash2,size=3p6_35b_a3b)-dflash2-u4g64-kv-bf16",
+    "qwen35(drafter=dspark,size=3p8_27b)-dspark-u4g64-kv-bf16",
 ];
 
 const PLATFORM: Platform = Platform::Cuda;

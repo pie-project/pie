@@ -368,7 +368,7 @@ jobs:
           cargo build --release -p ztensor-cli
           python3 scripts/tiny_qwen35.py "$RUNNER_TEMP/snapshot" --tokenizer ~/qwen35-tokenizer
           mkdir -p tests/browser/models
-          target/release/ztensor import "$RUNNER_TEMP/snapshot" --arch qwen35.poem -a size=tiny -a dtype=u4g64 --out tests/browser/models/tiny.wgpu.zt
+          target/release/ztensor import "$RUNNER_TEMP/snapshot" --arch qwen35.poem -a size=tiny -a trunk_dtype=u4g64 --out tests/browser/models/tiny.wgpu.zt
           ./packages/javascript/server-web/build.sh release
           mkdir -p "$RUNNER_TEMP/lang-root"
           for l in python javascript; do tar xzf "$RUNNER_TEMP/languages/pie-language-$l.tar.gz" -C "$RUNNER_TEMP/lang-root"; done

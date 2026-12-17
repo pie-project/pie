@@ -15,6 +15,7 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "moe", "rmsnorm", "swiglu")
+load("./lib/sizes.poem", "sized")
 
 # LFM2.5's byte-level BPE, preferring whole tokens: 124893 merges' tokens
 # and its added tokens after them, the last at 125016.
@@ -188,11 +189,5 @@ def model(size = "8b_a1b", layers = None, experts = None, kv_dtype = None):
     checkpoint's first layers and experts: `size = "24b_a2b", layers = 5` is
     two dense layers and three routed); its kv rows at the dtype `kv_dtype`
     names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("LFM2 MoE is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        fields = {k: getattr(c, k) for k in dir(c)}
-        fields["kv"] = getattr(dtype, kv_dtype)
-        c = struct(**fields)
-    return lfm2_moe(c, layers = layers, experts = experts)
+    c = sized("LFM2 MoE", SIZES, size, layers = layers, kv_dtype = kv_dtype)
+    return lfm2_moe(c, experts = experts)

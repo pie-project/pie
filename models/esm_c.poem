@@ -1,5 +1,5 @@
 # ESM-C (ESM++) protein language models as a program: `def model(size, ...)` is
-# the program its arguments name (`-a size=esmc_300m`), `esm_c(c)` the model of
+# the program its arguments name (`-a size=300m`), `esm_c(c)` the model of
 # dimensions `c`. A pre-LayerNorm bidirectional encoder: packed QKV under
 # full-width bias-free Q/K LayerNorms, NeoX rotary positions, attention
 # unmasked over each lane's rows kept at the deployment's kv dtype, a packed
@@ -17,6 +17,7 @@
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 # ESM-C's residue vocabulary (ESM++'s `tokenizer.json`): its markers, one
 # token a residue, unsplit.
@@ -126,16 +127,10 @@ def esm_c(c, layers = None):
 
     return program(s, forward, dims = c, precisions = precisions)
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
-
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # ESM-C 300M (`Synthyra/ESMplusplus_small`): 30 layers at 960 wide.
-    "esmc_300m": struct(
+    "300m": struct(
         layers = 30,
         vocab = 64,
         hidden = 960,
@@ -146,7 +141,7 @@ SIZES = {
         eps = 1e-5,
     ),
     # ESM-C 600M (`Synthyra/ESMplusplus_large`): 36 layers at 1152 wide.
-    "esmc_600m": struct(
+    "600m": struct(
         layers = 36,
         vocab = 64,
         hidden = 1152,
@@ -169,15 +164,8 @@ SIZES = {
     ),
 }
 
-def model(size = "esmc_300m", layers = None, kv_dtype = None):
+def model(size = "300m", layers = None, kv_dtype = None):
     """ESM C of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("ESM C is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return esm_c(c, layers = layers)
+    return esm_c(sized("ESM C", SIZES, size, layers = layers, kv_dtype = kv_dtype))

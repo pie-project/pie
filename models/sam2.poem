@@ -15,6 +15,7 @@
 
 load("./lib/elemwise.poem", "add_bias", "relu", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def mlp3(in_dim, hidden_dim, out_dim):
     s = struct(
@@ -601,6 +602,4 @@ SIZES = {
 def model(size = "tiny"):
     """The sam2 model at the size `size` names (`tiny`, `small`, `base_plus`,
     `large`, `mini`)."""
-    if size not in SIZES:
-        fail("sam2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return sam2(SIZES[size])
+    return sam2(sized("sam2", SIZES, size))

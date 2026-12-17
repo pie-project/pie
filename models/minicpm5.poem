@@ -15,7 +15,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./lib/nn.poem", "moe", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "lora")
-load("./lib/sizes.poem", "sized")
+load("./lib/sizes.poem", "amended", "sized")
 
 # MiniCPM-5's tokenizer: byte-level BPE, its 130072 merges' vocabulary then
 # its added tokens, the first 22 of them spelling pieces of that vocabulary,
@@ -174,27 +174,12 @@ SIZES = {
         theta = 5000000.0,
         eps = 1e-6,
     ),
-    # Its miniature: the first four layers and sixteen of the routed experts,
-    # eight a token, at the release's widths, read from a prefix of the whole
-    # checkpoint. Its own top-k, so that it routes as the release does.
-    "mini": struct(
-        vocab = 130560,
-        hidden = 2048,
-        layers = 4,
-        q_heads = 32,
-        kv_heads = 2,
-        head_dim = 128,
-        dense_layers = 1,
-        dense_inter = 8192,
-        experts = 16,
-        top_k = 8,
-        moe_inter = 512,
-        shared_inter = 512,
-        scaling = 3.66,
-        theta = 5000000.0,
-        eps = 1e-6,
-    ),
 }
+
+# Its miniature: the first four layers and sixteen of the routed experts,
+# eight a token, at the release's widths, read from a prefix of the whole
+# checkpoint. Its own top-k, so that it routes as the release does.
+SIZES["mini"] = amended(SIZES["15b_a2p5b"], layers = 4, experts = 16, top_k = 8)
 
 def model(size = "15b_a2p5b", layers = None, kv_dtype = None):
     """MiniCPM-5 MoE of the size `size` names (`SIZES`), `layers` deep where

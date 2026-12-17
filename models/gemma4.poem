@@ -22,45 +22,11 @@
 load("./lib/attn.poem", "logit_softcap", _attend = "attend")
 load("./lib/elemwise.poem", "clamp_learned", "copy", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
-load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/nn.poem", "geglu", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_no_scale", _standardize = "standardize")
 load("./lib/peft.poem", "residual_lora")
-
-# Gemma 4's tokenizer: SentencePiece BPE (spaces as `▁`, no dummy prefix,
-# bytes it cannot spell as `<0xNN>`), 262144 ids, its added tokens pinned
-# where the release spells them. A still is framed by `<|image>`, its soft
-# tokens `<|image|>` and `<image|>`.
-TOKENIZER = tokenizer.sentencepiece_bpe(
-    vocab = 262144,
-    prepend = "none",
-    unk_id = 3,
-    specials = {
-        "<pad>": 0,
-        "<eos>": 1,
-        "<bos>": 2,
-        "<unk>": 3,
-        "<mask>": 4,
-        "<|tool>": 46,
-        "<tool|>": 47,
-        "<|tool_call>": 48,
-        "<tool_call|>": 49,
-        "<|tool_response>": 50,
-        "<tool_response|>": 51,
-        "<|\"|>": 52,
-        "<|think|>": 98,
-        "<|channel>": 100,
-        "<channel|>": 101,
-        "<|turn>": 105,
-        "<turn|>": 106,
-        "<|image>": 255999,
-        "<|audio>": 256000,
-        "<|image|>": 258880,
-        "<|audio|>": 258881,
-        "<image|>": 258882,
-        "<audio|>": 258883,
-        "<|video|>": 258884,
-    },
-)
+load("./lib/sizes.poem", "amended", "sized")
+load("./lib/text_tokenizers.poem", "GEMMA4_TOKENIZER")
 
 MEAN = [0.5, 0.5, 0.5]
 STD = [0.5, 0.5, 0.5]
@@ -75,19 +41,6 @@ def image(t):
         mean = MEAN,
         std = STD,
     )
-
-def geglu(hidden, inter, group):
-    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`)."""
-    s = struct(
-        gate = linear(hidden, inter, group = group),
-        up = linear(hidden, inter, group = group),
-        down = linear(inter, hidden, group = group),
-    )
-
-    def forward(s, x):
-        return s.down(glu(s.gate(x), gating.geglu_tanh(), up = s.up(x)))
-
-    return module(s, forward)
 
 def attention(c, is_global, shared, group, kv, in_dim = None, out_dim = None):
     """Sliding or global GQA with per-head q/k RMSNorm, unscaled v RMSNorm,
@@ -227,7 +180,7 @@ def decoder_layer(c, is_global, shared, iw, experts, kv):
         attn = attention(c, is_global, shared, "proj", kv),
         post_attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = geglu(c.hidden, iw, "mlp"),
+        mlp = geglu(c.hidden, iw, group = "mlp"),
         moe = moe(c, experts) if experts != None else None,
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         scalar = weight([1]) if getattr(c, "ple_dim", None) == None else None,
@@ -356,7 +309,7 @@ def eagle_drafter(c, kv):
         attn = attention(c, True, False, "draft", kv),
         post_attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = geglu(c.hidden, c.inter, "draft"),
+        mlp = geglu(c.hidden, c.inter, group = "draft"),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
     )
 
@@ -388,7 +341,7 @@ def assistant_layer(c, a, is_global, kv):
         attn = attention(c, is_global, True, "draft", kv, in_dim = ah, out_dim = ah),
         post_attn_norm = rmsnorm(ah, eps = c.norm_eps),
         pre_ffw_norm = rmsnorm(ah, eps = c.norm_eps),
-        mlp = geglu(ah, iw, "draft"),
+        mlp = geglu(ah, iw, group = "draft"),
         post_ffw_norm = rmsnorm(ah, eps = c.norm_eps),
         scalar = weight([1]),
     )
@@ -562,7 +515,7 @@ def gemma4(c):
             for l in range(layers)
         ],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
+        tokenizer = getattr(c, "tokenizer", None) or GEMMA4_TOKENIZER,
     )
     parts = {}
     media = {}
@@ -982,12 +935,6 @@ SIZES = {
 # The drafters a size may serve, by name, and the field each is.
 DRAFTERS = {"mtp": "assistant", "eagle": "eagle", "dflash": "dflash"}
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
-
 def model(size = "e2b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None):
     """Gemma 4 of the size `size` names (`SIZES`), with the one drafter
     `drafter` names of those it has (`mtp`, `eagle`, `dflash`), or none;
@@ -996,24 +943,18 @@ def model(size = "e2b", drafter = None, layers = None, experts = None, vision = 
     tail the part of its layers past the size's own unshared ones); its
     vision tower unless `vision` is false; its kv rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Gemma 4 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
+    c = sized("Gemma 4", SIZES, size, layers = layers, kv_dtype = kv_dtype)
     served = [name for name, field in DRAFTERS.items() if getattr(c, field, None) not in [None, False]]
     if drafter != None and drafter not in served:
         fail("Gemma 4 `{}` serves the drafters {}, not `{}`".format(size, served, drafter))
     c = amended(c, **{field: None for name, field in DRAFTERS.items() if name != drafter})
-    if layers != None:
-        tail = getattr(c, "shared_tail", None)
-        if tail != None:
-            tail = max(0, layers - (c.layers - tail)) or None
-        c = amended(c, layers = layers, shared_tail = tail)
+    tail = getattr(c, "shared_tail", None)
+    if layers != None and tail != None:
+        c = amended(c, shared_tail = max(0, layers - (SIZES[size].layers - tail)) or None)
     if experts != None:
         if getattr(c, "moe", None) == None:
             fail("Gemma 4 `{}` routes no experts: `experts` is a routed size's".format(size))
         c = amended(c, moe = amended(c.moe, experts = experts))
     if not vision:
         c = amended(c, vision = None)
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
     return gemma4(c)

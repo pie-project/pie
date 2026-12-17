@@ -13,28 +13,23 @@
 load("./lib/elemwise.poem", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
-load("./lib/schedules.poem", "shifted_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "shifted_flow_sigmas")
+load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "HUNYUAN_IMAGE_3_TOKENIZER")
+load("./lib/vae.poem", "group_norm")
 
-def group_norm(channels, groups = 32, eps = 1e-5):
-    s = struct(
-        w = weight([channels], dtype.f32),
-        bias = weight([channels], dtype.f32),
-    )
-
-    def forward(s, x, g, silu = False):
-        return ops.conv.group_norm(x, g, groups, s.w, s.bias, eps, silu)
-
-    return module(s, forward)
+# The U-Nets' GroupNorm: its groups and epsilon.
+NORM_GROUPS = 32
+NORM_EPS = 1e-5
 
 def resblock(c_in, c_out, emb):
     conv3 = conv([1, 3, 3], [1, 1, 1], [0, 1, 1])
     conv1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     s = struct(
-        norm_in = group_norm(c_in),
+        norm_in = group_norm(c_in, NORM_GROUPS, NORM_EPS),
         conv_in = conv3d(c_in, c_out, 9, bias = dtype.f32),
         emb = linear(emb, 2 * c_out, group = "proj", bias = True),
-        norm_out = group_norm(c_out),
+        norm_out = group_norm(c_out, NORM_GROUPS, NORM_EPS),
         conv_out = conv3d(c_out, c_out, 9, bias = dtype.f32),
         skip = conv3d(c_in, c_out, 1, bias = dtype.f32) if c_in != c_out else None,
     )
@@ -213,7 +208,7 @@ def image_out(c):
     s = struct(
         time_embed = embedder(c.t_freq_dim, c.hidden, c.hidden),
         res = resblock(c.hidden, c.head_hidden, c.hidden),
-        norm_out = group_norm(c.head_hidden),
+        norm_out = group_norm(c.head_hidden, NORM_GROUPS, NORM_EPS),
         conv_out = conv3d(c.head_hidden, c.latent_channels, 9, bias = dtype.f32),
     )
 
@@ -248,7 +243,7 @@ def hunyuan3_image(c, kv = None):
         s.image_out(reading("image.out"))
         # Between the image towers and the trunk: stated first, its row lane
         # and the trunk's token unit would be split by the towers' units.
-        shifted_flow_sigmas(reading("schedule"), 64, c.flow_shift, c.train_steps)
+        shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.flow_shift, c.train_steps)
         trunk_rows = inputs.on(~fact.switch("reading", "image.in") & ~fact.switch("reading", "image.out") & ~fact.switch("reading", "schedule"))
         s.trunk(trunk_rows)
 
@@ -329,6 +324,4 @@ SIZES = {
 def model(size = "80b_a13b", kv_dtype = None):
     """HunyuanImage 3 of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at the deployment's."""
-    if size not in SIZES:
-        fail("HunyuanImage 3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return hunyuan3_image(SIZES[size], kv = getattr(dtype, kv_dtype) if kv_dtype != None else None)
+    return hunyuan3_image(sized("HunyuanImage 3", SIZES, size), kv = getattr(dtype, kv_dtype) if kv_dtype != None else None)

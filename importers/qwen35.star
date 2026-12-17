@@ -1,10 +1,11 @@
-# How a release of the Qwen 3.5 / 3.6 family is read onto the program
-# `models/qwen35.poem` makes: Hugging Face safetensors (multimodal or
-# text-only), MLX (norms stored less one), ModelOpt's NVFP4 and FP8,
-# Qwen3-Next's fused GDN projections, and llama.cpp's GGUF. Each weight is
+# How a release of the Qwen 3.5 family (Qwen 3.6's, Qwen 3.8's, Qwen3-Next's
+# and Ornith 1.5's too) is read onto the program `models/qwen35.poem` makes:
+# Hugging Face safetensors (multimodal or text-only), MLX (norms stored less
+# one), ModelOpt's NVFP4 and FP8, Qwen3-Next's fused GDN projections, and
+# llama.cpp's GGUF. Each weight is
 # read under its canonical name, the path of its field in the model's state.
 
-load("./lib/codec.star", "flattened", "held", "kept", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "spelled", "squeezed")
+load("./lib/codec.star", "at_path", "flattened", "held", "kept", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "spelled", "squeezed")
 load("./lib/gguf.star", "v_head_order")
 
 def read_attn(b, a, n, norm):
@@ -70,12 +71,6 @@ def read_tower(b, t, prefix, channels_last):
         (mg.fc2.bias if mg != None else None, "merger.linear_fc2.bias"),
     ]:
         tensor(w, name)
-
-def at(x, path):
-    """The value at the dotted `path` below `x`, `None` where any step is."""
-    for step in path.split("."):
-        x = getattr(x, step, None)
-    return x
 
 def dflash_variants(c):
     """The DFlash-family block drafters `c.dflash` states: one, or a list of
@@ -155,7 +150,7 @@ def read_dflash(b, s, hidden, variants):
 def read_head(b, d, part, p, mtp, hidden):
     """A draft head read as the part `part` from the tensors under `p`:
     MTP's (`mtp`), with its pre-fc norms and final norm, or EAGLE's."""
-    tensor = lambda path, name: read_tensor(b, at(d, path), name, part = part)
+    tensor = lambda path, name: read_tensor(b, at_path(d, path), name, part = part)
     if mtp:
         tensor("pre_fc.embedding.w", p + ".pre_fc_norm_embedding.weight")
         tensor("pre_fc.hidden.w", p + ".pre_fc_norm_hidden.weight")
@@ -164,8 +159,8 @@ def read_head(b, d, part, p, mtp, hidden):
         tensor("fc_hidden", p + ".fc_hidden.weight")
     else:
         fc = p + ".fc.weight"
-        read_expr(b, at(d, "fc_embed"), fc, lambda: src(fc).slice(1, 0, hidden), part = part)
-        read_expr(b, at(d, "fc_hidden"), fc, lambda: src(fc).slice(1, hidden, hidden), part = part)
+        read_expr(b, at_path(d, "fc_embed"), fc, lambda: src(fc).slice(1, 0, hidden), part = part)
+        read_expr(b, at_path(d, "fc_hidden"), fc, lambda: src(fc).slice(1, hidden, hidden), part = part)
     n = lambda leaf: "{}.layers.0.{}".format(p, leaf)
     for path, leaf in [
         ("mixer_norm.w", "input_layernorm.weight"),

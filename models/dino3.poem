@@ -11,6 +11,7 @@
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def patch_stem(c):
     shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
@@ -233,6 +234,4 @@ def model(size = "base", layers = None):
     """The dino3 model at the size `size` names (`small`, `base`, `large`,
     `giant`, `mini`), `layers` deep where it is given (a miniature reading
     its checkpoint's first layers)."""
-    if size not in SIZES:
-        fail("dino3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return dino3(SIZES[size], layers)
+    return dino3(sized("dino3", SIZES, size, layers = layers))

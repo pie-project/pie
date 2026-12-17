@@ -15,6 +15,7 @@ load("./lib/elemwise.poem", "gate_sigmoid_mul", "gated_residual_add", "modulate"
 load("./lib/peft.poem", "residual_lora")
 load("./lib/nn.poem", "causal_conv", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale", "rmsnorm_gated")
+load("./lib/sizes.poem", "amended", "sized")
 load("./lib/ssm.poem", "gdn_gates")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
@@ -355,42 +356,29 @@ SIZES = {
             kernels = [16, 10, 10, 8, 4, 4],
         ),
     ),
-    # Haru-4B's miniature: four layers, a narrower MLP, a two-layer audio
-    # head and a three-stage codec. Its checkpoint is its own; it ships no
-    # tokenizer.
-    "4b_mini": struct(
-        layers = 4,
-        vocab = 32768,
-        hidden = 2560,
-        inter = 4096,
-        attn_every = 4,
-        q_heads = 16,
-        kv_heads = 4,
-        head_dim = 256,
-        rotary_dim = 64,
-        k_heads = 16,
-        v_heads = 32,
-        k_dim = 128,
-        v_dim = 128,
-        conv_kernel = 4,
-        theta = 10000000.0,
-        eps = 1e-6,
-        audio = struct(
-            latent_dim = 64,
-            head_layers = 2,
-            head_inter = 2048,
-            codec_dims = [256, 128, 64],
-            dec_depths = [2, 1, 1],
-            enc_depths = [1, 1, 2],
-            strides = [4, 2],
-            kernels = [8, 4],
-        ),
-        tokenizer = None,
-    ),
 }
+
+# Haru-4B's miniature: four layers, a narrower MLP, a two-layer audio
+# head and a three-stage codec. Its checkpoint is its own; it ships no
+# tokenizer.
+SIZES["4b_mini"] = amended(
+    SIZES["4b"],
+    layers = 4,
+    vocab = 32768,
+    inter = 4096,
+    audio = amended(
+        SIZES["4b"].audio,
+        head_layers = 2,
+        head_inter = 2048,
+        codec_dims = [256, 128, 64],
+        dec_depths = [2, 1, 1],
+        enc_depths = [1, 1, 2],
+        strides = [4, 2],
+        kernels = [8, 4],
+    ),
+    tokenizer = None,
+)
 
 def model(size = "4b"):
     """Haru of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("Haru is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return haru(SIZES[size])
+    return haru(sized("Haru", SIZES, size))

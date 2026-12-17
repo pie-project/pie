@@ -88,7 +88,7 @@ fn each_mlx_release_is_read_at_the_width_it_stores_its_gates() {
         let src = synthetic(&dir, &mlx_checkpoint(gate_bits));
         for (entry, args) in [
             ("qwen35.poem", &["size=a3b"][..]),
-            ("qwen36.poem", &["size=35b_a3b"][..]),
+            ("qwen35.poem", &["size=3p6_35b_a3b"][..]),
         ] {
             assert_eq!(
                 requantized((entry, args), &src),

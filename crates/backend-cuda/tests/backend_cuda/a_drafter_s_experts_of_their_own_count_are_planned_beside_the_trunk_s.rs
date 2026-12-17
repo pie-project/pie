@@ -16,7 +16,7 @@ use poem_compiler::catalog::Deployment;
 use poem_ir::{Def, Linear, Operation, Trace};
 
 /// The V4.1 miniature's program.
-const ENTRY: &str = "deepseek4(size=v41_flash_mini).poem";
+const ENTRY: &str = "deepseek4(size=v4p1_flash_mini).poem";
 /// The file of its family, whose `SIZES` the test restates.
 const FAMILY: &str = "deepseek4.poem";
 /// What the test restates of the miniature: its drafter's experts, eight

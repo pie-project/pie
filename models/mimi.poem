@@ -12,6 +12,7 @@
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "elu", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def seanet_resblock(ch, compress, kernel):
     mid = ch // compress
@@ -304,6 +305,4 @@ SIZES = {
 
 def model(size = "24khz"):
     """Mimi of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("Mimi is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return mimi(SIZES[size])
+    return mimi(sized("Mimi", SIZES, size))

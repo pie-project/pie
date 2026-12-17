@@ -76,12 +76,11 @@ def layer(c):
 
     return module(s, forward)
 
-def nanbeige4(c, layers = None):
-    """The Nanbeige 4 model of dimensions `c`, `layers` deep (`c.layers` if
-    none: a miniature reads its checkpoint's first layers); the head untied."""
+def nanbeige4(c):
+    """The Nanbeige 4 model of dimensions `c`; the head untied."""
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
-        layers = [layer(c) for _ in range(layers or c.layers)],
+        layers = [layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         head = linear(c.hidden, c.vocab, group = "head"),
         tokenizer = TOKENIZER,

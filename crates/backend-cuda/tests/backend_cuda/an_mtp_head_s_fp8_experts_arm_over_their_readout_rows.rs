@@ -23,7 +23,7 @@ use poem_ir::Trace;
 /// its three dense layers and one routed one.
 const ROWS: [&str; 2] = [
     "qwen4(size=35b_a3b_mini)-mtp-bf16-e4m3tile128a8-kv-bf16@experts=e4m3tile128a8",
-    "glm5(experts=8,layers=7,size=v53)-mtp-e4m3tile128a8-kv-bf16-l4",
+    "glm5(experts=8,layers=7,size=v5p3)-mtp-e4m3tile128a8-kv-bf16-l4",
 ];
 /// Lanes and tokens a fire, each a load: their windows' rows divide no
 /// readout plane's.

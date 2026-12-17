@@ -222,7 +222,7 @@ fn logits(trace: &Trace, joins: &[Join], unjoined: &Trace, tag: &str, prompt: &[
 const ROWS: [&str; 11] = [
     ROW,
     "llama3(layers=4,size=70b)-bf16-kv-bf16",
-    "glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16",
+    "glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16",
     "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16",
     "hunyuan4(size=mini)-bf16-kv-bf16",
     "minimax_m3(experts=8,layers=6,size=m3)-bf16-kv-bf16",
@@ -345,6 +345,6 @@ fn check(name: &str) {
 /// The rows that route their tokens to experts and whose step a last-bit
 /// difference routes apart from its legs'.
 const ROUTED: [&str; 2] = [
-    "glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16",
+    "glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16",
     "minimax_m3(experts=8,layers=6,size=m3)-bf16-kv-bf16",
 ];

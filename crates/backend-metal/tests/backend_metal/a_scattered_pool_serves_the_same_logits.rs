@@ -1125,7 +1125,7 @@ fn a_reserved_hybrid_pool_states_shared_chunks() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let name = "qwen38_flash_next(size=mini)-bf16-kv-bf16";
+    let name = "qwen4(size=3p8_flash_next_mini)-bf16-kv-bf16";
     let trace = poem_compiler::catalog::deployment(name)
         .expect("the deployment is listed")
         .trace(Platform::Metal);

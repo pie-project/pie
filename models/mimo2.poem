@@ -15,6 +15,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "moe", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "lora")
+load("./lib/sizes.poem", "amended", "sized")
 
 # MiMo's byte-level BPE over NFC text (Qwen 2's vocabulary): 151643
 # merges' tokens and 32 added tokens after them, V2.6's audio and video
@@ -97,16 +98,10 @@ def decoder_layer(l, c, is_full, experts, top_k, experts_dtype = None):
 
     return module(s, forward)
 
-def mimo2(c, layers = None, experts = None, experts_dtype = None):
-    """The MiMo-V2.6 model of dimensions `c`, `layers` deep and `experts`
-    routed experts wide (`c`'s if none), its routed banks held at the dtype
-    `experts_dtype` names (`"mxfp4"`, as released), the deployment's where
-    none."""
-    if layers != None or experts != None:
-        fields = {k: getattr(c, k) for k in dir(c)}
-        fields["layers"] = layers or c.layers
-        fields["experts"] = experts or c.experts
-        c = struct(**fields)
+def mimo2(c, experts_dtype = None):
+    """The MiMo-V2.6 model of dimensions `c`, its routed banks held at the
+    dtype `experts_dtype` names (`"mxfp4"`, as released), the deployment's
+    where none."""
     if c.padded_head_dim != 2 * c.v_head_dim:
         fail("the output projection reads a padded head's first half, its values")
     top_k = min(c.top_k, c.experts)
@@ -162,31 +157,6 @@ SIZES = {
         norm_eps = 1e-6,
         shards = 4,
     ),
-    # MiMo-V2.6 Flash as a miniature: its first six layers, eight of its experts.
-    "flash_mini": struct(
-        layers = 6,
-        vocab = 152576,
-        hidden = 4096,
-        full = [0, 5],
-        dense = [0],
-        q_heads = 64,
-        full_kv_heads = 4,
-        window_kv_heads = 8,
-        qk_head_dim = 192,
-        v_head_dim = 128,
-        padded_head_dim = 256,
-        rotary_dim = 64,
-        full_theta = 10000000.0,
-        window_theta = 10000.0,
-        window = 128,
-        value_scale = 0.707,
-        experts = 8,
-        top_k = 8,
-        inter = 2048,
-        dense_inter = 16384,
-        norm_eps = 1e-6,
-        shards = 4,
-    ),
     # MiMo-V2.6 Pro (1.02T).
     "pro": struct(
         layers = 70,
@@ -212,33 +182,14 @@ SIZES = {
         norm_eps = 1e-5,
         shards = 8,
     ),
-    # MiMo-V2.6 Pro as a miniature: the release's layers 0, 1, 2 and 7, eight
-    # of its experts.
-    "pro_mini": struct(
-        layers = 4,
-        vocab = 152576,
-        hidden = 6144,
-        full = [0, 3],
-        dense = [0],
-        q_heads = 128,
-        full_kv_heads = 8,
-        window_kv_heads = 8,
-        qk_head_dim = 192,
-        v_head_dim = 128,
-        padded_head_dim = 256,
-        rotary_dim = 64,
-        full_theta = 10000000.0,
-        window_theta = 10000.0,
-        window = 128,
-        value_scale = 0.612,
-        experts = 8,
-        top_k = 8,
-        inter = 2048,
-        dense_inter = 16384,
-        norm_eps = 1e-5,
-        shards = 8,
-    ),
 }
+
+# MiMo-V2.6 Flash as a miniature: its first six layers, eight of its experts.
+SIZES["flash_mini"] = amended(SIZES["flash"], layers = 6, full = [0, 5], experts = 8)
+
+# MiMo-V2.6 Pro as a miniature: the release's layers 0, 1, 2 and 7, eight
+# of its experts.
+SIZES["pro_mini"] = amended(SIZES["pro"], layers = 4, full = [0, 3], experts = 8)
 
 def model(size = "flash", layers = None, experts = None, experts_dtype = None):
     """MiMo-V2.6 of the size `size` names (`SIZES`), `layers` deep and
@@ -246,6 +197,5 @@ def model(size = "flash", layers = None, experts = None, experts_dtype = None):
     its checkpoint's first layers and experts); its routed banks at the
     dtype `experts_dtype` names (`"mxfp4"`, as released), the deployment's
     where none."""
-    if size not in SIZES:
-        fail("MiMo-V2.6 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return mimo2(SIZES[size], layers = layers, experts = experts, experts_dtype = experts_dtype)
+    fields = {"experts": experts} if experts != None else {}
+    return mimo2(sized("MiMo-V2.6", SIZES, size, layers = layers, **fields), experts_dtype = experts_dtype)

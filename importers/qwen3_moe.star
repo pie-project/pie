@@ -7,7 +7,7 @@
 # field in the model's state.
 
 load("./lib/codec.star", "read_bank", "read_weight")
-load("./qwen3.star", "turns_at")
+load("./lib/rope.star", "turns_at")
 
 def read_trunk(b, s, n):
     read_weight(b, s.attn_norm.w, n("input_layernorm.weight"))

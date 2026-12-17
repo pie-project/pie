@@ -3,7 +3,7 @@
 # BART encoder-decoder. Each weight is read under its canonical name, the path
 # of its field in the model's state.
 
-load("./lib/codec.star", "flattened", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.star", "flattened", "read_expr", "read_tensor", "read_wb", "read_weight")
 
 def pick(m, f):
     """`m`'s field `f` (its item, `f` an index), None where `m` is."""
@@ -81,13 +81,8 @@ def read_tower(b, t, c):
     ln(pick(t, "image_proj_norm"), "image_proj_norm")
 
 def read_hf(b, s, c):
-    def ln(m, stem):
-        b.read(m.w, stem + ".weight")
-        b.read(m.bias, stem + ".bias")
-
-    def biased(m, stem):
-        read_weight(b, m.w, stem + ".weight")
-        b.read(m.bias, stem + ".bias")
+    ln = lambda m, stem: read_wb(b, m, stem)
+    biased = lambda m, stem: read_wb(b, m, stem, quantized = "refuse")
 
     lm = "language_model.model."
     read_weight(b, s.shared, lm + "shared.weight")

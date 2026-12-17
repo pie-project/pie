@@ -12,6 +12,7 @@
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add", "sinusoid")
 load("./lib/nn.poem", "geglu", "layernorm", "rmsnorm")
+load("./lib/sizes.poem", "sized")
 
 # PaliGemma's tokenizer: Gemma's SentencePiece BPE with PaliGemma's location
 # and segmentation tokens, its ends and image placeholder pinned where
@@ -143,9 +144,8 @@ def joint_layer(c):
 
     return module(s, forward)
 
-def pi0(c, layers = None):
-    """The Pi0 policy of dimensions `c`, `layers` deep (`c.layers` if none),
-    its vision tower the part `vision`."""
+def pi0(c):
+    """The Pi0 policy of dimensions `c`, its vision tower the part `vision`."""
     eh = c.expert_hidden
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
@@ -154,7 +154,7 @@ def pi0(c, layers = None):
         action_in_proj = linear(c.action_dim, eh, bias = True, group = "policy"),
         action_time_mlp_in = linear(2 * eh, eh, bias = True, group = "policy"),
         action_time_mlp_out = linear(eh, eh, bias = True, group = "policy"),
-        layers = [joint_layer(c) for _ in range(layers or c.layers)],
+        layers = [joint_layer(c) for _ in range(c.layers)],
         vlm_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         exp_norm = rmsnorm(eh, eps = c.eps, plus_one = True),
         action_out_proj = linear(eh, c.action_dim, bias = True, group = "policy"),
@@ -263,9 +263,4 @@ def model(size = "base", layers = None, kv_dtype = None):
     """Pi0 of the size `size` names (`SIZES`), `layers` deep where it is
     given (a miniature reading its checkpoint's first layers), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Pi0 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
-    return pi0(c, layers = layers)
+    return pi0(sized("Pi0", SIZES, size, layers = layers, kv_dtype = kv_dtype))

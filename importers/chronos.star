@@ -2,14 +2,12 @@
 # `models/chronos.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-def read_b(b, proj, stem):
-    b.read(proj.w, stem + ".weight")
-    b.read(proj.bias, stem + ".bias")
+load("./lib/codec.star", "read_wb")
 
 def read_res_b(b, blk, stem):
-    read_b(b, blk.hidden_layer, stem + ".hidden_layer")
-    read_b(b, blk.output_layer, stem + ".output_layer")
-    read_b(b, blk.residual_layer, stem + ".residual_layer")
+    read_wb(b, blk.hidden_layer, stem + ".hidden_layer")
+    read_wb(b, blk.output_layer, stem + ".output_layer")
+    read_wb(b, blk.residual_layer, stem + ".residual_layer")
 
 def read_hf(b, s):
     """Amazon's `ChronosBoltModelForForecasting`: `shared`,

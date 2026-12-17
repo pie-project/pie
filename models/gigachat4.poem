@@ -20,6 +20,7 @@ load("./lib/peft.poem", "residual_lora")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "causal_conv", "moe", "rmsnorm")
 load("./lib/norm.poem", "rmsnorm_gated")
+load("./lib/sizes.poem", "amended", "sized")
 load("./lib/ssm.poem", "gdn_gates")
 
 # GigaChat-4's tokenizer: byte-level BPE under its split, its 128000 merges'
@@ -354,52 +355,26 @@ SIZES = {
         gate_weight = 2.0,
         eps = 1e-6,
     ),
-    # GigaChat-4's miniature: four layers (the last a gated MLA), 16 routed
-    # experts, at narrow widths. Its checkpoint is synthetic (vocab 32768): it
-    # ships no tokenizer of its own.
-    "mini": struct(
-        layers = 4,
-        vocab = 32768,
-        hidden = 2560,
-        dense_layers = 1,
-        dense_inter = 4096,
-        mla_every = 4,
-        mla_heads = 16,
-        q_lora_rank = 512,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        theta = 100000.0,
-        rope_factor = 32.0,
-        rope_beta_fast = 32.0,
-        rope_beta_slow = 1.0,
-        rope_original_max_position = 32768,
-        # 0.1 * ln(32) + 1: YaRN's mscale at factor 32, mscale_all_dim 1.
-        attn_mscale = 1.3465735902799727,
-        index_heads = 16,
-        index_head_dim = 128,
-        index_top_k = 512,
-        k_heads = 16,
-        v_heads = 32,
-        k_dim = 128,
-        v_dim = 128,
-        conv_kernel = 4,
-        experts = 16,
-        top_k = 8,
-        moe_inter = 512,
-        shared_inter = 512,
-        scaling = 2.5,
-        swiglu_limit = 10.0,
-        softcap = 30.0,
-        gate_weight = 2.0,
-        eps = 1e-6,
-        tokenizer = None,
-    ),
 }
+
+# GigaChat-4's miniature: four layers (the last a gated MLA), 16 routed
+# experts, at narrow widths. Its checkpoint is synthetic (vocab 32768): it
+# ships no tokenizer of its own.
+SIZES["mini"] = amended(
+    SIZES["37b_a4b"],
+    layers = 4,
+    vocab = 32768,
+    dense_inter = 4096,
+    mla_heads = 16,
+    q_lora_rank = 512,
+    index_heads = 16,
+    index_top_k = 512,
+    experts = 16,
+    moe_inter = 512,
+    shared_inter = 512,
+    tokenizer = None,
+)
 
 def model(size = "37b_a4b"):
     """GigaChat-4 of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("GigaChat-4 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return gigachat4(SIZES[size])
+    return gigachat4(sized("GigaChat-4", SIZES, size))

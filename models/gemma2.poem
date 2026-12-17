@@ -11,8 +11,8 @@
 
 load("./lib/attn.poem", "attend", "logit_softcap")
 load("./lib/elemwise.poem", "residual_add")
-load("./lib/mlp.poem", "gating", "glu")
-load("./lib/nn.poem", "rmsnorm")
+load("./lib/nn.poem", "geglu", "rmsnorm")
+load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "TEXT_TAGS", "markup")
 
 # Gemma's tokenizer: SentencePiece BPE (spaces as `▁`, no dummy prefix,
@@ -35,19 +35,6 @@ TOKENIZER = tokenizer.sentencepiece_bpe(
     roles = {"bos": "<bos>"},
     text = markup(TEXT_TAGS),
 )
-
-def geglu(hidden, inter):
-    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`)."""
-    s = struct(
-        gate = linear(hidden, inter, group = "proj"),
-        up = linear(hidden, inter, group = "proj"),
-        down = linear(inter, hidden, group = "proj"),
-    )
-
-    def forward(s, x):
-        return s.down(glu(s.gate(x), gating.geglu_tanh(), up = s.up(x)))
-
-    return module(s, forward)
 
 def attention(c, is_global, kv):
     """Local sliding-window (even layers) or global (odd layers) GQA."""
@@ -91,7 +78,7 @@ def decoder_layer(c, is_global, kv):
         attn = attention(c, is_global, kv),
         post_attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        mlp = geglu(c.hidden, c.inter),
+        mlp = geglu(c.hidden, c.inter, group = "proj"),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
     )
 
@@ -103,14 +90,12 @@ def decoder_layer(c, is_global, kv):
 
     return module(s, forward)
 
-def gemma2(c, layers = None):
-    """The Gemma 2 model of dimensions `c`, `layers` deep (`c.layers` if
-    none: a miniature reads its checkpoint's first layers)."""
-    layers = layers or c.layers
+def gemma2(c):
+    """The Gemma 2 model of dimensions `c`."""
     kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None))
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
-        layers = [decoder_layer(c, l % 2 == 1, kv()) for l in range(layers)],
+        layers = [decoder_layer(c, l % 2 == 1, kv()) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
     )
@@ -199,19 +184,8 @@ SIZES = {
     ),
 }
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
-
 def model(size = "2b", layers = None, kv_dtype = None):
     """Gemma 2 of the size `size` names (`SIZES`), `layers` deep where it is
     given (a miniature reading its checkpoint's first layers), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Gemma 2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return gemma2(c, layers = layers)
+    return gemma2(sized("Gemma 2", SIZES, size, layers = layers, kv_dtype = kv_dtype))

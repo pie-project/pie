@@ -19,6 +19,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "relu2")
 load("./lib/nn.poem", "causal_conv", "rmsnorm")
+load("./lib/sizes.poem", "amended", "sized")
 
 # Nemotron's byte-level BPE, preferring whole tokens: 131072 ids, its
 # specials first.
@@ -168,12 +169,10 @@ def hybrid_layer(c, mamba = None, attn = None, moe = None, mlp = None):
 
     return module(s, forward)
 
-def nemotron_h(c, layers = None, experts = None):
-    """The Nemotron-3 model of dimensions `c`, `layers` deep and `experts`
-    wide (`c.layers` and `c.experts` if none: a miniature reads its
-    checkpoint's first layers and experts)."""
-    n_layers = layers or c.layers
-    n_experts = experts or c.experts
+def nemotron_h(c):
+    """The Nemotron-3 model of dimensions `c`."""
+    n_layers = c.layers
+    n_experts = c.experts
     top_k = min(c.top_k, n_experts)
     latent = getattr(c, "latent", None)
     # Nano (routed experts on the residual itself) holds its attention and
@@ -273,26 +272,6 @@ SIZES = {
         inter = 12544,
         eps = 1e-5,
     ),
-    # Nemotron-3 Nano 4B as a miniature: six layers of its mixers, the attention
-    # last (not the release's first six, whose sixth is an MLP).
-    "nano_4b_mini": struct(
-        layers = 6,
-        vocab = 131072,
-        pattern = "M-M-M*",
-        hidden = 3136,
-        heads = 40,
-        kv_heads = 8,
-        head_dim = 128,
-        mamba_heads = 96,
-        mamba_head_dim = 80,
-        groups = 8,
-        state_dim = 128,
-        conv_kernel = 4,
-        experts = 0,
-        top_k = 0,
-        inter = 12544,
-        eps = 1e-5,
-    ),
     # Nemotron-3 Super: Mamba-2 mixers, a few NoPE attention layers and latent
     # MoE layers of relu2 experts.
     "super": struct(
@@ -343,17 +322,15 @@ SIZES = {
     ),
 }
 
+# Nemotron-3 Nano 4B as a miniature: six layers of its mixers, the attention
+# last (not the release's first six, whose sixth is an MLP).
+SIZES["nano_4b_mini"] = amended(SIZES["nano_4b"], layers = 6, pattern = "M-M-M*")
+
 def model(size = "nano", layers = None, experts = None, kv_dtype = None):
     """Nemotron-3 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts: `size = "nano", layers = 6,
     experts = 16`); its kv rows at the dtype `kv_dtype` names (`"e4m3"`), the
     deployment's where none."""
-    if size not in SIZES:
-        fail("Nemotron-3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        fields = {k: getattr(c, k) for k in dir(c)}
-        fields["kv"] = getattr(dtype, kv_dtype)
-        c = struct(**fields)
-    return nemotron_h(c, layers = layers, experts = experts)
+    fields = {"experts": experts} if experts != None else {}
+    return nemotron_h(sized("Nemotron-3", SIZES, size, layers = layers, kv_dtype = kv_dtype, **fields))

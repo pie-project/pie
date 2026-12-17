@@ -13,6 +13,7 @@
 
 load("./lib/elemwise.poem", "residual_add", "sinusoid")
 load("./lib/nn.poem", "attention", "layernorm", "rmsnorm", "swiglu")
+load("./lib/sizes.poem", "sized")
 
 # SmolVLM2's tokenizer: byte-level BPE (individual digits split apart; its
 # split left unchecked), its ends and image markers pinned where the release
@@ -328,9 +329,4 @@ def model(size = "base", layers = None, kv_dtype = None):
     """SmolVLA of the size `size` names (`SIZES`), `layers` deep where
     given (a miniature reading its checkpoint's first ones), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("SmolVLA is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
-    return smolvla(c, layers = layers)
+    return smolvla(sized("SmolVLA", SIZES, size, layers = layers, kv_dtype = kv_dtype), layers = layers)

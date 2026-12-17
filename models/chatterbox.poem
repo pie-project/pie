@@ -8,6 +8,8 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add", "sinusoid")
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "swiglu")
 load("./lib/audio_schedules.poem", "cosine_times")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH")
+load("./lib/sizes.poem", "sized")
 
 # Chatterbox's tokenizer: BPE over characters, split at word and punctuation
 # runs, each space of the text the token `[SPACE]`. The file wraps no text,
@@ -386,8 +388,8 @@ def chatterbox(c, kv_dt = None):
         switch("reading", ["s3gen.encode", "s3gen.cfm", "s3gen.vocoder", "t3.cond", "t3", "schedule"])
         switch("stream", ["speech", "text", "context"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        # The S3Gen CFM's cosine times, 64 wide.
-        cosine_times(reading("schedule"), 64)
+        # The S3Gen CFM's cosine times, `SCHEDULE_WIDTH` wide.
+        cosine_times(reading("schedule"), SCHEDULE_WIDTH)
         s.cond_enc(reading("t3.cond"))
         s.t3(reading("t3"))
         s.s3_enc(reading("s3gen.encode"))
@@ -484,6 +486,4 @@ SIZES = {
 def model(size = "0p5b", kv_dtype = None):
     """Chatterbox of the size `size` names (`SIZES`), T3's kv rows at the
     dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Chatterbox is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return chatterbox(SIZES[size], getattr(dtype, kv_dtype) if kv_dtype != None else None)
+    return chatterbox(sized("Chatterbox", SIZES, size), getattr(dtype, kv_dtype) if kv_dtype != None else None)

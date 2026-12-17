@@ -405,7 +405,7 @@ fn qwen4_reads_a_release_whole() {
 }
 
 #[test]
-fn qwen38_flash_next_reads_a_release_whole() {
+fn qwen4_3p8_flash_next_reads_a_release_whole() {
     let c = Qwen4 {
         layers: 4,
         vocab: 248320,
@@ -430,8 +430,8 @@ fn qwen38_flash_next_reads_a_release_whole() {
         vision_inter: 4304,
     };
     reads_whole(
-        "qwen38_flash_next.poem",
-        &["size=mini"],
+        "qwen4.poem",
+        &["size=3p8_flash_next_mini"],
         &qwen4_hf(&c).release(),
     );
 }

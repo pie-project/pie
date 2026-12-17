@@ -29,7 +29,7 @@ use crate::common_llm::{Model, Refs, Seq};
 /// linear attention beside full.
 const MODELS: &[&str] = &[
     "nemotron_h(experts=16,layers=6,size=nano)",
-    "glm5_next(size=v53_flash_mini)",
+    "glm5_next(size=v5p3_flash_mini)",
 ];
 
 /// The probe's context.

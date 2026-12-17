@@ -11,6 +11,8 @@ load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "s
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/audio_schedules.poem", "epss_sway_times")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH")
+load("./lib/sizes.poem", "sized")
 
 # F5-TTS's tokenizer, its `vocab.txt` read by character (`list_str_to_idx`):
 # each character of the text the line it is on, a space the first line, a
@@ -179,8 +181,8 @@ def f5_tts(c):
     def forward(s, inputs):
         switch("reading", ["text_embed", "conv_pos", "dit", "schedule"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        # The sampling times, F5-TTS's EPSS and sway, 64 wide.
-        epss_sway_times(reading("schedule"), 64)
+        # The sampling times, F5-TTS's EPSS and sway, `SCHEDULE_WIDTH` wide.
+        epss_sway_times(reading("schedule"), SCHEDULE_WIDTH)
         s.dit(reading("dit"))
         s.text(reading("text_embed"))
         s.in_emb(reading("conv_pos"))
@@ -232,6 +234,4 @@ SIZES = {
 
 def model(size = "base"):
     """F5-TTS of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("F5-TTS is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return f5_tts(SIZES[size])
+    return f5_tts(sized("F5-TTS", SIZES, size))

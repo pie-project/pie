@@ -29,6 +29,7 @@ load(
 )
 load("./lib/peft.poem", "lora")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
+load("./lib/sizes.poem", "amended", "sized")
 
 # Hy4's tokenizer: byte-level BPE, its 120000 merges' vocabulary then 832
 # added tokens, each pinned where the release spells it: 35 named, and
@@ -295,17 +296,9 @@ def mtp_drafter(c, kv, keys):
 
 # The weights and forward of Hy4.
 
-def kept_at(c, kv_dtype):
-    """`c`, stating `kv` the dtype `kv_dtype` names (`"e4m3"`), or None where
-    it names none: the deployment's."""
-    fields = {k: getattr(c, k) for k in dir(c)}
-    fields["kv"] = getattr(dtype, kv_dtype) if kv_dtype != None else None
-    return struct(**fields)
-
-def hunyuan4(c, kv_dtype = None):
+def hunyuan4(c):
     """The Hy4 model of dimensions `c`; with its MTP draft head (the part
     `mtp`) where `c.drafters` names it."""
-    c = kept_at(c, kv_dtype)
     latent = lambda: state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], kv_rows.fp8 if getattr(c, "kv", None) == dtype.e4m3 else None)
     index_keys = lambda: state([tokens, c.index_head_dim], dtype.bf16 if getattr(c, "kv", None) == dtype.e4m3 else None)
 
@@ -408,44 +401,22 @@ SIZES = {
         norm_eps = 1e-5,
         experts_under = {dtype.u4g64: dtype.u2g64},
     ),
-    # Hy4's miniature: its first six layers at full width with sixteen routed
-    # experts (the dense layer, the ranking layers 0, 1 and 5 and the reading
-    # layers 2-4); its indexer keeps sixteen keys, so the ranking is read at
-    # probe lengths. Its checkpoint is its own, its banks as deep as its experts.
-    "mini": struct(
-        layers = 6,
-        vocab = 120832,
-        hidden = 6144,
-        dense_layers = 1,
-        heads = 64,
-        q_lora_rank = 2048,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 192,
-        qk_rope_head_dim = 64,
-        v_head_dim = 256,
-        theta = 10000000.0,
-        index_heads = 32,
-        index_head_dim = 128,
-        index_top_k = 16,
-        index_norm_eps = 1e-6,
-        streams = 4,
-        gate_eps = 1e-6,
-        alpha = 2.0,
-        dense_inter = 18432,
-        experts = 16,
-        top_k = 8,
-        moe_inter = 2048,
-        shared_inter = 2048,
-        renorm = True,
-        scaling = 2.827,
-        swiglu_limit = 10.0,
-        norm_eps = 1e-5,
-    ),
 }
+
+# Hy4's miniature: its first six layers at full width with sixteen routed
+# experts (the dense layer, the ranking layers 0, 1 and 5 and the reading
+# layers 2-4); its indexer keeps sixteen keys, so the ranking is read at
+# probe lengths. Its checkpoint is its own, its banks as deep as its experts.
+SIZES["mini"] = amended(
+    SIZES["preview"],
+    drafters = [],
+    layers = 6,
+    index_top_k = 16,
+    experts = 16,
+    experts_under = {},
+)
 
 def model(size = "preview", kv_dtype = None):
     """Hy4 of the size `size` names (`SIZES`); its latent rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Hy4 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return hunyuan4(SIZES[size], kv_dtype = kv_dtype)
+    return hunyuan4(sized("Hy4", SIZES, size, kv_dtype = kv_dtype))

@@ -14,6 +14,7 @@
 
 load("./lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "relu", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def layernorm_head(head_dim, eps = 1e-6):
     """Per-head affine LayerNorm (`s.w`, `s.bias` of `[head_dim]`)."""
@@ -482,6 +483,4 @@ SIZES = {
 def model(size = "1b", layers = None):
     """The vggt model at the size `size` names (`1b`, `mini`), `layers` deep
     where it is given (a miniature reading its checkpoint's first layers)."""
-    if size not in SIZES:
-        fail("vggt is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return vggt(SIZES[size], layers)
+    return vggt(sized("vggt", SIZES, size, layers = layers), layers)

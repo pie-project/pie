@@ -12,6 +12,7 @@
 
 load("./lib/elemwise.poem", "add_bias", "relu", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def conv_transpose_2d(in_ch, out_ch, factor):
     """Exact non-overlapping ConvTranspose2d (`k == stride == factor`) via linear + pixel_shuffle."""
@@ -284,6 +285,4 @@ def model(size = "small", layers = None):
     """The depth_anything2 model at the size `size` names (`small`, `base`,
     `large`, `mini`), `layers` deep where it is given (a miniature reading
     its checkpoint's first layers)."""
-    if size not in SIZES:
-        fail("depth_anything2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return depth_anything2(SIZES[size], layers)
+    return depth_anything2(sized("depth_anything2", SIZES, size, layers = layers))

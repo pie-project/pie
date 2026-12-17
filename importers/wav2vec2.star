@@ -2,7 +2,7 @@
 # `models/wav2vec2.poem` makes: Transformers' safetensors, the model under its
 # base model's name or at the root.
 
-load("./lib/codec.star", "read_expr")
+load("./lib/codec.star", "read_expr", "read_wb")
 
 def prefix():
     """Where a checkpoint keeps the model: under its base model's name, or at
@@ -33,10 +33,6 @@ def push_weight_norm(b, v, g, name, shape, want):
         b.push(tensor(name, out(w32).cast(want), want, shape = shape, internal = True))
 
 def read_hf(b, s, c):
-    def biased(proj, stem):
-        b.read(proj.w, stem + ".weight")
-        b.read(proj.bias, stem + ".bias")
-
     def conv1d(cv, stem, with_bias):
         name = stem + ".weight"
         read_expr(b, cv.w, name, lambda: src(name).transmute(cv.w.shape, stored(name)))
@@ -49,13 +45,13 @@ def read_hf(b, s, c):
         cp = "{}feature_extractor.conv_layers.{}.".format(p, i)
         conv1d(cv, cp + "conv", c.conv_bias)
         if c.feat_norm == "layer":
-            biased(fe.lns[i], cp + "layer_norm")
+            read_wb(b, fe.lns[i], cp + "layer_norm")
         elif i == 0:
             b.read(fe.gn0_w, cp + "layer_norm.weight")
             b.read(fe.gn0_b, cp + "layer_norm.bias")
 
-    biased(fe.feat_norm, p + "feature_projection.layer_norm")
-    biased(fe.feat_proj, p + "feature_projection.projection")
+    read_wb(b, fe.feat_norm, p + "feature_projection.layer_norm")
+    read_wb(b, fe.feat_proj, p + "feature_projection.projection")
 
     # The position convolution's kernel: stored whole (`.weight`), or as the
     # release's weight norm left it, its direction `v` and magnitude `g`
@@ -89,21 +85,21 @@ def read_hf(b, s, c):
         read_expr(b, cv.bias, pos_b, lambda: src(pos_b).slice(0, i * g_ch, g_ch))
 
     enc = s.encoder
-    biased(enc.enc_norm, p + "encoder.layer_norm")
+    read_wb(b, enc.enc_norm, p + "encoder.layer_norm")
     if enc.rel_bias != None:
         b.read(enc.rel_bias, p + "encoder.layers.0.attention.rel_attn_embed.weight")
     for l, layer in enumerate(enc.layers):
         lp = "{}encoder.layers.{}.".format(p, l)
-        biased(layer.ln1, lp + "layer_norm")
-        biased(layer.q, lp + "attention.q_proj")
-        biased(layer.k, lp + "attention.k_proj")
-        biased(layer.v, lp + "attention.v_proj")
-        biased(layer.out, lp + "attention.out_proj")
-        biased(layer.ln2, lp + "final_layer_norm")
-        biased(layer.fc1, lp + "feed_forward.intermediate_dense")
-        biased(layer.fc2, lp + "feed_forward.output_dense")
+        read_wb(b, layer.ln1, lp + "layer_norm")
+        read_wb(b, layer.q, lp + "attention.q_proj")
+        read_wb(b, layer.k, lp + "attention.k_proj")
+        read_wb(b, layer.v, lp + "attention.v_proj")
+        read_wb(b, layer.out, lp + "attention.out_proj")
+        read_wb(b, layer.ln2, lp + "final_layer_norm")
+        read_wb(b, layer.fc1, lp + "feed_forward.intermediate_dense")
+        read_wb(b, layer.fc2, lp + "feed_forward.output_dense")
     if enc.ctc_head != None:
-        biased(enc.ctc_head, "lm_head")
+        read_wb(b, enc.ctc_head, "lm_head")
 
 def recognizes(c):
     """Whether the checkpoint is a release of dimensions `c`: its CTC head

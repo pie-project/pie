@@ -644,7 +644,7 @@ mod tests {
     #[test]
     fn q_k_biases_and_head_norms_share_qb() {
         use crate::kernels_cerebras::compile::tiles::spec::{Fill, Gather};
-        let t = poem_compiler::catalog::parse("glm4(experts=16,layers=5,size=v47)-bf16-kv-bf16")
+        let t = poem_compiler::catalog::parse("glm4(experts=16,layers=5,size=v4p7)-bf16-kv-bf16")
             .unwrap()
             .trace(poem_ir::Platform::Cerebras);
         let shape = target::shape(&t).unwrap();
@@ -715,7 +715,7 @@ mod tests {
     fn a_sigmoid_routers_pick_biases_ride_in_rb() {
         use crate::kernels_cerebras::compile::tiles::spec::{Fill, Gather};
         let t =
-            poem_compiler::catalog::parse("glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16")
+            poem_compiler::catalog::parse("glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16")
                 .unwrap()
                 .trace(poem_ir::Platform::Cerebras);
         let shape = target::shape(&t).unwrap();

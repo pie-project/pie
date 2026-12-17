@@ -6,7 +6,7 @@
 use poem::Dtype;
 use poem_compiler::catalog::{one_rank, target};
 
-const ENTRY: &str = "esm2(size=esm2_t12_35m)";
+const ENTRY: &str = "esm2(size=t12_35m)";
 
 #[test]
 fn a_grouped_target_holds_whole_groups() {

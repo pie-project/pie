@@ -10122,7 +10122,7 @@ mod sm_tma_safeguards {
         for name in [
             "deepseek4(size=v4_flash_mini)-bf16-kv-bf16",
             "deepseek4(size=v4_flash_mini)-fp8b128a8-mxfp4a8-kv-e4m3@proj=fp8b128a8,experts=mxfp4a8",
-            "deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+            "deepseek4(size=v4p1_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
             "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
         ] {
             let tr = poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cuda);

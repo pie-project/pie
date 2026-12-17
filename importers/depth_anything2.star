@@ -2,15 +2,7 @@
 # `models/depth_anything2.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.star", "flattened")
-
-def read_ln(b, ln, stem):
-    b.read(ln.w, stem + ".weight")
-    b.read(ln.bias, stem + ".bias")
-
-def read_b(b, proj, stem):
-    b.read(proj.w, stem + ".weight")
-    b.read(proj.bias, stem + ".bias")
+load("./lib/codec.star", "flattened", "read_wb")
 
 def read_conv(b, cv, stem):
     w = stem + ".weight"
@@ -41,17 +33,17 @@ def read_hf(b, s, c):
     b.read_expr(enc.pos_embed, flattened("backbone.embeddings.position_embeddings", [max_pos, c.hidden]))
     for l, w in enumerate(enc.layers):
         n = lambda leaf: "backbone.encoder.layer.{}.{}".format(l, leaf)
-        read_ln(b, w.norm1, n("norm1"))
-        read_b(b, w.q, n("attention.attention.query"))
-        read_b(b, w.k, n("attention.attention.key"))
-        read_b(b, w.v, n("attention.attention.value"))
-        read_b(b, w.o, n("attention.output.dense"))
+        read_wb(b, w.norm1, n("norm1"))
+        read_wb(b, w.q, n("attention.attention.query"))
+        read_wb(b, w.k, n("attention.attention.key"))
+        read_wb(b, w.v, n("attention.attention.value"))
+        read_wb(b, w.o, n("attention.output.dense"))
         b.read(w.ls1, n("layer_scale1.lambda1"))
-        read_ln(b, w.norm2, n("norm2"))
-        read_b(b, w.fc1, n("mlp.fc1"))
-        read_b(b, w.fc2, n("mlp.fc2"))
+        read_wb(b, w.norm2, n("norm2"))
+        read_wb(b, w.fc1, n("mlp.fc1"))
+        read_wb(b, w.fc2, n("mlp.fc2"))
         b.read(w.ls2, n("layer_scale2.lambda1"))
-    read_ln(b, enc.layernorm, "backbone.layernorm")
+    read_wb(b, enc.layernorm, "backbone.layernorm")
     d = s.dpt
     nh = c.neck_hidden
     for i in range(4):

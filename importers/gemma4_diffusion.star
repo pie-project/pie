@@ -1,9 +1,9 @@
 # How a release of DiffusionGemma is read onto the program
 # `models/gemma4_diffusion.poem` makes. Its routed experts are read as Gemma
-# 4's are.
+# 4's are (`./lib/experts.star`).
 
-load("./gemma4.star", "read_routed")
 load("./lib/codec.star", "read_tensor")
+load("./lib/experts.star", "read_routed")
 
 # A DiffusionGemma checkpoint is laid out as Hugging Face safetensors under
 # `model.decoder.`.

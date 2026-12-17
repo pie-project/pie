@@ -2,25 +2,19 @@
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
-def read_ln(b, ln, stem):
-    b.read(ln.w, stem + ".weight")
-    b.read(ln.bias, stem + ".bias")
-
-def read_b(b, proj, stem):
-    b.read(proj.w, stem + ".weight")
-    b.read(proj.bias, stem + ".bias")
+load("./lib/codec.star", "read_wb")
 
 def read_encoder_layers(b, layers, prefix):
     for l, w in enumerate(layers):
         bp = "{}.encoder.layers.{}.".format(prefix, l)
-        read_ln(b, w.ln1, bp + "layer_norm1")
-        read_b(b, w.q, bp + "self_attn.q_proj")
-        read_b(b, w.k, bp + "self_attn.k_proj")
-        read_b(b, w.v, bp + "self_attn.v_proj")
-        read_b(b, w.o, bp + "self_attn.out_proj")
-        read_ln(b, w.ln2, bp + "layer_norm2")
-        read_b(b, w.fc1, bp + "mlp.fc1")
-        read_b(b, w.fc2, bp + "mlp.fc2")
+        read_wb(b, w.ln1, bp + "layer_norm1")
+        read_wb(b, w.q, bp + "self_attn.q_proj")
+        read_wb(b, w.k, bp + "self_attn.k_proj")
+        read_wb(b, w.v, bp + "self_attn.v_proj")
+        read_wb(b, w.o, bp + "self_attn.out_proj")
+        read_wb(b, w.ln2, bp + "layer_norm2")
+        read_wb(b, w.fc1, bp + "mlp.fc1")
+        read_wb(b, w.fc2, bp + "mlp.fc2")
 
 def read_hf(b, s):
     """Transformers' `CLIPModel`: `text_model.`, `text_projection`,
@@ -30,7 +24,7 @@ def read_hf(b, s):
     b.read(t.tok_embed, "text_model.embeddings.token_embedding.weight")
     b.read(t.pos_embed, "text_model.embeddings.position_embedding.weight")
     read_encoder_layers(b, t.layers, "text_model")
-    read_ln(b, t.final_ln, "text_model.final_layer_norm")
+    read_wb(b, t.final_ln, "text_model.final_layer_norm")
     b.read(t.text_proj, "text_projection.weight")
     pw = "vision_model.embeddings.patch_embedding.weight"
     b.read_expr(s.vision_stem.proj.w, src(pw).transmute(s.vision_stem.proj.w.shape, stored(pw)))
@@ -41,11 +35,11 @@ def read_hf(b, s):
     probing = not b.reads_weights
     misspelled = has("vision_model.pre_layrnorm.weight")
     if probing or misspelled:
-        read_ln(b, v.pre_ln, "vision_model.pre_layrnorm")
+        read_wb(b, v.pre_ln, "vision_model.pre_layrnorm")
     if probing or not misspelled:
-        read_ln(b, v.pre_ln, "vision_model.pre_layernorm")
+        read_wb(b, v.pre_ln, "vision_model.pre_layernorm")
     read_encoder_layers(b, v.layers, "vision_model")
-    read_ln(b, v.post_ln, "vision_model.post_layernorm")
+    read_wb(b, v.post_ln, "vision_model.post_layernorm")
     b.read(v.visual_proj, "visual_projection.weight")
 
 def checkpoints(b, s, m):

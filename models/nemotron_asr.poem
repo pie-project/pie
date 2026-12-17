@@ -25,6 +25,7 @@ load(
 )
 
 load("./lib/elemwise.poem", "relu")
+load("./lib/sizes.poem", "sized")
 
 NAMES = ["conv_in", "dw0", "pw0", "dw1", "pw1"]
 
@@ -79,12 +80,6 @@ def nemotron_asr(c):
 
     return program(s, forward, precisions = precisions, dims = c)
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
-
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Nemotron-3.5 ASR Streaming 0.6B (`nvidia/nemotron-3.5-asr-streaming-0.6b`); its language prompt at `default_prompt_id`, the release's auto-detection.
@@ -132,9 +127,5 @@ def model(size = "0p6b", prompt = None):
     """Nemotron-3.5 ASR Streaming of the size `size` names (`SIZES`), its
     language prompt the id `prompt` where it is given (the release's
     auto-detection where not)."""
-    if size not in SIZES:
-        fail("Nemotron ASR is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if prompt != None:
-        c = amended(c, prompt = prompt)
-    return nemotron_asr(c)
+    fields = {"prompt": prompt} if prompt != None else {}
+    return nemotron_asr(sized("Nemotron ASR", SIZES, size, **fields))

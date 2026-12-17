@@ -227,7 +227,7 @@ fn every_fold_of_a_deepseek_v4_trunk_but_the_last_lands_with_the_next_pre_mix() 
     assert_eq!(count_sched(&fused, "fused.hc_fold"), 1);
     assert_eq!(count_sched(&fused, "fused.hc_pre"), 1);
 
-    let v41 = traced("deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4");
+    let v41 = traced("deepseek4(size=v4p1_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4");
     let fused = fuse(v41);
     let folds = count_sched(&fused, "fused.hc_fold");
     assert!(folds > 2, "{folds} folds");

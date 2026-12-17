@@ -2,15 +2,7 @@
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
-load("./lib/codec.star", "read_expr", "read_tensor", "read_weight")
-
-def read_linear(b, w, stem):
-    read_weight(b, w.w, stem + ".weight")
-    read_tensor(b, w.bias, stem + ".bias")
-
-def read_norm(b, w, stem):
-    read_tensor(b, w.w, stem + ".weight")
-    read_tensor(b, w.bias, stem + ".bias")
+load("./lib/codec.star", "read_expr", "read_tensor", "read_wb", "read_weight")
 
 def read_hf(b, s, c, p, mpnet):
     """A Transformers `BertModel` (`mpnet`: `MPNetModel`) under the prefix `p`."""
@@ -23,26 +15,26 @@ def read_hf(b, s, c, p, mpnet):
     if s.tok_type_bias != None:
         tt = p + "embeddings.token_type_embeddings.weight"
         read_expr(b, s.tok_type_bias, tt, lambda: src(tt).slice(0, 0, 1).transmute([c.hidden], stored(tt)))
-    read_norm(b, s.emb_norm, p + "embeddings.LayerNorm")
+    read_wb(b, s.emb_norm, p + "embeddings.LayerNorm")
     if s.rel_bias != None:
         read_tensor(b, s.rel_bias, p + "encoder.relative_attention_bias.weight")
     for l, w in enumerate(s.layers):
         n = lambda leaf: "{}encoder.layer.{}.{}".format(p, l, leaf)
         if mpnet:
-            read_linear(b, w.attn.q, n("attention.attn.q"))
-            read_linear(b, w.attn.k, n("attention.attn.k"))
-            read_linear(b, w.attn.v, n("attention.attn.v"))
-            read_linear(b, w.attn.o, n("attention.attn.o"))
-            read_norm(b, w.attn_norm, n("attention.LayerNorm"))
+            read_wb(b, w.attn.q, n("attention.attn.q"), quantized = "refuse")
+            read_wb(b, w.attn.k, n("attention.attn.k"), quantized = "refuse")
+            read_wb(b, w.attn.v, n("attention.attn.v"), quantized = "refuse")
+            read_wb(b, w.attn.o, n("attention.attn.o"), quantized = "refuse")
+            read_wb(b, w.attn_norm, n("attention.LayerNorm"))
         else:
-            read_linear(b, w.attn.q, n("attention.self.query"))
-            read_linear(b, w.attn.k, n("attention.self.key"))
-            read_linear(b, w.attn.v, n("attention.self.value"))
-            read_linear(b, w.attn.o, n("attention.output.dense"))
-            read_norm(b, w.attn_norm, n("attention.output.LayerNorm"))
-        read_linear(b, w.fc1, n("intermediate.dense"))
-        read_linear(b, w.fc2, n("output.dense"))
-        read_norm(b, w.ffn_norm, n("output.LayerNorm"))
+            read_wb(b, w.attn.q, n("attention.self.query"), quantized = "refuse")
+            read_wb(b, w.attn.k, n("attention.self.key"), quantized = "refuse")
+            read_wb(b, w.attn.v, n("attention.self.value"), quantized = "refuse")
+            read_wb(b, w.attn.o, n("attention.output.dense"), quantized = "refuse")
+            read_wb(b, w.attn_norm, n("attention.output.LayerNorm"))
+        read_wb(b, w.fc1, n("intermediate.dense"), quantized = "refuse")
+        read_wb(b, w.fc2, n("output.dense"), quantized = "refuse")
+        read_wb(b, w.ffn_norm, n("output.LayerNorm"))
 
 def checkpoints(b, s, m):
     """A Transformers BERT or MPNet checkpoint, bare or under its model's

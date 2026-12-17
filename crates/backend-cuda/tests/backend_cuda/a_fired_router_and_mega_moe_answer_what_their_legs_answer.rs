@@ -45,7 +45,10 @@ const ROWS: [(&str, bool); 4] = [
         "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
         true,
     ),
-    ("glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16", false),
+    (
+        "glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16",
+        false,
+    ),
     ("deepseek4(size=v4_flash_mini)-bf16-kv-bf16", true),
     ("qwen35(size=a3b_micro)-bf16-kv-bf16", false),
 ];

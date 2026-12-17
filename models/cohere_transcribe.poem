@@ -22,6 +22,7 @@ load(
 )
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 NAMES = ["conv0", "conv2", "conv3", "conv5", "conv6"]
 
@@ -148,12 +149,6 @@ def cohere_transcribe(c):
 
     return program(s, forward, precisions = precisions, dims = c)
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
-
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Cohere Transcribe (`CohereLabs/cohere-transcribe-03-2026`).
@@ -196,9 +191,4 @@ SIZES = {
 def model(size = "03_2026", kv_dtype = None):
     """Cohere Transcribe of the size `size` names (`SIZES`); its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Cohere Transcribe is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return cohere_transcribe(c)
+    return cohere_transcribe(sized("Cohere Transcribe", SIZES, size, kv_dtype = kv_dtype))

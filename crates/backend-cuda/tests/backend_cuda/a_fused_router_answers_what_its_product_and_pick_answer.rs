@@ -23,7 +23,7 @@ const SPREAD_SHARE: f32 = 0.01;
 /// sigmoid and DeepSeek-V4's biased sqrt-softplus (its hashed layers apart).
 const ROWS: [&str; 3] = [
     "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
-    "glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16",
+    "glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16",
     "deepseek4(size=v4_flash_mini)-bf16-kv-bf16",
 ];
 

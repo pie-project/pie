@@ -2,8 +2,7 @@
 # the program `models/qwen4.poem` makes. Each weight is read under its
 # canonical name, the path of its field in the model's state.
 
-load("./lib/codec.star", "flattened", "nvfp4_bank", "product", "read_bank", "read_expr", "read_fused", "read_tensor", "squeezed")
-load("./qwen35.star", "at")
+load("./lib/codec.star", "at_path", "flattened", "nvfp4_bank", "product", "read_bank", "read_expr", "read_fused", "read_tensor", "squeezed")
 
 # How a Qwen 3.8 Flash Next checkpoint is laid out: transformers' names,
 # modelopt's NVFP4 export of them (each expert its own e2m1 planes, the
@@ -142,9 +141,9 @@ def read_tower(b, t, prefix, channels_last):
             flat = flat.gather(1, [j * CHANNELS + ch for ch in range(CHANNELS) for j in range(per)])
         return flat
 
-    read_expr(b, at(t, "patch_embed.w"), patch, patch_embed, part = "vision")
-    tensor(at(t, "patch_embed.bias"), v("patch_embed.proj.bias"))
-    tensor(at(t, "pos_embed"), v("pos_embed.weight"))
+    read_expr(b, at_path(t, "patch_embed.w"), patch, patch_embed, part = "vision")
+    tensor(at_path(t, "patch_embed.bias"), v("patch_embed.proj.bias"))
+    tensor(at_path(t, "pos_embed"), v("pos_embed.weight"))
     blocks = t.blocks if t != None else []
     for l, blk in enumerate(blocks):
         n = lambda s: v("blocks.{}.{}".format(l, s))
@@ -171,12 +170,12 @@ def read_tower(b, t, prefix, channels_last):
         ("merger.fc2.w", "merger.linear_fc2.weight"),
         ("merger.fc2.bias", "merger.linear_fc2.bias"),
     ]:
-        tensor(at(t, path), v(name))
+        tensor(at_path(t, path), v(name))
 
 def reader(b, root, part):
     """How the weights below `root` (a layer, or the part `part`'s head,
     which may be cut: `None`) are read, each by its dotted path."""
-    w = lambda path: at(root, path)
+    w = lambda path: at_path(root, path)
     return struct(
         tensor = lambda path, name: read_tensor(b, w(path), name, part = part),
         expr = lambda path, name, expr: read_expr(b, w(path), name, expr, part = part),
@@ -328,7 +327,7 @@ def read(b, s, c, layout):
         r.tensor("fc_embed", n("fc_embedding.weight"))
         fc = n("fc_hidden.weight")
         r.expr("fc_hidden", fc, lambda: concat(0, [src(fc) for _ in range(c.streams)]))
-        block = reader(b, at(mtp, "block"), "mtp")
+        block = reader(b, at_path(mtp, "block"), "mtp")
         read_layer(block, True, lambda tail: "mtp.layers.0." + tail, layout, norm, c, num_experts, probing, indexed = False)
         read_mixer(r, "mixer.", norm, n("hyper_connection_mixer"), c, False, probing)
 

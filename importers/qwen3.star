@@ -8,6 +8,7 @@
 # the path of its field in the model's state.
 
 load("./lib/codec.star", "plain_decoder", "read_tensor", "read_weight")
+load("./lib/rope.star", "turns_at")
 
 def read_mtp(b, d):
     tensor = lambda w, name: read_tensor(b, w, "mtp.{}.weight".format(name), part = "mtp")
@@ -42,11 +43,6 @@ def read_hf(b, s):
         read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
     if hasattr(s, "mtp"):
         read_mtp(b, s.mtp)
-
-def turns_at(theta):
-    """What a Qwen configuration states of a rope turning at `theta`, under
-    the key of Transformers 4 and that of 5: no weight's shape shows it."""
-    return {"rope_theta": theta, "rope_parameters.rope_theta": theta}
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`

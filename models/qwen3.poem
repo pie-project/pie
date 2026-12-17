@@ -19,45 +19,8 @@
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/rope.poem", _yarn = "yarn")
-load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
-
-# Qwen 3's tokenizer: byte-level BPE, its 151643 merges' vocabulary then 26
-# added tokens, each pinned where the release spells it.
-SPECIALS = {
-    "<|endoftext|>": 151643,
-    "<|im_start|>": 151644,
-    "<|im_end|>": 151645,
-    "<|object_ref_start|>": 151646,
-    "<|object_ref_end|>": 151647,
-    "<|box_start|>": 151648,
-    "<|box_end|>": 151649,
-    "<|quad_start|>": 151650,
-    "<|quad_end|>": 151651,
-    "<|vision_start|>": 151652,
-    "<|vision_end|>": 151653,
-    "<|vision_pad|>": 151654,
-    "<|image_pad|>": 151655,
-    "<|video_pad|>": 151656,
-    "<tool_call>": 151657,
-    "</tool_call>": 151658,
-    "<|fim_prefix|>": 151659,
-    "<|fim_middle|>": 151660,
-    "<|fim_suffix|>": 151661,
-    "<|fim_pad|>": 151662,
-    "<|repo_name|>": 151663,
-    "<|file_sep|>": 151664,
-    "<tool_response>": 151665,
-    "</tool_response>": 151666,
-    "<think>": 151667,
-    "</think>": 151668,
-}
-
-TOKENIZER = tokenizer.byte_bpe(
-    vocab = 151669,
-    split = QWEN2_SPLIT_REGEX,
-    nfc = True,
-    specials = SPECIALS,
-)
+load("./lib/sizes.poem", "amended", "sized")
+load("./lib/text_tokenizers.poem", "QWEN3_TOKENIZER")
 
 # Qwen 3's native context, which YaRN stretches (its card: factor 4 over
 # 32768 tokens).
@@ -152,22 +115,16 @@ def mtp_drafter(c):
 
     return module(s, forward)
 
-def turns_at(theta):
-    """What a Qwen configuration states of a rope turning at `theta`, under
-    the key of Transformers 4 and that of 5: no weight's shape shows it."""
-    return {"rope_theta": theta, "rope_parameters.rope_theta": theta}
-
 def drafters_of(c):
     """The drafters a model of dimensions `c` may serve, by name: its MTP
     head where `c.drafters` names it, and drafting by itself (`self`)."""
     return [d for d in getattr(c, "drafters", []) if d == "mtp"] + ["self"]
 
-def qwen3(c, layers = None, yarn = None, drafters = None):
-    """The Qwen 3 dense model of dimensions `c`, `layers` deep (`c.layers`
-    if none), its context stretched `yarn` times where a factor is given;
+def qwen3(c, yarn = None, drafters = None):
+    """The Qwen 3 dense model of dimensions `c`, its context stretched
+    `yarn` times where a factor is given;
     with the drafters `drafters` names, of those it may serve
     (`drafters_of`): all of them, one served at most, where it names none."""
-    layers = layers or c.layers
     rope_cfg = _yarn(struct(yarn = yarn), NATIVE)
     available = drafters_of(c)
     if drafters == None:
@@ -179,7 +136,7 @@ def qwen3(c, layers = None, yarn = None, drafters = None):
     fields = dict(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
-        layers = [decoder_layer(c) for _ in range(layers)],
+        layers = [decoder_layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
     )
     if drafts:
@@ -187,7 +144,7 @@ def qwen3(c, layers = None, yarn = None, drafters = None):
     # Drafting by itself keeps the rows a draft layer's keys and values
     # would take: the part `self`.
     fields["draft_kv"] = state([tokens, 2, c.kv_heads, c.head_dim]) if "self" in drafters else None
-    fields["tokenizer"] = getattr(c, "tokenizer", None) or TOKENIZER
+    fields["tokenizer"] = getattr(c, "tokenizer", None) or QWEN3_TOKENIZER
     s = struct(**fields)
 
     def forward(s, inputs):
@@ -249,9 +206,6 @@ SIZES = {
     "1p7b": struct(layers = 28, vocab = 151936, hidden = 2048, q_heads = 16, kv_heads = 8, head_dim = 128, inter = 6144, tied = True, theta = 1000000.0, norm_eps = 1e-6),
     # Qwen 3 4B (`Qwen/Qwen3-4B`): its embedding tied as the head.
     "4b": struct(layers = 36, vocab = 151936, hidden = 2560, q_heads = 32, kv_heads = 8, head_dim = 128, inter = 9728, tied = True, theta = 1000000.0, norm_eps = 1e-6),
-    # Qwen 3 4B's 2507 releases (`Qwen/Qwen3-4B-Instruct-2507`, and the
-    # Thinking one): 4B's widths turning at theta 5e6.
-    "4b_2507": struct(layers = 36, vocab = 151936, hidden = 2560, q_heads = 32, kv_heads = 8, head_dim = 128, inter = 9728, tied = True, theta = 5000000.0, norm_eps = 1e-6),
     # Qwen 3 8B (`Qwen/Qwen3-8B`): its head its own, and an MTP draft head a
     # checkpoint may ship beside it.
     "8b": struct(layers = 36, vocab = 151936, hidden = 4096, q_heads = 32, kv_heads = 8, head_dim = 128, inter = 12288, tied = False, theta = 1000000.0, norm_eps = 1e-6, drafters = ["mtp"]),
@@ -262,16 +216,19 @@ SIZES = {
     # At the simulator's widths: a random-weight two-layer slice (its golden
     # Hugging Face's forward on the same weights).
     "sim": struct(layers = 2, vocab = 512, hidden = 256, q_heads = 2, kv_heads = 1, head_dim = 128, inter = 256, tied = True, theta = 1000000.0, norm_eps = 1e-6),
-    # At the simulator's widths, four q heads a k / v head: the simulator's
-    # gate of a k / v head replicated over columns.
-    "sim4": struct(layers = 2, vocab = 512, hidden = 256, q_heads = 4, kv_heads = 1, head_dim = 128, inter = 256, tied = True, theta = 1000000.0, norm_eps = 1e-6),
 }
+
+# Qwen 3 4B's 2507 releases (`Qwen/Qwen3-4B-Instruct-2507`, and the
+# Thinking one): 4B's widths turning at theta 5e6.
+SIZES["4b_2507"] = amended(SIZES["4b"], theta = 5000000.0)
+
+# At the simulator's widths, four q heads a k / v head: the simulator's
+# gate of a k / v head replicated over columns.
+SIZES["sim4"] = amended(SIZES["sim"], q_heads = 4)
 
 def model(size = "0p6b", drafter = None, layers = None, yarn = None):
     """Qwen 3 of the size `size` names (`SIZES`), with the one drafter
     `drafter` names of those it may serve (`drafters_of`), or none; `layers`
     deep where it is given (a miniature reading its checkpoint's first
     layers); its context stretched `yarn` times where a factor is given."""
-    if size not in SIZES:
-        fail("Qwen 3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return qwen3(SIZES[size], layers = layers, yarn = yarn, drafters = [drafter] if drafter != None else [])
+    return qwen3(sized("Qwen 3", SIZES, size, layers = layers), yarn = yarn, drafters = [drafter] if drafter != None else [])

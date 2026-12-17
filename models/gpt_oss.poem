@@ -18,6 +18,7 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu", "moe_bias_sum")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/peft.poem", "lora")
+load("./lib/sizes.poem", "amended", "sized")
 
 # The o200k_harmony tokenizer: byte-level BPE preferring whole tokens,
 # 199998 merges' tokens and the harmony format's added tokens after them, the
@@ -195,18 +196,14 @@ def dflash_drafter(c, d):
 
     return module(s, forward)
 
-def gpt_oss(c, layers = None, experts = None):
-    """The gpt-oss model of dimensions `c`, `layers` deep and `experts` wide
-    (`c.layers` and `c.experts` if none: a miniature reads its checkpoint's
-    first layers and experts); with a DFlash drafter where `c.dflash` states
-    one."""
-    layers = layers or c.layers
-    experts = experts or c.experts
+def gpt_oss(c):
+    """The gpt-oss model of dimensions `c`, with a DFlash drafter where
+    `c.dflash` states one."""
     d = getattr(c, "dflash", None)
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = linear(c.hidden, c.vocab, group = "head"),
-        layers = [decoder_layer(l, c, experts) for l in range(layers)],
+        layers = [decoder_layer(l, c, c.experts) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         dflash = dflash_drafter(c, d) if d != None else None,
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
@@ -268,7 +265,7 @@ def gpt_oss(c, layers = None, experts = None):
     )
 
 # The trunk every size shares but its depth and experts.
-def sized(layers, experts):
+def trunk(layers, experts):
     return struct(
         layers = layers,
         experts = experts,
@@ -294,9 +291,9 @@ def sized(layers, experts):
 # The sizes of the releases, each its dimensions.
 SIZES = {
     # openai/gpt-oss-20b.
-    "20b": sized(24, 32),
+    "20b": trunk(24, 32),
     # openai/gpt-oss-120b.
-    "120b": sized(36, 128),
+    "120b": trunk(36, 128),
 }
 
 # The drafters a size may be served with: z-lab's DFlash block drafter for
@@ -325,15 +322,11 @@ def model(size = "20b", drafter = None, layers = None, experts = None, kv_dtype 
     checkpoint's first layers and experts: `size = "20b", layers = 5,
     experts = 16`); its kv rows at the dtype `kv_dtype` names (`"e4m3"`), the
     deployment's where none."""
-    if size not in SIZES:
-        fail("gpt-oss is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    fields = {k: getattr(c, k) for k in dir(c)}
+    stated = {"experts": experts} if experts != None else {}
+    c = sized("gpt-oss", SIZES, size, layers = layers, kv_dtype = kv_dtype, **stated)
     if drafter != None:
         offered = DRAFTERS.get(size, {})
         if drafter not in offered:
             fail("gpt-oss `{}` is served with the drafters {}, not `{}`".format(size, sorted(offered.keys()), drafter))
-        fields[drafter] = offered[drafter]
-    if kv_dtype != None:
-        fields["kv"] = getattr(dtype, kv_dtype)
-    return gpt_oss(struct(**fields), layers = layers, experts = experts)
+        c = amended(c, **{drafter: offered[drafter]})
+    return gpt_oss(c)

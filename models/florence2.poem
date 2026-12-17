@@ -24,6 +24,7 @@
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 # BART's tokenizer as Florence-2 ships it: byte-level BPE (GPT-2's split),
 # its ends pinned where the release spells them, `<s>` before a text and
@@ -429,9 +430,4 @@ def model(size = "base", layers = None, kv_dtype = None):
     """Florence-2 of the size `size` names (`SIZES`), `layers` deep where
     given (a miniature reading its checkpoint's first ones), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Florence-2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
-    return florence2(c, layers = layers)
+    return florence2(sized("Florence-2", SIZES, size, kv_dtype = kv_dtype), layers = layers)

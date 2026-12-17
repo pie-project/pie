@@ -25,6 +25,7 @@ load("./lib/elemwise.poem", "gate_sigmoid_mul", "message_mix", "res_blend", "res
 load("./lib/mlp.poem", "gating")
 load("./lib/nn.poem", "moe", "rmsnorm")
 load("./lib/norm.poem", "l2_clip", "rmsnorm_no_scale")
+load("./lib/sizes.poem", "amended", "sized")
 
 # Inkling 2's tokenizer: Inkling's split over its own 199998 merges'
 # vocabulary, then 60 added tokens, each pinned where the release spells
@@ -375,31 +376,19 @@ SIZES = {
     ),
 }
 
-def miniature(c, layers, loop_end, experts):
-    fields = {k: getattr(c, k) for k in dir(c)}
-    fields.update(layers = layers, loop_end = loop_end, experts = experts)
-    return struct(**fields)
-
 # Inkling 2 Mini's miniature: one full-attention layer before the loop and
 # the loop's first six layers, with sixteen experts, reading a prefix of the
 # whole model's checkpoint (its first layers, its first experts).
-SIZES["mini_l12_e16"] = miniature(SIZES["mini"], 12, 12, 16)
+SIZES["mini_l12_e16"] = amended(SIZES["mini"], layers = 12, loop_end = 12, experts = 16)
 
 # Inkling 2 Mini's miniature of every layer (the loop whole, the MXFP8
 # experts of the last ones) with sixteen experts, reading the whole model's
 # checkpoint (its first experts).
-SIZES["mini_l24_e16"] = miniature(SIZES["mini"], 24, 18, 16)
+SIZES["mini_l24_e16"] = amended(SIZES["mini"], layers = 24, loop_end = 18, experts = 16)
 
 def model(size = "mini", experts = "widened", kv_dtype = None):
     """Inkling 2 of the size `size` names (`SIZES`), its routed experts
     widened (`"widened"`) or kept as mlx-community's 4-bit release packs
     them (`"packed"`); its caches at the dtype `kv_dtype` names (`"e4m3"`),
     the deployment's where none."""
-    if size not in SIZES:
-        fail("Inkling 2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        fields = {k: getattr(c, k) for k in dir(c)}
-        fields["kv"] = getattr(dtype, kv_dtype)
-        c = struct(**fields)
-    return inkling2(c, experts = experts)
+    return inkling2(sized("Inkling 2", SIZES, size, kv_dtype = kv_dtype), experts = experts)

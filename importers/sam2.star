@@ -2,15 +2,7 @@
 # `models/sam2.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.star", "flattened")
-
-def read_ln(b, ln, stem):
-    b.read(ln.w, stem + ".weight")
-    b.read(ln.bias, stem + ".bias")
-
-def read_b(b, proj, stem):
-    b.read(proj.w, stem + ".weight")
-    b.read(proj.bias, stem + ".bias")
+load("./lib/codec.star", "flattened", "read_wb")
 
 def read_conv(b, cv, stem):
     w = stem + ".weight"
@@ -26,15 +18,15 @@ def read_deconv(b, ct, stem, in_ch, out_ch, factor):
     b.read(ct.bias, stem + ".bias")
 
 def read_mlp3(b, mp, stem):
-    read_b(b, mp.proj_in, stem + ".proj_in")
-    read_b(b, mp.mid, stem + ".layers.0")
-    read_b(b, mp.proj_out, stem + ".proj_out")
+    read_wb(b, mp.proj_in, stem + ".proj_in")
+    read_wb(b, mp.mid, stem + ".layers.0")
+    read_wb(b, mp.proj_out, stem + ".proj_out")
 
 def read_tw_attn(b, a, stem):
-    read_b(b, a.q, stem + ".q_proj")
-    read_b(b, a.k, stem + ".k_proj")
-    read_b(b, a.v, stem + ".v_proj")
-    read_b(b, a.o, stem + ".o_proj")
+    read_wb(b, a.q, stem + ".q_proj")
+    read_wb(b, a.k, stem + ".k_proj")
+    read_wb(b, a.v, stem + ".v_proj")
+    read_wb(b, a.o, stem + ".o_proj")
 
 def read_pos_embed(b, table, stem, dim, side, window):
     """Hiera's position embedding at a `side x side` stage-0 grid: its
@@ -65,14 +57,14 @@ def read_hf(b, s, c):
     for stage in v.stages:
         for blk in stage:
             bp = "vision_encoder.backbone.blocks.{}.".format(flat_idx)
-            read_ln(b, blk.ln1, bp + "layer_norm1")
+            read_wb(b, blk.ln1, bp + "layer_norm1")
             if blk.proj != None:
-                read_b(b, blk.proj, bp + "proj")
-            read_b(b, blk.qkv, bp + "attn.qkv")
-            read_b(b, blk.attn_proj, bp + "attn.proj")
-            read_ln(b, blk.ln2, bp + "layer_norm2")
-            read_b(b, blk.fc1, bp + "mlp.proj_in")
-            read_b(b, blk.fc2, bp + "mlp.proj_out")
+                read_wb(b, blk.proj, bp + "proj")
+            read_wb(b, blk.qkv, bp + "attn.qkv")
+            read_wb(b, blk.attn_proj, bp + "attn.proj")
+            read_wb(b, blk.ln2, bp + "layer_norm2")
+            read_wb(b, blk.fc1, bp + "mlp.proj_in")
+            read_wb(b, blk.fc2, bp + "mlp.proj_out")
             flat_idx += 1
     for i in range(4):
         read_conv(b, v.neck_convs[i], "vision_encoder.neck.convs.{}".format(i))
@@ -82,7 +74,7 @@ def read_hf(b, s, c):
     d = c.dec_dim
     up = s.mask_up
     read_deconv(b, up.up1, "mask_decoder.upscale_conv1", d, d // 4, 2)
-    read_ln(b, up.up_ln, "mask_decoder.upscale_layer_norm")
+    read_wb(b, up.up_ln, "mask_decoder.upscale_layer_norm")
     read_deconv(b, up.up2, "mask_decoder.upscale_conv2", d // 4, d // 8, 2)
 
     md = s.mask_dec
@@ -95,16 +87,16 @@ def read_hf(b, s, c):
     for i, l in enumerate(md.layers):
         lp = "mask_decoder.transformer.layers.{}.".format(i)
         read_tw_attn(b, l.self_attn, lp + "self_attn")
-        read_ln(b, l.ln1, lp + "layer_norm1")
+        read_wb(b, l.ln1, lp + "layer_norm1")
         read_tw_attn(b, l.t2i, lp + "cross_attn_token_to_image")
-        read_ln(b, l.ln2, lp + "layer_norm2")
-        read_b(b, l.mlp_in, lp + "mlp.proj_in")
-        read_b(b, l.mlp_out, lp + "mlp.proj_out")
-        read_ln(b, l.ln3, lp + "layer_norm3")
+        read_wb(b, l.ln2, lp + "layer_norm2")
+        read_wb(b, l.mlp_in, lp + "mlp.proj_in")
+        read_wb(b, l.mlp_out, lp + "mlp.proj_out")
+        read_wb(b, l.ln3, lp + "layer_norm3")
         read_tw_attn(b, l.i2t, lp + "cross_attn_image_to_token")
-        read_ln(b, l.ln4, lp + "layer_norm4")
+        read_wb(b, l.ln4, lp + "layer_norm4")
     read_tw_attn(b, md.final_t2i, "mask_decoder.transformer.final_attn_token_to_image")
-    read_ln(b, md.final_ln, "mask_decoder.transformer.layer_norm_final_attn")
+    read_wb(b, md.final_ln, "mask_decoder.transformer.layer_norm_final_attn")
     for i, hm in enumerate(md.hyper_mlps):
         read_mlp3(b, hm, "mask_decoder.output_hypernetworks_mlps.{}".format(i))
     read_mlp3(b, md.iou_head, "mask_decoder.iou_prediction_head")
@@ -114,33 +106,33 @@ def read_hf(b, s, c):
     ma = s.mem_attn
     for i, l in enumerate(ma.layers):
         lp = "memory_attention.layers.{}.".format(i)
-        read_ln(b, l.ln1, lp + "layer_norm1")
-        read_b(b, l.self_q, lp + "self_attn.q_proj")
-        read_b(b, l.self_k, lp + "self_attn.k_proj")
-        read_b(b, l.self_v, lp + "self_attn.v_proj")
-        read_b(b, l.self_o, lp + "self_attn.o_proj")
-        read_ln(b, l.ln2, lp + "layer_norm2")
-        read_b(b, l.cross_q, lp + "cross_attn_image.q_proj")
-        read_b(b, l.cross_k, lp + "cross_attn_image.k_proj")
-        read_b(b, l.cross_v, lp + "cross_attn_image.v_proj")
-        read_b(b, l.cross_o, lp + "cross_attn_image.o_proj")
-        read_ln(b, l.ln3, lp + "layer_norm3")
-        read_b(b, l.linear1, lp + "linear1")
-        read_b(b, l.linear2, lp + "linear2")
-    read_ln(b, ma.norm, "memory_attention.layer_norm")
+        read_wb(b, l.ln1, lp + "layer_norm1")
+        read_wb(b, l.self_q, lp + "self_attn.q_proj")
+        read_wb(b, l.self_k, lp + "self_attn.k_proj")
+        read_wb(b, l.self_v, lp + "self_attn.v_proj")
+        read_wb(b, l.self_o, lp + "self_attn.o_proj")
+        read_wb(b, l.ln2, lp + "layer_norm2")
+        read_wb(b, l.cross_q, lp + "cross_attn_image.q_proj")
+        read_wb(b, l.cross_k, lp + "cross_attn_image.k_proj")
+        read_wb(b, l.cross_v, lp + "cross_attn_image.v_proj")
+        read_wb(b, l.cross_o, lp + "cross_attn_image.o_proj")
+        read_wb(b, l.ln3, lp + "layer_norm3")
+        read_wb(b, l.linear1, lp + "linear1")
+        read_wb(b, l.linear2, lp + "linear2")
+    read_wb(b, ma.norm, "memory_attention.layer_norm")
 
     me = s.mem_enc
     for i in range(4):
         read_conv(b, me.down_convs[i], "memory_encoder.mask_downsampler.layers.{}.conv".format(i))
-        read_ln(b, me.down_lns[i], "memory_encoder.mask_downsampler.layers.{}.layer_norm".format(i))
+        read_wb(b, me.down_lns[i], "memory_encoder.mask_downsampler.layers.{}.layer_norm".format(i))
     read_conv(b, me.down_final, "memory_encoder.mask_downsampler.final_conv")
     read_conv(b, me.feat_proj, "memory_encoder.feature_projection")
     for i, fb in enumerate(me.fuser):
         fp = "memory_encoder.memory_fuser.layers.{}.".format(i)
         read_conv(b, fb.dw, fp + "depthwise_conv")
-        read_ln(b, fb.ln, fp + "layer_norm")
-        read_b(b, fb.pw1, fp + "pointwise_conv1")
-        read_b(b, fb.pw2, fp + "pointwise_conv2")
+        read_wb(b, fb.ln, fp + "layer_norm")
+        read_wb(b, fb.pw1, fp + "pointwise_conv1")
+        read_wb(b, fb.pw2, fp + "pointwise_conv2")
         b.read(fb.scale, fp + "scale")
     read_conv(b, me.out_proj, "memory_encoder.projection")
 

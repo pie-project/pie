@@ -499,7 +499,7 @@ fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
             &[Dtype::Bf16, Dtype::E4m3][..],
         ),
         (
-            "glm4(experts=16,layers=4,size=v45_air)",
+            "glm4(experts=16,layers=4,size=v4p5_air)",
             true,
             &[Dtype::Bf16, Dtype::E4m3],
         ),
@@ -607,8 +607,8 @@ const REORDERED: &str =
 /// and whether it routes its rows to experts.
 #[cfg(feature = "cuda")]
 const ANCHORED: [(&str, &[u32], bool); 4] = [
-    ("glm4(experts=16,layers=4,size=v45_air)", &[37, 100], true),
-    ("glm4(experts=16,layers=5,size=v47)", &[37, 100], true),
+    ("glm4(experts=16,layers=4,size=v4p5_air)", &[37, 100], true),
+    ("glm4(experts=16,layers=5,size=v4p7)", &[37, 100], true),
     ("gemma4(layers=1,size=e4b,vision=false)", &[37, 100], false),
     ("qwen35(size=micro)", &[37, 100], false),
 ];

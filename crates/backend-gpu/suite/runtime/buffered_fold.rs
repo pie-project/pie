@@ -7,7 +7,7 @@
 //! convs and scans, a conv no recurrence reads (the PLE conv of the qwen4
 //! package, `poem_compiler::rs::Feeds::Alone`), whose state a buffered fire
 //! would otherwise advance past rows a partial fold never takes, and the
-//! PLE's n-gram id window. qwen38_flash_next(size=micro) (gated delta and the PLE)
+//! PLE's n-gram id window. qwen4(size=micro) (gated delta and the PLE)
 //! and qwen35(size=tiny) (gated delta alone), each over its seeded checkpoint.
 //!
 //! A state is the fold it must be when its distance from it is under a

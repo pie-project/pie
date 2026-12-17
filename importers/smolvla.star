@@ -4,7 +4,7 @@
 # is read under its canonical name, the path of its field in the model's
 # state.
 
-load("./lib/codec.star", "flattened", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.star", "flattened", "read_expr", "read_tensor", "read_wb", "read_weight")
 
 def pick(m, f):
     return getattr(m, f) if m != None else None
@@ -43,10 +43,7 @@ def read_tower(b, t):
         biased(blk.fc2, bn("mlp.fc2"))
 
 def read_hf(b, s):
-    def biased(m, stem):
-        read_weight(b, m.w, stem + ".weight")
-        b.read(m.bias, stem + ".bias")
-
+    biased = lambda m, stem: read_wb(b, m, stem, quantized = "refuse")
     v = s.vlm
     v_pfx = "model.vlm_with_expert.vlm.model.text_model."
     read_weight(b, v.embed, v_pfx + "embed_tokens.weight")

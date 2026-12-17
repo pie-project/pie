@@ -2,15 +2,7 @@
 # `models/vit.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.star", "flattened")
-
-def read_ln(b, ln, stem):
-    b.read(ln.w, stem + ".weight")
-    b.read(ln.bias, stem + ".bias")
-
-def read_b(b, proj, stem):
-    b.read(proj.w, stem + ".weight")
-    b.read(proj.bias, stem + ".bias")
+load("./lib/codec.star", "flattened", "read_wb")
 
 def read_hf(b, s, c, p):
     """`ViTForImageClassification` (`p` = `vit.`) or a bare `ViTModel`
@@ -24,16 +16,16 @@ def read_hf(b, s, c, p):
     b.read_expr(enc.pos_embed, flattened(p + "embeddings.position_embeddings", [max_pos, c.hidden]))
     for l, w in enumerate(enc.layers):
         n = lambda leaf: "{}encoder.layer.{}.{}".format(p, l, leaf)
-        read_ln(b, w.norm1, n("layernorm_before"))
-        read_b(b, w.q, n("attention.attention.query"))
-        read_b(b, w.k, n("attention.attention.key"))
-        read_b(b, w.v, n("attention.attention.value"))
-        read_b(b, w.o, n("attention.output.dense"))
-        read_ln(b, w.norm2, n("layernorm_after"))
-        read_b(b, w.fc1, n("intermediate.dense"))
-        read_b(b, w.fc2, n("output.dense"))
-    read_ln(b, enc.layernorm, p + "layernorm")
-    read_b(b, enc.classifier, "classifier")
+        read_wb(b, w.norm1, n("layernorm_before"))
+        read_wb(b, w.q, n("attention.attention.query"))
+        read_wb(b, w.k, n("attention.attention.key"))
+        read_wb(b, w.v, n("attention.attention.value"))
+        read_wb(b, w.o, n("attention.output.dense"))
+        read_wb(b, w.norm2, n("layernorm_after"))
+        read_wb(b, w.fc1, n("intermediate.dense"))
+        read_wb(b, w.fc2, n("output.dense"))
+    read_wb(b, enc.layernorm, p + "layernorm")
+    read_wb(b, enc.classifier, "classifier")
 
 def recognizes(p):
     return (

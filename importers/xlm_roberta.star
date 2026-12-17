@@ -2,15 +2,11 @@
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
-load("./lib/codec.star", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.star", "read_expr", "read_tensor", "read_wb", "read_weight")
 
 def read_linear(b, w, stem, part = None):
     read_weight(b, w.w if w != None else None, stem + ".weight", part = part)
     read_tensor(b, w.bias if w != None else None, stem + ".bias", part = part)
-
-def read_norm(b, w, stem):
-    read_tensor(b, w.w, stem + ".weight")
-    read_tensor(b, w.bias, stem + ".bias")
 
 def read_hf(b, s, c, p):
     """A Transformers XLM-RoBERTa under the prefix `p` (`roberta.` for
@@ -26,17 +22,17 @@ def read_hf(b, s, c, p):
         return rows.transmute([c.hidden], stored(tt))
 
     read_expr(b, s.tok_type_bias, tt, token_type)
-    read_norm(b, s.emb_norm, p + "embeddings.LayerNorm")
+    read_wb(b, s.emb_norm, p + "embeddings.LayerNorm")
     for l, w in enumerate(s.layers):
         n = lambda leaf: "{}encoder.layer.{}.{}".format(p, l, leaf)
         read_linear(b, w.attn.q, n("attention.self.query"))
         read_linear(b, w.attn.k, n("attention.self.key"))
         read_linear(b, w.attn.v, n("attention.self.value"))
         read_linear(b, w.attn.o, n("attention.output.dense"))
-        read_norm(b, w.attn_norm, n("attention.output.LayerNorm"))
+        read_wb(b, w.attn_norm, n("attention.output.LayerNorm"))
         read_linear(b, w.fc1, n("intermediate.dense"))
         read_linear(b, w.fc2, n("output.dense"))
-        read_norm(b, w.ffn_norm, n("output.LayerNorm"))
+        read_wb(b, w.ffn_norm, n("output.LayerNorm"))
     if s.classifier != None:
         read_linear(b, s.classifier.dense, "classifier.dense")
         read_linear(b, s.classifier.out_proj, "classifier.out_proj")

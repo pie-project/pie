@@ -99,7 +99,7 @@ fn a_shifted_hc_pre_mix_serves_the_per_op_logits() {
     // The miniature's first layer, its dense planes bf16 and its experts
     // MXFP4.
     let fixture =
-        deployed_fixture("deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16-l1@experts=mxfp4");
+        deployed_fixture("deepseek4(size=v4p1_flash_mini)-bf16-mxfp4-kv-bf16-l1@experts=mxfp4");
 
     let profiles = Profiles::new("shifted-hc-pre-mix");
     let mut shell = load_stored(&fixture, CONTEXT, None, &profiles);

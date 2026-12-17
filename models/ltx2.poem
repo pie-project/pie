@@ -13,7 +13,8 @@ load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gate_sigmoid_mul_heads
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", conv_3d = "conv3d")
 load("./lib/norm.poem", "layernorm_no_scale", "rmsnorm_no_scale", "standardize")
-load("./lib/schedules.poem", "pinned_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
+load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "GEMMA4_TEXT_TOKENIZER")
 
 def embedder(in_dim, dim):
@@ -546,7 +547,7 @@ def ltx2(c, kv = None):
         switch("stream", ["latents", "audio", "context", "audio_context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        pinned_flow_sigmas(reading("schedule"), 64, DISTILLED, 1000)
+        pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, DISTILLED, TRAIN_STEPS)
         if s.te != None:
             s.te(reading("text"))
         s.dit(reading("denoise"))
@@ -603,6 +604,4 @@ SIZES = {
 def model(size = "2p5", kv_dtype = None):
     """LTX-2 of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at the deployment's."""
-    if size not in SIZES:
-        fail("LTX-2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return ltx2(SIZES[size], kv = getattr(dtype, kv_dtype) if kv_dtype != None else None)
+    return ltx2(sized("LTX-2", SIZES, size), kv = getattr(dtype, kv_dtype) if kv_dtype != None else None)

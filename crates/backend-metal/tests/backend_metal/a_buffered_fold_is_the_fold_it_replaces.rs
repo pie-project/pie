@@ -22,7 +22,7 @@ fn fixture() -> Option<PathBuf> {
 
 /// The micro the fixture was generated for: Qwen 4's graph, its widths
 /// toys, its layers the real model's kinds.
-const MICRO: &str = "qwen38_flash_next(size=micro)";
+const MICRO: &str = "qwen4(size=micro)";
 
 fn program() -> poem::star::Program {
     let models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");

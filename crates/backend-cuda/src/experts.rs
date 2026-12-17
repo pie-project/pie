@@ -908,9 +908,10 @@ mod tests {
     }
 
     fn a_host_declared_table_leaves_the_device_and_nothing_else_does() {
-        let trace = poem_compiler::catalog::deployment("qwen38_flash_next(size=mini)-bf16-kv-bf16")
-            .expect("the catalog ships the deployment")
-            .trace(Platform::Cuda);
+        let trace =
+            poem_compiler::catalog::deployment("qwen4(size=3p8_flash_next_mini)-bf16-kv-bf16")
+                .expect("the catalog ships the deployment")
+                .trace(Platform::Cuda);
         let at = |name: &str| {
             trace
                 .params

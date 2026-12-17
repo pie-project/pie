@@ -87,7 +87,7 @@ fn effective_op_count(trace: &Trace) -> usize {
 fn every_models_lib_composite_helper_is_anchored_by_its_cover() {
     let snippet = r#"
 load("//lib/norm.poem", "l2_clip", "rmsnorm", "rmsnorm_plus_one", "rmsnorm_per_head", "rmsnorm_per_head_plus_one", "rmsnorm_no_scale", "rmsnorm_grouped_plus_one", "rmsnorm_gated", "layernorm", "layernorm_no_scale", "standardize", "norm_gate")
-load("//lib/elemwise.poem", "message_mix", "residual_add", "gated_residual_add", "add_bias", "clamp", "clamp_learned", "snake", "gate_sigmoid_mul", "gate_sigmoid_mul_heads", "ple_gate", "modulate", "hadamard_plain")
+load("//lib/elemwise.poem", "message_mix", "residual_add", "gated_residual_add", "add_bias", "clamp", "clamp_learned", "snake", "gate_sigmoid_mul", "gate_sigmoid_mul_heads", "ple_gate", "modulate", "hadamard_plain", "hadamard_signed")
 load("//lib/mlp.poem", "glu", "gating", "relu2", "moe_bias_sum", "moe_sigmoid_gate_add")
 load("//lib/ssm.poem", "gdn_gates")
 load("//lib/attn.poem", "logit_softcap", "merge_lse", "mla_latents", "mla_latents_rope", "index_rope", "index_layernorm_rope")
@@ -131,6 +131,7 @@ _case("ple_gate", "fused.ple_gate", lambda p: p.export("out", ple_gate(p.rows("k
 _case("modulate_scale", "fused.modulate", lambda p: p.export("out", modulate(p.rows("x", 128), p.rows("m", 128), p.indices("lane"), "scale")))
 _case("modulate_scale_shift", "fused.modulate", lambda p: p.export("out", modulate(p.rows("x", 128), p.rows("m", 256), p.indices("lane"), "scale_shift")))
 _case("hadamard_plain", "fused.hadamard", lambda p: p.export("out", hadamard_plain(p.rows("x", 128), 64)))
+_case("hadamard_signed", "fused.hadamard", lambda p: p.export("out", hadamard_signed(p.rows("x", 128), 64, p.weight("s", [128]))))
 
 _case("glu_swiglu_packed", "fused.glu", lambda p: p.export("out", glu(p.rows("x", 256), gating.swiglu(), 128)))
 _case("glu_swiglu_sep", "fused.glu", lambda p: p.export("out", glu(p.rows("g", 128), gating.swiglu(), up = p.rows("u", 128))))

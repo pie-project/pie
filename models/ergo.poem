@@ -14,6 +14,7 @@ load("./lib/mlp.poem", "relu2")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_no_scale")
 load("./lib/peft.poem", "lora")
+load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "TEXT_TAGS", "markup")
 
 # Ergo's tokenizer: SentencePiece-style BPE (byte fallback, no leading space
@@ -288,6 +289,4 @@ SIZES = {
 
 def model(size = "1p1t"):
     """Ergo of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("Ergo is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return ergo(SIZES[size])
+    return ergo(sized("Ergo", SIZES, size))

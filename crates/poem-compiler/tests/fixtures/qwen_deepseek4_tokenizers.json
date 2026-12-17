@@ -3,7 +3,7 @@
   "file": "tokenizer.json",
   "sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
   "sizes": {
-   "deepseek4(size=v41_flash).poem": "deepseek-ai/DeepSeek-V4.1-Flash"
+   "deepseek4(size=v4p1_flash).poem": "deepseek-ai/DeepSeek-V4.1-Flash"
   },
   "vocab": 129280,
   "split": [
@@ -113,9 +113,9 @@
    "qwen3_4b.poem": "Qwen/Qwen3-4B",
    "qwen3_4b_2507.poem": "Qwen/Qwen3-4B-Instruct-2507",
    "qwen3_8b.poem": "Qwen/Qwen3-8B",
-   "qwen3_embed(size=qwen3_reranker_0p6b).poem": "Qwen/Qwen3-Reranker-0.6B",
-   "qwen3_embed(size=qwen3_reranker_4b).poem": "Qwen/Qwen3-Reranker-4B",
-   "qwen3_embed(size=qwen3_reranker_8b).poem": "Qwen/Qwen3-Reranker-8B"
+   "qwen3_embed(size=reranker_0p6b).poem": "Qwen/Qwen3-Reranker-0.6B",
+   "qwen3_embed(size=reranker_4b).poem": "Qwen/Qwen3-Reranker-4B",
+   "qwen3_embed(size=reranker_8b).poem": "Qwen/Qwen3-Reranker-8B"
   },
   "vocab": 151669,
   "split": [
@@ -200,7 +200,7 @@
   "file": "tokenizer.json",
   "sha256": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
   "sizes": {
-   "qwen3_embed(size=qwen3_embedding_0p6b).poem": "Qwen/Qwen3-Embedding-0.6B"
+   "qwen3_embed(size=embedding_0p6b).poem": "Qwen/Qwen3-Embedding-0.6B"
   },
   "vocab": 151669,
   "split": [
@@ -244,8 +244,8 @@
   "file": "tokenizer.json",
   "sha256": "83cdf8c3a34f68862319cb1810ee7b1e2c0a44e0864ae930194ddb76bb7feb8d",
   "sizes": {
-   "qwen3_embed(size=qwen3_embedding_4b).poem": "Qwen/Qwen3-Embedding-4B",
-   "qwen3_embed(size=qwen3_embedding_8b).poem": "Qwen/Qwen3-Embedding-8B"
+   "qwen3_embed(size=embedding_4b).poem": "Qwen/Qwen3-Embedding-4B",
+   "qwen3_embed(size=embedding_8b).poem": "Qwen/Qwen3-Embedding-8B"
   },
   "vocab": 151665,
   "split": [
@@ -323,7 +323,7 @@
   "file": "tokenizer.json",
   "sha256": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
   "sizes": {
-   "qwen38_flash_next.poem": "Qwen/Qwen3.8-Flash-Next"
+   "qwen4(size=3p8_flash_next).poem": "Qwen/Qwen3.8-Flash-Next"
   },
   "vocab": 248077,
   "split": [

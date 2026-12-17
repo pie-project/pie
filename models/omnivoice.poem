@@ -7,6 +7,7 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # OmniVoice's tokenizer, Qwen 3's and its markers after: byte-level BPE,
@@ -249,6 +250,4 @@ SIZES = {
 
 def model(size = "0p6b"):
     """OmniVoice of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("OmniVoice is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return omnivoice(SIZES[size])
+    return omnivoice(sized("OmniVoice", SIZES, size))

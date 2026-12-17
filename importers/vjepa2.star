@@ -2,25 +2,17 @@
 # `models/vjepa2.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.star", "flattened")
-
-def read_ln(b, ln, stem):
-    b.read(ln.w, stem + ".weight")
-    b.read(ln.bias, stem + ".bias")
-
-def read_b(b, proj, stem):
-    b.read(proj.w, stem + ".weight")
-    b.read(proj.bias, stem + ".bias")
+load("./lib/codec.star", "flattened", "read_wb")
 
 def read_block(b, blk, stem):
-    read_ln(b, blk.norm1, stem + ".norm1")
-    read_b(b, blk.q, stem + ".attention.query")
-    read_b(b, blk.k, stem + ".attention.key")
-    read_b(b, blk.v, stem + ".attention.value")
-    read_b(b, blk.proj, stem + ".attention.proj")
-    read_ln(b, blk.norm2, stem + ".norm2")
-    read_b(b, blk.fc1, stem + ".mlp.fc1")
-    read_b(b, blk.fc2, stem + ".mlp.fc2")
+    read_wb(b, blk.norm1, stem + ".norm1")
+    read_wb(b, blk.q, stem + ".attention.query")
+    read_wb(b, blk.k, stem + ".attention.key")
+    read_wb(b, blk.v, stem + ".attention.value")
+    read_wb(b, blk.proj, stem + ".attention.proj")
+    read_wb(b, blk.norm2, stem + ".norm2")
+    read_wb(b, blk.fc1, stem + ".mlp.fc1")
+    read_wb(b, blk.fc2, stem + ".mlp.fc2")
 
 def read_hf(b, s, c):
     """Transformers' `VJEPA2Model`: `encoder.` and `predictor.`."""
@@ -35,17 +27,17 @@ def read_hf(b, s, c):
     b.read(enc.patch_embed.bias, "encoder.embeddings.patch_embeddings.proj.bias")
     for l, blk in enumerate(enc.layers):
         read_block(b, blk, "encoder.layer.{}".format(l))
-    read_ln(b, enc.norm, "encoder.layernorm")
+    read_wb(b, enc.norm, "encoder.layernorm")
     pred = s.predictor
     b.read_expr(
         pred.mask_tokens,
         flattened("predictor.embeddings.mask_tokens", [c.pred_mask_tokens, c.pred_hidden]),
     )
-    read_b(b, pred.in_proj, "predictor.embeddings.predictor_embeddings")
+    read_wb(b, pred.in_proj, "predictor.embeddings.predictor_embeddings")
     for l, blk in enumerate(pred.layers):
         read_block(b, blk, "predictor.layer.{}".format(l))
-    read_ln(b, pred.norm, "predictor.layernorm")
-    read_b(b, pred.out_proj, "predictor.proj")
+    read_wb(b, pred.norm, "predictor.layernorm")
+    read_wb(b, pred.out_proj, "predictor.proj")
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`

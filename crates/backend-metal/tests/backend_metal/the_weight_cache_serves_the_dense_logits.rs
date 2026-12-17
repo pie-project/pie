@@ -455,9 +455,9 @@ fn a_mixtures_dense_experts_serve_the_dense_logits_nemotron() {
 
 /// A gated-delta hybrid with a conv no deferred recurrence reads.
 #[test]
-fn a_mixtures_dense_experts_serve_the_dense_logits_qwen38_flash_next() {
+fn a_mixtures_dense_experts_serve_the_dense_logits_qwen4_3p8_flash_next() {
     let _device = crate::device_alone();
-    experts("qwen38_flash_next(size=mini)");
+    experts("qwen4(size=3p8_flash_next_mini)");
 }
 
 #[test]
@@ -518,7 +518,7 @@ fn a_mixtures_quantized_experts_serve_the_whole_logits_affine() {
 fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4() {
     let _device = crate::device_alone();
     quantized(
-        "deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        "deepseek4(size=v4p1_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
         WeightKind::Expert,
     );
 }
@@ -540,7 +540,7 @@ fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4_biased() {
 #[test]
 fn a_mixtures_released_experts_and_mxfp8_tables_serve_the_whole_logits() {
     let _device = crate::device_alone();
-    const NAME: &str = "deepseek4(size=v41_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
+    const NAME: &str = "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
     if backend_metal::device::present() {
         let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(NAME);
         for held in [false, true] {
@@ -581,7 +581,7 @@ fn quantized_per_layer_tables_serve_the_whole_logits() {
 fn a_mixtures_quantized_experts_serve_the_whole_logits_affine_u2() {
     let _device = crate::device_alone();
     quantized(
-        "qwen38_flash_next(size=mini)-u4g64-u2g128-kv-bf16",
+        "qwen4(size=3p8_flash_next_mini)-u4g64-u2g128-kv-bf16",
         WeightKind::Expert,
     );
 }
@@ -640,11 +640,11 @@ fn an_unclaimed_quantized_weight_is_read_whole_in_place() {
             WeightKind::Expert,
         ),
         (
-            "deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+            "deepseek4(size=v4p1_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
             WeightKind::Expert,
         ),
         (
-            "deepseek4(size=v41_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
+            "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
             WeightKind::Rows,
         ),
     ] {
@@ -700,7 +700,7 @@ fn a_weight_read_in_place_through_several_windows_serves_the_same_logits() {
     }
     for name in [
         "qwen3_moe(experts=16,layers=4,size=30b_a3b)-u4g64-kv-bf16",
-        "deepseek4(size=v41_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
+        "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
     ] {
         let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);
         assert!(
@@ -977,7 +977,7 @@ fn a_ring_filled_biased_mxfp4_load_lands_the_seated_logits() {
     }
 }
 
-const DSV41: &str = "deepseek4(size=v41_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
+const DSV41: &str = "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
 
 /// Miniature `name` held twice: its pool seating every atom (the logits it
 /// lands), and its pool cut to the seats and half the atoms' chunks, so it

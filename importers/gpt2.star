@@ -4,11 +4,7 @@
 # `transformer.` names. Each weight is read under its canonical name, the
 # path of its field in the model's state.
 
-load("./lib/codec.star", "read_expr", "read_tensor")
-
-def read_ln(b, ln, stem):
-    read_tensor(b, ln.w, stem + ".weight")
-    read_tensor(b, ln.bias, stem + ".bias")
+load("./lib/codec.star", "read_expr", "read_tensor", "read_wb")
 
 def read_conv1d(b, proj, stem):
     """A Conv1D projection, stored `[in, out]`, read turned to `[out, in]`."""
@@ -20,13 +16,13 @@ def read_conv1d(b, proj, stem):
 def read_hf(b, s, pfx):
     read_tensor(b, s.wte, pfx + "wte.weight")
     read_tensor(b, s.wpe, pfx + "wpe.weight")
-    read_ln(b, s.ln_f, pfx + "ln_f")
+    read_wb(b, s.ln_f, pfx + "ln_f")
     for l, w in enumerate(s.layers):
         n = lambda leaf: "{}h.{}.{}".format(pfx, l, leaf)
-        read_ln(b, w.ln_1, n("ln_1"))
+        read_wb(b, w.ln_1, n("ln_1"))
         read_conv1d(b, w.attn.c_attn, n("attn.c_attn"))
         read_conv1d(b, w.attn.c_proj, n("attn.c_proj"))
-        read_ln(b, w.ln_2, n("ln_2"))
+        read_wb(b, w.ln_2, n("ln_2"))
         read_conv1d(b, w.mlp.c_fc, n("mlp.c_fc"))
         read_conv1d(b, w.mlp.c_proj, n("mlp.c_proj"))
 

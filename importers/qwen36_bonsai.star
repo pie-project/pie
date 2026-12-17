@@ -2,7 +2,8 @@
 # `models/qwen36_bonsai.poem` makes. Each weight is read under its canonical
 # name, the path of its field in the model's state.
 
-load("./lib/codec.star", "fused", "read_expr", "read_tensor")
+load("./lib/codec.star", "held", "read_expr", "read_fused", "read_tensor", "spelled")
+load("./lib/gguf.star", "v_head_order")
 
 # How a Ternary-Bonsai checkpoint is read: Prism's GGUF, its three rotation
 # sign diagonals decoded from `prism.hadamard.sign_{widths,values}`; or the
@@ -22,34 +23,6 @@ def read_over(b, w, name, over):
         b.reads_leaf(w, name)
         return
     b.read_over(w, name, over)
-
-def read_fused(b, legs, name, rows = None):
-    """The weights `legs` from the one tensor `name`: `codec.fused`, its
-    tensor noted for each leg while the reads are probed."""
-    if not b.reads_weights:
-        for w in legs:
-            b.reads_leaf(w, name)
-        return
-    fused(b, legs, name, rows = rows)
-
-def spelled(names):
-    for name in names:
-        if has(name):
-            return name
-    return None
-
-def held(names):
-    name = spelled(names)
-    if name == None:
-        shape("` or `".join(names))
-    return name
-
-def v_head_reorder_rows(prefix, heads, width, k_heads, rep):
-    idx = list(range(prefix))
-    for p in range(heads):
-        base = prefix + ((p % rep) * k_heads + p // rep) * width
-        idx.extend(range(base, base + width))
-    return idx
 
 def decode_signs(block_size):
     mode = attribute_value(SIGN_MODE_KEY)
@@ -93,7 +66,7 @@ def read_gguf(b, s, c):
     width = c.v_dim
     rep = heads // c.k_heads
     untile = tiled and rep > 1
-    sigma = lambda prefix, w: v_head_reorder_rows(prefix, heads, w, c.k_heads, rep)
+    sigma = lambda prefix, w: v_head_order(prefix, heads, w, c.k_heads, rep)
 
     for l, w in enumerate(s.layers):
         n = lambda leaf: "blk.{}.{}".format(l, leaf)

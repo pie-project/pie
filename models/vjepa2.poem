@@ -12,6 +12,7 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def vit_block(dim, head_dim, inter, rope_dims, rotary_dim, theta, eps):
     """Pre-LN ViT block with 3D factorized RoPE and exact GELU MLP."""
@@ -214,6 +215,4 @@ def model(size = "vitl", layers = None):
     """The vjepa2 model at the size `size` names (`vitl`, `vitg`, `mini`),
     `layers` deep where it is given (a miniature reading its checkpoint's
     first layers)."""
-    if size not in SIZES:
-        fail("vjepa2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return vjepa2(SIZES[size], layers)
+    return vjepa2(sized("vjepa2", SIZES, size, layers = layers), layers)

@@ -119,7 +119,7 @@ fn hybrid(c: &Hybrid) -> Tensors {
 }
 
 #[test]
-fn qwen36_reads_its_release_whole() {
+fn qwen35_3p6_reads_its_release_whole() {
     let release = hybrid(&Hybrid {
         vocab: 248_320,
         hidden: 2048,
@@ -133,11 +133,11 @@ fn qwen36_reads_its_release_whole() {
         next: false,
     })
     .release();
-    reads_whole("qwen36.poem", &["size=35b_a3b_mini"], &release);
+    reads_whole("qwen35.poem", &["size=3p6_35b_a3b_mini"], &release);
 }
 
 #[test]
-fn qwen38_reads_its_release_whole() {
+fn qwen35_3p8_reads_its_release_whole() {
     let release = hybrid(&Hybrid {
         vocab: 248_320,
         hidden: 5120,
@@ -151,11 +151,11 @@ fn qwen38_reads_its_release_whole() {
         next: false,
     })
     .release();
-    reads_whole("qwen38.poem", &["size=27b_mini"], &release);
+    reads_whole("qwen35.poem", &["size=3p8_27b_mini"], &release);
 }
 
 #[test]
-fn ornith15_reads_its_release_whole() {
+fn qwen35_ornith1p5_reads_its_release_whole() {
     let release = hybrid(&Hybrid {
         vocab: 248_320,
         hidden: 4096,
@@ -169,11 +169,11 @@ fn ornith15_reads_its_release_whole() {
         next: false,
     })
     .release();
-    reads_whole("ornith15.poem", &["size=397b_mini"], &release);
+    reads_whole("qwen35.poem", &["size=ornith1p5_397b_mini"], &release);
 }
 
 #[test]
-fn qwen3_next_reads_its_release_whole() {
+fn qwen35_next_reads_its_release_whole() {
     let release = hybrid(&Hybrid {
         vocab: 151_936,
         hidden: 2048,
@@ -187,7 +187,7 @@ fn qwen3_next_reads_its_release_whole() {
         next: true,
     })
     .release();
-    reads_whole("qwen3_next.poem", &["size=80b_a3b_mini"], &release);
+    reads_whole("qwen35.poem", &["size=next_80b_a3b_mini"], &release);
 }
 
 /// A Llama trunk under `model.`: `n` layers of width `h`, `q` and `kv`

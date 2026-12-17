@@ -7,6 +7,7 @@
 # path of its field in the model's state.
 
 load("./lib/codec.star", "bank", "dequantized", "kept", "land", "read_tensor", "read_weight")
+load("./lib/rope.star", "turns_at")
 
 def named(a, at):
     """`a`'s weights, each beside the name `at` gives its transformers leaf,
@@ -114,8 +115,7 @@ def checkpoints(b, s, m):
         "hf",
         recognizes = lambda ckpt: has("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
         # DeepSeek-V3.2 stores the same names, and GLM-5 the same names
-        # at GLM-5.3's extents: the configuration tells them, under the key
-        # of Transformers 4 and that of 5.
-        states = {"rope_theta": c.theta, "rope_parameters.rope_theta": c.theta},
+        # at GLM-5.3's extents: the configuration tells them.
+        states = turns_at(c.theta),
         extra = read,
     )]

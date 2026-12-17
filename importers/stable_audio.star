@@ -4,7 +4,7 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.star", "read_expr", "read_tensor")
+load("./lib/codec.star", "read_expr", "read_tensor", "read_wb")
 
 def held_of(names):
     """The first of `names` the checkpoint holds: a weight-normed release
@@ -18,10 +18,6 @@ def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`m.dims` its dimensions)."""
     c = m.dims
-
-    def read_b(reads, proj, stem):
-        read_tensor(reads, proj.w, stem + ".weight")
-        read_tensor(reads, proj.bias, stem + ".bias")
 
     def read_gb(reads, ln, stem):
         read_tensor(reads, ln.w, stem + ".gamma")
@@ -47,15 +43,15 @@ def checkpoints(b, s, m):
         d = m.dit
         cp = "conditioner.conditioners."
         read_tensor(reads, d.sec_start.freqs, cp + "seconds_start.embedder.embedding.0.weights")
-        read_b(reads, d.sec_start.proj, cp + "seconds_start.embedder.embedding.1")
+        read_wb(reads, d.sec_start.proj, cp + "seconds_start.embedder.embedding.1")
         read_tensor(reads, d.sec_total.freqs, cp + "seconds_total.embedder.embedding.0.weights")
-        read_b(reads, d.sec_total.proj, cp + "seconds_total.embedder.embedding.1")
+        read_wb(reads, d.sec_total.proj, cp + "seconds_total.embedder.embedding.1")
 
         mp = "model.model."
         tf = mp + "timestep_features.weight"
         read_expr(reads, d.t_freqs, tf, lambda: src(tf).transmute([c.fourier_dim], stored(tf)))
-        read_b(reads, d.t_fc1, mp + "to_timestep_embed.0")
-        read_b(reads, d.t_fc2, mp + "to_timestep_embed.2")
+        read_wb(reads, d.t_fc1, mp + "to_timestep_embed.0")
+        read_wb(reads, d.t_fc2, mp + "to_timestep_embed.2")
         read_tensor(reads, d.cond_fc1, mp + "to_cond_embed.0.weight")
         read_tensor(reads, d.cond_fc2, mp + "to_cond_embed.2.weight")
         read_tensor(reads, d.global_fc1, mp + "to_global_embed.0.weight")
@@ -78,8 +74,8 @@ def checkpoints(b, s, m):
             read_tensor(reads, layer.cross_kv, lp + "cross_attn.to_kv.weight")
             read_tensor(reads, layer.cross_out, lp + "cross_attn.to_out.weight")
             read_gb(reads, layer.ff_norm, lp + "ff_norm")
-            read_b(reads, layer.ff1, lp + "ff.ff.0.proj")
-            read_b(reads, layer.ff2, lp + "ff.ff.2")
+            read_wb(reads, layer.ff1, lp + "ff.ff.0.proj")
+            read_wb(reads, layer.ff2, lp + "ff.ff.2")
 
         ep = "pretransform.model.encoder.layers."
         read_wn_conv(reads, m.vae_enc.first, ep + "0")

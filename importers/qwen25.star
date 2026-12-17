@@ -5,7 +5,7 @@
 # field in the model's state.
 
 load("./lib/codec.star", "plain_decoder", "read_weight")
-load("./qwen3.star", "turns_at")
+load("./lib/rope.star", "turns_at")
 
 def read_hf(b, s):
     read_weight(b, s.embed, "model.embed_tokens.weight")

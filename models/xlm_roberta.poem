@@ -18,6 +18,7 @@
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm")
 load("./lib/pool.poem", "pooled", "pooled_embedding")
+load("./lib/sizes.poem", "sized")
 
 # XLM-RoBERTa's SentencePiece unigram: 250002 ids, its five specials.
 TOKENIZER = tokenizer.unigram(
@@ -157,12 +158,6 @@ def xlm_roberta(c, layers = None):
         # no API route of this build serves it.
     )
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
-
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # BGE-M3 (`BAAI/bge-m3`): 24 XLM-RoBERTa layers at 1024 wide, 8192 positions,
@@ -229,11 +224,4 @@ def model(size = "multilingual_e5_large", layers = None, kv_dtype = None):
     """XLM-RoBERTa of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("XLM-RoBERTa is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return xlm_roberta(c, layers = layers)
+    return xlm_roberta(sized("XLM-RoBERTa", SIZES, size, layers = layers, kv_dtype = kv_dtype), layers = layers)

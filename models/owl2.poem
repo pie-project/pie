@@ -12,7 +12,9 @@
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
+load("./lib/mlp.poem", "quick_gelu")
 load("./lib/nn.poem", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 # CLIP's tokenizer: byte-level BPE over lowercased, NFC-normalized text, its
 # whitespace collapsed, each word's last piece ending in `</w>`; its split
@@ -30,11 +32,6 @@ TOKENIZER = tokenizer.byte_bpe(
     # What the release wraps every encoding in.
     roles = {"bos": "<|startoftext|>", "eos": "<|endoftext|>"},
 )
-
-def quick_gelu(x):
-    """CLIP QuickGELU activation `x * sigmoid(1.702 * x)` in F32."""
-    xf = x.cast(dtype.f32)
-    return (xf * (xf * 1.702).sigmoid()).cast(x.dtype)
 
 def elu_plus_one(x):
     """Positive logit scale `ELU(x) + 1 = x + 1 (x > 0) else exp(x)`."""
@@ -271,6 +268,4 @@ SIZES = {
 
 def model(size = "base_patch16"):
     """OWLv2 of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("OWLv2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return owl2(SIZES[size])
+    return owl2(sized("OWLv2", SIZES, size))

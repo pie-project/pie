@@ -142,11 +142,7 @@ const SHIPPED: &[(&str, &str, Pooling)] = &[
         "logits",
         Pooling::First,
     ),
-    (
-        "qwen3_embed(size=qwen3_reranker_0p6b)",
-        "logits",
-        Pooling::Last,
-    ),
+    ("qwen3_embed(size=reranker_0p6b)", "logits", Pooling::Last),
 ];
 
 #[test]
