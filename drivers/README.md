@@ -180,9 +180,7 @@ template of its own.
 | `llama(size=mixtral_8x22b)` | `driver = "inst"` | `driver_args = { format = "v3" }` |
 | `llama(size=mixtral_8x7b_instruct)` | `driver = "inst"` | `driver_args = { format = "v1" }` |
 | `llama3` | `driver = "llama"` | `driver_args = { format = "llama31" }` |
-| `llama4_maverick_17b_128e` | `driver = "llama"` | `driver_args = { format = "llama4" }` |
-| `llama4_mini` | `driver = "llama"` | `driver_args = { format = "llama4" }` |
-| `llama4_scout_17b_16e` | `driver = "llama"` | `driver_args = { format = "llama4" }` |
+| `llama4` | `driver = "llama"` | `driver_args = { format = "llama4" }` |
 | `mimo2(layers=6,size=flash)` | `driver = "mimo"` | |
 | `mimo2(size=flash)` | `driver = "mimo"` | |
 | `mimo2(size=flash_mini)` | `driver = "mimo"` | |
