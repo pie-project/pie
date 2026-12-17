@@ -182,7 +182,6 @@ template of its own.
 | `minimax_m3(experts=8,layers=6,size=m31_flash)` | `driver = "minimax.wasm"` | `args = { format = "m3p1" }` |
 | `minimax_m3(size=m3)` | `driver = "minimax.wasm"` | `args = { format = "m3" }` |
 | `minimax_m3(size=m31_flash)` | `driver = "minimax.wasm"` | `args = { format = "m3p1" }` |
-| `mistral3` | `driver = "inst.wasm"` | `args = { format = "mistral_small_3p1 (size=devstral_small_24b: devstral; size=ministral_8b: v3_tight; size=mini: v7)" }` |
 | `mistral3(size=devstral_small_24b)` | `driver = "inst.wasm"` | `args = { format = "devstral" }` |
 | `mistral3(size=mini)` | `driver = "inst.wasm"` | `args = { format = "v7" }` |
 | `mistral3(size=ministral_8b)` | `driver = "inst.wasm"` | `args = { format = "v3_tight" }` |
@@ -205,7 +204,6 @@ template of its own.
 | `p_image(size=oss)` | `driver = "latent.wasm"` | `args = { format = "plain" }` |
 | `paddleocr_vl` | `driver = "turns.wasm"` | `args = { format = "paddleocr_vl" }` |
 | `phi2` | `driver = "turns.wasm"` | `args = { stop = "<\|endoftext\|>" }` |
-| `phi4` | `driver = "turns.wasm"` | `args = { format = "phi4 (size=mini_3p8b, mini_sim: phi4_mini)" }` |
 | `phi4(size=14b)` | `driver = "turns.wasm"` | `args = { format = "phi4" }` |
 | `phi4(size=mini_3p8b)` | `driver = "turns.wasm"` | `args = { format = "phi4_mini" }` |
 | `phi4(size=mini_sim)` | `driver = "turns.wasm"` | `args = { format = "phi4_mini" }` |
