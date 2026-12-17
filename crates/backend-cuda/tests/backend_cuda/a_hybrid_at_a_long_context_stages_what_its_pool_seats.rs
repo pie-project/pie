@@ -42,11 +42,7 @@ impl Drop for Scratch {
 
 fn program() -> Program {
     let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let read = |path: &Path| std::fs::read_to_string(path).expect("a model's file is read");
-    let mut files = vec![(ENTRY.to_string(), read(&models.join(ENTRY)))];
-    files.extend(poem::star::shared_files(&models).expect("the shared files are read"));
-    let source = Source::files(files).expect("the files are held");
-    poem_compiler::catalog::open_spelled(&source, ENTRY).unwrap_or_else(|why| panic!("{why:#}"))
+    poem_compiler::catalog::open_spelled(&Source::dir(models), ENTRY).unwrap_or_else(|why| panic!("{why:#}"))
 }
 
 /// The trace's planes seeded by name, small around zero (a norm's around

@@ -429,7 +429,7 @@ mod tests {
     fn checkpoint_serving_every_case() {
         a_plane_is_found_by_its_name_and_not_by_where_it_sits();
         the_fill_rebuilds_the_image_from_one_object_and_sees_a_changed_byte();
-        an_ordinary_checkpoint_is_not_a_serving_artifact();
+        an_ordinary_checkpoint_serves_its_planes_as_stored();
     }
 
     fn a_plane_is_found_by_its_name_and_not_by_where_it_sits() {
@@ -527,7 +527,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn an_ordinary_checkpoint_is_not_a_serving_artifact() {
+    fn an_ordinary_checkpoint_serves_its_planes_as_stored() {
         let dir = tmp("plain");
         let path = dir.join("plain.zt");
         let mut writer = checkpoint::file::write::Writer::create(&path, &BTreeMap::new()).unwrap();
@@ -541,7 +541,11 @@ mod tests {
         };
         writer.add_tensor(&decl, &[0u8; 16]).unwrap();
         writer.finish().unwrap();
-        assert!(Serving::open(&path, &trace(&["embed"]), &ModelContract::default()).is_none());
+        // An artifact carries no layout record: an ordinary checkpoint is
+        // served, each plane as stored.
+        let serving = Serving::open(&path, &trace(&["embed"]), &ModelContract::default())
+            .expect("a checkpoint with no layout record is served");
+        assert_eq!(serving.plane(0).map(<[u8]>::len), Some(16));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

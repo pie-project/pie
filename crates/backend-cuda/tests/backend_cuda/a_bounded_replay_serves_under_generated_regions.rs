@@ -49,7 +49,13 @@ fn program() -> Program {
         entry = entry.replace(from, to);
     }
     let mut files = vec![(ENTRY.to_string(), entry)];
-    files.extend(poem::star::shared_files(&models).expect("the shared files are read"));
+    // The entry is a family's file too: its edited text stands for it.
+    files.extend(
+        poem::star::shared_files(&models)
+            .expect("the shared files are read")
+            .into_iter()
+            .filter(|(name, _)| name != ENTRY),
+    );
     let source = Source::files(files).expect("the files are held");
     Program::open(&source, ENTRY).unwrap_or_else(|why| panic!("{why:#}"))
 }
