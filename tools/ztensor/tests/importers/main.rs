@@ -7,4 +7,5 @@ mod common;
 
 mod audio_out;
 mod llama;
+mod qwen;
 mod vlm;

@@ -388,7 +388,7 @@ fn a_diffusion_transformers_q_and_k_norm_their_shares() {
 /// on every rank: split two ways it runs every op one rank does.
 #[test]
 fn a_host_table_is_cut_by_its_rows_and_the_indexer_runs_whole() {
-    const ROW: &str = "qwen38_flash_next_mini-bf16-kv-bf16";
+    const ROW: &str = "qwen38_flash_next(size=mini)-bf16-kv-bf16";
     let whole = crate::catalog::deployment(ROW)
         .expect("the one-rank row")
         .trace(Platform::Cuda);

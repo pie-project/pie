@@ -170,7 +170,7 @@ mod tests {
     /// clean but hangs the chip): flux2-mini's denoise with a K / V column's foot on a unit.
     #[test]
     fn blocks_that_share_a_pe_are_refused() {
-        let t = trace("flux2_mini-bf16-kv-bf16");
+        let t = trace("flux2(size=mini)-bf16-kv-bf16");
         let s = crate::kernels_cerebras::compile::stream::shape_of(&t, "denoise", 16).unwrap();
         let p = crate::kernels_cerebras::compile::stream::build::program(&t, s, true).unwrap();
         let pr = super::problem(&p.stream, &p.stream.wiring()).unwrap();
@@ -198,7 +198,7 @@ mod tests {
     /// denoise (one and three bands) and Qwen3-0.6B's decode units.
     #[test]
     fn the_pinned_placement_is_the_stream_program() {
-        let t = trace("flux2_mini-bf16-kv-bf16");
+        let t = trace("flux2(size=mini)-bf16-kv-bf16");
         let s = crate::kernels_cerebras::compile::stream::shape_of(&t, "denoise", 64).unwrap();
         same(
             &crate::kernels_cerebras::compile::stream::build::program(&t, s, true).unwrap(),

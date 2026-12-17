@@ -1219,7 +1219,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{m} parses"))
                 .trace(poem_ir::Platform::Cerebras)
         };
-        let mini = trace("flux2_mini-bf16-kv-bf16");
+        let mini = trace("flux2(size=mini)-bf16-kv-bf16");
         keep();
         // compile on load's text and denoise, the stream regime's denoise, the VAE's grid and
         // tiled programs
@@ -1256,7 +1256,7 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&out);
         // klein at 1024²: its program in memory (its tapes' files are not the check's)
-        let klein = trace("flux2_klein_4b-bf16-kv-bf16");
+        let klein = trace("flux2(size=klein_4b)-bf16-kv-bf16");
         let rows = [("context".to_string(), 512), ("latents".to_string(), 4096)];
         let b = crate::kernels_cerebras::compile::floorplan::stream::Bounds::system();
         let mut ko = o("denoise");

@@ -3112,8 +3112,16 @@ fn evaluate(
         .map(|file| (file.clone(), library.modules[file].clone()))
         .collect();
     // Every file but the entry is a library: a family's file and the
-    // helpers under `lib/` alike stay evaluated for the next entry.
-    library.modules.retain(|file, _| file != key);
+    // helpers under `lib/` alike stay evaluated for the next entry. A
+    // library over the entry (a family loading another's file, opened as an
+    // entry here) goes with it, as its loads name a file no longer held.
+    let over: Vec<String> = library
+        .modules
+        .keys()
+        .filter(|file| library.order_of(file).iter().any(|f| f == key))
+        .cloned()
+        .collect();
+    library.modules.retain(|file, _| !over.contains(file));
     let model = entry_model(&modules[key], key, args)?;
     if model.value().downcast_ref::<FrozenModel>().is_none() {
         anyhow::bail!(
