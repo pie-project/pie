@@ -2,7 +2,6 @@
 //! chat by the template.
 
 use compat::ChatRequest;
-use compat::vision::Vision;
 use inferlet::pieces::{Mark, Pieces, Span};
 
 use crate::template::Template;
@@ -16,9 +15,9 @@ pub fn build(
     req: &ChatRequest,
     t: &Template,
     bos: Option<u32>,
-    vision: Option<&Vision>,
-    encode: impl Fn(&[(Mark, &str)]) -> Vec<u32>,
+    encode: impl Fn(&[(Mark, &str)]) -> Result<Vec<u32>, String>,
 ) -> Result<Prompt, String> {
+    let vision = t.vision.as_ref();
     build_with(req, t, bos, encode, |bytes| {
         vision.ok_or("this model reads no pictures")?.picture(bytes)
     })
@@ -29,30 +28,39 @@ pub fn build_with<P>(
     req: &ChatRequest,
     t: &Template,
     bos: Option<u32>,
-    encode: impl Fn(&[(Mark, &str)]) -> Vec<u32>,
+    encode: impl Fn(&[(Mark, &str)]) -> Result<Vec<u32>, String>,
     see: impl Fn(&[u8]) -> Result<(Span, P), String>,
 ) -> Result<Prompt<P>, String> {
     let mut images = Vec::new();
-    let text =
-        |raw: &str| compat::prompt::after_bos(raw, bos, |raw| encode(&[(Mark::Control, raw)]));
-    let pieces = match compat::prompt::completion(req, text) {
-        Some(pieces) => pieces,
+    let opened = match (&req.prompt_tokens, &req.raw_prompt) {
+        (None, Some(raw)) => {
+            let body = encode(&[(Mark::Control, raw)])?;
+            Some(compat::prompt::after_bos(raw, bos, |_| body))
+        }
+        _ => compat::prompt::completion(req, compat::prompt::as_is),
+    };
+    let (pieces, prefix) = match opened {
+        Some(opened) => opened,
         None => match &t.chat {
-            Some(chat) => chat.write(req, |pieces, bytes| {
-                let (span, image) = see(bytes)?;
-                pieces.span(span);
-                images.push(image);
-                Ok(())
-            })?,
-            None => Pieces::new(),
+            Some(chat) => (
+                chat.write(req, |pieces, bytes| {
+                    let (span, image) = see(bytes)?;
+                    pieces.span(span);
+                    images.push(image);
+                    Ok(())
+                })?,
+                0,
+            ),
+            None => (Pieces::new(), 0),
         },
     };
-    let prompt = compat::prompt::encoded(&pieces, encode);
+    let prompt = compat::prompt::encoded(&pieces, encode, || bos)?;
     Ok(Prompt {
         tokens: prompt.tokens,
         images,
         at: prompt.media,
         ends: prompt.ends,
+        prefix,
     })
 }
 
@@ -61,10 +69,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn bytes(run: &[(Mark, &str)]) -> Vec<u32> {
-        run.iter()
+    fn bytes(run: &[(Mark, &str)]) -> Result<Vec<u32>, String> {
+        Ok(run
+            .iter()
             .flat_map(|(_, text)| text.bytes().map(u32::from))
-            .collect()
+            .collect())
     }
 
     #[test]
@@ -76,6 +85,7 @@ mod tests {
             build_with(req, &t, bos, bytes, |_| Ok((Span::default(), ()))).unwrap()
         };
         assert_eq!(built(&req, Some(1)).tokens, vec![1, 97, 98]);
+        assert_eq!(built(&req, Some(1)).prefix, 1);
         assert_eq!(built(&req, Some(1)).ends, vec![3]);
         assert_eq!(built(&req, Some(97)).tokens, vec![97, 98]);
         assert_eq!(built(&req, None).tokens, vec![97, 98]);

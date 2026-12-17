@@ -41,8 +41,7 @@ async fn serve(
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
     let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
-    let prefix = model.prefix_tokens(&call.req);
-    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+    let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
     Ok(reply.await)
@@ -56,14 +55,16 @@ refuses are a server error. `turn::serve` generates each choice (sampling,
 drafting, logprobs, stop tokens and stop sequences, the stream's events) and
 sends the reply, given what is the family's own:
 
-- how many tokens the prompt puts ahead of a completion's text, which its
-  echo does not spell;
 - the tokens that end its turn;
-- `open`: one choice's prompt (`compat::prompt`), the grammar its answer is
-  held to, and the reader of its answer (`turn::Opened`).
+- `open`: one choice's prompt (`compat::prompt`, which counts the tokens it
+  puts ahead of a completion's text, those its echo does not spell), the
+  grammar its answer is held to, and the reader of its answer
+  (`turn::Opened`).
 
-A request the template cannot hold is refused before `serve`, by the
-driver's own check (`compat::refusal` answers its error).
+A request the template cannot hold is refused by `open`, as a
+`compat::ApiError` in the request's own API shape (`protocol.invalid`); a
+failure of the model's is a server error in that shape too, 503 where the
+pool is full.
 
 The reader implements `compat::demux::Read`: it takes the answer a token at
 a time and gives back `Event`s (reasoning, content, a tool call). A family
@@ -76,11 +77,30 @@ Python call lists or as XML elements.
 `compat::guide` holds what a grammar is that no family owns: the call a
 `tool_choice` forces, a `response_format`'s document or structural tag, and
 how the two exclude each other. A family writes its calls' grammar (or holds
-a document its own way) and leaves the rest to it. `past_thinking` holds a
-whole-answer grammar past the thinking block that a cue opened.
+a document its own way) and leaves the rest to it. `compat::demux::past_thinking`
+holds a whole-answer grammar past the thinking block that a cue opened.
 
 A family's tests read an answer whole through `compat::turn::answer`, which
 runs the same stop filter and call naming as a served reply.
+
+## The drivers that answer no chat
+
+- `embed`: OpenAI's `/v1/embeddings` over a model that pools each input to a
+  vector.
+- `latent`: OpenAI's `/v1/images/generations` over a diffusion model.
+- `florence`: Florence-2's tasks over the OpenAI chat API.
+- `asr`: OpenAI's `/v1/audio/transcriptions` and `/v1/audio/translations`
+  over Qwen3-ASR (`qwen3_asr`).
+- `tts`: OpenAI's `/v1/audio/speech` over Qwen3-TTS (`qwen3_tts`).
+
+```toml
+[routes]
+"/v1/audio/transcriptions" = "asr.wasm"
+"/v1/audio/translations" = "asr.wasm"
+"/v1/audio/speech" = "tts.wasm"
+```
+
+Each states its route's `args` in its crate's documentation.
 
 ## The lines of each model
 

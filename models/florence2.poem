@@ -362,6 +362,9 @@ def florence2(c, layers = None):
         dims = c,
         parts = {"vision": "tower"},
         precisions = precisions,
+        # The first id of the tokens the processor adds past the tokenizer's
+        # vocabulary (`<od>`, then the locations and the rest of its tasks').
+        meta = {"added_from": 50265},
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.

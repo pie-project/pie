@@ -4,8 +4,8 @@
 //! codes, embedded and summed, are the talker's next row. The codec's
 //! readings then turn the frames into 24 kHz audio, handed on a piece at a
 //! time as the frames come, each piece as long as the device's pace allows.
-//! The codec's codes, its control tokens and its speakers are Qwen3-TTS's,
-//! stated here.
+//! The codec's control codes are the model's to state (its meta's `codec`);
+//! its books' sizes and its speakers are Qwen3-TTS's, stated here.
 
 use inferlet::eta::prelude::*;
 use inferlet::model;
@@ -17,13 +17,50 @@ const TALKER_CODES: u32 = 3072;
 const ZERO: u32 = TALKER_CODES + 15 * BOOK;
 const BOOK: u32 = 2048;
 const BOOKS: usize = 16;
-const PAD: u32 = 2148;
-const BOS: u32 = 2149;
-const EOS: u32 = 2150;
-const THINK: u32 = 2154;
-const NO_THINK: u32 = 2155;
-const THINK_BOS: u32 = 2156;
-const THINK_EOS: u32 = 2157;
+
+/// The codec's control codes, as the model states them (its meta's
+/// `codec`: the release's `talker_config.codec_*_id`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Codec {
+    pub pad: u32,
+    pub bos: u32,
+    pub eos: u32,
+    pub think: u32,
+    pub no_think: u32,
+    pub think_bos: u32,
+    pub think_eos: u32,
+}
+
+impl Codec {
+    /// The codes `meta` states, refused by the one it lacks.
+    ///
+    /// # Errors
+    ///
+    /// A code `meta.codec` does not state, or one past the talker's codes.
+    pub fn of(meta: &serde_json::Value) -> Result<Codec> {
+        let code = |name: &str| -> Result<u32> {
+            meta.pointer(&format!("/codec/{name}"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok())
+                .filter(|&id| id < TALKER_CODES)
+                .ok_or_else(|| {
+                    format!(
+                        "this model's meta states no codec `{name}` code among its {TALKER_CODES}: \
+                         its program is not Qwen3-TTS's"
+                    )
+                })
+        };
+        Ok(Codec {
+            pad: code("pad")?,
+            bos: code("bos")?,
+            eos: code("eos")?,
+            think: code("think")?,
+            no_think: code("no_think")?,
+            think_bos: code("think_bos")?,
+            think_eos: code("think_eos")?,
+        })
+    }
+}
 
 /// The rate the codec speaks at.
 pub const RATE: u32 = 24_000;
@@ -475,8 +512,8 @@ impl Links {
         }
     }
 
-    /// The frame's codes, or none at the end of speech.
-    async fn collect(&self) -> Result<Option<[u32; BOOKS]>> {
+    /// The frame's codes, or none at the end of speech (`eos`).
+    async fn collect(&self, eos: u32) -> Result<Option<[u32; BOOKS]>> {
         let first = *self
             .first
             .take_host::<Vec<i32>>()
@@ -493,7 +530,7 @@ impl Links {
                 .first()
                 .unwrap_or(&0) as u32;
         }
-        Ok((first != EOS).then_some(frame))
+        Ok((first != eos).then_some(frame))
     }
 }
 
@@ -502,6 +539,8 @@ impl Links {
 /// penalty, the sampling's) and the codec's control codes masked (end of speech allowed from
 /// the third frame), then the next frame's links filled in.
 struct Talk {
+    /// The code that ends speech.
+    eos: u32,
     width: u32,
     hidden: u32,
     by: Sampling,
@@ -513,7 +552,7 @@ impl Talk {
     /// The draw after `pass`; the prefill's (`fresh`, the sampler's seed)
     /// starts the penalty and the random stream the later ones carry on.
     fn draw(&self, pass: &ForwardPass, rows: u32, frame: usize, links: &Links, fresh: Option<u32>) {
-        let (width, hidden, by) = (self.width, self.hidden, self.by);
+        let (width, hidden, by, eos) = (self.width, self.hidden, self.by, self.eos);
         let penalty = by.repetition_penalty;
         let (seen, rng) = (self.seen, self.rng);
         let (token, seed, joined, first) = (links.token, links.seed, links.joined, links.first);
@@ -534,7 +573,7 @@ impl Talk {
             let index = iota(TALKER_CODES);
             let speech = lt(&index, BOOK);
             let allowed = if frame >= 2 {
-                or(speech, eq(&index, EOS))
+                or(speech, eq(&index, eos))
             } else {
                 speech
             };
@@ -678,12 +717,16 @@ pub const fn rows(turn: usize) -> usize {
 /// `text` as the assistant's turn the talker reads, every character of it
 /// text: a request spelling a marker (`<|im_end|>`, `<tts_pad>`) says it,
 /// and never steers the model by it.
-pub fn turn(text: &str) -> Vec<u32> {
+///
+/// # Errors
+///
+/// A model of no one tokenizer.
+pub fn turn(text: &str) -> Result<Vec<u32>> {
     let mut turn = Pieces::new();
     turn.control("<|im_start|>assistant\n")
         .data(text)
         .control("<|im_end|>\n<|im_start|>assistant\n");
-    turn.encode(encode_marked).tokens
+    Ok(turn.try_encode(encode_marked)?.tokens)
 }
 
 /// Qwen3-TTS, as the model bound states it.
@@ -691,6 +734,7 @@ pub struct Qwen3Tts {
     talker: Lane,
     predictor: Lane,
     markers: [u32; 3],
+    codec: Codec,
 }
 
 impl Qwen3Tts {
@@ -705,6 +749,7 @@ impl Qwen3Tts {
                 one("<tts_text_bos>")?,
                 one("<tts_text_eod>")?,
             ],
+            codec: Codec::of(&inferlet::meta::meta_value())?,
         })
     }
 
@@ -728,15 +773,16 @@ impl Qwen3Tts {
         }
         let (role, text) = (&ids[..3], &ids[3..ids.len() - 5]);
         let [tts_pad, tts_bos, tts_eos] = self.markers;
+        let c = self.codec;
 
         // The prefill: the role's text alone, then the codec prefix under
         // pads, tts_bos, the text, tts_eos, each beside codec_pad, and
         // tts_pad beside codec_bos.
         let mut prefix = match lang {
-            Some(l) => vec![THINK, THINK_BOS, l, THINK_EOS],
-            None => vec![NO_THINK, THINK_BOS, THINK_EOS],
+            Some(l) => vec![c.think, c.think_bos, l, c.think_eos],
+            None => vec![c.no_think, c.think_bos, c.think_eos],
         };
-        prefix.extend([spk, PAD]);
+        prefix.extend([spk, c.pad]);
         let mut tokens: Vec<u32> = role.to_vec();
         let mut codec: Vec<Option<u32>> = vec![None; role.len()];
         tokens.extend(std::iter::repeat_n(tts_pad, prefix.len() - 1));
@@ -744,9 +790,9 @@ impl Qwen3Tts {
         codec.extend(prefix.iter().map(|&c| Some(c)));
         tokens.extend_from_slice(text);
         tokens.push(tts_eos);
-        codec.extend(std::iter::repeat_n(Some(PAD), text.len() + 1));
+        codec.extend(std::iter::repeat_n(Some(c.pad), text.len() + 1));
         tokens.push(tts_pad);
-        codec.push(Some(BOS));
+        codec.push(Some(c.bos));
 
         // A row's codec part: its one code, or none.
         let mut codes = vec![0i32; tokens.len() * BOOKS];
@@ -771,6 +817,7 @@ impl Qwen3Tts {
         // one before it left on the device; the host only collects the
         // codes, a few frames behind, and stops at the end of speech.
         let talk_out = Talk {
+            eos: c.eos,
             width: talk.lane.width("hidden")?,
             hidden: self.predictor.input("seed")?.width,
             by: speech.sampling,
@@ -835,7 +882,7 @@ impl Qwen3Tts {
             while inflight.len() > LOOKAHEAD || (f + 1 == speech.max_frames && !inflight.is_empty())
             {
                 let done = inflight.pop_front().expect("a frame in flight");
-                let Some(frame) = done.collect().await? else {
+                let Some(frame) = done.collect(c.eos).await? else {
                     ended = true;
                     break;
                 };

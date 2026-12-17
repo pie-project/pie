@@ -9,6 +9,8 @@
 //! Where the driver is meant to have changed, `GOLDEN_WRITE=1` writes the
 //! list anew.
 
+pub mod marked;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 

@@ -21,14 +21,12 @@ pub enum Mark {
 }
 
 /// A run's tokens by the model's only tokenizer: what
-/// [`Pieces::encode`] takes in a driver.
+/// [`Pieces::try_encode`] takes in a driver.
 ///
-/// # Panics
+/// # Errors
 ///
-/// For a model of no tokenizer or of several, as the host's functions off a
-/// handle trap.
-#[must_use]
-pub fn encode_marked(run: &[(Mark, &str)]) -> Vec<u32> {
+/// A model of no tokenizer or of several.
+pub fn encode_marked(run: &[(Mark, &str)]) -> Result<Vec<u32>, String> {
     use crate::pie::inferlet::tokenizer as wit;
     let run: Vec<wit::Piece> = run
         .iter()
@@ -40,8 +38,7 @@ pub fn encode_marked(run: &[(Mark, &str)]) -> Vec<u32> {
             text: text.to_string(),
         })
         .collect();
-    let tokenizer = crate::tokenizer::only().unwrap_or_else(|why| panic!("{why}"));
-    tokenizer.encode_marked(&run)
+    Ok(crate::tokenizer::only()?.encode_marked(&run))
 }
 
 /// An assistant's `text` as the pieces it was written by: a thinking block
@@ -209,16 +206,31 @@ impl Pieces {
             .collect()
     }
 
-    /// The prompt, each run of its text through `encode`
-    /// ([`encode_marked`]).
+    /// The prompt, each run of its text through `encode`.
     #[must_use]
     pub fn encode(&self, encode: impl Fn(&[(Mark, &str)]) -> Vec<u32>) -> Encoded {
+        match self.try_encode(|run| Ok::<_, std::convert::Infallible>(encode(run))) {
+            Ok(encoded) => encoded,
+            Err(never) => match never {},
+        }
+    }
+
+    /// The prompt, each run of its text through `encode`
+    /// ([`encode_marked`]), the first refusal of which it fails with.
+    ///
+    /// # Errors
+    ///
+    /// What `encode` fails with.
+    pub fn try_encode<E>(
+        &self,
+        mut encode: impl FnMut(&[(Mark, &str)]) -> Result<Vec<u32>, E>,
+    ) -> Result<Encoded, E> {
         let mut out = Encoded::default();
         for run in &self.runs {
             match run {
                 Run::Text(run) => {
                     let run: Vec<_> = run.iter().map(|(mark, text)| (*mark, &**text)).collect();
-                    out.tokens.extend(encode(&run));
+                    out.tokens.extend(encode(&run)?);
                 }
                 Run::Tokens(tokens) => out.tokens.extend(tokens),
                 Run::Span(span) => {
@@ -233,7 +245,7 @@ impl Pieces {
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 

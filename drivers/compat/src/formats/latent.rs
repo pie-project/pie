@@ -3,7 +3,7 @@
 //! the prompt goes, and `drop`, how many leading rows of the encoder's output
 //! are the template's own and cut (none).
 
-use crate::args::{Args, TABLE, one_of};
+use crate::args::{Args, one_of};
 use inferlet::latent::PromptTemplate;
 use serde_json::Value;
 
@@ -52,8 +52,7 @@ pub fn of_args(args: &Value) -> Result<PromptTemplate, String> {
     let stated = args.text("prompt")?;
     let Some(prompt) = stated.as_deref().or(format.map(|(prompt, _)| prompt)) else {
         return Err(format!(
-            "the latent driver needs `args.format`, {}, or a `prompt` of the model's own; \
-             {TABLE}",
+            "the latent driver needs `args.format`, {}, or a `prompt` of the model's own",
             one_of(FORMATS)
         ));
     };

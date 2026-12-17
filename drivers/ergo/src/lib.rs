@@ -2,15 +2,14 @@
 //! its release's template ([`template`]).
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
-//! the prompt is the template's ([`template`], [`prompt`]), the answer read
+//! the prompt is the template's ([`template`]), the answer read
 //! by [`inferlet::demux`].
 
-pub mod prompt;
 pub use compat::formats::ergo as template;
 
 use compat::turn::{Named, Opened, past_thinking};
 
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
+use compat::{ApiError, ChatProtocol, ChatRequest, Host};
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::grammar::{Grammar, Matcher};
 use inferlet::guide::{Guide, Hold};
@@ -23,8 +22,7 @@ async fn serve(
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
     let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
-    let prefix = 0;
-    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+    let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
     Ok(reply.await)
@@ -147,12 +145,13 @@ impl Model {
         protocol: &ChatProtocol,
         req: &ChatRequest,
         host: &Host,
-    ) -> Result<Opened<Named>, String> {
+    ) -> Result<Opened<Named>, ApiError> {
         // A grammar that cannot be built and a conversation the template
         // refuses are the request's mistakes, a 400 in its protocol's shape.
-        let invalid = |e: String| emit_error(protocol.invalid(e));
+        let invalid = |e: String| protocol.invalid(e);
         let guide = guide(req, self).map_err(invalid)?;
-        let prompt = prompt::build(req).map_err(invalid)?;
+        let prompt = compat::prompt::build(req, compat::prompt::as_is, |_| template::write(req))
+            .map_err(invalid)?;
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
         let thinking = !raw && form::cue_opens(req);
         let guide = past_thinking(req, guide, thinking.then_some(self.think.1));

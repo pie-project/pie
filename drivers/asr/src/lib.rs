@@ -17,7 +17,7 @@ pub mod mel;
 pub mod qwen3;
 pub mod request;
 
-use compat::OpenAiError;
+use compat::ApiError;
 use format::Transcript;
 use inferlet::serve::Method;
 use inferlet::{Request, Response};
@@ -31,21 +31,21 @@ pub struct Args {
     pub max_tokens: Option<usize>,
 }
 
+/// The most bytes of a form this driver copies in to read: OpenAI's own
+/// limit on an audio upload, 25 MB.
+pub const MAX_BODY: u64 = 25 * 1000 * 1000;
+
 /// The task a request's `path` asks for.
-pub fn task_of(path: &str) -> Result<Task, OpenAiError> {
+pub fn task_of(path: &str) -> Result<Task, ApiError> {
     let path = path.trim_end_matches('/');
     if path.ends_with("/audio/transcriptions") {
         Ok(Task::Transcribe)
     } else if path.ends_with("/audio/translations") {
         Ok(Task::Translate)
     } else {
-        Err(OpenAiError {
-            status: 404,
-            message: format!(
+        Err(ApiError::openai(format!(
                 "`{path}` is not served here: the asr driver serves /v1/audio/transcriptions and /v1/audio/translations"
-            ),
-            param: None,
-        })
+            ), None).with_status(404))
     }
 }
 
@@ -56,30 +56,34 @@ pub fn max_tokens(args: &Args, seconds: f64) -> usize {
 }
 
 #[inferlet::driver]
-async fn serve(req: Request, args: Args) -> Result<Response, OpenAiError> {
+async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     if !matches!(req.method, Method::Post) {
-        return Err(OpenAiError {
-            status: 405,
-            message: "a transcription is a POST".into(),
-            param: None,
-        });
+        return Err(ApiError::openai("a transcription is a POST", None).with_status(405));
     }
     let task = task_of(&req.path)?;
+    let size = req.body.len();
+    if size > MAX_BODY {
+        return Err(ApiError::openai(
+            format!("the form is {size} bytes, past the {MAX_BODY} this driver reads"),
+            Some("file"),
+        )
+        .with_status(413));
+    }
     let body = req.bytes();
     let content_type = req.header("content-type").unwrap_or_default();
     let ask = request::parse(task, content_type, &body)?;
     answer(&ask, &args).await
 }
 
-async fn answer(ask: &Transcription<'_>, args: &Args) -> Result<Response, OpenAiError> {
+async fn answer(ask: &Transcription<'_>, args: &Args) -> Result<Response, ApiError> {
     let samples = audio::wav(ask.file, mel::RATE)?;
     let program = qwen3::Qwen3Asr::bind().map_err(|why| {
-        OpenAiError::server(format!(
+        ApiError::openai_server(format!(
             "this model has no speech program the asr driver reads (Qwen3-ASR's): {why}"
         ))
     })?;
     if ask.task == Task::Translate {
-        return Err(OpenAiError::invalid(
+        return Err(ApiError::openai(
             "this model transcribes, and does not translate: send it to /v1/audio/transcriptions",
             Some("model"),
         ));
@@ -87,7 +91,7 @@ async fn answer(ask: &Transcription<'_>, args: &Args) -> Result<Response, OpenAi
     let language = match &ask.language {
         None => None,
         Some(code) => Some(qwen3::language(code).ok_or_else(|| {
-            OpenAiError::invalid(
+            ApiError::openai(
                 format!("this model does not know the language `{code}`"),
                 Some("language"),
             )
@@ -110,20 +114,20 @@ async fn answer(ask: &Transcription<'_>, args: &Args) -> Result<Response, OpenAi
     };
     if ask.stream {
         let mut sse =
-            Response::sse().map_err(|_| OpenAiError::server("the host opens no stream"))?;
+            Response::sse().map_err(|_| ApiError::openai_server("the host opens no stream"))?;
         let heard = program
             .transcribe(&samples, language, context, sampling, &mut |piece| {
                 sse.send_json(None, &format::delta(piece));
             })
             .await
-            .map_err(OpenAiError::server)?;
+            .map_err(ApiError::openai_server)?;
         sse.send_json(None, &format::done(&transcript(heard)));
         return Ok(sse.finish());
     }
     let heard = program
         .transcribe(&samples, language, context, sampling, &mut |_| {})
         .await
-        .map_err(OpenAiError::server)?;
+        .map_err(ApiError::openai_server)?;
     let (content_type, body) = format::body(ask.task, ask.format, &transcript(heard));
     Ok(Response::bytes(
         200,

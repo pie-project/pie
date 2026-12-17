@@ -93,7 +93,7 @@ fn encode(
     pipe: &Pipeline,
     context: &model::InputDecl,
     prompts: &[&str],
-    read: impl Fn(&str) -> Vec<u32>,
+    read: impl Fn(&str) -> Result<Vec<u32>>,
     drop: u32,
     trace: &mut Option<Trace>,
 ) -> Result<Vec<(Channel, Channel)>> {
@@ -114,7 +114,7 @@ fn encode(
     let (mut tokens, mut indptr, mut lens) = (Vec::new(), vec![0u32], Vec::new());
     let mut out = Vec::with_capacity(prompts.len());
     for (i, prompt) in prompts.iter().enumerate() {
-        let ids = read(prompt);
+        let ids = read(prompt)?;
         if let Some(trace) = trace {
             trace.prompts.push(ids.clone());
         }
@@ -200,7 +200,7 @@ fn picture(name: &str, width: u32, height: u32) -> Result<Option<Frames>> {
 }
 
 /// The tokens a prompt is read as, by `template`.
-fn reader(template: PromptTemplate) -> impl Fn(&str) -> Vec<u32> {
+fn reader(template: PromptTemplate) -> impl Fn(&str) -> Result<Vec<u32>> {
     let roles = (model::role("bos"), model::role("eos"));
     move |prompt: &str| template.tokens(prompt, roles, inferlet::pieces::encode_marked)
 }

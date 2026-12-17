@@ -3,16 +3,15 @@
 //! the route's `args` say ([`template::Variant`]).
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
-//! the prompt is the template's ([`template`], [`prompt`]), the answer read
+//! the prompt is the template's ([`template`]), the answer read
 //! by [`inferlet::demux`].
 
-pub use compat::formats::inst::ids;
-pub mod prompt;
 use compat::formats::inst as template;
+pub use compat::formats::inst::ids;
 pub use compat::formats::inst::system;
 
 use compat::turn::{Named, Opened};
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
+use compat::{ApiError, ChatProtocol, ChatRequest, Host};
 use inferlet::demux::{Demux, Protocol, Text};
 use inferlet::guide::Guide;
 
@@ -24,8 +23,7 @@ async fn serve(
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
     let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
-    let prefix = model.prefix_tokens(&call.req);
-    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+    let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
     Ok(reply.await)
@@ -65,13 +63,6 @@ impl Model {
     }
 }
 
-/// How many tokens [`prompt::build`] puts ahead of a completion's text.
-fn prefix_tokens(req: &ChatRequest, model: &Model) -> usize {
-    req.raw_prompt.as_ref().map_or(0, |raw| {
-        usize::from(inferlet::model::encode(raw).first() != Some(&model.bos))
-    })
-}
-
 /// The grammar a request holds the output to, live.
 fn guide(req: &ChatRequest, model: &Model) -> Result<Option<Guide>, String> {
     let stops = model.stops.as_slice();
@@ -91,21 +82,24 @@ impl Model {
         Self::of(args, time)
     }
 
-    fn prefix_tokens(&self, req: &ChatRequest) -> usize {
-        prefix_tokens(req, self)
-    }
-
     fn open(
         &self,
         protocol: &ChatProtocol,
         req: &ChatRequest,
         host: &Host,
-    ) -> Result<Opened<Named>, String> {
+    ) -> Result<Opened<Named>, ApiError> {
         // A grammar that cannot be built is the request's mistake, a 400 in
         // its protocol's shape; what the template cannot hold is too.
-        let guide = guide(req, self).map_err(|e| emit_error(protocol.invalid(e)))?;
-        let prompt = prompt::build(req, &self.variant, self.time, self.bos)
-            .map_err(|e| emit_error(protocol.invalid(e)))?;
+        let guide = guide(req, self).map_err(|e| protocol.invalid(e))?;
+        // A completion's text after the model's bos; the releases' pictures
+        // are none the driver reads.
+        let text =
+            |raw: &str| compat::prompt::after_bos(raw, Some(self.bos), inferlet::model::encode);
+        let prompt = compat::prompt::build(req, text, |images| {
+            let spans = compat::prompt::pictures(None, req, images)?;
+            self.variant.write(req, self.time, &spans)
+        })
+        .map_err(|e| protocol.invalid(e))?;
         // No thinking block, and calls that run to the turn's end.
         let protocol = Protocol {
             think_open: Vec::new(),
