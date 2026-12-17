@@ -1,5 +1,5 @@
 //! Every entry either has its lines in `drivers/README.md`'s table, the
-//! driver and `driver_args` an operator states for it, or is listed here with
+//! route (`driver` and `args`) an operator states for it, or is listed here with
 //! why it has none. A new entry is in neither until someone says which.
 
 use std::collections::BTreeSet;
@@ -102,7 +102,7 @@ const NO_TEMPLATE: &[&str] = &[
 ];
 
 /// Speech models whose release has no text chat. An operator can still state
-/// `driver = "chatml"`, `driver_args = { format = "qwen35" }` to talk to one as
+/// `driver = "chatml.wasm"`, `args = { format = "qwen35" }` to talk to one as
 /// text.
 const SPEECH: &[&str] = &["haru"];
 
@@ -134,7 +134,7 @@ fn entries() -> BTreeSet<String> {
         .collect()
 }
 
-/// The table's rows: entry, driver and `driver_args`' line, if any.
+/// The table's rows: entry, driver and its route's `args`, if any.
 fn table() -> Vec<(String, String, Option<String>)> {
     let text = std::fs::read_to_string(root().join("drivers/README.md")).unwrap();
     let cell = |c: &str| c.trim().trim_matches('`').to_string();
@@ -146,7 +146,7 @@ fn table() -> Vec<(String, String, Option<String>)> {
             let driver = cell(cells[1]);
             let driver = driver
                 .strip_prefix("driver = \"")
-                .and_then(|d| d.strip_suffix('"'));
+                .and_then(|d| d.strip_suffix(".wasm\""));
             let args = Some(cell(cells[2])).filter(|args| !args.is_empty());
             (cell(cells[0]), driver.expect(line).to_string(), args)
         })
@@ -177,7 +177,7 @@ fn every_entry_that_generates_text_has_a_driver_or_a_reason() {
         );
         if let Some(args) = args {
             assert!(
-                args.starts_with("driver_args = { ") && args.ends_with(" }"),
+                args.starts_with("args = { ") && args.ends_with(" }"),
                 "`{entry}`: {args}"
             );
         }

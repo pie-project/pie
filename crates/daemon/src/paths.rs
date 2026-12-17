@@ -104,7 +104,7 @@ fn checkouts() -> impl Iterator<Item = PathBuf> {
     above.into_iter().chain(own)
 }
 
-/// The drivers' README, whose table lists the driver and the `driver_args`
+/// The drivers' README, whose table lists the route (`driver` and `args`)
 /// each model entry takes: `share/pie/drivers/README.md` (beside the
 /// drivers, as `scripts/build-drivers.sh` places it), else a checkout's
 /// `drivers/README.md`. `None` where there is none.
