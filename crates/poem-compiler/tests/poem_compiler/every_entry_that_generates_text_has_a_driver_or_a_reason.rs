@@ -103,8 +103,7 @@ const NO_TEXT: &[&str] = &[
     "owlv2_large_patch14_ensemble",
     "parakeet_mini",
     "parakeet_tdt_0p6b_v3",
-    "pi0_base",
-    "pi0_mini",
+    "pi0",
     "qwen3_asr_0p6b",
     "qwen3_asr_1p7b",
     "qwen3_asr_1p7b_mini",
@@ -207,7 +206,8 @@ fn root() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
 }
 
-/// The entries of `models/`: the files that bind `MODEL`.
+/// The entries of `models/`: the files that bind `MODEL`, and the families
+/// that define `def model(`, each by its stem.
 fn entries() -> BTreeSet<String> {
     let dir = root().join("models");
     std::fs::read_dir(&dir)
@@ -221,7 +221,7 @@ fn entries() -> BTreeSet<String> {
                 .to_string();
             let text = std::fs::read_to_string(&path).ok()?;
             text.lines()
-                .any(|line| line.starts_with("MODEL = "))
+                .any(|line| line.starts_with("MODEL = ") || line.starts_with("def model("))
                 .then_some(name)
         })
         .collect()

@@ -223,7 +223,7 @@
  {
   "source": "leo009/paligemma-3b-pt-224 tokenizer.json, byte for byte google/paligemma-3b-pt-224's (its LFS pointer's blob is 419d3c8c)",
   "entries": [
-   "pi0_base.poem"
+   "pi0(size=base).poem"
   ],
   "vocab": 257153,
   "kind": "sentencepiece_bpe",
