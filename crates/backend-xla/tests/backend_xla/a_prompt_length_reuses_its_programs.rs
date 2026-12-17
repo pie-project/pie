@@ -29,6 +29,15 @@ fn shell_of(name: &str, steps: Option<&engine::StepRules>) -> Shell {
         backend_xla::store::kv::Paging::of(PAGE, CONTEXT, SLOTS, u64::from(SLOTS * CONTEXT / PAGE))
             .expect("the paging lays out");
     let kv_budget = backend_xla::store::pool_demand(&trace, paging).expect("the pools size");
+    // A tower's patches at the ladder a load lays for them, as a load of
+    // this budget does: the dry shell sizes every axis the trace declares.
+    let patches = backend_xla::api::patch_ladder(
+        &trace,
+        &engine::load::Budgets {
+            max_tokens: 2048,
+            ..engine::load::Budgets::default()
+        },
+    );
     let contract = checkpoint::contract::ModelContract {
         alignment: 1,
         tensors: Vec::new(),
@@ -46,7 +55,7 @@ fn shell_of(name: &str, steps: Option<&engine::StepRules>) -> Shell {
                 max_adapters: 0,
                 readouts_per_lane: poem_compiler::arena::READOUTS_PER_LANE,
             },
-            patches: None,
+            patches,
             page_size: PAGE,
             context: CONTEXT,
             slots: SLOTS,
@@ -120,7 +129,9 @@ fn a_masked_prompt_runs_the_ladders_programs() {
     const ROWS: [u32; 17] = [
         2, 3, 5, 7, 8, 14, 15, 16, 17, 29, 30, 31, 32, 63, 64, 100, 127,
     ];
-    let name = "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16";
+    // Without its vision tower: a load seating a tower's patches lays no
+    // warm ladder (`Shell::ladder`), and this case is the ladder's.
+    let name = "qwen35(drafter=mtp,size=d0p8b)-mtp-bf16-kv-bf16";
     // The drafts a drafting lane carries, as the program's meta states them.
     let meta: serde_json::Value = serde_json::from_str(
         &poem_compiler::catalog::deployment(name)
