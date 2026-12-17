@@ -138,15 +138,24 @@ impl GridRule {
                 let backs = [back_t, pad_back[1], pad_back[2]];
                 (0..3).fold((1, 1), |(n, d), at| {
                     let s = stride[at].max(1);
+                    let reach = pad[at] + backs[at] + s;
                     // Every extent: out = (n + pad + back - k) / s + 1 <= n / s.
-                    let every = pad[at] + backs[at] + s <= k[at];
+                    let every = reach <= k[at];
                     // A spatial axis padded short of its kernel ("same"-style
                     // strided stems and downsamplers, out = ceil(n / s) at
-                    // pad + back = k - 1) holds its share on the extents a
-                    // stride divides; `admits` refuses the rest at the fire.
+                    // pad + back = k - 1) makes at most `over` rows past
+                    // n / s, a fraction of one: out <= (n + over) / s, with
+                    // over = min(pad + back + s - k, s - 1). Its share is
+                    // what that bound comes to at n = s, (s + over) / s^2,
+                    // which holds every extent of s and more; `admits`
+                    // refuses a clip only where the out rows of all its axes
+                    // together would pass the rows its planes are carved at.
                     let spatial = at > 0 && pad[at] + backs[at] < k[at];
-                    if s > 1 && (every || spatial) {
+                    if s > 1 && every {
                         (n, d * s)
+                    } else if s > 1 && spatial {
+                        let over = (reach - k[at]).min(s - 1);
+                        (n * (s + over), d * s * s)
                     } else {
                         (n, d)
                     }
@@ -505,13 +514,22 @@ mod tests {
             pad_back: [0, 3, 3],
             causal_t: false,
         };
-        assert_eq!(stem.row_scale(), (1, 16));
+        assert_eq!(stem.row_scale(), (49, 256), "7/16 an axis");
         assert_eq!(stem.out_extent([1, 1024, 1024]), Some([1, 256, 256]));
         assert!(stem.admits([1, 1024, 1024]));
         assert!(stem.admits([2, 64, 1024]));
+        assert_eq!(stem.out_extent([1, 1023, 1024]), Some([1, 256, 256]));
         assert!(
-            !stem.admits([1, 1023, 1024]),
-            "ceil(1023 / 4) x 256 is past 1023 x 1024 / 16"
+            stem.admits([1, 1023, 1024]),
+            "ceil(1023 / 4) is well defined"
+        );
+        assert!(
+            stem.admits([1, 5, 5]),
+            "2 x 2 of 5 x 5 is within 49/256 of it"
+        );
+        assert!(
+            !stem.admits([1, 1, 1]),
+            "one out row of one in row is past its 49/256"
         );
         // A 3x3 stride-2 downsampler holds its quarter on even boxes only.
         let down = GridRule::Conv {
@@ -521,9 +539,35 @@ mod tests {
             pad_back: [1, 1, 1],
             causal_t: false,
         };
-        assert_eq!(down.row_scale(), (1, 4));
+        assert_eq!(down.row_scale(), (9, 16), "3/4 an axis");
         assert!(down.admits([5, 8, 8]));
-        assert!(!down.admits([5, 7, 8]));
+        assert!(
+            down.admits([5, 7, 8]),
+            "4 x 4 of 7 x 8 is within 9/16 of it"
+        );
+        // Qwen3-ASR's stem: 128 mel bands down, a 100-frame chunk across,
+        // three times; its third conv takes 32 x 25 to 16 x 13.
+        let mut extent = [2, 128, 100];
+        for _ in 0..3 {
+            assert!(down.admits(extent), "{extent:?}");
+            extent = down.out_extent(extent).unwrap();
+        }
+        assert_eq!(extent, [2, 16, 13]);
+        // Its last chunk may be a single frame: the bands' room holds it.
+        assert!(down.admits([1, 128, 1]));
+        assert!(!down.admits([1, 1, 1]), "1 of 1 is past 9/16 of it");
+        // Padded no further than its kernel takes, a downsampler divides
+        // every extent and keeps its quarter (the diffusers VAE's, padded
+        // only at the back).
+        let vae = GridRule::Conv {
+            k: [1, 3, 3],
+            stride: [1, 2, 2],
+            pad: [0, 0, 0],
+            pad_back: [0, 1, 1],
+            causal_t: false,
+        };
+        assert_eq!(vae.row_scale(), (1, 4));
+        assert!(vae.admits([1, 7, 9]));
         // The time axis keeps the every-extent bound: a causal stride-2 time
         // conv over 1 + 4n frames is not divided.
         let time = GridRule::Conv {
