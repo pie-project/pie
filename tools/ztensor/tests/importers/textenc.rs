@@ -236,3 +236,29 @@ fn clip_reads_its_release_whole() {
     t.put("visual_projection.weight", &[proj, h]);
     reads_whole("clip.poem", &["size=mini"], &t.release());
 }
+
+/// `SiglipModel`, as `siglip2(size=mini)`'s release names it: two layers a
+/// tower at 256 wide, the vision tower's pooling head one `in_proj`.
+#[test]
+fn siglip2_reads_its_release_whole() {
+    let (vocab, h, inter, proj) = (4096, 256, 512, 256);
+    let mut t = Tensors::new("");
+    t.put("text_model.embeddings.token_embedding.weight", &[vocab, h]);
+    t.put("text_model.embeddings.position_embedding.weight", &[64, h]);
+    tower(&mut t, "text_model", 2, h, inter);
+    t.norm("text_model.final_layer_norm", h);
+    t.biased("text_model.head", proj, h);
+    t.put("vision_model.embeddings.patch_embedding.weight", &[h, 3, 16, 16]);
+    t.put("vision_model.embeddings.patch_embedding.bias", &[h]);
+    t.put("vision_model.embeddings.position_embedding.weight", &[8 * 8, h]);
+    tower(&mut t, "vision_model", 2, h, inter);
+    t.norm("vision_model.post_layernorm", h);
+    t.put("vision_model.head.probe", &[1, 1, h]);
+    t.put("vision_model.head.attention.in_proj_weight", &[3 * h, h]);
+    t.put("vision_model.head.attention.in_proj_bias", &[3 * h]);
+    t.biased("vision_model.head.attention.out_proj", h, h);
+    t.norm("vision_model.head.layernorm", h);
+    t.biased("vision_model.head.mlp.fc1", inter, h);
+    t.biased("vision_model.head.mlp.fc2", h, inter);
+    reads_whole("siglip2.poem", &["size=mini"], &t.release());
+}

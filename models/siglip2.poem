@@ -1,11 +1,11 @@
-# SigLIP 2 and SigLIP as a program: `siglip2(c)` is the model a size's entry
-# binds (`MODEL = siglip2(SIZE)`), `c` its dimensions. A dual encoder: a
-# pre-LayerNorm ViT (gelu_tanh MLPs, learned positions over its patches, a
-# Multihead Attention Pooling head) and a bidirectional pre-LayerNorm text
-# encoder with a linear head, each emitting L2-normalized `embeddings`, read
-# from Hugging Face `SiglipModel` safetensors. Its tokenizer is the one
-# `c.tokenizer` states: Gemma's BPE for SigLIP 2, a SentencePiece unigram
-# for SigLIP.
+# SigLIP 2 and SigLIP as a program: `def model(size, ...)` is the program its
+# arguments name (`-a size=siglip2_base_patch16_224`), `siglip2(c)` the model
+# of dimensions `c`. A dual encoder: a pre-LayerNorm ViT (gelu_tanh MLPs,
+# learned positions over its patches, a Multihead Attention Pooling head) and a
+# bidirectional pre-LayerNorm text encoder with a linear head, each emitting
+# L2-normalized `embeddings`, read from Hugging Face `SiglipModel` safetensors.
+# Its tokenizer is the one `c.tokenizer` states: Gemma's BPE for SigLIP 2, a
+# SentencePiece unigram for SigLIP.
 #
 # Its weights state no dtype: the deployment's precisions hold them. The
 # encoders' projections are the group `proj`, or `dense` where their width
@@ -18,7 +18,6 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "layernorm")
 load("./lib/norm.poem", "l2_normalize")
-load("./lib/reads.poem", "flattened")
 
 # SigLIP 2's tokenizer, Gemma's: SentencePiece BPE over pieces split at
 # spaces (each a `▁`), no prefix space, bytes falling back.
@@ -169,57 +168,6 @@ def text_encoder(c, n_layers):
 
     return module(s, forward)
 
-def read_ln(b, ln, stem):
-    b.read(ln.w, stem + ".weight")
-    b.read(ln.bias, stem + ".bias")
-
-def read_b(b, proj, stem):
-    b.read(proj.w, stem + ".weight")
-    b.read(proj.bias, stem + ".bias")
-
-def read_encoder_layers(b, layers, prefix):
-    for l, w in enumerate(layers):
-        bp = "{}.encoder.layers.{}.".format(prefix, l)
-        read_ln(b, w.ln1, bp + "layer_norm1")
-        read_b(b, w.q, bp + "self_attn.q_proj")
-        read_b(b, w.k, bp + "self_attn.k_proj")
-        read_b(b, w.v, bp + "self_attn.v_proj")
-        read_b(b, w.o, bp + "self_attn.out_proj")
-        read_ln(b, w.ln2, bp + "layer_norm2")
-        read_b(b, w.fc1, bp + "mlp.fc1")
-        read_b(b, w.fc2, bp + "mlp.fc2")
-
-def read_hf(b, s, c):
-    """Transformers' `SiglipModel`: `text_model.` (its `head`) and
-    `vision_model.` (its pooling `head`, q, k and v one `in_proj`)."""
-    t = s.text
-    b.read(t.tok_embed, "text_model.embeddings.token_embedding.weight")
-    b.read(t.pos_embed, "text_model.embeddings.position_embedding.weight")
-    read_encoder_layers(b, t.layers, "text_model")
-    read_ln(b, t.final_ln, "text_model.final_layer_norm")
-    read_b(b, t.head, "text_model.head")
-    v = s.vision
-    b.read_expr(v.patch_embed.w, flattened("vision_model.embeddings.patch_embedding.weight", v.patch_embed.w.shape))
-    b.read(v.patch_embed.bias, "vision_model.embeddings.patch_embedding.bias")
-    b.read(v.pos_embed, "vision_model.embeddings.position_embedding.weight")
-    read_encoder_layers(b, v.layers, "vision_model")
-    read_ln(b, v.post_ln, "vision_model.post_layernorm")
-    h = v.head
-    b.read_expr(h.probe, flattened("vision_model.head.probe", [c.v_hidden]))
-    in_w = "vision_model.head.attention.in_proj_weight"
-    in_b = "vision_model.head.attention.in_proj_bias"
-    d = c.v_hidden
-    b.read_expr(h.q.w, src(in_w).slice(0, 0, d))
-    b.read_expr(h.q.bias, src(in_b).slice(0, 0, d))
-    b.read_expr(h.k.w, src(in_w).slice(0, d, d))
-    b.read_expr(h.k.bias, src(in_b).slice(0, d, d))
-    b.read_expr(h.v.w, src(in_w).slice(0, 2 * d, d))
-    b.read_expr(h.v.bias, src(in_b).slice(0, 2 * d, d))
-    read_b(b, h.o, "vision_model.head.attention.out_proj")
-    read_ln(b, h.ln, "vision_model.head.layernorm")
-    read_b(b, h.fc1, "vision_model.head.mlp.fc1")
-    read_b(b, h.fc2, "vision_model.head.mlp.fc2")
-
 def siglip2(c, layers = None):
     """The SigLIP of dimensions `c`, each encoder `layers` deep (its own
     depth if none)."""
@@ -242,23 +190,114 @@ def siglip2(c, layers = None):
     def precisions(target):
         return {"table": compute(target), "dense": compute(target)}
 
-    def checkpoints(b, s):
-        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-        return [
-            checkpoint(
-                "hf",
-                recognizes = lambda ckpt: (
-                    has("vision_model.head.probe")
-                    and has("vision_model.embeddings.patch_embedding.weight")
-                    and has("text_model.head.weight")
-                ),
-                extra = lambda b, s: read_hf(b, s, c),
-            ),
-        ]
-
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = checkpoints,
+        dims = c,
         precisions = precisions,
     )
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # siglip2-base-patch16-224: the release's dimensions.
+    "siglip2_base_patch16_224": struct(
+        layers = 12,
+        vocab = 256000,
+        v_hidden = 768,
+        v_inter = 3072,
+        v_heads = 12,
+        v_head_dim = 64,
+        v_layers = 12,
+        patch = 16,
+        image_size = 224,
+        grid_side = 14,
+        t_hidden = 768,
+        t_inter = 3072,
+        t_heads = 12,
+        t_head_dim = 64,
+        t_layers = 12,
+        max_pos = 64,
+        proj_dim = 768,
+        eps = 1e-6,
+    ),
+    # siglip2-so400m-patch14-384: the release's dimensions.
+    "siglip2_so400m_patch14_384": struct(
+        layers = 27,
+        vocab = 256000,
+        v_hidden = 1152,
+        v_inter = 4304,
+        v_heads = 16,
+        v_head_dim = 72,
+        v_layers = 27,
+        patch = 14,
+        image_size = 384,
+        grid_side = 27,
+        t_hidden = 1152,
+        t_inter = 4304,
+        t_heads = 16,
+        t_head_dim = 72,
+        t_layers = 27,
+        max_pos = 64,
+        proj_dim = 1152,
+        eps = 1e-6,
+    ),
+    # siglip-so400m-patch14-384: the release's dimensions.
+    "siglip_so400m_patch14_384": struct(
+        layers = 27,
+        vocab = 32000,
+        v_hidden = 1152,
+        v_inter = 4304,
+        v_heads = 16,
+        v_head_dim = 72,
+        v_layers = 27,
+        patch = 14,
+        image_size = 384,
+        grid_side = 27,
+        t_hidden = 1152,
+        t_inter = 4304,
+        t_heads = 16,
+        t_head_dim = 72,
+        t_layers = 27,
+        max_pos = 64,
+        proj_dim = 1152,
+        eps = 1e-6,
+        tokenizer = SIGLIP_TOKENIZER,
+    ),
+    # siglip2-mini: a miniature of the family at test widths.
+    "mini": struct(
+        layers = 2,
+        vocab = 4096,
+        v_hidden = 256,
+        v_inter = 512,
+        v_heads = 4,
+        v_head_dim = 64,
+        v_layers = 2,
+        patch = 16,
+        image_size = 128,
+        grid_side = 8,
+        t_hidden = 256,
+        t_inter = 512,
+        t_heads = 4,
+        t_head_dim = 64,
+        t_layers = 2,
+        max_pos = 64,
+        proj_dim = 256,
+        eps = 1e-6,
+    ),
+}
+
+def model(size = "siglip2_base_patch16_224", layers = None):
+    """SigLIP 2 of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers)."""
+    if size not in SIZES:
+        fail("SigLIP 2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if layers != None:
+        c = amended(c, layers = layers)
+    return siglip2(c, layers = layers)
