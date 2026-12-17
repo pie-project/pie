@@ -55,7 +55,9 @@ fn program() -> Program {
         .collect();
     files.push((FAMILY.to_string(), family));
     let source = Source::files(files).expect("the files are held");
-    poem_compiler::catalog::open_spelled(&source, ENTRY).unwrap_or_else(|why| panic!("{why:#}"))
+    // Held in memory, it is read by the family's importer in the checkout.
+    poem_compiler::catalog::open_spelled_with(&source, ENTRY, &models.join("../importers"))
+        .unwrap_or_else(|why| panic!("{why:#}"))
 }
 
 /// The routed expert counts `trace` selects over, each once.

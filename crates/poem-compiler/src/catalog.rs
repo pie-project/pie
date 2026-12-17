@@ -1770,6 +1770,25 @@ pub fn open_spelled(source: &poem::star::Source, entry: &str) -> Result<Program,
         .map_err(|e| Refused(format!("`{entry}`: {e:#}")))
 }
 
+/// [`open_spelled`], a release read onto the program by its family's
+/// importer under `importers` (`importers/<stem>.star`): for a family held
+/// in memory, rewritten by a test, which has no importer beside it.
+///
+/// # Errors
+///
+/// It spells no program, or the program does not open.
+pub fn open_spelled_with(
+    source: &poem::star::Source,
+    entry: &str,
+    importers: &Path,
+) -> Result<Program, Refused> {
+    let spelling = entry.strip_suffix(".poem").unwrap_or(entry);
+    let (stem, args) =
+        spelled_program(spelling).ok_or_else(|| Refused(format!("`{entry}` spells no program")))?;
+    Program::open_with_importers(source, &format!("{stem}.poem"), &args, importers)
+        .map_err(|e| Refused(format!("`{entry}`: {e:#}")))
+}
+
 /// How `stem`'s entry called with `args` is spelled ([`spelled_program`]).
 #[must_use]
 pub fn program_spelling(stem: &str, args: &poem::Args) -> String {
