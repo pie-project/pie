@@ -355,3 +355,36 @@ fn chronos_reads_its_release_whole() {
     }
     reads_whole("chronos.poem", &["size=mini"], &t.release());
 }
+
+/// TimesFM 2.5, as `timesfm2(size=mini)`'s release names it: two layers at
+/// 256 wide, packed q, k and v, a point head and a quantile head.
+#[test]
+fn timesfm2_reads_its_release_whole() {
+    let (h, hd, patch_in) = (256, 64, 64);
+    let mut t = Tensors::new("");
+    t.biased("tokenizer.hidden_layer", h, patch_in);
+    t.biased("tokenizer.output_layer", h, h);
+    t.biased("tokenizer.residual_layer", h, patch_in);
+    for l in 0..2 {
+        let n = |leaf: &str| format!("stacked_xf.{l}.{leaf}");
+        for norm in ["pre_attn_ln", "post_attn_ln", "pre_ff_ln", "post_ff_ln"] {
+            t.put(n(&format!("{norm}.scale")), &[h]);
+        }
+        t.linear(n("attn.qkv_proj"), 3 * h, h);
+        t.put(n("attn.query_ln.scale"), &[hd]);
+        t.put(n("attn.key_ln.scale"), &[hd]);
+        t.put(n("attn.per_dim_scale.per_dim_scale"), &[hd]);
+        t.linear(n("attn.out"), h, h);
+        t.linear(n("ff0"), h, h);
+        t.linear(n("ff1"), h, h);
+    }
+    for (stem, out) in [
+        ("output_projection_point", 32 * 10),
+        ("output_projection_quantiles", 64 * 10),
+    ] {
+        t.linear(format!("{stem}.hidden_layer"), h, h);
+        t.linear(format!("{stem}.output_layer"), out, h);
+        t.linear(format!("{stem}.residual_layer"), out, h);
+    }
+    reads_whole("timesfm2.poem", &["size=mini"], &t.release());
+}
