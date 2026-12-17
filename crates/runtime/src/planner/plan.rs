@@ -897,6 +897,25 @@ impl ResidencyPlanner {
         if !expired {
             return;
         }
+        if let Ok(lane) = crate::scheduler::scheduler_handle(self.locus().1) {
+            if crate::rt::has_runtime() && !self.returns.memory_read.swap(true, Ordering::AcqRel) {
+                let planner = Arc::clone(self);
+                crate::rt::spawn(async move {
+                    let (send, receive) = tokio::sync::oneshot::channel();
+                    let read = lane.pool(crate::scheduler::worker::PoolOp::ReadMemory(send));
+                    let busy = read.await.is_ok() && matches!(receive.await, Ok(true));
+                    if !busy {
+                        planner.finish_stall(key, pid, room_changes);
+                    }
+                    planner.returns.memory_read.store(false, Ordering::Release);
+                });
+            }
+            return;
+        }
+        self.finish_stall(key, pid, room_changes);
+    }
+
+    fn finish_stall(self: &Arc<Self>, key: EntryKey, pid: ProcessId, room_changes: u64) {
         let (free, total) = self.port.device_stats();
         let (rs_free, rs_total) = self.port.rs_stats();
         let (need, rs) = self
@@ -907,7 +926,7 @@ impl ResidencyPlanner {
                     .map(|waiter| (waiter.kv_need(), waiter.rs_need()))
             })
             .unwrap_or_default();
-        let cause = super::StarveCause::SoleHolder;
+        let cause = super::StarveCause::CannotFreeRoom;
         let error = super::PlannerError::Starved {
             need,
             free,

@@ -204,7 +204,7 @@ impl ResidencyPlanner {
         }) else {
             return false;
         };
-        let reason = error.lead(format!("planner: {error}"));
+        let reason = error.lead(error.to_string());
         self.stats.starvations.fetch_add(1, Ordering::Relaxed);
         crate::scheduler::worker::notify_process_resume(victim);
         if let Some(signal) = signal {
@@ -500,7 +500,7 @@ impl ResidencyPlanner {
         // A victim that alone holds anything in the pool, with nothing of
         // it running, replays into the same stall: it fails, not restarts.
         let cause = match self.with_inner(|inner| inner.queue.get(&victim_key).map(|w| w.pid)) {
-            Some(victim) if self.sole_holder(victim) => StarveCause::SoleHolder,
+            Some(victim) if self.sole_holder(victim) => StarveCause::CannotFreeRoom,
             _ => cause,
         };
         // The head itself picked, short only of room others hold that no
@@ -565,7 +565,7 @@ impl ResidencyPlanner {
         });
         if let Some((notify, victim_pid)) = notify {
             self.stats.starvations.fetch_add(1, Ordering::Relaxed);
-            let restarting = cause != StarveCause::SoleHolder
+            let restarting = cause != StarveCause::CannotFreeRoom
                 && crate::inferlet::process::request_restart(victim_pid);
             if restarting {
                 self.stats

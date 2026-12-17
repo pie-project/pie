@@ -3,6 +3,8 @@ use super::*;
 pub(crate) struct TestLane {
     engine: usize,
     rx: tokio::sync::mpsc::UnboundedReceiver<SchedulerItem>,
+    pub(crate) memory_read: Option<bool>,
+    pub(crate) memory_reads: usize,
 }
 
 /// One copy handed to the lane, unlanded.
@@ -20,6 +22,10 @@ impl LaneCopy {
     /// The copy lands: its completion resolves.
     pub(crate) fn land(self) {
         self.completion.resolve(&Ok(()));
+    }
+
+    pub(crate) fn fail_io(self, error: std::io::Error) {
+        self.completion.resolve(&Err(error.into()));
     }
 
     /// The copy did not land (`engine::Landing::Failed`): its
@@ -61,7 +67,12 @@ impl TestLane {
             }),
         };
         crate::scheduler::set_test_handle(engine, Some(handle));
-        Self { engine, rx }
+        Self {
+            engine,
+            rx,
+            memory_read: Some(false),
+            memory_reads: 0,
+        }
     }
 
     /// The copies submitted since the last take, in order; every pool
@@ -99,6 +110,18 @@ impl TestLane {
                     response,
                 } => {
                     let _ = response.send(rebind(change));
+                }
+                SchedulerItem::Pool {
+                    op: PoolOp::ReadMemory(answer),
+                    response,
+                } => {
+                    self.memory_reads += 1;
+                    let result = self
+                        .memory_read
+                        .ok_or_else(|| anyhow!("the test lane closed"));
+                    let _ = response.send(result.map(|busy| {
+                        let _ = answer.send(busy);
+                    }));
                 }
                 SchedulerItem::Pool { response, .. } => {
                     let _ = response.send(Ok(()));

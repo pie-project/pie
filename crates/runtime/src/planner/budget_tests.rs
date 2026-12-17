@@ -26,6 +26,9 @@ use super::grant::Demand;
 use super::pool::{PoolPort, RegistryPool};
 use super::{Acquired, ProcessId, ResidencyPlanner};
 
+#[path = "stall_limit_tests.rs"]
+mod stall_limit_tests;
+
 /// The shared test pool's kv list slots a chunk.
 const LIST: u32 = 16;
 
@@ -306,28 +309,6 @@ async fn a_budget_rise_alone_serves_the_waiting_head() {
     drop(port);
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_deadline_ends_the_head_beside_a_saved_chat() {
-    let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
-    let tracker = Arc::new(VmTracker::new(64));
-    let model = budgeted_model(&tracker, None);
-    let port = Arc::new(RegistryPool::new(model, 0, false));
-    let planner = Arc::new(ResidencyPlanner::new(port));
-    tracker.on_capacity(stated(5));
-    let (holder, _saved) = kv_holder(&planner, model, u64::from(4 * LIST));
-    planner.register_holder(holder, None);
-    let (pid, _residency) = process(&planner);
-    test_clock::start();
-    let mut waiting = ask(&planner, pid, one_record());
-    test_clock::advance(std::time::Duration::from_secs(19));
-    assert!(beat(&planner, &mut waiting, PASSES).await.is_none());
-    test_clock::advance(std::time::Duration::from_secs(1));
-    let ended = beat(&planner, &mut waiting, PASSES).await;
-    test_clock::stop();
-    assert!(matches!(ended, Some(Err(PlannerError::Starved { .. }))));
-    assert_eq!(planner.holder_resident(holder), Some(true));
-}
-
 /// A budget of five chunks, four held by a process's kv while its fire is
 /// in flight: a head asking a record (two chunks) waits on that fire, not
 /// failed (something is in flight).
@@ -373,7 +354,7 @@ async fn a_lone_lane_the_fixed_budget_cannot_serve_fails_by_name_within_bounded_
         .unwrap_or_else(|| panic!("ended within {PASSES} passes; plan: {}", head_end(&planner)));
     match ended {
         Err(PlannerError::Starved {
-            cause: StarveCause::SoleHolder,
+            cause: StarveCause::CannotFreeRoom,
             ..
         }) => {}
         other => panic!(
@@ -439,7 +420,7 @@ async fn a_lone_lane_whose_checkpoint_frees_nothing_fails_by_name_within_bounded
         .unwrap_or_else(|| panic!("ended within {PASSES} passes; plan: {}", head_end(&planner)));
     match ended {
         Err(PlannerError::Starved {
-            cause: StarveCause::SoleHolder,
+            cause: StarveCause::CannotFreeRoom,
             ..
         }) => {}
         other => panic!(
@@ -935,7 +916,7 @@ fn settle_asks(
 /// shrinks by a chunk under them, and the lane asks a record (two chunks).
 /// Even with the neighbour's kv moved off, one chunk is left: no step
 /// serves the lane, and nothing is in flight to land. It fails by name
-/// within bounded passes. Before, the neighbour's kv read as room the
+/// after the stall limit. Before, the neighbour's kv read as room the
 /// policy might still free, and the lane waited for good with nothing in
 /// flight ("no pick: the policy is asked"). The random run below found it
 /// (seed 14); without a neighbour, a lane already ended.
@@ -949,21 +930,33 @@ async fn a_lane_beside_a_neighbour_on_the_device_ends_when_the_budget_shrinks_un
     tracker.on_capacity(stated(2 * held));
     let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
     let (lane, _lane_residency) = kv_holder(&planner, model, u64::from(held * LIST));
-    let (_neighbour, _neighbour_residency) = kv_holder(&planner, model, u64::from(held * LIST));
+    let (neighbour, _neighbour_residency) = kv_holder(&planner, model, u64::from(held * LIST));
+    planner.set_idle(neighbour, true);
     assert_eq!(port.free_chunks(), 0, "the budget holds what they hold");
 
     tracker.on_capacity(stated(2 * held - 1));
-    let mut ask: Ask<'_> = Box::pin(planner.acquire(lane, lane, one_record()));
-    let ended = beat(&planner, &mut ask, PASSES).await.unwrap_or_else(|| {
-        panic!(
-            "ended within {PASSES} passes; nothing in flight: {}; plan: {}",
-            planner.with_inner(|inner| inner.nothing_in_flight()),
-            head_end(&planner)
-        )
-    });
+    planner.arm_drain_task();
+    let wake_limit = crate::policy::pressure::AGAIN * 3;
+    test_clock::start();
+    let mut waiting = ask(&planner, lane, one_record());
+    assert!(
+        tokio::time::timeout(wake_limit, waiting.as_mut())
+            .await
+            .is_err()
+    );
+    test_clock::advance(std::time::Duration::from_secs(19));
+    assert!(
+        tokio::time::timeout(wake_limit, waiting.as_mut())
+            .await
+            .is_err()
+    );
+    test_clock::advance(std::time::Duration::from_secs(1));
+    let ended = tokio::time::timeout(wake_limit, waiting.as_mut()).await;
+    test_clock::stop();
+    let ended = ended.expect("the drain task applies the stall limit without another event");
     match ended {
         Err(PlannerError::Starved {
-            cause: StarveCause::SoleHolder,
+            cause: StarveCause::CannotFreeRoom,
             ..
         }) => {}
         other => panic!(

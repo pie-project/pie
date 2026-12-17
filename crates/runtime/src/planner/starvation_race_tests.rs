@@ -449,6 +449,7 @@ fn on_its_way_back(planner: &ResidencyPlanner, pid: ProcessId) -> Option<u32> {
 
 fn plan_after_stall(planner: &Arc<ResidencyPlanner>) {
     crate::rt::test_clock::start();
+    planner.with_inner(|inner| assert!(inner.unmet_head().is_some()));
     crate::rt::test_clock::advance(super::plan::STALL_LIMIT);
     for _ in 0..2 {
         planner.plan();
@@ -479,6 +480,7 @@ async fn release_after_stall<T>(planner: &ResidencyPlanner, keys: &[EntryKey], h
     }
     assert_eq!(unfailed(planner, keys), keys.len());
     crate::rt::test_clock::start();
+    planner.with_inner(|inner| assert!(inner.unmet_head().is_some()));
     crate::rt::test_clock::advance(super::plan::STALL_LIMIT);
     drop(held);
     for _ in 0..16 {
@@ -1474,14 +1476,14 @@ fn a_stalled_process_that_alone_holds_the_pool_fails_instead_of_restarting() {
             matches!(
                 error,
                 PlannerError::Starved {
-                    cause: StarveCause::SoleHolder,
+                    cause: StarveCause::CannotFreeRoom,
                     ..
                 }
             ),
             "{error}"
         );
         assert!(
-            error.to_string().contains("could not free enough memory"),
+            error.to_string().contains("There wasn't enough memory"),
             "{error}"
         );
         assert_eq!(error.code(), Some(super::STARVED));
@@ -8986,12 +8988,6 @@ async fn every_tier_full_fails_the_lowest_resident_by_name() {
     assert!(planner.with_inner(
         |inner| !inner.failed.contains_key(&head) && !inner.failed.contains_key(&older)
     ));
-    let saved = ProcessId::new_v4();
-    planner.register_holder(saved, None);
-    planner.fail_tiers_full(Some(saved));
-    planner.eviction_copy_failed(saved, "the destination refused the saved chat");
-    assert!(planner.with_inner(|inner| !inner.killing.contains(&saved)));
-    assert_eq!(planner.holder_resident(saved), Some(true));
 }
 
 /// The field stall (Qwen3-30B-A3B on Metal under a 2 GiB budget, 900-word

@@ -22,6 +22,7 @@ pub(super) struct Inner {
     /// residents.
     pub(super) bind_restoring: Option<ProcessId>,
     pub(super) last_landing: Option<crate::rt::Instant>,
+    front_allocation: std::cell::Cell<Option<EntryKey>>,
     pub(super) next_seq: u64,
     next_id: u64,
     pub(super) procs: super::PidMap<Proc>,
@@ -342,6 +343,7 @@ impl Inner {
                 pid,
                 kind,
                 since: crate::rt::Instant::now(),
+                first_at_head: std::cell::Cell::new(None),
                 lacked: "behind the head",
                 wanted: ([u64::MAX; 3], [0; 2]),
             },
@@ -420,10 +422,9 @@ impl Inner {
     }
 
     pub(super) fn stall_expired(&self, head: &Waiter) -> bool {
-        head.since
-            .max(self.last_landing.unwrap_or(head.since))
-            .elapsed()
-            >= super::plan::STALL_LIMIT
+        head.first_at_head.get().is_some_and(|since| {
+            since.max(self.last_landing.unwrap_or(since)).elapsed() >= super::plan::STALL_LIMIT
+        })
     }
 
     pub(super) fn unmet_head(&self) -> Option<(EntryKey, &Waiter)> {
@@ -643,9 +644,20 @@ impl Inner {
                 key
             }
         };
-        self.queue
-            .get_key_value(&head)
-            .map(|(&key, waiter)| (key, waiter))
+        let (&key, waiter) = self.queue.get_key_value(&head)?;
+        if self.passed.is_empty() {
+            if !matches!(waiter.kind, WaitKind::Restore { .. })
+                && let Some(previous) = self.front_allocation.replace(Some(key))
+                && previous.1 != key.1
+                && let Some(previous) = self.locate(previous)
+            {
+                self.queue[&previous].first_at_head.set(None);
+            }
+            if waiter.first_at_head.get().is_none() {
+                waiter.first_at_head.set(Some(crate::rt::Instant::now()));
+            }
+        }
+        Some((key, waiter))
     }
 
     pub(super) fn queued_quantum(&self) -> u32 {

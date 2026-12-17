@@ -5,7 +5,7 @@ pub enum StarveCause {
     NoSwapRoom,
     NoEligibleVictim,
     NoRsSlots,
-    SoleHolder,
+    CannotFreeRoom,
 }
 
 impl StarveCause {
@@ -18,10 +18,7 @@ impl StarveCause {
                 "no evictable victim — every page is held by a process OLDER \
                  than the head, which FCFS anti-thrash forbids evicting"
             }
-            StarveCause::SoleHolder => {
-                "the planner could not free enough memory to serve this request — run fewer lanes at \
-                 once or raise [engine.memory] budget_device"
-            }
+            StarveCause::CannotFreeRoom => "there wasn't enough memory to finish the request",
             StarveCause::NoRsSlots => {
                 "every RS folded slot is held and no admitted process is still \
                  running to return one — asking for more concurrent state slots \
@@ -195,6 +192,14 @@ impl std::fmt::Display for PlannerError {
                 f,
                 "KV pool exhausted by this process alone: it holds {held} pages and asks \
                  {need} more of a {total}-page pool — no eviction of others can cover it"
+            ),
+            PlannerError::Starved {
+                cause: StarveCause::CannotFreeRoom,
+                ..
+            } => write!(
+                f,
+                "[{STARVED}] There wasn't enough memory to answer. Try a shorter message or wait \
+                 for other chats to finish and try again."
             ),
             PlannerError::Starved {
                 need,

@@ -37,6 +37,7 @@ pub(super) const WAKE_BEAT: u8 = 3;
 #[derive(Default)]
 pub(super) struct RoomReturns {
     epoch: AtomicU64,
+    pub(super) memory_read: std::sync::atomic::AtomicBool,
     /// A reader of cached pages ended since a pass last looked
     /// ([`Self::reader_ended`]).
     reader_ended: std::sync::atomic::AtomicBool,

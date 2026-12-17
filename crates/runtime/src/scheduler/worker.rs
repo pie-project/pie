@@ -358,7 +358,7 @@ pub(super) fn seal_rows(cap: u32, held: u32, granted: Option<u32>, queued: usize
 }
 
 /// A change to how much of the pool has memory under it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 #[allow(dead_code)]
 pub(crate) enum PoolOp {
     /// A shared pool backs segments `0..n` (`Pool::commit`).
@@ -385,6 +385,7 @@ pub(crate) enum PoolOp {
     /// what an aborted move waits for before it gives back slots a copy may
     /// still be writing.
     SettleCopies,
+    ReadMemory(tokio::sync::oneshot::Sender<bool>),
     /// The engine's chunk table (`Pool::chunk_table`) checked against the
     /// runtime's logical to physical map, by logical chunk: refused naming
     /// the first chunk they place apart. What a refused evacuation is
@@ -411,6 +412,7 @@ impl PoolOp {
             Self::Evacuate(_) => "evacuate",
             Self::Rebind(_) => "rebind",
             Self::SettleCopies => "settle copies (waits every copy landed)",
+            Self::ReadMemory(_) => "read memory",
             Self::CheckTable(_) => "check chunk table",
             Self::FlushVm => "flush vm ops",
             Self::PinVm(_) => "pin vm pages",
