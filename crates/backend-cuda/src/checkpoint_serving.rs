@@ -48,7 +48,7 @@ impl Serving {
         });
         digested.then(|| Serving {
             artifact: Arc::new(artifact),
-            names,
+            names: names.into(),
             path: path.to_path_buf(),
         })
     }
