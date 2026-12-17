@@ -67,7 +67,6 @@ const NO_TEXT: &[&str] = &[
     "florence2_base",
     "florence2_large",
     "florence2_mini",
-    "flux1_mini",
     "flux3_klein",
     "flux3_klein_mini",
     "gemma4_diffusion_26b_a4b",

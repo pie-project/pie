@@ -54,7 +54,7 @@ fn flux_1_dev_shifts_by_its_latent_s_tokens() {
         (128 * 192, 50),
         (256 * 256, 50),
     ];
-    check("flux1_dev.poem", 4, &sizes);
+    check("flux(size=dev)", 4, &sizes);
 }
 
 #[test]

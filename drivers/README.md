@@ -116,8 +116,7 @@ template of its own.
 | `falcon_40b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `falcon_7b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `falcon_7b_instruct` | `driver = "turns"` | `driver_args = { format = "falcon" }` |
-| `flux1_dev` | `driver = "latent"` | `driver_args = { format = "plain" }` |
-| `flux1_schnell` | `driver = "latent"` | `driver_args = { format = "plain" }` |
+| `flux` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `flux2_dev` | `driver = "latent"` | `driver_args = { format = "flux2" }` |
 | `flux2_klein_4b` | `driver = "latent"` | `driver_args = { format = "flux2_klein" }` |
 | `flux2_klein_9b` | `driver = "latent"` | `driver_args = { format = "flux2_klein" }` |

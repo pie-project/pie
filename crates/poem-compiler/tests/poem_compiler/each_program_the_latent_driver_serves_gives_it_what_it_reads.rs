@@ -23,8 +23,8 @@ const ELSEWHERE: [&str; 5] = ["steps", "latent_cells", "pixels", "positions", "r
 
 /// The programs of the diffusion families the driver serves.
 const SERVED: [&str; 14] = [
-    "flux1_dev.poem",
-    "flux1_schnell.poem",
+    "flux(size=dev)",
+    "flux(size=schnell)",
     "flux2_dev.poem",
     "flux2_klein_4b.poem",
     "flux2_klein_9b.poem",
@@ -79,7 +79,7 @@ const GOLDENS: [(&str, &str, &str); 7] = [
 /// driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
 /// encoder or tokenizer, or a canvas in the language model's own lane.
 const APART: [&str; 20] = [
-    "flux1_mini.poem",
+    "flux(size=mini)",
     "flux3_klein.poem",
     "flux3_klein_mini.poem",
     "hunyuan_video_13b.poem",
@@ -246,8 +246,7 @@ fn each_program_stating_conditions_names_what_it_has() {
     assert_eq!(
         stating,
         [
-            "flux1_dev.poem",
-            "flux1_schnell.poem",
+            "flux.poem",
             "sd35_large.poem",
             "sd35_medium.poem"
         ]
@@ -261,7 +260,7 @@ fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
     }
     // FLUX.1's miniature reads no text: its `pooled` is made of a prompt
     // only where its conditions say how.
-    let flux1 = "flux1_mini.poem";
+    let flux1 = "flux(size=mini)";
     let program = opened(flux1);
     assert!(conditions(&program).is_empty());
     assert!(unbound(flux1, &program).contains("pooled"));
@@ -300,7 +299,7 @@ fn flux1_s_tokenizers_spell_a_prompt_as_its_release_s_pipeline_does() {
         .join("../../drivers/latent/tests/golden/flux1.json");
     let goldens: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(path).expect("the goldens")).expect("JSON");
-    for entry in ["flux1_dev.poem", "flux1_schnell.poem"] {
+    for entry in ["flux(size=dev)", "flux(size=schnell)"] {
         let program = opened(entry);
         let tokenizers = program.tokenizers();
         // Each read from the first file its program states for it.
