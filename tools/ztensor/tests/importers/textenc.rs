@@ -287,3 +287,28 @@ fn esm2_reads_its_release_whole() {
     t.put("lm_head.bias", &[vocab]);
     reads_whole("esm2.poem", &["size=mini"], &t.release());
 }
+
+/// `ESMplusplusForMaskedLM`, as `esm_c(size=mini)`'s release names it: two
+/// layers at 256 wide, packed q, k and v under their norms.
+#[test]
+fn esm_c_reads_its_release_whole() {
+    let (vocab, h, inter) = (64, 256, 512);
+    let mut t = Tensors::new("");
+    t.put("embed.weight", &[vocab, h]);
+    for l in 0..2 {
+        let n = |leaf: &str| format!("transformer.blocks.{l}.{leaf}");
+        t.norm(n("attn.layernorm_qkv.0"), h);
+        t.linear(n("attn.layernorm_qkv.1"), 3 * h, h);
+        t.put(n("attn.q_ln.weight"), &[h]);
+        t.put(n("attn.k_ln.weight"), &[h]);
+        t.linear(n("attn.out_proj"), h, h);
+        t.norm(n("ffn.0"), h);
+        t.linear(n("ffn.1"), 2 * inter, h);
+        t.linear(n("ffn.3"), h, inter);
+    }
+    t.put("transformer.norm.weight", &[h]);
+    t.biased("sequence_head.0", h, h);
+    t.norm("sequence_head.2", h);
+    t.biased("sequence_head.3", vocab, h);
+    reads_whole("esm_c.poem", &["size=mini"], &t.release());
+}
