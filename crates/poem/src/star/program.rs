@@ -916,21 +916,6 @@ impl Program {
         importers: Option<&std::path::Path>,
         library: &mut crate::star::package::Evaluated,
     ) -> anyhow::Result<Program> {
-        // An in-memory source without the importer's codecs is read with the
-        // ones embedded, as a package is.
-        let with_codec;
-        let source = match source {
-            Source::Files(files) if !files.contains_key(crate::star::package::CODEC_PATH) => {
-                let mut files = files.clone();
-                files.insert(
-                    crate::star::package::CODEC_PATH.to_string(),
-                    crate::star::package::CODEC.to_string(),
-                );
-                with_codec = Source::Files(files);
-                &with_codec
-            }
-            source => source,
-        };
         let key = source.resolve(None, entry)?;
         let text = source.read(&key)?;
         let ast =
@@ -1072,9 +1057,7 @@ impl Program {
             Source::Files(files) => Source::Files(
                 files
                     .iter()
-                    .filter(|(file, _)| {
-                        order.contains(file) || *file == crate::star::package::CODEC_PATH
-                    })
+                    .filter(|(file, _)| order.contains(file))
                     .map(|(file, text)| (file.clone(), text.clone()))
                     .collect(),
             ),

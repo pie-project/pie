@@ -10,12 +10,13 @@ live in [`lib/`](lib) and are loaded as `//lib/…`.
 | `declare(id, deploy)` | Weights (`linear`, `embed`, `expert_bank`, `weight`), composable `module(s, forward)` blocks, and `state(shape, dtype)` declarations; each field's path (`layers.3.attn.q`, `layers.3.attn.kv`) names its parameter/state in the trace |
 | `media(id, deploy)` | Image framing (`patch`, `block`, `mrope`, delimiters, `frame(h, w, budget)`) for vision models |
 | `forward(m, inputs)` | The traced forward pass; calls declared `module`s and hands each `state(...)` handle to the ops that read and write it |
-| `CHECKPOINTS` / `checkpoints(m)` | Declarative `checkpoint(...)` weight mappings from external formats (HuggingFace, ModelOpt, GGUF, diffusers) onto declared model paths |
 
 Deployments follow the naming convention
 `{id}[-{part}…][-{drafter}]-{weights…}-kv-{kv}[-yarn{f}][-tap.{key}][-tp{n}]`.
-Quantized checkpoint formats (block FP8, per-channel FP8, MXFP8, NVFP4) are
-decoded by `//pie/codec.poem`.
+How a release's checkpoint is read onto a model is no model's concern: each
+family's importer, `importers/<family>.star`, maps it, and the quantized
+formats (block FP8, per-channel FP8, MXFP8, NVFP4) are decoded by
+`importers/lib/codec.star`.
 
 ## Tokenizers and media
 

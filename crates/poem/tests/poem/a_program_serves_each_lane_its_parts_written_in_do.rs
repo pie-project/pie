@@ -68,7 +68,7 @@ MODEL = model(
 )
 "#;
 
-const CHECKPOINTS: &str = include_str!("../../../../models/lib/checkpoints.poem");
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.star");
 
 fn program(entry: &str) -> Program {
     let entry = format!("load(\"./lib/checkpoints.poem\", \"read_weight\")\n{entry}");

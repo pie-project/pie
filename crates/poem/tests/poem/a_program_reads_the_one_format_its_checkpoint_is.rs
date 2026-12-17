@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use poem::Platform;
 use poem::star::{Knobs, Program, Source};
 
-const CHECKPOINTS: &str = include_str!("../../../../models/lib/checkpoints.poem");
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.star");
 
 const ENTRY: &str = r#"
 load("./lib/checkpoints.poem", "read_weight")

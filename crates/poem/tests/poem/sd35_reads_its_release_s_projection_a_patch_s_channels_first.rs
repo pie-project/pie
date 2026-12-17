@@ -3,7 +3,7 @@
 //! patch's cell `(p, q)` (diffusers' unpatchify, `nhwpqc -> nchpwq`). The
 //! program's unpatchify takes a patch's channels first, cell `p * patch + q`
 //! of channel `c` at row `c * patch² + p * patch + q`, and `read_patch_out`
-//! (models/sd35.poem) reads the release's rows into that order, the
+//! (importers/sd35.star) reads the release's rows into that order, the
 //! weight's and the bias's alike.
 
 use poem::Platform;
@@ -14,8 +14,8 @@ const PATCH: usize = 2;
 const DIM: usize = 4;
 
 const ENTRY: &str = r#"
-load("./sd35.poem", "read_patch_out")
-load("./lib/staged.poem", "via")
+load("./sd35.star", "read_patch_out")
+load("./lib/staged.star", "via")
 
 def forward(s, inputs):
     output("y", s.proj(s.embed(inputs.tokens())))
@@ -31,12 +31,17 @@ MODEL = model(
 )
 "#;
 
-/// The entry beside every file of models/ an entry may load.
+/// The entry beside SD 3.5's importer and the staging it loads.
 fn source() -> Source {
-    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let mut files = vec![("probe.poem".to_string(), ENTRY.to_string())];
-    files.extend(poem::star::shared_files(&models).expect("the shared files are read"));
-    Source::files(files).expect("the files are held")
+    let importers = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../importers");
+    let read =
+        |file: &str| std::fs::read_to_string(importers.join(file)).expect("the importer reads");
+    Source::files([
+        ("probe.poem".to_string(), ENTRY.to_string()),
+        ("sd35.star".to_string(), read("sd35.star")),
+        ("lib/staged.star".to_string(), read("lib/staged.star")),
+    ])
+    .expect("the files are held")
 }
 
 /// `v` stored bf16: every value written is a small whole number, exact.
