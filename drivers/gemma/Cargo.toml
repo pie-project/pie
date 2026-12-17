@@ -2,7 +2,7 @@
 name = "gemma"
 version = "0.1.0"
 edition = "2024"
-description = "The Gemma driver: Gemma 2, 3 and 4 chat, its turns, thought channel and tool calls per driver_args, over OpenAI, Anthropic and Gemini."
+description = "The Gemma driver: Gemma 2, 3 and 4 chat, its turns, thought channel and tool calls per args, over OpenAI, Anthropic and Gemini."
 
 [lib]
 crate-type = ["cdylib"]

@@ -4,7 +4,7 @@
 //! thinking effort, a number, is another ahead of the first message that is
 //! no system message, and the model's turn ends on
 //! `<|content_model_end_sampling|>`. The releases are two forms
-//! ([`Format`], a model's `driver_args`).
+//! ([`Format`], a route's `args`).
 
 pub mod demux;
 pub mod frame;
@@ -39,11 +39,11 @@ pub enum Format {
     Inkling2,
 }
 
-/// What `driver_args.format` names.
+/// What `args.format` names.
 const FORMATS: &[(&str, Format)] = &[("inkling", Format::Inkling), ("inkling2", Format::Inkling2)];
 
 impl Format {
-    /// The form `driver_args.format` names; what this driver does not read is
+    /// The form `args.format` names; what this driver does not read is
     /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
         let mut args = Args::of("Inkling", args)?;
@@ -220,11 +220,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_format_is_read_from_driver_args_and_refused_by_name() {
+    fn a_format_is_read_from_args_and_refused_by_name() {
         let of = |args: Value| Format::of_args(&args);
         assert_eq!(of(json!({"format": "inkling2"})), Ok(Format::Inkling2));
         for none in [json!({}), Value::Null] {
-            assert!(of(none).unwrap_err().contains("needs `driver_args.format`"));
+            assert!(of(none).unwrap_err().contains("needs `args.format`"));
         }
         assert!(
             of(json!({"format": "ink"}))

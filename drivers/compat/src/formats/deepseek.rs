@@ -171,7 +171,7 @@ pub enum ToolSyntax {
     None,
 }
 
-/// Where the DeepSeek releases differ, as a model's `driver_args` state it:
+/// Where the DeepSeek releases differ, as a route's `args` state it:
 /// `{ think_cue, think_default, tools }`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Variant {
@@ -179,7 +179,7 @@ pub struct Variant {
     pub tools: ToolSyntax,
 }
 
-/// What `driver_args.format` names.
+/// What `args.format` names.
 const FORMATS: &[(&str, Variant)] = &[
     ("v3", Variant::of(ThinkCue::None, ToolSyntax::V3)),
     ("r1", Variant::of(ThinkCue::Open, ToolSyntax::V3)),
@@ -196,7 +196,7 @@ impl Variant {
         Self { think_cue, tools }
     }
 
-    /// The variant `driver_args` states. What this driver does not read is
+    /// The variant `args` states. What this driver does not read is
     /// refused by name: a key, a value, and a `think_default` missing under
     /// "switch" or stated where nothing reads it.
     pub fn of_args(args: &Value) -> Result<Self, String> {
@@ -206,7 +206,7 @@ impl Variant {
             match args.take("think_default") {
                 None => None,
                 Some(value) => Some(value.as_bool().ok_or_else(|| {
-                    format!("`driver_args.think_default` is a boolean, not {value}")
+                    format!("`args.think_default` is a boolean, not {value}")
                 })?),
             };
         match args.text("think_cue")?.as_deref() {
@@ -216,21 +216,21 @@ impl Variant {
             Some("switch") if matches!(variant.think_cue, ThinkCue::Switch { .. }) => {}
             Some("switch") => {
                 let default = default.ok_or(
-                    "`driver_args.think_cue` \"switch\" needs `think_default`: whether a request \
+                    "`args.think_cue` \"switch\" needs `think_default`: whether a request \
                      that says neither thinks",
                 )?;
                 variant.think_cue = ThinkCue::Switch { default };
             }
             Some(other) => {
                 return Err(format!(
-                    "`driver_args.think_cue` is \"none\", \"open\" or \"switch\", not {other:?}"
+                    "`args.think_cue` is \"none\", \"open\" or \"switch\", not {other:?}"
                 ));
             }
         }
         if let Some(stated) = default {
             let ThinkCue::Switch { default } = &mut variant.think_cue else {
                 return Err(
-                    "`driver_args.think_default` is read where `think_cue` is \"switch\"".into(),
+                    "`args.think_default` is read where `think_cue` is \"switch\"".into(),
                 );
             };
             *default = stated;
@@ -241,7 +241,7 @@ impl Variant {
             Some("none") => variant.tools = ToolSyntax::None,
             Some(other) => {
                 return Err(format!(
-                    "`driver_args.tools` is \"v3\" or \"none\", not {other:?}"
+                    "`args.tools` is \"v3\" or \"none\", not {other:?}"
                 ));
             }
         }
@@ -635,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_is_read_from_driver_args_and_refused_by_name() {
+    fn a_variant_is_read_from_args_and_refused_by_name() {
         use serde_json::json;
         let of = |args: Value| Variant::of_args(&args);
         for (format, think_cue, tools) in [
@@ -652,8 +652,8 @@ mod tests {
         let quiet = of(json!({"format": "v4", "think_default": false})).unwrap();
         assert_eq!(quiet.think_cue, ThinkCue::Switch { default: false });
         for (args, named) in [
-            (Value::Null, "needs `driver_args.format`"),
-            (json!({"think_cue": "open"}), "needs `driver_args.format`"),
+            (Value::Null, "needs `args.format`"),
+            (json!({"think_cue": "open"}), "needs `args.format`"),
             (json!({"format": "v3", "think_cue": "shut"}), "shut"),
             (json!({"format": "v3", "think_cue": true}), "a string"),
             (

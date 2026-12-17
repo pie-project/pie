@@ -2,7 +2,7 @@
 name = "minimax"
 version = "0.1.0"
 edition = "2024"
-description = "The MiniMax driver: MiniMax-M2 to M3.1 chat, its reasoning and <invoke> calls in the form driver_args names, over OpenAI, Anthropic and Gemini."
+description = "The MiniMax driver: MiniMax-M2 to M3.1 chat, its reasoning and <invoke> calls in the form args names, over OpenAI, Anthropic and Gemini."
 
 [lib]
 crate-type = ["cdylib"]

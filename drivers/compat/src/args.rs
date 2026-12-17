@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 /// Where an operator finds the format of a model.
 pub const TABLE: &str = "drivers/README.md lists each model's";
 
-/// A driver's `driver_args` as it reads them. What it has not read by
+/// A driver's `args` as it reads them. What it has not read by
 /// [`Args::finish`] is refused by name.
 #[derive(Clone, Debug)]
 pub struct Args {
@@ -48,7 +48,7 @@ impl Args {
             Value::Object(table) => table.clone(),
             other => {
                 return Err(format!(
-                    "the {driver} driver's `driver_args` is a table, not {other}"
+                    "the {driver} driver's `args` is a table, not {other}"
                 ));
             }
         };
@@ -74,7 +74,7 @@ impl Args {
     pub fn format<T: Clone>(&mut self, formats: &[(&str, T)]) -> Result<T, String> {
         self.stated_format(formats)?.ok_or_else(|| {
             format!(
-                "the {} driver needs `driver_args.format`: {}; {TABLE}",
+                "the {} driver needs `args.format`: {}; {TABLE}",
                 self.driver,
                 one_of(formats)
             )
@@ -96,7 +96,7 @@ impl Args {
             .map(|(_, format)| Some(format.clone()))
             .ok_or_else(|| {
                 format!(
-                    "the {} driver's `driver_args.format` is {}, not {stated}; {TABLE}",
+                    "the {} driver's `args.format` is {}, not {stated}; {TABLE}",
                     self.driver,
                     one_of(formats)
                 )
@@ -112,7 +112,7 @@ impl Args {
         if let Some(value) = self.take(key) {
             *field = value
                 .as_bool()
-                .ok_or_else(|| format!("`driver_args.{key}` is a boolean, not {value}"))?;
+                .ok_or_else(|| format!("`args.{key}` is a boolean, not {value}"))?;
         }
         Ok(())
     }
@@ -126,7 +126,7 @@ impl Args {
         match self.take(key) {
             None => Ok(None),
             Some(Value::String(text)) => Ok(Some(text)),
-            Some(value) => Err(format!("`driver_args.{key}` is a string, not {value}")),
+            Some(value) => Err(format!("`args.{key}` is a string, not {value}")),
         }
     }
 
@@ -141,12 +141,12 @@ impl Args {
         };
         if self.read.is_empty() {
             return Err(format!(
-                "the {} driver reads no `driver_args`, and `{unread}` is stated",
+                "the {} driver reads no `args`, and `{unread}` is stated",
                 self.driver
             ));
         }
         Err(format!(
-            "the {} driver reads {} from `driver_args`, not `{unread}`",
+            "the {} driver reads {} from `args`, not `{unread}`",
             self.driver,
             listed(self.read.iter().map(|key| format!("`{key}`")), "and")
         ))
@@ -242,40 +242,40 @@ mod tests {
         for (args, said) in [
             (
                 json!({}),
-                "the example driver needs `driver_args.format`: \"a\", \"b\" or \"c\"; \
+                "the example driver needs `args.format`: \"a\", \"b\" or \"c\"; \
                  drivers/README.md lists each model's",
             ),
             (
                 json!(null),
-                "the example driver needs `driver_args.format`: \"a\", \"b\" or \"c\"; \
+                "the example driver needs `args.format`: \"a\", \"b\" or \"c\"; \
                  drivers/README.md lists each model's",
             ),
             (
                 json!({"format": "d"}),
-                "the example driver's `driver_args.format` is \"a\", \"b\" or \"c\", not \"d\"; \
+                "the example driver's `args.format` is \"a\", \"b\" or \"c\", not \"d\"; \
                  drivers/README.md lists each model's",
             ),
             (
                 json!({"format": 1}),
-                "the example driver's `driver_args.format` is \"a\", \"b\" or \"c\", not 1; \
+                "the example driver's `args.format` is \"a\", \"b\" or \"c\", not 1; \
                  drivers/README.md lists each model's",
             ),
             (
                 json!({"format": "a", "trims": "no"}),
-                "`driver_args.trims` is a boolean, not \"no\"",
+                "`args.trims` is a boolean, not \"no\"",
             ),
             (
                 json!({"format": "a", "date": 3}),
-                "`driver_args.date` is a string, not 3",
+                "`args.date` is a string, not 3",
             ),
             (
                 json!({"format": "a", "dates": ""}),
                 "the example driver reads `format`, `date`, `system` and `trims` from \
-                 `driver_args`, not `dates`",
+                 `args`, not `dates`",
             ),
             (
                 json!(["a"]),
-                "the example driver's `driver_args` is a table, not [\"a\"]",
+                "the example driver's `args` is a table, not [\"a\"]",
             ),
         ] {
             assert_eq!(read(&args).unwrap_err(), said);
@@ -294,7 +294,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             why,
-            "the example driver reads no `driver_args`, and `stop` is stated"
+            "the example driver reads no `args`, and `stop` is stated"
         );
     }
 }

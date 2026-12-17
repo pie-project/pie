@@ -1,7 +1,7 @@
 //! Liquid AI's chat templates as the releases write them: `<|startoftext|>`
 //! and ChatML turns, the tools at the end of the system turn, each result a
 //! `tool` turn. The releases differ in whole forms that do not vary apart
-//! ([`Format`], a model's `driver_args`).
+//! ([`Format`], a route's `args`).
 
 pub use crate::tools::pythonic;
 
@@ -37,13 +37,13 @@ pub enum Format {
     Lfm3,
 }
 
-/// The form as a model's `driver_args` state it: `{ format }`.
+/// The form as a route's `args` state it: `{ format }`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Variant {
     pub format: Format,
 }
 
-/// What `driver_args.format` names.
+/// What `args.format` names.
 const FORMATS: &[(&str, Variant)] = &[
     (
         "lfm2",
@@ -66,7 +66,7 @@ const FORMATS: &[(&str, Variant)] = &[
 ];
 
 impl Variant {
-    /// The form `driver_args.format` names; what this driver does not read is
+    /// The form `args.format` names; what this driver does not read is
     /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
         let mut args = Args::of("LFM", args)?;
@@ -456,14 +456,14 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_is_read_from_driver_args_and_refused_by_name() {
+    fn a_variant_is_read_from_args_and_refused_by_name() {
         assert_eq!(variant("lfm25").format, Format::Lfm25);
         assert!(!variant("lfm2").thinks() && variant("lfm3").thinks());
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
         for none in [json!({}), Value::Null] {
-            assert!(refused(none).contains("needs `driver_args.format`"));
+            assert!(refused(none).contains("needs `args.format`"));
         }
-        assert!(refused(json!({"format": "lfm4"})).contains("driver_args.format"));
+        assert!(refused(json!({"format": "lfm4"})).contains("args.format"));
         assert!(refused(json!({"format": "lfm3", "think": 1})).contains("`think`"));
         assert!(refused(json!([1])).contains("table"));
     }

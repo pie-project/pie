@@ -45,8 +45,8 @@ struct Model {
 }
 
 impl Model {
-    fn of(driver_args: &serde_json::Value) -> Result<Self, String> {
-        template::check_args(driver_args)?;
+    fn of(args: &serde_json::Value) -> Result<Self, String> {
+        template::check_args(args)?;
         let id = |literal: &str| {
             inferlet::tokenizer::token_id(literal).ok_or_else(|| {
                 format!(

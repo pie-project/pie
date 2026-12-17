@@ -146,8 +146,8 @@ impl Vision {
         )
     }
 
-    /// How the release `driver_args.format` names reads a still, where it
-    /// reads them; `driver_args.image_size` states a fixed square's side
+    /// How the release `args.format` names reads a still, where it
+    /// reads them; `args.image_size` states a fixed square's side
     /// where it is not the release's (a miniature's).
     ///
     /// # Errors
@@ -160,7 +160,7 @@ impl Vision {
                 v.as_u64()
                     .and_then(|v| u32::try_from(v).ok())
                     .filter(|&v| v > 0)
-                    .ok_or_else(|| format!("`driver_args.image_size` is a side, not {v}"))?,
+                    .ok_or_else(|| format!("`args.image_size` is a side, not {v}"))?,
             ),
         };
         let format = args.get("format").and_then(serde_json::Value::as_str);

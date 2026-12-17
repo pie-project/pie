@@ -70,7 +70,7 @@ pub fn shown(tokens: &[u32]) -> String {
     String::from_utf8(bytes.collect()).unwrap()
 }
 
-/// The formats of `driver_args`.
+/// The formats of `args`.
 const FORMATS: &[&str] = &[
     "qwen25",
     "qwen25_vl",

@@ -1,6 +1,6 @@
 //! The ChatML driver: Qwen 3.5–3.8 and Qwen3-Next chat over the OpenAI,
 //! Anthropic and Gemini APIs. Where those releases' templates differ, the
-//! deployment's `driver_args` name the variant ([`template::Variant`]).
+//! route's `args` name the variant ([`template::Variant`]).
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the ChatML template's ([`template`], [`prompt`]),

@@ -1,6 +1,6 @@
 //! The turns driver: models whose chat template writes each message by a
 //! pattern its role has (phi-4, Falcon-Instruct), stated in the
-//! deployment's `driver_args` ([`template::Template`]), and base models,
+//! route's `args` ([`template::Template`]), and base models,
 //! which state no pattern and serve completions. Over the OpenAI, Anthropic
 //! and Gemini APIs.
 //!
@@ -180,12 +180,12 @@ mod tests {
     use serde_json::{Value, json};
     use tokenizer::{Specials, Tokenizer};
 
-    /// The answer to `body` at `path`, under `driver_args`: the error's
+    /// The answer to `body` at `path`, under `args`: the error's
     /// status and message, or none.
-    fn answer(driver_args: &Value, path: &str, body: Value) -> Option<(u64, String)> {
+    fn answer(args: &Value, path: &str, body: Value) -> Option<(u64, String)> {
         let envelope = Incoming::parse(&json!({"path": path, "body": body}).to_string()).unwrap();
         let (protocol, req) = parse_chat(&envelope).unwrap();
-        let template = Template::of_args(driver_args).unwrap();
+        let template = Template::of_args(args).unwrap();
         let error = admit(&template, &protocol, &req).err()?;
         let error: Value = serde_json::from_str(&error).unwrap();
         let message = error["body"]["error"]["message"].as_str().unwrap();

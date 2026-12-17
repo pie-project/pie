@@ -1,6 +1,6 @@
 //! The Llama driver: Llama 3.1 to 3.3 and Llama 4 chat over the OpenAI,
 //! Anthropic and Gemini APIs. Where those releases' templates differ, the
-//! deployment's `driver_args` say how ([`template::Variant`]).
+//! route's `args` say how ([`template::Variant`]).
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
@@ -41,7 +41,7 @@ struct Model {
 }
 
 impl Model {
-    fn of(driver_args: &serde_json::Value, time: u64) -> Result<Self, String> {
+    fn of(args: &serde_json::Value, time: u64) -> Result<Self, String> {
         let id = |literal: &str| {
             inferlet::tokenizer::token_id(literal).ok_or_else(|| {
                 format!(
@@ -50,7 +50,7 @@ impl Model {
                 )
             })
         };
-        let variant = Variant::of_args(driver_args)?;
+        let variant = Variant::of_args(args)?;
         let stops = variant.stops().iter().map(|stop| id(stop));
         Ok(Self {
             stops: stops.collect::<Result<_, _>>()?,

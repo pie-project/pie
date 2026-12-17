@@ -41,13 +41,13 @@ struct Model {
 }
 
 impl Model {
-    fn of(driver_args: &serde_json::Value) -> Result<Self, String> {
-        Self::find(driver_args, inferlet::tokenizer::token_id)
+    fn of(args: &serde_json::Value) -> Result<Self, String> {
+        Self::find(args, inferlet::tokenizer::token_id)
     }
 
     /// Its tokens found by their literals through `id`.
     fn find(
-        driver_args: &serde_json::Value,
+        args: &serde_json::Value,
         id: impl Fn(&str) -> Option<u32>,
     ) -> Result<Self, String> {
         let id = |literal: &str| {
@@ -58,7 +58,7 @@ impl Model {
                 )
             })
         };
-        form::check_args(driver_args)?;
+        form::check_args(args)?;
         Ok(Self {
             stops: STOPS.iter().map(|s| id(s)).collect::<Result<_, _>>()?,
             think: (id(form::THINK)?, id(form::THINK_END)?),

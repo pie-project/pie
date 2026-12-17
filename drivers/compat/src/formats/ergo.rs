@@ -23,7 +23,7 @@ const END: &str = "<ctrl100>";
 
 const DEFAULT_SYSTEM: &str = "You are Ergo, a model built by Amazon. You are a helpful agent that is good at everything. Do not present yourself as a real human being; act as a helpful assistant.";
 
-/// Refuses what a program states in `driver_args`: this driver reads
+/// Refuses what a route states in `args`: this driver reads
 /// nothing there, its releases all writing one template.
 pub fn check_args(args: &Value) -> Result<(), String> {
     match args {
@@ -31,11 +31,11 @@ pub fn check_args(args: &Value) -> Result<(), String> {
         Value::Object(args) => match args.keys().next() {
             None => Ok(()),
             Some(key) => Err(format!(
-                "the Ergo driver reads nothing from `driver_args`, not `{key}`"
+                "the Ergo driver reads nothing from `args`, not `{key}`"
             )),
         },
         other => Err(format!(
-            "the Ergo driver's `driver_args` is a table, not {other}"
+            "the Ergo driver's `args` is a table, not {other}"
         )),
     }
 }
@@ -375,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn driver_args_are_refused_by_name() {
+    fn args_are_refused_by_name() {
         assert!(check_args(&Value::Null).is_ok() && check_args(&json!({})).is_ok());
         assert!(
             check_args(&json!({"think": 1}))

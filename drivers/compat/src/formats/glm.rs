@@ -2,7 +2,7 @@
 //! `[gMASK]<sop>`, turns opened by a role token and closed by the next one,
 //! a system turn describing the tools, calls as `<arg_key>` and `<arg_value>`
 //! pairs, results in one `<|observation|>` turn. The releases differ in whole
-//! forms that do not vary apart ([`Format`], a model's `driver_args`).
+//! forms that do not vary apart ([`Format`], a route's `args`).
 
 use crate::args::Args;
 use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
@@ -46,7 +46,7 @@ pub enum Format {
     Glm53,
 }
 
-/// Where the releases differ, as a model's `driver_args` state it:
+/// Where the releases differ, as a route's `args` state it:
 /// `{ format, vision }`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Variant {
@@ -58,7 +58,7 @@ pub struct Variant {
 /// The tokens a picture's encoded bytes stand as, asked for as it is written.
 pub type See<'a> = dyn FnMut(&[u8]) -> Result<Span, String> + 'a;
 
-/// What `driver_args.format` names.
+/// What `args.format` names.
 const FORMATS: &[(&str, Variant)] = &[
     ("glm45", Variant::of(Format::Glm45, false)),
     ("glm47", Variant::of(Format::Glm47, false)),
@@ -72,7 +72,7 @@ impl Variant {
         Self { format, vision }
     }
 
-    /// The variant `driver_args` states; what this driver does not read is
+    /// The variant `args` states; what this driver does not read is
     /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
         let mut args = Args::of("GLM", args)?;
@@ -495,16 +495,16 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_is_read_from_driver_args_and_refused_by_name() {
+    fn a_variant_is_read_from_args_and_refused_by_name() {
         let flash = variant("glm53_flash");
         assert!(flash.vision && !flash.reminds());
         assert!(variant("glm53").reminds());
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
         for none in [json!({}), Value::Null, json!({"vision": true})] {
-            assert!(refused(none).contains("needs `driver_args.format`"));
+            assert!(refused(none).contains("needs `args.format`"));
         }
-        assert!(refused(json!({"format": "glm5"})).contains("driver_args.format"));
-        assert!(refused(json!({"format": "glm53", "vision": 1})).contains("driver_args.vision"));
+        assert!(refused(json!({"format": "glm5"})).contains("args.format"));
+        assert!(refused(json!({"format": "glm53", "vision": 1})).contains("args.vision"));
         assert!(refused(json!({"format": "glm53", "think": 1})).contains("`think`"));
         assert!(refused(json!([1])).contains("table"));
     }

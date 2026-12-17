@@ -44,7 +44,7 @@ json-array ::= "[" ws (json-value (ws "," ws json-value)* ws)? "]"
 ws ::= [ \t\n\r]{0,20}
 "#;
 
-/// The releases do not differ: `driver_args` states nothing, and a key is
+/// The releases do not differ: `args` states nothing, and a key is
 /// refused by name.
 pub fn check_args(args: &Value) -> Result<(), String> {
     match args {
@@ -52,11 +52,11 @@ pub fn check_args(args: &Value) -> Result<(), String> {
         Value::Object(args) => match args.keys().next() {
             None => Ok(()),
             Some(key) => Err(format!(
-                "the Kimi driver reads nothing from `driver_args`, not `{key}`"
+                "the Kimi driver reads nothing from `args`, not `{key}`"
             )),
         },
         other => Err(format!(
-            "the Kimi driver's `driver_args` is a table, not {other}"
+            "the Kimi driver's `args` is a table, not {other}"
         )),
     }
 }
@@ -399,7 +399,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn driver_args_state_nothing_and_are_refused_by_name() {
+    fn args_state_nothing_and_are_refused_by_name() {
         assert_eq!(check_args(&Value::Null), Ok(()));
         assert_eq!(check_args(&json!({})), Ok(()));
         let why = check_args(&json!({"format": "k2"})).unwrap_err();

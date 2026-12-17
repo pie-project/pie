@@ -1,5 +1,5 @@
 //! Each family's chat formats: the releases' templates a driver writes a
-//! prompt by, named as a configuration's `driver_args.format` names them,
+//! prompt by, named as a route's `args.format` names them,
 //! and the knobs it may state besides. Plain data and functions over
 //! [`inferlet::pieces`], so a guest that is no driver writes a release's
 //! prompt as its driver does.

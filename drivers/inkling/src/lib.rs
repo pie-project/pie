@@ -1,7 +1,7 @@
 //! The Inkling driver: Inkling, Inkling-Small and Inkling 2 chat over the
 //! OpenAI, Anthropic and Gemini APIs. Every part of a turn is a message of
-//! its own, framed by special tokens ([`template`]); the deployment's
-//! `driver_args` say which of two forms the release writes.
+//! its own, framed by special tokens ([`template`]); the route's
+//! `args` say which of two forms the release writes.
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
 //! the prompt is the template's ([`template`], [`prompt`]), the answer read
@@ -46,13 +46,13 @@ struct Model {
 }
 
 impl Model {
-    fn of(driver_args: &serde_json::Value) -> Result<Self, String> {
-        Self::find(driver_args, token_id)
+    fn of(args: &serde_json::Value) -> Result<Self, String> {
+        Self::find(args, token_id)
     }
 
     /// Its tokens found by their literals through `id`.
     fn find(
-        driver_args: &serde_json::Value,
+        args: &serde_json::Value,
         id: impl Fn(&str) -> Option<u32>,
     ) -> Result<Self, String> {
         let id = |literal: &str| {
@@ -64,7 +64,7 @@ impl Model {
             })
         };
         Ok(Self {
-            format: Format::of_args(driver_args)?,
+            format: Format::of_args(args)?,
             stops: STOPS.iter().map(|s| id(s)).collect::<Result<_, _>>()?,
             marks: Marks::find(id)?,
         })
