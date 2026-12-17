@@ -988,6 +988,11 @@ mod tests {
                         call.attrs.insert("first".into(), BoundAttr::U32(1));
                         call.attrs.insert("lanes".into(), BoundAttr::U32(4));
                     }
+                    "attn.channel" => {
+                        set_slot(&mut call, "grid", Dtype::I32, 2, 4);
+                        call.attrs.insert("q_rows".into(), BoundAttr::U32(16));
+                        call.attrs.insert("lanes".into(), BoundAttr::U32(2));
+                    }
                     "conv.upsample" => {
                         set_slot(&mut call, "grid", Dtype::I32, 2, 4);
                         set_slot(&mut call, "y_grid", Dtype::I32, 2, 4);
