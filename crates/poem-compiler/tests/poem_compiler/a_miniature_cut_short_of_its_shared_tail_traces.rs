@@ -5,22 +5,24 @@
 //! are read out unsplit.
 
 use poem::Platform;
+use poem::star::{Knobs, Program, Source};
 
 #[test]
 fn a_miniature_cut_short_of_its_shared_tail_traces() {
-    for (name, layers) in [
-        ("gemma4-e4b-mini-l30-bf16-kv-bf16", 24),
-        ("gemma4-e2b-bf16-kv-bf16", 6),
-    ] {
-        let mut cut = poem_compiler::catalog::deployment(name)
-            .expect("listed")
-            .clone();
-        cut.deploy.layers = Some(layers);
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let source = Source::dir(&models);
+    for (entry, layers) in [("gemma4_e4b_mini_l30.poem", 24), ("gemma4_e2b.poem", 6)] {
+        let program = Program::open(&source, entry).unwrap_or_else(|why| panic!("{why:#}"));
+        let knobs = Knobs {
+            layers: Some(layers),
+            ..Knobs::default()
+        };
         for platform in [Platform::Metal, Platform::Xla] {
-            cut.package()
-                .unwrap()
-                .trace(&cut.model.id, &cut.deploy, &cut.name, platform)
-                .unwrap_or_else(|why| panic!("{name} at {layers} layers on {platform:?}: {why:#}"));
+            program
+                .trace(entry, platform, &knobs)
+                .unwrap_or_else(|why| {
+                    panic!("{entry} at {layers} layers on {platform:?}: {why:#}")
+                });
         }
     }
 }

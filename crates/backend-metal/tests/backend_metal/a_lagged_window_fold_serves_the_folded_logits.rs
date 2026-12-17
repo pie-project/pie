@@ -109,24 +109,27 @@ fn a_lagged_window_fold_over_two_windows_serves_the_folded_logits() {
         }
     }
     let poem = copy.join("muse_glimmer.poem");
-    let text = std::fs::read_to_string(&poem).expect("the package reads");
+    let text = std::fs::read_to_string(&poem).expect("the entry reads");
     let patched = text.replace(
         "for blk in s.layers:\n            y = blk(y, inputs, positions, windows)",
         "for l, blk in enumerate(s.layers):\n            \
          y = blk(y, inputs, positions, [c.window // 2, None] if l % 2 == 1 else windows)",
     );
     assert_ne!(patched, text, "the patch applies");
-    std::fs::write(&poem, patched).expect("the package writes");
-    let catalog = poem_compiler::catalog::Catalog::from_dir(&copy).expect("the copy reads");
-    let package = catalog.package_of(model).expect("the model is listed");
-    let trace = package
-        .trace(
-            model,
-            &poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16),
-            model,
-            Platform::Metal,
-        )
-        .unwrap_or_else(|why| panic!("`{model}` traces: {why:#}"));
+    std::fs::write(&poem, patched).expect("the entry writes");
+    let args = poem::Args::parse(["layers=8", "size=30b"]).expect("the arguments parse");
+    let knobs = poem::star::Knobs {
+        weights: Some(Dtype::Bf16),
+        kv: Some(Dtype::Bf16),
+        ..poem::star::Knobs::default()
+    };
+    let trace = poem::star::Program::open_with_args(
+        &poem::star::Source::dir(&copy),
+        "muse_glimmer.poem",
+        &args,
+    )
+    .and_then(|program| program.trace(model, Platform::Metal, &knobs))
+    .unwrap_or_else(|why| panic!("`{model}` traces: {why:#}"));
     std::fs::remove_dir_all(&copy).expect("the copy goes");
     let fixture = fixture_from(trace, &format!("{model}-two-windows"));
     lagged(model, &fixture, 2560, 2200);

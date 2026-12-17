@@ -1,33 +1,27 @@
-//! A program traces as the older package it replaces does: the same graph
-//! for the same sizes and dtypes, its kv at the knob's dtype, else the model's
-//! own, else bf16.
+//! A program traces as its knobs state: the graph a program writing the
+//! same sizes and dtypes out records, its kv at the knob's dtype, else the
+//! model's own, else bf16.
 
-use poem::star::{Deploy, Knobs, Package, Program, Source};
+use poem::star::{Knobs, Program, Source};
 use poem::{Dtype, Platform, Precision};
 
+/// The family's model with its dtypes written out: `{w}` its weights',
+/// `{kv}` its kv's.
 const OLD: &str = r#"
-TOKENIZER = tokenizer(markers = [["<eos>"]])
+e = embed(64, 16, dtype.{w})
+s = struct(
+    embed = e,
+    head = e.as_linear(),
+    layers = [struct(q = linear(16, 16, dtype.{w}), kv = state([1, 16], dtype.{kv})) for _ in range(2)],
+)
 
-SPECS = [
-    spec("m", tokenizer = TOKENIZER, hidden = 16, vocab = 64, layers = 2,
-         schema = [schema(weights = dtype.bf16, kv = dtype.bf16), schema(weights = dtype.bf16, kv = dtype.e4m3)]),
-]
+def forward(s, inputs):
+    x = s.embed(inputs.tokens())
+    for l in s.layers:
+        x = l.q(x)
+    output("logits", s.head(x))
 
-def model(c, deploy):
-    e = embed(c.vocab, c.hidden, deploy.weights[0])
-    s = struct(
-        embed = e,
-        head = e.as_linear(),
-        layers = [struct(q = linear(c.hidden, c.hidden, deploy.weights[0]), kv = state([1, c.hidden], deploy.kv)) for _ in range(c.layers)],
-    )
-
-    def forward(s, inputs):
-        x = s.embed(inputs.tokens())
-        for l in s.layers:
-            x = l.q(x)
-        output("logits", s.head(x))
-
-    return module(s, forward)
+MODEL = model(s, forward, kv = dtype.{kv})
 "#;
 
 const FAMILY: &str = r#"
@@ -58,21 +52,16 @@ fn old(kv: Dtype) -> poem::Trace {
 }
 
 fn old_at(kv: Dtype, weights: Dtype) -> poem::Trace {
-    let package = Package::new("old", &[("old.poem", OLD)]).unwrap_or_else(|e| panic!("{e:#}"));
-    let deploy = Deploy {
-        weights: vec![Precision::of(weights)],
-        kv,
-        tp: 1,
-        ep: 1,
-        parts: Vec::new(),
-        drafter: None,
-        yarn: None,
-        tap: None,
-        layers: None,
-        experts: None,
+    let word = |d: Dtype| match d {
+        Dtype::Bf16 => "bf16",
+        Dtype::E4m3 => "e4m3",
+        Dtype::F32 => "f32",
+        other => panic!("no word for {other:?} here"),
     };
-    package
-        .trace("m", &deploy, "m", Platform::Cuda)
+    let source = OLD.replace("{w}", word(weights)).replace("{kv}", word(kv));
+    let source = Source::files([("old.poem", source.as_str())]).unwrap();
+    Program::open(&source, "old.poem")
+        .and_then(|p| p.trace("m", Platform::Cuda, &Knobs::default()))
         .unwrap_or_else(|e| panic!("{e:#}"))
 }
 
@@ -80,7 +69,7 @@ const ENTRY: &str =
     "load(\"./lib/tiny.poem\", \"tiny\")\n\nMODEL = tiny(vocab = 64, hidden = 16, layers = 2)\n";
 
 #[test]
-fn a_program_traces_the_older_package_s_graph() {
+fn a_program_traces_the_graph_its_dtypes_written_out_trace() {
     let new = program(ENTRY)
         .trace("m", Platform::Cuda, &Knobs::default())
         .unwrap_or_else(|e| panic!("{e:#}"));

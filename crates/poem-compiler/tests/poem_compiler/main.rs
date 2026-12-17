@@ -10,7 +10,6 @@ mod a_kv_head_is_held_by_a_group_of_ranks;
 mod a_matmul_and_its_epilogue_fold_into_one_anchored_region;
 mod a_miniature_cut_short_of_its_shared_tail_traces;
 mod a_named_run_lowers_to_its_region;
-mod a_package_s_digest_follows_the_library_files_it_loads;
 mod a_release_stored_at_mixed_code_widths_keeps_each;
 mod a_routed_mlp_lands_as_one_mega_moe;
 mod a_score_output_states_its_heads_and_keys;

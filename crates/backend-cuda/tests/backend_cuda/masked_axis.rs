@@ -19,12 +19,6 @@ const ROWS: &[&str] = &[
     "qwen38(drafter=dspark,size=27b)-dspark-u4g64-kv-bf16",
 ];
 
-fn carries_a_head(deployment: &str) -> bool {
-    poem_compiler::catalog::repository()
-        .published()
-        .any(|p| p.deployment == deployment)
-}
-
 fn masked_arms(trace: &Trace) -> usize {
     trace
         .nodes
@@ -177,7 +171,7 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
     for family in GAPPED {
         let grew: Vec<&(String, usize)> = declaring
             .iter()
-            .filter(|(deployment, _)| deployment.starts_with(family) && !carries_a_head(deployment))
+            .filter(|(deployment, _)| deployment.starts_with(family))
             .collect();
         assert!(
             grew.is_empty(),

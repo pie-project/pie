@@ -3,7 +3,7 @@
 //! with its chain, no path out of the root; and the older packages, their
 //! `//lib/` and `//pie/` loads, still read as they were.
 
-use poem::star::{Package, Program, Source, is_entry};
+use poem::star::{Program, Source, is_entry};
 
 const FORWARD: &str = "def forward(s, inputs):\n    pass\n";
 
@@ -225,62 +225,18 @@ fn a_micro_model_declares_its_weights_at_its_top() {
 }
 
 #[test]
-fn an_entry_binds_a_model_and_no_specs() {
+fn an_entry_binds_a_model() {
     let source = files(&[
         ("none.poem", "X = 1\n"),
-        ("specs.poem", "MODEL = 1\nSPECS = []\n"),
         ("wrong.poem", "MODEL = struct()\n"),
         ("fwd.poem", "MODEL = model(struct(), 3)\n"),
     ]);
     assert!(refused(&source, "none.poem").contains("binds no `MODEL`"));
-    assert!(refused(&source, "specs.poem").contains("binds `SPECS`"));
     assert!(refused(&source, "wrong.poem").contains("not `model(state, forward, ...)`"));
     assert!(refused(&source, "fwd.poem").contains("`forward` is a function"));
 
     assert!(is_entry(&entry("", "struct()")));
-    assert!(!is_entry("MODEL = 1\nSPECS = []\n"));
     assert!(!is_entry("def model(c, deploy):\n    pass\n"));
-}
-
-#[test]
-fn an_older_package_loads_as_it_did_and_refuses_an_entry() {
-    // `//lib/`, `//pie/codec.poem` and a bare name still resolve in a package.
-    let package = Package::new(
-        "old",
-        &[
-            ("old.poem", "load(\"//lib/x.poem\", \"X\")\nload(\"//pie/codec.poem\", \"mapped\")\nload(\"helper.poem\", \"H\")\nY = X + H\n"),
-            ("helper.poem", "H = 1\n"),
-            ("//lib/x.poem", "X = 1\n"),
-        ],
-    )
-    .unwrap_or_else(|e| panic!("{e:#}"));
-    // The files keep the names they were given; the codec is not one of them.
-    let mut names: Vec<&str> = package.files().map(|(f, _)| f).collect();
-    names.sort_unstable();
-    assert_eq!(names, ["//lib/x.poem", "helper.poem", "old.poem"]);
-
-    // The codec read from `models/lib/` is the one embedded, and moves no digest.
-    let codec = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../models/lib/codec.poem"
-    ))
-    .unwrap();
-    let with_codec = Package::new(
-        "old",
-        &[
-            ("old.poem", "load(\"//lib/x.poem\", \"X\")\nload(\"//pie/codec.poem\", \"mapped\")\nload(\"helper.poem\", \"H\")\nY = X + H\n"),
-            ("helper.poem", "H = 1\n"),
-            ("//lib/x.poem", "X = 1\n"),
-            ("//lib/codec.poem", &codec),
-        ],
-    )
-    .unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(with_codec.digest(), package.digest());
-
-    let why = Package::new("new", &[("m.poem", &entry("", "struct()"))])
-        .err()
-        .expect("an entry is no package file");
-    assert!(format!("{why:#}").contains("binds `MODEL`"), "{why:#}");
 }
 
 #[test]

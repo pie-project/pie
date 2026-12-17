@@ -270,7 +270,7 @@ pub fn conversion_contract(
     // deployment that reads a prefix of the layers is not taken over one
     // that reads them all.
     let mut best: Option<((usize, usize), String, ModelContract)> = None;
-    for deployment in cat.candidates_of(source, platform) {
+    for deployment in cat.candidates().into_iter().cloned() {
         let contract = match deployment.contract(source, platform) {
             Ok(contract) => contract,
             Err(why) => {
@@ -501,9 +501,7 @@ fn request_inner(
         let deploy = composed(&served.name, served.deploy.clone(), overrides)?;
         // A program serves a canonical artifact alone, whose ranks each cut
         // their share of it at load.
-        let canonical = served
-            .program()
-            .is_some_and(|s| s.stored() == crate::catalog::Stored::Canonical);
+        let canonical = served.program().stored() == crate::catalog::Stored::Canonical;
         if !canonical || !is_artifact(checkpoint) {
             return Err(not_an_artifact(checkpoint));
         }

@@ -2190,7 +2190,6 @@ fn trace_star_alt<'v>(
 fn pattern_eval_globals() -> &'static Globals {
     static ALL: LazyLock<Globals> = LazyLock::new(|| {
         crate::star::package::base()
-            .with(crate::star::manifest::manifest)
             .with(crate::star::tokenizers::globals)
             .with(crate::star::layout::layout)
             .with(crate::star::module::globals)

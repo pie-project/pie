@@ -75,10 +75,6 @@ fn requantized((entry, args): (&str, &[&str]), src: &ztensor::Source) -> Option<
         .unwrap_or_else(|e| panic!("`{entry}` does not open: {e:#}"));
     let served = Deployment::of_program(program, entry, src, None, None, 1, 1)
         .unwrap_or_else(|why| panic!("`{entry}` does not serve the release: {}", why.0));
-    assert!(
-        served.may_read(src, Platform::Metal),
-        "`{entry}` does not take the release"
-    );
     let contract = served
         .contract(src, Platform::Metal)
         .unwrap_or_else(|why| panic!("`{entry}` does not read the release: {why}"));
