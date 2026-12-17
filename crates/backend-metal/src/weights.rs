@@ -139,8 +139,6 @@ impl Weights {
     ) -> Result<Weights> {
         readable_plane_orders(trace)?;
 
-        refuse_an_older_layout(path)?;
-
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
         } else {
@@ -482,7 +480,6 @@ impl Weights {
         if let Some(why) = self.unreloadable() {
             return Err(Fault::Load(LoadError::Unsupported(why.to_string())));
         }
-        refuse_an_older_layout(path)?;
         let held: Vec<Option<Held<'_>>> = trace
             .params
             .iter()
@@ -1178,15 +1175,6 @@ pub(crate) fn readable_plane_orders(trace: &Trace) -> Result<()> {
                   text stated the order outright, in which case it is the text that has to ask",
         }),
     }
-}
-
-/// Refuses an artifact an older import laid out for one backend: a load
-/// lays each plane out itself.
-pub(crate) fn refuse_an_older_layout(path: &Path) -> Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    serve::refuse_a_layout(path).map_err(|why| Fault::Recipe(format!("checkpoint: {why}")))
 }
 
 #[derive(Debug, Clone, Copy)]

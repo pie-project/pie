@@ -328,7 +328,6 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
         .sum();
     let tensors = metadata.weights().count();
-    checkpoint::file::serve::refuse_a_layout(&root)?;
     let arch = checkpoint::file::serve::source_of(&root)?
         .map(|source| runtime::arch::Arch::recorded(&source));
     let attributes = checkpoint::file::zt::read_attributes(&root)?;

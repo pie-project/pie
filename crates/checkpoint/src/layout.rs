@@ -10,18 +10,11 @@ use ztensor::format::cbor::Value;
 
 use crate::error::Error;
 
-/// Every revision of the backend layout record an older import wrote
-/// starts so: such an artifact is imported again.
-pub const LAYOUT_FAMILY: &str = "pie.layout/";
-
-/// The stamp an older import still wrote before the layout record.
-const SERVING_FAMILY: &str = "pie.serving/";
-
 /// The key the provenance record is written under.
 pub const SOURCE: &str = "pie.source/2";
 
 /// Every revision of the provenance record's key starts so.
-pub const SOURCE_FAMILY: &str = "pie.source/";
+const SOURCE_FAMILY: &str = "pie.source/";
 
 /// What a serving artifact states of itself, as its writer writes it: for
 /// an import of an architecture, its file, arguments and digest.
@@ -36,22 +29,6 @@ impl Records {
     #[must_use]
     pub fn canonical() -> Records {
         Records::default()
-    }
-
-    /// Whether a file's `attributes` state the backend layout an older
-    /// import wrote, which no load of this build reads: such an artifact is
-    /// imported again.
-    pub fn refuse_a_layout(attributes: &Value) -> Result<(), Error> {
-        match attributes_key(attributes, LAYOUT_FAMILY)
-            .or_else(|| attributes_key(attributes, SERVING_FAMILY))
-        {
-            Some(key) => Err(Error::Unsupported(format!(
-                "the serving artifact states {key:?}, a backend layout an older import wrote; \
-                 its planes are laid out for one backend, and a load lays each out itself \
-                 now. Import it again rather than repairing it"
-            ))),
-            None => Ok(()),
-        }
     }
 
     /// These records, of an import of the architecture file `arch` under
@@ -116,13 +93,7 @@ impl Source {
     /// The provenance a file's `attributes` state, if any.
     pub fn decode(attributes: &Value) -> Result<Option<Source>, Error> {
         let Some(record) = attributes.get(SOURCE) else {
-            return match attributes_key(attributes, SOURCE_FAMILY) {
-                Some(key) => Err(Error::Unsupported(format!(
-                    "the serving artifact states {key:?} and this build reads {SOURCE:?}; \
-                     import it again rather than repairing it"
-                ))),
-                None => Ok(None),
-            };
+            return Ok(None);
         };
         let field = |name: &str| match record.get(name) {
             Some(Value::Text(it)) => Ok(it.clone()),
@@ -190,23 +161,11 @@ impl Source {
     }
 }
 
-fn attributes_key<'a>(attributes: &'a Value, family: &str) -> Option<&'a str> {
-    let Value::Map(entries) = attributes else {
-        return None;
-    };
-    entries.iter().find_map(|(key, _)| match key {
-        Value::Text(key) if key.starts_with(family) => Some(key.as_str()),
-        _ => None,
-    })
-}
-
 /// Whether `key` is one of the records' keys, which no provenance string may
 /// be written under.
 #[must_use]
 pub fn is_record_key(key: &str) -> bool {
-    key.starts_with(LAYOUT_FAMILY)
-        || key.starts_with(SERVING_FAMILY)
-        || key.starts_with(SOURCE_FAMILY)
+    key.starts_with(SOURCE_FAMILY)
 }
 
 fn missing(record: &str, field: &str) -> Error {
@@ -229,24 +188,6 @@ mod tests {
 
     fn attributes(entries: Vec<(Value, Value)>) -> Value {
         Value::Map(entries)
-    }
-
-    #[test]
-    fn an_artifact_an_older_import_laid_out_is_imported_again() {
-        assert!(Records::refuse_a_layout(&attributes(Vec::new())).is_ok());
-        let plain = attributes(vec![(text("license"), text("apache-2.0"))]);
-        assert!(Records::refuse_a_layout(&plain).is_ok());
-        for key in ["pie.layout/1", "pie.serving/1"] {
-            let laid = attributes(vec![(
-                text(key),
-                Value::Map(vec![(text("backend"), text("cuda"))]),
-            )]);
-            let why = Records::refuse_a_layout(&laid).unwrap_err().to_string();
-            assert!(
-                why.contains(key) && why.contains("Import it again"),
-                "{why}"
-            );
-        }
     }
 
     fn qwen35_4b() -> Source {
@@ -297,19 +238,6 @@ mod tests {
             undigested.check("qwen35.poem", &undigested.args, "def"),
             Ok(None)
         );
-    }
-
-    #[test]
-    fn a_source_of_the_older_entry_record_is_imported_again() {
-        let older = Value::Map(vec![(
-            text("pie.source/1"),
-            Value::Map(vec![
-                (text("entry"), text("qwen3_0p6b")),
-                (text("digest"), text("abc")),
-            ]),
-        )]);
-        let why = Source::decode(&older).unwrap_err().to_string();
-        assert!(why.contains("import it again"), "{why}");
     }
 
     #[test]

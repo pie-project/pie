@@ -798,7 +798,6 @@ impl Engine for Cuda {
                     .into(),
             ));
         };
-        refuse_an_older_layout(&path)?;
         let (contract, plan) = self.settle_plan(&trace, &path)?;
         let kv_budget = match (residency.device_kv_budget, residency.device_kv_tokens) {
             (Some(_), Some(_)) => {
@@ -1849,7 +1848,6 @@ impl Cuda {
             .shell
             .as_mut()
             .ok_or_else(|| Error::Load("the cuda engine has no model loaded".into()))?;
-        refuse_an_older_layout(path)?;
         let contract = (self.contract_for)(shell.trace(), path).map_err(Error::Load)?;
         let (planes, bytes) = shell
             .reload_weights(&contract, path, target, &mut self.torn)
@@ -2617,13 +2615,6 @@ mod tests {
         assert_eq!(raised.max_patches, PATCH_LATTICE_FLOOR);
         assert_eq!(raised.buckets, vec![PATCH_LATTICE_FLOOR]);
     }
-}
-
-/// Refuses an artifact an older import laid out for one backend before
-/// anything of it is opened: whether it serves the trace is its planes' to
-/// say, each laid out and checked by name, shape and dtype as it lands.
-fn refuse_an_older_layout(path: &std::path::Path) -> EngineResult<()> {
-    checkpoint::file::serve::refuse_a_layout(path).map_err(|why| Error::Load(why.to_string()))
 }
 
 /// CUDA's readouts ([`engine::Engine::readout_facts`]): the rows a fire

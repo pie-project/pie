@@ -165,12 +165,6 @@ fn platform_of(backend: &str) -> Result<runtime::engine::load::Platform, String>
     .ok_or_else(|| format!("no platform is the backend `{backend}`"))
 }
 
-/// Refuses `artifact` where an older import laid it out for one backend: an
-/// artifact is laid out for no backend, and each serves it.
-fn imported_now(artifact: &Path) -> Result<(), String> {
-    checkpoint::file::serve::refuse_a_layout(artifact).map_err(|why| why.to_string())
-}
-
 /// The check models laid out for `backend`, each with the deployment it
 /// serves as ([`served_as`]): explicit `.zt` paths or directories in
 /// `req.check`, or matching artifacts under `req.artifacts`.
@@ -196,7 +190,6 @@ fn pick_models(
     for name in req.check {
         let candidate = Path::new(name);
         if candidate.is_file() {
-            imported_now(candidate)?;
             picked.push((
                 candidate.to_path_buf(),
                 served_as(candidate, None, backend)?,
@@ -239,7 +232,7 @@ fn artifacts(store: &Path, backend: &str) -> Vec<(std::path::PathBuf, String)> {
         return Vec::new();
     };
     let mut push_file = |path: std::path::PathBuf| {
-        if path.extension().is_none_or(|e| e != "zt") || imported_now(&path).is_err() {
+        if path.extension().is_none_or(|e| e != "zt") {
             return;
         }
         let Ok(deployment) = served_as(&path, None, backend) else {
@@ -1019,7 +1012,6 @@ mod canonical_tests {
         .unwrap()
         .finish()
         .unwrap();
-        imported_now(&path).unwrap();
         for backend in ["cuda", "metal", "vulkan"] {
             assert_eq!(platform_of(backend).unwrap().backend(), backend);
         }

@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use ztensor::{DigestAlgorithm, Manifest, Object, Plane};
 
 use crate::error::Error;
-use crate::layout::Records;
 pub use crate::term::plane_name;
 use crate::term::{blob_planes, plane_of};
 
@@ -52,9 +51,6 @@ impl Artifact {
             .vocabulary(&ztensor::Vocabulary::standard())
             .open(path)
             .map_err(Error::from)?;
-        if let Some(attributes) = source.attributes() {
-            Records::refuse_a_layout(attributes).map_err(|why| refuse(path, why))?;
-        }
         if source.provenance().as_root().is_none() {
             return Err(Error::Checkpoint(format!(
                 "{} carries no manifest of its own, so nothing in it says where a \
@@ -320,21 +316,7 @@ impl Work<'_> {
     }
 }
 
-/// Refuses the file at `path` where an older import laid its planes out for
-/// one backend: a load lays each plane out itself, and such a file is
-/// imported again. A file that is no artifact passes.
-pub fn refuse_a_layout(path: &Path) -> Result<(), Error> {
-    let Ok(Some(manifest)) = ztensor::read::manifest_of(path) else {
-        return Ok(());
-    };
-    match manifest.attributes.as_ref() {
-        Some(attributes) => Records::refuse_a_layout(attributes).map_err(|why| refuse(path, why)),
-        None => Ok(()),
-    }
-}
-
-/// The provenance the file at `path` states, if any; a file an older import
-/// laid out for one backend is refused.
+/// The provenance the file at `path` states, if any.
 pub fn source_of(path: &Path) -> Result<Option<crate::layout::Source>, Error> {
     let Ok(Some(manifest)) = ztensor::read::manifest_of(path) else {
         return Ok(None);
@@ -342,25 +324,20 @@ pub fn source_of(path: &Path) -> Result<Option<crate::layout::Source>, Error> {
     let Some(attributes) = manifest.attributes.as_ref() else {
         return Ok(None);
     };
-    Records::refuse_a_layout(attributes).map_err(|why| refuse(path, why))?;
     crate::layout::Source::decode(attributes).map_err(|why| refuse(path, why))
 }
 
 /// The manifest of the artifact at `path`, read without opening its
-/// planes; an artifact an older import laid out for one backend is refused.
+/// planes.
 pub fn read_head(path: &Path) -> Result<Manifest, Error> {
-    let manifest = ztensor::read::manifest_of(path)
+    ztensor::read::manifest_of(path)
         .map_err(Error::from)?
         .ok_or_else(|| {
             Error::Checkpoint(format!(
                 "{} carries no manifest, so nothing in it says what it is for",
                 path.display(),
             ))
-        })?;
-    if let Some(attributes) = manifest.attributes.as_ref() {
-        Records::refuse_a_layout(attributes).map_err(|why| refuse(path, why))?;
-    }
-    Ok(manifest)
+        })
 }
 
 /// The command that writes the artifact at `source` again.
