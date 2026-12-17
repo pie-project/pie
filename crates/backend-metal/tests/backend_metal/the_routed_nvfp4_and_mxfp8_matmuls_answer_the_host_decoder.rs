@@ -148,7 +148,7 @@ moe.tile_rows = [{ value = 64 }]
         false,
     );
     // (experts, tokens, fan-out, K, N, codes as one row an expert, as a load lays a bank):
-    // tiles whole and partial, one and a half column slices of the tensor-op kernel, a lone
+    // tiles whole and partial, two and three 64-column slices of the tensor-op kernel, a lone
     // token's decode.
     let cases = [
         (16u32, 12u32, 2u32, 128u32, 64u32, false, Path::Matvec),
