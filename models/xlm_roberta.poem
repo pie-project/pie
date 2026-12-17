@@ -150,7 +150,6 @@ def xlm_roberta(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {p: p for p in heads},
         precisions = precisions,
         # An embedder pools each lane to one normalized vector, which is what
@@ -206,8 +205,14 @@ SIZES = {
     ),
 }
 
-def model(size = "multilingual_e5_large", layers = None, kv_dtype = None):
+def config(size = "multilingual_e5_large", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("XLM-RoBERTa", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "multilingual_e5_large", layers = None, kv_dtype = None, **overrides):
     """XLM-RoBERTa of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return xlm_roberta(sized("XLM-RoBERTa", SIZES, size, layers = layers, kv_dtype = kv_dtype), layers = layers)
+    return xlm_roberta(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides), layers = layers)

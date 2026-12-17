@@ -1,5 +1,5 @@
 # Amazon Ergo as a program: `model(size)` is the model of a size
-# (`SIZES`), `ergo(c)` that of dimensions `c`; importers/ergo.star reads
+# (`SIZES`), `ergo(c)` that of dimensions `c`; importers/ergo.poem reads
 # its releases. Hybrid local-sliding and global
 # GQA with per-head QK RMSNorm, learned orthogonal residual gates
 # (`sigmoid(w) * branch + sqrt(1 - sigmoid(w)^2) * residual`), leading dense
@@ -263,7 +263,13 @@ SIZES = {
     ),
 }
 
-def model(size = "1p1t", layers = None):
+def config(size = "1p1t", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Ergo", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "1p1t", layers = None, **overrides):
     """Ergo of the size `size` names (`SIZES`), `layers` deep where given
     (reading its checkpoint's first layers)."""
-    return ergo(sized("Ergo", SIZES, size, layers = layers))
+    return ergo(config(size = size, layers = layers, **overrides))

@@ -131,7 +131,6 @@ def bert(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         # Each lane pooled to one normalized vector: what `/v1/embeddings` asks.
     )
@@ -214,8 +213,14 @@ SIZES = {
     ),
 }
 
-def model(size = "all_minilm_l6_v2", layers = None, kv_dtype = None):
+def config(size = "all_minilm_l6_v2", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("BERT", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "all_minilm_l6_v2", layers = None, kv_dtype = None, **overrides):
     """BERT of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return bert(sized("BERT", SIZES, size, layers = layers, kv_dtype = kv_dtype))
+    return bert(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

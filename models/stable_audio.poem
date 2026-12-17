@@ -264,7 +264,7 @@ def stable_audio(c):
         s.vae_enc(reading("vae.encode"))
         s.vae_dec(reading("vae.decode"))
 
-    return program(s, forward, dims = c)
+    return program(s, forward)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -293,6 +293,12 @@ SIZES = {
     ),
 }
 
-def model(size = "open_1p0"):
+def config(size = "open_1p0", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Stable Audio Open", SIZES, size, overrides = overrides)
+
+def model(size = "open_1p0", **overrides):
     """Stable Audio Open of the size `size` names (`SIZES`)."""
-    return stable_audio(sized("Stable Audio Open", SIZES, size))
+    return stable_audio(config(size = size, **overrides))

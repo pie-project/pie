@@ -10,7 +10,7 @@
 # states, each group as `precisions(target)` lays it out.
 #
 # `def model(size, ...)` is the program its arguments name (`-a size=v4p5_air`);
-# a release is read onto it by importers/glm4.star.
+# a release is read onto it by importers/glm4.poem.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "moe", "rmsnorm", "swiglu")
@@ -96,7 +96,6 @@ def glm4(c, experts = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         # Over FP8, e4m3 activations in 1x128 blocks; over an NVFP4 export's
         # routed experts, NVFP4 ones, as its config states.
@@ -193,8 +192,14 @@ SIZES = {
     ),
 }
 
-def model(size = "v4p5", layers = None, experts = None):
+def config(size = "v4p5", layers = None, experts = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("GLM-4.5", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "v4p5", layers = None, experts = None, **overrides):
     """GLM-4.5 of the size `size` names (`SIZES`), `layers` deep and `experts`
     routed experts wide where they are given (a miniature reading its
     checkpoint's first layers and experts)."""
-    return glm4(sized("GLM-4.5", SIZES, size, layers = layers), experts = experts)
+    return glm4(config(size = size, layers = layers, **overrides), experts = experts)

@@ -16,7 +16,7 @@
 # indexers' keys bf16.
 #
 # `def model(size, ...)` is the program its arguments name (`-a size=v5p3`); a
-# release is read onto it by importers/glm5.star.
+# release is read onto it by importers/glm5.poem.
 
 load("./lib/attn.poem", "attend_mla", "index_rope")
 load("./lib/drafters.poem", "mtp")
@@ -223,7 +223,6 @@ def glm5(c, experts = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"mtp": "mtp"} if drafts else {},
         meta = {"draft": {"depth": 1}} if drafts else {},
         # Over FP8, e4m3 activations in 1x128 blocks; over an NVFP4 export's
@@ -311,9 +310,15 @@ SIZES = {
     ),
 }
 
-def model(size = "v5p3", layers = None, experts = None, kv_dtype = None):
+def config(size = "v5p3", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("GLM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "v5p3", layers = None, experts = None, kv_dtype = None, **overrides):
     """GLM-5 of the size `size` names (`SIZES`), `layers` deep and `experts`
     routed experts wide where they are given (a miniature reading its
     checkpoint's first layers and experts); its latent rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return glm5(sized("GLM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype), experts = experts)
+    return glm5(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides), experts = experts)

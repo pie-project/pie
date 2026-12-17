@@ -8,7 +8,7 @@
 # projections), `experts` (the routed banks), `router`, `table` and `head`.
 #
 # `def model(size, ...)` is the program its arguments name (`-a
-# size=m3p1_flash`); a release is read onto it by importers/minimax_m3.star.
+# size=m3p1_flash`); a release is read onto it by importers/minimax_m3.poem.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -200,7 +200,6 @@ def minimax_m3(c, experts = None, kv_dtype = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         # Over MXFP8, e4m3 activations in blocks of 32; over M3.1-Flash's NVFP4
         # experts, NVFP4 ones, as the releases' configs state.
@@ -246,10 +245,16 @@ SIZES = {
 # release's `sparse_attention_freq` all 1), its first three dense ones too.
 SIZES["m3p1_flash"] = amended(SIZES["m3"], theta = 10000000.0, index_from = 0)
 
-def model(size = "m3", layers = None, experts = None, kv_dtype = None):
+def config(size = "m3", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("MiniMax-M3", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "m3", layers = None, experts = None, kv_dtype = None, **overrides):
     """MiniMax-M3's language model of the size `size` names (`SIZES`),
     `layers` deep and `experts` routed experts wide where they are given (a
     miniature reading its checkpoint's first layers and experts); its kv
     rows at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where
     none."""
-    return minimax_m3(sized("MiniMax-M3", SIZES, size, layers = layers), experts = experts, kv_dtype = kv_dtype)
+    return minimax_m3(config(size = size, layers = layers, **overrides), experts = experts, kv_dtype = kv_dtype)

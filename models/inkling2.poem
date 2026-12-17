@@ -18,7 +18,7 @@
 # dtype. With `packed` the routed experts are kept as
 # mlx-community's 4-bit release packs them instead: NVFP4 before the layer
 # `c.mx_from`, MXFP8 from it on. A release is read onto it by
-# importers/inkling2.star.
+# importers/inkling2.poem.
 
 load("./lib/attn.poem", "logit_softcap")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "message_mix", "res_blend", "residual_add")
@@ -322,13 +322,9 @@ def inkling2(c, packed = False):
             return {"dense": held, "router": held}
         return {"dense": held, "experts": held, "router": held}
 
-    # The importer reads the experts as they are held.
-    dims = {k: getattr(c, k) for k in dir(c)}
-    dims["packed"] = packed
     return program(
         s,
         forward,
-        dims = struct(**dims),
         precisions = precisions,
     )
 
@@ -373,16 +369,23 @@ SIZES = {
     ),
 }
 
-def model(size = "mini", layers = None, experts = None, packed = False, kv_dtype = None):
+def config(size = "mini", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Inkling 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    if layers != None:
+        c = amended(c, loop_end = min(c.loop_end, layers))
+    if experts != None:
+        c = amended(c, experts = experts)
+    # Its importer reads the experts as they are held.
+    return amended(c, packed = packed)
+
+def model(size = "mini", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):
     """Inkling 2 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts, the loop cut where the layers
     end), its routed experts widened, or kept as mlx-community's 4-bit
     release packs them where `packed`; its caches at the dtype `kv_dtype`
     names (`"e4m3"`), the deployment's where none."""
-    c = sized("Inkling 2", SIZES, size, layers = layers, kv_dtype = kv_dtype)
-    if layers != None:
-        c = amended(c, loop_end = min(c.loop_end, layers))
-    if experts != None:
-        c = amended(c, experts = experts)
-    return inkling2(c, packed = packed)
+    return inkling2(config(size = size, layers = layers, experts = experts, packed = packed, kv_dtype = kv_dtype, **overrides), packed = packed)

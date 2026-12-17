@@ -398,7 +398,6 @@ def hunyuan_video(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        dims = c,
         meta = {
             "latent": {
                 "channels": c.latent_ch,
@@ -458,7 +457,13 @@ SIZES = {
     ),
 }
 
-def model(size = "13b", kv_dtype = None):
+def config(size = "13b", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("HunyuanVideo", SIZES, size, overrides = overrides)
+
+def model(size = "13b", kv_dtype = None, **overrides):
     """HunyuanVideo of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    return hunyuan_video(sized("HunyuanVideo", SIZES, size), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return hunyuan_video(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

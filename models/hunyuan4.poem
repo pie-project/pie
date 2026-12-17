@@ -1,7 +1,7 @@
 # Tencent Hy4 as a program: `def model(size, ...)` is the program its
 # arguments name (`-a size=preview`), `hunyuan4(c)` the model of dimensions
 # `c`, each size's in `SIZES`; a release is read onto it by
-# importers/hunyuan4.star. Four-stream
+# importers/hunyuan4.poem. Four-stream
 # hyper-connections around gated latent attention with per-head sinks (a
 # lightning indexer ranking keys at the first layer and every fourth from
 # the second, the layers between reading the last ranking), a dense layer
@@ -340,7 +340,6 @@ def hunyuan4(c):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"mtp": "mtp"} if drafts else {},
         precisions = precisions,
         meta = {"draft": {"depth": 1}} if drafts else {},
@@ -388,15 +387,21 @@ SIZES = {
     ),
 }
 
-def model(size = "preview", drafter = None, layers = None, experts = None, kv_dtype = None):
+def config(size = "preview", drafter = None, layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    stated = {"experts": experts} if experts != None else {}
+    c = sized("Hy4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **stated)
+    if drafter != None and drafter not in c.drafters:
+        fail("Hy4 `{}` drafts by {}, not `{}`".format(size, c.drafters, drafter))
+    return amended(c, drafters = [drafter] if drafter != None else [])
+
+def model(size = "preview", drafter = None, layers = None, experts = None, kv_dtype = None, **overrides):
     """Hy4 of the size `size` names (`SIZES`), with its MTP draft head where
     `drafter` names it (`"mtp"`), none where it names none; `layers` deep
     and `experts` routed experts wide where they are given (a miniature
     reading its checkpoint's first layers and experts: `size = "preview",
     layers = 6, experts = 16`); its latent rows at the dtype `kv_dtype`
     names (`"e4m3"`), the deployment's where none."""
-    stated = {"experts": experts} if experts != None else {}
-    c = sized("Hy4", SIZES, size, layers = layers, kv_dtype = kv_dtype, **stated)
-    if drafter != None and drafter not in c.drafters:
-        fail("Hy4 `{}` drafts by {}, not `{}`".format(size, c.drafters, drafter))
-    return hunyuan4(amended(c, drafters = [drafter] if drafter != None else []))
+    return hunyuan4(config(size = size, drafter = drafter, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))

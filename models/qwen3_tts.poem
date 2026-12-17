@@ -1,6 +1,6 @@
 # The Qwen3-TTS family (12 Hz): `def model(size, ...)` is the program its
 # arguments name (`-a size=1p7b`), `qwen3_tts(c)` the model of dimensions
-# `c`, read onto by `importers/qwen3_tts.star`. The talker (a dense Qwen3
+# `c`, read onto by `importers/qwen3_tts.poem`. The talker (a dense Qwen3
 # stack over text and summed codec codes), the code predictor reading out
 # the later codebooks through a bank of heads, and the speech tokenizer's
 # codec (quantizer, prenet, decoder), each its own reading. The talker's
@@ -413,7 +413,7 @@ def qwen3_tts(c):
         },
         "sampling": {"temperature": 0.9, "top_k": 50, "repetition_penalty": 1.05},
     }
-    return program(s, forward, precisions = precisions, dims = c, meta = meta)
+    return program(s, forward, precisions = precisions, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -501,15 +501,21 @@ SIZES = {
     ),
 }
 
-def model(size = "0p6b", layers = None, pred_layers = None, codec_layers = None):
+def config(size = "0p6b", layers = None, pred_layers = None, codec_layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Qwen3-TTS", SIZES, size, layers = layers, overrides = overrides)
+    if pred_layers != None:
+        c = amended(c, pred_layers = pred_layers)
+    if codec_layers != None:
+        c = amended(c, codec_layers = codec_layers)
+    return c
+
+def model(size = "0p6b", layers = None, pred_layers = None, codec_layers = None, **overrides):
     """Qwen3-TTS of the size `size` names (`SIZES`); its talker `layers`,
     its code predictor `pred_layers` and its codec decoder `codec_layers`
     deep where they are given (a miniature reading its checkpoint's first
     layers: `size=1p7b`, each 2, is the 1.7B miniature). Its kv rows are
     held bf16."""
-    c = sized("Qwen3-TTS", SIZES, size, layers = layers)
-    if pred_layers != None:
-        c = amended(c, pred_layers = pred_layers)
-    if codec_layers != None:
-        c = amended(c, codec_layers = codec_layers)
-    return qwen3_tts(c)
+    return qwen3_tts(config(size = size, layers = layers, pred_layers = pred_layers, codec_layers = codec_layers, **overrides))

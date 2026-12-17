@@ -457,7 +457,6 @@ def p_image(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        dims = c,
         meta = {
             "latent": {
                 "channels": c.latent_ch,
@@ -535,7 +534,13 @@ SIZES = {
     ),
 }
 
-def model(size = "oss", kv_dtype = None):
+def config(size = "oss", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("P-Image", SIZES, size, overrides = overrides)
+
+def model(size = "oss", kv_dtype = None, **overrides):
     """P-Image of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    return p_image(sized("P-Image", SIZES, size), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return p_image(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

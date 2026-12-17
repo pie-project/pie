@@ -368,7 +368,7 @@ def csm(c, kv_dt = None):
         dlogits = ops.gather.rows(dlogits, depth_arm.readout_rows())
         output("depth_logits", dlogits)
 
-    return program(s, forward, dims = c)
+    return program(s, forward)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -428,7 +428,13 @@ SIZES = {
     ),
 }
 
-def model(size = "1b", kv_dtype = None):
+def config(size = "1b", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("CSM", SIZES, size, overrides = overrides)
+
+def model(size = "1b", kv_dtype = None, **overrides):
     """CSM of the size `size` names (`SIZES`), its kv rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return csm(sized("CSM", SIZES, size), getattr(dtype, kv_dtype) if kv_dtype != None else None)
+    return csm(config(size = size, **overrides), getattr(dtype, kv_dtype) if kv_dtype != None else None)

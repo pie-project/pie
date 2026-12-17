@@ -1,7 +1,7 @@
 # Dots3 NOTE as a program (the text half of the released model):
 # `def model(size, layers, experts)` is the program its arguments name,
 # `dots3_note(c)` the model of dimensions `c`, each size's in `SIZES`; a
-# release is read onto it by importers/dots3_note.star. Latent attention (MLA) with
+# release is read onto it by importers/dots3_note.poem. Latent attention (MLA) with
 # interleaved rope and a sigmoid gate a head, full layers (`c.full`, ranked
 # by a lightning indexer) between windowed sliding ones (`c.sliding`), a
 # leading dense SwiGLU MLP, then sigmoid-routed SwiGLU experts beside a
@@ -258,7 +258,6 @@ def dots3_note(c):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
@@ -307,15 +306,21 @@ SIZES = {
     ),
 }
 
-def model(size = "prev", layers = None, experts = None):
+def config(size = "prev", layers = None, experts = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Dots3 NOTE", SIZES, size, layers = layers, overrides = overrides)
+    if layers != None:
+        c = amended(c, full_layers = [l for l in c.full_layers if l < layers])
+    if experts != None:
+        c = amended(c, experts = experts)
+    return c
+
+def model(size = "prev", layers = None, experts = None, **overrides):
     """Dots3 NOTE of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given: a miniature reading
     its checkpoint's first layers and experts (`layers = 6, experts = 16`:
     two full layers, the dense one first, three sliding ones, then a full
     one), its routers as wide as its experts."""
-    c = sized("Dots3 NOTE", SIZES, size, layers = layers)
-    if layers != None:
-        c = amended(c, full_layers = [l for l in c.full_layers if l < layers])
-    if experts != None:
-        c = amended(c, experts = experts)
-    return dots3_note(c)
+    return dots3_note(config(size = size, layers = layers, experts = experts, **overrides))

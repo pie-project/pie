@@ -112,7 +112,6 @@ def qwen3_embed(c, yarn = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         # Over FP8, e4m3 activations in 1x128 blocks.
         acts = [dtype.e4m3g128a8],
@@ -215,8 +214,14 @@ SIZES = {
     ),
 }
 
-def model(size = "embedding_0p6b", layers = None, kv_dtype = None):
+def config(size = "embedding_0p6b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Qwen 3 Embedding", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "embedding_0p6b", layers = None, kv_dtype = None, **overrides):
     """Qwen 3 Embedding of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return qwen3_embed(sized("Qwen 3 Embedding", SIZES, size, layers = layers, kv_dtype = kv_dtype))
+    return qwen3_embed(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes a random Qwen3.5 snapshot the `tiny_qwen35` program (tests/models/tiny_qwen35.poem) imports.
+"""Writes a random Qwen3.5 snapshot `qwen35.poem` imports at a miniature width.
 
     python3 scripts/tiny_qwen35.py <out-dir> [--tokenizer <dir-with-tokenizer.json>]
 
@@ -8,10 +8,10 @@ The weights are small random bf16 values, so the model serves any prompt and say
 nothing in particular; the tokenizer beside it is the real Qwen3.5 one, fetched from
 Hugging Face when no `--tokenizer` directory is given. Then:
 
-    ztensor import --models-dir tests/models --arch tiny_qwen35.poem --importer importers/qwen35.star <out-dir> -o tiny.zt
+    ztensor import --arch qwen35.poem -a size=d0p8b -a vision=false -a hidden=256 -a layers=4 -a q_heads=4 -a head_dim=64 -a rotary_dim=32 -a k_heads=4 -a v_heads=8 -a inter=512 <out-dir> -o tiny.zt
 
-and serve the artifact by the same architecture and arguments, over the same
-models overlay (`[runtime] models_dir = "tests/models"`, `[model] arch = "tiny_qwen35.poem"`).
+and serve the artifact by the same architecture and arguments (`[model] arch =
+"qwen35.poem"`, those `args`): Qwen 3.5's 0.8B at these widths, no vision tower.
 """
 import argparse
 import json

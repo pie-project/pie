@@ -4,8 +4,11 @@
 //! by its path under the source's root. Either way a `load` is resolved by
 //! one normalizer: `./x.poem` and `../lib/x.poem` against the directory of
 //! the file that loads them, a bare `x.poem` likewise; `//lib/x`, the
-//! library prefix kernel manifests load by, as an alias of `lib/x`. No path leaves the root: an absolute path, or a `..`
-//! past it, is refused.
+//! library prefix kernel manifests load by, as an alias of the `lib/x` of
+//! the tree the loading file is in (`models/lib/x` from `models/lib/a`).
+//! No path leaves the root: an absolute path, or a `..` past it, is
+//! refused. A model's file never loads an importer: importers load their
+//! family's file, one way.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,7 +18,7 @@ const LIB_ALIAS: &str = "//lib/";
 
 /// The root-relative path `id` names, loaded from the file at the
 /// root-relative path `importer` (none for an entry). `//lib/x` is an alias
-/// of `lib/x`.
+/// of the `lib/x` of the tree `importer` is in.
 pub fn normalize(importer: Option<&str>, id: &str) -> anyhow::Result<String> {
     let from = || match importer {
         Some(file) => format!(" (loaded from `{file}`)"),
@@ -28,7 +31,7 @@ pub fn normalize(importer: Option<&str>, id: &str) -> anyhow::Result<String> {
         anyhow::bail!("`{id}` separates its path with `\\`; use `/`{}", from());
     }
     let (base, rest) = if let Some(rest) = id.strip_prefix(LIB_ALIAS) {
-        ("lib", rest)
+        (library_of(importer), rest)
     } else if id.starts_with('/') {
         anyhow::bail!(
             "`{id}` is an absolute path; a load is relative to the file that loads it{}",
@@ -53,6 +56,20 @@ pub fn normalize(importer: Option<&str>, id: &str) -> anyhow::Result<String> {
         anyhow::bail!("`{id}` names a directory, not a file{}", from());
     }
     Ok(parts.join("/"))
+}
+
+/// The `lib` directory of the tree the file at `importer` is in: the one
+/// above it where it is in one, else the root's.
+fn library_of(importer: Option<&str>) -> &str {
+    match importer.and_then(|file| file.find("/lib/").map(|at| &file[..at + 4])) {
+        Some(lib) => lib,
+        None => "lib",
+    }
+}
+
+/// Whether the file at `key` is an importer's: under `importers/`.
+fn is_importer(key: &str) -> bool {
+    key.split('/').next() == Some("importers")
 }
 
 /// The directory of the root-relative path `file`, `""` at the root.
@@ -102,6 +119,15 @@ impl Source {
     /// the root, after any link on disk is followed, so two spellings of one
     /// file are one key.
     pub(crate) fn resolve(&self, importer: Option<&str>, id: &str) -> anyhow::Result<String> {
+        if let Some(file) = importer
+            && !is_importer(file)
+            && id.split('/').any(|part| part == "importers")
+        {
+            anyhow::bail!(
+                "`{file}` loads the importer `{id}`: an importer loads its family's file, \
+                 never a model's file an importer"
+            );
+        }
         let key = normalize(importer, id)?;
         match self {
             Source::Files(files) => {
@@ -124,6 +150,19 @@ impl Source {
                 })?;
                 relative(under)
             }
+        }
+    }
+
+    /// Each `.poem` file it holds at its root and under its `lib/`, by its
+    /// key, with its text.
+    pub(crate) fn poems(&self) -> anyhow::Result<Vec<(String, String)>> {
+        match self {
+            Source::Files(files) => Ok(files
+                .iter()
+                .filter(|(key, _)| !key.contains('/') || key.starts_with("lib/"))
+                .map(|(key, text)| (key.clone(), text.clone()))
+                .collect()),
+            Source::Dir(root) => crate::star::package::shared_files(root),
         }
     }
 
@@ -193,6 +232,40 @@ mod tests {
             normalize(Some("fam/m.poem"), "//lib/nn.poem").unwrap(),
             "lib/nn.poem"
         );
+        assert_eq!(
+            normalize(Some("models/lib/attn.poem"), "//lib/nn.poem").unwrap(),
+            "models/lib/nn.poem"
+        );
+    }
+
+    #[test]
+    fn an_importer_loads_its_family_and_no_model_loads_an_importer() {
+        let source = super::Source::files([
+            ("models/fam.poem", ""),
+            ("models/lib/sizes.poem", ""),
+            ("importers/fam.poem", ""),
+            ("importers/lib/codec.poem", ""),
+        ])
+        .unwrap();
+        let resolve = |from: &str, id: &str| source.resolve(Some(from), id);
+        assert_eq!(
+            resolve("importers/fam.poem", "../models/fam.poem").unwrap(),
+            "models/fam.poem"
+        );
+        assert_eq!(
+            resolve("importers/fam.poem", "./lib/codec.poem").unwrap(),
+            "importers/lib/codec.poem"
+        );
+        for (from, id) in [
+            ("models/fam.poem", "../importers/fam.poem"),
+            ("models/lib/sizes.poem", "../../importers/lib/codec.poem"),
+        ] {
+            let why = resolve(from, id).unwrap_err().to_string();
+            assert!(
+                why.contains(&format!("`{from}` loads the importer `{id}`")),
+                "{why}"
+            );
+        }
     }
 
     #[test]

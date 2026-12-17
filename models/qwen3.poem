@@ -10,7 +10,7 @@
 # its MTP head (`mtp`). How a release is read onto it (Hugging Face
 # safetensors as released, Qwen's block FP8, compressed-tensors' per-channel
 # FP8, ModelOpt's NVFP4, an AWQ or GPTQ int4 export imported to u4g64) is
-# `importers/qwen3.star`. A deployment quantizes the activations of the
+# `importers/qwen3.poem`. A deployment quantizes the activations of the
 # group `proj` by its `act` knob, and imports its weights to the dtype its
 # `weights` knob states, each group as `precisions(target)` lays it out.
 # `yarn` (a factor) stretches its native 32768-token context as vLLM's YaRN
@@ -141,7 +141,6 @@ def qwen3(c, yarn = None, drafters = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = parts,
         exclusive = [list(parts.keys())] if len(parts) > 1 else [],
         precisions = precisions,
@@ -172,9 +171,15 @@ SIZES = {
 # Thinking one): 4B's widths turning at theta 5e6.
 SIZES["4b_2507"] = amended(SIZES["4b"], theta = 5000000.0)
 
-def model(size = "0p6b", drafter = None, layers = None, yarn = None):
+def config(size = "0p6b", drafter = None, layers = None, yarn = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Qwen 3", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "0p6b", drafter = None, layers = None, yarn = None, **overrides):
     """Qwen 3 of the size `size` names (`SIZES`), with the one drafter
     `drafter` names of those it may serve (`drafters_of`), or none; `layers`
     deep where it is given (a miniature reading its checkpoint's first
     layers); its context stretched `yarn` times where a factor is given."""
-    return qwen3(sized("Qwen 3", SIZES, size, layers = layers), yarn = yarn, drafters = [drafter] if drafter != None else [])
+    return qwen3(config(size = size, layers = layers, **overrides), yarn = yarn, drafters = [drafter] if drafter != None else [])

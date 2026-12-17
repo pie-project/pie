@@ -52,7 +52,7 @@ fn spec(dir: &Path) -> runtime::arch::Arch {
     std::fs::create_dir_all(&lib).unwrap();
     std::fs::write(
         lib.join("checkpoints.poem"),
-        include_str!("../../../importers/lib/codec.star"),
+        include_str!("../../../importers/lib/codec.poem"),
     )
     .unwrap();
     let entry = dir.join("tiny_lm.poem");

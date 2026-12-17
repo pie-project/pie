@@ -6,7 +6,7 @@
 # no dtype: the deployment's precisions hold them, the attentions' and MLPs'
 # projections the group `proj`, the table the group `table` (at the
 # compute dtype under an import). Its kv rows are kept at the `kv_dtype` it
-# is given, else at the deployment's kv dtype. `importers/gemma2.star` reads
+# is given, else at the deployment's kv dtype. `importers/gemma2.poem` reads
 # a release onto it.
 
 load("./lib/attn.poem", "attend", "logit_softcap")
@@ -117,7 +117,6 @@ def gemma2(c):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
@@ -169,8 +168,14 @@ SIZES = {
     ),
 }
 
-def model(size = "2b", layers = None, kv_dtype = None):
+def config(size = "2b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Gemma 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "2b", layers = None, kv_dtype = None, **overrides):
     """Gemma 2 of the size `size` names (`SIZES`), `layers` deep where it is
     given (a miniature reading its checkpoint's first layers), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return gemma2(sized("Gemma 2", SIZES, size, layers = layers, kv_dtype = kv_dtype))
+    return gemma2(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

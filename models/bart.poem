@@ -166,7 +166,7 @@ def bart(c, layers = None):
     def precisions(target):
         return {"table": compute(target)}
 
-    return program(s, forward, dims = c, precisions = precisions)
+    return program(s, forward, precisions = precisions)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -194,11 +194,17 @@ SIZES = {
     ),
 }
 
-def model(size = "base", layers = None, kv_dtype = None):
+def config(size = "base", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("BART", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
+    if layers != None:
+        c = amended(c, layers = layers)
+    return c
+
+def model(size = "base", layers = None, kv_dtype = None, **overrides):
     """BART of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    c = sized("BART", SIZES, size, kv_dtype = kv_dtype)
-    if layers != None:
-        c = amended(c, layers = layers)
-    return bart(c, layers = layers)
+    return bart(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides), layers = layers)

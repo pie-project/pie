@@ -2,7 +2,7 @@
 # `facebook/wav2vec2-large-xlsr-53`, `microsoft/wavlm-large`) as one family:
 # `def model(size, ...)` is the program its arguments name
 # (`-a size=wavlm_large`), `wav2vec2(c)` the model of dimensions `c`, read
-# onto by `importers/wav2vec2.star`. A strided Conv1d
+# onto by `importers/wav2vec2.poem`. A strided Conv1d
 # raw-waveform feature extractor (a GroupNorm on its first layer, or a
 # LayerNorm on each), a feature projection, a grouped convolutional position
 # embedding, a bidirectional post-LN or (`c.stable_ln`) pre-LN Transformer
@@ -175,7 +175,7 @@ def wav2vec2(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions, dims = c)
+    return program(s, forward, precisions = precisions)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -247,6 +247,12 @@ SIZES = {
     ),
 }
 
-def model(size = "base_960h"):
+def config(size = "base_960h", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Wav2Vec2", SIZES, size, overrides = overrides)
+
+def model(size = "base_960h", **overrides):
     """Wav2Vec2 or WavLM of the size `size` names (`SIZES`)."""
-    return wav2vec2(sized("Wav2Vec2", SIZES, size))
+    return wav2vec2(config(size = size, **overrides))

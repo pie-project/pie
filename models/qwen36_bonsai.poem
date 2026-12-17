@@ -8,7 +8,7 @@
 # states. It drafts by itself (the part `self`) where it ends in an
 # attention. How a release is read onto it (Prism's GGUF, the signs decoded
 # from its `prism.hadamard.*` metadata, or the MLX pack of its loaded
-# weights) is `importers/qwen36_bonsai.star`.
+# weights) is `importers/qwen36_bonsai.poem`.
 # Its weights state no dtype: the deployment's precisions hold them, the
 # table and the recurrences' beta and alpha at the compute dtype, as
 # `precisions(target)` lays them out. `yarn` (a factor) stretches its
@@ -181,7 +181,6 @@ def qwen36_bonsai(c, yarn = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"self": "draft_kv"} if ends_in_attn else {},
         precisions = precisions,
         meta = {"draft": {"depth": 1}} if ends_in_attn else {},
@@ -213,8 +212,14 @@ SIZES = {
     ),
 }
 
-def model(size = "27b_2p5", layers = None, yarn = None):
+def config(size = "27b_2p5", layers = None, yarn = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Ternary-Bonsai", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "27b_2p5", layers = None, yarn = None, **overrides):
     """Ternary-Bonsai of the size `size` names (`SIZES`), `layers` deep where
     it is given (a miniature reading its checkpoint's first layers); its
     context stretched `yarn` times where a factor is given."""
-    return qwen36_bonsai(sized("Ternary-Bonsai", SIZES, size, layers = layers), yarn = yarn)
+    return qwen36_bonsai(config(size = size, layers = layers, **overrides), yarn = yarn)

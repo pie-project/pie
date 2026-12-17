@@ -35,7 +35,7 @@ def model():
 )
 "#;
 
-const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.star");
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.poem");
 
 fn program(entry: &str) -> Program {
     let source = Source::files([("m.poem", entry), ("lib/checkpoints.poem", CHECKPOINTS)]).unwrap();

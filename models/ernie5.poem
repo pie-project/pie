@@ -4,7 +4,7 @@
 # (VHA) and gated MLA with a DSA lightning indexer (the layers
 # `c.mla_layers`), a leading dense SiTU layer, then latent SiTU MoE beside a
 # shared SiTU expert, read from Hugging Face safetensors by
-# `importers/ernie5.star`. Its weights state no dtype: the deployment's
+# `importers/ernie5.poem`. Its weights state no dtype: the deployment's
 # precisions hold them; its kv rows, pooled entries and index keys are kept
 # at the `kv_dtype` it is given, else at the deployment's kv dtype. Groups: the projections (`proj`, the
 # dense and shared SiTU MLPs among them), the routed experts (`experts`),
@@ -416,7 +416,6 @@ def ernie5(c):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         # Over the release's FP8 and its MXFP4 experts, e4m3 activations in 1x128
         # blocks, as its config states.
@@ -475,11 +474,17 @@ SIZES = {
     ),
 }
 
-def model(size = "flash", layers = None, experts = None, kv_dtype = None):
+def config(size = "flash", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    fields = {"experts": experts} if experts != None else {}
+    return sized("ERNIE-5.5 Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **fields)
+
+def model(size = "flash", layers = None, experts = None, kv_dtype = None, **overrides):
     """ERNIE-5.5 Flash of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts), its kv rows, pooled entries
     and index keys at the dtype `kv_dtype` names (`"e4m3"`), the
     deployment's where none."""
-    fields = {"experts": experts} if experts != None else {}
-    return ernie5(sized("ERNIE-5.5 Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, **fields))
+    return ernie5(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))

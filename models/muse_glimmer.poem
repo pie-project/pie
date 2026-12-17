@@ -7,7 +7,7 @@
 # dtype: the deployment's precisions hold them, each projection in the group
 # `proj`, the table `table` and the head `head`. Its kv rows are kept at the
 # `kv_dtype` it is given, else at the deployment's kv dtype. A release is
-# read onto it by importers/muse_glimmer.star.
+# read onto it by importers/muse_glimmer.poem.
 
 load("./lib/attn.poem", "attend", "logit_softcap")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
@@ -78,7 +78,7 @@ def muse_glimmer(c):
         x = ops.gather.rows(s.final_norm(y) * c.output_multiplier, inputs.readout_rows())
         output("logits", logit_softcap(ops.linear.lm_head(x, s.lm_head), c.softcap))
 
-    return program(s, forward, dims = c)
+    return program(s, forward)
 
 # The sizes of the release, each its dimensions.
 SIZES = {
@@ -103,8 +103,14 @@ SIZES = {
     ),
 }
 
-def model(size = "30b", layers = None, kv_dtype = None):
+def config(size = "30b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Muse Glimmer", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "30b", layers = None, kv_dtype = None, **overrides):
     """Muse Glimmer of the size `size` names (`SIZES`), `layers` deep where
     given (a miniature reading the release's first layers); its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return muse_glimmer(sized("Muse Glimmer", SIZES, size, layers = layers, kv_dtype = kv_dtype))
+    return muse_glimmer(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

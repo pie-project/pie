@@ -327,7 +327,6 @@ def sd35(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        dims = c,
         meta = meta,
     )
 
@@ -439,7 +438,13 @@ SIZES = {
     ),
 }
 
-def model(size = "large", kv_dtype = None):
+def config(size = "large", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Stable Diffusion 3.5", SIZES, size, overrides = overrides)
+
+def model(size = "large", kv_dtype = None, **overrides):
     """Stable Diffusion 3.5 of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    return sd35(sized("Stable Diffusion 3.5", SIZES, size), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return sd35(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

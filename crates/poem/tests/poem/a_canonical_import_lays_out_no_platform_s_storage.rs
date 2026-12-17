@@ -6,7 +6,7 @@
 use poem::star::{Knobs, Program, Source};
 use poem::{Dtype, Lowering, Platform};
 
-const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.star");
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.poem");
 
 const ENTRY: &str = r#"
 load("./lib/checkpoints.poem", "read_weight")

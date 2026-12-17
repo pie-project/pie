@@ -1107,7 +1107,7 @@ pub fn open_spelled(source: &poem::star::Source, entry: &str) -> Result<Program,
 }
 
 /// [`open_spelled`], a release read onto the program by its family's
-/// importer under `importers` (`importers/<stem>.star`): for a family held
+/// importer under `importers` (`importers/<stem>.poem`): for a family held
 /// in memory, rewritten by a test, which has no importer beside it.
 ///
 /// # Errors

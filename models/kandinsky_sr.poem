@@ -119,7 +119,6 @@ def kandinsky_sr(c):
     return program(
         s,
         forward,
-        dims = c,
         meta = {
             "latent": {
                 "channels": 16,
@@ -157,6 +156,12 @@ SIZES = {
     ),
 }
 
-def model(size = "2p0"):
+def config(size = "2p0", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Kandinsky ImageSR", SIZES, size, overrides = overrides)
+
+def model(size = "2p0", **overrides):
     """Kandinsky ImageSR of the size `size` names (`SIZES`)."""
-    return kandinsky_sr(sized("Kandinsky ImageSR", SIZES, size))
+    return kandinsky_sr(config(size = size, **overrides))

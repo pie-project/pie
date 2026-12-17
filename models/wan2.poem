@@ -513,7 +513,6 @@ def wan2(c):
     return program(
         s,
         forward,
-        dims = c,
         meta = {
             "latent": {
                 "channels": c.channels,
@@ -580,6 +579,12 @@ SIZES = {
     ),
 }
 
-def model(size = "t2v_1p3b"):
+def config(size = "t2v_1p3b", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Wan", SIZES, size, overrides = overrides)
+
+def model(size = "t2v_1p3b", **overrides):
     """Wan of the size `size` names (`SIZES`)."""
-    return wan2(sized("Wan", SIZES, size))
+    return wan2(config(size = size, **overrides))

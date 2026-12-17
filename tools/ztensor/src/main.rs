@@ -99,7 +99,8 @@ pub struct ImportArgs {
     #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
     pub args: Vec<String>,
 
-    /// The importer reading the checkpoint onto `--arch` (`importers/qwen35.star`);
+    /// The importer reading the checkpoint onto `--arch` (`importers/qwen35.poem`,
+    /// loading its family's `../models/<family>.poem` for its `config`);
     /// unnamed, the one beside the installed models of the entry's stem, or
     /// the entry's own reads.
     #[arg(long, value_name = "PATH", requires = "arch")]

@@ -4,7 +4,7 @@
 # and v biases and full RoPE, a SwiGLU MLP, the embedding tied as the head
 # where `c.tied`. Its weights state no dtype: the deployment's precisions
 # hold them. Its kv rows are kept at the deployment's kv dtype. How a
-# release is read onto it is `importers/qwen25.star`. A deployment quantizes
+# release is read onto it is `importers/qwen25.poem`. A deployment quantizes
 # the activations of the group `proj` (the attentions' and MLPs'
 # projections) by its `act` knob, and imports its weights to the dtype its
 # `weights` knob states, each group as `precisions(target)` lays it out.
@@ -125,7 +125,6 @@ def qwen25(c, yarn = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         # Over FP8, e4m3 activations in 1x128 blocks.
         acts = [dtype.e4m3tile128a8, dtype.e4m3g128a8],
@@ -148,8 +147,14 @@ SIZES = {
 # tokenizer.
 SIZES["r1_distill_1p5b"] = amended(SIZES["1p5b"], tied = False, theta = 10000.0, tokenizer = R1_DISTILL_TOKENIZER)
 
-def model(size = "0p5b", layers = None, yarn = None):
+def config(size = "0p5b", layers = None, yarn = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Qwen 2.5", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "0p5b", layers = None, yarn = None, **overrides):
     """Qwen 2.5 of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its
     context stretched `yarn` times where a factor is given."""
-    return qwen25(sized("Qwen 2.5", SIZES, size, layers = layers), yarn = yarn)
+    return qwen25(config(size = size, layers = layers, **overrides), yarn = yarn)

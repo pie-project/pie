@@ -12,7 +12,7 @@ fn program(home: &Path) -> Result<String> {
     std::fs::create_dir_all(&lib)?;
     std::fs::write(
         lib.join("checkpoints.poem"),
-        include_str!("../../../importers/lib/codec.star"),
+        include_str!("../../../importers/lib/codec.poem"),
     )?;
     let entry = home.join("tiny_lm.poem");
     std::fs::write(

@@ -125,7 +125,6 @@ def vjepa2(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
@@ -185,8 +184,14 @@ SIZES = {
     ),
 }
 
-def model(size = "vitl", layers = None):
+def config(size = "vitl", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("vjepa2", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "vitl", layers = None, **overrides):
     """The vjepa2 model at the size `size` names (`vitl`, `vitg`),
     `layers` deep where it is given (a miniature reading its checkpoint's
     first layers)."""
-    return vjepa2(sized("vjepa2", SIZES, size, layers = layers), layers)
+    return vjepa2(config(size = size, layers = layers, **overrides), layers)

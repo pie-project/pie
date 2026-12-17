@@ -3,7 +3,7 @@
 # over full RoPE, or partial (`c.rotary_dim` of each head's dims) stretched as
 # `c.rope_scaling` states (Phi-4-mini's LongRoPE), a residual single-request
 # LoRA beside it, a SwiGLU MLP, and an untied head, or the table where
-# `c.tied`. Read from Hugging Face safetensors by `importers/phi4.star`. Its
+# `c.tied`. Read from Hugging Face safetensors by `importers/phi4.poem`. Its
 # weights state no dtype: the deployment's precisions hold them, the table and
 # the head at the compute dtype of the target a deployment imports to
 # (`precisions(target)`).
@@ -101,7 +101,6 @@ def phi4(c):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
@@ -196,8 +195,14 @@ SIZES = {
     ),
 }
 
-def model(size = "14b", layers = None, kv_dtype = None):
+def config(size = "14b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Phi-4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "14b", layers = None, kv_dtype = None, **overrides):
     """Phi-4 of the size `size` names (`SIZES`), `layers` deep where given
     (a miniature reading its checkpoint's first layers), its kv rows at the
     dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return phi4(sized("Phi-4", SIZES, size, layers = layers, kv_dtype = kv_dtype))
+    return phi4(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

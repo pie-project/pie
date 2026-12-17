@@ -7,7 +7,7 @@
 # eight sigmas at its shift, resampled to the steps asked). Its DiT's and
 # text encoder's projections and table are the group `proj`, held at the
 # deployment's precision; the pad tokens' one-column tables, the group `pad`,
-# compute; the VAE states its own dtypes. `importers/z_image.star` reads a
+# compute; the VAE states its own dtypes. `importers/z_image.poem` reads a
 # release onto it.
 
 load("./lib/elemwise.poem", "add_bias", "clamp", "gated_residual_add", "modulate", "residual_add", "sinusoid")
@@ -440,7 +440,6 @@ def z_image(c, tap = "", kv = dtype.bf16):
     return program(
         s,
         forward,
-        dims = c,
         # The pad tokens' one-column tables compute: no target's groups span them.
         precisions = lambda target: {"pad": compute(target)},
         meta = {
@@ -499,7 +498,13 @@ SIZES = {
     ),
 }
 
-def model(size = "turbo", kv_dtype = None):
+def config(size = "turbo", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Z-Image", SIZES, size, overrides = overrides)
+
+def model(size = "turbo", kv_dtype = None, **overrides):
     """Z-Image of the size `size` names (`SIZES`), its text encoder's kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    return z_image(sized("Z-Image", SIZES, size), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return z_image(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

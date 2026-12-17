@@ -6,7 +6,7 @@
 # state no dtype: the deployment's precisions hold them; imported to a
 # target, the table, the head and the tower stay at the compute dtype. Its
 # kv rows are kept at the `kv_dtype` it is given, else at the deployment's
-# kv dtype. A release is read onto it by `importers/qwen25_vl.star`.
+# kv dtype. A release is read onto it by `importers/qwen25_vl.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -225,7 +225,6 @@ def qwen25_vl(c):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
@@ -295,8 +294,14 @@ SIZES = {
     ),
 }
 
-def model(size = "3b", layers = None, kv_dtype = None):
+def config(size = "3b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Qwen2.5-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "3b", layers = None, kv_dtype = None, **overrides):
     """Qwen2.5-VL of the size `size` names (`SIZES`), `layers` deep where
     given (reading its checkpoint's first ones), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return qwen25_vl(sized("Qwen2.5-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype))
+    return qwen25_vl(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

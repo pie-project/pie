@@ -9,7 +9,7 @@
 # projections (`o_proj`), the routed experts (`experts`), the router
 # (`router`), the table (`table`) and the head (`head`) take the
 # deployment's precisions. Its kv rows are kept at the deployment's kv
-# dtype. A release is read onto it by importers/mimo2.star.
+# dtype. A release is read onto it by importers/mimo2.poem.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -124,7 +124,6 @@ def mimo2(c, experts_dtype = None):
     return program(
         s,
         forward,
-        dims = c,
         # Over the release's FP8 and its MXFP4 experts, e4m3 activations, as its
         # config states (`activation_scheme: dynamic`).
         acts = [dtype.e4m3g128a8, dtype.mxfp4a8],
@@ -184,11 +183,17 @@ SIZES = {
     ),
 }
 
-def model(size = "flash", layers = None, experts = None, experts_dtype = None):
+def config(size = "flash", layers = None, experts = None, experts_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    fields = {"experts": experts} if experts != None else {}
+    return sized("MiMo-V2.6", SIZES, size, layers = layers, overrides = overrides, **fields)
+
+def model(size = "flash", layers = None, experts = None, experts_dtype = None, **overrides):
     """MiMo-V2.6 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts); its routed banks at the
     dtype `experts_dtype` names (`"mxfp4"`, as released), the deployment's
     where none."""
-    fields = {"experts": experts} if experts != None else {}
-    return mimo2(sized("MiMo-V2.6", SIZES, size, layers = layers, **fields), experts_dtype = experts_dtype)
+    return mimo2(config(size = size, layers = layers, experts = experts, experts_dtype = experts_dtype, **overrides), experts_dtype = experts_dtype)

@@ -28,7 +28,7 @@
 # on nvfp4 the window MXFP8, the pools NVFP4 and the keys FP4.
 #
 # `def model(size, ...)` is the program its arguments name (`-a size=v4_pro`);
-# a release is read onto it by importers/deepseek4.star.
+# a release is read onto it by importers/deepseek4.poem.
 
 load("./lib/attn.poem", "merge_lse", "sink")
 load("./lib/elemwise.poem", "ple_gate", "residual_add")
@@ -1217,7 +1217,6 @@ def deepseek4(c, kv_dtype = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = parts,
         precisions = precisions,
         meta = {"draft": {"depth": 1}} if s.mtp != None else {},
@@ -1393,14 +1392,15 @@ SIZES = {
     ),
 }
 
-def cut(size, layers, experts):
+def cut(size, layers, experts, overrides = {}):
     """The size `size` names, `layers` deep and `experts` routed experts
     wide where they are given, as its checkpoint's first layers and experts
     read: its drafters' experts no more than the trunk's, V4.1's pools,
     index keys and Engram memories those of its layers kept, a decoder
     starting past them dropped, and its DSpark stages reading its last
-    layers as the release's read its last."""
-    c = sized("DeepSeek-V4", SIZES, size)
+    layers as the release's read its last; each of `overrides` stated over
+    the field it names."""
+    c = sized("DeepSeek-V4", SIZES, size, overrides = overrides)
     fields = {}
     if experts != None:
         fields["experts"] = experts
@@ -1419,8 +1419,14 @@ def cut(size, layers, experts):
         )
     return sized("DeepSeek-V4", SIZES, size, layers = layers, **fields)
 
-def model(size = "v4_flash", layers = None, experts = None, kv_dtype = None):
+def config(size = "v4_flash", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return cut(size, layers, experts, overrides)
+
+def model(size = "v4_flash", layers = None, experts = None, kv_dtype = None, **overrides):
     """DeepSeek-V4 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (`cut`), its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return deepseek4(cut(size, layers, experts), kv_dtype = kv_dtype)
+    return deepseek4(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides), kv_dtype = kv_dtype)

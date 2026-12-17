@@ -396,7 +396,7 @@ def chatterbox(c, kv_dt = None):
         s.s3_cfm(reading("s3gen.cfm"))
         s.vocoder(reading("s3gen.vocoder"))
 
-    return program(s, forward, dims = c)
+    return program(s, forward)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -443,7 +443,13 @@ SIZES = {
     ),
 }
 
-def model(size = "0p5b", kv_dtype = None):
+def config(size = "0p5b", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Chatterbox", SIZES, size, overrides = overrides)
+
+def model(size = "0p5b", kv_dtype = None, **overrides):
     """Chatterbox of the size `size` names (`SIZES`), T3's kv rows at the
     dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return chatterbox(sized("Chatterbox", SIZES, size), getattr(dtype, kv_dtype) if kv_dtype != None else None)
+    return chatterbox(config(size = size, **overrides), getattr(dtype, kv_dtype) if kv_dtype != None else None)

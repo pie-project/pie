@@ -8,7 +8,7 @@
 # logits softcapped. Its parts, where the size states them: the vision tower
 # (`vision`, `c.vision`), and its drafters, served one at most: the MTP
 # assistant (`mtp`, `c.assistant`), an EAGLE head (`eagle`, `c.eagle`) and a
-# DFlash block drafter (`dflash`, `c.dflash`). `importers/gemma4.star` reads
+# DFlash block drafter (`dflash`, `c.dflash`). `importers/gemma4.poem` reads
 # a release onto it: Hugging Face or MLX safetensors, or a GGUF (the trunk
 # alone, no experts).
 #
@@ -621,7 +621,6 @@ def gemma4(c):
     return program(
         s,
         forward,
-        dims = c,
         parts = parts,
         media = media,
         exclusive = [drafters] if len(drafters) > 1 else [],
@@ -832,15 +831,11 @@ SIZES = {
 # The drafters a size may serve, by name, and the field each is.
 DRAFTERS = {"mtp": "assistant", "eagle": "eagle", "dflash": "dflash"}
 
-def model(size = "e2b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None):
-    """Gemma 4 of the size `size` names (`SIZES`), with the one drafter
-    `drafter` names of those it has (`mtp`, `eagle`, `dflash`), or none;
-    `layers` deep and `experts` routed experts wide where they are given (a
-    miniature reading its checkpoint's first layers and experts: its shared
-    tail the part of its layers past the size's own unshared ones); its
-    vision tower unless `vision` is false; its kv rows at the dtype
-    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    c = sized("Gemma 4", SIZES, size, layers = layers, kv_dtype = kv_dtype)
+def config(size = "e2b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Gemma 4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
     served = [name for name, field in DRAFTERS.items() if getattr(c, field, None) not in [None, False]]
     if drafter != None and drafter not in served:
         fail("Gemma 4 `{}` serves the drafters {}, not `{}`".format(size, served, drafter))
@@ -854,4 +849,14 @@ def model(size = "e2b", drafter = None, layers = None, experts = None, vision = 
         c = amended(c, moe = amended(c.moe, experts = experts))
     if not vision:
         c = amended(c, vision = None)
-    return gemma4(c)
+    return c
+
+def model(size = "e2b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
+    """Gemma 4 of the size `size` names (`SIZES`), with the one drafter
+    `drafter` names of those it has (`mtp`, `eagle`, `dflash`), or none;
+    `layers` deep and `experts` routed experts wide where they are given (a
+    miniature reading its checkpoint's first layers and experts: its shared
+    tail the part of its layers past the size's own unshared ones); its
+    vision tower unless `vision` is false; its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return gemma4(config(size = size, drafter = drafter, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, **overrides))

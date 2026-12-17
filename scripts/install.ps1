@@ -205,7 +205,7 @@ try {
 
     # In the binary archive: the scheduling policies, the drivers and the
     # runtime's own inferlets (`<name>.wasm`), the models (`<entry>.poem` and the `lib\` they load), and
-    # the importers `ztensor import` reads a release by (`<family>.star`).
+    # the importers `ztensor import` reads a release by (`<family>.poem`).
     foreach ($kind in @("policies", "drivers", "inferlets", "models", "importers")) {
         Write-Step "Installing $kind"
         $kindSrc = Join-Path $extractDir "share\pie\$kind"

@@ -32,7 +32,7 @@ fn a_family_held_in_memory_is_read_by_its_importer() {
     let importers = models.join("../importers");
     let program = poem_compiler::catalog::open_spelled_with(&source, ENTRY, &importers)
         .unwrap_or_else(|why| panic!("{why:#}"));
-    assert_eq!(program.importer(), Some(importers.join("deepseek3.star")));
+    assert_eq!(program.importer(), Some(importers.join("deepseek3.poem")));
     // Its mapping names the format it reads (`hf`); with none, it has none.
     let release = ztensor::Source::merge(Vec::new()).expect("an empty release opens");
     let knobs = poem::star::Knobs::default();

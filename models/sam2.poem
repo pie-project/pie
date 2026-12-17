@@ -466,7 +466,6 @@ def sam2(c):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
@@ -574,7 +573,13 @@ SIZES = {
     ),
 }
 
-def model(size = "tiny"):
+def config(size = "tiny", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("sam2", SIZES, size, overrides = overrides)
+
+def model(size = "tiny", **overrides):
     """The sam2 model at the size `size` names (`tiny`, `small`, `base_plus`,
     `large`)."""
-    return sam2(sized("sam2", SIZES, size))
+    return sam2(config(size = size, **overrides))

@@ -78,7 +78,7 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     std::fs::write(models.join("tiny_lm.poem"), ENTRY)?;
     std::fs::write(
         models.join("lib/checkpoints.poem"),
-        include_str!("../../../importers/lib/codec.star"),
+        include_str!("../../../importers/lib/codec.poem"),
     )?;
     // Nor a policy.
     let Err(why) = Server::embed(&artifact, &settings) else {

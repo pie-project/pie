@@ -69,9 +69,10 @@ pub(crate) struct ModelGen<V> {
     /// What it publishes of itself to its guests (`{"latent": {"channels":
     /// 32}}`): a dict of plain values the host passes on as JSON, unread.
     pub(crate) meta: V,
-    /// The dimensions the family made it of (`c`), which its importer
-    /// reads a release by, or `None`.
-    pub(crate) dims: V,
+    /// The arguments its entry's `model(...)` was called with, as a dict:
+    /// what an importer computes the family's `config(**m.args)` from.
+    /// `None` but as an importer is handed it.
+    pub(crate) args: V,
 }
 
 impl<V: fmt::Display> fmt::Display for ModelGen<V> {
@@ -94,7 +95,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             precisions: self.precisions.freeze(freezer)?,
             acts: self.acts.freeze(freezer)?,
             meta: self.meta.freeze(freezer)?,
-            dims: self.dims.freeze(freezer)?,
+            args: self.args.freeze(freezer)?,
         })
     }
 }
@@ -118,7 +119,7 @@ where
             "precisions" => Some(self.precisions.to_value()),
             "acts" => Some(self.acts.to_value()),
             "meta" => Some(self.meta.to_value()),
-            "dims" => Some(self.dims.to_value()),
+            "args" => Some(self.args.to_value()),
             _ => None,
         }
     }
@@ -126,8 +127,8 @@ where
     fn dir_attr(&self) -> Vec<String> {
         vec![
             "acts".into(),
+            "args".into(),
             "checkpoints".into(),
-            "dims".into(),
             "exclusive".into(),
             "forward".into(),
             "kv".into(),
@@ -156,9 +157,8 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// blocks), which a checkpoint served as stored takes; `meta`, what it
     /// publishes of itself to its guests (`{"latent": {"channels": 32}}`), a
     /// dict of bools, ints, floats, strings, `None`, and lists and dicts of
-    /// them, which the host passes on as JSON, unread; and `dims`, the
-    /// dimensions the family made it of, which its importer reads as
-    /// `m.dims`. A program's entry returns one from its `def model(...)`.
+    /// them, which the host passes on as JSON, unread. A program's entry
+    /// returns one from its `def model(...)`.
     fn program<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
@@ -170,7 +170,6 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] precisions: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] acts: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] meta: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] dims: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         let parts = parts
@@ -259,7 +258,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             precisions,
             acts,
             meta,
-            dims: dims.into_option().unwrap_or_else(Value::new_none),
+            args: Value::new_none(),
         }))
     }
 
@@ -765,6 +764,9 @@ pub struct Program {
     entry: String,
     /// The arguments its entry's `model(...)` is called with.
     args: Args,
+    /// Those arguments over the literal defaults of its `def model(...)`:
+    /// what the program was built with, an importer's `m.args`.
+    built: Args,
     /// The `checkpoints(b, s, m)` of the importer that reads a release onto
     /// it ([`importer_at`]), where there is one.
     importer: Option<OwnedFrozenValue>,
@@ -890,7 +892,7 @@ impl Program {
     }
 
     /// [`Program::open_with_args`], a release read onto it by `<entry's
-    /// stem>.star` in the first of the directories `importers` holding one,
+    /// stem>.poem` in the first of the directories `importers` holding one,
     /// whatever `source` holds: for an entry held in memory, which has no
     /// importer beside it.
     pub fn open_with_importers(
@@ -942,6 +944,10 @@ impl Program {
             starlark::syntax::AstModule::parse(&key, text, &starlark::syntax::Dialect::Extended)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         let parameters = crate::star::package::entry_parameters(&ast);
+        let mut built = crate::star::package::entry_defaults(&ast);
+        for (name, arg) in args.iter() {
+            built.set(name, arg.clone());
+        }
         let called = parameters.is_some();
         let takes_kv = parameters.is_some_and(|p| p.iter().any(|p| p == KV_DTYPE));
         if !called {
@@ -958,8 +964,11 @@ impl Program {
             Importers::In(dirs) => dirs.iter().find_map(|dir| importer_in(dir, &key)),
             Importers::File(file) => Some(file.to_path_buf()),
         };
-        let importer = importer_file.as_deref().map(imported_by).transpose()?;
-        let (tokenizers, read) = stated_of(&key, &model, importer.as_ref(), None)?;
+        let importer = importer_file
+            .as_deref()
+            .map(|file| imported_by(file, source))
+            .transpose()?;
+        let (tokenizers, read) = stated_of(&key, &model, &built, importer.as_ref(), None)?;
         let mut parts = PartReads::new();
         let declared = declared_parts(&model);
         let state = model_of(&model).state.to_value();
@@ -1070,6 +1079,7 @@ impl Program {
             source,
             entry: key,
             args: args.clone(),
+            built,
             importer,
             importer_file,
             takes_kv,
@@ -1445,12 +1455,12 @@ impl Program {
         importer: Option<&std::path::Path>,
     ) -> Result<ModelContract, crate::import::Error> {
         let importer = match importer {
-            Some(file) => Some(
-                imported_by(file).map_err(|e| crate::import::Error::Illegible {
+            Some(file) => Some(imported_by(file, &self.source).map_err(|e| {
+                crate::import::Error::Illegible {
                     name: self.entry.clone(),
                     detail: format!("{e:#}"),
-                })?,
-            ),
+                }
+            })?),
             None => self.importer.clone(),
         };
         self.import_reading(
@@ -1480,14 +1490,13 @@ impl Program {
         lowering: &crate::Lowering,
         importer: Option<&std::path::Path>,
     ) -> Result<ModelContract, crate::import::Error> {
-        let importer =
-            importer
-                .map(imported_by)
-                .transpose()
-                .map_err(|e| crate::import::Error::Illegible {
-                    name: self.entry.clone(),
-                    detail: format!("{e:#}"),
-                })?;
+        let importer = importer
+            .map(|file| imported_by(file, &self.source))
+            .transpose()
+            .map_err(|e| crate::import::Error::Illegible {
+                name: self.entry.clone(),
+                detail: format!("{e:#}"),
+            })?;
         self.import_reading(src, Some(platform), knobs, lowering, importer, None)
     }
 
@@ -1640,7 +1649,10 @@ impl Program {
             formats::missed();
             let b = heap.alloc(formats::ReadsHandle);
             let listed = match importer {
-                Some(_) => eval.eval_function(checkpoints, &[b, named, model], &[]),
+                Some(_) => {
+                    let m = with_args(model, &self.built, heap);
+                    eval.eval_function(checkpoints, &[b, named, m], &[])
+                }
                 None => eval.eval_function(checkpoints, &[b, named], &[]),
             }
             .map_err(missed)?;
@@ -1743,7 +1755,13 @@ impl Program {
         }
         LEAVES.with(|l| *l.borrow_mut() = Some(BTreeMap::new()));
         let surveyed = Surveyed;
-        stated_of(&self.entry, &self.model, self.importer.as_ref(), Some(src))?;
+        stated_of(
+            &self.entry,
+            &self.model,
+            &self.built,
+            self.importer.as_ref(),
+            Some(src),
+        )?;
         let leaves = LEAVES.with(|l| l.borrow_mut().take()).unwrap_or_default();
         drop(surveyed);
         Ok(leaves)
@@ -1932,7 +1950,13 @@ impl Program {
     /// norms: a checkpoint of it holds some of MTP's).
     pub fn live_parts(&self, src: &ztensor::Source) -> anyhow::Result<BTreeSet<String>> {
         // The tensors each part reads in the format that recognizes `src`.
-        let (_, parts) = stated_of(&self.entry, &self.model, self.importer.as_ref(), Some(src))?;
+        let (_, parts) = stated_of(
+            &self.entry,
+            &self.model,
+            &self.built,
+            self.importer.as_ref(),
+            Some(src),
+        )?;
         let names: BTreeSet<&str> = src.names().collect();
         let held = |(name, prefix): &(String, bool)| {
             if *prefix {
@@ -2565,6 +2589,7 @@ type Tokenizers = BTreeMap<String, (TokenizerSpec, Vec<String>)>;
 fn stated_of(
     entry: &str,
     model: &OwnedFrozenValue,
+    built: &Args,
     importer: Option<&OwnedFrozenValue>,
     src: Option<&ztensor::Source>,
 ) -> anyhow::Result<(Tokenizers, PartReads)> {
@@ -2643,7 +2668,10 @@ fn stated_of(
             )
         };
         let listed = match importer {
-            Some(_) => eval.eval_function(checkpoints, &[b, named, model], &[]),
+            Some(_) => {
+                let m = with_args(model, built, heap);
+                eval.eval_function(checkpoints, &[b, named, m], &[])
+            }
             None => eval.eval_function(checkpoints, &[b, named], &[]),
         }
         .map_err(probed)?;
@@ -3184,15 +3212,7 @@ fn entry_model(
             let function = heap.access_owned_frozen_value(&function);
             let named: Vec<(&str, Value<'_>)> = args
                 .iter()
-                .map(|(name, arg)| {
-                    let value = match arg {
-                        Arg::Bool(b) => Value::new_bool(*b),
-                        Arg::Int(i) => heap.alloc(*i),
-                        Arg::Float(f) => heap.alloc(StarlarkFloat(*f)),
-                        Arg::Str(s) => heap.alloc(s.as_str()),
-                    };
-                    (name, value)
-                })
+                .map(|(name, arg)| (name, arg_value(arg, heap)))
                 .collect();
             let _stage = crate::star::module::StageGuard::enter(Stage::Declare);
             let mut eval = Evaluator::new(&module);
@@ -3248,14 +3268,14 @@ fn tokenizer_fields(model: &OwnedFrozenValue) -> Vec<(String, FrozenValue, Token
 /// Where a program's importer is found.
 #[derive(Clone, Copy)]
 enum Importers<'a> {
-    /// `<entry's stem>.star` in the first of these directories holding one;
+    /// `<entry's stem>.poem` in the first of these directories holding one;
     /// none given, in the `importers/` beside a directory of entries.
     In(&'a [std::path::PathBuf]),
     /// This file.
     File(&'a std::path::Path),
 }
 
-/// The importer of the entry `entry` of `source`: `importers/<its stem>.star`
+/// The importer of the entry `entry` of `source`: `importers/<its stem>.poem`
 /// beside the directory of entries, where there is one.
 fn importer_at(source: &Source, entry: &str) -> Option<std::path::PathBuf> {
     let Source::Dir(models) = source else {
@@ -3265,16 +3285,23 @@ fn importer_at(source: &Source, entry: &str) -> Option<std::path::PathBuf> {
 }
 
 /// The importer of the entry `entry` in the directory of importers
-/// `importers`: `<its stem>.star` there, where there is one.
+/// `importers`: `<its stem>.poem` there, where there is one.
 fn importer_in(importers: &std::path::Path, entry: &str) -> Option<std::path::PathBuf> {
     let stem = entry.rsplit('/').next()?.strip_suffix(".poem")?;
-    let file = importers.join(format!("{stem}.star"));
+    let file = importers.join(format!("{stem}.poem"));
     file.is_file().then_some(file)
 }
 
-/// The `checkpoints(b, s, m)` the importer at `file` defines: the file
-/// evaluated with what it loads, each by a path relative to it.
-fn imported_by(file: &std::path::Path) -> anyhow::Result<OwnedFrozenValue> {
+/// The `checkpoints(b, s, m)` the importer at `file` defines, for a program
+/// of `models`: the file evaluated with what it loads, each by a path
+/// relative to it, its family's file `../models/<family>.poem` of `models`
+/// (`load("../models/qwen35.poem", "config")`). Where `models` is not the
+/// directory beside the importer's, the two are held together in memory,
+/// so an importer reads the family it is handed.
+fn imported_by(file: &std::path::Path, models: &Source) -> anyhow::Result<OwnedFrozenValue> {
+    let file = file
+        .canonicalize()
+        .map_err(|why| anyhow::anyhow!("the importer {file:?}: {why}"))?;
     let dir = file
         .parent()
         .ok_or_else(|| anyhow::anyhow!("the importer {file:?} is in no directory"))?;
@@ -3282,13 +3309,63 @@ fn imported_by(file: &std::path::Path) -> anyhow::Result<OwnedFrozenValue> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow::anyhow!("the importer {file:?} has no name"))?;
-    let source = Source::dir(dir);
-    let key = source.resolve(None, name)?;
+    let beside = dir.parent().filter(|root| {
+        dir.file_name().is_some_and(|n| n == "importers")
+            && matches!(models, Source::Dir(held)
+                if held.canonicalize().ok().as_deref() == Some(&root.join("models")))
+    });
+    let source = match beside {
+        Some(root) => Source::dir(root),
+        None => {
+            let importers = crate::star::package::shared_files(dir)?
+                .into_iter()
+                .map(|(key, text)| (format!("importers/{key}"), text));
+            let families = models
+                .poems()?
+                .into_iter()
+                .map(|(key, text)| (format!("models/{key}"), text));
+            Source::files(importers.chain(families))?
+        }
+    };
+    let key = source.resolve(None, &format!("importers/{name}"))?;
     let mut library = Evaluated::default();
-    library.freeze("importers", &key, &source, Stage::Declare, &mut Vec::new())?;
+    library.freeze(".", &key, &source, Stage::Declare, &mut Vec::new())?;
     library.modules[&key]
         .get("checkpoints")
         .map_err(|_| anyhow::anyhow!("the importer {file:?} defines no `checkpoints(b, s, m)`"))
+}
+
+/// `model`, a program's model, holding `args` (`m.args`): what its importer
+/// is handed.
+fn with_args<'v>(model: Value<'v>, args: &Args, heap: Heap<'v>) -> Value<'v> {
+    let m = model_in(model);
+    let dict: Vec<(&str, Value<'v>)> = args
+        .iter()
+        .map(|(name, arg)| (name, arg_value(arg, heap)))
+        .collect();
+    heap.alloc(Model {
+        state: m.state.to_value(),
+        forward: m.forward.to_value(),
+        checkpoints: m.checkpoints.to_value(),
+        kv: m.kv.to_value(),
+        parts: m.parts.to_value(),
+        media: m.media.to_value(),
+        exclusive: m.exclusive.to_value(),
+        precisions: m.precisions.to_value(),
+        acts: m.acts.to_value(),
+        meta: m.meta.to_value(),
+        args: heap.alloc(AllocDict(dict)),
+    })
+}
+
+/// `arg` as a Starlark value on `heap`.
+fn arg_value<'v>(arg: &Arg, heap: Heap<'v>) -> Value<'v> {
+    match arg {
+        Arg::Bool(b) => Value::new_bool(*b),
+        Arg::Int(i) => heap.alloc(*i),
+        Arg::Float(f) => heap.alloc(StarlarkFloat(*f)),
+        Arg::Str(s) => heap.alloc(s.as_str()),
+    }
 }
 
 fn checkpoints_of(model: Value<'_>) -> Value<'_> {

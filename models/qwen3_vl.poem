@@ -11,7 +11,7 @@
 # its `weights` knob states, the router and the tower at the compute dtype,
 # the table and the head there too unless the target is the 4-bit codes. Its
 # kv rows are kept at the `kv_dtype` it is given, else at the deployment's
-# kv dtype. A release is read onto it by `importers/qwen3_vl.star`.
+# kv dtype. A release is read onto it by `importers/qwen3_vl.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -205,7 +205,6 @@ def qwen3_vl(c, experts = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
@@ -284,11 +283,17 @@ SIZES = {
     ),
 }
 
-def model(size = "2b", layers = None, experts = None, kv_dtype = None):
+def config(size = "2b", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Qwen3-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    if experts != None and not c.routed:
+        fail("Qwen3-VL `{}` routes no experts: `experts` is a routed size's".format(size))
+    return c
+
+def model(size = "2b", layers = None, experts = None, kv_dtype = None, **overrides):
     """Qwen3-VL of the size `size` names (`SIZES`), `layers` deep and `experts` routed experts wide where
     given (reading its checkpoint's first ones), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    c = sized("Qwen3-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype)
-    if experts != None and not c.routed:
-        fail("Qwen3-VL `{}` routes no experts: `experts` is a routed size's".format(size))
-    return qwen3_vl(c, experts = experts)
+    return qwen3_vl(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides), experts = experts)

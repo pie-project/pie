@@ -7,7 +7,7 @@
 # the expert's projections take it, and the table, the tower and the
 # policy's projections stay at the compute dtype. Its kv rows are kept at the
 # `kv_dtype` it is given, else at the deployment's kv dtype. A release is
-# read onto it by `importers/pi0.star`.
+# read onto it by `importers/pi0.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add", "sinusoid")
@@ -207,7 +207,6 @@ def pi0(c):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"vision": "tower"},
         media = {"vision": image(c.vision)},
         precisions = precisions,
@@ -238,8 +237,14 @@ SIZES = {
     ),
 }
 
-def model(size = "base", layers = None, kv_dtype = None):
+def config(size = "base", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Pi0", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "base", layers = None, kv_dtype = None, **overrides):
     """Pi0 of the size `size` names (`SIZES`), `layers` deep where it is
     given (reading its checkpoint's first layers), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return pi0(sized("Pi0", SIZES, size, layers = layers, kv_dtype = kv_dtype))
+    return pi0(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

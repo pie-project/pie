@@ -1288,7 +1288,7 @@ impl<'v> StarlarkValue<'v> for StatedValue {}
 pub(crate) fn formats(builder: &mut GlobalsBuilder) {
     /// A declarative checkpoint weight map for format `kind` (`"hf"`, `"gguf"`,
     /// or `"mlx"`): maps checkpoint tensor patterns `map` onto model weight
-    /// paths via the importer codec's `mapped` (`importers/lib/codec.star`), optionally guarded by
+    /// paths via the importer codec's `mapped` (`importers/lib/codec.poem`), optionally guarded by
     /// `recognizes(checkpoint)`, asserting `states` (a list of `config`/
     /// `attribute` entries or a dict `{config_key: attr_path_or_number}`), and
     /// optionally calling `extra(reads, m)` for bespoke tails.

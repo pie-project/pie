@@ -9,7 +9,7 @@
 # the deployment's precisions hold them, the trunk's projections the group
 # `proj`, the table `table`, the tower's `tower` (both at the compute dtype under
 # an import). Its kv rows are kept at the `kv_dtype` it is given, else at the
-# deployment's kv dtype. `importers/gemma3.star` reads a release onto it.
+# deployment's kv dtype. `importers/gemma3.poem` reads a release onto it.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -227,7 +227,6 @@ def gemma3(c):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
@@ -341,12 +340,18 @@ SIZES = {
     ),
 }
 
-def model(size = "4b", layers = None, vision = True, kv_dtype = None):
+def config(size = "4b", layers = None, vision = True, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Gemma 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    if not vision:
+        c = amended(c, vision = None)
+    return c
+
+def model(size = "4b", layers = None, vision = True, kv_dtype = None, **overrides):
     """Gemma 3 of the size `size` names (`SIZES`), `layers` deep where it is
     given (a miniature reading its checkpoint's first layers); its vision
     tower, where the size has one, unless `vision` is false; its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    c = sized("Gemma 3", SIZES, size, layers = layers, kv_dtype = kv_dtype)
-    if not vision:
-        c = amended(c, vision = None)
-    return gemma3(c)
+    return gemma3(config(size = size, layers = layers, vision = vision, kv_dtype = kv_dtype, **overrides))

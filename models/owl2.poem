@@ -1,5 +1,5 @@
 # OWLv2 as a program: `model(size)` is the model of a size
-# (`SIZES`), `owl2(c)` that of dimensions `c`; importers/owl2.star reads
+# (`SIZES`), `owl2(c)` that of dimensions `c`; importers/owl2.poem reads
 # its releases. An open-vocabulary object
 # detector: a causal CLIP text encoder embedding the class queries, and a
 # CLIP ViT backbone with class-token feature fusion and per-patch class,
@@ -194,7 +194,7 @@ def owl2(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, dims = c, precisions = precisions)
+    return program(s, forward, precisions = precisions)
 
 # The sizes `model(size)` names, each the dimensions `owl2(c)` is made of.
 SIZES = {
@@ -242,6 +242,12 @@ SIZES = {
     ),
 }
 
-def model(size = "base_patch16"):
+def config(size = "base_patch16", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("OWLv2", SIZES, size, overrides = overrides)
+
+def model(size = "base_patch16", **overrides):
     """OWLv2 of the size `size` names (`SIZES`)."""
-    return owl2(sized("OWLv2", SIZES, size))
+    return owl2(config(size = size, **overrides))

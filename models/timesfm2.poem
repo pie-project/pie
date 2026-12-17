@@ -142,7 +142,6 @@ def timesfm2(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
@@ -196,8 +195,14 @@ SIZES = {
     ),
 }
 
-def model(size = "2p5_200m", layers = None, kv_dtype = None):
+def config(size = "2p5_200m", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("TimesFM 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "2p5_200m", layers = None, kv_dtype = None, **overrides):
     """TimesFM 2 of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return timesfm2(sized("TimesFM 2", SIZES, size, layers = layers, kv_dtype = kv_dtype), layers = layers)
+    return timesfm2(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides), layers = layers)

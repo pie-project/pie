@@ -9,7 +9,7 @@
 # the deployment's precisions hold them, each group as `precisions(target)`
 # lays it out. How a release is read onto it (Transformers' safetensors,
 # ModelOpt's NVFP4 export of them, mlx_lm's and mlx_vlm's conversions, and
-# mlx-community's later ones) is `importers/qwen4.star`. The indexer's
+# mlx-community's later ones) is `importers/qwen4.poem`. The indexer's
 # projection, four heads scored as one selection, stays whole across
 # tensor-parallel ranks.
 
@@ -537,7 +537,6 @@ def qwen4(c, yarn = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"mtp": "mtp", "vision": "tower"},
         media = {"vision": image(c)},
         precisions = precisions,
@@ -662,11 +661,17 @@ SIZES = {
     "3p8_flash_next": struct(family = "Qwen 3.8 Flash Next", **FLASH_NEXT),
 }
 
-def model(size = "35b_a3b", layers = None, experts = None, yarn = None):
+def config(size = "35b_a3b", layers = None, experts = None, yarn = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    family = getattr(SIZES[size], "family", "Qwen 4") if size in SIZES else "Qwen 4"
+    fields = {"experts": experts} if experts != None else {}
+    return sized(family, SIZES, size, layers = layers, overrides = overrides, **fields)
+
+def model(size = "35b_a3b", layers = None, experts = None, yarn = None, **overrides):
     """Qwen 4 of the size `size` names (`SIZES`), `layers` deep and `experts`
     routed experts wide where they are given (a miniature reading its
     checkpoint's first layers and experts); its context stretched `yarn`
     times where a factor is given."""
-    family = getattr(SIZES[size], "family", "Qwen 4") if size in SIZES else "Qwen 4"
-    fields = {"experts": experts} if experts != None else {}
-    return qwen4(sized(family, SIZES, size, layers = layers, **fields), yarn = yarn)
+    return qwen4(config(size = size, layers = layers, experts = experts, yarn = yarn, **overrides), yarn = yarn)

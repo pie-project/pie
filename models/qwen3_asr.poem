@@ -1,6 +1,6 @@
 # The Qwen3-ASR family (`Qwen/Qwen3-ASR-{0.6B,1.7B}`): `def model(size, ...)`
 # is the program its arguments name (`-a size=1p7b`), `qwen3_asr(c)` the
-# model of dimensions `c`, read onto by `importers/qwen3_asr.star`. A
+# model of dimensions `c`, read onto by `importers/qwen3_asr.poem`. A
 # Whisper-style audio encoder (three strided convolutions over the log-mel,
 # pre-norm layers attending within windows) in front of a dense Qwen3 thinker
 # that reads the encoder's rows in place of its audio tokens' embeddings (the
@@ -283,7 +283,7 @@ def qwen3_asr(c):
             "languages": LANGUAGES,
         },
     }
-    return program(s, forward, precisions = precisions, dims = c, meta = meta)
+    return program(s, forward, precisions = precisions, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -335,13 +335,19 @@ SIZES = {
     ),
 }
 
-def model(size = "0p6b", layers = None, audio_layers = None, kv_dtype = None):
+def config(size = "0p6b", layers = None, audio_layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Qwen3-ASR", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    if audio_layers != None:
+        c = amended(c, audio_layers = audio_layers)
+    return c
+
+def model(size = "0p6b", layers = None, audio_layers = None, kv_dtype = None, **overrides):
     """Qwen3-ASR of the size `size` names (`SIZES`); `layers` thinker layers
     and `audio_layers` encoder layers deep where they are given (a miniature
     reading its checkpoint's first layers: `size=1p7b`, `layers=2`,
     `audio_layers=2` is the 1.7B miniature); its kv rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    c = sized("Qwen3-ASR", SIZES, size, layers = layers, kv_dtype = kv_dtype)
-    if audio_layers != None:
-        c = amended(c, audio_layers = audio_layers)
-    return qwen3_asr(c)
+    return qwen3_asr(config(size = size, layers = layers, audio_layers = audio_layers, kv_dtype = kv_dtype, **overrides))

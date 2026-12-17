@@ -6,7 +6,7 @@
 # names, a part: by itself (`self`, its draft layer's kv rows alone) or,
 # where `c.mtp` states it, by its MTP head (`mtp`). Read from Hugging Face
 # safetensors, as released (bf16) or as NVIDIA ModelOpt exports them (FP8 a
-# tensor, NVFP4), by `importers/llama3.star`. Its weights state no dtype:
+# tensor, NVFP4), by `importers/llama3.poem`. Its weights state no dtype:
 # the deployment's precisions hold them. A deployment quantizes the
 # activations of the group `proj` (every trunk projection) by its `act`
 # knob, and imports its weights to the dtype its `weights` knob states, each
@@ -131,7 +131,6 @@ def llama3(c, drafter = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = parts,
         exclusive = [[drafter]] if drafter != None else [],
         precisions = precisions,
@@ -213,10 +212,16 @@ SIZES = {
     ),
 }
 
-def model(size = "8b", drafter = None, layers = None, kv_dtype = None):
+def config(size = "8b", drafter = None, layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Llama 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "8b", drafter = None, layers = None, kv_dtype = None, **overrides):
     """Llama 3 of the size `size` names (`SIZES`), with the one drafter
     `drafter` names (`self`, or `mtp` where the size has the head), or none;
     `layers` deep where given (a miniature reading its checkpoint's first
     layers: `layers = 4` of `70b`); its kv rows at the dtype `kv_dtype`
     names (`"e4m3"`), the deployment's where none."""
-    return llama3(sized("Llama 3", SIZES, size, layers = layers, kv_dtype = kv_dtype), drafter = drafter)
+    return llama3(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides), drafter = drafter)

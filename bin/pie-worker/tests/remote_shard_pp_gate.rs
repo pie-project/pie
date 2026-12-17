@@ -558,9 +558,12 @@ fn gate_entry(tmp: &Path) -> std::path::PathBuf {
         &importers,
     );
     std::fs::write(
-        importers.join("qwen3_gate.star"),
-        "load(\"./qwen3.star\", qwen3 = \"checkpoints\")\n\n\
-         def checkpoints(b, s, m):\n    return qwen3(b, s, m)\n",
+        importers.join("qwen3_gate.poem"),
+        "load(\"./qwen3.poem\", qwen3 = \"checkpoints\")\n\n\
+         # The gate's widths, as Qwen 3's arguments state them over its 0.6B.\n\
+         GATE = {\"size\": \"0p6b\", \"layers\": 2, \"vocab\": 512, \"hidden\": 256, \
+         \"q_heads\": 2, \"kv_heads\": 1, \"inter\": 256}\n\n\
+         def checkpoints(b, s, m):\n    return qwen3(b, s, struct(args = GATE))\n",
     )
     .unwrap();
     let entry = models.join("qwen3_gate.poem");

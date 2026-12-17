@@ -8,7 +8,7 @@
 # the latent's size and the step count). Its DiT's and text encoder's
 # projections and table are the group `proj`, held at the deployment's
 # precision; the VAE states its own dtypes. How a diffusers pipeline
-# (`dit.`, `te.`, `vae.`) is read onto it is `importers/flux2.star`.
+# (`dit.`, `te.`, `vae.`) is read onto it is `importers/flux2.poem`.
 
 load("./lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
@@ -453,7 +453,6 @@ def flux2(c):
     return program(
         s,
         forward,
-        dims = c,
         meta = {
             "latent": {
                 "channels": 32,
@@ -555,6 +554,12 @@ SIZES = {
     ),
 }
 
-def model(size = "klein_4b"):
+def config(size = "klein_4b", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("FLUX.2", SIZES, size, overrides = overrides)
+
+def model(size = "klein_4b", **overrides):
     """FLUX.2 of the size `size` names (`SIZES`)."""
-    return flux2(sized("FLUX.2", SIZES, size))
+    return flux2(config(size = size, **overrides))

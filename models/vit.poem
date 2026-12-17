@@ -112,7 +112,6 @@ def vit(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
@@ -159,8 +158,14 @@ SIZES = {
     ),
 }
 
-def model(size = "base", layers = None):
+def config(size = "base", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("vit", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "base", layers = None, **overrides):
     """The vit model at the size `size` names (`base`, `large`, `huge`,
     `mini`), `layers` deep where it is given (a miniature reading its
     checkpoint's first layers)."""
-    return vit(sized("vit", SIZES, size, layers = layers), layers)
+    return vit(config(size = size, layers = layers, **overrides), layers)

@@ -22,7 +22,7 @@ cp "$root"/models/*.poem "$out/models/"
 cp -R "$root/models/lib" "$out/models/lib"
 echo "== models in $out/models"
 mkdir -p "$out/importers"
-(cd "$root/importers" && find . -name '*.star' | tar -cf - -T -) | (cd "$out/importers" && tar -xf -)
-test -f "$out/importers/lib/codec.star"
+(cd "$root/importers" && find . -name '*.poem' | tar -cf - -T -) | (cd "$out/importers" && tar -xf -)
+test -f "$out/importers/lib/codec.poem"
 echo "== importers in $out/importers"
 python3 "$root/scripts/build-path-audit.py" "$out"

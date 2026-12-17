@@ -1,5 +1,5 @@
 # InfiX-V1 as a program: `model(size, layers)` is the model of a size
-# (`SIZES`), `infix(c)` that of dimensions `c`; importers/infix.star reads
+# (`SIZES`), `infix(c)` that of dimensions `c`; importers/infix.poem reads
 # its releases. Hybrid full GQA and
 # asymmetric sliding-window GQA (q/k and v of their own widths, padded to
 # one head width), each with per-head QK RMSNorm, partial RoPE and learned
@@ -268,7 +268,13 @@ SIZES = {
     ),
 }
 
-def model(size = "v1", layers = None):
+def config(size = "v1", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("InfiX-V1", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "v1", layers = None, **overrides):
     """InfiX-V1 of the size `size` names (`SIZES`), `layers` deep where given
     (a miniature reading its checkpoint's first layers)."""
-    return infix(sized("InfiX-V1", SIZES, size, layers = layers))
+    return infix(config(size = size, layers = layers, **overrides))

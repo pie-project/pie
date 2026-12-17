@@ -113,7 +113,6 @@ def convnext(c):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
@@ -153,7 +152,13 @@ SIZES = {
     ),
 }
 
-def model(size = "tiny"):
+def config(size = "tiny", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("convnext", SIZES, size, overrides = overrides)
+
+def model(size = "tiny", **overrides):
     """The convnext model at the size `size` names (`tiny`, `small`, `base`,
     `large`)."""
-    return convnext(sized("convnext", SIZES, size))
+    return convnext(config(size = size, **overrides))

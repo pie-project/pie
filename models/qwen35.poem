@@ -13,7 +13,7 @@
 # names: self-drafting where a dense one ends in an attention (`self`), the
 # MTP or EAGLE draft head (`mtp`, `eagle`, where `c.drafters` names them) or
 # a DFlash-family block drafter (`c.dflash.name`, where `c.dflash` states
-# one), each a part; read from its releases by `importers/qwen35.star`. A
+# one), each a part; read from its releases by `importers/qwen35.poem`. A
 # deployment quantizes the activations of the groups `proj` (the attentions'
 # and recurrences' projections) and `experts` (the routed banks) by its `act`
 # knob, and imports its weights to the dtype its `weights` knob states, each
@@ -434,7 +434,6 @@ def qwen35(c, layers = None, drafters = None):
     return program(
         s,
         forward,
-        dims = c,
         meta = {"draft": draft} if draft else {},
         parts = parts,
         media = media,
@@ -891,16 +890,10 @@ SIZES = {
 # Ornith-1.5 397B: Qwen 3.5 397B-A17B's configuration, its own release.
 SIZES["ornith1p5_397b"] = amended(SIZES["397b_a17b"], family = "Ornith 1.5")
 
-def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, trunk_dtype = None, rotate_kv = False):
-    """The size `size` names (`SIZES`), with the one drafter `drafter` names
-    of those it may serve (`drafters_of`), or none; `layers` deep and
-    `experts` routed experts wide where they are given (a miniature reading
-    its checkpoint's first layers and experts); its vision tower unless
-    `vision` is false; its kv rows at the dtype `kv_dtype` names (`"e4m3"`),
-    the deployment's where none; its trunk's projections declared at the
-    dtype `trunk_dtype` names (`"u4g64"`), and so imported to it, as released
-    where none; its attentions' K and V cached turned by a Hadamard where
-    `rotate_kv`."""
+def config(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, trunk_dtype = None, rotate_kv = False, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
     family = getattr(SIZES[size], "family", "Qwen 3.5") if size in SIZES else "Qwen 3.5"
     fields = {}
     if experts != None:
@@ -911,7 +904,19 @@ def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision 
         fields["trunk_dtype"] = getattr(dtype, trunk_dtype)
     if rotate_kv:
         fields["rotate_kv"] = True
-    c = sized(family, SIZES, size, layers = layers, kv_dtype = kv_dtype, **fields)
+    c = sized(family, SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **fields)
     if experts != None and not routed(c):
         fail("{} `{}` routes no experts: `experts` is a routed size's".format(family, size))
-    return qwen35(c, drafters = [drafter] if drafter != None else [])
+    return amended(c, drafters = [d for d in [drafter] if d in ["mtp", "eagle"]])
+
+def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, trunk_dtype = None, rotate_kv = False, **overrides):
+    """The size `size` names (`SIZES`), with the one drafter `drafter` names
+    of those it may serve (`drafters_of`), or none; `layers` deep and
+    `experts` routed experts wide where they are given (a miniature reading
+    its checkpoint's first layers and experts); its vision tower unless
+    `vision` is false; its kv rows at the dtype `kv_dtype` names (`"e4m3"`),
+    the deployment's where none; its trunk's projections declared at the
+    dtype `trunk_dtype` names (`"u4g64"`), and so imported to it, as released
+    where none; its attentions' K and V cached turned by a Hadamard where
+    `rotate_kv`."""
+    return qwen35(config(size = size, drafter = drafter, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, trunk_dtype = trunk_dtype, rotate_kv = rotate_kv, **overrides), drafters = [drafter] if drafter != None else [])

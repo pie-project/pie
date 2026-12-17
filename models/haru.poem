@@ -1,5 +1,5 @@
 # Haru as a program: `model(size, layers)` is Haru of a size (`SIZES`), `haru(c)`
-# the model of dimensions `c`; importers/haru.star reads its releases. Higurashi-AI's full-duplex
+# the model of dimensions `c`; importers/haru.poem reads its releases. Higurashi-AI's full-duplex
 # audio-text model: a 3:1 Gated DeltaNet + gated GQA Qwen3.5 trunk
 # (`lm.*`); where `c.audio` states one, the part `audio`: user/model
 # continuous audio projectors, an AdaLN flow-matching audio head (`head`)
@@ -358,7 +358,13 @@ SIZES = {
     ),
 }
 
-def model(size = "4b", layers = None):
+def config(size = "4b", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Haru", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "4b", layers = None, **overrides):
     """Haru of the size `size` names (`SIZES`), `layers` deep where given (a
     miniature reading its checkpoint's first layers)."""
-    return haru(sized("Haru", SIZES, size, layers = layers))
+    return haru(config(size = size, layers = layers, **overrides))

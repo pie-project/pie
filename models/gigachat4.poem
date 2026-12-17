@@ -1,7 +1,7 @@
 # GigaChat-4 as a program: `def model(size, layers)` is the program
 # its arguments name (`-a size=708b_a41b`), `gigachat4(c)` the model of
 # dimensions `c`, each size's in `SIZES`; a release is read onto it by
-# importers/gigachat4.star. Pre- and post-GatedNorm
+# importers/gigachat4.poem. Pre- and post-GatedNorm
 # (RMSNorm with a 16-wide SiLU-sigmoid bottleneck gate), Gated DeltaNet
 # mixers with a gated MLA every `c.mla_every`th layer (its DSA lightning
 # indexer picking the keys it reads), clamped SwiGLU MoE (sigmoid and bias
@@ -264,7 +264,6 @@ def gigachat4(c):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
         # config states (`activation_scheme: dynamic`).
@@ -357,7 +356,13 @@ SIZES = {
     ),
 }
 
-def model(size = "37b_a4b", layers = None):
+def config(size = "37b_a4b", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("GigaChat-4", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "37b_a4b", layers = None, **overrides):
     """GigaChat-4 of the size `size` names (`SIZES`), `layers` deep where
     given (a miniature reading its checkpoint's first layers)."""
-    return gigachat4(sized("GigaChat-4", SIZES, size, layers = layers))
+    return gigachat4(config(size = size, layers = layers, **overrides))

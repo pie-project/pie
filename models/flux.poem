@@ -238,7 +238,6 @@ def flux(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        dims = c,
         meta = {
             "latent": {
                 "channels": c.latent_ch,
@@ -350,7 +349,13 @@ SIZES = {
     ),
 }
 
-def model(size = "dev", kv_dtype = None):
+def config(size = "dev", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("FLUX.1", SIZES, size, overrides = overrides)
+
+def model(size = "dev", kv_dtype = None, **overrides):
     """FLUX.1 of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    return flux(sized("FLUX.1", SIZES, size), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return flux(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

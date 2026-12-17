@@ -18,7 +18,7 @@
 # kv, the index keys bf16 there.
 #
 # `def model(size, ...)` is the program its arguments name
-# (`-a size=v5p3_flash`); a release is read onto it by importers/glm5_next.star.
+# (`-a size=v5p3_flash`); a release is read onto it by importers/glm5_next.poem.
 
 load("./lib/attn.poem", "attend_mla", "index_layernorm_rope", "index_rope", "mla_latents")
 load("./lib/drafters.poem", "mtp")
@@ -483,7 +483,6 @@ def glm5_next(c):
     return program(
         s,
         forward,
-        dims = c,
         parts = parts,
         media = media,
         precisions = precisions,
@@ -547,13 +546,19 @@ SIZES = {
     ),
 }
 
-def model(size = "v5p3_flash", layers = None, experts = None, vision = True, kv_dtype = None):
+def config(size = "v5p3_flash", layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    fields = {"experts": experts} if experts != None else {}
+    if not vision:
+        fields["vision"] = False
+    return sized("GLM-5.3-Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **fields)
+
+def model(size = "v5p3_flash", layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
     """GLM-5.3-Flash of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a cut reading its
     checkpoint's first layers and experts), with its tower unless `vision`
     is false; its latent rows at the dtype `kv_dtype` names (`"e4m3"`), the
     deployment's where none."""
-    fields = {"experts": experts} if experts != None else {}
-    if not vision:
-        fields["vision"] = False
-    return glm5_next(sized("GLM-5.3-Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, **fields))
+    return glm5_next(config(size = size, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, **overrides))

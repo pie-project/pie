@@ -254,7 +254,6 @@ def hunyuan3_image(c, kv = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         meta = {
             "latent": {
@@ -293,7 +292,13 @@ SIZES = {
     ),
 }
 
-def model(size = "80b_a13b", kv_dtype = None):
+def config(size = "80b_a13b", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("HunyuanImage 3", SIZES, size, overrides = overrides)
+
+def model(size = "80b_a13b", kv_dtype = None, **overrides):
     """HunyuanImage 3 of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at the deployment's."""
-    return hunyuan3_image(sized("HunyuanImage 3", SIZES, size), kv = getattr(dtype, kv_dtype) if kv_dtype != None else None)
+    return hunyuan3_image(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else None)

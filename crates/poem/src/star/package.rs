@@ -160,10 +160,11 @@ impl Evaluated {
     }
 }
 
-/// Whether the file at `key` is a library's: a helper, whose names are never
-/// a package's entries.
+/// Whether the file at `key` is a library's: a helper under a `lib/`
+/// directory (the root's, or a tree's under it: `models/lib/`), whose names
+/// are never a package's entries.
 pub(crate) fn is_library(key: &str) -> bool {
-    key.starts_with("lib/")
+    key.starts_with("lib/") || key.contains("/lib/")
 }
 
 /// Whether `text` is a program's entry: a file that defines `model` taking
@@ -208,6 +209,43 @@ pub fn shared_files(models: &std::path::Path) -> anyhow::Result<Vec<(String, Str
     files.extend(poems(models)?);
     files.sort();
     Ok(files)
+}
+
+/// The literal defaults of the `def model(...)` at the top of `ast` (a
+/// string, number or bool; `None` and computed ones are left out).
+pub(crate) fn entry_defaults(ast: &AstModule) -> crate::Args {
+    use starlark::syntax::ast::{AstLiteral, ExprP, ParameterP, StmtP};
+    fn find(
+        stmt: &starlark::syntax::ast::AstStmt,
+    ) -> Option<&starlark::syntax::ast::DefP<starlark::syntax::ast::AstNoPayload>> {
+        match &stmt.node {
+            StmtP::Statements(stmts) => stmts.iter().find_map(find),
+            StmtP::Def(def) if def.name.node.ident == "model" => Some(def),
+            _ => None,
+        }
+    }
+    let mut args = crate::Args::new();
+    let Some(def) = find(ast.statement()) else {
+        return args;
+    };
+    for param in &def.params {
+        let ParameterP::Normal(name, _, Some(default)) = &param.node else {
+            continue;
+        };
+        let arg = match &default.node {
+            ExprP::Literal(AstLiteral::String(s)) => crate::Arg::Str(s.node.clone()),
+            ExprP::Literal(AstLiteral::Int(i)) => match i.node.to_string().parse() {
+                Ok(i) => crate::Arg::Int(i),
+                Err(_) => continue,
+            },
+            ExprP::Literal(AstLiteral::Float(f)) => crate::Arg::Float(f.node),
+            ExprP::Identifier(id) if id.node.ident == "True" => crate::Arg::Bool(true),
+            ExprP::Identifier(id) if id.node.ident == "False" => crate::Arg::Bool(false),
+            _ => continue,
+        };
+        args.set(&name.node.ident, arg);
+    }
+    args
 }
 
 /// The parameters of the `def model(...)` at the top of `ast`, where it

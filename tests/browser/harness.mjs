@@ -32,7 +32,7 @@ export function page() {
 }
 
 /** The `packages` param (JSON: a path under a models directory, such as
- * `tiny_qwen35.poem`, to the URL of its text from the page) as the texts a
+ * `my_family.poem`, to the URL of its text from the page) as the texts a
  * boot lays over the models the package ships. */
 export async function packagesOf(params) {
   const urls = Object.entries(JSON.parse(params.get("packages") ?? "{}"));

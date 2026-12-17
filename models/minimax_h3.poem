@@ -8,7 +8,7 @@
 # streams each on a grid of their own shift. Its projections and the
 # encoder's table are the group `proj`, held at the deployment's precision.
 # `def model(size)` is the program its argument names (`-a size=image`); a
-# release is read onto it by importers/minimax_h3.star.
+# release is read onto it by importers/minimax_h3.poem.
 
 load("./lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
@@ -379,7 +379,6 @@ def minimax_h3(c):
     return program(
         s,
         forward,
-        dims = c,
         meta = {
             "latent": {
                 "channels": c.latent_channels,
@@ -448,6 +447,12 @@ def image_of(c):
 # MiniMax H3 Image: the audio-disabled six-step image DiT with its Qwen3-VL text encoder.
 SIZES["image"] = image_of(SIZES["fl2va"])
 
-def model(size = "fl2va"):
+def config(size = "fl2va", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("MiniMax H3", SIZES, size, overrides = overrides)
+
+def model(size = "fl2va", **overrides):
     """MiniMax H3 of the size `size` names (`SIZES`)."""
-    return minimax_h3(sized("MiniMax H3", SIZES, size))
+    return minimax_h3(config(size = size, **overrides))
