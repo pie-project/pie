@@ -150,7 +150,10 @@ fn t5_reads_its_release_whole() {
             }
             t.linear(n(0, "SelfAttention.o"), d, inner);
             if l == 0 {
-                t.put(n(0, "SelfAttention.relative_attention_bias.weight"), &[32, heads]);
+                t.put(
+                    n(0, "SelfAttention.relative_attention_bias.weight"),
+                    &[32, heads],
+                );
             }
             let mut ffn = 1;
             if side == "decoder" {
@@ -228,8 +231,14 @@ fn clip_reads_its_release_whole() {
     t.norm("text_model.final_layer_norm", h);
     t.put("text_projection.weight", &[proj, h]);
     t.put("vision_model.embeddings.class_embedding", &[h]);
-    t.put("vision_model.embeddings.patch_embedding.weight", &[h, 3, 16, 16]);
-    t.put("vision_model.embeddings.position_embedding.weight", &[1 + 8 * 8, h]);
+    t.put(
+        "vision_model.embeddings.patch_embedding.weight",
+        &[h, 3, 16, 16],
+    );
+    t.put(
+        "vision_model.embeddings.position_embedding.weight",
+        &[1 + 8 * 8, h],
+    );
     t.norm("vision_model.pre_layrnorm", h);
     tower(&mut t, "vision_model", 2, h, inter);
     t.norm("vision_model.post_layernorm", h);
@@ -248,9 +257,15 @@ fn siglip2_reads_its_release_whole() {
     tower(&mut t, "text_model", 2, h, inter);
     t.norm("text_model.final_layer_norm", h);
     t.biased("text_model.head", proj, h);
-    t.put("vision_model.embeddings.patch_embedding.weight", &[h, 3, 16, 16]);
+    t.put(
+        "vision_model.embeddings.patch_embedding.weight",
+        &[h, 3, 16, 16],
+    );
     t.put("vision_model.embeddings.patch_embedding.bias", &[h]);
-    t.put("vision_model.embeddings.position_embedding.weight", &[8 * 8, h]);
+    t.put(
+        "vision_model.embeddings.position_embedding.weight",
+        &[8 * 8, h],
+    );
     tower(&mut t, "vision_model", 2, h, inter);
     t.norm("vision_model.post_layernorm", h);
     t.put("vision_model.head.probe", &[1, 1, h]);
