@@ -6,7 +6,8 @@
 pub enum ValueTemporary {
     Rows(u64),
     Last(u64),
-    /// Two word planes with one cell per canonical reduction chunk per row.
+    /// Two word planes with one cell a row per chunk of canonical reduction
+    /// chunks: what a dispatch folding two levels of a row leaves.
     RowReduction,
     /// Equal-sized planes, each aligned to 16 bytes and large enough for
     /// one word per canonical reduction chunk of the flat input.

@@ -929,6 +929,7 @@ impl Builder<'_> {
                 launches: Arc::default(),
             });
         }
+        rows_run_streamed(stage_index, plan, index, &regions)?;
         Ok(Stage {
             signature_hash: plan.signature_hash,
             regions: Arc::new(regions),
@@ -1161,6 +1162,64 @@ impl Builder<'_> {
 /// the last), and the views no step computes. Empty, and the region one
 /// launch, where a node of `region` is neither in a step's list nor a
 /// view: what the emitter did not account for gets no reuse.
+/// Refuses a stage some of whose values its streamed kernels read where
+/// they lie (`eta_compiler::codegen::metal::Rows`) while a region computing
+/// or reading one took another form: no other form computes such a value,
+/// so that region would read bytes no step wrote.
+fn rows_run_streamed(
+    stage_index: u32,
+    plan: &LaunchStagePlan,
+    index: &Emitted<'_>,
+    regions: &[Region],
+) -> std::result::Result<(), Failure> {
+    let mut in_place = std::collections::BTreeSet::new();
+    for region_index in 0..plan.fused.len() {
+        let Ok(at) = u32::try_from(region_index) else {
+            continue;
+        };
+        if let Slot::Kernel { steps, .. } = index.get(KernelKind::Streamed, stage_index, at)
+            && let (_, Some(published)) = eta_compiler::codegen::metal::step_node_table(steps)
+        {
+            in_place.extend(published.rows);
+        }
+    }
+    if in_place.is_empty() {
+        return Ok(());
+    }
+    // The values those nodes result in.
+    let mut base = 0u32;
+    let mut values = std::collections::BTreeSet::new();
+    for (node, op) in plan.ops.iter().enumerate() {
+        let count = u32::from(op.result_count);
+        if u32::try_from(node).is_ok_and(|node| in_place.contains(&node)) {
+            values.extend(base..base + count);
+        }
+        base += count;
+    }
+    for (region_index, region) in plan.fused.iter().enumerate() {
+        let streamed = regions.iter().any(|served| {
+            served.region_index as usize == region_index && served.form == Form::Streamed
+        });
+        let involved = region.nodes.iter().any(|&node| {
+            in_place.contains(&node)
+                || plan
+                    .ops
+                    .get(node as usize)
+                    .is_some_and(|op| op.args.iter().any(|arg| values.contains(arg)))
+        });
+        if involved && !streamed {
+            return Err(Failure::Deterministic {
+                reason: format!(
+                    "stage {stage_index} region {region_index} computes or reads a value its \
+                     streamed kernels read where it lies, and took another form, which \
+                     computes no such value"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn step_launches(published: StepNodes, region: &[u32]) -> StepNodes {
     let accounted = |node: &u32| {
         published.views.contains(node)

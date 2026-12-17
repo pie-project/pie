@@ -100,6 +100,10 @@ struct Plane {
 #[derive(Debug)]
 pub struct Scratch {
     plane: Plane,
+    /// What the fire staged now maps of the ephemeral union and the copy
+    /// room, in bytes from each's start ([`Scratch::limit_to`]): a slice
+    /// past them is refused as one past the plane is.
+    limit: std::cell::Cell<(u64, u64)>,
     /// The plane's bytes.
     plane_bytes: u64,
     /// Bytes available for ephemeral scratch (before `copy`, if any).
@@ -420,6 +424,7 @@ impl Scratch {
 
         Ok(Scratch {
             plane,
+            limit: std::cell::Cell::new((u64::MAX, u64::MAX)),
             plane_bytes: at,
             ephemeral_bytes: union,
             constants,
@@ -440,6 +445,59 @@ impl Scratch {
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.plane_bytes
+    }
+
+    /// Every room as this plane lays it, in a fixed order: `None` where it
+    /// lays none.
+    fn rooms(&self) -> Vec<Option<Room>> {
+        let routed = self.routed.map_or([None; 7], |r| {
+            [r.perm, r.row_expert, r.tile_expert, r.inv, r.x, r.y, r.sums].map(Some)
+        });
+        let register = self.register.map_or([None; 8], |r| {
+            [
+                r.tiles, r.rows, r.inv, r.table, r.hidden, r.y, r.mix, r.grids,
+            ]
+            .map(Some)
+        });
+        [self.precast, self.partials, self.index, self.spatial]
+            .into_iter()
+            .chain(routed)
+            .chain(register)
+            .collect()
+    }
+
+    /// What a fire takes of this plane, in its buffer's bytes: of each room
+    /// where this plane lays it, the bytes `shadow` (the plane laid for the
+    /// fire's own rows, [`Scratch::reserve`] at them) gives it, and of the
+    /// ephemeral union and the copy room the same. A room's rows run from
+    /// its start, so a fire of fewer rows takes its first bytes.
+    #[must_use]
+    pub fn touched(&self, shadow: &Scratch) -> Vec<(u64, u64)> {
+        let base = self.plane.base;
+        let mut out: Vec<(u64, u64)> = self
+            .rooms()
+            .into_iter()
+            .zip(shadow.rooms())
+            .filter_map(|(mine, theirs)| {
+                let (mine, theirs) = (mine?, theirs?);
+                Some((base + mine.at, theirs.bytes().min(mine.bytes())))
+            })
+            .collect();
+        out.push((base, shadow.ephemeral_bytes.min(self.ephemeral_bytes)));
+        if let (Some(mine), Some(theirs)) = (self.copy, shadow.copy) {
+            out.push((base + mine.at, theirs.bytes.min(mine.bytes)));
+        }
+        out
+    }
+
+    /// Holds the fire staged now to what [`Scratch::touched`] maps for
+    /// `shadow`: an ephemeral or copy slice past it is refused, as one past
+    /// the plane is (a plugin declines, a copy falls back).
+    pub fn limit_to(&self, shadow: &Scratch) {
+        self.limit.set((
+            shadow.ephemeral_bytes,
+            shadow.copy.map_or(0, |room| room.bytes),
+        ));
     }
 
     /// Lays the plane at `base` of `buffer`, the pool's: the top of the
@@ -553,7 +611,7 @@ impl Scratch {
 
     pub fn copy(&self, handles: &Handles, offset: u64, bytes: u64) -> Option<Result<u32>> {
         let room = self.copy?;
-        if offset.saturating_add(bytes) > room.bytes {
+        if offset.saturating_add(bytes) > room.bytes.min(self.limit.get().1) {
             return None;
         }
         Some(handles.bind(
@@ -566,7 +624,8 @@ impl Scratch {
     /// Binds an ephemeral scratch slice `[offset, offset + bytes)` from the
     /// shared scratch union (strictly before the `copy` room).
     pub fn ephemeral(&self, handles: &Handles, offset: u64, bytes: u64) -> Option<Result<u32>> {
-        if bytes == 0 || offset.saturating_add(bytes) > self.ephemeral_bytes {
+        if bytes == 0 || offset.saturating_add(bytes) > self.ephemeral_bytes.min(self.limit.get().0)
+        {
             return None;
         }
         Some(handles.bind(&self.plane.buffer, self.plane.base + offset, bytes))
