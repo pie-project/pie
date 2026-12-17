@@ -293,3 +293,73 @@ fn sam2() {
     square(&mut t, "memory_encoder.projection", mem_out, e, 1);
     reads_whole("sam2.poem", &["size=mini"], &t.release());
 }
+
+#[test]
+fn depth_anything2() {
+    // `depth_anything2(size=mini)` as Transformers'
+    // `DepthAnythingForDepthEstimation`.
+    let (layers, h, inter, side) = (4, 256, 512, 8);
+    let (neck, fh, head) = ([64, 64, 128, 128], 64, 32);
+    let mut t = tensors();
+    t.put("backbone.embeddings.cls_token", &[1, 1, h]);
+    // (The release's `backbone.embeddings.mask_token`, for DINOv2's masked
+    // pretraining, is left out: no forward reads it, so no importer does.)
+    t.put(
+        "backbone.embeddings.position_embeddings",
+        &[1, 1 + side * side, h],
+    );
+    conv(
+        &mut t,
+        "backbone.embeddings.patch_embeddings.projection",
+        &[h, 3, 14, 14],
+        true,
+    );
+    for l in 0..layers {
+        let n = |leaf: &str| format!("backbone.encoder.layer.{l}.{leaf}");
+        t.norm(n("norm1"), h);
+        for qkv in ["query", "key", "value"] {
+            t.biased(n(&format!("attention.attention.{qkv}")), h, h);
+        }
+        t.biased(n("attention.output.dense"), h, h);
+        t.put(n("layer_scale1.lambda1"), &[h]);
+        t.norm(n("norm2"), h);
+        t.biased(n("mlp.fc1"), inter, h);
+        t.biased(n("mlp.fc2"), h, inter);
+        t.put(n("layer_scale2.lambda1"), &[h]);
+    }
+    t.norm("backbone.layernorm", h);
+    let r = |i: usize, leaf: &str| format!("neck.reassemble_stage.layers.{i}.{leaf}");
+    for (i, &n) in neck.iter().enumerate() {
+        conv(&mut t, &r(i, "projection"), &[n, h, 1, 1], true);
+        conv(&mut t, &format!("neck.convs.{i}"), &[fh, n, 3, 3], false);
+    }
+    // ConvTranspose2d weights `[in, out, k, k]`.
+    conv(&mut t, &r(0, "resize"), &[neck[0], neck[0], 4, 4], true);
+    conv(&mut t, &r(1, "resize"), &[neck[1], neck[1], 2, 2], true);
+    conv(&mut t, &r(3, "resize"), &[neck[3], neck[3], 3, 3], true);
+    for i in 0..4 {
+        let f = |leaf: &str| format!("neck.fusion_stage.layers.{i}.{leaf}");
+        // (The first fusion layer has no deeper level to add: its release's
+        // `residual_layer1`, which nothing reads, is left out.)
+        let units: &[&str] = if i == 0 {
+            &["residual_layer2"]
+        } else {
+            &["residual_layer1", "residual_layer2"]
+        };
+        for unit in units {
+            for which in ["convolution1", "convolution2"] {
+                conv(
+                    &mut t,
+                    &f(&format!("{unit}.{which}")),
+                    &[fh, fh, 3, 3],
+                    true,
+                );
+            }
+        }
+        conv(&mut t, &f("projection"), &[fh, fh, 1, 1], true);
+    }
+    conv(&mut t, "head.conv1", &[fh / 2, fh, 3, 3], true);
+    conv(&mut t, "head.conv2", &[head, fh / 2, 3, 3], true);
+    conv(&mut t, "head.conv3", &[1, head, 1, 1], true);
+    reads_whole("depth_anything2.poem", &["size=mini"], &t.release());
+}
