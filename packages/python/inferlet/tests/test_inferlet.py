@@ -280,6 +280,8 @@ class TestChatFormats:
         assert "llama/llama31" in str(why.value)
 
     def test_a_prompt_is_the_template_s_runs_its_slots_filled(self, tok):
+        import datetime
+
         from inferlet import chat
 
         fmt = chat.Format.named("llama/llama31")
@@ -288,8 +290,10 @@ class TestChatFormats:
         assert system[0] == (
             "CONTROL",
             "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
-            "Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n",
+            "Cutting Knowledge Date: December 2023\nToday Date: ",
         )
+        today = datetime.datetime.now(datetime.timezone.utc).date().strftime("%d %b %Y")
+        assert ("CONTROL", today) in system
         assert ("DATA", "Be terse.") in system
         assert ("DATA", "Count.") in user
         assert cue == [("CONTROL", "<|start_header_id|>assistant<|end_header_id|>\n\n")]
