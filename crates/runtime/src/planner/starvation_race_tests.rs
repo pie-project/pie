@@ -459,7 +459,6 @@ fn plan_after_stall(planner: &Arc<ResidencyPlanner>) {
 
 fn head_starved(planner: &ResidencyPlanner, keys: &[EntryKey]) {
     planner.with_inner(|inner| {
-        // Neither waiter holds room that ending the younger could give the head.
         assert!(matches!(
             inner.queue[&keys[1]].kind,
             WaitKind::Allocation { outcome: None, .. }
@@ -474,18 +473,14 @@ fn head_starved(planner: &ResidencyPlanner, keys: &[EntryKey]) {
     });
 }
 
-async fn release_after_stall(
-    planner: &ResidencyPlanner,
-    keys: &[EntryKey],
-    release: impl FnOnce(),
-) {
+async fn release_after_stall<T>(planner: &ResidencyPlanner, keys: &[EntryKey], held: T) {
     for _ in 0..16 {
         crate::rt::yield_now().await;
     }
     assert_eq!(unfailed(planner, keys), keys.len());
     crate::rt::test_clock::start();
     crate::rt::test_clock::advance(super::plan::STALL_LIMIT);
-    release();
+    drop(held);
     for _ in 0..16 {
         crate::rt::yield_now().await;
     }
@@ -494,10 +489,6 @@ async fn release_after_stall(
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_departure_s_pages_are_waited_for_before_an_ask_holding_nothing_fails() {
-    // The finished process has left the planner, but its working set still
-    // holds its pages until the teardown drops its resources: nothing fails
-    // while it does. Once the set is released, a stall that remains is a
-    // wedge. The head fails once its own time expires.
     let model = crate::store::registry::register_model(16, &[64], &[2]);
     let planner = Arc::new(ResidencyPlanner::new(departure_pool(model)));
     planner.arm_drain_task();
@@ -511,16 +502,13 @@ async fn a_departure_s_pages_are_waited_for_before_an_ask_holding_nothing_fails(
         2,
         "an ask fails while a departure's pages come back"
     );
-    release_after_stall(&planner, &keys, || drop(ws)).await;
+    release_after_stall(&planner, &keys, ws).await;
     assert_eq!(on_its_way_back(&planner, pid), None, "its set is released");
     head_starved(&planner, &keys);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_departure_held_behind_a_long_fire_is_waited_for_however_long() {
-    // The departed process's working set is released while a fire still
-    // leases it (a launch can take minutes): its pages come back only when
-    // the lease drops. The deadline cannot end an ask before that release.
     let model = crate::store::registry::register_model(16, &[64], &[2]);
     crate::planner::init_planner(model, 0, ResidencyPlanner::new(departure_pool(model)));
     let planner = crate::planner::planner_for(model, 0).expect("the test model's planner");
@@ -537,7 +525,7 @@ async fn a_departure_held_behind_a_long_fire_is_waited_for_however_long() {
         "an ask fails while the departure's release waits on a fire"
     );
     assert_eq!(on_its_way_back(&planner, pid), Some(2));
-    release_after_stall(&planner, &keys, || drop(lease)).await;
+    release_after_stall(&planner, &keys, lease).await;
     assert_eq!(
         on_its_way_back(&planner, pid),
         None,

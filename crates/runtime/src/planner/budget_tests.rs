@@ -305,23 +305,20 @@ async fn a_budget_rise_alone_serves_the_waiting_head() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_deadline_ends_the_head_beside_a_saved_chat() {
-    use std::time::Duration;
-
     let _schedule = crate::policy::schedule::TEST_LOCK.read().await;
     let tracker = Arc::new(VmTracker::new(64));
     let model = budgeted_model(&tracker, None);
-    let planner = Arc::new(ResidencyPlanner::new(Arc::new(RegistryPool::new(
-        model, 0, false,
-    ))));
+    let port = Arc::new(RegistryPool::new(model, 0, false));
+    let planner = Arc::new(ResidencyPlanner::new(port));
     tracker.on_capacity(stated(5));
     let (holder, _saved) = kv_holder(&planner, model, u64::from(4 * LIST));
     planner.register_holder(holder, None);
     let (pid, _residency) = process(&planner);
     test_clock::start();
     let mut waiting = ask(&planner, pid, one_record());
-    test_clock::advance(Duration::from_secs(19));
+    test_clock::advance(std::time::Duration::from_secs(19));
     assert!(beat(&planner, &mut waiting, PASSES).await.is_none());
-    test_clock::advance(Duration::from_secs(1));
+    test_clock::advance(std::time::Duration::from_secs(1));
     let ended = beat(&planner, &mut waiting, PASSES).await;
     test_clock::stop();
     assert!(matches!(ended, Some(Err(PlannerError::Starved { .. }))));
