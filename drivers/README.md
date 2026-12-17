@@ -334,7 +334,7 @@ template of its own.
 | `r1_distill_qwen_1p5b` | `driver = "deepseek"` | `driver_args = { format = "r1_distill" }` |
 | `snowflake_arctic_embed_l_v2p0` | `driver = "embed"` | `driver_args = { format = "arctic_v2" }` |
 | `xlm_roberta_embed_mini` | `driver = "embed"` | |
-| `z_image_turbo` | `driver = "latent"` | `driver_args = { format = "z_image" }` |
+| `z_image` | `driver = "latent"` | `driver_args = { format = "z_image" }` |
 
 Where a release could not be held to its template:
 

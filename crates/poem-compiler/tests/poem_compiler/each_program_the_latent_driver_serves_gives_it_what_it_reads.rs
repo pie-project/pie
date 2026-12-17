@@ -36,7 +36,7 @@ const SERVED: [&str; 14] = [
     "p_image_oss.poem",
     "qwen_image_2p1.poem",
     "qwen_image_2p1_mini.poem",
-    "z_image_turbo.poem",
+    "z_image(size=turbo)",
 ];
 
 /// Each served release and its prompts as its own pipeline writes them
@@ -69,7 +69,7 @@ const GOLDENS: [(&str, &str, &str); 7] = [
         "Qwen--Qwen-Image-2.1/processor",
     ),
     (
-        "z_image_turbo.poem",
+        "z_image(size=turbo)",
         "z-image",
         "Tongyi-MAI--Z-Image-Turbo/tokenizer",
     ),
@@ -98,7 +98,7 @@ const APART: [&str; 20] = [
     "wan22_mini_nano.poem",
     "wan22_t2v_a14b.poem",
     "wan22_ti2v_5b.poem",
-    "z_image_mini.poem",
+    "z_image(size=mini)",
 ];
 
 /// One encoding a condition states: the reading, its output and the tokenizer it is read by.
@@ -147,8 +147,7 @@ fn conditions(program: &Program) -> Vec<(String, Vec<Vec<Encoding>>)> {
 }
 
 fn opened(entry: &str) -> Program {
-    Program::open(&Source::dir(crate::programs::models()), entry)
-        .unwrap_or_else(|e| panic!("{entry}: {e:#}"))
+    crate::programs::program(entry)
 }
 
 /// The inputs `entry` reads that the driver neither binds, nor makes as its conditions state,

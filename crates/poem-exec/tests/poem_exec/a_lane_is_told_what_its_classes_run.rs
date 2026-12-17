@@ -75,7 +75,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "z_image_mini-bf16-kv-bf16",
+            "z_image(size=mini)-bf16-kv-bf16",
             &[
                 (
                     &[("reading", "denoise"), ("stream", "latents")],
