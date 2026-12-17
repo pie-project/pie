@@ -151,8 +151,8 @@
  {
   "source": "Qwen/Qwen3-TTS-12Hz-0.6B-Base and -1.7B-Base vocab.json, merges.txt and tokenizer_config.json",
   "entries": [
-   "qwen3_tts_0p6b.poem",
-   "qwen3_tts_1p7b.poem"
+   "qwen3_tts(size=0p6b).poem",
+   "qwen3_tts(size=1p7b).poem"
   ],
   "vocab": 151676,
   "kind": {

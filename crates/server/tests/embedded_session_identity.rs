@@ -46,7 +46,6 @@ MODEL = model(
 fn artifact_at(path: &Path) -> Result<()> {
     use checkpoint::types::{DType, Encoding, TensorDecl, TensorId};
     let mut writer = checkpoint::file::write::Writer::create(path, &Default::default())?;
-    writer.add_meta(server::weights::CONFIG_OBJECT, b"{}")?;
     for (id, name) in ["embed.weight", "head.weight"].into_iter().enumerate() {
         let decl = TensorDecl {
             id: TensorId(u32::try_from(id)?),
@@ -58,6 +57,12 @@ fn artifact_at(path: &Path) -> Result<()> {
         };
         writer.add_tensor(&decl, &[0u8; 64 * 16 * 2])?;
     }
+    // The configuration sorts after both matrices.
+    writer.add_profiled(
+        ztensor::vocab::CONFIG,
+        server::weights::CONFIG_OBJECT,
+        b"{}",
+    )?;
     writer.finish()?;
     Ok(())
 }

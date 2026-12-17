@@ -963,7 +963,6 @@ impl<D: DeviceDriver> Backend for ShardCore<D> {
                         params,
                         have_key: None,
                         auth_token: self.auth_token.clone(),
-                        target_backend: Some(self.driver.kind().to_string()),
                     };
                     let mat = checkpoint::stream::fetch_rank_slices_to_cache(
                         stream_addr,

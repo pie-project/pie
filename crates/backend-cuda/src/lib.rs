@@ -202,8 +202,8 @@ mod tests {
         "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
         "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
         "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
-        "qwen36_35b_a3b(drafter=dflash2)-dflash2-u4g64-kv-bf16",
-        "qwen38_27b(drafter=dspark)-dspark-u4g64-kv-bf16",
+        "qwen36(drafter=dflash2,size=35b_a3b)-dflash2-u4g64-kv-bf16",
+        "qwen38(drafter=dspark,size=27b)-dspark-u4g64-kv-bf16",
     ];
 
     /// Every table this backend keys by op name names an op, and every fusion
@@ -631,7 +631,7 @@ mod tests {
             "qwen3-0.6b-bf16-kv-bf16",
             "qwen3-micro-text-bf16-kv-bf16",
             "qwen35(size=tiny)-bf16-kv-bf16",
-            "nemotron_h_nano_mini-bf16-kv-bf16",
+            "nemotron_h(experts=16,layers=6,size=nano)-bf16-kv-bf16",
             "mimo26-flash-mini-bf16-kv-bf16",
         ];
         for name in deployments {

@@ -63,7 +63,7 @@
   {"name": "attn_q_norm.weight", "shape": [256], "blocks": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39]},
   {"name": "attn_v.weight", "shape": [512, 2048], "blocks": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39]}
  ]},
-{"entry": "qwen3_next_80b_a3b",
+{"entry": "qwen3_next(size=80b_a3b)",
  "repo": "unsloth/Qwen3-Next-80B-A3B-Instruct-GGUF",
  "revision": "6688872b7a4e5eb8a121ceea08009530a024ba1d",
  "file": "Qwen3-Next-80B-A3B-Instruct-Q4_K_M.gguf",
@@ -97,7 +97,7 @@
   {"name": "attn_q_norm.weight", "shape": [256], "blocks": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47]},
   {"name": "attn_v.weight", "shape": [512, 2048], "blocks": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47]}
  ]},
-{"entry": "qwen36_27b_bonsai_2p5",
+{"entry": "qwen36_bonsai(size=27b_2p5)",
  "repo": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
  "revision": "28a7093cc25bc151cc2b284c5570f12ce343fdcf",
  "file": "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf",
@@ -127,7 +127,7 @@
   {"name": "attn_q_norm.weight", "shape": [256], "blocks": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63]},
   {"name": "attn_v.weight", "shape": [1024, 5120], "blocks": [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63]}
  ]},
-{"entry": "qwen36_27b_bonsai_2p5",
+{"entry": "qwen36_bonsai(size=27b_2p5)",
  "repo": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
  "revision": "28a7093cc25bc151cc2b284c5570f12ce343fdcf",
  "file": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",

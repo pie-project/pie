@@ -70,7 +70,7 @@ fn imported_for(arch: &str, args: &[(&str, &str)]) -> Records {
         .iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
-    Records::of("cuda").with_source(arch, &args, "")
+    Records::canonical().with_source(arch, &args, "")
 }
 
 fn load(overrides: &Overrides, weights: &Path) -> anyhow::Result<engine::load::LoadRequest> {
@@ -138,7 +138,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     // An artifact that records no architecture it was imported for is
     // imported again.
     let artifact = home.path().join("entryless.zt");
-    Writer::create_serving(&artifact, &Default::default(), Records::of("cuda"))
+    Writer::create_serving(&artifact, &Default::default(), Records::canonical())
         .unwrap()
         .finish()
         .unwrap();

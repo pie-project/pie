@@ -12,7 +12,7 @@ use backend_cpu::Forward;
 use backend_cpu::forward::{StreamStep, Values};
 use poem_ir::{Operands, Trace};
 
-pub const MINI: &str = "flux2_mini-bf16-kv-bf16";
+pub const MINI: &str = "flux2(size=mini)-bf16-kv-bf16";
 pub const CHANNELS: usize = 32;
 pub const CONTEXT: usize = 192;
 

@@ -38,7 +38,7 @@ artifact="$cache_root/Qwen--Qwen3.5-0.8B.qwen35-size=d0p8b.cuda.zt"
 if [ ! -f "$snap/config.json" ]; then
     uvx --from huggingface_hub hf download Qwen/Qwen3.5-0.8B --local-dir "$snap"
 fi
-"$ztensor" import --arch qwen35.poem -a size=d0p8b "$snap" --platform cuda --out "$artifact"
+"$ztensor" import --arch qwen35.poem -a size=d0p8b "$snap" --out "$artifact"
 "$ztensor" info "$artifact"
 
 cat > "$work/config.toml" <<TOML

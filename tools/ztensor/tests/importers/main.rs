@@ -5,5 +5,11 @@
 
 mod common;
 
+mod audio_in;
 mod audio_out;
 mod gemma;
+mod gpt;
+mod llama;
+mod moe;
+mod qwen;
+mod vlm;

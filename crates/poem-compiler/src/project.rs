@@ -1708,11 +1708,11 @@ mod tests {
                 MeshPlan::new(2, 2, 1),
             ),
             (
-                "qwen38_flash_next_mini-bf16-kv-bf16",
+                "qwen38_flash_next(size=mini)-bf16-kv-bf16",
                 MeshPlan::new(2, 2, 2),
             ),
             (
-                "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
+                "deepseek4(size=v41_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
                 MeshPlan::new(2, 2, 2),
             ),
         ];
@@ -1869,8 +1869,8 @@ mod tests {
 
     #[test]
     fn m9_rmsnorm_at_stage_boundary_stays_atomic_single_cut() {
-        let dep =
-            crate::catalog::deployment("qwen3_0p6b-bf16-kv-bf16").expect("qwen3-0.6b in catalog");
+        let dep = crate::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
+            .expect("qwen3-0.6b in catalog");
         let whole = dep.recorded(Platform::Cuda).unwrap();
         let stages = project_all_stages(&whole, &MeshPlan::new(2, 1, 1)).expect("project PP=2");
         assert_eq!(stages.len(), 2);
@@ -1904,8 +1904,8 @@ mod tests {
     fn weighted_stage_partition_scales_and_respects_shared_tail() {
         // Qwen3-0.6B has 28 uniform decoder layers: 1:2:2 (and 64:128:128) must
         // assign noticeably fewer layers to Stage 0 than Stages 1 and 2, identically.
-        let qdep =
-            crate::catalog::deployment("qwen3_0p6b-bf16-kv-bf16").expect("qwen3-0.6b in catalog");
+        let qdep = crate::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
+            .expect("qwen3-0.6b in catalog");
         let qtrace = qdep.recorded(Platform::Cuda).unwrap();
         let w_small = partition_stages_weighted(&qtrace, 3, &[1, 2, 2]).expect("1:2:2 split");
         let w_gb = partition_stages_weighted(&qtrace, 3, &[64, 128, 128]).expect("64:128:128");
@@ -1940,7 +1940,7 @@ mod tests {
     #[test]
     fn non_uniform_tp_per_stage_projects_cleanly_with_replicated_boundaries() {
         for dep_name in [
-            "qwen3_0p6b-bf16-kv-bf16",
+            "qwen3(size=0p6b)-bf16-kv-bf16",
             "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16",
         ] {
             let dep = crate::catalog::deployment(dep_name)
@@ -2008,10 +2008,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "TODO: a mixed target; spell kimi_k3_mini with its experts mxfp4 (`@experts=mxfp4`) once @group=prec lands"]
+    #[ignore = "TODO: a mixed target; spell kimi_k3(size=k3_mini) with its experts mxfp4 (`@experts=mxfp4`) once @group=prec lands"]
     fn partition_based_layer_counts_and_explicit_cuts_without_node_layer() {
         for (dep_name, expected_layers) in [
-            ("qwen3_0p6b-bf16-kv-bf16", 28u32),
+            ("qwen3(size=0p6b)-bf16-kv-bf16", 28u32),
             ("llama31_8b-bf16-kv-bf16", 32u32),
             ("gemma4(size=e4b)-bf16-kv-bf16", 42u32),
             ("gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16", 6u32),
@@ -2019,12 +2019,15 @@ mod tests {
                 "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16",
                 24u32,
             ),
-            ("qwen38_flash_next_mini-bf16-kv-bf16", 4u32),
+            ("qwen38_flash_next(size=mini)-bf16-kv-bf16", 4u32),
             (
-                "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
+                "deepseek4(size=v41_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
                 8u32,
             ),
-            ("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16@experts=mxfp4", 5u32),
+            (
+                "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+                5u32,
+            ),
         ] {
             let whole = crate::testing::deployment(dep_name)
                 .recorded(Platform::Cuda)
@@ -2037,8 +2040,8 @@ mod tests {
         }
 
         // Explicit --pp-cuts indexing must place layers 0..8 on Stage 0 and 8..28 on Stage 1.
-        let qdep =
-            crate::catalog::deployment("qwen3_0p6b-bf16-kv-bf16").expect("qwen3-0.6b in catalog");
+        let qdep = crate::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
+            .expect("qwen3-0.6b in catalog");
         let qwhole = qdep.recorded(Platform::Cuda).unwrap();
         let mesh =
             MeshPlan::new(2, 1, 1).with_stage_cuts(StageCut::Explicit(vec![(0, 8), (8, 28)]));
@@ -2088,11 +2091,11 @@ mod tests {
         // refused with `"PP cuts need N recovered blocks, found M"`.
         for (dep_name, expected_err) in [
             (
-                "kimi_k3_mini-bf16-mxfp4-kv-bf16",
+                "kimi_k3(size=k3_mini)-bf16-mxfp4-kv-bf16",
                 "PP cuts need 8 recovered blocks, found 6",
             ),
             (
-                "nemotron_h_super_mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3@proj=e4m3tile128a8,shared=e4m3tile128a8,experts=nvfp4a4",
+                "nemotron_h(layers=9,size=super)-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3@proj=e4m3tile128a8,shared=e4m3tile128a8,experts=nvfp4a4",
                 "PP cuts need 9 recovered blocks, found 5",
             ),
         ] {

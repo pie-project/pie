@@ -75,11 +75,11 @@ const MODELS: &[&str] = &[
     // Mamba state beside attention, routed experts.
     "nemotron_h_nano_mini",
     // Compressed pools and hash-routed layers.
-    "deepseek_v4_flash_mini",
+    "deepseek4(size=v4_flash_mini)",
     // Dots3's normed k.
-    "dots3_note_prev_mini",
+    "dots3_note(experts=16,layers=6)",
     // Lightning attention beside full, routed experts.
-    "minimax_m3_mini",
+    "minimax_m3(experts=8,layers=6,size=m3)",
     // Windowed and full GQA, routed experts.
     "mimo26-flash-mini",
 ];
@@ -293,7 +293,7 @@ fn write_serving(path: &Path, trace: &Trace, _model: &str) {
         .collect();
     emit::write(
         path,
-        &checkpoint::layout::Records::of("cuda"),
+        &checkpoint::layout::Records::canonical(),
         &std::collections::BTreeMap::new(),
         4096,
         &objects,
@@ -520,17 +520,10 @@ fn fixture_as(model: &str, cache: &Path, serving: bool) -> Fixture {
             let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
                 .expect("the seeded floats are read by the plan's own names");
             drop(source);
-            let tiled: Vec<&str> = trace
-                .params
-                .iter()
-                .filter(|param| param.dtype == Dtype::U4g64tiled)
-                .map(|param| param.name.as_str())
-                .collect();
             checkpoint::testkit::artifact::import(
                 &floats,
                 &contract,
-                &checkpoint::layout::Records::of("cuda"),
-                &tiled,
+                &checkpoint::layout::Records::canonical(),
                 &partial,
             )
             .unwrap_or_else(|why| panic!("{model} imports: {why}"));
@@ -3209,8 +3202,10 @@ fn golden_rows() {
         return;
     }
     let cache = cache_dir();
-    let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["deepseek_v4_flash_mini".to_string()], |_| models());
+    let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
+        |_| vec!["deepseek4(size=v4_flash_mini)".to_string()],
+        |_| models(),
+    );
     let want = std::env::var_os("PIE_GOLDEN_CHECK").map(|path| {
         std::fs::read_to_string(&path)
             .unwrap_or_else(|why| panic!("{}: {why}", Path::new(&path).display()))
@@ -4136,7 +4131,7 @@ fn golden_staged_experts() {
     }
     let cache = cache_dir();
     let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
-        |_| vec!["deepseek_v4_flash_mini-u4g64-u2g64-kv-bf16@proj=u4g64,dense=u4g64,experts=u2g64,.gate_up.gate=u2g32,.4.mlp.gate_up.gate=u2g64".to_string()],
+        |_| vec!["deepseek4(size=v4_flash_mini)-u4g64-u2g64-kv-bf16@proj=u4g64,dense=u4g64,experts=u2g64,.gate_up.gate=u2g32,.4.mlp.gate_up.gate=u2g64".to_string()],
         |_| models(),
     );
     for model in models {

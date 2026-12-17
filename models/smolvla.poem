@@ -1,19 +1,18 @@
-# TRANSITION ONLY: the SmolVLA family sits under `lib/` (the shared helpers' place) while `../smolvla.poem` still serves its specs; once the serving switch lands, that file goes and this one becomes `models/smolvla.poem`.
-#
-# SmolVLA (`lerobot/smolvla_base`) as a program: `smolvla(c)` is the model a
-# size's entry binds, `c` its dimensions. A truncated SmolVLM2 backbone (a
-# SigLIP vision tower with a 4x4 pixel-unshuffle connector, the part
-# `vision`, feeding a SmolLM2 GQA decoder) beside a flow-matching action
-# expert that alternates self-attention (even layers) and cross-attention to
-# the backbone's KV rows (odd layers). Its weights state no dtype: the
-# deployment's precisions hold them; imported to a target, the backbone's
-# projections take it, and the table, the head, the tower and the action
-# expert stay at the compute dtype.
+# The SmolVLA family: `def model(size, ...)` is the program its arguments
+# name (`-a size=base`), `smolvla(c)` the model of dimensions `c`. A
+# truncated SmolVLM2 backbone (a SigLIP vision tower with a 4x4
+# pixel-unshuffle connector, the part `vision`, feeding a SmolLM2 GQA
+# decoder) beside a flow-matching action expert that alternates
+# self-attention (even layers) and cross-attention to the backbone's KV rows
+# (odd layers). Its weights state no dtype: the deployment's precisions hold
+# them; imported to a target, the backbone's projections take it, and the
+# table, the head, the tower and the action expert stay at the compute
+# dtype. Its kv rows are kept at the `kv_dtype` it is given, else at the
+# deployment's kv dtype. A release is read onto it by
+# `importers/smolvla.star`.
 
-load("./lib/checkpoints.poem", "read_expr", "read_tensor", "read_weight")
 load("./lib/elemwise.poem", "residual_add", "sinusoid")
 load("./lib/nn.poem", "attention", "layernorm", "rmsnorm", "swiglu")
-load("./lib/reads.poem", "flattened")
 
 # SmolVLM2's tokenizer: byte-level BPE (individual digits split apart; its
 # split left unchecked), its ends and image markers pinned where the release
@@ -100,7 +99,7 @@ def vision_tower(c, t):
 
 def vlm_layer(c):
     """SmolLM2 GQA layer: RoPE over paged KV, SwiGLU MLP."""
-    kv = state([tokens, 2, c.kv_heads, c.head_dim])
+    kv = state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None))
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
         attn = attention(c.hidden, c.q_heads, c.kv_heads, c.head_dim, None, kv, c.theta, eps = c.eps, scores = False),
@@ -243,95 +242,6 @@ def action_expert(c, n_layers):
 
     return module(s, forward)
 
-def pick(m, f):
-    return getattr(m, f) if m != None else None
-
-def read_tower(b, t):
-    """The tower `t` (None where the part is cut), from SmolVLM2's
-    `vision_model.` and its connector."""
-    tensor = lambda w, name: read_tensor(b, w, name, part = "vision")
-    weight = lambda w, name: read_weight(b, w, name, part = "vision")
-    vp = lambda leaf: "model.vlm_with_expert.vlm.model.vision_model." + leaf
-
-    def ln(m, stem):
-        tensor(pick(m, "w"), stem + ".weight")
-        tensor(pick(m, "bias"), stem + ".bias")
-
-    def biased(m, stem):
-        weight(pick(m, "w"), stem + ".weight")
-        tensor(pick(m, "bias"), stem + ".bias")
-
-    patch = pick(pick(t, "patch_embed"), "w")
-    pkey = vp("embeddings.patch_embedding.weight")
-    read_expr(b, patch, pkey, lambda: flattened(pkey, patch.shape), part = "vision")
-    tensor(pick(pick(t, "patch_embed"), "bias"), vp("embeddings.patch_embedding.bias"))
-    tensor(pick(t, "pos_embed"), vp("embeddings.position_embedding.weight"))
-    ln(pick(t, "post_norm"), vp("post_layernorm"))
-    weight(pick(t, "modality_proj"), "model.vlm_with_expert.vlm.model.connector.modality_projection.proj.weight")
-    for l, blk in enumerate(t.blocks if t != None else []):
-        bn = lambda leaf: vp("encoder.layers.{}.{}".format(l, leaf))
-        ln(blk.norm1, bn("layer_norm1"))
-        biased(blk.q_proj, bn("self_attn.q_proj"))
-        biased(blk.k_proj, bn("self_attn.k_proj"))
-        biased(blk.v_proj, bn("self_attn.v_proj"))
-        biased(blk.out_proj, bn("self_attn.out_proj"))
-        ln(blk.norm2, bn("layer_norm2"))
-        biased(blk.fc1, bn("mlp.fc1"))
-        biased(blk.fc2, bn("mlp.fc2"))
-
-def read_hf(b, s):
-    def biased(m, stem):
-        read_weight(b, m.w, stem + ".weight")
-        b.read(m.bias, stem + ".bias")
-
-    v = s.vlm
-    v_pfx = "model.vlm_with_expert.vlm.model.text_model."
-    read_weight(b, v.embed, v_pfx + "embed_tokens.weight")
-    read_weight(b, v.lm_head, "model.vlm_with_expert.vlm.lm_head.weight")
-    biased(v.state_proj, "model.state_proj")
-    b.read(v.norm.w, v_pfx + "norm.weight")
-    for l, layer in enumerate(v.layers):
-        n = lambda leaf: "{}layers.{}.{}".format(v_pfx, l, leaf)
-        b.read(layer.attn_norm.w, n("input_layernorm.weight"))
-        read_weight(b, layer.attn.q, n("self_attn.q_proj.weight"))
-        read_weight(b, layer.attn.k, n("self_attn.k_proj.weight"))
-        read_weight(b, layer.attn.v, n("self_attn.v_proj.weight"))
-        read_weight(b, layer.attn.o, n("self_attn.o_proj.weight"))
-        b.read(layer.mlp_norm.w, n("post_attention_layernorm.weight"))
-        read_weight(b, layer.mlp.gate, n("mlp.gate_proj.weight"))
-        read_weight(b, layer.mlp.up, n("mlp.up_proj.weight"))
-        read_weight(b, layer.mlp.down, n("mlp.down_proj.weight"))
-    read_tower(b, v.tower)
-
-    e = s.expert
-    e_pfx = "model.vlm_with_expert.lm_expert."
-    biased(e.action_in_proj, "model.action_in_proj")
-    biased(e.action_time_mlp_in, "model.action_time_mlp_in")
-    biased(e.action_time_mlp_out, "model.action_time_mlp_out")
-    biased(e.action_out_proj, "model.action_out_proj")
-    b.read(e.norm.w, e_pfx + "norm.weight")
-    for l, layer in enumerate(e.layers):
-        en = lambda leaf: "{}layers.{}.{}".format(e_pfx, l, leaf)
-        b.read(layer.attn_norm.w, en("input_layernorm.weight"))
-        read_weight(b, layer.q, en("self_attn.q_proj.weight"))
-        read_weight(b, layer.k, en("self_attn.k_proj.weight"))
-        read_weight(b, layer.v, en("self_attn.v_proj.weight"))
-        read_weight(b, layer.o, en("self_attn.o_proj.weight"))
-        b.read(layer.mlp_norm.w, en("post_attention_layernorm.weight"))
-        read_weight(b, layer.mlp.gate, en("mlp.gate_proj.weight"))
-        read_weight(b, layer.mlp.up, en("mlp.up_proj.weight"))
-        read_weight(b, layer.mlp.down, en("mlp.down_proj.weight"))
-
-def checkpoints(b, s):
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("model.action_in_proj.weight"),
-            extra = read_hf,
-        ),
-    ]
-
 def smolvla(c, layers = None):
     """The SmolVLA policy of dimensions `c`, its backbone and expert `layers`
     deep each (`c.layers` if none), its vision tower the part `vision`."""
@@ -357,11 +267,70 @@ def smolvla(c, layers = None):
         dense = compute(target)
         return {"table": dense, "head": dense, "tower": dense, "policy": dense}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = checkpoints,
+        dims = c,
         parts = {"vision": "vlm.tower"},
         media = {"vision": image(c.vision)},
         precisions = precisions,
     )
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # SmolVLA (`lerobot/smolvla_base`), its vision tower a part a deployment may serve without.
+    "base": struct(
+        vocab = 49280,
+        hidden = 960,
+        layers = 16,
+        q_heads = 15,
+        kv_heads = 5,
+        head_dim = 64,
+        inter = 2560,
+        expert_hidden = 720,
+        expert_inter = 2048,
+        self_attn_every = 2,
+        action_dim = 32,
+        state_dim = 32,
+        chunk_size = 50,
+        steps = 10,
+        min_period = 0.004,
+        max_period = 4.0,
+        theta = 100000.0,
+        eps = 1e-5,
+        vision = struct(depth = 12, hidden = 768, heads = 12, inter = 3072, patch = 16, image_size = 512, merge = 4, norm_eps = 1e-6),
+    ),
+    # SmolVLA's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
+    "mini": struct(
+        vocab = 8192,
+        hidden = 256,
+        layers = 2,
+        q_heads = 4,
+        kv_heads = 2,
+        head_dim = 64,
+        inter = 512,
+        expert_hidden = 192,
+        expert_inter = 384,
+        self_attn_every = 2,
+        action_dim = 32,
+        state_dim = 32,
+        chunk_size = 16,
+        steps = 10,
+        min_period = 0.004,
+        max_period = 4.0,
+        theta = 100000.0,
+        eps = 1e-5,
+        vision = struct(depth = 2, hidden = 256, heads = 4, inter = 512, patch = 16, image_size = 128, merge = 4, norm_eps = 1e-6),
+    ),
+}
+
+def model(size = "base", layers = None, kv_dtype = None):
+    """SmolVLA of the size `size` names (`SIZES`), `layers` deep where
+    given (a miniature reading its checkpoint's first ones), its kv rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("SmolVLA is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if kv_dtype != None:
+        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
+    return smolvla(c, layers = layers)

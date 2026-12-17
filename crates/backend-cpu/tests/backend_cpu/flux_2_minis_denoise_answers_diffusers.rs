@@ -8,7 +8,7 @@ use backend_cpu::Forward;
 use backend_cpu::forward::{Output, StreamLane, StreamStep, Values};
 use poem_ir::{Operands, Platform, Request, Trace};
 
-const MINI: &str = "flux2_mini-bf16-kv-bf16";
+const MINI: &str = "flux2(size=mini)-bf16-kv-bf16";
 const GOLDEN: &[u8] = include_bytes!("flux_2_mini_velocity.f32");
 const TEXT: usize = 64;
 const H: u32 = 16;
