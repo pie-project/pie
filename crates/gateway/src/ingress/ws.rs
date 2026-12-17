@@ -283,7 +283,7 @@ async fn serve(socket: WebSocket, state: GatewayState, ident: Identity) {
 }
 
 fn is_launch(req: &TurnInput) -> bool {
-    matches!(req.message, ClientMessage::LaunchProcess { .. })
+    req.message.starts_work()
 }
 
 async fn read_first_turn(
@@ -332,23 +332,37 @@ fn parse_incoming(text: &str) -> Result<Incoming, String> {
     }
     let payload: ClientMessage =
         serde_json::from_str(text).map_err(|e| format!("bad client frame: {e}"))?;
-    Ok(Incoming::Turn(Box::new(into_turn(payload))))
+    Ok(Incoming::Turn(Box::new(into_turn(payload)?)))
 }
 
 fn parse_incoming_bytes(bytes: &[u8]) -> Result<Incoming, String> {
     let payload: ClientMessage =
         rmp_serde::from_slice(bytes).map_err(|e| format!("bad client frame: {e}"))?;
-    Ok(Incoming::Turn(Box::new(into_turn(payload))))
+    Ok(Incoming::Turn(Box::new(into_turn(payload)?)))
 }
 
-fn into_turn(payload: ClientMessage) -> TurnInput {
-    TurnInput {
+/// `payload` as a turn; a served request's inline body is held to
+/// [`client::ServeBody::INLINE_MAX`], as over HTTP.
+fn into_turn(payload: ClientMessage) -> Result<TurnInput, String> {
+    if let ClientMessage::Serve {
+        body: client::ServeBody::Inline(body),
+        ..
+    } = &payload
+        && body.len() > client::ServeBody::INLINE_MAX
+    {
+        return Err(format!(
+            "a served request's inline body is {} bytes, limit {}",
+            body.len(),
+            client::ServeBody::INLINE_MAX
+        ));
+    }
+    Ok(TurnInput {
         message: payload,
         blobs: Vec::new(),
         priority: Priority::Normal,
         resume: None,
         want_model: None,
-    }
+    })
 }
 
 fn encode(msg: &client::ServerMessage) -> Option<Vec<u8>> {

@@ -208,11 +208,21 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
+        let mut normals: std::collections::BTreeMap<String, &str> = Default::default();
         for (prefix, route) in &self.routes {
             ensure!(
                 prefix.starts_with('/'),
                 "routes.{prefix:?}: a route is a path prefix, starting `/`"
             );
+            let normal = client::route::normal(prefix);
+            ensure!(
+                !client::route::is_reserved(&normal),
+                "routes.{prefix:?}: `{}` and the paths under it are the gateway's own",
+                client::route::RESERVED
+            );
+            if let Some(other) = normals.insert(normal.clone(), prefix) {
+                anyhow::bail!("routes.{other:?} and routes.{prefix:?} are one prefix, `{normal}`");
+            }
             ensure!(
                 !route.driver().trim().is_empty(),
                 "routes.{prefix:?}: the route must name a driver's file"
@@ -741,7 +751,7 @@ impl ModelConfig {
         if let Some(arch) = &self.arch {
             ensure!(
                 !arch.trim().is_empty(),
-                "model.arch must name a model file (`qwen35.poem`) or a path to one"
+                "model.arch must name a model file (`<family>.poem`) or a path to one"
             );
         }
         self.overrides()?;
@@ -788,7 +798,8 @@ pub struct RuntimeConfig {
     /// Derived cache directory override; unset uses the OS cache directory (`~/.cache/pie` or `~/Library/Caches/pie`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<PathBuf>,
-    /// Optional `.poem` model catalog overlay directory; unset uses built-in in-memory packages.
+    /// Optional directory of `.poem` model files overlaid on the ones the
+    /// install ships (`share/pie/models`); unset serves those alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models_dir: Option<PathBuf>,
     /// Optional `<language>.wasm` directory; unset searches `<exe_dir>/../share/pie/languages`.
@@ -802,9 +813,7 @@ pub struct RuntimeConfig {
     pub snapshot_dir: Option<PathBuf>,
 }
 
-/// The worker policy a worker runs when its configuration names none:
-/// `daemon::paths`' name, said here too because a wasm32 worker (the tab's)
-/// links no `daemon`.
+/// The worker policy a worker runs when its configuration names none.
 const DEFAULT_WORKER_POLICY: &str = "default";
 
 fn default_worker_policy() -> String {
@@ -1294,6 +1303,12 @@ mod tests {
                 "\"/\" = { driver = \"chatml.wasm\", args = { at = 2026-01-01 } }",
                 "args.at",
             ),
+            ("\"/_pie\" = \"embed.wasm\"", "the gateway's own"),
+            ("\"/_pie/x/\" = \"embed.wasm\"", "the gateway's own"),
+            (
+                "\"/v1\" = \"embed.wasm\"\n\"/v1/\" = \"chatml.wasm\"",
+                "are one prefix",
+            ),
         ] {
             let why = format!("{:#}", with(routes).unwrap_err());
             assert!(why.contains(said), "{why}");
@@ -1327,16 +1342,6 @@ mod tests {
         );
         let kv = MINIMAL_METAL.replace("[model]\n", "[model]\nargs = { kv_dtype = \"q9\" }\n");
         assert!(Config::parse(&kv).is_err());
-    }
-
-    /// The defaults said here are `daemon::paths`' own.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn the_default_policies_are_the_stock_ones() {
-        assert_eq!(
-            super::DEFAULT_WORKER_POLICY,
-            daemon::paths::DEFAULT_WORKER_POLICY
-        );
     }
 
     use super::*;

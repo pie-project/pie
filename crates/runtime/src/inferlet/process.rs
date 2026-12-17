@@ -85,8 +85,9 @@ async fn call_run(
 
 /// `instance`'s `serve` on `served`'s request: a `world driver` program's
 /// launch. Its response goes to the request's sink, whole or as it was
-/// streamed; a failure before any of it went out answers 500, and one
-/// after aborts what was sent.
+/// streamed; a failure before any of it went out answers a bare 500 that
+/// names the failure's logged request id, and one after aborts what was
+/// sent.
 async fn call_serve(
     store: &mut wasmtime::Store<ProcessCtx>,
     instance: &wasmtime::component::Instance,
@@ -94,7 +95,7 @@ async fn call_serve(
 ) -> Result<String, String> {
     use crate::inferlet::host::blob::Blob;
     use crate::inferlet::host::pie::inferlet::serve::Request;
-    use crate::inferlet::host::serve::{Response, ServeEvent};
+    use crate::inferlet::host::serve::Response;
     use wasmtime::component::Resource;
     use wasmtime_wasi::WasiView;
 
@@ -103,30 +104,15 @@ async fn call_serve(
         args,
         sink,
     } = served;
-    let failed = |sink: &crate::inferlet::host::serve::ServeSink, opened: bool, why: &str| {
-        if opened {
-            let _ = sink.send(ServeEvent::Abort);
-        } else {
-            Response::Whole {
-                status: 500,
-                headers: vec![(
-                    "content-type".to_string(),
-                    "text/plain; charset=utf-8".to_string(),
-                )],
-                body: bytes::Bytes::from(why.to_string()),
-            }
-            .send(sink);
-        }
-    };
     let Some((_, handler)) = instance.get_export(&mut *store, None, HANDLER_INTERFACE) else {
         let why = "this program is no driver: a `[routes]` entry mounts a `world driver` \
                    program, which exports `handler`, and this one exports `run` (`pie run` \
                    launches it)";
-        failed(&sink, false, why);
+        serve_failed(&sink, false, why).await;
         return Err(why.to_string());
     };
     let Some((_, serve_export)) = instance.get_export(&mut *store, Some(&handler), "serve") else {
-        failed(&sink, false, "the driver exports no `serve`");
+        serve_failed(&sink, false, "the driver exports no `serve`").await;
         return Err("No 'serve' function found".to_string());
     };
     let serve = match instance
@@ -135,7 +121,7 @@ async fn call_serve(
         Ok(serve) => serve,
         Err(why) => {
             let why = format!("the driver's `serve` is not the host's: {why:#}");
-            failed(&sink, false, &why);
+            serve_failed(&sink, false, &why).await;
             return Err(why);
         }
     };
@@ -154,7 +140,7 @@ async fn call_serve(
         Ok(body) => body,
         Err(why) => {
             let why = format!("the request body is not held: {why}");
-            failed(&sink, false, &why);
+            serve_failed(&sink, false, &why).await;
             return Err(why);
         }
     };
@@ -168,22 +154,59 @@ async fn call_serve(
     };
     match serve.call_async(&mut *store, (request, &args)).await {
         Ok((response,)) => match store.data_mut().ctx().table.delete(response) {
+            Ok(Response::Whole { .. }) if store.data().serve_opened() => {
+                let why = "the driver opened a body stream and returned a whole response";
+                serve_failed(&sink, true, why).await;
+                Err(why.to_string())
+            }
+            Ok(Response::Streamed) if !store.data().serve_finished() => {
+                let why = "the driver returned a body stream it never finished";
+                serve_failed(&sink, true, why).await;
+                Err(why.to_string())
+            }
             Ok(response) => {
-                response.send(&sink);
+                response.send(&sink).await;
                 Ok(String::new())
             }
             Err(why) => {
                 let why = format!("the driver's response is not the host's: {why}");
-                failed(&sink, store.data().serve_opened(), &why);
+                serve_failed(&sink, store.data().serve_opened(), &why).await;
                 Err(why)
             }
         },
         Err(call_err) => {
             let why = trap_text(&call_err, store.data().stderr_said());
-            failed(&sink, store.data().serve_opened(), &why);
+            serve_failed(&sink, store.data().serve_opened(), &why).await;
             Err(why)
         }
     }
+}
+
+/// Answers a served request whose driver failed: an abort where its
+/// response went out in part, else a 500 that names only a request id,
+/// under which `why` is logged.
+async fn serve_failed(sink: &crate::inferlet::host::serve::ServeSink, opened: bool, why: &str) {
+    use crate::inferlet::host::serve::{Response, ServeEvent};
+    if opened {
+        tracing::error!(%why, "served request aborted");
+        let _ = sink.send(ServeEvent::Abort).await;
+        return;
+    }
+    let request_id = uuid::Uuid::new_v4().simple().to_string();
+    tracing::error!(%request_id, %why, "served request failed");
+    Response::Whole {
+        status: 500,
+        headers: vec![
+            (
+                "content-type".to_string(),
+                "text/plain; charset=utf-8".to_string(),
+            ),
+            ("x-request-id".to_string(), request_id.clone()),
+        ],
+        body: bytes::Bytes::from(format!("internal error (request {request_id})\n")),
+    }
+    .send(sink)
+    .await;
 }
 
 /// An HTTP request a driver serves, as its route hands it over.
@@ -900,6 +923,7 @@ pub(crate) fn spawn_served(
     program: Program,
     served: Served,
     arrival: Arrival,
+    executors: Vec<String>,
 ) -> Result<ProcessId> {
     spawn_inner(
         username,
@@ -913,7 +937,7 @@ pub(crate) fn spawn_served(
         None,
         None,
         arrival,
-        Vec::new(),
+        executors,
         false,
         Some(served),
     )

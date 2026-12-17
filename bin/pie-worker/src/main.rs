@@ -28,28 +28,8 @@ struct Cli {
     #[command(flatten)]
     global: daemon::GlobalArgs,
 
-    /// The architecture serving the weights: a model file (`qwen35.poem`,
-    /// one of `share/pie/models`) or a path to one, as `[model] arch`.
-    #[arg(long, value_name = "FILE|PATH")]
-    arch: Option<String>,
-
-    /// One of the architecture's arguments (`-a size=4b`), as `[model] args`
-    /// states it: a TOML scalar, else the text as written. Repeatable.
-    #[arg(short = 'a', long = "arg", value_name = "KEY=VAL")]
-    args: Vec<String>,
-
-    /// The `.zt` artifact served, as `ztensor import` wrote it, as `[model]
-    /// weights`. Optional when `--config <path>`
-    /// states it, or with `--join <addr>`.
-    #[arg(long, value_name = "PATH")]
-    weights: Option<String>,
-
-    /// The driver that answers every HTTP path but `/_pie/*`: shorthand for
-    /// the route `/` (`[routes] "/" = "chatml.wasm"`), by its file among the
-    /// install's drivers or by path (`./my_driver.wasm`).
-    /// With no route, those paths answer 404.
-    #[arg(long, value_name = "FILE|PATH")]
-    driver: Option<String>,
+    #[command(flatten)]
+    model: daemon::ModelArgs,
 
     /// Worker address advertised to `pie-controller` (`host:port`, default `127.0.0.1:8080`).
     #[arg(long, value_name = "ADDR")]
@@ -140,10 +120,10 @@ struct Cli {
 impl Cli {
     fn common_overrides(&self) -> CommonOverrides {
         CommonOverrides {
-            weights: self.weights.clone(),
-            arch: self.arch.clone(),
-            args: self.args.clone(),
-            driver: self.driver.clone(),
+            weights: self.model.weights.clone(),
+            arch: self.model.arch.clone(),
+            args: self.model.args.clone(),
+            driver: self.model.driver.clone(),
             listen: self.listen,
             engine: self.engine.clone(),
             devices: self.devices.clone(),
@@ -438,7 +418,7 @@ async fn serve_join(
             .map(|b| b.as_bytes())
     });
 
-    let checkpoint_override = match args.weights.as_deref() {
+    let checkpoint_override = match args.model.weights.as_deref() {
         Some(m) => {
             let p = Path::new(m);
             anyhow::ensure!(
@@ -487,6 +467,7 @@ async fn serve_join(
         } => {
             let mut common = args.common_overrides();
             let weights = args
+                .model
                 .weights
                 .clone()
                 .unwrap_or_else(|| welcome.model.weights.clone());
@@ -497,7 +478,7 @@ async fn serve_join(
                 &common,
                 "`pie-worker --join` EP peer received no model source",
             )?;
-            if args.weights.is_none() && follower_doc.model.is_none() {
+            if args.model.weights.is_none() && follower_doc.model.is_none() {
                 cfg.model = welcome.model;
             }
             apply_worker_fields(&mut cfg, args);
@@ -520,7 +501,7 @@ async fn serve_join(
             }
             // An EP runtime answers the paths its group's leader routes,
             // with the same drivers: the follower mounts the leader's.
-            if args.driver.is_some() && cfg.routes != welcome.routes {
+            if args.model.driver.is_some() && cfg.routes != welcome.routes {
                 anyhow::bail!(
                     "`--driver` on an EP follower: it serves the routes its leader configures \
                      ({}), and this one differs",
@@ -538,7 +519,7 @@ async fn serve_join(
                 ep_watch_guard: Some(leader_watch),
             };
             let mut reload_args = args.clone();
-            reload_args.weights = Some(cfg.model.weights.clone());
+            reload_args.model.weights = Some(cfg.model.weights.clone());
             run_worker_until_exit(ctx, cfg, Some(mesh), reload_args).await
         }
     }
@@ -664,10 +645,12 @@ mod tests {
     fn empty_worker_cli() -> Cli {
         Cli {
             global: daemon::GlobalArgs::default(),
-            weights: Some("org/model-\"quoted\"\\path.zt".into()),
-            arch: Some("qwen3.poem".into()),
-            args: vec!["size=0.6b".into()],
-            driver: Some("chatml.wasm".into()),
+            model: daemon::ModelArgs {
+                weights: Some("org/model-\"quoted\"\\path.zt".into()),
+                arch: Some("family.poem".into()),
+                args: vec!["size=0.6b".into()],
+                driver: Some("chatml.wasm".into()),
+            },
             listen: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))),
             engine: Some("cpu".into()),
             devices: vec!["cpu:0".into()],
@@ -695,10 +678,16 @@ mod tests {
     #[test]
     fn synthesize_toml_escapes_special_characters_cleanly() {
         let args = empty_worker_cli();
-        let raw = cli::synthesize_toml(&args.common_overrides(), args.weights.as_deref().unwrap())
-            .unwrap();
+        let raw = cli::synthesize_toml(
+            &args.common_overrides(),
+            args.model.weights.as_deref().unwrap(),
+        )
+        .unwrap();
         let parsed: toml::Value = toml::from_str(&raw).expect("valid TOML");
-        assert_eq!(parsed["model"]["weights"].as_str(), args.weights.as_deref());
+        assert_eq!(
+            parsed["model"]["weights"].as_str(),
+            args.model.weights.as_deref()
+        );
     }
 
     #[test]
@@ -733,10 +722,10 @@ yield = 0.25
 "#;
         let mut cfg = server::Config::parse_file(toml_with_cfg_budget, None).unwrap();
         let mut no_cli = empty_worker_cli();
-        no_cli.weights = None;
-        no_cli.arch = None;
-        no_cli.args.clear();
-        no_cli.driver = None;
+        no_cli.model.weights = None;
+        no_cli.model.arch = None;
+        no_cli.model.args.clear();
+        no_cli.model.driver = None;
         no_cli.engine = None;
         no_cli.devices.clear();
         no_cli.budget_device = None;
@@ -765,7 +754,7 @@ yield = 0.25
         apply_worker_overrides(&mut cfg, &with_cli).unwrap();
         assert_eq!(cfg.model.name, "default");
         assert_eq!(cfg.model.weights, "org/model-\"quoted\"\\path.zt");
-        assert_eq!(cfg.model.arch.as_deref(), Some("qwen3.poem"));
+        assert_eq!(cfg.model.arch.as_deref(), Some("family.poem"));
         assert_eq!(cfg.model.args["size"].as_str(), Some("0.6b"));
         assert_eq!(cfg.routes["/"].driver(), "chatml.wasm");
         assert_eq!(cfg.engine.expert_parallel_size, 2);

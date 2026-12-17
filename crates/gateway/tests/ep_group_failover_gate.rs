@@ -289,6 +289,7 @@ async fn multiprocess_killed_ep_rank_withdraws_atomically_and_fails_over() {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         worker_listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         controller: ctrl_addr.to_string(),
+        advertise: None,
     };
     let gw = gateway::run(gw_cfg).await.expect("start gateway");
     let gw_http = gw.listen_addr;

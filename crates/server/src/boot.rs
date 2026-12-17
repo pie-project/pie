@@ -136,7 +136,11 @@ pub(crate) fn load_model_engines(
 
     let mut embedded_base_opts = crate::backend::build_options(e, flavor)?;
     apply_embedded_verbose(&mut embedded_base_opts, user_cfg.server.verbose);
+    // Checked whatever the build: a kv dtype this build does not know is
+    // refused here, before anything loads.
     let base_overrides = m.overrides()?;
+    #[cfg(not(feature = "net"))]
+    drop(base_overrides);
     let backend = if is_cpu { "cuda" } else { flavor.as_str() };
     let arch = m.arch()?;
     let resolved_model = weights::resolve(&m.weights, Some(&arch))

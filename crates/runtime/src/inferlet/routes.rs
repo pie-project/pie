@@ -21,28 +21,7 @@ pub struct Mount {
 
 static MOUNTS: RwLock<Vec<Mount>> = RwLock::new(Vec::new());
 
-/// `prefix` as a route keeps it: with a leading `/` and no trailing one.
-#[must_use]
-pub fn normal(prefix: &str) -> String {
-    let trimmed = prefix.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        "/".to_string()
-    } else if trimmed.starts_with('/') {
-        trimmed.to_string()
-    } else {
-        format!("/{trimmed}")
-    }
-}
-
-/// Whether the route at `prefix` takes `path`: `/` takes every path, any
-/// other the path itself and the paths under it.
-#[must_use]
-pub fn takes(prefix: &str, path: &str) -> bool {
-    prefix == "/"
-        || path
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
+use client::route::normal;
 
 /// Mounts `mounts`, in place of what was mounted.
 pub fn mount(mounts: Vec<Mount>) {
@@ -56,17 +35,7 @@ pub fn route(path: &str) -> Option<Mount> {
 }
 
 fn route_in(mounts: &[Mount], path: &str) -> Option<Mount> {
-    mounts
-        .iter()
-        .filter(|mount| takes(&mount.prefix, path))
-        .max_by_key(|mount| {
-            if mount.prefix == "/" {
-                0
-            } else {
-                mount.prefix.len()
-            }
-        })
-        .cloned()
+    client::route::longest(mounts, |mount| mount.prefix.as_str(), path).cloned()
 }
 
 /// Whether a route mounts the program `name`.
@@ -205,13 +174,5 @@ mod tests {
         let mounts = [at("/v1/embeddings", "embed")];
         assert!(route_in(&mounts, "/v1/chat/completions").is_none());
         assert!(route_in(&[], "/").is_none());
-    }
-
-    #[test]
-    fn a_prefix_is_kept_with_one_leading_slash_and_none_trailing() {
-        assert_eq!(normal("/"), "/");
-        assert_eq!(normal(""), "/");
-        assert_eq!(normal("/v1/audio/"), "/v1/audio");
-        assert_eq!(normal("custom/rerank"), "/custom/rerank");
     }
 }

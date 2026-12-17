@@ -1,6 +1,7 @@
 interface session {
 
-    use types.{blob, error};
+    use types.{error};
+    use blob.{blob};
     use frames.{frames, pcm, image-format, audio-format};
     use working-set.{working-set};
     use grammar.{matcher};
@@ -22,7 +23,7 @@ interface session {
     ///
     /// `name` is a suggestion and not a path, exactly as in `send-frames`:
     /// the host keeps the last component and the client sanitises again.
-    send-file: func(data: blob, name: option<string>);
+    send-file: func(data: borrow<blob>, name: option<string>);
 
     // Receives an incoming file from the remote user client
     receive-file: async func() -> option<blob>;

@@ -88,27 +88,11 @@ pub fn configured_routes(user: &config::Config) -> Result<Vec<Routed>> {
     Ok(routes)
 }
 
-/// The name a stock driver `spec` is looked up by among the install's
-/// drivers: `spec`, without its `.wasm` where it states one.
-fn stock_name(spec: &str) -> &str {
-    spec.strip_suffix(".wasm").unwrap_or(spec)
-}
-
-/// Whether `spec` names a driver by its path: it has a `/` or a `\`.
-fn is_path(spec: &str) -> bool {
-    spec.contains('/') || spec.contains('\\')
-}
-
 /// The driver `spec` names: a path's component, or a stock driver's, from
 /// where pie's drivers lie ([`daemon::paths::driver_component`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn driver(spec: &str) -> Result<(&'static [u8], &'static str)> {
-    let lookup = if is_path(spec) {
-        spec
-    } else {
-        stock_name(spec)
-    };
-    let (path, component) = daemon::paths::driver_component(lookup)?;
+    let (path, component) = daemon::paths::driver_component(spec)?;
     held(spec, component, &path.display())
 }
 
@@ -148,7 +132,10 @@ pub fn ship_drivers(names: Vec<String>, fetch: fn(&str) -> Result<Vec<u8>, Strin
 fn driver(spec: &str) -> Result<(&'static [u8], &'static str)> {
     type Fetched = std::collections::BTreeMap<String, (&'static [u8], &'static str)>;
     static FETCHED: std::sync::Mutex<Fetched> = std::sync::Mutex::new(Fetched::new());
-    let name = stock_name(spec);
+    // The page ships stock drivers alone, each named by its file.
+    let name = spec.strip_suffix(".wasm").ok_or_else(|| {
+        anyhow::anyhow!("driver `{spec}`: a driver is named by its file, `{spec}.wasm`")
+    })?;
     let (names, fetch) = SHIPPED
         .lock()
         .expect("the drivers' lock is poisoned")
@@ -470,17 +457,26 @@ mod tests {
     }
 
     #[test]
-    fn a_stock_driver_is_named_with_or_without_its_extension() {
-        let routes = mounted("\"/\" = \"chatml\"\n\"/v1\" = \"chatml.wasm\"").unwrap();
-        assert_eq!(routes[0].component, routes[1].component);
+    fn a_stock_driver_is_named_by_its_file_alone() {
+        let why = mounted("\"/\" = \"chatml\"").unwrap_err();
+        assert!(format!("{why:#}").contains("`chatml.wasm`"), "{why:#}");
     }
 
     #[test]
     fn a_missing_driver_is_refused_before_the_weights_are_looked_for() {
+        let stock = std::path::Path::new("share")
+            .join("pie")
+            .join("drivers")
+            .join("no_such.wasm")
+            .display()
+            .to_string();
+        let own = std::path::PathBuf::from("/no/such.wasm")
+            .display()
+            .to_string();
         for (driver, looked) in [
-            ("no_such.wasm", "share/pie/drivers/no_such.wasm"),
+            ("no_such.wasm", stock.as_str()),
             ("no_such.wasm", "scripts/build-drivers.sh"),
-            ("/no/such.wasm", "/no/such.wasm"),
+            ("/no/such.wasm", own.as_str()),
         ] {
             let why = crate::boot::Embedded::load(
                 &config(&format!("\"/\" = {driver:?}")),

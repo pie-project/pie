@@ -31,6 +31,8 @@ pub fn router(state: GatewayState) -> Router {
         .route("/_pie/policy/memory-budget", post(plex::memory_budget))
         // The gateway's own namespace: a path in it no route above names is
         // the gateway's 404, never a driver's.
+        .route("/_pie", any(serve::unknown))
+        .route("/_pie/", any(serve::unknown))
         .route("/_pie/{*rest}", any(serve::unknown))
         .fallback(serve::relay)
         // A request is as large here as over the socket.
