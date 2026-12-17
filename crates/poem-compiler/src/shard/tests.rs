@@ -341,7 +341,10 @@ fn inkling_splits_through_its_convolutions_and_biased_attention() {
 /// are cut with its heads.
 #[test]
 fn a_diffusion_transformers_q_and_k_norm_their_shares() {
-    for row in ["wan22_mini_d128-bf16-kv-bf16", "ltx25_mini-bf16-kv-bf16"] {
+    for row in [
+        "wan2(size=mini_d128)-bf16-kv-bf16",
+        "ltx2(size=2p5_mini)-bf16-kv-bf16",
+    ] {
         let whole = crate::testing::deployment(row).trace(Platform::Cuda);
         let split =
             crate::testing::deployment(&crate::testing::with(row, "-tp2")).trace(Platform::Cuda);

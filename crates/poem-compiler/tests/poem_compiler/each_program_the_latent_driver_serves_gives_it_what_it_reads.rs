@@ -23,20 +23,20 @@ const ELSEWHERE: [&str; 5] = ["steps", "latent_cells", "pixels", "positions", "r
 
 /// The programs of the diffusion families the driver serves.
 const SERVED: [&str; 14] = [
-    "flux1_dev.poem",
-    "flux1_schnell.poem",
+    "flux(size=dev)",
+    "flux(size=schnell)",
     "flux2(size=dev).poem",
     "flux2(size=klein_4b).poem",
     "flux2(size=klein_9b).poem",
     "flux2(size=mini).poem",
     "flux2(size=mini_gqa).poem",
-    "krea2_mini.poem",
-    "krea_2.poem",
-    "p_image_mini.poem",
-    "p_image_oss.poem",
-    "qwen_image_2p1.poem",
-    "qwen_image_2p1_mini.poem",
-    "z_image_turbo.poem",
+    "krea2(size=mini)",
+    "krea2(size=12b)",
+    "p_image(size=mini)",
+    "p_image(size=oss)",
+    "qwen_image(size=2p1)",
+    "qwen_image(size=2p1_mini)",
+    "z_image(size=turbo)",
 ];
 
 /// Each served release and its prompts as its own pipeline writes them
@@ -57,19 +57,19 @@ const GOLDENS: [(&str, &str, &str); 7] = [
         "flux2-klein",
         "black-forest-labs--FLUX.2-klein-4B/tokenizer",
     ),
-    ("krea_2.poem", "krea-2", "Qwen--Qwen3-VL-8B-Instruct"),
+    ("krea2(size=12b)", "krea-2", "Qwen--Qwen3-VL-8B-Instruct"),
     (
-        "p_image_oss.poem",
+        "p_image(size=oss)",
         "p-image",
         "PrunaAI--P-Image-OSS/tokenizer",
     ),
     (
-        "qwen_image_2p1.poem",
+        "qwen_image(size=2p1)",
         "qwen-image-2.1",
         "Qwen--Qwen-Image-2.1/processor",
     ),
     (
-        "z_image_turbo.poem",
+        "z_image(size=turbo)",
         "z-image",
         "Tongyi-MAI--Z-Image-Turbo/tokenizer",
     ),
@@ -79,26 +79,26 @@ const GOLDENS: [(&str, &str, &str); 7] = [
 /// driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
 /// encoder or tokenizer, or a canvas in the language model's own lane.
 const APART: [&str; 20] = [
-    "flux1_mini.poem",
-    "flux3_klein.poem",
-    "flux3_klein_mini.poem",
-    "hunyuan_video_13b.poem",
-    "hunyuan_video_mini.poem",
-    "hunyuanimage3_80b_a13b.poem",
-    "hunyuanimage3_mini.poem",
-    "kandinsky_imagesr_2p0.poem",
-    "kandinsky_imagesr_2p0_mini.poem",
-    "ltx25.poem",
-    "ltx25_mini.poem",
-    "sd15_base.poem",
-    "sd35_large.poem",
-    "sdxl_base_1p0.poem",
-    "wan21_t2v_1p3b.poem",
-    "wan22_mini_d128.poem",
-    "wan22_mini_nano.poem",
-    "wan22_t2v_a14b.poem",
-    "wan22_ti2v_5b.poem",
-    "z_image_mini.poem",
+    "flux(size=mini)",
+    "flux3(size=klein)",
+    "flux3(size=klein_mini)",
+    "hunyuan_video(size=13b)",
+    "hunyuan_video(size=mini)",
+    "hunyuan3_image(size=80b_a13b)",
+    "hunyuan3_image(size=mini)",
+    "kandinsky_sr(size=2p0)",
+    "kandinsky_sr(size=2p0_mini)",
+    "ltx2(size=2p5)",
+    "ltx2(size=2p5_mini)",
+    "sd15(size=base)",
+    "sd35(size=large)",
+    "sdxl(size=base_1p0)",
+    "wan2(size=t2v_1p3b)",
+    "wan2(size=mini_d128)",
+    "wan2(size=mini_nano)",
+    "wan2(size=t2v_a14b)",
+    "wan2(size=ti2v_5b)",
+    "z_image(size=mini)",
 ];
 
 /// One encoding a condition states: the reading, its output and the tokenizer it is read by.
@@ -243,15 +243,7 @@ fn each_program_stating_conditions_names_what_it_has() {
         }
     }
     stating.sort();
-    assert_eq!(
-        stating,
-        [
-            "flux1_dev.poem",
-            "flux1_schnell.poem",
-            "sd35_large.poem",
-            "sd35_medium.poem"
-        ]
-    );
+    assert_eq!(stating, ["flux.poem", "sd35.poem"]);
 }
 
 #[test]
@@ -261,7 +253,7 @@ fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
     }
     // FLUX.1's miniature reads no text: its `pooled` is made of a prompt
     // only where its conditions say how.
-    let flux1 = "flux1_mini.poem";
+    let flux1 = "flux(size=mini)";
     let program = opened(flux1);
     assert!(conditions(&program).is_empty());
     assert!(unbound(flux1, &program).contains("pooled"));
@@ -300,7 +292,7 @@ fn flux1_s_tokenizers_spell_a_prompt_as_its_release_s_pipeline_does() {
         .join("../../drivers/latent/tests/golden/flux1.json");
     let goldens: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(path).expect("the goldens")).expect("JSON");
-    for entry in ["flux1_dev.poem", "flux1_schnell.poem"] {
+    for entry in ["flux(size=dev)", "flux(size=schnell)"] {
         let program = opened(entry);
         let tokenizers = program.tokenizers();
         // Each read from the first file its program states for it.

@@ -13,10 +13,27 @@ fn models() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")
 }
 
-/// The numbers `entry` binds `key` to (`key = 0.5,` or `key = [256, 4096],`), where it does.
+/// The numbers `entry` (a program's spelling, `wan2(size=t2v_a14b)`) binds `key` to (`key = 0.5,`
+/// or `key = [256, 4096],`), where it does: in its size's dimensions where it names one.
 pub fn stated(entry: &str, key: &str) -> Option<Vec<f64>> {
-    let text = std::fs::read_to_string(models().join(entry)).expect("the entry reads");
-    let v = text.lines().find_map(|l| {
+    let (stem, size) = match entry.split_once("(size=") {
+        Some((stem, size)) => (stem, size.strip_suffix(')')),
+        None => (entry.strip_suffix(".poem").unwrap_or(entry), None),
+    };
+    let text =
+        std::fs::read_to_string(models().join(format!("{stem}.poem"))).expect("the entry reads");
+    let from = size.map_or(0, |size| {
+        let opening = format!("\"{size}\": struct(");
+        (text.lines())
+            .position(|l| l.trim() == opening)
+            .unwrap_or_else(|| panic!("`{stem}.poem` has no size `{size}`"))
+    });
+    // (a size's dimensions end at its struct's close)
+    let mut within = text
+        .lines()
+        .skip(from)
+        .take_while(|l| size.is_none() || *l != "    ),");
+    let v = within.find_map(|l| {
         let (k, v) = l.trim().split_once('=')?;
         (k.trim() == key).then(|| v.trim().trim_end_matches(',').to_string())
     })?;

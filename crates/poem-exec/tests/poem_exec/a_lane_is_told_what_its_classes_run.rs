@@ -75,7 +75,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "z_image_mini-bf16-kv-bf16",
+            "z_image(size=mini)-bf16-kv-bf16",
             &[
                 (
                     &[("reading", "denoise"), ("stream", "latents")],
@@ -101,7 +101,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "wan22_mini_nano-bf16-kv-bf16",
+            "wan2(size=mini_nano)-bf16-kv-bf16",
             &[
                 (
                     &[("reading", "denoise"), ("stream", "latents")],
@@ -114,7 +114,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "hunyuanimage3_mini-bf16-kv-bf16",
+            "hunyuan3_image(size=mini)-bf16-kv-bf16",
             &[
                 (&[("reading", "text")], (true, true, &["hidden", "logits"])),
                 (

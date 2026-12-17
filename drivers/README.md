@@ -111,8 +111,8 @@ template of its own.
 | `ergo_1p1t` | `driver = "ergo"` | |
 | `ernie5` | `driver = "invoke"` | `driver_args = { format = "ernie" }` |
 | `falcon` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }`; size=7b_instruct: `driver_args = { format = "falcon" }` |
-| `flux1_dev` | `driver = "latent"` | `driver_args = { format = "plain" }` |
-| `flux1_schnell` | `driver = "latent"` | `driver_args = { format = "plain" }` |
+| `flux(size=dev)` | `driver = "latent"` | `driver_args = { format = "plain" }` |
+| `flux(size=schnell)` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `flux2(size=dev)` | `driver = "latent"` | `driver_args = { format = "flux2" }` |
 | `flux2(size=klein_4b)` | `driver = "latent"` | `driver_args = { format = "flux2_klein" }` |
 | `flux2(size=klein_9b)` | `driver = "latent"` | `driver_args = { format = "flux2_klein" }` |
@@ -167,8 +167,9 @@ template of its own.
 | `kimi_k3(size=k3_2p8t)` | `driver = "kimi"` | |
 | `kimi_k3(size=k3_l4)` | `driver = "kimi"` | |
 | `kimi_k3(size=k3_mini)` | `driver = "kimi"` | |
-| `krea2_mini` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
-| `krea_2` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
+| `krea2(size=12b)` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
+| `krea2(size=mini)` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
+| `lfm2_moe(size=8b_a1b)` | `driver = "lfm"` | `driver_args = { format = "lfm2" }` |
 | `lfm2_moe(size=24b_a2b)` | `driver = "lfm"` | `driver_args = { format = "lfm25" }` |
 | `lfm2_moe(size=8b_a1b)` | `driver = "lfm"` | `driver_args = { format = "lfm2" }` |
 | `lfm3` | `driver = "lfm"` | `driver_args = { format = "lfm3" }` |
@@ -211,8 +212,8 @@ template of its own.
 | `nomic_embed_mini` | `driver = "embed"` | `driver_args = { format = "nomic_v1p5" }` |
 | `nomic_embed_text_v1p5` | `driver = "embed"` | `driver_args = { format = "nomic_v1p5" }` |
 | `ornith15` | `driver = "chatml"` | `driver_args = { format = "qwen38_max" }` |
-| `p_image_mini` | `driver = "latent"` | `driver_args = { format = "plain" }` |
-| `p_image_oss` | `driver = "latent"` | `driver_args = { format = "plain" }` |
+| `p_image(size=mini)` | `driver = "latent"` | `driver_args = { format = "plain" }` |
+| `p_image(size=oss)` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `paddleocr_vl` | `driver = "turns"` | `driver_args = { format = "paddleocr_vl" }` |
 | `phi2` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `phi4` | `driver = "turns"` | `driver_args = { format = "phi4 (size=mini_3p8b, mini_sim: phi4_mini)" }` |
@@ -256,11 +257,11 @@ template of its own.
 | `qwen3_vl` | `driver = "chatml"` | `driver_args = { format = "qwen3_vl" }` |
 | `qwen4(size=35b_a3b)` | `driver = "qwen4"` | |
 | `qwen4(size=35b_a3b_mini)` | `driver = "qwen4"` | |
-| `qwen_image_2p1` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
-| `qwen_image_2p1_mini` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
+| `qwen_image(size=2p1)` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
+| `qwen_image(size=2p1_mini)` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
 | `snowflake_arctic_embed_l_v2p0` | `driver = "embed"` | `driver_args = { format = "arctic_v2" }` |
 | `xlm_roberta_embed_mini` | `driver = "embed"` | |
-| `z_image_turbo` | `driver = "latent"` | `driver_args = { format = "z_image" }` |
+| `z_image(size=turbo)` | `driver = "latent"` | `driver_args = { format = "z_image" }` |
 
 Where a release could not be held to its template:
 
