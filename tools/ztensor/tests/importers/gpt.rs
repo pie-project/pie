@@ -239,7 +239,7 @@ fn inkling2_reads_a_release_whole() {
     // Inkling 2 Mini's twelve-layer miniature: every layer's experts NVFP4,
     // the loop layers 6 to 11, a full layer every sixth.
     let (h, experts, inter) = (2304, 128, 1152);
-    let full = |l: usize| (l + 1) % 6 == 0;
+    let full = |l: usize| (l + 1).is_multiple_of(6);
     let mut t = Tensors::new("model.llm.");
     t.linear("embed", 201_024, h);
     t.linear("unembed", 201_024, h);
