@@ -4170,6 +4170,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokenizer",
+ "toml",
  "tracing",
  "ztensor",
 ]

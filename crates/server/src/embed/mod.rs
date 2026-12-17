@@ -47,9 +47,13 @@ pub struct Settings {
     /// Optional derived-cache directory override (essential on sandboxed hosts
     /// such as Android where OS cache detection has no `$HOME`).
     pub cache_dir: Option<PathBuf>,
-    /// See [`crate::config::ModelConfig::spec`]: the model entry serving the
-    /// artifact as stored, where a program's target was imported to it.
-    pub spec: Option<String>,
+    /// See [`crate::config::ModelConfig::arch`]: the architecture serving the
+    /// artifact (`qwen35.poem`), as it was imported for.
+    pub arch: Option<String>,
+    /// See [`crate::config::ModelConfig::args`]: its arguments
+    /// (`{"size": "d0p8b"}`).
+    #[serde(deserialize_with = "knobs")]
+    pub args: Option<toml::Table>,
     /// The app's `share/pie` directory (`policies/default.wasm` in it), which
     /// its package ships and no search beside the host's executable finds
     /// ([`crate::set_share_dir`]).
@@ -77,7 +81,8 @@ impl Default for Settings {
             measure: true,
             verbose: false,
             cache_dir: None,
-            spec: None,
+            arch: None,
+            args: None,
             share_dir: None,
             driver: None,
             driver_args: None,
@@ -104,14 +109,17 @@ impl Settings {
         let mut model = toml::Table::new();
         model.insert("name".into(), "default".into());
         model.insert(
-            "source".into(),
+            "weights".into(),
             artifact
                 .to_str()
                 .ok_or_else(|| anyhow!("{} is not UTF-8", artifact.display()))?
                 .into(),
         );
-        if let Some(spec) = &self.spec {
-            model.insert("spec".into(), spec.as_str().into());
+        if let Some(arch) = &self.arch {
+            model.insert("arch".into(), arch.as_str().into());
+        }
+        if let Some(args) = &self.args {
+            model.insert("args".into(), args.clone().into());
         }
         // The page's driver answers every path: the route `/`, named by its
         // file among those the page ships.
@@ -209,7 +217,7 @@ pub async fn recv_frames(session: u32, max_wait_ms: u64, max: usize) -> Result<V
         .collect()
 }
 
-/// `driver_args` from JSON as from TOML. Read straight into TOML, a JSON
+/// `args` and `driver_args` from JSON as from TOML. Read straight into TOML, a JSON
 /// number with a fraction would come out as serde_json's private marker of
 /// one (`arbitrary_precision`), so they are read as JSON and turned here.
 fn knobs<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<toml::Table>, D::Error> {
@@ -218,11 +226,11 @@ fn knobs<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<toml::Table
         None => Ok(None),
         Some(serde_json::Value::Object(knobs)) => knobs
             .into_iter()
-            .map(|(name, value)| Ok((name.clone(), knob(&format!("driver_args.{name}"), value)?)))
+            .map(|(name, value)| Ok((name.clone(), knob(&format!("args.{name}"), value)?)))
             .collect::<Result<toml::Table, String>>()
             .map(Some)
             .map_err(D::Error::custom),
-        Some(_) => Err(D::Error::custom("driver_args is a table of knobs")),
+        Some(_) => Err(D::Error::custom("args are a table of knobs")),
     }
 }
 
@@ -271,7 +279,8 @@ mod tests {
     #[test]
     fn a_driver_and_its_knobs_are_the_root_route() {
         let settings = Settings::parse(
-            r#"{"driver": "chatml", "driver_args": {"thinks": false, "depth": [1, 2.5]}}"#,
+            r#"{"arch": "qwen35.poem", "args": {"size": "d0p8b"},
+                "driver": "chatml", "driver_args": {"thinks": false, "depth": [1, 2.5]}}"#,
         )
         .unwrap();
         let config = settings.config(Path::new("model.zt")).unwrap();
@@ -279,6 +288,9 @@ mod tests {
         assert_eq!(root.driver(), "chatml.wasm");
         let args = serde_json::json!({"thinks": false, "depth": [1, 2.5]});
         assert_eq!(root.args_json("args").unwrap(), args);
+        assert_eq!(config.model.arch.as_deref(), Some("qwen35.poem"));
+        assert_eq!(config.model.args["size"].as_str(), Some("d0p8b"));
+        assert_eq!(config.model.weights, "model.zt");
         // TOML states the same knobs.
         let settings = Settings::parse(
             "driver = \"chatml\"\ndriver_args = { thinks = false, depth = [1, 2.5] }",
@@ -287,6 +299,6 @@ mod tests {
         let config = settings.config(Path::new("model.zt")).unwrap();
         assert_eq!(config.routes["/"].args_json("args").unwrap(), args);
         let why = Settings::parse(r#"{"driver_args": {"of": [null]}}"#).unwrap_err();
-        assert!(format!("{why:#}").contains("driver_args.of[0]"), "{why:#}");
+        assert!(format!("{why:#}").contains("args.of[0]"), "{why:#}");
     }
 }

@@ -321,4 +321,5 @@ esac
 heading "Next steps"
 detail "pie --version && pie-server --version"
 detail "pie-doctor"
-detail "ztensor import ./checkpoint -o ./model.zt && pie-server ./model.zt"
+detail "ztensor import --arch <family>.poem -a size=... ./checkpoint -o ./model.zt"
+detail "pie-server --arch <family>.poem -a size=... --weights ./model.zt --driver chatml.wasm"

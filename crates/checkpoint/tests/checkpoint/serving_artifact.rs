@@ -157,6 +157,11 @@ fn serving_artifact_every_case() {
     an_artifact_states_its_layout_and_a_programs_entry();
 }
 
+/// The arguments the program fixture is imported under.
+fn args() -> checkpoint::layout::Args {
+    checkpoint::layout::Args::from([("layers".to_string(), "2".to_string())])
+}
+
 fn an_artifact_states_its_layout_and_a_programs_entry() {
     let fixture = Fixture::write("layout", 4096);
     let layout = serve::layout_of(&fixture.path).unwrap();
@@ -168,7 +173,7 @@ fn an_artifact_states_its_layout_and_a_programs_entry() {
     let bytes = plane(9, 4096);
     emit::write(
         &program,
-        &Records::of("metal").with_source("tiny_lm", "d1"),
+        &Records::of("metal").with_source("tiny_lm.poem", &args(), "d1"),
         &provenance(),
         4096,
         &[leaf("embed", &bytes)],
@@ -182,7 +187,8 @@ fn an_artifact_states_its_layout_and_a_programs_entry() {
     assert_eq!(
         source,
         checkpoint::layout::Source {
-            entry: "tiny_lm".to_string(),
+            arch: "tiny_lm.poem".to_string(),
+            args: args(),
             digest: "d1".to_string(),
         }
     );

@@ -19,8 +19,7 @@
 #   PIE_E2E_PROBE='python3 probe.py' ...     # also run a command, given the base URL
 #   PIE_E2E_BOOT_SECS=900 ...               # wait longer for the server to come up (default 240)
 #   PIE_E2E_ARTIFACT=model.zt ...            # serve this artifact instead of Qwen3.5-0.8B
-#   PIE_E2E_SPEC=qwen35_d0p8b ...            # serve Qwen3.5-0.8B's checkpoint by this program
-#                                            # (`[model] spec`), not its imported artifact
+#   PIE_E2E_ARCH="qwen35.poem -a size=d0p8b"  # the architecture serving it (`--arch`, `-a`)
 #   PIE_E2E_INSTALL="name=file.wasm ..." ... # also install programs (system) under names
 #   PIE_E2E_SUITE=0 ...                      # skip the compat API suite
 #   PIE_E2E_RELEASE=1 ...                    # the daemons built --release (for timing)
@@ -68,34 +67,38 @@ for pair in ${PIE_E2E_INSTALL:-}; do
     echo "== $wasm ($hash) installed as $name"
 done
 
-spec="${PIE_E2E_SPEC:-}"
+arch="${PIE_E2E_ARCH:-qwen35.poem -a size=d0p8b}"
 artifact="${PIE_E2E_ARTIFACT:-}"
 if [ -z "$artifact" ]; then
     snap="$cache_root/sources/Qwen--Qwen3.5-0.8B"
-    artifact="$cache_root/Qwen--Qwen3.5-0.8B.cuda.zt"
+    # Named by the architecture and arguments it is imported for; `ztensor
+    # import` rebuilds a cached one whose records (pie.source/2, its layout)
+    # are not this import's, and leaves one that is.
+    key=$(printf '%s' "$arch" | sed 's/\.poem//; s/ -a /-/g' | tr -c 'A-Za-z0-9._=-' '_')
+    artifact="$cache_root/Qwen--Qwen3.5-0.8B.$key.cuda.zt"
     if [ ! -f "$snap/config.json" ]; then
         uvx --from huggingface_hub hf download Qwen/Qwen3.5-0.8B --local-dir "$snap"
     fi
-    if [ -n "$spec" ]; then
-        # A program serves the checkpoint itself, as stored.
-        artifact="$snap"
-    else
-        [ -f "$artifact" ] || "$ztensor" import "$snap" --platform cuda --out "$artifact"
-    fi
+    # shellcheck disable=SC2086
+    "$ztensor" import --arch $arch "$snap" --platform cuda --out "$artifact"
 fi
-model_spec=""
-if [ -n "$spec" ]; then
-    model_spec="spec = \"$spec\""
-    echo "== serving $artifact by the program $spec"
-fi
+# `qwen35.poem -a size=d0p8b` as `[model]`'s keys.
+arch_file="${arch%% *}"
+arch_args=$(printf '%s\n' "${arch#"$arch_file"}" | grep -o -- '-a [^ ]*' | sed 's/^-a //' |
+    awk -F= 'BEGIN { ORS = "" } {
+        v = ($2 ~ /^(true|false|-?[0-9]+(\.[0-9]+)?)$/) ? $2 : "\"" $2 "\""
+        printf "%s%s = %s", (NR > 1 ? ", " : ""), $1, v
+    }')
+echo "== serving $artifact by --arch $arch"
 
 cat > "$work/config.toml" <<TOML
 [server]
 listen = "127.0.0.1:$port"
 [model]
 name = "default"
-source = "$artifact"
-$model_spec
+arch = "$arch_file"
+args = { $arch_args }
+weights = "$artifact"
 [runtime]
 cache_dir = "$work/cache"
 inferlets_dir = "$work/inferlets"

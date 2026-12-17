@@ -556,8 +556,8 @@ fn gate_entry(tmp: &Path) -> std::path::PathBuf {
     entry
 }
 
-/// The arguments serving the gate's artifact: its entry's path, then the
-/// artifact.
+/// The arguments serving the gate's artifact: `--arch` its entry's path,
+/// `--weights` the artifact.
 fn import_qwen3_sim_zt(tmp: &Path, home: &Path) -> Vec<String> {
     let snap_dir = tmp.join("qwen3-sim-snap");
     let zt_path = tmp.join("qwen3-sim.zt");
@@ -566,7 +566,12 @@ fn import_qwen3_sim_zt(tmp: &Path, home: &Path) -> Vec<String> {
     let entry = gate_entry(tmp);
     let entry = entry.to_str().unwrap();
     pack_snapshot_to_zt(&snap_dir, entry, &zt_path);
-    vec![entry.to_string(), zt_path.display().to_string()]
+    vec![
+        "--arch".to_string(),
+        entry.to_string(),
+        "--weights".to_string(),
+        zt_path.display().to_string(),
+    ]
 }
 
 /// A worker's config under `home` mounting the chat driver at `/` with the

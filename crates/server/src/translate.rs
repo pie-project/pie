@@ -414,7 +414,7 @@ mod tests {
 
     fn config(routes: &str) -> config::Config {
         config::Config::parse(&format!(
-            "[model]\nname = \"m\"\nsource = \"/no/such/weights.zt\"\n\
+            "[model]\nname = \"m\"\nweights = \"/no/such/weights.zt\"\n\
              [engine]\ntype = \"cpu\"\ndevice = [\"cpu:0\"]\n[routes]\n{routes}\n"
         ))
         .unwrap_or_else(|e| panic!("{e:#}"))

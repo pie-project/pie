@@ -315,34 +315,26 @@ fn check_config(loaded: Option<&LoadedConfig<'_>>) -> Checks {
             Status::Fail,
         ));
     }
-    let flavor = server::backend::flavor::resolve(worker.engine.kind, &worker.model.name);
-    if worker.model.spec.is_none() {
-        out.push((
-            "spec".into(),
-            "`[model] spec` names no program to serve the weights: state the entry \
-             (`spec = \"<entry>\"`) or pass it as `pie-server <entry> <weights>`"
-                .into(),
-            Status::Fail,
-        ));
-    }
-    let named = worker
-        .model
-        .spec
-        .as_deref()
-        .zip(flavor.as_ref().ok())
-        .map(|(spec, flavor)| server::weights::artifact_named(spec, flavor.as_str()));
-    match server::weights::resolve(&worker.model.source, named.as_deref()) {
+    let arch = match worker.model.arch() {
+        Ok(arch) => match arch.open() {
+            Ok(program) => {
+                out.push(("arch".into(), program.identity(), Status::Pass));
+                Some(arch)
+            }
+            Err(why) => {
+                out.push(("arch".into(), why.0, Status::Fail));
+                None
+            }
+        },
+        Err(why) => {
+            out.push(("arch".into(), format!("{why:#}"), Status::Fail));
+            None
+        }
+    };
+    match server::weights::resolve(&worker.model.weights, arch.as_ref()) {
         Ok(resolved) => out.push((
             "weights".into(),
-            match resolved {
-                server::weights::Model::Artifact(path) => {
-                    format!("artifact {}", crate::ui::short_path(&path))
-                }
-                server::weights::Model::Snapshot(path) => format!(
-                    "raw snapshot {} — `ztensor import` packs a serving `.zt` artifact",
-                    crate::ui::short_path(&path)
-                ),
-            },
+            format!("artifact {}", crate::ui::short_path(resolved.path())),
             Status::Pass,
         )),
         Err(error) => out.push(("weights".into(), format!("{error}"), Status::Fail)),

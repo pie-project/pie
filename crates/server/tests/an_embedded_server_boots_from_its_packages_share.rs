@@ -25,33 +25,37 @@ MODEL = model(
 )
 "#;
 
-/// The program's checkpoint, a snapshot directory: its two matrices as
-/// safetensors, and the config beside them.
-fn snapshot(dir: &Path) -> Result<()> {
-    const BYTES: usize = 64 * 16 * 2;
-    std::fs::create_dir_all(dir)?;
-    let header = format!(
-        r#"{{"embed.weight":{{"dtype":"BF16","shape":[64,16],"data_offsets":[0,{BYTES}]}},"head.weight":{{"dtype":"BF16","shape":[64,16],"data_offsets":[{BYTES},{}]}}}}"#,
-        2 * BYTES
-    );
-    let mut file = (header.len() as u64).to_le_bytes().to_vec();
-    file.extend_from_slice(header.as_bytes());
-    file.resize(file.len() + 2 * BYTES, 0);
-    std::fs::write(dir.join("model.safetensors"), file)?;
-    std::fs::write(dir.join("config.json"), "{}")?;
+/// The program's checkpoint, an artifact: its two matrices, and the config
+/// it carries.
+fn artifact_at(path: &Path) -> Result<()> {
+    use checkpoint::types::{DType, Encoding, TensorDecl, TensorId};
+    let mut writer = checkpoint::file::write::Writer::create(path, &Default::default())?;
+    writer.add_meta(server::weights::CONFIG_OBJECT, b"{}")?;
+    for (id, name) in ["embed.weight", "head.weight"].into_iter().enumerate() {
+        let decl = TensorDecl {
+            id: TensorId(u32::try_from(id)?),
+            name: name.to_string(),
+            shape: vec![64, 16],
+            encoding: Encoding::Raw(DType::Bf16),
+            alignment: 1,
+            visibility: Default::default(),
+        };
+        writer.add_tensor(&decl, &[0u8; 64 * 16 * 2])?;
+    }
+    writer.finish()?;
     Ok(())
 }
 
 #[test]
 fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     let home = tempfile::tempdir()?;
-    let artifact = home.path().join("model");
-    snapshot(&artifact)?;
+    let artifact = home.path().join("model.zt");
+    artifact_at(&artifact)?;
 
     let share = home.path().join("share/pie");
     std::fs::create_dir_all(share.join("policies"))?;
     let settings = Settings::parse(&format!(
-        r#"{{"engine": false, "cache_dir": {:?}, "share_dir": {share:?}, "spec": "tiny_lm"}}"#,
+        r#"{{"engine": false, "cache_dir": {:?}, "share_dir": {share:?}, "arch": "tiny_lm.poem"}}"#,
         home.path().join("cache")
     ))?;
 
@@ -90,7 +94,7 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     // A driver the settings name is the share's too, refused where it is not
     // there and served once it is.
     let settings = Settings::parse(&format!(
-        r#"{{"engine": false, "cache_dir": {:?}, "share_dir": {share:?}, "spec": "tiny_lm",
+        r#"{{"engine": false, "cache_dir": {:?}, "share_dir": {share:?}, "arch": "tiny_lm.poem",
             "driver": "chatml", "driver_args": {{"thinks": false}}}}"#,
         home.path().join("cache")
     ))?;

@@ -22,14 +22,14 @@ fn from_deployment(deployment: &runtime::catalog::Deployment) -> Option<ServedFa
     })
 }
 
-/// What the artifact at `artifact`, imported for the entry `entry`, serves
-/// as on `platform`: that entry serving it as stored.
+/// What the artifact at `artifact`, imported for the architecture `arch`,
+/// serves as on `platform`: that architecture serving it as stored.
 pub fn of_artifact(
     artifact: &Path,
-    entry: Option<&str>,
+    arch: Option<&runtime::arch::Arch>,
     platform: poem::Platform,
 ) -> Option<ServedFacts> {
-    let served = runtime::catalog::serve_program(entry?, artifact, None, Some(platform));
+    let served = runtime::catalog::serve_program(arch?, artifact, Some(platform));
     runtime::catalog::clear_program();
     let served = served.ok()?;
     let mut facts = from_deployment(&served)?;

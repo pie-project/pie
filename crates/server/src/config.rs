@@ -669,39 +669,60 @@ pub struct ModelConfig {
     /// What clients ask for this model by. Required, and free-form: it names
     /// the deployment, not the checkpoint.
     pub name: String,
-    /// Path to a `.zt` serving artifact (packed with `ztensor import`) or a
-    /// local checkpoint directory. See `weights::resolve`. `weights` names
-    /// it too, as a program's config spells it.
-    #[serde(alias = "weights")]
-    pub source: String,
-    /// The program that serves the checkpoint: an entry's stem
-    /// (`qwen35_d0p8b`, a file of the installed models) or a path to one
-    /// (`./my_model.poem`). It serves the checkpoint (a directory, a GGUF
-    /// or a `.zt` artifact) as stored: of the keys below, `kv_dtype` alone
-    /// applies. Required to serve: here, or as `pie-server <entry>
-    /// <weights>` states it (absent from a config that leaves it to the
-    /// command line).
-    #[serde(default)]
-    pub spec: Option<String>,
-    /// The dtype the kv cache is kept at. Omit for the model's default.
-    #[serde(default)]
-    pub kv_dtype: Option<String>,
+    /// The architecture serving the weights: a model file with its extension
+    /// (`qwen35.poem`, one of `share/pie/models`), or a path to one (it holds
+    /// a `/`). Required to serve: here, or as `--arch` states it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    /// The architecture's arguments (`{ size = "4b", kv_dtype = "bf16" }`),
+    /// as `-a size=4b` states each.
+    #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
+    pub args: toml::Table,
+    /// The `.zt` artifact served, as `ztensor import` wrote it.
+    pub weights: String,
 }
 
 impl ModelConfig {
+    /// The architecture `arch` and `args` state.
+    ///
+    /// # Errors
+    ///
+    /// No `arch` stated.
+    pub fn arch(&self) -> Result<runtime::arch::Arch> {
+        let file = self.arch.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "model {:?}: name the architecture serving {:?}: `[model] arch = \
+                 \"<family>.poem\"` in the config, or `--arch <family>.poem`",
+                self.name,
+                self.weights,
+            )
+        })?;
+        runtime::arch::Arch::of_table(file, &self.args).map_err(|why| anyhow::anyhow!(why.0))
+    }
+
+    /// Sets each of `args` over what `[model] args` states.
+    pub fn set_args(&mut self, args: &poem::Args) {
+        for (key, value) in args.iter() {
+            let value = match value {
+                poem::Arg::Bool(b) => toml::Value::Boolean(*b),
+                poem::Arg::Int(i) => toml::Value::Integer(*i),
+                poem::Arg::Float(f) => toml::Value::Float(*f),
+                poem::Arg::Str(text) => toml::Value::String(text.clone()),
+            };
+            self.args.insert(key.to_string(), value);
+        }
+    }
+
     /// What this config changes about the deployment its checkpoint states:
-    /// the kv dtype alone.
+    /// the kv dtype alone (`args.kv_dtype`).
     ///
     /// # Errors
     ///
     /// A kv dtype word this build does not know.
     pub fn overrides(&self) -> Result<runtime::engine::load::Overrides> {
-        let kv = (self.kv_dtype.as_deref())
-            .map(|word| {
-                poem::star::dtype_of(word.trim())
-                    .ok_or_else(|| anyhow::anyhow!("model.kv_dtype = {word:?} names no dtype"))
-            })
-            .transpose()?;
+        let kv = runtime::arch::Arch::of_table("", &self.args)
+            .and_then(|arch| arch.kv())
+            .map_err(|why| anyhow::anyhow!("model.args: {}", why.0))?;
         Ok(runtime::engine::load::Overrides {
             kv,
             ..Default::default()
@@ -714,13 +735,13 @@ impl ModelConfig {
             "model.name must be a non-empty string"
         );
         ensure!(
-            !self.source.trim().is_empty(),
-            "model.source must be a path to a `.zt` artifact or checkpoint directory"
+            !self.weights.trim().is_empty(),
+            "model.weights must be a path to a `.zt` artifact"
         );
-        if let Some(spec) = &self.spec {
+        if let Some(arch) = &self.arch {
             ensure!(
-                !spec.trim().is_empty(),
-                "model.spec must name an entry or a path"
+                !arch.trim().is_empty(),
+                "model.arch must name a model file (`qwen35.poem`) or a path to one"
             );
         }
         self.overrides()?;
@@ -1292,6 +1313,48 @@ mod tests {
         assert!(format!("{why:#}").contains("driver"), "{why:#}");
     }
 
+    /// `[model]` holds four keys: `name`, `arch`, `args`, `weights`; each the
+    /// older configs stated beside them is an unknown key.
+    #[test]
+    fn the_model_is_named_by_its_arch_args_and_weights() {
+        let cfg = Config::parse(&MINIMAL_METAL.replace(
+            "weights = \"./qwen3-0.6b.zt\"",
+            "arch = \"qwen3.poem\"\nargs = { size = \"0.6b\", kv_dtype = \"e4m3\" }\n\
+             weights = \"./qwen3-0.6b.zt\"",
+        ))
+        .expect("the four keys");
+        let arch = cfg.model.arch().unwrap();
+        assert_eq!(arch.file, "qwen3.poem");
+        assert_eq!(arch.args.get("size"), Some(&poem::Arg::Str("0.6b".into())));
+        assert_eq!(cfg.model.overrides().unwrap().kv, Some(poem::Dtype::E4m3));
+        let unstated = Config::parse(MINIMAL_METAL).unwrap();
+        let why = unstated.model.arch().unwrap_err().to_string();
+        assert!(why.contains("--arch"), "{why}");
+        for (key, line) in [
+            ("spec", "spec = \"qwen35(size=d0p8b)\""),
+            ("source", "source = \"./x.zt\""),
+            ("driver", "driver = \"chatml\""),
+            ("driver_args", "driver_args = { thinks = false }"),
+            ("kv_dtype", "kv_dtype = \"e4m3\""),
+            ("weight_precision", "weight_precision = \"bf16\""),
+            ("skip_parts", "skip_parts = [\"vision\"]"),
+            ("drafter", "drafter = \"mtp\""),
+            (
+                "rope_scaling",
+                "rope_scaling = { rope_type = \"yarn\", factor = 4 }",
+            ),
+        ] {
+            let stated = MINIMAL_METAL.replace("[model]\n", &format!("[model]\n{line}\n"));
+            let why = Config::parse_file(&stated, None).unwrap_err();
+            assert!(
+                format!("{why:#}").contains(&format!("unknown key `model.{key}`")),
+                "{key}: {why:#}"
+            );
+        }
+        let kv = MINIMAL_METAL.replace("[model]\n", "[model]\nargs = { kv_dtype = \"q9\" }\n");
+        assert!(Config::parse(&kv).is_err());
+    }
+
     /// The defaults said here are `daemon::paths`' own.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -1307,7 +1370,7 @@ mod tests {
     const MINIMAL_METAL: &str = r#"
 [model]
 name = "default"
-source = "Qwen/Qwen3-0.6B"
+weights = "./qwen3-0.6b.zt"
 
 [engine]
 type = "metal"
@@ -1334,36 +1397,6 @@ device = ["metal:0"]
     /// suspends to disk rather than restarting processes. A stated 0 is no
     /// disk tier, a positive budget is its size, and a disk path or
     /// persistence beside a stated 0 is refused by name.
-    /// A program (`[model] spec`) serves `weights` as stored: of the keys
-    /// that picked an older package's deployment, `kv_dtype` alone is left,
-    /// and the others are unknown keys.
-    #[test]
-    fn a_program_serves_its_weights_as_stored() {
-        let program = MINIMAL_METAL.replace(
-            "source = \"Qwen/Qwen3-0.6B\"",
-            "spec = \"qwen35_d0p8b\"\nweights = \"./Qwen3.5-0.8B\"\nkv_dtype = \"e4m3\"",
-        );
-        let cfg = Config::parse_file(&program, None).expect("a program's config");
-        assert_eq!(cfg.model.spec.as_deref(), Some("qwen35_d0p8b"));
-        assert_eq!(cfg.model.source, "./Qwen3.5-0.8B");
-        for (key, line) in [
-            ("weight_precision", "weight_precision = \"bf16\""),
-            ("skip_parts", "skip_parts = [\"vision\"]"),
-            ("drafter", "drafter = \"mtp\""),
-            (
-                "rope_scaling",
-                "rope_scaling = { rope_type = \"yarn\", factor = 4 }",
-            ),
-        ] {
-            let stated = program.replace("kv_dtype = \"e4m3\"", line);
-            let why = Config::parse_file(&stated, None).unwrap_err();
-            assert!(
-                format!("{why:#}").contains(&format!("unknown key `model.{key}`")),
-                "{key}: {why:#}"
-            );
-        }
-    }
-
     #[test]
     fn a_default_home_has_a_disk_tier_and_0_states_none() {
         let unset = Config::parse(MINIMAL_METAL).unwrap();
@@ -1545,7 +1578,7 @@ device = ["metal:0"]
         for (kind, spelled) in KINDS {
             assert_eq!(kind.as_str(), *spelled, "{kind:?} names itself");
             let toml = format!(
-                "[model]\nname = \"default\"\nsource = \"Qwen/Qwen3-0.6B\"\n\n\
+                "[model]\nname = \"default\"\nweights = \"./qwen3-0.6b.zt\"\n\n\
                  [engine]\ntype = \"{spelled}\"\ndevice = [\"{spelled}:0\"]\n"
             );
             let cfg: Config = toml::from_str(&toml)
@@ -1572,8 +1605,8 @@ device = ["metal:0"]
             ("adapters", "[model.adapters]\nseats = 1"),
         ] {
             let toml = MINIMAL_METAL.replace(
-                "source = \"Qwen/Qwen3-0.6B\"",
-                &format!("source = \"Qwen/Qwen3-0.6B\"\n{line}"),
+                "weights = \"./qwen3-0.6b.zt\"",
+                &format!("weights = \"./qwen3-0.6b.zt\"\n{line}"),
             );
             let err = toml::from_str::<Config>(&toml).unwrap_err().to_string();
             assert!(err.contains(&format!("unknown field `{key}`")), "{err}");

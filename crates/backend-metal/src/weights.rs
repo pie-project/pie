@@ -454,8 +454,8 @@ impl Weights {
             Some(
                 "this load reads its planes in place from the imported artifact's file \
                  mapping, which a reload cannot write: restart the server on the new \
-                 checkpoint, or serve the checkpoint's own directory (`[model] source` set \
-                 to its path) to make its weights reloadable",
+                 artifact, or import it without the file mapping's layout to make its \
+                 weights reloadable",
             )
         } else if !self.hosted.is_empty() || !self.filed.is_empty() {
             Some(

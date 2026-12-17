@@ -27,34 +27,48 @@ pub fn pie_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pie-worker")
 }
 
-/// The program entry the artifact at `zt` was imported for: what a worker
-/// serves it by (`pie-worker <entry> <zt>`).
-pub fn entry_of(zt: &Path) -> String {
-    checkpoint::file::serve::source_of(zt)
+/// The architecture the artifact at `zt` was imported for, and its
+/// arguments: what a worker serves it by.
+pub fn arch_of(zt: &Path) -> runtime::arch::Arch {
+    let source = checkpoint::file::serve::source_of(zt)
         .unwrap_or_else(|why| panic!("{}: {why}", zt.display()))
         .unwrap_or_else(|| {
             panic!(
-                "{} states no program entry it was imported for: import it again with \
-                 `ztensor import --spec <entry>`",
+                "{} records no architecture it was imported for: import it again with \
+                 `ztensor import --arch <family>.poem`",
                 zt.display()
             )
-        })
-        .entry
+        });
+    runtime::arch::Arch::recorded(&source)
 }
 
-/// A worker's arguments with each artifact among them preceded by the entry
-/// it was imported for, the program that serves it.
+/// The arguments serving the artifact at `zt`: `--arch`, each `-a` it was
+/// imported under, `--weights`.
+pub fn served_by(zt: &Path) -> Vec<String> {
+    let arch = arch_of(zt);
+    let mut args = vec!["--arch".to_string(), arch.file.clone()];
+    for (key, value) in arch.args.iter() {
+        args.push("-a".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    args.push("--weights".to_string());
+    args.push(zt.display().to_string());
+    args
+}
+
+/// A worker's arguments with each artifact among them served by the
+/// architecture it was imported for ([`served_by`]), where they state no
+/// `--weights` of their own.
 pub fn with_entries(args: &[&str]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len() + 1);
+    let stated = args.contains(&"--weights");
     for &arg in args {
         let path = Path::new(arg);
-        let named = out
-            .last()
-            .is_some_and(|prev: &String| prev.ends_with(".poem"));
-        if path.extension().is_some_and(|ext| ext == "zt") && path.is_file() && !named {
-            out.push(entry_of(path));
+        if !stated && path.extension().is_some_and(|ext| ext == "zt") && path.is_file() {
+            out.extend(served_by(path));
+        } else {
+            out.push(arg.to_string());
         }
-        out.push(arg.to_string());
     }
     out
 }
@@ -794,9 +808,9 @@ pub fn build_load_req(
     tp: Option<u32>,
     frames_in_flight: u8,
 ) -> engine::load::LoadRequest {
-    // The artifact's program serves it, as `[model] spec` would name it.
+    // The architecture it was imported for serves it, as `[model] arch` names it.
     runtime::catalog::clear_program();
-    runtime::catalog::serve_program(&entry_of(ckpt), ckpt, None, Some(platform))
+    runtime::catalog::serve_program(&arch_of(ckpt), ckpt, Some(platform))
         .unwrap_or_else(|why| panic!("{}: {}", ckpt.display(), why.0));
     let overrides = runtime::engine::load::Overrides {
         tp,
@@ -1149,7 +1163,10 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
         .run()
         .expect("execute load plan");
 
-    let records = checkpoint::layout::Records::canonical().with_source(&stem, &digest);
+    // Recorded by its file's name, as pie.source/2 states an architecture.
+    let arch = format!("{stem}.poem");
+    let records =
+        checkpoint::layout::Records::canonical().with_source(&arch, &Default::default(), &digest);
     let mut writer = checkpoint::file::write::Writer::create_serving(
         out_zt,
         &std::collections::BTreeMap::new(),
