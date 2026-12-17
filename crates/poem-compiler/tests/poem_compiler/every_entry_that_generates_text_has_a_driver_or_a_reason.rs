@@ -83,8 +83,6 @@ const NO_TEXT: &[&str] = &[
     "kokoro_mini",
     "ltx25",
     "ltx25_mini",
-    "mimi_24khz",
-    "mimi_mini",
     "minimax_h3_fl2va",
     "minimax_h3_image",
     "minimax_h3_image_mini",
