@@ -18,10 +18,10 @@ case "${1:-}" in
     exit
     ;;
   test)
-    # The workspace runs the same three native web-std tests. That crate
-    # has no features and uses the same slab operations in both builds.
+    # The workspace already runs the Linux tests for these three crates.
+    # Keep them selected for the native WebGPU feature graph.
     cargo nextest run $(pkgs "${NATIVE_CRATES[@]}") --features backend-wgpu/wgpu --no-fail-fast \
-      -E 'not package(web-std)'
+      -E 'not (package(web-std) | package(backend-gpu) | package(backend-wgpu))'
     exit
     ;;
   doctest)

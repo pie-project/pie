@@ -111,8 +111,9 @@ jobs:
       # The unit tests share the planner cache within one process. Run the
       # binary from the workspace build so it uses the same features.
       - name: test backend-cerebras (unit)
+        timeout-minutes: 60
         working-directory: crates/backend-cerebras
-        run: /usr/bin/time -v "$(cat "$RUNNER_TEMP/backend-cerebras-test")" --test-threads=2
+        run: /usr/bin/time -v timeout --kill-after=10s 59m "$(cat "$RUNNER_TEMP/backend-cerebras-test")" --test-threads=2
       # nextest keeps the other binaries running side by side.
       # Left out: backend-xla's a_masked_prompt_runs_the_ladders_programs lays
       # every ladder program of a 0.8B hybrid over a dry device, 14.7 GB
