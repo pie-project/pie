@@ -159,7 +159,7 @@
  {
   "source": "nvidia/nemotron-3.5-asr-streaming-0.6b tokenizer.json",
   "entries": [
-   "nemotron35_asr_0p6b.poem"
+   "nemotron_asr(size=0p6b).poem"
   ],
   "vocab": 13089,
   "kind": "sentencepiece_bpe",

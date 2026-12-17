@@ -424,3 +424,14 @@ fn parakeet_reads_a_release_whole() {
     transducer(&mut t, 256, 256, 4096, 4096 + 5);
     reads_whole("parakeet.poem", &["size=mini"], &t.release());
 }
+
+#[test]
+fn nemotron_asr_reads_a_release_whole() {
+    let (d, prompts, ffn) = (256, 16, 128);
+    let mut t = Tensors::new("");
+    conformer(&mut t, Layout::Nemotron, 2, d, 64, 17);
+    t.biased("prompt_projector.linear_1", ffn, d + prompts);
+    t.biased("prompt_projector.linear_2", d, ffn);
+    transducer(&mut t, d, 256, 4096, 4096);
+    reads_whole("nemotron_asr.poem", &["size=mini"], &t.release());
+}

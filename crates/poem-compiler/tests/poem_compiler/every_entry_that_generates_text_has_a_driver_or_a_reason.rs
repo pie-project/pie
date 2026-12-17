@@ -91,8 +91,6 @@ const NO_TEXT: &[&str] = &[
     "minimax_h3_mini",
     "moondream2_2b",
     "moondream2_mini",
-    "nemotron35_asr_0p6b",
-    "nemotron35_asr_mini",
     "omnivoice_0p6b",
     "omnivoice_mini",
     "owl2_mini",

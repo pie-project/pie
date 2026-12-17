@@ -50,7 +50,7 @@ const FAMILIES: [Family; 3] = [
         features: 5 + 3,
     },
     Family {
-        entry: "nemotron35_asr_mini.poem",
+        entry: "nemotron_asr(size=mini)",
         deployment: "nemotron35-asr-mini-bf16-kv-bf16",
         features: 6 + 4,
     },
