@@ -25,6 +25,9 @@ INKLING2_MINI = struct(
     gate_rank = 64,
     top_k = 8,
     moe_inter = 1152,
+    # The first layer whose experts the release stores as MXFP8 (NVFP4
+    # before it).
+    mx_from = 20,
     route_scale = 8.0,
     gate_cap = 4.0,
     up_cap = 25.0,
@@ -36,4 +39,7 @@ INKLING2_MINI = struct(
     norm_eps = 1e-6,
 )
 
-MODEL = inkling2(INKLING2_MINI)
+def model(experts = "widened"):
+    """Its routed experts widened (`"widened"`) or kept as mlx-community's
+    4-bit release packs them (`"packed"`)."""
+    return inkling2(INKLING2_MINI, experts = experts)
