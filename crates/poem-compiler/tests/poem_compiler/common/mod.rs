@@ -1,9 +1,11 @@
 use poem::Platform;
+use poem_compiler::catalog::{Deployment, sample};
 use poem_compiler::{
     Budget, Budgets, CompiledModel, DeviceProfile, Error, PATCH_LATTICE_FLOOR, PatchLadder,
     VoxelLadder, compile_axes,
 };
 use poem_ir::{RowAxis, Trace, Ty};
+use std::collections::BTreeSet;
 
 pub const PLATFORMS: [Platform; 4] = [
     Platform::Cuda,
@@ -11,6 +13,49 @@ pub const PLATFORMS: [Platform; 4] = [
     Platform::Wgpu,
     Platform::Vulkan,
 ];
+
+pub fn catalog_sample_part(
+    part: usize,
+    parts: usize,
+) -> impl Iterator<Item = (usize, &'static Deployment)> {
+    sample().enumerate().skip(part).step_by(parts)
+}
+
+pub fn list_catalog_sample(platforms: &[Platform], parts: &[(&str, Platform, usize, usize)]) {
+    let rows = sample().count();
+    let expected: BTreeSet<_> = platforms
+        .iter()
+        .flat_map(|platform| (0..rows).map(move |index| (platform.backend(), index)))
+        .collect();
+    let mut actual = BTreeSet::new();
+    for &(test, platform, part, parts) in parts {
+        for (index, row) in catalog_sample_part(part, parts) {
+            let case = (platform.backend(), index);
+            assert!(actual.insert(case), "repeated catalog case {case:?}");
+            println!("catalog_case\t{test}\t{}\t{index}\t{}", case.0, row.name);
+        }
+    }
+    assert_eq!(actual, expected);
+}
+
+macro_rules! catalog_sample_tests {
+    ($run:path, $platforms:expr; $($name:ident => ($platform:expr, $part:literal, $parts:literal)),+ $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                let rows = $crate::common::catalog_sample_part($part, $parts).map(|(_, row)| row);
+                $run(rows, &[$platform]);
+            }
+        )+
+
+        #[test]
+        fn catalog_sample_cases_appear_once() {
+            let parts = &[$((stringify!($name), $platform, $part, $parts)),+];
+            $crate::common::list_catalog_sample($platforms, parts);
+        }
+    };
+}
+pub(crate) use catalog_sample_tests;
 
 pub fn budgets_for(trace: &Trace) -> Budget {
     let max_adapters = if trace

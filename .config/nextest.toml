@@ -1,0 +1,3 @@
+[[profile.default.overrides]]
+filter = 'package(pie-poem-compiler) & test(catalog_sample_cases_appear_once)'
+success-output = "immediate"

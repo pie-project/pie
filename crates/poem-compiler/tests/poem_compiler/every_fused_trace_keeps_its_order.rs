@@ -2,28 +2,34 @@ use std::collections::BTreeMap;
 
 use poem_ir::{Fault, Platform};
 
-/// Every built-in pattern run over every catalog trace leaves a trace whose
-/// values are each written by the op that claims them, read only after it, and
-/// whose laminar cover tree verifies cleanly.
-#[test]
-fn every_fused_trace_keeps_its_order() {
-    every_fused_trace_keeps_its_order_over(poem_compiler::catalog::sample());
+use crate::common::catalog_sample_tests;
+
+const PLATFORMS: [Platform; 2] = [Platform::Cuda, Platform::Metal];
+
+catalog_sample_tests! {
+    check_traces, &PLATFORMS;
+    catalog_sample_cuda_fused_order_0 => (Platform::Cuda, 0, 2),
+    catalog_sample_cuda_fused_order_1 => (Platform::Cuda, 1, 2),
+    catalog_sample_metal_fused_order_0 => (Platform::Metal, 0, 2),
+    catalog_sample_metal_fused_order_1 => (Platform::Metal, 1, 2),
 }
 
-/// [`every_fused_trace_keeps_its_order`] over every row and split the catalog builds, not a sample of them.
+/// Full sweep over every row and split the catalog builds.
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn every_fused_trace_keeps_its_order_every_row() {
-    every_fused_trace_keeps_its_order_over(poem_compiler::catalog::every());
+    check_traces(poem_compiler::catalog::every(), &PLATFORMS);
 }
 
-fn every_fused_trace_keeps_its_order_over(
+/// Built-in patterns preserve value definition order and laminar covers.
+fn check_traces(
     rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+    platforms: &[Platform],
 ) {
     let catalog = poem_compiler::kernels::all_catalog();
     let rows: Vec<_> = rows.collect();
     let mut broken = Vec::new();
-    for platform in [Platform::Cuda, Platform::Metal] {
+    for &platform in platforms {
         broken.extend(
             crate::common::sweep_each(&rows, platform, |deployment, trace| {
                 let mut broken = Vec::new();

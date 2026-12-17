@@ -2,8 +2,8 @@ use poem_compiler::{
     CompiledModel, DeviceProfile, Lowering, Phase, Region, collectives_are_never_elided,
 };
 
-use crate::common::{PLATFORMS, bake_with, states};
-use poem_ir::{RowAxis, Trace};
+use crate::common::{PLATFORMS, bake_with, catalog_sample_tests, states};
+use poem_ir::{Platform, RowAxis, Trace};
 
 fn forced() -> DeviceProfile {
     DeviceProfile {
@@ -44,30 +44,31 @@ fn admits(trace: &Trace, compiled: &CompiledModel, at: usize, profile: &DevicePr
         && launches(region) * profile.empty_launch_us > paid
 }
 
-/// Every catalog row, on every platform, under the default profile and one
-/// that forces conditionals: it bakes against the ladders its own axes state,
-/// its regions tile its nodes once, it plans a voxel axis iff it carries a
-/// VAE, each conditional region is one the gates admit and every other one is
-/// not, and no collective is elided.
-#[test]
-fn every_row_bakes_on_every_platform() {
-    every_row_bakes_on_every_platform_over(poem_compiler::catalog::sample());
+catalog_sample_tests! {
+    bake_rows, &PLATFORMS;
+    catalog_sample_bakes_on_cuda => (Platform::Cuda, 0, 1),
+    catalog_sample_bakes_on_metal => (Platform::Metal, 0, 1),
+    catalog_sample_bakes_on_wgpu => (Platform::Wgpu, 0, 1),
+    catalog_sample_bakes_on_vulkan => (Platform::Vulkan, 0, 1),
 }
 
-/// [`every_row_bakes_on_every_platform`] over every row and split the catalog builds, not a sample of them.
+/// Full sweep over every row and split the catalog builds.
 #[test]
 #[ignore = "every row: the nightly sweep"]
 fn every_row_bakes_on_every_platform_every_row() {
-    every_row_bakes_on_every_platform_over(poem_compiler::catalog::every());
+    bake_rows(poem_compiler::catalog::every(), &PLATFORMS);
 }
 
-fn every_row_bakes_on_every_platform_over(
+/// Every row bakes under both profiles, its regions tile its nodes once,
+/// its axes agree with its ladders, and lowering preserves collectives.
+fn bake_rows(
     rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>,
+    platforms: &[Platform],
 ) {
     let rows: Vec<_> = rows.collect();
     let mut wrong: Vec<String> = Vec::new();
 
-    for platform in PLATFORMS {
+    for &platform in platforms {
         let swept = crate::common::sweep_each(&rows, platform, |row, trace| {
             let deployment = row.name.as_str();
             let mut wrong: Vec<String> = Vec::new();
