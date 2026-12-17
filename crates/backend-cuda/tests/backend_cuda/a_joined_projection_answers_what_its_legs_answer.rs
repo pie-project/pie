@@ -230,7 +230,7 @@ const ROWS: [&str; 11] = [
     "qwen3-30b-a3b-mini-bf16-kv-bf16",
     "qwen35(size=d0p8b)-bf16-kv-bf16",
     "dots3_note_prev_mini-bf16-kv-bf16",
-    "inkling-mini-l7-e8-bf16-kv-bf16",
+    "inkling(experts=8,layers=7,size=l66)-bf16-kv-bf16",
 ];
 
 /// Rows whose legs apart this engine does not yet answer as joined: the

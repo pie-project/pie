@@ -267,7 +267,7 @@ fn a_packed_split_names_the_kv_head_a_group_of_ranks_holds() {
 /// head, 200058 rows, is cut two ways and held whole four.
 #[test]
 fn inkling_splits_through_its_convolutions_and_biased_attention() {
-    const ROW: &str = "inkling_mini_l7_e8-bf16-kv-bf16";
+    const ROW: &str = "inkling(experts=8,layers=7,size=l66)-bf16-kv-bf16";
     const LAYERS: usize = 7;
     let whole = crate::catalog::deployment(ROW)
         .expect("the one-rank row")
