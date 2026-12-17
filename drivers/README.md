@@ -175,8 +175,8 @@ template of its own.
 | `gpt_oss_20b` | `driver = "harmony"` | |
 | `gpt_oss_20b_mini` | `driver = "harmony"` | |
 | `gte_multilingual_base` | `driver = "embed"` | `driver_args = { format = "gte" }` |
-| `hy4_mini` | `driver = "hunyuan"` | |
-| `hy4_preview` | `driver = "hunyuan"` | |
+| `hunyuan4(size=mini)` | `driver = "hunyuan"` | |
+| `hunyuan4(size=preview)` | `driver = "hunyuan"` | |
 | `infix_v1` | `driver = "turns"` | `driver_args = { stop = "<｜end▁of▁sentence｜>" }` |
 | `inkling2_mini` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
 | `inkling2_mini_l12_e16` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
