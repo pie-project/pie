@@ -153,10 +153,10 @@ public final class PieServer: Sendable {
         configuration: Configuration = Configuration(),
         languages: [Language] = []
     ) async throws -> PieServer {
+        var configuration = configuration
         if let dir = configuration.cacheDirectory {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
-        var configuration = configuration
         configuration.shareDirectory = Bundle.module.url(forResource: "pie", withExtension: nil, subdirectory: "Resources/share")
         let config = try String(decoding: JSONEncoder().encode(configuration), as: UTF8.self)
         let handle = try await blocking {
