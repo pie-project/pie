@@ -96,9 +96,9 @@ template of its own.
 | `bge_large_en_v1p5` | `driver = "embed"` | |
 | `bge_m3` | `driver = "embed"` | |
 | `bge_small_en_v1p5` | `driver = "embed"` | |
-| `deepseek_r1` | `driver = "deepseek"` | `driver_args = { format = "r1" }` |
-| `deepseek_v3` | `driver = "deepseek"` | `driver_args = { format = "v3" }` |
-| `deepseek_v3p2` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
+| `deepseek3(size=r1)` | `driver = "deepseek"` | `driver_args = { format = "r1" }` |
+| `deepseek3(size=v3)` | `driver = "deepseek"` | `driver_args = { format = "v3" }` |
+| `deepseek3(size=v3p2)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
 | `deepseek_v41_flash` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
 | `deepseek_v41_flash_mini` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
 | `deepseek_v41_flash_trunc8` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
@@ -338,7 +338,7 @@ template of its own.
 
 Where a release could not be held to its template:
 
-- `deepseek_v3p2`, `deepseek_v4_*` and `deepseek_v41_*`: the releases state no
+- `deepseek3(size=v3p2)`, `deepseek_v4_*` and `deepseek_v41_*`: the releases state no
   default for thinking; these formats think unless a request says otherwise
   (`think_default = false` turns that around). They write no tools, so a request
   that offers any is refused. V4.1's own encoder adds an effort line and a system

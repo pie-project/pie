@@ -226,7 +226,7 @@
    "</mm:think>": 200060
   }
  },
- "deepseek_v3": {
+ "deepseek3(size=v3)": {
   "source": "deepseek-ai/DeepSeek-V3: tokenizer.json",
   "vocab": 128815,
   "split": null,
@@ -254,7 +254,7 @@
    "<｜tool▁sep｜>": 128814
   }
  },
- "deepseek_r1": {
+ "deepseek3(size=r1)": {
   "source": "deepseek-ai/DeepSeek-R1: tokenizer.json",
   "vocab": 128815,
   "split": null,
@@ -284,7 +284,7 @@
    "<｜tool▁sep｜>": 128814
   }
  },
- "deepseek_v3p2": {
+ "deepseek3(size=v3p2)": {
   "source": "deepseek-ai/DeepSeek-V3.2: tokenizer.json",
   "vocab": 128815,
   "split": null,

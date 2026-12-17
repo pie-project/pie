@@ -176,8 +176,8 @@ const NO_TEXT: &[&str] = &[
 /// Entries of no release, or whose release's template was never read: a
 /// miniature or fixture of no tokenizer, a base of no public release.
 const NO_TEMPLATE: &[&str] = &[
-    "deepseek_v3_mini",
-    "deepseek_v3p2_mini",
+    "deepseek3(size=v3_mini)",
+    "deepseek3(size=v3p2_mini)",
     "deepseek_v4_base",
     "ergo_mini",
     "ernie55_flash_mini",
