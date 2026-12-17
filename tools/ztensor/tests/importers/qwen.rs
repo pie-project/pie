@@ -145,7 +145,11 @@ fn r1_distill_qwen_reads_a_release_whole() {
         qk_norm: false,
         experts: None,
     };
-    reads_whole("qwen25.poem", &["size=r1_distill_1p5b"], &qwen(&c).release());
+    reads_whole(
+        "qwen25.poem",
+        &["size=r1_distill_1p5b"],
+        &qwen(&c).release(),
+    );
 }
 
 /// Ternary-Bonsai's MLX pack (the vendor runtime's loaded weights, bf16):
