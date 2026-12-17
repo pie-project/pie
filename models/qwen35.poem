@@ -1,7 +1,8 @@
 # The Qwen 3.5 family: `def model(size, drafter, ...)` is the program its
 # arguments name (`-a size=d4b`), `qwen35(c)` the model of dimensions `c`,
 # which the families built on Qwen 3.5's trunk call. Its weights state no
-# dtype: the deployment's precisions hold them. Its kv rows are kept at the
+# dtype, unless `dtype` declares the trunk's projections at one: the
+# deployment's precisions hold the rest. Its kv rows are kept at the
 # `kv_dtype` it is given, else at the deployment's kv dtype.
 #
 # Served so far: the trunk (gated attention every `attn_every` layers,
