@@ -397,3 +397,33 @@ pub fn situ(
         ],
     )
 }
+
+/// [`situ`] over a routed chain's sorted gate-up rows into its sorted down input, the
+/// padding rows (`perm < 0`) skipped.
+pub fn situ_sorted(
+    ctx: &Ctx<'_>,
+    packed: Tensor,
+    intermediate: u32,
+    beta: f32,
+    up_cap: Option<f32>,
+    perm: Tensor,
+    y: Tensor,
+) -> Result<(), Error> {
+    const OP: &str = "linear.glu";
+    if beta == 0.0 {
+        return Err(refuse(OP, "beta is zero, and the gate divides by it"));
+    }
+    dtype_dispatch!(OP, packed.dtype, { Bf16 => () });
+    let cut = halves(OP, packed, intermediate, y)?;
+    ctx.fire(
+        Fire::at("linear/glu_packed.metal", "packed_situ_sorted").apply(cut.grid),
+        &[
+            cut.packed.arg(),
+            cut.y.arg_mut(),
+            cut.intermediate.arg(),
+            beta.arg(),
+            up_cap.unwrap_or(0.0).arg(),
+            perm.arg(),
+        ],
+    )
+}

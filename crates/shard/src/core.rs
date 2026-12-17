@@ -17,12 +17,21 @@ use engine::{StepDone, StepOutcome};
 
 use crate::vm_pool::GuestNeed;
 
-/// Backs the activation span at boot where the driver backs it on demand,
-/// and leaves the driver at its first (narrowest) activation rung: fires
-/// raise it through `EnsureFireTokens` to the rung that holds them, as the
-/// runtime's own pool does. A rung armed wider than a fire needs changes
-/// which recorded body serves it, and on a backend whose kernels are chosen
-/// per rung (Metal's dense ladder) that changes the logits.
+/// Backs at boot the activation span state can be placed in, where the
+/// driver backs the span on demand, and leaves the driver at its first
+/// (narrowest) activation rung: fires raise it through `EnsureFireTokens`
+/// to the rung that holds them, as the runtime's own pool does. A rung
+/// armed wider than a fire needs changes which recorded body serves it, and
+/// on a backend whose kernels are chosen per rung (Metal's dense ladder)
+/// that changes the logits.
+///
+/// State is placed below the top the pool keeps for the activation (the
+/// current rung's chunks, or the whole span where the driver states one).
+/// Where the driver states one, no state reaches the span and nothing is
+/// backed here: the rung's carve is the driver's own to back (`set_rung`),
+/// so an idle process holds the narrowest rung's activation, not the
+/// widest's. Where it states none, state may lie in the span above the
+/// narrowest rung, and the widest rung's chunks are backed for it.
 fn commit_boot_activation_span(
     driver: &mut dyn DeviceDriver,
     act_rungs: &[(u32, u32)],
@@ -33,9 +42,8 @@ fn commit_boot_activation_span(
     let Some(&(_, widest_chunks)) = act_rungs.last() else {
         return;
     };
-    let span_chunks = act_span_chunks.unwrap_or(widest_chunks);
-    if span_on_demand && span_chunks > 0 {
-        let _ = driver.commit_span(span_chunks.div_ceil(seg_chunks));
+    if span_on_demand && act_span_chunks.is_none() && widest_chunks > 0 {
+        let _ = driver.commit_span(widest_chunks.div_ceil(seg_chunks));
     }
 }
 
