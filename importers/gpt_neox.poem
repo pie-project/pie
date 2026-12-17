@@ -5,7 +5,7 @@
 # its field in the model's state.
 
 load("../models/gpt_neox.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb")
+load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "told")
 
 def read_hf(b, s, c):
     def uninterleaved(name):
@@ -34,6 +34,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: (
                 has("gpt_neox.embed_in.weight") and
                 has("gpt_neox.layers.0.attention.query_key_value.weight") and

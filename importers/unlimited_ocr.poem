@@ -5,7 +5,7 @@
 # in the model's state.
 
 load("../models/unlimited_ocr.poem", "config")
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight", "told")
 
 def pick(m, f):
     return getattr(m, f) if m != None else None
@@ -137,6 +137,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.sam_model.neck.0.weight"),
             extra = lambda b, s: read_hf(b, s, c),
         ),

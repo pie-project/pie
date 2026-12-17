@@ -3,7 +3,7 @@
 # MistralForCausalLM and MixtralForCausalLM safetensors. Each weight is read
 # under its canonical name, the path of its field in the model's state.
 
-load("./lib/codec.poem", "plain_decoder", "read_bank", "read_weight")
+load("./lib/codec.poem", "plain_decoder", "read_bank", "read_weight", "told")
 
 def read_hf(b, s):
     """Transformers' LlamaForCausalLM / MistralForCausalLM, under `model.`;
@@ -38,6 +38,7 @@ def checkpoints(b, s, m):
         return [
             checkpoint(
                 "hf",
+                told = told,
                 recognizes = lambda ckpt: (
                     has("model.embed_tokens.weight")
                     and has("model.layers.0.block_sparse_moe.gate.weight")
@@ -51,6 +52,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: plain_decoder(),
             extra = read_hf,
         ),

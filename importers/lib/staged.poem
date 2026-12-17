@@ -1,3 +1,5 @@
+load("./codec.poem", "notes_leaf")
+
 # An importer's reads, staged: `reads(b)` is a handle whose methods read as
 # `b`'s own do where weights are read, and only note each weight's tensors
 # where the reads are probed (`b.reads_weights` False), as the readers of
@@ -11,7 +13,7 @@ def reads(b):
 
     def note(w, names):
         if probing and w != None and names != None:
-            b.reads_leaf(w, names)
+            notes_leaf(b, w, names)
         return probing
 
     def read(w, name):

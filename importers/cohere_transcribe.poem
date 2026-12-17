@@ -1,6 +1,7 @@
 # How a release of the Cohere Transcribe family is read onto the program
 # `models/cohere_transcribe.poem` makes: its safetensors under NeMo's names.
 
+load("./lib/codec.poem", "told")
 load("./lib/conformer.poem", "ATTN_NEMO", "read_biased", "read_conformer_layer", "read_subsampler")
 
 # The subsampler's convolutions, by the field names
@@ -47,6 +48,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("encoder_decoder_proj.weight") and has("transf_decoder._embedding.token_embedding.weight"),
             extra = read_hf,
         ),

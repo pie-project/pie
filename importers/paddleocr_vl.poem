@@ -4,7 +4,7 @@
 # Each weight is read under its canonical name, the path of its field in the
 # model's state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight", "told")
 
 def read_tower(b, t):
     """The tower `t` (None where the part is cut): the SigLIP encoder under
@@ -65,6 +65,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("visual.vision_model.embeddings.patch_embedding.weight"),
             extra = read_hf,
         ),

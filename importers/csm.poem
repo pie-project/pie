@@ -4,7 +4,7 @@
 # the path of its field in the model's state.
 
 load("../models/csm.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor")
+load("./lib/codec.poem", "read_expr", "read_tensor", "notes_leaf", "told")
 
 def cast_to(expr, held, want):
     """`expr`, held as `held`, read as `want`: cast only where they differ (a
@@ -84,7 +84,7 @@ def checkpoints(b, s, m):
         books += [ac + "layers.{}.codebook".format(k) for k in range(c.codec_acoustic_books)]
         parts = []
         if not reads.reads_weights:
-            reads.reads_leaf(cm.quantizer.codes, [stem + leg for stem in books for leg in [".cluster_usage", ".embed_sum"]])
+            notes_leaf(reads, cm.quantizer.codes, [stem + leg for stem in books for leg in [".cluster_usage", ".embed_sum"]])
             books = []
         for k, stem in enumerate(books):
             usage = stem + ".cluster_usage"
@@ -142,6 +142,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda chk: has("backbone_model.layers.0.self_attn.q_proj.weight") and has("depth_decoder.codebooks_head.weight") and has("codec_model.upsample.conv.weight"),
             extra = lambda b, s: read(b, s),
         ),

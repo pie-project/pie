@@ -556,6 +556,145 @@ def land(reads, w, value):
     else:
         reads.push(tensor(w.name, value.cast(grouped(w)), grouped(w)))
 
+# The dtype a quantized leg holds as the release stores it.
+
+U8 = raw(dtype.u8)
+
+U32 = raw(dtype.u32)
+
+def _held(name, encodings):
+    """Whether the checkpoint holds `name` stored as one of `encodings`."""
+    return has(name) and stored(name) in encodings
+
+def _mlx(w, name):
+    """The dtype MLX's affine codes `name` (u32 words beside `.scales`) of
+    `w` hold, by the width and grouping their extents count: bf16 where no
+    dtype names them (they are read decoded)."""
+    columns = w.shape[-1]
+    words = shape(name)[-1]
+    groups = shape(scales_name(name[:-len(".weight")]))[-1]
+    if columns <= 0 or groups <= 0 or (32 * words) % columns != 0 or columns % groups != 0:
+        fail("`{}` packs {} words and {} scales a row over {} columns, which is no MLX affine width and grouping".format(name, words, groups, columns))
+    bits, group = 32 * words // columns, columns // groups
+    named = {
+        (8, 64): dtype.u8g64,
+        (4, 64): dtype.u4g64,
+        (4, 32): dtype.u4g32,
+        (2, 32): dtype.u2g32,
+        (2, 64): dtype.u2g64,
+        (2, 128): dtype.u2g128,
+    }
+    if (bits, group) in named:
+        return named[(bits, group)]
+    if bits in [2, 3, 4, 5, 6, 8]:
+        return dtype.bf16
+    fail("`{}` is stored at {} bits in groups of {}, MLX affine codes no read here takes".format(name, bits, group))
+
+def _fp8(name):
+    """The dtype the e4m3 codes `name` hold, by the scales beside them: block
+    factors (`_scale_inv`, or one factor a 128-square block or a projection
+    at `.weight_scale`), one a row (per-channel), or e8m0 exponents (MXFP8,
+    or block FP8 at a 128 or 32 square, as many as its blocks)."""
+    stem = name[:-len(".weight")] if name.endswith(".weight") else None
+    inv = name + "_scale_inv"
+    if has(inv):
+        return dtype.mxfp8 if stored(inv) in [U8, E8M0] else dtype.e4m3tile128
+    scale = stem + ".weight_scale" if stem != None else None
+    if scale != None and has(scale):
+        held = shape(scale)
+        if stored(scale) in [U8, E8M0]:
+            return dtype.mxfp8
+        count = 1
+        for n in held:
+            count *= n
+        if count == 1:
+            return dtype.e4m3tile128
+        if len(held) == 2 and held[0] == shape(name)[0] and held[1] == 1:
+            return dtype.e4m3g128
+        if factors_name(name) == scale:
+            return dtype.e4m3tile128
+    if _held(name + "_scale", [U8, E8M0]):
+        return dtype.mxfp8
+    exps = stem + ".scale" if stem != None else None
+    if exps != None and _held(exps, [E8M0]):
+        codes, held = shape(name), shape(exps)
+        for d, (br, bc) in [(dtype.mxfp8, (1, 32)), (dtype.fp8b32, (32, 32)), (dtype.fp8b128, (128, 128))]:
+            if len(codes) == 2 and len(held) == 2 and (codes[0] + br - 1) // br == held[0] and (codes[1] + bc - 1) // bc == held[1]:
+                return d
+    fail("`{}` holds e4m3 codes beside no scales a reader here names".format(name))
+
+def told(w, name):
+    """The dtype the leg `name` of `w` holds as the release stores it, where
+    its codes are quantized, by the scales the release keeps beside them:
+    MXFP4, NVFP4, block or per-channel FP8, MXFP8, MLX's affine codes. None
+    where it is stored plain (a float, or a quantization its own type
+    names)."""
+    held = stored(name)
+    stem = name[:-len(".weight")] if name.endswith(".weight") else None
+    beside = lambda leaf: stem + "." + leaf if stem != None else None
+    if held in [BF16, F32, raw(dtype.f16)]:
+        return None
+    if held == U32:
+        if stem != None and not has(stem + ".biases") and _held(scales_name(stem), [U8]):
+            return dtype.mxfp4
+        if stem != None and has(scales_name(stem)):
+            return _mlx(w, name)
+    if held == U8 and name.endswith("_blocks") and _held(name[:-len("_blocks")] + "_scales", [U8]):
+        return dtype.mxfp4
+    if held == U8 and stem != None and _held(beside("weight_scale"), [U8]) and not has(beside("weight_scale_2")):
+        return dtype.mxfp4
+    if held in [U8, raw(dtype.i8)]:
+        for scale in [name + "_scale", name + ".scale", name + "_scale_inv", beside("scale")]:
+            if scale != None and _held(scale, [U8, E8M0]) and shape(scale) and shape(scale)[-1] > 0 and shape(name)[-1] == 16 * shape(scale)[-1] and not has(scale + "2") and not has(scale + "_2"):
+                return dtype.mxfp4
+    if held == U8 and name.endswith(".weight_packed"):
+        packed = name[:-len(".weight_packed")]
+        if has(packed + ".weight_global_scale"):
+            return dtype.nvfp4
+        if _held(packed + ".weight_scale", [U8]):
+            return dtype.mxfp4
+    if held == E4M3:
+        return _fp8(name)
+    if held == U8 and stem != None and has(beside("weight_scale_2")):
+        return dtype.nvfp4
+    if held == U8 and _held(name + "_weight_scale", [E4M3]) and has(name + "_weight_scale_2"):
+        return dtype.nvfp4
+    if held in [U8, U32, raw(dtype.i8)]:
+        fail("`{}` holds {} codes beside no scales a reader here names".format(name, held))
+    return None
+
+def _flat(names):
+    """The tensor names `names` holds: a name, or lists of them."""
+    if type(names) == "string":
+        return [names]
+    out = []
+    for n in names:
+        out.extend(_flat(n))
+    return out
+
+def notes_leaf(reads, w, names):
+    """Notes, while the reads are probed, that `w` reads the tensors `names`
+    (a name, or lists of them), stating the dtype they hold as the release
+    stores them where they are quantized (`told`): what `w` is held at
+    where it is served as stored. Legs stored at two quantizations are
+    refused."""
+    if w == None or reads.reads_weights:
+        return
+    held = None
+    for name in _flat(names):
+        if not has(name):
+            continue
+        d = told(w, name)
+        if d == None:
+            continue
+        if held != None and held != d:
+            fail("`{}` reads legs stored {} and {}: a weight served as stored holds one dtype".format(w.name, held, d))
+        held = d
+    if held != None:
+        reads.reads_leaf(w, names, yields = held)
+    else:
+        reads.reads_leaf(w, names)
+
 # What a package calls.
 
 def kept(w):
@@ -820,7 +959,7 @@ def read_weight(b, w, names, rows = None, quantized = "refuse", part = None):
     """The weight `w` from its legs `names` (one name, or several joined
     along its rows): `codec.weight`."""
     if not b.reads_weights:
-        b.reads_leaf(w, names)
+        notes_leaf(b, w, names)
         if part != None:
             b.reads_part(part, names)
         return
@@ -831,7 +970,7 @@ def read_weight(b, w, names, rows = None, quantized = "refuse", part = None):
 def read_stack(b, w, legs, part = None):
     """The routed bank `w` from each expert's bf16 legs `legs[e]`: `codec.stack`."""
     if not b.reads_weights:
-        b.reads_leaf(w, legs)
+        notes_leaf(b, w, legs)
         if part != None:
             b.reads_part(part, legs)
         return
@@ -842,7 +981,7 @@ def read_stack(b, w, legs, part = None):
 def read_bank(b, w, experts, part = None):
     """The routed bank `w` from each expert's legs `experts[e]`: `codec.bank`."""
     if not b.reads_weights:
-        b.reads_leaf(w, experts)
+        notes_leaf(b, w, experts)
         if part != None:
             b.reads_part(part, experts, prefix = True)
         return
@@ -853,7 +992,7 @@ def read_bank(b, w, experts, part = None):
 def read_stacked_bank(b, w, stem, legs = None, part = None):
     """The routed bank `w` stored stacked under `stem`: `codec.stacked_bank`."""
     if not b.reads_weights:
-        b.reads_leaf(w, stem)
+        notes_leaf(b, w, stem)
         if part != None:
             b.reads_part(part, stem, prefix = True)
         return
@@ -864,7 +1003,7 @@ def read_stacked_bank(b, w, stem, legs = None, part = None):
 def read_tensor(b, w, name, part = None):
     """The weight `w` from the tensor `name` as it is stored: `b.read`."""
     if not b.reads_weights:
-        b.reads_leaf(w, name)
+        notes_leaf(b, w, name)
         if part != None:
             b.reads_part(part, name)
         return
@@ -887,7 +1026,7 @@ def read_expr(b, w, names, expr, part = None):
     `expr()` reads them: `b.read_expr`. `expr` is called only when weights
     are read, so it may ask the checkpoint (`shape`, `has`) what it holds."""
     if not b.reads_weights:
-        b.reads_leaf(w, names)
+        notes_leaf(b, w, names)
         if part != None:
             b.reads_part(part, names)
         return
@@ -901,7 +1040,7 @@ def read_fused(b, legs, name, axis = 0, rows = None, part = None):
     take them): `codec.fused`."""
     if not b.reads_weights:
         for w in legs:
-            b.reads_leaf(w, name)
+            notes_leaf(b, w, name)
         if part != None:
             b.reads_part(part, name)
         return

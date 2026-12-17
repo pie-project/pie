@@ -3,6 +3,7 @@
 # transformer alone, a bare transformer. Each weight is read under its
 # canonical name, the path of its field in the model's state.
 
+load("./lib/codec.poem", "told")
 load("../models/z_image.poem", "config")
 load("./lib/staged.poem", "via")
 
@@ -167,6 +168,7 @@ def checkpoints_of(c):
     # Its patch embedder: any pipeline holds tensors under `dit.`.
     return [checkpoint(
         "hf",
+        told = told,
         recognizes = lambda checkpoint: has("dit.all_x_embedder.2-1.weight"),
         extra = via(lambda reads, m: read(reads, m, "dit.")),
     )]

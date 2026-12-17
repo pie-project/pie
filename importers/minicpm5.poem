@@ -4,7 +4,7 @@
 # `mlp.switch_mlp.`. Each weight is read under its canonical name, the path
 # of its field in the model's state.
 
-load("./lib/codec.poem", "read_expr", "read_weight")
+load("./lib/codec.poem", "read_expr", "read_weight", "told")
 
 def read_bank(b, w, names):
     """The routed bank `w` from each expert's leg `names[e]`, stacked."""
@@ -59,6 +59,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             # GLM-4.5-Air stores these names too, its projections biased;
             # MiMo-V2-Flash too, its windowed layers holding attention sinks.
             recognizes = lambda ckpt: (

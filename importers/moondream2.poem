@@ -4,7 +4,7 @@
 # beside its weights. Each weight is read under its canonical name, the path of
 # its field in the model's state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight", "told")
 
 # Where the weights' directory holds the tokenizer: never `tokenizer.json`,
 # the name of the one the weights do not speak.
@@ -68,6 +68,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("model.text.wte"),
             extra = read_hf,
         ),

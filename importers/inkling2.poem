@@ -4,7 +4,7 @@
 # of its field in the model's state.
 
 load("../models/inkling2.poem", "config")
-load("./lib/codec.poem", "exponents", "flattened", "recip")
+load("./lib/codec.poem", "exponents", "flattened", "recip", "notes_leaf", "told")
 
 # Which layers attend in full, and which the loop runs, as the program
 # lays them out.
@@ -190,7 +190,7 @@ def read_hf(b, m, c, mlx, packed):
     pick = lambda native, renamed: renamed if mlx else native
 
     def note(w, names):
-        b.reads_leaf(w, names)
+        notes_leaf(b, w, names)
 
     def read(w, name):
         if probing:
@@ -360,6 +360,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             # Its relative-bias projection and its loop's message
             # queries are its own.
             recognizes = lambda ckpt: has("model.llm.layers.0.attn.wr_du.weight") and has("model.llm.middle_cycle_cross_pass_queries"),
@@ -369,6 +370,7 @@ def checkpoints(b, s, m):
         # queries' table.
         checkpoint(
             "mlx",
+            told = told,
             recognizes = lambda ckpt: has("model.language_model.embed_tokens.scales") and has("model.language_model.message_input.query"),
             extra = lambda b, s: read_hf(b, s, c, True, packed),
         ),

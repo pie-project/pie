@@ -4,7 +4,7 @@
 # its projections as stored). Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.poem", "read_weight")
+load("./lib/codec.poem", "read_weight", "told")
 
 def read_glimmer(b, s, trunk, lm_head):
     t = lambda leaf: trunk + leaf
@@ -39,11 +39,13 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: gated("model.language_model."),
             extra = lambda b, s: read_glimmer(b, s, "model.language_model.", "lm_head.weight"),
         ),
         checkpoint(
             "mlx",
+            told = told,
             recognizes = lambda ckpt: gated("language_model.model."),
             extra = lambda b, s: read_glimmer(b, s, "language_model.model.", "language_model.lm_head.weight"),
         ),

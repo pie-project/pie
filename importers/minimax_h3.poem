@@ -3,6 +3,7 @@
 # `te.`. Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
+load("./lib/codec.poem", "told")
 load("../models/minimax_h3.poem", "config")
 load("./lib/staged.poem", "via")
 
@@ -108,6 +109,7 @@ def checkpoints_of(c, m):
     matches_audio = lambda p: has(p + "audio_patch_proj.weight") if has_audio else (has(p + "video_patch_proj.weight") and not has(p + "audio_patch_proj.weight"))
     return [checkpoint(
         "hf",
+        told = told,
         recognizes = lambda checkpoint: has_prefix("dit.") and matches_audio("dit."),
         extra = via(lambda reads, m: read(reads, m, "dit.")),
     )]

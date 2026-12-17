@@ -3,7 +3,7 @@
 # 4's are (`./lib/experts.poem`).
 
 load("../models/gemma4_diffusion.poem", "config")
-load("./lib/codec.poem", "read_tensor")
+load("./lib/codec.poem", "read_tensor", "told")
 load("./lib/experts.poem", "read_routed")
 
 # A DiffusionGemma checkpoint is laid out as Hugging Face safetensors under
@@ -54,6 +54,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has(TRUNK + "self_conditioning.pre_norm.weight"),
             extra = lambda b, s: read_hf(b, s, c),
         ),

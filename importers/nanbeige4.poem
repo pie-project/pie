@@ -3,7 +3,7 @@
 # the path of its field in the model's state.
 
 load("../models/nanbeige4.poem", "config")
-load("./lib/codec.poem", "plain_decoder", "read_weight")
+load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
 
 # How a Nanbeige 4.3 checkpoint is laid out: Transformers' safetensors under
 # `model.`, as released (bf16).
@@ -31,6 +31,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: plain_decoder(),
             # A Llama stores the same names: its configuration tells it, the
             # rope's turn under the key of Transformers 4 and that of 5.

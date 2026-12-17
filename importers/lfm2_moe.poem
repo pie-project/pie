@@ -5,7 +5,7 @@
 # model's state.
 
 load("../models/lfm2_moe.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "squeezed")
+load("./lib/codec.poem", "read_expr", "read_tensor", "squeezed", "told")
 
 def read_bank(b, w, names):
     """A routed bank from each expert's plane, stacked on its leading axis."""
@@ -72,11 +72,13 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: trunk() and has(first + "expert_bias") and not has(first + "switch_mlp.down_proj.weight"),
             extra = lambda b, s: read_release(b, s, False),
         ),
         checkpoint(
             "mlx",
+            told = told,
             recognizes = lambda ckpt: trunk() and has(first + "switch_mlp.down_proj.weight"),
             extra = lambda b, s: read_release(b, s, True),
         ),

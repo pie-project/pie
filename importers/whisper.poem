@@ -1,7 +1,7 @@
 # How a release of the Whisper family is read onto the program
 # `models/whisper.poem` makes: Transformers' safetensors.
 
-load("./lib/codec.poem", "read_expr", "read_wb")
+load("./lib/codec.poem", "read_expr", "read_wb", "told")
 
 def read_hf(b, s):
     """Transformers' `WhisperForConditionalGeneration`: `model.encoder.`,
@@ -52,6 +52,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("model.encoder.conv1.weight") and has("model.decoder.embed_positions.weight"),
             extra = read_hf,
         ),

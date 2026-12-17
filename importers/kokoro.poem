@@ -4,7 +4,7 @@
 # state.
 
 load("../models/kokoro.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb")
+load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "told")
 
 def held_of(names):
     """The first of `names` the checkpoint holds: a weight-normed release
@@ -116,6 +116,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda chk: has("bert.embeddings.word_embeddings.weight") and (
                 has("decoder.generator.conv_post.weight") or has("decoder.generator.conv_post.weight_v")
             ),

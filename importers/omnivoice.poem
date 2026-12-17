@@ -5,7 +5,7 @@
 # path of its field in the model's state.
 
 load("../models/omnivoice.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor")
+load("./lib/codec.poem", "read_expr", "read_tensor", "told")
 
 def read_b(b, proj, stem, part = None):
     read_tensor(b, proj.w, stem + ".weight", part = part)
@@ -84,6 +84,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("audio_embeddings.weight") and has("audio_heads.weight") and has("llm.embed_tokens.weight"),
             extra = lambda b, s: read_release(b, s, c),
         ),

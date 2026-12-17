@@ -2,7 +2,7 @@
 # makes: each weight under its canonical name, the path of its field in
 # the model's state.
 
-load("./lib/codec.poem", "read_expr", "read_tensor")
+load("./lib/codec.poem", "read_expr", "read_tensor", "told")
 
 # How a Haru checkpoint is laid out (Hugging Face `lm.*`, `head.*`,
 # `codec.*`): the audio part's weights, the projectors' included, read as
@@ -102,6 +102,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("lm.embed_tokens.weight") and has("head.latent_proj.weight"),
             extra = lambda b, s: (read_lm(b, s), read_audio(b, s)),
         ),

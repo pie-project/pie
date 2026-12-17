@@ -3,7 +3,7 @@
 # in the model's state.
 
 load("../models/nomic_embed.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_wb", "read_weight")
+load("./lib/codec.poem", "read_expr", "read_wb", "read_weight", "told")
 
 def read_token_type(b, s, c, tt):
     """Type 0's row of `tt`, the whole of it where it holds one row (GTE's
@@ -68,16 +68,19 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("emb_ln.weight") and has("encoder.layers.0.attn.Wqkv.weight"),
             extra = lambda b, s: read_nomic(b, s, c),
         ),
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("new.embeddings.word_embeddings.weight") and has("new.encoder.layer.0.attention.qkv_proj.weight"),
             extra = lambda b, s: read_gte(b, s, c),
         ),
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("embeddings.word_embeddings.weight") and has("encoder.layer.0.attention.self.query.weight"),
             extra = lambda b, s: read_xlm_roberta(b, s, c),
         ),

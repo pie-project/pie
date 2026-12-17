@@ -6,7 +6,7 @@
 # field in the model's state.
 
 load("../models/mistral3.poem", "config")
-load("./lib/codec.poem", "flattened", "plain_decoder", "read_expr", "read_weight")
+load("./lib/codec.poem", "flattened", "plain_decoder", "read_expr", "read_weight", "told")
 
 def at(x, path):
     """The field at `path` below `x`, None where a step is None."""
@@ -86,11 +86,13 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and has(tower_prefix() + "patch_conv.weight"),
             extra = lambda b, s: read_safetensors(b, s, "language_model.model.", "language_model.lm_head.weight", tower = t),
         ),
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: plain_decoder(),
             extra = lambda b, s: read_safetensors(b, s, "model.", "lm_head.weight"),
         ),

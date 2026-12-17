@@ -2,6 +2,7 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
+load("./lib/codec.poem", "told")
 load("../models/hunyuan_video.poem", "config")
 load("./lib/staged.poem", "via")
 
@@ -210,6 +211,7 @@ def checkpoints_of(c):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: (
                 has("dit.context_embedder.proj_in.weight")
                 or has("transformer.context_embedder.proj_in.weight")

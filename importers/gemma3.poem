@@ -2,7 +2,7 @@
 # `models/gemma3.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "told")
 
 # A Gemma 3 checkpoint: Hugging Face safetensors under
 # `model.` (1B, text only) or `language_model.model.` beside
@@ -90,11 +90,13 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and _ours("model."),
             extra = lambda b, s: read_hf(b, s, "model.", False),
         ),
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("language_model.model.embed_tokens.weight") and _ours("language_model.model."),
             extra = lambda b, s: read_hf(b, s, "language_model.model.", True),
         ),

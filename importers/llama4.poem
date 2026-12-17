@@ -6,7 +6,7 @@
 # path of its field in the model's state.
 
 load("../models/llama4.poem", "config")
-load("./lib/codec.poem", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight")
+load("./lib/codec.poem", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight", "told")
 
 def at(x, path):
     """The field at `path` below `x`, None where a step is None."""
@@ -125,11 +125,13 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: routed_at("language_model.model."),
             extra = lambda b, s: read_safetensors(b, s, c, "language_model.model.", "language_model.lm_head.weight", tower = t),
         ),
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: routed_at("model."),
             extra = lambda b, s: read_safetensors(b, s, c, "model.", "lm_head.weight"),
         ),

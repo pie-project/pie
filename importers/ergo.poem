@@ -2,7 +2,7 @@
 # makes: each weight under its canonical name, the path of its field in
 # the model's state.
 
-load("./lib/codec.poem", "read_expr", "read_fused", "read_weight")
+load("./lib/codec.poem", "read_expr", "read_fused", "read_weight", "notes_leaf", "told")
 
 # How an Ergo checkpoint is laid out (`Amazon-FMR/Ergo`): its own names, the
 # attention's q, k and v fused, the router and the shared expert stored
@@ -14,7 +14,7 @@ def read_mxfp4_bank(b, w, codes_name, scale_name):
     and exponents as the release stores them, where `w` keeps them, else the
     tensor as stored."""
     if not b.reads_weights:
-        b.reads_leaf(w, codes_name)
+        notes_leaf(b, w, codes_name)
         return
     if w.dtype == dtype.mxfp4 and has(scale_name):
         b.extend([
@@ -68,6 +68,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("tok_embeddings.weight") and has("layers.0.post_attention_residual.scale"),
             extra = read_ergo,
         ),

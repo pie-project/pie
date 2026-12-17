@@ -2,6 +2,7 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
+load("./lib/codec.poem", "told")
 load("../models/ltx2.poem", "config")
 load("./lib/staged.poem", "via")
 
@@ -196,7 +197,7 @@ def checkpoints_of(c):
     return [
         # Its audio stream's attention to the video's: any pipeline holds
         # tensors under `dit.`.
-        checkpoint("hf", recognizes = lambda checkpoint: has("dit.transformer_blocks.0.audio_to_video_attn.to_q.weight"), extra = via(read)),
+        checkpoint("hf", told = told, recognizes = lambda checkpoint: has("dit.transformer_blocks.0.audio_to_video_attn.to_q.weight"), extra = via(read)),
     ]
 
 def checkpoints(b, s, m):

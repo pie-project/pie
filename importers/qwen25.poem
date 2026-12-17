@@ -5,7 +5,7 @@
 # field in the model's state.
 
 load("../models/qwen25.poem", "config")
-load("./lib/codec.poem", "plain_decoder", "read_weight")
+load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
 load("./lib/rope.poem", "turns_at")
 
 def read_hf(b, s):
@@ -33,6 +33,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: plain_decoder(biased = True),
             states = turns_at(config(**m.args).theta),
             extra = read_hf,

@@ -6,15 +6,15 @@
 # its field in the model's state.
 
 load("../models/ernie5.poem", "config")
-load("./lib/codec.poem", "land", "mxfp4_widened", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.poem", "land", "mxfp4_widened", "read_expr", "read_tensor", "read_weight", "notes_leaf", "told")
 
 def read_hc(b, hc, prefix):
     read_tensor(b, hc.base, prefix + ".bias")
     mp = prefix + ".mapping_proj.weight"
     alphas = [prefix + ".alpha_pre", prefix + ".alpha_post", prefix + ".alpha_res"]
     if not b.reads_weights:
-        b.reads_leaf(hc.dynamic, mp)
-        b.reads_leaf(hc.scale, alphas)
+        notes_leaf(b, hc.dynamic, mp)
+        notes_leaf(b, hc.scale, alphas)
         return
     b.read_expr(hc.dynamic, src(mp).permute([hc.dynamic.shape[1], hc.dynamic.shape[0]], [1, 0], stored(mp)))
     b.read_expr(hc.scale, concat(0, [src(a) for a in alphas]))
@@ -59,7 +59,7 @@ def read_experts(b, bank, n, leaf, count):
     names = [n("block_sparse_moe.experts.{}.{}.weight".format(e, leaf)) for e in range(count)]
     sc_names = [k + "_scale_inv" for k in names]
     if not b.reads_weights:
-        b.reads_leaf(bank, names)
+        notes_leaf(b, bank, names)
     elif bank.dtype in [dtype.mxfp4, dtype.mxfp4a8] and has(sc_names[0]):
         b.extend([
             tensor(bank.name, concat(0, [src(k).transmute([1] + bank.shape[1:], encoding(dtype.mxfp4)) for k in names]), encoding(dtype.mxfp4), shape = bank.shape),
@@ -130,6 +130,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.vha_postmix_U"),
             extra = lambda b, s: read_hf(b, s, c),
         ),

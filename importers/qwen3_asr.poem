@@ -4,7 +4,7 @@
 # at `thinker.lm_head`.
 
 load("../models/qwen3_asr.poem", "config")
-load("./lib/codec.poem", "mapped", "read_expr")
+load("./lib/codec.poem", "mapped", "read_expr", "told")
 
 TOWER = "thinker.audio_tower."
 
@@ -76,6 +76,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has(TOWER + "conv_out.weight"),
             extra = lambda b, s: read_hf(b, s, c),
         ),

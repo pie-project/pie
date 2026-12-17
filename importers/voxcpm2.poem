@@ -4,7 +4,7 @@
 # model's state.
 
 load("../models/voxcpm2.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb")
+load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "told")
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
@@ -57,6 +57,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda chk: has("base_lm.embed_tokens.weight") and has("feat_decoder.estimator.out_proj.weight") and has("residual_lm.norm.weight"),
             extra = lambda b, s: read(b, s),
         ),

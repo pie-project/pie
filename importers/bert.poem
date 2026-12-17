@@ -3,7 +3,7 @@
 # in the model's state.
 
 load("../models/bert.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "read_weight")
+load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "read_weight", "told")
 
 def read_hf(b, s, c, p, mpnet):
     """A Transformers `BertModel` (`mpnet`: `MPNetModel`) under the prefix `p`."""
@@ -47,6 +47,7 @@ def checkpoints(b, s, m):
         first = p + ("encoder.layer.0.attention.attn.q.weight" if mpnet else "encoder.layer.0.attention.self.query.weight")
         formats.append(checkpoint(
             "hf",
+            told = told,
             recognizes = (lambda p, first: lambda ckpt: has(p + "embeddings.word_embeddings.weight") and has(first))(p, first),
             extra = (lambda p, mpnet: lambda b, s: read_hf(b, s, c, p, mpnet))(p, mpnet),
         ))

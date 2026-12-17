@@ -6,14 +6,14 @@
 # canonical name, the path of its field in the model's state.
 
 load("../models/muse_spark.poem", "config")
-load("./lib/codec.poem", "read_fused", "read_stacked_bank", "read_tensor")
+load("./lib/codec.poem", "read_fused", "read_stacked_bank", "read_tensor", "notes_leaf", "told")
 
 def probed(b, w, names):
     """Whether the reads are probed, `w`'s tensors `names` noted if so: a
     reader below reads nothing then."""
     if b.reads_weights:
         return False
-    b.reads_leaf(w, names)
+    notes_leaf(b, w, names)
     return True
 
 def read_over(b, w, name, over):
@@ -125,6 +125,7 @@ def checkpoints(b, s, m):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [checkpoint(
         "hf",
+        told = told,
         # Its first residual gate: every multimodal release under
         # `model.language_model.` holds the table.
         recognizes = lambda checkpoint: has("model.language_model.layers.0.post_attention_residual_gate.gate"),

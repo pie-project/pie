@@ -3,7 +3,7 @@
 # the path of its field in the model's state.
 
 load("../models/timesfm2.poem", "config")
-load("./lib/codec.poem", "read_wb")
+load("./lib/codec.poem", "read_wb", "told")
 
 def read_res_b(b, blk, stem, hidden_leaf):
     read_wb(b, blk.hidden_layer, stem + "." + hidden_leaf)
@@ -72,4 +72,4 @@ def checkpoints(b, s, m):
             and has("horizon_ff_layer.output_layer.weight")
         )
         read = read_v20
-    return [checkpoint("hf", recognizes = recognizes, extra = read)]
+    return [checkpoint("hf", told = told, recognizes = recognizes, extra = read)]

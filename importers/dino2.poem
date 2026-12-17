@@ -3,7 +3,7 @@
 # the path of its field in the model's state.
 
 load("../models/dino2.poem", "config")
-load("./lib/codec.poem", "flattened", "read_wb")
+load("./lib/codec.poem", "flattened", "read_wb", "told")
 
 def read_hf(b, s, c, p):
     """`Dinov2Model` (`p` empty) or one under `dinov2.` (`p`)."""
@@ -57,11 +57,13 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: recognizes(c, "dinov2."),
             extra = lambda b, s: read_hf(b, s, c, "dinov2."),
         ),
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: not has("dinov2.embeddings.cls_token") and recognizes(c, ""),
             extra = lambda b, s: read_hf(b, s, c, ""),
         ),

@@ -3,7 +3,7 @@
 # name, the path of its field in the model's state.
 
 load("../models/gigachat4.poem", "config")
-load("./lib/codec.poem", "bank", "dequantized", "kept", "kind", "land", "read_expr", "read_weight")
+load("./lib/codec.poem", "bank", "dequantized", "kept", "kind", "land", "read_expr", "read_weight", "notes_leaf", "told")
 
 # How a GigaChat-4 checkpoint is laid out (Hugging Face `model.layers.`):
 # bf16, or (the releases) block FP8, widened to bf16 where the deployment
@@ -62,8 +62,8 @@ def read_gdn(b, g, n, c):
     ba_pick = lambda at: [h * 2 * per + at + i for h in range(c.k_heads) for i in range(per)]
     qkvz = n("self_attn.in_proj_qkvz.weight")
     if not b.reads_weights:
-        b.reads_leaf(g.in_qkv, qkvz)
-        b.reads_leaf(g.in_z, qkvz)
+        notes_leaf(b, g.in_qkv, qkvz)
+        notes_leaf(b, g.in_z, qkvz)
     elif has(n("self_attn.in_proj_qkvz.scales")):
         # mlx_lm's affine codes: their rows gathered as stored.
         b.read_gathered(g.in_qkv, qkvz, pick(0, c.k_dim) + pick(c.k_dim, c.k_dim) + pick(2 * c.k_dim, v_g))
@@ -103,7 +103,7 @@ def read_mla(b, a, n, c):
     if has(n("self_attn.embed_q.weight")):
         # mlx_lm splits the latent up-projection in two.
         if not b.reads_weights:
-            b.reads_leaf(a.kv_b_proj, [n("self_attn.embed_q.weight"), n("self_attn.unembed_out.weight")])
+            notes_leaf(b, a.kv_b_proj, [n("self_attn.embed_q.weight"), n("self_attn.unembed_out.weight")])
         else:
             mlx_kv_b(b, c, a.kv_b_proj, n("self_attn."))
     else:
@@ -125,7 +125,7 @@ def read_routed(b, f, n, c):
             # mlx_lm's stacked bank.
             read_weight(b, w, n("mlp.switch_mlp.{}.weight".format(leaf)))
         elif not b.reads_weights:
-            b.reads_leaf(w, names)
+            notes_leaf(b, w, names)
         elif kept(w):
             bank(b, w, [[k] for k in names])
         else:
@@ -165,6 +165,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.input_layernorm.gate_up_projection.weight"),
             extra = lambda b, s: read_hf(b, s, c),
         ),

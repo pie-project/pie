@@ -2,7 +2,7 @@
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
-load("./lib/codec.poem", "read_tensor", "read_wb", "read_weight")
+load("./lib/codec.poem", "read_tensor", "read_wb", "read_weight", "told")
 
 def read_hf(b, s, p):
     """Transformers' `BartModel` (bare) or `BartForConditionalGeneration`
@@ -50,6 +50,6 @@ def recognizes(p):
 def checkpoints(b, s, m):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [
-        checkpoint("hf", recognizes = recognizes(""), extra = lambda b, s: read_hf(b, s, "")),
-        checkpoint("hf", recognizes = recognizes("model."), extra = lambda b, s: read_hf(b, s, "model.")),
+        checkpoint("hf", told = told, recognizes = recognizes(""), extra = lambda b, s: read_hf(b, s, "")),
+        checkpoint("hf", told = told, recognizes = recognizes("model."), extra = lambda b, s: read_hf(b, s, "model.")),
     ]

@@ -7,7 +7,7 @@
 # canonical name, the path of its field in the model's state.
 
 load("../models/minimax_m3.poem", "config")
-load("./lib/codec.poem", "bank", "kept", "land", "mx_widened", "nvfp4_packed_bank", "nvfp4_packed_widened", "read_weight")
+load("./lib/codec.poem", "bank", "kept", "land", "mx_widened", "nvfp4_packed_bank", "nvfp4_packed_widened", "read_weight", "notes_leaf", "told")
 
 def lifted(w):
     """`w`'s shape, its cut axis (where ranks cut it) left for the stack
@@ -24,7 +24,7 @@ def read_experts(b, w, stems):
     code times its block's exponent); else the stored planes stacked as
     they are."""
     if not b.reads_weights:
-        b.reads_leaf(w, [stem + ".weight" for stem in stems] + [stem + ".weight_packed" for stem in stems])
+        notes_leaf(b, w, [stem + ".weight" for stem in stems] + [stem + ".weight_packed" for stem in stems])
         return
     if w.dtype in [dtype.nvfp4, dtype.nvfp4a4]:
         nvfp4_packed_bank(b, w, [[stem] for stem in stems])
@@ -92,6 +92,7 @@ def checkpoints(b, s, m):
     b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [checkpoint(
         "hf",
+        told = told,
         # Its first routed layer's router: every mlx conversion of a
         # multimodal release holds the table under this name.
         # Kimi K3's is there too, its first layer's attention unnormed.

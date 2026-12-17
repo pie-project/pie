@@ -3,7 +3,7 @@
 # `qkv_proj` and `gate_up_proj` fused. Each weight is read under its canonical
 # name, the path of its field in the model's state.
 
-load("./lib/codec.poem", "read_fused", "read_weight")
+load("./lib/codec.poem", "read_fused", "read_weight", "told")
 
 def read_hf(b, s):
     """Transformers' Phi3ForCausalLM, under `model.`: each layer's
@@ -27,6 +27,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: (
                 has("model.embed_tokens.weight")
                 and has("model.layers.0.self_attn.qkv_proj.weight")

@@ -2,7 +2,7 @@
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
-load("./lib/codec.poem", "read_tensor", "read_weight")
+load("./lib/codec.poem", "read_tensor", "read_weight", "told")
 
 def read_hf(b, s, p):
     """A Transformers ModernBERT under the prefix `p` (`model.` for
@@ -31,11 +31,13 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("model.embeddings.tok_embeddings.weight") and has("model.layers.0.attn.Wqkv.weight"),
             extra = lambda b, s: read_hf(b, s, "model."),
         ),
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("embeddings.tok_embeddings.weight") and has("layers.0.attn.Wqkv.weight"),
             extra = lambda b, s: read_hf(b, s, ""),
         ),

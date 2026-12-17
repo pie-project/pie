@@ -6,6 +6,7 @@
 # ([Q_0|K_0|V_0|Q_1|...]). Each weight is read under its canonical name, the
 # path of its field in the model's state.
 
+load("./lib/codec.poem", "notes_leaf", "told")
 load("../models/mimo2.poem", "config")
 
 FP8 = raw(dtype.e4m3)
@@ -112,7 +113,7 @@ def laid(name):
 
 def read_release(b, s, c):
     probing = not b.reads_weights
-    leaf = lambda w, names: b.reads_leaf(w, names) if probing else b.read(w, names)
+    leaf = lambda w, names: notes_leaf(b, w, names) if probing else b.read(w, names)
     leaf(s.embed, "model.embed_tokens.weight")
     leaf(s.final_norm.w, "model.norm.weight")
     leaf(s.head, "lm_head.weight")
@@ -153,7 +154,7 @@ def read_release(b, s, c):
         for bank, leg in [(f.gate, "gate"), (f.up, "up"), (f.down, "down")]:
             stems = [expert(e, leg) for e in range(bank.shape[0])]
             if probing:
-                b.reads_leaf(bank, [stem + ".weight" for stem in stems])
+                notes_leaf(b, bank, [stem + ".weight" for stem in stems])
             else:
                 packed_bank(b, bank, stems)
 
@@ -162,7 +163,7 @@ def v2_flash(b, s):
     name once read (probed, it holds the table, so it is told from releases
     of other families)."""
     if not b.reads_weights:
-        b.reads_leaf(s.embed, "model.embed_tokens.weight")
+        notes_leaf(b, s.embed, "model.embed_tokens.weight")
         return
     fail("MiMo-V2-Flash is not supported: its release stores q, k and v apart and its experts FP8 in 128-square blocks; the mimo2 entries read MiMo-V2.6's (its qkv fused, its experts MXFP4)")
 
@@ -174,11 +175,13 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("model.layers.0.self_attn.qkv_proj.weight") and not has("model.layers.0.mlp.gate_up_proj.weight"),
             extra = lambda b, s: read_release(b, s, c),
         ),
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("model.layers.0.self_attn.q_proj.weight") and has("model.layers.1.self_attn.attention_sink_bias"),
             extra = v2_flash,
         ),

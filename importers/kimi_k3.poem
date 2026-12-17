@@ -6,7 +6,7 @@
 # the path of its field in the model's state.
 
 load("../models/kimi_k3.poem", "config")
-load("./lib/codec.poem", "product", "squeezed")
+load("./lib/codec.poem", "product", "squeezed", "told")
 load("./lib/staged.poem", "reads")
 
 def _lifted(w):
@@ -163,6 +163,7 @@ def unsupported_gguf():
     """llama.cpp's GGUF of K3: recognized, to be refused by name."""
     return checkpoint(
         "gguf",
+        told = told,
         recognizes = lambda ckpt: text_attribute("general.architecture") == "kimi-k3",
         extra = lambda b, s: fail("Kimi-K3's GGUF format is not supported; import it from the safetensors release"),
     )
@@ -175,11 +176,13 @@ def checkpoints_of(c):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda chk: has("language_model.model." + kda) and (has("language_model.model." + first_mla_ix) == has_dsa),
             extra = lambda b, s: _huggingface(reads(b), c, s, "language_model.model.", "language_model.lm_head.weight"),
         ),
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda chk: has("model." + kda) and (has("model." + first_mla_ix) == has_dsa),
             extra = lambda b, s: _huggingface(reads(b), c, s, "model.", "lm_head.weight"),
         ),

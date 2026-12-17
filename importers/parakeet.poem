@@ -2,6 +2,7 @@
 # `models/parakeet.poem` makes: Transformers' `ParakeetForTDT` safetensors,
 # or mlx-community's repack of NeMo's own names.
 
+load("./lib/codec.poem", "told")
 load("./lib/conformer.poem", "ATTN_HF", "ATTN_NEMO", "read_biased", "read_conformer_layer", "read_zero_bias", "read_subsampler")
 
 def read_hf(b, s):
@@ -47,11 +48,13 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("encoder.subsampling.layers.0.weight") and has("joint.head.weight") and has("decoder.lstm.weight_ih_l0"),
             extra = read_hf,
         ),
         checkpoint(
             "mlx",
+            told = told,
             recognizes = lambda ckpt: has("encoder.pre_encode.conv.0.weight") and has("joint.joint_net.2.weight") and has("decoder.prediction.dec_rnn.lstm.0.Wx"),
             extra = read_mlx,
         ),

@@ -13,7 +13,7 @@
 # exponents with it.
 
 load("../models/hunyuan4.poem", "config")
-load("./lib/codec.poem", "kept", "land", "mx_widened", "read_expr", "read_stacked_bank", "read_tensor", "read_weight")
+load("./lib/codec.poem", "kept", "land", "mx_widened", "read_expr", "read_stacked_bank", "read_tensor", "read_weight", "told")
 
 def halved(width):
     """The interleaved pairs of a `width`-wide rope part, as halves."""
@@ -155,6 +155,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             # Its hyper-connections' head is its own.
             recognizes = lambda ckpt: has("model.hc_head.hc_head_fn"),
             extra = lambda b, s: read_hf(b, s, c),

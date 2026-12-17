@@ -2,7 +2,7 @@
 # makes (Parakeet, Nemotron ASR, Cohere Transcribe): its subsampler, its
 # conformer layers (by Transformers' names or NeMo's) and their BatchNorms.
 
-load("./codec.poem", "read_expr")
+load("./codec.poem", "notes_leaf", "read_expr")
 
 # A subsampler's convolutions, by the field names `subsampler` gives them
 # (`models/lib/conformer.poem`'s `CONVS`).
@@ -46,7 +46,7 @@ def read_pointwise(b, proj, stem, biased = False):
 def read_bn_rstd(b, w, var_name):
     """A BatchNorm's reciprocal root of its running variance (eps 1e-5)."""
     if not b.reads_weights:
-        b.reads_leaf(w, var_name)
+        notes_leaf(b, w, var_name)
         return
     held = stored(var_name)
     shape = w.shape

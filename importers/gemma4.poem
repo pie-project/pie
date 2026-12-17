@@ -3,7 +3,7 @@
 # the path of its field in the model's state.
 
 load("../models/gemma4.poem", "config")
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "told")
 load("./lib/experts.poem", "read_routed")
 
 # A Gemma 4 checkpoint: Hugging Face (`transformers`) and MLX
@@ -267,16 +267,19 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has(HF.trunk + "layers.0.layer_scalar"),
             extra = lambda b, s: read_safetensors(b, s, c, HF),
         ),
         checkpoint(
             "mlx",
+            told = told,
             recognizes = lambda ckpt: has(MLX.trunk + "layers.0.layer_scalar"),
             extra = lambda b, s: read_safetensors(b, s, c, MLX),
         ),
         checkpoint(
             "gguf",
+            told = told,
             recognizes = lambda ckpt: text_attribute("general.architecture") == "gemma4",
             extra = lambda b, s: read_gguf(b, s, c),
         ),

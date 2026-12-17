@@ -38,12 +38,12 @@ def checkpoints(b, s, m):
 "#;
 
 /// The probe beside the shipped models, and its importer beside SD 3.5's
-/// and the staging it loads, under `dir`: the source and the importer.
+/// and the staging and codec it loads, under `dir`: the source and the importer.
 fn source(dir: &std::path::Path) -> (Source, std::path::PathBuf) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let importers = dir.join("importers");
     std::fs::create_dir_all(importers.join("lib")).unwrap();
-    for file in ["sd35.poem", "lib/staged.poem"] {
+    for file in ["sd35.poem", "lib/staged.poem", "lib/codec.poem"] {
         std::fs::copy(root.join("importers").join(file), importers.join(file)).unwrap();
     }
     let importer = importers.join("probe.poem");

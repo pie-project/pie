@@ -27,6 +27,7 @@ mod a_program_serves_each_lane_its_parts_written_in_do;
 mod a_program_serves_one_drafter_of_a_group;
 mod a_program_serves_the_parts_its_checkpoint_holds;
 mod a_program_traces_what_its_knobs_state;
+mod a_quantized_leg_s_reader_states_the_dtype_it_holds;
 mod a_ragged_attention_joins_two_arms;
 mod a_read_laying_its_planes_anew_states_the_dtype_it_yields;
 mod a_read_resizes_a_table_as_torch_does;

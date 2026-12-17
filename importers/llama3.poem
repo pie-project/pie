@@ -5,7 +5,7 @@
 # `mtp.`. Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
-load("./lib/codec.poem", "plain_decoder", "read_weight")
+load("./lib/codec.poem", "plain_decoder", "read_weight", "told")
 
 def read_mtp(b, d):
     """The MTP head under `mtp.`, read as the part `mtp`."""
@@ -47,6 +47,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: plain_decoder(),
             extra = read_hf,
         ),

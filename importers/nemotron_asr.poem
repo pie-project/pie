@@ -1,6 +1,7 @@
 # How a release of the Nemotron-3.5 ASR Streaming family is read onto the
 # program `models/nemotron_asr.poem` makes: Transformers' safetensors.
 
+load("./lib/codec.poem", "told")
 load("../models/nemotron_asr.poem", "config")
 load("./lib/conformer.poem", "ATTN_HF", "read_biased", "read_conformer_layer", "read_subsampler")
 
@@ -43,6 +44,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("prompt_projector.linear_1.weight") and has("joint.head.weight") and has("decoder.lstm.weight_ih_l0"),
             extra = lambda b, s: read_hf(b, s, c),
         ),

@@ -2,6 +2,7 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
+load("./lib/codec.poem", "told")
 load("../models/wan2.poem", "config")
 load("./lib/staged.poem", "via")
 
@@ -226,6 +227,7 @@ def checkpoints_of(c):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda checkpoint: has("dit.condition_embedder.text_embedder.linear_1.weight"),
             extra = via(lambda reads, m: read(reads, m, "dit.")),
         ),

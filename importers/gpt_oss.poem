@@ -5,7 +5,7 @@
 # exponents), and the DFlash drafter's weights under `aux.`. Each weight is
 # read under its canonical name, the path of its field in the model's state.
 
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb")
+load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "notes_leaf", "told")
 
 # How it is laid out. Transformers banks each layer's
 # experts as `gate_up_proj_blocks` bytes; mlx_lm splits them into
@@ -90,17 +90,17 @@ def read_experts(b, mlp, ck, codes):
         # While probed, each bank's planes noted.
         if codes == HF_CODES:
             gate_up = ck("mlp.experts.gate_up_proj_blocks")
-            b.reads_leaf(mlp.gate, gate_up)
-            b.reads_leaf(mlp.up, gate_up)
-            b.reads_leaf(mlp.gate_bias, ck("mlp.experts.gate_up_proj_bias"))
-            b.reads_leaf(mlp.up_bias, ck("mlp.experts.gate_up_proj_bias"))
-            b.reads_leaf(mlp.down, ck("mlp.experts.down_proj_blocks"))
-            b.reads_leaf(mlp.down_bias, ck("mlp.experts.down_proj_bias"))
+            notes_leaf(b, mlp.gate, gate_up)
+            notes_leaf(b, mlp.up, gate_up)
+            notes_leaf(b, mlp.gate_bias, ck("mlp.experts.gate_up_proj_bias"))
+            notes_leaf(b, mlp.up_bias, ck("mlp.experts.gate_up_proj_bias"))
+            notes_leaf(b, mlp.down, ck("mlp.experts.down_proj_blocks"))
+            notes_leaf(b, mlp.down_bias, ck("mlp.experts.down_proj_bias"))
         else:
             for bank, bias, leg in [(mlp.gate, mlp.gate_bias, "gate_proj"), (mlp.up, mlp.up_bias, "up_proj"), (mlp.down, mlp.down_bias, "down_proj")]:
                 stem = ck("mlp.experts." + leg)
-                b.reads_leaf(bank, stem + ".weight")
-                b.reads_leaf(bias, stem + ".bias")
+                notes_leaf(b, bank, stem + ".weight")
+                notes_leaf(b, bias, stem + ".bias")
         return
     if codes == HF_CODES:
         # Each expert's gate and up rows interleaved, a gate row first.
@@ -164,11 +164,13 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = codes("model.layers.0.mlp.experts.gate_up_proj_blocks", HF_CODES),
             extra = lambda b, s: read_release(b, s, HF_CODES),
         ),
         checkpoint(
             "mlx",
+            told = told,
             recognizes = codes("model.layers.0.mlp.experts.gate_proj.weight", MLX_CODES),
             extra = lambda b, s: read_release(b, s, MLX_CODES),
         ),

@@ -1858,8 +1858,9 @@ impl Program {
     }
 
     /// The precision each weight `src` stores is held at, served as it is
-    /// stored, by the weight's name: the dtype its legs are stored at (an
-    /// artifact's encoding, a release's own quantization, or a plain
+    /// stored, by the weight's name: the dtype its reader states its read
+    /// yields (a release's quantized legs, the codec's `notes_leaf`), else
+    /// the dtype its legs' type states (an artifact's encoding, or a plain
     /// tensor's dtype), its activations read as they are, as the format
     /// reading `src` reads it. A weight reading
     /// none of the tensors `src` holds is left out; one whose legs are
@@ -1884,7 +1885,7 @@ impl Program {
         }
         let stored: BTreeSet<&str> = src.names().collect();
         let mut held = BTreeMap::new();
-        for (name, (w, names, yields)) in leaves {
+        for (name, (_, names, yields)) in leaves {
             // A weight stating its dtype holds it, whatever is stored.
             if !self.unstated.contains(&name) {
                 continue;
@@ -1903,7 +1904,7 @@ impl Program {
             // wide plane into them reads its bytes at theirs.
             let mut first: Option<(String, Dtype)> = None;
             for leg in names.iter().filter(|n| src.get(n).is_some()) {
-                let dtype = crate::import::stored_dtype(src, &w, leg)
+                let dtype = crate::import::stored_type(src, leg)
                     .map_err(|e| anyhow::anyhow!("`{}`: `{name}`: {e}", self.entry))?;
                 match &first {
                     None => first = Some((leg.clone(), dtype)),
@@ -2485,6 +2486,9 @@ struct Listed<'v> {
     recognizes: Value<'v>,
     states: Vec<crate::import::format::Stated>,
     extra: Value<'v>,
+    /// How the format tells the dtype a release's quantized leg holds
+    /// (`told(w, name)`), where it reads one.
+    told: Value<'v>,
 }
 
 impl<'v> Listed<'v> {
@@ -2540,10 +2544,77 @@ impl<'v> Listed<'v> {
                     recognizes,
                     states,
                     extra,
+                    told: field("told")?,
                 })
             })
             .collect()
     }
+}
+
+/// States, for each weight the format `format` reads whose read states no
+/// dtype it yields, the dtype its legs hold where their stored type states
+/// none (a release's quantized codes): what the format's `told(w, name)`
+/// tells of each. A format reading such a leg that states no `told` is
+/// refused, the leg named; so are legs told two dtypes.
+fn tell_unstated<'v>(
+    entry: &str,
+    format: &Listed<'v>,
+    src: &ztensor::Source,
+    eval: &mut Evaluator<'v, '_, '_>,
+    heap: Heap<'v>,
+) -> anyhow::Result<()> {
+    use crate::star::formats;
+    for (w, names) in formats::unstated_leaves() {
+        let legs: Vec<&String> = (names.iter())
+            .filter(|n| src.get(n).is_some() && crate::import::stored_type(src, n).is_err())
+            .collect();
+        let Some(first) = legs.first() else {
+            continue;
+        };
+        if format.told.is_none() {
+            anyhow::bail!(
+                "`{entry}`: its `{}` format reads `{first}` into `{}`, codes whose stored type \
+                 states no dtype, and states no `told` to tell it by \
+                 (`checkpoint(..., told = told)`)",
+                format.name,
+                w.name
+            );
+        }
+        let value = heap.alloc(crate::star::values::WeightValue::new(w.clone()));
+        let mut held: Option<(&String, Dtype)> = None;
+        for leg in legs {
+            let told = eval
+                .eval_function(format.told, &[value, heap.alloc(leg.as_str())], &[])
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "`{entry}`: `{}`: its `{}` format tells `{leg}`: {e}",
+                        w.name,
+                        format.name
+                    )
+                })?;
+            let Some(dtype) = told.downcast_ref::<crate::star::values::DtypeValue>() else {
+                anyhow::bail!(
+                    "`{entry}`: `{}`: its `{}` format tells `{leg}` {}, not the dtype it holds",
+                    w.name,
+                    format.name,
+                    told.get_type()
+                );
+            };
+            match held {
+                Some((was, d)) if d != dtype.0 => anyhow::bail!(
+                    "`{entry}`: `{}` reads `{was}` held {d:?} and `{leg}` held {:?}; a weight \
+                     served as stored holds one dtype",
+                    w.name,
+                    dtype.0
+                ),
+                _ => held = Some((leg, dtype.0)),
+            }
+        }
+        if let Some((_, dtype)) = held {
+            formats::note_leaf_yielding(&w, names, Some(dtype));
+        }
+    }
+    Ok(())
 }
 
 /// The configuration values a program's format `name` states (`states`): a
@@ -2714,6 +2785,10 @@ fn stated_of(
                 .map_err(|e| {
                     anyhow::anyhow!("`{entry}`: its `{}` format, probed: {e}", format.name)
                 })?;
+            if let Some(src) = src {
+                formats::note_reads();
+                tell_unstated(entry, format, src, &mut eval, heap)?;
+            }
         }
         Ok(())
     })?;

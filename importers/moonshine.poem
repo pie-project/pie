@@ -1,7 +1,7 @@
 # How a release of the Moonshine family is read onto the program
 # `models/moonshine.poem` makes: Transformers' safetensors.
 
-load("./lib/codec.poem", "read_expr")
+load("./lib/codec.poem", "read_expr", "told")
 
 def read_hf(b, s):
     """Transformers' `MoonshineForConditionalGeneration`."""
@@ -58,6 +58,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("model.encoder.groupnorm.weight") and has("model.encoder.conv3.weight") and has("model.decoder.norm.weight"),
             extra = read_hf,
         ),

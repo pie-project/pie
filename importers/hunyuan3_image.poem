@@ -2,6 +2,7 @@
 # weight is read under its canonical name, the path of its field in the
 # model's state.
 
+load("./lib/codec.poem", "told")
 load("../models/hunyuan3_image.poem", "config")
 load("./lib/staged.poem", "via")
 
@@ -119,7 +120,7 @@ def checkpoints_of(c):
         reads.read(m.trunk.final_norm.w, "model.ln_f.weight")
         read_rest(reads, m)
 
-    return [checkpoint("hf", recognizes = lambda checkpoint: has("model.wte.weight"), extra = via(read))]
+    return [checkpoint("hf", told = told, recognizes = lambda checkpoint: has("model.wte.weight"), extra = via(read))]
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`

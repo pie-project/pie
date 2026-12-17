@@ -3,7 +3,7 @@
 # in the model's state.
 
 load("../models/inkling.poem", "config")
-load("./lib/codec.poem", "flattened", "read_expr", "read_weight")
+load("./lib/codec.poem", "flattened", "read_expr", "read_weight", "notes_leaf", "told")
 
 # How an Inkling checkpoint is laid out: the language model under
 # `model.llm.`, its MLPs' gate and up projections interleaved row by row;
@@ -43,9 +43,9 @@ def read_routed(b, f, n, c):
     shared_w2 = n("mlp.shared_experts.shared_w2_weight")
     w13, w2 = n("mlp.experts.w13_weight"), n("mlp.experts.w2_weight")
     if not b.reads_weights:
-        b.reads_leaf(f.router, router)
-        b.reads_leaf(f.bias, gate_bias)
-        b.reads_leaf(f.scale, n("mlp.gate.global_scale"))
+        notes_leaf(b, f.router, router)
+        notes_leaf(b, f.bias, gate_bias)
+        notes_leaf(b, f.scale, n("mlp.gate.global_scale"))
         # NVFP4 routed experts are widened to join the shared ones' bf16.
         yields = dtype.bf16 if has(w13 + ".scale") else None
         b.reads_leaf(f.gate_up, [w13, shared_w13], yields = yields)
@@ -116,6 +116,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             # Its relative-bias projection and its short convolutions
             # are its own.
             recognizes = lambda ckpt: has("model.llm.layers.0.attn.wr_du.weight") and has("model.llm.layers.0.mlp_sconv.weight"),

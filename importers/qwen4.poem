@@ -3,7 +3,7 @@
 # canonical name, the path of its field in the model's state.
 
 load("../models/qwen4.poem", "config")
-load("./lib/codec.poem", "at_path", "flattened", "nvfp4_bank", "product", "read_bank", "read_expr", "read_fused", "read_tensor", "squeezed")
+load("./lib/codec.poem", "at_path", "flattened", "nvfp4_bank", "product", "read_bank", "read_expr", "read_fused", "read_tensor", "squeezed", "notes_leaf", "told")
 
 # How a Qwen 3.8 Flash Next checkpoint is laid out: transformers' names,
 # modelopt's NVFP4 export of them (each expert its own e2m1 planes, the
@@ -107,7 +107,7 @@ def read_rows(b, w, name, start, rows, part = None):
     """`w` from rows `start .. start + rows` of the tensor `name`:
     `b.read_rows`, its tensor noted while the reads are probed."""
     if not b.reads_weights:
-        b.reads_leaf(w, name)
+        notes_leaf(b, w, name)
         if part != None:
             b.reads_part(part, name)
         return
@@ -118,7 +118,7 @@ def read_rows(b, w, name, start, rows, part = None):
 def read_nvfp4_bank(b, w, experts, part = None):
     """The routed bank `w` from each expert's NVFP4 legs: `codec.nvfp4_bank`."""
     if not b.reads_weights:
-        b.reads_leaf(w, [[stem + ".weight" for stem in legs] for legs in experts])
+        notes_leaf(b, w, [[stem + ".weight" for stem in legs] for legs in experts])
         if part != None:
             b.reads_part(part, experts, prefix = True)
         return
@@ -369,6 +369,7 @@ def checkpoints(b, s, m):
     def format(layout):
         return checkpoint(
             layout.kind,
+            told = told,
             recognizes = recognizes(c, layers, layout),
             extra = lambda b, s: read(b, s, c, layout),
         )

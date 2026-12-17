@@ -4,7 +4,7 @@
 # `transformer.` names. Each weight is read under its canonical name, the
 # path of its field in the model's state.
 
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb")
+load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "told")
 
 def read_conv1d(b, proj, stem):
     """A Conv1D projection, stored `[in, out]`, read turned to `[out, in]`."""
@@ -33,11 +33,13 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("wte.weight") and has("wpe.weight") and has("h.0.attn.c_attn.weight"),
             extra = lambda b, s: read_hf(b, s, ""),
         ),
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: (
                 has("transformer.wte.weight") and has("transformer.wpe.weight") and
                 has("transformer.h.0.attn.c_attn.weight") and not has("wte.weight")

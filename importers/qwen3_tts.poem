@@ -3,7 +3,7 @@
 # code predictor, beside the speech tokenizer's codec (`decoder.`).
 
 load("../models/qwen3_tts.poem", "config")
-load("./lib/codec.poem", "at_path", "read_expr", "read_tensor", "read_wb", "read_weight")
+load("./lib/codec.poem", "at_path", "read_expr", "read_tensor", "read_wb", "read_weight", "notes_leaf", "told")
 
 def cast_to(expr, held, want):
     """`expr`, held as `held`, read as `want`: cast only where they differ (a
@@ -78,7 +78,7 @@ def checkpoints(b, s, m):
     def scaled(reads, w, name, by):
         """`w` the checkpoint tensor `name` times the declared factor `by`."""
         if not reads.reads_weights:
-            reads.reads_leaf(w, name)
+            notes_leaf(reads, w, name)
             return
         reads.push(tensor(w.name + ".scaled", src(name).scale_by(by), stored(name), shape = w.shape, internal = True))
         want = encoding(w.dtype)
@@ -87,7 +87,7 @@ def checkpoints(b, s, m):
     def negated(reads, w, name):
         """`w` the checkpoint tensor `name` negated."""
         if not reads.reads_weights:
-            reads.reads_leaf(w, name)
+            notes_leaf(reads, w, name)
             return
         reads.push(tensor(w.name + ".negated", src(name).scale(-1.0), stored(name), shape = w.shape, internal = True))
         want = encoding(w.dtype)
@@ -110,7 +110,7 @@ def checkpoints(b, s, m):
         books += [dec + "quantizer.rvq_rest.vq.layers.{}._codebook".format(k) for k in range(c.pred_books)]
         parts = []
         if not reads.reads_weights:
-            reads.reads_leaf(q.codes, [stem + leg for stem in books for leg in [".cluster_usage", ".embedding_sum"]])
+            notes_leaf(reads, q.codes, [stem + leg for stem in books for leg in [".cluster_usage", ".embedding_sum"]])
             books = []
         for k, stem in enumerate(books):
             # A book's codes are its embedding sums over its usage counts.
@@ -201,6 +201,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("talker.code_predictor.lm_head.0.weight") and has("talker.code_predictor.small_to_mtp_projection.weight") == (s.pred_proj != None),
             extra = lambda b, s: read(b, s),
         ),

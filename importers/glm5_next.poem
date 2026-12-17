@@ -7,7 +7,7 @@
 # its field in the model's state.
 
 load("../models/glm5_next.poem", "config")
-load("./lib/codec.poem", "bank", "dequantized", "flattened", "kept", "land", "product", "read_expr", "read_tensor", "read_weight", "squeezed")
+load("./lib/codec.poem", "bank", "dequantized", "flattened", "kept", "land", "product", "read_expr", "read_tensor", "read_weight", "squeezed", "notes_leaf", "told")
 
 # Reading a checkpoint: each weight from its tensor, as the release keeps it
 # (`hf`, its FP8 dequantized where the deployment holds another dtype) or
@@ -26,7 +26,7 @@ def leg(b, r, w, name, part = None):
     encoding, else dequantized to bf16 and encoded to `w`'s dtype; from mlx,
     as stored."""
     if not b.reads_weights:
-        b.reads_leaf(w, name)
+        notes_leaf(b, w, name)
         if part != None:
             b.reads_part(part, name)
         return
@@ -45,7 +45,7 @@ def bank_of(b, r, w, rows, part = None):
     expert dequantized and stacked; mlx's codes stacked."""
     names = [n for row in rows for n in row]
     if not b.reads_weights:
-        b.reads_leaf(w, names)
+        notes_leaf(b, w, names)
         if part != None:
             b.reads_part(part, names)
         return
@@ -230,11 +230,13 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: released(),
             extra = lambda b, s: read(b, s, c, reader(True)),
         ),
         checkpoint(
             "mlx",
+            told = told,
             # Its streams' mix is its own: every multimodal release under
             # `model.language_model.` holds the table.
             recognizes = lambda ckpt: has("model.language_model.layers.0.hc_attn_base") and not released(),

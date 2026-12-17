@@ -7,7 +7,7 @@
 # field in the model's state.
 
 load("../models/qwen3_moe.poem", "config")
-load("./lib/codec.poem", "read_bank", "read_weight")
+load("./lib/codec.poem", "read_bank", "read_weight", "told")
 load("./lib/rope.poem", "turns_at")
 
 def read_trunk(b, s, n):
@@ -44,12 +44,14 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("model.layers.0.self_attn.q_norm.weight") and has("model.layers.0.mlp.experts.0.down_proj.weight"),
             states = turns_at(config(**m.args).theta),
             extra = lambda b, s: read_hf(b, s, False),
         ),
         checkpoint(
             "mlx",
+            told = told,
             recognizes = lambda ckpt: has("model.layers.0.self_attn.q_norm.weight") and has("model.layers.0.mlp.switch_mlp.down_proj.weight"),
             states = turns_at(config(**m.args).theta),
             extra = lambda b, s: read_hf(b, s, True),

@@ -3,7 +3,7 @@
 # the path of its field in the model's state.
 
 load("../models/dino3.poem", "config")
-load("./lib/codec.poem", "flattened", "read_wb")
+load("./lib/codec.poem", "flattened", "read_wb", "told")
 
 def read_timm(b, s, c):
     """timm's DINOv3: `patch_embed.proj`, `cls_token`, `reg_token`,
@@ -58,6 +58,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: recognizes(c),
             extra = lambda b, s: read_timm(b, s, c),
         ),

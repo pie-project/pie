@@ -7,7 +7,7 @@
 # path of its field in the model's state.
 
 load("../models/glm5.poem", "config")
-load("./lib/codec.poem", "bank", "dequantized", "kept", "land", "read_tensor", "read_weight")
+load("./lib/codec.poem", "bank", "dequantized", "kept", "land", "read_tensor", "read_weight", "notes_leaf", "told")
 load("./lib/rope.poem", "turns_at")
 
 def named(a, at):
@@ -37,7 +37,7 @@ def read_experts(b, w, names, part = None):
     """A routed bank: as the release stores it where `w` keeps its encoding,
     else each expert dequantized to bf16 and encoded to `w`'s dtype."""
     if not b.reads_weights:
-        b.reads_leaf(w, names)
+        notes_leaf(b, w, names)
         if part != None:
             b.reads_part(part, names)
         return
@@ -70,7 +70,7 @@ def read_mtp(b, s, hidden):
     eh = at("eh_proj.weight")
     if not b.reads_weights:
         for w in [m.fc_embed, m.fc_hidden] if m != None else [None]:
-            b.reads_leaf(w, eh)
+            notes_leaf(b, w, eh)
         b.reads_part("mtp", eh)
     elif m != None:
         whole = dequantized(b, eh)
@@ -114,6 +114,7 @@ def checkpoints(b, s, m):
         b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
     return [checkpoint(
         "hf",
+        told = told,
         recognizes = lambda ckpt: has("model.layers.0.self_attn.kv_a_proj_with_mqa.weight"),
         # DeepSeek-V3.2 stores the same names, and GLM-5 the same names
         # at GLM-5.3's extents: the configuration tells them.

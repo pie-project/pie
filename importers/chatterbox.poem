@@ -4,7 +4,7 @@
 # name, the path of its field in the model's state.
 
 load("../models/chatterbox.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor")
+load("./lib/codec.poem", "read_expr", "read_tensor", "told")
 
 def held_of(names):
     """The first of `names` the checkpoint holds: a weight-normed release
@@ -153,6 +153,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda chk: has("speech_emb.weight") and has("tfmr.layers.0.self_attn.q_proj.weight") and has("flow.input_embedding.weight"),
             extra = lambda b, s: read(b, s),
         ),

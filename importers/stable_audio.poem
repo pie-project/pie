@@ -5,7 +5,7 @@
 # model's state.
 
 load("../models/stable_audio.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb")
+load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "told")
 
 def held_of(names):
     """The first of `names` the checkpoint holds: a weight-normed release
@@ -109,6 +109,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda chk: has("model.model.transformer.layers.0.self_attn.to_qkv.weight") and (
                 has("pretransform.model.decoder.layers.0.weight_v") or has("pretransform.model.decoder.layers.0.weight")
             ),

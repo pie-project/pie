@@ -6,7 +6,7 @@
 # field in the model's state.
 
 load("../models/falcon.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_weight")
+load("./lib/codec.poem", "read_expr", "read_weight", "told")
 
 def read_ln(b, ln, stem):
     read_weight(b, ln.w, stem + ".weight")
@@ -52,6 +52,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: (
                 has("transformer.word_embeddings.weight")
                 and has("transformer.h.0.self_attention.query_key_value.weight")

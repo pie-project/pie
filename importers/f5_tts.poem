@@ -4,7 +4,7 @@
 # model's state.
 
 load("../models/f5_tts.poem", "config")
-load("./lib/codec.poem", "read_wb")
+load("./lib/codec.poem", "read_wb", "told")
 
 PREFIX = "ema_model.transformer."
 
@@ -59,6 +59,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has(PREFIX + "proj_out.weight") and has(PREFIX + "text_embed.text_embed.weight"),
             extra = lambda b, s: read_release(b, s, c),
         ),

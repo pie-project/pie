@@ -7,8 +7,12 @@ each other as `//lib/…`, and a family loads them by a path relative to itself
 is [`importers/<family>.poem`](../importers)'s: its `checkpoints(b, s, m)`
 reads the family's dimensions as the family states them, loading
 `../models/<family>.poem` for its `config` (`config(**m.args)`, `m.args` the
-arguments the program was built with). An importer loads its family's file;
-no model's file loads an importer.
+arguments the program was built with). Each format it lists states how a
+release's quantized leg is told (`checkpoint(..., told = told)`, the codec's
+`told` reading the scales a release keeps beside its codes): codes no stored
+type names a dtype of are held at what it tells, and refused in a format
+that states none. An importer loads its family's file; no model's file
+loads an importer.
 
 | Name | Purpose |
 |---|---|

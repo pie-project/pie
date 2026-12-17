@@ -2,7 +2,7 @@
 # makes. Each weight is read under its canonical name, the path of its field
 # in the model's state.
 
-load("./lib/codec.poem", "read_tensor", "read_wb", "read_weight")
+load("./lib/codec.poem", "read_tensor", "read_wb", "read_weight", "told")
 
 def read_esmplusplus(b, s):
     """Synthyra's `ESMplusplusForMaskedLM`."""
@@ -27,6 +27,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: (
                 has("embed.weight") and
                 has("transformer.blocks.0.attn.layernorm_qkv.1.weight") and

@@ -4,7 +4,7 @@
 # of its field in the model's state.
 
 load("../models/florence2.poem", "config")
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_wb", "read_weight")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_wb", "read_weight", "told")
 
 def pick(m, f):
     """`m`'s field `f` (its item, `f` an index), None where `m` is."""
@@ -128,6 +128,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("language_model.model.shared.weight"),
             extra = lambda b, s: read_hf(b, s, c),
         ),

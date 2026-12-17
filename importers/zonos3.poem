@@ -3,7 +3,7 @@
 # queries one tensor of rows. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.poem", "read_expr", "read_tensor")
+load("./lib/codec.poem", "read_expr", "read_tensor", "told")
 
 def read_q(b, w, row):
     read_expr(b, w, "attnres_q.weight", lambda: src("attnres_q.weight").slice(0, row, 1).transmute(w.shape, stored("attnres_q.weight")))
@@ -65,6 +65,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "gguf",
+            told = told,
             recognizes = lambda ckpt: has("text_embd.weight") and has("attnres_q.weight"),
             extra = read_gguf,
         ),

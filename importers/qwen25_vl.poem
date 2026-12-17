@@ -3,7 +3,7 @@
 # `visual.`. Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
-load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight")
+load("./lib/codec.poem", "flattened", "read_expr", "read_tensor", "read_weight", "told")
 
 def read_tower(b, t):
     """The tower `t` (None where the part is cut) from `visual.`."""
@@ -57,6 +57,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("model.layers.0.self_attn.q_proj.bias") and has("visual.blocks.0.mlp.gate_proj.weight"),
             extra = read_hf,
         ),

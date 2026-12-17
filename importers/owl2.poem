@@ -3,7 +3,7 @@
 # the model's state.
 
 load("../models/owl2.poem", "config")
-load("./lib/codec.poem", "flattened", "read_expr", "read_wb", "read_weight")
+load("./lib/codec.poem", "flattened", "read_expr", "read_wb", "read_weight", "told")
 
 # How an OWLv2 checkpoint is laid out: Transformers'
 # `Owlv2ForObjectDetection`.
@@ -62,6 +62,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("owlv2.vision_model.embeddings.patch_embedding.weight") and has("objectness_head.dense2.weight"),
             extra = lambda b, s: read_hf(b, s, c),
         ),

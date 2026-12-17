@@ -4,7 +4,7 @@
 # `audio_decoder*`. Each weight is read under its canonical name, the path of
 # its field in the model's state.
 
-load("./lib/codec.poem", "dequantized", "kept", "land", "read_bank", "read_expr", "read_tensor")
+load("./lib/codec.poem", "dequantized", "kept", "land", "read_bank", "read_expr", "read_tensor", "told")
 
 def read_mtp(b, ml, pfx, emb_leaf):
     t = lambda w, leaf: read_tensor(b, w, pfx + "." + leaf, part = "audio")
@@ -79,6 +79,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and has("audio_decoder_mtp_shared.layers.0.enorm.weight"),
             extra = read_release,
         ),

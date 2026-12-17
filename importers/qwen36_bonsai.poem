@@ -3,7 +3,7 @@
 # name, the path of its field in the model's state.
 
 load("../models/qwen36_bonsai.poem", "config")
-load("./lib/codec.poem", "held", "read_expr", "read_fused", "read_tensor", "spelled")
+load("./lib/codec.poem", "held", "read_expr", "read_fused", "read_tensor", "spelled", "notes_leaf", "told")
 load("./lib/gguf.poem", "v_head_order")
 
 # How a Ternary-Bonsai checkpoint is read: Prism's GGUF, its three rotation
@@ -21,7 +21,7 @@ def read_over(b, w, name, over):
     """`w` from `over(src(name))`, as stored, then at `w`'s dtype: `b.read_over`,
     its tensor noted while the reads are probed."""
     if not b.reads_weights:
-        b.reads_leaf(w, name)
+        notes_leaf(b, w, name)
         return
     b.read_over(w, name, over)
 
@@ -208,11 +208,13 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "gguf",
+            told = told,
             recognizes = lambda ckpt: attribute_value(SIGN_VALUES_KEY) != None,
             extra = lambda b, s: read_gguf(b, s, c),
         ),
         checkpoint(
             "mlx",
+            told = told,
             recognizes = lambda ckpt: has("language_model.model.layers.0.linear_attn.in_proj_qkv.signs"),
             extra = lambda b, s: read_mlx(b, s),
         ),

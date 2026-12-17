@@ -2,7 +2,7 @@
 # `models/chronos.poem` makes. Each weight is read under its canonical name,
 # the path of its field in the model's state.
 
-load("./lib/codec.poem", "read_wb")
+load("./lib/codec.poem", "read_wb", "told")
 
 def read_res_b(b, blk, stem):
     read_wb(b, blk.hidden_layer, stem + ".hidden_layer")
@@ -51,6 +51,7 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: (
                 has("input_patch_embedding.hidden_layer.weight")
                 and has("output_patch_embedding.output_layer.weight")

@@ -3,7 +3,7 @@
 # in the model's state.
 
 load("../models/xlm_roberta.poem", "config")
-load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "read_weight")
+load("./lib/codec.poem", "read_expr", "read_tensor", "read_wb", "read_weight", "told")
 
 def read_linear(b, w, stem, part = None):
     read_weight(b, w.w if w != None else None, stem + ".weight", part = part)
@@ -50,11 +50,13 @@ def checkpoints(b, s, m):
     return [
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("embeddings.word_embeddings.weight") and has("encoder.layer.0.attention.self.query.weight"),
             extra = lambda b, s: read_hf(b, s, c, ""),
         ),
         checkpoint(
             "hf",
+            told = told,
             recognizes = lambda ckpt: has("roberta.embeddings.word_embeddings.weight") and has("roberta.encoder.layer.0.attention.self.query.weight"),
             extra = lambda b, s: read_hf(b, s, c, "roberta."),
         ),

@@ -3634,215 +3634,42 @@ fn agreed(src: &ztensor::Source, name: &str, expr: &Expr) -> Result<Encoding, Er
     Ok(first.clone())
 }
 
-/// The dtype a weight `w` served as its checkpoint stores it is held at,
-/// by its leg `name`: an artifact's encoding; MLX's affine codes at their
-/// width and grouping, or at bf16 where they are six bits wide; e4m3 codes
-/// by the scales beside them (block factors or one scale a projection,
-/// 128-square tiles; one a row, per-channel; e8m0 exponents, MXFP8); NVFP4
-/// pairs beside their tensor scale; MXFP4 codes beside their e8m0 exponents
-/// (u32 words beside `.scales`, `_blocks` bytes beside `_scales`, `.weight`
-/// or `.weight_packed` pairs beside `.weight_scale`); and a plain tensor at
-/// its own dtype. Each is told by the layout of the tensors beside it.
-pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Result<Dtype, Error> {
+/// The dtype the leg `name` is held at served as its checkpoint stores it,
+/// by what its stored type states alone: an artifact's encoding, or a plain
+/// float's own dtype. A leg whose codes are quantized by scales a release
+/// keeps beside them states no dtype of its own: its reader states the dtype
+/// it yields (`b.reads_leaf(w, names, yields = ...)`), and one that does not
+/// is refused.
+pub(crate) fn stored_type(src: &ztensor::Source, name: &str) -> Result<Dtype, Error> {
     let illegible = |detail: String| Error::Illegible {
-        name: w.name.clone(),
+        name: name.to_string(),
         detail,
     };
-    let stored = stored_encoding(src, name)?;
-    if let Encoding::Quant(spec) = &stored {
-        // A dtype stored in its own encoding, else the dtype whose format a
-        // container's block spelling is (a GGUF's MXFP4 blocks are MXFP4's
-        // codes and exponents interleaved), which an import lays out anew.
-        return Dtype::ALL
-            .into_iter()
-            .filter(|d| names_a_plane(*d))
-            .find(|d| encoding(*d) == stored)
-            .or_else(|| {
-                spec.term()
-                    .and_then(|f| Dtype::of_fmt(&f))
-                    .filter(|d| names_a_plane(*d))
-            })
-            .ok_or_else(|| illegible(format!("`{name}` is stored {stored:?}, which no dtype is")));
-    }
-    let Encoding::Raw(raw) = stored else {
-        unreachable!("an encoding is raw or quantized")
-    };
-    let stem = name.strip_suffix(".weight");
-    let has = |n: &str| src.get(n).is_some();
-    let beside = |leaf: &str| stem.map(|s| format!("{s}.{leaf}"));
-    match raw {
-        // MXFP4 as u32 words beside u8 e8m0 `.scales` and no `.biases`,
-        // which affine codes would hold.
-        DType::U32
-            if stem.is_some_and(|s| {
-                !has(&format!("{s}.biases"))
-                    && matches!(
-                        stored_encoding(src, &crate::scales_name(s)),
-                        Ok(Encoding::Raw(DType::U8))
-                    )
-            }) =>
-        {
-            Ok(Dtype::Mxfp4)
+    match stored_encoding(src, name)? {
+        Encoding::Quant(spec) => {
+            let stored = Encoding::Quant(spec.clone());
+            // A dtype stored in its own encoding, else the dtype whose format
+            // a container's block spelling is (a GGUF's MXFP4 blocks are
+            // MXFP4's codes and exponents interleaved).
+            Dtype::ALL
+                .into_iter()
+                .filter(|d| names_a_plane(*d))
+                .find(|d| encoding(*d) == stored)
+                .or_else(|| {
+                    spec.term()
+                        .and_then(|f| Dtype::of_fmt(&f))
+                        .filter(|d| names_a_plane(*d))
+                })
+                .ok_or_else(|| {
+                    illegible(format!("`{name}` is stored {stored:?}, which no dtype is"))
+                })
         }
-        // MXFP4 as `{stem}_blocks` bytes beside u8 e8m0 `{stem}_scales`.
-        DType::U8
-            if name.strip_suffix("_blocks").is_some_and(|s| {
-                matches!(
-                    stored_encoding(src, &format!("{s}_scales")),
-                    Ok(Encoding::Raw(DType::U8))
-                )
-            }) =>
-        {
-            Ok(Dtype::Mxfp4)
-        }
-        // MXFP4 stored a leg at a time: e2m1 pairs beside u8 e8m0
-        // `.weight_scale` exponents, where NVFP4's are e4m3 beside a
-        // `.weight_scale_2`.
-        DType::U8
-            if beside("weight_scale").is_some_and(|n| {
-                matches!(stored_encoding(src, &n), Ok(Encoding::Raw(DType::U8)))
-            }) && beside("weight_scale_2").is_none_or(|n| !has(&n)) =>
-        {
-            Ok(Dtype::Mxfp4)
-        }
-        // MXFP4 as e2m1 pairs (u8 or i8) beside e8m0 exponents named
-        // `{name}_scale`, `{name}.scale`, `{name}_scale_inv` or
-        // `{stem}.scale`, one a 32 values (a sixteenth of the codes' bytes),
-        // with no tensor scale beside them as NVFP4's e4m3 ones have.
-        DType::U8 | DType::I8
-            if ["_scale", ".scale", "_scale_inv"]
-                .iter()
-                .map(|leaf| format!("{name}{leaf}"))
-                .chain(beside("scale"))
-                .any(|scale| {
-                    let last = |n: &str| src.get(n).and_then(|t| t.shape().last().copied());
-                    matches!(
-                        stored_encoding(src, &scale),
-                        Ok(Encoding::Raw(DType::U8 | DType::E8m0))
-                    ) && last(&scale).is_some_and(|c| c > 0 && last(name) == Some(16 * c))
-                        && !has(&format!("{scale}2"))
-                        && !has(&format!("{scale}_2"))
-                }) =>
-        {
-            Ok(Dtype::Mxfp4)
-        }
-        // MXFP4 as `.weight_packed` e2m1 pairs beside u8 e8m0
-        // `.weight_scale` exponents, and no `.weight_global_scale`, which
-        // NVFP4's pairs keep beside theirs.
-        DType::U8
-            if name.strip_suffix(".weight_packed").is_some_and(|stem| {
-                matches!(
-                    stored_encoding(src, &format!("{stem}.weight_scale")),
-                    Ok(Encoding::Raw(DType::U8))
-                ) && !has(&format!("{stem}.weight_global_scale"))
-            }) =>
-        {
-            Ok(Dtype::Mxfp4)
-        }
-        DType::U32 if stored_mlx_codes(src, name)? => {
-            // No dtype holds codes at a width and grouping no affine row
-            // names (six bits, eight in groups of 128): they are read decoded.
-            if mlx_unnamed(src, w, name)?.is_some() {
-                return Ok(Dtype::Bf16);
-            }
-            let columns = w.shape.last().copied().unwrap_or(0);
-            let columns = i64::try_from(columns).expect("an extent inside i64");
-            mlx_stored(src, w, name, columns)
-        }
-        DType::E4m3 => {
-            let inv = format!("{name}_scale_inv");
-            if has(&inv) {
-                // MXFP8's e8m0 exponents may be named `_scale_inv` too;
-                // block FP8's factors are f32 or bf16.
-                if matches!(
-                    stored_encoding(src, &inv)?,
-                    Encoding::Raw(DType::U8 | DType::E8m0)
-                ) {
-                    return Ok(Dtype::Mxfp8);
-                }
-                return Ok(Dtype::E4m3tile128);
-            }
-            let scale = beside("weight_scale").filter(|n| has(n));
-            if let Some(scale) = &scale {
-                let shape = stored_shape(src, scale).unwrap_or_default();
-                let rows = stored_shape(src, name).and_then(|s| s.first().copied());
-                if matches!(
-                    stored_encoding(src, scale)?,
-                    Encoding::Raw(DType::U8 | DType::E8m0)
-                ) {
-                    return Ok(Dtype::Mxfp8);
-                }
-                if shape.iter().product::<i64>() == 1 {
-                    // One scale a projection, read as 128-square tiles every
-                    // one of which it scales.
-                    return Ok(Dtype::E4m3tile128);
-                }
-                if shape.len() == 2 && Some(shape[0]) == rows && shape[1] == 1 {
-                    return Ok(Dtype::E4m3g128);
-                }
-                if fp8_factors(src, name)?.as_deref() == Some(scale.as_str()) {
-                    return Ok(Dtype::E4m3tile128);
-                }
-            }
-            // MXFP8 is told by its exponents, not by their name: factors
-            // under the same name (block FP8's, at another block) are not.
-            if matches!(
-                stored_encoding(src, &format!("{name}_scale")),
-                Ok(Encoding::Raw(DType::U8 | DType::E8m0))
-            ) {
-                return Ok(Dtype::Mxfp8);
-            }
-            // E8m0 exponents at `{stem}.scale`, one a block, whose extents
-            // their count tells.
-            if let Some(scale) = beside("scale").filter(|n| has(n)) {
-                let codes = stored_shape(src, name).unwrap_or_default();
-                let exponents = stored_shape(src, &scale).unwrap_or_default();
-                let told = [Dtype::Mxfp8, Dtype::Fp8b32, Dtype::Fp8b128]
-                    .into_iter()
-                    .find(|d| {
-                        let (br, bc) = d.fp8_blocks().expect("a block-fp8 dtype");
-                        let blocks = |n: i64, b: u32| (n + i64::from(b) - 1) / i64::from(b);
-                        matches!(
-                            (&codes[..], &exponents[..]),
-                            ([n, k], [r, c]) if blocks(*n, br) == *r && blocks(*k, bc) == *c
-                        )
-                    });
-                if let (Some(dtype), Encoding::Raw(DType::E8m0)) =
-                    (told, stored_encoding(src, &scale)?)
-                {
-                    return Ok(dtype);
-                }
-            }
-            Err(illegible(format!(
-                "`{name}` holds e4m3 codes beside no scales a reader here names"
-            )))
-        }
-        DType::U8 if beside("weight_scale_2").is_some_and(|n| has(&n)) => Ok(Dtype::Nvfp4),
-        // The same stacked a bank at a time, the scales under
-        // `{name}_weight_scale` and `{name}_weight_scale_2`.
-        DType::U8
-            if matches!(
-                stored_encoding(src, &format!("{name}_weight_scale")),
-                Ok(Encoding::Raw(DType::E4m3))
-            ) && has(&format!("{name}_weight_scale_2")) =>
-        {
-            Ok(Dtype::Nvfp4)
-        }
-        // NVFP4 as `.weight_packed` e2m1 pairs beside a
-        // `.weight_global_scale`.
-        DType::U8
-            if name
-                .strip_suffix(".weight_packed")
-                .is_some_and(|stem| has(&format!("{stem}.weight_global_scale"))) =>
-        {
-            Ok(Dtype::Nvfp4)
-        }
-        plain @ (DType::Bf16 | DType::F16 | DType::F32) => Ok(plain),
-        // Integers are no weight's values: they are codes, and codes whose
-        // scales are not found are refused, never served as the bytes they
-        // are stored in.
-        codes => Err(illegible(format!(
-            "`{name}` holds {codes:?} codes beside no scales a reader here names"
+        Encoding::Raw(plain @ (DType::Bf16 | DType::F16 | DType::F32)) => Ok(plain),
+        // Codes are no weight's values: the scales beside them are the
+        // release's, and only its reader names the dtype they make.
+        Encoding::Raw(codes) => Err(illegible(format!(
+            "`{name}` holds {codes:?} codes, and its reader states no dtype its read yields \
+             (`b.reads_leaf(w, names, yields = ...)`)"
         ))),
     }
 }
@@ -4360,12 +4187,8 @@ mod tests {
         a_gather_over_k_quants_computes_over_their_decoded_values();
         an_expert_rank_loads_its_slots_of_a_bank();
         a_tensor_rank_loads_its_block_of_a_bank_cut_by_its_experts();
-        mxfp4_codes_are_told_as_mxfp4_however_they_are_spelled();
-        planes_beside_exponents_are_told_by_the_blocks_they_scale();
-        mlx_codes_no_dtype_holds_are_told_and_read_as_bf16();
+        mlx_codes_no_dtype_holds_are_read_as_bf16();
         banks_of_six_bit_codes_are_joined_expert_by_expert();
-        block_factors_are_told_from_exponents_under_the_same_name();
-        codes_whose_scales_are_not_found_are_refused();
         a_weight_of_no_whole_blocks_is_refused_by_name_and_extents();
     }
 
@@ -4465,8 +4288,8 @@ mod tests {
     }
 
     /// No dtype holds MLX's codes at three, five or six bits, so a weight
-    /// stored at them is told as bf16 and read decoded.
-    fn mlx_codes_no_dtype_holds_are_told_and_read_as_bf16() {
+    /// stored at them is read decoded, to bf16.
+    fn mlx_codes_no_dtype_holds_are_read_as_bf16() {
         let dir = tempfile::tempdir().expect("a scratch directory");
         let path = dir.path().join("model.zt");
         let mut writer = ztensor::Writer::create(&path).expect("the container opens");
@@ -4486,10 +4309,7 @@ mod tests {
         writer.finish().expect("the container closes");
         let src = ztensor::Source::open(&path).expect("it reads back");
         let w = Weight::sym("w", [128, 256], Dtype::Bf16);
-        let told = |name: &str| stored_dtype(&src, &w, name);
-        assert_eq!(told("b4.weight").expect("told"), Dtype::U4g64);
         for name in ["b3.weight", "b5.weight", "b6.weight"] {
-            assert_eq!(told(name).expect("told"), Dtype::Bf16, "{name}");
             let read = affine_decoded(&src, &w, name.to_string()).expect("it is read");
             let landed = read.last().expect("the weight lands");
             assert_eq!(
@@ -4500,7 +4320,6 @@ mod tests {
         }
     }
 
-    /// A container of zeroed planes, each at its leaf.
     /// A release's safetensors file of `planes` (name, shape, element,
     /// bytes an element), each zeros, under `dir`.
     fn planes_of(
@@ -4537,187 +4356,6 @@ mod tests {
         file.resize(file.len() + usize::try_from(at).expect("a size"), 0);
         std::fs::write(&path, file).expect("the release is written");
         checkpoint::file::snapshot::open(dir).expect("it reads back")
-    }
-
-    /// e4m3 codes beside `{stem}.weight_scale` are told by what it holds: one
-    /// plain factor a 128x128 block is block FP8, one a
-    /// row per-channel FP8, bytes a 32 MXFP8; factors of no such block are
-    /// refused, under whatever name.
-    fn block_factors_are_told_from_exponents_under_the_same_name() {
-        use ztensor::Leaf;
-        let dir = tempfile::tempdir().expect("a scratch directory");
-        let src = planes_of(
-            dir.path(),
-            &[
-                ("block.weight", &[256, 512], Leaf::E4M3, 1),
-                ("block.weight_scale", &[2, 4], Leaf::BF16, 2),
-                ("row.weight", &[256, 512], Leaf::E4M3, 1),
-                ("row.weight_scale", &[256, 1], Leaf::BF16, 2),
-                ("one.weight", &[256, 512], Leaf::E4M3, 1),
-                ("one.weight_scale", &[1], Leaf::BF16, 2),
-                ("mx.weight", &[256, 512], Leaf::E4M3, 1),
-                ("mx.weight_scale", &[256, 16], Leaf::U8, 1),
-                ("bank", &[2, 256, 512], Leaf::E4M3, 1),
-                ("bank_scale", &[2, 256, 16], Leaf::U8, 1),
-                ("odd.weight", &[256, 512], Leaf::E4M3, 1),
-                ("odd.weight_scale", &[4, 8], Leaf::BF16, 2),
-            ],
-        );
-        let w = Weight::sym("w", [256, 512], Dtype::Bf16);
-        for (name, want) in [
-            ("block.weight", Dtype::E4m3tile128),
-            ("row.weight", Dtype::E4m3g128),
-            ("one.weight", Dtype::E4m3tile128),
-            ("mx.weight", Dtype::Mxfp8),
-            ("bank", Dtype::Mxfp8),
-        ] {
-            assert_eq!(stored_dtype(&src, &w, name).expect("told"), want, "{name}");
-        }
-        let why = stored_dtype(&src, &w, "odd.weight").expect_err("no block is told");
-        assert!(why.to_string().contains("odd.weight"), "{why}");
-    }
-
-    /// Bytes are codes: NVFP4 where their scales are beside them, however a
-    /// release spells them, and refused by name where none are found. Plain
-    /// floats are told as they are.
-    fn codes_whose_scales_are_not_found_are_refused() {
-        use ztensor::Leaf;
-        let dir = tempfile::tempdir().expect("a scratch directory");
-        let src = planes_of(
-            dir.path(),
-            &[
-                ("bank", &[2, 8, 32], Leaf::U8, 1),
-                ("bank_weight_scale", &[2, 8, 4], Leaf::E4M3, 1),
-                ("bank_weight_scale_2", &[2], Leaf::F32, 4),
-                ("half", &[2, 8, 32], Leaf::U8, 1),
-                ("half_weight_scale", &[2, 8, 4], Leaf::E4M3, 1),
-                ("bare.weight", &[8, 32], Leaf::U8, 1),
-                ("signed.weight", &[8, 32], Leaf::I8, 1),
-                ("words.weight", &[8, 8], Leaf::U32, 4),
-                ("plain.weight", &[8, 64], Leaf::BF16, 2),
-            ],
-        );
-        let w = Weight::sym("w", [8, 64], Dtype::Bf16);
-        assert_eq!(stored_dtype(&src, &w, "bank").expect("told"), Dtype::Nvfp4);
-        let plain = stored_dtype(&src, &w, "plain.weight").expect("told");
-        assert_eq!(plain, Dtype::Bf16);
-        for name in ["half", "bare.weight", "signed.weight", "words.weight"] {
-            let why = stored_dtype(&src, &w, name).expect_err(name);
-            assert!(why.to_string().contains(name), "{why}");
-        }
-    }
-
-    /// Planes beside `{stem}.scale` e8m0 exponents: e4m3 codes
-    /// are told by the block one exponent scales (1x32, 32x32, 128x128), i8
-    /// pairs beside one a 32 as MXFP4; codes beside exponents of no such
-    /// block are refused.
-    fn planes_beside_exponents_are_told_by_the_blocks_they_scale() {
-        let dir = tempfile::tempdir().expect("a scratch directory");
-        let path = dir.path().join("model.zt");
-        let mut writer = ztensor::Writer::create(&path).expect("the container opens");
-        use ztensor::Leaf::{E4M3, E8M0};
-        for (name, shape, leaf) in [
-            ("expert.scale", [256, 8], E8M0),
-            ("expert.weight", [256, 128], ztensor::Leaf::I8),
-            ("odd.scale", [256, 1], E8M0),
-            ("odd.weight", [256, 256], E4M3),
-            ("row.scale", [256, 8], E8M0),
-            ("row.weight", [256, 256], E4M3),
-            ("tile128.scale", [2, 2], E8M0),
-            ("tile128.weight", [256, 256], E4M3),
-            ("tile32.scale", [8, 8], E8M0),
-            ("tile32.weight", [256, 256], E4M3),
-        ] {
-            let bytes = vec![0u8; (shape[0] * shape[1]) as usize];
-            writer
-                .add(name, shape.to_vec(), leaf, &bytes)
-                .expect("a plane lands");
-        }
-        writer.finish().expect("the container closes");
-        let src = ztensor::Source::open(&path).expect("it reads back");
-        let w = Weight::sym("w", [256, 256], Dtype::Bf16);
-        for (name, want) in [
-            ("expert.weight", Dtype::Mxfp4),
-            ("row.weight", Dtype::Mxfp8),
-            ("tile32.weight", Dtype::Fp8b32),
-            ("tile128.weight", Dtype::Fp8b128),
-        ] {
-            assert_eq!(stored_dtype(&src, &w, name).expect("told"), want, "{name}");
-        }
-        let why = stored_dtype(&src, &w, "odd.weight").expect_err("no block is told");
-        assert!(why.to_string().contains("odd.weight"), "{why}");
-    }
-
-    /// MXFP4 codes beside u8 e8m0 exponents are told as MXFP4 in each
-    /// spelling a checkpoint stores them in (u32 words beside `.scales`,
-    /// `_blocks` beside `_scales`, `.weight` bytes beside `.weight_scale`,
-    /// `.weight_packed` beside `.weight_scale`, bytes beside `_scale`,
-    /// `.scale` or `_scale_inv` a sixteenth as wide), where affine words beside
-    /// bf16 `.scales` and `.biases` keep their width and grouping and NVFP4
-    /// pairs beside e4m3 scales and a tensor scale stay NVFP4.
-    fn mxfp4_codes_are_told_as_mxfp4_however_they_are_spelled() {
-        const R: u64 = 8;
-        const C: u64 = 64;
-        let dir = tempfile::tempdir().expect("a scratch directory");
-        let path = dir.path().join("model.zt");
-        let mut planes: Vec<(&str, Vec<u64>, ztensor::Leaf, u64)> = Vec::new();
-        let mut add = |name, shape, leaf, width| planes.push((name, shape, leaf, width));
-        add("mlx.weight", vec![R, C / 8], ztensor::Leaf::U32, 4);
-        add("mlx.scales", vec![R, C / 32], ztensor::Leaf::U8, 1);
-        add("affine.weight", vec![R, C / 8], ztensor::Leaf::U32, 4);
-        add("affine.scales", vec![R, C / 64], ztensor::Leaf::BF16, 2);
-        add("affine.biases", vec![R, C / 64], ztensor::Leaf::BF16, 2);
-        add("hf_blocks", vec![R, C / 32, 16], ztensor::Leaf::U8, 1);
-        add("hf_scales", vec![R, C / 32], ztensor::Leaf::U8, 1);
-        add("leg.weight", vec![R, C / 2], ztensor::Leaf::U8, 1);
-        add("leg.weight_scale", vec![R, C / 32], ztensor::Leaf::U8, 1);
-        add("packed.weight_packed", vec![R, C / 2], ztensor::Leaf::U8, 1);
-        add("packed.weight_scale", vec![R, C / 32], ztensor::Leaf::U8, 1);
-        add("ctnv.weight_packed", vec![R, C / 2], ztensor::Leaf::U8, 1);
-        add("ctnv.weight_scale", vec![R, C / 16], ztensor::Leaf::U8, 1);
-        add("ctnv.weight_global_scale", vec![], ztensor::Leaf::F32, 4);
-        add("nv.weight", vec![R, C / 2], ztensor::Leaf::U8, 1);
-        add("nv.weight_scale", vec![R, C / 16], ztensor::Leaf::E4M3, 1);
-        add("nv.weight_scale_2", vec![], ztensor::Leaf::F32, 4);
-        add("bank", vec![2, R, C / 2], ztensor::Leaf::U8, 1);
-        add("bank_scale", vec![2, R, C / 32], ztensor::Leaf::U8, 1);
-        add("dotted", vec![R, C / 2], ztensor::Leaf::U8, 1);
-        add("dotted.scale", vec![R, C / 32], ztensor::Leaf::U8, 1);
-        add("expert.weight", vec![R, C / 2], ztensor::Leaf::I8, 1);
-        add(
-            "expert.weight_scale_inv",
-            vec![R, C / 32],
-            ztensor::Leaf::E8M0,
-            1,
-        );
-        add("odd", vec![R, C / 2], ztensor::Leaf::U8, 1);
-        add("odd_scale", vec![R, C / 16], ztensor::Leaf::U8, 1);
-        // A container is written in its names' order.
-        planes.sort_by(|a, b| a.0.cmp(b.0));
-        let mut writer = ztensor::Writer::create(&path).expect("the container opens");
-        for (name, shape, leaf, width) in planes {
-            let bytes = vec![0u8; (shape.iter().product::<u64>() * width) as usize];
-            writer
-                .add(name, shape, leaf, &bytes)
-                .expect("a plane lands");
-        }
-        writer.finish().expect("the container closes");
-        let src = ztensor::Source::open(&path).expect("it reads back");
-        let w = Weight::sym("w", [R, C], Dtype::Bf16);
-        let told = |name: &str| stored_dtype(&src, &w, name).expect("a dtype is told");
-        assert_eq!(told("mlx.weight"), Dtype::Mxfp4);
-        assert_eq!(told("hf_blocks"), Dtype::Mxfp4);
-        assert_eq!(told("leg.weight"), Dtype::Mxfp4);
-        assert_eq!(told("packed.weight_packed"), Dtype::Mxfp4);
-        assert_ne!(told("ctnv.weight_packed"), Dtype::Mxfp4);
-        assert_eq!(told("affine.weight"), Dtype::U4g64);
-        assert_eq!(told("nv.weight"), Dtype::Nvfp4);
-        assert_eq!(told("bank"), Dtype::Mxfp4);
-        assert_eq!(told("dotted"), Dtype::Mxfp4);
-        assert_eq!(told("expert.weight"), Dtype::Mxfp4);
-        // Bytes beside a scale of another extent are told as nothing.
-        let why = stored_dtype(&src, &w, "odd").expect_err("no scales are found");
-        assert!(why.to_string().contains("odd"), "{why}");
     }
 
     /// A bank of four experts cut along its experts over two tensor ranks:
