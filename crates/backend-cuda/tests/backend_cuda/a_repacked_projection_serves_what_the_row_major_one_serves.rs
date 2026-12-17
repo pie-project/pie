@@ -285,35 +285,12 @@ fn tiled_repack_load_populates_and_hits_blob_cache_on_second_boot() {
     let mut b = poem::import::Builder::new(&src, 1, poem::Platform::Cuda);
     b.read_own(&micro.embed).expect("read embed");
     b.read_own(&micro.proj).expect("read proj");
-    let mut contract = b.build();
+    // The tiled declaration states the on-arrival `U4g64 -> U4g64tiled`
+    // repack (codes and factors) itself.
+    let contract = b.build();
     drop(src);
-    // Express the on-arrival `U4g64 -> U4g64tiled` repack (codes + factors),
-    // identical to what `poem::import` emits when loading an untiled 4-bit
-    // checkpoint onto CUDA.
-    for t in &mut contract.tensors {
-        if t.name == "proj" {
-            let to = checkpoint::contract::TensorType::new(
-                vec![HIDDEN as i64, HIDDEN as i64],
-                t.encoding.clone(),
-            );
-            t.expr = t
-                .expr
-                .clone()
-                .repack(checkpoint::types::RepackLayout::TiledAffineU4Weight, to);
-        } else if t.name == "proj.scales" || t.name == "proj.biases" {
-            let to = checkpoint::contract::TensorType::new(
-                vec![HIDDEN as i64, (HIDDEN / 64) as i64],
-                t.encoding.clone(),
-            );
-            t.expr = t
-                .expr
-                .clone()
-                .repack(checkpoint::types::RepackLayout::TiledAffineFactor, to);
-        }
-    }
-    let mut target =
+    let target =
         checkpoint::plan::StorageTarget::for_backend(checkpoint::types::BackendKind::Cuda, 0, 1);
-    target.tile_map_mask |= checkpoint::plan::TILE_MAP_REPACK;
     let plan = checkpoint::plan::compile_streaming(&meta, &contract, target)
         .expect("compile tiled repack streaming plan");
 
