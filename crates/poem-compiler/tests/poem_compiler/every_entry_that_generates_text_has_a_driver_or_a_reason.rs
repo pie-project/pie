@@ -64,15 +64,12 @@ const NO_TEXT: &[&str] = &[
     "flan_t5_large",
     "flan_t5_xl",
     "flan_t5_xxl",
-    "florence2_base",
-    "florence2_large",
-    "florence2_mini",
+    "florence2",
     "flux1_mini",
     "flux3_klein",
     "flux3_klein_mini",
     "gemma4_diffusion_26b_a4b",
-    "granite_docling_2b",
-    "granite_docling_2b_mini",
+    "granite_docling",
     "hunyuan_video_13b",
     "hunyuan_video_mini",
     "hunyuanimage3_80b_a13b",
@@ -89,8 +86,7 @@ const NO_TEXT: &[&str] = &[
     "minimax_h3_image",
     "minimax_h3_image_mini",
     "minimax_h3_mini",
-    "moondream2_2b",
-    "moondream2_mini",
+    "moondream2",
     "moonshine_base",
     "moonshine_mini",
     "moonshine_tiny",
@@ -103,8 +99,7 @@ const NO_TEXT: &[&str] = &[
     "owlv2_large_patch14_ensemble",
     "parakeet_mini",
     "parakeet_tdt_0p6b_v3",
-    "pi0_base",
-    "pi0_mini",
+    "pi0",
     "qwen3_asr_0p6b",
     "qwen3_asr_1p7b",
     "qwen3_asr_1p7b_mini",
@@ -130,8 +125,7 @@ const NO_TEXT: &[&str] = &[
     "siglip2_mini",
     "siglip2_so400m_patch14_384",
     "siglip_so400m_patch14_384",
-    "smolvla_base",
-    "smolvla_mini",
+    "smolvla",
     "stable_audio_mini",
     "stable_audio_open_1p0",
     "t5_mini",
@@ -139,10 +133,7 @@ const NO_TEXT: &[&str] = &[
     "timesfm_2p0_500m",
     "timesfm_2p5_200m",
     "umt5_xxl",
-    "unlimited_ocr_3b",
-    "unlimited_ocr_mini",
-    "unlimited_svg_3b",
-    "unlimited_svg_mini",
+    "unlimited_ocr",
     "vggt_1b",
     "vggt_mini",
     "vit_base_patch16_224",
@@ -207,7 +198,8 @@ fn root() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
 }
 
-/// The entries of `models/`: the files that bind `MODEL`.
+/// The entries of `models/`: the files that bind `MODEL`, and the families
+/// that define `def model(`, each by its stem.
 fn entries() -> BTreeSet<String> {
     let dir = root().join("models");
     std::fs::read_dir(&dir)
@@ -221,7 +213,7 @@ fn entries() -> BTreeSet<String> {
                 .to_string();
             let text = std::fs::read_to_string(&path).ok()?;
             text.lines()
-                .any(|line| line.starts_with("MODEL = "))
+                .any(|line| line.starts_with("MODEL = ") || line.starts_with("def model("))
                 .then_some(name)
         })
         .collect()
