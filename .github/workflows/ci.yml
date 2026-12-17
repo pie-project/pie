@@ -97,20 +97,35 @@ jobs:
       # `--all-targets` so benches and `tests/*.rs` that stopped compiling
       # are red here rather than nowhere.
       - name: cargo build (all targets)
-        run: cargo build --workspace --all-targets --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda
-      # nextest runs the test binaries side by side, where `cargo test` runs
-      # them one after another. It tests the package set the build above
-      # built, so it links what is already compiled rather than unifying
-      # features anew. inferlet holds the workspace's one doctest.
+        id: workspace-build
+        shell: bash
+        run: |
+          cargo build --workspace --all-targets --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda \
+            --message-format=json-render-diagnostics |
+            jq -ers '
+              map(select(.reason == "compiler-artifact" and .target.name == "backend_cerebras"
+                and .target.kind == ["lib"] and .profile.test and .executable != null))
+              | if length == 1 then .[0].executable
+                else error("expected one backend_cerebras unit test binary") end
+            ' > "$RUNNER_TEMP/backend-cerebras-test"
+      # The unit tests share the planner cache within one process. Run the
+      # binary from the workspace build so it uses the same features.
+      - name: test backend-cerebras (unit)
+        working-directory: crates/backend-cerebras
+        run: /usr/bin/time -v "$(cat "$RUNNER_TEMP/backend-cerebras-test")" --test-threads=2
+      # nextest keeps the other binaries running side by side.
       # Left out: backend-xla's a_masked_prompt_runs_the_ladders_programs lays
       # every ladder program of a 0.8B hybrid over a dry device, 14.7 GB
       # resident at its peak, past what a 16 GB runner holds beside the other
       # binaries (it lost the runner); the TPU gate runs it.
-      - name: cargo test
+      - name: test workspace with nextest
+        if: ${{ !cancelled() && steps.workspace-build.outcome == 'success' }}
         run: |
           cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --no-fail-fast \
-            -E 'not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs))'
-          cargo test --doc -p inferlet
+            -E 'not (package(backend-cerebras) & kind(lib)) &
+                not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs))'
+      - name: build and run inferlet doctest
+        run: cargo test --doc -p inferlet
       # The C library from C: its header compiles warning-free, its version
       # matches the library's, and a refused boot reports why.
       - name: libpie from C
@@ -121,11 +136,15 @@ jobs:
       # driver at run time and the device tests skip without a card. Without
       # the feature only the library's own tests differ (the runtimeless
       # paths); the integration tests are the same, so they only compile.
-      - name: cargo test (backend-cuda, with and without the cuda feature)
+      - name: compile backend-cuda tests
+        run: |
+          cargo nextest run -p backend-cuda --features cuda --no-run
+          cargo nextest run -p backend-cuda --lib --no-run
+          cargo check -p backend-cuda --tests
+      - name: test backend-cuda (with and without the cuda feature)
         run: |
           cargo nextest run -p backend-cuda --features cuda --no-fail-fast
           cargo nextest run -p backend-cuda --lib
-          cargo check -p backend-cuda --tests
       - name: audits
         run: |
           python3 scripts/dag-audit.py
@@ -148,9 +167,15 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           cache-key: ${{ runner.os }}-no-engine
-      - shell: bash
+      - name: compile no-engine binaries and tests
+        shell: bash
         run: |
           cargo build -p pie -p pie-controller -p pie-gateway -p pie-pool -p ztensor-cli
+          cargo test -p pie --no-run
+          cargo test -p server --no-default-features --no-run
+      - name: run no-engine tests
+        shell: bash
+        run: |
           cargo test -p pie
           cargo test -p server --no-default-features
 
@@ -168,18 +193,24 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - name: node addon
+      - name: build node addon
         working-directory: packages/javascript
         run: |
           npm ci --include=dev --ignore-scripts
           bash server/build.sh dev --no-default-features
+      - name: test and pack node addon
+        working-directory: packages/javascript
+        run: |
           npm test -w server
           npm pack --dry-run -w server
-      - name: python wheel
+      - name: build python wheel
         working-directory: packages/python/server
         run: |
           python -m pip install maturin
           maturin build --no-default-features --out dist
+      - name: test python wheel
+        working-directory: packages/python/server
+        run: |
           python -m pip install -e ../client dist/*.whl
           python -c "from pie import _engine; from pie.config import Config; print(Config().to_toml())"
           python -c "import asyncio, pie.server as s; asyncio.run(s.Server(s.Config()).__aenter__())" 2>&1 | grep -q 'config' && echo "a bad config is refused"
@@ -227,13 +258,15 @@ jobs:
           python -m pip install pytest -e packages/python/client
           PYTHONPATH=packages/python/inferlet/src python -m pytest -q packages/python/inferlet/tests
           python -m pytest -q packages/python/client/tests
-      - name: javascript
+      - name: prepare and type-check JavaScript packages
         working-directory: packages/javascript
         run: |
           npm ci --include=dev --ignore-scripts
           npm run generate-bindings -w inferlet
           npx -w inferlet tsc --noEmit
-          npm test --workspaces --if-present
+      - name: test JavaScript packages
+        working-directory: packages/javascript
+        run: npm test --workspaces --if-present
 
   languages:
     name: "languages: python + javascript components"
@@ -279,7 +312,7 @@ jobs:
         working-directory: packages/kotlin
 
   browser:
-    name: "browser: wasm32 lint → Tint → serve in Chromium"
+    name: "browser: wasm32 lint → serve in Chromium"
     needs: languages
     runs-on: ubuntu-latest
     steps:
@@ -320,27 +353,31 @@ jobs:
       - run: |
           npm install --prefix tests/browser/tools playwright@1.63.0
           npx --prefix tests/browser/tools playwright install --with-deps chromium
-      - name: wasm32 lint
-        run: ./scripts/browser-check.sh
-      - name: kernels through Tint
-        run: |
-          cargo run -q -p backend-gpu --features wgsl --example dump_wgsl -- crates/backend-gpu/tools/wgsl
-          node tests/browser/tools/headless.mjs . crates/backend-gpu/tools/wgsl-check.html --timeout 900000
-        env:
-          PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
-      # The tab boots a random-weight miniature on SwiftShader; the artifact
-      # is what `ztensor import --platform wgpu` packs.
-      - name: serve in Chromium
+      - uses: taiki-e/install-action@nextest
+      - name: wasm32, native and JavaScript lint
+        run: ./scripts/browser-check.sh lint
+      - name: compile native WebGPU tests
+        run: ./scripts/browser-check.sh compile-tests
+      - name: test native WebGPU
+        run: ./scripts/browser-check.sh test
+      - name: build and run native WebGPU doctests
+        run: ./scripts/browser-check.sh doctest
+      - name: build Chromium test tools and bundles
         run: |
           [[ -x ~/.cargo/bin/wasm-bindgen ]] || cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
           cargo build --release -p ztensor-cli
-          python3 scripts/tiny_qwen35.py "$RUNNER_TEMP/snapshot" --tokenizer ~/qwen35-tokenizer
-          mkdir -p tests/browser/models
-          target/release/ztensor import "$RUNNER_TEMP/snapshot" --platform wgpu --deployment qwen35-tiny-u4g64-kv-bf16 --out tests/browser/models/tiny.wgpu.zt
           ./packages/javascript/server-web/build.sh release
           mkdir -p "$RUNNER_TEMP/lang-root"
           for l in python javascript; do tar xzf "$RUNNER_TEMP/languages/pie-language-$l.tar.gz" -C "$RUNNER_TEMP/lang-root"; done
           ./tests/browser/tools/inferlets.sh "$RUNNER_TEMP/lang-root/languages"
+      # The tab boots a random-weight miniature on SwiftShader.
+      - name: prepare Chromium test model
+        run: |
+          python3 scripts/tiny_qwen35.py "$RUNNER_TEMP/snapshot" --tokenizer ~/qwen35-tokenizer
+          mkdir -p tests/browser/models
+          target/release/ztensor import "$RUNNER_TEMP/snapshot" --platform wgpu --deployment qwen35-tiny-u4g64-kv-bf16 --out tests/browser/models/tiny.wgpu.zt
+      - name: serve in Chromium
+        run: |
           # SwiftShader is too slow to time the roofline rates on (a measuring
           # tab ran past the 900 s timeout): the tabs measure nothing
           # (`measure = false`, each rate served by the estimate), so their
@@ -353,6 +390,31 @@ jobs:
             "tests/browser/transport.html?n=20&model=models/tiny.wgpu.zt" \
             "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.wgpu.zt&config=budget_device%20%3D%20%221GiB%22%2C%20measure%20%3D%20false" \
             "tests/browser/server.html?model=models/tiny.wgpu.zt&measure=false"
+        env:
+          PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
+
+  browser-tint:
+    name: "browser: validate WGSL through Tint"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          features: wgpu
+          cache-key: ${{ runner.os }}-tint
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: bash scripts/ci/disable-microsoft-apt-source.sh
+      - run: |
+          npm install --prefix tests/browser/tools playwright@1.63.0
+          npx --prefix tests/browser/tools playwright install --with-deps chromium
+      - name: compile WGSL exporter
+        run: cargo build -p backend-gpu --features wgsl --example dump_wgsl
+      - name: kernels through Tint
+        run: |
+          target/debug/examples/dump_wgsl crates/backend-gpu/tools/wgsl
+          node tests/browser/tools/headless.mjs . crates/backend-gpu/tools/wgsl-check.html --timeout 900000
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
 
@@ -384,7 +446,10 @@ jobs:
           path: ${{ runner.temp }}/languages
       - run: npm ci --include=dev --ignore-scripts
         working-directory: packages/javascript
-      - run: PIE_TOKENIZER_DIR=$HOME/qwen35-tokenizer bash scripts/ci/lavapipe.sh
+      - name: compile wgpu lavapipe binaries
+        run: PIE_ENGINE=wgpu bash scripts/ci/lavapipe.sh build
+      - name: serve wgpu on lavapipe
+        run: PIE_TOKENIZER_DIR=$HOME/qwen35-tokenizer bash scripts/ci/lavapipe.sh serve
         env:
           PIE_ENGINE: wgpu
           PIE_LANGUAGES_DIR: ${{ runner.temp }}/languages
@@ -411,7 +476,10 @@ jobs:
       - run: bash scripts/ci/tokenizer.sh ~/qwen35-tokenizer
       - run: npm ci --include=dev --ignore-scripts
         working-directory: packages/javascript
-      - run: PIE_TOKENIZER_DIR=$HOME/qwen35-tokenizer bash scripts/ci/lavapipe.sh
+      - name: compile Vulkan lavapipe binaries
+        run: PIE_ENGINE=vulkan bash scripts/ci/lavapipe.sh build
+      - name: serve Vulkan on lavapipe
+        run: PIE_TOKENIZER_DIR=$HOME/qwen35-tokenizer bash scripts/ci/lavapipe.sh serve
         env:
           PIE_ENGINE: vulkan
 
