@@ -1,21 +1,20 @@
-# TRANSITION ONLY: the Llama family sits under `lib/` (the shared helpers' place) while `../llama.poem`, `../llama2.poem`, `../mistral.poem` and `../mixtral.poem` still serve the specs not yet moved; once the last moves, those files go and this one becomes `models/llama.poem`.
-#
-# The Llama family as a program: `llama(c)` is the model a size's entry binds
-# (`MODEL = llama(SIZE)`), `c` its dimensions. Llama 1, Llama 2 and Mistral 7B
-# are one graph, Mixtral that graph with routed MLPs: pre-RMSNorm grouped-query
-# attention over plain RoPE (over a sliding window where `c.window` states
-# one, as Mistral 7B v0.1's), a SwiGLU MLP (softmax-routed SwiGLU experts
-# where `c.experts` states them) and an untied LM head, read from Hugging
-# Face safetensors. Its weights
-# state no dtype: the deployment's precisions hold them. Its kv rows are kept
-# at the deployment's kv dtype. A deployment importing its weights to one
-# dtype (its `weights` knob) keeps the table and the head at that dtype's
-# compute dtype: `precisions(target)`.
+# The Llama family as a program: `model(size)` is Llama 1, Llama 2, Mistral
+# 7B or Mixtral of a size (`SIZES`), `llama(c)` the model of dimensions `c`.
+# Llama 1, Llama 2 and Mistral 7B are one graph, Mixtral that graph with
+# routed MLPs: pre-RMSNorm grouped-query attention over plain RoPE (over a
+# sliding window where `c.window` states one, as Mistral 7B v0.1's), a
+# SwiGLU MLP (softmax-routed SwiGLU experts where `c.experts` states them)
+# and an untied LM head, read from Hugging Face safetensors by
+# `importers/llama.star`. Its weights state no dtype: the deployment's
+# precisions hold them. Its kv rows are kept at the `kv_dtype` it is given,
+# else at the deployment's kv dtype. A deployment importing its weights to
+# one dtype (its `weights` knob) keeps the table and the head at that
+# dtype's compute dtype: `precisions(target)`.
 
 load("./lib/attn.poem", "attend")
-load("./lib/checkpoints.poem", "plain_decoder", "read_bank", "read_weight")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "moe", "rmsnorm", "swiglu")
+load("./lib/sizes.poem", "sized")
 
 # A SentencePiece BPE of `vocab` ids (Llama's, Mistral's): spaces as `▁`,
 # one more before every segment (`prepend` "always") or the first alone
@@ -88,7 +87,7 @@ def routed_mlp(c, experts):
     )
 
 def decoder_layer(c, experts):
-    kv = state([tokens, 2, c.kv_heads, c.head_dim])
+    kv = state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None))
     window = getattr(c, "window", None)
     attn = (
         attention(c.hidden, c.q_heads, c.kv_heads, c.head_dim, None, kv, c.theta, eps = c.eps)
@@ -108,56 +107,6 @@ def decoder_layer(c, experts):
         return residual_add(s.mlp(s.mlp_norm(y)), y)
 
     return module(s, forward)
-
-def read_hf(b, s):
-    """Transformers' LlamaForCausalLM / MistralForCausalLM, under `model.`;
-    stored `self_attn.rotary_emb.inv_freq` buffers are not read."""
-    read_weight(b, s.embed, "model.embed_tokens.weight")
-    read_weight(b, s.final_norm.w, "model.norm.weight")
-    read_weight(b, s.head, "lm_head.weight")
-    for l, w in enumerate(s.layers):
-        n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
-        read_weight(b, w.attn_norm.w, n("input_layernorm.weight"))
-        read_weight(b, w.attn.q, n("self_attn.q_proj.weight"))
-        read_weight(b, w.attn.k, n("self_attn.k_proj.weight"))
-        read_weight(b, w.attn.v, n("self_attn.v_proj.weight"))
-        read_weight(b, w.attn.o, n("self_attn.o_proj.weight"))
-        read_weight(b, w.mlp_norm.w, n("post_attention_layernorm.weight"))
-        if hasattr(w.mlp, "router"):
-            # Each expert's `w1` the gate, `w3` the up, `w2` the down.
-            read_weight(b, w.mlp.router, n("block_sparse_moe.gate.weight"))
-            e = lambda i, leg: n("block_sparse_moe.experts.{}.{}.weight".format(i, leg))
-            count = w.mlp.gate.shape[0]
-            for bank, leg in [(w.mlp.gate, "w1"), (w.mlp.up, "w3"), (w.mlp.down, "w2")]:
-                read_bank(b, bank, [[e(i, leg)] for i in range(count)])
-        else:
-            read_weight(b, w.mlp.gate, n("mlp.gate_proj.weight"))
-            read_weight(b, w.mlp.up, n("mlp.up_proj.weight"))
-            read_weight(b, w.mlp.down, n("mlp.down_proj.weight"))
-
-def checkpoints(b, s):
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    if hasattr(s.layers[0].mlp, "router"):
-        return [
-            checkpoint(
-                "hf",
-                recognizes = lambda ckpt: (
-                    has("model.embed_tokens.weight")
-                    and has("model.layers.0.block_sparse_moe.gate.weight")
-                    and has("model.layers.0.block_sparse_moe.experts.0.w1.weight")
-                    # MiniMax M2 stores its experts so too.
-                    and not has("model.layers.0.block_sparse_moe.e_score_correction_bias")
-                ),
-                extra = read_hf,
-            ),
-        ]
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: plain_decoder(),
-            extra = read_hf,
-        ),
-    ]
 
 def llama(c, layers = None, experts = None):
     """The Llama model of dimensions `c`, `layers` deep (`c.layers` if none:
@@ -191,9 +140,107 @@ def llama(c, layers = None, experts = None):
             held["router"] = compute(target)
         return held
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = checkpoints,
+        dims = c,
         precisions = precisions,
     )
+
+def llama_dims(layers, hidden, q_heads, kv_heads, inter, eps, vocab = 32000, theta = 10000.0, **fields):
+    """A Llama-family size: `head_dim` 128 a head."""
+    return struct(
+        layers = layers,
+        vocab = vocab,
+        hidden = hidden,
+        q_heads = q_heads,
+        kv_heads = kv_heads,
+        head_dim = 128,
+        inter = inter,
+        theta = theta,
+        eps = eps,
+        **fields
+    )
+
+# Llama 1 (`huggyllama/llama-*`).
+LLAMA1_7B = llama_dims(32, 4096, 32, 32, 11008, 1e-6)
+LLAMA1_13B = llama_dims(40, 5120, 40, 40, 13824, 1e-6)
+LLAMA1_30B = llama_dims(60, 6656, 52, 52, 17920, 1e-6)
+LLAMA1_65B = llama_dims(80, 8192, 64, 64, 22016, 1e-6)
+
+# Llama 2 (`meta-llama/Llama-2-*-hf`); 70B's 64 query heads over 8 kv heads.
+# The Chat releases (`meta-llama/Llama-2-*-chat-hf`) are the base releases'
+# dimensions and tokenizer, and a chat template.
+LLAMA2_7B = llama_dims(32, 4096, 32, 32, 11008, 1e-5)
+LLAMA2_13B = llama_dims(40, 5120, 40, 40, 13824, 1e-5)
+LLAMA2_70B = llama_dims(80, 8192, 64, 8, 28672, 1e-5)
+
+# Mistral 7B v0.1 (`mistralai/Mistral-7B-v0.1`): attention over a 4096-row
+# sliding window. v0.3 (`mistralai/Mistral-7B-v0.3`): full attention, its
+# vocabulary 32768 ids. Their Instruct releases are the base releases'
+# dimensions and tokenizer, and a chat template (v0.3's with tools).
+MISTRAL_7B_V0P1 = llama_dims(32, 4096, 32, 8, 14336, 1e-5, window = 4096, tokenizer = MISTRAL_V1_TOKENIZER)
+MISTRAL_7B_V0P3 = llama_dims(32, 4096, 32, 8, 14336, 1e-5, vocab = 32768, theta = 1000000.0, tokenizer = MISTRAL_V3_TOKENIZER)
+
+# Mixtral 8x7B (`mistralai/Mixtral-8x7B-v0.1`): eight experts, two a row.
+# Its base and Instruct releases put `▁` in different places (before every
+# segment; before the first alone), so the size leaves that to the file; the
+# Instruct release is the base release's dimensions, and a chat template.
+# Mixtral 8x22B (`mistralai/Mixtral-8x22B-Instruct-v0.1`): eight experts, two
+# a row, over Mistral's 32768-id vocabulary.
+MIXTRAL_8X7B = llama_dims(32, 4096, 32, 8, 14336, 1e-5, theta = 1000000.0, experts = 8, top_k = 2, tokenizer = sentencepiece(32000))
+MIXTRAL_8X22B = llama_dims(56, 6144, 48, 8, 16384, 1e-5, vocab = 32768, theta = 1000000.0, experts = 8, top_k = 2, tokenizer = MISTRAL_V3_TOKENIZER)
+
+def mini(kv_heads, eps, theta = 10000.0, **fields):
+    """A miniature: two layers at a test fixture's widths."""
+    return struct(
+        layers = 2,
+        vocab = 4096,
+        hidden = 256,
+        q_heads = 4,
+        kv_heads = kv_heads,
+        head_dim = 64,
+        inter = 512,
+        theta = theta,
+        eps = eps,
+        **fields
+    )
+
+# The sizes: each release, and miniatures of Llama 1, Llama 2, Mistral 7B
+# (attention over a 512-row sliding window) and Mixtral (four experts).
+SIZES = {
+    "1_7b": LLAMA1_7B,
+    "1_13b": LLAMA1_13B,
+    "1_30b": LLAMA1_30B,
+    "1_65b": LLAMA1_65B,
+    "1_mini": mini(4, 1e-6),
+    "2_7b": LLAMA2_7B,
+    "2_7b_instruct": LLAMA2_7B,
+    "2_13b": LLAMA2_13B,
+    "2_13b_instruct": LLAMA2_13B,
+    "2_70b": LLAMA2_70B,
+    "2_70b_instruct": LLAMA2_70B,
+    "2_mini": mini(2, 1e-5),
+    "mistral_7b_v0p1": MISTRAL_7B_V0P1,
+    "mistral_7b_v0p1_instruct": MISTRAL_7B_V0P1,
+    "mistral_7b_v0p3": MISTRAL_7B_V0P3,
+    "mistral_7b_v0p3_instruct": MISTRAL_7B_V0P3,
+    "mistral_mini": mini(2, 1e-5, theta = 1000000.0, window = 512),
+    "mixtral_8x7b": MIXTRAL_8X7B,
+    "mixtral_8x7b_instruct": MIXTRAL_8X7B,
+    "mixtral_8x22b": MIXTRAL_8X22B,
+    "mixtral_mini": mini(2, 1e-5, theta = 1000000.0, experts = 4, top_k = 2),
+}
+
+def model(size = "2_7b", layers = None, experts = None, kv_dtype = None):
+    """The Llama-family release of the size `size` names (`SIZES`), `layers`
+    deep and `experts` routed experts wide where they are given (a miniature
+    reading its checkpoint's first layers and experts), its kv rows at the
+    dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    c = sized("Llama", SIZES, size, layers = layers, kv_dtype = kv_dtype)
+    if experts != None:
+        if getattr(c, "experts", None) == None:
+            fail("Llama `{}` routes no experts: `experts` is a routed size's".format(size))
+        if experts < 1 or experts > c.experts:
+            fail("Llama `{}` routes {} experts: a cut keeps 1 to {}, not {}".format(size, c.experts, c.experts, experts))
+    return llama(c, experts = experts)

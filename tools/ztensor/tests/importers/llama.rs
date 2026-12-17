@@ -325,3 +325,191 @@ fn gpt_neox_reads_its_release_whole() {
     }
     reads_whole("gpt_neox.poem", &["size=mini"], &t.release());
 }
+
+#[test]
+fn ernie5_reads_its_release_whole() {
+    // ERNIE-5.5 Flash's miniature at its own widths, bf16 throughout: four
+    // hyper-connected streams, VHA attention but for its MLA layer 3, a
+    // dense first MLP, then latent-routed experts one by one.
+    let (layers, vocab, h, streams, rope, index_head, pool) = (4, 32768, 2048, 4, 64, 128, 128);
+    let (heads, head_dim, q_lora, kv_latent, o_groups, o_lora) = (16, 256, 512, 256, 4, 256);
+    let (mla_heads, mla_q_lora, mla_kv_lora, mla_qk_nope, mla_v_dim, index_heads) =
+        (16, 512, 512, 128, 128, 16);
+    let (dense_inter, experts, moe_latent, moe_inter, shared_inter) = (4096, 16, 1024, 512, 512);
+    let mix = streams * (streams + 2);
+    let mut t = Tensors::new("");
+    t.put("model.embed_tokens.weight", &[vocab, h]);
+    t.put("model.norm.weight", &[h]);
+    t.linear("lm_head", vocab, h);
+    t.put("model.lm_head.multimax_ranges", &[4]);
+    t.put("model.lm_head.multimax_ts", &[4]);
+    t.put_as("model.mhc_contract.hc_head_base", &[streams], Dtype::F32);
+    t.put_as(
+        "model.mhc_contract.hc_head_fn",
+        &[streams * h, streams],
+        Dtype::F32,
+    );
+    t.put_as("model.mhc_contract.hc_head_scale", &[1], Dtype::F32);
+    for l in 0..layers {
+        let n = format!("model.layers.{l}.");
+        for hc in ["self_attention_hyper_connection", "mlp_hyper_connection"] {
+            t.put_as(format!("{n}{hc}.bias"), &[mix], Dtype::F32);
+            t.put_as(
+                format!("{n}{hc}.mapping_proj.weight"),
+                &[streams * h, mix],
+                Dtype::F32,
+            );
+            for a in ["alpha_pre", "alpha_post", "alpha_res"] {
+                t.put_as(format!("{n}{hc}.{a}"), &[1], Dtype::F32);
+            }
+        }
+        t.put(format!("{n}input_layernorm.weight"), &[h]);
+        t.put(format!("{n}post_attention_layernorm.weight"), &[h]);
+        let s = format!("{n}self_attn.");
+        t.put(format!("{s}vha_postmix_U"), &[heads, 16]);
+        t.put(format!("{s}vha_postmix_V"), &[heads, 16]);
+        if l == 3 {
+            let v = mla_heads * mla_v_dim;
+            t.linear(format!("{s}q_a_proj"), mla_q_lora, h);
+            t.put(format!("{s}q_a_layernorm.weight"), &[mla_q_lora]);
+            t.linear(
+                format!("{s}q_b_proj"),
+                mla_heads * (mla_qk_nope + rope),
+                mla_q_lora,
+            );
+            t.linear(format!("{s}kv_a_proj_with_mqa"), mla_kv_lora + rope, h);
+            t.put(format!("{s}kv_a_layernorm.weight"), &[mla_kv_lora]);
+            t.linear(
+                format!("{s}kv_b_proj"),
+                mla_heads * (mla_qk_nope + mla_v_dim),
+                mla_kv_lora,
+            );
+            t.linear(format!("{s}gate_proj"), v, mla_q_lora);
+            t.linear(format!("{s}o_proj"), h, v);
+            t.put(format!("{s}core_attention.softmax_offset"), &[mla_heads]);
+            let ix = format!("{s}core_attention.indexer.");
+            t.linear(format!("{ix}wq_b"), index_heads * index_head, mla_q_lora);
+            t.linear(format!("{ix}wk"), index_head, h);
+            t.linear(format!("{ix}weights_proj"), index_heads, h);
+            t.norm(format!("{ix}k_norm"), index_head);
+        } else {
+            let (q_w, o_out) = (heads * head_dim, o_groups * o_lora);
+            t.linear(format!("{s}linear_q_down_proj"), q_lora, h);
+            t.put(format!("{s}q_layernorm.weight"), &[q_lora]);
+            t.linear(format!("{s}linear_q_up_proj"), q_w, q_lora);
+            t.linear(format!("{s}linear_kv_proj"), kv_latent, h);
+            t.put(format!("{s}kv_layernorm.weight"), &[kv_latent]);
+            t.linear(format!("{s}gate_proj"), o_out, q_lora);
+            t.put(format!("{s}linear_o_group_proj"), &[o_out, q_w / o_groups]);
+            t.linear(format!("{s}o_proj"), h, o_out);
+            t.put_as(format!("{s}core_attention.attn_sink"), &[heads], Dtype::F32);
+            let cp = format!("{s}core_attention.compressor.");
+            t.linear(format!("{cp}linear_wkv"), kv_latent, h);
+            t.linear(format!("{cp}linear_wgate"), kv_latent, h);
+            t.put_as(format!("{cp}ape"), &[pool, kv_latent], Dtype::F32);
+            t.put(format!("{cp}norm.weight"), &[kv_latent]);
+        }
+        if l < 1 {
+            t.linear(format!("{n}mlp.gate_proj"), dense_inter, h);
+            t.linear(format!("{n}mlp.up_proj"), dense_inter, h);
+            t.linear(format!("{n}mlp.down_proj"), h, dense_inter);
+            continue;
+        }
+        let m = format!("{n}block_sparse_moe.");
+        t.put(format!("{m}gate.weight"), &[experts, h]);
+        t.put(format!("{m}gate.weight_1"), &[experts, h]);
+        t.put_as(
+            format!("{m}gate.routed_scaling_factor_param"),
+            &[experts],
+            Dtype::F32,
+        );
+        t.put_as(
+            format!("{m}e_score_correction_bias"),
+            &[experts],
+            Dtype::F32,
+        );
+        t.linear(format!("{m}fc1_latent_proj"), moe_latent, h);
+        t.put(format!("{m}latent_norm.weight"), &[moe_latent]);
+        t.linear(format!("{m}fc2_latent_proj"), h, moe_latent);
+        for e in 0..experts {
+            t.linear(format!("{m}experts.{e}.w1"), moe_inter, moe_latent);
+            t.linear(format!("{m}experts.{e}.w3"), moe_inter, moe_latent);
+            t.linear(format!("{m}experts.{e}.w2"), moe_latent, moe_inter);
+        }
+        t.linear(format!("{m}shared_experts.w1"), shared_inter, h);
+        t.linear(format!("{m}shared_experts.w3"), shared_inter, h);
+        t.linear(format!("{m}shared_experts.w2"), h, shared_inter);
+    }
+    reads_whole("ernie5.poem", &["size=mini"], &t.release());
+}
+
+#[test]
+fn minicpm5_reads_its_release_whole() {
+    // MiniCPM-5 15B-A2.5B cut to two layers, the first dense, and sixteen
+    // experts, each expert's legs apart.
+    let (vocab, h, q, kv, hd, dense_inter, experts, inter) =
+        (130_560, 2048, 32, 2, 128, 8192, 16, 512);
+    let mut t = Tensors::new("");
+    t.put("model.embed_tokens.weight", &[vocab, h]);
+    t.put("model.norm.weight", &[h]);
+    t.linear("lm_head", vocab, h);
+    for l in 0..2 {
+        let n = format!("model.layers.{l}.");
+        t.put(format!("{n}input_layernorm.weight"), &[h]);
+        t.put(format!("{n}post_attention_layernorm.weight"), &[h]);
+        t.linear(format!("{n}self_attn.q_proj"), 2 * q * hd, h);
+        t.linear(format!("{n}self_attn.k_proj"), kv * hd, h);
+        t.linear(format!("{n}self_attn.v_proj"), kv * hd, h);
+        t.linear(format!("{n}self_attn.o_proj"), h, q * hd);
+        if l == 0 {
+            t.linear(format!("{n}mlp.gate_proj"), dense_inter, h);
+            t.linear(format!("{n}mlp.up_proj"), dense_inter, h);
+            t.linear(format!("{n}mlp.down_proj"), h, dense_inter);
+            continue;
+        }
+        t.linear(format!("{n}mlp.gate"), experts, h);
+        t.put_as(
+            format!("{n}mlp.gate.e_score_correction_bias"),
+            &[experts],
+            Dtype::F32,
+        );
+        for e in 0..experts {
+            let x = format!("{n}mlp.experts.{e}.");
+            t.linear(format!("{x}gate_proj"), inter, h);
+            t.linear(format!("{x}up_proj"), inter, h);
+            t.linear(format!("{x}down_proj"), h, inter);
+        }
+        t.linear(format!("{n}mlp.shared_experts.gate_proj"), inter, h);
+        t.linear(format!("{n}mlp.shared_experts.up_proj"), inter, h);
+        t.linear(format!("{n}mlp.shared_experts.down_proj"), h, inter);
+    }
+    reads_whole("minicpm5.poem", &["size=mini", "layers=2"], &t.release());
+}
+
+#[test]
+fn llama_reads_its_release_whole() {
+    // Mixtral's miniature: a Llama trunk whose MLPs route over four experts,
+    // each expert's `w1`, `w3` and `w2` apart.
+    let (vocab, h, q, kv, hd, inter, experts) = (4096, 256, 4, 2, 64, 512, 4);
+    let mut t = Tensors::new("");
+    t.put("model.embed_tokens.weight", &[vocab, h]);
+    t.put("model.norm.weight", &[h]);
+    t.linear("lm_head", vocab, h);
+    for l in 0..2 {
+        let s = format!("model.layers.{l}.");
+        t.put(format!("{s}input_layernorm.weight"), &[h]);
+        t.linear(format!("{s}self_attn.q_proj"), q * hd, h);
+        t.linear(format!("{s}self_attn.k_proj"), kv * hd, h);
+        t.linear(format!("{s}self_attn.v_proj"), kv * hd, h);
+        t.linear(format!("{s}self_attn.o_proj"), h, q * hd);
+        t.put(format!("{s}post_attention_layernorm.weight"), &[h]);
+        t.linear(format!("{s}block_sparse_moe.gate"), experts, h);
+        for e in 0..experts {
+            let x = format!("{s}block_sparse_moe.experts.{e}.");
+            t.linear(format!("{x}w1"), inter, h);
+            t.linear(format!("{x}w3"), inter, h);
+            t.linear(format!("{x}w2"), h, inter);
+        }
+    }
+    reads_whole("llama.poem", &["size=mixtral_mini"], &t.release());
+}

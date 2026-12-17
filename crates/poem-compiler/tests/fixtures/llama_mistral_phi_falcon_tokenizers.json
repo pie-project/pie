@@ -2,7 +2,7 @@
  {
   "source": "huggyllama/llama-7b tokenizer.json",
   "entries": [
-   "llama1_7b.poem"
+   "llama(size=1_7b).poem"
   ],
   "vocab": 32000,
   "prepend": "always",
@@ -16,7 +16,7 @@
  {
   "source": "unsloth/llama-2-7b tokenizer.json",
   "entries": [
-   "llama2_7b.poem"
+   "llama(size=2_7b).poem"
   ],
   "vocab": 32000,
   "prepend": "always",
@@ -30,7 +30,7 @@
  {
   "source": "mistralai/Mistral-7B-v0.1 tokenizer.json",
   "entries": [
-   "mistral_7b_v0p1.poem"
+   "llama(size=mistral_7b_v0p1).poem"
   ],
   "vocab": 32000,
   "prepend": "first",
@@ -44,7 +44,7 @@
  {
   "source": "mistralai/Mistral-7B-v0.3 tokenizer.json",
   "entries": [
-   "mistral_7b_v0p3.poem"
+   "llama(size=mistral_7b_v0p3).poem"
   ],
   "vocab": 32768,
   "prepend": "first",
@@ -60,7 +60,7 @@
  {
   "source": "mistralai/Mixtral-8x7B-v0.1 tokenizer.json",
   "entries": [
-   "mixtral_8x7b.poem"
+   "llama(size=mixtral_8x7b).poem"
   ],
   "vocab": 32000,
   "prepend": "always",
@@ -74,7 +74,7 @@
  {
   "source": "mistralai/Mixtral-8x22B-Instruct-v0.1 tokenizer.json",
   "entries": [
-   "mixtral_8x22b.poem"
+   "llama(size=mixtral_8x22b).poem"
   ],
   "vocab": 32768,
   "prepend": "first",
@@ -269,9 +269,9 @@
  {
   "source": "RedHatAI/Llama-2-7b-chat-hf-FP8 tokenizer.json",
   "entries": [
-   "llama2_7b_instruct.poem",
-   "llama2_13b_instruct.poem",
-   "llama2_70b_instruct.poem"
+   "llama(size=2_7b_instruct).poem",
+   "llama(size=2_13b_instruct).poem",
+   "llama(size=2_70b_instruct).poem"
   ],
   "vocab": 32000,
   "prepend": "always",
@@ -285,7 +285,7 @@
  {
   "source": "mistralai/Mistral-7B-Instruct-v0.1 tokenizer.json",
   "entries": [
-   "mistral_7b_v0p1_instruct.poem"
+   "llama(size=mistral_7b_v0p1_instruct).poem"
   ],
   "vocab": 32000,
   "prepend": "first",
@@ -299,7 +299,7 @@
  {
   "source": "mistralai/Mistral-7B-Instruct-v0.3 tokenizer.json",
   "entries": [
-   "mistral_7b_v0p3_instruct.poem"
+   "llama(size=mistral_7b_v0p3_instruct).poem"
   ],
   "vocab": 32768,
   "prepend": "first",
@@ -315,7 +315,7 @@
  {
   "source": "mistralai/Mixtral-8x7B-Instruct-v0.1 tokenizer.json",
   "entries": [
-   "mixtral_8x7b_instruct.poem"
+   "llama(size=mixtral_8x7b_instruct).poem"
   ],
   "vocab": 32000,
   "prepend": "first",

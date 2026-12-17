@@ -109,7 +109,7 @@ template of its own.
 | `dots3_note(experts=16,layers=6)` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
 | `dots3_note(size=prev)` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
 | `ergo_1p1t` | `driver = "ergo"` | |
-| `ernie55_flash` | `driver = "invoke"` | `driver_args = { format = "ernie" }` |
+| `ernie5` | `driver = "invoke"` | `driver_args = { format = "ernie" }` |
 | `falcon` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }`; size=7b_instruct: `driver_args = { format = "falcon" }` |
 | `flux1_dev` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `flux1_schnell` | `driver = "latent"` | `driver_args = { format = "plain" }` |
@@ -168,21 +168,17 @@ template of its own.
 | `kimi_k3(size=k3_mini)` | `driver = "kimi"` | |
 | `krea2_mini` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
 | `krea_2` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
-| `lfm2_moe(size=8b_a1b)` | `driver = "lfm"` | `driver_args = { format = "lfm2" }` |
 | `lfm2_moe(size=24b_a2b)` | `driver = "lfm"` | `driver_args = { format = "lfm25" }` |
+| `lfm2_moe(size=8b_a1b)` | `driver = "lfm"` | `driver_args = { format = "lfm2" }` |
 | `lfm3` | `driver = "lfm"` | `driver_args = { format = "lfm3" }` |
-| `llama1_13b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `llama1_30b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `llama1_65b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `llama1_7b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `llama1_mini` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `llama2_13b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `llama2_13b_instruct` | `driver = "inst"` | `driver_args = { format = "sys" }` |
-| `llama2_70b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `llama2_70b_instruct` | `driver = "inst"` | `driver_args = { format = "sys" }` |
-| `llama2_7b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `llama2_7b_instruct` | `driver = "inst"` | `driver_args = { format = "sys" }` |
-| `llama2_mini` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
+| `llama` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
+| `llama(size=2_13b_instruct)` | `driver = "inst"` | `driver_args = { format = "sys" }` |
+| `llama(size=2_70b_instruct)` | `driver = "inst"` | `driver_args = { format = "sys" }` |
+| `llama(size=2_7b_instruct)` | `driver = "inst"` | `driver_args = { format = "sys" }` |
+| `llama(size=mistral_7b_v0p1_instruct)` | `driver = "inst"` | `driver_args = { format = "v1" }` |
+| `llama(size=mistral_7b_v0p3_instruct)` | `driver = "inst"` | `driver_args = { format = "v3" }` |
+| `llama(size=mixtral_8x22b)` | `driver = "inst"` | `driver_args = { format = "v3" }` |
+| `llama(size=mixtral_8x7b_instruct)` | `driver = "inst"` | `driver_args = { format = "v1" }` |
 | `llama31_8b` | `driver = "llama"` | `driver_args = { format = "llama31" }` |
 | `llama32_1b` | `driver = "llama"` | `driver_args = { format = "llama32" }` |
 | `llama32_3b` | `driver = "llama"` | `driver_args = { format = "llama32" }` |
@@ -191,13 +187,12 @@ template of its own.
 | `llama4_maverick_17b_128e` | `driver = "llama"` | `driver_args = { format = "llama4" }` |
 | `llama4_mini` | `driver = "llama"` | `driver_args = { format = "llama4" }` |
 | `llama4_scout_17b_16e` | `driver = "llama"` | `driver_args = { format = "llama4" }` |
-| `mimo2(size=flash)` | `driver = "mimo"` | |
 | `mimo2(layers=6,size=flash)` | `driver = "mimo"` | |
+| `mimo2(size=flash)` | `driver = "mimo"` | |
 | `mimo2(size=flash_mini)` | `driver = "mimo"` | |
 | `mimo2(size=pro)` | `driver = "mimo"` | |
 | `mimo2(size=pro_mini)` | `driver = "mimo"` | |
-| `minicpm5_15b_a2p5b` | `driver = "invoke"` | `driver_args = { format = "minicpm" }` |
-| `minicpm5_15b_a2p5b_mini` | `driver = "invoke"` | `driver_args = { format = "minicpm" }` |
+| `minicpm5` | `driver = "invoke"` | `driver_args = { format = "minicpm" }` |
 | `minimax_m2(experts=16,layers=4,size=m25)` | `driver = "minimax"` | `driver_args = { format = "m25" }` |
 | `minimax_m2(size=m25)` | `driver = "minimax"` | `driver_args = { format = "m25" }` |
 | `minimax_m2(size=m27)` | `driver = "minimax"` | `driver_args = { format = "m27" }` |
@@ -205,16 +200,7 @@ template of its own.
 | `minimax_m3(experts=8,layers=6,size=m31_flash)` | `driver = "minimax"` | `driver_args = { format = "m3p1" }` |
 | `minimax_m3(size=m3)` | `driver = "minimax"` | `driver_args = { format = "m3" }` |
 | `minimax_m3(size=m31_flash)` | `driver = "minimax"` | `driver_args = { format = "m3p1" }` |
-| `mistral1_mini` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
 | `mistral3` | `driver = "inst"` | `driver_args = { format = "mistral_small_3p1 (size=devstral_small_24b: devstral; size=ministral_8b: v3_tight; size=mini: v7)" }` |
-| `mistral_7b_v0p1` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `mistral_7b_v0p1_instruct` | `driver = "inst"` | `driver_args = { format = "v1" }` |
-| `mistral_7b_v0p3` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `mistral_7b_v0p3_instruct` | `driver = "inst"` | `driver_args = { format = "v3" }` |
-| `mixtral_8x22b` | `driver = "inst"` | `driver_args = { format = "v3" }` |
-| `mixtral_8x7b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `mixtral_8x7b_instruct` | `driver = "inst"` | `driver_args = { format = "v1" }` |
-| `mixtral_mini` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
 | `modernbert_base` | `driver = "embed"` | |
 | `modernbert_large` | `driver = "embed"` | |
 | `modernbert_mini` | `driver = "embed"` | |
