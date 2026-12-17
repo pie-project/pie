@@ -3,10 +3,10 @@
 //! resampled to the rate the model hears. Other containers are named in the
 //! refusal, so a client knows what to send.
 
-use compat::OpenAiError;
+use compat::ApiError;
 
-fn refuse(message: impl Into<String>) -> OpenAiError {
-    OpenAiError::invalid(message, Some("file"))
+fn refuse(message: impl Into<String>) -> ApiError {
+    ApiError::openai(message, Some("file"))
 }
 
 /// What `bytes` look like, for a file that is not a WAV.
@@ -22,7 +22,7 @@ fn container(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// A WAV file's samples, mono, at `rate` Hz.
-pub fn wav(bytes: &[u8], rate: u32) -> Result<Vec<f32>, OpenAiError> {
+pub fn wav(bytes: &[u8], rate: u32) -> Result<Vec<f32>, ApiError> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(refuse(match container(bytes) {
             Some(kind) => format!("the file is {kind}: send WAV (PCM or float)"),
@@ -203,12 +203,12 @@ pub(crate) mod tests {
     #[test]
     fn another_container_is_named_in_the_refusal() {
         let refused = |b: &[u8]| wav(b, 16_000).unwrap_err();
-        assert!(refused(b"fLaC\0\0\0\x22").message.contains("FLAC"));
-        assert!(refused(b"ID3\x04\0\0\0\0").message.contains("MP3"));
-        assert!(refused(b"\0\0\0\x20ftypM4A ").message.contains("MP4"));
-        assert!(refused(b"hello").message.contains("not a WAV"));
-        assert_eq!(refused(b"hello").param, Some("file"));
+        assert!(refused(b"fLaC\0\0\0\x22").message().contains("FLAC"));
+        assert!(refused(b"ID3\x04\0\0\0\0").message().contains("MP3"));
+        assert!(refused(b"\0\0\0\x20ftypM4A ").message().contains("MP4"));
+        assert!(refused(b"hello").message().contains("not a WAV"));
+        assert_eq!(refused(b"hello").param(), Some("file"));
         let pcm12 = wav_of(1, 12, 1, 16_000, &[0, 0]);
-        assert!(refused(&pcm12).message.contains("12 bits"));
+        assert!(refused(&pcm12).message().contains("12 bits"));
     }
 }

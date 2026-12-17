@@ -7,9 +7,6 @@
 //! The route names the API in its `path`; a request written out with no
 //! path says which by its body: `messages` is a chat completion, `prompt` a
 //! completion, `input` a response.
-//!
-//! [`OpenAiError`] is an error in OpenAI's shape for a driver whose API is
-//! OpenAI's alone (audio, speech).
 
 use serde_json::{Value, json};
 
@@ -24,69 +21,6 @@ use crate::request::{
 pub mod chat;
 pub mod completions;
 pub mod responses;
-
-/// An error as OpenAI's API answers one: `{"error": {"message", "type",
-/// "param", "code"}}`, its type the request's fault below 500 and the
-/// server's from 500.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OpenAiError {
-    pub status: u16,
-    pub message: String,
-    pub param: Option<&'static str>,
-}
-
-impl OpenAiError {
-    /// The request's fault, naming the field at fault if one is.
-    pub fn invalid(message: impl Into<String>, param: Option<&'static str>) -> Self {
-        Self {
-            status: 400,
-            message: message.into(),
-            param,
-        }
-    }
-
-    /// The server's fault.
-    pub fn server(message: impl Into<String>) -> Self {
-        Self {
-            status: 500,
-            message: message.into(),
-            param: None,
-        }
-    }
-
-    #[must_use]
-    pub fn kind(&self) -> &'static str {
-        if self.status < 500 {
-            "invalid_request_error"
-        } else {
-            "server_error"
-        }
-    }
-
-    #[must_use]
-    pub fn body(&self) -> Value {
-        json!({
-            "error": {
-                "message": self.message,
-                "type": self.kind(),
-                "param": self.param,
-                "code": null,
-            }
-        })
-    }
-}
-
-impl From<crate::multipart::MultipartError> for OpenAiError {
-    fn from(e: crate::multipart::MultipartError) -> Self {
-        Self::invalid(e.0, None)
-    }
-}
-
-impl From<OpenAiError> for inferlet::Response {
-    fn from(e: OpenAiError) -> inferlet::Response {
-        inferlet::Response::json(e.status, &e.body())
-    }
-}
 
 /// A 400 in OpenAI's error shape, blaming `param` when one is to blame.
 pub(crate) fn invalid(message: impl Into<String>, param: Option<&str>) -> ApiError {

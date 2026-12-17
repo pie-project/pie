@@ -359,7 +359,20 @@ def qwen3_tts(c):
             return {"dense": compute(target), "talker": dtype.u8g64}
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions, dims = c)
+    # The codec's control codes (the release's `talker_config.codec_*_id`),
+    # for the guest that speaks through it.
+    meta = {
+        "codec": {
+            "pad": 2148,
+            "bos": 2149,
+            "eos": 2150,
+            "think": 2154,
+            "no_think": 2155,
+            "think_bos": 2156,
+            "think_eos": 2157,
+        },
+    }
+    return program(s, forward, precisions = precisions, dims = c, meta = meta)
 
 def amended(c, **fields):
     """`c`, `fields` stated over what it states."""

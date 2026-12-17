@@ -3,7 +3,7 @@ Chat formats: the prompt a release's template writes, by the format's name.
 
 A model's chat format is named as ``drivers/README.md`` names it,
 ``<driver>/<format>`` (``chatml/qwen3``); a bare format names the one driver
-that has it. The formats are the drivers' own (``drivers/chat`` in the Pie
+that has it. The formats are the drivers' own (``drivers/compat/src/formats`` in the Pie
 repository), written out as data in ``formats.json`` beside this module. A
 test there checks this table against them::
 

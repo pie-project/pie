@@ -24,7 +24,7 @@ pub mod encode;
 pub mod qwen3;
 pub mod request;
 
-use compat::OpenAiError;
+use compat::ApiError;
 use inferlet::serve::{BodyStream, Method};
 use inferlet::{Request, Response};
 use request::SpeechRequest;
@@ -51,9 +51,9 @@ const OPENAI_VOICES: &[&str] = &[
 
 /// The speaker `voice` names, by the route's map, the model's own names,
 /// or (for one of OpenAI's) the route's default.
-pub fn voice(voice: &str, args: &Args) -> Result<(u32, Option<u32>), OpenAiError> {
+pub fn voice(voice: &str, args: &Args) -> Result<(u32, Option<u32>), ApiError> {
     let unknown = |name: &str| {
-        OpenAiError::invalid(
+        ApiError::openai(
             format!(
                 "this model has no voice `{name}`: it speaks as {}",
                 qwen3::SPEAKERS
@@ -78,10 +78,10 @@ pub fn voice(voice: &str, args: &Args) -> Result<(u32, Option<u32>), OpenAiError
 
 /// The language token the request says, `Some(None)` for the model to find,
 /// and whether it is Chinese (or found).
-pub fn language(ask: &SpeechRequest) -> Result<(Option<u32>, bool), OpenAiError> {
+pub fn language(ask: &SpeechRequest) -> Result<(Option<u32>, bool), ApiError> {
     let name = ask.language.as_deref().unwrap_or("auto");
     let token = qwen3::language(name).ok_or_else(|| {
-        OpenAiError::invalid(
+        ApiError::openai(
             format!("this model is not told the language `{name}`"),
             Some("language"),
         )
@@ -91,14 +91,14 @@ pub fn language(ask: &SpeechRequest) -> Result<(Option<u32>, bool), OpenAiError>
 }
 
 /// How the route draws each code: its args over the model's own sampling.
-pub fn sampling(args: &Args) -> Result<qwen3::Sampling, OpenAiError> {
+pub fn sampling(args: &Args) -> Result<qwen3::Sampling, ApiError> {
     let own = qwen3::Sampling::default();
     let by = qwen3::Sampling {
         temperature: args.temperature.unwrap_or(own.temperature),
         top_k: args.top_k.unwrap_or(own.top_k),
         repetition_penalty: args.repetition_penalty.unwrap_or(own.repetition_penalty),
     };
-    let wrong = |what: String| OpenAiError::server(format!("the route's args: {what}"));
+    let wrong = |what: String| ApiError::openai_server(format!("the route's args: {what}"));
     if by.temperature.is_nan() || by.temperature < 0.0 || by.temperature.is_infinite() {
         return Err(wrong(format!(
             "temperature {} is not 0 or more",
@@ -129,9 +129,9 @@ pub fn max_frames(args: &Args, input: &str) -> usize {
 /// one pass carries `pass` rows and a sequence `most` (each 0: unbounded):
 /// a text the pass cannot hold, or the sequence leaves no frame after, is
 /// refused as too long.
-pub fn fits(rows: usize, frames: usize, pass: usize, most: usize) -> Result<usize, OpenAiError> {
+pub fn fits(rows: usize, frames: usize, pass: usize, most: usize) -> Result<usize, ApiError> {
     let too_long = |room: usize| {
-        OpenAiError::invalid(
+        ApiError::openai(
             format!(
                 "`input` is too long for this model: it reads as {rows} rows, and the model \
                  holds {room}"
@@ -152,34 +152,30 @@ pub fn fits(rows: usize, frames: usize, pass: usize, most: usize) -> Result<usiz
 }
 
 #[inferlet::driver]
-async fn serve(req: Request, args: Args) -> Result<Response, OpenAiError> {
+async fn serve(req: Request, args: Args) -> Result<Response, ApiError> {
     if !matches!(req.method, Method::Post) {
-        return Err(OpenAiError {
-            status: 405,
-            message: "speech is a POST".into(),
-            param: None,
-        });
+        return Err(ApiError::openai("speech is a POST", None).with_status(405));
     }
     if !req.path.trim_end_matches('/').ends_with("/audio/speech") {
-        return Err(OpenAiError {
-            status: 404,
-            message: format!(
+        return Err(ApiError::openai(
+            format!(
                 "`{}` is not served here: the tts driver serves /v1/audio/speech",
                 req.path
             ),
-            param: None,
-        });
+            None,
+        )
+        .with_status(404));
     }
     let ask = request::parse(&req.bytes())?;
     let speaker = voice(&ask.voice, &args)?;
     let (language, chinese) = language(&ask)?;
     let by = sampling(&args)?;
     let program = qwen3::Qwen3Tts::bind().map_err(|why| {
-        OpenAiError::server(format!(
+        ApiError::openai_server(format!(
             "this model has no speech program the tts driver reads (Qwen3-TTS's): {why}"
         ))
     })?;
-    let turn = qwen3::turn(&ask.input);
+    let turn = qwen3::turn(&ask.input).map_err(ApiError::openai_server)?;
     let max_frames = fits(
         qwen3::rows(turn.len()),
         max_frames(&args, &ask.input),
@@ -219,7 +215,7 @@ async fn serve(req: Request, args: Args) -> Result<Response, OpenAiError> {
     program
         .speak(&speech, &mut sink)
         .await
-        .map_err(OpenAiError::server)?;
+        .map_err(ApiError::openai_server)?;
     Ok(match stream {
         Some(body) => BodyStream::finish(body),
         // Nothing was said: a whole, empty clip.
@@ -268,9 +264,14 @@ mod tests {
         assert_eq!(voice("alloy", &args).unwrap(), (3065, None));
         assert_eq!(voice("echo", &args).unwrap(), (2875, Some(2062)));
         let unknown = voice("zork", &none).unwrap_err();
-        assert_eq!(unknown.param, Some("voice"));
-        assert!(unknown.message.contains("serena"));
-        assert!(voice("bad", &args).unwrap_err().message.contains("nobody"));
+        assert_eq!(unknown.param(), Some("voice"));
+        assert!(unknown.message().contains("serena"));
+        assert!(
+            voice("bad", &args)
+                .unwrap_err()
+                .message()
+                .contains("nobody")
+        );
     }
 
     #[test]
@@ -279,7 +280,7 @@ mod tests {
         assert_eq!(language(&ask(Some("en"))).unwrap(), (Some(2050), false));
         assert_eq!(language(&ask(Some("Chinese"))).unwrap(), (Some(2055), true));
         assert_eq!(
-            language(&ask(Some("xx"))).unwrap_err().param,
+            language(&ask(Some("xx"))).unwrap_err().param(),
             Some("language")
         );
     }
@@ -288,8 +289,8 @@ mod tests {
     fn a_text_the_model_cannot_hold_is_refused_and_its_frames_bounded() {
         assert_eq!(fits(50, 300, 0, 0).unwrap(), 300);
         assert_eq!(fits(50, 300, 64, 200).unwrap(), 150);
-        assert_eq!(fits(65, 300, 64, 0).unwrap_err().param, Some("input"));
-        assert_eq!(fits(200, 300, 0, 200).unwrap_err().param, Some("input"));
+        assert_eq!(fits(65, 300, 64, 0).unwrap_err().param(), Some("input"));
+        assert_eq!(fits(200, 300, 0, 200).unwrap_err().param(), Some("input"));
     }
 
     #[test]

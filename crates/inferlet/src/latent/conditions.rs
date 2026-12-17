@@ -238,7 +238,8 @@ pub fn conditioned(
                             }
                             let tok = &handles[&e.tokenizer];
                             let roles = (tok.role("bos"), tok.role("eos"));
-                            let ids = template.tokens(prompt, roles, |run| encode(tok, run));
+                            let ids = template
+                                .tokens(prompt, roles, |run| Ok::<_, String>(encode(tok, run)))?;
                             let (tokens, last) = fitted(ids, e.tokens, roles.1, tok.role("pad"))
                                 .map_err(|why| format!("`{}`: {why}", e.tokenizer))?;
                             if let Some(trace) = trace {

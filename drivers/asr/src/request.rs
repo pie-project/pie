@@ -4,7 +4,7 @@
 //! `timestamp_granularities[]` and `stream`. A field OpenAI documents and
 //! this driver cannot honour is refused by name, never ignored.
 
-use compat::OpenAiError;
+use compat::ApiError;
 use compat::multipart::Form;
 
 /// What the audio is turned into.
@@ -36,7 +36,7 @@ pub enum Format {
 }
 
 impl Format {
-    fn of(name: &str) -> Result<Format, OpenAiError> {
+    fn of(name: &str) -> Result<Format, ApiError> {
         Ok(match name {
             "json" => Format::Json,
             "text" => Format::Text,
@@ -44,7 +44,7 @@ impl Format {
             "vtt" => Format::Vtt,
             "verbose_json" => Format::VerboseJson,
             other => {
-                return Err(OpenAiError::invalid(
+                return Err(ApiError::openai(
                     format!(
                         "`{other}` is no response_format: it is one of json, text, srt, vtt and verbose_json"
                     ),
@@ -77,12 +77,12 @@ pub fn parse<'a>(
     task: Task,
     content_type: &str,
     body: &'a [u8],
-) -> Result<Transcription<'a>, OpenAiError> {
+) -> Result<Transcription<'a>, ApiError> {
     let form = Form::parse(content_type, body)?;
-    let text = |name: &'static str| -> Result<Option<String>, OpenAiError> {
+    let text = |name: &'static str| -> Result<Option<String>, ApiError> {
         Ok(form
             .text(name)
-            .map_err(|e| OpenAiError::invalid(e.0, Some(name)))?
+            .map_err(|e| ApiError::openai(e.0, Some(name)))?
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(str::to_string))
@@ -90,9 +90,9 @@ pub fn parse<'a>(
 
     let file = form
         .part("file")
-        .ok_or_else(|| OpenAiError::invalid("the form sends no `file`", Some("file")))?;
+        .ok_or_else(|| ApiError::openai("the form sends no `file`", Some("file")))?;
     if file.data.is_empty() {
-        return Err(OpenAiError::invalid("the `file` is empty", Some("file")));
+        return Err(ApiError::openai("the `file` is empty", Some("file")));
     }
     let format = match text("response_format")? {
         Some(name) => Format::of(&name)?,
@@ -103,7 +103,7 @@ pub fn parse<'a>(
         Some(t) => match t.parse::<f32>() {
             Ok(t) if (0.0..=1.0).contains(&t) => t,
             _ => {
-                return Err(OpenAiError::invalid(
+                return Err(ApiError::openai(
                     format!("temperature `{t}` is not a number from 0 to 1"),
                     Some("temperature"),
                 ));
@@ -114,14 +114,14 @@ pub fn parse<'a>(
         None | Some("false") => false,
         Some("true") => true,
         Some(other) => {
-            return Err(OpenAiError::invalid(
+            return Err(ApiError::openai(
                 format!("stream `{other}` is neither true nor false"),
                 Some("stream"),
             ));
         }
     };
     if stream && !matches!(format, Format::Json | Format::Text) {
-        return Err(OpenAiError::invalid(
+        return Err(ApiError::openai(
             "a stream is sent as json or text deltas: srt, vtt and verbose_json are whole files",
             Some("stream"),
         ));
@@ -132,24 +132,24 @@ pub fn parse<'a>(
     {
         let name = granularity
             .text()
-            .map_err(|e| OpenAiError::invalid(e.0, Some("timestamp_granularities")))?
+            .map_err(|e| ApiError::openai(e.0, Some("timestamp_granularities")))?
             .trim();
         match name {
             "segment" if format == Format::VerboseJson => {}
             "segment" | "word" if format != Format::VerboseJson => {
-                return Err(OpenAiError::invalid(
+                return Err(ApiError::openai(
                     "timestamp_granularities asks for response_format verbose_json",
                     Some("timestamp_granularities"),
                 ));
             }
             "word" => {
-                return Err(OpenAiError::invalid(
+                return Err(ApiError::openai(
                     "word timestamps are not read here: only segment",
                     Some("timestamp_granularities"),
                 ));
             }
             other => {
-                return Err(OpenAiError::invalid(
+                return Err(ApiError::openai(
                     format!("`{other}` is no timestamp granularity: it is word or segment"),
                     Some("timestamp_granularities"),
                 ));
@@ -244,18 +244,18 @@ mod tests {
     fn what_cannot_be_honoured_is_refused_by_name() {
         let refused =
             |fields: &[(&str, &str)]| parse(Task::Transcribe, TYPE, &form(fields)).unwrap_err();
-        assert_eq!(refused(&[("model", "m")]).param, Some("file"));
-        assert_eq!(refused(&[("file", "")]).param, Some("file"));
+        assert_eq!(refused(&[("model", "m")]).param(), Some("file"));
+        assert_eq!(refused(&[("file", "")]).param(), Some("file"));
         assert_eq!(
-            refused(&[("file", "x"), ("response_format", "mp3")]).param,
+            refused(&[("file", "x"), ("response_format", "mp3")]).param(),
             Some("response_format")
         );
         assert_eq!(
-            refused(&[("file", "x"), ("temperature", "1.5")]).param,
+            refused(&[("file", "x"), ("temperature", "1.5")]).param(),
             Some("temperature")
         );
         assert_eq!(
-            refused(&[("file", "x"), ("timestamp_granularities[]", "segment")]).param,
+            refused(&[("file", "x"), ("timestamp_granularities[]", "segment")]).param(),
             Some("timestamp_granularities")
         );
         let word = refused(&[
@@ -263,14 +263,14 @@ mod tests {
             ("response_format", "verbose_json"),
             ("timestamp_granularities[]", "word"),
         ]);
-        assert!(word.message.contains("word timestamps"));
+        assert!(word.message().contains("word timestamps"));
         assert_eq!(
             refused(&[
                 ("file", "x"),
                 ("stream", "true"),
                 ("response_format", "srt")
             ])
-            .param,
+            .param(),
             Some("stream")
         );
         let not_a_form = parse(Task::Transcribe, "application/json", b"{}").unwrap_err();

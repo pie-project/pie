@@ -2,18 +2,17 @@
 //! Gemini APIs.
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
-//! the prompt is the template's ([`template`], [`prompt`]), the answer read
+//! the prompt is the template's ([`template`]), the answer read
 //! by its [`demux`].
 
-pub use compat::formats::kimi::demux;
-pub mod prompt;
 pub use compat::formats::kimi as template;
+pub use compat::formats::kimi::demux;
 pub use compat::formats::kimi::segments;
 
 use compat::turn::Opened;
 
 use compat::guide::Format;
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
+use compat::{ApiError, ChatProtocol, ChatRequest, Host};
 use inferlet::guide::Guide;
 use inferlet::stand_in::StandIns;
 
@@ -27,8 +26,7 @@ async fn serve(
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
     let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
-    let prefix = 0;
-    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+    let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
     Ok(reply.await)
@@ -137,19 +135,31 @@ impl Model {
         protocol: &ChatProtocol,
         req: &ChatRequest,
         host: &Host,
-    ) -> Result<Opened<Demux>, String> {
+    ) -> Result<Opened<Demux>, ApiError> {
         // A grammar that cannot be built, or a conversation the template
         // cannot hold, is the request's mistake, a 400 in its protocol's
         // shape.
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
-        let prompt =
-            prompt::build(req, &self.vocabulary).map_err(|e| emit_error(protocol.invalid(e)))?;
-        let guide = guide(req, self, (!raw).then_some(prompt.thinking))
-            .map_err(|e| emit_error(protocol.invalid(e)))?;
+        // A completion's prompt as it came, for the releases put no token
+        // ahead of one; a chat by the template.
+        let v = &self.vocabulary;
+        let text = |raw: &str| compat::prompt::after_bos(raw, None, v.encode);
+        let prompt = compat::prompt::build_encoded(req, text, |_| {
+            let encoded = template::write(req)?.encode(v)?;
+            Ok(inferlet::pieces::Encoded {
+                tokens: encoded.tokens,
+                ends: encoded.ends,
+                media: Vec::new(),
+            })
+        })
+        .map_err(|e| protocol.invalid(e))?;
+        let thinking = !raw && template::thinks(req);
+        let guide =
+            guide(req, self, (!raw).then_some(thinking)).map_err(|e| protocol.invalid(e))?;
         let mut demux = Demux::new(
             |token| inferlet::model::token_bytes(&[token]).concat(),
             self.controls,
-            prompt.thinking,
+            thinking,
             host.short_id.clone(),
             req.choice,
             !req.callable_tools().is_empty(),
@@ -158,12 +168,7 @@ impl Model {
             demux.verbatim();
         }
         Ok(Opened {
-            prompt: compat::prompt::Prompt {
-                tokens: prompt.tokens,
-                images: Vec::new(),
-                at: Vec::new(),
-                ends: prompt.ends,
-            },
+            prompt,
             guide,
             read: demux,
         })

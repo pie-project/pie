@@ -84,7 +84,7 @@ fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
         t.stop_ids(|s| tokenizer.token_to_id(s)).unwrap();
         goldens.check(tokenizer, &row, &row["tokens"], |encode| {
             let see = |_: &[u8]| Ok((Span::from(encode(&[(Mark::Control, PICTURE)])), ()));
-            prompt::build_with(&req, &t, None, encode, see)
+            prompt::build_with(&req, &t, None, |run| Ok(encode(run)), see)
                 .unwrap()
                 .tokens
         });

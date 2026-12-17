@@ -446,6 +446,52 @@ fn tojson(value: &Value) -> String {
     }
 }
 
+impl crate::tagged::Family for Variant {
+    const DRIVER: &'static str = "LFM";
+    const STOPS: &'static [&'static str] = &STOPS;
+    const OPENS_ON_BOS: bool = true;
+
+    fn of_args(args: &Value) -> Result<Self, String> {
+        Variant::of_args(args)
+    }
+
+    fn think(&self) -> Option<(&'static str, &'static str)> {
+        self.thinks().then_some((THINK_OPEN, THINK_CLOSE))
+    }
+
+    fn cue_opens(&self, req: &ChatRequest) -> bool {
+        Variant::cue_opens(self, req)
+    }
+
+    fn write(
+        &self,
+        req: &ChatRequest,
+        _images: &mut Vec<inferlet::media::Image>,
+    ) -> Result<Pieces, String> {
+        Variant::write(self, req)
+    }
+
+    fn tool_call_grammar(&self, tools: &[String], one: bool) -> Option<String> {
+        Variant::tool_call_grammar(self, tools, one)
+    }
+
+    fn calls(&self) -> crate::tagged::CallSyntax {
+        let (open, close) = self.call_marks();
+        // Several calls may stand between the marks: [`Variant::calls`]
+        // reads them.
+        crate::tagged::CallSyntax::Tagged {
+            open,
+            close,
+            parse: |span| Some((String::new(), span.to_string())),
+        }
+    }
+
+    fn held(&self, name: String, arguments: String, tools: &[String]) -> Vec<(String, String)> {
+        let _ = name;
+        Variant::calls(self, &arguments, tools)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
