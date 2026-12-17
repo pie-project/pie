@@ -48,7 +48,11 @@ struct Hybrid {
 /// four-tap convolution, an untied head, no tower and no draft head.
 fn hybrid(c: &Hybrid) -> Tensors {
     let (h, hd, kd, vd, taps) = (c.hidden, 256, 128, 128, 4);
-    let p = if c.next { "model." } else { "model.language_model." };
+    let p = if c.next {
+        "model."
+    } else {
+        "model.language_model."
+    };
     let mut t = Tensors::new("");
     t.put(format!("{p}embed_tokens.weight"), &[c.vocab, h]);
     t.put(format!("{p}norm.weight"), &[h]);
