@@ -79,3 +79,26 @@ fn dino2() {
     t.norm("dinov2.layernorm", h);
     reads_whole("dino2.poem", &["size=mini"], &t.release());
 }
+
+#[test]
+fn dino3() {
+    // `dino3(size=mini)` as timm stores it: four registers, a GELU MLP.
+    let (layers, h, inter, registers) = (2, 256, 512, 4);
+    let mut t = tensors();
+    conv(&mut t, "patch_embed.proj", &[h, 3, 16, 16], true);
+    t.put("cls_token", &[1, 1, h]);
+    t.put("reg_token", &[1, registers, h]);
+    for l in 0..layers {
+        let n = |leaf: &str| format!("blocks.{l}.{leaf}");
+        t.norm(n("norm1"), h);
+        t.put(n("attn.qkv.weight"), &[3 * h, h]);
+        t.biased(n("attn.proj"), h, h);
+        t.put(n("gamma_1"), &[h]);
+        t.norm(n("norm2"), h);
+        t.biased(n("mlp.fc1"), inter, h);
+        t.biased(n("mlp.fc2"), h, inter);
+        t.put(n("gamma_2"), &[h]);
+    }
+    t.norm("norm", h);
+    reads_whole("dino3.poem", &["size=mini"], &t.release());
+}
