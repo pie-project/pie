@@ -89,8 +89,7 @@ fn served(
 // the ring has wrapped over pages the window left behind.
 #[test]
 fn a_windowed_row_reads_what_the_full_row_reads() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let windowed = poem_compiler::catalog::deployment(DEPLOYMENT)
@@ -122,8 +121,7 @@ fn a_windowed_row_reads_what_the_full_row_reads() {
 // regions onto side streams.
 #[test]
 fn a_ring_fold_lands_after_every_read_of_its_fire() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let mut forked = 0usize;
@@ -210,8 +208,7 @@ fn served_masked(trace: Trace, path: &Path, prompt: &[u32], decodes: u32) -> Vec
 // reads its windowed rows from ring + buffer as from the full rows.
 #[test]
 fn a_masked_lane_reads_its_ring_as_its_full_rows() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem_compiler::catalog::deployment(DEPLOYMENT)
@@ -310,8 +307,7 @@ fn decoded(
 // The record without the snapshot answers otherwise.
 #[test]
 fn a_ring_snapshot_holds_the_rows_before_it() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem_compiler::catalog::deployment(DEPLOYMENT)

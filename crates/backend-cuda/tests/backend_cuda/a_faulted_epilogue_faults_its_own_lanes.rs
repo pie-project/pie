@@ -236,8 +236,7 @@ fn fire(
 
 #[test]
 fn a_faulted_epilogue_faults_its_own_lanes() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("lane-fault-micro", &Micro, Platform::Cuda);

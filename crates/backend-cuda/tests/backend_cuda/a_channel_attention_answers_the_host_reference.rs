@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use crate::common::bf16_bits;
+use crate::common::{bf16, bf16_bits};
 use backend_cpu::Forward;
 use backend_cpu::forward::{StreamLane, StreamStep, Values};
 use backend_cuda::serve::{Clips, Seated};
@@ -33,10 +33,6 @@ impl ForwardHybrid for Channels {
         let (q, k, v) = gather::split_qkv(&x, C as u32, C as u32);
         poem::output("o", &attn::channel(&q, &k, &v, &grid, GROUP), Some(&grid));
     }
-}
-
-fn bf16(x: f32) -> f32 {
-    f32::from_bits(u32::from(bf16_bits(x)) << 16)
 }
 
 fn drawn(seed: u64, n: usize) -> Vec<f32> {
@@ -86,8 +82,7 @@ fn scratch() -> PathBuf {
 
 #[test]
 fn a_channel_attention_answers_the_host_reference() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping the channel attention gate: no CUDA device");
+    if !crate::common::require_device() {
         return;
     }
     let dir = scratch();

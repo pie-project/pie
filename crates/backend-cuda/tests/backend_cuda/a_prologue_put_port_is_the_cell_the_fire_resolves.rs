@@ -197,8 +197,7 @@ fn fire(shell: &mut Shell, word: u64, tokens: &[u32], attachments: &[Attached]) 
 
 #[test]
 fn the_forward_reads_the_ports_its_prologue_put() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("port-micro", &Micro, Platform::Cuda);

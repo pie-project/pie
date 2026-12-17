@@ -1207,8 +1207,8 @@ fn a_scattered_windowed_pool_serves_the_same_logits() {
     scattered("gemma4(layers=1,size=e4b,vision=false)");
 }
 
-/// A record cut over several slots (a chunk smaller than it, as
-/// `PIE_GOLDEN_CHUNK` forces on CUDA): the same logits, bit for bit, as the
+/// A record cut over several slots (a chunk smaller than it, as the
+/// backend's `CHUNK` variable forces): the same logits, bit for bit, as the
 /// record in one slot, its pieces scattered and evacuated as above.
 #[test]
 fn a_record_in_pieces_serves_the_same_logits() {

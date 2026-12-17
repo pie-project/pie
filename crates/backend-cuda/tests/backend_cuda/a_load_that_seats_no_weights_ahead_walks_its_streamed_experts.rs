@@ -12,9 +12,8 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::fnv;
+use crate::common::{contract_of, fnv};
 use backend_cuda::Lane;
-use checkpoint::contract::ModelContract;
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::Trace;
@@ -99,13 +98,6 @@ fn write_floats(path: &Path, trace: &Trace) {
             .unwrap_or_else(|why| panic!("`{}`: {why}", param.name));
     }
     writer.finish().expect("the checkpoint closes");
-}
-
-/// The contract a container of the trace's own planes is read by.
-fn contract_of(container: &Path, trace: &Trace) -> ModelContract {
-    let source = ztensor::Source::open(container).expect("the container opens");
-    poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
-        .expect("a container of the plan's own planes is read by its own names")
 }
 
 /// The prompt widths, 1 to [`WIDEST`], whose one-lane fire is refused
@@ -194,8 +186,7 @@ fn refused(trace: &Trace, artifact: &Path, held: bool, budget: Option<u64>) -> V
 
 #[test]
 fn a_load_that_seats_no_weights_ahead_walks_its_streamed_experts() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let trace = traced();
@@ -230,8 +221,7 @@ fn a_load_that_seats_no_weights_ahead_walks_its_streamed_experts() {
 /// walk, run before the pool is fitted, sizes those fires as well.
 #[test]
 fn a_load_whose_pool_cannot_hold_its_experts_walks_them_streamed() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let trace = traced();
@@ -257,8 +247,7 @@ fn a_load_whose_pool_cannot_hold_its_experts_walks_them_streamed() {
 /// streams them and fires every width.
 #[test]
 fn a_load_whose_banks_leave_no_rung_room_streams_them() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let trace = traced();

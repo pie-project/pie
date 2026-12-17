@@ -6,7 +6,7 @@
 //! layer written as `<leaf>.f32`, its bf16 or f32 values widened):
 //!
 //! ```text
-//! PIE_ERNIE5_LAYER=<dir> cargo test -p backend-cpu --test backend_cpu \
+//! PIE_RELEASE_LAYER=<dir> cargo test -p backend-cpu --test backend_cpu \
 //!     ernie5 -- --ignored
 //! ```
 
@@ -75,9 +75,9 @@ fn noise(seed: u64, n: usize) -> Vec<f32> {
         .collect()
 }
 
-/// The release's layer tensor `leaf`, off `PIE_ERNIE5_LAYER`.
+/// The release's layer tensor `leaf`, off `PIE_RELEASE_LAYER`.
 fn released(leaf: &str) -> Vec<f32> {
-    let dir = std::env::var("PIE_ERNIE5_LAYER").expect("PIE_ERNIE5_LAYER");
+    let dir = std::env::var("PIE_RELEASE_LAYER").expect("PIE_RELEASE_LAYER");
     std::fs::read(std::path::Path::new(&dir).join(format!("{leaf}.f32")))
         .expect(leaf)
         .as_chunks::<4>()

@@ -9,9 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::fnv;
+use crate::common::{contract_of, fnv};
 use backend_cuda::Lane;
-use checkpoint::contract::ModelContract;
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::Trace;
@@ -105,13 +104,6 @@ fn write_planes(path: &Path, trace: &Trace) {
     writer.finish().expect("the checkpoint closes");
 }
 
-/// The contract a container of the trace's own planes is read by.
-fn contract_of(container: &Path, trace: &Trace) -> ModelContract {
-    let source = ztensor::Source::open(container).expect("the container opens");
-    poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
-        .expect("a container of the plan's own planes is read by its own names")
-}
-
 /// Loads the artifact of `trace` at `ceiling` tokens a fire, as a tuning
 /// load lays it (`backend_cuda::tune::load`): `Err` with the panic's text
 /// where arming panics.
@@ -186,8 +178,7 @@ fn traced(row: &str) -> Trace {
 
 #[test]
 fn an_mtp_head_s_fp8_experts_arm_over_their_readout_rows() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     for row in ROWS {

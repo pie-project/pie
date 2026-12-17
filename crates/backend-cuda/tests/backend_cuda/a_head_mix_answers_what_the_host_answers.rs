@@ -161,8 +161,7 @@ fn answers(mixed: bool) -> (Vec<f32>, Vec<f32>) {
 
 #[test]
 fn a_head_mix_answers_what_the_host_answers() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let (device, host) = answers(true);

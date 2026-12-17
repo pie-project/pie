@@ -221,8 +221,7 @@ fn fire(fixture: &Fixture, knobs: Knobs) -> backend_cuda::Result<Vec<f32>> {
 
 #[test]
 fn a_fused_geglu_reads_its_affine_bank_as_planes() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let fixture = fixture();

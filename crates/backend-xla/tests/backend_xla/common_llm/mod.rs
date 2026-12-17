@@ -77,7 +77,7 @@ pub fn write_checkpoint(path: &std::path::Path, trace: &poem_ir::Trace, seed: u6
     let mut planes: Vec<_> = trace.params.iter().collect();
     // A packed plane (gpt-oss's MXFP4 experts) is stored as the bf16 it is
     // quantized from, at the shape it has before the load packs it, and its
-    // scales are the load's own (backend-cuda `golden_logits::seeded_planes`).
+    // scales are the load's own.
     let packed = |dtype: poem::Dtype| {
         !matches!(
             dtype,
@@ -307,7 +307,7 @@ impl Model {
         // A deployment serving a plane in another form than its floats
         // (gpt-oss's MXFP4 experts) loads from a serving artifact alone: its
         // artifact is imported from the seeded floats, by the plan's own
-        // names (backend-cuda `golden_logits::fixture_as`).
+        // names.
         let encoded = trace.params.iter().any(|param| {
             true && !matches!(
                 param.dtype,

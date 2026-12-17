@@ -17,6 +17,9 @@
 
 #![cfg(all(feature = "cuda", unix))]
 
+#[path = "backend_cuda/common/require_device.rs"]
+mod common;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -501,8 +504,7 @@ fn pp_score_capture_stage1_child() {
 
 #[test]
 fn single_gpu_pp2_cuda_ipc_score_capture_graph_gate() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device");
+    if !crate::common::require_device() {
         return;
     }
 
