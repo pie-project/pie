@@ -33,9 +33,9 @@ pub fn wav(bytes: &[u8], rate: u32) -> Result<Vec<f32>, OpenAiError> {
     let u32_at =
         |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     let (mut format, mut channels, mut from_rate, mut depth) = (0u16, 0usize, 0u32, 0u16);
-    let mut at = 12;
+    let mut at = 12usize;
     let mut data: Option<&[u8]> = None;
-    while at + 8 <= bytes.len() {
+    while at.saturating_add(8) <= bytes.len() {
         let size = u32_at(at + 4) as usize;
         let body = &bytes[at + 8..(at + 8).saturating_add(size).min(bytes.len())];
         match &bytes[at..at + 4] {
@@ -52,7 +52,13 @@ pub fn wav(bytes: &[u8], rate: u32) -> Result<Vec<f32>, OpenAiError> {
             b"data" => data = Some(body),
             _ => {}
         }
-        at = (at + 8).saturating_add(size).saturating_add(size & 1);
+        // A streamed file's data chunk states no length (0xffffffff): it
+        // runs to the end, and on a 32-bit target the next chunk's offset
+        // would not fit.
+        match (at + 8).checked_add(size).and_then(|n| n.checked_add(size & 1)) {
+            Some(next) => at = next,
+            None => break,
+        }
     }
     let data = data.ok_or_else(|| refuse("the WAV file has no data chunk"))?;
     if channels == 0 || from_rate == 0 {
@@ -158,6 +164,19 @@ pub(crate) mod tests {
             wav(&wav_of(3, 32, 1, rate, &f32s), rate).unwrap(),
             [0.5, -1.0]
         );
+    }
+
+    #[test]
+    fn a_streamed_file_without_a_data_length_reads_to_its_end() {
+        let pcm16: Vec<u8> = [16384i16, -32768]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let mut streamed = wav_of(1, 16, 1, 16_000, &pcm16);
+        let at = streamed.len() - pcm16.len() - 4;
+        streamed[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        streamed[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(wav(&streamed, 16_000).unwrap(), [0.5, -1.0]);
     }
 
     #[test]
