@@ -459,8 +459,6 @@ SCRUBBED = [
     "crates/poem-compiler/tests/fixtures/*",
     "crates/poem-compiler/tests/poem_compiler/equivalence/*",
     "crates/poem-compiler/tests/poem_compiler/pins/*",
-    "crates/poem-compiler/tests/poem_compiler/every_encoder_family_serves_its_older_deployments/*",
-    "crates/poem-compiler/tests/poem_compiler/*older_deployment*.rs",
     "crates/poem-compiler/tests/poem_compiler/*as_pinned.rs",
     "crates/backend-cpu/tests/backend_cpu/*.f32",
     "crates/backend-cpu/tests/backend_cpu/*.py",
