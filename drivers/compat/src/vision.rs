@@ -207,6 +207,25 @@ impl Vision {
                 },
                 ("<fake_token_around_image><row_1_col_1>", "<image>", "\n"),
             ),
+            // The 1024-pixel base view: the still scaled to fit, centered on
+            // a gray square (the processor's `crop_to_patches` off); its
+            // 16 x 16 tokens, a newline after each row and a separator after
+            // the last, are each `<image>`.
+            "unlimited_ocr" => Vision::marked(
+                Frame::Pad {
+                    canvas: Box::new(Frame::Fixed {
+                        height: 1024,
+                        width: 1024,
+                    }),
+                    pad: Pad {
+                        enlarge_below: None,
+                        place: Place::Center,
+                        fill: [127; 3],
+                        round: Round::Nearest,
+                    },
+                },
+                ("", "<image>", ""),
+            ),
             // 280 soft tokens of 3 x 3 pooled 16-pixel patches.
             "gemma4" | "gemma4_e" => Vision::marked(
                 Frame::Budget {

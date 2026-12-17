@@ -93,6 +93,41 @@ pub fn interleaved(
     Ok([v[0], v[1]])
 }
 
+/// Pair `i` of the first `r/2` reads axis `t` for `i < s0`, `h` for the
+/// next `s1`, `w` for the next `s2`, `t` past them; pairs `(i, i + r/2)` at
+/// `theta^(-2i/r)`, the head's own ladder (Qwen2-VL's text turn).
+pub fn sections(
+    f: &mut Func,
+    q: Operand,
+    k: Operand,
+    positions: Operand,
+    sections: [u32; AXES as usize],
+    rotary_dim: u32,
+    head_dim: u32,
+    theta: f32,
+) -> Result<[Option<Val>; 2], Error> {
+    validate(q, k, positions, sections, rotary_dim, head_dim)?;
+    let half = (rotary_dim / 2) as usize;
+    let (s0, s1, s2) = (
+        sections[0] as usize,
+        sections[1] as usize,
+        sections[2] as usize,
+    );
+    let mut t = Turn::new(head_dim as usize, AXES as usize);
+    for i in 0..half {
+        let axis = if (s0..s0 + s1).contains(&i) {
+            1
+        } else if (s0 + s1..s0 + s1 + s2).contains(&i) {
+            2
+        } else {
+            0
+        };
+        t.pair(i, i + half, axis, inv_freq(theta, i, rotary_dim));
+    }
+    let v = rotate_all(f, OP, &[q, k], positions, AXES, &t)?;
+    Ok([v[0], v[1]])
+}
+
 /// Pairs `(i, i + d/2)` for `i < min(r/2, Σs)`, the sections taking pairs
 /// in order `t, h, w`, each at `theta^(-2·within/Σs)`.
 pub fn blocked(

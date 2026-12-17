@@ -282,6 +282,21 @@ fn a_still_is_stretched_to_a_fixed_frame_and_an_empty_one_refused() {
 }
 
 #[test]
+fn unlimited_ocr_reads_a_still_on_its_base_view() {
+    // Scaled to fit 1024 pixels and centered on gray, as the processor pads
+    // it with `crop_to_patches` off.
+    let laid = Vision::of(&json!({ "format": "unlimited_ocr" }))
+        .unwrap()
+        .unwrap()
+        .laid(280, 728)
+        .unwrap();
+    assert_eq!(laid.canvas, (1024, 1024));
+    assert_eq!(laid.still, (394, 1024));
+    assert_eq!(laid.at, (315, 0));
+    assert_eq!(laid.fill, [127; 3]);
+}
+
+#[test]
 fn granite_docling_reads_a_still_as_one_tile() {
     // The release's processor with `crop_to_patches` off: one 512-pixel
     // tile, whatever the page's aspect.

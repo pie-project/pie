@@ -404,6 +404,7 @@ impl<'v> Arg<'v> for MropeForm {
                 ("interleaved", Interleaved),
                 ("blocked", Blocked),
                 ("split", Split),
+                ("sections", Sections),
             ],
         )
     }

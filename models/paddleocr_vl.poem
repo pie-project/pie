@@ -131,7 +131,7 @@ def ernie_attention(c):
     )
 
     def forward(s, x, inputs, positions, vision):
-        mode = rotary.mrope(c.mrope_sections, "blocked", hd) if vision else rotary.full()
+        mode = rotary.mrope(c.mrope_sections, "sections", hd) if vision else rotary.full()
         pages = inputs.kv(s.kv)
         q, k = ops.elemwise.rope(s.q_proj(x), positions, hd, c.theta, mode, k = s.k_proj(x))
         ops.attn.kv_append(k, s.v_proj(x), pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))

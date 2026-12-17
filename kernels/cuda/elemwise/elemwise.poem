@@ -1705,7 +1705,7 @@ def _elem_bytes(dt):
         return 8
     return 0
 
-# 21. elemwise.rope (full, partial, mrope_interleaved, mrope_blocked, last, yarn)
+# 21. elemwise.rope (full, partial, mrope_interleaved, mrope_blocked, mrope_split, mrope_sections, last, yarn)
 def _elemwise_rope(call, dev):
     if call.dtype("q") != dtype.bf16 or call.dtype("positions") != dtype.i32:
         return None
@@ -1801,7 +1801,7 @@ def _elemwise_rope(call, dev):
             ],
         )
 
-    if mode == "mrope_interleaved" or mode == "mrope_blocked" or mode == "mrope_split":
+    if mode == "mrope_interleaved" or mode == "mrope_blocked" or mode == "mrope_split" or mode == "mrope_sections":
         if not has_k or call.dtype("k") != dtype.bf16:
             return None
         k_width = call.cols("k")
@@ -1824,7 +1824,11 @@ def _elemwise_rope(call, dev):
             else (
                 "::pie::elemwise::rope_mrope_split<::pie::bf16>"
                 if mode == "mrope_split"
-                else "::pie::elemwise::rope_mrope_blocked<::pie::bf16>"
+                else (
+                    "::pie::elemwise::rope_mrope_sections<::pie::bf16>"
+                    if mode == "mrope_sections"
+                    else "::pie::elemwise::rope_mrope_blocked<::pie::bf16>"
+                )
             )
         )
         return launch(

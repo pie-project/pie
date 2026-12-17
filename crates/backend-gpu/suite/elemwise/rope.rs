@@ -269,6 +269,7 @@ enum Mrope {
     Interleaved,
     Blocked,
     Split,
+    Sections,
 }
 
 /// M-RoPE over every head of every row: per pair, the axis it reads from
@@ -284,7 +285,7 @@ fn mrope_reference(
 ) -> Vec<f64> {
     let total: usize = sections.iter().sum();
     let pairs = match form {
-        Mrope::Interleaved => rotary / 2,
+        Mrope::Interleaved | Mrope::Sections => rotary / 2,
         _ => (rotary / 2).min(total),
     };
     let mut out: Vec<f64> = x.iter().map(|v| f64::from(*v)).collect();
@@ -314,6 +315,12 @@ fn mrope_reference(
                             i + pairs,
                         )
                     }
+                    Mrope::Sections => (
+                        if i < total { section } else { 0 },
+                        theta.powf(-(2.0 * i as f64) / (2 * pairs) as f64),
+                        i,
+                        i + pairs,
+                    ),
                     Mrope::Blocked => {
                         let within = i - before;
                         (
@@ -359,6 +366,8 @@ fn the_mropes_answer_the_reference() {
     for (form, sections, rotary, head_dim) in [
         (Mrope::Interleaved, [24usize, 20, 20], 128usize, 128usize),
         (Mrope::Blocked, [16, 24, 24], 128, 128),
+        (Mrope::Sections, [16, 24, 24], 128, 128),
+        (Mrope::Sections, [8, 12, 12], 96, 128),
         (Mrope::Split, [11, 10, 11], 64, 64),
         (Mrope::Split, [8, 12, 12], 64, 64),
     ] {
@@ -422,6 +431,18 @@ fn the_mropes_answer_the_reference() {
                 theta,
             ),
             Mrope::Split => backend_gpu::kernels_slang::elemwise::rope::mrope_split(
+                c,
+                qt,
+                kt,
+                pt,
+                backend_gpu::kernels_slang::ssm::RowSpan::whole(pt),
+                0,
+                s3,
+                rd,
+                hd,
+                theta,
+            ),
+            Mrope::Sections => backend_gpu::kernels_slang::elemwise::rope::mrope_sections(
                 c,
                 qt,
                 kt,

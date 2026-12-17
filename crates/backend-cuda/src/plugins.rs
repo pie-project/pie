@@ -8018,6 +8018,7 @@ mod rocm_primitive_manifest_tests {
             "mrope_interleaved",
             "mrope_blocked",
             "mrope_split",
+            "mrope_sections",
             "last",
             "yarn",
         ] {

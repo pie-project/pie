@@ -245,6 +245,7 @@ template of its own.
 | `qwen4(size=35b_a3b_mini)` | `driver = "qwen4"` | |
 | `qwen_image(size=2p1)` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
 | `qwen_image(size=2p1_mini)` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |
+| `unlimited_ocr` | `driver = "turns"` | `driver_args = { format = "unlimited_ocr" }` |
 | `xlm_roberta(size=mini)` | `driver = "embed"` | |
 | `z_image(size=turbo)` | `driver = "latent"` | `driver_args = { format = "z_image" }` |
 
