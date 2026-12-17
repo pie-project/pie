@@ -55,7 +55,7 @@ const FAMILIES: [Family; 3] = [
         features: 6 + 4,
     },
     Family {
-        entry: "cohere_transcribe_mini.poem",
+        entry: "cohere_transcribe(size=mini)",
         deployment: "cohere-transcribe-mini-bf16-kv-bf16",
         features: 5 + 3,
     },

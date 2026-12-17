@@ -435,3 +435,32 @@ fn nemotron_asr_reads_a_release_whole() {
     transducer(&mut t, d, 256, 4096, 4096);
     reads_whole("nemotron_asr.poem", &["size=mini"], &t.release());
 }
+
+#[test]
+fn cohere_transcribe_reads_a_release_whole() {
+    let (d, dd, ffn, vocab) = (256, 256, 512, 4096);
+    let mut t = Tensors::new("");
+    conformer(&mut t, Layout::Cohere, 2, d, 64, 16);
+    t.biased("encoder_decoder_proj", dd, d);
+    t.under("transf_decoder.");
+    t.put("_embedding.token_embedding.weight", &[vocab, dd]);
+    t.put("_embedding.position_embedding.pos_enc", &[1024, dd]);
+    t.norm("_embedding.layer_norm", dd);
+    for l in 0..2 {
+        let p = format!("_decoder.layers.{l}.");
+        for n in ["layer_norm_1", "layer_norm_2", "layer_norm_3"] {
+            t.norm(format!("{p}{n}"), dd);
+        }
+        for sub in ["first_sub_layer", "second_sub_layer"] {
+            for x in ["query_net", "key_net", "value_net", "out_projection"] {
+                t.biased(format!("{p}{sub}.{x}"), dd, dd);
+            }
+        }
+        t.biased(format!("{p}third_sub_layer.dense_in"), ffn, dd);
+        t.biased(format!("{p}third_sub_layer.dense_out"), dd, ffn);
+    }
+    t.norm("_decoder.final_layer_norm", dd);
+    t.under("");
+    t.biased("log_softmax.mlp.layer0", vocab, dd);
+    reads_whole("cohere_transcribe.poem", &["size=mini"], &t.release());
+}

@@ -23,8 +23,6 @@ const NO_TEXT: &[&str] = &[
     "clip_vit_base_patch32",
     "clip_vit_large_patch14",
     "clip_vit_large_patch14_336",
-    "cohere_transcribe_03_2026",
-    "cohere_transcribe_mini",
     "convnext_base",
     "convnext_large",
     "convnext_mini",
