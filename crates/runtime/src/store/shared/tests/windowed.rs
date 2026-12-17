@@ -24,7 +24,7 @@ const WB_POOL: ShapeId = 2;
 
 /// The facts' kv list, the one-piece record (`CONV`) holding two windowed
 /// layers' rings (8 rows each), and the window buffer.
-fn windowed_facts() -> ChunkFacts {
+pub(crate) fn windowed_facts() -> ChunkFacts {
     let mut facts = facts();
     facts
         .shapes

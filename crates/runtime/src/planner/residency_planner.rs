@@ -900,6 +900,33 @@ impl ResidencyPlanner {
         IdleOutcome::Nothing
     }
 
+    /// Idle cache yields to the saves a fire takes, `short` records for them
+    /// now. The fire waits on none: what they still lack then is dropped. A
+    /// kept checkpoint a fire still reads stays: its room would come too late
+    /// for them, and the next request would find neither.
+    pub fn reclaim_for_saves(
+        &self,
+        rs: &std::sync::Mutex<crate::store::rs::RsStore>,
+        short: impl Fn(&crate::store::rs::RsStore) -> usize,
+    ) -> usize {
+        let _one = self.idle_reclaim.lock();
+        loop {
+            let keys = crate::policy::retention::Installed;
+            let lacking = short(&rs.lock().unwrap());
+            let records = crate::store::rs::RsUnits::of(lacking as u32, 0);
+            let idle = super::pool::IdleShort {
+                chunks: self.port.rs_short_chunks(records),
+                ..Default::default()
+            };
+            if lacking == 0
+                || self.port.reclaim_idle(idle).freed == 0
+                    && rs.lock().unwrap().reclaim_checkpoints(keys, true) == 0
+            {
+                return lacking;
+            }
+        }
+    }
+
     /// Whether idle cache may still give what a waiter is short of: someone
     /// is queued, and no reclaim found it out since room last moved. The
     /// activation rung is not lowered for a waiter before that. It is safe

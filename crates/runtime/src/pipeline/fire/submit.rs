@@ -1773,6 +1773,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 &sets,
                 &set_lanes,
                 &piece_rs_ids,
+                checkpoints_here.len(),
                 rs_plan,
             )
             .await;
