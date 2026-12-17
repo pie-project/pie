@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use checkpoint::contract::ModelContract;
 use poem::star::{Shelf, Source};
-use poem_compiler::catalog::entries;
+use poem_compiler::catalog::{entries, open_spelled};
 use poem_compiler::identify::identify_entry;
 use poem_ir::Platform;
 use serde_json::{Map, Value, json};
@@ -174,19 +174,25 @@ fn release(label: &str, config: &str, tensors: Vec<Held>) -> PathBuf {
     dir
 }
 
-/// The contract `entry` has for the release at `dir`, the one that reads it.
+/// The contract `entry` (a family's size, `lfm2_moe(size=24b_a2b)`) has for
+/// the release at `dir`, the one of every entry and it that reads it.
 fn served(entry: &str, dir: &Path) -> ModelContract {
     let src = checkpoint::file::snapshot::open(dir).unwrap();
     let metadata = checkpoint::file::read::parse_metadata(dir).unwrap();
     let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let sized = open_spelled(&Source::dir(models.clone()), entry)
+        .unwrap_or_else(|e| panic!("`{entry}`: {e}"));
     let mut shelf = Shelf::over(Source::dir(models));
-    let programs = entries().iter().map(|stem| {
-        let program = shelf.open(&format!("{stem}.poem"));
-        (
-            stem.as_str(),
-            program.unwrap_or_else(|e| panic!("`{stem}`: {e:#}")),
-        )
-    });
+    let programs = entries()
+        .iter()
+        .map(|stem| {
+            let program = shelf.open(&format!("{stem}.poem"));
+            (
+                stem.as_str(),
+                program.unwrap_or_else(|e| panic!("`{stem}`: {e:#}")),
+            )
+        })
+        .chain(std::iter::once((entry, sized)));
     let found = identify_entry(programs, &src, &metadata, |_| false, Platform::Cuda);
     let served = found.unwrap_or_else(|why| panic!("{why}")).served;
     assert_eq!(served.name, entry);
@@ -208,7 +214,7 @@ const WEIGHTS: [&str; 4] = [
 #[test]
 fn a_six_bit_table_is_held_at_bf16_beside_four_bit_layers() {
     let contract = served(
-        "lfm2_moe_24b_a2b",
+        "lfm2_moe(size=24b_a2b)",
         &release("mixed-widths", CONFIG, lfm2(6, 4)),
     );
     assert_eq!(held(&contract, "embed"), "Raw(Bf16)");
@@ -221,7 +227,7 @@ fn a_six_bit_table_is_held_at_bf16_beside_four_bit_layers() {
 #[test]
 fn a_release_of_six_bits_throughout_is_held_at_bf16() {
     let contract = served(
-        "lfm2_moe_24b_a2b",
+        "lfm2_moe(size=24b_a2b)",
         &release("six-throughout", CONFIG, lfm2(6, 6)),
     );
     for name in ["embed", "layers.2.mlp.gate_up"] {
