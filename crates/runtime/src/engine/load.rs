@@ -185,7 +185,7 @@ pub fn open_source(checkpoint: &Path) -> Result<ztensor::Source> {
 
 /// Whether `checkpoint` is a `.zt` artifact `ztensor import` wrote: a file
 /// whose objects state each plane's format.
-fn is_artifact(checkpoint: &Path) -> bool {
+pub(crate) fn is_artifact(checkpoint: &Path) -> bool {
     checkpoint.is_file()
         && checkpoint::file::snapshot::open(checkpoint)
             .ok()
@@ -224,7 +224,7 @@ fn refuse_an_artifact_no_program_serves(checkpoint: &Path) -> anyhow::Error {
 }
 
 /// Why `checkpoint`, no `.zt` artifact, is not served.
-fn not_an_artifact(checkpoint: &Path) -> anyhow::Error {
+pub(crate) fn not_an_artifact(checkpoint: &Path) -> anyhow::Error {
     anyhow!(
         "{checkpoint:?} is no `.zt` artifact, and pie serves artifacts alone: import it with \
          `ztensor import --arch <file.poem> {} -o <out.zt>`",

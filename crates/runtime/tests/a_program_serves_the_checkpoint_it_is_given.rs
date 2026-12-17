@@ -157,10 +157,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     // An artifact that records no architecture it was imported for is
     // imported again.
     let artifact = home.path().join("entryless.zt");
-    Writer::create_serving(&artifact, &Default::default(), Records::canonical())
-        .unwrap()
-        .finish()
-        .unwrap();
+    write_artifact(&artifact, Records::canonical());
     let Err(why) = runtime::catalog::serve_program(&spec, &artifact, None) else {
         panic!("an artifact stating no architecture is refused");
     };
@@ -195,8 +192,12 @@ fn a_program_serves_the_checkpoint_it_is_given() {
         runtime::catalog::served_program().unwrap().deploy.kv,
         Dtype::E4m3
     );
-    // The platform is the layout's backend where the boot names none.
-    runtime::catalog::serve_program(&spec, &imported, None).unwrap_or_else(|e| panic!("{e}"));
+    // An artifact is laid out for the platform it is served on, which the
+    // boot names.
+    let Err(why) = runtime::catalog::serve_program(&spec, &imported, None) else {
+        panic!("an artifact served on no platform is refused");
+    };
+    assert!(why.0.contains("the boot names none"), "{}", why.0);
     // One imported for another architecture, or under other arguments, is
     // refused by name; a kv dtype is the boot's to state.
     for (name, records, said) in [
@@ -223,7 +224,8 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     }
     let kv = home.path().join("kv.zt");
     write_artifact(&kv, imported_for("tiny_lm.poem", &[("kv_dtype", "e4m3")]));
-    runtime::catalog::serve_program(&spec, &kv, None).unwrap_or_else(|e| panic!("{e}"));
+    runtime::catalog::serve_program(&spec, &kv, Some(Platform::Cuda))
+        .unwrap_or_else(|e| panic!("{e}"));
 
     // It registers with no template: a driver assembles its turns, and the
     // host's chat, tools and grammars refuse it by name.

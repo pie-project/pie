@@ -103,9 +103,9 @@ enum Command {
         process_id: String,
     },
 
-    /// Hot-reload weights on the running server from a checkpoint or `.zt` path.
+    /// Hot-reload weights on the running server from a `.zt` artifact.
     Reload {
-        /// Path (on the server host) to the replacement `.zt` artifact or checkpoint directory.
+        /// Path (on the server host) to the replacement `.zt` artifact, as `ztensor import` wrote it.
         path: PathBuf,
 
         /// Explicit weights version number (defaults to current + 1).
