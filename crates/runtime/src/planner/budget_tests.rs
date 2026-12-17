@@ -930,8 +930,7 @@ async fn a_lane_beside_a_neighbour_on_the_device_ends_when_the_budget_shrinks_un
     tracker.on_capacity(stated(2 * held));
     let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
     let (lane, _lane_residency) = kv_holder(&planner, model, u64::from(held * LIST));
-    let (neighbour, _neighbour_residency) = kv_holder(&planner, model, u64::from(held * LIST));
-    planner.set_idle(neighbour, true);
+    let (_neighbour, _neighbour_residency) = kv_holder(&planner, model, u64::from(held * LIST));
     assert_eq!(port.free_chunks(), 0, "the budget holds what they hold");
 
     tracker.on_capacity(stated(2 * held - 1));
@@ -959,10 +958,7 @@ async fn a_lane_beside_a_neighbour_on_the_device_ends_when_the_budget_shrinks_un
             cause: StarveCause::CannotFreeRoom,
             ..
         }) => {}
-        other => panic!(
-            "failed by name as the device's sole holder, not {}",
-            said(&other)
-        ),
+        other => panic!("expected the stall limit error, got {}", said(&other)),
     }
     assert!(planner.with_inner(|inner| inner.unmet_head().is_none()));
 }

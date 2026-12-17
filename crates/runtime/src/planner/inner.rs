@@ -801,11 +801,14 @@ impl Inner {
     /// ([`super::ResidencyPlanner::fail_tiers_full`]); short of it, an ask
     /// waits for the departure, free or landing that comes.
     pub(super) fn truly_wedged(&self) -> bool {
+        self.no_work_in_progress() && !self.runnable()
+    }
+
+    pub(super) fn no_work_in_progress(&self) -> bool {
         self.nothing_in_flight()
             && self.parked_moving.is_empty()
             && !self.queue.values().any(Waiter::untaken)
             && !self.queue.values().any(Waiter::rise_untaken)
-            && !self.runnable()
     }
 
     /// Whether a process could fire as it stands: resident, admitted, not

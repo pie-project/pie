@@ -157,7 +157,7 @@ impl ResidencyPlanner {
             if let Some(key) = request {
                 let (head, waiter) = inner.unmet_head()?;
                 if (head.1, waiter.pid) != (key.1, victim)
-                    || !inner.truly_wedged()
+                    || !inner.no_work_in_progress()
                     || !inner.stall_expired(waiter)
                 {
                     return None;

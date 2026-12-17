@@ -598,21 +598,15 @@ impl ResidencyPlanner {
             // So is a grant or a bind's room served and not yet taken:
             // its waiter takes it and fires (a head passed over for it,
             // [`Self::stuck_head`]).
-            if !inner.nothing_in_flight()
-                || !inner.parked_moving.is_empty()
-                || inner.queue.values().any(Waiter::rise_untaken)
-                || inner.queue.values().any(Waiter::untaken)
-            {
+            if !inner.no_work_in_progress() {
                 return None;
             }
             // A compaction on its way moves the head's room as a move does.
             if self.port.compaction_under_way() {
                 return None;
             }
-            // A process that can fire as it stands is the step to come: its
-            // fire lands, or it ends and frees what it holds. Over-demand
-            // waits on it; no stall.
-            if inner.runnable() {
+            // A process that can fire as it stands gets until the deadline to do so.
+            if !inner.stall_expired(waiter) && inner.runnable() {
                 return None;
             }
             // A frame held for a raise the walk has since taken (the cap up

@@ -166,16 +166,18 @@ async fn the_deadline_waits_for_the_lane_and_for_submitted_work() {
             _saved,
             ..
         } = saved_chat_budget(5);
+        let (neighbour, _neighbour) = kv_holder(&planner, planner.locus().0, u64::from(LIST));
         let (pid, _request) = process(&planner);
         planner.arm_drain_task();
         test_clock::start();
-        let fire = planner.fire_in_flight(pid);
+        let fire = planner.fire_in_flight(neighbour);
         let mut waiting = ask(&planner, pid, one_record());
         assert!(
             tokio::time::timeout(WAKE_LIMIT, waiting.as_mut())
                 .await
                 .is_err()
         );
+        assert!(planner.with_inner(|inner| inner.runnable()));
         advance(seconds);
         let before_answer = tokio::time::timeout(WAKE_LIMIT, waiting.as_mut()).await;
         assert!(

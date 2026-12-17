@@ -329,6 +329,8 @@ fn a_wedged_head_short_of_state_ends_before_the_younger_ask() {
         }
     });
     assert!(planner.is_wedged());
+    planner.check_starvation(StarveCause::NoEligibleVictim);
+    assert_eq!(unfailed(&planner, &keys), 2);
     plan_after_stall(&planner);
     head_starved(&planner, &keys);
     stores.rs.lock().unwrap().release_reservation(held);

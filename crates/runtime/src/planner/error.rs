@@ -18,7 +18,10 @@ impl StarveCause {
                 "no evictable victim — every page is held by a process OLDER \
                  than the head, which FCFS anti-thrash forbids evicting"
             }
-            StarveCause::CannotFreeRoom => "there wasn't enough memory to finish the request",
+            StarveCause::CannotFreeRoom => {
+                "There wasn't enough memory to answer. Try a shorter message or wait \
+                 for other chats to finish and try again."
+            }
             StarveCause::NoRsSlots => {
                 "every RS folded slot is held and no admitted process is still \
                  running to return one — asking for more concurrent state slots \
@@ -194,13 +197,9 @@ impl std::fmt::Display for PlannerError {
                  {need} more of a {total}-page pool — no eviction of others can cover it"
             ),
             PlannerError::Starved {
-                cause: StarveCause::CannotFreeRoom,
+                cause: cause @ StarveCause::CannotFreeRoom,
                 ..
-            } => write!(
-                f,
-                "[{STARVED}] There wasn't enough memory to answer. Try a shorter message or wait \
-                 for other chats to finish and try again."
-            ),
+            } => write!(f, "[{STARVED}] {}", cause.describe()),
             PlannerError::Starved {
                 need,
                 free,
