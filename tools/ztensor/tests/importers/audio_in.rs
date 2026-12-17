@@ -210,3 +210,40 @@ fn whisper_reads_a_release_whole() {
     t.norm("layer_norm", d);
     reads_whole("whisper.poem", &["size=mini"], &t.release());
 }
+
+#[test]
+fn moonshine_reads_a_release_whole() {
+    let (d, ffn, vocab) = (208, 416, 4096);
+    let mut t = Tensors::new("model.encoder.");
+    t.conv1d("conv1", d, 1, 127, false);
+    t.norm("groupnorm", d);
+    t.conv1d("conv2", 2 * d, d, 7, true);
+    t.conv1d("conv3", d, 2 * d, 3, true);
+    for l in 0..2 {
+        let p = format!("layers.{l}.");
+        t.put(format!("{p}input_layernorm.weight"), &[d]);
+        for x in ["q", "k", "v", "o"] {
+            t.linear(format!("{p}self_attn.{x}_proj"), d, d);
+        }
+        t.put(format!("{p}post_attention_layernorm.weight"), &[d]);
+        t.biased(format!("{p}mlp.fc1"), ffn, d);
+        t.biased(format!("{p}mlp.fc2"), d, ffn);
+    }
+    t.put("layer_norm.weight", &[d]);
+    t.under("model.decoder.");
+    t.put("embed_tokens.weight", &[vocab, d]);
+    for l in 0..2 {
+        let p = format!("layers.{l}.");
+        t.put(format!("{p}input_layernorm.weight"), &[d]);
+        for x in ["q", "k", "v", "o"] {
+            t.linear(format!("{p}self_attn.{x}_proj"), d, d);
+            t.linear(format!("{p}encoder_attn.{x}_proj"), d, d);
+        }
+        t.put(format!("{p}post_attention_layernorm.weight"), &[d]);
+        t.put(format!("{p}final_layernorm.weight"), &[d]);
+        t.biased(format!("{p}mlp.fc1"), 2 * ffn, d);
+        t.biased(format!("{p}mlp.fc2"), d, ffn);
+    }
+    t.put("norm.weight", &[d]);
+    reads_whole("moonshine.poem", &["size=mini"], &t.release());
+}

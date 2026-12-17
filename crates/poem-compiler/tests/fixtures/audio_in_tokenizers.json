@@ -106,7 +106,7 @@
  {
   "source": "UsefulSensors/moonshine-tiny tokenizer.json",
   "entries": [
-   "moonshine_tiny.poem"
+   "moonshine(size=tiny).poem"
   ],
   "vocab": 32768,
   "kind": "sentencepiece_bpe",
@@ -124,7 +124,7 @@
  {
   "source": "UsefulSensors/moonshine-base tokenizer.json",
   "entries": [
-   "moonshine_base.poem"
+   "moonshine(size=base).poem"
   ],
   "vocab": 32768,
   "kind": "sentencepiece_bpe",
