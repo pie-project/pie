@@ -105,11 +105,11 @@ fn write_floats(path: &Path, trace: &Trace) {
 /// (`backend_cuda::tune::load_traced`: the device's whole room its own).
 /// [`ROW`]'s trace: the miniature's program, its experts MXFP4.
 fn traced() -> Trace {
-    let program = poem::star::Program::open(
+    let program = poem_compiler::catalog::open_spelled(
         &poem::star::Source::dir(poem_compiler::catalog::models_dir()),
-        "gpt_oss(experts=16,layers=5,size=20b).poem",
+        "gpt_oss(experts=16,layers=5,size=20b)",
     )
-    .expect("the miniature's program opens");
+    .unwrap_or_else(|why| panic!("the miniature's program opens: {}", why.0));
     let mut knobs = poem::star::Knobs {
         kv: Some(Dtype::Bf16),
         compute: Some(Dtype::Bf16),

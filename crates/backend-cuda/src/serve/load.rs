@@ -169,16 +169,21 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     // patches in one pass, which nothing chunks. For it the profile's top is
     // a floor, not a cap: the widest rung the room holds, up to the most a
     // fire may take (`MOST_FIRE_ROWS`).
+    //
+    // So a voxel load is never weighed: the estimate prices prompt rows a
+    // chunk at a time, and may pick a rung narrower than the lanes one
+    // clip's fire groups (a pooling model's two clips at rung 1). Its top is
+    // the widest rung the room holds, whatever rows the load states.
     let voxel_floor = boot.voxels.is_some();
-    let stated_top =
-        (boot.budget.max_tokens == 0 && boot.knobs.every_rung.is_none() && engine.fire_rows > 0)
-            .then(|| {
-                if voxel_floor {
-                    engine.fire_rows.max(MOST_FIRE_ROWS)
-                } else {
-                    engine.fire_rows
-                }
-            });
+    let stated_top = (boot.knobs.every_rung.is_none()
+        && (voxel_floor || (boot.budget.max_tokens == 0 && engine.fire_rows > 0)))
+        .then(|| {
+            if voxel_floor {
+                engine.fire_rows.max(MOST_FIRE_ROWS)
+            } else {
+                engine.fire_rows
+            }
+        });
     if boot.budget.max_tokens == 0 {
         boot.budget.max_tokens = lattice_top;
         // only where it at least halves the fire: a trunk of few value heads seats enough lanes that the
