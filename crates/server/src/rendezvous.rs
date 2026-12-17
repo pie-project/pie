@@ -260,10 +260,10 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
         feature = "wgpu",
         all(feature = "metal", target_vendor = "apple")
     ))]
-    let wrap = |eng: crate::backend::DriverBox| -> Box<dyn Backend> {
+    let wrap = |eng: crate::backend::DriverBox| -> Result<Box<dyn Backend>> {
         let mut core = shard::ShardCore::new(eng).with_blob_cache_dir(cfg.cache_dir.join("blobs"));
         if let Some(snap) = &shard_snapshot_dir {
-            core = core.with_snapshot_dir(snap.clone());
+            core = core.with_snapshot_dir(snap.clone())?;
         }
         if let Some(tok) = &cfg.auth_token {
             core = core.with_auth_token(tok.clone());
@@ -274,7 +274,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
         if let Some(bytes) = cfg.budget_device {
             core = core.with_device_budget(bytes);
         }
-        Box::new(core)
+        Ok(Box::new(core))
     };
 
     #[cfg(any(feature = "vulkan", feature = "wgpu"))]
@@ -312,7 +312,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
             };
             let eng = backend_cuda::open(boot, runtime::engine::load::contract_for)
                 .map_err(|e| anyhow!("open cuda shard backend: {e}"))?;
-            Ok(wrap(Box::new(eng)))
+            wrap(Box::new(eng))
         }
         #[cfg(all(feature = "metal", target_vendor = "apple"))]
         "metal" => {
@@ -324,7 +324,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
             );
             let eng = backend_metal::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                 .map_err(|e| anyhow!("open metal shard backend: {e}"))?;
-            Ok(wrap(Box::new(eng)))
+            wrap(Box::new(eng))
         }
         #[cfg(feature = "vulkan")]
         "vulkan" => {
@@ -339,7 +339,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
             let eng =
                 backend_vulkan::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                     .map_err(|e| anyhow!("open vulkan shard backend: {e}"))?;
-            Ok(wrap(Box::new(eng)))
+            wrap(Box::new(eng))
         }
         #[cfg(feature = "wgpu")]
         "wgpu" => {
@@ -352,7 +352,7 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
             );
             let eng = backend_wgpu::open(boot_doc.as_bytes(), runtime::engine::load::contract_for)
                 .map_err(|e| anyhow!("open wgpu shard backend: {e}"))?;
-            Ok(wrap(Box::new(eng)))
+            wrap(Box::new(eng))
         }
         other => bail!("unsupported shard engine `{other}`"),
     }
