@@ -1,4 +1,4 @@
-# Qwen 3.5 A3B: routed experts, text only.
+# Qwen 3.5 A3B: routed experts, its vision tower a part.
 
 load("./lib/qwen35.poem", "qwen35")
 
@@ -24,6 +24,8 @@ A3B = struct(
     top_k = 8,
     inter = 512,
     shared_inter = 512,
+    vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
+    vision_with_mtp = False,
 )
 
 MODEL = qwen35(A3B)

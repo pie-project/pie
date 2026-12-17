@@ -1297,6 +1297,51 @@ fn decoded_legs(
     Some(Ok(tensors))
 }
 
+fn affine_legs(
+    src: &ztensor::Source,
+    w: &Weight,
+    parts: &[String],
+) -> Result<Vec<TensorContract>, Error> {
+    let Some(&columns) = w.shape.last() else {
+        return Err(Error::Illegible {
+            name: w.name.clone(),
+            detail: format!("`{}` is a scalar and a bank has a contracted axis", w.name),
+        });
+    };
+    let mut tensors = Vec::new();
+    let mut legs = Vec::with_capacity(parts.len());
+    for (at, part) in parts.iter().enumerate() {
+        let Some(tensor) = src.get(part) else {
+            return Err(Error::Missing(part.clone()));
+        };
+        let mut shape = tensor.shape().to_vec();
+        if let Some(last) = shape.last_mut() {
+            *last = columns;
+        }
+        let leg = Weight {
+            name: format!("{}.leg{at}", w.name),
+            shape,
+            dtype: Dtype::Bf16,
+            shard: Split::Replicated,
+            ..w.clone()
+        };
+        let mut read = affine_decoded(src, &leg, part.clone())?;
+        if let Some(landed) = read.pop() {
+            read.push(landed.internal());
+        }
+        tensors.extend(read);
+        legs.push(Expr::out(leg.name));
+    }
+    let joined = Expr::concat(pack_axis(w), legs);
+    tensors.push(match encoding(w.dtype) {
+        Encoding::Quant(_) => {
+            TensorContract::inferred(w.name.clone(), joined.cast(grouped(w)), grouped(w))
+        }
+        want @ Encoding::Raw(_) => TensorContract::new(w.name.clone(), joined, extents(w), want),
+    });
+    Ok(tensors)
+}
+
 fn stored_raw(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
     Ok(matches!(
         stored_encoding(src, name)?,
@@ -1702,6 +1747,13 @@ fn planes_fused(
         placed_wants_its_own_order(w, "block-scaled fp8 codes to fuse")?;
         return fp8_widened_encoded(w, &parts);
     }
+    if matches!(encoding(w.dtype), Encoding::Raw(_))
+        && parts.iter().try_fold(true, |all, part| {
+            Ok::<bool, Error>(all && stored_mlx_codes(src, part)?)
+        })?
+    {
+        return affine_legs(src, w, &parts);
+    }
     match w.dtype {
         Dtype::U4g64tiled => tiled_planes(src, w, parts),
         Dtype::U4g64
@@ -1726,9 +1778,16 @@ fn affine_planes(
 ) -> Result<Vec<TensorContract>, Error> {
     let axis = if parts.len() > 1 { pack_axis(w) } else { 0 };
     if parts.len() == 1
-        && let Some(group) = mlx_six(src, w, &parts[0])?
+        && let Some((bits, group)) = mlx_unnamed(src, w, &parts[0])?
     {
-        return six_decoded(src, w, &parts[0], group);
+        return unnamed_decoded(src, w, &parts[0], bits, group);
+    }
+    if parts.len() > 1
+        && parts.iter().try_fold(false, |any, part| {
+            Ok::<bool, Error>(any || mlx_unnamed(src, w, part)?.is_some())
+        })?
+    {
+        return affine_legs(src, w, &parts);
     }
     let stored = stored_affine(src, w, &parts[0], axis)?;
     if stored != w.dtype {
@@ -2388,10 +2447,20 @@ fn stored_affine(src: &ztensor::Source, w: &Weight, part: &str, axis: u8) -> Res
         });
     }
     let bits = 32 / (k / words);
-    let group = match encoding(w.dtype) {
+    let mut group = match encoding(w.dtype) {
         Encoding::Quant(spec) => spec.normalized_group_size(),
         Encoding::Raw(_) => return Ok(w.dtype),
     };
+    if let Some(&groups) = part
+        .strip_suffix(".weight")
+        .and_then(|stem| src.get(&crate::scales_name(stem)))
+        .and_then(|scales| scales.shape().last())
+    {
+        let groups = i64::try_from(groups).expect("an extent no i64 holds");
+        if groups > 0 && k % groups == 0 {
+            group = u32::try_from(k / groups).expect("a group inside u32");
+        }
+    }
     match (bits, group) {
         (8, 64) => Ok(Dtype::U8g64),
         (4, 64) => Ok(Dtype::U4g64),
@@ -2482,10 +2551,11 @@ fn affine_reencoded(
     ])
 }
 
-/// The grouping of `part`, where MLX stored it at six bits (a mixed
-/// recipe's embedding): no deployment serves six-bit codes, so they are
-/// read only decoded.
-fn mlx_six(src: &ztensor::Source, w: &Weight, part: &str) -> Result<Option<u32>, Error> {
+/// The width and grouping of `part`, where MLX stored it at a width and
+/// grouping no affine row here names (six bits in a mixed recipe's
+/// embedding, eight in groups of 128): no deployment serves such codes, so
+/// they are read only decoded.
+fn mlx_unnamed(src: &ztensor::Source, w: &Weight, part: &str) -> Result<Option<(u8, u32)>, Error> {
     let Some(stem) = part.strip_suffix(".weight") else {
         return Ok(None);
     };
@@ -2502,83 +2572,121 @@ fn mlx_six(src: &ztensor::Source, w: &Weight, part: &str) -> Result<Option<u32>,
         i64::try_from(words).expect("an extent inside i64"),
         i64::try_from(groups).expect("an extent inside i64"),
     );
-    if words * 32 != columns * 6 || groups <= 0 || columns % groups != 0 {
+    if columns <= 0 || groups <= 0 || (words * 32) % columns != 0 || columns % groups != 0 {
         return Ok(None);
     }
-    Ok(Some(
-        u32::try_from(columns / groups).expect("a group inside u32"),
-    ))
+    let (bits, group) = (words * 32 / columns, columns / groups);
+    if !matches!(bits, 2..=6 | 8)
+        || matches!(
+            (bits, group),
+            (8, 64) | (4, 64) | (4, 32) | (2, 32) | (2, 64) | (2, 128)
+        )
+    {
+        return Ok(None);
+    }
+    Ok(Some((
+        u8::try_from(bits).expect("a width inside u8"),
+        u32::try_from(group).expect("a group inside u32"),
+    )))
 }
 
-/// `part`'s six-bit MLX codes decoded to bf16, then brought to `w`'s dtype.
-fn six_decoded(
+/// `part`'s MLX codes at `bits` decoded to bf16, then brought to `w`'s dtype.
+fn unnamed_decoded(
     src: &ztensor::Source,
     w: &Weight,
     part: &str,
+    bits: u8,
     group: u32,
 ) -> Result<Vec<TensorContract>, Error> {
     let stem = part
         .strip_suffix(".weight")
         .expect("MLX codes are named `.weight`");
     let shape = extents(w);
-    let six = Encoding::Quant(QuantSpec {
+    let codes = Encoding::Quant(QuantSpec {
         scheme: QuantScheme::MlxAffineU4,
         logical_dtype: DType::Bf16,
-        bits_per_element: 6,
+        bits_per_element: bits,
         group_size: group,
         channel_axis: Some(Axis(channel_axis(w))),
     });
-    let counted = divided(&shape, u32::from(channel_axis(w)), group, &w.name)?;
-    let stored = format!("{}.six", w.name);
-    let (scales, biases) = (format!("{stored}.scales"), format!("{stored}.biases"));
-    let (scaled, values) = (format!("{stored}.scaled"), format!("{stored}.values"));
     let bf16 = encoding(Dtype::Bf16);
     let want = encoding(w.dtype);
-    let landed = match want {
-        Encoding::Quant(_) => TensorContract::inferred(
-            w.name.clone(),
-            Expr::out(values.clone()).cast(grouped(w)),
-            grouped(w),
-        ),
+    let experts = if shape.len() == 3 { shape[0] } else { 1 };
+    let mut one = shape.clone();
+    if experts > 1 {
+        one[0] = 1;
+    }
+    let counted = divided(&one, u32::from(channel_axis(w)), group, &w.name)?;
+    let mut out = Vec::new();
+    let mut decoded = Vec::new();
+    for e in 0..experts {
+        let stored = if experts > 1 {
+            format!("{}.e{e}.stored", w.name)
+        } else {
+            format!("{}.mlx.stored", w.name)
+        };
+        let (scales, biases) = (format!("{stored}.scales"), format!("{stored}.biases"));
+        let (scaled, values) = (format!("{stored}.scaled"), format!("{stored}.values"));
+        let of = |name: String| -> Expr {
+            if experts > 1 {
+                Expr::src(name).slice(0, e, 1)
+            } else {
+                Expr::src(name)
+            }
+        };
+        let factor = |name: &str, expr: Expr| -> Result<TensorContract, Error> {
+            let stored = agreed(src, name, &expr)?;
+            Ok(TensorContract::new(
+                name.to_string(),
+                ladder(name, expr, &stored, &bf16)?,
+                counted.clone(),
+                bf16.clone(),
+            )
+            .internal())
+        };
+        let words = if experts > 1 {
+            Expr::src(part.to_string())
+                .transmute(TensorType::new(shape.clone(), codes.clone()))
+                .slice(0, e, 1)
+        } else {
+            Expr::src(part.to_string()).transmute(TensorType::new(one.clone(), codes.clone()))
+        };
+        out.push(TensorContract::inferred(stored.clone(), words, codes.clone()).internal());
+        out.push(factor(&scales, of(crate::scales_name(stem)))?);
+        out.push(factor(&biases, of(crate::biases_name(stem)))?);
+        out.push(
+            TensorContract::new(
+                scaled.clone(),
+                Expr::out(stored).scale_per_block(Expr::out(scales)),
+                one.clone(),
+                bf16.clone(),
+            )
+            .internal(),
+        );
+        out.push(
+            TensorContract::new(
+                values.clone(),
+                Expr::out(scaled).bias_per_block(Expr::out(biases)),
+                one.clone(),
+                bf16.clone(),
+            )
+            .internal(),
+        );
+        decoded.push(Expr::out(values));
+    }
+    let values = joined(0, decoded);
+    out.push(match want {
+        Encoding::Quant(_) => {
+            TensorContract::inferred(w.name.clone(), values.cast(grouped(w)), grouped(w))
+        }
         Encoding::Raw(_) => TensorContract::new(
             w.name.clone(),
-            ladder(&w.name, Expr::out(values.clone()), &bf16, &want)?,
-            shape.clone(),
+            ladder(&w.name, values, &bf16, &want)?,
+            shape,
             want,
         ),
-    };
-    Ok(vec![
-        TensorContract::inferred(
-            stored.clone(),
-            Expr::src(part.to_string()).transmute(TensorType::new(shape.clone(), six.clone())),
-            six,
-        )
-        .internal(),
-        factors(
-            src,
-            scales.clone(),
-            &[crate::scales_name(stem)],
-            counted.clone(),
-            0,
-        )?
-        .internal(),
-        factors(src, biases.clone(), &[crate::biases_name(stem)], counted, 0)?.internal(),
-        TensorContract::new(
-            scaled.clone(),
-            Expr::out(stored).scale_per_block(Expr::out(scales)),
-            shape.clone(),
-            bf16.clone(),
-        )
-        .internal(),
-        TensorContract::new(
-            values,
-            Expr::out(scaled).bias_per_block(Expr::out(biases)),
-            shape,
-            bf16,
-        )
-        .internal(),
-        landed,
-    ])
+    });
+    Ok(out)
 }
 
 fn stored_mlx_codes(src: &ztensor::Source, name: &str) -> Result<bool, Error> {
@@ -2600,8 +2708,8 @@ fn affine_decoded(
         name: w.name.clone(),
         detail,
     };
-    if let Some(group) = mlx_six(src, w, &from)? {
-        return six_decoded(src, w, &from, group);
+    if let Some((bits, group)) = mlx_unnamed(src, w, &from)? {
+        return unnamed_decoded(src, w, &from, bits, group);
     }
     let stem = from
         .strip_suffix(".weight")
@@ -2612,6 +2720,9 @@ fn affine_decoded(
             ))
         })?
         .to_string();
+    if let Some((bits, group)) = mlx_unnamed(src, w, &from)? {
+        return unnamed_decoded(src, w, &from, bits, group);
+    }
     let last = |name: &str| -> Result<i64, Error> {
         let tensor = src
             .get(name)
@@ -3618,8 +3729,9 @@ pub(crate) fn stored_dtype(src: &ztensor::Source, w: &Weight, name: &str) -> Res
             Ok(Dtype::Mxfp4)
         }
         DType::U32 if stored_mlx_codes(src, name)? => {
-            // No dtype holds six-bit codes: they are read decoded.
-            if mlx_six(src, w, name)?.is_some() {
+            // No dtype holds codes at a width and grouping no affine row
+            // names (six bits, eight in groups of 128): they are read decoded.
+            if mlx_unnamed(src, w, name)?.is_some() {
                 return Ok(Dtype::Bf16);
             }
             let columns = w.shape.last().copied().unwrap_or(0);
@@ -4245,7 +4357,7 @@ mod tests {
         a_tensor_rank_loads_its_block_of_a_bank_cut_by_its_experts();
         mxfp4_codes_are_told_as_mxfp4_however_they_are_spelled();
         deepseek_s_planes_are_told_by_the_blocks_their_exponents_scale();
-        mlx_codes_of_six_bits_are_told_and_read_as_bf16_and_of_five_refused();
+        mlx_codes_no_dtype_holds_are_told_and_read_as_bf16();
         banks_of_six_bit_codes_are_joined_expert_by_expert();
         block_factors_are_told_from_exponents_under_the_same_name();
         codes_whose_scales_are_not_found_are_refused();
@@ -4347,10 +4459,9 @@ mod tests {
         assert_eq!(joined["gate_up"], want);
     }
 
-    /// No dtype holds MLX's six-bit codes, so a weight stored at them is told
-    /// as bf16 and read decoded; three and five bits, which nothing decodes,
-    /// are refused by their width.
-    fn mlx_codes_of_six_bits_are_told_and_read_as_bf16_and_of_five_refused() {
+    /// No dtype holds MLX's codes at three, five or six bits, so a weight
+    /// stored at them is told as bf16 and read decoded.
+    fn mlx_codes_no_dtype_holds_are_told_and_read_as_bf16() {
         let dir = tempfile::tempdir().expect("a scratch directory");
         let path = dir.path().join("model.zt");
         let mut writer = ztensor::Writer::create(&path).expect("the container opens");
@@ -4372,18 +4483,16 @@ mod tests {
         let w = Weight::sym("w", [128, 256], Dtype::Bf16);
         let told = |name: &str| stored_dtype(&src, &w, name);
         assert_eq!(told("b4.weight").expect("told"), Dtype::U4g64);
-        assert_eq!(told("b6.weight").expect("told"), Dtype::Bf16);
-        for (name, width) in [("b3.weight", "at 3 bits"), ("b5.weight", "at 5 bits")] {
-            let why = told(name).expect_err("no read takes it").to_string();
-            assert!(why.contains(width), "{why}");
+        for name in ["b3.weight", "b5.weight", "b6.weight"] {
+            assert_eq!(told(name).expect("told"), Dtype::Bf16, "{name}");
+            let read = affine_decoded(&src, &w, name.to_string()).expect("it is read");
+            let landed = read.last().expect("the weight lands");
+            assert_eq!(
+                (landed.name.as_str(), &landed.encoding),
+                ("w", &encoding(Dtype::Bf16)),
+                "{name}"
+            );
         }
-        let read = affine_decoded(&src, &w, "b6.weight".to_string()).expect("it is read");
-        let landed = read.last().expect("the weight lands");
-        assert_eq!(
-            (landed.name.as_str(), &landed.encoding),
-            ("w", &encoding(Dtype::Bf16))
-        );
-        assert!(affine_decoded(&src, &w, "b5.weight".to_string()).is_err());
     }
 
     /// A container of zeroed planes, each at its leaf.

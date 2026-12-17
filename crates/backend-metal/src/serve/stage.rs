@@ -116,18 +116,20 @@ impl Shell {
             let own_page = have / page;
             let count = end.div_ceil(page).saturating_sub(own_page);
             let (first, chunks) = self.own_top;
-            // This fire's part of the region: one arm's share.
-            let per_arm = chunks.saturating_sub(1).saturating_mul(per_chunk) / self.own_arms;
+            // The region's pages, its last chunk the scratch page's
+            // (`own_row_chunks`): every fire's from the first, as the
+            // fire before has folded what it wrote there (queue order).
+            let pages = chunks.saturating_sub(1).saturating_mul(per_chunk);
             let mut ids = Vec::with_capacity(count as usize);
             let mut at = Vec::with_capacity(count as usize);
             for _ in 0..count {
-                if self.own_used >= per_arm {
+                if self.own_used >= pages {
                     return Err(refuse(format!(
-                        "a fire's windowed rows take more own-row pages than an arm's share of \
-                         the {chunks} chunk(s) the load reserved holds ({per_arm} pages)"
+                        "a fire's windowed rows take more own-row pages than the {chunks} \
+                         chunk(s) the load reserved hold ({pages} pages)"
                     )));
                 }
-                let slot = self.own_arm * per_arm + self.own_used;
+                let slot = self.own_used;
                 self.own_used += 1;
                 let (byte, id) =
                     self.pools

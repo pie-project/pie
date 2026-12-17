@@ -4,7 +4,7 @@ use dtype::Dtype;
 use crate::kernels_metal::encode::{
     Arg, Ctx, Fire, FunctionConst, Grid, dtype_dispatch, nonzero, refuse, stated,
 };
-use crate::kernels_metal::tensor::{Bank, Tensor};
+use crate::kernels_metal::tensor::{Bank, BankFormat, Tensor};
 
 const ROUTER_MAX_EXPERTS: u32 = 1024;
 
@@ -801,6 +801,32 @@ fn routed_point(
     biased: bool,
     slots: bool,
 ) -> Result<&'static str, Error> {
+    // NVFP4 and MXFP8 banks are read in place (no weight cache streams
+    // them) and carry no expert bias.
+    match bank.format() {
+        Some(BankFormat::Nvfp4) if !biased && !slots => {
+            return Ok("nvfp4_qmv_routed_bfloat16_gs_16_b_4");
+        }
+        Some(BankFormat::Mxfp8) if !biased && !slots => {
+            return Ok("mxfp8_qmv_routed_bfloat16_gs_32_b_8");
+        }
+        Some(format @ (BankFormat::Nvfp4 | BankFormat::Mxfp8)) => {
+            return Err(refuse(
+                op,
+                format!(
+                    "the bank is {format:?}{}{}, and `qmv.metal` instantiates its routed select \
+                     over a bank read in place, with no expert bias",
+                    if biased { " under an expert bias" } else { "" },
+                    if slots {
+                        " read through the weight cache"
+                    } else {
+                        ""
+                    },
+                ),
+            ));
+        }
+        _ => {}
+    }
     // Over the weight cache's slots, the variant reading them through a
     // system-coherent pointer (`qmv.metal`'s `SlotRead`).
     match (bank.affine(), bank.group, bank.bits) {
@@ -834,8 +860,8 @@ fn routed_point(
             op,
             format!(
                 "the bank is {} at {bits} bits in groups of {group}, and `qmv.metal` \
-                 instantiates the routed shapes at affine/{{32,64,128}}/2, affine/64/{{4,8}} \
-                 and mxfp4/32/4 only",
+                 instantiates the routed shapes at affine/{{32,64,128}}/2, affine/64/{{4,8}}, \
+                 mxfp4/32/4, nvfp4/16/4 and mxfp8/32/8 only",
                 if affine { "affine" } else { "symmetric" }
             ),
         )),
@@ -876,16 +902,22 @@ fn routed_bank(op: &'static str, x: Tensor, bank: Bank) -> Result<(), Error> {
     // A routed kernel steps an expert's rows at the contraction (its `ld`
     // may name the whole expert as one row).
     crate::kernels_metal::linear::qmm::addressable(op, x.width)?;
-    if bank.affine() {
-        debug_assert_eq!(
+    match bank.format() {
+        Some(BankFormat::Affine) => debug_assert_eq!(
             bank.scales.dtype, x.dtype,
             "an affine bank's factors ride the activation's dtype"
-        );
-    } else {
-        debug_assert!(
-            matches!(bank.scales.dtype, Dtype::E8m0 | Dtype::U8),
-            "an mxfp4 bank's scales are e8m0 exponent bytes"
-        );
+        ),
+        Some(_) => {}
+        None => {
+            return Err(refuse(
+                op,
+                format!(
+                    "the bank's {:?} scales a {}-code group at {} bits name no format a routed \
+                     kernel reads (affine, MXFP4, NVFP4 or MXFP8)",
+                    bank.scales.dtype, bank.group, bank.bits
+                ),
+            ));
+        }
     }
     if !x.width.is_multiple_of(bank.group) {
         return Err(refuse(
@@ -1033,36 +1065,41 @@ fn mpp_point(
     fits.then_some((m, n, simdgroups))
 }
 
-/// The MPP point of a routed MXFP4 matmul, as `(row tile, column tile, simdgroups)`: the
-/// codes are decoded into threadgroup bfloat a 64-wide slice at a time, so a row tile is
-/// the sorted tile, inside one expert's rows. A 16-row tile takes it too: over a decode wave
-/// of distinct prompts on gpt-oss-20b (16 and 32 rows, 2 to 4 routes an expert) its routed
-/// matmuls take 20.5 and 26.1 ms a step on an M5 Max where the simdgroup kernel took 34.8
-/// and 41.0.
-fn mxfp4_mpp_point(
+/// The MPP point of a routed block-format (MXFP4, NVFP4 or MXFP8) matmul, as `(format, row
+/// tile, column tile, simdgroups)`, `format` the kernel's `FMT`: the codes are decoded into
+/// threadgroup bfloat a 64-wide slice at a time, so a row tile is the sorted tile, inside one
+/// expert's rows. A 16-row tile takes it too: over a decode wave of distinct prompts on
+/// gpt-oss-20b (16 and 32 rows, 2 to 4 routes an expert) its routed MXFP4 matmuls take 20.5
+/// and 26.1 ms a step on an M5 Max where the simdgroup kernel took 34.8 and 41.0.
+fn block_mpp_point(
     x: Tensor,
     bank: Bank,
     y: Tensor,
     tile: u32,
     tuning: &crate::kernels_metal::Tuning,
-) -> Option<(u32, u32, u32)> {
-    // A bank lays an expert's codes out as `y.width` rows of `x.width` or as one row.
-    let whole =
-        bank.ld == x.width || u64::from(bank.ld) == u64::from(y.width) * u64::from(x.width) / 2;
+) -> Option<(u32, u32, u32, u32)> {
+    let format = match bank.format()? {
+        BankFormat::Affine => return None,
+        BankFormat::Mxfp4 => 1,
+        BankFormat::Nvfp4 => 2,
+        BankFormat::Mxfp8 => 3,
+    };
+    // A bank lays an expert's codes out as `y.width` rows of `x.width` or as one row (of
+    // codes, or of their bytes).
+    let codes = u64::from(y.width) * u64::from(x.width);
+    let bytes = codes * u64::from(bank.bits) / 8;
+    let whole = bank.ld == x.width || [codes, bytes].contains(&u64::from(bank.ld));
     let fits = tuning.moe_mpp()
-        && !bank.affine()
-        && bank.group == MXFP4_BLOCK
-        && bank.bits == 4
         && whole
         && tile >= 16
         && x.width.is_multiple_of(64)
         && y.width.is_multiple_of(64);
-    fits.then_some((tile, 64, 4))
+    fits.then_some((format, tile, 64, 4))
 }
 
 /// The row tile of a routed matmul the simdgroup tensor-op kernel (`linear/moe/qmm_nax.metal`)
 /// multiplies: a 64-row sorted tile of a 4-bit affine bank of 64-wide groups or of an MXFP4
-/// bank, either with or without an expert bias.
+/// bank, of an NVFP4 bank or of an MXFP8 one, either with or without an expert bias.
 fn nax_point(
     x: Tensor,
     bank: Bank,
@@ -1079,10 +1116,13 @@ fn nax_point(
         && bank.group == 64
         && bank.scales.dtype == Dtype::Bf16
         && bank.biases.is_some_and(|zeros| zeros.dtype == Dtype::Bf16);
-    let mxfp4 = !bank.affine() && bank.bits == 4 && bank.group == MXFP4_BLOCK;
+    let block = matches!(
+        bank.format(),
+        Some(BankFormat::Mxfp4 | BankFormat::Nvfp4 | BankFormat::Mxfp8)
+    );
     let fits = tuning.moe_nax()
         && whole
-        && (affine || mxfp4)
+        && (affine || block)
         && tile == MOE_TILE_ROWS[3]
         && x.width.is_multiple_of(64)
         && y.width.is_multiple_of(64);
@@ -1206,7 +1246,7 @@ fn bank_tile(
     tuning: &crate::kernels_metal::Tuning,
 ) -> u32 {
     if tile == MOE_TILE_ROWS[3]
-        && mxfp4_mpp_point(x, bank, y, tile, tuning).is_none()
+        && block_mpp_point(x, bank, y, tile, tuning).is_none()
         && nax_point(x, bank, y, tile, tuning).is_none()
     {
         MOE_TILE_ROWS[2]
@@ -1257,8 +1297,8 @@ pub fn matmul_select_batched(
     let nax = nax_point(x, bank, y, tile, tuning);
     let mpp =
         mpp_point(x, bank, bias.is_some(), y, tile, tuning).filter(|_| sums_fit && nax.is_none());
-    let mxfp4 = mxfp4_mpp_point(x, bank, y, tile, tuning).filter(|_| nax.is_none());
-    let point = if mpp.is_some() || mxfp4.is_some() || nax.is_some() {
+    let block = block_mpp_point(x, bank, y, tile, tuning).filter(|_| nax.is_none());
+    let point = if mpp.is_some() || block.is_some() || nax.is_some() {
         None
     } else {
         match batched_point(op, bank, bias.is_some(), tile, bn, fp16)? {
@@ -1336,14 +1376,21 @@ pub fn matmul_select_batched(
 
     if let Some(bm) = nax {
         const FILE: &str = "linear/moe/qmm_nax.metal";
-        let (mxfp4, biased) = (!bank.affine(), bias.is_some());
+        let biased = bias.is_some();
+        // `qmm_nax.metal`'s `FMT`.
+        let format = match bank.format() {
+            Some(BankFormat::Affine) => 0,
+            Some(BankFormat::Mxfp4) => 1,
+            Some(BankFormat::Nvfp4) => 2,
+            Some(BankFormat::Mxfp8) => 3,
+            None => unreachable!("`nax_point` takes a bank of a format the kernel reads"),
+        };
         let entry = crate::kernels_metal::linear::qmm::symbol(&format!(
-            "routed_qmm_nax_m{bm}_f{}_b{}",
-            u8::from(mxfp4),
+            "routed_qmm_nax_m{bm}_f{format}_b{}",
             u8::from(biased)
         ));
         let stamp = crate::kernels_metal::linear::qmm::symbol(&format!(
-            "PIE_ROUTED_NAX_POINT(\"{entry}\",{bm},{mxfp4},{biased})"
+            "PIE_ROUTED_NAX_POINT(\"{entry}\",{bm},{format},{biased})"
         ));
         ctx.fire(
             Fire::at(FILE, entry).stamp(stamp).apply(Grid::of(
@@ -1372,15 +1419,15 @@ pub fn matmul_select_batched(
             .chain(table_args(ctx, op, experts_at)?)
             .collect::<Vec<_>>(),
         )?;
-    } else if let Some((m, n, simdgroups)) = mxfp4 {
+    } else if let Some((format, m, n, simdgroups)) = block {
         const FILE: &str = "linear/qmm_mpp.metal";
         let biased = bias.is_some();
         let entry = crate::kernels_metal::linear::qmm::symbol(&format!(
-            "mxfp4_qmm_mpp_routed_m{m}_n{n}_s{simdgroups}_t{tile}_b{}",
+            "block_qmm_mpp_routed_f{format}_m{m}_n{n}_s{simdgroups}_t{tile}_b{}",
             u8::from(biased)
         ));
         let stamp = crate::kernels_metal::linear::qmm::symbol(&format!(
-            "PIE_MPP_MXFP4_POINT(\"{entry}\",{m},{n},{simdgroups},{tile},{biased})"
+            "PIE_MPP_BLOCK_POINT(\"{entry}\",{format},{m},{n},{simdgroups},{tile},{biased})"
         ));
         ctx.fire(
             Fire::at(FILE, entry).stamp(stamp).apply(Grid::of(
@@ -1400,7 +1447,8 @@ pub fn matmul_select_batched(
                 },
                 scratch.tile_expert.arg(),
                 scratch.perm.arg(),
-                ctx.absent()?,
+                // An NVFP4 bank's tensor scales.
+                zero_points(ctx, bank)?,
                 ctx.absent()?,
                 ctx.absent()?,
                 ctx.absent()?,
@@ -2203,10 +2251,13 @@ pub fn register_down(
     )
 }
 
+/// The plane a quantized kernel reads beside a bank's codes and scales: an
+/// affine bank's zero points, or an NVFP4 bank's tensor scales.
 fn zero_points(ctx: &Ctx<'_>, bank: Bank) -> Result<crate::kernels_metal::encode::ArgValue, Error> {
-    match bank.biases {
-        Some(biases) => Ok(biases.arg()),
-        None => ctx.absent(),
+    match (bank.biases, bank.gains) {
+        (Some(biases), _) => Ok(biases.arg()),
+        (None, Some(gains)) => Ok(gains.arg()),
+        (None, None) => ctx.absent(),
     }
 }
 
@@ -2373,6 +2424,7 @@ mod tests {
     fn an_mxfp4_bank_reaches_a_tiled_point_with_or_without_a_bias() {
         let bank = Bank {
             mpp_codes: None,
+            gains: None,
             codes: Tensor::new(0, 2880, 2880, Dtype::U4g64),
             scales: Tensor::new(1, 2880, 2880 / 32, Dtype::E8m0),
             biases: None,
