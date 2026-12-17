@@ -358,7 +358,7 @@ pub(super) fn seal_rows(cap: u32, held: u32, granted: Option<u32>, queued: usize
 }
 
 /// A change to how much of the pool has memory under it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 #[allow(dead_code)]
 pub(crate) enum PoolOp {
     /// A shared pool backs segments `0..n` (`Pool::commit`).
@@ -385,6 +385,7 @@ pub(crate) enum PoolOp {
     /// what an aborted move waits for before it gives back slots a copy may
     /// still be writing.
     SettleCopies,
+    ReadMemory(tokio::sync::oneshot::Sender<bool>),
     /// The engine's chunk table (`Pool::chunk_table`) checked against the
     /// runtime's logical to physical map, by logical chunk: refused naming
     /// the first chunk they place apart. What a refused evacuation is
@@ -411,6 +412,7 @@ impl PoolOp {
             Self::Evacuate(_) => "evacuate",
             Self::Rebind(_) => "rebind",
             Self::SettleCopies => "settle copies (waits every copy landed)",
+            Self::ReadMemory(_) => "read memory",
             Self::CheckTable(_) => "check chunk table",
             Self::FlushVm => "flush vm ops",
             Self::PinVm(_) => "pin vm pages",
@@ -1159,6 +1161,7 @@ struct SchedulerControl {
     /// its launch package (a hash collision is refused by name): one
     /// registration a program, however many binds ask for it at once.
     program_ids: Mutex<HashMap<u64, (Known, ::eta_compiler::codegen::launch::LaunchPackage)>>,
+    program_finished: parking_lot::Mutex<Option<crate::rt::Instant>>,
     accepting: AtomicBool,
     stats: Arc<SchedulerStats>,
     device_domain: ::engine::MemoryDomain,
@@ -1191,6 +1194,7 @@ impl Unanswered {
     fn answer(mut self, answer: Answer) {
         {
             let mut ids = self.handle.inner.program_ids.lock().unwrap();
+            *self.handle.inner.program_finished.lock() = Some(crate::rt::Instant::now());
             match answer {
                 Ok(id) => {
                     if let Some(entry) = ids.get_mut(&self.hash) {
@@ -1211,6 +1215,7 @@ impl Unanswered {
 impl Drop for Unanswered {
     fn drop(&mut self) {
         if let Some(sender) = self.answer.take() {
+            *self.handle.inner.program_finished.lock() = Some(crate::rt::Instant::now());
             self.handle
                 .inner
                 .program_ids
@@ -1264,6 +1269,7 @@ impl BatchScheduler {
                 shutdown_wait: Condvar::new(),
                 shutdown_gate: Mutex::new(()),
                 program_ids: Mutex::new(HashMap::new()),
+                program_finished: Default::default(),
                 accepting: AtomicBool::new(true),
                 stats: Arc::clone(&stats),
                 device_domain: crate::scheduler::device_domain(engine_idx),

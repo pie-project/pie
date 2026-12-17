@@ -1711,6 +1711,11 @@ impl ShardGroup {
     pub fn readout_facts(&self) -> Result<ReadoutFacts> {
         self.eta_shard().readout_facts()
     }
+    pub fn drain_local_events(&mut self) {
+        for shard in self.shards.values_mut().filter(|shard| !shard.posts()) {
+            drop(shard.drain_events());
+        }
+    }
     pub fn settle_frame(&mut self, ticket: &mut FrameTicket) -> Result<()> {
         self.eta_shard_mut().settle_frame(ticket)
     }

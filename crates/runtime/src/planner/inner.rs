@@ -21,6 +21,8 @@ pub(super) struct Inner {
     /// in turn without end; restored alone, a bind competes only with the
     /// residents.
     pub(super) bind_restoring: Option<ProcessId>,
+    pub(super) last_landing: Option<crate::rt::Instant>,
+    front_allocation: std::cell::Cell<Option<EntryKey>>,
     pub(super) next_seq: u64,
     next_id: u64,
     pub(super) procs: super::PidMap<Proc>,
@@ -341,6 +343,7 @@ impl Inner {
                 pid,
                 kind,
                 since: crate::rt::Instant::now(),
+                first_at_head: std::cell::Cell::new(None),
                 lacked: "behind the head",
                 wanted: ([u64::MAX; 3], [0; 2]),
             },
@@ -397,7 +400,9 @@ impl Inner {
         let released: Vec<(ProcessId, Demand)> = self
             .procs
             .iter_mut()
-            .filter(|(_, p)| !p.held && !p.idle && !p.seatless && p.state == Residency::Evicted)
+            .filter(|(_, p)| {
+                !p.holder && !p.held && !p.idle && !p.seatless && p.state == Residency::Evicted
+            })
             .filter_map(|(pid, p)| Some((*pid, p.parked.take()?)))
             .collect();
         for (pid, demand) in released {
@@ -414,6 +419,12 @@ impl Inner {
             .map(|((was, pid), notify)| ((rank(&pid, was), pid), notify))
             .collect();
         true
+    }
+
+    pub(super) fn stall_expired(&self, head: &Waiter) -> bool {
+        head.first_at_head.get().is_some_and(|since| {
+            since.max(self.last_landing.unwrap_or(since)).elapsed() >= super::plan::STALL_LIMIT
+        })
     }
 
     pub(super) fn unmet_head(&self) -> Option<(EntryKey, &Waiter)> {
@@ -633,9 +644,20 @@ impl Inner {
                 key
             }
         };
-        self.queue
-            .get_key_value(&head)
-            .map(|(&key, waiter)| (key, waiter))
+        let (&key, waiter) = self.queue.get_key_value(&head)?;
+        if self.passed.is_empty() {
+            if !matches!(waiter.kind, WaitKind::Restore { .. })
+                && let Some(previous) = self.front_allocation.replace(Some(key))
+                && previous.1 != key.1
+                && let Some(previous) = self.locate(previous)
+            {
+                self.queue[&previous].first_at_head.set(None);
+            }
+            if waiter.first_at_head.get().is_none() {
+                waiter.first_at_head.set(Some(crate::rt::Instant::now()));
+            }
+        }
+        Some((key, waiter))
     }
 
     pub(super) fn queued_quantum(&self) -> u32 {
@@ -779,11 +801,14 @@ impl Inner {
     /// ([`super::ResidencyPlanner::fail_tiers_full`]); short of it, an ask
     /// waits for the departure, free or landing that comes.
     pub(super) fn truly_wedged(&self) -> bool {
+        self.no_work_in_progress() && !self.runnable()
+    }
+
+    pub(super) fn no_work_in_progress(&self) -> bool {
         self.nothing_in_flight()
             && self.parked_moving.is_empty()
             && !self.queue.values().any(Waiter::untaken)
             && !self.queue.values().any(Waiter::rise_untaken)
-            && !self.runnable()
     }
 
     /// Whether a process could fire as it stands: resident, admitted, not

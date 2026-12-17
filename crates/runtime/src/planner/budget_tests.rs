@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt;
 
 use crate::inferlet::process::residency::{ProcessResidency, register_residency};
+use crate::rt::test_clock;
 use crate::store::registry::{EngineStores, get, register_model_with_chunks};
 use crate::store::rs::RsUnits;
 use crate::store::vm::VmTracker;
@@ -24,6 +25,9 @@ use super::error::{PlannerError, StarveCause};
 use super::grant::Demand;
 use super::pool::{PoolPort, RegistryPool};
 use super::{Acquired, ProcessId, ResidencyPlanner};
+
+#[path = "stall_limit_tests.rs"]
+mod stall_limit_tests;
 
 /// The shared test pool's kv list slots a chunk.
 const LIST: u32 = 16;
@@ -198,6 +202,20 @@ async fn beat(
     ask.as_mut().now_or_never()
 }
 
+async fn beat_after_stall(
+    planner: &Arc<ResidencyPlanner>,
+    ask: &mut Ask<'_>,
+) -> Option<Result<Acquired, PlannerError>> {
+    if let Some(done) = ask.as_mut().now_or_never() {
+        return Some(done);
+    }
+    test_clock::start();
+    test_clock::advance(super::plan::STALL_LIMIT);
+    let ended = beat(planner, ask, PASSES).await;
+    test_clock::stop();
+    ended
+}
+
 fn head_end(planner: &ResidencyPlanner) -> String {
     planner.with_inner(|inner| {
         inner
@@ -331,12 +349,12 @@ async fn a_lone_lane_the_fixed_budget_cannot_serve_fails_by_name_within_bounded_
     assert_eq!(port.free_chunks(), 2, "the budget leaves two chunks");
 
     let mut ask: Ask<'_> = Box::pin(planner.acquire(pid, pid, one_record()));
-    let ended = beat(&planner, &mut ask, PASSES)
+    let ended = beat_after_stall(&planner, &mut ask)
         .await
         .unwrap_or_else(|| panic!("ended within {PASSES} passes; plan: {}", head_end(&planner)));
     match ended {
         Err(PlannerError::Starved {
-            cause: StarveCause::SoleHolder,
+            cause: StarveCause::CannotFreeRoom,
             ..
         }) => {}
         other => panic!(
@@ -392,7 +410,7 @@ async fn a_lone_lane_whose_checkpoint_frees_nothing_fails_by_name_within_bounded
     let mut ask: Ask<'_> = Box::pin(planner.acquire(pid, pid, one_record()));
     let mut ended = None;
     for _ in 0..2 {
-        ended = beat(&planner, &mut ask, PASSES).await;
+        ended = beat_after_stall(&planner, &mut ask).await;
         if !matches!(ended, Some(Ok(Acquired::Requote))) {
             break;
         }
@@ -402,7 +420,7 @@ async fn a_lone_lane_whose_checkpoint_frees_nothing_fails_by_name_within_bounded
         .unwrap_or_else(|| panic!("ended within {PASSES} passes; plan: {}", head_end(&planner)));
     match ended {
         Err(PlannerError::Starved {
-            cause: StarveCause::SoleHolder,
+            cause: StarveCause::CannotFreeRoom,
             ..
         }) => {}
         other => panic!(
@@ -726,6 +744,8 @@ async fn run_invariant(seed: u64, ends: &mut Ends) {
     let port = Arc::new(RegistryPool::new(model, 0, true).with_vm_swap_pages(4096));
     tracker.on_capacity(stated(12));
     let planner = Arc::new(ResidencyPlanner::new(port.clone() as Arc<dyn PoolPort>));
+    planner.arm_drain_task();
+    test_clock::start();
     let mut lanes: Vec<Lane<'_>> = Vec::new();
     for at in 0..4 {
         let (pid, residency) = if at % 2 == 0 {
@@ -799,9 +819,14 @@ async fn run_invariant(seed: u64, ends: &mut Ends) {
             }
         }
         mark_idle(&planner, &mut lanes);
-        for _ in 0..PASSES * 2 {
+        for pass in 0..PASSES * 2 {
             settle_asks(&planner, &mut lanes, &mut log, step, ends);
             mark_idle(&planner, &mut lanes);
+            if pass == PASSES
+                && planner.with_inner(|inner| inner.unmet_head().is_some() && inner.truly_wedged())
+            {
+                test_clock::advance(super::plan::STALL_LIMIT);
+            }
             tokio::task::yield_now().await;
             planner.tick();
         }
@@ -844,6 +869,7 @@ async fn run_invariant(seed: u64, ends: &mut Ends) {
             );
         }
     }
+    test_clock::stop();
     for lane in &mut lanes {
         lane.ask = None;
         lane.grants.clear();
@@ -890,7 +916,7 @@ fn settle_asks(
 /// shrinks by a chunk under them, and the lane asks a record (two chunks).
 /// Even with the neighbour's kv moved off, one chunk is left: no step
 /// serves the lane, and nothing is in flight to land. It fails by name
-/// within bounded passes. Before, the neighbour's kv read as room the
+/// after the stall limit. Before, the neighbour's kv read as room the
 /// policy might still free, and the lane waited for good with nothing in
 /// flight ("no pick: the policy is asked"). The random run below found it
 /// (seed 14); without a neighbour, a lane already ended.
@@ -908,23 +934,31 @@ async fn a_lane_beside_a_neighbour_on_the_device_ends_when_the_budget_shrinks_un
     assert_eq!(port.free_chunks(), 0, "the budget holds what they hold");
 
     tracker.on_capacity(stated(2 * held - 1));
-    let mut ask: Ask<'_> = Box::pin(planner.acquire(lane, lane, one_record()));
-    let ended = beat(&planner, &mut ask, PASSES).await.unwrap_or_else(|| {
-        panic!(
-            "ended within {PASSES} passes; nothing in flight: {}; plan: {}",
-            planner.with_inner(|inner| inner.nothing_in_flight()),
-            head_end(&planner)
-        )
-    });
+    planner.arm_drain_task();
+    let wake_limit = crate::policy::pressure::AGAIN * 3;
+    test_clock::start();
+    let mut waiting = ask(&planner, lane, one_record());
+    assert!(
+        tokio::time::timeout(wake_limit, waiting.as_mut())
+            .await
+            .is_err()
+    );
+    test_clock::advance(std::time::Duration::from_secs(19));
+    assert!(
+        tokio::time::timeout(wake_limit, waiting.as_mut())
+            .await
+            .is_err()
+    );
+    test_clock::advance(std::time::Duration::from_secs(1));
+    let ended = tokio::time::timeout(wake_limit, waiting.as_mut()).await;
+    test_clock::stop();
+    let ended = ended.expect("the drain task applies the stall limit without another event");
     match ended {
         Err(PlannerError::Starved {
-            cause: StarveCause::SoleHolder,
+            cause: StarveCause::CannotFreeRoom,
             ..
         }) => {}
-        other => panic!(
-            "failed by name as the device's sole holder, not {}",
-            said(&other)
-        ),
+        other => panic!("expected the stall limit error, got {}", said(&other)),
     }
     assert!(planner.with_inner(|inner| inner.unmet_head().is_none()));
 }
