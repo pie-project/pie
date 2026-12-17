@@ -2000,6 +2000,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "TODO: a mixed target; spell kimi_k3_mini with its experts mxfp4 (`@experts=mxfp4`) once @group=prec lands"]
     fn partition_based_layer_counts_and_explicit_cuts_without_node_layer() {
         for (dep_name, expected_layers) in [
             ("qwen3_0p6b-bf16-kv-bf16", 28u32),

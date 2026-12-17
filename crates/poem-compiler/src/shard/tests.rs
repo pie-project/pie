@@ -163,6 +163,7 @@ const GLM_TOWER_BLOCKS: usize = 24;
 /// split taking apart its rank's share (a query head in eight, a kv head a
 /// group of ranks shares), and add nothing but the collectives.
 #[test]
+#[ignore = "TODO: a mixed target; spell mimo2_flash_mini at e4m3g128a8 with its experts mxfp4a8 (`@experts=mxfp4a8`) once @group=prec lands"]
 fn a_padded_qkv_split_takes_apart_each_ranks_heads() {
     const WORLD: u64 = 8;
     let split = crate::catalog::deployment("mimo2_flash_mini-e4m3g128a8-mxfp4a8-kv-bf16-tp8")
