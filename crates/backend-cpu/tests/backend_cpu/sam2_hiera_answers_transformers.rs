@@ -11,12 +11,17 @@
 //! (`<output>.f32`, little-endian rows), which the device's test reads.
 //!
 //! The reference's input is `x[c, h, w] = sin(0.05 (h + 1)(c + 1))
-//! cos(0.031 (w + 1))`, already normalized; the reference runs at f32 over
-//! the release's weights rounded to bf16, the weights served, so that what is
-//! measured is this forward and not how far that rounding moves the model.
-//! The test reports each level's largest absolute difference and the
-//! difference's norm as a share of the reference's, as served (bf16
-//! activations) and with every activation f32.
+//! cos(0.031 (w + 1))`, already normalized. It runs at f32 over the weights
+//! served: the release's rounded to bf16, its convolutions' biases kept at
+//! f32. `bf16/` under it holds transformers' own features at bf16 activations
+//! (its convolutions' biases bf16 too, which it has them be), under the same
+//! names.
+//!
+//! With every activation f32 this forward is the reference's, to rounding
+//! ([`EXACT`]). As served it is at bf16, whose rounding a size amplifies as
+//! its weights say (transformers' own moves base-plus's stage 2 by a quarter
+//! of its peak), so it is held to transformers' own distance from the same
+//! reference ([`MARGIN`]), in the largest difference and in the norm.
 
 use std::path::{Path, PathBuf};
 
@@ -29,6 +34,11 @@ use poem_ir::{Conv, Operation, Platform, Request, Trace};
 const SIDE: u32 = 1024;
 /// The host runs any platform's trace.
 const PLATFORM: Platform = Platform::Cerebras;
+/// How far an f32 level may be from the reference's: its largest difference
+/// as a share of the reference's peak, and the difference's norm of its norm.
+const EXACT: f32 = 1e-3;
+/// How many times transformers' own distance at bf16 a bf16 level's may be.
+const MARGIN: f32 = 1.25;
 
 /// A little-endian f32 `.npy`, C order: its shape and values.
 fn npy(path: &Path) -> (Vec<usize>, Vec<f32>) {
@@ -168,15 +178,18 @@ struct Apart {
     delta: f32,
     peak: f32,
     norm: f32,
+    /// Transformers' own at bf16: its largest difference and its norm.
+    theirs: (f32, f32),
 }
 
 impl Apart {
-    fn of(what: String, got: &[f32], want: &[f32]) -> Self {
+    fn of(what: String, got: &[f32], want: &[f32], theirs: &[f32]) -> Self {
         Self {
             what,
             delta: max_delta(got, want),
             peak: want.iter().fold(0.0, |m, v| m.max(v.abs())),
             norm: norm_share(got, want),
+            theirs: (max_delta(theirs, want), norm_share(theirs, want)),
         }
     }
 }
@@ -229,9 +242,16 @@ fn run(size: &Deployment, dir: &Path, reference: &Path, exact: bool) -> Vec<Apar
     let mut out = Vec::new();
     // the stages, as the neck reads them: stage 3 by p3's, 0 by p0's
     for (stage, node) in [(3, necks[0]), (2, necks[1]), (1, necks[2]), (0, necks[3])] {
-        let (_, want) = npy(&reference.join(format!("hiera_stage{stage}_bhwc.npy")));
+        let file = format!("hiera_stage{stage}_bhwc.npy");
+        let (_, want) = npy(&reference.join(&file));
+        let (_, theirs) = npy(&reference.join("bf16").join(&file));
         let got = floats(&held(node, true).values);
-        out.push(Apart::of(format!("hiera stage {stage}"), got, &want));
+        out.push(Apart::of(
+            format!("hiera stage {stage}"),
+            got,
+            &want,
+            &theirs,
+        ));
     }
     // fpn_out0 is p3, 1 the top-down p2 (`features`), 2 p1, 3 p0
     let p2 = (outs.iter())
@@ -244,9 +264,19 @@ fn run(size: &Deployment, dir: &Path, reference: &Path, exact: bool) -> Vec<Apar
         (2, floats(&held(necks[2], false).values).to_vec()),
         (3, floats(&held(necks[3], false).values).to_vec()),
     ] {
-        let (shape, want) = npy(&reference.join(format!("fpn_out{level}_chw.npy")));
-        let want = rows_of_chw(&shape, &want);
-        out.push(Apart::of(format!("fpn level {level}"), &got, &want));
+        let file = format!("fpn_out{level}_chw.npy");
+        let read = |path: PathBuf| {
+            let (shape, v) = npy(&path);
+            rows_of_chw(&shape, &v)
+        };
+        let want = read(reference.join(&file));
+        let theirs = read(reference.join("bf16").join(&file));
+        out.push(Apart::of(
+            format!("fpn level {level}"),
+            &got,
+            &want,
+            &theirs,
+        ));
     }
     out
 }
@@ -266,15 +296,24 @@ fn sam2_hiera_answers_transformers() {
             delta,
             peak,
             norm,
+            theirs,
         } in run(&size, &dir, &reference, exact)
         {
+            let dtype = if exact { "f32" } else { "bf16" };
             eprintln!(
-                "{} {what}: max |delta| {delta:.4e} (max |ref| {peak:.3e}), norm {norm:.2e}",
-                if exact { "f32 " } else { "bf16" }
+                "{dtype:4} {what}: max |delta| {delta:.4e} (max |ref| {peak:.3e}), norm {norm:.2e}; \
+                 transformers at bf16 {:.4e}, {:.2e}",
+                theirs.0, theirs.1
             );
-            let share = if exact { 0.03 } else { 0.08 };
-            if delta > share * peak {
-                past.push(format!("{what}: {delta:.4e} is past {share} of {peak:.3e}"));
+            let (most, most_norm) = if exact {
+                (EXACT * peak, EXACT)
+            } else {
+                (MARGIN * theirs.0, MARGIN * theirs.1)
+            };
+            if delta > most || norm > most_norm {
+                past.push(format!(
+                    "{dtype} {what}: {delta:.4e}, {norm:.2e} is past {most:.4e}, {most_norm:.2e}"
+                ));
             }
         }
     }
