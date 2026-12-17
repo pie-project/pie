@@ -423,7 +423,9 @@ fn the_mixes_tests_name_are_the_older_deployments() {
     assert_eq!(mixed, 22);
     let rest = "bf16-nvfp4a4-nvfp4-kv-bf16";
     for (was, entry) in [("glm47", "glm47"), ("glm47-mini", "glm47_mini")] {
-        let is = poem_compiler::testing::deployment(&format!("{entry}-{rest}"));
+        let is = poem_compiler::testing::deployment(&format!(
+            "{entry}-{rest}@experts=nvfp4a4,mlp=nvfp4"
+        ));
         let trace = is.recorded(poem::Platform::Cuda).unwrap();
         older(&format!("{was}-{rest}"))
             .and_then(|d| d.same_graph(&trace, entry))

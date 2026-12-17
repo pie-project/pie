@@ -452,7 +452,15 @@ mod tests {
             ("llama31_8b-bf16-kv-bf16", 0, 0, 0, 0, 0, 0),
             ("gemma4-e4b-bf16-kv-bf16", 1, 1, 1, 1, 1, 0),
             ("gemma4-12b-bf16-kv-bf16", 1, 1, 1, 0, 0, 1),
-            ("gpt_oss_20b-bf16-mxfp4-kv-bf16", 2, 2, 0, 0, 0, 0),
+            (
+                "gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4",
+                2,
+                2,
+                0,
+                0,
+                0,
+                0,
+            ),
         ] {
             let sc = schedule(name);
             assert_eq!(
@@ -463,7 +471,10 @@ mod tests {
         }
         // the MoE halves' variants: gpt-oss's biases and sinks, the mini's head norms and SiLU
         for (name, want) in [
-            ("gpt_oss_20b-bf16-mxfp4-kv-bf16", (1, 1, 0, 1, 1, 1, 0)),
+            (
+                "gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4",
+                (1, 1, 0, 1, 1, 1, 0),
+            ),
             ("qwen3-30b-a3b-mini-bf16-kv-bf16", (0, 0, 1, 0, 0, 0, 1)),
         ] {
             let sc = schedule(name);
@@ -498,7 +509,7 @@ mod tests {
         for (name, set) in [
             ("qwen35(size=d9b)-bf16-kv-bf16", "G2=5"),
             ("qwen35(size=d9b)-bf16-kv-bf16", "G2Y=5"),
-            ("gpt_oss_20b-bf16-mxfp4-kv-bf16", "G2=5"),
+            ("gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4", "G2=5"),
         ] {
             let p = searched(name);
             let preset = p.preset.set(set).unwrap();

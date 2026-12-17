@@ -4133,7 +4133,7 @@ fn golden_staged_experts() {
     }
     let cache = cache_dir();
     let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
-        |_| vec!["deepseek_v4_flash_mini-u4g64-u2g64-kv-bf16".to_string()],
+        |_| vec!["deepseek_v4_flash_mini-u4g64-u2g64-kv-bf16@proj=u4g64,dense=u4g64,experts=u2g64,.gate_up.gate=u2g32,.4.mlp.gate_up.gate=u2g64".to_string()],
         |_| models(),
     );
     for model in models {

@@ -515,7 +515,7 @@ fn a_mixtures_quantized_experts_serve_the_whole_logits_affine() {
 fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4() {
     let _device = crate::device_alone();
     quantized(
-        "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16",
+        "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16@experts=mxfp4",
         WeightKind::Expert,
     );
 }
@@ -525,7 +525,10 @@ fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4() {
 #[test]
 fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4_biased() {
     let _device = crate::device_alone();
-    quantized("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16", WeightKind::Expert);
+    quantized(
+        "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        WeightKind::Expert,
+    );
 }
 
 /// MXFP4 experts as released beside u4g64 projections (widened from the
@@ -534,7 +537,7 @@ fn a_mixtures_quantized_experts_serve_the_whole_logits_mxfp4_biased() {
 #[test]
 fn a_mixtures_released_experts_and_mxfp8_tables_serve_the_whole_logits() {
     let _device = crate::device_alone();
-    const NAME: &str = "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16";
+    const NAME: &str = "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
     if backend_metal::device::present() {
         let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(NAME);
         for held in [false, true] {
@@ -628,11 +631,11 @@ fn an_unclaimed_quantized_weight_is_read_whole_in_place() {
     for (name, kind) in [
         ("qwen3-30b-a3b-mini-u4g64-kv-bf16", WeightKind::Expert),
         (
-            "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16",
+            "deepseek_v41_flash_mini-bf16-mxfp4-kv-bf16@experts=mxfp4",
             WeightKind::Expert,
         ),
         (
-            "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16",
+            "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
             WeightKind::Rows,
         ),
     ] {
@@ -688,7 +691,7 @@ fn a_weight_read_in_place_through_several_windows_serves_the_same_logits() {
     }
     for name in [
         "qwen3-30b-a3b-mini-u4g64-kv-bf16",
-        "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16",
+        "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
     ] {
         let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);
         assert!(
@@ -943,7 +946,8 @@ fn a_ring_filled_biased_mxfp4_load_lands_the_seated_logits() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let (fixture, want, mut ringed) = ring_filled("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16");
+    let (fixture, want, mut ringed) =
+        ring_filled("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16@experts=mxfp4");
     assert!(
         ringed
             .pool_chunk_facts()
@@ -964,7 +968,8 @@ fn a_ring_filled_biased_mxfp4_load_lands_the_seated_logits() {
     }
 }
 
-const DSV41: &str = "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16";
+const DSV41: &str =
+    "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
 
 /// Miniature `name` held twice: its pool seating every atom (the logits it
 /// lands), and its pool cut to the seats and half the atoms' chunks, so it

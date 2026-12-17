@@ -57,7 +57,9 @@ fn a_pipeline_stage_reads_only_planes_the_whole_model_stores() {
 fn a_pipeline_stage_holds_its_affine_weights_planes() {
     use poem_compiler::project::StageCut;
 
-    let dep = poem_compiler::testing::deployment("deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16");
+    let dep = poem_compiler::testing::deployment(
+        "deepseek_v41_flash_mini-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
+    );
     let whole = dep
         .recorded(Platform::Metal)
         .unwrap_or_else(|why| panic!("trace the miniature: {}", why.0));

@@ -191,6 +191,7 @@ pub fn run(opts: &DoctorOptions) -> Result<crate::ui::Answer> {
     );
     sections.push(("system", system));
     sections.push(("routes", check_routes(parsed_cfg)));
+    sections.push(("built-in inferlets", check_prefill()));
     sections.push(("models", check_models(models_dir, kernels_dir)));
     sections.push(("gpus", check_gpus(named_engine.as_deref())));
     sections.push((
@@ -377,6 +378,28 @@ fn absent_because(name: &str) -> String {
         "cerebras" => "not compiled — build with `--features cerebras`".to_string(),
         other => format!("unknown engine type `{other}`; this build knows: {KNOWN_ENGINES}"),
     }
+}
+
+/// The runtime's own `prefill` inferlet, read where the server reads it.
+fn check_prefill() -> Checks {
+    let name = runtime::offload::prefill::PROGRAM.to_string();
+    vec![
+        match daemon::paths::inferlet_component(server::translate::PREFILL_COMPONENT) {
+            Ok((path, _)) => (
+                name,
+                format!(
+                    "{} runs the passes other workers offload here",
+                    crate::ui::short_path(&path)
+                ),
+                Status::Pass,
+            ),
+            Err(why) => (
+                name,
+                format!("{why}; this worker runs no pass another offloads to it"),
+                Status::Warn,
+            ),
+        },
+    ]
 }
 
 /// The drivers `[routes]` mounts, each where it is mounted: the HTTP paths
@@ -701,18 +724,6 @@ mod tests {
     fn tuning_of(config: &str) -> Checks {
         let parsed: toml::Value = toml::from_str(config).unwrap();
         check_tuning_doc(Some(&parsed))
-    }
-
-    #[test]
-    fn every_built_in_is_one_the_runtime_runs() {
-        for builtin in builtins::all() {
-            assert_eq!(
-                builtin.name,
-                runtime::offload::prefill::PROGRAM,
-                "{} is built in but the runtime runs no such program",
-                builtin.name
-            );
-        }
     }
 
     #[test]

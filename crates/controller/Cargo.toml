@@ -43,9 +43,9 @@ toml = "1.1"
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
-# The policies, built: embedded for the tests that load them by bytes, and
-# staged where `daemon::paths` finds them by name.
-builtins = { path = "../builtins", features = ["test-policies"] }
+# The policies, built at test time for the tests that load them by bytes
+# (`policy::testing`).
+policy = { path = "../policy", default-features = false, features = ["testing"] }
 
 [lints]
 workspace = true

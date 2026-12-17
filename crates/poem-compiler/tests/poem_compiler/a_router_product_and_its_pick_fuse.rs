@@ -50,9 +50,9 @@ fn a_router_product_and_its_pick_fuse() {
     let mut hashed_kept = 0;
     let mut widest = 0;
     let v4 = [
-        "deepseek_v4_flash-bf16-mxfp4-kv-bf16",
-        "deepseek_v4_pro-bf16-mxfp4-kv-bf16",
-        "deepseek_v41_flash-u4g64-mxfp4-kv-bf16",
+        "deepseek_v4_flash-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        "deepseek_v4_pro-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        "deepseek_v41_flash-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
     ]
     .map(poem_compiler::testing::deployment);
     let of = |package: &str| {

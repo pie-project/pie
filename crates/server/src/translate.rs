@@ -178,20 +178,37 @@ fn driver(spec: &str) -> Result<(&'static [u8], &'static str)> {
     }
 }
 
+/// The file the runtime's own `prefill` inferlet (`inferlets/prefill`) is
+/// shipped as: `share/pie/inferlets/prefill.wasm`.
 #[cfg(not(target_arch = "wasm32"))]
-fn program_of(builtin: &builtins::Builtin) -> runtime::bootstrap::BuiltinProgram {
-    runtime::bootstrap::BuiltinProgram {
-        name: builtin.name,
-        component: builtin.component,
-        source: builtin.source,
-    }
-}
+pub const PREFILL_COMPONENT: &str = "prefill";
 
-/// Every built-in inferlet, as `pie serve` registers them. The browser
-/// registers none, so a wasm32 build carries none.
+/// Every built-in inferlet, as `pie serve` registers them: the runtime's
+/// `prefill`, read once a process where [`daemon::paths::share_dirs`] finds
+/// it, and none where it is not (a worker then runs no pass another offloads
+/// to it; `pie doctor` says so). The browser registers none, so a wasm32
+/// build carries none.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn builtins() -> Vec<runtime::bootstrap::BuiltinProgram> {
-    builtins::all().iter().map(program_of).collect()
+    static PREFILL: std::sync::OnceLock<Option<runtime::bootstrap::BuiltinProgram>> =
+        std::sync::OnceLock::new();
+    let prefill = PREFILL.get_or_init(|| {
+        let read = daemon::paths::inferlet_component(PREFILL_COMPONENT)
+            .map_err(anyhow::Error::from)
+            .and_then(|(path, component)| held(PREFILL_COMPONENT, component, &path.display()));
+        match read {
+            Ok((component, source)) => Some(runtime::bootstrap::BuiltinProgram {
+                name: runtime::offload::prefill::PROGRAM,
+                component,
+                source,
+            }),
+            Err(error) => {
+                tracing::warn!(%error, "no `prefill` inferlet: this worker runs no offloaded pass");
+                None
+            }
+        }
+    });
+    prefill.iter().copied().collect()
 }
 
 fn runtime_config(

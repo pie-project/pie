@@ -417,7 +417,9 @@ fn fixed_overhead(recipe: &ChunkRecipe) -> f64 {
 
 #[test]
 fn nemotron_super_holds_40_four_mib_states_and_their_convs() {
-    let (trace, recipe) = planned("nemotron_h_super-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3");
+    let (trace, recipe) = planned(
+        "nemotron_h_super-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3@proj=e4m3tile128a8,shared=e4m3tile128a8,experts=nvfp4a4",
+    );
     assert_eq!(
         fixed_rows(&trace, &recipe, "mamba.ssm_state"),
         (40, vec![4 << 20])
@@ -457,7 +459,7 @@ fn gemma4_31b_lists_80_kib_a_token_and_800_kib_through_its_window() {
 
 #[test]
 fn dsv4_pro_lists_its_pools_as_one_shape_and_its_window_as_another() {
-    let (_, recipe) = planned("deepseek_v4_pro-bf16-mxfp4-kv-bf16");
+    let (_, recipe) = planned("deepseek_v4_pro-bf16-mxfp4-kv-bf16@experts=mxfp4");
     let list = recipe.list().unwrap();
     // 30 pools of 256 B, 30 index keys of 64 B and 31 pools of 1 KiB a token:
     // every compressed row in one list, its slot a multiple of each ratio.
@@ -477,7 +479,9 @@ fn dsv4_pro_lists_its_pools_as_one_shape_and_its_window_as_another() {
 
 #[test]
 fn dsv41_flash_keeps_its_replay_floor_and_ngram_ids_in_a_slot_a_thousand_share() {
-    let (trace, recipe) = planned("deepseek_v41_flash-fp8b32a8g32-mxfp4a8g32-kv-nvfp4");
+    let (trace, recipe) = planned(
+        "deepseek_v41_flash-fp8b32a8g32-mxfp4a8g32-kv-nvfp4@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
+    );
     let fixed = recipe.fixed().unwrap();
     let SlotLayout::Fixed { record, .. } = fixed else {
         unreachable!()
@@ -710,7 +714,7 @@ fn gemma4_per_layer_row_tables_have_distinct_gather_site_indices() {
 /// every other backend's floor stays sized for decode, below a layer.
 #[test]
 fn a_routed_floor_holds_a_whole_layer_only_where_the_backend_fills_layers() {
-    let name = "deepseek_v41_flash-fp8b32a8g32-mxfp4a8g32-kv-nvfp4";
+    let name = "deepseek_v41_flash-fp8b32a8g32-mxfp4a8g32-kv-nvfp4@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8";
     for (chunk, whole_layer) in [
         (ChunkProfile::ON_DEVICE_METAL, true),
         (ChunkProfile::SERVER_CUDA, false),

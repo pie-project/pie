@@ -1713,7 +1713,7 @@ mod tests {
                 MeshPlan::new(2, 2, 2),
             ),
             (
-                "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",
+                "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
                 MeshPlan::new(2, 2, 2),
             ),
         ];
@@ -2054,10 +2054,10 @@ mod tests {
             ),
             ("qwen38-flash-next-mini-bf16-kv-bf16", 4u32),
             (
-                "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16",
+                "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
                 8u32,
             ),
-            ("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16", 5u32),
+            ("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16@experts=mxfp4", 5u32),
         ] {
             let whole = crate::testing::deployment(dep_name)
                 .recorded(Platform::Cuda)
@@ -2130,7 +2130,7 @@ mod tests {
                 "PP cuts need 8 recovered blocks, found 6",
             ),
             (
-                "nemotron_h_super_mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3",
+                "nemotron_h_super_mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3@proj=e4m3tile128a8,shared=e4m3tile128a8,experts=nvfp4a4",
                 "PP cuts need 9 recovered blocks, found 5",
             ),
         ] {

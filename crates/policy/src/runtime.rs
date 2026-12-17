@@ -751,8 +751,20 @@ pub struct Program {
 }
 
 impl Program {
+    /// `wasm` is a component, or a core module carrying its component type,
+    /// as a PLEX policy is built: it is made that component here.
     pub fn load(name: &str, wasm: &[u8]) -> Result<Program, String> {
         let engine = engine();
+        let encoded;
+        let wasm = if is_core_module(wasm) {
+            encoded = wit_component::ComponentEncoder::default()
+                .module(wasm)
+                .and_then(|encoder| encoder.validate(true).encode())
+                .map_err(|e| format!("not a PLEX component: {e:#}"))?;
+            &encoded[..]
+        } else {
+            wasm
+        };
         let component =
             Component::new(engine, wasm).map_err(|e| format!("not a component: {e:#}"))?;
         let mut imports = Vec::new();
@@ -838,4 +850,9 @@ fn fault(e: wasmtime::Error) -> Fault {
         Some(Trap::Interrupt) => Fault::Deadline,
         _ => Fault::Trap(format!("{e:#}")),
     }
+}
+
+/// Whether `wasm` is a core module (version 1), not a component.
+fn is_core_module(wasm: &[u8]) -> bool {
+    wasm.starts_with(b"\0asm\x01\0\0\0")
 }

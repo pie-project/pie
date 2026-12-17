@@ -76,7 +76,7 @@ fn every_drafter_states_its_block() {
         ("qwen38_27b-dspark-u4g64-kv-bf16", drafter(15, 248_200, 0)),
         ("gemma4-26b-a4b-dflash-", drafter(16, 4, 1)),
         (
-            "gpt_oss_20b-dflash-u4g64-mxfp4-kv-bf16",
+            "gpt_oss_20b-dflash-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4,drafter=u4g64",
             drafter(8, 200_000, 1),
         ),
     ];
@@ -157,7 +157,7 @@ fn a_drafter_head_reads_its_block_both_ways() {
             "the head's full layer is the one non-causal read",
         ),
         (
-            "gpt_oss_20b-dflash-u4g64-mxfp4-kv-bf16",
+            "gpt_oss_20b-dflash-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4,drafter=u4g64",
             8,
             "every layer of this head is full attention over the block",
         ),
