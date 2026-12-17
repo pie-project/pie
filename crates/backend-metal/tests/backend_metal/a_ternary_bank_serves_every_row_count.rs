@@ -100,6 +100,7 @@ fn project(
         group: 128,
         bits: 2,
         mpp_codes: None,
+        gains: None,
         ld: k32,
     };
     let act = Tensor::new(hx, m32, k32, Dtype::Bf16);

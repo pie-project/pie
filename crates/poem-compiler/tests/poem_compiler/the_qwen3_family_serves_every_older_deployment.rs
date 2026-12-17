@@ -51,7 +51,7 @@ const ENTRY_8B: &str = "qwen3_8b.poem";
 
 #[test]
 fn every_older_qwen3_deployment_is_served_by_its_size_s_program() {
-    assert_eq!(closure("qwen3", &MOVED), (37, 37));
+    assert_eq!(closure("qwen3", &MOVED), (38, 38));
 }
 
 #[test]

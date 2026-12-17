@@ -1144,6 +1144,8 @@ SIZES = {
         top_k = 8,
         inter = 512,
         shared_inter = 512,
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
+        vision_with_mtp = False,
     ),
     # Qwen 3.5 122B-A10B: routed experts, its vision tower a part.
     "122b_a10b": struct(

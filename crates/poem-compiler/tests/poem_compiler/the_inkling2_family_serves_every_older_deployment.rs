@@ -22,10 +22,18 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
     let mlx_dir = Scratch::new("inkling2-mlx");
     let mlx = synthetic(mlx_dir.path(), &mlx_release());
     let mut gated = (0, 0);
+    let mut packed = 0;
     for d in poem_compiler::catalog::repository()
         .deployments()
         .filter(|d| d.package().is_some_and(|p| p.name() == "inkling2"))
     {
+        // The package's deployment that keeps the 4-bit release's experts
+        // packed (`[u4g64, nvfp4, mxfp8]`, NVFP4 banks before `mx_from` and
+        // MXFP8 from it on) is not yet the family's: its programs widen them.
+        if d.deploy.weights.len() > 1 {
+            packed += 1;
+            continue;
+        }
         let entry = match d.model.id.as_str() {
             "inkling2-mini" => "inkling2_mini.poem",
             "inkling2-mini-l12-e16" => MINI,
@@ -44,8 +52,10 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
         assert!(alike.contract, "{}: {alike:?}", d.name);
         gated.1 += 1;
     }
-    // The older package's six deployments.
+    // The older package's six deployments, and the three that keep the
+    // experts packed, one a size, which no program serves yet.
     assert_eq!(gated, (6, 6));
+    assert_eq!(packed, 3);
 }
 
 #[test]

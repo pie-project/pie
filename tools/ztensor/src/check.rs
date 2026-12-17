@@ -273,10 +273,11 @@ fn unsupported(mut checked: Checked, reason: &str) -> Checked {
 
 fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
     let checked = blank(source_name, Kind::Model);
-    let config: serde_json::Value = match std::fs::read(dir.join("config.json"))
+    let config: serde_json::Value = match std::fs::read_to_string(dir.join("config.json"))
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    {
+        .and_then(|text| {
+            serde_json::from_str(&checkpoint::file::snapshot::python_literals(&text)).ok()
+        }) {
         Some(config) => config,
         None => return unsupported(checked, "it states no `config.json`"),
     };

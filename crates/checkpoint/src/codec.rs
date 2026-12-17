@@ -4,6 +4,7 @@ pub mod fp8;
 #[cfg(feature = "import")]
 pub mod mlx;
 pub mod mxfp4;
+pub mod mxfp8;
 pub mod nvfp4;
 pub mod ptq1_0;
 pub mod rows;
