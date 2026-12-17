@@ -234,7 +234,7 @@ fn infer(expr: &Expr, scope: &mut Scope<'_>) -> Result<TensorType, Error> {
         }
         Expr::Transmute { src, to } => {
             let ty = infer(src, scope)?;
-            infer_transmute(&ty, to, src)
+            infer_transmute(&ty, to, src, &scope.what)
         }
         Expr::Repack { src, layout, to } => {
             let ty = infer(src, scope)?;
@@ -368,7 +368,7 @@ fn specialize(expr: Expr, scope: &mut Scope<'_>) -> Result<Expr, Error> {
     if let Expr::Transmute { src, to } = expr {
         let src = specialize(*src, scope)?;
         let ty = infer(&src, scope)?;
-        let to = infer_transmute(&ty, &to, &src)?;
+        let to = infer_transmute(&ty, &to, &src, &scope.what)?;
         return Ok(src.transmute(to));
     }
     if let Expr::SrcIndexed(template) = &expr {
@@ -694,7 +694,37 @@ fn elements_in(bytes: u64, encoding: &Encoding) -> Result<i64, Error> {
     i64::try_from(total_bits / bits).or_overflow("Transmute element count")
 }
 
-fn infer_transmute(ty: &TensorType, to: &TensorType, src: &Expr) -> Result<TensorType, Error> {
+/// The plain floats a tensor may be stored at, one's bytes never another's.
+fn plain_float(encoding: &Encoding) -> Option<DType> {
+    match encoding {
+        Encoding::Raw(dtype @ (DType::F32 | DType::F16 | DType::Bf16)) => Some(*dtype),
+        _ => None,
+    }
+}
+
+fn infer_transmute(
+    ty: &TensorType,
+    to: &TensorType,
+    src: &Expr,
+    what: &str,
+) -> Result<TensorType, Error> {
+    // A contract written for one float reading a release stored at another:
+    // f16 bytes are as wide as bf16's, and would land as other values.
+    if let (Some(from), Some(read)) = (plain_float(&ty.encoding), plain_float(&to.encoding))
+        && from != read
+    {
+        let mut name = None;
+        src.visit(&mut |e| {
+            if let Expr::Src(n) | Expr::Out(n) | Expr::SrcIndexed(n) = e {
+                name.get_or_insert(n.as_str());
+            }
+        });
+        return Err(Error::Contract(format!(
+            "'{what}' reads the bytes of '{}', stored {from:?}, as {read:?}; a transmute \
+             converts no values",
+            name.unwrap_or("a constant")
+        )));
+    }
     let from_bytes = ty.byte_size()?;
     let total = elements_in(from_bytes, &to.encoding)?;
     let resolved = TensorType {
@@ -1342,6 +1372,58 @@ mod tests {
     fn share(replicas: u32, rank: u32, world: u32) -> Result<Expr, Error> {
         Resolver::new(&OneTensor, Partition::new(rank, world))
             .specialize(Expr::src("k").shard_among(0, replicas), "k")
+    }
+
+    /// A plain float's bytes are read as no other plain float, whether or not
+    /// the widths agree; as bytes, or as the same float regrouped, they are.
+    #[test]
+    fn a_float_s_bytes_are_read_as_no_other_float() {
+        let read = |shape: Vec<i64>, to: DType| {
+            Resolver::new(&OneTensor, Partition::WHOLE).infer(
+                &Expr::src("k").transmute(TensorType::new(shape, Encoding::Raw(to))),
+                "bank",
+            )
+        };
+        for (shape, to) in [(vec![1, 512, 64], DType::F16), (vec![256, 64], DType::F32)] {
+            let why = read(shape, to).unwrap_err().to_string();
+            assert!(
+                why.contains("'bank'") && why.contains("'k', stored Bf16"),
+                "{why}"
+            );
+        }
+        assert!(read(vec![1, 512, 64], DType::Bf16).is_ok());
+        assert!(read(vec![512, 128], DType::U8).is_ok());
+    }
+
+    /// Three experts' legs stacked into a bf16 bank, as a routed model's
+    /// contract states it.
+    struct Experts(DType);
+
+    impl CheckpointTypes for Experts {
+        fn tensor_type(&self, name: &str) -> Option<TensorType> {
+            name.starts_with("experts.")
+                .then(|| TensorType::new(vec![8, 4], Encoding::Raw(self.0)))
+        }
+    }
+
+    /// A bank read as bf16 takes bf16 legs alone: legs all stored f32 or all
+    /// f16 are refused, naming the bank, its first leg and the leg's dtype.
+    #[test]
+    fn a_bf16_bank_takes_no_f32_or_f16_legs() {
+        let bank = |stored: DType| {
+            let held = TensorType::new(vec![1, 8, 4], Encoding::Raw(DType::Bf16));
+            let legs = (0..3)
+                .map(|e| Expr::src(format!("experts.{e}.up")).transmute(held.clone()))
+                .collect();
+            Resolver::new(&Experts(stored), Partition::WHOLE).infer(&Expr::concat(0, legs), "bank")
+        };
+        assert_eq!(bank(DType::Bf16).unwrap().shape, [3, 8, 4]);
+        for (stored, named) in [(DType::F32, "stored F32"), (DType::F16, "stored F16")] {
+            let why = bank(stored).unwrap_err().to_string();
+            for part in ["'bank'", "'experts.0.up'", named] {
+                assert!(why.contains(part), "{why}");
+            }
+        }
     }
 
     /// Two heads over four ranks: ranks 0 and 1 read the first head, ranks

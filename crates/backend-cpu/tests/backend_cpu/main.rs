@@ -19,6 +19,7 @@ mod decomposed_norms_match_single_row_in_multi_row_prefill;
 mod each_resolution_shifted_schedule_is_diffusers;
 mod ernie5_s_fidelity_answers_its_reference;
 mod esm_2_mini_embeds_as_transformers;
+mod esm_c_mini_embeds_as_the_release;
 mod experts_cut_by_their_experts_answer_what_one_rank_answers;
 mod flux_2_minis_denoise_answers_diffusers;
 mod inkling_2_mini_answers_transformers;

@@ -6,6 +6,9 @@
 //! older contracts and served as stored; and a program that computes,
 //! quantizes, reads or stores otherwise caught.
 
+use checkpoint::plan::{CONVERT_TILE_MAP_MASK, StorageTarget, compile};
+use poem::Platform;
+use poem_compiler::catalog::Deployment;
 use poem_ir::ActQuant;
 
 use crate::equivalence::qwen::{Qwen, QwenLayout, closure, qwen_checkpoint, qwen_checkpoint_with};
@@ -251,4 +254,45 @@ fn a_bank_whose_legs_are_stored_at_two_dtypes_is_refused() {
     .stored_precisions(&src)
     .unwrap_err();
     assert!(format!("{why:#}").contains("holds one dtype"), "{why:#}");
+}
+
+/// A release whose experts are stored at another plain float than the bf16
+/// its banks are joined at is refused, naming the leg and its dtype, before
+/// any byte is read: f16 is as wide as bf16, and its bytes would land as
+/// other values.
+#[test]
+fn a_bank_whose_legs_are_stored_f32_or_f16_is_refused_by_name() {
+    let compiled = |stored: &'static str| {
+        let dir = Scratch::new("qwen3-moe-wide");
+        let src = qwen_checkpoint_with(dir.path(), &MINI, QwenLayout::Hf, |tensors| {
+            for t in tensors.iter_mut() {
+                t.2 = stored;
+            }
+        });
+        let program = poem::star::Program::open(
+            &poem::star::Source::dir(crate::equivalence::models()),
+            ENTRY,
+        )
+        .unwrap();
+        let contract = Deployment::of_program(program, "default", &src, None, None, 1, 1)
+            .unwrap_or_else(|e| panic!("stored {stored}: {e}"))
+            .contract(&src, Platform::Cuda)
+            .unwrap_or_else(|e| panic!("stored {stored}: {e}"));
+        let metadata = checkpoint::file::read::parse_metadata(dir.path()).unwrap();
+        let target = StorageTarget {
+            tile_map_mask: CONVERT_TILE_MAP_MASK,
+            ..StorageTarget::default()
+        };
+        compile(&metadata, &contract, target)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    compiled("BF16").expect("the bf16 release compiles");
+    for (stored, named) in [("F32", "stored F32"), ("F16", "stored F16")] {
+        let why = compiled(stored).expect_err(stored);
+        assert!(
+            why.contains("model.layers.0.mlp.experts.0.") && why.contains(named),
+            "{why}"
+        );
+    }
 }
