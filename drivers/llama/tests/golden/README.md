@@ -1,7 +1,7 @@
 # Llama goldens
 
 What each release's own `chat_template` writes, at a pinned commit, so the
-driver is held to the release and not to what pie served before it.
+driver is held to the release.
 
 | release | repo | `driver_args` |
 |---|---|---|
@@ -40,19 +40,12 @@ To record, from the repo's root:
 No golden covers what a model answers: how calls are read is held by unit
 tests alone.
 
-## What changes from the templates pie served
+## What the driver writes
 
-Intended: the host's templates were not the releases'.
-
-- Llama 3 describes tools in the first user turn, the template's default. The
-  host described them in the system turn.
-- Llama 3.1, 3.2 and 3.3 write the request's own date. The host wrote 26 Jul
-  2024, as 3.1's and 3.3's templates do given no date; their goldens hand the
+- Llama 3 describes tools in the first user turn, the template's default.
+- Llama 3.1, 3.2 and 3.3 write the request's own date; their goldens hand the
   templates the scenario's (`dated` in releases.json).
-- Llama 4 was `User: …` and `Assistant:` lines. Its tools and their results
-  were dropped.
-
-Llama 3.1 and 3.3 without tools are unchanged but for the date.
+- Llama 4: its tools and their results, as the release writes them.
 
 ## Where the driver goes past a template
 

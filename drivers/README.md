@@ -13,8 +13,8 @@ path prefix; a request goes to the route of its path's longest prefix:
 
 A driver is a file among the install's (`share/pie/drivers/`) or a path to a
 component of your own (one with a `/`); `--driver chatml.wasm` mounts one at
-`/`. With no route, every path but the gateway's own `/_pie/*` answers 404 and
-`pie run` works as ever.
+`/`. With no route, every path but the gateway's own `/_pie/*` answers 404;
+`pie run` needs none.
 
 A route's `args` are its driver's own, handed to it with each request. A driver that writes more than one release's
 template is told which by `format`, and refuses a request where it is missing or

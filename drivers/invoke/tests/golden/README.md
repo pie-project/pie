@@ -1,7 +1,7 @@
 # Invoke goldens
 
 What each release's own chat format writes, at a pinned commit, so the driver
-is held to the release and not to what pie served before it.
+is held to the release.
 
 | release | repo | `driver_args` |
 |---|---|---|
