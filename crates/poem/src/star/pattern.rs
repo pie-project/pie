@@ -1662,7 +1662,6 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneOr::None)] layout: NoneOr<UnpackDictEntries<String, String>>,
         #[starlark(default = NoneOr::None)] require: NoneOr<UnpackDictEntries<String, Star<'v>>>,
         #[starlark(default = NoneOr::None)] variants: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = false)] builtin: bool,
         #[starlark(default = NoneOr::None)] r#impl: NoneOr<Star<'v>>,
     ) -> anyhow::Result<NoneType> {
         let _ = pattern;
@@ -1752,7 +1751,6 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
                 manifest_source: ctx_src.clone(),
                 base_dir: ctx_base,
                 variants: parsed,
-                builtin_fallback: builtin,
             })
         } else {
             KernelImpl::Builtin
