@@ -189,8 +189,7 @@ template of its own.
 | `kimi_k3_2p8t` | `driver = "kimi"` | |
 | `kimi_k3_l4` | `driver = "kimi"` | |
 | `kimi_k3_mini` | `driver = "kimi"` | |
-| `krea2_mini` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
-| `krea_2` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
+| `krea2` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
 | `lfm2_moe_24b_a2b` | `driver = "lfm"` | `driver_args = { format = "lfm25" }` |
 | `lfm2_moe_24b_a2b_mini` | `driver = "lfm"` | `driver_args = { format = "lfm25" }` |
 | `lfm2_moe_8b_a1b` | `driver = "lfm"` | `driver_args = { format = "lfm2" }` |
