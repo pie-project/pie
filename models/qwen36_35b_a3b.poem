@@ -68,4 +68,7 @@ A3B = struct(
     drafters = ["mtp"],
 )
 
-MODEL = qwen35(A3B)
+def model(drafter = None):
+    """The size drafting by the one drafter `drafter` names (`mtp`, `self`,
+    or one of its block drafters, each its own block shape), or by none."""
+    return qwen35(A3B, drafters = [drafter] if drafter != None else [])

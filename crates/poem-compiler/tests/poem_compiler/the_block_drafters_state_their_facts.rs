@@ -61,19 +61,25 @@ fn every_drafter_states_its_block() {
     let table = [
         ("qwen36_27b-dflash-u4g64-kv-bf16", drafter(16, 248_070, 1)),
         (
-            "qwen36_35b_a3b-dflash-u4g64-kv-bf16",
+            "qwen36_35b_a3b(drafter=dflash)-dflash-u4g64-kv-bf16",
             drafter(16, 248_077, 1),
         ),
-        ("qwen38_27b-dflash2-u4g64-kv-bf16", drafter(8, 248_070, 1)),
         (
-            "qwen38_27b-vision-dflash2-u4g64-kv-bf16",
+            "qwen38_27b(drafter=dflash2)-dflash2-u4g64-kv-bf16",
             drafter(8, 248_070, 1),
         ),
         (
-            "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
+            "qwen38_27b(drafter=dflash2)-vision-dflash2-u4g64-kv-bf16",
+            drafter(8, 248_070, 1),
+        ),
+        (
+            "qwen36_35b_a3b(drafter=dflash2)-dflash2-u4g64-kv-bf16",
             drafter(8, 248_077, 1),
         ),
-        ("qwen38_27b-dspark-u4g64-kv-bf16", drafter(15, 248_200, 0)),
+        (
+            "qwen38_27b(drafter=dspark)-dspark-u4g64-kv-bf16",
+            drafter(15, 248_200, 0),
+        ),
         ("gemma4-26b-a4b-dflash-", drafter(16, 4, 1)),
         (
             "gpt_oss_20b-dflash-u4g64-mxfp4-kv-bf16",
@@ -113,7 +119,7 @@ fn a_plain_row_states_no_drafter() {
 
 fn the_dflash2_plan_convolves_and_reads_its_block_out_once() {
     for platform in PLATFORMS {
-        let trace = row("qwen38_27b-dflash2-u4g64-kv-bf16").trace(platform);
+        let trace = row("qwen38_27b(drafter=dflash2)-dflash2-u4g64-kv-bf16").trace(platform);
         assert_eq!(
             count(&trace, block_dyn_conv),
             20,
@@ -131,7 +137,7 @@ fn the_dflash2_plan_convolves_and_reads_its_block_out_once() {
 }
 
 fn the_dspark_plan_walks_a_bigram_from_the_anchor() {
-    let trace = row("qwen38_27b-dspark-u4g64-kv-bf16").trace(Platform::Metal);
+    let trace = row("qwen38_27b(drafter=dspark)-dspark-u4g64-kv-bf16").trace(Platform::Metal);
     assert_eq!(count(&trace, block_dyn_conv), 0);
     assert_eq!(count(&trace, top_k), 1);
     let walks: Vec<_> = trace
@@ -162,12 +168,12 @@ fn a_drafter_head_reads_its_block_both_ways() {
             "every layer of this head is full attention over the block",
         ),
         (
-            "qwen38_27b-dflash2-u4g64-kv-bf16",
+            "qwen38_27b(drafter=dflash2)-dflash2-u4g64-kv-bf16",
             5,
             "every sliding layer of this head reads its block both ways",
         ),
         (
-            "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
+            "qwen36_35b_a3b(drafter=dflash2)-dflash2-u4g64-kv-bf16",
             6,
             "every sliding layer of this head reads its block both ways",
         ),
@@ -183,7 +189,7 @@ fn qwen38_dflash2_subtracts_one_from_aux_norms_on_hf_and_mlx_targets() {
     use ztensor::provide::{Catalog, Entry, Location, Store, StoreId};
 
     fn recorded_reads(trunk: &str, head: &str, weights: Dtype, parts: &[&str]) -> Vec<String> {
-        let program = crate::programs::program("qwen38_27b.poem");
+        let program = crate::programs::program("qwen38_27b(drafter=dflash2).poem");
         let mut parts: std::collections::BTreeSet<String> =
             parts.iter().map(|part| (*part).into()).collect();
         parts.insert("dflash2".into());

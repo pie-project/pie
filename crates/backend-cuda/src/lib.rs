@@ -202,8 +202,8 @@ mod tests {
         "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
         "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
         "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
-        "qwen36_35b_a3b-dflash2-u4g64-kv-bf16",
-        "qwen38_27b-dspark-u4g64-kv-bf16",
+        "qwen36_35b_a3b(drafter=dflash2)-dflash2-u4g64-kv-bf16",
+        "qwen38_27b(drafter=dspark)-dspark-u4g64-kv-bf16",
     ];
 
     /// Every table this backend keys by op name names an op, and every fusion
