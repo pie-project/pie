@@ -489,6 +489,9 @@ pub struct Shell {
     drafting: Vec<usize>,
     /// The drafts a drafting lane's window carries past its token.
     draft_depth: u32,
+    /// The drafts the model's drafting lanes carry, as the runtime states
+    /// them (`StepRules::draft_depth`): zero for a model that drafts none.
+    drafts: u32,
     /// The programs that gather a readout plane's host-read rows apart, by
     /// the plane's rows and width, and every such plane the ladder traced.
     gathers: std::collections::HashMap<(u32, u32, u32), std::sync::Arc<crate::device::Program>>,
@@ -1391,6 +1394,7 @@ impl Shell {
             laddered: false,
             drafting: Vec::new(),
             draft_depth: 0,
+            drafts: boot.steps.map_or(0, |rules| rules.draft_depth),
             gathers: std::collections::HashMap::new(),
             gather_shapes: std::collections::BTreeSet::new(),
             readout_specs: readout_specs.clone(),

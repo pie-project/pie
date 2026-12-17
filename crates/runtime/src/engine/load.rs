@@ -546,7 +546,7 @@ fn request_inner(
     frames_in_flight: u8,
     lower: bool,
 ) -> Result<LoadRequest> {
-    let trace = if let Some(served) = crate::catalog::served_program() {
+    let (trace, meta) = if let Some(served) = crate::catalog::served_program() {
         // A program serves its checkpoint as stored, on one rank but for a
         // canonical artifact's: of a config, its kv and ranks alone.
         let deploy = composed(&served.name, served.deploy.clone(), overrides)?;
@@ -571,23 +571,25 @@ fn request_inner(
             ?checkpoint,
             "serving its program"
         );
-        if lower {
+        let trace = if lower {
             served.try_trace(platform)
         } else {
             served.recorded(platform)
         }
-        .map_err(|why| anyhow!("`{}` does not serve on {platform:?}: {why}", served.name))?
+        .map_err(|why| anyhow!("`{}` does not serve on {platform:?}: {why}", served.name))?;
+        (trace, served.meta())
     } else {
         let base = identify(checkpoint, platform)?;
         let name = compose(&base, overrides, platform)?;
         tracing::info!(deployment = name, identified = base, ?checkpoint, "serving");
-        if lower {
+        let dep = deployment(&name)?;
+        let trace = if lower {
             self::trace(&name, platform)?
         } else {
-            let dep = deployment(&name)?;
             dep.recorded(platform)
                 .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why}"))?
-        }
+        };
+        (trace, dep.meta())
     };
     Ok(LoadRequest {
         trace,
@@ -598,14 +600,35 @@ fn request_inner(
         frames_in_flight,
         // The step builder's rules: the engine computes the set of step
         // compositions it will be sent from them before its arm walk.
-        steps: ::engine::StepRules::runtime(),
+        steps: ::engine::StepRules {
+            draft_depth: draft_depth_of(&meta),
+            ..::engine::StepRules::runtime()
+        },
         contract: None,
     })
+}
+
+/// The drafts a drafting lane carries past its token, as the program's
+/// `meta` (JSON) states them (`draft.depth`): zero where it drafts none.
+fn draft_depth_of(meta: &str) -> u32 {
+    serde_json::from_str::<serde_json::Value>(meta)
+        .ok()
+        .and_then(|meta| meta.pointer("/draft/depth")?.as_u64())
+        .and_then(|depth| u32::try_from(depth).ok())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drafting_lane_carries_the_depth_the_program_s_meta_states() {
+        assert_eq!(draft_depth_of(r#"{"draft": {"depth": 2}}"#), 2);
+        assert_eq!(draft_depth_of(r#"{"draft": {"block": {"rows": 16}}}"#), 0);
+        assert_eq!(draft_depth_of("{}"), 0);
+        assert_eq!(draft_depth_of("not json"), 0);
+    }
 
     fn a_checkpoint_no_row_reads(path: &Path) {
         let mut writer = ztensor::Writer::create(path).expect("create the checkpoint");

@@ -120,11 +120,24 @@ fn a_masked_prompt_runs_the_ladders_programs() {
     const ROWS: [u32; 17] = [
         2, 3, 5, 7, 8, 14, 15, 16, 17, 29, 30, 31, 32, 63, 64, 100, 127,
     ];
-    let rules = engine::StepRules::runtime();
-    let mut shell = shell_of(
-        "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16",
-        Some(&rules),
-    );
+    let name = "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16";
+    // The drafts a drafting lane carries, as the program's meta states them.
+    let meta: serde_json::Value = serde_json::from_str(
+        &poem_compiler::catalog::deployment(name)
+            .expect("the deployment is listed")
+            .meta(),
+    )
+    .expect("the meta is JSON");
+    let depth = meta
+        .pointer("/draft/depth")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|depth| u32::try_from(depth).ok())
+        .expect("the model drafts");
+    let rules = engine::StepRules {
+        draft_depth: depth,
+        ..engine::StepRules::runtime()
+    };
+    let mut shell = shell_of(name, Some(&rules));
     shell
         .warm_maintenance()
         .expect("the maintenance programs lay");
@@ -157,7 +170,6 @@ fn a_masked_prompt_runs_the_ladders_programs() {
         .map(|_| refs.take(rs_shape))
         .collect();
     let mut buffered_fires = 0;
-    let depth = shell.trace().facts.draft_depth.expect("the model drafts");
     // (held, rows): a drafting window and fresh prompts, or a prompt's tail
     let drafting = [(HELD, 1 + depth), (0, 2), (0, 16), (0, 29), (0, 31)];
     let tails = ROWS.map(|rows| (HELD, rows));

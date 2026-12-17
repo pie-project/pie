@@ -457,7 +457,7 @@ impl Shell {
                 }
             }
         }
-        // Drafting lanes (a load whose model drafts, `draft_depth`) read out
+        // Drafting lanes (a load whose model drafts, `StepRules::draft_depth`) read out
         // every row: their windows (a token and its drafts, as deep as the
         // model drafts) at every lane rung and page bound, and their prompts
         // at every lane rung and row rung the readout store holds (the MTP
@@ -466,7 +466,7 @@ impl Shell {
         // its rung by one-row lanes reading nothing (`canonical_pads`): `n`
         // at the rung, just past half of it and one short of it reach every
         // form that rung pads to.
-        if let Some(depth) = self.trace().facts.draft_depth {
+        if let Some(depth) = Some(self.drafts).filter(|&depth| depth > 0) {
             let drafts = facts.word(&Request::new(2, false).drafting(true));
             let window = facts.word(&Request::new(1 + depth, false).drafting(true));
             // (a fire reads out no more rows than the load's store holds)
