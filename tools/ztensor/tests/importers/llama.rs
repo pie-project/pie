@@ -258,3 +258,70 @@ fn nanbeige4_reads_its_release_whole() {
     let release = llama_trunk(2, 166_144, 3072, 48, 8, 128, 10752, true).release();
     reads_whole("nanbeige4.poem", &["size=3b", "layers=2"], &release);
 }
+
+#[test]
+fn falcon_reads_its_release_whole() {
+    // Falcon-7B's layout: one norm a layer, multi-query attention fused as
+    // `[Q | K | V]`, no biases, the head the table.
+    let (vocab, h, q, kv, hd, inter) = (4096, 256, 4, 1, 64, 1024);
+    let mut t = Tensors::new("");
+    t.put("transformer.word_embeddings.weight", &[vocab, h]);
+    t.norm("transformer.ln_f", h);
+    for l in 0..2 {
+        let s = format!("transformer.h.{l}.");
+        t.norm(format!("{s}input_layernorm"), h);
+        t.linear(
+            format!("{s}self_attention.query_key_value"),
+            (q + 2 * kv) * hd,
+            h,
+        );
+        t.linear(format!("{s}self_attention.dense"), h, q * hd);
+        t.linear(format!("{s}mlp.dense_h_to_4h"), inter, h);
+        t.linear(format!("{s}mlp.dense_4h_to_h"), h, inter);
+    }
+    reads_whole("falcon.poem", &["size=mini"], &t.release());
+}
+
+#[test]
+fn gpt2_reads_its_release_whole() {
+    // Bare names, each Conv1D stored `[in, out]`.
+    let (vocab, positions, h, inter) = (4096, 1024, 256, 1024);
+    let mut t = Tensors::new("");
+    t.put("wte.weight", &[vocab, h]);
+    t.put("wpe.weight", &[positions, h]);
+    t.norm("ln_f", h);
+    for l in 0..2 {
+        let s = format!("h.{l}.");
+        t.norm(format!("{s}ln_1"), h);
+        t.norm(format!("{s}ln_2"), h);
+        for (leaf, inp, out) in [
+            ("attn.c_attn", h, 3 * h),
+            ("attn.c_proj", h, h),
+            ("mlp.c_fc", h, inter),
+            ("mlp.c_proj", inter, h),
+        ] {
+            t.put(format!("{s}{leaf}.weight"), &[inp, out]);
+            t.put(format!("{s}{leaf}.bias"), &[out]);
+        }
+    }
+    reads_whole("gpt2.poem", &["size=mini"], &t.release());
+}
+
+#[test]
+fn gpt_neox_reads_its_release_whole() {
+    let (vocab, h, inter) = (4096, 256, 1024);
+    let mut t = Tensors::new("");
+    t.put("gpt_neox.embed_in.weight", &[vocab, h]);
+    t.norm("gpt_neox.final_layer_norm", h);
+    t.linear("embed_out", vocab, h);
+    for l in 0..2 {
+        let s = format!("gpt_neox.layers.{l}.");
+        t.norm(format!("{s}input_layernorm"), h);
+        t.norm(format!("{s}post_attention_layernorm"), h);
+        t.biased(format!("{s}attention.query_key_value"), 3 * h, h);
+        t.biased(format!("{s}attention.dense"), h, h);
+        t.biased(format!("{s}mlp.dense_h_to_4h"), inter, h);
+        t.biased(format!("{s}mlp.dense_4h_to_h"), h, inter);
+    }
+    reads_whole("gpt_neox.poem", &["size=mini"], &t.release());
+}
