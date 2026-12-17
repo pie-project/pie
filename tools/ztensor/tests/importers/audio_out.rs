@@ -9,3 +9,4 @@ mod kokoro;
 mod mimi;
 mod omnivoice;
 mod voxcpm2;
+mod zonos3;

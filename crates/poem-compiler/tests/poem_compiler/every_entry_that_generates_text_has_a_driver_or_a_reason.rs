@@ -153,8 +153,6 @@ const NO_TEXT: &[&str] = &[
     "whisper_mini",
     "whisper_small",
     "z_image_mini",
-    "zonos3_mini",
-    "zonos3_sim",
 ];
 
 /// Entries of no release, or whose release's template was never read: a

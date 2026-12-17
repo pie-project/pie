@@ -79,7 +79,7 @@
  {
   "source": "Zyphra/ZONOS3-Mini-hf tokenizer.json, whose ids are 4 above those of Zyphra/ZONOS3-Mini's gguf/backbone-ptq.gguf",
   "entries": [
-   "zonos3_mini.poem"
+   "zonos3(size=mini)"
   ],
   "vocab": 8196,
   "kind": {
