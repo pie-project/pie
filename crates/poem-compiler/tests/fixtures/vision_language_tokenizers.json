@@ -198,7 +198,7 @@
  {
   "source": "HuggingFaceTB/SmolVLM2-500M-Video-Instruct tokenizer.json, the one lerobot/smolvla_base's config.json names",
   "entries": [
-   "smolvla_base.poem"
+   "smolvla(size=base).poem"
   ],
   "vocab": 49280,
   "kind": "byte_bpe",
