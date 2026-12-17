@@ -231,7 +231,7 @@ template of its own.
 | `minimax_m3_lm` | `driver = "minimax"` | `driver_args = { format = "m3" }` |
 | `minimax_m3_mini` | `driver = "minimax"` | `driver_args = { format = "m3" }` |
 | `mistral1_mini` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
-| `mistral3` | `driver = "inst"` | `driver_args = { format = "mistral_small_3p1" }` |
+| `mistral3` | `driver = "inst"` | `driver_args = { format = "mistral_small_3p1 (size=devstral_small_24b: devstral; size=ministral_8b: v3_tight; size=mini: v7)" }` |
 | `mistral_7b_v0p1` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
 | `mistral_7b_v0p1_instruct` | `driver = "inst"` | `driver_args = { format = "v1" }` |
 | `mistral_7b_v0p3` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
@@ -261,7 +261,7 @@ template of its own.
 | `paddleocr_vl_1p8` | `driver = "turns"` | `driver_args = { format = "paddleocr_vl" }` |
 | `paddleocr_vl_mini` | `driver = "turns"` | `driver_args = { format = "paddleocr_vl" }` |
 | `phi2` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `phi4` | `driver = "turns"` | `driver_args = { format = "phi4" }` |
+| `phi4` | `driver = "turns"` | `driver_args = { format = "phi4 (size=mini_3p8b, mini_sim: phi4_mini)" }` |
 | `qwen25_0p5b` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
 | `qwen25_14b` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
 | `qwen25_1p5b` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
