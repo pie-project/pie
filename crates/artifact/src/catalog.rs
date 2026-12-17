@@ -530,14 +530,23 @@ pub fn clear_program() {
 mod tests {
     use super::*;
 
+    /// Held by each test reading the process's catalog: one overlaying it
+    /// ([`set_overlay_dir`]) would otherwise show the others its entries.
+    fn catalog() -> std::sync::MutexGuard<'static, ()> {
+        static CATALOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        CATALOG.lock().expect("the catalog lock is poisoned")
+    }
+
     #[test]
     fn the_shipped_tree_holds_the_program_entries() {
+        let _catalog = catalog();
         assert!(shipped_tree().packages.iter().any(|(n, _)| n == "qwen35"));
         require().unwrap();
     }
 
     #[test]
     fn every_shipped_entry_opens_by_its_name() {
+        let _catalog = catalog();
         let entries = entries();
         assert!(entries.iter().any(|stem| stem == "qwen35"));
         let shut: Vec<String> = entries
@@ -582,6 +591,7 @@ mod tests {
 
     #[test]
     fn an_overlaid_entry_and_library_are_what_a_stem_opens() {
+        let _catalog = catalog();
         let dir = std::env::temp_dir().join(format!("pie-overlaid-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("lib")).unwrap();
         std::fs::write(
@@ -606,6 +616,7 @@ mod tests {
 
     #[test]
     fn an_overlay_replaces_and_adds_packages() {
+        let _catalog = catalog();
         let shipped = shipped_tree();
         let tree = shipped
             .clone()
@@ -625,6 +636,7 @@ mod tests {
 
     #[test]
     fn an_overlay_of_a_good_package_serves() {
+        let _catalog = catalog();
         let shipped = shipped_tree();
         let (_, files) = shipped.packages.iter().find(|(n, _)| n == "qwen4").unwrap();
         let edited = format!("# edited\n{}", files[0].1);
@@ -635,6 +647,7 @@ mod tests {
 
     #[test]
     fn an_overlay_refuses_what_a_models_directory_cannot_hold() {
+        let _catalog = catalog();
         for path in ["notes.txt", ".poem", "a/b/c.poem"] {
             let refused = shipped_tree().overlay([(path.to_string(), String::new())]);
             assert!(refused.is_err(), "{path}");
@@ -643,6 +656,7 @@ mod tests {
 
     #[test]
     fn on_disk_reads_overlay_files_without_writing() {
+        let _catalog = catalog();
         let tmp = tempfile::tempdir().unwrap();
         let shipped = shipped_tree();
         let (_, files) = shipped.packages.iter().find(|(n, _)| n == "qwen4").unwrap();
