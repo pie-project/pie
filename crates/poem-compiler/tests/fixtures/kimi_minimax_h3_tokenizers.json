@@ -2,7 +2,7 @@
  {
   "source": "MiniMaxAI/MiniMax-H3 tokenizer/tokenizer.json",
   "entries": [
-   "minimax_h3_fl2va.poem"
+   "minimax_h3(size=fl2va).poem"
   ],
   "vocab": 151669,
   "split": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
@@ -19,7 +19,7 @@
  {
   "source": "MiniMaxAI/MiniMax-H3-Image tokenizer/tokenizer.json",
   "entries": [
-   "minimax_h3_image.poem"
+   "minimax_h3(size=image).poem"
   ],
   "vocab": 151669,
   "split": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
