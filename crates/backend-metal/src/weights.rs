@@ -1728,6 +1728,7 @@ fn warm(
             alignment: contract.alignment,
             tensors: landed,
             groups: Vec::new(),
+            factors: contract.factors.clone(),
         };
         let plan = compile_streaming(metadata, &only, target).map_err(|why| {
             Some(format!(
@@ -2071,6 +2072,7 @@ mod tests {
                 ),
             ],
             groups: Vec::new(),
+            factors: Default::default(),
         };
 
         assert!(
@@ -2279,6 +2281,7 @@ mod shares {
                 TensorContract::inferred("gate_up", gate_up.clone(), Encoding::Raw(DType::Bf16)),
             ],
             groups: Vec::new(),
+            factors: Default::default(),
         };
         let metadata = zt::parse(&path).expect("the scratch file parses");
         for r in 0..2 {

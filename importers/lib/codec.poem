@@ -511,7 +511,7 @@ def nvfp4_packed_widened(reads, stem):
 
 def block_widened(reads, name):
     """The block FP8 tensor `name` as bf16, dequantized by its block factors."""
-    reads.push(tensor(name + ".bf16", src(name).cast(BF16), BF16, internal = True))
+    reads.push(tensor(name + ".bf16", src(name).cast(BF16, factors = fp8_factors(name)), BF16, internal = True))
     return out(name + ".bf16")
 
 def nvfp4_stored(name):
@@ -556,7 +556,8 @@ def land(reads, w, value):
     else:
         reads.push(tensor(w.name, value.cast(grouped(w)), grouped(w)))
 
-# The dtype a quantized leg holds as the release stores it.
+# How a release stores a quantized leg: the scheme of its codes, the dtype
+# they make served as stored, and the planes beside them, each named.
 
 U8 = raw(dtype.u8)
 
@@ -564,15 +565,15 @@ U32 = raw(dtype.u32)
 
 def _held(name, encodings):
     """Whether the checkpoint holds `name` stored as one of `encodings`."""
-    return has(name) and stored(name) in encodings
+    return name != None and has(name) and stored(name) in encodings
 
-def _mlx(w, name):
-    """The dtype MLX's affine codes `name` (u32 words beside `.scales`) of
-    `w` hold, by the width and grouping their extents count: bf16 where no
-    dtype names them (they are read decoded)."""
+def _mlx(w, name, scales, biases):
+    """MLX's affine codes `name` (u32 words beside `scales` and `biases`) of
+    `w`, at the width and grouping their extents count: bf16 where no dtype
+    names them (they are read decoded)."""
     columns = w.shape[-1]
     words = shape(name)[-1]
-    groups = shape(scales_name(name[:-len(".weight")]))[-1]
+    groups = shape(scales)[-1]
     if columns <= 0 or groups <= 0 or (32 * words) % columns != 0 or columns % groups != 0:
         fail("`{}` packs {} words and {} scales a row over {} columns, which is no MLX affine width and grouping".format(name, words, groups, columns))
     bits, group = 32 * words // columns, columns // groups
@@ -585,80 +586,131 @@ def _mlx(w, name):
         (2, 128): dtype.u2g128,
     }
     if (bits, group) in named:
-        return named[(bits, group)]
-    if bits in [2, 3, 4, 5, 6, 8]:
-        return dtype.bf16
-    fail("`{}` is stored at {} bits in groups of {}, MLX affine codes no read here takes".format(name, bits, group))
+        held = named[(bits, group)]
+    elif bits in [2, 3, 4, 5, 6, 8]:
+        held = dtype.bf16
+    else:
+        fail("`{}` is stored at {} bits in groups of {}, MLX affine codes no read here takes".format(name, bits, group))
+    return layout("affine", held, scales = scales, biases = biases)
 
 def _fp8(name):
-    """The dtype the e4m3 codes `name` hold, by the scales beside them: block
-    factors (`_scale_inv`, or one factor a 128-square block or a projection
-    at `.weight_scale`), one a row (per-channel), or e8m0 exponents (MXFP8,
-    or block FP8 at a 128 or 32 square, as many as its blocks)."""
+    """The e4m3 codes `name` by the scales beside them: block factors
+    (`_scale_inv`, or one factor a 128-square block at `.weight_scale`), one
+    a row or one a tensor (per-channel or tensor-scaled FP8), or e8m0
+    exponents (MXFP8's a 32 of a row, or block FP8's a 128 or 32 square, as
+    many as its blocks)."""
     stem = name[:-len(".weight")] if name.endswith(".weight") else None
     inv = name + "_scale_inv"
     if has(inv):
-        return dtype.mxfp8 if stored(inv) in [U8, E8M0] else dtype.e4m3tile128
+        if stored(inv) == U8:
+            return layout("mxfp8", dtype.mxfp8, exponents = inv)
+        if stored(inv) == E8M0:
+            return layout("mxfp8", dtype.mxfp8, exponents = inv, factors = inv)
+        return layout("fp8", dtype.e4m3tile128, factors = inv)
     scale = stem + ".weight_scale" if stem != None else None
     if scale != None and has(scale):
         held = shape(scale)
         if stored(scale) in [U8, E8M0]:
-            return dtype.mxfp8
+            return layout("mxfp8", dtype.mxfp8, exponents = scale)
         count = 1
         for n in held:
             count *= n
         if count == 1:
-            return dtype.e4m3tile128
+            return layout("fp8", dtype.e4m3tile128, scales = scale)
         if len(held) == 2 and held[0] == shape(name)[0] and held[1] == 1:
-            return dtype.e4m3g128
+            return layout("fp8", dtype.e4m3g128, scales = scale)
         if factors_name(name) == scale:
-            return dtype.e4m3tile128
+            return layout("fp8", dtype.e4m3tile128, factors = scale)
     if _held(name + "_scale", [U8, E8M0]):
-        return dtype.mxfp8
+        return layout("mxfp8", dtype.mxfp8, exponents = name + "_scale")
     exps = stem + ".scale" if stem != None else None
-    if exps != None and _held(exps, [E8M0]):
+    if _held(exps, [E8M0]):
         codes, held = shape(name), shape(exps)
         for d, (br, bc) in [(dtype.mxfp8, (1, 32)), (dtype.fp8b32, (32, 32)), (dtype.fp8b128, (128, 128))]:
             if len(codes) == 2 and len(held) == 2 and (codes[0] + br - 1) // br == held[0] and (codes[1] + bc - 1) // bc == held[1]:
-                return d
+                return layout("fp8", d, exponents = exps, factors = exps)
     fail("`{}` holds e4m3 codes beside no scales a reader here names".format(name))
 
+def fp8_factors(name):
+    """The block factors a cast straight from the e4m3 codes `name` reads
+    them through, as the release stores them beside the codes; None for
+    codes scaled a row or a tensor at a time, which a reader applies."""
+    return _fp8(name).factors
+
+def _int4(w, name):
+    """AWQ's or GPTQ's int4 projection `name` (`{stem}.weight`, which the
+    checkpoint holds as `{stem}.qweight` beside its `qzeros`, `scales` and
+    GPTQ's `g_idx`), or None where it holds none."""
+    if not name.endswith(".weight"):
+        return None
+    stem = name[:-len(".weight")]
+    if not has(stem + ".qweight"):
+        return None
+    order = stem + ".g_idx"
+    return layout(
+        "int4",
+        dtype.u4g64,
+        codes = stem + ".qweight",
+        zeros = stem + ".qzeros",
+        scales = stem + ".scales",
+        order = order if has(order) else None,
+    )
+
 def told(w, name):
-    """The dtype the leg `name` of `w` holds as the release stores it, where
-    its codes are quantized, by the scales the release keeps beside them:
-    MXFP4, NVFP4, block or per-channel FP8, MXFP8, MLX's affine codes. None
-    where it is stored plain (a float, or a quantization its own type
-    names)."""
+    """How the leg `name` of `w` is stored, where its codes are quantized by
+    scales the release keeps beside them: the `layout` of its codes and
+    those planes, each named (MXFP4, NVFP4, block or per-channel FP8, MXFP8,
+    MLX's affine codes, AWQ's and GPTQ's int4). None where it is stored
+    plain (a float, or a quantization its own type names), or not at all."""
+    if not has(name):
+        return _int4(w, name)
     held = stored(name)
     stem = name[:-len(".weight")] if name.endswith(".weight") else None
     beside = lambda leaf: stem + "." + leaf if stem != None else None
     if held in [BF16, F32, raw(dtype.f16)]:
         return None
-    if held == U32:
-        if stem != None and not has(stem + ".biases") and _held(scales_name(stem), [U8]):
-            return dtype.mxfp4
-        if stem != None and has(scales_name(stem)):
-            return _mlx(w, name)
+    if held == U32 and stem != None and has(scales_name(stem)):
+        if not has(stem + ".biases") and _held(scales_name(stem), [U8]):
+            return layout("mxfp4", dtype.mxfp4, exponents = scales_name(stem))
+        return _mlx(w, name, scales_name(stem), biases_name(stem))
     if held == U8 and name.endswith("_blocks") and _held(name[:-len("_blocks")] + "_scales", [U8]):
-        return dtype.mxfp4
-    if held == U8 and stem != None and _held(beside("weight_scale"), [U8]) and not has(beside("weight_scale_2")):
-        return dtype.mxfp4
+        return layout("mxfp4", dtype.mxfp4, exponents = name[:-len("_blocks")] + "_scales")
+    if held == U8 and _held(beside("weight_scale"), [U8]) and not has(beside("weight_scale_2")):
+        return layout("mxfp4", dtype.mxfp4, exponents = beside("weight_scale"))
     if held in [U8, raw(dtype.i8)]:
         for scale in [name + "_scale", name + ".scale", name + "_scale_inv", beside("scale")]:
-            if scale != None and _held(scale, [U8, E8M0]) and shape(scale) and shape(scale)[-1] > 0 and shape(name)[-1] == 16 * shape(scale)[-1] and not has(scale + "2") and not has(scale + "_2"):
-                return dtype.mxfp4
+            if _held(scale, [U8, E8M0]) and shape(scale) and shape(scale)[-1] > 0 and shape(name)[-1] == 16 * shape(scale)[-1] and not has(scale + "2") and not has(scale + "_2"):
+                return layout("mxfp4", dtype.mxfp4, exponents = scale)
     if held == U8 and name.endswith(".weight_packed"):
         packed = name[:-len(".weight_packed")]
         if has(packed + ".weight_global_scale"):
-            return dtype.nvfp4
+            return layout(
+                "nvfp4",
+                dtype.nvfp4,
+                scales = packed + ".weight_scale",
+                global_scale = packed + ".weight_global_scale",
+                input_scale = packed + ".input_global_scale" if has(packed + ".input_global_scale") else None,
+            )
         if _held(packed + ".weight_scale", [U8]):
-            return dtype.mxfp4
+            return layout("mxfp4", dtype.mxfp4, exponents = packed + ".weight_scale")
     if held == E4M3:
         return _fp8(name)
     if held == U8 and stem != None and has(beside("weight_scale_2")):
-        return dtype.nvfp4
+        return layout(
+            "nvfp4",
+            dtype.nvfp4,
+            scales = beside("weight_scale"),
+            global_scale = beside("weight_scale_2"),
+            input_scale = beside("input_scale") if has(beside("input_scale")) else None,
+        )
     if held == U8 and _held(name + "_weight_scale", [E4M3]) and has(name + "_weight_scale_2"):
-        return dtype.nvfp4
+        return layout(
+            "nvfp4",
+            dtype.nvfp4,
+            scales = name + "_weight_scale",
+            global_scale = name + "_weight_scale_2",
+            input_scale = name + ".input_scale" if has(name + ".input_scale") else None,
+        )
     if held in [U8, U32, raw(dtype.i8)]:
         fail("`{}` holds {} codes beside no scales a reader here names".format(name, held))
     return None
@@ -684,9 +736,10 @@ def notes_leaf(reads, w, names):
     for name in _flat(names):
         if not has(name):
             continue
-        d = told(w, name)
-        if d == None:
+        stated = told(w, name)
+        if stated == None:
             continue
+        d = stated.dtype
         if held != None and held != d:
             fail("`{}` reads legs stored {} and {}: a weight served as stored holds one dtype".format(w.name, held, d))
         held = d

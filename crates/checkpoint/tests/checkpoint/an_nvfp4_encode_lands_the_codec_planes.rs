@@ -42,6 +42,7 @@ fn an_nvfp4_encode_lands_the_codec_planes() {
             Encoding::Quant(spec),
         )],
         groups: Vec::new(),
+        factors: Default::default(),
     };
     let metadata = parse_metadata(dir.path()).expect("the checkpoint reads");
     let target = StorageTarget {

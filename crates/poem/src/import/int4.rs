@@ -21,6 +21,7 @@ use checkpoint::file::snapshot::CONFIG;
 use checkpoint::types::{DType, Encoding, RepackLayout};
 use ztensor::format::cbor::Value;
 
+use super::layout::Plane;
 use super::{
     Error, divided, encoding, extents, group_of, grouped, holds_the_declared_rectangle, joined,
     pack_axis, placed_from_encode, placed_road_covers, scaling,
@@ -37,11 +38,10 @@ enum Scheme {
     },
 }
 
-/// Whether the projection named `part` (`{stem}.weight`) is stored as AWQ or
-/// GPTQ int4: no `.weight`, a `.qweight` beside it.
+/// Whether the projection `part` is stored as AWQ or GPTQ int4, as its
+/// format states: under no name of its own, its codes another plane.
 pub(super) fn stored_int4(src: &ztensor::Source, part: &str) -> bool {
-    part.strip_suffix(".weight")
-        .is_some_and(|stem| src.get(part).is_none() && src.get(&qweight(stem)).is_some())
+    src.get(part).is_none() && super::layout::is(part, super::layout::Scheme::Int4)
 }
 
 /// `w` landed from the AWQ or GPTQ projections `parts`, joined along `w`'s
@@ -92,16 +92,13 @@ pub(super) fn int4_planes(
     let mut legs = Vec::new();
     let mut stored_factors = Vec::new();
     for (i, part) in parts.iter().enumerate() {
-        let stem = part.strip_suffix(".weight").ok_or_else(|| {
-            refuse(format!(
-                "`{part}` names no `.weight`, beside which int4 planes are named"
-            ))
-        })?;
+        let stated = |plane| super::layout::plane(&w.name, part, plane);
         let (words, zeros, factors) = (
-            qweight(stem),
-            format!("{stem}.qzeros"),
-            format!("{stem}.scales"),
+            stated(Plane::Codes)?,
+            stated(Plane::Zeros)?,
+            stated(Plane::Scales)?,
         );
+        let order = super::layout::of(part).and_then(|l| l.planes.get(&Plane::Order).cloned());
         let shape = |name: &str| -> Result<[i64; 2], Error> {
             let tensor = src
                 .get(name)
@@ -163,8 +160,11 @@ pub(super) fn int4_planes(
                 w.dtype
             )));
         }
-        if let Some(order) = src.get(&format!("{stem}.g_idx")) {
-            in_runs(&order, &format!("{stem}.g_idx"), k, group).map_err(refuse)?;
+        if let Some(order) = &order {
+            let held = src
+                .get(order)
+                .ok_or_else(|| Error::Missing(order.clone()))?;
+            in_runs(&held, order, k, group).map_err(refuse)?;
         }
         legs.push(vec![rows, k]);
         let leg = |what: &str| format!("{}.int4.{i}.{what}", w.name);
@@ -280,10 +280,6 @@ pub(super) fn int4_planes(
     Ok(out)
 }
 
-fn qweight(stem: &str) -> String {
-    format!("{stem}.qweight")
-}
-
 fn scheme_name(scheme: Scheme) -> &'static str {
     match scheme {
         Scheme::Awq => "AWQ",
@@ -368,6 +364,12 @@ fn in_runs(order: &ztensor::Tensor<'_>, name: &str, k: i64, group: i64) -> Resul
 mod tests {
     use super::super::{ALIGNMENT, planes, planes_fused};
     use super::*;
+
+    /// Runs `f` with each of `legs` stated AWQ's or GPTQ's int4 as a release
+    /// spells its planes (`order`, its `g_idx` too).
+    fn released<R>(legs: &[&str], order: bool, f: impl FnOnce() -> R) -> R {
+        super::super::layout::as_released(legs, super::super::layout::Scheme::Int4, order, f)
+    }
     use checkpoint::contract::ModelContract;
     use checkpoint::executor::Execution;
     use checkpoint::executor::sink::MemorySink;
@@ -523,6 +525,7 @@ mod tests {
             alignment: ALIGNMENT,
             tensors: read,
             groups: Vec::new(),
+            factors: Default::default(),
         };
         let metadata = checkpoint::file::read::parse_metadata(dir).expect("it parses");
         let plan = compile(
@@ -596,7 +599,12 @@ mod tests {
         let w = Weight::sym("gate_up", [2 * N as u64, K as u64], Dtype::U4g64)
             .packed([N as u64, N as u64]);
         let parts = ["mlp.gate_proj.weight", "mlp.up_proj.weight"].map(String::from);
-        let read = planes_fused(&src, &w, parts).expect("AWQ legs read as one u4g64 weight");
+        let read = released(
+            &["mlp.gate_proj.weight", "mlp.up_proj.weight"],
+            false,
+            || planes_fused(&src, &w, parts),
+        )
+        .expect("AWQ legs read as one u4g64 weight");
         let public: Vec<&str> = read
             .iter()
             .filter(|t| t.visibility == checkpoint::types::Visibility::Public)
@@ -617,7 +625,10 @@ mod tests {
         let runs = (0..K as i32).map(|i| i / G as i32).collect();
         let src = source(dir.path(), "gptq", &[("attn.o_proj", &proj)], Some(runs));
         let w = Weight::sym("o", [N as u64, K as u64], Dtype::U4g64);
-        let read = planes(&src, &w, "attn.o_proj.weight").expect("GPTQ reads as u4g64");
+        let read = released(&["attn.o_proj.weight"], true, || {
+            planes(&src, &w, "attn.o_proj.weight")
+        })
+        .expect("GPTQ reads as u4g64");
         assert_eq!(
             landed(dir.path(), read, "o"),
             reference(&proj),
@@ -637,15 +648,19 @@ mod tests {
             Some(shuffled),
         );
         let w = Weight::sym("o", [N as u64, K as u64], Dtype::U4g64);
-        let why = planes(&src, &w, "attn.o_proj.weight")
-            .expect_err("act order is refused")
-            .to_string();
+        let why = released(&["attn.o_proj.weight"], true, || {
+            planes(&src, &w, "attn.o_proj.weight")
+        })
+        .expect_err("act order is refused")
+        .to_string();
         assert!(why.contains("act-order"), "{why}");
 
         let dense = Weight::sym("o", [N as u64, K as u64], Dtype::Bf16);
-        let why = planes(&src, &dense, "attn.o_proj.weight")
-            .expect_err("bf16 is refused")
-            .to_string();
+        let why = released(&["attn.o_proj.weight"], true, || {
+            planes(&src, &dense, "attn.o_proj.weight")
+        })
+        .expect_err("bf16 is refused")
+        .to_string();
         assert!(why.contains("u4g64"), "{why}");
     }
 }

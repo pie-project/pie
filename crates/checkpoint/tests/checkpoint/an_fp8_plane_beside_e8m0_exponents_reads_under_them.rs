@@ -98,6 +98,10 @@ fn contract(plane: &Plane, encoding: Encoding) -> ModelContract {
             encoding,
         )],
         groups: Vec::new(),
+        // Its codes are scaled by the exponents beside them, as stated.
+        factors: [("w.weight", "w.scale")]
+            .map(|(codes, factors)| (codes.to_string(), factors.to_string()))
+            .into(),
     }
 }
 
@@ -250,6 +254,10 @@ fn fused_contract(plane: &Plane, encoding: Encoding) -> ModelContract {
             encoding,
         )],
         groups: Vec::new(),
+        // Each leg is scaled by its own exponents, as stated.
+        factors: [("a.weight", "a.scale"), ("b.weight", "b.scale")]
+            .map(|(codes, factors)| (codes.to_string(), factors.to_string()))
+            .into(),
     }
 }
 
