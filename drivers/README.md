@@ -180,6 +180,8 @@ template of its own.
 | `llama(size=mixtral_8x22b)` | `driver = "inst"` | `driver_args = { format = "v3" }` |
 | `llama(size=mixtral_8x7b_instruct)` | `driver = "inst"` | `driver_args = { format = "v1" }` |
 | `llama3` | `driver = "llama"` | `driver_args = { format = "llama31" }` |
+| `llama3(size=1b)` | `driver = "llama"` | `driver_args = { format = "llama32" }` |
+| `llama3(size=3b)` | `driver = "llama"` | `driver_args = { format = "llama32" }` |
 | `llama4` | `driver = "llama"` | `driver_args = { format = "llama4" }` |
 | `mimo2(layers=6,size=flash)` | `driver = "mimo"` | |
 | `mimo2(size=flash)` | `driver = "mimo"` | |
