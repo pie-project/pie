@@ -24,7 +24,9 @@ fn records() -> Records {
 }
 
 fn layout() -> Layout {
-    records().layout
+    records()
+        .layout
+        .expect("a backend's records state its layout")
 }
 
 fn plane(seed: u8, len: usize) -> Vec<u8> {

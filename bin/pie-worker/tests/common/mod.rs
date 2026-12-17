@@ -48,7 +48,10 @@ pub fn with_entries(args: &[&str]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len() + 1);
     for &arg in args {
         let path = Path::new(arg);
-        if path.extension().is_some_and(|ext| ext == "zt") && path.is_file() {
+        let named = out
+            .last()
+            .is_some_and(|prev: &String| prev.ends_with(".poem"));
+        if path.extension().is_some_and(|ext| ext == "zt") && path.is_file() && !named {
             out.push(entry_of(path));
         }
         out.push(arg.to_string());
@@ -1104,17 +1107,14 @@ pub fn write_user_profile_override(
     path
 }
 
-/// Imports a local Safetensors/GGUF snapshot directory into a serving `.zt`
-/// for the program `entry` (a model entry's stem, or its path), in-process
-/// as `ztensor import --spec <entry>` does: the program serves the snapshot
-/// as stored, and the artifact states its layout and the entry it was
-/// imported for.
-pub fn pack_snapshot_to_zt(
-    snap_dir: &Path,
-    entry: &str,
-    platform: poem_ir::Platform,
-    out_zt: &Path,
-) {
+/// Imports a local Safetensors/GGUF snapshot directory into a canonical
+/// `.zt` for the program `entry` (a model entry's stem, or its path),
+/// in-process: each weight under its canonical name at the dtype the program
+/// declares it, served as stored, stating the format of each and the entry it
+/// was imported for. Every platform lays it out, and each rank cuts its share
+/// of it, at load.
+pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
+    use ztensor::format::plane_of::{PlaneOf, Role};
     let opened = runtime::engine::load::open_source(snap_dir).expect("open snapshot source");
     let metadata =
         checkpoint::file::read::parse_metadata(snap_dir).expect("parse snapshot metadata");
@@ -1127,10 +1127,16 @@ pub fn pack_snapshot_to_zt(
     let served =
         runtime::catalog::Deployment::of_program(program, &stem, &opened, None, None, 1, 1)
             .unwrap_or_else(|why| panic!("{entry}: {}", why.0));
-    runtime::catalog::serve(served);
-    let (deployment, contract) =
-        runtime::engine::load::conversion_contract_named(&opened, &metadata, platform, &stem)
-            .expect("conversion_contract_named");
+    let digest = served.digest();
+    let s = served.program().expect("a program serves it");
+    let contract = s
+        .program
+        .import_canonical(&opened, &s.knobs, None)
+        .unwrap_or_else(|why| panic!("{entry}: {why}"));
+    let declared = s
+        .program
+        .declared_weights(&s.knobs)
+        .unwrap_or_else(|why| panic!("{entry}: {why}"));
     drop(opened);
 
     let target = checkpoint::plan::StorageTarget {
@@ -1143,10 +1149,7 @@ pub fn pack_snapshot_to_zt(
         .run()
         .expect("execute load plan");
 
-    let row = runtime::engine::load::deployment(&deployment).expect("deployment row");
-    let trace = runtime::engine::load::trace(&deployment, platform).expect("trace");
-    let backend_word = format!("{platform:?}").to_lowercase();
-    let records = checkpoint::layout::Records::of(&backend_word).with_source(&stem, &row.digest());
+    let records = checkpoint::layout::Records::canonical().with_source(&stem, &digest);
     let mut writer = checkpoint::file::write::Writer::create_serving(
         out_zt,
         &std::collections::BTreeMap::new(),
@@ -1168,10 +1171,25 @@ pub fn pack_snapshot_to_zt(
         if let Some(zero) = attachment.zero_point_tensor {
             planes.push(name_of(zero));
         }
-        let tiled = trace.params.iter().any(|param| {
-            param.name == object && param.dtype == checkpoint::types::DType::U4g64tiled
-        });
-        writer.group(object, planes, tiled).expect("group planes");
+        writer.group(object, planes, false).expect("group planes");
+    }
+    for w in &declared {
+        let format = w.dtype.spelling().to_string();
+        for (name, role) in [
+            (poem::scales_name(&w.name), Role::Scales),
+            (poem::biases_name(&w.name), Role::Biases),
+            (poem::global_scales_name(&w.name), Role::GlobalScales),
+            (poem::input_scales_name(&w.name), Role::InputScales),
+            (w.name.clone(), Role::Codes),
+        ] {
+            writer.plane_of(
+                name,
+                PlaneOf {
+                    format: format.clone(),
+                    role,
+                },
+            );
+        }
     }
 
     let cfg_bytes = std::fs::read(snap_dir.join("config.json")).unwrap_or_else(|_| b"{}".to_vec());
@@ -1201,8 +1219,4 @@ pub fn pack_snapshot_to_zt(
         writer.add_tensor(decl, bytes).expect("add tensor");
     }
     writer.finish().expect("finish serving zt");
-    checkpoint::file::serve::Artifact::open(out_zt)
-        .expect("open packed zt")
-        .check(&backend_word)
-        .expect("packed zt is laid out for its backend");
 }

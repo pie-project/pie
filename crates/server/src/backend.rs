@@ -1942,6 +1942,7 @@ pub(crate) fn create_cpu_shard_group(
                 if let Some(tok) = &auth_token {
                     cpu = cpu.with_auth_token(tok.clone());
                 }
+                let cpu = cpu.with_contract(runtime::engine::load::contract_for);
                 shard::Shard::loopback(Box::new(cpu))
             } else {
                 mesh.prejoined

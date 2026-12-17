@@ -1358,7 +1358,62 @@ impl Program {
         knobs: &Knobs,
         lowering: &crate::Lowering,
     ) -> Result<ModelContract, crate::import::Error> {
-        self.import_reading(src, Some(platform), knobs, lowering, self.importer.clone())
+        self.import_reading(
+            src,
+            Some(platform),
+            knobs,
+            lowering,
+            self.importer.clone(),
+            None,
+        )
+    }
+
+    /// The canonical artifact `src` (as [`Program::import_canonical`] reads
+    /// a release to) loaded on `platform` by `tp` ranks: each weight read by
+    /// its own name, then laid out as `lowering` lays the deployment's
+    /// weights (joined, tiled, and cut to each rank's share).
+    pub fn import_own(
+        &self,
+        src: &ztensor::Source,
+        platform: Platform,
+        knobs: &Knobs,
+        lowering: &crate::Lowering,
+        tp: u32,
+    ) -> Result<ModelContract, crate::import::Error> {
+        self.import_reading(src, Some(platform), knobs, lowering, None, Some(tp))
+    }
+
+    /// Each weight the program declares under `knobs`, served as they state,
+    /// by its canonical name at its declared dtype: what a canonical artifact
+    /// stores of it.
+    pub fn declared_weights(
+        &self,
+        knobs: &Knobs,
+    ) -> Result<Vec<crate::Weight>, crate::import::Error> {
+        struct Declaring;
+        impl Drop for Declaring {
+            fn drop(&mut self) {
+                crate::star::formats::DECLARING.with(|d| *d.borrow_mut() = None);
+            }
+        }
+        crate::star::formats::DECLARING.with(|d| *d.borrow_mut() = Some(Vec::new()));
+        let _declaring = Declaring;
+        let nothing =
+            ztensor::Source::merge(Vec::new()).map_err(|e| crate::import::Error::Illegible {
+                name: self.entry.clone(),
+                detail: format!("{e:#}"),
+            })?;
+        self.import_reading(
+            &nothing,
+            None,
+            knobs,
+            &crate::Lowering::default(),
+            None,
+            Some(1),
+        )?;
+        Ok(crate::star::formats::DECLARING
+            .with(|d| d.borrow_mut().take())
+            .unwrap_or_default())
     }
 
     /// The release `src` read onto the program under `knobs`, each weight by
@@ -1382,7 +1437,14 @@ impl Program {
             ),
             None => self.importer.clone(),
         };
-        self.import_reading(src, None, knobs, &crate::Lowering::default(), importer)
+        self.import_reading(
+            src,
+            None,
+            knobs,
+            &crate::Lowering::default(),
+            importer,
+            None,
+        )
     }
 
     /// The importer that reads a release onto this program, where there is
@@ -1410,7 +1472,7 @@ impl Program {
                     name: self.entry.clone(),
                     detail: format!("{e:#}"),
                 })?;
-        self.import_reading(src, Some(platform), knobs, lowering, importer)
+        self.import_reading(src, Some(platform), knobs, lowering, importer, None)
     }
 
     fn import_reading(
@@ -1420,6 +1482,7 @@ impl Program {
         knobs: &Knobs,
         lowering: &crate::Lowering,
         importer: Option<OwnedFrozenValue>,
+        own: Option<u32>,
     ) -> Result<ModelContract, crate::import::Error> {
         use crate::star::formats;
         let illegible = |detail: String| crate::import::Error::Illegible {
@@ -1491,7 +1554,7 @@ impl Program {
                 Some(own) => heap.access_owned_frozen_value(own),
                 None => checkpoints_of(model),
             };
-            if checkpoints.is_none() {
+            if own.is_none() && checkpoints.is_none() {
                 return Err(illegible(
                     "the model states no `checkpoints(b, s)` to read a checkpoint by, and no \
                      importer reads one onto it"
@@ -1519,7 +1582,7 @@ impl Program {
             let tiled = formats::TILED.with(|t| t.borrow().clone());
             let build = |reads: Vec<formats::Read>| -> Result<ModelContract, crate::import::Error> {
                 let mut built = match platform {
-                    Some(platform) => crate::import::Builder::new(src, 1, platform),
+                    Some(platform) => crate::import::Builder::new(src, own.unwrap_or(1), platform),
                     None => crate::import::Builder::canonical(src),
                 }
                 .tiling(&tiled);
@@ -1536,6 +1599,27 @@ impl Program {
                 Some(name) => crate::import::Error::Missing(name),
                 None => illegible(format!("{e}")),
             };
+            if own.is_some() {
+                let mut reads = Vec::new();
+                formats::own_reads(named, &mut reads);
+                let declaring = formats::DECLARING.with(|d| d.borrow().is_some());
+                if declaring {
+                    let weights = reads
+                        .into_iter()
+                        .filter_map(|read| match read {
+                            formats::Read::Own(w) => Some(w),
+                            _ => None,
+                        })
+                        .collect();
+                    formats::DECLARING.with(|d| *d.borrow_mut() = Some(weights));
+                    return Ok(ModelContract {
+                        alignment: 0,
+                        tensors: Vec::new(),
+                        groups: Vec::new(),
+                    });
+                }
+                return build(reads);
+            }
             formats::READS.with(|r| r.borrow_mut().clear());
             formats::YIELDED.with(|y| y.borrow_mut().clear());
             formats::missed();
