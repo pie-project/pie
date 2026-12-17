@@ -5,6 +5,7 @@ use crate::common::{Tensors, reads_whole};
 
 /// A Llama stack's layers and final norm under `p`: `n` layers of width
 /// `h`, `q` and `kv` heads of `hd`, an MLP `inter` wide.
+#[allow(clippy::too_many_arguments)]
 fn llama(
     t: &mut Tensors,
     p: &str,
