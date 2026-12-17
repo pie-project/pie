@@ -89,13 +89,13 @@ template of its own.
 
 | Model | | |
 |---|---|---|
-| `all_minilm_l6_v2` | `driver = "embed"` | |
-| `all_mpnet_base_v2` | `driver = "embed"` | |
-| `bert_embed_mini` | `driver = "embed"` | |
-| `bge_base_en_v1p5` | `driver = "embed"` | |
-| `bge_large_en_v1p5` | `driver = "embed"` | |
+| `bert(size=all_minilm_l6_v2)` | `driver = "embed"` | |
+| `bert(size=all_mpnet_base_v2)` | `driver = "embed"` | |
+| `bert(size=mini)` | `driver = "embed"` | |
+| `bert(size=bge_base_en_v1p5)` | `driver = "embed"` | |
+| `bert(size=bge_large_en_v1p5)` | `driver = "embed"` | |
 | `bge_m3` | `driver = "embed"` | |
-| `bge_small_en_v1p5` | `driver = "embed"` | |
+| `bert(size=bge_small_en_v1p5)` | `driver = "embed"` | |
 | `deepseek_r1` | `driver = "deepseek"` | `driver_args = { format = "r1" }` |
 | `deepseek_v3` | `driver = "deepseek"` | `driver_args = { format = "v3" }` |
 | `deepseek_v3p2` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
