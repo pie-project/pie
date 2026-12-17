@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use eta_compiler::codegen::metal::step_node_table;
+use eta_compiler::codegen::metal::{split_streamed_bindings, step_node_table};
 use eta_compiler::codegen::op_view::OpView;
 use eta_compiler::codegen::program::{Backend, KernelKind, emit_program};
 use eta_compiler::plan::compile_bound;
@@ -23,16 +23,19 @@ use crate::msl_corpus::{
 
 /// Whether a case's text names value `value`: its slot (`offsets[v]`), its
 /// descriptor (`descriptors[v]`) or its register (`r_v`).
-fn names(case: &str, value: u32) -> bool {
-    reaches(case, value) || case.contains(format!("descriptors[{value}]").as_str())
+fn names(case: &str, value: usize) -> bool {
+    reaches(case, value) || case.contains(format!("descriptors[region_refs[{value}]]").as_str())
 }
 
 /// Whether a case's text reaches value `value`'s bytes: its slot or its
 /// register (a descriptor names its shape, not its bytes).
-fn reaches(case: &str, value: u32) -> bool {
-    [format!("offsets[{value}]"), format!("r_{value} ")]
-        .iter()
-        .any(|needle| case.contains(needle.as_str()))
+fn reaches(case: &str, value: usize) -> bool {
+    [
+        format!("offsets[region_refs[{value}]]"),
+        format!("r_{value} "),
+    ]
+    .iter()
+    .any(|needle| case.contains(needle.as_str()))
 }
 
 /// Each `case N:` block of a streamed kernel's switch, in step order.
@@ -83,6 +86,8 @@ fn a_streamed_step_publishes_the_nodes_it_stores() {
                 continue;
             }
             let (steps, published) = step_node_table(&kernel.steps);
+            let (_, bindings) = split_streamed_bindings(&kernel.steps);
+            let slot = |value| bindings.iter().position(|&id| id == value);
             let Some(published) = published else {
                 continue;
             };
@@ -125,7 +130,10 @@ fn a_streamed_step_publishes_the_nodes_it_stores() {
                     // no dispatch may name a result of it.
                     for (step, case) in cases.iter().enumerate() {
                         assert!(
-                            !results.clone().any(|value| reaches(case, value)),
+                            !results
+                                .clone()
+                                .filter_map(slot)
+                                .any(|value| reaches(case, value)),
                             "{where_} step {step}: names a result of node {node} {results:?}, \
                              which no step publishes; its case:\n{case}"
                         );
@@ -137,9 +145,10 @@ fn a_streamed_step_publishes_the_nodes_it_stores() {
                 // the first and writes its result in the last; the engine
                 // holds its bytes from the first step to the last).
                 assert!(
-                    steps_of
-                        .iter()
-                        .any(|&step| results.clone().any(|value| names(&cases[step], value))),
+                    steps_of.iter().any(|&step| results
+                        .clone()
+                        .filter_map(slot)
+                        .any(|value| names(&cases[step], value))),
                     "{where_}: node {node} is published for steps {steps_of:?}, none of whose \
                      dispatches names one of its results {results:?}"
                 );
@@ -147,7 +156,10 @@ fn a_streamed_step_publishes_the_nodes_it_stores() {
                 // of it (a node fused into an earlier pass unpublished).
                 for (step, case) in cases.iter().enumerate().take(first) {
                     assert!(
-                        !results.clone().any(|value| reaches(case, value)),
+                        !results
+                            .clone()
+                            .filter_map(slot)
+                            .any(|value| reaches(case, value)),
                         "{where_} step {step}: names a result of node {node} {results:?}, \
                          which is first published for step {first}; its case:\n{case}"
                     );
@@ -199,7 +211,7 @@ fn a_streamed_step_publishes_the_nodes_it_stores() {
             }
             for (step, case) in cases.iter().enumerate() {
                 for value in 0..at {
-                    if !reaches(case, value) {
+                    if !slot(value).is_some_and(|slot| reaches(case, slot)) {
                         continue;
                     }
                     let last = held.get(&value).copied();

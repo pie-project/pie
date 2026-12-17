@@ -442,7 +442,7 @@ pub fn emit_grouped_fused_region(
     Ok(source)
 }
 
-pub(super) fn emit_logits_argmax(source: &mut String, in_base: u32, o0: &str) {
+pub(super) fn emit_logits_argmax(source: &mut String, in_base: impl core::fmt::Display, o0: &str) {
     source.push_str("  {\n");
     let _ = writeln!(
         source,
@@ -502,7 +502,7 @@ pub(super) fn emit_logits_argmax(source: &mut String, in_base: u32, o0: &str) {
 pub(super) fn emit_addressed_gather(
     source: &mut String,
     op: &OpView,
-    base: u32,
+    base: impl core::fmt::Display,
     slot: u32,
     o0: &str,
     begin: &str,
@@ -580,7 +580,7 @@ pub(super) fn emit_addressed_gather(
 
 pub(super) fn emit_logits_gather(
     source: &mut String,
-    base: u32,
+    base: impl core::fmt::Display,
     o0: &str,
     begin: &str,
     step: &str,
