@@ -8,12 +8,6 @@ use poem::{Arg, Args};
 
 use crate::catalog::Refused;
 
-/// The arguments a per-size entry does not read: the kv dtype and drafter a
-/// family's `def model(...)` takes.
-///
-/// SHIM(v2): remove with the per-size entries.
-const NOT_PER_SIZE: [&str; 2] = ["kv_dtype", "drafter"];
-
 /// An architecture file and the arguments it is served or imported under.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Arch {
@@ -166,7 +160,11 @@ impl Arch {
         if crate::catalog::entries().iter().any(|entry| entry == stem) {
             return Ok((stem.to_string(), self.args.clone()));
         }
-        self.sized()
+        Err(Refused(format!(
+            "--arch {}: no installed model is so named; those installed: {}",
+            self.file,
+            crate::catalog::entries().join(", ")
+        )))
     }
 
     /// The file [`Self::open`] reads, on disk, and the arguments it is
@@ -193,59 +191,6 @@ impl Arch {
                     self.file
                 ))
             })
-    }
-
-    /// SHIM(v2): until each family is one `models/<family>.poem` taking
-    /// `def model(size=..., ...)` (as `qwen35.poem` is), `--arch
-    /// qwen38.poem -a size=27b` opens the per-size entry `qwen38_27b` (or
-    /// `qwen38_d27b`) with the other arguments. Remove with the per-size
-    /// entries.
-    fn sized(&self) -> Result<(String, Args), Refused> {
-        let stem = self.stem();
-        let entries = crate::catalog::entries();
-        let sizes = || {
-            let prefix = format!("{stem}_");
-            let sizes: Vec<&str> = entries
-                .iter()
-                .filter_map(|name| name.strip_prefix(&prefix))
-                .collect();
-            if sizes.is_empty() {
-                "none".to_string()
-            } else {
-                sizes.join(", ")
-            }
-        };
-        let Some(size) = self.args.get("size") else {
-            return Err(Refused(format!(
-                "--arch {}: no installed model is so named; name its size (`-a size=...`) of \
-                 those of `{stem}`: {}",
-                self.file,
-                sizes()
-            )));
-        };
-        let spelled = match size {
-            Arg::Str(text) => text.clone(),
-            other => other.to_string(),
-        };
-        let spelled = spelled.trim().to_lowercase().replace('.', "p");
-        let entry = [format!("{stem}_d{spelled}"), format!("{stem}_{spelled}")]
-            .into_iter()
-            .find(|name| entries.contains(name))
-            .ok_or_else(|| {
-                Refused(format!(
-                    "--arch {} -a size={size}: no installed model is laid out at that size; \
-                     those of `{stem}`: {}",
-                    self.file,
-                    sizes()
-                ))
-            })?;
-        let args = self
-            .args
-            .iter()
-            .filter(|(key, _)| *key != "size" && !NOT_PER_SIZE.contains(key))
-            .map(|(key, value)| (key, value.clone()))
-            .collect();
-        Ok((entry, args))
     }
 }
 
@@ -322,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn a_family_is_called_with_its_arguments_and_the_shim_opens_a_per_size_entry() {
+    fn a_family_is_called_with_its_arguments() {
         let why = named("qwen35", &[]).open().unwrap_err().0;
         assert!(why.contains("qwen35.poem"), "{why}");
         let opened = |arch: Arch| arch.open().unwrap_or_else(|why| panic!("{}", why.0));
@@ -344,6 +289,8 @@ mod tests {
         assert_eq!(program.entry(), "qwen3.poem");
         let why = named("qwen3.poem", &["size=99b"]).open().unwrap_err().0;
         assert!(why.contains("0p6b"), "{why}");
+        let why = named("qwen3_8b.poem", &[]).open().unwrap_err().0;
+        assert!(why.contains("no installed model"), "{why}");
         let kv = named("qwen35.poem", &["kv_dtype=e4m3"]);
         assert_eq!(kv.kv().unwrap(), Some(poem::Dtype::E4m3));
         assert!(named("qwen35.poem", &["kv_dtype=4"]).kv().is_err());
