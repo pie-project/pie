@@ -327,75 +327,10 @@ fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
             Err(Unidentified::None { .. }) => {}
         }
     }
-    let matched = opened.map(|(source, metadata)| matched(&source, &metadata, platform));
-    let (deployment, verdict) = match matched {
-        Ok(Ok(matched)) => matched,
-        Ok(Err(Some(deployment))) => {
-            return unsupported(
-                checked,
-                &format!(
-                    "only `{deployment}` reads it, and that deployment quantizes activations, \
-                     which the {platform:?} engine does not"
-                ),
-            );
-        }
-        Ok(Err(None)) => return unsupported(checked, &no_deployment(&config)),
-        Err(why) => return unsupported(checked, &format!("{why:#}")),
-    };
-    let catalog = runtime::catalog::catalog();
-    let package = catalog
-        .parse(&deployment)
-        .map(|d| d.origin_name().to_string());
-    let quant = deployment
-        .split("-kv-")
-        .next()
-        .and_then(|weights| weights.rsplit('-').next())
-        .map(str::to_string);
-    Checked {
-        verdict,
-        package,
-        deployment: Some(deployment),
-        backend: Some(format!("{platform:?}").to_lowercase()),
-        quant,
-        ..checked
+    if let Err(why) = opened {
+        return unsupported(checked, &format!("{why:#}"));
     }
-}
-
-fn matched(
-    source: &ztensor::Source,
-    metadata: &checkpoint::file::Metadata,
-    platform: runtime::engine::load::Platform,
-) -> Result<(String, Verdict), Option<String>> {
-    let mut convert = None;
-    let mut activations = None;
-    for deployment in runtime::catalog::catalog().candidates() {
-        // The deployment reads the checkpoint, and lands on it as an
-        // import tiles it.
-        let Ok(contract) = deployment.contract(source, platform) else {
-            continue;
-        };
-        let target = checkpoint::plan::StorageTarget {
-            tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,
-            ..checkpoint::plan::StorageTarget::default()
-        };
-        if checkpoint::plan::compile(metadata, &contract, target).is_err() {
-            continue;
-        }
-        let name = deployment.name.clone();
-        if platform == runtime::engine::load::Platform::Metal
-            && deployment.deploy.weights.iter().any(|w| w.act.is_some())
-        {
-            activations.get_or_insert(name);
-            continue;
-        }
-        if runtime::catalog::requantizes(&contract).is_none() {
-            return Ok((name, Verdict::Ready));
-        }
-        convert.get_or_insert(name);
-    }
-    convert
-        .map(|name| (name, Verdict::Convert))
-        .ok_or(activations)
+    unsupported(checked, &no_deployment(&config))
 }
 
 fn no_deployment(config: &serde_json::Value) -> String {
@@ -485,19 +420,15 @@ fn stanza(source: &str, dir: &Path, platform: Platform) -> Checked {
         }),
         ..checked
     };
-    let catalog = runtime::catalog::catalog();
-    let Some(base) = catalog
-        .deployments()
-        .find(|deployment| deployment.model.id == stated.model)
-    else {
+    let Ok(base) = runtime::catalog::open_spec(&stated.model) else {
         return unsupported(
             checked,
             &format!("this build ships no `{}` for it to ride on", stated.model),
         );
     };
-    let trace = match base.try_trace(platform) {
+    let trace = match base.trace(&stated.model, platform, &poem::star::Knobs::default()) {
         Ok(trace) => trace,
-        Err(why) => return unsupported(checked, &why.to_string()),
+        Err(why) => return unsupported(checked, &format!("{why:#}")),
     };
     let registered: Vec<&str> = trace
         .banks

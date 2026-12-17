@@ -115,9 +115,8 @@ mod tests {
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
         let mut refused = std::collections::BTreeSet::new();
         let catalog = super::catalog();
-        for row in poem_compiler::catalog::deployments()
-            .chain(poem_compiler::catalog::targets(TARGETS))
-            .chain(poem_compiler::catalog::rows(ROWS))
+        for row in
+            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS))
         {
             let Ok(trace) = row.try_trace(poem_ir::Platform::Metal) else {
                 continue;
@@ -201,10 +200,8 @@ mod tests {
             }
         }
 
-        let qwen = poem_compiler::catalog::deployments()
-            .into_iter()
-            .find(|r| r.name == "qwen3-0.6b-bf16-kv-bf16")
-            .expect("qwen3-0.6b-bf16-kv-bf16 in catalog");
+        let qwen = poem_compiler::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
+            .expect("qwen3(size=0p6b)-bf16-kv-bf16 is a target");
         let qtrace = qwen.trace(poem_ir::Platform::Metal);
         let qcovered = poem_compiler::fuse::select::annotate_specs(
             qtrace,

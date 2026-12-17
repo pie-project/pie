@@ -143,23 +143,10 @@ fn every_catalog_deployment_dispatches_every_case() {
         .iter()
         .filter_map(|(name, _)| poem_compiler::catalog::deployment(name));
     every_catalog_deployment_dispatches_over(
-        poem_compiler::catalog::sample()
-            .chain(poem_compiler::catalog::targets(TARGETS))
+        poem_compiler::catalog::targets(TARGETS)
             .chain(poem_compiler::catalog::rows(ROWS))
             .chain(exempted)
             .filter(|row| names.insert(row.name.clone())),
-    );
-}
-
-/// [`every_catalog_deployment_dispatches_every_case`] over every row and split
-/// the catalog builds, not a sample of them.
-#[test]
-#[ignore = "every row: the nightly sweep"]
-fn every_catalog_deployment_dispatches_every_row() {
-    every_catalog_deployment_dispatches_over(
-        poem_compiler::catalog::every()
-            .chain(poem_compiler::catalog::targets(TARGETS))
-            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 

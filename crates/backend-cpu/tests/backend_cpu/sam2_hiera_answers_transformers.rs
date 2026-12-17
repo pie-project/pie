@@ -72,9 +72,7 @@ fn bf16(bits: u16) -> f32 {
 
 /// Every param of `trace` as the import contract lands it from `dir`.
 fn weights(trace: &Trace, dir: &Path) -> std::collections::HashMap<String, Vec<f32>> {
-    let contract = poem_compiler::catalog::repository()
-        .contract_for(trace, dir)
-        .expect("the release reads");
+    let contract = poem_compiler::catalog::contract_for(trace, dir).expect("the release reads");
     let metadata = checkpoint::file::read::parse_metadata(dir).expect("the snapshot parses");
     let plan = checkpoint::plan::compile_streaming(
         &metadata,
@@ -212,8 +210,7 @@ fn run(trace: &Trace, dir: &Path, reference: &Path, exact: bool) -> Vec<(String,
 fn sam2_hiera_answers_transformers() {
     let dir = PathBuf::from(std::env::var("SAM2_CHECKPOINT").expect("SAM2_CHECKPOINT"));
     let reference = PathBuf::from(std::env::var("SAM2_REFERENCE").expect("SAM2_REFERENCE"));
-    let trace = poem_compiler::catalog::repository()
-        .parse(DEPLOYMENT)
+    let trace = poem_compiler::catalog::parse(DEPLOYMENT)
         .expect("the catalog holds hiera-tiny")
         .trace(Platform::Cerebras);
     for exact in [true, false] {

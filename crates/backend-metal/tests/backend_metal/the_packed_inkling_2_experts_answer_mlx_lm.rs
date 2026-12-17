@@ -94,8 +94,7 @@ fn served(name: &str, release: &Path, prefixes: &[&[u32]]) -> Vec<Vec<f32>> {
     let trace = poem_compiler::catalog::deployment(name)
         .unwrap_or_else(|| panic!("`{name}` is listed"))
         .trace(Platform::Metal);
-    let contract = poem_compiler::catalog::repository()
-        .contract_for(&trace, release)
+    let contract = poem_compiler::catalog::contract_for(&trace, release)
         .unwrap_or_else(|why| panic!("`{name}` reads the release: {why}"));
     let fixture = Fixture::over(trace, contract, release.to_path_buf());
     let mut shell = Load::default()

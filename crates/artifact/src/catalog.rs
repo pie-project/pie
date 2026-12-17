@@ -7,12 +7,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 use poem::star::{Shelf, Source};
-pub use poem_compiler::catalog::{
-    Catalog, Deployment, Refused, Stored, Tree, requantizes, strip_pp_suffix,
-};
+pub use poem_compiler::catalog::{Deployment, Refused, Stored, Tree, requantizes, strip_pp_suffix};
 pub use poem_compiler::identify::Unidentified;
 
 /// The models one directory ships, as first read from it.
@@ -21,9 +19,6 @@ struct Shipped {
     /// [`ship`] gave.
     dir: Option<PathBuf>,
     tree: Tree,
-    /// The whole un-overlaid catalog, read once the first time something
-    /// asks for it.
-    catalog: OnceLock<Arc<Catalog>>,
 }
 
 impl Shipped {
@@ -36,21 +31,7 @@ impl Shipped {
     }
 
     fn of(dir: Option<PathBuf>, tree: Tree) -> Shipped {
-        Shipped {
-            dir,
-            tree,
-            catalog: OnceLock::new(),
-        }
-    }
-
-    fn catalog(&self) -> &Arc<Catalog> {
-        self.catalog.get_or_init(|| {
-            let (catalog, refused) = Catalog::of_tree(&self.tree);
-            for why in refused {
-                tracing::warn!("a shipped package does not load, left out: {why}");
-            }
-            Arc::new(catalog)
-        })
+        Shipped { dir, tree }
     }
 }
 
@@ -157,7 +138,6 @@ pub fn programs_source() -> String {
 struct ActiveOverlay {
     dir: Option<PathBuf>,
     files: Vec<(String, String)>,
-    catalog: Arc<Catalog>,
 }
 
 static OVERLAID: RwLock<Option<ActiveOverlay>> = RwLock::new(None);
@@ -166,26 +146,6 @@ static OVERLAID: RwLock<Option<ActiveOverlay>> = RwLock::new(None);
 #[must_use]
 pub fn shipped_tree() -> Tree {
     shipped().tree.clone()
-}
-
-/// The shipped packages alone, one that does not load left out.
-#[must_use]
-pub fn shipped_catalog() -> Arc<Catalog> {
-    Arc::clone(shipped().catalog())
-}
-
-/// Each shipped package that does not load.
-#[must_use]
-pub fn shipped_faults() -> Vec<Refused> {
-    Catalog::of_tree(&shipped().tree).1
-}
-
-fn active_overlay() -> Option<Arc<Catalog>> {
-    OVERLAID
-        .read()
-        .expect("the catalog overlay lock poisoned")
-        .as_ref()
-        .map(|o| Arc::clone(&o.catalog))
 }
 
 /// The directory currently overlaid onto the shipped catalog, if any.
@@ -208,12 +168,8 @@ pub fn overlay(files: impl IntoIterator<Item = (String, String)>) -> Result<(), 
     if guard.is_some() {
         return Err(Refused("the catalog is already overlaid".to_string()));
     }
-    let catalog = Arc::new(overlaid(files.clone())?);
-    *guard = Some(ActiveOverlay {
-        dir: None,
-        files,
-        catalog,
-    });
+    shipped_tree().overlay(files.clone())?;
+    *guard = Some(ActiveOverlay { dir: None, files });
     Ok(())
 }
 
@@ -239,12 +195,11 @@ pub fn overlay_dir(dir: &Path) -> Result<(), Refused> {
             return Ok(());
         }
     }
-    let catalog = Arc::new(overlaid(files.clone())?);
+    shipped_tree().overlay(files.clone())?;
     let mut guard = OVERLAID.write().expect("the catalog overlay lock poisoned");
     *guard = Some(ActiveOverlay {
         dir: Some(dir.to_path_buf()),
         files,
-        catalog,
     });
     Ok(())
 }
@@ -263,10 +218,6 @@ pub fn set_overlay_dir(dir: Option<&Path>) -> Result<(), Refused> {
             Ok(())
         }
     }
-}
-
-fn overlaid(files: impl IntoIterator<Item = (String, String)>) -> Result<Catalog, Refused> {
-    Catalog::from_tree(&shipped_tree().overlay(files)?)
 }
 
 /// The `.poem` files under `dir`, by relative slash-separated path below it.
@@ -290,20 +241,10 @@ fn on_disk(dir: &Path) -> std::io::Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-pub fn catalog() -> Arc<Catalog> {
-    active_overlay().unwrap_or_else(shipped_catalog)
-}
-
+/// The deployment `name` names: the program served.
 #[must_use]
 pub fn deployment(name: &str) -> Option<Deployment> {
-    if let Some(served) = served_program().filter(|d| d.name == name) {
-        return Some(served);
-    }
-    catalog().deployment(name).cloned()
-}
-
-pub fn deployments() -> Vec<Deployment> {
-    catalog().deployments().cloned().collect()
+    served_program().filter(|d| d.name == name)
 }
 
 /// The deployment a program serves, where the boot names one (`[model]
@@ -588,7 +529,6 @@ mod tests {
     #[test]
     fn the_shipped_tree_holds_the_program_entries() {
         assert!(shipped_tree().packages.iter().any(|(n, _)| n == "qwen35"));
-        assert_eq!(shipped_faults(), []);
         require().unwrap();
     }
 
@@ -684,7 +624,9 @@ mod tests {
         let shipped = shipped_tree();
         let (_, files) = shipped.packages.iter().find(|(n, _)| n == "qwen4").unwrap();
         let edited = format!("# edited\n{}", files[0].1);
-        overlaid([("qwen4.poem".to_string(), edited)]).unwrap();
+        shipped_tree()
+            .overlay([("qwen4.poem".to_string(), edited)])
+            .unwrap();
     }
 
     #[test]
@@ -705,7 +647,9 @@ mod tests {
             format!("# custom\n{}", files[0].1),
         )
         .unwrap();
-        overlaid(on_disk(tmp.path()).unwrap()).unwrap();
+        shipped_tree()
+            .overlay(on_disk(tmp.path()).unwrap())
+            .unwrap();
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 }

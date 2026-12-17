@@ -23,7 +23,7 @@ use crate::backend::{Lane, Seated, Shell};
 use crate::model_logits::{PAGE, fixture, load, load_lanes, seeded_bf16};
 use backend_gpu::serve::DeviceCell;
 
-const MODEL: &str = "qwen3-micro-text";
+const MODEL: &str = "qwen3(size=sim)";
 const KEYS: &str = "attn.scores";
 const PAGES: &str = "attn.scores.pages";
 

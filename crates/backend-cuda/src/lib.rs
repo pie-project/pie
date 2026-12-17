@@ -252,21 +252,7 @@ mod tests {
     #[test]
     fn every_site_a_retired_rule_fused_folds_into_a_region() {
         every_site_a_retired_rule_fused_folds_into_a_region_over(
-            poem_compiler::catalog::deployment_sample()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
-        );
-    }
-
-    /// [`every_site_a_retired_rule_fused_folds_into_a_region`] over every deployment, not a sample of them.
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-    #[test]
-    #[ignore = "every row: the nightly sweep"]
-    fn every_site_a_retired_rule_fused_folds_into_a_region_every_row() {
-        every_site_a_retired_rule_fused_folds_into_a_region_over(
-            poem_compiler::catalog::deployments()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
+            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 
@@ -401,21 +387,7 @@ mod tests {
     #[test]
     fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes() {
         every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
-            poem_compiler::catalog::sample()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
-        );
-    }
-
-    /// [`every_unconditional_pack_cover_has_a_variant_for_its_dtypes`] over every row and split the catalog builds, not a sample of them.
-    #[cfg(feature = "device")]
-    #[test]
-    #[ignore = "every row: the nightly sweep"]
-    fn every_unconditional_pack_cover_has_a_variant_for_its_dtypes_every_row() {
-        every_unconditional_pack_cover_has_a_variant_for_its_dtypes_over(
-            poem_compiler::catalog::every()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
+            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 
@@ -504,21 +476,7 @@ mod tests {
     #[test]
     fn every_fused_op_its_rules_form_is_one_dispatch_fires() {
         every_fused_op_its_rules_form_is_one_dispatch_fires_over(
-            poem_compiler::catalog::sample()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
-        );
-    }
-
-    /// [`every_fused_op_its_rules_form_is_one_dispatch_fires`] over every row and split the catalog builds, not a sample of them.
-    #[cfg(feature = "device")]
-    #[test]
-    #[ignore = "every row: the nightly sweep"]
-    fn every_fused_op_its_rules_form_is_one_dispatch_fires_every_row() {
-        every_fused_op_its_rules_form_is_one_dispatch_fires_over(
-            poem_compiler::catalog::every()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
+            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 
@@ -736,9 +694,8 @@ mod tests {
         let mut uncovered = Vec::new();
         let mut total_sites = 0usize;
         let mut seen_models = std::collections::BTreeSet::new();
-        for row in poem_compiler::catalog::deployments()
-            .chain(poem_compiler::catalog::targets(TARGETS))
-            .chain(poem_compiler::catalog::rows(ROWS))
+        for row in
+            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS))
         {
             if !seen_models.insert(row.model.id.clone()) {
                 continue;
@@ -812,21 +769,7 @@ mod tests {
     #[test]
     fn no_region_of_a_catalog_deployment_lands_over_its_inputs() {
         no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
-            poem_compiler::catalog::deployment_sample()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
-        );
-    }
-
-    /// [`no_region_of_a_catalog_deployment_lands_over_its_inputs`] over every deployment, not a sample of them.
-    #[cfg(all(feature = "cuda", not(feature = "rocm")))]
-    #[test]
-    #[ignore = "every row: the nightly sweep"]
-    fn no_region_of_a_catalog_deployment_lands_over_its_inputs_every_row() {
-        no_region_of_a_catalog_deployment_lands_over_its_inputs_over(
-            poem_compiler::catalog::deployments()
-                .chain(poem_compiler::catalog::targets(TARGETS))
-                .chain(poem_compiler::catalog::rows(ROWS)),
+            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS)),
         );
     }
 
