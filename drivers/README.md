@@ -286,7 +286,7 @@ template of its own.
 | `qwen36` | `driver = "chatml"` | `driver_args = { format = "qwen35" }` |
 | `qwen36_27b_bonsai_2p5` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |
 | `qwen36_27b_bonsai_mini` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |
-| `qwen38` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |
+| `qwen38` | `driver = "chatml"` | `driver_args = { format = "qwen38 (size=max: qwen38_max)" }` |
 | `qwen38_flash_next` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |
 | `qwen38_flash_next_mini` | `driver = "chatml"` | `driver_args = { format = "qwen38" }` |
 | `qwen3_0p6b` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
