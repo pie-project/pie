@@ -39,9 +39,7 @@ fn no_args(args: &Value) -> Result<(), String> {
     match args.as_object() {
         None if args.is_null() => Ok(()),
         Some(args) if args.is_empty() => Ok(()),
-        _ => Err(format!(
-            "the Qwen 4 driver reads no `args`, not {args}"
-        )),
+        _ => Err(format!("the Qwen 4 driver reads no `args`, not {args}")),
     }
 }
 

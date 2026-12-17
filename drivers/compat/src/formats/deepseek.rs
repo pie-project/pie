@@ -202,13 +202,14 @@ impl Variant {
     pub fn of_args(args: &Value) -> Result<Self, String> {
         let mut args = Args::of("DeepSeek", args)?;
         let mut variant = args.format(FORMATS)?;
-        let default =
-            match args.take("think_default") {
-                None => None,
-                Some(value) => Some(value.as_bool().ok_or_else(|| {
-                    format!("`args.think_default` is a boolean, not {value}")
-                })?),
-            };
+        let default = match args.take("think_default") {
+            None => None,
+            Some(value) => Some(
+                value
+                    .as_bool()
+                    .ok_or_else(|| format!("`args.think_default` is a boolean, not {value}"))?,
+            ),
+        };
         match args.text("think_cue")?.as_deref() {
             None => {}
             Some("none") => variant.think_cue = ThinkCue::None,
@@ -229,9 +230,7 @@ impl Variant {
         }
         if let Some(stated) = default {
             let ThinkCue::Switch { default } = &mut variant.think_cue else {
-                return Err(
-                    "`args.think_default` is read where `think_cue` is \"switch\"".into(),
-                );
+                return Err("`args.think_default` is read where `think_cue` is \"switch\"".into());
             };
             *default = stated;
         }
@@ -240,9 +239,7 @@ impl Variant {
             Some("v3") => variant.tools = ToolSyntax::V3,
             Some("none") => variant.tools = ToolSyntax::None,
             Some(other) => {
-                return Err(format!(
-                    "`args.tools` is \"v3\" or \"none\", not {other:?}"
-                ));
+                return Err(format!("`args.tools` is \"v3\" or \"none\", not {other:?}"));
             }
         }
         args.finish()?;

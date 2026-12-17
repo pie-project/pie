@@ -183,7 +183,10 @@ template of its own.
 | `minimax_m3(experts=8,layers=6,size=m31_flash)` | `driver = "minimax"` | `driver_args = { format = "m3p1" }` |
 | `minimax_m3(size=m3)` | `driver = "minimax"` | `driver_args = { format = "m3" }` |
 | `minimax_m3(size=m31_flash)` | `driver = "minimax"` | `driver_args = { format = "m3p1" }` |
-| `mistral3` | `driver = "inst"` | `driver_args = { format = "mistral_small_3p1 (size=devstral_small_24b: devstral; size=ministral_8b: v3_tight; size=mini: v7)" }` |
+| `mistral3(size=devstral_small_24b)` | `driver = "inst"` | `driver_args = { format = "devstral" }` |
+| `mistral3(size=mini)` | `driver = "inst"` | `driver_args = { format = "v7" }` |
+| `mistral3(size=ministral_8b)` | `driver = "inst"` | `driver_args = { format = "v3_tight" }` |
+| `mistral3(size=small_3p1_24b)` | `driver = "inst"` | `driver_args = { format = "mistral_small_3p1" }` |
 | `modernbert(size=mini)` | `driver = "embed"` | |
 | `modernbert(size=modernbert_base)` | `driver = "embed"` | |
 | `modernbert(size=modernbert_large)` | `driver = "embed"` | |
@@ -201,7 +204,9 @@ template of its own.
 | `xlm_roberta(size=multilingual_e5_large)` | `driver = "embed"` | |
 | `paddleocr_vl` | `driver = "turns"` | `driver_args = { format = "paddleocr_vl" }` |
 | `phi2` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `phi4` | `driver = "turns"` | `driver_args = { format = "phi4 (size=mini_3p8b, mini_sim: phi4_mini)" }` |
+| `phi4(size=14b)` | `driver = "turns"` | `driver_args = { format = "phi4" }` |
+| `phi4(size=mini_3p8b)` | `driver = "turns"` | `driver_args = { format = "phi4_mini" }` |
+| `phi4(size=mini_sim)` | `driver = "turns"` | `driver_args = { format = "phi4_mini" }` |
 | `qwen25(size=0p5b)` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
 | `qwen25(size=14b)` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |
 | `qwen25(size=1p5b)` | `driver = "chatml"` | `driver_args = { format = "qwen25" }` |

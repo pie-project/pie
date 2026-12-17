@@ -46,10 +46,7 @@ impl Model {
     }
 
     /// Its tokens found by their literals through `id`.
-    fn find(
-        args: &serde_json::Value,
-        id: impl Fn(&str) -> Option<u32>,
-    ) -> Result<Self, String> {
+    fn find(args: &serde_json::Value, id: impl Fn(&str) -> Option<u32>) -> Result<Self, String> {
         let id = |literal: &str| {
             id(literal).ok_or_else(|| {
                 format!(

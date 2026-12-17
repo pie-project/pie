@@ -34,9 +34,7 @@ pub fn check_args(args: &Value) -> Result<(), String> {
                 "the Ergo driver reads nothing from `args`, not `{key}`"
             )),
         },
-        other => Err(format!(
-            "the Ergo driver's `args` is a table, not {other}"
-        )),
+        other => Err(format!("the Ergo driver's `args` is a table, not {other}")),
     }
 }
 

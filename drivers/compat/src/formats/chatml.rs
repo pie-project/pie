@@ -1018,10 +1018,7 @@ mod tests {
         }
         for tools in [serde_json::json!("yaml"), true.into()] {
             let why = Variant::of_args(&json!({"format": "qwen35", "tools": tools})).unwrap_err();
-            assert!(
-                why.contains("args.tools") && why.contains("coder"),
-                "{why}"
-            );
+            assert!(why.contains("args.tools") && why.contains("coder"), "{why}");
         }
         assert!(Variant::of_args(&serde_json::json!([1])).is_err());
     }

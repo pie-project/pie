@@ -31,9 +31,7 @@ impl Variant {
                 None => Ok(Self),
                 Some(key) => Err(format!("the MiMo driver reads no `args.{key}`")),
             },
-            other => Err(format!(
-                "the MiMo driver's `args` is a table, not {other}"
-            )),
+            other => Err(format!("the MiMo driver's `args` is a table, not {other}")),
         }
     }
 

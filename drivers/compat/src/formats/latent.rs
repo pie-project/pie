@@ -103,10 +103,7 @@ mod tests {
             (json!({"prompt": 1}), "`args.prompt`"),
             (json!({"prompt": "nowhere"}), "`args.prompt`"),
             (json!({"format": "plain", "drop": -1}), "`args.drop`"),
-            (
-                json!({"format": "plain", "drop": "34"}),
-                "`args.drop`",
-            ),
+            (json!({"format": "plain", "drop": "34"}), "`args.drop`"),
             (json!(["{}"]), "a table"),
         ] {
             let why = of_args(&args).unwrap_err();

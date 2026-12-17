@@ -55,9 +55,7 @@ pub fn check_args(args: &Value) -> Result<(), String> {
                 "the Kimi driver reads nothing from `args`, not `{key}`"
             )),
         },
-        other => Err(format!(
-            "the Kimi driver's `args` is a table, not {other}"
-        )),
+        other => Err(format!("the Kimi driver's `args` is a table, not {other}")),
     }
 }
 
