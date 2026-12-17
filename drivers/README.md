@@ -317,11 +317,7 @@ template of its own.
 | `qwen3_next_80b_a3b_mini` | `driver = "chatml"` | `driver_args = { format = "qwen3_next" }` |
 | `qwen3_sim` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
 | `qwen3_sim4` | `driver = "chatml"` | `driver_args = { format = "qwen3" }` |
-| `qwen3_vl_2b` | `driver = "chatml"` | `driver_args = { format = "qwen3_vl" }` |
-| `qwen3_vl_30b_a3b` | `driver = "chatml"` | `driver_args = { format = "qwen3_vl" }` |
-| `qwen3_vl_4b` | `driver = "chatml"` | `driver_args = { format = "qwen3_vl" }` |
-| `qwen3_vl_8b` | `driver = "chatml"` | `driver_args = { format = "qwen3_vl" }` |
-| `qwen3_vl_mini` | `driver = "chatml"` | `driver_args = { format = "qwen3_vl" }` |
+| `qwen3_vl` | `driver = "chatml"` | `driver_args = { format = "qwen3_vl" }` |
 | `qwen4_35b_a3b` | `driver = "qwen4"` | |
 | `qwen4_35b_a3b_mini` | `driver = "qwen4"` | |
 | `qwen_image_2p1` | `driver = "latent"` | `driver_args = { format = "qwen_image" }` |

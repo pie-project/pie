@@ -15,7 +15,7 @@ use crate::release_values::{
     write_sparse,
 };
 
-const ENTRY: &str = "qwen3_vl_30b_a3b.poem";
+const ENTRY: &str = "qwen3_vl(size=30b_a3b).poem";
 const VOCAB: u64 = 151_936;
 const HIDDEN: usize = 2048;
 const INTER: usize = 768;
