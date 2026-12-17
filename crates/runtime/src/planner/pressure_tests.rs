@@ -379,8 +379,8 @@ fn filled_kv(
     (ws, ids)
 }
 
-#[test]
-fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
+#[tokio::test(flavor = "current_thread")]
+async fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
     use crate::inferlet::process::residency::{
         ProcessResidency, register_residency, unregister_residency,
     };
@@ -400,6 +400,11 @@ fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
     let tracker = Arc::new(VmTracker::new(64));
     register_tracker(engine, Arc::clone(&tracker));
     let _tracker_guard = TrackerGuard(engine);
+    // The boot attaches the engine's tracker to its kv store: a suspend
+    // is told to the shard through it.
+    crate::store::registry::with_kv_lock(&stores.kv, "test-attach-vm", |kv| {
+        kv.attach_vm_tracker(Arc::clone(&tracker));
+    });
 
     struct LocatedPool {
         locus: (usize, usize),
@@ -493,7 +498,7 @@ fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
     let (_hold_old, _old_pages) = alloc_proc(pid_older, 1, 2);
     let (_hold_new, new_pages) = alloc_proc(pid_newer, 2, 4);
 
-    type PreemptedLog = Arc<std::sync::Mutex<Vec<(ProcessId, Vec<u32>)>>>;
+    type PreemptedLog = Arc<std::sync::Mutex<Vec<ProcessId>>>;
     let preempted: PreemptedLog = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = Arc::clone(&preempted);
     let p_cb = Arc::clone(&planner);
@@ -503,7 +508,7 @@ fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
     }));
 
     // Active-pin debt: pinned=6 > target=2 -> debt=4 pages -> must preempt pid_newer (4 pages)
-    // and enqueue UnpinPages { mode: Preserve } for all 4 of pid_newer's KV pages!
+    // and, its eviction run, enqueue UnpinPages { mode: Preserve } for all 4 of its KV pages.
     tracker.on_capacity(::engine::CapacityUpdate {
         target_capacity_pages: 2,
         pinned_pages: 6,
@@ -514,19 +519,23 @@ fn active_pin_debt_triggers_residency_planner_worker_plex_preemption() {
 
     assert_eq!(tracker.active_pin_debt(), 4);
     let picked = preempted.lock().unwrap().clone();
-    assert_eq!(picked.len(), 1, "exactly one victim covers debt=4");
     assert_eq!(
-        picked[0].0, pid_newer,
-        "Worker PLEX must preempt lower-priority (newer) process before older process"
+        picked,
+        vec![pid_newer],
+        "Worker PLEX must preempt lower-priority (newer) process before older process, \
+         exactly one victim covering debt=4"
     );
-    let mut got_pages = picked[0].1.clone();
-    got_pages.sort_unstable();
-    let mut exp_pages = new_pages;
-    exp_pages.sort_unstable();
-    assert_eq!(got_pages, exp_pages);
+    // The eviction runs as a task: fenced, its fires (none) waited for,
+    // then its pages unpinned.
+    for _ in 0..64 {
+        if tracker.unpin_preserve_count() != 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
     assert_eq!(
         tracker.unpin_preserve_count(),
-        4,
+        new_pages.len() as u64,
         "Worker PLEX preemption must queue UnpinPages(Preserve) for all 4 victim pages"
     );
 

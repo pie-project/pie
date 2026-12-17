@@ -1050,9 +1050,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         if let Some(Some(tracker)) = vm_trackers.get(engine)
             && let Some(planner) = crate::planner::planner_for(arena_model_idx, engine)
         {
-            tracker.set_debt_handler(std::sync::Arc::new(move |debt, _update| {
-                let _ = planner.preempt_for_pin_debt(debt);
-            }));
+            tracker.set_debt_handler(planner.pin_debt_handler());
         }
     }
     // After the gates and the planner it orders exist.

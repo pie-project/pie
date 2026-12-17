@@ -21,6 +21,21 @@ mod imp {
         tokio::runtime::Handle::try_current().is_ok()
     }
 
+    /// The runtime the caller runs on, entered again from a thread outside
+    /// it (a driver's callback), so what is spawned there runs on it.
+    #[derive(Clone)]
+    pub struct Context(Option<tokio::runtime::Handle>);
+
+    impl Context {
+        pub fn current() -> Self {
+            Self(tokio::runtime::Handle::try_current().ok())
+        }
+
+        pub fn enter(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+            self.0.as_ref().map(tokio::runtime::Handle::enter)
+        }
+    }
+
     pub fn block_on<F: core::future::Future>(f: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -45,6 +60,20 @@ mod imp {
 
     pub fn has_runtime() -> bool {
         true
+    }
+
+    /// One runtime runs everything here: entering it is nothing.
+    #[derive(Clone)]
+    pub struct Context;
+
+    impl Context {
+        pub fn current() -> Self {
+            Self
+        }
+
+        pub fn enter(&self) -> Option<()> {
+            None
+        }
     }
 
     pub fn block_on<F: core::future::Future>(f: F) -> F::Output {
