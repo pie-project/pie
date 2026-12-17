@@ -1651,7 +1651,12 @@ impl LoadedPacks {
             } else {
                 first_out_rows.unwrap_or(1).max(1)
             };
-            let bucket_rows = if meta.kv_cache.is_some() {
+            // Unstaged and eager, nothing stops the grid at the window's rows.
+            let eager_unstaged =
+                stage_ptr == 0 && !crate::device::alloc::is_capturing(run.ctx().stream());
+            let bucket_rows = if meta.kv_cache.is_some() && eager_unstaged {
+                live_rows
+            } else if meta.kv_cache.is_some() {
                 run.window_bucket_rows(live_rows)
             } else if unwindowed {
                 live_rows
@@ -2953,7 +2958,14 @@ impl LoadedPacks {
             } else {
                 rows.max(1)
             };
-            let bucket_rows = if kv_info.is_some() {
+            // An eager launch with no device window has nothing to stop its
+            // grid at the window's rows: a grid at the standing ceiling would
+            // write the rows past them, into the planes' and the pages' next.
+            let eager_unstaged =
+                stage_ptr == 0 && !crate::device::alloc::is_capturing(run.ctx().stream());
+            let bucket_rows = if kv_info.is_some() && eager_unstaged {
+                live_rows
+            } else if kv_info.is_some() {
                 run.window_bucket_rows(live_rows)
             } else if unwindowed {
                 live_rows
