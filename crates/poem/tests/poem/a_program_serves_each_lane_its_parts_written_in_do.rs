@@ -1,45 +1,37 @@
-//! The lane gate: a program serves each lane its older deployment does.
-//! For each deployment (its parts, its drafter) and each pick of a value for
-//! every switch, the older package's trace and the program's, with its parts
-//! cut alike, pinned to the pick, hash alike.
+//! The lane gate: a program serves each lane the program with its parts
+//! written in does. For each pick of parts and drafter and each pick of a
+//! value for every switch, that program's trace and the program's, with its
+//! parts cut alike, pinned to the pick, hash alike.
 
 use std::collections::BTreeSet;
 
-use poem::star::{Deploy, Knobs, Package, Program, Source, same_lanes};
-use poem::{Dtype, Platform, Precision};
+use poem::Platform;
+use poem::star::{Knobs, Program, Source, same_lanes};
 
+/// The program with the parts it serves written in: `{vision}` and `{mtp}`
+/// each `True` where it serves that part.
 const OLD: &str = r#"
-TOKENIZER = tokenizer(markers = [["<eos>"]])
+s = struct(
+    embed = embed(64, 16, dtype.bf16),
+    head = linear(16, 64, dtype.bf16),
+    echo = linear(16, 16, dtype.bf16),
+    vision = linear(16, 16, dtype.bf16) if {vision} else None,
+    mtp = linear(16, 64, dtype.bf16) if {mtp} else None,
+)
 
-SPECS = [
-    spec("m", tokenizer = TOKENIZER, hidden = 16, vocab = 64,
-         parts = ["vision"], drafters = ["mtp"],
-         schema = [schema(weights = dtype.bf16, kv = dtype.bf16)]),
-]
+def forward(s, inputs):
+    switch("stream", ["text", "echo"])
+    text = inputs.on(fact.switch("stream", "text"))
+    output("logits", s.head(s.embed(text.tokens())))
+    echo = inputs.on(fact.switch("stream", "echo"))
+    output("echo", s.echo(s.embed(echo.tokens())))
+    if s.vision != None:
+        output("vision", s.vision(s.embed(inputs.tokens())))
+    if s.mtp != None:
+        drafted = inputs.on(fact.drafts)
+        output("draft", s.mtp(s.embed(drafted.tokens())))
 
-def model(c, deploy):
-    w = deploy.weights[0]
-    s = struct(
-        embed = embed(c.vocab, c.hidden, w),
-        head = linear(c.hidden, c.vocab, w),
-        echo = linear(c.hidden, c.hidden, w),
-        vision = linear(c.hidden, c.hidden, w) if "vision" in deploy.parts else None,
-        mtp = linear(c.hidden, c.vocab, w) if deploy.drafter == "mtp" else None,
-    )
-
-    def forward(s, inputs):
-        switch("stream", ["text", "echo"])
-        text = inputs.on(fact.switch("stream", "text"))
-        output("logits", s.head(s.embed(text.tokens())))
-        echo = inputs.on(fact.switch("stream", "echo"))
-        output("echo", s.echo(s.embed(echo.tokens())))
-        if s.vision != None:
-            output("vision", s.vision(s.embed(inputs.tokens())))
-        if s.mtp != None:
-            drafted = inputs.on(fact.drafts)
-            output("draft", s.mtp(s.embed(drafted.tokens())))
-
-    return module(s, forward)
+MODEL = model(s, forward)
 "#;
 
 const ENTRY: &str = r#"
@@ -89,21 +81,13 @@ fn program(entry: &str) -> Program {
 }
 
 fn old(parts: &[&str], drafter: Option<&str>) -> poem::Trace {
-    let package = Package::new("old", &[("old.poem", OLD)]).unwrap_or_else(|e| panic!("{e:#}"));
-    let deploy = Deploy {
-        weights: vec![Precision::of(Dtype::Bf16)],
-        kv: Dtype::Bf16,
-        tp: 1,
-        ep: 1,
-        parts: parts.iter().map(|p| (*p).to_string()).collect(),
-        drafter: drafter.map(str::to_string),
-        yarn: None,
-        tap: None,
-        layers: None,
-        experts: None,
-    };
-    package
-        .trace("m", &deploy, "m", Platform::Cuda)
+    let said = |on: bool| if on { "True" } else { "False" };
+    let source = OLD
+        .replace("{vision}", said(parts.contains(&"vision")))
+        .replace("{mtp}", said(drafter == Some("mtp")));
+    let source = Source::files([("old.poem", source.as_str())]).unwrap();
+    Program::open(&source, "old.poem")
+        .and_then(|p| p.trace("m", Platform::Cuda, &Knobs::default()))
         .unwrap_or_else(|e| panic!("{e:#}"))
 }
 

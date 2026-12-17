@@ -430,19 +430,11 @@ fn check_routes(config: Option<&server::Config>) -> Checks {
 fn check_models(overlay_dir: Option<&Path>, kernels_dir: Option<&Path>) -> Checks {
     let mut out = Checks::new();
     match runtime::catalog::require() {
-        Ok(()) => {
-            let shipped = runtime::catalog::shipped_catalog();
-            out.push((
-                "shipped".to_string(),
-                format!(
-                    "{} model entries, {} packages, {} deployments",
-                    runtime::catalog::entries().len(),
-                    shipped.packages().len(),
-                    shipped.deployments().count()
-                ),
-                Status::Pass,
-            ));
-        }
+        Ok(()) => out.push((
+            "shipped".to_string(),
+            format!("{} model entries", runtime::catalog::entries().len()),
+            Status::Pass,
+        )),
         Err(why) => out.push(("shipped".to_string(), why.to_string(), Status::Fail)),
     }
     for why in runtime::catalog::shipped_faults() {

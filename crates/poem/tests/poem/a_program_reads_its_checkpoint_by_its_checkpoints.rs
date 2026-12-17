@@ -1,46 +1,9 @@
-//! A program's `checkpoints(b, s)` reads a checkpoint into the contract the
-//! older package's `checkpoints(m)` map reads it into; a tensor it misses is
-//! named; and its tokenizers' paths are recorded as the weights are read.
+//! A program's `checkpoints(b, s)` reads each tensor a checkpoint holds into
+//! its contract; a tensor it misses is named; and its tokenizers' paths are
+//! recorded as the weights are read.
 
-use poem::star::{Deploy, Knobs, Package, Program, Source};
-use poem::{Dtype, Platform, Precision};
-
-const OLD: &str = r#"
-TOKENIZER = tokenizer(markers = [["<eos>"]])
-
-SPECS = [
-    spec("m", tokenizer = TOKENIZER, hidden = 16, vocab = 64, layers = 2,
-         schema = [schema(weights = dtype.bf16, kv = dtype.bf16)]),
-]
-
-def model(c, deploy):
-    e = embed(c.vocab, c.hidden, deploy.weights[0])
-    s = struct(
-        embed = e,
-        head = e.as_linear(),
-        layers = [struct(q = linear(c.hidden, c.hidden, deploy.weights[0]), o = linear(c.hidden, c.hidden, deploy.weights[0])) for _ in range(c.layers)],
-    )
-
-    def forward(s, inputs):
-        x = s.embed(inputs.tokens())
-        for l in s.layers:
-            x = l.o(l.q(x))
-        output("logits", s.head(x))
-
-    return module(s, forward)
-
-def checkpoints(m):
-    return [
-        checkpoint(
-            "hf",
-            map = [
-                ("embed.weight", "embed"),
-                ("layers.{l}.q.weight", "layers.{l}.q"),
-                ("layers.{l}.o.weight", "layers.{l}.o"),
-            ],
-        ),
-    ]
-"#;
+use poem::Platform;
+use poem::star::{Knobs, Program, Source};
 
 const ENTRY: &str = r#"
 load("./lib/checkpoints.poem", "read_weight")
@@ -108,29 +71,16 @@ const ALL: [&str; 5] = [
 ];
 
 #[test]
-fn a_program_reads_the_contract_its_older_package_reads() {
+fn a_program_reads_each_tensor_its_checkpoint_holds() {
     let dir = tempfile::tempdir().unwrap();
     let src = checkpoint(dir.path(), &ALL);
-    let package = Package::new("old", &[("old.poem", OLD)]).unwrap_or_else(|e| panic!("{e:#}"));
-    let deploy = Deploy {
-        weights: vec![Precision::of(Dtype::Bf16)],
-        kv: Dtype::Bf16,
-        tp: 1,
-        ep: 1,
-        parts: Vec::new(),
-        drafter: None,
-        yarn: None,
-        tap: None,
-        layers: None,
-        experts: None,
-    };
-    let old = package
-        .import("m", &deploy, &src, Platform::Cuda)
-        .unwrap_or_else(|e| panic!("{e:#}"));
-    let new = program(ENTRY)
+    let contract = program(ENTRY)
         .import(&src, Platform::Cuda, &Knobs::default())
         .unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(format!("{old:?}"), format!("{new:?}"));
+    let said = format!("{contract:?}");
+    for name in ALL {
+        assert!(said.contains(name), "{name} is read: {said}");
+    }
 }
 
 #[test]

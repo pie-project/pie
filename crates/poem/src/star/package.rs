@@ -13,18 +13,16 @@ use std::sync::LazyLock;
 use starlark::environment::{FrozenModule, Globals, GlobalsBuilder, LibraryExtension, Module};
 use starlark::eval::{Evaluator, ReturnFileLoader};
 use starlark::syntax::{AstModule, Dialect};
-use starlark::values::{FrozenHeapName, OwnedFrozenValue};
+use starlark::values::FrozenHeapName;
 
-use crate::star::manifest::Manifest;
 use crate::star::module::{Stage, StageGuard};
-use crate::star::source::{Source, normalize};
+use crate::star::source::Source;
 
 /// The globals every file of a package is evaluated with: Starlark's own
 /// library, and every stage's builtins.
 pub(crate) fn globals() -> &'static Globals {
     static ALL: LazyLock<Globals> = LazyLock::new(|| {
         base()
-            .with(crate::star::manifest::manifest)
             .with(crate::star::layout::layout)
             .with(crate::star::module::globals)
             .with(crate::star::state::globals)
@@ -51,167 +49,6 @@ pub(crate) fn base() -> GlobalsBuilder {
     ])
     .with(crate::star::layout::numbers)
     .with(crate::star::layout::dtypes)
-}
-
-/// A model package, its files frozen.
-pub struct Package {
-    name: String,
-    /// Each file by the name it was given (`//lib/…` as it was spelled), for
-    /// the digest and [`Package::files`].
-    sources: BTreeMap<String, String>,
-    /// Each file by its path under the package's root (`lib/…`), which a
-    /// `load` names.
-    modules: BTreeMap<String, FrozenModule>,
-    /// What each file binds by `load`, which is another file's, not its own.
-    loaded: BTreeMap<String, BTreeSet<String>>,
-    manifest: Manifest,
-}
-
-impl Package {
-    /// The package `name` of `files` (file name, source). A name is a path
-    /// under the package's root, `//lib/x` and `//pie/codec.poem` spelling
-    /// `lib/x` and `lib/codec.poem`.
-    pub fn new(name: &str, files: &[(&str, &str)]) -> anyhow::Result<Package> {
-        // By path, each with the name it is spelled by in the digest: the
-        // first given, the codec always by its older one, so a release's
-        // digest does not move with the codec's file.
-        let mut spelled: BTreeMap<String, (String, String)> = BTreeMap::new();
-        for (file, text) in files {
-            let key = normalize(None, file)?;
-            let spelling = if key == CODEC_PATH {
-                CODEC_SPELLING.to_string()
-            } else {
-                (*file).to_string()
-            };
-            match spelled.get(&key) {
-                Some((_, held)) if held != text => anyhow::bail!(
-                    "the package `{name}` holds two texts of `{key}` (one as `{file}`)"
-                ),
-                Some(_) => {}
-                None => {
-                    spelled.insert(key, (spelling, (*text).to_string()));
-                }
-            }
-        }
-        spelled
-            .entry(CODEC_PATH.to_string())
-            .or_insert_with(|| (CODEC_SPELLING.to_string(), CODEC.to_string()));
-        let source = Source::Files(
-            spelled
-                .iter()
-                .map(|(key, (_, text))| (key.clone(), text.clone()))
-                .collect(),
-        );
-        let mut evaluated = Evaluated::default();
-        // The package's own files, and the importer's codecs it is always
-        // read with; a library file is frozen only as one of these loads it,
-        // so a catalog does not evaluate every `lib/` file once a package.
-        for file in spelled
-            .keys()
-            .filter(|file| !is_library(file) || *file == CODEC_PATH)
-        {
-            if *file != CODEC_PATH
-                && let Some(text) = source_text(&source, file)
-                && is_entry(text)
-            {
-                anyhow::bail!(
-                    "`{name}/{file}` binds `MODEL`: it is a program's entry, which \
-                     `Program::open` reads, not a package's file"
-                );
-            }
-            evaluated.freeze(name, file, &source, Stage::TopLevel, &mut Vec::new())?;
-        }
-        let Evaluated {
-            modules, loaded, ..
-        } = evaluated;
-        let manifest = match defining(name, &modules, &loaded, "SPECS")? {
-            Some(file) => Manifest::of(name, &modules[file])?,
-            None => Manifest::default(),
-        };
-        // A library file no file of the package loads is not the package's:
-        // its digest follows what it reads, not every file `lib/` holds.
-        let sources = spelled
-            .into_iter()
-            .filter(|(file, _)| !is_library(file) || modules.contains_key(file))
-            .map(|(_, spelled)| spelled)
-            .collect();
-        Ok(Package {
-            name: name.to_string(),
-            sources,
-            modules,
-            loaded,
-            manifest,
-        })
-    }
-
-    /// The package's own files: not the importer's codecs, which every
-    /// package is built with and its digest still follows.
-    pub fn files(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.sources
-            .iter()
-            .filter(|(f, s)| !(*f == CODEC_SPELLING && *s == CODEC))
-            .map(|(f, s)| (f.as_str(), s.as_str()))
-    }
-
-    /// A digest of the name and files (the library files among them those
-    /// it loads): what an artifact records of its package.
-    #[must_use]
-    pub fn digest(&self) -> String {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(self.name.as_bytes());
-        for (file, source) in &self.sources {
-            hasher.update(&[0]);
-            hasher.update(file.as_bytes());
-            hasher.update(&[0]);
-            hasher.update(source.as_bytes());
-        }
-        hasher.finalize().to_hex().to_string()
-    }
-
-    /// What the package states of itself in its `MODELS` (and `PUBLISHED`).
-    #[must_use]
-    pub fn manifest(&self) -> &Manifest {
-        &self.manifest
-    }
-
-    /// The package's name.
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// The entry `name` (`layout`, `forward`, …): what the one file that
-    /// defines it defines, or none if no file does.
-    pub(crate) fn entry(&self, name: &str) -> anyhow::Result<Option<OwnedFrozenValue>> {
-        Ok(
-            match defining(&self.name, &self.modules, &self.loaded, name)? {
-                Some(file) => Some(self.modules[file].get(name)?),
-                None => None,
-            },
-        )
-    }
-
-    /// The entry `name`, which the package must define.
-    pub(crate) fn required(&self, name: &str) -> anyhow::Result<OwnedFrozenValue> {
-        self.entry(name)?
-            .ok_or_else(|| anyhow::anyhow!("the package `{}` defines no `{name}`", self.name))
-    }
-
-    /// A symbol exported by the importer's codecs (`lib/codec.poem`, e.g. `mapped`).
-    pub(crate) fn codec_symbol(&self, name: &str) -> anyhow::Result<OwnedFrozenValue> {
-        self.modules
-            .get(CODEC_PATH)
-            .ok_or_else(|| anyhow::anyhow!("codec module `{CODEC_PATH}` missing"))?
-            .get(name)
-            .map_err(|e| anyhow::anyhow!("codec symbol `{name}` missing: {e}"))
-    }
-}
-
-fn source_text<'s>(source: &'s Source, key: &str) -> Option<&'s str> {
-    match source {
-        Source::Files(files) => files.get(key).map(String::as_str),
-        Source::Dir(_) => None,
-    }
 }
 
 /// Files evaluated and frozen, each once, by its path under the root.
@@ -336,21 +173,19 @@ pub(crate) fn is_library(key: &str) -> bool {
 }
 
 /// Whether `text` is a program's entry: a file that defines `model` taking
-/// the program's arguments ([`entry_parameters`]) or binds `MODEL` at its top, and binds no
-/// `SPECS` (a package's file, in the older style, may define the first only
-/// beside the second).
+/// the program's arguments ([`entry_parameters`]) or binds `MODEL` at its top.
 #[must_use]
 pub fn is_entry(text: &str) -> bool {
     let Ok(ast) = AstModule::parse("entry", text.to_string(), &Dialect::Extended) else {
         return false;
     };
     let bound = top_level_bindings(&ast);
-    (bound.contains("MODEL") || entry_parameters(&ast).is_some()) && !bound.contains("SPECS")
+    bound.contains("MODEL") || entry_parameters(&ast).is_some()
 }
 
 /// The files of the models directory `models` an entry may load: every file
 /// under its `lib/`, keyed `lib/<name>`, and every file at its top that
-/// binds neither `MODEL` nor `SPECS` (an older package), keyed by its name: a
+/// binds no `MODEL`, keyed by its name: a
 /// family's code, wherever it lives, a family's `def model(...)` entry among
 /// them, since another entry may load it. For a test that opens an entry,
 /// its text edited, beside them.
@@ -383,7 +218,7 @@ pub fn shared_files(models: &std::path::Path) -> anyhow::Result<Vec<(String, Str
     for (name, text) in poems(models)? {
         let shared = AstModule::parse(&name, text.clone(), &Dialect::Extended)
             .map(|ast| top_level_bindings(&ast))
-            .is_ok_and(|bound| !bound.contains("MODEL") && !bound.contains("SPECS"));
+            .is_ok_and(|bound| !bound.contains("MODEL"));
         if shared {
             files.push((name, text));
         }
@@ -465,36 +300,7 @@ pub(crate) fn entry_parameters(ast: &AstModule) -> Option<Vec<String>> {
 /// Where the importer's codecs sit under a root, and the name a package's
 /// digest spells them by.
 pub(crate) const CODEC_PATH: &str = "lib/codec.poem";
-const CODEC_SPELLING: &str = "//pie/codec.poem";
 
 /// The importer's codecs: how a release stores its quantized weights.
 /// Embedded until the models directory is read at boot.
 pub(crate) const CODEC: &str = include_str!("../../../../models/lib/codec.poem");
-
-/// The one file of the package's own (`modules` but its libraries) that
-/// defines `name`, or none; two that do are refused, for an entry is the
-/// package's, not a file's.
-fn defining<'m>(
-    package: &str,
-    modules: &'m BTreeMap<String, FrozenModule>,
-    loaded: &BTreeMap<String, BTreeSet<String>>,
-    name: &str,
-) -> anyhow::Result<Option<&'m str>> {
-    let mut found = modules
-        .iter()
-        .filter(|(file, module)| {
-            !is_library(file)
-                && module.names().any(|n| n.as_str() == name)
-                && !loaded.get(*file).is_some_and(|names| names.contains(name))
-        })
-        .map(|(file, _)| file.as_str());
-    let first = found.next();
-    if let Some(second) = found.next() {
-        anyhow::bail!(
-            "the package `{package}` defines `{name}` in both `{}` and `{second}`; an entry is \
-             defined once",
-            first.expect("a first before a second")
-        );
-    }
-    Ok(first)
-}

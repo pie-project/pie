@@ -7,9 +7,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
-use poem::star::{Package, Shelf, Source};
+use poem::star::{Shelf, Source};
 pub use poem_compiler::catalog::{
     Catalog, Deployment, Refused, Stored, Tree, requantizes, strip_pp_suffix,
 };
@@ -21,13 +21,9 @@ struct Shipped {
     /// [`ship`] gave.
     dir: Option<PathBuf>,
     tree: Tree,
-    /// Every package, loaded once the first time something asks for the whole
-    /// un-overlaid catalog: a boot asks only for the package it serves
-    /// ([`package`]).
+    /// The whole un-overlaid catalog, read once the first time something
+    /// asks for it.
     catalog: OnceLock<Arc<Catalog>>,
-    /// The packages [`package`] loaded on their own before the whole catalog
-    /// was: each by name, `None` for one that does not load.
-    alone: Mutex<BTreeMap<String, Option<Arc<Package>>>>,
 }
 
 impl Shipped {
@@ -44,7 +40,6 @@ impl Shipped {
             dir,
             tree,
             catalog: OnceLock::new(),
-            alone: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -293,33 +288,6 @@ fn on_disk(dir: &Path) -> std::io::Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     walk(dir, "", &mut out)?;
     Ok(out)
-}
-
-/// The package `name`, as the catalog serves it: from the active overlay or
-/// whole catalog once loaded, else that package alone from the shipped tree
-/// with the `//lib/` files it loads, so a boot does not load every package to
-/// serve one.
-pub fn package(name: &str) -> Option<Arc<Package>> {
-    let shipped = shipped();
-    if let Some(catalog) = active_overlay().or_else(|| shipped.catalog.get().cloned()) {
-        return catalog.package(name).cloned();
-    }
-    let mut alone = shipped
-        .alone
-        .lock()
-        .expect("the served packages' lock poisoned");
-    if let Some(found) = alone.get(name) {
-        return found.clone();
-    }
-    let found = match Catalog::one_of_tree(&shipped.tree, name)? {
-        Ok(package) => Some(Arc::new(package)),
-        Err(why) => {
-            tracing::warn!("the shipped package `{name}` does not load: {why}");
-            None
-        }
-    };
-    alone.insert(name.to_string(), found.clone());
-    found
 }
 
 pub fn catalog() -> Arc<Catalog> {
@@ -592,7 +560,6 @@ pub fn serve_program(
 /// Serves `deployment`, a program's, in place of the one served: what a
 /// load composes of it under the config.
 pub fn serve(deployment: Deployment) {
-    debug_assert!(deployment.program().is_some());
     *PROGRAM
         .write()
         .expect("the served program's lock is poisoned") = Some(deployment);
@@ -619,14 +586,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_shipped_catalog_loads_its_program_entries_left_out() {
-        // A program's entry (`qwen35.poem`) lies among the packages: the
-        // catalog leaves it out.
+    fn the_shipped_tree_holds_the_program_entries() {
         assert!(shipped_tree().packages.iter().any(|(n, _)| n == "qwen35"));
         assert_eq!(shipped_faults(), []);
-        let catalog = shipped_catalog();
-        assert!(catalog.package("qwen4").is_some());
-        assert!(catalog.package("qwen35").is_none());
         require().unwrap();
     }
 
@@ -699,14 +661,6 @@ mod tests {
     }
 
     #[test]
-    fn an_overlay_of_a_program_entry_replaces_the_package_it_names() {
-        let entry = "MODEL = model(struct(), lambda s, inputs: None)\n";
-        let catalog = overlaid([("glm5.poem".to_string(), entry.to_string())]).unwrap();
-        assert!(catalog.package("glm5").is_none());
-        assert!(catalog.package("qwen4").is_some());
-    }
-
-    #[test]
     fn an_overlay_replaces_and_adds_packages() {
         let shipped = shipped_tree();
         let tree = shipped
@@ -730,8 +684,7 @@ mod tests {
         let shipped = shipped_tree();
         let (_, files) = shipped.packages.iter().find(|(n, _)| n == "qwen4").unwrap();
         let edited = format!("# edited\n{}", files[0].1);
-        let catalog = overlaid([("qwen4.poem".to_string(), edited)]).unwrap();
-        assert!(catalog.package("qwen4").is_some());
+        overlaid([("qwen4.poem".to_string(), edited)]).unwrap();
     }
 
     #[test]
@@ -740,12 +693,6 @@ mod tests {
             let refused = shipped_tree().overlay([(path.to_string(), String::new())]);
             assert!(refused.is_err(), "{path}");
         }
-    }
-
-    #[test]
-    fn an_overlay_refuses_a_package_that_does_not_load() {
-        let broken = overlaid([("qwen4.poem".to_string(), "def (\n".to_string())]);
-        assert!(broken.err().unwrap().0.contains("qwen4"));
     }
 
     #[test]
@@ -758,8 +705,7 @@ mod tests {
             format!("# custom\n{}", files[0].1),
         )
         .unwrap();
-        let loaded = overlaid(on_disk(tmp.path()).unwrap()).unwrap();
-        assert!(loaded.package("qwen4").is_some());
+        overlaid(on_disk(tmp.path()).unwrap()).unwrap();
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 }

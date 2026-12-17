@@ -1,6 +1,6 @@
 //! A program: one entry file that binds `MODEL = model(state, forward, ...)`,
 //! evaluated alone with the files it loads, each once. It names no
-//! deployment and states no `SPECS`; its sizes are its entry's arguments.
+//! deployment; its sizes are its entry's arguments.
 //!
 //! A program's files are evaluated where a layout is declared, so the entry
 //! may build its weights (`embed`, `linear`, `struct`, …) at its top, and they
@@ -937,12 +937,6 @@ impl Program {
             starlark::syntax::AstModule::parse(&key, text, &starlark::syntax::Dialect::Extended)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         let bound = top_level_bindings(&ast);
-        if bound.contains("SPECS") {
-            anyhow::bail!(
-                "`{key}` binds `SPECS`: it is a package in the older style, which `Package` reads, \
-                 not a program's entry"
-            );
-        }
         let parameters = crate::star::package::entry_parameters(&ast);
         let called = parameters.is_some();
         let takes_kv = parameters.is_some_and(|p| p.iter().any(|p| p == KV_DTYPE));
@@ -1376,8 +1370,7 @@ impl Program {
     }
 
     /// [`Program::import`], its weights stored as the compiler lowers them
-    /// (`lowering`), as [`crate::star::Package::import_lowered`] stores a
-    /// package's.
+    /// (`lowering`).
     pub fn import_lowered(
         &self,
         src: &ztensor::Source,

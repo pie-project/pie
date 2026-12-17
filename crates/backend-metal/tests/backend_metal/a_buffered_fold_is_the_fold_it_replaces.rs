@@ -20,32 +20,70 @@ fn fixture() -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-/// The micro model of the qwen4 package: its widths are toys, its layers
-/// the real model's kinds.
-const MICRO: &str = "qwen38-flash-next-micro";
+/// The family whose micro the fixture was generated for.
+const ENTRY: &str = "qwen38_flash_next.poem";
 
-fn package() -> &'static poem::star::Package {
-    poem_compiler::catalog::package_of(MICRO).expect("the qwen4 package holds its micro model")
+/// The micro the fixture holds, at the family's own widths but these: its
+/// widths toys, its layers the real model's kinds.
+const MICRO: &str = r#"    "micro": struct(**dict(
+        FULL,
+        layers = 4,
+        vocab = 256,
+        hidden = 64,
+        attn_every = 2,
+        q_heads = 4,
+        kv_heads = 2,
+        head_dim = 64,
+        rotary_dim = 16,
+        mrope_sections = [4, 2, 2],
+        k_heads = 2,
+        v_heads = 4,
+        k_dim = 16,
+        v_dim = 16,
+        lowrank = 16,
+        experts = 8,
+        top_k = 2,
+        inter = 32,
+        shared_inter = 32,
+        ple_layer = 2,
+        ple_heads_per_ngram = 2,
+        ple_base_vocab = 1000,
+        index_heads = 2,
+        index_head_dim = 16,
+        index_budget = 32,
+        eos = 3,
+    )),
+"#;
+
+/// The qwen4 family's program at the micro's widths.
+fn program() -> poem::star::Program {
+    let models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let entry = std::fs::read_to_string(models.join(ENTRY)).expect("the family's file is read");
+    let sizes = "SIZES = {\n";
+    assert!(entry.contains(sizes), "the family states its sizes");
+    let entry = entry.replacen(sizes, &format!("{sizes}{MICRO}"), 1);
+    let mut files = poem::star::shared_files(&models).expect("the shared files are read");
+    files.retain(|(name, _)| name != ENTRY);
+    files.push((ENTRY.to_string(), entry));
+    let source = poem::star::Source::files(files).expect("the files are held");
+    let args = poem::Args::parse(["size=micro"]).expect("the size parses");
+    poem::star::Program::open_with_args(&source, ENTRY, &args)
+        .unwrap_or_else(|why| panic!("the micro model opens: {why:#}"))
 }
 
-fn deploy() -> poem::star::Deploy {
-    poem::star::Deploy {
-        weights: vec![Dtype::Bf16.into()],
-        kv: Dtype::Bf16,
-        tp: 1,
-        ep: 1,
-        parts: vec![],
-        drafter: None,
-        yarn: None,
-        tap: None,
-        layers: None,
-        experts: None,
+/// The micro served as its bf16 fixture stores it, text alone.
+fn knobs() -> poem::star::Knobs {
+    poem::star::Knobs {
+        weights: Some(Dtype::Bf16),
+        kv: Some(Dtype::Bf16),
+        parts: Some(Default::default()),
+        ..poem::star::Knobs::default()
     }
 }
 
 fn traced() -> poem::Trace {
-    package()
-        .trace(MICRO, &deploy(), "qwen4-micro", Platform::Metal)
+    program()
+        .trace("qwen4-micro", Platform::Metal, &knobs())
         .unwrap_or_else(|why| panic!("the micro model traces: {why:#}"))
 }
 
@@ -97,8 +135,8 @@ fn ready() -> Option<Shell> {
     let trace = traced();
     let source =
         ztensor_compat::index(fixture.join("model.safetensors")).expect("the fixture opens");
-    let contract = package()
-        .import(MICRO, &deploy(), &source, Platform::Metal)
+    let contract = program()
+        .import(&source, Platform::Metal, &knobs())
         .expect("the micro text's import fits the fixture it was generated for");
     drop(source);
     let shell = load(trace.clone(), &contract, &fixture);

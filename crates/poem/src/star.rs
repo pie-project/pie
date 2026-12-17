@@ -26,9 +26,9 @@ mod tokenizers;
 mod values;
 
 pub use formats::Shared;
-pub use manifest::{Manifest, Model, Published, Tokenizer, dtype_of, precision_of};
+pub use manifest::{Model, Tokenizer, dtype_of, precision_of};
 pub use media::{Image, Media};
-pub use package::{Package, is_entry, shared_files};
+pub use package::{is_entry, shared_files};
 pub use paths::{AliasOf, aliases, renamed};
 pub use program::{Fit, Holding, Knobs, Program, Shelf, same_lanes};
 pub use run::{Deploy, ImageSpec};
