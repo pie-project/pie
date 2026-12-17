@@ -1,7 +1,7 @@
 # A miniature of DeepSeek-V4-Flash (`deepseek-ai/DeepSeek-V4-Flash`): five
 # layers, sixteen experts.
 
-load("./lib/deepseek4.poem", "deepseek4")
+load("./deepseek4.poem", "deepseek4")
 
 SIZE = struct(
     drafters = ["mtp"],
@@ -39,4 +39,5 @@ SIZE = struct(
     draft_experts = 16,
 )
 
-MODEL = deepseek4(SIZE)
+def model(kv_dtype = None):
+    return deepseek4(SIZE, kv_dtype = kv_dtype)

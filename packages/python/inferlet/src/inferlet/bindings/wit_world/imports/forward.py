@@ -58,6 +58,16 @@ the guest keeps its handle, so one decoded image may feed two passes.
 
 
 @dataclass
+class MediaAt:
+    """
+    A media span and where its run stands: `token-offset` is the row,
+    among the tokens the pass binds the lane, of the run's first token;
+    the run is the span's `token-count` rows from there.
+    """
+    token_offset: int
+    span: MediaSpan
+
+@dataclass
 class StateGeometry:
     """
     Where a pass's rows go and what they read. Every field is optional;
@@ -211,11 +221,12 @@ class ForwardPass:
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """
         raise NotImplementedError
-    def media(self, lane: int, spans: List[MediaSpan]) -> None:
+    def media(self, lane: int, spans: List[MediaAt]) -> None:
         """
-        The payloads of the media spans lane `lane`'s tokens carry, in
-        placeholder order; a count or run length that disagrees is refused
-        at `submit`.
+        The media spans lane `lane`'s tokens carry, each at its run. The
+        host reads no token to find a run: what ids fill it is the
+        caller's. Runs ascend and do not overlap; one that does, or that
+        reaches past the lane's tokens, is refused at `submit`.
         
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """

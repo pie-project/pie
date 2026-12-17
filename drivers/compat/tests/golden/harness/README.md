@@ -5,7 +5,7 @@ it is not compiled with `inferlet-wire`.
 
 The expected values are not hand-written. They are what the compat
 inferlets (`compat`, `compat-openai`, `compat-anthropic`, `compat-gemini`,
-once under `crates/builtins/inferlets`) answered, produced by running each
+once built into pie) answered, produced by running each
 adapter's own `main` natively with only its host boundary stubbed:
 
 - `compat::run` replays the scenario's scripted events and outcome per

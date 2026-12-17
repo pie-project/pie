@@ -119,7 +119,8 @@ impl Model {
         Ok(Opened {
             prompt: compat::prompt::Prompt {
                 tokens: prompt.tokens,
-                images: prompt.images,
+                images: Vec::new(),
+                at: Vec::new(),
                 ends: prompt.ends,
             },
             guide: matcher,

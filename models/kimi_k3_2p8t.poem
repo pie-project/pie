@@ -1,6 +1,6 @@
 # Kimi-K3 2.8T: the released model.
 
-load("./lib/kimi_k3.poem", "kimi_k3")
+load("./kimi_k3.poem", "kimi_k3")
 
 SIZE = struct(
     layers = 93,

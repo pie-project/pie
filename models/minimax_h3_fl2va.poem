@@ -1,6 +1,6 @@
 # MiniMax H3 FL2VA: the joint video-and-audio DiT with its Qwen3-VL text encoder.
 
-load("./lib/minimax_h3.poem", "minimax_h3")
+load("./minimax_h3.poem", "minimax_h3")
 
 SIZE = struct(
     dim = 5376,

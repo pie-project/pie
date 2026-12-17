@@ -1,6 +1,6 @@
 # convnext-tiny: the release's dimensions.
 
-load("./lib/convnext.poem", "convnext")
+load("./convnext.poem", "convnext")
 
 SIZE = struct(
     layers = 18,

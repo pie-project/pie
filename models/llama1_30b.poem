@@ -1,6 +1,6 @@
 # Llama 1 30B (`huggyllama/llama-30b`).
 
-load("./lib/llama.poem", "llama")
+load("./llama.poem", "llama")
 
 LLAMA1_30B = struct(
     layers = 60,

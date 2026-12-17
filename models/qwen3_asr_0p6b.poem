@@ -1,6 +1,6 @@
 # Qwen3-ASR 0.6B (`Qwen/Qwen3-ASR-0.6B`).
 
-load("./lib/qwen3_asr.poem", "qwen3_asr")
+load("./qwen3_asr.poem", "qwen3_asr")
 
 SIZE = struct(
     vocab = 151936,

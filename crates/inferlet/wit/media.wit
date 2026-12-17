@@ -1,35 +1,36 @@
-// Multimodal input — vision, video, audio. See MULTIMODAL.md.
+// Multimodal input — vision and audio.
 //
-// Part of the `pie:inferlet` package. The vendored copies live under the
-// builds' `deps/` trees (kept in sync via `scripts/sync-wit.sh` / `wit-deps`);
-// this file is the source of truth.
+// Part of the `pie:inferlet` package; this file is the source of truth.
 //
-// Model-agnostic by construction: the inferlet hands the host raw encoded
-// bytes (a PNG/JPEG, an animated GIF) and the host decodes, frames the still
-// as the bound model's package states, cuts it into patch rows and spells
-// it with the package's delimiters; the tower normalizes in the forward. An
-// inferlet never branches on the model. An encoded input becomes ordinary
-// context KV, so fork / snapshot / prefix-cache all apply for free;
-// the inferlet only ever holds a handle (pixels/features never cross into WASM
-// linear memory, and there are no placeholder ids THE GUEST SPELLS).
+// Model-agnostic by construction: the host CUTS, and nothing else. A driver
+// decodes a picture (`frames.decode`), sizes it as its model reads it
+// (`frames.resize`, `frames.crop` — the arithmetic of what size is the
+// driver's, never the host's) and hands the sized pixels here; the host cuts
+// them into the model's patches and blocks, as its program states them, and
+// the tower normalizes in the forward. An encoded input becomes ordinary
+// context KV, so fork / snapshot / prefix-cache all apply for free; the
+// inferlet only ever holds a handle (pixels/features never cross into WASM
+// linear memory).
 //
-// `tokens()` ANSWERS the bound model's delimiter + placeholder ids — the
-// span's full spelling, ready to splice — so a guest writes
-// `toks.extend(img.tokens())` and never types `<|vision_start|>`, never
-// counts a pad run, and never branches on which model it is bound to.
+// The host spells nothing. The tokens a span sits between and fills its run
+// with are the driver's, as its model's template writes them; the driver
+// then says where each run stands among the tokens it binds
+// (`forward-pass.media`'s `token-offset`), and the host reads no token to
+// find it.
 //
-// THE CACHE STATUTE. Two DIFFERENT images produce
-// IDENTICAL token lists — the run is `token-count` copies of one reserved pad
-// either way — so tokens alone are not a content key for anything holding a
+// THE CACHE STATUTE. Two DIFFERENT images occupy IDENTICAL token runs of
+// one size, so tokens alone are not a content key for anything holding a
 // media span. Any reuse keyed on tokens (a guest prefix tree, fork/snapshot
-// bookkeeping, a future host-side prefix cache) MUST fold `digest()` into its
-// key for any prefix that overlaps a media run, or it will serve one image's
-// KV for another's. `digest()` exists exactly so that obeying this costs one
-// call: it hashes the PREPROCESSED span — patches, not source bytes — so two
-// encodings of one picture collide, correctly, and two pictures do not.
+// bookkeeping, a future host-side prefix cache) MUST fold `digest()` into
+// its key for any prefix that overlaps a media run, or it will serve one
+// image's KV for another's. `digest()` exists exactly so that obeying this
+// costs one call: it hashes the PREPROCESSED span — patches, not source
+// bytes — so two encodings of one picture collide, correctly, and two
+// pictures do not.
 interface media {
 
     use types.{error};
+    use blob.{blob};
     use frames.{frames};
 
     // A visual span's extent in merged-token units.
@@ -39,132 +40,58 @@ interface media {
         w: u32,
     }
 
-    // A host-side handle to a cut still image (also used for one decoded
-    // video frame). `from-bytes` decodes, frames and cuts it as the bound
-    // model's package states, so the layout queries below are answerable
-    // synchronously, before the span is ever fed to a forward pass.
+    // A host-side handle to a cut still image, so the layout queries below
+    // are answerable synchronously, before the span is ever fed to a forward
+    // pass.
     resource image {
 
-        // Encoded still image (PNG / JPEG / …). The host decodes it, frames
-        // it by the package's `frame` and cuts it into patch rows. Errors if
-        // the model reads no stills or the bytes don't decode.
-        from-bytes: static func(bytes: list<u8>)
-            -> result<image, error>;
-
-        // A one-frame `frames` as `from-bytes` reads an encoded still: pixels
-        // a process made, or a client uploaded, go on to a model with no
-        // codec between. Errors on more than one frame.
+        // A one-frame `frames`, cut as it is into the bound model's patches
+        // and blocks. Errors if the model reads no stills, on more than one
+        // frame, or on a side that is no whole number of the model's blocks:
+        // sizing it so is the caller's.
         from-frames: static func(f: borrow<frames>)
             -> result<image, error>;
 
-        // THE SPAN, AS THE SEQUENCE CARRIES IT: prefix + placeholder run
-        // (exactly `token-count` long) + suffix, in the bound model's own ids.
-        //
-        // This is the one ledger. A span enters the context
-        // as `toks.extend(img.tokens())` and as nothing else — no anchor list,
-        // no guest-side splicing of `prefix-tokens` around a run the guest
-        // built itself, no second bookkeeping structure beside the tokens. The
-        // handle then crosses again beside them, through
-        // `forward.forward-pass.media`, carrying only the payload.
-        //
-        // The ids are the host's answer, never the guest's spelling: the guest
-        // hardcodes nothing and stays model-agnostic. See the cache statute in
-        // this interface's header before keying anything on the result.
-        tokens: func() -> list<u32>;
-
         // A stable content hash of the PREPROCESSED span — patches, not source
         // bytes, so two encodings of one image collide correctly and two
-        // images do not. 32 bytes.
-        //
-        // Exists for the cache statute above: `tokens()` cannot tell two
-        // images apart and this can, cheaply, so a guest that caches across a
-        // media run has no excuse for keying on the run alone.
+        // images do not. 32 bytes. See the cache statute above.
         digest: func() -> list<u8>;
 
-        // Hidden-state rows / KV slots this visual span occupies.
-        //
-        // Introspection: `tokens()` already places exactly this many
-        // placeholders, so nothing on the happy path needs to ask.
+        // The token rows this visual span occupies: the run a driver puts in
+        // its tokens for it, at the offset it binds it at.
         token-count: func() -> u32;
 
         // How far the 1-D sequence cursor advances past this span. Equals
-        // token-count for Gemma (1-D RoPE); equals max(t, h, w) for Qwen
-        // (M-RoPE), where the next text token's three components all begin.
+        // token-count for a model placing its tokens in sequence; equals
+        // max(t, h, w) for one placing them by M-RoPE, where the next text
+        // token's three components all begin.
         position-span: func() -> u32;
 
         // Extent in merged-token units.
         grid: func() -> merged-grid;
-
-        // The delimiter tokens `tokens()` already placed around the run (e.g.
-        // Qwen `<|vision_start|>` / `<|vision_end|>`); empty for models that
-        // need none.
-        //
-        // Introspection, not a step: what a span will cost. Nothing on the
-        // happy path calls them.
-        prefix-tokens: func() -> list<u32>;
-        suffix-tokens: func() -> list<u32>;
     }
 
-    // A host-side handle to a decoded + sampled video clip. The host demuxes an
-    // animated container (e.g. GIF), uniformly samples up to `max-frames`
-    // frames, and sizes each frame at the model's per-frame soft-token budget.
-    // Each frame is an ordinary `image` span; the inferlet library splices them in order.
-    resource video {
-
-        // Encoded animated container (e.g. GIF). The host decodes every frame,
-        // uniformly samples `<= max-frames`, and preprocesses each per the bound
-        // model. Errors if the model has no vision front-end or the bytes don't
-        // decode as an animation.
-        from-bytes: static func(bytes: list<u8>,
-                                max-frames: u32) -> result<video, error>;
-
-        // Number of sampled frames.
-        frame-count: func() -> u32;
-
-        // The `index`-th sampled frame as an owned `image` span.
-        frame: func(index: u32) -> result<image, error>;
-
-        // Timestamp (seconds) of the `index`-th sampled frame.
-        timestamp: func(index: u32) -> f32;
-    }
-
-    // A host-side handle to a preprocessed audio clip. `from-bytes` decodes the
-    // container, resamples, and computes the model's log-mel features; the
-    // engine's audio encoder + projector turn them into soft-token KV. Like
-    // `image`, an encoded clip becomes ordinary context KV.
+    // A host-side handle to a preprocessed audio clip: the model's log-mel
+    // features, which the engine's audio encoder + projector turn into
+    // soft-token KV. Like `image`, an encoded clip becomes ordinary context
+    // KV.
     resource audio {
 
-        // Encoded audio (WAV / RIFF). The host decodes to mono PCM, resamples to
-        // the model's rate, and computes its log-mel features
-        // (Gemma4AudioFeatureExtractor). Errors if the model has no audio
+        // Encoded audio (WAV / RIFF) held in `b`, decoded where it is: the
+        // host decodes to mono PCM, resamples to the model's rate, and
+        // computes its log-mel features. Errors if the model has no audio
         // front-end or the bytes don't decode.
-        from-bytes: static func(bytes: list<u8>)
-            -> result<audio, error>;
-
-        // THE SPAN, AS THE SEQUENCE CARRIES IT — `image.tokens()`'s contract,
-        // with this model's audio delimiters and pad. One ledger for both
-        // modalities is why `forward.media` takes a variant rather than two
-        // verbs: audio joined the door without changing it.
-        tokens: func() -> list<u32>;
+        decode: static func(b: borrow<blob>) -> result<audio, error>;
 
         // A stable content hash of the PREPROCESSED clip — log-mel features,
         // not source bytes. The cache statute in this interface's header binds
         // audio runs exactly as it binds visual ones. 32 bytes.
         digest: func() -> list<u8>;
 
-        // Hidden-state rows / KV slots this clip occupies == audio soft tokens.
-        //
-        // Introspection: `tokens()` already places exactly this many.
+        // The token rows this clip occupies == audio soft tokens.
         token-count: func() -> u32;
 
-        // How far the 1-D sequence cursor advances past this clip. Equals
-        // token-count for Gemma (1-D RoPE).
+        // How far the 1-D sequence cursor advances past this clip.
         position-span: func() -> u32;
-
-        // The delimiter tokens `tokens()` already placed around the run (e.g.
-        // Gemma `<|audio>` / `<audio|>`); empty for models that need none.
-        // Introspection, like `image`'s — see the note there.
-        prefix-tokens: func() -> list<u32>;
-        suffix-tokens: func() -> list<u32>;
     }
 }

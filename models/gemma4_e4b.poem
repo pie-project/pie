@@ -1,7 +1,7 @@
 # Gemma 4 E4B (`google/gemma-4-E4B-it`): per-layer embeddings, a shared-KV
 # tail, its vision tower, and an EAGLE head.
 
-load("./lib/gemma4.poem", "gemma4")
+load("./gemma4.poem", "gemma4")
 
 E4B = struct(
     layers = 42,

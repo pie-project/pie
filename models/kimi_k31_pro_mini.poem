@@ -1,6 +1,6 @@
 # Kimi-K3.1 Pro's miniature: eight layers, 32 experts, AttnRes blocks of four.
 
-load("./lib/kimi_k3.poem", "kimi_k3")
+load("./kimi_k3.poem", "kimi_k3")
 
 SIZE = struct(
     layers = 8,

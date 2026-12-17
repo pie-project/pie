@@ -1,6 +1,6 @@
 # Gemma 4 12B, text only.
 
-load("./lib/gemma4.poem", "gemma4")
+load("./gemma4.poem", "gemma4")
 
 D12B = struct(
     layers = 48,

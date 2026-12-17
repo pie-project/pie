@@ -3,7 +3,7 @@
 # sliding ones, then a full one). Its checkpoint is its own, its routers as
 # wide as its experts.
 
-load("./lib/dots3_note.poem", "dots3_note")
+load("./dots3_note.poem", "dots3_note")
 
 DOTS3_NOTE_MINI = struct(
     layers = 6,

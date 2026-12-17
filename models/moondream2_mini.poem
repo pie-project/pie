@@ -1,6 +1,6 @@
 # Moondream 2's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
 
-load("./lib/moondream2.poem", "moondream2")
+load("./moondream2.poem", "moondream2")
 
 SIZE = struct(
     vocab = 16384,

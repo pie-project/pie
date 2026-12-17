@@ -71,7 +71,7 @@ def build_paths() -> list[tuple[Path, str]]:
     """Each directory a build reads, and the name its files go by; a later one
     may lie in an earlier one, and rustc takes the last that matches."""
     paths = [(ROOT, "/pie")]
-    for var in ("CARGO_TARGET_DIR", "PIE_BUILTINS_TARGET_DIR"):
+    for var in ("CARGO_TARGET_DIR", "PIE_WASM_TARGET_DIR"):
         if held := os.environ.get(var):
             paths.append((Path(os.path.abspath(held)), "/target"))
     paths.append((Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo"), "/cargo"))

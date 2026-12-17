@@ -1,6 +1,6 @@
 # vit-mini: a miniature of the family at test widths.
 
-load("./lib/vit.poem", "vit")
+load("./vit.poem", "vit")
 
 SIZE = struct(
     layers = 2,

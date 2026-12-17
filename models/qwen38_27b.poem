@@ -1,7 +1,7 @@
 # Qwen 3.8 27B: its vision tower, its MTP head, and two block drafters,
 # z-lab's DFlash2 and DSpark, drafting one at most; over Qwen 3.8's tokenizer.
 
-load("./lib/qwen35.poem", "qwen35", "QWEN38_TOKENIZER")
+load("./qwen35.poem", "qwen35", "QWEN38_TOKENIZER")
 
 D27B = struct(
     layers = 64,
@@ -65,4 +65,7 @@ D27B = struct(
     tokenizer = QWEN38_TOKENIZER,
 )
 
-MODEL = qwen35(D27B)
+def model(drafter = None):
+    """The size drafting by the one drafter `drafter` names (`mtp`, `self`,
+    or one of its block drafters, each its own block shape), or by none."""
+    return qwen35(D27B, drafters = [drafter] if drafter != None else [])

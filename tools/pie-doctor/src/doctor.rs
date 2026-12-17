@@ -191,6 +191,7 @@ pub fn run(opts: &DoctorOptions) -> Result<crate::ui::Answer> {
     );
     sections.push(("system", system));
     sections.push(("routes", check_routes(parsed_cfg)));
+    sections.push(("built-in inferlets", check_prefill()));
     sections.push(("models", check_models(models_dir, kernels_dir)));
     sections.push(("gpus", check_gpus(named_engine.as_deref())));
     sections.push((
@@ -314,32 +315,26 @@ fn check_config(loaded: Option<&LoadedConfig<'_>>) -> Checks {
             Status::Fail,
         ));
     }
-    if worker.model.spec.is_none() {
-        out.push((
-            "spec".into(),
-            "`[model] spec` names no program to serve the weights: state the entry \
-             (`spec = \"<entry>\"`) or pass it as `pie-server <entry> <weights>`"
-                .into(),
-            Status::Fail,
-        ));
-    }
-    let named = worker
-        .model
-        .spec
-        .as_deref()
-        .map(server::weights::artifact_named);
-    match server::weights::resolve(&worker.model.source, named.as_deref()) {
+    let arch = match worker.model.arch() {
+        Ok(arch) => match arch.open() {
+            Ok(program) => {
+                out.push(("arch".into(), program.identity(), Status::Pass));
+                Some(arch)
+            }
+            Err(why) => {
+                out.push(("arch".into(), why.0, Status::Fail));
+                None
+            }
+        },
+        Err(why) => {
+            out.push(("arch".into(), format!("{why:#}"), Status::Fail));
+            None
+        }
+    };
+    match server::weights::resolve(&worker.model.weights, arch.as_ref()) {
         Ok(resolved) => out.push((
             "weights".into(),
-            match resolved {
-                server::weights::Model::Artifact(path) => {
-                    format!("artifact {}", crate::ui::short_path(&path))
-                }
-                server::weights::Model::Snapshot(path) => format!(
-                    "raw snapshot {} — `ztensor import` packs a serving `.zt` artifact",
-                    crate::ui::short_path(&path)
-                ),
-            },
+            format!("artifact {}", crate::ui::short_path(resolved.path())),
             Status::Pass,
         )),
         Err(error) => out.push(("weights".into(), format!("{error}"), Status::Fail)),
@@ -375,6 +370,28 @@ fn absent_because(name: &str) -> String {
         "cerebras" => "not compiled — build with `--features cerebras`".to_string(),
         other => format!("unknown engine type `{other}`; this build knows: {KNOWN_ENGINES}"),
     }
+}
+
+/// The runtime's own `prefill` inferlet, read where the server reads it.
+fn check_prefill() -> Checks {
+    let name = runtime::offload::prefill::PROGRAM.to_string();
+    vec![
+        match daemon::paths::inferlet_component(server::translate::PREFILL_COMPONENT) {
+            Ok((path, _)) => (
+                name,
+                format!(
+                    "{} runs the passes other workers offload here",
+                    crate::ui::short_path(&path)
+                ),
+                Status::Pass,
+            ),
+            Err(why) => (
+                name,
+                format!("{why}; this worker runs no pass another offloads to it"),
+                Status::Warn,
+            ),
+        },
+    ]
 }
 
 /// The drivers `[routes]` mounts, each where it is mounted: the HTTP paths
@@ -699,18 +716,6 @@ mod tests {
     fn tuning_of(config: &str) -> Checks {
         let parsed: toml::Value = toml::from_str(config).unwrap();
         check_tuning_doc(Some(&parsed))
-    }
-
-    #[test]
-    fn every_built_in_is_one_the_runtime_runs() {
-        for builtin in builtins::all() {
-            assert_eq!(
-                builtin.name,
-                runtime::offload::prefill::PROGRAM,
-                "{} is built in but the runtime runs no such program",
-                builtin.name
-            );
-        }
     }
 
     #[test]

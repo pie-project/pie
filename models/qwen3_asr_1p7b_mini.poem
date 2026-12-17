@@ -1,6 +1,6 @@
 # Qwen3-ASR 1.7B as a miniature: its first two thinker layers and two encoder layers, at the release's widths.
 
-load("./lib/qwen3_asr.poem", "qwen3_asr")
+load("./qwen3_asr.poem", "qwen3_asr")
 
 SIZE = struct(
     vocab = 151936,

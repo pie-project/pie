@@ -1,7 +1,7 @@
 # A Mistral 3 miniature: four layers, one in four full and the rest over a
 # 512-row window, and a two-block tower, at a test fixture's widths.
 
-load("./lib/mistral3.poem", "mistral3")
+load("./mistral3.poem", "mistral3")
 
 MISTRAL3_MINI = struct(
     layers = 4,

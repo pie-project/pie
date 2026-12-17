@@ -125,6 +125,7 @@ fn bank(
             Dtype::U4g64,
         ),
         mpp_codes: None,
+        gains: None,
         scales: Tensor::new(
             bound(device, handles, &p.scales, keep),
             N,

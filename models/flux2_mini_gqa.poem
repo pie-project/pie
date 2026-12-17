@@ -1,7 +1,7 @@
 # FLUX.2's miniature with grouped-query text attention: three taps, each
 # projected into the context.
 
-load("./lib/flux2.poem", "flux2")
+load("./flux2.poem", "flux2")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
 
 FLUX2_MINI_GQA = struct(

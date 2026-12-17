@@ -111,6 +111,13 @@ jobs:
       # search of minutes each that the one process keeps for every later
       # test. Under nextest, a process to a test, each searched them again:
       # 4 to 8 minutes a test.
+      # A build of pie builds no wasm: the tests that boot on a stock policy
+      # or read a driver read these, staged in the checkout.
+      - name: drivers, inferlets and policies
+        run: |
+          bash scripts/build-drivers.sh
+          bash scripts/build-inferlets.sh
+          bash scripts/build-policies.sh
       - name: cargo test
         run: |
           cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --no-fail-fast \
@@ -161,6 +168,9 @@ jobs:
       - shell: bash
         run: |
           cargo build -p pie -p pie-controller -p pie-gateway -p pie-pool -p ztensor-cli
+          bash scripts/build-drivers.sh
+          bash scripts/build-inferlets.sh
+          bash scripts/build-policies.sh
           cargo test -p pie
           cargo test -p server --no-default-features
 
@@ -192,7 +202,7 @@ jobs:
           bash ../../../scripts/build-share.sh python/pie/share/pie
           maturin build --no-default-features --out dist
           python -m pip install -e ../client dist/*.whl
-          python -c "from pie import _engine, server; from pie.config import Config; print(Config().to_toml()); assert all((server._SHARE_DIR / f).is_file() for f in ('policies/default.wasm', 'drivers/chatml.wasm', 'models/qwen35_d0p8b.poem')), 'the wheel ships no share/pie'"
+          python -c "from pie import _engine, server; from pie.config import Config; print(Config().to_toml()); assert all((server._SHARE_DIR / f).is_file() for f in ('policies/default.wasm', 'drivers/chatml.wasm', 'models/qwen35.poem')), 'the wheel ships no share/pie'"
           python -c "import asyncio, pie.server as s; asyncio.run(s.Server(s.Config()).__aenter__())" 2>&1 | grep -q 'config' && echo "a bad config is refused"
           [ ! -d ../../../importers ] || python -c "from pie import server; assert any((server._SHARE_DIR / 'importers').glob('*.star')), 'the wheel ships no importers'"
 
@@ -350,7 +360,7 @@ jobs:
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
       # The tab boots a random-weight miniature on SwiftShader; the artifact
-      # is what `ztensor import --platform wgpu --spec qwen35_tiny` packs,
+      # is what `ztensor import --platform wgpu --spec "qwen35(size=tiny)"` packs,
       # served as stored by that entry (`spec=`).
       - name: serve in Chromium
         run: |
@@ -358,7 +368,7 @@ jobs:
           cargo build --release -p ztensor-cli
           python3 scripts/tiny_qwen35.py "$RUNNER_TEMP/snapshot" --tokenizer ~/qwen35-tokenizer
           mkdir -p tests/browser/models
-          target/release/ztensor import "$RUNNER_TEMP/snapshot" --platform wgpu --spec qwen35_tiny --weights u4g64 --out tests/browser/models/tiny.wgpu.zt
+          target/release/ztensor import "$RUNNER_TEMP/snapshot" --platform wgpu --spec "qwen35(size=tiny)" --weights u4g64 --out tests/browser/models/tiny.wgpu.zt
           ./packages/javascript/server-web/build.sh release
           mkdir -p "$RUNNER_TEMP/lang-root"
           for l in python javascript; do tar xzf "$RUNNER_TEMP/languages/pie-language-$l.tar.gz" -C "$RUNNER_TEMP/lang-root"; done
@@ -372,10 +382,10 @@ jobs:
           # Temporary: the load times resident_workgroups even with measure = false
           # (~870 s on SwiftShader); the timeout goes back to 900 s once that's fixed.
           node tests/browser/tools/headless.mjs . --timeout 1800000 \
-            "tests/browser/transport.html?n=20&model=models/tiny.wgpu.zt&spec=qwen35_tiny" \
-            "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.wgpu.zt&spec=qwen35_tiny&config=budget_device%20%3D%20%221GiB%22%2C%20measure%20%3D%20false" \
-            "tests/browser/server.html?model=models/tiny.wgpu.zt&spec=qwen35_tiny&measure=false" \
-            "tests/browser/chat.html?model=models/tiny.wgpu.zt&spec=qwen35_tiny&measure=false"
+            "tests/browser/transport.html?n=20&model=models/tiny.wgpu.zt&spec=qwen35(size%3Dtiny)" \
+            "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.wgpu.zt&spec=qwen35(size%3Dtiny)&config=budget_device%20%3D%20%221GiB%22%2C%20measure%20%3D%20false" \
+            "tests/browser/server.html?model=models/tiny.wgpu.zt&spec=qwen35(size%3Dtiny)&measure=false" \
+            "tests/browser/chat.html?model=models/tiny.wgpu.zt&spec=qwen35(size%3Dtiny)&measure=false"
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
 

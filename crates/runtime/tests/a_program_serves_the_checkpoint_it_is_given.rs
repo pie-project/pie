@@ -1,4 +1,4 @@
-//! A program (`[model] spec`) serves the checkpoint it is given, as stored:
+//! A program (`[model] arch`) serves the checkpoint it is given, as stored:
 //! every lookup of its deployment by name finds it, its load traces it and
 //! its contract reads the checkpoint by it, on one rank, its kv the config's.
 //!
@@ -46,7 +46,7 @@ fn checkpoint(dir: &Path) -> std::path::PathBuf {
     path
 }
 
-fn spec(dir: &Path) -> String {
+fn spec(dir: &Path) -> runtime::arch::Arch {
     let lib = dir.join("lib");
     std::fs::create_dir_all(&lib).unwrap();
     std::fs::write(
@@ -61,7 +61,16 @@ fn spec(dir: &Path) -> String {
     .unwrap();
     let entry = dir.join("tiny_lm.poem");
     std::fs::write(&entry, ENTRY).unwrap();
-    entry.to_str().unwrap().to_string()
+    runtime::arch::Arch::new(entry.to_str().unwrap(), poem::Args::new())
+}
+
+/// The source records of an artifact imported for `arch` under `args`.
+fn imported_for(arch: &str, args: &[(&str, &str)]) -> Records {
+    let args = args
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    Records::of("cuda").with_source(arch, &args, "")
 }
 
 fn load(overrides: &Overrides, weights: &Path) -> anyhow::Result<engine::load::LoadRequest> {
@@ -83,8 +92,8 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     let spec = spec(home.path());
     let weights = checkpoint(home.path());
 
-    let served = runtime::catalog::serve_program(&spec, &weights, None, None)
-        .unwrap_or_else(|e| panic!("{e}"));
+    let served =
+        runtime::catalog::serve_program(&spec, &weights, None).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(served.name, "tiny_lm");
     assert_eq!(served.origin_name(), "tiny_lm.poem");
     assert_eq!(served.model.layers, 3);
@@ -126,17 +135,17 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     let why = load(&two, &weights).unwrap_err();
     assert!(format!("{why:#}").contains("one rank"), "{why:#}");
 
-    // An artifact that states no entry it was imported for is imported
-    // again.
+    // An artifact that records no architecture it was imported for is
+    // imported again.
     let artifact = home.path().join("entryless.zt");
     Writer::create_serving(&artifact, &Default::default(), Records::of("cuda"))
         .unwrap()
         .finish()
         .unwrap();
-    let Err(why) = runtime::catalog::serve_program(&spec, &artifact, None, None) else {
-        panic!("an artifact stating no entry is refused");
+    let Err(why) = runtime::catalog::serve_program(&spec, &artifact, None) else {
+        panic!("an artifact stating no architecture is refused");
     };
-    assert!(why.0.contains("states no program entry"), "{}", why.0);
+    assert!(why.0.contains("states no architecture"), "{}", why.0);
 
     // An artifact a target of it was imported to serves as stored: its
     // objects state their formats, and its records its layout and entry.
@@ -144,7 +153,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     let mut writer = Writer::create_serving(
         &imported,
         &Default::default(),
-        Records::of("cuda").with_source("tiny_lm", ""),
+        imported_for("tiny_lm.poem", &[]),
     )
     .unwrap();
     for (id, name) in ["embed", "head"].into_iter().enumerate() {
@@ -166,7 +175,7 @@ fn a_program_serves_the_checkpoint_it_is_given() {
         writer.add_tensor(&decl, &vec![0u8; 64 * 16 * 2]).unwrap();
     }
     writer.finish().unwrap();
-    let served = runtime::catalog::serve_program(&spec, &imported, None, Some(Platform::Cuda))
+    let served = runtime::catalog::serve_program(&spec, &imported, Some(Platform::Cuda))
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(served.name, "tiny_lm");
     assert_eq!(
@@ -177,29 +186,62 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     let contract = contract_for(&loaded.trace, &imported).unwrap_or_else(|e| panic!("{e}"));
     assert!(contract.tensors.iter().any(|t| t.name == "head"));
     // The platform is the layout's backend where the boot names none.
-    runtime::catalog::serve_program(&spec, &imported, None, None).unwrap_or_else(|e| panic!("{e}"));
-    // One imported from another entry is refused by name.
-    let other = home.path().join("other.zt");
-    Writer::create_serving(
-        &other,
+    runtime::catalog::serve_program(&spec, &imported, None).unwrap_or_else(|e| panic!("{e}"));
+    // One imported for another architecture, or under other arguments, is
+    // refused by name; a kv dtype is the boot's to state.
+    for (name, records, said) in [
+        (
+            "other.zt",
+            imported_for("qwen35_tiny.poem", &[]),
+            "imported for `--arch qwen35_tiny.poem`",
+        ),
+        (
+            "argued.zt",
+            imported_for("tiny_lm.poem", &[("layers", "2")]),
+            "under `-a layers=2`",
+        ),
+    ] {
+        let other = home.path().join(name);
+        Writer::create_serving(&other, &Default::default(), records)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let Err(why) = runtime::catalog::serve_program(&spec, &other, None) else {
+            panic!("{name}: an artifact of another architecture is refused");
+        };
+        assert!(why.0.contains(said), "{name}: {}", why.0);
+    }
+    let kv = home.path().join("kv.zt");
+    let mut writer = Writer::create_serving(
+        &kv,
         &Default::default(),
-        Records::of("cuda").with_source("qwen35_tiny", ""),
+        imported_for("tiny_lm.poem", &[("kv_dtype", "e4m3")]),
     )
-    .unwrap()
-    .finish()
     .unwrap();
-    let Err(why) = runtime::catalog::serve_program(&spec, &other, None, None) else {
-        panic!("an artifact of another entry is refused");
-    };
-    assert!(
-        why.0.contains("`qwen35_tiny`") && why.0.contains("state `[model] spec = \"qwen35_tiny\"`"),
-        "{}",
-        why.0
-    );
+    for (id, name) in ["embed", "head"].into_iter().enumerate() {
+        let decl = checkpoint::types::TensorDecl {
+            id: checkpoint::types::TensorId(id as u32),
+            name: name.to_string(),
+            shape: vec![64, 16],
+            encoding: checkpoint::types::Encoding::Raw(Dtype::Bf16),
+            alignment: 256,
+            visibility: checkpoint::types::Visibility::Public,
+        };
+        writer.plane_of(
+            name,
+            ztensor::format::plane_of::PlaneOf {
+                format: Dtype::Bf16.spelling().to_string(),
+                role: ztensor::format::plane_of::Role::Codes,
+            },
+        );
+        writer.add_tensor(&decl, &vec![0u8; 64 * 16 * 2]).unwrap();
+    }
+    writer.finish().unwrap();
+    runtime::catalog::serve_program(&spec, &kv, None).unwrap_or_else(|e| panic!("{e}"));
 
     // It registers with no template: a driver assembles its turns, and the
     // host's chat, tools and grammars refuse it by name.
-    runtime::catalog::serve_program(&spec, &weights, None, None).unwrap_or_else(|e| panic!("{e}"));
+    runtime::catalog::serve_program(&spec, &weights, None).unwrap_or_else(|e| panic!("{e}"));
     runtime::model::register(
         "tiny_lm".to_string(),
         "tiny_lm",
@@ -213,9 +255,6 @@ fn a_program_serves_the_checkpoint_it_is_given() {
             window_state: false,
         },
         runtime::model::EtaCaps {
-            draft_block: 0,
-            draft_mask_token: 0,
-            draft_proposals_from: 0,
             has_attn_page_mask: false,
             pages_per_lane: false,
             hold_for_arrivals: false,
@@ -248,26 +287,32 @@ fn a_program_serves_the_checkpoint_it_is_given() {
     )
     .unwrap_or_else(|e| panic!("a program's deployment registers: {e:#}"));
 
-    // A spec naming no entry is refused.
-    let Err(why) = runtime::catalog::serve_program("no_such_model", &weights, None, None) else {
-        panic!("a spec naming no entry is refused");
+    // An architecture naming no model is refused.
+    let none = runtime::arch::Arch::new("no_such_model.poem", poem::Args::new());
+    let Err(why) = runtime::catalog::serve_program(&none, &weights, None) else {
+        panic!("an architecture naming no model is refused");
     };
-    assert!(why.0.contains("names no model entry"), "{}", why.0);
+    assert!(
+        why.0.contains("no installed model is so named"),
+        "{}",
+        why.0
+    );
 }
 
 #[test]
 fn a_server_serves_a_bare_entry_and_refuses_a_target_s_test_spelling() {
-    let Err(why) = runtime::catalog::open_spec("qwen35_d0p8b-vision-bf16-kv-bf16") else {
+    let Err(why) = runtime::catalog::open_spec("qwen35(size=d0p8b)-vision-bf16-kv-bf16") else {
         panic!("a server serves the catalog's test spelling of a target")
     };
     assert!(why.0.contains("test spelling"), "{}", why.0);
-    assert!(why.0.contains("`qwen35_d0p8b`"), "{}", why.0);
+    assert!(why.0.contains("`qwen35(size=d0p8b)`"), "{}", why.0);
 }
 
 #[test]
 fn a_bare_entry_opens_from_the_models_shipped() {
-    let program = runtime::catalog::open_spec("qwen35_tiny").unwrap_or_else(|e| panic!("{}", e.0));
-    assert_eq!(program.entry(), "qwen35_tiny.poem");
+    let program =
+        runtime::catalog::open_spec("qwen35(size=tiny)").unwrap_or_else(|e| panic!("{}", e.0));
+    assert_eq!(program.identity(), "qwen35.poem size=tiny");
     assert_eq!(program.depth(), Some(4));
     let Err(why) = runtime::catalog::open_spec("no_such_entry") else {
         panic!("an entry pie does not ship is refused");
@@ -275,8 +320,9 @@ fn a_bare_entry_opens_from_the_models_shipped() {
     assert!(why.0.contains("no_such_entry.poem"), "{}", why.0);
 }
 
-/// An artifact a program's target was imported to serves by that entry,
-/// which the boot states: a load that states none is told which.
+/// An artifact a program's target was imported to serves by that
+/// architecture, which the boot states: a load that states none is told
+/// which.
 #[test]
 fn an_artifact_names_the_entry_it_serves_by() {
     let home = tempfile::tempdir().unwrap();
@@ -284,14 +330,14 @@ fn an_artifact_names_the_entry_it_serves_by() {
     Writer::create_serving(
         &path,
         &Default::default(),
-        Records::of("cuda").with_source("tiny_lm", ""),
+        imported_for("tiny_lm.poem", &[("size", "4b")]),
     )
     .unwrap()
     .finish()
     .unwrap();
     let why = runtime::engine::load::identify(&path, Platform::Cuda).unwrap_err();
     assert!(
-        format!("{why:#}").contains("state `[model] spec = \"tiny_lm\"`"),
+        format!("{why:#}").contains("imported for `--arch tiny_lm.poem -a size=4b`"),
         "{why:#}"
     );
 }

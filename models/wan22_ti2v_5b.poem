@@ -1,7 +1,7 @@
 # Wan 2.2 TI2V-5B: the Wan video DiT over UMT5-XXL, with Wan 2.2's residual
 # 48-channel VAE.
 
-load("./lib/wan2.poem", "wan2")
+load("./wan2.poem", "wan2")
 
 WAN22_TI2V_5B = struct(
     layers = 24,

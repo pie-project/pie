@@ -68,7 +68,7 @@ fn a_dense_model_answers_bit_for_bit() {
 /// build.
 #[test]
 fn a_gated_delta_hybrid_answers_bit_for_bit() {
-    run("qwen35_tiny", None, 256, None);
+    run("qwen35(size=tiny)", None, 256, None);
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn a_wide_model_answers_bit_for_bit_past_a_tall_prompt() {
 fn a_wide_hybrid_answers_bit_for_bit() {
     // conv and delta state of real widths (6144 conv channels): the decode
     // conv by the pool's Mosaic kernel, the delta step by its own
-    run("qwen35_d0p8b", Some(4), 512, None);
+    run("qwen35(size=d0p8b)", Some(4), 512, None);
 }
 
 #[test]
@@ -98,7 +98,12 @@ fn a_windowed_model_answers_bit_for_bit_past_its_window() {
 #[test]
 fn a_windowed_sink_model_answers_bit_for_bit_past_its_window() {
     // gpt-oss: a window of 128 rows beside full attention, learned sinks
-    run("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16", None, 1024, Some(300));
+    run(
+        "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        None,
+        1024,
+        Some(300),
+    );
 }
 
 /// Prompts a sequence, decodes two steps, then decodes on: with `park`, its
@@ -274,7 +279,7 @@ fn a_parked_working_set_decodes_on_as_it_would_have() {
         return;
     };
     let dir = std::env::temp_dir().join(format!("pie-xla-park-{}", std::process::id()));
-    for name in ["qwen3-micro-text", "qwen35_tiny"] {
+    for name in ["qwen3-micro-text", "qwen35(size=tiny)"] {
         let stayed = parked(name, false, None, false);
         let moved = parked(name, true, Some(&dir), false);
         assert!(

@@ -1,17 +1,18 @@
 """
 Multimodal input — ``pie:inferlet/media``.
 
-The inferlet hands the host raw encoded bytes (:meth:`Image.from_bytes` for
-PNG/JPEG, :meth:`Video.from_bytes` for animated GIF, :meth:`Audio.from_bytes`
-for WAV) and the host decodes + preprocesses per the bound model. A span
-enters the sequence as the token run its handle answers, and the handle
-crosses again beside the tokens (``ForwardPass.media(0, [img])``) to carry the
-payload::
+The host decodes and resamples (``frames.Frames.decode``, ``resize``,
+``crop``) and cuts a still a driver laid out into the bound model's patches
+(:meth:`Image.from_frames`); what size a family reads a still at, and the
+tokens its run is spelled with, are the driver's. A span's run enters the
+sequence as the driver spells it, and the handle crosses again beside the
+tokens at the run's offset (``ForwardPass.media(0, [(offset, img)])``)::
 
-    img = media.Image.from_bytes(png)
-    toks = model.encode("Describe: ") + img.tokens() + model.encode(" briefly.")
-    fwd.embed(tokens_ch, indptr_ch)
-    fwd.media(0, [img])
+    still = frames.Frames.decode(png).resize(448, 448, frames.Filter.BICUBIC)
+    img = media.Image.from_frames(still)
+    head = model.encode("Describe: ") + [vision_start]
+    toks = head + [image_pad] * img.token_count() + [vision_end]
+    fwd.media(0, [(len(head), img)])
 """
 
 from __future__ import annotations
@@ -19,11 +20,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from componentize_py_types import Err as _WitErr
+from wit_world.imports import blob as _blob
 from wit_world.imports import media as _media
 
 
 class MediaError(Exception):
-    """Bytes the host could not decode as the requested medium."""
+    """A medium the host could not read, or a still it could not cut."""
 
 
 @dataclass(frozen=True)
@@ -44,37 +46,22 @@ class _Span:
         """The WIT resource, for ``ForwardPass.media``."""
         return self._inner
 
-    def tokens(self) -> list[int]:
-        """The placeholder run this span enters the sequence as."""
-        return list(self._inner.tokens())
-
     def digest(self) -> bytes:
         return bytes(self._inner.digest())
 
     def token_count(self) -> int:
+        """The rows of the span's run."""
         return self._inner.token_count()
 
     def position_span(self) -> int:
         return self._inner.position_span()
 
-    def prefix_tokens(self) -> list[int]:
-        return list(self._inner.prefix_tokens())
-
-    def suffix_tokens(self) -> list[int]:
-        return list(self._inner.suffix_tokens())
-
 
 class Image(_Span):
     @classmethod
-    def from_bytes(cls, data: bytes) -> "Image":
-        try:
-            return cls(_media.Image.from_bytes(bytes(data)))
-        except _WitErr as e:
-            raise MediaError(f"image: {e.value}") from None
-
-    @classmethod
     def from_frames(cls, frames) -> "Image":
-        """One picture a process made or a client uploaded, with no codec between."""
+        """One still, cut as it is: a size the bound model's patches and
+        blocks do not divide is refused."""
         try:
             return cls(_media.Image.from_frames(frames.handle))
         except _WitErr as e:
@@ -87,34 +74,11 @@ class Image(_Span):
 
 class Audio(_Span):
     @classmethod
-    def from_bytes(cls, data: bytes) -> "Audio":
+    def decode(cls, data: "bytes | _blob.Blob") -> "Audio":
+        """Encoded audio (WAV), decoded on the host; a blob where it is."""
+        if not isinstance(data, _blob.Blob):
+            data = _blob.Blob.from_bytes(bytes(data), "")
         try:
-            return cls(_media.Audio.from_bytes(bytes(data)))
+            return cls(_media.Audio.decode(data))
         except _WitErr as e:
             raise MediaError(f"audio: {e.value}") from None
-
-
-class Video:
-    __slots__ = ("_inner",)
-
-    def __init__(self, inner) -> None:
-        self._inner = inner
-
-    @classmethod
-    def from_bytes(cls, data: bytes, max_frames: int) -> "Video":
-        try:
-            return cls(_media.Video.from_bytes(bytes(data), max_frames))
-        except _WitErr as e:
-            raise MediaError(f"video: {e.value}") from None
-
-    def frame_count(self) -> int:
-        return self._inner.frame_count()
-
-    def frame(self, index: int) -> Image:
-        try:
-            return Image(self._inner.frame(index))
-        except _WitErr as e:
-            raise MediaError(f"video frame {index}: {e.value}") from None
-
-    def timestamp(self, index: int) -> float:
-        return self._inner.timestamp(index)

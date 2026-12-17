@@ -1,6 +1,6 @@
 # Whisper small (`openai/whisper-small`).
 
-load("./lib/whisper.poem", "whisper")
+load("./whisper.poem", "whisper")
 
 SIZE = struct(
     vocab = 51865,

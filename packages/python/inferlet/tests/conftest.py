@@ -52,27 +52,20 @@ def _make_model() -> types.ModuleType:
     m.RowCount_Exact = RowCountExactStub
     m.RowCount_Multiple = RowCountMultipleStub
     m.RowCount = RowCountExactStub | RowCountMultipleStub
-    m.Fact = FactStub
     m.SwitchDecl = SwitchDeclStub
     m.name = lambda: "mock-model"
-    m.architecture = lambda: "qwen3_5"
+    m.meta = lambda: "{}"
     m.output_vocab_size = lambda: 151936
     m.kv_page_size = lambda: 16
     m.frame_size = lambda: 1
     m.channel_capacity = lambda: 8
     m.rs_state_size = lambda: 4096
     m.run_ahead_window = lambda: 4
-    m.facts = lambda: []
-    m.draft_depth = lambda: 0
     m.switches = lambda: [SwitchDeclStub("mode", ["encode", "denoise"])]
     m.lane = _lane
     return m
 
 
-@dataclass
-class FactStub:
-    name: str
-    value: object
 
 
 @dataclass
@@ -438,6 +431,7 @@ def _make_forward() -> types.ModuleType:
     m.StateGeometry = StateGeometry
     m.MediaSpan_Image = lambda v: ("image", v)
     m.MediaSpan_Audio = lambda v: ("audio", v)
+    m.MediaAt = lambda at, span: (at, span)
 
     def submit(on, slots) -> None:
         ForwardPassStub.submitted.append((on, list(slots)))
@@ -527,13 +521,16 @@ class MergedGridStub:
 
 class ImageStub:
     @classmethod
-    def from_bytes(cls, data: bytes):
-        if not data:
-            raise WitErr("empty image")
+    def decode(cls, b):
+        if not b.data:
+            raise WitErr("empty audio")
         return cls()
 
-    def tokens(self):
-        return [5, 6, 7]
+    @classmethod
+    def from_frames(cls, frames):
+        if frames is None:
+            raise WitErr("no frames")
+        return cls()
 
     def digest(self):
         return b"\x01\x02"
@@ -547,19 +544,12 @@ class ImageStub:
     def grid(self):
         return MergedGridStub(1, 2, 3)
 
-    def prefix_tokens(self):
-        return [5]
-
-    def suffix_tokens(self):
-        return [7]
-
 
 def _make_media() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.media")
     m.MergedGrid = MergedGridStub
     m.Image = ImageStub
     m.Audio = ImageStub
-    m.Video = ImageStub
     return m
 
 
@@ -567,6 +557,7 @@ def _make_frames() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.frames")
     m.ImageFormat = Enum("ImageFormat", "PNG JPEG WEBP RAW_RGB8 Y4M MP4_H264")
     m.AudioFormat = Enum("AudioFormat", "WAV RAW_F32")
+    m.Filter = Enum("Filter", "BOX BILINEAR HAMMING BICUBIC LANCZOS BILINEAR_NO_ANTIALIAS")
     m.Frames = type("Frames", (), {})
     m.Pcm = type("Pcm", (), {})
     return m
@@ -574,8 +565,17 @@ def _make_frames() -> types.ModuleType:
 
 def _make_blob() -> types.ModuleType:
     m = types.ModuleType("wit_world.imports.blob")
-    m.Blob = type("Blob", (), {})
+    m.Blob = BlobStub
     return m
+
+
+class BlobStub:
+    def __init__(self, data: bytes = b"") -> None:
+        self.data = data
+
+    @classmethod
+    def from_bytes(cls, data: bytes, content_type: str):
+        return cls(bytes(data))
 
 
 # ---------------------------------------------------------------------------

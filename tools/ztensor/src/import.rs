@@ -27,7 +27,7 @@ pub(crate) fn pie_version() -> &'static str {
 pub struct ImportOptions {
     pub source: String,
     pub aux: Option<String>,
-    /// The program imported to a target (`--spec`); none named, the entry
+    /// The program imported to a target (`--arch`); none named, the entry
     /// that reads the checkpoint, as it is stored.
     pub spec: Option<SpecTarget>,
     pub out: Option<PathBuf>,
@@ -95,15 +95,34 @@ fn should_consume_source(args: &ImportOptions) -> bool {
     !args.keep_source && !args.delete_source && args.consume_source
 }
 
-/// A program, by its entry, imported to the target its flags state, or as
-/// the checkpoint is stored where they state no `weights`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A program, by its architecture and arguments, imported to the target
+/// they state, or as the checkpoint is stored where they state no
+/// `weights`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpecTarget {
-    pub entry: String,
+    pub arch: runtime::arch::Arch,
     pub weights: Option<String>,
     pub kv: Option<String>,
     pub parts: Vec<String>,
     pub drafter: Option<String>,
+    /// The importer reading the release onto the architecture
+    /// (`--importer`); none named, the entry's own reads.
+    pub importer: Option<PathBuf>,
+}
+
+/// `args` as a TOML table, each a scalar.
+fn table_of(args: &poem::Args) -> toml::Table {
+    args.iter()
+        .map(|(key, value)| {
+            let value = match value {
+                poem::Arg::Bool(b) => toml::Value::Boolean(*b),
+                poem::Arg::Int(i) => toml::Value::Integer(*i),
+                poem::Arg::Float(f) => toml::Value::Float(*f),
+                poem::Arg::Str(text) => toml::Value::String(text.clone()),
+            };
+            (key.to_string(), value)
+        })
+        .collect()
 }
 
 /// The kv dtype `spec` states.
@@ -111,23 +130,24 @@ fn kv_of(spec: &SpecTarget) -> Result<Option<poem::Dtype>> {
     let Some(kv) = &spec.kv else { return Ok(None) };
     poem::star::dtype_of(kv)
         .map(Some)
-        .ok_or_else(|| anyhow!("--kv {kv}: no dtype is so spelled"))
+        .ok_or_else(|| anyhow!("-a kv_dtype={kv}: no dtype is so spelled"))
 }
 
 /// The program `spec` names reading `opened` as it is stored
 /// (`Deployment::of_program`), as one no flag names is, and served by this
 /// process so the import finds it by its name: that name.
 fn serve_spec_as_stored(spec: &SpecTarget, opened: &ztensor::Source) -> Result<String> {
-    let entry = &spec.entry;
+    let entry = &spec.arch.file;
     let kv = kv_of(spec)?;
-    let program = runtime::catalog::open_spec(entry).map_err(|why| anyhow!("--spec {}", why.0))?;
-    let stem = Path::new(entry)
-        .file_stem()
-        .map_or(entry.clone(), |stem| stem.to_string_lossy().into_owned());
+    let program = spec
+        .arch
+        .open()
+        .map_err(|why| anyhow!("--arch {}", why.0))?;
+    let stem = entry_stem(program.entry());
     let drafter = spec.drafter.as_deref();
     let deployment =
         runtime::catalog::Deployment::of_program(program, &stem, opened, drafter, kv, 1, 1)
-            .map_err(|why| anyhow!("--spec {entry}: {}", why.0))?;
+            .map_err(|why| anyhow!("--arch {entry}: {}", why.0))?;
     runtime::catalog::serve(deployment);
     Ok(stem)
 }
@@ -136,11 +156,14 @@ fn serve_spec_as_stored(spec: &SpecTarget, opened: &ztensor::Source) -> Result<S
 /// (`Deployment::of_target`), served by this process so the import finds it
 /// by its name: that name.
 fn serve_spec(spec: &SpecTarget, weights: &str) -> Result<String> {
-    let entry = &spec.entry;
+    let entry = &spec.arch.file;
     let weights = poem::star::precision_of(weights)
-        .ok_or_else(|| anyhow!("--weights {weights}: no precision is so spelled"))?;
+        .ok_or_else(|| anyhow!("-a precision={weights}: no precision is so spelled"))?;
     let kv = kv_of(spec)?.unwrap_or(poem::Dtype::Bf16);
-    let program = runtime::catalog::open_spec(entry).map_err(|why| anyhow!("--spec {}", why.0))?;
+    let program = spec
+        .arch
+        .open()
+        .map_err(|why| anyhow!("--arch {}", why.0))?;
     let deploy = poem::star::Deploy {
         weights: vec![weights],
         parts: spec.parts.clone(),
@@ -148,22 +171,23 @@ fn serve_spec(spec: &SpecTarget, weights: &str) -> Result<String> {
         ..poem_compiler::catalog::one_rank(poem::Dtype::Bf16, kv)
     };
     let deployment = runtime::catalog::Deployment::of_target(program, deploy)
-        .map_err(|why| anyhow!("--spec {entry}: {}", why.0))?;
+        .map_err(|why| anyhow!("--arch {entry}: {}", why.0))?;
     let name = deployment.name.clone();
     runtime::catalog::serve(deployment);
     Ok(name)
 }
 
 pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> {
-    // The deployment imported to and the entry as `--spec` names it (a stem
-    // or a path), what the import's own check serves the artifact by again.
+    // The deployment imported to and the architecture `--arch` and `-a`
+    // name, what the import's own check serves the artifact by again.
     let mut named = None;
-    let mut picked = "named by --spec".to_string();
+    let mut picked = "named by --arch".to_string();
+    let importer = args.spec.as_ref().and_then(|spec| spec.importer.clone());
     // One stating no weights is read from the checkpoint, once it is open.
     let mut as_stored = None;
     if let Some(spec) = args.spec.take() {
         match &spec.weights {
-            Some(weights) => named = Some((serve_spec(&spec, weights)?, spec.entry)),
+            Some(weights) => named = Some((serve_spec(&spec, weights)?, spec.arch)),
             None => as_stored = Some(spec),
         }
     }
@@ -230,25 +254,36 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     }
     let metadata = metadata;
     if let Some(spec) = as_stored {
-        named = Some((serve_spec_as_stored(&spec, &opened)?, spec.entry));
+        named = Some((serve_spec_as_stored(&spec, &opened)?, spec.arch));
     }
-    let (deployment, spec_entry) = match named {
+    let (deployment, arch) = match named {
         Some(named) => named,
         None => {
-            picked = "identified by its weights; `--spec` names another".to_string();
+            picked = "identified by its weights; `--arch` names another".to_string();
             identified(&source, &opened, &metadata)?
         }
     };
     let args = args;
     let serves = runtime::engine::load::deployment(&deployment)?;
-    let contract = serves
-        .canonical_contract(&opened)
-        .map_err(|why| anyhow!("`{deployment}` does not read this checkpoint: {why}"))?;
+    let contract = match &importer {
+        Some(importer) => {
+            let (file, program_args) = arch.entry_file().map_err(|why| anyhow!(why.0))?;
+            crate::importer::contract(&crate::importer::Import {
+                arch: &file,
+                args: &table_of(&program_args),
+                importer,
+                source: &opened,
+            })?
+        }
+        None => serves
+            .canonical_contract(&opened)
+            .map_err(|why| anyhow!("`{deployment}` does not read this checkpoint: {why}"))?,
+    };
     let declared = serves
         .declared_weights()
         .map_err(|why| anyhow!("`{deployment}`: {why}"))?;
     let deployment = deployment.as_str();
-    let spec_entry = spec_entry.as_str();
+    let arch = &arch;
     drop(opened);
     eprintln!(
         "{}{}",
@@ -258,7 +293,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             .unwrap_or_default()
     );
 
-    let records = records_of_deployment(deployment)?;
+    let records = records_of_deployment(deployment, arch)?;
     let final_out = entry_path(&out_file, &entry_of(deployment)?, args.out.as_deref());
 
     let clobbered: Vec<&str> = metadata
@@ -277,7 +312,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     }
 
     if final_out.exists() && !args.force {
-        if let Some(reason) = staleness(&final_out, &source.origin, deployment, spec_entry) {
+        if let Some(reason) = staleness(&final_out, &source.origin, deployment, arch) {
             eprintln!(
                 "{}: rebuilding {} ({reason})",
                 source.name,
@@ -576,7 +611,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
             return Err(err);
         }
     };
-    if let Err(why) = round_trips(deployment, spec_entry, &staging_out) {
+    if let Err(why) = round_trips(deployment, arch, &staging_out) {
         let removed = std::fs::remove_file(&staging_out).is_ok();
         bail!(
             "{}: this import wrote an artifact no boot on this box can load ({why:#}).{}",
@@ -1133,22 +1168,29 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// The records an artifact of `deployment`, a program's target, is written
-/// with: canonical, laid out for no backend, and the entry it was imported
-/// for.
-fn records_of_deployment(deployment: &str) -> Result<checkpoint::layout::Records> {
+/// with: canonical, laid out for no backend, and the architecture and
+/// arguments it was imported for.
+fn records_of_deployment(
+    deployment: &str,
+    arch: &runtime::arch::Arch,
+) -> Result<checkpoint::layout::Records> {
     let row = runtime::engine::load::deployment(deployment)?;
-    Ok(checkpoint::layout::Records::canonical().with_source(&entry_of(deployment)?, &row.digest()))
+    Ok(checkpoint::layout::Records::canonical().with_source(
+        arch.file_name(),
+        &arch.recorded_args(),
+        &row.digest(),
+    ))
 }
 
 /// The platforms whose load contract an import proves its artifact builds.
 const PROVEN_ON: [Platform; 3] = [Platform::Cuda, Platform::Metal, Platform::Vulkan];
 
 /// Whether the artifact at `artifact`, a program's target imported to
-/// `deployment`, serves as that target: the program `entry` names (as
-/// `--spec` names it) serving it as stored (`Deployment::of_canonical`)
-/// builds the load contract of each platform in [`PROVEN_ON`], and the
-/// artifact holds every plane each reads.
-fn round_trips(deployment: &str, entry: &str, artifact: &Path) -> Result<()> {
+/// `deployment`, serves as that target: the program `arch` is serving it
+/// as stored (`Deployment::of_canonical`) builds the load contract of each
+/// platform in [`PROVEN_ON`], and the artifact holds every plane each
+/// reads.
+fn round_trips(deployment: &str, arch: &runtime::arch::Arch, artifact: &Path) -> Result<()> {
     let target = runtime::engine::load::deployment(deployment)?;
     if target.program().is_none() {
         bail!("`{deployment}` is no program's target");
@@ -1160,7 +1202,7 @@ fn round_trips(deployment: &str, entry: &str, artifact: &Path) -> Result<()> {
         .map_err(|why| anyhow!("{why}"))?
         .ok_or_else(|| anyhow!("it states no plane's format"))?;
     for platform in PROVEN_ON {
-        let program = runtime::catalog::open_spec(entry).map_err(|why| anyhow!("{}", why.0))?;
+        let program = arch.open().map_err(|why| anyhow!("{}", why.0))?;
         let stored = runtime::catalog::Deployment::of_canonical(
             program,
             &target.name,
@@ -1207,17 +1249,21 @@ fn no_tokenizer(source: &Source) -> String {
 }
 
 /// The entry `deployment`, a program's target, serves by: its entry file's
-/// stem, as `[model] spec` names it.
+/// stem, as `--arch` names its file.
 fn entry_of(deployment: &str) -> Result<String> {
     let row = runtime::engine::load::deployment(deployment)?;
     let served = row
         .program()
         .ok_or_else(|| anyhow!("`{deployment}` is no program's target"))?;
     let entry = served.program.entry();
-    Ok(Path::new(entry)
+    let stem = Path::new(entry)
         .file_stem()
-        .map_or(entry, |stem| stem.to_str().unwrap_or(entry))
-        .to_string())
+        .map_or(entry, |stem| stem.to_str().unwrap_or(entry));
+    // Its arguments too, as `[model] spec` states them to serve it.
+    Ok(poem_compiler::catalog::program_spelling(
+        stem,
+        served.program.args(),
+    ))
 }
 
 /// Where an import into a directory lands: `<entry>.zt` beside what it
@@ -1243,14 +1289,15 @@ fn identified(
     source: &Source,
     opened: &ztensor::Source,
     metadata: &Metadata,
-) -> Result<(String, String)> {
+) -> Result<(String, runtime::arch::Arch)> {
     use runtime::catalog::Unidentified;
     runtime::catalog::require().map_err(|why| anyhow!("{why}"))?;
     match runtime::catalog::identify_entry(&source.path, opened, metadata) {
         Ok(served) => {
             let name = served.name.clone();
             runtime::catalog::serve(served);
-            Ok((name.clone(), name))
+            let arch = runtime::arch::Arch::new(&format!("{name}.poem"), poem::Args::new());
+            Ok((name, arch))
         }
         Err(several @ Unidentified::Several { .. }) => bail!(
             "{}: {}",
@@ -1259,8 +1306,8 @@ fn identified(
         ),
         Err(none) => bail!(
             "{}: {none}. An import lands the checkpoint as a model entry reads it, so with \
-             none there is nothing to land it as; name the entry with `--spec`, or `ztensor \
-             families` lists those this build ships",
+             none there is nothing to land it as; name its architecture with `--arch \
+             <family>.poem -a size=...`, or `ztensor families` lists those this build ships",
             crate::ui::short_path(&source.path)
         ),
     }
@@ -1371,7 +1418,7 @@ impl Widened {
 
 /// The command importing `checkpoint` as the entry `entry`.
 pub(crate) fn naming(checkpoint: &Path, entry: &str) -> String {
-    format!("ztensor import {checkpoint:?} --spec {entry}")
+    format!("ztensor import --arch {entry}.poem {checkpoint:?}")
 }
 
 pub fn parse_platform(word: &str) -> Result<Platform> {
@@ -1617,15 +1664,21 @@ fn compile_tokenizer(source: &Source) -> Result<Option<tokenizer::canonical::Can
 }
 
 /// Why the artifact at `artifact` is not the one this import would write,
-/// from `source`, as `deployment` of the entry `entry`; none where it is.
-fn staleness(artifact: &Path, source: &str, deployment: &str, entry: &str) -> Option<String> {
+/// from `source`, as `deployment` of the architecture `arch`; none where
+/// it is.
+fn staleness(
+    artifact: &Path,
+    source: &str,
+    deployment: &str,
+    arch: &runtime::arch::Arch,
+) -> Option<String> {
     let imported = match checkpoint::file::serve::source_of(artifact) {
         Ok(Some(imported)) => imported,
-        Ok(None) => return Some("it states no entry it was imported for".to_string()),
-        Err(err) => return Some(format!("its entry does not read back: {err}")),
+        Ok(None) => return Some("it records no architecture it was imported for".to_string()),
+        Err(err) => return Some(format!("its architecture does not read back: {err}")),
     };
     let wanted = runtime::engine::load::deployment(deployment).ok()?;
-    match imported.check(&entry_stem(entry), &wanted.digest()) {
+    match imported.check(arch.file_name(), &arch.recorded_args(), &wanted.digest()) {
         Err(why) => return Some(why),
         Ok(Some(changed)) => return Some(changed),
         Ok(None) => {}
@@ -1641,12 +1694,12 @@ fn staleness(artifact: &Path, source: &str, deployment: &str, entry: &str) -> Op
         }
         Some(_) => {}
     }
-    round_trips(deployment, entry, artifact)
+    round_trips(deployment, arch, artifact)
         .err()
         .map(|why| format!("it does not land as `{deployment}`: {why:#}"))
 }
 
-/// The stem of the entry `entry` names: `qwen35_d0p8b` of itself, or of a
+/// The stem of the entry `entry` names: `qwen35(size=d0p8b)` of itself, or of a
 /// path to its `.poem`.
 fn entry_stem(entry: &str) -> String {
     Path::new(entry).file_stem().map_or_else(
@@ -2104,14 +2157,15 @@ mod tests {
 
     fn what_imports_a_checkpoint_is_said_in_one_line() {
         let entry = runtime::catalog::Deployment::of_target(
-            runtime::catalog::open_spec("qwen35_d0p8b").unwrap(),
+            runtime::catalog::open_spec("qwen35(size=d0p8b)").unwrap(),
             poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16),
         )
         .unwrap();
         let said = picked_line("qwen", &entry, "identified by its weights");
         assert!(
-            said.starts_with("qwen: imported by the model entry `qwen35_d0p8b")
-                && said.ends_with(", identified by its weights")
+            said.starts_with(
+                "qwen: imported by the model entry `qwen35.poem` as `qwen35(size=d0p8b)`"
+            ) && said.ends_with(", identified by its weights")
                 && !said.contains('\n'),
             "{said}"
         );
@@ -2488,7 +2542,7 @@ mod tests {
             panic!("an import that will prepare wrote an artifact nothing in this build can serve");
         };
         let said = format!("{why:#}");
-        for expected in ["nothing to land it as", "`--spec`", "ztensor families"] {
+        for expected in ["nothing to land it as", "`--arch", "ztensor families"] {
             assert!(
                 said.contains(expected),
                 "the refusal has to name the source, the fact and the fix; it said {said:?}"
@@ -2586,11 +2640,12 @@ MODEL = model(
             let options = ImportOptions {
                 source: gguf.to_string_lossy().into_owned(),
                 spec: Some(SpecTarget {
-                    entry: entry.to_string_lossy().into_owned(),
+                    arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
                     weights: None,
                     kv: None,
                     parts: Vec::new(),
                     drafter: None,
+                    importer: None,
                 }),
                 out: Some(artifact.clone()),
                 force: true,
@@ -2665,11 +2720,12 @@ MODEL = model(
                 ImportOptions {
                     source: snapshot.to_string_lossy().into_owned(),
                     spec: Some(SpecTarget {
-                        entry: entry.to_string_lossy().into_owned(),
+                        arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
                         weights: weights.map(str::to_string),
                         kv: None,
                         parts: Vec::new(),
                         drafter: None,
+                        importer: None,
                     }),
                     out: Some(artifact.clone()),
                     force: true,
@@ -2699,12 +2755,13 @@ MODEL = model(
             let source = checkpoint::file::serve::source_of(&artifact)
                 .expect("source")
                 .expect("a source");
-            assert_eq!(source.entry, "tiny_lm");
+            assert_eq!(source.arch, "tiny_lm.poem");
+            assert!(source.args.is_empty());
             assert!(!source.digest.is_empty());
             // An entry this build ships no program of is named.
             let checked = crate::check::of_zt_file("tiny.zt", &artifact, Platform::Cuda);
             let reason = checked.reason.unwrap_or_default();
-            assert!(reason.contains("`tiny_lm`"), "{reason}");
+            assert!(reason.contains("`--arch tiny_lm.poem`"), "{reason}");
             let src = checkpoint::file::snapshot::open(&artifact).expect("open");
             let formats = poem_compiler::catalog::artifact_formats(&src)
                 .expect("formats")
@@ -2714,9 +2771,8 @@ MODEL = model(
                 ["embed", "head"]
             );
             let served = runtime::catalog::serve_program(
-                &entry.to_string_lossy(),
+                &runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
                 &artifact,
-                None,
                 Some(Platform::Cuda),
             )
             .unwrap_or_else(|why| panic!("{}", why.0));
@@ -2834,11 +2890,12 @@ MODEL = model(
                 ImportOptions {
                     source: dir.to_string_lossy().into_owned(),
                     spec: Some(SpecTarget {
-                        entry: entry.to_string_lossy().into_owned(),
+                        arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
                         weights: None,
                         kv: None,
                         parts: Vec::new(),
                         drafter: None,
+                        importer: None,
                     }),
                     out: Some(artifact.clone()),
                     force: true,
@@ -2854,9 +2911,8 @@ MODEL = model(
                 .expect("stated");
             assert_eq!(stated["proj"], format);
             let served = runtime::catalog::serve_program(
-                &entry.to_string_lossy(),
+                &runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
                 &artifact,
-                None,
                 Some(Platform::Cuda),
             )
             .unwrap_or_else(|why| panic!("{format:?}: {}", why.0));

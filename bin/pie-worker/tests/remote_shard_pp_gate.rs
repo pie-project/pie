@@ -493,10 +493,10 @@ fn remote_shard_exits_within_abort_grace_when_coordinator_killed() {
 
 /// `qwen3_sim` at the gate's own 512-token tokenizer
 /// ([`write_qwen3_sim_snapshot`]'s), where the shipped entry states Qwen 3's
-/// release one: an entry of its own beside a copy of the shipped library,
+/// release one: an entry of its own beside a copy of the shipped families,
 /// served by its path.
 const GATE_ENTRY: &str = r#"
-load("./lib/qwen3.poem", "qwen3")
+load("./qwen3.poem", "qwen3")
 load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 GATE = struct(
@@ -532,7 +532,7 @@ MODEL = qwen3(GATE)
 "#;
 
 /// The gate's entry, written under `tmp` beside a copy of the shipped
-/// `models/lib`: its path.
+/// `models`: its path.
 fn gate_entry(tmp: &Path) -> std::path::PathBuf {
     fn copy(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
@@ -548,16 +548,16 @@ fn gate_entry(tmp: &Path) -> std::path::PathBuf {
     }
     let models = tmp.join("models");
     copy(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/lib"),
-        &models.join("lib"),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models"),
+        &models,
     );
     let entry = models.join("qwen3_gate.poem");
     std::fs::write(&entry, GATE_ENTRY).unwrap();
     entry
 }
 
-/// The arguments serving the gate's artifact: its entry's path, then the
-/// artifact.
+/// The arguments serving the gate's artifact: `--arch` its entry's path,
+/// `--weights` the artifact.
 fn import_qwen3_sim_zt(tmp: &Path, home: &Path) -> Vec<String> {
     let snap_dir = tmp.join("qwen3-sim-snap");
     let zt_path = tmp.join("qwen3-sim.zt");
@@ -566,7 +566,12 @@ fn import_qwen3_sim_zt(tmp: &Path, home: &Path) -> Vec<String> {
     let entry = gate_entry(tmp);
     let entry = entry.to_str().unwrap();
     pack_snapshot_to_zt(&snap_dir, entry, &zt_path);
-    vec![entry.to_string(), zt_path.display().to_string()]
+    vec![
+        "--arch".to_string(),
+        entry.to_string(),
+        "--weights".to_string(),
+        zt_path.display().to_string(),
+    ]
 }
 
 /// A worker's config under `home` mounting the chat driver at `/` with the
@@ -834,9 +839,8 @@ fn pie_serve_ep2_pull_rendezvous_registers_both_ep_runtimes_and_serves() {
         &follower_cfg,
         "--engine",
         "cpu",
-        // Each EP runtime answers the chat route, either taking a turn.
-        "--driver",
-        "chatml.wasm",
+        // No `--driver`: the follower mounts the leader's routes, so each EP
+        // runtime answers the chat route, either taking a turn.
         "--join",
         &rdv_str,
         "--auth-token-file",

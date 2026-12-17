@@ -1,7 +1,7 @@
 # Gemma 4 31B (`google/gemma-4-31b-it`): its vision tower and its MTP
 # assistant.
 
-load("./lib/gemma4.poem", "gemma4")
+load("./gemma4.poem", "gemma4")
 
 D31B = struct(
     layers = 60,

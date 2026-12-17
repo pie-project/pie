@@ -22,10 +22,6 @@ pub struct Import<'a> {
 /// its canonical name (the path of its field in the model's state), at the
 /// dtype the program declares it, unplaced: no join, cut or tiling of any
 /// backend.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "`ztensor import` reads a release through it")
-)]
 pub fn contract(import: &Import) -> Result<ModelContract> {
     let dir = import
         .arch
@@ -94,9 +90,10 @@ mod tests {
     fn a_release_the_importer_reads_none_of_is_refused_by_the_name_it_misses() {
         let root = root();
         let source = ztensor::Source::merge(Vec::new()).expect("an empty release opens");
+        let args: toml::Table = toml::from_str("size = \"tiny\"").expect("the table parses");
         let refused = contract(&Import {
-            arch: &root.join("models/qwen35_tiny.poem"),
-            args: &toml::Table::new(),
+            arch: &root.join("models/qwen35.poem"),
+            args: &args,
             importer: &root.join("importers/qwen35.star"),
             source: &source,
         })

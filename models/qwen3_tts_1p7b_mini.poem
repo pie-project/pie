@@ -1,6 +1,6 @@
 # Qwen3-TTS 1.7B as a miniature: few layers at the release's widths, for tests.
 
-load("./lib/qwen3_tts.poem", "qwen3_tts")
+load("./qwen3_tts.poem", "qwen3_tts")
 
 QWEN3_TTS_1P7B_MINI = struct(
     layers = 2,

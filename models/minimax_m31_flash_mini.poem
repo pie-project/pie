@@ -1,7 +1,7 @@
 # MiniMax-M3.1-Flash as a miniature: its first six layers and eight of its
 # routed experts, at the release's widths.
 
-load("./lib/minimax_m3.poem", "minimax_m3")
+load("./minimax_m3.poem", "minimax_m3")
 
 SIZE = struct(
     layers = 60,

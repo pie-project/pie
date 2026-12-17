@@ -22,7 +22,7 @@ pub(super) struct MediaCutCaps {
 /// Builds sorted lane-0 [`MediaSpan`]s from `matched` after `supplied` prefix
 /// rows were mapped in from KV cache.
 pub(super) fn media_spans_from_matched(
-    matched: &[crate::pipeline::media::MatchedRun],
+    matched: &[crate::pipeline::media::BoundRun],
     supplied: u32,
 ) -> Vec<MediaSpan> {
     let mut spans: Vec<MediaSpan> = matched
@@ -384,7 +384,7 @@ pub(crate) fn rows_of_lanes(
     // `req.media` (preserving lagged scalar M-RoPE positions for text rows
     // after an earlier image); a piece holding all of a `StepMedia`'s spans
     // shifts its routes and slices `token_positions` to `[from, to)`. Multi-span
-    // passes with `MatchedRun`s then refine per-piece `req.media` via
+    // passes with `BoundRun`s then refine per-piece `req.media` via
     // [`apply_piece_media`].
     if let Some((from, to)) = piece.first().copied().flatten() {
         let first_media = first_media_row(full);
@@ -439,16 +439,16 @@ pub(crate) fn rows_of_lanes(
 pub(super) fn apply_piece_media(
     piece_req: &mut crate::engine::FireRequest,
     full: &crate::engine::FireRequest,
-    matched: &[crate::pipeline::media::MatchedRun],
+    matched: &[crate::pipeline::media::BoundRun],
     from: u32,
     to: u32,
 ) {
-    let piece_matched: Vec<crate::pipeline::media::MatchedRun> = matched
+    let piece_matched: Vec<crate::pipeline::media::BoundRun> = matched
         .iter()
         .filter(|run| {
             run.lane == 0 && run.anchor >= from && run.anchor.saturating_add(run.rows) <= to
         })
-        .map(|run| crate::pipeline::media::MatchedRun {
+        .map(|run| crate::pipeline::media::BoundRun {
             lane: 0,
             anchor: run.anchor - from,
             rows: run.rows,

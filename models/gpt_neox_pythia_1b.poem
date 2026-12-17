@@ -1,6 +1,6 @@
 # Pythia 1B (EleutherAI/pythia-1b).
 
-load("./lib/gpt_neox.poem", "gpt_neox")
+load("./gpt_neox.poem", "gpt_neox")
 
 SIZE = struct(
     layers = 16,

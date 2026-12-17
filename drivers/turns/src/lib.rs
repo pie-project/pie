@@ -43,6 +43,8 @@ struct Model {
     stops: Vec<u32>,
     /// The token its tokenizer opens a text on, if any.
     bos: Option<u32>,
+    /// How it reads a picture, where it does.
+    vision: Option<compat::vision::Vision>,
 }
 
 /// How many tokens [`prompt::build`] puts ahead of a completion's text.
@@ -75,6 +77,7 @@ impl Model {
             stops: template.stop_ids(inferlet::tokenizer::token_id)?,
             template,
             bos: inferlet::model::role("bos"),
+            vision: compat::vision::Vision::of(args)?,
         })
     }
 
@@ -99,6 +102,7 @@ impl Model {
             req,
             &self.template,
             self.bos,
+            self.vision.as_ref(),
             inferlet::pieces::encode_marked,
         )
         .map_err(|e| emit_error(protocol.invalid(e)))?;

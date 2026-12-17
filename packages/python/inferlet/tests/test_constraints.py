@@ -59,22 +59,35 @@ class TestGrammar:
 
 class TestMedia:
     def test_image(self):
-        img = media.Image.from_bytes(b"png")
-        assert img.tokens() == [5, 6, 7] and img.token_count() == 3
+        img = media.Image.from_frames(_Still())
+        assert img.token_count() == 3
         assert img.grid() == media.MergedGrid(1, 2, 3)
         assert img.digest() == b"\x01\x02"
         with pytest.raises(media.MediaError):
-            media.Image.from_bytes(b"")
+            media.Image.from_frames(_Still(None))
+
+    def test_audio_is_decoded_from_a_blob(self):
+        assert media.Audio.decode(b"wav").token_count() == 3
+        with pytest.raises(media.MediaError):
+            media.Audio.decode(b"")
 
     def test_forward_pass_media_wraps_handles(self):
         from inferlet.eta import ForwardPass
 
-        img = media.Image.from_bytes(b"png")
-        aud = media.Audio.from_bytes(b"wav")
+        img = media.Image.from_frames(_Still())
+        aud = media.Audio.decode(b"wav")
         fwd = ForwardPass()
-        fwd.media(0, [img, aud])
-        # The stub lowers `MediaSpan_*` to `(tag, resource)`: the pass must
-        # hand over the WIT resource, not the inferlet library wrapper.
-        assert fwd.wit.spans == (0, [("image", img.handle), ("audio", aud.handle)])
+        fwd.media(0, [(2, img), (9, aud)])
+        # The stub lowers `MediaSpan_*` to `(tag, resource)` and `MediaAt` to
+        # `(offset, span)`: the pass must hand over the WIT resource, not the
+        # inferlet library wrapper, at the run's offset.
+        assert fwd.wit.spans == (0, [(2, ("image", img.handle)), (9, ("audio", aud.handle))])
         with pytest.raises(TypeError):
-            fwd.media(0, [b"raw"])
+            fwd.media(0, [(0, b"raw")])
+
+
+class _Still:
+    """A frames handle as `media.Image.from_frames` reads it."""
+
+    def __init__(self, handle: object = "still") -> None:
+        self.handle = handle

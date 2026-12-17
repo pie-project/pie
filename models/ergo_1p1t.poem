@@ -2,7 +2,7 @@
 # global; one dense layer, then 256 routed experts, eight a token, beside a
 # shared one.
 
-load("./lib/ergo.poem", "ergo")
+load("./ergo.poem", "ergo")
 
 ERGO_1P1T = struct(
     vocab = 262144,

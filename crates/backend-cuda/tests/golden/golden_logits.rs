@@ -71,7 +71,7 @@ const MODELS: &[&str] = &[
     // Sliding windows beside global layers, a shared kv tail.
     "gemma4-e4b-mini-l6",
     // Gated delta net state beside full attention.
-    "qwen35_tiny",
+    "qwen35(size=tiny)",
     // Mamba state beside attention, routed experts.
     "nemotron_h_nano_mini",
     // Compressed pools and hash-routed layers.
@@ -1823,7 +1823,7 @@ fn a_tier_round_trip_is_bit_exact_for_every_parked_shape() {
     let cache = cache_dir();
     let mut roles = std::collections::BTreeSet::new();
     let mut unaligned = false;
-    for model in ["qwen35_tiny", "gemma4-e4b-mini-l6"] {
+    for model in ["qwen35(size=tiny)", "gemma4-e4b-mini-l6"] {
         for (held, bytes) in tier_round_trip(model, &cache) {
             roles.insert(held);
             unaligned |= bytes % 4096 != 0;
@@ -2062,7 +2062,7 @@ fn rs_page(shell: &mut Shell) -> u32 {
 /// lane may buffer unfolded, gated delta net state by default, another
 /// (`nemotron_h_nano_mini`'s Mamba-2) by `PIE_GOLDEN_BUFFERED`.
 fn buffered_model() -> String {
-    std::env::var("PIE_GOLDEN_BUFFERED").unwrap_or_else(|_| "qwen35_tiny".to_string())
+    std::env::var("PIE_GOLDEN_BUFFERED").unwrap_or_else(|_| "qwen35(size=tiny)".to_string())
 }
 
 /// A prefill folded as it lands, then decodes that buffer their rows past
@@ -3870,7 +3870,7 @@ fn golden_eager_resume() {
     }
     let cache = cache_dir();
     let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["qwen35_tiny".to_string()], |_| models());
+        .map_or_else(|_| vec!["qwen35(size=tiny)".to_string()], |_| models());
     let tops = |steps: &[(u64, u32)]| steps.iter().map(|step| step.1).collect::<Vec<u32>>();
     for model in models {
         let fixture = fixture(&model, &cache);
@@ -3996,7 +3996,7 @@ fn bf16_apart(a: &[u8], b: &[u8]) -> f64 {
 /// (Qwen4, Qwen3.8-Flash-Next) commits as it runs, the partial state holds
 /// that conv's row as the whole window left it, and so stands nearer the
 /// whole fold than the kept one. `PIE_GOLDEN_PARTIAL` names the model
-/// (`qwen38-flash-next-micro` by default; `qwen35_tiny` for GDN alone).
+/// (`qwen38-flash-next-micro` by default; `qwen35(size=tiny)` for GDN alone).
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_partial_fold_keeps_its_rows() {
@@ -4133,7 +4133,7 @@ fn golden_staged_experts() {
     }
     let cache = cache_dir();
     let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
-        |_| vec!["deepseek_v4_flash_mini-u4g64-u2g64-kv-bf16".to_string()],
+        |_| vec!["deepseek_v4_flash_mini-u4g64-u2g64-kv-bf16@proj=u4g64,dense=u4g64,experts=u2g64,.gate_up.gate=u2g32,.4.mlp.gate_up.gate=u2g64".to_string()],
         |_| models(),
     );
     for model in models {

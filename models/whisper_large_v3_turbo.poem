@@ -1,6 +1,6 @@
 # Whisper large-v3-turbo (`openai/whisper-large-v3-turbo`): large-v3's encoder, four decoder layers.
 
-load("./lib/whisper.poem", "whisper")
+load("./whisper.poem", "whisper")
 
 SIZE = struct(
     vocab = 51866,

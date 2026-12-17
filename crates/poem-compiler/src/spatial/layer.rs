@@ -948,12 +948,12 @@ mod tests {
     /// Qwen3.5's GDN layer and gpt-oss's layer lower to their expected bodies.
     #[test]
     fn gdn_and_routed_layers_have_their_phases() {
-        let q = program("qwen35_d0p8b-bf16-kv-bf16").unwrap();
+        let q = program("qwen35(size=d0p8b)-bf16-kv-bf16").unwrap();
         assert_eq!(
             form(q.body(0)),
             "Rr12 Cr Mr2 Cc X34 Mc1 Rr16 Cr Mr1 Rc5 Cc Mc1 Rr4"
         );
-        let g = program("gpt_oss_20b-bf16-mxfp4-kv-bf16").unwrap();
+        let g = program("gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4").unwrap();
         assert_eq!(
             form(g.body(0)),
             "Rr11 Cr Mr1 Rc4 Cc X3 Mc1 Rr18 Cr Mr1 Rc3 Sc Rc1 Mr1 Rc15 Cc Mc1 Rr1 I1 Rr1 I1 Rr6"
@@ -964,16 +964,16 @@ mod tests {
     #[test]
     fn shipping_models_lower() {
         for (name, bodies) in [
-            ("qwen35_d9b-bf16-kv-bf16", 2),
-            ("qwen35_d4b-bf16-kv-bf16", 2),
-            ("qwen35_d0p8b-bf16-kv-bf16", 2),
-            ("qwen3-8b-bf16-kv-bf16", 1),
+            ("qwen35(size=d9b)-bf16-kv-bf16", 2),
+            ("qwen35(size=d4b)-bf16-kv-bf16", 2),
+            ("qwen35(size=d0p8b)-bf16-kv-bf16", 2),
+            ("qwen3_8b-bf16-kv-bf16", 1),
             ("llama31_8b-bf16-kv-bf16", 1),
-            ("gemma4-e2b-bf16-kv-bf16", 4),
-            ("gemma4-e4b-bf16-kv-bf16", 4),
-            ("gemma4-12b-bf16-kv-bf16", 2),
-            ("gpt_oss_20b-bf16-mxfp4-kv-bf16", 2),
-            ("qwen3-30b-a3b-mini-bf16-kv-bf16", 1),
+            ("gemma4_e2b-bf16-kv-bf16", 4),
+            ("gemma4_e4b-bf16-kv-bf16", 4),
+            ("gemma4_12b-bf16-kv-bf16", 2),
+            ("gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4", 2),
+            ("qwen3_30b_a3b_mini-bf16-kv-bf16", 1),
         ] {
             let p = program(name).unwrap_or_else(|e| panic!("{e}"));
             let forms: Vec<String> = p.bodies.iter().map(form).collect();
@@ -984,7 +984,7 @@ mod tests {
     /// Gemma 4's later layers read an earlier layer's cache; per-layer inputs are side inputs.
     #[test]
     fn shared_caches_and_side_inputs() {
-        let p = program("gemma4-e2b-bf16-kv-bf16").unwrap();
+        let p = program("gemma4_e2b-bf16-kv-bf16").unwrap();
         let last = p.body(p.layers.len() - 1);
         assert!(matches!(
             last.mixers().next(),

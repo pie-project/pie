@@ -1,6 +1,6 @@
 # BART at a test fixture's miniature width: two layers each side at 256 wide.
 
-load("./lib/bart.poem", "bart")
+load("./bart.poem", "bart")
 
 MINI = struct(
     enc_layers = 2,

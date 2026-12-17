@@ -11,16 +11,14 @@
 
 export const modelStub = {
   name: () => 'mock-model',
-  architecture: () => 'qwen3_5',
+  meta: (): string => '{}',
   outputVocabSize: () => 151936,
   kvPageSize: () => 16,
   frameSize: () => 1,
   channelCapacity: () => 8,
   rsStateSize: () => 4096n,
   runAheadWindow: () => 4,
-  facts: (): Array<{ name: string; value: unknown }> => [],
-  draftDepth: () => 0,
-  switches: () => [{ name: 'mode', values: ['encode', 'denoise'] }],
+  switches: (): Array<{ name: string; values: string[] }> => [{ name: 'mode', values: ['encode', 'denoise'] }],
   lane: (switches: Array<[string, string]>) => ({
     inputs: switches.some(([k, v]) => k === 'mode' && v === 'denoise')
       ? [{ name: 'self_cond_ids', axis: 'row', width: 4, dtype: 'i32' }]
@@ -269,12 +267,13 @@ export class MatcherStub {
 export const grammarStub = { Grammar: GrammarStub, Matcher: MatcherStub };
 
 class ImageStub {
-  static fromBytes(data: Uint8Array) {
-    if (data.length === 0) throw witErr('empty image');
+  static decode(b: { data: Uint8Array }) {
+    if (b.data.length === 0) throw witErr('empty audio');
     return new ImageStub();
   }
-  tokens() {
-    return Uint32Array.from([5, 6, 7]);
+  static fromFrames(frames: unknown) {
+    if (frames == null) throw witErr('no frames');
+    return new ImageStub();
   }
   digest() {
     return new Uint8Array([1, 2]);
@@ -288,12 +287,6 @@ class ImageStub {
   grid() {
     return { t: 1, h: 2, w: 3 };
   }
-  prefixTokens() {
-    return Uint32Array.from([5]);
-  }
-  suffixTokens() {
-    return Uint32Array.from([7]);
-  }
 }
 
-export const mediaStub = { Image: ImageStub, Audio: ImageStub, Video: ImageStub };
+export const mediaStub = { Image: ImageStub, Audio: ImageStub };

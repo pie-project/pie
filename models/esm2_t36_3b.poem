@@ -1,6 +1,6 @@
 # ESM-2 3B (`facebook/esm2_t36_3B_UR50D`): 36 layers at 2560 wide.
 
-load("./lib/esm2.poem", "esm2")
+load("./esm2.poem", "esm2")
 
 T36_3B = struct(
     layers = 36,

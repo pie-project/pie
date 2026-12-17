@@ -1,6 +1,6 @@
 # T5 at a test fixture's miniature width: two layers each side at 256 wide.
 
-load("./lib/t5.poem", "t5")
+load("./t5.poem", "t5")
 
 MINI = struct(
     layers = 2,

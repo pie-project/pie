@@ -2,7 +2,7 @@
 # GQA trunk; its audio part a flow-matching audio head and a 24kHz ConvNeXt
 # codec.
 
-load("./lib/haru.poem", "haru")
+load("./haru.poem", "haru")
 
 HARU_4B = struct(
     layers = 32,

@@ -1,7 +1,7 @@
 # Qwen 3 at the simulator's widths: a random-weight two-layer slice (its
 # golden Hugging Face's forward on the same weights).
 
-load("./lib/qwen3.poem", "qwen3")
+load("./qwen3.poem", "qwen3")
 
 QWEN3_SIM = struct(
     layers = 2,

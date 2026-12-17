@@ -1,6 +1,6 @@
 # Qwen 3.6 35B-A3B's miniature at five layers and 64 of its routed experts.
 
-load("./lib/qwen35.poem", "qwen35")
+load("./qwen35.poem", "qwen35")
 
 A3B_MINI64 = struct(
     layers = 5,

@@ -1,6 +1,6 @@
 # ZONOS3 as a miniature: few layers and experts at narrow widths, for tests.
 
-load("./lib/zonos3.poem", "zonos3")
+load("./zonos3.poem", "zonos3")
 
 ZONOS3_SIM = struct(
     layers = 4,

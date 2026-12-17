@@ -39,7 +39,7 @@ echo "== inferlets (wasm32-wasip3)"
 
 echo "== ztensor import"
 artifact="$work/tiny.$engine.zt"
-"$ztensor" import "$work/snapshot" --spec qwen35_tiny --weights u4g64 --out "$artifact"
+"$ztensor" import --arch qwen35.poem -a size=tiny -a precision=u4g64 "$work/snapshot" --out "$artifact"
 
 lang_toml=""
 if [ -n "${PIE_LANGUAGES_DIR:-}" ]; then
@@ -65,8 +65,9 @@ cat > "$work/config.toml" <<TOML
 listen = "127.0.0.1:$port"
 [model]
 name = "default"
-source = "$artifact"
-spec = "qwen35_tiny"
+arch = "qwen35.poem"
+args = { size = "tiny", precision = "u4g64" }
+weights = "$artifact"
 [runtime]
 cache_dir = "$work/cache"
 $lang_toml

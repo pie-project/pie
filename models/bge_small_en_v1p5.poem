@@ -1,7 +1,7 @@
 # BGE small en v1.5 (`BAAI/bge-small-en-v1.5`): twelve BERT layers at 384
 # wide, pooled at `[CLS]`.
 
-load("./lib/bert.poem", "bert")
+load("./bert.poem", "bert")
 
 BGE_SMALL = struct(
     layers = 12,

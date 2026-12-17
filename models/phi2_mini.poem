@@ -1,6 +1,6 @@
 # A Phi-2 miniature: two layers at a test fixture's widths.
 
-load("./lib/phi2.poem", "phi2")
+load("./phi2.poem", "phi2")
 
 PHI2_MINI = struct(
     layers = 2,

@@ -4,7 +4,7 @@ use checkpoint::file::emit::{self, Object};
 use checkpoint::layout::Records;
 use poem_compiler::catalog::repository;
 
-const MODEL: &str = "qwen35_d0p8b-bf16-kv-bf16";
+const MODEL: &str = "qwen35(size=d0p8b)-bf16-kv-bf16";
 
 #[test]
 fn an_artifact_serves_by_its_entry_and_a_raw_checkpoint_by_its_import() {

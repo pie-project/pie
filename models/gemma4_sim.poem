@@ -1,7 +1,7 @@
 # A random-weight Gemma 4 E2B slice for the simulator gate (its golden:
 # Hugging Face's forward on the same weights).
 
-load("./lib/gemma4.poem", "gemma4")
+load("./gemma4.poem", "gemma4")
 
 SIM = struct(
     layers = 2,

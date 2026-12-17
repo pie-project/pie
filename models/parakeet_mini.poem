@@ -1,6 +1,6 @@
 # A Parakeet TDT miniature: no release, narrow and two layers, no tokenizer.
 
-load("./lib/parakeet.poem", "parakeet")
+load("./parakeet.poem", "parakeet")
 
 SIZE = struct(
     vocab = 4096,

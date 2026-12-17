@@ -1,6 +1,6 @@
 # Fish Drama-3 (`fishaudio/drama-3`): a 40-layer Qwen3.5-35B-A3B-style MoE trunk and a 10-codebook MTP audio decoder, the part `audio`.
 
-load("./lib/fish_drama3.poem", "fish_drama3")
+load("./fish_drama3.poem", "fish_drama3")
 
 FISH_DRAMA3_35B_A3B = struct(
     layers = 40,

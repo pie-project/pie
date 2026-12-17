@@ -197,6 +197,10 @@ pub const SOURCES: &[(&str, &str)] = &[
         include_str!(concat!(source_root!(), "/linear/dequant.h")),
     ),
     (
+        "linear/fp_codes.h",
+        include_str!(concat!(source_root!(), "/linear/fp_codes.h")),
+    ),
+    (
         "linear/gemm.metal",
         include_str!(concat!(source_root!(), "/linear/gemm.metal")),
     ),

@@ -3,7 +3,7 @@
 #
 # The Thinking release shares this configuration.
 
-load("./lib/qwen3_moe.poem", "qwen3_moe")
+load("./qwen3_moe.poem", "qwen3_moe")
 
 QWEN3_235B_A22B_2507 = struct(
     layers = 94,

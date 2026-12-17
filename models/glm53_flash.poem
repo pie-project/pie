@@ -2,7 +2,7 @@
 # with a DSA latent attention every fourth, three dense, then 288 routed
 # experts; its vision tower and its MTP draft head the layer after the last.
 
-load("./lib/glm5_next.poem", "glm5_next")
+load("./glm5_next.poem", "glm5_next")
 
 SIZE = struct(
     layers = 45,
@@ -52,4 +52,5 @@ SIZE = struct(
     vision_theta = 10000.0,
 )
 
-MODEL = glm5_next(SIZE)
+def model(kv_dtype = None):
+    return glm5_next(SIZE, kv_dtype = kv_dtype)

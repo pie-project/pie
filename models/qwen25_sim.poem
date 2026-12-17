@@ -1,7 +1,7 @@
 # Qwen 2.5 at the simulator's widths: two layers of qwen3-sim's shapes
 # with Qwen 2.5's q, k and v biases.
 
-load("./lib/qwen25.poem", "qwen25")
+load("./qwen25.poem", "qwen25")
 
 QWEN25_SIM = struct(
     layers = 2,

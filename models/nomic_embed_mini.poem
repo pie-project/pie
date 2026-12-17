@@ -1,7 +1,7 @@
 # A Nomic-style embedder at a test fixture's miniature width: two layers, a
 # 4096-id table, its rows mean-pooled.
 
-load("./lib/nomic_embed.poem", "nomic_embed")
+load("./nomic_embed.poem", "nomic_embed")
 
 MINI = struct(
     layers = 2,

@@ -51,7 +51,7 @@ enum Command {
     #[command(visible_alias = "pack")]
     Import(ImportArgs),
 
-    /// Inspect a `.zt` serving artifact: its layout, entry, provenance, tensors, and generative metadata.
+    /// Inspect a `.zt` serving artifact: its layout, entry, provenance, tensors, and what its model publishes.
     #[command(visible_alias = "inspect")]
     Info {
         /// Path to a `.zt` serving artifact (or directory containing one).
@@ -78,35 +78,25 @@ pub struct ImportArgs {
     #[arg(long, value_name = "PATH")]
     pub aux: Option<String>,
 
-    /// A model's program, by its entry (`qwen35_d0p8b`, or a `.poem` path),
-    /// imported to the target `--weights` states, or as the checkpoint is
-    /// stored where none is given.
-    #[arg(long, value_name = "ENTRY")]
-    pub spec: Option<String>,
+    /// The architecture the checkpoint is imported for: a model file
+    /// (`qwen35.poem`, one of `share/pie/models`) or a path to one. None
+    /// named, the entry that reads the checkpoint as it is stored.
+    #[arg(long, value_name = "FILE|PATH")]
+    pub arch: Option<String>,
 
-    /// The precision `--spec`'s target holds its weights at (`bf16`, `u4g64`,
-    /// `e4m3tile128a8`, ...), each group as the model lays it out.
-    #[arg(long, value_name = "PRECISION", requires = "spec")]
-    pub weights: Option<String>,
+    /// One of the architecture's arguments (`-a size=4b`): a TOML scalar,
+    /// else the text as written. Repeatable. Until each family is one
+    /// parameterized `.poem`, `size` picks the per-size model, and
+    /// `precision` (`u4g64`), `parts` (`vision`, comma-separated),
+    /// `drafter` and `kv_dtype` the target imported to.
+    #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
+    pub args: Vec<String>,
 
-    /// The dtype `--spec`'s target keeps its kv cache at (default bf16).
-    #[arg(long, value_name = "DTYPE", requires = "spec")]
-    pub kv: Option<String>,
-
-    /// The parts `--spec`'s target serves (`vision`), comma-separated; as
-    /// stored, it serves those the checkpoint holds.
-    #[arg(
-        long,
-        value_name = "PART,...",
-        value_delimiter = ',',
-        requires = "weights"
-    )]
-    pub parts: Vec<String>,
-
-    /// The drafter `--spec`'s target drafts by (`mtp`, `dflash`, ...); none
-    /// named, it drafts by itself where it can.
-    #[arg(long, value_name = "DRAFTER", requires = "spec")]
-    pub drafter: Option<String>,
+    /// The importer reading the checkpoint onto `--arch` (`importers/qwen35.star`);
+    /// unnamed, the one beside the installed models of the entry's stem, or
+    /// the entry's own reads.
+    #[arg(long, value_name = "PATH", requires = "arch")]
+    pub importer: Option<PathBuf>,
 
     /// Plan and report peak disk without writing an artifact.
     #[arg(long)]
@@ -245,7 +235,7 @@ struct ArtifactInfo {
     entry: Option<String>,
     written_by: Option<String>,
     source: Option<String>,
-    generative: Option<facts::GenerativeFacts>,
+    served: Option<facts::ServedFacts>,
 }
 
 impl ui::Report for ArtifactInfo {
@@ -276,26 +266,20 @@ impl ui::Report for ArtifactInfo {
         }
         table.print(palette);
 
-        if let Some(generative) = &self.generative {
-            println!("\n{}", palette.bold("Generative"));
+        if let Some(served) = &self.served {
+            println!("\n{}", palette.bold("Model"));
             let mut table = Table::new([Align::Left, Align::Left], 1);
             let mut row =
                 |k: &str, v: String| table.push(Row::new(Mark::Plain, [k.to_string(), v]));
-            if let Some(latent) = &generative.latent {
-                row("latent", latent.line());
+            let meta = served.meta_lines();
+            if !meta.is_empty() {
+                row("meta", meta.join("; "));
             }
-            if let Some(schedule) = &generative.schedule {
-                row("schedule", schedule.line());
-                row("train steps", schedule.train_steps.to_string());
+            if !served.inputs.is_empty() {
+                row("inputs", served.inputs.join(", "));
             }
-            if !generative.facts.is_empty() {
-                row("facts", generative.facts.join("; "));
-            }
-            if !generative.inputs.is_empty() {
-                row("inputs", generative.inputs.join(", "));
-            }
-            if !generative.switches.is_empty() {
-                row("switches", generative.switches.join("; "));
+            if !served.switches.is_empty() {
+                row("switches", served.switches.join("; "));
             }
             table.print(palette);
         }
@@ -350,7 +334,8 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         .sum();
     let tensors = metadata.weights().count();
     let backend = checkpoint::file::serve::layout_of(&root)?.map(|layout| layout.backend);
-    let entry = checkpoint::file::serve::source_of(&root)?.map(|source| source.entry);
+    let arch = checkpoint::file::serve::source_of(&root)?
+        .map(|source| runtime::arch::Arch::recorded(&source));
     let attributes = checkpoint::file::zt::read_attributes(&root)?;
     let written_by = attributes.get(VERSION_KEY).cloned();
     let source = attributes.get(SOURCE_KEY).cloned();
@@ -358,7 +343,8 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         .as_deref()
         .and_then(|b| import::parse_platform(b).ok())
         .unwrap_or_else(import::default_host_platform);
-    let generative = facts::of_artifact(&root, entry.as_deref(), trace_platform);
+    let served = facts::of_artifact(&root, arch.as_ref(), trace_platform);
+    let entry = arch.map(|arch| format!("{}{}", arch.file, arch.flags()));
 
     Ok(ArtifactInfo {
         path: root,
@@ -370,7 +356,7 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         entry,
         written_by,
         source,
-        generative,
+        served,
     })
 }
 
@@ -397,6 +383,36 @@ fn main() -> ExitCode {
     }
 }
 
+/// The target `--arch` and `-a` name.
+///
+/// SHIM(v2): the target's precision, parts, drafter and kv dtype are read
+/// from the arguments the parameterized families will take. Remove with
+/// them.
+fn spec_target(
+    arch: Option<&str>,
+    args: &[String],
+    importer: Option<PathBuf>,
+) -> Result<Option<import::SpecTarget>> {
+    let Some(file) = arch else {
+        return Ok(None);
+    };
+    let arch = runtime::arch::Arch::new(
+        file,
+        runtime::arch::parse_args(args).map_err(|why| anyhow!(why))?,
+    );
+    Ok(Some(import::SpecTarget {
+        weights: arch.word("precision"),
+        kv: arch.word("kv_dtype"),
+        parts: arch
+            .word("parts")
+            .map(|parts| parts.split(',').map(|p| p.trim().to_string()).collect())
+            .unwrap_or_default(),
+        drafter: arch.word("drafter"),
+        importer,
+        arch,
+    }))
+}
+
 fn exit_when_stdin_closes(who: &'static str) {
     std::thread::spawn(move || {
         let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
@@ -416,13 +432,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             let opts = ImportOptions {
                 source: args.source,
                 aux: args.aux,
-                spec: args.spec.map(|entry| import::SpecTarget {
-                    entry,
-                    weights: args.weights,
-                    kv: args.kv,
-                    parts: args.parts,
-                    drafter: args.drafter,
-                }),
+                spec: spec_target(args.arch.as_deref(), &args.args, args.importer)?,
                 out: args.out,
                 dry_run: args.dry_run,
                 force: args.force,
@@ -485,14 +495,24 @@ mod tests {
             "/models/qwen",
             "-o",
             "/tmp/qwen.zt",
-            "--spec",
-            "gemma4_e4b",
+            "--arch",
+            "gemma4.poem",
+            "-a",
+            "size=e4b",
+            "--arg",
+            "precision=u4g64",
         ]);
         match parsed.command {
             Command::Import(args) => {
                 assert_eq!(args.source, "/models/qwen");
                 assert_eq!(args.out.as_deref(), Some(Path::new("/tmp/qwen.zt")));
-                assert_eq!(args.spec.as_deref(), Some("gemma4_e4b"));
+                assert_eq!(args.arch.as_deref(), Some("gemma4.poem"));
+                let target = spec_target(args.arch.as_deref(), &args.args, args.importer)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(target.arch.args.to_string(), "precision=u4g64 size=e4b");
+                assert_eq!(target.weights.as_deref(), Some("u4g64"));
+                assert_eq!(target.kv, None);
             }
             other => panic!("unexpected command: {other:?}"),
         }

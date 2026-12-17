@@ -49,12 +49,14 @@ export interface StartOptions extends LoadOptions {
   /** The URL of the `.wgpu.zt` artifact, served with Range support. */
   model: string;
   /**
-   * The boot config: an object, or TOML text. `driver` names the driver that
-   * runs the API requests' program (`driver`) and `driver_args`
-   * carries its knobs, as `[model] driver` and `driver_args` do for
-   * `pie serve` (drivers/README.md gives each model's); with none named,
-   * the API routes answer 404. The drivers lie beside the bundle (`drivers/<name>.wasm`), and only the one
-   * bound is fetched; a name of none of them is refused with their list.
+   * The boot config: an object, or TOML text. `arch` and `args` name the
+   * architecture serving the artifact (`qwen35.poem`, `{ size: "d0p8b" }`), as
+   * `[model] arch` and `args` do for `pie serve`. `driver` names the driver
+   * mounted at `/` (`chatml`) and `driver_args` carries its knobs, as
+   * `[routes."/"]` does (drivers/README.md gives each model's); with none
+   * named, the API routes answer 404. The drivers lie beside the bundle
+   * (`drivers/<name>.wasm`), and only the one bound is fetched; a name of
+   * none of them is refused with their list.
    */
   config?: Record<string, unknown> | string;
   /**

@@ -1,6 +1,6 @@
 # A Wan 2.2 miniature: its denoiser alone, 48 wide.
 
-load("./lib/wan2.poem", "wan2")
+load("./wan2.poem", "wan2")
 
 WAN22_MINI_NANO = struct(
     layers = 2,

@@ -120,7 +120,7 @@ pub(super) fn host_wrote(
 /// The lags of the media runs `lanes` carry that start in `slots`.
 pub(super) fn lagging_spans(
     landings: &[geometry::Landing],
-    matched: &[crate::pipeline::media::MatchedRun],
+    matched: &[crate::pipeline::media::BoundRun],
     lanes: &[usize],
     slots: &std::ops::Range<u64>,
 ) -> Vec<(u32, u32, u32)> {
@@ -539,24 +539,18 @@ pub(super) fn stamp_lane_facts<C: FireContext>(
     Ok(())
 }
 
-/// A lane binding no span carries no run of the model's placeholder.
-pub(super) fn scan_lane_media(
+/// Each lane's bound spans as runs over its tokens.
+pub(super) fn bind_lane_media(
     lane_tokens: &[&[u32]],
-    spans: &[Vec<Arc<media::front::EncodedSpan>>],
-) -> Result<Vec<crate::pipeline::media::MatchedRun>, crate::pipeline::media::Refusal> {
+    spans: &[Vec<crate::pipeline::media::Bound>],
+) -> Result<Vec<crate::pipeline::media::BoundRun>, crate::pipeline::media::Refusal> {
     let mut matched = Vec::new();
     for (lane, tokens) in lane_tokens.iter().enumerate() {
-        match spans.get(lane).filter(|spans| !spans.is_empty()) {
-            Some(spans) => {
-                for mut run in crate::pipeline::media::scan(&[tokens], spans)? {
-                    run.lane = lane as u32;
-                    matched.push(run);
-                }
-            }
-            None => {
-                crate::pipeline::media::refuse_orphan_runs(&[tokens], crate::model::media_pad())?
-            }
-        }
+        let Some(bound) = spans.get(lane) else {
+            continue;
+        };
+        let rows = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+        matched.extend(crate::pipeline::media::bind(lane as u32, rows, bound)?);
     }
     Ok(matched)
 }
@@ -573,7 +567,7 @@ pub(super) fn scan_lane_media(
 /// (client 400) rather than tripping mid-serve fire-size errors.
 pub(crate) fn admit_pass_media(
     req: &crate::engine::FireRequest,
-    matched: &[crate::pipeline::media::MatchedRun],
+    matched: &[crate::pipeline::media::BoundRun],
     limits: &crate::engine::SchedulerLimits,
 ) -> Result<(), String> {
     let total_images = if !matched.is_empty() {
@@ -913,7 +907,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
             "fire geometry resolved on host path"
         );
         req.single_token_mode = req.lanes.iter().all(|lane| lane.tokens.len() == 1);
-        let media_spans: Vec<Vec<Arc<media::front::EncodedSpan>>> = ctx
+        let media_spans: Vec<Vec<crate::pipeline::media::Bound>> = ctx
             .resources()
             .get(&fwd)?
             .bindings
@@ -928,7 +922,7 @@ pub async fn submit_pass_stamped<C: FireContext>(
                 .iter()
                 .map(|lane| lane.tokens.as_slice())
                 .collect();
-            match scan_lane_media(&lane_tokens, &media_spans) {
+            match bind_lane_media(&lane_tokens, &media_spans) {
                 Ok(matched) => matched,
                 Err(refusal) => return Ok(Err(format!("pipeline: {refusal}"))),
             }
@@ -1264,9 +1258,9 @@ pub async fn submit_pass_stamped<C: FireContext>(
             stamp_lane_words(&mut full, &switched, &lanes_of, false, None);
             pass_slots = pass_slots.map(|slots| slots[supplied as usize..].to_vec());
         }
-        let pass_matched: Vec<crate::pipeline::media::MatchedRun> = matched
+        let pass_matched: Vec<crate::pipeline::media::BoundRun> = matched
             .iter()
-            .map(|run| crate::pipeline::media::MatchedRun {
+            .map(|run| crate::pipeline::media::BoundRun {
                 lane: run.lane,
                 anchor: if run.lane == 0 {
                     run.anchor.saturating_sub(supplied)

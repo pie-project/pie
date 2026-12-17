@@ -1,7 +1,7 @@
 # Nemotron-3 Super: Mamba-2 mixers, a few NoPE attention layers and latent
 # MoE layers of relu2 experts.
 
-load("./lib/nemotron_h.poem", "nemotron_h")
+load("./nemotron_h.poem", "nemotron_h")
 
 SIZE = struct(
     layers = 88,

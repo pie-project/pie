@@ -1151,12 +1151,12 @@ mod tests {
     #[test]
     fn the_decode_programs_pass_the_check() {
         let models = [
-            "qwen35_d0p8b-bf16-kv-bf16",
-            "qwen35_d9b-bf16-kv-bf16",
+            "qwen35(size=d0p8b)-bf16-kv-bf16",
+            "qwen35(size=d9b)-bf16-kv-bf16",
             "llama31_8b-bf16-kv-bf16",
-            "gpt_oss_20b-bf16-mxfp4-kv-bf16",
+            "gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4",
             // one unit on the band
-            "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16",
+            "gpt_oss_20b_mini-bf16-mxfp4-kv-bf16@experts=mxfp4",
             "gemma4-e2b-bf16-kv-bf16",
         ];
         let mut plans = Vec::new();

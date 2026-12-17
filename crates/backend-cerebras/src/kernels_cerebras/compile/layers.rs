@@ -255,14 +255,14 @@ mod tests {
     #[test]
     fn a_shape_states_its_traces_layer_program() {
         for name in [
-            "qwen35_d9b-bf16-kv-bf16",
-            "qwen35_d0p8b-bf16-kv-bf16",
+            "qwen35(size=d9b)-bf16-kv-bf16",
+            "qwen35(size=d0p8b)-bf16-kv-bf16",
             "qwen3-8b-bf16-kv-bf16",
             "llama31_8b-bf16-kv-bf16",
             "gemma4-e2b-bf16-kv-bf16",
             "gemma4-e4b-bf16-kv-bf16",
             "gemma4-12b-bf16-kv-bf16",
-            "gpt_oss_20b-bf16-mxfp4-kv-bf16",
+            "gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4",
             "qwen3-30b-a3b-mini-bf16-kv-bf16",
         ] {
             let t = poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cerebras);

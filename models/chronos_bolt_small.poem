@@ -1,6 +1,6 @@
 # chronos-bolt-small: the release's dimensions.
 
-load("./lib/chronos.poem", "chronos")
+load("./chronos.poem", "chronos")
 
 SIZE = struct(
     layers = 6,

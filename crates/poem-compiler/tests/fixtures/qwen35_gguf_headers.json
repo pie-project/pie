@@ -1,5 +1,5 @@
 [
-{"entry": "qwen35_d0p8b",
+{"entry": "qwen35(size=d0p8b)",
  "repo": "unsloth/Qwen3.5-0.8B-GGUF",
  "revision": "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
  "file": "Qwen3.5-0.8B-BF16.gguf",
@@ -28,7 +28,7 @@
   {"name": "attn_v.weight", "shape": [512, 1024], "blocks": [3, 7, 11, 15, 19, 23]},
   {"name": "output_norm.weight", "shape": [1024]}
  ]},
-{"entry": "qwen35_a3b",
+{"entry": "qwen35(size=a3b)",
  "repo": "unsloth/Qwen3.5-35B-A3B-GGUF",
  "revision": "bc014a17be43adabd7066b7a86075ff935c6a4e2",
  "file": "Qwen3.5-35B-A3B-Q4_K_M.gguf",

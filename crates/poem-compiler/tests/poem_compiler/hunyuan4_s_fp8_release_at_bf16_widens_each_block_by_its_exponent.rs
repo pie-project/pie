@@ -233,7 +233,7 @@ fn hunyuan4_s_fp8_release_at_bf16_widens_each_block_by_its_exponent() {
 }
 
 /// `q_b_proj`'s rows as the program holds them: each head's rope part's
-/// interleaved pairs as halves (`q_b_rows` in lib/hunyuan4.poem).
+/// interleaved pairs as halves (`q_b_rows` in hunyuan4.poem).
 fn q_b_rows() -> Vec<usize> {
     let (heads, nope, rope) = (64, 192, 64);
     let mut rows = Vec::new();

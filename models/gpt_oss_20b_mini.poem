@@ -1,7 +1,7 @@
 # gpt-oss 20B as a miniature: its first five layers and sixteen of its
 # routed experts, at the release's widths.
 
-load("./lib/gpt_oss.poem", "gpt_oss")
+load("./gpt_oss.poem", "gpt_oss")
 
 SIZE = struct(
     layers = 5,

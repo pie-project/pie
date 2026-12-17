@@ -1,6 +1,6 @@
 # Granite-Docling-v2 2B (`ibm-granite/granite-docling-v2-2b`), its vision tower and its MTP draft head parts a deployment may serve without.
 
-load("./lib/granite_docling.poem", "granite_docling")
+load("./granite_docling.poem", "granite_docling")
 
 SIZE = struct(
     vocab = 133800,

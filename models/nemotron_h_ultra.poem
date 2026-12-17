@@ -1,6 +1,6 @@
 # Nemotron-3 Ultra.
 
-load("./lib/nemotron_h.poem", "nemotron_h")
+load("./nemotron_h.poem", "nemotron_h")
 
 SIZE = struct(
     layers = 108,

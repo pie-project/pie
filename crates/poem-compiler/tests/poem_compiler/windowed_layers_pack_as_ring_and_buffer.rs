@@ -199,7 +199,7 @@ fn a_gemma_window_lies_in_the_record_beside_its_global_kv_list() {
 
 #[test]
 fn each_rank_holds_each_layer_ring_at_its_own_layers_cut() {
-    let trace = trace("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16");
+    let trace = trace("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16@experts=mxfp4");
     let recipe = plan(&trace, &Plain(256));
     let windowed = recipe.windowed.as_ref().unwrap();
     let whole = windowed.rank_layer_bytes(&recipe, 1);

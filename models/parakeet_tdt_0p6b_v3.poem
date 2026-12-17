@@ -1,7 +1,7 @@
 # Parakeet TDT 0.6B v3 (`nvidia/parakeet-tdt-0.6b-v3`, and
 # `mlx-community/parakeet-tdt-0.6b-v3`'s repack of it).
 
-load("./lib/parakeet.poem", "parakeet")
+load("./parakeet.poem", "parakeet")
 
 SIZE = struct(
     vocab = 8193,

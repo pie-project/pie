@@ -57,13 +57,15 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
         /** Optional derived-cache directory override (such as `File(context.cacheDir, "pie").path` on Android). */
         @SerialName("cache_dir") public var cacheDir: String? = null
         /**
-         * The model entry (`qwen35_d0p8b`) serving the artifact as stored, where it
-         * was imported with `ztensor import --spec`; null serves an artifact by its stamp.
+         * The architecture serving the artifact (`qwen35.poem`), as it was
+         * imported with `ztensor import --arch`.
          */
-        @SerialName("spec") public var spec: String? = null
+        @SerialName("arch") public var arch: String? = null
+        /** The architecture's arguments (`{"size": "d0p8b"}`), as `-a` states each. */
+        @SerialName("args") public var args: JsonObject? = null
         /**
-         * The driver that serves the API requests' program (`driver`):
-         * a name (`chatml`, shipped in [unpackShare]'s `drivers`) or a path.
+         * The driver mounted at `/`: a name (`chatml`, shipped in
+         * [unpackShare]'s `drivers`) or a path.
          */
         @SerialName("driver") public var driver: String? = null
         /** The driver's knobs, carried to it as they are. */

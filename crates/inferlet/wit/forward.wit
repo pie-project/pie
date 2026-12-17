@@ -32,6 +32,14 @@ interface forward {
         audio(borrow<audio>),
     }
 
+    /// A media span and where its run stands: `token-offset` is the row,
+    /// among the tokens the pass binds the lane, of the run's first token;
+    /// the run is the span's `token-count` rows from there.
+    record media-at {
+        token-offset: u32,
+        span: media-span,
+    }
+
     /// Where a pass's rows go and what they read. Every field is optional;
     /// what is left out takes the default, so a plain prefill or decode binds
     /// nothing at all. Each `some` binds that channel to the program's port.
@@ -149,10 +157,11 @@ interface forward {
         /// Bind an optional readout-index channel separately from embedding.
         readout: func(indices: borrow<channel>) -> result<_, error>;
 
-        /// The payloads of the media spans lane `lane`'s tokens carry, in
-        /// placeholder order; a count or run length that disagrees is refused
-        /// at `submit`.
-        media: func(lane: u32, spans: list<media-span>) -> result<_, error>;
+        /// The media spans lane `lane`'s tokens carry, each at its run. The
+        /// host reads no token to find a run: what ids fill it is the
+        /// caller's. Runs ascend and do not overlap; one that does, or that
+        /// reaches past the lane's tokens, is refused at `submit`.
+        media: func(lane: u32, spans: list<media-at>) -> result<_, error>;
 
         /// Attach canonical ETA bytes and channel handles in dense declaration
         /// order. Validation checks the program against what each lane reads

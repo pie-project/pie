@@ -2,7 +2,7 @@
 # its routed experts, eight a token, at the release's widths, read from a
 # prefix of the whole checkpoint.
 
-load("./lib/minicpm5.poem", "minicpm5")
+load("./minicpm5.poem", "minicpm5")
 
 MINICPM5_15B_A2P5B_MINI = struct(
     vocab = 130560,

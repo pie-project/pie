@@ -1,7 +1,7 @@
 # Qwen-Image 2.1: a 32-layer single-stream image DiT, a Qwen3-VL 8B text
 # encoder and the AutoencoderKLQwenImage21 VAE.
 
-load("./lib/qwen_image.poem", "qwen_image")
+load("./qwen_image.poem", "qwen_image")
 
 QWEN_IMAGE_2P1 = struct(
     layers = 36,

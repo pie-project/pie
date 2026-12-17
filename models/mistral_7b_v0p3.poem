@@ -1,7 +1,7 @@
 # Mistral 7B v0.3 (`mistralai/Mistral-7B-v0.3`): full attention, its
 # vocabulary 32768 ids.
 
-load("./lib/llama.poem", "llama", "MISTRAL_V3_TOKENIZER")
+load("./llama.poem", "llama", "MISTRAL_V3_TOKENIZER")
 
 V0P3 = struct(
     layers = 32,

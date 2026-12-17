@@ -1,6 +1,6 @@
 # Unlimited-OCR (`baidu/Unlimited-OCR`), its DeepEncoder a part a deployment may serve without.
 
-load("./lib/unlimited_ocr.poem", "unlimited_ocr")
+load("./unlimited_ocr.poem", "unlimited_ocr")
 
 SIZE = struct(
     vocab = 129280,

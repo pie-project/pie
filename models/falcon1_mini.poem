@@ -1,6 +1,6 @@
 # A Falcon 7B miniature: two layers at a test fixture's widths.
 
-load("./lib/falcon.poem", "falcon")
+load("./falcon.poem", "falcon")
 
 FALCON1_MINI = struct(
     layers = 2,

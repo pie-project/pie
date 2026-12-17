@@ -1,6 +1,6 @@
 # Chatterbox (`ResembleAI/chatterbox`): a 30-layer Llama T3 over speech tokens and S3Gen's flow-matching decoder and HiFiGAN vocoder.
 
-load("./lib/chatterbox.poem", "chatterbox")
+load("./chatterbox.poem", "chatterbox")
 
 CHATTERBOX_0P5B = struct(
     layers = 30,

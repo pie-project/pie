@@ -83,7 +83,7 @@ pub use pie::inferlet::types;
 
 pub mod beam;
 pub mod eta;
-pub mod facts;
+pub mod meta;
 /// The standard sampler's stage bodies ([`eta_dsl::sampler`]).
 pub use eta_dsl::sampler;
 pub mod date;
@@ -101,15 +101,14 @@ pub mod trigger;
 pub mod latent;
 
 pub mod model {
-    pub use crate::facts::{
-        BlockDrafter, Fact, FactValue, LatentSpace, ScheduleFact, ScheduleKind, StreamShift,
-        draft_block, fact, facts, latent, schedule,
+    pub use crate::meta::{
+        BlockDrafter, Condition, Encoding, LatentSpace, ScheduleFact, ScheduleKind, StreamShift,
+        conditions, draft_block, draft_depth, latent, meta_value, schedule,
     };
     pub use crate::pie::inferlet::model::{
-        Condition, Encoding, InputAxis, InputDecl, LaneDecl, OutputDecl, RowCount, SwitchDecl,
-        architecture, channel_capacity, conditions, draft_depth, frame_size, frames_in_flight,
-        kv_page_size, lane, max_pass_rows, max_sequence_tokens, name, output_vocab_size,
-        rs_state_size, run_ahead_window, switches,
+        InputAxis, InputDecl, LaneDecl, OutputDecl, RowCount, SwitchDecl, channel_capacity,
+        frame_size, frames_in_flight, kv_page_size, lane, max_pass_rows, max_sequence_tokens, meta,
+        name, output_vocab_size, rs_state_size, run_ahead_window, switches,
     };
 
     /// What a lane under these `(name, value)` switches binds.
@@ -249,6 +248,7 @@ pub mod grammar {
 }
 
 pub mod media {
-    pub use crate::pie::inferlet::forward::MediaSpan as Span;
-    pub use crate::pie::inferlet::media::{Audio, Image, Video};
+    pub use crate::pie::inferlet::forward::{MediaAt as At, MediaSpan as Span};
+    pub use crate::pie::inferlet::frames::{Filter, Frames};
+    pub use crate::pie::inferlet::media::{Audio, Image};
 }

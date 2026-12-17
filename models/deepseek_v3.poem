@@ -1,7 +1,7 @@
 # DeepSeek-V3 (deepseek-ai/DeepSeek-V3): 61 MLA layers, three dense, then
 # 256 routed experts beside a shared one.
 
-load("./lib/deepseek3.poem", "deepseek3")
+load("./deepseek3.poem", "deepseek3")
 
 SIZE = struct(
     layers = 61,
@@ -29,4 +29,5 @@ SIZE = struct(
     norm_eps = 1e-6,
 )
 
-MODEL = deepseek3(SIZE)
+def model(kv_dtype = None):
+    return deepseek3(SIZE, kv_dtype = kv_dtype)

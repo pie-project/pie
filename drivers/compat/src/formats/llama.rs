@@ -12,7 +12,7 @@ use crate::args::Args;
 use crate::{ChatRequest, Message, Role};
 use inferlet::date::ymd;
 use inferlet::demux::{CallList, Opens, TurnCalls};
-use inferlet::pieces::Pieces;
+use inferlet::pieces::{Pieces, Span};
 use serde_json::Value;
 
 pub const BOS: &str = "<|begin_of_text|>";
@@ -157,7 +157,7 @@ impl Variant {
         &self,
         req: &ChatRequest,
         time: u64,
-        spans: &[Vec<Vec<u32>>],
+        spans: &[Vec<Span>],
     ) -> Result<Pieces, String> {
         let mut p = Pieces::new();
         p.control(BOS);
@@ -196,7 +196,7 @@ impl Variant {
                     }
                     let pictures = spans.get(skipped + at).map_or(&[][..], Vec::as_slice);
                     for span in pictures {
-                        p.tokens(span.clone());
+                        p.span(span.clone());
                     }
                     // Text beside a picture is trimmed by either template.
                     let trims = self.markers.trims || !pictures.is_empty();
@@ -311,6 +311,7 @@ impl Variant {
             TurnCalls {
                 opens: Opens::Start(|text| opens(text, PYTHON_START, '[')),
                 parse: |text| {
+                    let text = past_header(text).unwrap_or(text);
                     let text = text.trim().trim_start_matches(PYTHON_START);
                     pythonic::parse(text.trim_end_matches(PYTHON_END))
                 },
@@ -370,15 +371,32 @@ tool-name ::= {names}
 /// Whether a turn that starts with `text` is calls: it opens on `bracket`,
 /// after `tag` where the model writes one.
 fn opens(text: &str, tag: &str, bracket: char) -> Option<bool> {
+    let text = past_header(text)?;
     if text.is_empty() || (tag.starts_with(text) && text != tag) {
         return None;
     }
     Some(text.starts_with(bracket) || text.starts_with(tag))
 }
 
+/// `text` past the header a model may write again ahead of its calls
+/// (`<|start_header_id|>assistant<|end_header_id|>\n\n`); `None` while
+/// that header is still being written.
+fn past_header(text: &str) -> Option<&str> {
+    for Markers { open, close, .. } in [START_HEADER_ID, HEADER_START] {
+        if let Some(at) = text.rfind(close) {
+            return Some(text[at + close.len()..].trim_start());
+        }
+        if text.starts_with(open) || (open.starts_with(text) && !text.is_empty()) {
+            return None;
+        }
+    }
+    Some(text)
+}
+
 /// `{"name": …, "parameters": {…}}` objects, `;` or space between them, and
 /// nothing else.
 fn parse_json_calls(text: &str) -> Option<CallList> {
+    let text = past_header(text).unwrap_or(text);
     let mut rest = text.trim().trim_start_matches(PYTHON_TAG);
     let mut calls = Vec::new();
     loop {
@@ -506,13 +524,28 @@ mod tests {
         assert_eq!(opens("[f", PYTHON_START, '['), Some(true));
     }
 
+    /// A header the model writes again ahead of its call is passed over, as
+    /// main's `chat-template` Llama decoder passes it.
+    #[test]
+    fn a_call_after_a_header_written_again_is_read() {
+        let header = "<|start_header_id|>assistant<|end_header_id|>\n\n";
+        let json = |text: &str| opens(text, PYTHON_TAG, '{');
+        assert_eq!(json("<|start_header_id|>"), None);
+        assert_eq!(json("<|start_header_id|>assistant"), None);
+        assert_eq!(json(&format!("{header}{{")), Some(true));
+        assert_eq!(json(&format!("{header}Sure")), Some(false));
+        let call = format!(r#"{header}{{"name": "f", "parameters": {{"a": 1}}}}"#);
+        let parse = variant("llama31").turn_calls().parse;
+        assert_eq!(parse(&call), Some(vec![("f".into(), r#"{"a":1}"#.into())]));
+    }
+
     #[test]
     fn pictures_stand_ahead_of_their_messages_text() {
         let req = ChatRequest::new(vec![
             Message::text(Role::System, "s"),
             Message::text(Role::User, " what? "),
         ]);
-        let spans = [vec![], vec![vec![901, 902]]];
+        let spans = [vec![], vec![Span::from(vec![901, 902])]];
         let encoded = variant("llama4")
             .write(&req, 0, &spans)
             .unwrap()

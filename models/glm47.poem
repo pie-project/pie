@@ -1,6 +1,6 @@
 # GLM-4.7 (zai-org/GLM-4.7): 92 layers, three dense, then 160 routed experts.
 
-load("./lib/glm4.poem", "glm4")
+load("./glm4.poem", "glm4")
 
 SIZE = struct(
     layers = 92,

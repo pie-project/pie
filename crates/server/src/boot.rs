@@ -135,8 +135,8 @@ pub(crate) fn load_model_engines(
     apply_embedded_verbose(&mut embedded_base_opts, user_cfg.server.verbose);
     let base_overrides = m.overrides()?;
     let backend = if is_cpu { "cuda" } else { flavor.as_str() };
-    let spec = spec_of(m)?;
-    let resolved_model = weights::resolve(&m.source, Some(&weights::artifact_named(spec)))
+    let arch = m.arch()?;
+    let resolved_model = weights::resolve(&m.weights, Some(&arch))
         .with_context(|| format!("resolving the model for {:?}", m.name))?;
     let platform = [
         poem_ir::Platform::Cuda,
@@ -148,7 +148,7 @@ pub(crate) fn load_model_engines(
     ]
     .into_iter()
     .find(|p| p.backend() == backend);
-    served_program(m, spec, resolved_model.path(), &base_overrides, platform)?;
+    served_program(m, &arch, resolved_model.path(), platform)?;
     let lifted = resolved_model
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
@@ -435,7 +435,7 @@ fn load(
     })
 }
 
-/// The runtime with no engine: the deployment is the one `[model] spec`
+/// The runtime with no engine: the deployment is the one `[model] arch`
 /// serves the artifact as.
 fn load_without_engine(
     user_cfg: &config::Config,
@@ -443,14 +443,14 @@ fn load_without_engine(
     routes: Vec<runtime::inferlet::routes::Routed>,
 ) -> Result<Loaded> {
     let m = &user_cfg.model;
-    let spec = spec_of(m)?;
-    let resolved = weights::resolve(&m.source, None)
+    let arch = m.arch()?;
+    let resolved = weights::resolve(&m.weights, Some(&arch))
         .with_context(|| format!("resolving the model for {:?}", m.name))?;
     let artifact = resolved.path().to_path_buf();
     let metadata = resolved
         .metadata()
         .with_context(|| format!("reading the model metadata for {:?}", m.name))?;
-    let deployment = served_program(m, spec, &artifact, &m.overrides()?, None)?;
+    let deployment = served_program(m, &arch, &artifact, None)?;
     let config = translate::build_without_engine(
         user_cfg,
         builtins,
@@ -479,41 +479,27 @@ fn load_without_engine(
     })
 }
 
-/// The entry `[model] spec` names (or `pie-server <entry> <weights>`): what
-/// serves the weights, which no boot picks for itself.
-fn spec_of(m: &config::ModelConfig) -> Result<&str> {
-    m.spec.as_deref().ok_or_else(|| {
-        let entries = runtime::catalog::entries().join(", ");
-        anyhow!(
-            "model {:?}: name the program that serves {:?}: `[model] spec = \"<entry>\"` in \
-             the config, or `pie-server <entry> <weights>`. The installed entries: {entries}",
-            m.name,
-            m.source,
-        )
-    })
-}
-
-/// Serves the program `spec` names over the checkpoint at `checkpoint` (an
-/// artifact's planes lowered for `platform`, the boot's backend): its
-/// deployment's name.
+/// Serves the architecture `arch` names under its arguments over the
+/// artifact at `checkpoint` (its planes lowered for `platform`, the boot's
+/// backend): its deployment's name.
 fn served_program(
     m: &config::ModelConfig,
-    spec: &str,
+    arch: &runtime::arch::Arch,
     checkpoint: &Path,
-    overrides: &runtime::engine::load::Overrides,
     platform: Option<poem_ir::Platform>,
 ) -> Result<String> {
     runtime::catalog::clear_program();
-    let served = runtime::catalog::serve_program(spec, checkpoint, overrides.kv, platform)
+    let served = runtime::catalog::serve_program(arch, checkpoint, platform)
         .map_err(|why| anyhow!("model {:?}: {why}", m.name))?;
     tracing::info!(
         model = m.name,
+        arch = arch.file,
         entry = served.origin_name(),
         deployment = served.name,
         parts = ?served.deploy.parts,
         drafter = ?served.deploy.drafter,
         weights = ?served.deploy.weights,
-        "a model entry serves the checkpoint as stored"
+        "the architecture serves the artifact as stored"
     );
     Ok(served.name)
 }

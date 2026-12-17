@@ -1,7 +1,7 @@
 # OWLv2 base (google/owlv2-base-patch16-ensemble): a 12-layer CLIP text
 # encoder and a 12-layer ViT-B/16 detection backbone over 960-pixel stills.
 
-load("./lib/owl2.poem", "owl2")
+load("./owl2.poem", "owl2")
 
 OWLV2_BASE_PATCH16_ENSEMBLE = struct(
     vocab = 49408,

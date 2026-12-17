@@ -89,7 +89,9 @@ pub fn expected_layers(checkpoint: &Path, deployment_name: &str) -> Option<u32> 
         carried_config(checkpoint)
     };
     if let Some(bytes) = config_bytes
-        && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Ok(doc) = serde_json::from_str::<serde_json::Value>(
+            &checkpoint::file::snapshot::python_literals(&String::from_utf8_lossy(&bytes)),
+        )
         && let Some(n) = doc
             .get("num_hidden_layers")
             .or_else(|| {
@@ -182,22 +184,28 @@ pub fn open_source(checkpoint: &Path) -> Result<ztensor::Source> {
 }
 
 /// Refuses an artifact `ztensor import` wrote where no program is served:
-/// one serves by the program entry it was imported for, which the boot
-/// states.
+/// one serves by the architecture and arguments it was imported for, which
+/// the boot states.
 fn refuse_an_artifact_no_program_serves(checkpoint: &Path) -> Result<()> {
     if checkpoint::file::serve::layout_of(checkpoint)?.is_none() {
         return Ok(());
     }
     Err(match checkpoint::file::serve::source_of(checkpoint)? {
-        Some(source) => anyhow!(
-            "{checkpoint:?} was imported for the entry `{}`: state `[model] spec = \"{}\"` \
-             to serve it",
-            source.entry,
-            source.entry
-        ),
+        Some(source) => {
+            let args: String = source
+                .args
+                .iter()
+                .map(|(key, value)| format!(" -a {key}={value}"))
+                .collect();
+            anyhow!(
+                "{checkpoint:?} was imported for `--arch {}{args}`: serve it so \
+                 (`[model] arch` and `args`)",
+                source.arch
+            )
+        }
         None => anyhow!(
-            "{checkpoint:?} states no program entry it was imported for; import it again \
-             with `ztensor import --spec <entry>`"
+            "{checkpoint:?} states no architecture it was imported for; import it again \
+             with `ztensor import --arch <file.poem>`"
         ),
     })
 }

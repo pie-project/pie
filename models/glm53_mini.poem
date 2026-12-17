@@ -2,7 +2,7 @@
 # layers that rank, three that share, one that ranks) and its first eight
 # routed experts; its MTP draft head beside them, as the release's.
 
-load("./lib/glm5.poem", "glm5")
+load("./glm5.poem", "glm5")
 
 SIZE = struct(
     layers = 7,
@@ -38,4 +38,5 @@ SIZE = struct(
     drafters = ["mtp"],
 )
 
-MODEL = glm5(SIZE)
+def model(kv_dtype = None):
+    return glm5(SIZE, kv_dtype = kv_dtype)

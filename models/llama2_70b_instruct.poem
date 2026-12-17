@@ -2,6 +2,6 @@
 # dimensions and tokenizer, and a chat template.
 
 load("./llama2_70b.poem", "LLAMA2_70B")
-load("./lib/llama.poem", "llama")
+load("./llama.poem", "llama")
 
 MODEL = llama(LLAMA2_70B)

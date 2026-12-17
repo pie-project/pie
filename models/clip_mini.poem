@@ -1,6 +1,6 @@
 # clip-mini: a miniature of the family at test widths.
 
-load("./lib/clip.poem", "clip")
+load("./clip.poem", "clip")
 
 SIZE = struct(
     layers = 2,

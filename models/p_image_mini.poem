@@ -1,6 +1,6 @@
 # P-Image's miniature: narrow and shallow, every component too.
 
-load("./lib/p_image.poem", "p_image")
+load("./p_image.poem", "p_image")
 
 P_IMAGE_MINI = struct(
     layers = 4,

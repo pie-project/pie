@@ -115,39 +115,37 @@ pub struct Tuned {
     pub seconds: f64,
 }
 
-/// The deployment `backend`'s loads of `artifact` read it by: the program
-/// `spec` names (else the entry the artifact's record says it was imported
-/// for) serving it as stored on that backend, spelled `<entry>-<deploy>`,
-/// as the compiler's catalog reads a target.
+/// The deployment `backend`'s loads of `artifact` read it by: the
+/// architecture `arch` names (else the one the artifact records it was
+/// imported for) serving it as stored on that backend, spelled `<entry>-<deploy>`, as the
+/// compiler's catalog reads a target.
 ///
 /// # Errors
 ///
-/// An artifact that states no entry where `spec` names none, or one the
-/// entry does not serve.
-pub fn served_as(artifact: &Path, spec: Option<&str>, backend: &str) -> Result<String, String> {
-    let entry = match spec {
-        Some(spec) => spec.to_string(),
+/// An artifact that records no architecture where `arch` names none, or one
+/// the architecture does not serve.
+pub fn served_as(
+    artifact: &Path,
+    arch: Option<&runtime::arch::Arch>,
+    backend: &str,
+) -> Result<String, String> {
+    let arch = match arch {
+        Some(arch) => arch.clone(),
         None => checkpoint::file::serve::source_of(artifact)
             .map_err(|why| why.to_string())?
-            .map(|source| {
-                Path::new(&source.entry)
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or(&source.entry)
-                    .to_string()
-            })
+            .map(|source| runtime::arch::Arch::recorded(&source))
             .ok_or_else(|| {
                 format!(
-                    "`{}` states no program entry it was imported for; import it again with \
-                     `ztensor import --spec <entry>`",
+                    "`{}` records no architecture it was imported for; import it again with \
+                     `ztensor import --arch <family>.poem`",
                     artifact.display()
                 )
             })?,
     };
     let platform = platform_of(backend)?;
     runtime::catalog::clear_program();
-    let served = runtime::catalog::serve_program(&entry, artifact, None, Some(platform))
-        .map_err(|why| why.0)?;
+    let served =
+        runtime::catalog::serve_program(&arch, artifact, Some(platform)).map_err(|why| why.0)?;
     Ok(format!("{}-{}", served.name, served.deploy))
 }
 
@@ -190,7 +188,7 @@ fn pick_models(
             return Err(format!(
                 "a check of the estimate needs a `.zt` model laid out for {backend}; pass one \
                  with `pie-tune --check-estimate <path/to/model.zt>` (pack one first with \
-                 `ztensor import <checkpoint_dir> --spec <entry> -o model.zt`)"
+                 `ztensor import --arch <family>.poem -a size=... <checkpoint_dir> -o model.zt`)"
             ));
         }
         return Ok(found.into_iter().take(1).collect());
@@ -202,7 +200,7 @@ fn pick_models(
             if !laid_out_for(candidate, backend)? {
                 return Err(format!(
                     "`{name}` is no `.zt` artifact laid out for `{backend}`; import it with \
-                     `ztensor import <source> --spec <entry> -o <out.zt>`"
+                     `ztensor import --arch <family>.poem -a size=... <source> -o <out.zt>`"
                 ));
             }
             picked.push((
@@ -1016,7 +1014,11 @@ mod canonical_tests {
         let dir = std::env::temp_dir().join(format!("tune-canonical-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tiny.zt");
-        let records = checkpoint::layout::Records::canonical().with_source("tiny", "digest");
+        let records = checkpoint::layout::Records::canonical().with_source(
+            "tiny.poem",
+            &Default::default(),
+            "digest",
+        );
         checkpoint::file::write::Writer::create_serving(
             &path,
             &std::collections::BTreeMap::new(),

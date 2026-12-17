@@ -1,7 +1,7 @@
 # ModernBERT base (`answerdotai/ModernBERT-base`): 22 layers at 768 wide, its
 # rows mean-pooled, its masked-LM head a part.
 
-load("./lib/modernbert.poem", "modernbert")
+load("./modernbert.poem", "modernbert")
 
 BASE = struct(
     layers = 22,

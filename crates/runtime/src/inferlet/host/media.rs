@@ -1,9 +1,10 @@
 pub mod decode;
 
+use super::blob::Blob;
 use crate::inferlet::ProcessCtx;
 use crate::inferlet::host::pie;
 use anyhow::Result;
-use media::front::{Budget, EncodedSpan, Fault, Rgb8};
+use media::front::{EncodedSpan, Fault, Rgb8};
 use std::sync::Arc;
 use wasmtime::component::Resource;
 use wasmtime_wasi::WasiView;
@@ -13,19 +14,13 @@ pub struct Image {
     pub span: Arc<EncodedSpan>,
 }
 
-pub struct Video {
-    pub frames: Vec<Image>,
-    pub timestamps: Vec<f32>,
-}
-
 #[derive(Clone)]
 pub struct Audio {
     pub span: Arc<EncodedSpan>,
 }
 
-/// A still `rgb` as this model reads it under `budget`: framed by the
-/// package, cut, and spelled.
-fn encode(rgb: &Rgb8, budget: Budget) -> Result<EncodedSpan, String> {
+/// A still `rgb` cut as this model cuts it, at the size it arrives.
+fn cut(rgb: &Rgb8) -> Result<EncodedSpan, String> {
     let m = crate::model::model();
     let Some(spec) = m.image() else {
         return Err(Fault::NoVisionFrontEnd {
@@ -33,49 +28,15 @@ fn encode(rgb: &Rgb8, budget: Budget) -> Result<EncodedSpan, String> {
         }
         .to_string());
     };
-    let how = m
-        .laid(rgb.h, rgb.w, budget.word())
-        .map_err(|why| Fault::Frame(format!("{why:#}")).to_string())?;
-    let image = media::front::Image {
+    media::front::Image {
         patch: spec.patch,
         block: spec.block,
         mrope: spec.mrope,
         row_end: spec.row_end,
         end: spec.end,
-    };
-    let mut span = image
-        .encode(&decode::laid(rgb, &how), how.canvas, decode::resize_exact)
-        .map_err(|fault| fault.to_string())?;
-    spell(&mut span, &spec.prefix, &spec.placeholder, &spec.suffix)?;
-    Ok(span)
-}
-
-fn spell(
-    span: &mut EncodedSpan,
-    prefix: &str,
-    placeholder: &str,
-    suffix: &str,
-) -> Result<(), String> {
-    let model = crate::model::model();
-    let tokenizer = model.tokenizer().map_err(|why| why.to_string())?;
-    let encode = |s: &str| -> Vec<u32> {
-        if s.is_empty() {
-            Vec::new()
-        } else {
-            tokenizer.tokenizer().encode(s)
-        }
-    };
-    let pad = encode(placeholder);
-    let [id] = pad[..] else {
-        return Err(format!(
-            "MediaSpelling: this model's tokenizer spells the placeholder \
-             '{placeholder}' as {} tokens; a media run is one reserved id repeated, so a \
-             span it cannot spell has no run the submission scan could match",
-            pad.len()
-        ));
-    };
-    span.spell_with(encode(prefix), id, encode(suffix));
-    Ok(())
+    }
+    .cut(rgb)
+    .map_err(|fault| fault.to_string())
 }
 
 #[must_use]
@@ -109,38 +70,9 @@ pub fn span_digest(span: &EncodedSpan) -> Vec<u8> {
     h.finalize().as_bytes().to_vec()
 }
 
-fn sample_indices(n: usize, max_frames: usize) -> Vec<usize> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let k = max_frames.clamp(1, n);
-    if k == 1 {
-        return vec![0];
-    }
-    if k >= n {
-        return (0..n).collect();
-    }
-    (0..k).map(|i| i * (n - 1) / (k - 1)).collect()
-}
-
 impl pie::inferlet::media::Host for ProcessCtx {}
 
 impl pie::inferlet::media::HostImage for ProcessCtx {
-    async fn from_bytes(&mut self, bytes: Vec<u8>) -> Result<Result<Resource<Image>, String>> {
-        let rgb = match decode::decode(&bytes) {
-            Ok(rgb) => rgb,
-            Err(fault) => return Ok(Err(fault.to_string())),
-        };
-        let span = match encode(&rgb, Budget::Still) {
-            Ok(span) => span,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        let image = Image {
-            span: Arc::new(span),
-        };
-        Ok(Ok(self.ctx().table.push(image)?))
-    }
-
     async fn from_frames(
         &mut self,
         f: Resource<crate::inferlet::host::frames::Frames>,
@@ -159,17 +91,13 @@ impl pie::inferlet::media::HostImage for ProcessCtx {
         };
         let span = Rgb8::new(height, width, rgb)
             .map_err(|fault| fault.to_string())
-            .and_then(|rgb| encode(&rgb, Budget::Still));
+            .and_then(|rgb| cut(&rgb));
         Ok(match span {
             Ok(span) => Ok(self.ctx().table.push(Image {
                 span: Arc::new(span),
             })?),
             Err(why) => Err(why),
         })
-    }
-
-    async fn tokens(&mut self, this: Resource<Image>) -> Result<Vec<u32>> {
-        Ok(self.ctx().table.get(&this)?.span.tokens())
     }
 
     async fn digest(&mut self, this: Resource<Image>) -> Result<Vec<u8>> {
@@ -193,104 +121,19 @@ impl pie::inferlet::media::HostImage for ProcessCtx {
         })
     }
 
-    async fn prefix_tokens(&mut self, this: Resource<Image>) -> Result<Vec<u32>> {
-        Ok(self.ctx().table.get(&this)?.span.prefix.clone())
-    }
-
-    async fn suffix_tokens(&mut self, this: Resource<Image>) -> Result<Vec<u32>> {
-        Ok(self.ctx().table.get(&this)?.span.suffix.clone())
-    }
-
     async fn drop(&mut self, this: Resource<Image>) -> Result<()> {
         self.ctx().table.delete(this)?;
         Ok(())
     }
 }
 
-impl pie::inferlet::media::HostVideo for ProcessCtx {
-    async fn from_bytes(
-        &mut self,
-        bytes: Vec<u8>,
-        max_frames: u32,
-    ) -> Result<Result<Resource<Video>, String>> {
-        let mut decoded = match media::gif::frames(&bytes) {
-            Ok(f) => f,
-            Err(e) => return Ok(Err(Fault::Decode(e).to_string())),
-        };
-        let sel = sample_indices(decoded.len(), max_frames as usize);
-        let mut frames = Vec::with_capacity(sel.len());
-        let mut timestamps = Vec::with_capacity(sel.len());
-        for &i in &sel {
-            let picture = &mut decoded[i];
-            let (height, width, timestamp) = (picture.height, picture.width, picture.timestamp);
-            let frame = match Rgb8::new(height, width, std::mem::take(&mut picture.rgb)) {
-                Ok(frame) => frame,
-                Err(fault) => return Ok(Err(fault.to_string())),
-            };
-            let span = match encode(&frame, Budget::VideoFrame) {
-                Ok(span) => span,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            frames.push(Image {
-                span: Arc::new(span),
-            });
-            timestamps.push(timestamp);
-        }
-        let video = Video { frames, timestamps };
-        Ok(Ok(self.ctx().table.push(video)?))
-    }
-
-    async fn frame_count(&mut self, this: Resource<Video>) -> Result<u32> {
-        Ok(self.ctx().table.get(&this)?.frames.len() as u32)
-    }
-
-    async fn frame(
-        &mut self,
-        this: Resource<Video>,
-        index: u32,
-    ) -> Result<Result<Resource<Image>, String>> {
-        let img = {
-            let v = self.ctx().table.get(&this)?;
-            match v.frames.get(index as usize) {
-                Some(f) => f.clone(),
-                None => {
-                    return Ok(Err(format!(
-                        "video frame index {index} out of range ({} frames)",
-                        v.frames.len()
-                    )));
-                }
-            }
-        };
-        Ok(Ok(self.ctx().table.push(img)?))
-    }
-
-    async fn timestamp(&mut self, this: Resource<Video>, index: u32) -> Result<f32> {
-        Ok(self
-            .ctx()
-            .table
-            .get(&this)?
-            .timestamps
-            .get(index as usize)
-            .copied()
-            .unwrap_or(0.0))
-    }
-
-    async fn drop(&mut self, this: Resource<Video>) -> Result<()> {
-        self.ctx().table.delete(this)?;
-        Ok(())
-    }
-}
-
 impl pie::inferlet::media::HostAudio for ProcessCtx {
-    async fn from_bytes(&mut self, _bytes: Vec<u8>) -> Result<Result<Resource<Audio>, String>> {
+    async fn decode(&mut self, b: Resource<Blob>) -> Result<Result<Resource<Audio>, String>> {
+        self.ctx().table.get(&b)?;
         Ok(Err(Fault::NoAudioFrontEnd {
             model: crate::model::model().name().to_string(),
         }
         .to_string()))
-    }
-
-    async fn tokens(&mut self, this: Resource<Audio>) -> Result<Vec<u32>> {
-        Ok(self.ctx().table.get(&this)?.span.tokens())
     }
 
     async fn digest(&mut self, this: Resource<Audio>) -> Result<Vec<u8>> {
@@ -303,14 +146,6 @@ impl pie::inferlet::media::HostAudio for ProcessCtx {
 
     async fn position_span(&mut self, this: Resource<Audio>) -> Result<u32> {
         Ok(self.ctx().table.get(&this)?.span.position_span)
-    }
-
-    async fn prefix_tokens(&mut self, this: Resource<Audio>) -> Result<Vec<u32>> {
-        Ok(self.ctx().table.get(&this)?.span.prefix.clone())
-    }
-
-    async fn suffix_tokens(&mut self, this: Resource<Audio>) -> Result<Vec<u32>> {
-        Ok(self.ctx().table.get(&this)?.span.suffix.clone())
     }
 
     async fn drop(&mut self, this: Resource<Audio>) -> Result<()> {

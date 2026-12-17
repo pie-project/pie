@@ -1,7 +1,7 @@
 # Nemotron-3 Nano as a miniature: its first six layers (every mixer kind,
 # the attention last) at 16 of its experts.
 
-load("./lib/nemotron_h.poem", "nemotron_h")
+load("./nemotron_h.poem", "nemotron_h")
 
 SIZE = struct(
     layers = 6,

@@ -2,7 +2,7 @@
 # XLM-RoBERTa encoder, 24 layers at 1024 wide, learned positions offset past
 # its padding id, pooled at `<s>`.
 
-load("./lib/nomic_embed.poem", "nomic_embed", "XLMR_TOKENIZER")
+load("./nomic_embed.poem", "nomic_embed", "XLMR_TOKENIZER")
 
 ARCTIC_L_V2 = struct(
     layers = 24,

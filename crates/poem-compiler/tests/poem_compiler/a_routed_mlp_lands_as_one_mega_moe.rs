@@ -63,11 +63,11 @@ fn a_routed_mlp_lands_as_one_mega_moe() {
     ]);
     for (deployment, fold) in [
         (
-            "deepseek_v4_flash-fp8b128a8-mxfp4a8-kv-bf16",
+            "deepseek_v4_flash-fp8b128a8-mxfp4a8-kv-bf16@proj=fp8b128a8,experts=mxfp4a8",
             Fold::First { shared: true },
         ),
         (
-            "deepseek_v4_flash_mini-fp8b128a8-mxfp4a8-kv-e4m3",
+            "deepseek_v4_flash_mini-fp8b128a8-mxfp4a8-kv-e4m3@proj=fp8b128a8,experts=mxfp4a8",
             Fold::First { shared: true },
         ),
         ("deepseek_v4_flash-bf16-kv-bf16", Fold::Weighted),
@@ -102,7 +102,7 @@ fn a_bank_the_mega_moe_does_not_take_stays_with_the_grouped_experts() {
     for (stem, deployment, experts, act) in [
         (
             "deepseek_v4_flash",
-            "deepseek_v4_flash-bf16-mxfp4-kv-bf16",
+            "deepseek_v4_flash-bf16-mxfp4-kv-bf16@experts=mxfp4",
             Dtype::Mxfp4,
             None,
         ),

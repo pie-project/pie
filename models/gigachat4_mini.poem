@@ -2,7 +2,7 @@
 # experts, at narrow widths. Its checkpoint is synthetic (vocab 32768): it
 # ships no tokenizer of its own.
 
-load("./lib/gigachat4.poem", "gigachat4")
+load("./gigachat4.poem", "gigachat4")
 
 GIGACHAT4_MINI = struct(
     layers = 4,

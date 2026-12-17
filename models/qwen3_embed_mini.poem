@@ -1,6 +1,6 @@
 # Qwen 3 Embedding at a miniature's widths: two layers over a 4096-row table.
 
-load("./lib/qwen3_embed.poem", "qwen3_embed")
+load("./qwen3_embed.poem", "qwen3_embed")
 
 QWEN3_EMBED_MINI = struct(
     layers = 2,

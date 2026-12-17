@@ -2,7 +2,7 @@
 # delta-net layers, routed experts, an n-gram embedding, its MTP head and
 # vision tower.
 
-load("./lib/qwen4.poem", "QWEN4_TOKENIZER", "qwen4")
+load("./qwen4.poem", "QWEN4_TOKENIZER", "qwen4")
 
 QWEN4_35B_A3B = struct(
     layers = 40,

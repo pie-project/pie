@@ -1,7 +1,7 @@
 # Ternary-Bonsai 27B 2.5 (Prism's PTQ1_0 GGUF, or its MLX pack): Qwen 3.6
 # 27B's hybrid trunk, its weights Hadamard-rotated.
 
-load("./lib/qwen36_bonsai.poem", "qwen36_bonsai")
+load("./qwen36_bonsai.poem", "qwen36_bonsai")
 
 BONSAI_27B = struct(
     layers = 64,

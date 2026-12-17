@@ -935,7 +935,7 @@ fn a_refused_evacuation_moves_nothing() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    for model in ["qwen3-micro-text", "qwen35_tiny"] {
+    for model in ["qwen3-micro-text", "qwen35(size=tiny)"] {
         let fixture = fixture(model);
         const STEPS: usize = 8;
         let profiles = Profiles::new(&format!("refused-evacuation-{model}"));
@@ -1014,7 +1014,7 @@ fn a_scattered_windowed_pool_serves_the_same_logits() {
 #[test]
 fn a_scattered_hybrid_pool_serves_the_same_logits() {
     let _device = crate::device_alone();
-    check("qwen35_tiny", true);
+    check("qwen35(size=tiny)", true);
 }
 
 /// Caps each buffer of a pool loaded while it lives at one segment, so a
@@ -1051,7 +1051,7 @@ fn a_pool_over_buffers_serves_the_same_logits() {
     }
     let _over = OverBuffers::cap();
     check("qwen3-micro-text", false);
-    check("qwen35_tiny", true);
+    check("qwen35(size=tiny)", true);
 }
 
 /// The range over four buffers or fewer, every buffer past the first reached
@@ -1099,7 +1099,7 @@ fn a_record_in_pieces_serves_the_whole_records_logits() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let model = "qwen35_tiny";
+    let model = "qwen35(size=tiny)";
     const CHUNK: u64 = 256 << 10;
     let pieces = load_near(&fixture(model), CONTEXT, Some(CHUNK))
         .pool_layout()

@@ -238,10 +238,10 @@ ok "Installed ${installed_bins[*]} to ${PIE_INSTALL_DIR}"
 PIE_PREFIX_DIR="$(cd "${PIE_INSTALL_DIR}/.." && pwd)"
 PIE_SHARE_DIR="${PIE_PREFIX_DIR}/share/pie"
 
-# In the binary archive: the scheduling policies and the drivers
-# (`<name>.wasm`), the models (`<entry>.poem` and the `lib/` they load), and
+# In the binary archive: the scheduling policies, the drivers and the
+# runtime's own inferlets (`<name>.wasm`), the models (`<entry>.poem` and the `lib/` they load), and
 # the importers `ztensor import` reads a release by (`<family>.star`).
-for kind in policies drivers models importers; do
+for kind in policies drivers inferlets models importers; do
   step "Installing ${kind}"
   if [ -d "${tmp}/share/pie/${kind}" ]; then
     mkdir -p "${PIE_SHARE_DIR}/${kind}" || err "could not create ${PIE_SHARE_DIR}/${kind}"
@@ -321,4 +321,5 @@ esac
 heading "Next steps"
 detail "pie --version && pie-server --version"
 detail "pie-doctor"
-detail "ztensor import ./checkpoint -o ./model.zt && pie-server ./model.zt"
+detail "ztensor import --arch <family>.poem -a size=... ./checkpoint -o ./model.zt"
+detail "pie-server --arch <family>.poem -a size=... --weights ./model.zt --driver chatml.wasm"

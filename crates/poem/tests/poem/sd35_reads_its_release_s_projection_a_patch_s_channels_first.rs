@@ -3,7 +3,7 @@
 //! patch's cell `(p, q)` (diffusers' unpatchify, `nhwpqc -> nchpwq`). The
 //! program's unpatchify takes a patch's channels first, cell `p * patch + q`
 //! of channel `c` at row `c * patch² + p * patch + q`, and `read_patch_out`
-//! (models/lib/sd35.poem) reads the release's rows into that order, the
+//! (models/sd35.poem) reads the release's rows into that order, the
 //! weight's and the bias's alike.
 
 use poem::Platform;
@@ -14,7 +14,7 @@ const PATCH: usize = 2;
 const DIM: usize = 4;
 
 const ENTRY: &str = r#"
-load("./lib/sd35.poem", "read_patch_out")
+load("./sd35.poem", "read_patch_out")
 load("./lib/staged.poem", "via")
 
 def forward(s, inputs):

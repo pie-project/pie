@@ -1,7 +1,7 @@
 # A Nemotron-3.5 ASR miniature: no release, narrow and two layers, no
 # tokenizer.
 
-load("./lib/nemotron_asr.poem", "nemotron_asr")
+load("./nemotron_asr.poem", "nemotron_asr")
 
 SIZE = struct(
     vocab = 4096,

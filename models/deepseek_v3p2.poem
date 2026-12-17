@@ -2,7 +2,7 @@
 # lightning indexer on every layer. Not DeepSeek-V3.2-Exp, whose tokenizer
 # holds placeholders where this one's DSML markers are.
 
-load("./lib/deepseek3.poem", "deepseek3", "V32_TOKENIZER")
+load("./deepseek3.poem", "deepseek3", "V32_TOKENIZER")
 
 SIZE = struct(
     layers = 61,
@@ -34,4 +34,5 @@ SIZE = struct(
     tokenizer = V32_TOKENIZER,
 )
 
-MODEL = deepseek3(SIZE)
+def model(kv_dtype = None):
+    return deepseek3(SIZE, kv_dtype = kv_dtype)

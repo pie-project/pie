@@ -1,6 +1,6 @@
 # Gemma 2 9B (`google/gemma-2-9b-it`).
 
-load("./lib/gemma2.poem", "gemma2")
+load("./gemma2.poem", "gemma2")
 
 D9B = struct(
     vocab = 256000,

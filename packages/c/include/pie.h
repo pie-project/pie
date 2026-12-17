@@ -58,7 +58,7 @@ const char *pie_version(void);
       "driver": null, "driver_args": null}
 
    `spec` names the model entry that serves the artifact as stored
-   ("qwen35_d0p8b"); null serves it by its stamp.
+   ("qwen35"); null serves it by its stamp.
 
    `share_dir` is the `share/pie` directory installed with the library, which
    holds the policies, drivers and models pie runs by. NULL takes

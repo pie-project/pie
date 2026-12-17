@@ -127,7 +127,10 @@ pub fn families() -> Families {
         let generative = catalog
             .deployments()
             .filter(|deployment| deployment.model.id == model.id)
-            .any(|deployment| deployment.try_generative().ok().flatten().is_some());
+            .any(|deployment| {
+                serde_json::from_str::<serde_json::Value>(&deployment.meta())
+                    .is_ok_and(|meta| meta.get("latent").is_some())
+            });
         match families
             .iter_mut()
             .find(|f| f.model_type == model.arch && f.package == package.name())
@@ -192,33 +195,39 @@ pub fn check(source: &str, platform: Platform) -> Result<Checked> {
 
 pub(crate) fn of_zt_file(source: &str, path: &Path, platform: Platform) -> Checked {
     let checked = blank(source, Kind::Model);
-    // One imported for an entry is served by it, as stored.
+    // One imported for an architecture is served by it, as stored.
     let source = match checkpoint::file::serve::source_of(path) {
         Ok(Some(source)) => source,
         Ok(None) => {
             return unsupported(
                 checked,
-                "it states no program entry it was imported for; import it again with \
-                 `ztensor import --spec <entry>`",
+                "it records no architecture it was imported for; import it again with \
+                 `ztensor import --arch <family>.poem`",
             );
         }
         Err(e) => return unsupported(checked, &format!("cannot read `.zt` header: {e}")),
     };
-    let entry = source.entry;
-    if !runtime::catalog::entries().contains(&entry) {
-        return unsupported(
-            checked,
-            &format!(
-                "it was imported for the entry `{entry}`, which this build ships no program of"
-            ),
-        );
-    }
-    match entry_serves(&entry, path, platform) {
+    let arch = runtime::arch::Arch::recorded(&source);
+    let entry = match arch.open() {
+        Ok(program) => program.identity(),
+        Err(why) => {
+            return unsupported(
+                checked,
+                &format!(
+                    "it was imported for `--arch {}{}`, which this build serves no program of: {}",
+                    arch.file,
+                    arch.flags(),
+                    why.0
+                ),
+            );
+        }
+    };
+    match entry_serves(&arch, path, platform) {
         Ok(served) => {
             let quant = quant_of(&served);
             Checked {
                 verdict: Verdict::Ready,
-                package: Some(format!("{entry}.poem")),
+                package: Some(entry),
                 backend: Some(format!("{platform:?}").to_lowercase()),
                 deployment: Some(served.name),
                 quant,
@@ -229,14 +238,14 @@ pub(crate) fn of_zt_file(source: &str, path: &Path, platform: Platform) -> Check
     }
 }
 
-/// The entry `entry` serving the artifact at `path` imported to a target of
-/// it, every plane it reads held.
+/// The architecture `arch` serving the artifact at `path` imported to a
+/// target of it, every plane it reads held.
 fn entry_serves(
-    entry: &str,
+    arch: &runtime::arch::Arch,
     path: &Path,
     platform: Platform,
 ) -> Result<runtime::catalog::Deployment> {
-    let served = runtime::catalog::serve_program(entry, path, None, Some(platform))
+    let served = runtime::catalog::serve_program(arch, path, Some(platform))
         .map_err(|why| anyhow::anyhow!("{}", why.0))?;
     runtime::catalog::clear_program();
     let source = runtime::engine::load::open_source(path)?;
@@ -293,17 +302,18 @@ fn unsupported(mut checked: Checked, reason: &str) -> Checked {
 
 fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
     let checked = blank(source_name, Kind::Model);
-    let config: serde_json::Value = match std::fs::read(dir.join("config.json"))
+    let config: serde_json::Value = match std::fs::read_to_string(dir.join("config.json"))
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    {
+        .and_then(|text| {
+            serde_json::from_str(&checkpoint::file::snapshot::python_literals(&text)).ok()
+        }) {
         Some(config) => config,
         None => return unsupported(checked, "it states no `config.json`"),
     };
     let opened = runtime::engine::load::open_source(dir)
         .and_then(|source| Ok((source, runtime::engine::load::checkpoint_metadata(dir)?)));
     // A model entry reads it as it is stored, or several alike: one is then
-    // the import's to name (`--spec`).
+    // the import's to name (`--arch`).
     if let Ok((source, metadata)) = &opened {
         use runtime::catalog::Unidentified;
         let ready = Checked {

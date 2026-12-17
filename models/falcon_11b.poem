@@ -2,7 +2,7 @@
 # QKV stored grouped, one norm a block, an untied head. A base release:
 # completions alone, though its tokenizer's config carries a chat template.
 
-load("./lib/falcon.poem", "falcon")
+load("./falcon.poem", "falcon")
 
 D11B = struct(
     layers = 60,

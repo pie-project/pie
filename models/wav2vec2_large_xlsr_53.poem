@@ -1,6 +1,6 @@
 # Wav2Vec2 large XLSR-53 (`facebook/wav2vec2-large-xlsr-53`): pre-LN, no CTC head.
 
-load("./lib/wav2vec2.poem", "wav2vec2")
+load("./wav2vec2.poem", "wav2vec2")
 
 SIZE = struct(
     layers = 24,

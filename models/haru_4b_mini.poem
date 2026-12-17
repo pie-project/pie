@@ -2,7 +2,7 @@
 # head and a three-stage codec. Its checkpoint is its own; it ships no
 # tokenizer.
 
-load("./lib/haru.poem", "haru")
+load("./haru.poem", "haru")
 
 HARU_4B_MINI = struct(
     layers = 4,

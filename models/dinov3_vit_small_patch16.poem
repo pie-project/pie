@@ -1,6 +1,6 @@
 # dinov3-vit-small-patch16: the release's dimensions.
 
-load("./lib/dino3.poem", "dino3")
+load("./dino3.poem", "dino3")
 
 SIZE = struct(
     layers = 12,

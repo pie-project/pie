@@ -1,7 +1,7 @@
 # GLM-5-A12B: 46 MLA layers, three dense, then 128 routed experts; every
 # layer ranks its keys, its indexers' head weights reading the query latent.
 
-load("./lib/glm5.poem", "glm5")
+load("./glm5.poem", "glm5")
 
 SIZE = struct(
     layers = 46,
@@ -38,4 +38,5 @@ SIZE = struct(
     tokenizer = None,
 )
 
-MODEL = glm5(SIZE)
+def model(kv_dtype = None):
+    return glm5(SIZE, kv_dtype = kv_dtype)

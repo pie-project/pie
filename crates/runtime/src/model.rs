@@ -10,7 +10,6 @@ use anyhow::{Context, Result, anyhow};
 use tokenizer::Tokenizer;
 
 static MODEL: crate::slot::Slot<Arc<Model>> = crate::slot::Slot::new();
-static PAD: crate::slot::Slot<Option<u32>> = crate::slot::Slot::new();
 static COVER_FINGERPRINT: crate::slot::Slot<String> = crate::slot::Slot::new();
 
 #[derive(Clone, Debug)]
@@ -130,15 +129,13 @@ pub fn register(
         identity,
     } = read;
     let identity = identity_of(&deployment, metadata, &identity);
-    let stated_facts = facts_of(&deployment, &eta)
-        .map_err(|why| anyhow!("`{model_id}` states facts this runtime refuses: {why}"))?;
+    let meta = deployment.meta();
 
     let model = Arc::new(Model {
         name,
         image: deployment.image().map_err(|why| {
             anyhow!("`{model_id}` states a still front end this runtime refuses: {why:#}")
         })?,
-        deployment: deployment.clone(),
         facts,
         inputs,
         classes,
@@ -149,8 +146,7 @@ pub fn register(
         missing_tokenizers,
         vocab_size: deployment.model.vocab,
         num_layers: deployment.deploy.layers.unwrap_or(deployment.model.layers),
-        stated_facts,
-        conditions: deployment.conditions(),
+        meta,
         identity,
     });
     one_input_a_name_a_reading(&model)
@@ -159,40 +155,6 @@ pub fn register(
         anyhow!("a model is already registered; the runtime serves exactly one model")
     })?;
     Ok(())
-}
-
-/// The facts `deployment` states, and those of the block drafter `eta`'s
-/// engines seed ([`poem::facts::of_drafter`]).
-fn facts_of(
-    deployment: &crate::catalog::Deployment,
-    eta: &EtaCaps,
-) -> std::result::Result<poem::facts::Facts, String> {
-    let drafter = (eta.draft_block > 0).then_some(poem_ir::BlockDrafter {
-        rows: eta.draft_block,
-        mask_token: eta.draft_mask_token,
-        proposals_from: eta.draft_proposals_from,
-    });
-    with_drafter(deployment.facts().map_err(|why| why.0)?, drafter)
-}
-
-/// `facts`, and those of `drafter`, where the engines seed one.
-fn with_drafter(
-    mut facts: poem::facts::Facts,
-    drafter: Option<poem_ir::BlockDrafter>,
-) -> std::result::Result<poem::facts::Facts, String> {
-    let Some(drafter) = drafter else {
-        return Ok(facts);
-    };
-    for (name, value) in poem::facts::of_drafter(drafter) {
-        if facts.iter().any(|(stated, _)| *stated == name) {
-            return Err(format!(
-                "`{name}` is its block drafter's (`block_drafter(...)`), which the host states"
-            ));
-        }
-        facts.push((name, value));
-    }
-    facts.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(facts)
 }
 
 fn one_input_a_name_a_reading(model: &Model) -> std::result::Result<(), String> {
@@ -349,25 +311,12 @@ pub fn cover_fingerprint() -> Option<String> {
 /// Clears what [`register`] set, for [`crate::bootstrap::reset`].
 pub(crate) fn reset() {
     MODEL.clear();
-    PAD.clear();
     COVER_FINGERPRINT.clear();
     reload::reset();
 }
 
-pub fn media_pad() -> Option<u32> {
-    PAD.get_or_init(|| {
-        let m = model();
-        let spelling = m.image()?.placeholder.clone();
-        match m.tokenizer().ok()?.tokenizer().encode(&spelling)[..] {
-            [id] => Some(id),
-            _ => None,
-        }
-    })
-}
-
 pub struct Model {
     name: String,
-    deployment: crate::catalog::Deployment,
     image: Option<poem::star::ImageSpec>,
     facts: poem_ir::Facts,
     inputs: Vec<poem_ir::InputDecl>,
@@ -380,10 +329,9 @@ pub struct Model {
     missing_tokenizers: BTreeMap<String, String>,
     vocab_size: u32,
     num_layers: u32,
-    /// What it states by name for its guests, in name order.
-    stated_facts: poem::facts::Facts,
-    /// Each denoiser input a prompt makes, by the input's name.
-    conditions: Vec<(String, poem::generative::Condition)>,
+    /// What it publishes of itself to its guests, as JSON
+    /// (`model(..., meta = ...)`), unread.
+    meta: String,
     identity: state::ModelIdentity,
 }
 
@@ -426,9 +374,6 @@ impl RsCaps {
 
 #[derive(Debug, Clone, Copy)]
 pub struct EtaCaps {
-    pub draft_block: u32,
-    pub draft_mask_token: u32,
-    pub draft_proposals_from: u32,
     pub has_attn_page_mask: bool,
     /// Some engine's lanes take a shared page's room each: no cached page is
     /// mapped into a set ([`::engine::Capabilities::pages_per_lane`]).
@@ -496,19 +441,9 @@ impl Model {
         &self.name
     }
 
-    /// The architecture word the package states, for inferlets that ask.
-    pub fn arch(&self) -> &str {
-        &self.deployment.model.arch
-    }
-
     /// How this model reads a still, if it does.
     pub fn image(&self) -> Option<&poem::star::ImageSpec> {
         self.image.as_ref()
-    }
-
-    /// How a `h` × `w` still is laid out before the tower reads it.
-    pub fn laid(&self, h: u32, w: u32, budget: &str) -> Result<poem::star::Laid> {
-        Ok(self.deployment.laid(h, w, budget)?)
     }
 
     /// The names the model gives its tokenizers, those it was started without
@@ -680,17 +615,10 @@ impl Model {
             .find(|decl| decl.name == name)
     }
 
-    /// The facts it states by name for its guests, in name order: its
-    /// program's (an older package's generative facts by the same names),
-    /// and the block drafter its engines seed (`draft.*`).
-    pub fn stated_facts(&self) -> &[(String, poem::facts::FactValue)] {
-        &self.stated_facts
-    }
-
-    /// Each denoiser input a prompt makes, by the input's name: its
-    /// program's (`model(..., conditions = ...)`).
-    pub fn conditions(&self) -> &[(String, poem::generative::Condition)] {
-        &self.conditions
+    /// What it publishes of itself to its guests, as JSON: its program's
+    /// `model(..., meta = ...)`, `{}` where it states none.
+    pub fn meta(&self) -> &str {
+        &self.meta
     }
 
     pub fn kv_page_size(&self) -> u32 {
@@ -744,43 +672,6 @@ mod absent_tokenizer_tests {
             );
             assert!(allows_absent_tokenizer(&served, nowhere), "{entry}");
         }
-    }
-}
-
-#[cfg(test)]
-mod facts_tests {
-    use super::*;
-    use poem::facts::FactValue::{Int, Text};
-
-    #[test]
-    fn a_seeded_block_drafter_joins_the_stated_facts_in_name_order() {
-        let stated = vec![
-            ("latent.channels".to_string(), Int(16)),
-            ("schedule.kind".to_string(), Text("flow".into())),
-        ];
-        let drafter = poem_ir::BlockDrafter {
-            rows: 16,
-            mask_token: 7,
-            proposals_from: 1,
-        };
-        assert_eq!(with_drafter(stated.clone(), None).unwrap(), stated);
-        let names: Vec<String> = (with_drafter(stated.clone(), Some(drafter)).unwrap())
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "draft.mask_token",
-                "draft.proposals_from",
-                "draft.rows",
-                "latent.channels",
-                "schedule.kind"
-            ]
-        );
-        let clash = vec![("draft.rows".to_string(), Int(4))];
-        let why = with_drafter(clash, Some(drafter)).unwrap_err();
-        assert!(why.contains("draft.rows"), "{why}");
     }
 }
 

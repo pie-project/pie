@@ -952,7 +952,7 @@ mod tests {
 
     #[test]
     fn readout_paged_attention_and_its_plan_stay_unsplit() {
-        let mut trace = crate::catalog::deployment("gemma4-e2b-bf16-kv-bf16")
+        let mut trace = crate::catalog::deployment("gemma4_e2b-bf16-kv-bf16")
             .expect("gemma4-e2b-bf16-kv-bf16 in catalog")
             .trace(poem_ir::Platform::Metal);
         desugar_with_defaults(&mut trace, &[]).expect("desugar succeeds");

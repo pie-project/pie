@@ -8,7 +8,6 @@ use std::sync::{Arc, LazyLock, OnceLock};
 
 use checkpoint::contract::ModelContract;
 pub use checkpoint::file::formats::artifact_formats;
-use poem::generative::Generative;
 use poem::star::{Deploy, Knobs, Model, Package, Program, Published};
 use poem::{Dtype, Platform, Trace};
 
@@ -383,7 +382,7 @@ impl Deployment {
     /// activations as the model computes over them): its parts and drafter
     /// `deploy`'s, else, naming no drafter, drafting by itself where it can;
     /// its kv and ranks `deploy`'s; under its entry's stem. What
-    /// `ztensor import --spec` stamps. A part, precision or kv the program
+    /// `ztensor import --arch` stamps. A part, precision or kv the program
     /// cannot lay out is refused by name, never defaulted. Its layers, if
     /// stated, cut the model short: fewer than its depth.
     pub fn of_target(
@@ -440,11 +439,11 @@ impl Deployment {
             yarn: deploy.yarn,
             ..Knobs::default()
         };
-        let name = Path::new(&entry)
+        let stem = Path::new(&entry)
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or(&entry)
-            .to_string();
+            .unwrap_or(&entry);
+        let name = program_spelling(stem, program.args());
         // Naming none, it drafts by itself where it can (its weightless
         // drafter), as an older deployment naming none did: not where a cut
         // leaves it nothing to draft by.
@@ -526,20 +525,13 @@ impl Deployment {
             .trace(name, Platform::Cuda, &knobs)
             .map_err(|e| Refused(format!("{e:#}")))?;
         let vocab = logits_width(&traced).unwrap_or(spelled);
-        let mut marked = std::collections::BTreeMap::new();
-        for (part, media) in program.media(&knobs) {
-            let poem::star::Media::Image(image) = media;
-            if let Some(m) = image.markers {
-                let mut group = vec![m.prefix, m.placeholder, m.suffix];
-                group.retain(|marker| !marker.is_empty());
-                marked.insert(part, vec![group]);
-            }
-        }
-        let id = Path::new(program.entry())
+        // A program's model is named by its entry's stem and its arguments
+        // (`qwen35(size=d4b)`), as a test spells a target of it.
+        let stem = Path::new(program.entry())
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or(program.entry())
-            .to_string();
+            .unwrap_or(program.entry());
+        let id = program_spelling(stem, program.args());
         let model = Model {
             id: id.clone(),
             mini: false,
@@ -559,7 +551,7 @@ impl Deployment {
                 markers: Vec::new(),
                 pinned,
                 roles,
-                parts: marked,
+                parts: std::collections::BTreeMap::new(),
             },
             arch: id,
             layers: knobs.layers.or(program.depth()).unwrap_or(0),
@@ -647,48 +639,20 @@ impl Deployment {
         }
     }
 
-    /// How it reads a still, where it reads stills. A program's still
-    /// marked by no tokens (`media.image(..., markers = ...)`) is read by no
-    /// host splice: none, here.
+    /// How it cuts a still, where it reads stills.
     pub fn image(&self) -> Result<Option<poem::star::ImageSpec>, Refused> {
         match &self.origin {
             Origin::Package(p) => p
                 .image(&self.model.id, &self.deploy)
                 .map_err(|why| Refused(format!("{why:#}"))),
-            Origin::Program(s) => Ok(served_image(s).map(|(image, m)| poem::star::ImageSpec {
+            Origin::Program(s) => Ok(served_image(s).map(|image| poem::star::ImageSpec {
                 patch: image.patch,
                 block: image.block,
                 mrope: image.mrope,
                 row_end: image.row_end,
                 end: image.end,
-                prefix: m.prefix,
-                placeholder: m.placeholder,
-                suffix: m.suffix,
             })),
         }
-    }
-
-    /// The size an `h` × `w` still is framed to before it is read, under
-    /// `budget` (`still` or `video`; a program frames both alike).
-    pub fn frame(&self, h: u32, w: u32, budget: &str) -> Result<(u32, u32), Refused> {
-        Ok(self.laid(h, w, budget)?.canvas)
-    }
-
-    /// How an `h` × `w` still is laid out on that frame; a package stretches
-    /// it to the whole.
-    pub fn laid(&self, h: u32, w: u32, budget: &str) -> Result<poem::star::Laid, Refused> {
-        let laid = match &self.origin {
-            Origin::Package(p) => p
-                .frame(&self.model.id, &self.deploy, h, w, budget)
-                .map(poem::star::Laid::stretched),
-            Origin::Program(s) => {
-                let Some((image, _)) = served_image(s) else {
-                    return Err(Refused(format!("`{}` reads no stills", self.name)));
-                };
-                image.resize.laid(h, w)
-            }
-        };
-        laid.map_err(|why| Refused(format!("{why:#}")))
     }
 
     /// The model admits the deployment and its trace builds and shards.
@@ -829,46 +793,14 @@ impl Deployment {
         }
     }
 
-    /// What an older package states of itself as a generative model
-    /// (`generation(...)`); none for a program, which states its facts by
-    /// name ([`Deployment::facts`]).
-    pub fn try_generative(&self) -> Result<Option<Generative>, Refused> {
-        match &self.origin {
-            Origin::Package(p) => p
-                .generative(&self.model.id, &self.deploy)
-                .map_err(|why| Refused(format!("{why:#}"))),
-            Origin::Program(_) => Ok(None),
-        }
-    }
-
-    /// Each denoiser input a prompt makes, by the input's name: a program's
-    /// `model(..., conditions = ...)`; none for an older package.
+    /// What the model publishes of itself to its guests, as JSON: a
+    /// program's `model(..., meta = ...)`; `{}` for an older package.
     #[must_use]
-    pub fn conditions(&self) -> Vec<(String, poem::generative::Condition)> {
+    pub fn meta(&self) -> String {
         match &self.origin {
-            Origin::Package(_) => Vec::new(),
-            Origin::Program(p) => p.program.conditions(),
+            Origin::Package(_) => "{}".to_string(),
+            Origin::Program(p) => p.program.meta(),
         }
-    }
-
-    /// The facts it states by name for its guests, in name order: a
-    /// program's `model(..., facts = ...)`, an older package's generative
-    /// facts by the names a program states them by.
-    pub fn facts(&self) -> Result<poem::facts::Facts, Refused> {
-        match &self.origin {
-            Origin::Package(_) => Ok(self
-                .try_generative()?
-                .map(|g| g.facts())
-                .unwrap_or_default()),
-            Origin::Program(p) => Ok(p.program.stated_facts()),
-        }
-    }
-
-    /// [`Deployment::try_generative`], panicking: for a listed deployment.
-    #[must_use]
-    pub fn generative(&self) -> Option<Generative> {
-        self.try_generative()
-            .unwrap_or_else(|why| panic!("`{}` states no generative facts: {why}", self.name))
     }
 
     /// This miniature at the depth and routed expert count `src`'s
@@ -909,14 +841,16 @@ impl Deployment {
     }
 }
 
-/// The still a served program reads and the tokens marking it, where it
-/// reads marked stills.
-fn served_image(s: &Served) -> Option<(poem::star::Image, poem::star::Markers)> {
-    s.program.media(&s.knobs).into_values().find_map(|media| {
-        let poem::star::Media::Image(image) = media;
-        let markers = image.markers.clone()?;
-        Some((image, markers))
-    })
+/// The still a served program reads, where it reads one.
+fn served_image(s: &Served) -> Option<poem::star::Image> {
+    s.program
+        .media(&s.knobs)
+        .into_values()
+        .map(|media| {
+            let poem::star::Media::Image(image) = media;
+            image
+        })
+        .next()
 }
 
 /// The refusal of a deployment no format of which takes a checkpoint by
@@ -1085,30 +1019,16 @@ impl Catalog {
         Ok(())
     }
 
-    /// The catalog of `tree`, a package that does not load left out and reported.
-    pub fn of_tree(tree: &Tree) -> (Catalog, Vec<Refused>) {
-        let mut catalog = Catalog::empty();
-        let mut refused = Vec::new();
-        for (name, files) in tree.packages.iter().filter(|(_, files)| !is_program(files)) {
-            let added = loaded(name, files, &tree.library)
-                .and_then(|package| catalog.add(Arc::new(package)));
-            if let Err(why) = added {
-                refused.push(why);
-            }
-        }
-        (catalog, refused)
+    /// The catalog of `tree`: empty, as a models directory holds programs
+    /// (entries, their families and `lib/`), and no package of the older
+    /// style any more. Kept so a caller listing rows finds none.
+    pub fn of_tree(_tree: &Tree) -> (Catalog, Vec<Refused>) {
+        (Catalog::empty(), Vec::new())
     }
 
-    /// The package `name` of `tree` alone, with the `//lib/` files it loads:
-    /// what serving it reads, no other package loaded. `None` when the tree
-    /// holds no package of that name. Unlike [`Catalog::of_tree`] it does not
-    /// see the other packages, so it cannot refuse a model two packages hold.
-    pub fn one_of_tree(tree: &Tree, name: &str) -> Option<Result<Package, Refused>> {
-        let (_, files) = tree
-            .packages
-            .iter()
-            .find(|(n, files)| n == name && !is_program(files))?;
-        Some(loaded(name, files, &tree.library))
+    /// No package of `tree` is named `name`: a models directory holds none.
+    pub fn one_of_tree(_tree: &Tree, _name: &str) -> Option<Result<Package, Refused>> {
+        None
     }
 
     pub fn from_tree(tree: &Tree) -> Result<Catalog, Refused> {
@@ -1551,23 +1471,9 @@ fn is_program(files: &[(String, String)]) -> bool {
     matches!(files, [(_, text)] if poem::star::is_entry(text))
 }
 
-/// The package `name` of `files` and the `library` it may load.
-fn loaded(
-    name: &str,
-    files: &[(String, String)],
-    library: &[(String, String)],
-) -> Result<Package, Refused> {
-    let files: Vec<(&str, &str)> = files
-        .iter()
-        .chain(library)
-        .map(|(f, s)| (f.as_str(), s.as_str()))
-        .collect();
-    Package::new(name, &files)
-        .map_err(|why| Refused(format!("the package `{name}` does not load: {why:#}")))
-}
-
-/// Packages as a directory holds them: each one's files, and the `//lib/`
-/// files every package may load.
+/// A models directory's files: its entries and families at the top (each
+/// one file, by its stem), and the `lib/` helpers, spelled `//lib/` as the
+/// helpers load each other. It holds no package of the older style.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tree {
     pub packages: Vec<(String, Vec<(String, String)>)>,
@@ -1783,30 +1689,6 @@ static REPOSITORY_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     Catalog::from_dir(dir).unwrap_or_else(|why| panic!("the packages under {dir:?}: {why}"))
 });
 
-static FIXTURE_CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
-    let models_dir = models_dir();
-    let fixtures_dir = &models_dir.join("..").join(FIXTURES);
-    if !fixtures_dir.is_dir() {
-        return Catalog::from_tree(&Tree {
-            packages: Vec::new(),
-            library: Vec::new(),
-        })
-        .expect("empty fixture catalog");
-    }
-    let mut library = Vec::new();
-    let lib_dir = models_dir.join("lib");
-    if lib_dir.is_dir() {
-        walk(&lib_dir, LIBRARY, &mut library)
-            .unwrap_or_else(|why| panic!("fixture library under {lib_dir:?}: {why}"));
-        library.sort();
-    }
-    let mut tree = Tree::read(fixtures_dir)
-        .unwrap_or_else(|why| panic!("test fixtures under {fixtures_dir:?}: {why}"));
-    tree.library = library;
-    Catalog::from_tree(&tree)
-        .unwrap_or_else(|why| panic!("test fixtures under {fixtures_dir:?}: {why}"))
-});
-
 /// The repository's `models/`, read from disk: what the tests serve.
 pub fn repository() -> &'static Catalog {
     &REPOSITORY_CATALOG
@@ -1819,7 +1701,6 @@ pub fn repository() -> &'static Catalog {
 pub fn deployment(name: &str) -> Option<&'static Deployment> {
     target_spelled(name)
         .or_else(|| repository().deployment(name))
-        .or_else(|| FIXTURE_CATALOG.deployment(name))
         .or_else(|| spelled(name))
 }
 
@@ -1828,7 +1709,8 @@ pub fn deployment(name: &str) -> Option<&'static Deployment> {
 /// be stored in ways no one target is.
 fn target_spelled(name: &str) -> Option<&'static Deployment> {
     let (stem, rest) = name.split_once('-')?;
-    entries().iter().find(|entry| *entry == stem)?;
+    let (file, _) = spelled_program(stem)?;
+    entries().iter().find(|entry| *entry == file)?;
     let deploy = spelled_deploy(stem, rest)?;
     spelled_target(name, stem, deploy).ok()
 }
@@ -1850,7 +1732,8 @@ fn spelled(name: &str) -> Option<&'static Deployment> {
         return Some(d);
     }
     let (stem, rest) = name.split_once('-')?;
-    if !models_dir().join(format!("{stem}.poem")).is_file() {
+    let (file, _) = spelled_program(stem)?;
+    if !models_dir().join(format!("{file}.poem")).is_file() {
         return None;
     }
     let deploy = spelled_deploy(stem, rest)?;
@@ -1882,8 +1765,51 @@ fn spelled_target(name: &str, stem: &str, deploy: Deploy) -> Result<&'static Dep
         .or_insert(d))
 }
 
+/// The entry's stem and the arguments a program's spelling names:
+/// `qwen35(drafter=dflash,size=d9b)`, its entry `qwen35.poem` called with
+/// `size = "d9b", drafter = "dflash"`; a bare stem, with none. A value holds
+/// no `,`, `)` or `-`, which ends a spelling's program.
+#[must_use]
+pub fn spelled_program(spelling: &str) -> Option<(&str, poem::Args)> {
+    let Some((stem, args)) = spelling.split_once('(') else {
+        return Some((spelling, poem::Args::new()));
+    };
+    let args = args.strip_suffix(')')?;
+    let args = if args.is_empty() {
+        poem::Args::new()
+    } else {
+        poem::Args::parse(args.split(',')).ok()?
+    };
+    Some((stem, args))
+}
+
+/// The program `entry` spells under `source`: an entry's file
+/// (`qwen35.poem`), or a program's spelling ([`spelled_program`]),
+/// `.poem` after it or not (`qwen35(size=d9b)`).
+///
+/// # Errors
+///
+/// It spells no program, or the program does not open.
+pub fn open_spelled(source: &poem::star::Source, entry: &str) -> Result<Program, Refused> {
+    let spelling = entry.strip_suffix(".poem").unwrap_or(entry);
+    let (stem, args) =
+        spelled_program(spelling).ok_or_else(|| Refused(format!("`{entry}` spells no program")))?;
+    Program::open_with_args(source, &format!("{stem}.poem"), &args)
+        .map_err(|e| Refused(format!("`{entry}`: {e:#}")))
+}
+
+/// How `stem`'s entry called with `args` is spelled ([`spelled_program`]).
+#[must_use]
+pub fn program_spelling(stem: &str, args: &poem::Args) -> String {
+    if args.is_empty() {
+        return stem.to_string();
+    }
+    let args: Vec<String> = args.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!("{stem}({})", args.join(","))
+}
+
 /// The programs `models/` holds, each by its entry's stem, in order: every
-/// file at its top that binds a `MODEL`.
+/// file at its top that is an entry, opened with no arguments.
 pub fn entries() -> &'static [String] {
     static ENTRIES: LazyLock<Vec<String>> = LazyLock::new(|| {
         let dir = models_dir();
@@ -1996,12 +1922,14 @@ fn opened(entry: &str) -> Result<Arc<Program>, Refused> {
     {
         return Ok(program.clone());
     }
-    let file = format!("{entry}.poem");
+    let (stem, args) =
+        spelled_program(entry).ok_or_else(|| Refused(format!("`{entry}` spells no program")))?;
+    let file = format!("{stem}.poem");
     let program = SHELF
         .lock()
         .expect("the shelf's lock is poisoned")
-        .open(&file)
-        .map_err(|e| Refused(format!("`{file}` does not open: {e:#}")))?;
+        .open_with_args(&file, &args)
+        .map_err(|e| Refused(format!("`{entry}` does not open: {e:#}")))?;
     Ok(PROGRAMS
         .lock()
         .expect("the programs' lock is poisoned")
@@ -2115,9 +2043,7 @@ pub fn sweep<T: Send>(platform: Platform, f: impl Fn(&Deployment, Trace) -> T + 
 
 #[must_use]
 pub fn package_of(id: &str) -> Option<&'static Arc<Package>> {
-    repository()
-        .package_of(id)
-        .or_else(|| FIXTURE_CATALOG.package_of(id))
+    repository().package_of(id)
 }
 
 /// The deployment `name` spells: a package's model's, listed or not, else
@@ -2161,11 +2087,7 @@ pub fn trace_of(id: &str, w: Dtype, kv: Dtype, platform: Platform) -> Trace {
         return traced(id, &one_rank(w, kv), id, platform)
             .unwrap_or_else(|why| panic!("`{id}` does not trace: {}", why.0));
     }
-    if repository().package_of(id).is_some() {
-        repository().trace_of(id, w, kv, platform)
-    } else {
-        FIXTURE_CATALOG.trace_of(id, w, kv, platform)
-    }
+    repository().trace_of(id, w, kv, platform)
 }
 
 pub fn import_of(
@@ -2175,19 +2097,11 @@ pub fn import_of(
     src: &ztensor::Source,
     platform: Platform,
 ) -> Result<ModelContract, poem::import::Error> {
-    if repository().package_of(id).is_some() {
-        repository().import_of(id, w, kv, src, platform)
-    } else {
-        FIXTURE_CATALOG.import_of(id, w, kv, src, platform)
-    }
+    repository().import_of(id, w, kv, src, platform)
 }
 
 pub fn replacing(id: &str, function: &str, source: &str) -> Result<Package, String> {
-    if repository().package_of(id).is_some() {
-        repository().replacing(id, function, source)
-    } else {
-        FIXTURE_CATALOG.replacing(id, function, source)
-    }
+    repository().replacing(id, function, source)
 }
 
 pub fn identify(src: &ztensor::Source, platform: Platform) -> Result<&'static str, Unmatched> {
@@ -2227,9 +2141,12 @@ mod lb1_tests {
             Platform::Xla,
             Platform::Cuda,
         ] {
-            let v4 = ["bf16", "bf16-mxfp4", "fp8b128a8-mxfp4a8"].map(|w| {
-                crate::testing::deployment(&format!("deepseek_v4_flash_mini-{w}-kv-bf16"))
-            });
+            let v4 = [
+                "bf16-kv-bf16",
+                "bf16-mxfp4-kv-bf16@experts=mxfp4",
+                "fp8b128a8-mxfp4a8-kv-bf16@proj=fp8b128a8,experts=mxfp4a8",
+            ]
+            .map(|w| crate::testing::deployment(&format!("deepseek_v4_flash_mini-{w}")));
             let glm5 = ["bf16", "u4g64", "e4m3tile128a8"]
                 .map(|w| crate::testing::deployment(&format!("glm53_flash_mini-{w}-kv-bf16")));
             for dep in v4.into_iter().chain(glm5) {
@@ -2258,278 +2175,6 @@ mod lb1_tests {
         assert!(
             checked >= 8,
             "expected both DeepSeek-V4 and glm5_next mini deployments across 4 platforms, got {checked}"
-        );
-    }
-
-    #[test]
-    fn n2_n4_all_31_packages_trace_desugar_and_check_clean() {
-        let deployments_list: &[(&str, &str)] = &[
-            (
-                "gemma4_diffusion",
-                "diffusiongemma-26b-a4b-selfcond-u8g64-u4g64-u4g64-kv-bf16",
-            ),
-            ("gemma4", "gemma4-sim-bf16-kv-bf16"),
-            ("inkling", "inkling-mini-l7-e8-bf16-kv-bf16"),
-            ("kimi_k3", "kimik3-mini-bf16-mxfp4-kv-bf16"),
-            ("mimo2", "mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16"),
-            ("muse_glimmer", "muse-glimmer-30b-mini-l24-bf16-kv-bf16"),
-            ("muse_spark", "muse-spark-open-mini-l8-bf16-nvfp4a4-kv-bf16"),
-            ("qwen3_asr", "qwen3-asr-0.6b-bf16-kv-bf16"),
-            ("qwen3", "qwen3-sim-bf16-kv-bf16"),
-            ("qwen3_moe", "qwen3-30b-a3b-mini-bf16-kv-bf16"),
-            ("qwen3_tts", "qwen3-tts-0.6b-bf16-kv-bf16"),
-            ("qwen4", "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16"),
-            ("lfm3", "lfm3-1.7b-mini-bf16-kv-bf16"),
-            ("granite_docling", "granite-docling-v2-2b-mini-bf16-kv-bf16"),
-            ("unlimited_svg", "unlimited-svg-mini-bf16-kv-bf16"),
-            ("fish_drama3", "fish-drama3-mini-bf16-kv-bf16"),
-            ("cohere_transcribe", "cohere-transcribe-mini-bf16-kv-bf16"),
-            ("nemotron_asr", "nemotron35-asr-mini-bf16-kv-bf16"),
-            ("zonos3", "zonos3-sim-bf16-kv-bf16"),
-            ("chatterbox", "chatterbox-mini-bf16-kv-bf16"),
-            ("f5_tts", "f5-tts-mini-bf16-kv-bf16"),
-            ("florence2", "florence2-mini-bf16-kv-bf16"),
-            ("gemma3", "gemma3-mini-bf16-kv-bf16"),
-            ("kokoro", "kokoro-mini-bf16-kv-bf16"),
-            ("moondream2", "moondream2-mini-bf16-kv-bf16"),
-            ("omnivoice", "omnivoice-mini-bf16-kv-bf16"),
-            ("paddleocr_vl", "paddleocr-vl-mini-bf16-kv-bf16"),
-            ("parakeet", "parakeet-mini-bf16-kv-bf16"),
-            ("qwen25_vl", "qwen25-vl-mini-bf16-kv-bf16"),
-            ("qwen3_vl", "qwen3-vl-mini-bf16-kv-bf16"),
-            ("unlimited_ocr", "unlimited-ocr-mini-bf16-kv-bf16"),
-            ("voxcpm2", "voxcpm2-mini-bf16-kv-bf16"),
-            ("whisper", "whisper-mini-bf16-kv-bf16"),
-            ("chronos", "chronos-mini-bf16-kv-bf16"),
-            ("clip", "clip-mini-bf16-kv-bf16"),
-            ("csm", "csm-mini-bf16-kv-bf16"),
-            ("depth_anything2", "depth-anything2-mini-bf16-kv-bf16"),
-            ("dino2", "dino2-mini-bf16-kv-bf16"),
-            ("dino3", "dino3-mini-bf16-kv-bf16"),
-            ("esm2", "esm2-mini-bf16-kv-bf16"),
-            ("mimi", "mimi-mini-bf16-kv-bf16"),
-            ("moonshine", "moonshine-mini-bf16-kv-bf16"),
-            ("pi0", "pi0-mini-bf16-kv-bf16"),
-            ("sam2", "sam2-mini-bf16-kv-bf16"),
-            ("siglip2", "siglip2-mini-bf16-kv-bf16"),
-            ("smolvla", "smolvla-mini-bf16-kv-bf16"),
-            ("stable_audio", "stable-audio-mini-bf16-kv-bf16"),
-            ("timesfm2", "timesfm2-mini-bf16-kv-bf16"),
-            ("vggt", "vggt-mini-bf16-kv-bf16"),
-            ("vjepa2", "vjepa2-mini-bf16-kv-bf16"),
-            ("wav2vec2", "wav2vec2-mini-bf16-kv-bf16"),
-            ("convnext", "convnext-mini-bf16-kv-bf16"),
-            ("gemma2", "gemma2-mini-bf16-kv-bf16"),
-            ("vit", "vit-mini-bf16-kv-bf16"),
-        ];
-        let tmp_zt = std::env::temp_dir().join("pie_n2_empty_ckpt.zt");
-        let mut w = ztensor::Writer::create(&tmp_zt).expect("create dummy ztensor");
-        w.add("__dummy__", vec![1], ztensor::Leaf::BF16, &[0u8; 2])
-            .expect("add dummy");
-        w.finish().expect("finish dummy ztensor");
-        let empty_src = ztensor::Source::open(&tmp_zt).expect("open dummy ztensor");
-
-        for &(pkg, dep_name) in deployments_list {
-            let dep = deployments()
-                .find(|d| d.origin_name() == pkg && d.name == dep_name)
-                .unwrap_or_else(|| panic!("missing deployment {pkg}/{dep_name}"));
-            let mut trace = dep.trace(Platform::Cuda);
-            poem_ir::check(&trace).unwrap_or_else(|e| panic!("raw trace check `{pkg}`: {e:?}"));
-            crate::regime::desugar_with_defaults(&mut trace, &[])
-                .unwrap_or_else(|e| panic!("regime desugar `{pkg}`: {e:?}"));
-            poem_ir::check(&trace)
-                .unwrap_or_else(|e| panic!("desugared trace check `{pkg}`: {e:?}"));
-            // Also verify checkpoints(m) evaluates without Starlark errors.
-            if let Err(poem::import::Error::Illegible { detail, .. }) =
-                dep.contract(&empty_src, Platform::Cuda)
-            {
-                assert!(
-                    !detail.contains("Traceback")
-                        && !detail.contains("has no attribute")
-                        && !detail.contains("not found"),
-                    "checkpoints(m) Starlark error in `{pkg}/{dep_name}`: {detail}"
-                );
-            }
-        }
-        let _ = std::fs::remove_file(&tmp_zt);
-    }
-
-    #[test]
-    fn every_model_file_obeys_the_poem_constitution() {
-        let models_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-        let mut files: Vec<std::path::PathBuf> = Vec::new();
-        for entry in std::fs::read_dir(&models_dir).expect("read models/") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                assert_eq!(
-                    path.file_name().and_then(|n| n.to_str()),
-                    Some("lib"),
-                    "Article 1.1: directory package forbidden under models/: {path:?}"
-                );
-                continue;
-            }
-            // A program's entry is no package: the catalog reads it not.
-            if path.extension().and_then(|e| e.to_str()) == Some("poem")
-                && !poem::star::is_entry(&std::fs::read_to_string(&path).expect("read model file"))
-            {
-                files.push(path);
-            }
-        }
-        files.sort();
-        assert_eq!(
-            files.len(),
-            55,
-            "expected 55 single-file model packages in models/"
-        );
-
-        let mut violations = Vec::new();
-        for path in &files {
-            let name = path.file_name().unwrap().to_str().unwrap();
-            let stem = name.strip_suffix(".poem").unwrap();
-            // Article 1.1b: unified `{family}{gen}[_{qualifier}].poem` grammar:
-            // lowercase ASCII, digits, and `_` only (no dots, no empty segments);
-            // generation numbers attach directly to their family without `_`, `.`, or `v`
-            // (no bare-digit `_` segments like `gemma_3`, no `_v\d+` segments like
-            // `deepseek_v4`/`mimo_v2`, and no zero-suffix-default tags `_dense`/`_base`/`_llm`),
-            // while `_` separates compound proper names (`gpt_oss`, `fish_drama3`),
-            // letter+digit sub-series (`kimi_k3`, `minimax_m3`, `f5_tts`), and
-            // trailing disambiguating qualifiers (`qwen3_vl`, `glm5_next`, `gemma4_diffusion`).
-            let tokens: Vec<&str> = stem.split('_').collect();
-            let has_v_gen = |tok: &str| {
-                let prefix = tok.trim_end_matches(|c: char| c.is_ascii_digit());
-                prefix.len() < tok.len() && prefix.ends_with('v')
-            };
-            let ends_with_gen1 = |tok: &str| {
-                let prefix = tok.trim_end_matches(|c: char| c.is_ascii_digit());
-                &tok[prefix.len()..] == "1"
-            };
-            let canonical_tokens = !stem.is_empty()
-                && !stem.contains('.')
-                && tokens.iter().all(|tok| {
-                    !tok.is_empty()
-                        && tok
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                        && !tok.bytes().all(|b| b.is_ascii_digit())
-                        && !has_v_gen(tok)
-                        && !ends_with_gen1(tok)
-                        && !matches!(*tok, "dense" | "base" | "llm")
-                });
-            if !canonical_tokens {
-                violations.push(format!(
-                    "{name}: invalid package filename (use `{{family}}[{{gen}}][_qualifier].poem`, e.g. `llama.poem`, `llama4.poem`, `deepseek4.poem`, `dino2.poem`, `qwen3.poem`, `gemma4_diffusion.poem`; omit `1` on first generation, no `_vN`/`vN`, bare-digit segments, dots, or `_dense`/`_base`/`_llm` suffixes)"
-                ));
-            }
-            let text = std::fs::read_to_string(path).expect("read model file");
-            let mut specs_line = None;
-            let mut model_line = None;
-            let mut checkpoints_line = None;
-            let mut last_def_line = None;
-
-            for (idx, line) in text.lines().enumerate() {
-                let lineno = idx + 1;
-                if line.starts_with(' ')
-                    || line.starts_with('\t')
-                    || line.starts_with('#')
-                    || line.is_empty()
-                {
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("def ") {
-                    let fn_name = rest.split('(').next().unwrap_or("").trim();
-                    last_def_line = Some((lineno, fn_name.to_string()));
-                    if matches!(
-                        fn_name,
-                        "declare" | "layout" | "forward" | "formats" | "lenses"
-                    ) {
-                        violations.push(format!(
-                            "{name}:{lineno}: forbidden legacy entry `def {fn_name}`"
-                        ));
-                    }
-                    if fn_name.starts_with("run_") {
-                        violations.push(format!(
-                            "{name}:{lineno}: forbidden free function `def {fn_name}`"
-                        ));
-                    }
-                    if fn_name == "model" {
-                        model_line = Some(lineno);
-                        if !rest.starts_with("model(c, deploy):") {
-                            violations.push(format!("{name}:{lineno}: `model` must have signature `def model(c, deploy):`"));
-                        }
-                    }
-                    if fn_name == "checkpoints" {
-                        checkpoints_line = Some(lineno);
-                        if !rest.starts_with("checkpoints(m):") {
-                            violations.push(format!("{name}:{lineno}: `checkpoints` must have signature `def checkpoints(m):`"));
-                        }
-                    }
-                } else if !line.starts_with("load(")
-                    && !line.starts_with('"')
-                    && !line.starts_with(')')
-                    && !line.starts_with(']')
-                    && let Some((lhs, _)) = line.split_once('=')
-                {
-                    let var = lhs.trim();
-                    if var == "SPECS" {
-                        specs_line = Some(lineno);
-                    } else if matches!(var, "MODELS" | "CHECKPOINTS" | "LENSES") {
-                        violations
-                            .push(format!("{name}:{lineno}: forbidden legacy global `{var}`"));
-                    } else if !(var.starts_with("TEMPLATE")
-                        || var.starts_with("TOKENIZER")
-                        || var == "PUBLISHED")
-                    {
-                        violations.push(format!(
-                            "{name}:{lineno}: forbidden top-level global `{var}`"
-                        ));
-                    }
-                }
-            }
-
-            if specs_line.is_none() {
-                violations.push(format!("{name}: missing `SPECS = [...]`"));
-            }
-            if model_line.is_none() {
-                violations.push(format!("{name}: missing `def model(c, deploy):`"));
-            }
-            if checkpoints_line.is_none() {
-                violations.push(format!("{name}: missing `def checkpoints(m):`"));
-            }
-            if let (Some(s), Some(m), Some(cp)) = (specs_line, model_line, checkpoints_line) {
-                if !(s < m && m < cp) {
-                    violations.push(format!("{name}: section order must be SPECS ({s}) < model ({m}) < checkpoints ({cp})"));
-                }
-                if let Some((last_ln, last_fn)) = &last_def_line
-                    && *last_ln > cp
-                {
-                    violations.push(format!(
-                        "{name}:{last_ln}: top-level `def {last_fn}` after `def checkpoints(m)`"
-                    ));
-                }
-            }
-        }
-
-        // Article 1.3: zero synthetic pico/micro fixtures in models/ catalog.
-        for pkg in repository().packages() {
-            for m in &pkg.manifest().models {
-                if m.id.contains("-pico")
-                    || m.id.contains("-micro")
-                    || m.id.contains("uncached-bank")
-                {
-                    violations.push(format!(
-                        "{}: synthetic test fixture `{}` must live in tests/fixtures/, not models/",
-                        pkg.name(),
-                        m.id
-                    ));
-                }
-            }
-        }
-
-        assert!(
-            violations.is_empty(),
-            "Constitution violations ({}):\n{}",
-            violations.len(),
-            violations.join("\n")
         );
     }
 }

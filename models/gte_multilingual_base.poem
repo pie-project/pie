@@ -2,7 +2,7 @@
 # 768 wide, NeoX RoPE (theta 160000) linearly scaled, packed QKV, packed
 # GeGLU, pooled at `<s>`.
 
-load("./lib/nomic_embed.poem", "nomic_embed", "XLMR_TOKENIZER")
+load("./nomic_embed.poem", "nomic_embed", "XLMR_TOKENIZER")
 
 GTE_BASE = struct(
     layers = 12,

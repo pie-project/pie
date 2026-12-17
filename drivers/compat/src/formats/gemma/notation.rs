@@ -192,14 +192,22 @@ fn value(p: &mut Pieces, v: &Value, quotes_keys: bool) {
 }
 
 /// The call a model wrote between its markers: its name, and its arguments
-/// as a JSON document. `None` where it is no call.
+/// as a JSON document. `None` where it is no call. A model may leave out
+/// the `call:`, the braces (`call:f:a:1`) or the arguments (`call:f`), as
+/// main's `chat-template` Gemma decoder reads too.
 pub fn parse_call(text: &str) -> Option<(String, String)> {
-    let text = text.trim().strip_prefix("call:")?;
-    let at = text.find('{')?;
-    let mut reader = Reader { rest: &text[at..] };
+    let text = text.trim();
+    let text = text.strip_prefix("call:").unwrap_or(text);
+    let (name, body) = match text.find(['{', ':']) {
+        Some(at) if text[at..].starts_with('{') => (&text[..at], text[at..].to_string()),
+        Some(at) => (&text[..at], format!("{{{}}}", &text[at + 1..])),
+        None => (text, "{}".to_string()),
+    };
+    let mut reader = Reader { rest: &body };
     let arguments = reader.value()?;
-    (reader.rest.trim().is_empty() && !text[..at].trim().is_empty())
-        .then(|| (text[..at].trim().to_string(), arguments.to_string()))
+    let name = name.trim();
+    (reader.rest.trim().is_empty() && !name.is_empty() && arguments.is_object())
+        .then(|| (name.to_string(), arguments.to_string()))
 }
 
 struct Reader<'a> {
@@ -384,6 +392,16 @@ mod tests {
             Some(("f".into(), arguments.into()))
         );
         assert_eq!(parse_call("call:f{}"), Some(("f".into(), "{}".into())));
+        // No braces, no arguments, or no `call:`.
+        assert_eq!(parse_call("call:now"), Some(("now".into(), "{}".into())));
+        assert_eq!(
+            parse_call("call:f:a:1,b:<|\"|>x<|\"|>"),
+            Some(("f".into(), r#"{"a":1,"b":"x"}"#.into()))
+        );
+        assert_eq!(
+            parse_call("f{a:1}"),
+            Some(("f".into(), r#"{"a":1}"#.into()))
+        );
         // A string the model left unquoted, and a key it quoted.
         assert_eq!(
             parse_call("call:f{city: Paris, <|\"|>n<|\"|>:1}"),
@@ -434,15 +452,7 @@ mod tests {
 
     #[test]
     fn what_is_no_call_is_not_read() {
-        for text in [
-            "",
-            "f{}",
-            "call:{}",
-            "call:f",
-            "call:f{a:1",
-            "call:f{a:}",
-            "call:f{} x",
-        ] {
+        for text in ["", "call:{}", "call:f{a:1", "call:f{a:}", "call:f{} x"] {
             assert_eq!(parse_call(text), None, "{text}");
         }
         assert!(call(&mut Pieces::new(), "f", "[1]").is_err());

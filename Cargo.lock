@@ -697,15 +697,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36f64beae40a84da1b4b26ff2761a5b895c12adc41dc25aaee1c4f2bbfe97a6e"
 
 [[package]]
-name = "builtins"
-version = "0.6.0"
-dependencies = [
- "builtins",
- "policy",
- "wit-component 0.251.0",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1051,7 +1042,6 @@ name = "controller"
 version = "0.6.0"
 dependencies = [
  "anyhow",
- "builtins",
  "daemon",
  "fabric",
  "futures",
@@ -2395,13 +2385,13 @@ dependencies = [
  "async-trait",
  "axum",
  "blake3",
- "builtins",
  "bytes",
  "controller",
  "fabric",
  "futures",
  "ids",
  "pie-client",
+ "policy",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -4180,6 +4170,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokenizer",
+ "toml",
  "tracing",
  "ztensor",
 ]
@@ -4266,7 +4257,6 @@ name = "pie-doctor"
 version = "0.6.0"
 dependencies = [
  "anyhow",
- "builtins",
  "checkpoint",
  "clap",
  "daemon",
@@ -4527,7 +4517,6 @@ version = "0.6.0"
 dependencies = [
  "anyhow",
  "backend-cpu",
- "builtins",
  "checkpoint",
  "clap",
  "comm",
@@ -4649,10 +4638,12 @@ name = "policy"
 version = "0.2.0"
 dependencies = [
  "imbl",
+ "policy",
  "serde",
  "serde_json",
  "wasmtime",
  "wit-bindgen 0.58.0",
+ "wit-component 0.251.0",
 ]
 
 [[package]]
@@ -5323,7 +5314,6 @@ dependencies = [
  "async-trait",
  "blake3",
  "boxcar",
- "builtins",
  "bytes",
  "checkpoint",
  "crossbeam",
@@ -5802,7 +5792,6 @@ dependencies = [
  "backend-wgpu",
  "backend-xla",
  "blake3",
- "builtins",
  "bytes",
  "checkpoint",
  "comm",
@@ -5820,6 +5809,7 @@ dependencies = [
  "pie-poem-compiler",
  "pie-poem-ir",
  "pie-profile",
+ "policy",
  "pool",
  "reqwest",
  "rmp-serde",

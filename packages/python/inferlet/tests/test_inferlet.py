@@ -72,7 +72,7 @@ class TestModel:
         from inferlet import model
 
         assert model.name() == "mock-model"
-        assert model.architecture() == "qwen3_5"
+        assert model.meta() == {}
 
     def test_state_and_switches(self):
         from inferlet import model
@@ -422,38 +422,35 @@ class TestDiffusionSurface:
         assert model.schedule() is None
         assert model.run_ahead_window() == 4
 
-    def test_the_stated_facts_read_as_what_they_state(self, monkeypatch):
+    def test_the_meta_reads_as_what_it_states(self, monkeypatch):
+        import json
+
         import wit_world.imports.model as wit
-        from conftest import FactStub
+        from conftest import SwitchDeclStub
         from inferlet import model
 
-        @dataclass
-        class V:
-            value: object
-
-        stated = [
-            FactStub("draft.mask_token", V(7)),
-            FactStub("draft.proposals_from", V(1)),
-            FactStub("draft.rows", V(16)),
-            FactStub("latent.channels", V(32)),
-            FactStub("latent.first_frames", V(1)),
-            FactStub("latent.spatial_compression", V(8)),
-            FactStub("latent.temporal_compression", V(1)),
-            FactStub("schedule.boundary", V(0.875)),
-            FactStub("schedule.kind", V("flow")),
-            FactStub("schedule.pinned_sigmas", V([1.0, 0.5])),
-            FactStub("schedule.shift", V(3.0)),
-            FactStub("schedule.stream_shift.video", V(12.0)),
-            FactStub("schedule.train_steps", V(1000)),
-        ]
-        monkeypatch.setattr(wit, "facts", lambda: stated)
+        stated = {
+            "draft": {"depth": 1, "block": {"rows": 16, "mask_token": 7, "proposals_from": 1}},
+            "latent": {"channels": 32, "spatial_compression": 8, "temporal_compression": 1, "first_frames": 1},
+            "schedule": {
+                "kind": "flow",
+                "shift": 3.0,
+                "train_steps": 1000,
+                "boundary": 0.875,
+                "pinned_sigmas": [1.0, 0.5],
+                "stream_shifts": {"video": 12.0},
+            },
+        }
+        monkeypatch.setattr(wit, "meta", lambda: json.dumps(stated))
+        assert model.draft_block() is None, "no `reading` switch reading a draft: not served"
+        monkeypatch.setattr(wit, "switches", lambda: [SwitchDeclStub("reading", ["trunk", "draft"])])
         assert model.draft_block() == model.BlockDrafter(16, 7, 1)
+        assert model.draft_depth() == 1
         assert model.latent() == model.LatentSpace(32, 8, 1, 1)
         assert model.schedule() == model.ScheduleFact(
             model.ScheduleKind.FLOW, 3.0, 1000, 0.875, [1.0, 0.5], [model.StreamShift("video", 12.0)]
         )
-        assert model.fact("latent.channels") == 32
-        assert model.fact("nothing") is None
+        assert model.meta()["latent"]["channels"] == 32
 
     def test_pass_sets_a_model_switch(self):
         from inferlet.eta import ForwardPass

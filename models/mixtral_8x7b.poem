@@ -2,7 +2,7 @@
 # Its base and Instruct releases put `▁` in different places (before every
 # segment; before the first alone), so the spec leaves that to the file.
 
-load("./lib/llama.poem", "llama", "sentencepiece")
+load("./llama.poem", "llama", "sentencepiece")
 
 D8X7B = struct(
     layers = 32,

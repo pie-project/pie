@@ -1,76 +1,24 @@
-# Kokoro-82M (`hexgrad/Kokoro-82M`): StyleTTS2-based 24kHz TTS with shared
-# 12-layer PLBERT/ALBERT phoneme encoder, 3-layer Conv1d + BiLSTM text encoder,
-# style-conditioned BiLSTM duration/prosody predictor (AdaIN F0 & energy stacks),
-# and iSTFTNet vocoder (AdaIN ResBlocks + dilated Snake-ResBlocks -> STFT bins).
+# TRANSITION ONLY: the Kokoro family sits under `lib/` (the shared helpers' place) while `../kokoro.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/kokoro.poem`.
+#
+# Kokoro as a program: `kokoro(c)` is the model a size's entry binds
+# (`MODEL = kokoro(SIZE)`), `c` its dimensions. StyleTTS2-based 24kHz TTS: a
+# shared-layer PLBERT/ALBERT phoneme encoder, a Conv1d + BiLSTM text encoder,
+# a style-conditioned BiLSTM duration/prosody predictor (AdaIN F0 and energy
+# stacks) and an iSTFTNet vocoder, each its own reading. The ALBERT layer's
+# projections state no dtype: the deployment's precisions hold them. The
+# rest computes in bf16 or f32 as declared.
 
-load("//lib/elemwise.poem", "modulate", "residual_add")
-load("//lib/nn.poem", "conv3d", "layernorm")
-load("//lib/norm.poem", "layernorm_no_scale")
+load("./lib/checkpoints.poem", "read_expr", "read_tensor")
+load("./lib/elemwise.poem", "modulate", "residual_add")
+load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/norm.poem", "layernorm_no_scale")
 
-TEMPLATE = template("chatml", stop = ["<|endoftext|>"])
-TOKENIZER = tokenizer(markers = [["<|endoftext|>"]])
-
-SPECS = [
-    spec(
-        "kokoro-82m",
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "kokoro",
-        layers = 12,
-        vocab = 178,
-        schema = [
-            schema(weights = dtype.bf16, kv = dtype.bf16),
-            schema(weights = dtype.u8g64, kv = dtype.bf16),
-        ],
-        plbert_emb = 128,
-        plbert_dim = 768,
-        plbert_heads = 12,
-        plbert_ffn = 2048,
-        plbert_layers = 12,
-        max_pos = 512,
-        hidden = 512,
-        style_dim = 128,
-        text_conv_layers = 3,
-        text_kernel = 5,
-        max_dur = 50,
-        pred_layers = 3,
-        asr_res_ch = 64,
-        istft_ch = 512,
-        up_rates = [10, 6],
-        res_kernels = [3, 7, 11],
-        res_dilations = [1, 3, 5],
-        n_fft_bins = 22,
-        eps = 1e-5,
-    ),
-    spec(
-        "kokoro-mini",
-        mini = True,
-        template = TEMPLATE,
-        tokenizer = TOKENIZER,
-        arch = "kokoro",
-        layers = 2,
-        vocab = 178,
-        plbert_emb = 64,
-        plbert_dim = 128,
-        plbert_heads = 2,
-        plbert_ffn = 256,
-        plbert_layers = 2,
-        max_pos = 512,
-        hidden = 128,
-        style_dim = 64,
-        text_conv_layers = 2,
-        text_kernel = 5,
-        max_dur = 50,
-        pred_layers = 2,
-        asr_res_ch = 32,
-        istft_ch = 128,
-        up_rates = [4, 2],
-        res_kernels = [3, 7],
-        res_dilations = [1, 3],
-        n_fft_bins = 22,
-        eps = 1e-5,
-    ),
-]
+# Kokoro's tokenizer: its phonemes (the G2P's output, outside the model)
+# one character at a time, each the id `config.json`'s `vocab` maps it to,
+# a character it does not map dropped. The map wraps no text, so no role is
+# stated; the release's model code puts id 0 before the text's ids and after
+# them, which its caller must do.
+TOKENIZER = tokenizer.char_bpe(vocab = 178)
 
 # Submodules: Conv1d text encoder, AdaIN1d ResBlock1d prosody & decoder blocks,
 # iSTFTNet vocoder, shared-layer ALBERT PLBERT encoder, and BiLSTM duration
@@ -266,18 +214,18 @@ def istft_vocoder(c):
 
     return module(s, forward)
 
-def albert_layer(c, dt):
+def albert_layer(c):
     dim = c.plbert_dim
     hd = dim // c.plbert_heads
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        q = linear(dim, dim, dt, bias = True),
-        k = linear(dim, dim, dt, bias = True),
-        v = linear(dim, dim, dt, bias = True),
-        o = linear(dim, dim, dt, bias = True),
+        q = linear(dim, dim, bias = True),
+        k = linear(dim, dim, bias = True),
+        v = linear(dim, dim, bias = True),
+        o = linear(dim, dim, bias = True),
         attn_norm = layernorm(dim, dtype.bf16, eps = c.eps),
-        ff1 = linear(dim, c.plbert_ffn, dt, bias = True),
-        ff2 = linear(c.plbert_ffn, dim, dt, bias = True),
+        ff1 = linear(dim, c.plbert_ffn, bias = True),
+        ff2 = linear(c.plbert_ffn, dim, bias = True),
         ff_norm = layernorm(dim, dtype.bf16, eps = c.eps),
     )
 
@@ -297,13 +245,13 @@ def albert_layer(c, dt):
 
     return module(s, forward)
 
-def plbert_encoder(c, dt):
+def plbert_encoder(c):
     s = struct(
         word_embed = embed(c.vocab, c.plbert_emb, dtype.bf16),
         pos_embed = weight([c.max_pos, c.plbert_emb], dtype.bf16),
         emb_norm = layernorm(c.plbert_emb, dtype.bf16, eps = c.eps),
         emb_proj = linear(c.plbert_emb, c.plbert_dim, dtype.bf16, bias = True),
-        layer = albert_layer(c, dt),
+        layer = albert_layer(c),
         bert_proj = linear(c.plbert_dim, c.hidden, dtype.bf16, bias = True),
     )
 
@@ -389,45 +337,33 @@ def duration_predictor(c):
 
     return module(s, forward)
 
-# Root model: Kokoro-82M.
+# How a release checkpoint is laid out.
 
-def model(c, deploy):
-    dt = roles(deploy, "banks", exact = True).banks
-    s = struct(
-        text_cnn = text_cnn(c),
-        prosody = prosody_conv(c),
-        vocoder = istft_vocoder(c),
-        plbert = plbert_encoder(c, dt),
-        duration = duration_predictor(c),
-    )
 
-    def forward(s, inputs):
-        switch("reading", ["text_conv", "prosody_conv", "vocoder", "plbert", "duration"])
-        reading = lambda name: inputs.on(fact.switch("reading", name))
-        s.plbert(reading("plbert"))
-        s.duration(reading("duration"))
-        s.text_cnn(reading("text_conv"))
-        s.prosody(reading("prosody_conv"))
-        s.vocoder(reading("vocoder"))
+def held_of(names):
+    """The first of `names` the checkpoint holds: a weight-normed release
+    spells its weight otherwise."""
+    for name in names:
+        if has(name):
+            return name
+    return names[-1]
 
-    return module(s, forward)
-
-def checkpoints(m):
-    c = m.spec
+def checkpoints(b, s, c):
+    b.read_tokenizer(s.tokenizer, ["config.json#vocab"])
 
     def read_b(reads, proj, stem):
-        reads.read(proj.w, stem + ".weight")
-        reads.read(proj.bias, stem + ".bias")
+        read_tensor(reads, proj.w, stem + ".weight")
+        read_tensor(reads, proj.bias, stem + ".bias")
 
     def read_ln(reads, ln, stem):
-        reads.read(ln.w, stem + ".weight")
-        reads.read(ln.bias, stem + ".bias")
+        read_tensor(reads, ln.w, stem + ".weight")
+        read_tensor(reads, ln.bias, stem + ".bias")
 
     def read_conv(reads, cv, stem, biased = True):
-        name = stem + ".weight" if has(stem + ".weight") else stem + ".weight_v"
-        reads.read_expr(cv.w, src(name).transmute(cv.w.shape, stored(name)))
+        names = [stem + ".weight", stem + ".weight_v"]
+        read_expr(reads, cv.w, names, lambda: (lambda name: src(name).transmute(cv.w.shape, stored(name)))(held_of(names)))
         if biased:
-            reads.read(cv.bias, stem + ".bias")
+            read_tensor(reads, cv.bias, stem + ".bias")
 
     def read_adain_blk(reads, blk, stem):
         read_b(reads, blk.norm1, stem + ".norm1.fc")
@@ -440,18 +376,18 @@ def checkpoints(m):
             read_conv(reads, blk.pool, stem + ".pool")
 
     def read_bilstm(reads, cell, stem):
-        reads.read(cell.fwd_ih.w, stem + ".weight_ih_l0")
-        reads.read(cell.fwd_ih.bias, stem + ".bias_ih_l0")
-        reads.read(cell.fwd_hh.w, stem + ".weight_hh_l0")
-        reads.read(cell.fwd_hh.bias, stem + ".bias_hh_l0")
-        reads.read(cell.bwd_ih.w, stem + ".weight_ih_l0_reverse")
-        reads.read(cell.bwd_ih.bias, stem + ".bias_ih_l0_reverse")
-        reads.read(cell.bwd_hh.w, stem + ".weight_hh_l0_reverse")
-        reads.read(cell.bwd_hh.bias, stem + ".bias_hh_l0_reverse")
+        read_tensor(reads, cell.fwd_ih.w, stem + ".weight_ih_l0")
+        read_tensor(reads, cell.fwd_ih.bias, stem + ".bias_ih_l0")
+        read_tensor(reads, cell.fwd_hh.w, stem + ".weight_hh_l0")
+        read_tensor(reads, cell.fwd_hh.bias, stem + ".bias_hh_l0")
+        read_tensor(reads, cell.bwd_ih.w, stem + ".weight_ih_l0_reverse")
+        read_tensor(reads, cell.bwd_ih.bias, stem + ".bias_ih_l0_reverse")
+        read_tensor(reads, cell.bwd_hh.w, stem + ".weight_hh_l0_reverse")
+        read_tensor(reads, cell.bwd_hh.bias, stem + ".bias_hh_l0_reverse")
 
     def read(reads, m):
-        reads.read(m.plbert.word_embed, "bert.embeddings.word_embeddings.weight")
-        reads.read(m.plbert.pos_embed, "bert.embeddings.position_embeddings.weight")
+        read_tensor(reads, m.plbert.word_embed, "bert.embeddings.word_embeddings.weight")
+        read_tensor(reads, m.plbert.pos_embed, "bert.embeddings.position_embeddings.weight")
         read_ln(reads, m.plbert.emb_norm, "bert.embeddings.LayerNorm")
         read_b(reads, m.plbert.emb_proj, "bert.encoder.embedding_hidden_mapping_in")
         ap = "bert.encoder.albert_layer_groups.0.albert_layers.0."
@@ -465,11 +401,11 @@ def checkpoints(m):
         read_ln(reads, m.plbert.layer.ff_norm, ap + "full_layer_layer_norm")
         read_b(reads, m.plbert.bert_proj, "bert_encoder")
 
-        reads.read(m.text_cnn.embedding, "text_encoder.embedding.weight")
+        read_tensor(reads, m.text_cnn.embedding, "text_encoder.embedding.weight")
         for i, (cv, ln) in enumerate(zip(m.text_cnn.convs, m.text_cnn.norms)):
             read_conv(reads, cv, "text_encoder.cnn.{}.0".format(i))
-            reads.read(ln.w, "text_encoder.cnn.{}.1.gamma".format(i))
-            reads.read(ln.bias, "text_encoder.cnn.{}.1.beta".format(i))
+            read_tensor(reads, ln.w, "text_encoder.cnn.{}.1.gamma".format(i))
+            read_tensor(reads, ln.bias, "text_encoder.cnn.{}.1.beta".format(i))
         read_bilstm(reads, m.duration.text_lstm, "text_encoder.lstm")
 
         for i, (cell, norm) in enumerate(zip(m.duration.pred_lstms, m.duration.pred_norms)):
@@ -498,12 +434,9 @@ def checkpoints(m):
         for i, r in enumerate(c.up_rates):
             c_out = ch // 2
             up_stem = "decoder.generator.ups.{}".format(i)
-            up_w = up_stem + ".weight" if has(up_stem + ".weight") else up_stem + ".weight_v"
-            reads.read_expr(
-                v.ups[i].w,
-                src(up_w).permute([ch, c_out, 2, r], [1, 3, 0, 2], stored(up_w), flip = [3]).transmute([c_out * r, 2 * ch], stored(up_w)),
-            )
-            reads.read_expr(v.ups[i].bias, src(up_stem + ".bias").gather(0, [o // r for o in range(r * c_out)]))
+            up_ws = [up_stem + ".weight", up_stem + ".weight_v"]
+            read_expr(reads, v.ups[i].w, up_ws, lambda: (lambda up_w: src(up_w).permute([ch, c_out, 2, r], [1, 3, 0, 2], stored(up_w), flip = [3]).transmute([c_out * r, 2 * ch], stored(up_w)))(held_of(up_ws)))
+            read_expr(reads, v.ups[i].bias, up_stem + ".bias", lambda: src(up_stem + ".bias").gather(0, [o // r for o in range(r * c_out)]))
             for rb in v.resblocks[i]:
                 rp = "decoder.generator.resblocks.{}.".format(rb_idx)
                 for j in range(len(c.res_dilations)):
@@ -513,8 +446,8 @@ def checkpoints(m):
                     read_b(reads, rb.adain2[j], rp + "adain2.{}.fc".format(j))
                     a1 = rp + "alpha1.{}".format(j)
                     a2 = rp + "alpha2.{}".format(j)
-                    reads.read_expr(rb.alpha1[j].alpha, src(a1).transmute([c_out], stored(a1)))
-                    reads.read_expr(rb.alpha2[j].alpha, src(a2).transmute([c_out], stored(a2)))
+                    read_expr(reads, rb.alpha1[j].alpha, a1, lambda: src(a1).transmute([c_out], stored(a1)))
+                    read_expr(reads, rb.alpha2[j].alpha, a2, lambda: src(a2).transmute([c_out], stored(a2)))
                 rb_idx += 1
             ch = c_out
         read_conv(reads, v.conv_post, "decoder.generator.conv_post")
@@ -525,11 +458,28 @@ def checkpoints(m):
             recognizes = lambda chk: has("bert.embeddings.word_embeddings.weight") and (
                 has("decoder.generator.conv_post.weight") or has("decoder.generator.conv_post.weight_v")
             ),
-            states = {
-                "hidden_dim": c.hidden,
-                "style_dim": c.style_dim,
-                "n_token": c.vocab,
-            },
-            extra = read,
+            extra = lambda b, s: read(b, s),
         ),
     ]
+
+def kokoro(c):
+    """The model of dimensions `c`."""
+    s = struct(
+        tokenizer = TOKENIZER,
+        text_cnn = text_cnn(c),
+        prosody = prosody_conv(c),
+        vocoder = istft_vocoder(c),
+        plbert = plbert_encoder(c),
+        duration = duration_predictor(c),
+    )
+
+    def forward(s, inputs):
+        switch("reading", ["text_conv", "prosody_conv", "vocoder", "plbert", "duration"])
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        s.plbert(reading("plbert"))
+        s.duration(reading("duration"))
+        s.text_cnn(reading("text_conv"))
+        s.prosody(reading("prosody_conv"))
+        s.vocoder(reading("vocoder"))
+
+    return model(s, forward, checkpoints = lambda b, s: checkpoints(b, s, c))

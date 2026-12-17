@@ -699,15 +699,15 @@ pub struct Ask {
 /// The shipping models' deployments.
 #[cfg(test)]
 pub(crate) const SHIPPING: [&str; 9] = [
-    "qwen35_d0p8b-bf16-kv-bf16",
-    "qwen35_d4b-bf16-kv-bf16",
-    "qwen35_d9b-bf16-kv-bf16",
+    "qwen35(size=d0p8b)-bf16-kv-bf16",
+    "qwen35(size=d4b)-bf16-kv-bf16",
+    "qwen35(size=d9b)-bf16-kv-bf16",
     "qwen3-8b-bf16-kv-bf16",
     "llama31_8b-bf16-kv-bf16",
     "gemma4-e2b-bf16-kv-bf16",
     "gemma4-e4b-bf16-kv-bf16",
     "gemma4-12b-bf16-kv-bf16",
-    "gpt_oss_20b-bf16-mxfp4-kv-bf16",
+    "gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4",
 ];
 
 /// The search's plan of catalog deployment `name`, searched once a test run.
@@ -758,14 +758,17 @@ mod tests {
     #[test]
     fn shipping_models_plan_from_their_traces() {
         for (name, set) in [
-            ("qwen35_d9b-bf16-kv-bf16", KernelSet::Own),
-            ("qwen35_d4b-bf16-kv-bf16", KernelSet::Own),
-            ("qwen35_d0p8b-bf16-kv-bf16", KernelSet::Own),
+            ("qwen35(size=d9b)-bf16-kv-bf16", KernelSet::Own),
+            ("qwen35(size=d4b)-bf16-kv-bf16", KernelSet::Own),
+            ("qwen35(size=d0p8b)-bf16-kv-bf16", KernelSet::Own),
             ("qwen3-8b-bf16-kv-bf16", KernelSet::Own),
             ("gemma4-e2b-bf16-kv-bf16", KernelSet::Shared),
             ("gemma4-e4b-bf16-kv-bf16", KernelSet::Shared),
             ("gemma4-12b-bf16-kv-bf16", KernelSet::Windows),
-            ("gpt_oss_20b-bf16-mxfp4-kv-bf16", KernelSet::Experts),
+            (
+                "gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4",
+                KernelSet::Experts,
+            ),
             ("llama31_8b-bf16-kv-bf16", KernelSet::Own),
         ] {
             let p = searched(name).plan;
@@ -833,13 +836,13 @@ mod tests {
     /// any partition holds find none.
     #[test]
     fn positions_bound_the_plan() {
-        let p = searched("qwen35_d0p8b-bf16-kv-bf16").plan;
+        let p = searched("qwen35(size=d0p8b)-bf16-kv-bf16").plan;
         assert_eq!((p.contract.positions, p.contract.rope_levels), (4096, 4));
         let ask = Ask {
             positions: Some(1 << 20),
             ..Ask::default()
         };
-        let e = plan(&trace("qwen35_d0p8b-bf16-kv-bf16"), &ask).unwrap_err();
+        let e = plan(&trace("qwen35(size=d0p8b)-bf16-kv-bf16"), &ask).unwrap_err();
         assert!(e.contains("the search found no partition"), "{e}");
     }
 
@@ -847,13 +850,13 @@ mod tests {
     /// 128 rows, and 64 rows (the chip's wrong tokens, 1603 / 1606) find no partition.
     #[test]
     fn a_gdn_unit_holds_every_key_row() {
-        let p = searched("qwen35_d0p8b-bf16-kv-bf16").plan;
+        let p = searched("qwen35(size=d0p8b)-bf16-kv-bf16").plan;
         assert!(p.partition.rows >= p.shape.gdn.unwrap().key_dim);
         let ask = Ask {
             set: "PY=64".into(),
             ..Ask::default()
         };
-        let e = plan(&trace("qwen35_d0p8b-bf16-kv-bf16"), &ask).unwrap_err();
+        let e = plan(&trace("qwen35(size=d0p8b)-bf16-kv-bf16"), &ask).unwrap_err();
         assert!(e.contains("the search found no partition"), "{e}");
     }
 
@@ -879,7 +882,7 @@ mod tests {
     /// A head whose vocabulary groups hold fewer ids than the vocabulary is refused.
     #[test]
     fn a_head_short_of_the_vocabulary_is_refused() {
-        let mut p = searched("qwen35_d0p8b-bf16-kv-bf16").plan;
+        let mut p = searched("qwen35(size=d0p8b)-bf16-kv-bf16").plan;
         p.validate().unwrap();
         p.partition.head.rows = p.shape.vocab / p.partition.head.vocab_rows;
         let e = p.validate().unwrap_err();
@@ -934,7 +937,7 @@ mod tests {
             ],
         );
         at.levers = "NPX:1,DIAG:0,TSTAMP:0,XKEEP:0,HACC16:0,ATTL:2".into();
-        let s = shape(&trace("qwen35_d4b-bf16-kv-bf16")).unwrap();
+        let s = shape(&trace("qwen35(size=d4b)-bf16-kv-bf16")).unwrap();
         let p = crate::kernels_cerebras::compile::floorplan::plan(&s, &at).unwrap();
         // the 4B as linked: weight 34,848 B, head 27,968 B, every other image's room 21,568 B
         let want = (memory::PE_BYTES - 34848.0)

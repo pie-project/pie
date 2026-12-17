@@ -1,7 +1,7 @@
 # Ministral 8B (`mistralai/Ministral-8B-Instruct-2410`): one layer in four
 # attends over every row, the rest over a 32768-row sliding window.
 
-load("./lib/mistral3.poem", "mistral3")
+load("./mistral3.poem", "mistral3")
 
 MINISTRAL_8B = struct(
     layers = 36,

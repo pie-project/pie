@@ -1,7 +1,7 @@
 # A Llama 4 miniature: four layers, eight experts in every other one, and a
 # two-block ViT, at a test fixture's widths.
 
-load("./lib/llama4.poem", "llama4")
+load("./llama4.poem", "llama4")
 
 LLAMA4_MINI = struct(
     layers = 4,

@@ -1,6 +1,6 @@
 # clip-vit-large-patch14: the release's dimensions.
 
-load("./lib/clip.poem", "clip")
+load("./clip.poem", "clip")
 
 SIZE = struct(
     layers = 24,

@@ -1,7 +1,7 @@
 # Llama 3.1 8B (`meta-llama/Llama-3.1-8B-Instruct`), and the MTP head a
 # checkpoint may hold beside it under `mtp.`.
 
-load("./lib/llama3.poem", "llama3")
+load("./llama3.poem", "llama3")
 
 D8B = struct(
     layers = 32,

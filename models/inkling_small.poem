@@ -2,7 +2,7 @@
 # global; two dense layers, then 256 routed experts, six a token, beside two
 # sinks.
 
-load("./lib/inkling.poem", "inkling")
+load("./inkling.poem", "inkling")
 
 INKLING_SMALL = struct(
     layers = 42,

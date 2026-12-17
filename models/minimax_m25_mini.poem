@@ -1,7 +1,7 @@
 # MiniMax-M2.5 as a miniature: its first four layers and sixteen of its
 # routed experts, at the release's widths.
 
-load("./lib/minimax_m2.poem", "minimax_m2")
+load("./minimax_m2.poem", "minimax_m2")
 
 SIZE = struct(
     layers = 62,

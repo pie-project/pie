@@ -3,7 +3,7 @@
 //! prompt, and its tokens where the releases' tokenizers are on hand.
 
 use compat::{ChatProtocol, ChatRequest, Incoming, parse_chat_as};
-use inferlet::pieces::Mark;
+use inferlet::pieces::{Mark, Span};
 use serde_json::{Value, json};
 
 use crate::prompt;
@@ -83,7 +83,7 @@ fn a_prompt_is_the_tokens_the_releases_tokenizer_makes() {
         let tokenizer = held.as_ref().unwrap();
         t.stop_ids(|s| tokenizer.token_to_id(s)).unwrap();
         goldens.check(tokenizer, &row, &row["tokens"], |encode| {
-            let see = |_: &[u8]| Ok((encode(&[(Mark::Control, PICTURE)]), ()));
+            let see = |_: &[u8]| Ok((Span::from(encode(&[(Mark::Control, PICTURE)])), ()));
             prompt::build_with(&req, &t, None, encode, see)
                 .unwrap()
                 .tokens
