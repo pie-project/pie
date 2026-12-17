@@ -1163,13 +1163,8 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
         .run()
         .expect("execute load plan");
 
-    // Recorded as `--arch` names it: the entry's path, or an installed one's
-    // file.
-    let arch = if entry.ends_with(".poem") {
-        entry.to_string()
-    } else {
-        format!("{stem}.poem")
-    };
+    // Recorded by its file's name, as pie.source/2 states an architecture.
+    let arch = format!("{stem}.poem");
     let records =
         checkpoint::layout::Records::canonical().with_source(&arch, &Default::default(), &digest);
     let mut writer = checkpoint::file::write::Writer::create_serving(
