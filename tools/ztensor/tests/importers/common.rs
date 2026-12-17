@@ -1,5 +1,6 @@
 //! A release written from names and shapes, and the check that an importer
-//! reads one whole onto its program.
+//! reads one whole onto its program. Each family's tests use some of it.
+#![allow(dead_code)]
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -197,7 +198,7 @@ fn write_safetensors(path: &Path, tensors: &[(String, Vec<usize>, Dtype)]) {
         at += size;
     }
     let mut text = serde_json::to_string(&header).expect("the header serializes");
-    while text.len() % 8 != 0 {
+    while !text.len().is_multiple_of(8) {
         text.push(' ');
     }
     let mut file = File::create(path).expect("the release is created");
