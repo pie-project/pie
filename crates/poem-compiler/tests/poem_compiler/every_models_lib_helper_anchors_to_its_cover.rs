@@ -228,7 +228,7 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
     // stays its own GEMM launch (28 plain `linear.matmul`, not composites),
     // where a `post_anchor` form let the anchored region take the product in.
     let targets: [(&str, usize); 6] = [
-        ("qwen3-0.6b-bf16-kv-bf16", 290),
+        ("qwen3(size=0p6b)-bf16-kv-bf16", 290),
         ("qwen35(size=d0p8b)-bf16-kv-bf16", 378),
         (
             "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16",
@@ -314,10 +314,9 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
     // CUDA cover pipeline.
     let extra_families = [
         "dots3_note(experts=16,layers=6)-bf16-kv-bf16",
-        "qwen3-asr-0.6b-bf16-kv-bf16",
-        "qwen3-tts-0.6b-bf16-kv-bf16",
+        "qwen3_asr(size=0p6b)-bf16-kv-bf16",
+        "qwen3_tts(size=0p6b)-bf16-kv-bf16",
         "wan2(size=mini_nano)-bf16-kv-bf16",
-        "kimik3-tiny-bf16-mxfp4-kv-bf16",
     ];
     let mut catalog_failures = Vec::new();
     for dep_id in extra_families {

@@ -228,7 +228,7 @@ def infix(c):
     def precisions(target):
         return {"router": compute(target) if target == dtype.u4g64 else target}
 
-    return model(
+    return program(
         s,
         forward,
         precisions = precisions,

@@ -1142,7 +1142,7 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
         runtime::catalog::Deployment::of_program(program, &stem, &opened, None, None, 1, 1)
             .unwrap_or_else(|why| panic!("{entry}: {}", why.0));
     let digest = served.digest();
-    let s = served.program().expect("a program serves it");
+    let s = served.program();
     let contract = s
         .program
         .import_canonical(&opened, &s.knobs, None)
