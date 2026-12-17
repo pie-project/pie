@@ -27,7 +27,8 @@
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
-load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
+load("./lib/mlp.poem", "gating", "glu")
+load("./lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "lora", "residual_lora")
 
 # Unlimited-OCR's and Unlimited-SVG's tokenizer: DeepSeek-V3's byte-level
@@ -414,6 +415,33 @@ def attention(c):
 
     return module(s, forward)
 
+def routed_moe(c, experts, top_k):
+    """DeepSeek-V2's MoE as the release routes it: the router's logits at
+    f32, each token's `top_k` experts by their softmax over all `experts`,
+    weighted by those probabilities as they stand (not renormalized over
+    the picked), plus the shared experts."""
+    s = struct(
+        router = linear(c.hidden, experts, group = "router"),
+        gate = expert_bank(experts, c.moe_inter, c.hidden, None, group = "experts"),
+        up = expert_bank(experts, c.moe_inter, c.hidden, None, group = "experts"),
+        down = expert_bank(experts, c.hidden, c.moe_inter, None, group = "experts"),
+        shared = swiglu(c.hidden, c.shared_inter, group = "shared"),
+    )
+
+    def forward(s, x):
+        logits = ops.linear.matmul_f32(x, s.router)
+        routes, _ = ops.linear.moe_route(logits.cast(dtype.bf16), experts, top_k, routing.softmax())
+        top = ops.elemwise.reduce_max_row(logits)
+        total = ops.elemwise.reduce_sum_row((logits - top).exp())
+        weights = (logits.gather_cols(routes.cast(dtype.f32)) - top).exp() / total
+        gate = ops.linear.indexed_matmul(x, s.gate, routes, top_k)
+        up = ops.linear.indexed_matmul(x, s.up, routes, top_k)
+        act_h = glu(gate, gating.swiglu(), up = up)
+        routed = ops.linear.weighted_sum(ops.linear.indexed_matmul(act_h, s.down, routes, top_k), weights)
+        return residual_add(s.shared(x), routed)
+
+    return module(s, forward)
+
 def decoder_layer(l, c, n_experts, top_k):
     s = struct(
         attn_norm = rmsnorm(c.hidden, eps = c.eps),
@@ -422,16 +450,7 @@ def decoder_layer(l, c, n_experts, top_k):
         mlp = (
             swiglu(c.hidden, c.dense_inter)
             if l < c.dense_layers
-            else moe(
-                c.hidden,
-                c.moe_inter,
-                n_experts,
-                top_k,
-                None,
-                group = "experts",
-                router_group = "router",
-                shared = swiglu(c.hidden, c.shared_inter, group = "shared"),
-            )
+            else routed_moe(c, n_experts, top_k)
         ),
         lora = residual_lora(c.hidden) if c.adapter == "residual" else None,
     )
