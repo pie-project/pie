@@ -94,7 +94,7 @@
 },
 {
   "releases": ["stabilityai/stable-diffusion-3.5-large", "stabilityai/stable-diffusion-3.5-medium", "stabilityai/stable-diffusion-xl-base-1.0"],
-  "entries": ["sd35(size=large)", "sd35(size=medium)", "sdxl_base_1p0"],
+  "entries": ["sd35(size=large)", "sd35(size=medium)", "sdxl(size=base_1p0)"],
   "text": ["!"],
   "markers": []
 },

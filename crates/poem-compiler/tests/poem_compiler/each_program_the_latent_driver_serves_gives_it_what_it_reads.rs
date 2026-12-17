@@ -92,7 +92,7 @@ const APART: [&str; 20] = [
     "ltx25_mini.poem",
     "sd15(size=base)",
     "sd35(size=large)",
-    "sdxl_base_1p0.poem",
+    "sdxl(size=base_1p0)",
     "wan21_t2v_1p3b.poem",
     "wan22_mini_d128.poem",
     "wan22_mini_nano.poem",
