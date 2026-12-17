@@ -3,5 +3,6 @@
 
 mod chatterbox;
 mod csm;
+mod f5_tts;
 mod kokoro;
 mod mimi;

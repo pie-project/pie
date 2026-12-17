@@ -192,7 +192,7 @@
  {
   "source": "SWivid/F5-TTS F5TTS_v1_Base/vocab.txt, each id one higher in the DiT, whose filler is 0",
   "entries": [
-   "f5_tts_base.poem"
+   "f5_tts(size=base)"
   ],
   "vocab": 2546,
   "offset": 1,

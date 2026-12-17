@@ -52,8 +52,6 @@ const NO_TEXT: &[&str] = &[
     "esm_c_mini",
     "esmc_300m",
     "esmc_600m",
-    "f5_tts_base",
-    "f5_tts_mini",
     "fish_drama3_35b_a3b",
     "fish_drama3_mini",
     "flan_t5_base",
