@@ -243,13 +243,7 @@ fn each_program_stating_conditions_names_what_it_has() {
         }
     }
     stating.sort();
-    assert_eq!(
-        stating,
-        [
-            "flux.poem",
-            "sd35.poem"
-        ]
-    );
+    assert_eq!(stating, ["flux.poem", "sd35.poem"]);
 }
 
 #[test]

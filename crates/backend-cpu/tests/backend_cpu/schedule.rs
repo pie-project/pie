@@ -20,7 +20,8 @@ pub fn stated(entry: &str, key: &str) -> Option<Vec<f64>> {
         Some((stem, size)) => (stem, size.strip_suffix(')')),
         None => (entry.strip_suffix(".poem").unwrap_or(entry), None),
     };
-    let text = std::fs::read_to_string(models().join(format!("{stem}.poem"))).expect("the entry reads");
+    let text =
+        std::fs::read_to_string(models().join(format!("{stem}.poem"))).expect("the entry reads");
     let from = size.map_or(0, |size| {
         let opening = format!("\"{size}\": struct(");
         (text.lines())
@@ -28,7 +29,10 @@ pub fn stated(entry: &str, key: &str) -> Option<Vec<f64>> {
             .unwrap_or_else(|| panic!("`{stem}.poem` has no size `{size}`"))
     });
     // (a size's dimensions end at its struct's close)
-    let mut within = text.lines().skip(from).take_while(|l| size.is_none() || *l != "    ),");
+    let mut within = text
+        .lines()
+        .skip(from)
+        .take_while(|l| size.is_none() || *l != "    ),");
     let v = within.find_map(|l| {
         let (k, v) = l.trim().split_once('=')?;
         (k.trim() == key).then(|| v.trim().trim_end_matches(',').to_string())

@@ -30,15 +30,6 @@ impl Tensors {
         self.0.push((name.into(), shape.to_vec(), dtype));
     }
 
-    /// The shape of the tensor `name`, which these hold.
-    pub fn shape(&self, name: &str) -> Vec<u64> {
-        (self.0.iter())
-            .find(|(n, _, _)| n == name)
-            .unwrap_or_else(|| panic!("the release holds no `{name}`"))
-            .1
-            .clone()
-    }
-
     /// These, zero-valued, as a release on disk.
     pub fn written(self) -> Release {
         let mut held = crate::common::Tensors::new("");
@@ -114,7 +105,11 @@ fn hunyuan_video() {
 
 #[test]
 fn hunyuan3_image() {
-    reads_spelled("hunyuan3_image.poem", &["size=mini"], hunyuan3_image_spelled);
+    reads_spelled(
+        "hunyuan3_image.poem",
+        &["size=mini"],
+        hunyuan3_image_spelled,
+    );
 }
 
 #[test]
@@ -129,9 +124,12 @@ fn wan2() {
 
 #[test]
 fn kandinsky_sr() {
-    reads_spelled("kandinsky_sr.poem", &["size=2p0_mini"], kandinsky_sr_spelled);
+    reads_spelled(
+        "kandinsky_sr.poem",
+        &["size=2p0_mini"],
+        kandinsky_sr_spelled,
+    );
 }
-
 
 /// A release's tensors spelled from a deployment's weights: `names` gives,
 /// for each weight (its path and shape), the tensors the release stores it
@@ -1168,19 +1166,11 @@ pub fn flux3_spelled(params: &Params) -> Tensors {
     )
 }
 
-/// [`sd35_spelled`] with CLIP-L's projection, which the release holds and
-/// the program reads: the older package did not, so neither its trace nor
-/// the list taken of it has it, and the pins hold the checkpoint without
-/// it.
-pub fn sd35_release_with_projection(params: &Params) -> Tensors {
-    let mut tensors = sd35_spelled(params);
-    let width = tensors.shape("te.text_model.final_layer_norm.weight")[0];
-    tensors.put_as("te.text_projection.weight", &[width, width], "BF16");
-    tensors
-}
-
 pub fn sd35_spelled(params: &Params) -> Tensors {
-    let exact: &[(&str, &str)] = &[("te2.text_proj", "te2.text_projection.weight")];
+    let exact: &[(&str, &str)] = &[
+        ("te1.text_proj", "te.text_projection.weight"),
+        ("te2.text_proj", "te2.text_projection.weight"),
+    ];
     let block: &[(&str, &str)] = &[
         ("img_mod", "norm1.linear"),
         ("img_q", "attn.to_q"),
