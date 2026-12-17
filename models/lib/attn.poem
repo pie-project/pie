@@ -3,7 +3,7 @@
 # and MLA/indexer helpers (`mla_latents`, `mla_latents_rope`,
 # `index_layernorm_rope`, `index_rope`).
 
-load("//lib/norm.poem", "layernorm", "rmsnorm")
+load("./norm.poem", "layernorm", "rmsnorm")
 
 _LN_2 = 0.6931471805599453
 _LOG2_E = 1.4426950408889634

@@ -1,12 +1,12 @@
 # Standard neural-network Leaf modules (`module(s, forward)`):
-# norms, gated MLPs, and convolutions over the pure primitives in `//lib/*.poem`.
+# norms, gated MLPs, and convolutions over the pure primitives in `lib/*.poem`.
 
-load("//lib/attn.poem", "attend")
-load("//lib/elemwise.poem", "residual_add")
-load("//lib/peft.poem", "lora")
-load("//lib/mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
+load("./attn.poem", "attend")
+load("./elemwise.poem", "residual_add")
+load("./peft.poem", "lora")
+load("./mlp.poem", "gating", "glu", "moe_sigmoid_gate_add")
 load(
-    "//lib/norm.poem",
+    "./norm.poem",
     "layernorm_no_scale",
     "rmsnorm_grouped_plus_one",
     "rmsnorm_per_head",

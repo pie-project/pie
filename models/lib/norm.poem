@@ -1,5 +1,5 @@
 # Canonical normalization helpers shared by every model package and fusion
-# pattern (`load("//lib/norm.poem", ...)`).
+# pattern (`load("./norm.poem", ...)`).
 #
 # Expressed purely over 1:1 IR elementwise primitives — zero Rust-side composite
 # desugaring.

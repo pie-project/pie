@@ -2,7 +2,8 @@
 
 Each `.poem` file (or directory of `.poem` files) here is a model package,
 written in Starlark against [`crates/poem`](../crates/poem). Shared helpers
-live in [`lib/`](lib) and are loaded as `//lib/…`.
+live in [`lib/`](lib); a file loads another by a path relative to itself
+(`./lib/nn.poem`).
 
 | Entry | Purpose |
 |---|---|
@@ -23,8 +24,11 @@ formats (block FP8, per-channel FP8, MXFP8, NVFP4) are decoded by
 No Rust code names a model family, and a model states no chat format: the
 driver serving it assembles its turns.
 
-- `tokenizer(markers, pinned, parts)` declares required vocabulary markers and
-  pinned token IDs.
+- `tokenizer.byte_bpe(...)`, `tokenizer.char_bpe(...)`, `tokenizer.unigram(...)`,
+  `tokenizer.wordpiece(...)` and `tokenizer.sentencepiece_bpe(...)` build a
+  tokenizer a field of the model's state holds (its vocabulary size, special
+  tokens and roles), and `b.read_tokenizer(s.tok, [paths])` in
+  `checkpoints(b, s)` states where its vocabulary is read from.
 - `media(id, deploy)` declares how the host resizes and cuts images into RGB
   patch rows before the forward pass normalizes and positions them.
 

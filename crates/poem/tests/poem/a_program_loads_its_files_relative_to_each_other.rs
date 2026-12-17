@@ -1,7 +1,6 @@
 //! A program's entry and what it loads, by paths relative to each file, from
 //! a directory or an in-memory map; each file evaluated once, a cycle refused
-//! with its chain, no path out of the root; and the older packages, their
-//! `//lib/` and `//pie/` loads, still read as they were.
+//! with its chain, no path out of the root.
 
 use poem::star::{Program, Source, is_entry};
 
@@ -120,7 +119,7 @@ fn no_load_leaves_the_root() {
 
 #[test]
 fn a_program_file_loads_only_by_a_relative_path() {
-    for id in ["//lib/x.poem", "//pie/codec.poem", "lib/x.poem"] {
+    for id in ["//lib/x.poem", "lib/x.poem"] {
         let source = files(&[
             (
                 "m.poem",
@@ -134,8 +133,8 @@ fn a_program_file_loads_only_by_a_relative_path() {
 }
 
 #[test]
-fn a_shared_helper_under_lib_loads_the_others_as_the_older_packages_do() {
-    // The models' own helpers: `nn.poem` loads `//lib/attn.poem` and more.
+fn a_shared_helper_under_lib_loads_the_others_relatively() {
+    // The models' own helpers: `nn.poem` loads `./attn.poem` and more.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("lib")).unwrap();
