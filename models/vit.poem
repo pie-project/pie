@@ -1,8 +1,8 @@
-# Vision Transformer (Dosovitskiy et al. 2020) as a program: `vit(c)` is the
-# model a size's entry binds (`MODEL = vit(SIZE)`), `c` its dimensions. A
-# pre-LayerNorm encoder over a Conv2d patch stem, a CLS token, learned 1D
-# positions, exact-GELU MLPs and a linear classification head, read from
-# Hugging Face `ViTForImageClassification` safetensors.
+# Vision Transformer (Dosovitskiy et al. 2020) as a program: `model(size)` is
+# the family at one of its `SIZES`. A pre-LayerNorm encoder over a Conv2d
+# patch stem, a CLS token, learned 1D positions, exact-GELU MLPs and a linear
+# classification head, read from Hugging Face `ViTForImageClassification`
+# safetensors.
 #
 # Its weights state no dtype but the stem's: the deployment's precisions hold
 # them. The encoder's projections are the group `proj`; the classifier is
@@ -12,7 +12,6 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
-load("./lib/reads.poem", "flattened")
 
 def patch_stem(c):
     shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
@@ -91,46 +90,6 @@ def vit_encoder(c, layers):
 
     return module(s, forward)
 
-def read_ln(b, ln, stem):
-    b.read(ln.w, stem + ".weight")
-    b.read(ln.bias, stem + ".bias")
-
-def read_b(b, proj, stem):
-    b.read(proj.w, stem + ".weight")
-    b.read(proj.bias, stem + ".bias")
-
-def read_hf(b, s, c, p):
-    """`ViTForImageClassification` (`p` = `vit.`) or a bare `ViTModel`
-    beside its classifier (`p` empty)."""
-    max_pos = 1 + c.grid_side * c.grid_side
-    pw = p + "embeddings.patch_embeddings.projection.weight"
-    b.read_expr(s.stem.proj.w, src(pw).transmute(s.stem.proj.w.shape, stored(pw)))
-    b.read(s.stem.proj.bias, p + "embeddings.patch_embeddings.projection.bias")
-    enc = s.encoder
-    b.read_expr(enc.cls_token, flattened(p + "embeddings.cls_token", [c.hidden]))
-    b.read_expr(enc.pos_embed, flattened(p + "embeddings.position_embeddings", [max_pos, c.hidden]))
-    for l, w in enumerate(enc.layers):
-        n = lambda leaf: "{}encoder.layer.{}.{}".format(p, l, leaf)
-        read_ln(b, w.norm1, n("layernorm_before"))
-        read_b(b, w.q, n("attention.attention.query"))
-        read_b(b, w.k, n("attention.attention.key"))
-        read_b(b, w.v, n("attention.attention.value"))
-        read_b(b, w.o, n("attention.output.dense"))
-        read_ln(b, w.norm2, n("layernorm_after"))
-        read_b(b, w.fc1, n("intermediate.dense"))
-        read_b(b, w.fc2, n("output.dense"))
-    read_ln(b, enc.layernorm, p + "layernorm")
-    read_b(b, enc.classifier, "classifier")
-
-def recognizes(p):
-    return (
-        has(p + "embeddings.patch_embeddings.projection.weight")
-        and has(p + "encoder.layer.0.layernorm_before.weight")
-        and has(p + "encoder.layer.0.intermediate.dense.weight")
-        and has(p + "layernorm.weight")
-        and has("classifier.weight")
-    )
-
 def vit(c, layers = None):
     """The ViT of dimensions `c`, `layers` deep (`c.layers` if none)."""
     if c.heads * c.head_dim != c.hidden:
@@ -149,20 +108,73 @@ def vit(c, layers = None):
     def precisions(target):
         return {"head": compute(target)}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = lambda b, s: [
-            checkpoint(
-                "hf",
-                recognizes = lambda ckpt: recognizes("vit."),
-                extra = lambda b, s: read_hf(b, s, c, "vit."),
-            ),
-            checkpoint(
-                "hf",
-                recognizes = lambda ckpt: not has("vit.embeddings.cls_token") and recognizes(""),
-                extra = lambda b, s: read_hf(b, s, c, ""),
-            ),
-        ],
+        dims = c,
         precisions = precisions,
     )
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # vit-base-patch16-224: the release's dimensions.
+    "base": struct(
+        layers = 12,
+        hidden = 768,
+        heads = 12,
+        head_dim = 64,
+        inter = 3072,
+        patch = 16,
+        image_size = 224,
+        grid_side = 14,
+        num_classes = 1000,
+        eps = 1e-12,
+    ),
+    # vit-large-patch16-224: the release's dimensions.
+    "large": struct(
+        layers = 24,
+        hidden = 1024,
+        heads = 16,
+        head_dim = 64,
+        inter = 4096,
+        patch = 16,
+        image_size = 224,
+        grid_side = 14,
+        num_classes = 1000,
+        eps = 1e-12,
+    ),
+    # vit-huge-patch14-224: the release's dimensions.
+    "huge": struct(
+        layers = 32,
+        hidden = 1280,
+        heads = 16,
+        head_dim = 80,
+        inter = 5120,
+        patch = 14,
+        image_size = 224,
+        grid_side = 16,
+        num_classes = 1000,
+        eps = 1e-12,
+    ),
+    # vit-mini: a miniature of the family at test widths.
+    "mini": struct(
+        layers = 2,
+        hidden = 256,
+        heads = 4,
+        head_dim = 64,
+        inter = 512,
+        patch = 16,
+        image_size = 128,
+        grid_side = 8,
+        num_classes = 1000,
+        eps = 1e-12,
+    ),
+}
+
+def model(size = "base", layers = None):
+    """The vit model at the size `size` names (`base`, `large`, `huge`,
+    `mini`), `layers` deep where it is given (a miniature reading its
+    checkpoint's first layers)."""
+    if size not in SIZES:
+        fail("vit is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return vit(SIZES[size], layers)

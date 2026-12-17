@@ -653,10 +653,10 @@ mod absent_tokenizer_tests {
     fn a_program_stating_no_tokenizer_starts_without_one_whatever_its_vocabulary() {
         let nowhere = Path::new("/nonexistent/weights");
         for entry in [
-            "vit_mini",
-            "convnext_mini",
-            "dino2_mini",
-            "sam2_mini",
+            "vit(size=mini)",
+            "convnext(size=mini)",
+            "dino2(size=mini)",
+            "sam2(size=mini)",
             "chronos_mini",
         ] {
             let served = program(entry);
