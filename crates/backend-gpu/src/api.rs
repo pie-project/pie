@@ -1110,6 +1110,7 @@ where
             ordinal,
             frames_in_flight,
             steps,
+            contract: _,
         } = request;
 
         if ordinal > 0 {

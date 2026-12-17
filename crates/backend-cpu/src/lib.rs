@@ -142,16 +142,15 @@ pub type ContractFn =
 fn weights_by_contract(
     path: &Path,
     trace: &Trace,
-    contract: ContractFn,
+    contract: &checkpoint::contract::ModelContract,
 ) -> Result<(WeightFn, u64)> {
     let said = |what: &str, why: &dyn std::fmt::Display| {
         Error::Load(format!("checkpoint {}: {what}: {why}", path.display()))
     };
-    let contract = contract(trace, path).map_err(|e| said("no contract reads it", &e))?;
     let metadata = checkpoint::file::zt::parse(path).map_err(|e| said("read its header", &e))?;
     let plan = checkpoint::plan::compile(
         &metadata,
-        &contract,
+        contract,
         checkpoint::plan::StorageTarget::default(),
     )
     .map_err(|e| said("plan its load", &e))?;
@@ -383,14 +382,32 @@ impl CpuBackend {
     /// The weights of `trace` from the `.zt` at `path`: each param by its own
     /// name, or, where it stores some under no name of a param (a canonical
     /// artifact), as the contract lays them out.
-    fn weights_of(&self, path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
+    fn weights_of(
+        &self,
+        path: &Path,
+        trace: &Trace,
+        sent: Option<&str>,
+    ) -> Result<(WeightFn, u64)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sent) = sent {
+            let contract = serde_json::from_str(sent).map_err(|e| {
+                Error::Load(format!("the contract sent for {}: {e}", path.display()))
+            })?;
+            return weights_by_contract(path, trace, &contract);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(contract) = self.contract {
             let src = ztensor::Source::open(path)
                 .map_err(|e| Error::Load(format!("cannot open ztensor {}: {e}", path.display())))?;
             let named = trace.params.iter().all(|p| src.get(&p.name).is_some());
             if !named {
-                return weights_by_contract(path, trace, contract);
+                let contract = contract(trace, path).map_err(|e| {
+                    Error::Load(format!(
+                        "checkpoint {}: no contract reads it: {e}",
+                        path.display()
+                    ))
+                })?;
+                return weights_by_contract(path, trace, &contract);
             }
         }
         weights_from_zt(path, trace)
@@ -728,7 +745,11 @@ impl Backend for CpuBackend {
         if self.weights.is_none() {
             match &plan.request.checkpoint {
                 Checkpoint::Path(path) => {
-                    let (wfn, bytes) = self.weights_of(path, &plan.request.trace)?;
+                    let (wfn, bytes) = self.weights_of(
+                        path,
+                        &plan.request.trace,
+                        plan.request.contract.as_deref(),
+                    )?;
                     self.weights = Some(wfn);
                     weight_bytes = bytes;
                 }
@@ -791,7 +812,11 @@ impl Backend for CpuBackend {
                             ));
                         }
                     };
-                    let (wfn, bytes) = self.weights_of(&resolved, &plan.request.trace)?;
+                    let (wfn, bytes) = self.weights_of(
+                        &resolved,
+                        &plan.request.trace,
+                        plan.request.contract.as_deref(),
+                    )?;
                     self.weights = Some(wfn);
                     weight_bytes = bytes;
                 }
@@ -1639,6 +1664,7 @@ mod tests {
             ordinal: 0,
             frames_in_flight: 1,
             steps: StepRules::default(),
+            contract: None,
         }
     }
 

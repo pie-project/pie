@@ -1296,6 +1296,7 @@ mod tests {
             ordinal: 0,
             frames_in_flight: 1,
             steps: StepRules::default(),
+            contract: None,
         };
         let _ = group.load(req).expect("open mock vm group");
         (group, reject, seen)

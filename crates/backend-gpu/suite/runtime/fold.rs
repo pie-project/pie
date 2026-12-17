@@ -414,6 +414,7 @@ fn load(frames: u8, bound: Option<Duration>, tokens: u32) -> Option<(Model, Inst
             ordinal: 0,
             frames_in_flight: frames,
             steps: Default::default(),
+            contract: None,
         })
         .expect("the miniature loads");
     let asynchronous = engine::Completion::asynchronous(&engine);

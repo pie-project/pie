@@ -2876,6 +2876,7 @@ fn submitted_buffered(fixture: &Fixture, cache: &Path) -> Vec<(u64, u32)> {
             ordinal: 0,
             frames_in_flight: 1,
             steps: Default::default(),
+            contract: None,
         })
         .unwrap_or_else(|why| panic!("{} loads: {why}", fixture.model));
     let facts = loaded.caps.chunks.clone();

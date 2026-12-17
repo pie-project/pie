@@ -211,6 +211,7 @@ fn request_under(trace: &Trace, checkpoint: &Path, device: engine::Allowance) ->
         ordinal: -1,
         frames_in_flight: 1,
         steps: Default::default(),
+        contract: None,
     }
 }
 

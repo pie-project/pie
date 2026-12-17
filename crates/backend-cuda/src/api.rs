@@ -774,6 +774,7 @@ impl Engine for Cuda {
             ordinal,
             frames_in_flight,
             steps,
+            contract: _,
         } = request;
 
         // A rank of an expert-parallel group of `size` holds part of a bank
