@@ -124,6 +124,28 @@ def vision_tower(v, out):
 
     return module(s, forward)
 
+def sectioned_rope(q, k, positions, hd, theta, sections):
+    """M-RoPE over contiguous sections at the head's own frequencies: pair
+    `i` of each head turns at `theta^(-2i / hd)` by the temporal position
+    for the first `sections[0]` pairs, the row's for the next `sections[1]`,
+    the column's for the rest (Qwen2-VL's `mrope_section`)."""
+    # Split in f32 (no i32 column slice is bound), which holds any position.
+    pt, ph, pw = [at.cast(dtype.i32) for at in ops.gather.split_cols(positions.cast(dtype.f32), [1, 1, 1])]
+    # Which axis each column's pair turns by, read before the turns, each
+    # of which overwrites its operand: the first two turn copies.
+    pairs = [iota_like(x, x.width) % float(hd) % float(hd // 2) for x in [q, k]]
+    turned = [
+        ops.elemwise.rope(ops.elemwise.scale(1.0, q), pt, hd, theta, rotary.full(), k = ops.elemwise.scale(1.0, k)),
+        ops.elemwise.rope(ops.elemwise.scale(1.0, q), ph, hd, theta, rotary.full(), k = ops.elemwise.scale(1.0, k)),
+        ops.elemwise.rope(q, pw, hd, theta, rotary.full(), k = k),
+    ]
+
+    def pick(i):
+        pair, (t, h, w) = pairs[i], [turned[a][i] for a in range(3)]
+        return pair.lt(float(sections[0])).select(t, pair.lt(float(sections[0] + sections[1])).select(h, w))
+
+    return pick(0), pick(1)
+
 def qwen25_attention(c):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
@@ -136,9 +158,11 @@ def qwen25_attention(c):
     )
 
     def forward(s, x, inputs, positions, vision):
-        mode = rotary.mrope(c.mrope_sections, "blocked", hd) if vision else rotary.full()
         pages = inputs.kv(s.kv)
-        q, k = ops.elemwise.rope(s.q_proj(x), positions, hd, c.theta, mode, k = s.k_proj(x))
+        if vision:
+            q, k = sectioned_rope(s.q_proj(x), s.k_proj(x), positions, hd, c.theta, c.mrope_sections)
+        else:
+            q, k = ops.elemwise.rope(s.q_proj(x), positions, hd, c.theta, rotary.full(), k = s.k_proj(x))
         ops.attn.kv_append(k, s.v_proj(x), pages, inputs.write_page(s.kv), inputs.write_offset(s.kv))
         o = attend(q, inputs, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True)
         return s.o_proj(o)
