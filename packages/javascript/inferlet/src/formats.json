@@ -6966,7 +6966,15 @@
             "runs": [
               [
                 {
-                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n"
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: "
+                },
+                {
+                  "slot": "today",
+                  "mark": "control",
+                  "date": "%d %b %Y"
+                },
+                {
+                  "control": "\n\n"
                 },
                 {
                   "slot": "system",
@@ -7001,7 +7009,15 @@
             "runs": [
               [
                 {
-                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n"
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: "
+                },
+                {
+                  "slot": "today",
+                  "mark": "control",
+                  "date": "%d %b %Y"
+                },
+                {
+                  "control": "\n\n"
                 },
                 {
                   "slot": "system",
@@ -7036,7 +7052,15 @@
             "runs": [
               [
                 {
-                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n"
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: "
+                },
+                {
+                  "slot": "today",
+                  "mark": "control",
+                  "date": "%d %b %Y"
+                },
+                {
+                  "control": "\n\n"
                 },
                 {
                   "slot": "system",
@@ -7073,7 +7097,15 @@
             "runs": [
               [
                 {
-                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n<|eot_id|>"
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: "
+                },
+                {
+                  "slot": "today",
+                  "mark": "control",
+                  "date": "%d %b %Y"
+                },
+                {
+                  "control": "\n\n<|eot_id|>"
                 }
               ],
               [
@@ -7100,7 +7132,15 @@
             "runs": [
               [
                 {
-                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n<|eot_id|>"
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: "
+                },
+                {
+                  "slot": "today",
+                  "mark": "control",
+                  "date": "%d %b %Y"
+                },
+                {
+                  "control": "\n\n<|eot_id|>"
                 }
               ],
               [
@@ -7127,7 +7167,15 @@
             "runs": [
               [
                 {
-                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n<|eot_id|>"
+                  "control": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nCutting Knowledge Date: December 2023\nToday Date: "
+                },
+                {
+                  "slot": "today",
+                  "mark": "control",
+                  "date": "%d %b %Y"
+                },
+                {
+                  "control": "\n\n<|eot_id|>"
                 }
               ],
               [
