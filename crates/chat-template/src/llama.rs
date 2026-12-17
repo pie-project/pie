@@ -1,6 +1,6 @@
 //! Llama 3.1 / 3.3's template: header-delimited turns closed by
 //! `<|eot_id|>`, a system turn that always opens on the knowledge cutoff and
-//! the date the reference template fixes, JSON tool calls
+//! today's date, JSON tool calls
 //! (`{"name": …, "parameters": …}`), and tool results in `ipython` turns.
 
 use std::sync::Arc;
@@ -19,7 +19,14 @@ use crate::{
 pub const STOP_TOKENS: &[&str] = &["<|eot_id|>", "<|eom_id|>", "<|end_of_text|>"];
 
 /// What the reference template writes ahead of every system turn's text.
-const DATES: &str = "Cutting Knowledge Date: December 2023\nToday Date: 26 Jul 2024\n\n";
+fn dates() -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (year, month, day) = crate::today();
+    let month = MONTHS[usize::try_from(month - 1).unwrap_or(0)];
+    format!("Cutting Knowledge Date: December 2023\nToday Date: {day:02} {month} {year}\n\n")
+}
 
 /// The reference template's tool preamble (`tools_in_user_message = false`).
 const TOOLS: &str = "You have access to the following functions. To call a function, please respond with JSON for a function call.Respond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n";
@@ -71,7 +78,7 @@ impl Llama {
             ""
         };
         let mut tokens = vec![self.bos];
-        tokens.extend(self.turn("system", &format!("{lead}{DATES}{}", body.trim())));
+        tokens.extend(self.turn("system", &format!("{lead}{}{}", dates(), body.trim())));
         tokens
     }
 
@@ -157,7 +164,10 @@ impl Instruct for Llama {
         }
         body.push_str(system.map(str::trim).unwrap_or_default());
         let mut tokens = vec![self.bos];
-        tokens.extend(self.turn("system", &format!("Environment: ipython\n{DATES}{body}")));
+        tokens.extend(self.turn(
+            "system",
+            &format!("Environment: ipython\n{}{body}", dates()),
+        ));
         tokens
     }
 
@@ -267,6 +277,11 @@ impl ToolDecoder for LlamaToolDecoder {
             .filter(|t| Some(*t) != self.python_tag)
             .collect();
         self.text.push_str(&self.decoder.feed(&kept));
+        if !self.started
+            && let Some(at) = self.text.rfind("<|end_header_id|>")
+        {
+            self.text.drain(..at + "<|end_header_id|>".len());
+        }
         let mut events = Vec::new();
         loop {
             let lead = self.text.trim_start_matches([' ', '\n', ';']);
