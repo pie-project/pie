@@ -221,8 +221,7 @@ fn a_bounded_replay_serves_under_generated_regions() {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract_of(&floats, &trace),
-        &checkpoint::layout::Records::of("cuda"),
-        &[],
+        &checkpoint::layout::Records::canonical(),
         &artifact,
     )
     .unwrap_or_else(|why| panic!("{} imports: {why}", row.name));

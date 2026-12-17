@@ -324,8 +324,7 @@ impl Model {
             checkpoint::testkit::artifact::import(
                 &floats,
                 &contract,
-                &checkpoint::layout::Records::of("xla"),
-                &[],
+                &checkpoint::layout::Records::canonical(),
                 &path,
             )
             .unwrap_or_else(|why| panic!("{name} imports: {why}"));

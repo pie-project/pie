@@ -47,8 +47,6 @@ impl Served {
 pub enum Stored {
     /// A release, which its formats read.
     Release,
-    /// An artifact, its planes as one platform's lowered trace names them.
-    Lowered,
     /// A canonical artifact: each weight by its canonical name at its
     /// declared dtype, which each platform lays out, and each rank cuts its
     /// share of, at load.
@@ -93,8 +91,8 @@ impl Deployment {
         let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
         if artifact_formats(src).map_err(|e| said(&e))?.is_some() {
             return Err(said(
-                &"this checkpoint is an artifact, served at the platform its planes are lowered \
-                  for (`Deployment::of_artifact`)",
+                &"this checkpoint is an artifact, laid out at load for the platform it serves \
+                  on (`Deployment::of_canonical`)",
             ));
         }
         let parts = program
@@ -151,43 +149,9 @@ impl Deployment {
             .map_err(|e| said(&e.0))
     }
 
-    /// The program `program` serving the artifact `src` as it stores it:
-    /// each weight at the format its plane states (`formats`, by object),
-    /// read back through the joins the compiler lowers it by; its parts and
-    /// drafter those whose lowered trace reads every object the artifact
-    /// holds and no other, `drafter` if named; its kv and ranks the
-    /// config's; lowered for `platform`, the one its planes are laid out
-    /// for (an artifact is imported to one).
-    #[allow(clippy::too_many_arguments)]
-    pub fn of_artifact(
-        program: Program,
-        name: &str,
-        src: &ztensor::Source,
-        formats: &BTreeMap<String, Dtype>,
-        drafter: Option<&str>,
-        kv: Option<Dtype>,
-        tp: u32,
-        ep: u32,
-        platform: Platform,
-    ) -> Result<Deployment, Refused> {
-        Deployment::of_stored(
-            program,
-            name,
-            src,
-            formats,
-            drafter,
-            kv,
-            tp,
-            ep,
-            platform,
-            Stored::Lowered,
-        )
-    }
-
     /// The program `program` serving the canonical artifact `src` (each
     /// weight by its canonical name, at the format `formats` states it), as
-    /// [`Deployment::of_artifact`] serves a lowered one: its weights laid out
-    /// for `platform`, each of its `tp` tensor and `ep` expert ranks cutting
+    /// its weights laid out for `platform`, each of its `tp` tensor and `ep` expert ranks cutting
     /// its share at load.
     #[allow(clippy::too_many_arguments)]
     pub fn of_canonical(
@@ -200,33 +164,6 @@ impl Deployment {
         tp: u32,
         ep: u32,
         platform: Platform,
-    ) -> Result<Deployment, Refused> {
-        Deployment::of_stored(
-            program,
-            name,
-            src,
-            formats,
-            drafter,
-            kv,
-            tp,
-            ep,
-            platform,
-            Stored::Canonical,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn of_stored(
-        program: Program,
-        name: &str,
-        src: &ztensor::Source,
-        formats: &BTreeMap<String, Dtype>,
-        drafter: Option<&str>,
-        kv: Option<Dtype>,
-        tp: u32,
-        ep: u32,
-        platform: Platform,
-        kind: Stored,
     ) -> Result<Deployment, Refused> {
         let program = Arc::new(program);
         let entry = program.entry().to_string();
@@ -274,16 +211,13 @@ impl Deployment {
                 parts: Some(serving.clone()),
                 ..Knobs::default()
             };
-            // A canonical artifact stores each weight under its own name.
-            let joins = match program.trace(name, platform, &nominal) {
-                Ok(_) if kind == Stored::Canonical => Vec::new(),
-                Ok(trace) => lowering_of(&trace, tp).joins,
-                Err(why) => {
-                    tried.push(format!("{candidate:?}: {why:#}"));
-                    continue;
-                }
-            };
-            let precisions = program.artifact_precisions(formats, &joins);
+            // A canonical artifact stores each weight under its own name,
+            // through no join.
+            if let Err(why) = program.trace(name, platform, &nominal) {
+                tried.push(format!("{candidate:?}: {why:#}"));
+                continue;
+            }
+            let precisions = program.artifact_precisions(formats, &[]);
             let act = program.stored_acts(&precisions).map_err(|e| said(&e))?;
             let groups = program.groups();
             let mut stored: Vec<poem::Precision> = precisions
@@ -334,27 +268,18 @@ impl Deployment {
                 }
             };
             if let Origin::Program(s) = &mut served.origin {
-                Arc::get_mut(s).expect("one owner yet").stored = kind;
+                Arc::get_mut(s).expect("one owner yet").stored = Stored::Canonical;
             }
-            // What the served weights read: a canonical artifact's by their
-            // canonical names, a lowered one's by its trace's.
-            let read: BTreeSet<String> = match kind {
-                Stored::Canonical => match served.program() {
-                    Some(s) => s
-                        .program
-                        .declared_weights(&s.knobs)
-                        .map_err(|e| said(&e))?
-                        .into_iter()
-                        .map(|w| w.name)
-                        .collect(),
-                    None => BTreeSet::new(),
-                },
-                _ => served
-                    .lowering(platform)
-                    .read
-                    .unwrap_or_default()
+            // What the served weights read, by their canonical names.
+            let read: BTreeSet<String> = match served.program() {
+                Some(s) => s
+                    .program
+                    .declared_weights(&s.knobs)
+                    .map_err(|e| said(&e))?
                     .into_iter()
+                    .map(|w| w.name)
                     .collect(),
+                None => BTreeSet::new(),
             };
             let unread: Vec<&str> = objects
                 .iter()
@@ -381,8 +306,7 @@ impl Deployment {
     /// (each group laid out as the model's `precisions(target)` states, its
     /// activations as the model computes over them): its parts and drafter
     /// `deploy`'s, else, naming no drafter, drafting by itself where it can;
-    /// its kv and ranks `deploy`'s; under its entry's stem. What
-    /// `ztensor import --arch` stamps. A part, precision or kv the program
+    /// its kv and ranks `deploy`'s; under its entry's stem. A part, precision or kv the program
     /// cannot lay out is refused by name, never defaulted. Its layers, if
     /// stated, cut the model short: fewer than its depth.
     pub fn of_target(
@@ -709,15 +633,6 @@ impl Deployment {
                 p.import_lazy_lowered(&self.model.id, &self.deploy, src, platform, || {
                     self.lowering(platform)
                 })
-            }
-            Origin::Program(s) if s.stored == Stored::Lowered => {
-                let trace =
-                    self.try_trace(platform)
-                        .map_err(|why| poem::import::Error::Illegible {
-                            name: self.name.clone(),
-                            detail: why.0,
-                        })?;
-                poem::import::own_contract(src, &trace.params, self.deploy.tp, platform)
             }
             Origin::Program(s) => {
                 s.program
@@ -1249,7 +1164,7 @@ impl Catalog {
         let said = |error: &dyn std::fmt::Display| format!("{error:#}");
         let source = checkpoint::file::snapshot::open(checkpoint)
             .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
-        if checkpoint::file::serve::layout_of(checkpoint)
+        if checkpoint::file::serve::source_of(checkpoint)
             .map_err(|e| said(&e))?
             .is_some()
         {

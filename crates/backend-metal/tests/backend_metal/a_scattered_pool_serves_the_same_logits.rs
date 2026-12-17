@@ -53,7 +53,7 @@ pub(super) fn write_serving(path: &Path, trace: &Trace) {
         .collect();
     emit::write(
         path,
-        &checkpoint::layout::Records::of(trace.platform.backend()),
+        &checkpoint::layout::Records::canonical(),
         &std::collections::BTreeMap::new(),
         16384,
         &objects,
@@ -205,17 +205,10 @@ pub(super) fn deployed_fixture_of(trace: Trace, name: &str) -> Fixture {
     drop(source);
     let container = dir.join(format!("{name}.serving.zt"));
     if !container.exists() {
-        let tiled: Vec<&str> = trace
-            .params
-            .iter()
-            .filter(|param| param.dtype == Dtype::U4g64tiled)
-            .map(|param| param.name.as_str())
-            .collect();
         checkpoint::testkit::artifact::import(
             &floats,
             &imported,
-            &checkpoint::layout::Records::of(trace.platform.backend()),
-            &tiled,
+            &checkpoint::layout::Records::canonical(),
             &container,
         )
         .unwrap_or_else(|why| panic!("{name} imports: {why}"));

@@ -6,8 +6,7 @@ use ztensor::{Leaf, Plane, Term};
 
 use crate::error::Error;
 use crate::layout::Records;
-use crate::serving;
-use crate::term::{MMA_TILED, blob_planes, gguf_name, term_of};
+use crate::term::{blob_planes, gguf_name, term_of};
 use crate::types::{Encoding, TensorDecl};
 
 pub struct WriteTensor<'a> {
@@ -22,7 +21,7 @@ pub(crate) struct Described {
     pub attributes: Option<Value>,
 }
 
-pub(crate) fn object_of(decl: &TensorDecl, tiled: bool) -> Result<Described, Error> {
+pub(crate) fn object_of(decl: &TensorDecl) -> Result<Described, Error> {
     let name = &decl.name;
     if let Encoding::Quant(spec) = &decl.encoding
         && let Some(kind) = gguf_name(spec.scheme)
@@ -44,16 +43,6 @@ pub(crate) fn object_of(decl: &TensorDecl, tiled: bool) -> Result<Described, Err
             decl.encoding
         )));
     };
-    if tiled {
-        return Ok(Described {
-            term: Some(term),
-            layout: Some(MMA_TILED.to_string()),
-            attributes: Some(cbor::map([
-                ("band", u64::from(dtype::TILED_BAND)),
-                ("step", u64::from(dtype::TILED_STEP)),
-            ])),
-        });
-    }
     Ok(Described {
         term: Some(term),
         layout: None,
@@ -74,7 +63,6 @@ pub struct Writer {
 
 struct Group {
     planes: Vec<String>,
-    tiled: bool,
 }
 
 struct Open {
@@ -177,7 +165,6 @@ impl Writer {
             if let Some(Value::Map(entries)) = source.attributes() {
                 for (key, value) in entries {
                     if let (Value::Text(key), Value::Text(value)) = (key, value)
-                        && !key.starts_with(serving::PROFILE_FAMILY)
                         && !crate::layout::is_record_key(key)
                     {
                         carried.insert(key.clone(), value.clone());
@@ -197,7 +184,7 @@ impl Writer {
         }
         let writer = ztensor::Writer::options()
             .canonical(false)
-            .blocks(serving::BLOCK_BYTES)
+            .blocks(crate::stream::BLOCK_BYTES)
             .append(path)
             .map_err(Error::from)?;
         Ok(Self {
@@ -218,17 +205,12 @@ impl Writer {
         records: Option<Records>,
     ) -> Result<Self, Error> {
         let mut writer = match &records {
-            // A canonical artifact's planes sit at the page floor: a backend
-            // maps one where it serves the plane as stored.
-            Some(records) if records.layout.is_none() => ztensor::Writer::options()
-                .canonical(false)
-                .align(ztensor::format::ALIGN_FLOOR)
-                .blocks(serving::BLOCK_BYTES)
-                .publish(path)
-                .map_err(Error::from)?,
+            // An artifact's planes sit at the page floor: a backend maps one
+            // where it serves the plane as stored.
             Some(_) => ztensor::Writer::options()
                 .canonical(false)
-                .blocks(serving::BLOCK_BYTES)
+                .align(ztensor::format::ALIGN_FLOOR)
+                .blocks(crate::stream::BLOCK_BYTES)
                 .publish(path)
                 .map_err(Error::from)?,
             None => ztensor::Writer::publish(path).map_err(Error::from)?,
@@ -299,7 +281,6 @@ impl Writer {
         &mut self,
         object: impl Into<String>,
         planes: impl IntoIterator<Item = String>,
-        tiled: bool,
     ) -> Result<(), Error> {
         let object = object.into();
         let planes: Vec<String> = planes.into_iter().collect();
@@ -323,7 +304,7 @@ impl Writer {
             }
             self.member_of.insert(plane.clone(), object.clone());
         }
-        self.groups.insert(object, Group { planes, tiled });
+        self.groups.insert(object, Group { planes });
         Ok(())
     }
 
@@ -393,11 +374,11 @@ impl Writer {
                 decl.name
             )));
         }
-        let (planes, tiled) = match self.groups.get(&decl.name) {
-            Some(group) => (group.planes.clone(), group.tiled),
-            None => (vec![decl.name.clone()], false),
+        let planes = match self.groups.get(&decl.name) {
+            Some(group) => group.planes.clone(),
+            None => vec![decl.name.clone()],
         };
-        let mut described = object_of(decl, tiled)?;
+        let mut described = object_of(decl)?;
         if let Some(plane_of) = self.plane_of.get(&decl.name) {
             described.attributes = Some(plane_of.with(described.attributes.take()));
         }
@@ -657,7 +638,7 @@ pub(crate) fn serving_attributes(
 ) -> Result<Value, Error> {
     let mut entries = records.encode();
     for (key, value) in metadata {
-        if key.starts_with(serving::PROFILE_FAMILY) || crate::layout::is_record_key(key) {
+        if crate::layout::is_record_key(key) {
             return Err(Error::Checkpoint(format!(
                 "the provenance key {key:?} is a key a serving artifact's records are \
                  written under, so this artifact would carry two answers for it"
@@ -684,7 +665,7 @@ pub fn write_zt_grouped(
 ) -> Result<(), Error> {
     let mut writer = Writer::create(path, metadata)?;
     for (object, planes) in groups {
-        writer.group(object.clone(), planes.iter().cloned(), false)?;
+        writer.group(object.clone(), planes.iter().cloned())?;
     }
     let mut ordered: Vec<&WriteTensor<'_>> = tensors.iter().collect();
     ordered.sort_by_cached_key(|t| writer.order_key(&t.decl.name));

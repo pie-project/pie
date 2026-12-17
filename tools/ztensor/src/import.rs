@@ -95,16 +95,12 @@ fn should_consume_source(args: &ImportOptions) -> bool {
     !args.keep_source && !args.delete_source && args.consume_source
 }
 
-/// A program, by its architecture and arguments, imported to the target
-/// they state, or as the checkpoint is stored where they state no
-/// `weights`.
+/// A program, by its architecture and the arguments its `def model(...)`
+/// is called with, whose canonical artifact an import writes: each weight
+/// as the program declares it, for no deployment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecTarget {
     pub arch: runtime::arch::Arch,
-    pub weights: Option<String>,
-    pub kv: Option<String>,
-    pub parts: Vec<String>,
-    pub drafter: Option<String>,
     /// The importer reading the release onto the architecture
     /// (`--importer`); none named, the entry's own reads.
     pub importer: Option<PathBuf>,
@@ -125,56 +121,22 @@ fn table_of(args: &poem::Args) -> toml::Table {
         .collect()
 }
 
-/// The kv dtype `spec` states.
-fn kv_of(spec: &SpecTarget) -> Result<Option<poem::Dtype>> {
-    let Some(kv) = &spec.kv else { return Ok(None) };
-    poem::star::dtype_of(kv)
-        .map(Some)
-        .ok_or_else(|| anyhow!("-a kv_dtype={kv}: no dtype is so spelled"))
-}
-
 /// The program `spec` names reading `opened` as it is stored
-/// (`Deployment::of_program`), as one no flag names is, and served by this
-/// process so the import finds it by its name: that name.
+/// (`Deployment::of_program`), served by this process so the import finds it
+/// by its name: that name. Its drafter and kv are the program's own, as its
+/// arguments state them: an import reads no deployment's.
 fn serve_spec_as_stored(spec: &SpecTarget, opened: &ztensor::Source) -> Result<String> {
     let entry = &spec.arch.file;
-    let kv = kv_of(spec)?;
     let program = spec
         .arch
         .open()
         .map_err(|why| anyhow!("--arch {}", why.0))?;
     let stem = entry_stem(program.entry());
-    let drafter = spec.drafter.as_deref();
     let deployment =
-        runtime::catalog::Deployment::of_program(program, &stem, opened, drafter, kv, 1, 1)
+        runtime::catalog::Deployment::of_program(program, &stem, opened, None, None, 1, 1)
             .map_err(|why| anyhow!("--arch {entry}: {}", why.0))?;
     runtime::catalog::serve(deployment);
     Ok(stem)
-}
-
-/// The program `spec` names imported to its target at `weights`
-/// (`Deployment::of_target`), served by this process so the import finds it
-/// by its name: that name.
-fn serve_spec(spec: &SpecTarget, weights: &str) -> Result<String> {
-    let entry = &spec.arch.file;
-    let weights = poem::star::precision_of(weights)
-        .ok_or_else(|| anyhow!("-a precision={weights}: no precision is so spelled"))?;
-    let kv = kv_of(spec)?.unwrap_or(poem::Dtype::Bf16);
-    let program = spec
-        .arch
-        .open()
-        .map_err(|why| anyhow!("--arch {}", why.0))?;
-    let deploy = poem::star::Deploy {
-        weights: vec![weights],
-        parts: spec.parts.clone(),
-        drafter: spec.drafter.clone(),
-        ..poem_compiler::catalog::one_rank(poem::Dtype::Bf16, kv)
-    };
-    let deployment = runtime::catalog::Deployment::of_target(program, deploy)
-        .map_err(|why| anyhow!("--arch {entry}: {}", why.0))?;
-    let name = deployment.name.clone();
-    runtime::catalog::serve(deployment);
-    Ok(name)
 }
 
 pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outcome> {
@@ -183,14 +145,8 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
     let mut named = None;
     let mut picked = "named by --arch".to_string();
     let importer = args.spec.as_ref().and_then(|spec| spec.importer.clone());
-    // One stating no weights is read from the checkpoint, once it is open.
-    let mut as_stored = None;
-    if let Some(spec) = args.spec.take() {
-        match &spec.weights {
-            Some(weights) => named = Some((serve_spec(&spec, weights)?, spec.arch)),
-            None => as_stored = Some(spec),
-        }
-    }
+    // Read from the checkpoint as it is stored, once it is open.
+    let as_stored = args.spec.take();
     let mut source = resolve_source(&args.source)?;
     if consuming_marker(&source.path).is_file() {
         bail!(
@@ -566,11 +522,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
     for group in &groups {
         writer
-            .group(
-                group.object.clone(),
-                group.planes.iter().cloned(),
-                group.tiled,
-            )
+            .group(group.object.clone(), group.planes.iter().cloned())
             .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
     }
     for (name, plane_of) in planes_of(&declared) {
@@ -676,7 +628,7 @@ fn stage_overlay(head: &Source, out_file: &Path) -> Result<Overlay> {
     for (object, planes) in groups {
         let planes = planes.into_iter().map(|name| format!("{AUX_PREFIX}{name}"));
         writer
-            .group(format!("{AUX_PREFIX}{object}"), planes, false)
+            .group(format!("{AUX_PREFIX}{object}"), planes)
             .map_err(|err| anyhow!("cannot stage '{object}': {err}"))?;
     }
     let mut tensors: Vec<&RawTensor> = metadata.weights().collect();
@@ -1717,7 +1669,6 @@ enum From<'a> {
 struct Group {
     object: String,
     planes: Vec<String>,
-    tiled: bool,
 }
 
 /// What each plane a canonical artifact stores stands for in its weight:
@@ -1770,11 +1721,7 @@ fn groups_of(plan: &LoadPlan) -> Result<Vec<Group>> {
         if let Some(zero) = attachment.zero_point_tensor {
             planes.push(name_of(zero)?);
         }
-        groups.push(Group {
-            object,
-            planes,
-            tiled: false,
-        });
+        groups.push(Group { object, planes });
     }
     Ok(groups)
 }
@@ -2599,6 +2546,100 @@ MODEL = model(
         entry
     }
 
+    /// A routed bank imports stacked as its program declares it, `[E, N, K]`
+    /// (experts, out rows, in columns), each expert's rows at its own index
+    /// along the leading axis: the importer stacks a release's per-expert
+    /// matrices, and nothing past the import stacks or permutes them.
+    #[test]
+    fn a_routed_bank_is_stored_stacked_experts_by_out_by_in() {
+        let _served = SERVED
+            .lock()
+            .expect("another import test failed while serving its program");
+        let home = tempfile::tempdir().expect("home");
+        tiny_lm(home.path());
+        let entry = home.path().join("tiny_moe.poem");
+        std::fs::write(
+            &entry,
+            r#"
+load("./lib/checkpoints.poem", "read_weight", "read_stack")
+
+def forward(s, inputs):
+    output("logits", s.head(s.embed(inputs.tokens())))
+
+def checkpoints(b, s):
+    read_weight(b, s.embed, "embed.weight")
+    read_weight(b, s.head, "head.weight")
+    read_stack(b, s.bank, [["experts.{}.w".format(e)] for e in range(4)])
+
+MODEL = model(
+    struct(embed = embed(64, 16), head = linear(16, 64), bank = expert_bank(4, 8, 16)),
+    forward,
+    checkpoints = checkpoints,
+)
+"#,
+        )
+        .expect("entry");
+
+        // Each expert's [8, 16] bf16 matrix, every byte its index plus one.
+        let (experts, rows, cols) = (4usize, 8usize, 16usize);
+        let leg = rows * cols * 2;
+        let mut header = serde_json::Map::new();
+        let mut at = 0usize;
+        let mut place = |name: String, shape: Vec<usize>, len: usize| {
+            header.insert(
+                name,
+                serde_json::json!({"dtype": "BF16", "shape": shape, "data_offsets": [at, at + len]}),
+            );
+            at += len;
+        };
+        place("embed.weight".into(), vec![64, 16], 2048);
+        place("head.weight".into(), vec![64, 16], 2048);
+        for e in 0..experts {
+            place(format!("experts.{e}.w"), vec![rows, cols], leg);
+        }
+        let header = serde_json::Value::Object(header).to_string();
+        let mut data = vec![0u8; 4096];
+        for e in 0..experts {
+            data.extend(std::iter::repeat_n(e as u8 + 1, leg));
+        }
+        let snapshot = home.path().join("snapshot");
+        std::fs::create_dir_all(&snapshot).expect("snapshot");
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend(data);
+        std::fs::write(snapshot.join("model.safetensors"), file).expect("weights");
+
+        let artifact = home.path().join("tiny_moe.zt");
+        run(
+            ImportOptions {
+                source: snapshot.to_string_lossy().into_owned(),
+                spec: Some(SpecTarget {
+                    arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
+                    importer: None,
+                }),
+                out: Some(artifact.clone()),
+                force: true,
+                ..ImportOptions::default()
+            },
+            &mut NoopObserver,
+        )
+        .unwrap_or_else(|why| panic!("{why:#}"));
+
+        let src = ztensor::Source::open(&artifact).expect("the artifact opens");
+        let bank = src
+            .tensor("bank")
+            .expect("the bank is stored under its own name");
+        assert_eq!(bank.shape(), [experts as u64, rows as u64, cols as u64]);
+        let bytes = bank.map().expect("the bank maps");
+        assert_eq!(bytes.len(), experts * leg);
+        for (e, expert) in bytes.chunks(leg).enumerate() {
+            assert!(
+                expert.iter().all(|&byte| byte == e as u8 + 1),
+                "expert {e}'s rows are not at index {e} of the leading axis"
+            );
+        }
+    }
+
     /// A GGUF of `tiny_lm`'s two matrices, holding no tokenizer of its own.
     fn tiny_gguf(path: &Path) {
         let string = |out: &mut Vec<u8>, s: &str| {
@@ -2641,10 +2682,6 @@ MODEL = model(
                 source: gguf.to_string_lossy().into_owned(),
                 spec: Some(SpecTarget {
                     arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
-                    weights: None,
-                    kv: None,
-                    parts: Vec::new(),
-                    drafter: None,
                     importer: None,
                 }),
                 out: Some(artifact.clone()),
@@ -2698,6 +2735,89 @@ MODEL = model(
         assert_eq!(carried(), tokenizer::canonical::OBJECTS.len());
     }
 
+    /// A program declaring a projection at a quantized dtype is imported as
+    /// it declares it: a release's bf16 projection lands as a u4g64 plane,
+    /// for no deployment. Qwen 3.5's `dtype` declares its trunk's so.
+    #[test]
+    fn a_projection_declared_u4g64_is_imported_to_a_u4g64_plane() {
+        let declared = poem_compiler::catalog::parse("qwen35(size=tiny,dtype=u4g64)-bf16-kv-bf16")
+            .expect("qwen35 takes a dtype")
+            .declared_weights()
+            .expect("declared");
+        let at = |name: &str| {
+            declared
+                .iter()
+                .find(|w| w.name == name)
+                .unwrap_or_else(|| panic!("`{name}` is declared"))
+                .dtype
+        };
+        assert_eq!(at("layers.3.attn.qg_proj"), poem::Dtype::U4g64);
+        assert_eq!(at("layers.0.gdn.in_qkv"), poem::Dtype::U4g64);
+        assert_eq!(at("layers.0.mlp.down"), poem::Dtype::U4g64);
+        assert_eq!(at("embed"), poem::Dtype::Bf16);
+
+        let _served = SERVED
+            .lock()
+            .expect("another import test failed while serving its program");
+        let home = tempfile::tempdir().expect("home");
+        let entry = home.path().join("tiny_u4.poem");
+        std::fs::write(
+            &entry,
+            r#"
+def forward(s, inputs):
+    output("logits", s.head(s.embed(inputs.tokens())))
+
+def checkpoints(b, s):
+    b.read(s.embed, "embed.weight")
+    b.read(s.head, "head.weight")
+
+MODEL = model(
+    struct(embed = embed(64, 64), head = linear(64, 64, dtype.u4g64), layers = [1]),
+    forward,
+    checkpoints = checkpoints,
+)
+"#,
+        )
+        .expect("entry");
+        let snapshot = home.path().join("snapshot");
+        std::fs::create_dir_all(&snapshot).expect("snapshot");
+        let header = r#"{"embed.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[0,8192]},"head.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[8192,16384]}}"#;
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend(std::iter::repeat_n(0u8, 16384));
+        std::fs::write(snapshot.join("model.safetensors"), file).expect("weights");
+        let artifact = home.path().join("tiny_u4.zt");
+        run(
+            ImportOptions {
+                source: snapshot.to_string_lossy().into_owned(),
+                spec: Some(SpecTarget {
+                    arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
+                    importer: None,
+                }),
+                out: Some(artifact.clone()),
+                force: true,
+                ..ImportOptions::default()
+            },
+            &mut NoopObserver,
+        )
+        .unwrap_or_else(|why| panic!("{why:#}"));
+        let src = checkpoint::file::snapshot::open(&artifact).expect("open");
+        let formats = poem_compiler::catalog::artifact_formats(&src)
+            .expect("formats")
+            .expect("stated");
+        assert_eq!(
+            formats.get("head"),
+            Some(&poem::Dtype::U4g64),
+            "{formats:?}"
+        );
+        assert_eq!(
+            formats.get("embed"),
+            Some(&poem::Dtype::Bf16),
+            "{formats:?}"
+        );
+        runtime::catalog::clear_program();
+    }
+
     #[test]
     fn a_program_s_target_imports_to_an_artifact_its_entry_serves_as_stored() {
         let _served = SERVED
@@ -2713,18 +2833,14 @@ MODEL = model(
         file.extend(std::iter::repeat_n(0u8, 4096));
         std::fs::write(snapshot.join("model.safetensors"), file).expect("weights");
 
-        // To a target, and, none stated, as the checkpoint is stored.
-        for weights in [Some("bf16"), None] {
+        // Each weight as the program declares it: no target.
+        {
             let artifact = home.path().join("tiny.zt");
             run(
                 ImportOptions {
                     source: snapshot.to_string_lossy().into_owned(),
                     spec: Some(SpecTarget {
                         arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
-                        weights: weights.map(str::to_string),
-                        kv: None,
-                        parts: Vec::new(),
-                        drafter: None,
                         importer: None,
                     }),
                     out: Some(artifact.clone()),
@@ -2735,13 +2851,9 @@ MODEL = model(
             )
             .unwrap_or_else(|why| panic!("{why:#}"));
 
-            // Its records: the layout, and the entry it was imported for
-            // with the program's digest then.
-            assert_eq!(
-                checkpoint::file::serve::layout_of(&artifact).expect("layout"),
-                None,
-                "a canonical artifact is laid out for no backend"
-            );
+            // Its records: the entry it was imported for with the
+            // program's digest then, and no backend layout.
+            checkpoint::file::serve::refuse_a_layout(&artifact).expect("no backend layout");
             // Its configuration is the object the config profile names.
             let written = checkpoint::file::read::parse_metadata(&artifact).expect("metadata");
             let config = written
@@ -2891,10 +3003,6 @@ MODEL = model(
                     source: dir.to_string_lossy().into_owned(),
                     spec: Some(SpecTarget {
                         arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
-                        weights: None,
-                        kv: None,
-                        parts: Vec::new(),
-                        drafter: None,
                         importer: None,
                     }),
                     out: Some(artifact.clone()),

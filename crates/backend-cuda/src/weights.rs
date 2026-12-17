@@ -614,7 +614,7 @@ impl Weights {
         let places = places(trace, &plan)?;
         let total = places.last().map_or(0, |p| p.offset + p.reserved);
         let mut store = Buffer::zeroed(usize::try_from(total).unwrap_or(usize::MAX))?;
-        let serving = crate::checkpoint_serving::Serving::open(path, trace);
+        let serving = crate::checkpoint_serving::Serving::open(path, trace, contract);
         // A serving artifact lays out every expert: a rank holding some
         // of a bank's slots reads its own from the checkpoint.
         let restorable = target.tp_size == 1
@@ -659,7 +659,7 @@ impl Weights {
                             let why = match rotten {
                                 Rotten::Bytes(why) => format!(
                                     "the checkpoint's own images do not read back ({why}). {}",
-                                    checkpoint::serving::rebuild(None),
+                                    checkpoint::file::serve::rebuild(None),
                                 ),
                                 Rotten::Machine(why) => format!(
                                     "this machine could not read the checkpoint's images ({why})"

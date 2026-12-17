@@ -239,17 +239,10 @@ pub fn fixture_deployed(
             let contract = poem::import::own_contract(&source, &trace.params, 1, backend::PLATFORM)
                 .expect("the floats are read by the plan's own names");
             drop(source);
-            let tiled: Vec<&str> = trace
-                .params
-                .iter()
-                .filter(|param| param.dtype == Dtype::U4g64tiled)
-                .map(|param| param.name.as_str())
-                .collect();
             checkpoint::testkit::artifact::import(
                 &floats,
                 &contract,
-                &checkpoint::layout::Records::of(backend::NAME),
-                &tiled,
+                &checkpoint::layout::Records::canonical(),
                 &aside,
             )
             .unwrap_or_else(|why| panic!("`{model}` imports: {why}"));
