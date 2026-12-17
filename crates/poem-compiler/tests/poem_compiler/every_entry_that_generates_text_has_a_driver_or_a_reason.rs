@@ -8,9 +8,9 @@ use std::path::Path;
 /// Entries that answer no chat or completion: they embed, hear, speak, see,
 /// draw, rank or forecast, or are encoders.
 const NO_TEXT: &[&str] = &[
-    "bart_base",
-    "bart_large",
-    "bart_mini",
+    "bart(size=bart_base)",
+    "bart(size=bart_large)",
+    "bart(size=mini)",
     "xlm_roberta(size=bge_reranker_v2_m3)",
     "chatterbox_0p5b",
     "chatterbox_mini",

@@ -170,3 +170,33 @@ fn t5_reads_its_release_whole() {
     }
     reads_whole("t5.poem", &["size=mini"], &t.release());
 }
+
+/// A bare `BartModel`, as `bart(size=mini)`'s release names it: two layers
+/// each side at 256 wide, 128 positions behind two offset rows.
+#[test]
+fn bart_reads_its_release_whole() {
+    let (vocab, d, ffn) = (4096, 256, 512);
+    let mut t = Tensors::new("");
+    t.put("shared.weight", &[vocab, d]);
+    for side in ["encoder", "decoder"] {
+        t.put(format!("{side}.embed_positions.weight"), &[130, d]);
+        t.norm(format!("{side}.layernorm_embedding"), d);
+        for l in 0..2 {
+            let n = |leaf: &str| format!("{side}.layers.{l}.{leaf}");
+            let mut attns = vec!["self_attn"];
+            if side == "decoder" {
+                attns.push("encoder_attn");
+            }
+            for a in attns {
+                for x in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                    t.biased(n(&format!("{a}.{x}")), d, d);
+                }
+                t.norm(n(&format!("{a}_layer_norm")), d);
+            }
+            t.biased(n("fc1"), ffn, d);
+            t.biased(n("fc2"), d, ffn);
+            t.norm(n("final_layer_norm"), d);
+        }
+    }
+    reads_whole("bart.poem", &["size=mini"], &t.release());
+}
