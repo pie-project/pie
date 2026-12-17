@@ -77,7 +77,7 @@ const MODELS: &[&str] = &[
     // Compressed pools and hash-routed layers.
     "deepseek4(size=v4_flash_mini)",
     // Dots3's normed k.
-    "dots3_note_prev_mini",
+    "dots3_note(experts=16,layers=6)",
     // Lightning attention beside full, routed experts.
     "minimax_m3(experts=8,layers=6,size=m3)",
     // Windowed and full GQA, routed experts.
@@ -3206,8 +3206,10 @@ fn golden_rows() {
         return;
     }
     let cache = cache_dir();
-    let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["deepseek4(size=v4_flash_mini)".to_string()], |_| models());
+    let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
+        |_| vec!["deepseek4(size=v4_flash_mini)".to_string()],
+        |_| models(),
+    );
     let want = std::env::var_os("PIE_GOLDEN_CHECK").map(|path| {
         std::fs::read_to_string(&path)
             .unwrap_or_else(|why| panic!("{}: {why}", Path::new(&path).display()))

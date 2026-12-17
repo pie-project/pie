@@ -107,8 +107,8 @@ template of its own.
 | `deepseek4(size=v4_pro)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
 | `deepseek4(size=v4_pro_mini)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
 | `devstral_small_24b` | `driver = "inst"` | `driver_args = { format = "devstral" }` |
-| `dots3_note_prev` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
-| `dots3_note_prev_mini` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
+| `dots3_note(size=prev)` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
+| `dots3_note(experts=16,layers=6)` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
 | `ergo_1p1t` | `driver = "ergo"` | |
 | `ernie55_flash` | `driver = "invoke"` | `driver_args = { format = "ernie" }` |
 | `falcon1_mini` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |

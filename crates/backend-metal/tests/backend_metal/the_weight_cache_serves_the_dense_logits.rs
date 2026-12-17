@@ -441,7 +441,7 @@ fn experts(model: &str) {
 }
 
 // The other miniatures with dense routed banks do not serve on this engine
-// today, for reasons apart from the cache: dots3_note_prev_mini needs MLA
+// today, for reasons apart from the cache: dots3_note(experts=16,layers=6) needs MLA
 // prefill, and mimo26-flash-mini's layout reads an experts dtype the bf16
 // fixture does not state.
 
@@ -968,8 +968,7 @@ fn a_ring_filled_biased_mxfp4_load_lands_the_seated_logits() {
     }
 }
 
-const DSV41: &str =
-    "deepseek4(size=v41_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
+const DSV41: &str = "deepseek4(size=v41_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
 
 /// Miniature `name` held twice: its pool seating every atom (the logits it
 /// lands), and its pool cut to the seats and half the atoms' chunks, so it
