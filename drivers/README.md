@@ -109,7 +109,7 @@ template of its own.
 | `devstral_small_24b` | `driver = "inst"` | `driver_args = { format = "devstral" }` |
 | `dots3_note_prev` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
 | `dots3_note_prev_mini` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
-| `ergo_1p1t` | `driver = "ergo"` | |
+| `ergo` | `driver = "ergo"` | |
 | `ernie55_flash` | `driver = "invoke"` | `driver_args = { format = "ernie" }` |
 | `falcon1_mini` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `falcon_11b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
