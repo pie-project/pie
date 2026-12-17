@@ -790,6 +790,8 @@ def sized_model(family, sizes, size, drafter = None, layers = None, experts = No
     `kv_dtype` names (`"e4m3"`), the deployment's where none; its trunk's
     projections declared at the dtype `dtype` names (`"u4g64"`), and so
     imported to it, as released where none."""
+    # `dtype` here is the word `-a dtype=` spells, and shadows the `dtype`
+    # module: name a dtype through `dtype_named`, never `dtype.<name>`.
     if size not in sizes:
         fail("{} is of the sizes {}, not `{}`".format(family, sorted(sizes.keys()), size))
     c = sizes[size]
