@@ -2508,14 +2508,9 @@ mod tests {
         std::fs::create_dir_all(&lib).expect("lib");
         std::fs::write(
             lib.join("checkpoints.poem"),
-            include_str!("../../../models/lib/checkpoints.poem"),
+            include_str!("../../../importers/lib/codec.star"),
         )
         .expect("checkpoints.poem");
-        std::fs::write(
-            lib.join("codec.poem"),
-            include_str!("../../../models/lib/codec.poem"),
-        )
-        .expect("codec.poem");
         let entry = home.join("tiny_lm.poem");
         std::fs::write(
             &entry,

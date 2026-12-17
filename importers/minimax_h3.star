@@ -4,7 +4,7 @@
 # state_dict. Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
-# A program's reads, staged, as `models/lib/staged.poem` stages them:
+# A program's reads, staged, as `lib/staged.star` stages them:
 # `reads(b)` reads as `b`'s own reads do where weights are read, and only
 # notes each weight's tensors where the reads are probed.
 

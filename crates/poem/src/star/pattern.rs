@@ -2239,10 +2239,6 @@ const DEFAULT_MODEL_LIBS: &[(&str, &str)] = &[
         include_str!("../../../../models/lib/peft.poem"),
     ),
     (
-        "//lib/reads.poem",
-        include_str!("../../../../models/lib/reads.poem"),
-    ),
-    (
         "//lib/rope.poem",
         include_str!("../../../../models/lib/rope.poem"),
     ),

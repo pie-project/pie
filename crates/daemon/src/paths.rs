@@ -238,7 +238,7 @@ mod tests {
         assert!(
             share_dirs("models")
                 .iter()
-                .any(|dir| dir.join("lib/codec.poem").is_file())
+                .any(|dir| dir.join("lib/nn.poem").is_file())
         );
         #[cfg(debug_assertions)]
         assert!(drivers_readme().is_some_and(|readme| readme.ends_with("README.md")));

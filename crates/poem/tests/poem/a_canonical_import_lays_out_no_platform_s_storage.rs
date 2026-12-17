@@ -6,8 +6,7 @@
 use poem::star::{Knobs, Program, Source};
 use poem::{Dtype, Lowering, Platform};
 
-const CHECKPOINTS: &str = include_str!("../../../../models/lib/checkpoints.poem");
-const CODEC: &str = include_str!("../../../../models/lib/codec.poem");
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.star");
 
 const ENTRY: &str = r#"
 load("./lib/checkpoints.poem", "read_weight")
@@ -40,12 +39,7 @@ fn release(dir: &std::path::Path) -> ztensor::Source {
 
 #[test]
 fn a_canonical_import_tiles_no_projection_a_lowering_tiles() {
-    let source = Source::files([
-        ("m.poem", ENTRY),
-        ("lib/checkpoints.poem", CHECKPOINTS),
-        ("lib/codec.poem", CODEC),
-    ])
-    .unwrap();
+    let source = Source::files([("m.poem", ENTRY), ("lib/checkpoints.poem", CHECKPOINTS)]).unwrap();
     let program = Program::open(&source, "m.poem").unwrap_or_else(|e| panic!("{e:#}"));
     let dir = tempfile::tempdir().unwrap();
     let src = release(dir.path());

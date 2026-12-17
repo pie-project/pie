@@ -113,17 +113,16 @@ impl Evaluated {
                 .extend(load.symbols.keys().map(|local| (*local).to_string()));
             let relative = load.module_id.starts_with("./") || load.module_id.starts_with("../");
             // The shared helpers under `lib/` load each other as the older
-            // packages do (`//lib/…`, `//pie/…`), so that their texts, and
+            // packages do (`//lib/…`), so that their texts, and
             // the older packages' digests with them, stay as they are while
             // both styles are served. A program's own files load relatively.
             // TODO: once no package of the older style is left, spell
             // `lib/`'s loads relatively and drop this allowance.
-            let shared = is_library(file)
-                && (load.module_id.starts_with("//lib/") || load.module_id.starts_with("//pie/"));
+            let shared = is_library(file) && load.module_id.starts_with("//lib/");
             if strict && !relative && !shared {
                 anyhow::bail!(
                     "`{label}/{file}` loads `{}`: a program's file loads by a path relative \
-                     to itself, starting `./` or `../` (`//lib/…` and `//pie/…` are for the \
+                     to itself, starting `./` or `../` (`//lib/…` is for the \
                      shared helpers under `lib/` and the older packages; bare names for the \
                      older packages only)",
                     load.module_id
@@ -296,11 +295,3 @@ pub(crate) fn entry_parameters(ast: &AstModule) -> Option<Vec<String>> {
     }
     Some(names)
 }
-
-/// Where the importer's codecs sit under a root, and the name a package's
-/// digest spells them by.
-pub(crate) const CODEC_PATH: &str = "lib/codec.poem";
-
-/// The importer's codecs: how a release stores its quantized weights.
-/// Embedded until the models directory is read at boot.
-pub(crate) const CODEC: &str = include_str!("../../../../models/lib/codec.poem");

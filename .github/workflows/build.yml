@@ -168,7 +168,7 @@ jobs:
           test -f "$HOME/.local/share/pie/inferlets/prefill.wasm"
           test -f "$HOME/.local/share/pie/inferlets/warm.wasm"
           test -f "$HOME/.local/share/pie/models/qwen35.poem"
-          test -f "$HOME/.local/share/pie/models/lib/codec.poem"
+          test -f "$HOME/.local/share/pie/models/lib/nn.poem"
           [ ! -d importers ] || test -n "$(ls "$HOME/.local/share/pie/importers"/*.star)"
       - if: runner.os == 'Windows'
         shell: pwsh
@@ -193,7 +193,7 @@ jobs:
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\inferlets\prefill.wasm")) { throw "missing prefill.wasm" }
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\inferlets\warm.wasm")) { throw "missing warm.wasm" }
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\models\qwen35.poem")) { throw "missing qwen35.poem" }
-          if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\models\lib\codec.poem")) { throw "missing lib\codec.poem" }
+          if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\models\lib\nn.poem")) { throw "missing lib\nn.poem" }
           if ((Test-Path importers) -and -not (Get-ChildItem "$env:LOCALAPPDATA\Pie\share\pie\importers" -Filter *.star -ErrorAction SilentlyContinue)) { throw "missing importers" }
 
   notes:
