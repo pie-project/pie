@@ -213,9 +213,6 @@ fn a_program_serves_the_checkpoint_it_is_given() {
             window_state: false,
         },
         runtime::model::EtaCaps {
-            draft_block: 0,
-            draft_mask_token: 0,
-            draft_proposals_from: 0,
             has_attn_page_mask: false,
             pages_per_lane: false,
             hold_for_arrivals: false,

@@ -4,7 +4,6 @@
 
 use std::collections::BTreeSet;
 
-use poem::facts::FactValue;
 use poem::star::{Knobs, Program, Source};
 use poem_ir::Platform;
 
@@ -102,6 +101,51 @@ const APART: [&str; 20] = [
     "z_image_mini.poem",
 ];
 
+/// One encoding a condition states: the reading, its output and the tokenizer it is read by.
+struct Encoding {
+    reading: String,
+    output: String,
+    tokenizer: String,
+}
+
+/// The program's meta (`model(..., meta = ...)`).
+fn meta(program: &Program) -> serde_json::Value {
+    serde_json::from_str(&program.meta()).expect("meta is JSON")
+}
+
+/// Each denoiser input a prompt makes, as the program's meta states it (`conditions`): the input
+/// and its blocks' encodings.
+fn conditions(program: &Program) -> Vec<(String, Vec<Vec<Encoding>>)> {
+    let meta = meta(program);
+    let Some(stated) = meta.get("conditions").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let text = |v: &serde_json::Value, key: &str| {
+        v.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("a condition's `{key}`: {v}"))
+            .to_string()
+    };
+    stated
+        .iter()
+        .map(|c| {
+            let blocks = c["blocks"].as_array().expect("blocks").iter().map(|block| {
+                block
+                    .as_array()
+                    .expect("a block")
+                    .iter()
+                    .map(|e| Encoding {
+                        reading: text(e, "reading"),
+                        output: text(e, "output"),
+                        tokenizer: text(e, "tokenizer"),
+                    })
+                    .collect()
+            });
+            (text(c, "input"), blocks.collect())
+        })
+        .collect()
+}
+
 fn opened(entry: &str) -> Program {
     Program::open(&Source::dir(crate::programs::models()), entry)
         .unwrap_or_else(|e| panic!("{entry}: {e:#}"))
@@ -113,7 +157,7 @@ fn unbound(entry: &str, program: &Program) -> BTreeSet<String> {
     let trace = program
         .trace(entry, Platform::Cuda, &Knobs::default())
         .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
-    let made: BTreeSet<String> = program.conditions().into_iter().map(|(i, _)| i).collect();
+    let made: BTreeSet<String> = conditions(program).into_iter().map(|(i, _)| i).collect();
     (trace.inputs.iter().map(|i| i.name.clone()))
         .filter(|n| !BOUND.contains(&n.as_str()) && !ELSEWHERE.contains(&n.as_str()))
         .filter(|n| !made.contains(n))
@@ -124,29 +168,21 @@ fn unbound(entry: &str, program: &Program) -> BTreeSet<String> {
 fn a_program_the_latent_driver_serves_gives_it_what_it_reads() {
     for entry in SERVED {
         let program = opened(entry);
-        let facts = program.stated_facts();
+        let latent = meta(&program)["latent"].clone();
         for fact in ["channels", "spatial_compression", "first_frames"] {
-            let name = format!("latent.{fact}");
             assert!(
-                matches!(
-                    facts.iter().find(|(n, _)| *n == name),
-                    Some((_, FactValue::Int(1..)))
-                ),
-                "{entry}: no `{name}`"
+                latent[fact].as_i64().is_some_and(|n| n >= 1),
+                "{entry}: no `latent.{fact}`"
             );
         }
-        assert!(
-            facts.contains(&("latent.temporal_compression".into(), FactValue::Int(1))),
-            "{entry} draws pictures"
-        );
+        assert_eq!(latent["temporal_compression"], 1, "{entry} draws pictures");
         let trace = program
             .trace(entry, Platform::Cuda, &Knobs::default())
             .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
         let reads = |reading: &str| {
             (trace.facts.check("reading", reading)).unwrap_or_else(|e| panic!("{entry}: {e}"));
         };
-        let conditions = program.conditions();
-        if conditions.is_empty() {
+        if conditions(&program).is_empty() {
             assert_eq!(program.tokenizers().len(), 1, "{entry}: one tokenizer");
             reads("text");
         }
@@ -164,12 +200,12 @@ fn stated_as_it_has(entry: &str, program: &Program) {
     let trace = program
         .trace(entry, Platform::Cuda, &Knobs::default())
         .unwrap_or_else(|e| panic!("{entry}: {e:#}"));
-    for (input, condition) in program.conditions() {
+    for (input, blocks) in conditions(program) {
         assert!(
             trace.inputs.iter().any(|i| i.name == input),
             "{entry}: `{input}` is no input"
         );
-        for encoding in condition.blocks.iter().flatten() {
+        for encoding in blocks.iter().flatten() {
             (trace.facts.check("reading", &encoding.reading))
                 .unwrap_or_else(|e| panic!("{entry}: {e}"));
             assert!(
@@ -202,7 +238,7 @@ fn each_program_stating_conditions_names_what_it_has() {
         let Ok(program) = Program::open(&Source::dir(&dir), &name) else {
             continue;
         };
-        if !program.conditions().is_empty() {
+        if !conditions(&program).is_empty() {
             stated_as_it_has(&name, &program);
             stating.push(name);
         }
@@ -228,7 +264,7 @@ fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
     // only where its conditions say how.
     let flux1 = "flux1_mini.poem";
     let program = opened(flux1);
-    assert!(program.conditions().is_empty());
+    assert!(conditions(&program).is_empty());
     assert!(unbound(flux1, &program).contains("pooled"));
 }
 

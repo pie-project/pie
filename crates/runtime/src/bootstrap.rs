@@ -224,9 +224,6 @@ pub struct EngineConfig {
     pub windowed_state: bool,
     /// The disk tier is kept for the next run (`disk_kv_persistent`).
     pub disk_kept: Option<KeptDisk>,
-    pub draft_block: u32,
-    pub draft_mask_token: u32,
-    pub draft_proposals_from: u32,
     pub has_attn_page_mask: bool,
     /// [`::engine::Capabilities::pages_per_lane`].
     pub pages_per_lane: bool,
@@ -566,12 +563,6 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
     };
     let eta_caps = model::EtaCaps {
         has_lora: all(|d| d.has_lora),
-        draft_block: match engine_configs.first().map(|d| d.draft_block) {
-            Some(rows) if engine_configs.iter().all(|d| d.draft_block == rows) => rows,
-            _ => 0,
-        },
-        draft_mask_token: engine_configs.first().map_or(0, |d| d.draft_mask_token),
-        draft_proposals_from: engine_configs.first().map_or(1, |d| d.draft_proposals_from),
         has_attn_page_mask: all(|d| d.has_attn_page_mask),
         pages_per_lane: engine_configs.iter().any(|d| d.pages_per_lane),
         hold_for_arrivals: all(|d| d.hold_for_arrivals),

@@ -609,7 +609,8 @@ fn stated(entry: &str, key: &str) -> f64 {
 
 fn the_generative_facts_state_the_readings_the_schedule_and_the_latent_space() {
     for deployment in ROWS {
-        let facts = row(deployment).facts().expect("facts");
+        let facts: serde_json::Value =
+            serde_json::from_str(&row(deployment).meta()).expect("meta is JSON");
         let names = trace(deployment, Platform::Cuda)
             .facts
             .declared("reading")
@@ -629,10 +630,7 @@ fn the_generative_facts_state_the_readings_the_schedule_and_the_latent_space() {
         // The program runs its flow schedule as its `schedule` reading, the
         // release's eight sigmas taken at the shift its entry binds, and
         // states none as a fact.
-        assert!(
-            !facts.iter().any(|(name, _)| name.starts_with("schedule.")),
-            "{deployment}"
-        );
+        assert!(facts.get("schedule").is_none(), "{deployment}");
         let entry = if deployment == TURBO {
             "z_image_turbo.poem"
         } else {
@@ -667,10 +665,11 @@ fn the_generative_facts_state_the_readings_the_schedule_and_the_latent_space() {
     }
 }
 
-/// The whole number `facts` states as `name`.
-fn int(facts: &poem::facts::Facts, name: &str) -> i64 {
-    match facts.iter().find(|(n, _)| n == name) {
-        Some((_, poem::facts::FactValue::Int(v))) => *v,
-        other => panic!("`{name}` is stated as {other:?}"),
-    }
+/// The whole number `meta` (a model's meta) states at `name`, a dotted path.
+fn int(meta: &serde_json::Value, name: &str) -> i64 {
+    let v = meta
+        .pointer(&format!("/{}", name.replace('.', "/")))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| panic!("`{name}` is no stated whole number: {meta}"));
+    v
 }

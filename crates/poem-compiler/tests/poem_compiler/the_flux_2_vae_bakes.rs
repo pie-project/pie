@@ -32,12 +32,13 @@ fn the_flux_2_vae_bakes_every_case() {
     each_vae_lane_has_a_class_of_its_own();
 }
 
-/// The whole number the deployment's facts state under `name`.
-fn fact(facts: &poem::facts::Facts, name: &str) -> u32 {
-    match facts.iter().find(|(n, _)| n == name) {
-        Some((_, poem::facts::FactValue::Int(v))) => u32::try_from(*v).expect("a small number"),
-        other => panic!("`{name}` is no stated whole number: {other:?}"),
-    }
+/// The whole number `meta` (a model's meta) states at `name`, a dotted path.
+fn fact(meta: &serde_json::Value, name: &str) -> u32 {
+    let v = meta
+        .pointer(&format!("/{}", name.replace('.', "/")))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| panic!("`{name}` is no stated whole number: {meta}"));
+    u32::try_from(v).expect("a small number")
 }
 
 fn the_flagship_and_the_miniature_declare_the_two_vae_readings() {
@@ -45,7 +46,7 @@ fn the_flagship_and_the_miniature_declare_the_two_vae_readings() {
         readings(KLEIN),
         ["text", "denoise", "vae.decode", "vae.encode", "schedule"].map(String::from)
     );
-    let facts = row(KLEIN).facts().expect("facts");
+    let facts: serde_json::Value = serde_json::from_str(&row(KLEIN).meta()).expect("meta is JSON");
     assert_eq!(
         (
             fact(&facts, "latent.channels"),

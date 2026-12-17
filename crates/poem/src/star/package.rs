@@ -28,7 +28,6 @@ pub(crate) fn globals() -> &'static Globals {
             .with(crate::star::layout::layout)
             .with(crate::star::module::globals)
             .with(crate::star::state::globals)
-            .with(crate::star::generative::generative)
             .with(crate::star::forward::forward)
             .with(crate::star::forward::ops)
             .with(crate::star::formats::formats)

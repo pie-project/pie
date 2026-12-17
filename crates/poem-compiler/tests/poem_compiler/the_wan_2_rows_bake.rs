@@ -423,17 +423,19 @@ fn every_rope_turns_the_rows_three_axis_split_of_the_whole_head_interleaved() {
     }
 }
 
-/// The whole number the deployment's facts state under `name`.
-fn fact(facts: &poem::facts::Facts, name: &str) -> i64 {
-    match facts.iter().find(|(n, _)| n == name) {
-        Some((_, poem::facts::FactValue::Int(v))) => *v,
-        other => panic!("`{name}` is no stated whole number: {other:?}"),
-    }
+/// The whole number `meta` (a model's meta) states at `name`, a dotted path.
+fn fact(meta: &serde_json::Value, name: &str) -> i64 {
+    let v = meta
+        .pointer(&format!("/{}", name.replace('.', "/")))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| panic!("`{name}` is no stated whole number: {meta}"));
+    v
 }
 
 fn the_generative_facts_state_the_readings_the_latent_and_the_schedule() {
     for deployment in ROWS {
-        let facts = row(deployment).facts().expect("facts");
+        let facts: serde_json::Value =
+            serde_json::from_str(&row(deployment).meta()).expect("meta is JSON");
         let d = dims(deployment);
         let names = readings(&trace(deployment, Platform::Cuda));
         if is_flagship(deployment) {
@@ -458,10 +460,7 @@ fn the_generative_facts_state_the_readings_the_latent_and_the_schedule() {
         );
         // The program runs its flow schedule as its `schedule` reading,
         // shifted by the constant its entry binds, and states none as a fact.
-        assert!(
-            !facts.iter().any(|(n, _)| n.starts_with("schedule.")),
-            "{deployment}"
-        );
+        assert!(facts.get("schedule").is_none(), "{deployment}");
         let (stem, _) = deployment.split_once('-').expect("an entry's target");
         assert_eq!(
             stated(&format!("{stem}.poem"), "shift"),

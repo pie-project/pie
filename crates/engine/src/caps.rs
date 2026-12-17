@@ -148,13 +148,6 @@ pub struct Capabilities {
     #[serde(default)]
     pub hold_for_arrivals: bool,
 
-    #[serde(default)]
-    pub draft_block: u32,
-    #[serde(default)]
-    pub draft_mask_token: u32,
-    #[serde(default)]
-    pub draft_proposals_from: u32,
-
     /// The facts the loaded trace's rows branch on, which a lane's word is
     /// classified by.
     #[serde(default)]

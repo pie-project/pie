@@ -47,10 +47,10 @@ fn a_program_serves_its_checkpoint_as_it_is_stored() {
         served.model.template.is_none(),
         "a driver assembles a program's turns"
     );
-    assert!(served.try_generative().unwrap().is_none());
+    let meta: serde_json::Value = serde_json::from_str(&served.meta()).expect("meta is JSON");
     assert!(
-        served.facts().unwrap().is_empty(),
-        "a text model states no fact"
+        meta.get("latent").is_none(),
+        "a text model publishes no latent space: {meta}"
     );
     assert!(served.image().unwrap().is_none());
 

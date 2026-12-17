@@ -301,17 +301,19 @@ fn every_rope_is_one_ladder_across_the_row() {
     }
 }
 
-/// The whole number the deployment's facts state under `name`.
-fn fact(facts: &poem::facts::Facts, name: &str) -> i64 {
-    match facts.iter().find(|(n, _)| n == name) {
-        Some((_, poem::facts::FactValue::Int(v))) => *v,
-        other => panic!("`{name}` is no stated whole number: {other:?}"),
-    }
+/// The whole number `meta` (a model's meta) states at `name`, a dotted path.
+fn fact(meta: &serde_json::Value, name: &str) -> i64 {
+    let v = meta
+        .pointer(&format!("/{}", name.replace('.', "/")))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| panic!("`{name}` is no stated whole number: {meta}"));
+    v
 }
 
 fn the_generative_facts_state_the_readings_the_latent_and_the_schedule() {
     for deployment in ROWS {
-        let facts = row(deployment).facts().expect("facts");
+        let facts: serde_json::Value =
+            serde_json::from_str(&row(deployment).meta()).expect("meta is JSON");
         let d = dims(deployment);
         let names = trace(deployment, Platform::Cuda)
             .facts
@@ -342,10 +344,7 @@ fn the_generative_facts_state_the_readings_the_latent_and_the_schedule() {
         // The program runs its flow schedule as its `schedule` reading over
         // the distilled sigmas its library binds, one backbone for both
         // modalities, and states none as a fact.
-        assert!(
-            !facts.iter().any(|(n, _)| n.starts_with("schedule.")),
-            "{deployment}"
-        );
+        assert!(facts.get("schedule").is_none(), "{deployment}");
     }
     let lib = std::fs::read_to_string(poem_compiler::catalog::models_dir().join("lib/ltx2.poem"))
         .expect("the library reads");

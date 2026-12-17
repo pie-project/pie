@@ -50,7 +50,7 @@ enum Command {
     #[command(visible_alias = "pack")]
     Import(ImportArgs),
 
-    /// Inspect a `.zt` serving artifact: its layout, entry, provenance, tensors, and generative metadata.
+    /// Inspect a `.zt` serving artifact: its layout, entry, provenance, tensors, and what its model publishes.
     #[command(visible_alias = "inspect")]
     Info {
         /// Path to a `.zt` serving artifact (or directory containing one).
@@ -248,7 +248,7 @@ struct ArtifactInfo {
     entry: Option<String>,
     written_by: Option<String>,
     source: Option<String>,
-    generative: Option<facts::GenerativeFacts>,
+    served: Option<facts::ServedFacts>,
 }
 
 impl ui::Report for ArtifactInfo {
@@ -279,26 +279,20 @@ impl ui::Report for ArtifactInfo {
         }
         table.print(palette);
 
-        if let Some(generative) = &self.generative {
-            println!("\n{}", palette.bold("Generative"));
+        if let Some(served) = &self.served {
+            println!("\n{}", palette.bold("Model"));
             let mut table = Table::new([Align::Left, Align::Left], 1);
             let mut row =
                 |k: &str, v: String| table.push(Row::new(Mark::Plain, [k.to_string(), v]));
-            if let Some(latent) = &generative.latent {
-                row("latent", latent.line());
+            let meta = served.meta_lines();
+            if !meta.is_empty() {
+                row("meta", meta.join("; "));
             }
-            if let Some(schedule) = &generative.schedule {
-                row("schedule", schedule.line());
-                row("train steps", schedule.train_steps.to_string());
+            if !served.inputs.is_empty() {
+                row("inputs", served.inputs.join(", "));
             }
-            if !generative.facts.is_empty() {
-                row("facts", generative.facts.join("; "));
-            }
-            if !generative.inputs.is_empty() {
-                row("inputs", generative.inputs.join(", "));
-            }
-            if !generative.switches.is_empty() {
-                row("switches", generative.switches.join("; "));
+            if !served.switches.is_empty() {
+                row("switches", served.switches.join("; "));
             }
             table.print(palette);
         }
@@ -360,7 +354,7 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         .as_deref()
         .and_then(|b| import::parse_platform(b).ok())
         .unwrap_or_else(import::default_host_platform);
-    let generative = facts::of_artifact(&root, entry.as_deref(), trace_platform);
+    let served = facts::of_artifact(&root, entry.as_deref(), trace_platform);
 
     Ok(ArtifactInfo {
         path: root,
@@ -372,7 +366,7 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         entry,
         written_by,
         source,
-        generative,
+        served,
     })
 }
 

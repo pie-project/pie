@@ -7,7 +7,6 @@
 mod bind;
 mod formats;
 mod forward;
-mod generative;
 mod layout;
 pub(crate) use layout::of_fact;
 mod manifest;
