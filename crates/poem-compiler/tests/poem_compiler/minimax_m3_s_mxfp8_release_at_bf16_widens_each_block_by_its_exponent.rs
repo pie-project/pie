@@ -142,7 +142,12 @@ fn minimax_m3_s_mxfp8_release_at_bf16_widens_each_block_by_its_exponent() {
             seed_exponents(&file, &format!("{leg}_scale_inv"));
         }
     }
-    let sink = imported("minimax_m3_mini.poem", poem::Dtype::Bf16, 4, &dir.0);
+    let sink = imported(
+        "minimax_m3(experts=8,layers=6,size=m3)",
+        poem::Dtype::Bf16,
+        4,
+        &dir.0,
+    );
     for (legs, weight) in checked {
         let got = plane(&sink, &weight);
         let mut i = 0;

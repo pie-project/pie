@@ -295,8 +295,9 @@ pub fn stated(
     weights: &Path,
 ) -> Result<Stated> {
     let artifact = objects.is_some()
-        || checkpoint::file::serve::layout_of(weights)
+        || checkpoint::file::snapshot::open(weights)
             .ok()
+            .and_then(|src| checkpoint::file::formats::artifact_formats(&src).ok())
             .flatten()
             .is_some();
     let mut stated = Stated {

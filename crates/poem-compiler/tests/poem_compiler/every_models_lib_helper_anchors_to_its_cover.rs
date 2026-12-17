@@ -237,7 +237,7 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
         ("qwen35(size=d9b)-bf16-kv-bf16", 400),
         ("gemma4-e2b-bf16-kv-bf16", 500),
         (
-            "gpt_oss_20b-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4,drafter=u4g64",
+            "gpt_oss(drafter=dflash,size=20b)-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4,drafter=u4g64",
             450,
         ),
     ];
@@ -313,7 +313,7 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
     // audio, video, KDA) verified for zero uncovered Reduce ops after the full
     // CUDA cover pipeline.
     let extra_families = [
-        "dots3_note_prev_mini-bf16-kv-bf16",
+        "dots3_note(experts=16,layers=6)-bf16-kv-bf16",
         "qwen3-asr-0.6b-bf16-kv-bf16",
         "qwen3-tts-0.6b-bf16-kv-bf16",
         "wan22_mini_nano-bf16-kv-bf16",

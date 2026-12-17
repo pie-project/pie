@@ -2,10 +2,10 @@
  {
   "source": "Qwen/Qwen2.5-VL-3B-Instruct, Qwen/Qwen2.5-VL-7B-Instruct, Qwen/Qwen2.5-VL-72B-Instruct, Qwen/Qwen2.5-VL-32B-Instruct tokenizer.json",
   "entries": [
-   "qwen25_vl_3b.poem",
-   "qwen25_vl_7b.poem",
-   "qwen25_vl_72b.poem",
-   "qwen25_vl_32b.poem"
+   "qwen25_vl(size=3b).poem",
+   "qwen25_vl(size=7b).poem",
+   "qwen25_vl(size=72b).poem",
+   "qwen25_vl(size=32b).poem"
   ],
   "vocab": 151665,
   "kind": "byte_bpe",
@@ -47,10 +47,10 @@
  {
   "source": "Qwen/Qwen3-VL-2B-Instruct, Qwen/Qwen3-VL-4B-Instruct, Qwen/Qwen3-VL-8B-Instruct, Qwen/Qwen3-VL-30B-A3B-Instruct tokenizer.json",
   "entries": [
-   "qwen3_vl_2b.poem",
-   "qwen3_vl_4b.poem",
-   "qwen3_vl_8b.poem",
-   "qwen3_vl_30b_a3b.poem"
+   "qwen3_vl(size=2b).poem",
+   "qwen3_vl(size=4b).poem",
+   "qwen3_vl(size=8b).poem",
+   "qwen3_vl(size=30b_a3b).poem"
   ],
   "vocab": 151669,
   "kind": "byte_bpe",
@@ -96,7 +96,7 @@
  {
   "source": "PaddlePaddle/PaddleOCR-VL-1.8 tokenizer.json",
   "entries": [
-   "paddleocr_vl_1p8.poem"
+   "paddleocr_vl(size=1p8).poem"
   ],
   "vocab": 101316,
   "kind": "sentencepiece_bpe",
@@ -128,7 +128,7 @@
  {
   "source": "ibm-granite/granite-docling-v2-2b tokenizer.json",
   "entries": [
-   "granite_docling_2b.poem"
+   "granite_docling(size=2b).poem"
   ],
   "vocab": 133800,
   "kind": "byte_bpe",
@@ -154,8 +154,8 @@
  {
   "source": "microsoft/Florence-2-base, microsoft/Florence-2-large tokenizer.json",
   "entries": [
-   "florence2_base.poem",
-   "florence2_large.poem"
+   "florence2(size=base).poem",
+   "florence2(size=large).poem"
   ],
   "vocab": 50265,
   "kind": "byte_bpe",
@@ -177,7 +177,7 @@
  {
   "source": "moondream/starmie-v1 tokenizer.json, which vikhyatk/moondream2's moondream.py loads",
   "entries": [
-   "moondream2_2b.poem"
+   "moondream2(size=2b).poem"
   ],
   "vocab": 51200,
   "kind": "byte_bpe",
@@ -198,7 +198,7 @@
  {
   "source": "HuggingFaceTB/SmolVLM2-500M-Video-Instruct tokenizer.json, the one lerobot/smolvla_base's config.json names",
   "entries": [
-   "smolvla_base.poem"
+   "smolvla(size=base).poem"
   ],
   "vocab": 49280,
   "kind": "byte_bpe",
@@ -223,7 +223,7 @@
  {
   "source": "leo009/paligemma-3b-pt-224 tokenizer.json, byte for byte google/paligemma-3b-pt-224's (its LFS pointer's blob is 419d3c8c)",
   "entries": [
-   "pi0_base.poem"
+   "pi0(size=base).poem"
   ],
   "vocab": 257153,
   "kind": "sentencepiece_bpe",
@@ -246,8 +246,8 @@
  {
   "source": "baidu/Unlimited-OCR, baidu/Unlimited-SVG tokenizer.json",
   "entries": [
-   "unlimited_ocr_3b.poem",
-   "unlimited_svg_3b.poem"
+   "unlimited_ocr(size=3b).poem",
+   "unlimited_ocr(size=svg_3b).poem"
   ],
   "vocab": 128827,
   "kind": "byte_bpe",

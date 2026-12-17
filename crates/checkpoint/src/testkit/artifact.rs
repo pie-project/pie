@@ -28,13 +28,11 @@ use crate::plan::{CONVERT_TILE_MAP_MASK, StorageTarget, compile_streaming};
 /// test's seeded planes: a packed weight stored as the floats it is
 /// quantized from, at its unpacked shape). `contract` is the deployment's,
 /// for its backend, so the planes land in that backend's served form.
-/// `tiled` names the packed weights whose codes the backend lays in tiles.
 /// The whole model passes through memory.
 pub fn import(
     source: &Path,
     contract: &ModelContract,
     records: &Records,
-    tiled: &[&str],
     out: &Path,
 ) -> Result<(), Error> {
     let metadata = zt::parse(source)?;
@@ -68,8 +66,7 @@ pub fn import(
         if let Some(zero) = attachment.zero_point_tensor {
             planes.push(name_of(zero)?);
         }
-        let is_tiled = tiled.contains(&object.as_str());
-        writer.group(object, planes, is_tiled)?;
+        writer.group(object, planes)?;
     }
     // A grouped object's planes are written together, codes first.
     let mut public: Vec<_> = plan

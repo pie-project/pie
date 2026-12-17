@@ -215,10 +215,10 @@ def gated_attn(c, kv):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, group = "proj"),
-        k_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        v_proj = linear(c.hidden, c.kv_heads * hd, group = "proj"),
-        o_proj = linear(c.q_heads * hd, c.hidden, group = "proj"),
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, trunk_dtype(c), group = "proj"),
+        k_proj = linear(c.hidden, c.kv_heads * hd, trunk_dtype(c), group = "proj"),
+        v_proj = linear(c.hidden, c.kv_heads * hd, trunk_dtype(c), group = "proj"),
+        o_proj = linear(c.q_heads * hd, c.hidden, trunk_dtype(c), group = "proj"),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         kv = kv,
@@ -252,15 +252,15 @@ def gdn(c, conv_state, delta_state):
     v_w = c.v_heads * c.v_dim
     qkv = 2 * k_w + v_w
     s = struct(
-        in_qkv = linear(c.hidden, qkv, group = "proj"),
-        in_z = linear(c.hidden, v_w, group = "proj"),
+        in_qkv = linear(c.hidden, qkv, trunk_dtype(c), group = "proj"),
+        in_z = linear(c.hidden, v_w, trunk_dtype(c), group = "proj"),
         in_b = linear(c.hidden, c.v_heads, group = "ba"),
         in_a = linear(c.hidden, c.v_heads, group = "ba"),
         conv = causal_conv(qkv, c.conv_kernel),
         dt_bias = weight([c.v_heads]),
         a_log = weight([c.v_heads], dtype.f32),
         norm = weight([c.v_dim], dtype.f32),
-        out_proj = linear(v_w, c.hidden, group = "proj"),
+        out_proj = linear(v_w, c.hidden, trunk_dtype(c), group = "proj"),
         conv_state = conv_state,
         delta_state = delta_state,
     )
@@ -303,7 +303,7 @@ def decoder_layer(l, c):
             shared_gate = True,
             group = "experts",
             router_group = "router",
-        ) if routed(c) else swiglu(c.hidden, c.inter),
+        ) if routed(c) else swiglu(c.hidden, c.inter, trunk_dtype(c)),
         lora = residual_lora(c.hidden),
     )
 
@@ -348,6 +348,15 @@ def dflash_variants(c):
     if stated == None:
         return []
     return stated if type(stated) == "list" else [stated]
+
+def trunk_dtype(c):
+    """The dtype `c` declares its trunk's projections at (`model(dtype =
+    ...)`), None where they are held as released."""
+    return getattr(c, "trunk_dtype", None)
+
+def dtype_named(word):
+    """The dtype `word` spells (`"u4g64"`)."""
+    return getattr(dtype, word)
 
 def amended(c, **fields):
     """`c`, `fields` stated over what it states."""
@@ -771,13 +780,15 @@ SIZES = {
     ),
 }
 
-def sized_model(family, sizes, size, drafter = None, layers = None, experts = None, vision = True, kv_dtype = None):
+def sized_model(family, sizes, size, drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, dtype = None):
     """`family`'s model of the size `size` names (a key of `sizes`), with the
     one drafter `drafter` names of those it may serve (`drafters_of`), or
     none; `layers` deep and `experts` routed experts wide where they are
     given (a miniature reading its checkpoint's first layers and experts);
     its vision tower unless `vision` is false; its kv rows at the dtype
-    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    `kv_dtype` names (`"e4m3"`), the deployment's where none; its trunk's
+    projections declared at the dtype `dtype` names (`"u4g64"`), and so
+    imported to it, as released where none."""
     if size not in sizes:
         fail("{} is of the sizes {}, not `{}`".format(family, sorted(sizes.keys()), size))
     c = sizes[size]
@@ -790,10 +801,12 @@ def sized_model(family, sizes, size, drafter = None, layers = None, experts = No
     if not vision:
         c = amended(c, vision = None)
     if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
+        c = amended(c, kv = dtype_named(kv_dtype))
+    if dtype != None:
+        c = amended(c, trunk_dtype = dtype_named(dtype))
     return qwen35(c, drafters = [drafter] if drafter != None else [])
 
-def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None):
+def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, dtype = None):
     """Qwen 3.5 of the size `size` names (`SIZES`); the rest as
     `sized_model` takes them."""
-    return sized_model("Qwen 3.5", SIZES, size, drafter, layers, experts, vision, kv_dtype)
+    return sized_model("Qwen 3.5", SIZES, size, drafter, layers, experts, vision, kv_dtype, dtype)

@@ -2,7 +2,7 @@
  {
   "source": "openai/whisper-base tokenizer.json",
   "entries": [
-   "whisper_base.poem"
+   "whisper(size=base).poem"
   ],
   "vocab": 51865,
   "kind": "byte_bpe",
@@ -28,7 +28,7 @@
  {
   "source": "openai/whisper-small tokenizer.json",
   "entries": [
-   "whisper_small.poem"
+   "whisper(size=small).poem"
   ],
   "vocab": 51865,
   "kind": "byte_bpe",
@@ -54,7 +54,7 @@
  {
   "source": "openai/whisper-large-v3 tokenizer.json",
   "entries": [
-   "whisper_large_v3.poem"
+   "whisper(size=large_v3).poem"
   ],
   "vocab": 51866,
   "kind": "byte_bpe",
@@ -106,7 +106,7 @@
  {
   "source": "UsefulSensors/moonshine-tiny tokenizer.json",
   "entries": [
-   "moonshine_tiny.poem"
+   "moonshine(size=tiny).poem"
   ],
   "vocab": 32768,
   "kind": "sentencepiece_bpe",
@@ -124,7 +124,7 @@
  {
   "source": "UsefulSensors/moonshine-base tokenizer.json",
   "entries": [
-   "moonshine_base.poem"
+   "moonshine(size=base).poem"
   ],
   "vocab": 32768,
   "kind": "sentencepiece_bpe",
@@ -142,7 +142,7 @@
  {
   "source": "nvidia/parakeet-tdt-0.6b-v3 tokenizer.json",
   "entries": [
-   "parakeet_tdt_0p6b_v3.poem"
+   "parakeet(size=tdt_0p6b_v3).poem"
   ],
   "vocab": 8193,
   "kind": "sentencepiece_bpe",
@@ -159,7 +159,7 @@
  {
   "source": "nvidia/nemotron-3.5-asr-streaming-0.6b tokenizer.json",
   "entries": [
-   "nemotron35_asr_0p6b.poem"
+   "nemotron_asr(size=0p6b).poem"
   ],
   "vocab": 13089,
   "kind": "sentencepiece_bpe",
@@ -175,7 +175,7 @@
  {
   "source": "mlx-community/cohere-transcribe-03-2026-mlx-8bit mlx-int8/tokenizer.json, the blob CohereLabs/cohere-transcribe-03-2026 (gated) lists as its own",
   "entries": [
-   "cohere_transcribe_03_2026.poem"
+   "cohere_transcribe(size=03_2026).poem"
   ],
   "vocab": 16384,
   "kind": "sentencepiece_bpe",
@@ -204,8 +204,8 @@
  {
   "source": "Qwen/Qwen3-ASR-0.6B and Qwen/Qwen3-ASR-1.7B vocab.json, merges.txt, tokenizer_config.json (Transformers' Qwen2Tokenizer: NFC, no wrap)",
   "entries": [
-   "qwen3_asr_0p6b.poem",
-   "qwen3_asr_1p7b.poem"
+   "qwen3_asr(size=0p6b).poem",
+   "qwen3_asr(size=1p7b).poem"
   ],
   "vocab": 151705,
   "kind": "byte_bpe",

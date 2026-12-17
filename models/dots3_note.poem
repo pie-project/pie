@@ -1,6 +1,7 @@
 # Dots3 NOTE as a program (the text half of the released model):
-# `dots3_note(c)` is the model a size's entry binds (`MODEL =
-# dots3_note(SIZE)`), `c` its dimensions. Latent attention (MLA) with
+# `def model(size, layers, experts)` is the program its arguments name,
+# `dots3_note(c)` the model of dimensions `c`, each size's in `SIZES`; a
+# release is read onto it by importers/dots3_note.star. Latent attention (MLA) with
 # interleaved rope and a sigmoid gate a head, full layers (`c.full`, ranked
 # by a lightning indexer) between windowed sliding ones (`c.sliding`), a
 # leading dense SwiGLU MLP, then sigmoid-routed SwiGLU experts beside a
@@ -8,11 +9,10 @@
 # them; its latent rows and index keys are kept at the deployment's kv
 # dtype. A deployment imports its weights to the dtype its `weights` knob
 # states, the router (the group `router`) kept at the compute dtype. A
-# miniature reads the first layers and experts of the whole model's
-# checkpoint.
+# miniature (`layers`, `experts`) reads the first layers and experts of the
+# whole model's checkpoint.
 
 load("./lib/attn.poem", "attend_mla", "index_rope")
-load("./lib/checkpoints.poem", "read_expr", "read_weight")
 load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
@@ -233,68 +233,6 @@ def decoder_layer(l, c):
 
     return module(s, forward)
 
-# How a Dots3 NOTE checkpoint is laid out: Transformers' names, each
-# expert's projections a tensor of their own. The q and kv latents' rescale
-# (`apply_mla_qkv_lora_rescale`) is folded into their norms.
-
-def read_attention(b, a, c, cfg, at):
-    q_a_scale = sqrt(c.hidden / cfg.q_lora_rank)
-    kv_a_scale = sqrt(c.hidden / cfg.kv_lora_rank)
-    q_a_norm = at("self_attn.q_a_layernorm.weight")
-    kv_a_norm = at("self_attn.kv_a_layernorm.weight")
-    read_weight(b, a.q_a_proj, at("self_attn.q_a_proj.weight"))
-    read_expr(b, a.q_a_norm.w, q_a_norm, lambda: src(q_a_norm).scale(q_a_scale))
-    read_weight(b, a.q_b_proj, at("self_attn.q_b_proj.weight"))
-    read_weight(b, a.kv_a_proj, at("self_attn.kv_a_proj_with_mqa.weight"))
-    read_expr(b, a.kv_a_norm.w, kv_a_norm, lambda: src(kv_a_norm).scale(kv_a_scale))
-    read_weight(b, a.k_pe_norm.w, at("self_attn.k_rope_only_layernorm.weight"))
-    read_weight(b, a.kv_b_proj, at("self_attn.kv_b_proj.weight"))
-    read_weight(b, a.gate, at("self_attn.g_proj.weight"))
-    read_weight(b, a.o_proj, at("self_attn.o_proj.weight"))
-    ix = a.indexer
-    if ix == None:
-        return
-    read_weight(b, ix.q_proj, at("self_attn.indexer.wq_b.weight"))
-    read_weight(b, ix.k_proj, at("self_attn.indexer.wk.weight"))
-    read_weight(b, ix.weights_proj, at("self_attn.indexer.weights_proj.weight"))
-    read_weight(b, ix.k_norm.w, at("self_attn.indexer.k_norm.weight"))
-    read_weight(b, ix.k_norm.bias, at("self_attn.indexer.k_norm.bias"))
-
-def read_bank(b, w, leaf, proj):
-    """The routed bank `w` from each expert's `proj`, stacked."""
-    names = [leaf(e, proj) for e in range(w.shape[0])]
-
-    def stacked():
-        held = stored(names[0])
-        return concat(0, [src(n).transmute([1] + w.shape[1:], held) for n in names])
-
-    read_expr(b, w, names, stacked)
-
-def read_hf(b, s, c):
-    read_weight(b, s.embed, "model.embed_tokens.weight")
-    read_weight(b, s.final_norm.w, "model.norm.weight")
-    read_weight(b, s.head, "lm_head.weight")
-    for l, layer in enumerate(s.layers):
-        at = lambda tail: "model.layers.{}.{}".format(l, tail)
-        cfg = c.full if l in c.full_layers else c.sliding
-        read_weight(b, layer.attn_norm.w, at("input_layernorm.weight"))
-        read_weight(b, layer.mlp_norm.w, at("post_attention_layernorm.weight"))
-        read_attention(b, layer.attn, c, cfg, at)
-        f = layer.mlp
-        if not hasattr(f, "router"):
-            read_weight(b, f.gate, at("mlp.gate_proj.weight"))
-            read_weight(b, f.up, at("mlp.up_proj.weight"))
-            read_weight(b, f.down, at("mlp.down_proj.weight"))
-            continue
-        read_weight(b, f.router, at("mlp.gate.weight"))
-        read_weight(b, f.bias, at("mlp.gate.e_score_correction_bias"))
-        leaf = lambda e, proj: at("mlp.experts.{}.{}.weight".format(e, proj))
-        for w, proj in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
-            read_bank(b, w, leaf, proj)
-        read_weight(b, f.shared.gate, at("mlp.shared_experts.gate_proj.weight"))
-        read_weight(b, f.shared.up, at("mlp.shared_experts.up_proj.weight"))
-        read_weight(b, f.shared.down, at("mlp.shared_experts.down_proj.weight"))
-
 def dots3_note(c):
     """The Dots3 NOTE text model of dimensions `c`."""
     s = struct(
@@ -312,25 +250,80 @@ def dots3_note(c):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    def checkpoints(b, s):
-        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-        return [
-            checkpoint(
-                "hf",
-                # Its latent attention's rope-only key norm is its own.
-                recognizes = lambda ckpt: has("model.layers.0.self_attn.k_rope_only_layernorm.weight"),
-                extra = lambda b, s: read_hf(b, s, c),
-            ),
-        ]
-
     # Imported to `target`, as the older package lays the family out: the
     # router at the compute dtype.
     def precisions(target):
         return {"router": compute(target)}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = checkpoints,
+        dims = c,
         precisions = precisions,
     )
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Dots3 NOTE (dots-studio/dots3-note-prev), its text half: 46 layers, the
+    # first and every fourth after it full (indexed) attention, the rest
+    # sliding; one dense layer, then 256 routed experts, eight a token, beside a
+    # shared one.
+    "prev": struct(
+        layers = 46,
+        full_layers = [0] + list(range(1, 46, 4)),
+        experts = 256,
+        vocab = 152064,
+        hidden = 5120,
+        dense_layers = 1,
+        full = struct(
+            heads = 128,
+            q_lora_rank = 1024,
+            kv_lora_rank = 512,
+            qk_nope_head_dim = 128,
+            qk_rope_head_dim = 64,
+            v_head_dim = 128,
+            theta = 80000000.0,
+        ),
+        sliding = struct(
+            heads = 64,
+            q_lora_rank = 1024,
+            kv_lora_rank = 1024,
+            qk_nope_head_dim = 192,
+            qk_rope_head_dim = 64,
+            v_head_dim = 128,
+            theta = 50000.0,
+        ),
+        window = 513,
+        index_heads = 64,
+        index_head_dim = 128,
+        index_top_k = 2048,
+        index_norm_eps = 1e-6,
+        dense_inter = 13824,
+        top_k = 8,
+        moe_inter = 1536,
+        shared_inter = 1536,
+        scaling = 1.0,
+        norm_eps = 1e-5,
+    ),
+}
+
+def amended(c, **fields):
+    """`c` with `fields` in place of its own."""
+    kept = {k: getattr(c, k) for k in dir(c)}
+    kept.update(fields)
+    return struct(**kept)
+
+def model(size = "prev", layers = None, experts = None):
+    """Dots3 NOTE of the size `size` names (`SIZES`), `layers` deep and
+    `experts` routed experts wide where they are given: a miniature reading
+    its checkpoint's first layers and experts (`layers = 6, experts = 16`:
+    two full layers, the dense one first, three sliding ones, then a full
+    one), its routers as wide as its experts."""
+    if size not in SIZES:
+        fail("Dots3 NOTE is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if layers != None:
+        c = amended(c, layers = layers, full_layers = [l for l in c.full_layers if l < layers])
+    if experts != None:
+        c = amended(c, experts = experts)
+    return dots3_note(c)

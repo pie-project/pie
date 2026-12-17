@@ -953,7 +953,7 @@ mod tests {
             form(q.body(0)),
             "Rr12 Cr Mr2 Cc X34 Mc1 Rr16 Cr Mr1 Rc5 Cc Mc1 Rr4"
         );
-        let g = program("gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4").unwrap();
+        let g = program("gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4").unwrap();
         assert_eq!(
             form(g.body(0)),
             "Rr11 Cr Mr1 Rc4 Cc X3 Mc1 Rr18 Cr Mr1 Rc3 Sc Rc1 Mr1 Rc15 Cc Mc1 Rr1 I1 Rr1 I1 Rr6"
@@ -967,13 +967,16 @@ mod tests {
             ("qwen35(size=d9b)-bf16-kv-bf16", 2),
             ("qwen35(size=d4b)-bf16-kv-bf16", 2),
             ("qwen35(size=d0p8b)-bf16-kv-bf16", 2),
-            ("qwen3_8b-bf16-kv-bf16", 1),
+            ("qwen3(size=8b)-bf16-kv-bf16", 1),
             ("llama31_8b-bf16-kv-bf16", 1),
             ("gemma4_e2b-bf16-kv-bf16", 4),
             ("gemma4_e4b-bf16-kv-bf16", 4),
             ("gemma4_12b-bf16-kv-bf16", 2),
-            ("gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4", 2),
-            ("qwen3_30b_a3b_mini-bf16-kv-bf16", 1),
+            ("gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4", 2),
+            (
+                "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
+                1,
+            ),
         ] {
             let p = program(name).unwrap_or_else(|e| panic!("{e}"));
             let forms: Vec<String> = p.bodies.iter().map(form).collect();
@@ -1004,7 +1007,7 @@ mod tests {
     /// An op no phase runs is refused by name.
     #[test]
     fn an_op_without_a_phase_is_refused_by_name() {
-        let e = program("deepseek_v4_flash_mini-bf16-kv-bf16").unwrap_err();
+        let e = program("deepseek4(size=v4_flash_mini)-bf16-kv-bf16").unwrap_err();
         assert!(
             e.contains("gather.concat_cols has no spatial lowering"),
             "{e}"

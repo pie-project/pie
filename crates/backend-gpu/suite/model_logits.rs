@@ -239,17 +239,10 @@ pub fn fixture_deployed(
             let contract = poem::import::own_contract(&source, &trace.params, 1, backend::PLATFORM)
                 .expect("the floats are read by the plan's own names");
             drop(source);
-            let tiled: Vec<&str> = trace
-                .params
-                .iter()
-                .filter(|param| param.dtype == Dtype::U4g64tiled)
-                .map(|param| param.name.as_str())
-                .collect();
             checkpoint::testkit::artifact::import(
                 &floats,
                 &contract,
-                &checkpoint::layout::Records::of(backend::NAME),
-                &tiled,
+                &checkpoint::layout::Records::canonical(),
                 &aside,
             )
             .unwrap_or_else(|why| panic!("`{model}` imports: {why}"));
@@ -1224,13 +1217,13 @@ fn a_record_in_pieces_serves_the_same_logits() {
 
 /// A model with a compressed kv pool: its compressor state, rows of the list
 /// slots it describes, moves with the slots an evacuation moves.
-/// Ignored: deepseek_v4_flash_mini does not serve here, before the pool as after
+/// Ignored: deepseek4(size=v4_flash_mini) does not serve here, before the pool as after
 /// (before it, its side planes overran a binding; now its index top-k
 /// refuses the index pool's pitch).
 #[test]
-#[ignore = "deepseek_v4_flash_mini does not serve on this backend"]
+#[ignore = "deepseek4(size=v4_flash_mini) does not serve on this backend"]
 fn a_scattered_compressed_pool_serves_the_same_logits() {
-    scattered("deepseek_v4_flash_mini");
+    scattered("deepseek4(size=v4_flash_mini)");
 }
 
 /// A lane folding every row it brings this fire (`Lane::window` of a

@@ -3659,9 +3659,9 @@ kernel(
             "qwen3-0.6b-bf16-kv-bf16",
             "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16",
             "gemma4-e2b-bf16-kv-bf16",
-            "gpt_oss_20b-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4,drafter=u4g64",
-            "gpt_oss_20b-bf16-kv-bf16",
-            "dots3_note_prev_mini-bf16-kv-bf16",
+            "gpt_oss(drafter=dflash,size=20b)-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4,drafter=u4g64",
+            "gpt_oss(size=20b)-bf16-kv-bf16",
+            "dots3_note(experts=16,layers=6)-bf16-kv-bf16",
         ];
         let targets = [
             (

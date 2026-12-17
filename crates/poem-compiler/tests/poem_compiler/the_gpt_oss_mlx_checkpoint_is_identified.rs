@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use poem::star::Shelf;
 use poem_compiler::catalog::entries;
 use poem_compiler::identify::identify_entry;
-use poem_ir::Platform;
 
 /// A tensor as a safetensors header states it: name, shape, dtype.
 type Named = (String, Vec<u64>, &'static str);
@@ -126,9 +125,9 @@ fn the_split_experts_of_mlx_lm_are_recognized() {
             .unwrap_or_else(|e| panic!("`{stem}`: {e:#}"));
         (stem.as_str(), program)
     });
-    let found = identify_entry(programs, &src, &metadata, |_| false, Platform::Cuda)
+    let found = identify_entry(programs, &src, &metadata, |_| false)
         .unwrap_or_else(|why| panic!("no entry reads the mlx_lm checkpoint: {why}"));
-    assert_eq!(found.served.name, "gpt_oss_20b");
+    assert_eq!(found.served.name, "gpt_oss");
     assert!(
         found.served.deploy.parts.is_empty(),
         "{:?}",
