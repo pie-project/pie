@@ -348,5 +348,5 @@ Where a release could not be held to its template:
 - `qwen3_*_2507`: the Instructs'. The Thinking releases share the configuration,
   and their template opens a thinking block this format does not.
 
-`haru_4b` is a speech model whose release has no text chat, so it has no line
+`haru` is a speech model whose release has no text chat, so it has no line
 here; `driver = "chatml"` with `format = "qwen35"` talks to it as text.
