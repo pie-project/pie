@@ -1,7 +1,7 @@
 [
 {
   "releases": ["Amazon-FMR/Ergo"],
-  "entries": ["ergo_1p1t"],
+  "entries": ["ergo(size=1p1t)"],
   "text": ["</b>", "</blockquote>", "</caption>", "</code>", "</em>", "</h1>", "</h2>", "</h3>", "</h4>", "</h5>", "</h6>", "</i>", "</s>", "</strong>", "</sub>", "</sup>", "</table>", "</tbody>", "</td>", "</tfoot>", "</th>", "</thead>", "</tr>", "</u>", "<b>", "<blockquote>", "<caption>", "<code>", "<em>", "<h1>", "<h2>", "<h3>", "<h4>", "<h5>", "<h6>", "<i>", "<s>", "<strong>", "<sub>", "<sup>", "<table>", "<tbody>", "<td>", "<tfoot>", "<th>", "<thead>", "<tr>", "<u>"],
   "markers": ["<2mass>", "<end_of_turn>", "<mask>", "<start_of_turn>", "[@BOS@]"]
 },

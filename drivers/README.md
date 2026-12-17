@@ -107,12 +107,12 @@ template of its own.
 | `deepseek4(size=v4_pro_mini)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
 | `dots3_note(experts=16,layers=6)` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
 | `dots3_note(size=prev)` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
-| `xlm_roberta(size=bge_m3)` | `driver = "embed"` | |
-| `ergo_1p1t` | `driver = "ergo"` | |
+| `ergo` | `driver = "ergo"` | |
 | `ernie5` | `driver = "invoke"` | `driver_args = { format = "ernie" }` |
 | `falcon` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }`; size=7b_instruct: `driver_args = { format = "falcon" }` |
 | `flux(size=dev)` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `flux(size=schnell)` | `driver = "latent"` | `driver_args = { format = "plain" }` |
+| `xlm_roberta(size=bge_m3)` | `driver = "embed"` | |
 | `flux2(size=dev)` | `driver = "latent"` | `driver_args = { format = "flux2" }` |
 | `flux2(size=klein_4b)` | `driver = "latent"` | `driver_args = { format = "flux2_klein" }` |
 | `flux2(size=klein_9b)` | `driver = "latent"` | `driver_args = { format = "flux2_klein" }` |
@@ -144,8 +144,8 @@ template of its own.
 | `granite_docling` | `driver = "turns"` | `driver_args = { format = "granite_docling" }` |
 | `hunyuan4(size=mini)` | `driver = "hunyuan"` | |
 | `hunyuan4(size=preview)` | `driver = "hunyuan"` | |
+| `infix` | `driver = "turns"` | `driver_args = { stop = "<｜end▁of▁sentence｜>" }` |
 | `nomic_embed(size=gte_multilingual_base)` | `driver = "embed"` | `driver_args = { format = "gte" }` |
-| `infix_v1` | `driver = "turns"` | `driver_args = { stop = "<｜end▁of▁sentence｜>" }` |
 | `inkling` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
 | `inkling2` | `driver = "inkling"` | `driver_args = { format = "inkling2" }` |
 | `kimi_k3(size=k31_pro)` | `driver = "kimi"` | |
@@ -261,5 +261,5 @@ Where a release could not be held to its template:
 - `qwen3_*_2507`: the Instructs'. The Thinking releases share the configuration,
   and their template opens a thinking block this format does not.
 
-`haru_4b` is a speech model whose release has no text chat, so it has no line
+`haru` is a speech model whose release has no text chat, so it has no line
 here; `driver = "chatml"` with `format = "qwen35"` talks to it as text.

@@ -1,5 +1,6 @@
-# OWLv2 as a program: `owl2(c)` is the model a size's entry binds
-# (`MODEL = owl2(SIZE)`), `c` its dimensions. An open-vocabulary object
+# OWLv2 as a program: `model(size)` is the model of a size
+# (`SIZES`), `owl2(c)` that of dimensions `c`; importers/owl2.star reads
+# its releases. An open-vocabulary object
 # detector: a causal CLIP text encoder embedding the class queries, and a
 # CLIP ViT backbone with class-token feature fusion and per-patch class,
 # box and objectness heads, each read by its own value of the switch
@@ -10,10 +11,8 @@
 # (the group `dense`) at the compute dtype.
 
 load("./lib/attn.poem", "attend")
-load("./lib/checkpoints.poem", "read_expr", "read_weight")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm")
-load("./lib/reads.poem", "flattened")
 
 # CLIP's tokenizer: byte-level BPE over lowercased, NFC-normalized text, its
 # whitespace collapsed, each word's last piece ending in `</w>`; its split
@@ -180,64 +179,6 @@ def detection_tower(c):
 
     return module(s, forward)
 
-# How an OWLv2 checkpoint is laid out: Transformers'
-# `Owlv2ForObjectDetection`.
-
-def read_ln(b, ln, stem):
-    read_weight(b, ln.w, stem + ".weight")
-    read_weight(b, ln.bias, stem + ".bias")
-
-def read_b(b, proj, stem):
-    read_weight(b, proj.w, stem + ".weight")
-    read_weight(b, proj.bias, stem + ".bias")
-
-def read_enc_layer(b, blk, stem):
-    read_ln(b, blk.norm1, stem + ".layer_norm1")
-    read_b(b, blk.q, stem + ".self_attn.q_proj")
-    read_b(b, blk.k, stem + ".self_attn.k_proj")
-    read_b(b, blk.v, stem + ".self_attn.v_proj")
-    read_b(b, blk.out, stem + ".self_attn.out_proj")
-    read_ln(b, blk.norm2, stem + ".layer_norm2")
-    read_b(b, blk.fc1, stem + ".mlp.fc1")
-    read_b(b, blk.fc2, stem + ".mlp.fc2")
-
-def read_hf(b, s, c):
-    t = s.text
-    read_weight(b, t.tok_embed, "owlv2.text_model.embeddings.token_embedding.weight")
-    read_weight(b, t.pos_embed, "owlv2.text_model.embeddings.position_embedding.weight")
-    for l, blk in enumerate(t.layers):
-        read_enc_layer(b, blk, "owlv2.text_model.encoder.layers.{}".format(l))
-    read_ln(b, t.final_ln, "owlv2.text_model.final_layer_norm")
-    read_weight(b, t.text_proj, "owlv2.text_projection.weight")
-    read_expr(b, t.logit_scale, "owlv2.logit_scale", lambda: flattened("owlv2.logit_scale", [1]))
-
-    v = s.vision
-    # `patchify` lays a patch's columns channel-major, as the conv's
-    # `[out, c, p, p]` weight is stored: read flattened as it is.
-    pw = "owlv2.vision_model.embeddings.patch_embedding.weight"
-    read_expr(b, v.patch_embed, pw, lambda: flattened(pw, v.patch_embed.shape))
-    read_weight(b, v.class_embed, "owlv2.vision_model.embeddings.class_embedding")
-    pos_w = "owlv2.vision_model.embeddings.position_embedding.weight"
-    n_patches = c.grid_side * c.grid_side
-    read_expr(b, v.cls_pos_embed, pos_w, lambda: src(pos_w).slice(0, 0, 1).transmute([c.v_hidden], stored(pos_w)))
-    read_expr(b, v.pos_embed, pos_w, lambda: src(pos_w).slice(0, 1, n_patches))
-    read_ln(b, v.pre_ln, "owlv2.vision_model.pre_layernorm")
-    for l, blk in enumerate(v.layers):
-        read_enc_layer(b, blk, "owlv2.vision_model.encoder.layers.{}".format(l))
-    read_ln(b, v.post_ln, "owlv2.vision_model.post_layernorm")
-    read_weight(b, v.visual_proj, "owlv2.visual_projection.weight")
-
-    read_ln(b, v.det_ln, "layer_norm")
-    read_b(b, v.class_dense, "class_head.dense0")
-    read_b(b, v.class_scale, "class_head.logit_scale")
-    read_b(b, v.class_shift, "class_head.logit_shift")
-    read_b(b, v.box_dense0, "box_head.dense0")
-    read_b(b, v.box_dense1, "box_head.dense1")
-    read_b(b, v.box_dense2, "box_head.dense2")
-    read_b(b, v.obj_dense0, "objectness_head.dense0")
-    read_b(b, v.obj_dense1, "objectness_head.dense1")
-    read_b(b, v.obj_dense2, "objectness_head.dense2")
-
 def owl2(c):
     """The OWLv2 model of dimensions `c`; CLIP's tokenizer unless
     `c.tokenizer` states another (or none)."""
@@ -252,21 +193,85 @@ def owl2(c):
         s.text(inputs.on(fact.switch("reading", "text")))
         s.vision(inputs.on(fact.switch("reading", "detect")))
 
-    def checkpoints(b, s):
-        if s.tokenizer != None:
-            b.read_tokenizer(s.tokenizer, ["tokenizer.json", "vocab.json+merges.txt"])
-        return [
-            checkpoint(
-                "hf",
-                recognizes = lambda ckpt: has("owlv2.vision_model.embeddings.patch_embedding.weight") and has("objectness_head.dense2.weight"),
-                extra = lambda b, s: read_hf(b, s, c),
-            ),
-        ]
-
     # Imported to `target`, as the older package lays the family out: the
     # encoders' projections at it, the tables, embeddings and heads at the
     # compute dtype.
     def precisions(target):
         return {"dense": compute(target)}
 
-    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
+    return model(s, forward, dims = c, precisions = precisions)
+
+# The sizes `model(size)` names, each the dimensions `owl2(c)` is made of.
+SIZES = {
+    # OWLv2 base (google/owlv2-base-patch16-ensemble): a 12-layer CLIP text
+    # encoder and a 12-layer ViT-B/16 detection backbone over 960-pixel stills.
+    "base_patch16": struct(
+        vocab = 49408,
+        proj_dim = 512,
+        t_hidden = 512,
+        t_layers = 12,
+        t_heads = 8,
+        t_head_dim = 64,
+        t_inter = 2048,
+        t_max_pos = 16,
+        v_hidden = 768,
+        v_layers = 12,
+        v_heads = 12,
+        v_head_dim = 64,
+        v_inter = 3072,
+        patch = 16,
+        image_size = 960,
+        grid_side = 60,
+        eps = 1e-5,
+    ),
+    # OWLv2 large (google/owlv2-large-patch14-ensemble): a 12-layer CLIP text
+    # encoder and a 24-layer ViT-L/14 detection backbone over 1008-pixel stills.
+    "large_patch14": struct(
+        vocab = 49408,
+        proj_dim = 768,
+        t_hidden = 768,
+        t_layers = 12,
+        t_heads = 12,
+        t_head_dim = 64,
+        t_inter = 3072,
+        t_max_pos = 16,
+        v_hidden = 1024,
+        v_layers = 24,
+        v_heads = 16,
+        v_head_dim = 64,
+        v_inter = 4096,
+        patch = 14,
+        image_size = 1008,
+        grid_side = 72,
+        eps = 1e-5,
+    ),
+    # OWLv2's miniature: two-layer text and vision encoders at narrow widths
+    # over 128-pixel stills. Its checkpoint is synthetic: it ships no tokenizer
+    # of its own vocabulary.
+    "mini": struct(
+        vocab = 4096,
+        proj_dim = 256,
+        t_hidden = 256,
+        t_layers = 2,
+        t_heads = 4,
+        t_head_dim = 64,
+        t_inter = 512,
+        t_max_pos = 16,
+        v_hidden = 256,
+        v_layers = 2,
+        v_heads = 4,
+        v_head_dim = 64,
+        v_inter = 512,
+        patch = 16,
+        image_size = 128,
+        grid_side = 8,
+        eps = 1e-5,
+        tokenizer = None,
+    ),
+}
+
+def model(size = "base_patch16"):
+    """OWLv2 of the size `size` names (`SIZES`)."""
+    if size not in SIZES:
+        fail("OWLv2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return owl2(SIZES[size])

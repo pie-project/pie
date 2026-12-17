@@ -11,6 +11,7 @@ mod diffusion;
 mod gemma;
 mod gpt;
 mod llama;
+mod misc;
 mod moe;
 mod qwen;
 mod textenc;

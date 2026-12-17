@@ -57,9 +57,7 @@ const NO_TEXT: &[&str] = &[
     "moonshine",
     "nemotron_asr",
     "omnivoice",
-    "owl2_mini",
-    "owlv2_base_patch16_ensemble",
-    "owlv2_large_patch14_ensemble",
+    "owl2",
     "parakeet",
     "pi0",
     "qwen3_asr",
@@ -99,10 +97,8 @@ const NO_TEMPLATE: &[&str] = &[
     "deepseek3(size=v3_mini)",
     "deepseek3(size=v3p2_mini)",
     "deepseek4(size=v4_base)",
-    "ergo_mini",
     "gigachat4(size=mini)",
     "glm5(size=a12b)",
-    "infix_v1_mini",
     "kimi_k3(size=k3_fixture)",
     "kimi_k3(size=k3_tiny)",
 ];
@@ -110,7 +106,7 @@ const NO_TEMPLATE: &[&str] = &[
 /// Speech models whose release has no text chat. An operator can still state
 /// `driver = "chatml"`, `driver_args = { format = "qwen35" }` to talk to one as
 /// text.
-const SPEECH: &[&str] = &["haru_4b", "haru_4b_mini"];
+const SPEECH: &[&str] = &["haru"];
 
 /// Waiting for the `atem` driver, which writes the Muse releases' turns.
 const WAITING_FOR_ATEM: &[&str] = &["muse_glimmer", "muse_spark"];
