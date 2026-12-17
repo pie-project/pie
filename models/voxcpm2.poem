@@ -1,13 +1,9 @@
-# TRANSITION ONLY: the VoxCPM2 family sits under `lib/` (the shared helpers' place) while `../voxcpm2.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/voxcpm2.poem`.
-#
-# VoxCPM2 as a program: `voxcpm2(c)` is the model a size's entry binds
-# (`MODEL = voxcpm2(SIZE)`), `c` its dimensions. A MiniCPM causal base LM
-# with an FSQ bottleneck and stop head, a residual acoustic LM, a local
-# feature encoder and a local DiT flow-matching estimator, each its own
-# reading. Their projections state no dtype: the deployment's precisions
-# hold them.
+# VoxCPM2 as a program: `model(size)` is the model of the size `size` names
+# (`SIZES`). A MiniCPM causal base LM with an FSQ bottleneck and stop head, a
+# residual acoustic LM, a local feature encoder and a local DiT flow-matching
+# estimator, each its own reading. Their projections state no dtype: the
+# deployment's precisions hold them.
 
-load("./lib/checkpoints.poem", "read_expr", "read_tensor")
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add", "sinusoid")
 load("./lib/nn.poem", "rmsnorm", "swiglu")
@@ -217,74 +213,16 @@ def feat_decoder(c, dt):
 
     return module(s, forward)
 
-# How a release checkpoint is laid out.
-
-def checkpoints(b, s, c):
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-
-    def read_b(reads, proj, stem):
-        read_tensor(reads, proj.w, stem + ".weight")
-        read_tensor(reads, proj.bias, stem + ".bias")
-
-    def read_stack(reads, layers, norm, pfx):
-        for l, layer in enumerate(layers):
-            p = lambda leaf: "{}layers.{}.{}".format(pfx, l, leaf)
-            read_tensor(reads, layer.attn_norm.w, p("input_layernorm.weight"))
-            read_tensor(reads, layer.q, p("self_attn.q_proj.weight"))
-            read_tensor(reads, layer.k, p("self_attn.k_proj.weight"))
-            read_tensor(reads, layer.v, p("self_attn.v_proj.weight"))
-            read_tensor(reads, layer.o, p("self_attn.o_proj.weight"))
-            read_tensor(reads, layer.mlp_norm.w, p("post_attention_layernorm.weight"))
-            read_tensor(reads, layer.mlp.gate, p("mlp.gate_proj.weight"))
-            read_tensor(reads, layer.mlp.up, p("mlp.up_proj.weight"))
-            read_tensor(reads, layer.mlp.down, p("mlp.down_proj.weight"))
-        read_tensor(reads, norm.w, pfx + "norm.weight")
-
-    def read(reads, m):
-        read_tensor(reads, m.base.embed, "base_lm.embed_tokens.weight")
-        read_b(reads, m.base.enc_to_lm, "enc_to_lm_proj")
-        read_stack(reads, m.base.layers, m.base.norm, "base_lm.")
-        read_b(reads, m.base.fsq_in, "fsq_layer.in_proj")
-        read_b(reads, m.base.fsq_out, "fsq_layer.out_proj")
-        read_b(reads, m.base.stop_proj, "stop_proj")
-        read_tensor(reads, m.base.stop_head, "stop_head.weight")
-        read_b(reads, m.base.lm_to_dit, "lm_to_dit_proj")
-
-        read_b(reads, m.res.fusion, "fusion_concat_proj")
-        read_stack(reads, m.res.layers, m.res.norm, "residual_lm.")
-        read_b(reads, m.res.res_to_dit, "res_to_dit_proj")
-
-        read_b(reads, m.enc.in_proj, "feat_encoder.in_proj")
-        st = "feat_encoder.special_token"
-        read_expr(reads, m.enc.special_token, st, lambda: src(st).transmute([1, c.dit_dim], stored(st)))
-        read_stack(reads, m.enc.layers, m.enc.norm, "feat_encoder.encoder.")
-
-        read_b(reads, m.dec.in_proj, "feat_decoder.estimator.in_proj")
-        read_b(reads, m.dec.cond_proj, "feat_decoder.estimator.cond_proj")
-        read_b(reads, m.dec.time_mlp.linear_1, "feat_decoder.estimator.time_mlp.linear_1")
-        read_b(reads, m.dec.time_mlp.linear_2, "feat_decoder.estimator.time_mlp.linear_2")
-        read_b(reads, m.dec.delta_time_mlp.linear_1, "feat_decoder.estimator.delta_time_mlp.linear_1")
-        read_b(reads, m.dec.delta_time_mlp.linear_2, "feat_decoder.estimator.delta_time_mlp.linear_2")
-        read_stack(reads, m.dec.layers, m.dec.norm, "feat_decoder.estimator.decoder.")
-        read_b(reads, m.dec.out_proj, "feat_decoder.estimator.out_proj")
-
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda chk: has("base_lm.embed_tokens.weight") and has("feat_decoder.estimator.out_proj.weight") and has("residual_lm.norm.weight"),
-            extra = lambda b, s: read(b, s),
-        ),
-    ]
-
-def voxcpm2(c):
-    """The model of dimensions `c`."""
+def voxcpm2(c, kv_dt = None):
+    """The model of dimensions `c`, its kv rows kept at `kv_dt`, the
+    deployment's kv dtype where None."""
     # The weights stating no dtype the deployment's precisions hold; its kv
     # rows are kept at its kv dtype.
     dt = None
     s = struct(
         tokenizer = TOKENIZER,
-        base = base_lm(c, dt, None),
-        res = residual_lm(c, dt, None),
+        base = base_lm(c, dt, kv_dt),
+        res = residual_lm(c, dt, kv_dt),
         enc = feat_encoder(c, dt),
         dec = feat_decoder(c, dt),
     )
@@ -300,4 +238,59 @@ def voxcpm2(c):
         s.enc(reading("feat_encode"))
         s.dec(reading("feat_decode"))
 
-    return model(s, forward, checkpoints = lambda b, s: checkpoints(b, s, c))
+    return program(s, forward, dims = c)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # VoxCPM2 (`openbmb/VoxCPM2`): hierarchical continuous-latent TTS.
+    "2b": struct(
+        layers = 28,
+        vocab = 73448,
+        hidden = 2048,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 128,
+        inter = 6144,
+        fsq_dim = 512,
+        res_layers = 8,
+        feat_dim = 64,
+        dit_dim = 1024,
+        dit_heads = 16,
+        dit_kv_heads = 2,
+        dit_head_dim = 128,
+        dit_ffn = 4096,
+        enc_layers = 12,
+        dit_layers = 12,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+    # A miniature: few layers and narrow widths, for tests.
+    "mini": struct(
+        layers = 2,
+        vocab = 4096,
+        hidden = 512,
+        q_heads = 8,
+        kv_heads = 2,
+        head_dim = 64,
+        inter = 1024,
+        fsq_dim = 128,
+        res_layers = 2,
+        feat_dim = 64,
+        dit_dim = 256,
+        dit_heads = 4,
+        dit_kv_heads = 2,
+        dit_head_dim = 64,
+        dit_ffn = 512,
+        enc_layers = 2,
+        dit_layers = 2,
+        theta = 10000.0,
+        eps = 1e-5,
+    ),
+}
+
+def model(size = "2b", kv_dtype = None):
+    """VoxCPM2 of the size `size` names (`SIZES`), its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("VoxCPM2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return voxcpm2(SIZES[size], getattr(dtype, kv_dtype) if kv_dtype != None else None)

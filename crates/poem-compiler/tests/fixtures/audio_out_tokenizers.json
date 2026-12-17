@@ -105,7 +105,7 @@
  {
   "source": "openbmb/VoxCPM2 tokenizer.json and tokenization_voxcpm2.py",
   "entries": [
-   "voxcpm2_2b.poem"
+   "voxcpm2(size=2b)"
   ],
   "vocab": 73448,
   "kind": {

@@ -138,8 +138,6 @@ const NO_TEXT: &[&str] = &[
     "vjepa2_mini",
     "vjepa2_vitg_fpc64_256",
     "vjepa2_vitl_fpc64_256",
-    "voxcpm2_2b",
-    "voxcpm2_mini",
     "wan21_t2v_1p3b",
     "wan22_mini_d128",
     "wan22_mini_nano",
