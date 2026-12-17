@@ -70,7 +70,7 @@ const NO_TEXT: &[&str] = &[
     "flux1_mini",
     "flux3_klein",
     "flux3_klein_mini",
-    "gemma4_diffusion_26b_a4b",
+    "gemma4_diffusion",
     "granite_docling_2b",
     "granite_docling_2b_mini",
     "hunyuan_video_13b",

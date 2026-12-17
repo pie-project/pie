@@ -1,7 +1,6 @@
-# TRANSITION ONLY: the DiffusionGemma family sits under `lib/` (the shared helpers' place) while `../gemma4_diffusion.poem` still serves its specs; once they move, that file goes and this one becomes `models/gemma4_diffusion.poem`.
-#
-# DiffusionGemma as a program: `diffusion_gemma(c)` is the model a size's
-# entry binds, `c` its dimensions. Gemma 4 26B-A4B's trunk as a
+# DiffusionGemma: `def model(size, layers, experts, kv_dtype)` is the
+# program its arguments name, `diffusion_gemma(c)` the model of dimensions
+# `c`. Gemma 4 26B-A4B's trunk as a
 # block-diffusion text model: one switch `mode`, `encode` (causal, the
 # prompt's rows) or `denoise` (bidirectional, a canvas's rows, each embedding
 # mixed with a self-conditioning signal: the soft embedding of the previous
@@ -12,13 +11,13 @@
 # Its weights state no dtype: the deployment's precisions hold them, by group:
 # `proj` (attention and the dense MLP), `experts` and `router` (routed),
 # `selfcond` (the self-conditioning MLP), `table` (the embedding, at the
-# compute dtype under an import). Its kv rows are kept at the deployment's kv
-# dtype.
+# compute dtype under an import). Its kv rows are kept at the `kv_dtype` it
+# is given, else at the deployment's kv dtype. `importers/gemma4_diffusion.star`
+# reads a release onto it.
 
 load("./lib/attn.poem", "logit_softcap", _attend = "attend")
-load("./lib/checkpoints.poem", "read_tensor")
 load("./lib/elemwise.poem", "residual_add")
-load("./gemma4.poem", "TOKENIZER", "read_routed")
+load("./gemma4.poem", "TOKENIZER")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_no_scale")
@@ -168,56 +167,6 @@ def decoder_layer(c, is_global, experts, kv):
 
     return module(s, forward)
 
-# How a DiffusionGemma checkpoint is laid out: Hugging Face safetensors under
-# `model.decoder.`.
-
-TRUNK = "model.decoder."
-
-def read_hf(b, s, c):
-    read = lambda w, name: read_tensor(b, w, name)
-    at = lambda leaf: TRUNK + leaf
-    read(s.embed, at("embed_tokens.weight"))
-    read(s.final_norm.w, at("norm.weight"))
-    for l, w in enumerate(s.layers):
-        n = lambda leaf: "{}layers.{}.{}".format(TRUNK, l, leaf)
-        read(w.attn_norm.w, n("input_layernorm.weight"))
-        read(w.post_attn_norm.w, n("post_attention_layernorm.weight"))
-        read(w.pre_ffw_norm.w, n("pre_feedforward_layernorm.weight"))
-        read(w.post_ffw_norm.w, n("post_feedforward_layernorm.weight"))
-        read(w.attn.q_norm.w, n("self_attn.q_norm.weight"))
-        read(w.attn.k_norm.w, n("self_attn.k_norm.weight"))
-        k = n("self_attn.k_proj.weight")
-        v = n("self_attn.v_proj.weight")
-        read(w.attn.q, n("self_attn.q_proj.weight"))
-        read(w.attn.k, k)
-        # A layer whose values are its keys stores no `v_proj`.
-        probing = not b.reads_weights
-        if probing or has(v):
-            read(w.attn.v, v)
-        if probing or not has(v):
-            read(w.attn.v, k)
-        read(w.attn.o, n("self_attn.o_proj.weight"))
-        read(w.mlp.gate, n("mlp.gate_proj.weight"))
-        read(w.mlp.up, n("mlp.up_proj.weight"))
-        read(w.mlp.down, n("mlp.down_proj.weight"))
-        read_routed(b, w.moe, n, c.hidden)
-        read(w.scalar, n("layer_scalar"))
-    sc = s.self_cond
-    read(sc.pre_norm.w, at("self_conditioning.pre_norm.weight"))
-    read(sc.mlp.gate, at("self_conditioning.gate_proj.weight"))
-    read(sc.mlp.up, at("self_conditioning.up_proj.weight"))
-    read(sc.mlp.down, at("self_conditioning.down_proj.weight"))
-
-def checkpoints(b, s, c):
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has(TRUNK + "self_conditioning.pre_norm.weight"),
-            extra = lambda b, s: read_hf(b, s, c),
-        ),
-    ]
-
 def diffusion_gemma(c, layers = None, experts = None):
     """The DiffusionGemma model of dimensions `c`, `layers` deep and
     `experts` wide (`c`'s if none: a miniature reads its checkpoint's
@@ -228,9 +177,10 @@ def diffusion_gemma(c, layers = None, experts = None):
     root = f32(sqrt(c.hidden))
 
     def kv_state(is_global):
+        kv = getattr(c, "kv", None)
         if is_global:
-            return state([tokens, 2, c.global_kv_heads, c.global_head_dim])
-        return state([tokens, 2, c.kv_heads, c.head_dim])
+            return state([tokens, 2, c.global_kv_heads, c.global_head_dim], kv)
+        return state([tokens, 2, c.kv_heads, c.head_dim], kv)
 
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
@@ -266,9 +216,55 @@ def diffusion_gemma(c, layers = None, experts = None):
             "router": dtype.u8g64 if target == dtype.u4g64 else target,
         }
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = lambda b, s: checkpoints(b, s, c),
+        dims = amended(c, layers = layers, experts = experts),
         precisions = precisions,
     )
+
+SIZES = {
+    # Gemma 4 26B-A4B as a block-diffusion text model, self-conditioned
+    # through a GeGLU residual gate.
+    "26b_a4b": struct(
+        layers = 30,
+        vocab = 262144,
+        hidden = 2816,
+        q_heads = 16,
+        kv_heads = 8,
+        global_kv_heads = 2,
+        inter = 2112,
+        window = 1024,
+        full_every = 6,
+        head_dim = 256,
+        global_head_dim = 512,
+        global_rotary_dim = 128,
+        theta_local = 10000.0,
+        theta_global = 1000000.0,
+        sm_scale = 1.0,
+        softcap = 30.0,
+        norm_eps = 1e-6,
+        experts = 128,
+        top_k = 8,
+        moe_inter = 704,
+        self_cond_taps = 64,
+    ),
+}
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+def model(size = "26b_a4b", layers = None, experts = None, kv_dtype = None):
+    """DiffusionGemma of the size `size` names (`SIZES`), `layers` deep and
+    `experts` routed experts wide where they are given (a miniature reading
+    its checkpoint's first), its kv rows at the dtype `kv_dtype` names
+    (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("DiffusionGemma is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return diffusion_gemma(c, layers = layers, experts = experts)
