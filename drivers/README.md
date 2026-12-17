@@ -155,6 +155,7 @@ template of its own.
 | `gpt2` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `gpt_neox` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `gpt_oss` | `driver = "harmony"` | |
+| `granite_docling` | `driver = "turns"` | `driver_args = { format = "granite_docling" }` |
 | `gte_multilingual_base` | `driver = "embed"` | `driver_args = { format = "gte" }` |
 | `hunyuan4(size=mini)` | `driver = "hunyuan"` | |
 | `hunyuan4(size=preview)` | `driver = "hunyuan"` | |
