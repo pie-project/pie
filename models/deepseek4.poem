@@ -740,7 +740,6 @@ def mtp_head(c):
         proposal = ops.linear.lm_head(ops.gather.rows(y, drafted.readout_rows()), head_mod)
         output("mtp.logits", proposal)
         output("mtp.drafts", ops.sampling.argmax([proposal]))
-        draft_depth(1)
 
     return module(s, forward)
 

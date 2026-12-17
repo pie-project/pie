@@ -166,7 +166,6 @@ def qwen36_bonsai(c, layers = None, yarn = None):
             proposal = logits.on(fact.drafts)
             output("mtp.logits", proposal)
             output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
-            draft_depth(1)
         output("logits", logits)
 
     # Imported to `target`, as the older package lays it out: the table and
