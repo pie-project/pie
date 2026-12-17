@@ -182,8 +182,8 @@
  {
   "source": "tiiuae/falcon-7b tokenizer.json",
   "entries": [
-   "falcon_7b.poem",
-   "falcon_40b.poem"
+   "falcon(size=7b).poem",
+   "falcon(size=40b).poem"
   ],
   "vocab": 65024,
   "split": null,
@@ -196,7 +196,7 @@
  {
   "source": "tiiuae/falcon-11B tokenizer.json",
   "entries": [
-   "falcon_11b.poem"
+   "falcon(size=11b).poem"
   ],
   "vocab": 65024,
   "split": null,
@@ -329,7 +329,7 @@
  {
   "source": "tiiuae/falcon-7b-instruct tokenizer.json",
   "entries": [
-   "falcon_7b_instruct.poem"
+   "falcon(size=7b_instruct).poem"
   ],
   "vocab": 65024,
   "split": null,
