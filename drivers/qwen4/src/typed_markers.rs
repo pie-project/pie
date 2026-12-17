@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::prompt;
 
-use golden::marked::{ADDED, PICTURE, encode, shown};
+use marked::{ADDED, PICTURE, encode, shown};
 
 fn request(body: &Value) -> ChatRequest {
     let envelope = Incoming::parse(&json!({ "body": body }).to_string()).unwrap();

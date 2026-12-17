@@ -951,7 +951,7 @@ mod tests {
     use super::*;
 
     use crate::{Role, ToolCall};
-    pub(super) use golden::marked::{encode, shown};
+    pub(super) use marked::{encode, shown};
 
     /// What `write` writes, as plain text.
     fn text(write: impl FnOnce(&mut Pieces)) -> String {

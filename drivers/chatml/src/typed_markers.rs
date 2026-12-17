@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 use crate::prompt;
 use crate::template::{Specials, Template, ToolSyntax, Variant};
 
-use golden::marked::{ADDED, PICTURE, encode, shown};
+use marked::{ADDED, PICTURE, encode, shown};
 
 pub fn specials() -> Specials {
-    Specials::find(golden::marked::id).unwrap()
+    Specials::find(marked::id).unwrap()
 }
 
 /// The formats of `args`.
