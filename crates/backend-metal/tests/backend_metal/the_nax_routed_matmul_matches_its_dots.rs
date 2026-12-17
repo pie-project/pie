@@ -34,7 +34,7 @@ moe.tile_rows = [{ value = 64 }]
         false,
     );
     // (experts, tokens, fan-out, K, N, MXFP4, bias): experts whose last tile is part padding,
-    // a half and one and a half column slices.
+    // over one to three 64-column slices.
     let cases = [
         (4u32, 160u32, 2u32, 128u32, 128u32, false, false),
         (6, 70, 2, 192, 192, false, false),
