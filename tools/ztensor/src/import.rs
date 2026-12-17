@@ -2735,6 +2735,89 @@ MODEL = model(
         assert_eq!(carried(), tokenizer::canonical::OBJECTS.len());
     }
 
+    /// A program declaring a projection at a quantized dtype is imported as
+    /// it declares it: a release's bf16 projection lands as a u4g64 plane,
+    /// for no deployment. Qwen 3.5's `dtype` declares its trunk's so.
+    #[test]
+    fn a_projection_declared_u4g64_is_imported_to_a_u4g64_plane() {
+        let declared = poem_compiler::catalog::parse("qwen35(size=tiny,dtype=u4g64)-bf16-kv-bf16")
+            .expect("qwen35 takes a dtype")
+            .declared_weights()
+            .expect("declared");
+        let at = |name: &str| {
+            declared
+                .iter()
+                .find(|w| w.name == name)
+                .unwrap_or_else(|| panic!("`{name}` is declared"))
+                .dtype
+        };
+        assert_eq!(at("layers.3.attn.qg_proj"), poem::Dtype::U4g64);
+        assert_eq!(at("layers.0.gdn.in_qkv"), poem::Dtype::U4g64);
+        assert_eq!(at("layers.0.mlp.down"), poem::Dtype::U4g64);
+        assert_eq!(at("embed"), poem::Dtype::Bf16);
+
+        let _served = SERVED
+            .lock()
+            .expect("another import test failed while serving its program");
+        let home = tempfile::tempdir().expect("home");
+        let entry = home.path().join("tiny_u4.poem");
+        std::fs::write(
+            &entry,
+            r#"
+def forward(s, inputs):
+    output("logits", s.head(s.embed(inputs.tokens())))
+
+def checkpoints(b, s):
+    b.read(s.embed, "embed.weight")
+    b.read(s.head, "head.weight")
+
+MODEL = model(
+    struct(embed = embed(64, 64), head = linear(64, 64, dtype.u4g64), layers = [1]),
+    forward,
+    checkpoints = checkpoints,
+)
+"#,
+        )
+        .expect("entry");
+        let snapshot = home.path().join("snapshot");
+        std::fs::create_dir_all(&snapshot).expect("snapshot");
+        let header = r#"{"embed.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[0,8192]},"head.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[8192,16384]}}"#;
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.extend(std::iter::repeat_n(0u8, 16384));
+        std::fs::write(snapshot.join("model.safetensors"), file).expect("weights");
+        let artifact = home.path().join("tiny_u4.zt");
+        run(
+            ImportOptions {
+                source: snapshot.to_string_lossy().into_owned(),
+                spec: Some(SpecTarget {
+                    arch: runtime::arch::Arch::new(&entry.to_string_lossy(), poem::Args::new()),
+                    importer: None,
+                }),
+                out: Some(artifact.clone()),
+                force: true,
+                ..ImportOptions::default()
+            },
+            &mut NoopObserver,
+        )
+        .unwrap_or_else(|why| panic!("{why:#}"));
+        let src = checkpoint::file::snapshot::open(&artifact).expect("open");
+        let formats = poem_compiler::catalog::artifact_formats(&src)
+            .expect("formats")
+            .expect("stated");
+        assert_eq!(
+            formats.get("head"),
+            Some(&poem::Dtype::U4g64),
+            "{formats:?}"
+        );
+        assert_eq!(
+            formats.get("embed"),
+            Some(&poem::Dtype::Bf16),
+            "{formats:?}"
+        );
+        runtime::catalog::clear_program();
+    }
+
     #[test]
     fn a_program_s_target_imports_to_an_artifact_its_entry_serves_as_stored() {
         let _served = SERVED
