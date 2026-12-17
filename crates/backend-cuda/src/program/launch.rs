@@ -1002,7 +1002,8 @@ fn temporary_bytes(plan: &LaunchStagePlan, descriptors: &[ValueDesc], blocks: &[
             let need = block_temporary(plan, descriptors, region);
             if region.kind == RegionKind::Generated && splits_rows(region, rows) {
                 // A split row's blocks fold in shared memory: only the row's
-                // first level of partials lies here, a row's area each,
+                // second level (a word a run of 32 chunks) lies here, a row's
+                // area each,
                 // whatever its split (its kernel strides the area by row).
                 return need
                     .checked_next_multiple_of(SCRATCH_ALIGN)
@@ -1097,7 +1098,13 @@ fn launches<'a>(plan: &'a LaunchStagePlan, blocks: &[u32], temporary: u64) -> La
             .fused
             .iter()
             .zip(blocks)
-            .map(|(region, &blocks)| Launch::of_region(region, blocks))
+            .map(|(region, &blocks)| {
+                // What it reads past its inputs (the roots of the chains it
+                // evaluates where they lie) holds through it too.
+                let mut launch = Launch::of_region(region, blocks);
+                launch.held.extend(region.holds.iter().copied());
+                launch
+            })
             .collect(),
         hollow: plan
             .fused
@@ -2480,6 +2487,30 @@ mod tests {
             ]
         }
 
+        /// Compat's prompt scoring of `len` positions: each row's
+        /// log-softmax, the target's logprob and rank, and the row's top
+        /// token, over the readout rows.
+        pub fn score(vocab: u32, len: u32) -> Traced {
+            let (mut b, _) = builder(vocab);
+            b.bind_port(Port::Readout, leak(Channel::seeded([len], dtype::u32)));
+            let targets = leak(Channel::seeded([len], dtype::i32));
+            let chosen_out = leak(Channel::new([len], dtype::f32));
+            let rank_out = leak(Channel::new([len], dtype::f32));
+            let tv = leak(Channel::new([len, 1], dtype::f32));
+            let ti = leak(Channel::new([len, 1], dtype::i32));
+            b.stage(Stage::Epilogue, move || {
+                let lp = log_softmax(reshape(intrinsics::output(0, "logits"), [len, vocab]));
+                let chosen = scalar_gather(&lp, targets.take());
+                let likelier = gt(&lp, broadcast(reshape(&chosen, [len, 1]), [len, vocab]));
+                rank_out.put(reduce_sum(cast(&likelier, dtype::f32)) + 1.0f32);
+                chosen_out.put(&chosen);
+                let (v, i) = top_k(&lp, 1);
+                tv.put(&v);
+                ti.put(cast(&i, dtype::i32));
+            });
+            b.build().expect("score traces")
+        }
+
         /// The program's stages as compiled, and the package built of them.
         pub fn compiled(traced: &Traced, vocab: u32) -> (Vec<CompiledStage>, LaunchPackage) {
             let caps = EngineCaps {
@@ -2497,18 +2528,23 @@ mod tests {
     /// No generated kernel of the programs inferlets ship names the bytes
     /// of a value its stage states to take none (a generated kernel
     /// addresses a value as `offsets[<its id>]` and no other way), and no
-    /// such value is one a region is handed, hands on or puts. A greedy or
-    /// a Gumbel-max lane, whose one argmax scans the model's row, holds no
-    /// row of the vocabulary at all.
+    /// such value is one a region puts, or is handed or hands on but one
+    /// its readers evaluate where it lies. A greedy or a Gumbel-max lane,
+    /// whose one argmax scans the model's row, holds no row of the
+    /// vocabulary at all, and neither does a prompt's scoring pass, whose
+    /// log-softmax its readers evaluate where it lies.
     #[test]
     fn no_kernel_names_a_value_that_takes_no_bytes() {
         let vocab = shipped::QWEN_VOCAB;
         let mut unwritten_rows = Vec::new();
-        for (name, traced) in shipped::all(vocab) {
+        let mut programs = shipped::all(vocab);
+        programs.push(("score", shipped::score(vocab, 40)));
+        for (name, traced) in programs {
             let (stages, package) = shipped::compiled(&traced, vocab);
             let ([stage], [plan]) = (&stages[..], &package.plans[..]) else {
                 panic!("{name}: one stage");
             };
+            let rows = eta_compiler::codegen::cuda::rows::Rows::of(stage);
             let descriptors = describe_values(plan, Extents::default()).expect("static shapes");
             let laid = lay_out(plan, &descriptors).expect("fits");
             let hollow: Vec<u32> = plan
@@ -2520,9 +2556,10 @@ mod tests {
                 assert_eq!(laid.values[value as usize], 0, "{name}: value {value}");
                 for region in &plan.fused {
                     assert!(
-                        !region.inputs.contains(&value)
-                            && !region.outputs.contains(&value)
-                            && region.sinks.iter().all(|sink| sink.value != value),
+                        region.sinks.iter().all(|sink| sink.value != value)
+                            && (rows.read_in_place(value).is_some()
+                                || !region.inputs.contains(&value)
+                                    && !region.outputs.contains(&value)),
                         "{name}: value {value} takes no bytes and a region holds it"
                     );
                 }
@@ -2552,7 +2589,42 @@ mod tests {
                 unwritten_rows.push(name);
             }
         }
-        assert_eq!(unwritten_rows, ["gumbel-max", "greedy"]);
+        assert_eq!(unwritten_rows, ["gumbel-max", "greedy", "score"]);
+    }
+
+    /// A prompt's scoring epilogue, as the compat inferlet writes it: each
+    /// row's log-softmax, the target's logprob and rank among the row, and
+    /// the row's likeliest token. Its `[rows, vocab]` values are read where
+    /// they lie and its reductions keep a word a run of 32 chunks, so a pass
+    /// takes scratch a row less than one first level of a reduction over
+    /// the row (a word a chunk of 32 elements), not planes of its
+    /// vocabulary: a long prompt's pass fits the lane's scratch.
+    #[test]
+    fn a_scoring_epilogue_writes_no_plane_of_its_vocabulary() {
+        // Qwen3.6's and GigaChat4's vocabularies, and a short and a long pass.
+        for vocab in [248_320u32, 128_256] {
+            for read in [40u32, 512] {
+                let (_, package) = shipped::compiled(&shipped::score(vocab, read), vocab);
+                let [plan] = &package.plans[..] else {
+                    panic!("one stage");
+                };
+                let extents = Extents {
+                    sampled_rows: read,
+                    row_count: read,
+                    token_count: read,
+                    ..Extents::default()
+                };
+                let scratch = scratch_bytes(plan, extents).expect("fits");
+                let first_level = u64::from(read)
+                    * 4
+                    * eta_compiler::codegen::launch::reduction_chunks(u64::from(vocab));
+                assert!(
+                    scratch < first_level,
+                    "{read} rows of {vocab}: {scratch} bytes of scratch, a first level of a \
+                     reduction over them is {first_level}"
+                );
+            }
+        }
     }
 
     /// The kernel steps a block's arena and a lane's span as the launcher

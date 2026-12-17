@@ -1403,9 +1403,30 @@ inline uint m4_fold_chunk(uint tag, uint dtype, uint bits) {
 
 #define M4_REDUCE_CHUNKS_PER_GROUP 4u
 
-inline void m4_reduce_two_levels(
+// A row's elements as a reduction folds them, where they are stored: each
+// read as its bits (a bf16 one widened to its f32's), or, where a centre
+// is stated, exp(x - centre[row]) of it: a log-softmax's sum of
+// exponentials from its row itself.
+struct M4PlaneLoad {
+  const device uchar* input;
+  uint last;
+  uint dtype;
+  const device uchar* center;
+  uint center_dtype;
+  uint bits(uint row, uint at) const {
+    const uint held = m4_element_bits(input, row * last + at, dtype);
+    if (center == nullptr) return held;
+    return as_type<uint>(precise::exp(m1_bits_f(held, dtype == 5u ? 0u : dtype) - m1_load_f(center, row, center_dtype)));
+  }
+};
+
+// A row reduction over `d`'s rows, level by level: level 0 folds what
+// `load.bits(row, at)` reads of each row (an element where it is stored,
+// or one computed where it is read), each later level the one before's.
+template <typename Load>
+inline void m4_reduce_two_levels_by(
     uint tag,
-    const device uchar* input,
+    Load load,
     device uchar* output,
     device uchar* temporary,
     const M1ValueDesc d,
@@ -1415,15 +1436,15 @@ inline void m4_reduce_two_levels(
     uint threads,
     threadgroup M1ArgmaxCandidate* tgbuf,
     uint simd_lane,
-    uint simd_id,
-    // Where stated, level 0 reads exp(x - center[row]) for x, both read
-    // through their dtypes: a log-softmax's sum of exponentials from its
-    // row itself.
-    const device uchar* center = nullptr,
-    uint center_dtype = 0u) {
+    uint simd_id) {
   const uint count = m4_reduce_count(d.last, level);
   const uint chunks = (count + 31u) / 32u;
-  const uint pitch = (d.last + 31u) / 32u;
+  // A dispatch folds two levels, so the most it leaves a row is what the
+  // first leaves: a word every 32 * 32 elements. Dispatches write the two
+  // planes in turn, each reading what the one before wrote.
+  const uint pitch = (d.last + 1023u) / 1024u;
+  const uint read_plane = ((level >> 1u) + 1u) & 1u;
+  const uint write_plane = (level >> 1u) & 1u;
   const uint next_chunks = (chunks + 31u) / 32u;
   const uint identity = m4_reduce_identity(tag, d.dtype);
   const device uint* plane = reinterpret_cast<const device uint*>(temporary);
@@ -1437,10 +1458,8 @@ inline void m4_reduce_two_levels(
         result[row] = identity;
       } else {
         result[row] = level == 0u
-            ? (center != nullptr
-                   ? as_type<uint>(precise::exp(m1_load_f(input, row * d.last, d.dtype) - m1_load_f(center, row, center_dtype)))
-                   : m4_element_bits(input, row * d.last, d.dtype))
-            : plane[((level - 1u) & 1u) * d.rows * pitch + row * pitch];
+            ? load.bits(row, 0u)
+            : plane[read_plane * d.rows * pitch + row * pitch];
       }
     }
     return;
@@ -1457,22 +1476,15 @@ inline void m4_reduce_two_levels(
   const uint simds = threads / 32u;
   const uint rounds = span / simds;
   {
-    const device uint* src = level == 0u
-        ? reinterpret_cast<const device uint*>(input) + row * d.last
-        : plane + ((level - 1u) & 1u) * d.rows * pitch + row * pitch;
-    const float centre = (level == 0u && center != nullptr) ? m1_load_f(center, row, center_dtype) : 0.0f;
+    const device uint* src = plane + read_plane * d.rows * pitch + row * pitch;
 
     uint held[8];
     for (uint k = 0; k < 8u; ++k) {
       const uint chunk = group * span + simd_id + k * simds;
       const uint at = chunk * 32u + simd_lane;
       held[k] = (k < rounds && chunk < chunks && at < count)
-          ? (level == 0u ? m4_element_bits(input, row * d.last + at, d.dtype) : src[at])
+          ? (level == 0u ? load.bits(row, at) : src[at])
           : identity;
-      // A bf16 element is read widened to its f32's bits.
-      if (level == 0u && center != nullptr && k < rounds && chunk < chunks && at < count) {
-        held[k] = as_type<uint>(precise::exp(m1_bits_f(held[k], d.dtype == 5u ? 0u : d.dtype) - centre));
-      }
     }
     for (uint k = 0; k < 8u; ++k) {
       if (k < rounds) {
@@ -1486,12 +1498,43 @@ inline void m4_reduce_two_levels(
       const uint folded = m4_fold_chunk(tag, d.dtype, tg[simd_id * 32u + simd_lane]);
       if (simd_lane == 0u && next_chunk < next_chunks) {
         if (next_chunks == 1u) result[row] = folded;
-        else planes[((level + 1u) & 1u) * d.rows * pitch + row * pitch + next_chunk] = folded;
+        else planes[write_plane * d.rows * pitch + row * pitch + next_chunk] = folded;
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
+
+inline void m4_reduce_two_levels(
+    uint tag,
+    const device uchar* input,
+    device uchar* output,
+    device uchar* temporary,
+    const M1ValueDesc d,
+    uint level,
+    uint group,
+    uint tid,
+    uint threads,
+    threadgroup M1ArgmaxCandidate* tgbuf,
+    uint simd_lane,
+    uint simd_id,
+    const device uchar* center = nullptr,
+    uint center_dtype = 0u) {
+  m4_reduce_two_levels_by(tag, M4PlaneLoad{input, d.last, d.dtype, center, center_dtype}, output,
+                          temporary, d, level, group, tid, threads, tgbuf, simd_lane, simd_id);
+}
+
+// What a chain read where it lies reads from (`rows.rs`): the lane's
+// scratch and tables, and the readout plane where it landed.
+struct M4Rows {
+  device uchar* scratch;
+  const device uint* offsets;
+  const device M1ValueDesc* descriptors;
+  const device M1OpParams* lane_params;
+  const device bfloat* logits;
+  const device uint* row_indices;
+  uint row_base;
+};
 
 
 inline void m4_reduce_partial(
