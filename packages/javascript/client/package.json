@@ -16,5 +16,8 @@
   "dependencies": {
     "@noble/hashes": "^2.2.0",
     "msgpack-lite": "^0.2.4"
+  },
+  "devDependencies": {
+    "ws": "^8.23.3"
   }
 }

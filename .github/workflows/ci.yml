@@ -117,11 +117,12 @@ jobs:
       # them: most of them plan the shipping models (`target::searched`), a
       # floorplan search of minutes each that the one process keeps for every
       # later test, where nextest's process a test would search them again
-      # for each.
+      # for each. Its integration tests plan full models and stay off this
+      # runner.
       - name: cargo test
         run: |
-          cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --no-fail-fast \
-            -E 'not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs)) & not (package(backend-cerebras) & kind(lib))'
+          cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --exclude backend-cerebras --no-fail-fast \
+            -E 'not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs))'
           # (its binary as the build above made it: `cargo test -p` would
           # unify features anew and rebuild)
           bin=$(cargo test --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --lib --no-run --message-format=json \

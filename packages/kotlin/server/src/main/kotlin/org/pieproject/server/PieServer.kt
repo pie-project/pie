@@ -66,7 +66,7 @@ public class PieServer private constructor(private val handle: Long) : AutoClose
         /**
          * The drivers that answer the HTTP API, each at a path prefix
          * (`mapOf("/" to Route("chatml.wasm", args))`), as `pie serve`'s
-         * `[routes]`. null mounts none: only `/_pie/*` answers.
+         * `[routes]`. null mounts none: only the `/_pie/` routes answer.
          */
         @SerialName("routes") public var routes: Map<String, Route>? = null
         /** The `share/pie` the runtime loads its policies, drivers and models from: [unpackShare]'s. */

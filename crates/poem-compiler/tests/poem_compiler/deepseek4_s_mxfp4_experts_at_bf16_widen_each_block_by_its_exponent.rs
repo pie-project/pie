@@ -105,6 +105,7 @@ fn deepseek4_s_mxfp4_experts_at_bf16_widen_each_block_by_its_exponent() {
         poem::Dtype::Bf16,
         1,
         &dir.0,
+        &["layers.0.mlp.down"],
     );
     let got = plane(&sink, "layers.0.mlp.down");
     let mut i = 0;
