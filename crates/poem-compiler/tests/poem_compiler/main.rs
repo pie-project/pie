@@ -62,6 +62,7 @@ mod the_inkling_2_rows_bake;
 mod the_inkling_small_import_reads_the_nvfp4_release;
 mod the_ltx_2_rows_bake;
 mod the_ltx_2_vae_bakes;
+mod the_metal_hadamard_turn_holds_no_arena_rows;
 mod the_minimax_h3_import_reads_the_fl2va_index;
 mod the_minimax_h3_rows_bake;
 mod the_muse_spark_rows_bake;
