@@ -195,15 +195,17 @@ pub fn is_boundary(tag: u8) -> bool {
 }
 
 /// The nodes of `plan` its WGSL launches, in the order it runs them: every
-/// op but a boundary one (the host stages or reads its value) and a
-/// reshape its source covers (its result is its source's bytes).
+/// op but a boundary one (the host stages or reads its value), a reshape
+/// its source covers (its result is its source's bytes), and one whose
+/// result is read where it lies ([`crate::codegen::wgsl_rows`]).
 #[must_use]
 pub fn launched_nodes(plan: &crate::codegen::launch::LaunchStagePlan) -> Vec<u32> {
     let fusion = crate::codegen::wgsl_analysis::analyze_stage(plan);
+    let rows = crate::codegen::wgsl_rows::Rows::of(plan);
     plan.ops
         .iter()
         .enumerate()
-        .filter(|&(at, op)| !is_boundary(op.tag) && fusion.emits_node(at))
+        .filter(|&(at, op)| !is_boundary(op.tag) && fusion.emits_node(at) && !rows.computes(at))
         .map(|(at, _)| at as u32)
         .collect()
 }
@@ -472,7 +474,7 @@ pub struct Stepwise {
 /// through, sees no other way out of a switch whose cases all return).
 /// 14: the stepwise modules as emitted since the distributed-serving merge
 /// (a01199c32), which changed their text without a bump.
-pub const WGSL_STEP_EMITTER_VERSION: u16 = 14;
+pub const WGSL_STEP_EMITTER_VERSION: u16 = 15;
 
 /// The binding of the record a step module reads its node, rung, selector
 /// and bases from ([`StepUniform`]), beside the runtime's (0, 1 and 4): a
@@ -674,7 +676,9 @@ fn wrap_step(source: &mut String, entry_name: &str, call: &str) {
          b_params = pie_step.params_base;\n  b_offs = pie_step.offs_base;\n  \
          b_heap = pie_step.heap_base;\n  \
          lim_heap = tables[pie_step.cfg_base + CFG_HEAP_WORDS];\n  \
-         tmp_base = pie_step.area;\n",
+         tmp_base = pie_step.area;\n  \
+         b_cfg = pie_step.cfg_base;\n  \
+         b_chain = b_params + tables[b_cfg + CFG_OP_COUNT] * PARAM_WORDS;\n",
     );
     source.push_str(call);
     source.push_str("  heap_flush();\n}\n");

@@ -37,6 +37,10 @@ pub fn stage_layout() -> Vec<(u32, Slot)> {
     ]
 }
 
+/// The binding of group 1, the fire's readout seat
+/// (`eta_compiler::codegen::wgsl_rows`): a storage buffer the steps read.
+pub const SEAT_BINDING: u32 = 0;
+
 /// The descriptor type a layout binds `slot` as.
 #[cfg(feature = "vulkan")]
 #[must_use]
@@ -65,13 +69,18 @@ pub fn lower(stage: usize, source: &str, layout: &[(u32, Slot)]) -> Result<Vec<u
             naga::AddressSpace::Uniform => Slot::Uniform,
             _ => continue,
         };
-        let bound = (binding.group == 0)
-            .then(|| layout.iter().find(|(at, _)| *at == binding.binding))
-            .flatten()
-            .map(|&(_, slot)| match slot {
-                Slot::Stepped => Slot::Uniform,
-                other => other,
-            });
+        let bound =
+            match binding.group {
+                0 => layout
+                    .iter()
+                    .find(|(at, _)| *at == binding.binding)
+                    .map(|&(_, slot)| match slot {
+                        Slot::Stepped => Slot::Uniform,
+                        other => other,
+                    }),
+                1 if binding.binding == SEAT_BINDING => Some(Slot::Storage),
+                _ => None,
+            };
         if bound != Some(declared) {
             return Err(refuse(format!(
                 "binding {}.{} is declared {declared:?} and the pipeline layout binds {bound:?}",
@@ -120,6 +129,31 @@ pub mod widen;
 mod tests {
     use super::*;
     use backend_gpu::guest::widen::{STORAGE_SOURCE, UNIFORM_SOURCE};
+
+    /// Every step call lowers against the guest layout: group 0, and the
+    /// readout seat its chains read where an output lies in it (group 1,
+    /// [`SEAT_BINDING`]).
+    #[test]
+    fn every_step_call_lowers_against_the_guest_layout() {
+        let layout = stage_layout();
+        let calls = backend_gpu::guest::step_calls();
+        assert!(calls > 0);
+        let refused: Vec<String> = (0..calls)
+            .filter_map(|call| {
+                let Some(source) = backend_gpu::guest::step_module(call) else {
+                    return Some(format!("no step call {call}"));
+                };
+                assert!(
+                    source.contains("var<storage, read>       seat"),
+                    "call {call}"
+                );
+                lower(call, &source, &layout)
+                    .err()
+                    .map(|why| why.to_string())
+            })
+            .collect();
+        assert!(refused.is_empty(), "{refused:#?}");
+    }
 
     #[test]
     fn a_binding_declared_unlike_its_layout_refuses_to_lower() {

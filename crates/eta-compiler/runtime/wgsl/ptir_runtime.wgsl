@@ -21,6 +21,13 @@ const DT_BF16 : u32 = 5u;
 // A stage's config table, by word: its values, its heap's words (no access
 // reaches past them), its ops and its lane.
 const CFG_HEAP_WORDS : u32 = 1u;
+const CFG_OP_COUNT : u32 = 2u;
+// The seated output's window in the seat (eta_compiler codegen::wgsl_rows):
+// its first byte, the byte past its last, and its dtype. The host writes
+// them at each pass; no read of the seat leaves them.
+const CFG_SEAT_AT : u32 = 4u;
+const CFG_SEAT_END : u32 = 5u;
+const CFG_SEAT_DTYPE : u32 = 6u;
 
 // The fault classes this runtime writes (eta-compiler codegen::fault).
 const OUT_OF_BOUNDS : u32 = 0xB5u;
@@ -50,6 +57,10 @@ const OUT_OF_BOUNDS : u32 = 0xB5u;
 @group(0) @binding(0) var<storage, read_write> status  : array<atomic<u32>>;
 @group(0) @binding(1) var<storage, read>       tables  : array<u32>;
 @group(0) @binding(4) var<storage, read_write> heap    : array<u32>;
+// The fire's readout seat, every lane's (codegen::wgsl_rows): read only
+// inside the window the host wrote into the stage's config, an output read
+// where it lies.
+@group(1) @binding(0) var<storage, read>       seat    : array<u32>;
 
 var<private> tid : u32;
 
@@ -75,6 +86,11 @@ var<private> b_descs : u32;
 var<private> b_params : u32;
 var<private> b_offs : u32;
 var<private> b_heap : u32;
+// The stage's config table, and its chain table: past its op params, a word
+// a value (0 for one stored, else its chain program's first word, counted
+// from the table's) and the programs (codegen::wgsl_rows::Rows::table).
+var<private> b_cfg : u32;
+var<private> b_chain : u32;
 var<private> tmp_base : u32;
 
 // A fault in the runtimes' status layout (eta_exec::Status): the state
@@ -182,7 +198,7 @@ fn ld_h(v : u32, i : u32) -> f32 { return bitcast<f32>(ld_h_bits(v, i) << 16u); 
 
 fn is_float_dt(dt : u32) -> bool { return dt == DT_F32 || dt == DT_BF16; }
 
-fn ld_f(v : u32, i : u32) -> f32 {
+fn ls_f(v : u32, i : u32) -> f32 {
   let dt = d_dtype(v);
   if (dt == DT_F32) { return bitcast<f32>(ld_raw(v, i)); }
   if (dt == DT_BF16) { return ld_h(v, i); }
@@ -191,7 +207,7 @@ fn ld_f(v : u32, i : u32) -> f32 {
   return select(0.0, 1.0, ld_byte(v, i) != 0u);
 }
 
-fn ld_i(v : u32, i : u32) -> i32 {
+fn ls_i(v : u32, i : u32) -> i32 {
   let dt = d_dtype(v);
   if (dt == DT_F32) { return i32(bitcast<f32>(ld_raw(v, i))); }
   if (dt == DT_BF16) { return i32(ld_h(v, i)); }
@@ -200,7 +216,7 @@ fn ld_i(v : u32, i : u32) -> i32 {
   return select(0, 1, ld_byte(v, i) != 0u);
 }
 
-fn ld_u(v : u32, i : u32) -> u32 {
+fn ls_u(v : u32, i : u32) -> u32 {
   let dt = d_dtype(v);
   if (dt == DT_F32) { return u32(bitcast<f32>(ld_raw(v, i))); }
   if (dt == DT_BF16) { return u32(ld_h(v, i)); }
@@ -209,11 +225,133 @@ fn ld_u(v : u32, i : u32) -> u32 {
   return select(0u, 1u, ld_byte(v, i) != 0u);
 }
 
-fn ld_b(v : u32, i : u32) -> bool {
+fn ls_b(v : u32, i : u32) -> bool {
   let dt = d_dtype(v);
   if (dt == DT_BOOL) { return ld_byte(v, i) != 0u; }
   if (dt == DT_BF16) { return ld_h_bits(v, i) != 0u; }
   return ld_raw(v, i) != 0u;
+}
+
+// A value's element, as its dtype reads: from the heap where it is stored,
+// computed from its chain where it is read where it lies (chain_eval), each
+// as the stored load reads the same element's bits.
+// A step names its chain table (wrap_step); a module that names none (the
+// whole-stage form) reads every value stored.
+fn chained(v : u32) -> u32 {
+  if (b_chain == 0u) { return 0u; }
+  return tables[b_chain + v];
+}
+
+fn ld_f(v : u32, i : u32) -> f32 {
+  let k = chained(v);
+  if (k != 0u) { return chain_eval(k, i); }
+  return ls_f(v, i);
+}
+
+fn ld_i(v : u32, i : u32) -> i32 {
+  let k = chained(v);
+  if (k != 0u) { return i32(chain_eval(k, i)); }
+  return ls_i(v, i);
+}
+
+fn ld_u(v : u32, i : u32) -> u32 {
+  let k = chained(v);
+  if (k != 0u) { return u32(chain_eval(k, i)); }
+  return ls_u(v, i);
+}
+
+fn ld_b(v : u32, i : u32) -> bool {
+  let k = chained(v);
+  if (k != 0u) { return chain_true(chain_eval(k, i)); }
+  return ls_b(v, i);
+}
+
+// A chain value's truth, as a stored load reads a value as bool: its bits
+// nonzero (a bool chain value is 1.0 or 0.0).
+fn chain_true(x : f32) -> bool { return bitcast<u32>(x) != 0u; }
+
+fn chain_bool(b : bool) -> f32 { return select(0.0, 1.0, b); }
+
+// Element i of the seated output: the seat's word at the window's first
+// byte past i elements, refused past the window.
+fn seat_f(i : u32) -> f32 {
+  let at = tables[b_cfg + CFG_SEAT_AT];
+  let end = tables[b_cfg + CFG_SEAT_END];
+  let bf16 = tables[b_cfg + CFG_SEAT_DTYPE] == DT_BF16;
+  let size = select(4u, 2u, bf16);
+  let byte = at + i * size;
+  if (byte < at || byte + size > end || (byte >> 2u) >= arrayLength(&seat)) {
+    pie_fault(OUT_OF_BOUNDS, byte, end);
+    return 0.0;
+  }
+  let w = seat[byte >> 2u];
+  if (bf16) { return bitcast<f32>(((w >> ((byte & 2u) * 8u)) & 0xFFFFu) << 16u); }
+  return bitcast<f32>(w);
+}
+
+const CHAIN_REGISTERS : u32 = 16u;
+const CHAIN_REGISTER : u32 = 0x80000000u;
+const CHAIN_ENTRY_WORDS : u32 = 5u;
+
+// An operand of a chain's entry: a register, or a stored value read at the
+// element its op reads (a broadcast's source by bcast_src, any other
+// operand by pick), as the op's own step reads it.
+fn chain_load(r : u32, tag : u32, o : u32, i : u32) -> f32 {
+  if (tag == 0x38u) { return ls_f(r, bcast_src(r, o, i)); }
+  return ls_f(r, pick(d_len(r), i));
+}
+
+// Element i of the value chain program k computes: each entry, in order,
+// one node's element, as its step computes it (map_unary, bin_arith,
+// cmp_lane, logic_op, op_select, op_broadcast, a reshape's copy, the
+// seated output), its operands registers or stored values; the last the
+// value's.
+fn chain_eval(k : u32, i : u32) -> f32 {
+  let at = b_chain + k;
+  let n = min(tables[at], CHAIN_REGISTERS);
+  var regs : array<f32, CHAIN_REGISTERS>;
+  for (var e : u32 = 0u; e < n; e = e + 1u) {
+    let w = at + 1u + e * CHAIN_ENTRY_WORDS;
+    let p = tables[w];
+    let which = tables[w + 1u];
+    let tag = p_tag(p);
+    let o = p_o0(p);
+    var xs = array<f32, 3>(0.0, 0.0, 0.0);
+    for (var k2 : u32 = 0u; k2 < 3u; k2 = k2 + 1u) {
+      let r = tables[w + 2u + k2];
+      if (r == 0xFFFFFFFFu) { continue; }
+      if ((r & CHAIN_REGISTER) != 0u) {
+        xs[k2] = regs[min(r & ~CHAIN_REGISTER, CHAIN_REGISTERS - 1u)];
+      } else if (tag != 0xA0u) {
+        xs[k2] = chain_load(r, tag, o, i);
+      }
+    }
+    let out_bool = d_dtype(o) == DT_BOOL;
+    var y = xs[0];
+    if (tag == 0xA0u) {
+      y = seat_f(i);
+    } else if (tag >= 0x01u && tag <= 0x0Bu) {
+      if (out_bool) { y = chain_bool(xs[0] != 0.0); } else { y = unary_of(which, xs[0]); }
+    } else if ((tag >= 0x10u && tag <= 0x15u) || tag == 0x1Fu) {
+      y = arith_f(which, xs[0], xs[1]);
+    } else if (tag >= 0x16u && tag <= 0x1Bu) {
+      y = chain_bool(cmp_f(which, xs[0], xs[1]));
+    } else if (tag >= 0x1Cu && tag <= 0x1Eu) {
+      let a = chain_true(xs[0]);
+      if (which == 2u) { y = chain_bool(!a); }
+      else if (which == 0u) { y = chain_bool(a && chain_true(xs[1])); }
+      else { y = chain_bool(a || chain_true(xs[1])); }
+    } else if (tag == 0x20u) {
+      y = select(xs[2], xs[1], chain_true(xs[0]));
+      if (out_bool) { y = chain_bool(chain_true(y)); }
+    } else if (out_bool) {
+      // A broadcast or a reshape of a bool: its truth.
+      y = chain_bool(chain_true(xs[0]));
+    }
+    regs[min(e, CHAIN_REGISTERS - 1u)] = y;
+  }
+  if (n == 0u) { return 0.0; }
+  return regs[n - 1u];
 }
 
 fn st_raw(v : u32, i : u32, w : u32) { hst(base(v) + i, w); }
@@ -309,7 +447,10 @@ fn map_unary(p : u32, which : u32) {
 }
 
 fn unary_f(which : u32, a : u32, j : u32) -> f32 {
-  let x = ld_f(a, j);
+  return unary_of(which, ld_f(a, j));
+}
+
+fn unary_of(which : u32, x : f32) -> f32 {
   switch (which) {
     case 0u: { return exp(x); }
     case 1u: { return log(x); }
@@ -473,16 +614,7 @@ fn cmp_lane(which : u32, a : u32, b : u32, i : u32) -> bool {
   let ib = pick(d_len(b), i);
   let adt = d_dtype(a);
   if (is_float_dt(adt) || is_float_dt(d_dtype(b))) {
-    let x = ld_f(a, ia);
-    let y = ld_f(b, ib);
-    switch (which) {
-      case 0u: { return x > y; }
-      case 1u: { return x >= y; }
-      case 2u: { return x == y; }
-      case 3u: { return x != y; }
-      case 4u: { return x < y; }
-      default: { return x <= y; }
-    }
+    return cmp_f(which, ld_f(a, ia), ld_f(b, ib));
   }
   if (adt == DT_U32) {
     let x = ld_u(a, ia);
@@ -498,6 +630,18 @@ fn cmp_lane(which : u32, a : u32, b : u32, i : u32) -> bool {
   }
   let x = ld_i(a, ia);
   let y = ld_i(b, ib);
+  switch (which) {
+    case 0u: { return x > y; }
+    case 1u: { return x >= y; }
+    case 2u: { return x == y; }
+    case 3u: { return x != y; }
+    case 4u: { return x < y; }
+    default: {}
+  }
+  return x <= y;
+}
+
+fn cmp_f(which : u32, x : f32, y : f32) -> bool {
   switch (which) {
     case 0u: { return x > y; }
     case 1u: { return x >= y; }
