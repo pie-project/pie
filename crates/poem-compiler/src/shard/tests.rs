@@ -118,7 +118,8 @@ const LLAMA_8B_LAYERS: usize = 32;
 /// reduced so too; nothing is gathered but the vocab-split head's logits.
 #[test]
 fn a_vision_tower_cuts_as_a_trunk_does() {
-    let deployment = crate::testing::deployment("glm53_flash-vision-u4g64-kv-bf16-tp2");
+    let deployment =
+        crate::testing::deployment("glm5_next(size=v53_flash)-vision-u4g64-kv-bf16-tp2");
     let trace = deployment.trace(Platform::Cuda);
     let shard = |name: &str| {
         &trace
@@ -147,7 +148,8 @@ fn a_vision_tower_cuts_as_a_trunk_does() {
             .filter(|node| poem_ir::Operands::name(&node.op) == "collective.all_reduce")
             .count()
     };
-    let text = crate::testing::deployment("glm53_flash-u4g64-kv-bf16-tp2").trace(Platform::Cuda);
+    let text = crate::testing::deployment("glm5_next(size=v53_flash)-u4g64-kv-bf16-tp2")
+        .trace(Platform::Cuda);
     assert_eq!(
         reduces(&trace),
         reduces(&text) + GLM_TOWER_BLOCKS + 2,

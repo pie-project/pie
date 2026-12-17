@@ -2119,8 +2119,9 @@ mod lb1_tests {
                 "fp8b128a8-mxfp4a8-kv-bf16@proj=fp8b128a8,experts=mxfp4a8",
             ]
             .map(|w| crate::testing::deployment(&format!("deepseek4(size=v4_flash_mini)-{w}")));
-            let glm5 = ["bf16", "u4g64", "e4m3tile128a8"]
-                .map(|w| crate::testing::deployment(&format!("glm53_flash_mini-{w}-kv-bf16")));
+            let glm5 = ["bf16", "u4g64", "e4m3tile128a8"].map(|w| {
+                crate::testing::deployment(&format!("glm5_next(size=v53_flash_mini)-{w}-kv-bf16"))
+            });
             for dep in v4.into_iter().chain(glm5) {
                 let trace = dep.trace(platform);
                 let hinted = trace

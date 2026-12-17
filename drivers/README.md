@@ -154,8 +154,8 @@ template of its own.
 | `glm4(size=v47)` | `driver = "glm"` | `driver_args = { format = "glm47" }` |
 | `glm4(experts=16,layers=5,size=v47)` | `driver = "glm"` | `driver_args = { format = "glm47" }` |
 | `glm5(size=v53)` | `driver = "glm"` | `driver_args = { format = "glm53" }` |
-| `glm53_flash` | `driver = "glm"` | `driver_args = { format = "glm53_flash" }` |
-| `glm53_flash_mini` | `driver = "glm"` | `driver_args = { format = "glm53_flash" }` |
+| `glm5_next(size=v53_flash)` | `driver = "glm"` | `driver_args = { format = "glm53_flash" }` |
+| `glm5_next(size=v53_flash_mini)` | `driver = "glm"` | `driver_args = { format = "glm53_flash" }` |
 | `glm5(experts=8,layers=7,size=v53)` | `driver = "glm"` | `driver_args = { format = "glm53" }` |
 | `gpt2_large` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `gpt2_medium` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
