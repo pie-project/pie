@@ -117,8 +117,6 @@ const NO_TEXT: &[&str] = &[
     "unlimited_ocr_mini",
     "unlimited_svg_3b",
     "unlimited_svg_mini",
-    "vggt_1b",
-    "vggt_mini",
     "vjepa2_mini",
     "vjepa2_vitg_fpc64_256",
     "vjepa2_vitl_fpc64_256",

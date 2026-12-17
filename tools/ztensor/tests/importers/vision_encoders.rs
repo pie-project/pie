@@ -363,3 +363,250 @@ fn depth_anything2() {
     conv(&mut t, "head.conv3", &[1, head, 1, 1], true);
     reads_whole("depth_anything2.poem", &["size=mini"], &t.release());
 }
+
+/// `vggt(size=mini)`'s dimensions.
+struct Vggt {
+    layers: usize,
+    cam_layers: usize,
+    dim: usize,
+    head_dim: usize,
+    patch: usize,
+    grid_side: usize,
+    dpt: [usize; 4],
+    dpt_feat: usize,
+    dpt_mid1: usize,
+    dpt_mid2: usize,
+    track_feat: usize,
+    track_dim: usize,
+    track_layers: usize,
+    track_in: usize,
+    track_corr_in: usize,
+    track_flow_out: usize,
+    track_virtual: usize,
+}
+
+/// A VGGT block under `stem`, `dim` wide.
+fn vggt_block(t: &mut Tensors, c: &Vggt, stem: &str, dim: usize, qk_norm: bool) {
+    t.norm(format!("{stem}.norm1"), dim);
+    t.biased(format!("{stem}.attn.qkv"), 3 * dim, dim);
+    if qk_norm {
+        t.norm(format!("{stem}.attn.q_norm"), c.head_dim);
+        t.norm(format!("{stem}.attn.k_norm"), c.head_dim);
+    }
+    t.biased(format!("{stem}.attn.proj"), dim, dim);
+    t.put(format!("{stem}.ls1.gamma"), &[dim]);
+    t.norm(format!("{stem}.norm2"), dim);
+    t.biased(format!("{stem}.mlp.fc1"), 4 * dim, dim);
+    t.biased(format!("{stem}.mlp.fc2"), dim, 4 * dim);
+    t.put(format!("{stem}.ls2.gamma"), &[dim]);
+}
+
+/// A DPT head under `p`: features `feat` wide, its first output convolution
+/// `mid1` wide, and its last two where `out` states them.
+fn vggt_dpt(
+    t: &mut Tensors,
+    c: &Vggt,
+    p: &str,
+    feat: usize,
+    mid1: usize,
+    out: Option<(usize, usize)>,
+) {
+    let d2 = 2 * c.dim;
+    let square = |t: &mut Tensors, stem: &str, out: usize, inp: usize, k: usize, bias: bool| {
+        conv(t, stem, &[out, inp, k, k], bias);
+    };
+    t.norm(format!("{p}.norm"), d2);
+    for (i, &ch) in c.dpt.iter().enumerate() {
+        square(t, &format!("{p}.projects.{i}"), ch, d2, 1, true);
+    }
+    // ConvTranspose2d weights `[in, out, k, k]`.
+    conv(
+        t,
+        &format!("{p}.resize_layers.0"),
+        &[c.dpt[0], c.dpt[0], 4, 4],
+        true,
+    );
+    conv(
+        t,
+        &format!("{p}.resize_layers.1"),
+        &[c.dpt[1], c.dpt[1], 2, 2],
+        true,
+    );
+    square(
+        t,
+        &format!("{p}.resize_layers.3"),
+        c.dpt[3],
+        c.dpt[3],
+        3,
+        true,
+    );
+    for (i, &ch) in c.dpt.iter().enumerate() {
+        square(
+            t,
+            &format!("{p}.scratch.layer{}_rn", i + 1),
+            feat,
+            ch,
+            3,
+            false,
+        );
+    }
+    for r in 1..=4 {
+        let stem = format!("{p}.scratch.refinenet{r}");
+        let units: &[usize] = if r == 4 { &[2] } else { &[1, 2] };
+        for u in units {
+            for which in ["conv1", "conv2"] {
+                square(
+                    t,
+                    &format!("{stem}.resConfUnit{u}.{which}"),
+                    feat,
+                    feat,
+                    3,
+                    true,
+                );
+            }
+        }
+        square(t, &format!("{stem}.out_conv"), feat, feat, 1, true);
+    }
+    square(t, &format!("{p}.scratch.output_conv1"), mid1, feat, 3, true);
+    if let Some((mid2, out)) = out {
+        square(
+            t,
+            &format!("{p}.scratch.output_conv2.0"),
+            mid2,
+            mid1,
+            3,
+            true,
+        );
+        square(
+            t,
+            &format!("{p}.scratch.output_conv2.2"),
+            out,
+            mid2,
+            1,
+            true,
+        );
+    }
+}
+
+#[test]
+fn vggt() {
+    // `vggt(size=mini)` as `facebook/VGGT-1B` stores it.
+    let c = Vggt {
+        layers: 2,
+        cam_layers: 2,
+        dim: 256,
+        head_dim: 64,
+        patch: 14,
+        grid_side: 8,
+        dpt: [64, 128, 256, 256],
+        dpt_feat: 64,
+        dpt_mid1: 32,
+        dpt_mid2: 16,
+        track_feat: 64,
+        track_dim: 128,
+        track_layers: 2,
+        track_in: 132,
+        track_corr_in: 192,
+        track_flow_out: 66,
+        track_virtual: 16,
+    };
+    let mut t = tensors();
+
+    // The aggregator.
+    let d = c.dim;
+    conv(
+        &mut t,
+        "aggregator.patch_embed.patch_embed.proj",
+        &[d, 3, c.patch, c.patch],
+        true,
+    );
+    t.put("aggregator.patch_embed.cls_token", &[1, 1, d]);
+    t.put("aggregator.patch_embed.mask_token", &[1, d]);
+    t.put("aggregator.patch_embed.register_tokens", &[1, 4, d]);
+    t.put(
+        "aggregator.patch_embed.pos_embed",
+        &[1, 1 + c.grid_side * c.grid_side, d],
+    );
+    for l in 0..c.layers {
+        vggt_block(
+            &mut t,
+            &c,
+            &format!("aggregator.patch_embed.blocks.{l}"),
+            d,
+            false,
+        );
+    }
+    t.norm("aggregator.patch_embed.norm", d);
+    t.put("aggregator.camera_token", &[1, 2, 1, d]);
+    t.put("aggregator.register_token", &[1, 2, 4, d]);
+    for l in 0..c.layers {
+        vggt_block(&mut t, &c, &format!("aggregator.frame_blocks.{l}"), d, true);
+        vggt_block(
+            &mut t,
+            &c,
+            &format!("aggregator.global_blocks.{l}"),
+            d,
+            true,
+        );
+    }
+
+    // The camera head.
+    let d2 = 2 * d;
+    t.norm("camera_head.token_norm", d2);
+    t.put("camera_head.empty_pose_tokens", &[1, 1, 9]);
+    t.biased("camera_head.embed_pose", d2, 9);
+    t.biased("camera_head.poseLN_modulation.1", 3 * d2, d2);
+    for l in 0..c.cam_layers {
+        vggt_block(&mut t, &c, &format!("camera_head.trunk.{l}"), d2, false);
+    }
+    t.norm("camera_head.trunk_norm", d2);
+    t.biased("camera_head.pose_branch.fc1", d, d2);
+    t.biased("camera_head.pose_branch.fc2", 9, d);
+
+    // The DPT heads.
+    let (feat, mid1, mid2) = (c.dpt_feat, c.dpt_mid1, c.dpt_mid2);
+    vggt_dpt(&mut t, &c, "depth_head", feat, mid1, Some((mid2, 2)));
+    vggt_dpt(&mut t, &c, "point_head", feat, mid1, Some((mid2, 4)));
+    let tf = c.track_feat;
+    vggt_dpt(&mut t, &c, "track_head.feature_extractor", tf, tf, None);
+
+    // The tracker.
+    let td = c.track_dim;
+    let tr = "track_head.tracker";
+    t.norm(format!("{tr}.fmap_norm"), tf);
+    t.norm(format!("{tr}.ffeat_norm"), tf);
+    t.biased(format!("{tr}.ffeat_updater.0"), tf, tf);
+    t.biased(format!("{tr}.corr_mlp.fc1"), td, c.track_corr_in);
+    t.biased(format!("{tr}.corr_mlp.fc2"), tf, td);
+    t.biased(format!("{tr}.conf_predictor.0"), 1, tf);
+    t.biased(format!("{tr}.vis_predictor.0"), 1, tf);
+    t.put(format!("{tr}.query_ref_token"), &[1, 2, c.track_in]);
+    let up = format!("{tr}.updateformer");
+    // The release's own spelling.
+    t.put(format!("{up}.virual_tracks"), &[1, c.track_virtual, 1, td]);
+    t.norm(format!("{up}.input_norm"), c.track_in);
+    t.biased(format!("{up}.input_transform"), td, c.track_in);
+    for l in 0..c.track_layers {
+        for (blocks, attn) in [
+            ("time_blocks", "attn"),
+            ("space_virtual_blocks", "attn"),
+            ("space_point2virtual_blocks", "cross_attn"),
+            ("space_virtual2point_blocks", "cross_attn"),
+        ] {
+            let stem = format!("{up}.{blocks}.{l}");
+            t.norm(format!("{stem}.norm1"), td);
+            t.norm(format!("{stem}.norm2"), td);
+            t.biased(format!("{stem}.mlp.fc1"), 4 * td, td);
+            t.biased(format!("{stem}.mlp.fc2"), td, 4 * td);
+            if attn == "cross_attn" {
+                t.norm(format!("{stem}.norm_context"), td);
+            }
+            t.put(format!("{stem}.{attn}.in_proj_weight"), &[3 * td, td]);
+            t.put(format!("{stem}.{attn}.in_proj_bias"), &[3 * td]);
+            t.biased(format!("{stem}.{attn}.out_proj"), td, td);
+        }
+    }
+    t.norm(format!("{up}.output_norm"), td);
+    t.biased(format!("{up}.flow_head"), c.track_flow_out, td);
+    reads_whole("vggt.poem", &["size=mini"], &t.release());
+}
