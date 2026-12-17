@@ -1146,7 +1146,7 @@ mod tests {
 
     const MIB: u64 = 1 << 20;
 
-    /// gpt-oss-20b on a 16 GB budget of an A40, as a first boot found the
+    /// gpt-oss-20b on a 16 GB budget of a 48 GB card, as a first boot found the
     /// card: its experts take 768 of the pool's 13 MB chunks and are held,
     /// and one sequence at the declared context takes 960 MiB beside them,
     /// past what the card has. Measured, its bodies took 682 MiB, and the
