@@ -105,7 +105,7 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
         "mimo26-",
         "muse-glimmer-",
         "muse-spark-",
-        "nemotron_h_",
+        "nemotron_h(",
         "qwen3-",
         "qwen36-",
         // The programs, by their entries.

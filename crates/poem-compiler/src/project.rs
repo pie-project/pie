@@ -2087,7 +2087,7 @@ mod tests {
                 "PP cuts need 8 recovered blocks, found 6",
             ),
             (
-                "nemotron_h_super_mini-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3@proj=e4m3tile128a8,shared=e4m3tile128a8,experts=nvfp4a4",
+                "nemotron_h(layers=9,size=super)-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3@proj=e4m3tile128a8,shared=e4m3tile128a8,experts=nvfp4a4",
                 "PP cuts need 9 recovered blocks, found 5",
             ),
         ] {

@@ -242,7 +242,7 @@ fn a_release_of_six_bits_throughout_is_held_at_bf16() {
 fn a_bf16_table_beside_stacked_four_bit_experts_is_mlx_s_release() {
     let config = r#"{"quantization": {"group_size": 32, "bits": 4, "mode": "affine"}}"#;
     let contract = served(
-        "nemotron_h_ultra",
+        "nemotron_h(size=ultra)",
         &release("table-apart", config, nemotron()),
     );
     for name in ["embed", "head"] {
