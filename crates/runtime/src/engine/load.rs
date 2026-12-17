@@ -418,8 +418,11 @@ pub fn conversion_contract(
     // A deployment that lands the checkpoint's own codes is preferred; one
     // that re-quantizes some plane of it, or widens its codes to a float
     // plane, is taken only when none does (a quantized release at a grouping
-    // no deployment ships as stored), the one re-coding the fewest first.
-    let mut requantizing = None;
+    // no deployment ships as stored), a whole model before a miniature (one
+    // reads every plane; a miniature, even cut to the checkpoint's counts,
+    // reads a prefix, so re-codes fewer of them for reading less), then the
+    // one re-coding the fewest.
+    let mut requantizing: Option<(Fallback, String, ModelContract)> = None;
     for deployment in cat.candidates_of(source, platform) {
         let contract = match deployment.contract(source, platform) {
             Ok(contract) => contract,
@@ -432,10 +435,14 @@ pub fn conversion_contract(
             }
         };
         let requantized = requantized_planes(&contract) + widened_planes(source, &contract);
+        let rank = Fallback {
+            mini: deployment.model.mini,
+            recoded: requantized,
+        };
         if requantized > 0 {
             if requantizing
                 .as_ref()
-                .is_some_and(|(fewest, _, _)| *fewest <= requantized)
+                .is_some_and(|(best, _, _)| !rank.before(best))
             {
                 continue;
             }
@@ -446,7 +453,7 @@ pub fn conversion_contract(
         }
         match checkpoint::plan::compile(metadata, &contract, target.clone()) {
             Ok(_) if requantized == 0 => return Some((deployment.name, contract)),
-            Ok(_) => requantizing = Some((requantized, deployment.name, contract)),
+            Ok(_) => requantizing = Some((rank, deployment.name, contract)),
             Err(why) => {
                 tracing::debug!(
                     deployment = %deployment.name,
@@ -456,6 +463,26 @@ pub fn conversion_contract(
         }
     }
     requantizing.map(|(_, name, contract)| (name, contract))
+}
+
+/// A deployment that reads a checkpoint only by re-coding some of its planes,
+/// as [`conversion_contract`] ranks it among the others that do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fallback {
+    /// A miniature, read whole or cut to the checkpoint's counts: it reads a
+    /// prefix of the checkpoint's planes.
+    mini: bool,
+    /// The planes it re-codes.
+    recoded: usize,
+}
+
+impl Fallback {
+    /// Whether this one is taken before `other`: a whole model before any
+    /// miniature (which re-codes fewer planes only for reading fewer), then
+    /// the fewer re-coded.
+    fn before(self, other: &Fallback) -> bool {
+        (self.mini, self.recoded) < (other.mini, other.recoded)
+    }
 }
 
 /// How many of `contract`'s float planes decode MLX affine codes the
@@ -779,6 +806,34 @@ mod tests {
         let metadata = checkpoint_metadata(&path).expect("read the checkpoint");
 
         assert!(conversion_contract(&source, &metadata, Platform::Cuda).is_none());
+    }
+
+    /// mlx-community's Inkling-2-Mini-4bit on CUDA: every whole deployment
+    /// re-codes 8 of its planes, and the miniature cut to its 24 layers and
+    /// 128 experts re-codes 4, for reading a prefix (983 of the release's
+    /// tensors left out). The whole model is taken; before, the cut was, and
+    /// the release would have served half a model.
+    #[test]
+    fn a_whole_model_fallback_is_taken_before_a_cut_miniature_that_recodes_fewer() {
+        let whole = Fallback {
+            mini: false,
+            recoded: 8,
+        };
+        let cut = Fallback {
+            mini: true,
+            recoded: 4,
+        };
+        assert!(whole.before(&cut));
+        assert!(!cut.before(&whole));
+        let fewer = Fallback {
+            mini: false,
+            recoded: 2,
+        };
+        assert!(
+            fewer.before(&whole),
+            "among whole models, the fewer re-coded"
+        );
+        assert!(!whole.before(&whole), "a tie keeps the one found first");
     }
 
     fn the_rows_first_fits_wins_hides_are_reachable_by_name() {
