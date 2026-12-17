@@ -9,6 +9,7 @@
 
 use inferlet::eta::prelude::*;
 use inferlet::model;
+use inferlet::pieces::{Pieces, encode_marked};
 use std::time::{Duration, Instant};
 
 const TALKER_CODES: u32 = 3072;
@@ -406,14 +407,36 @@ async fn embed(lane: &Lane, codes: &[u32], pipe: &Pipeline) -> Result<Vec<f32>> 
     out.take_host::<Vec<f32>>().await
 }
 
-/// A code off `logits`: their argmax, or a draw at temperature 0.9 from
-/// the top 50 (Qwen3-TTS's sampling), on the device.
-fn draw(logits: &Tensor, greedy: bool, rng: &Tensor) -> Tensor {
-    if greedy {
+/// How a code is drawn off its logits: Qwen3-TTS's own sampling unless the
+/// route states otherwise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sampling {
+    /// The temperature of a draw; 0 takes the argmax.
+    pub temperature: f32,
+    /// The likeliest codes a draw is among.
+    pub top_k: u32,
+    /// The talker's penalty on a first code said before (1: none).
+    pub repetition_penalty: f32,
+}
+
+impl Default for Sampling {
+    fn default() -> Sampling {
+        Sampling {
+            temperature: 0.9,
+            top_k: 50,
+            repetition_penalty: 1.05,
+        }
+    }
+}
+
+/// A code off `logits`: their argmax at temperature 0, else a draw from the
+/// `top_k` likeliest at the temperature, on the device.
+fn draw(logits: &Tensor, by: Sampling, rng: &Tensor) -> Tensor {
+    if by.temperature == 0.0 {
         return reduce_argmax(logits);
     }
-    let (top, index) = top_k(logits, 50);
-    let pick = gumbel_max(&top / 0.9f32, rng);
+    let (top, index) = top_k(logits, by.top_k);
+    let pick = gumbel_max(&top / by.temperature, rng);
     cast(
         gather(&index, reshape(cast(&pick, dtype::u32), [1])),
         dtype::i32,
@@ -476,12 +499,12 @@ impl Links {
 
 /// The talker's draw of a frame's first code, on the device: its logits
 /// with each code said before penalized once (transformers' repetition
-/// penalty) and the codec's control codes masked (end of speech allowed from
+/// penalty, the sampling's) and the codec's control codes masked (end of speech allowed from
 /// the third frame), then the next frame's links filled in.
 struct Talk {
     width: u32,
     hidden: u32,
-    greedy: bool,
+    by: Sampling,
     seen: Channel,
     rng: Channel,
 }
@@ -490,7 +513,8 @@ impl Talk {
     /// The draw after `pass`; the prefill's (`fresh`, the sampler's seed)
     /// starts the penalty and the random stream the later ones carry on.
     fn draw(&self, pass: &ForwardPass, rows: u32, frame: usize, links: &Links, fresh: Option<u32>) {
-        let (width, hidden, greedy) = (self.width, self.hidden, self.greedy);
+        let (width, hidden, by) = (self.width, self.hidden, self.by);
+        let penalty = by.repetition_penalty;
         let (seen, rng) = (self.seen, self.rng);
         let (token, seed, joined, first) = (links.token, links.seed, links.joined, links.first);
         pass.epilogue(move || {
@@ -504,7 +528,7 @@ impl Talk {
             };
             let penalized = select(
                 gt(&said, 0.0f32),
-                select(lt(&logits, 0.0f32), &logits * 1.05f32, &logits / 1.05f32),
+                select(lt(&logits, 0.0f32), &logits * penalty, &logits / penalty),
                 &logits,
             );
             let index = iota(TALKER_CODES);
@@ -523,7 +547,7 @@ impl Talk {
                 ),
                 None => rng.take(),
             };
-            let drawn = draw(&masked, greedy, &r);
+            let drawn = draw(&masked, by, &r);
             let code = reshape(drawn, [1]);
             seen.put(scatter_set(
                 &said,
@@ -550,7 +574,7 @@ impl Talk {
 fn draw_books(
     kv: &Kv,
     links: &Links,
-    greedy: bool,
+    by: Sampling,
     seed: u32,
 ) -> Result<(ForwardPass, ForwardPass)> {
     let first = kv.pass(
@@ -597,7 +621,7 @@ fn draw_books(
         let here = pos.take();
         let codes = reshape(joined.take(), [BOOKS as u32]);
         let book = reshape(intrinsics::output_rows(0, "logits", 1), [books]);
-        let drawn = draw(&book, greedy, &r);
+        let drawn = draw(&book, by, &r);
         let drawn = reshape(drawn, [1]);
         out.put(&drawn);
         let row = &drawn + cast(&at, dtype::i32) + TALKER_CODES as i32;
@@ -631,7 +655,8 @@ impl Sampler {
 
 /// What to say, and how.
 pub struct Speech<'a> {
-    pub text: &'a str,
+    /// The text's turn, as [`turn`] encodes it.
+    pub turn: &'a [u32],
     /// The speaker's codec token, and its dialect's.
     pub speaker: (u32, Option<u32>),
     /// The language token, none for the model to find.
@@ -641,6 +666,24 @@ pub struct Speech<'a> {
     pub chinese: bool,
     pub max_frames: usize,
     pub seed: u64,
+    pub sampling: Sampling,
+}
+
+/// The rows a turn of `turn` tokens prefills, at most: the turn's, beside
+/// the codec's prefix of up to six rows less the three it leaves out.
+pub const fn rows(turn: usize) -> usize {
+    turn + 3
+}
+
+/// `text` as the assistant's turn the talker reads, every character of it
+/// text: a request spelling a marker (`<|im_end|>`, `<tts_pad>`) says it,
+/// and never steers the model by it.
+pub fn turn(text: &str) -> Vec<u32> {
+    let mut turn = Pieces::new();
+    turn.control("<|im_start|>assistant\n")
+        .data(text)
+        .control("<|im_end|>\n<|im_start|>assistant\n");
+    turn.encode(encode_marked).tokens
 }
 
 /// Qwen3-TTS, as the model bound states it.
@@ -679,10 +722,7 @@ impl Qwen3Tts {
             Some(d) if speech.chinese => Some(d),
             _ => speech.language,
         };
-        let ids = model::encode(&format!(
-            "<|im_start|>assistant\n{}<|im_end|>\n<|im_start|>assistant\n",
-            speech.text
-        ));
+        let ids = speech.turn;
         if ids.len() < 9 {
             return Err("nothing to say".into());
         }
@@ -733,7 +773,7 @@ impl Qwen3Tts {
         let talk_out = Talk {
             width: talk.lane.width("hidden")?,
             hidden: self.predictor.input("seed")?.width,
-            greedy: false,
+            by: speech.sampling,
             seen: Channel::new([TALKER_CODES], dtype::f32).queued(),
             rng: Channel::new([2], dtype::u32).queued(),
         };
@@ -765,8 +805,12 @@ impl Qwen3Tts {
         let mut ended = false;
         for (f, at) in (0..speech.max_frames).zip(n..) {
             let predict = Kv::new(self.predictor.clone(), BOOKS as u32 + 1)?;
-            let (seed, chain) =
-                draw_books(&predict, &links, false, sampler.next().to_bits() as u32)?;
+            let (seed, chain) = draw_books(
+                &predict,
+                &links,
+                speech.sampling,
+                sampler.next().to_bits() as u32,
+            )?;
             let next = Links::new(talk_out.hidden);
             talk.grow(at + 1)?;
             let step = talk.pass(

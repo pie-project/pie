@@ -120,7 +120,9 @@ def checkpoints(b, s, m):
         read_conv(reads, cm.decoder.last, "{}decoder.layers.{}.conv".format(cp, 3 * len(c.codec_ratios) + 2))
 
     def read(reads, m):
-        read_tensor(reads, m.text_embed, "embed_text_tokens.weight")
+        # The text's rows, then the zero row a frame's row names.
+        te = "embed_text_tokens.weight"
+        read_expr(reads, m.text_embed, te, lambda: concat(0, [src(te), fill(0.0, [1, c.hidden], stored(te))]))
         ae = "depth_decoder.model.embed_tokens.weight"
         read_expr(reads, m.audio_embed, ae, lambda: concat(0, [src(ae), fill(0.0, [1, c.hidden], stored(ae))]))
         read_llama(reads, m.backbone, "backbone_model.")
