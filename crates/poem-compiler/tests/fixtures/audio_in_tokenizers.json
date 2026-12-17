@@ -2,7 +2,7 @@
  {
   "source": "openai/whisper-base tokenizer.json",
   "entries": [
-   "whisper_base.poem"
+   "whisper(size=base).poem"
   ],
   "vocab": 51865,
   "kind": "byte_bpe",
@@ -28,7 +28,7 @@
  {
   "source": "openai/whisper-small tokenizer.json",
   "entries": [
-   "whisper_small.poem"
+   "whisper(size=small).poem"
   ],
   "vocab": 51865,
   "kind": "byte_bpe",
@@ -54,7 +54,7 @@
  {
   "source": "openai/whisper-large-v3 tokenizer.json",
   "entries": [
-   "whisper_large_v3.poem"
+   "whisper(size=large_v3).poem"
   ],
   "vocab": 51866,
   "kind": "byte_bpe",
