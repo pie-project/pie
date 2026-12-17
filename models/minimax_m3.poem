@@ -1,5 +1,5 @@
 # MiniMax-M3 and MiniMax-M3.1-Flash, their language models, as a program:
-# `minimax_m3(c)` is the model a size's entry binds, `c` its dimensions.
+# `minimax_m3(c)` is the model of dimensions `c`, each size's in `SIZES`.
 # Dense GQA and a clamped SwiGLU-OAI MLP on the first `c.dense_layers`
 # layers; block-indexed sparse attention and routed experts beside a shared
 # one on the rest. Its weights state no dtype: the deployment's precisions
@@ -7,15 +7,10 @@
 # the dense MLPs and the shared expert), `index` (the indexers'
 # projections), `experts` (the routed banks), `router`, `table` and `head`.
 #
-# Read from the release's safetensors, the language model under
-# `language_model.`, the vision tower beside it unread: as released (bf16),
-# as MiniMax ships it in MXFP8 (e4m3 under an e8m0 exponent a 1x32 block,
-# `*_scale_inv`), or as M3.1-Flash ships it (MXFP8 projections beside
-# compressed-tensors NVFP4 experts).
+# `def model(size, ...)` is the program its arguments name (`-a
+# size=m31_flash`); a release is read onto it by importers/minimax_m3.star.
 
 load("./lib/attn.poem", "attend")
-load("./lib/checkpoints.poem", "read_weight")
-load("./lib/codec.poem", "bank", "kept", "land", "mx_widened", "nvfp4_packed_bank", "nvfp4_packed_widened")
 load("./lib/elemwise.poem", "residual_add")
 load("./minimax_m2.poem", "MINIMAX_SPECIALS", "MINIMAX_SPLIT_REGEX")
 load("./lib/mlp.poem", "gating", "glu")
@@ -166,86 +161,11 @@ def decoder_layer(l, c, experts):
 
     return module(s, forward)
 
-def lifted(w):
-    """`w`'s shape, its cut axis (where ranks cut it) left for the stack
-    to fill."""
-    dims = list(w.shape)
-    if w.cut_axis != None:
-        dims[w.cut_axis] = -1
-    return dims
-
-def read_experts(b, w, stems):
-    """The routed bank `w` from each expert's leg `stems[e]`: compressed-tensors
-    NVFP4 (M3.1-Flash's) where `w` keeps NVFP4; the release's MXFP8 where it
-    keeps that; NVFP4 or MXFP8 legs widened where it keeps neither (an MXFP8
-    code times its block's exponent); else the stored planes stacked as
-    they are."""
-    if not b.reads_weights:
-        b.reads_leaf(w, [stem + ".weight" for stem in stems] + [stem + ".weight_packed" for stem in stems])
-        return
-    if w.dtype in [dtype.nvfp4, dtype.nvfp4a4]:
-        nvfp4_packed_bank(b, w, [[stem] for stem in stems])
-    elif kept(w):
-        bank(b, w, [[stem + ".weight"] for stem in stems])
-    elif has(stems[0] + ".weight_packed"):
-        land(b, w, concat(0, [nvfp4_packed_widened(b, stem).transmute([1] + w.shape[1:], raw(dtype.bf16)) for stem in stems]))
-    elif has(stems[0] + ".weight_scale_inv"):
-        land(b, w, concat(0, [mx_widened(b, stem + ".weight").transmute([1] + w.shape[1:], raw(dtype.bf16)) for stem in stems]))
-    else:
-        names = [stem + ".weight" for stem in stems]
-        read = logical(stored(names[0]))
-        b.read_expr(w, concat(0, [src(n) for n in names]).transmute(lifted(w), raw(read)))
-
-def read(b, s):
-    at = lambda l, leaf: "language_model.model.layers.{}.{}".format(l, leaf)
-    w = lambda leaf, name: read_weight(b, leaf, name, quantized = "widen")
-
-    def read_mlp(f, n):
-        w(f.gate, n("gate_proj.weight"))
-        w(f.up, n("up_proj.weight"))
-        w(f.down, n("down_proj.weight"))
-
-    read_weight(b, s.embed, "language_model.model.embed_tokens.weight")
-    read_weight(b, s.final_norm.w, "language_model.model.norm.weight")
-    read_weight(b, s.head, "language_model.lm_head.weight")
-    for l, layer in enumerate(s.layers):
-        n = lambda leaf: at(l, leaf)
-        read_weight(b, layer.attn_norm.w, n("input_layernorm.weight"))
-        read_weight(b, layer.mlp_norm.w, n("post_attention_layernorm.weight"))
-        a = layer.attn
-        for p, name in [
-            (a.q_proj, "q_proj"),
-            (a.k_proj, "k_proj"),
-            (a.v_proj, "v_proj"),
-            (a.o_proj, "o_proj"),
-            (a.q_norm.w, "q_norm"),
-            (a.k_norm.w, "k_norm"),
-        ]:
-            w(p, n("self_attn.{}.weight".format(name)))
-        ix = layer.indexer
-        if ix != None:
-            for p, name in [
-                (ix.q_proj, "index_q_proj"),
-                (ix.k_proj, "index_k_proj"),
-                (ix.q_norm.w, "index_q_norm"),
-                (ix.k_norm.w, "index_k_norm"),
-            ]:
-                w(p, n("self_attn.{}.weight".format(name)))
-        if layer.dense != None:
-            read_mlp(layer.dense, lambda leaf: n("mlp." + leaf))
-            continue
-        f = layer.mlp
-        moe_at = lambda leaf: n("block_sparse_moe." + leaf)
-        read_weight(b, f.router, moe_at("gate.weight"))
-        read_weight(b, f.bias, moe_at("e_score_correction_bias"))
-        for bk, x in [(f.gate, "w1"), (f.up, "w3"), (f.down, "w2")]:
-            read_experts(b, bk, [moe_at("experts.{}.{}".format(e, x)) for e in range(bk.shape[0])])
-        read_mlp(f.shared, lambda leaf: moe_at("shared_experts." + leaf))
-
-def minimax_m3(c, layers = None, experts = None):
+def minimax_m3(c, layers = None, experts = None, kv_dtype = None):
     """The MiniMax-M3 language model of dimensions `c`, `layers` deep and
     `experts` routed experts wide (`c`'s if none: a miniature reads its
-    checkpoint's first layers and experts)."""
+    checkpoint's first layers and experts), its kv rows at the dtype
+    `kv_dtype` names, the deployment's where none."""
     layers = layers or c.layers
     experts = experts or c.experts
     s = struct(
@@ -263,20 +183,6 @@ def minimax_m3(c, layers = None, experts = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.head))
 
-    def checkpoints(b, s):
-        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-        return [checkpoint(
-            "hf",
-            # Its first routed layer's router: every mlx conversion of a
-            # multimodal release holds the table under this name.
-            # Kimi K3's is there too, its first layer's attention unnormed.
-            recognizes = lambda ckpt: (
-                has("language_model.model.layers.{}.block_sparse_moe.gate.weight".format(c.dense_layers))
-                and has("language_model.model.layers.0.self_attn.q_norm.weight")
-            ),
-            extra = read,
-        )]
-
     # Imported to `target`, as the older package lays the family out: under
     # 4-bit codes the table, the head and the projections 8-bit, the
     # indexers at the compute dtype; else the table and the head at the
@@ -292,12 +198,85 @@ def minimax_m3(c, layers = None, experts = None):
             }
         return {"table": compute(target), "head": compute(target), "router": compute(target)}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = checkpoints,
+        dims = c,
         precisions = precisions,
         # Over MXFP8, e4m3 activations in blocks of 32; over M3.1-Flash's NVFP4
         # experts, NVFP4 ones, as the releases' configs state.
         acts = {"proj": dtype.mxfp8a8g32, "index": dtype.mxfp8a8g32, "experts": [dtype.mxfp8a8g32, dtype.nvfp4a4]},
+        **({"kv": getattr(dtype, kv_dtype)} if kv_dtype != None else {})
     )
+
+# Each size by the name `-a size=...` gives it, of its dimensions. A
+# miniature is a size cut by `layers` and `experts` (`layers=6, experts=8`:
+# its first six layers, three dense and three sparse, and eight of its
+# routed experts).
+SIZES = {
+    # MiniMax-M3 (MiniMaxAI/MiniMax-M3), its language model: 60 layers, three
+    # dense, then 128 routed experts beside a shared one.
+    "m3": struct(
+        layers = 60,
+        vocab = 200064,
+        hidden = 6144,
+        dense_layers = 3,
+        q_heads = 64,
+        kv_heads = 4,
+        head_dim = 128,
+        rotary_dim = 64,
+        theta = 5000000.0,
+        dense_inter = 12288,
+        experts = 128,
+        top_k = 4,
+        inter = 3072,
+        shared_inter = 3072,
+        routed_scaling = 2.0,
+        swiglu_limit = 7.0,
+        swiglu_alpha = 1.702,
+        index_heads = 4,
+        index_head_dim = 128,
+        index_block = 128,
+        index_top_k = 16,
+        norm_eps = 1e-6,
+    ),
+    # MiniMax-M3.1-Flash (MiniMaxAI/MiniMax-M3.1-Flash), its language model:
+    # M3's dimensions, its rope turning at 1e7.
+    "m31_flash": struct(
+        layers = 60,
+        vocab = 200064,
+        hidden = 6144,
+        dense_layers = 3,
+        q_heads = 64,
+        kv_heads = 4,
+        head_dim = 128,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        dense_inter = 12288,
+        experts = 128,
+        top_k = 4,
+        inter = 3072,
+        shared_inter = 3072,
+        routed_scaling = 2.0,
+        swiglu_limit = 7.0,
+        swiglu_alpha = 1.702,
+        index_heads = 4,
+        index_head_dim = 128,
+        index_block = 128,
+        index_top_k = 16,
+        # Every layer ranks its key blocks (the release's `sparse_attention_freq`
+        # all 1), its first three dense ones too.
+        index_from = 0,
+        norm_eps = 1e-6,
+    ),
+}
+
+def model(size = "m3", layers = None, experts = None, kv_dtype = None):
+    """MiniMax-M3's language model of the size `size` names (`SIZES`),
+    `layers` deep and `experts` routed experts wide where they are given (a
+    miniature reading its checkpoint's first layers and experts); its kv
+    rows at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where
+    none."""
+    if size not in SIZES:
+        fail("MiniMax-M3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    return minimax_m3(SIZES[size], layers = layers, experts = experts, kv_dtype = kv_dtype)

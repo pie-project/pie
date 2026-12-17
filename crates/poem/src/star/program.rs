@@ -781,6 +781,8 @@ pub struct Program {
     /// The `checkpoints(b, s, m)` of the importer that reads a release onto
     /// it ([`importer_at`]), where there is one.
     importer: Option<OwnedFrozenValue>,
+    /// The file that importer was read from.
+    importer_file: Option<std::path::PathBuf>,
     /// Whether its entry's `model(...)` takes a `kv_dtype`.
     takes_kv: bool,
     modules: BTreeMap<String, FrozenModule>,
@@ -860,7 +862,7 @@ impl Shelf {
 
     /// [`Program::open_with_args`].
     pub fn open_with_args(&mut self, entry: &str, args: &Args) -> anyhow::Result<Program> {
-        Program::opened(&self.source, entry, args, &mut self.library)
+        Program::opened(&self.source, entry, args, None, &mut self.library)
     }
 }
 
@@ -880,16 +882,38 @@ impl Program {
             source,
             entry,
             args,
+            None,
+            &mut crate::star::package::Evaluated::default(),
+        )
+    }
+
+    /// [`Program::open_with_args`], a release read onto it by
+    /// `importers/<entry's stem>.star` under `importers`, where there is one,
+    /// whatever `source` holds: for an entry held in memory, which has no
+    /// importer beside it.
+    pub fn open_with_importers(
+        source: &Source,
+        entry: &str,
+        args: &Args,
+        importers: &std::path::Path,
+    ) -> anyhow::Result<Program> {
+        Program::opened(
+            source,
+            entry,
+            args,
+            Some(importers),
             &mut crate::star::package::Evaluated::default(),
         )
     }
 
     /// [`Program::open_with_args`], the library files `library` holds
-    /// evaluated already not evaluated again, and those it lacks left in it.
+    /// evaluated already not evaluated again, and those it lacks left in it;
+    /// its importer looked for under `importers` where that is given.
     fn opened(
         source: &Source,
         entry: &str,
         args: &Args,
+        importers: Option<&std::path::Path>,
         library: &mut crate::star::package::Evaluated,
     ) -> anyhow::Result<Program> {
         // An in-memory source without the importer's codecs is read with the
@@ -940,9 +964,11 @@ impl Program {
         // Read once to check it and name its tokenizers, the dtypes a
         // deployment states not known yet: a trace reads it again with them.
         let (modules, order, model) = evaluate(source, &key, args, &Knobs::default(), library)?;
-        let importer = importer_at(source, &key)
-            .map(|file| imported_by(&file))
-            .transpose()?;
+        let importer_file = match importers {
+            Some(dir) => importer_in(dir, &key),
+            None => importer_at(source, &key),
+        };
+        let importer = importer_file.as_deref().map(imported_by).transpose()?;
         let (tokenizers, read) = stated_of(&key, &model, importer.as_ref(), None)?;
         let mut parts = PartReads::new();
         let declared = declared_parts(&model);
@@ -1065,6 +1091,7 @@ impl Program {
             entry: key,
             args: args.clone(),
             importer,
+            importer_file,
             takes_kv,
             modules,
             order,
@@ -1450,7 +1477,7 @@ impl Program {
     /// The importer that reads a release onto this program, where there is
     /// one ([`importer_at`]).
     pub fn importer(&self) -> Option<std::path::PathBuf> {
-        importer_at(&self.source, &self.entry)
+        self.importer_file.clone()
     }
 
     /// [`Program::import_lowered`], the release read by the importer at
@@ -3246,11 +3273,14 @@ fn importer_at(source: &Source, entry: &str) -> Option<std::path::PathBuf> {
     let Source::Dir(models) = source else {
         return None;
     };
+    importer_in(&models.parent()?.join("importers"), entry)
+}
+
+/// The importer of the entry `entry` in the directory of importers
+/// `importers`: `<its stem>.star` there, where there is one.
+fn importer_in(importers: &std::path::Path, entry: &str) -> Option<std::path::PathBuf> {
     let stem = entry.rsplit('/').next()?.strip_suffix(".poem")?;
-    let file = models
-        .parent()?
-        .join("importers")
-        .join(format!("{stem}.star"));
+    let file = importers.join(format!("{stem}.star"));
     file.is_file().then_some(file)
 }
 

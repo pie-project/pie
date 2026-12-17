@@ -1707,7 +1707,7 @@ mod tests {
                 MeshPlan::new(2, 2, 2),
             ),
             (
-                "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
+                "deepseek4(size=v41_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
                 MeshPlan::new(2, 2, 2),
             ),
         ];
@@ -2003,7 +2003,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "TODO: a mixed target; spell kimi_k3_mini with its experts mxfp4 (`@experts=mxfp4`) once @group=prec lands"]
+    #[ignore = "TODO: a mixed target; spell kimi_k3(size=k3_mini) with its experts mxfp4 (`@experts=mxfp4`) once @group=prec lands"]
     fn partition_based_layer_counts_and_explicit_cuts_without_node_layer() {
         for (dep_name, expected_layers) in [
             ("qwen3(size=0p6b)-bf16-kv-bf16", 28u32),
@@ -2016,7 +2016,7 @@ mod tests {
             ),
             ("qwen38_flash_next(size=mini)-bf16-kv-bf16", 4u32),
             (
-                "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
+                "deepseek4(size=v41_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
                 8u32,
             ),
             (
@@ -2086,7 +2086,7 @@ mod tests {
         // refused with `"PP cuts need N recovered blocks, found M"`.
         for (dep_name, expected_err) in [
             (
-                "kimi_k3_mini-bf16-mxfp4-kv-bf16",
+                "kimi_k3(size=k3_mini)-bf16-mxfp4-kv-bf16",
                 "PP cuts need 8 recovered blocks, found 6",
             ),
             (

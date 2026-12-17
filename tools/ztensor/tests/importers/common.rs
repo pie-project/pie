@@ -224,13 +224,21 @@ pub fn program(arch: &str, args: &[&str]) -> Program {
 }
 
 /// Reads `release` onto the program `models/<arch>` makes of `args`, by its
-/// importer, and asserts it reads the release whole: every weight the
-/// program declares is read, and no tensor of the release is left unread.
+/// importer, each weight held at the precision the release stores it at
+/// (a block-FP8 plane read as its codes and factors, not widened), and
+/// asserts it reads the release whole: every weight the program declares is
+/// read, and no tensor of the release is left unread.
 pub fn reads_whole(arch: &str, args: &[&str], release: &Release) {
     let program = program(arch, args);
     let source = checkpoint::file::snapshot::open(release.path()).expect("the release opens");
+    let knobs = Knobs {
+        precisions: program
+            .stored_precisions(&source)
+            .unwrap_or_else(|why| panic!("{arch} {args:?} tells what the release stores: {why:#}")),
+        ..Knobs::default()
+    };
     let contract = program
-        .import_canonical(&source, &Knobs::default(), program.importer().as_deref())
+        .import_canonical(&source, &knobs, program.importer().as_deref())
         .unwrap_or_else(|why| panic!("{arch} {args:?} reads the release: {why}"));
     let tensors = contract
         .tensors
@@ -243,7 +251,7 @@ pub fn reads_whole(arch: &str, args: &[&str], release: &Release) {
         read.extend(tensor.expr.sources());
     }
     let declared = program
-        .declared_weights(&Knobs::default())
+        .declared_weights(&knobs)
         .unwrap_or_else(|why| panic!("{arch} {args:?} declares its weights: {why}"));
     let unlanded: Vec<&str> = declared
         .iter()

@@ -82,10 +82,7 @@ const NO_TEXT: &[&str] = &[
     "ltx25_mini",
     "mimi_24khz",
     "mimi_mini",
-    "minimax_h3_fl2va",
-    "minimax_h3_image",
-    "minimax_h3_image_mini",
-    "minimax_h3_mini",
+    "minimax_h3",
     "moondream2",
     "moonshine_base",
     "moonshine_mini",
@@ -167,16 +164,16 @@ const NO_TEXT: &[&str] = &[
 /// Entries of no release, or whose release's template was never read: a
 /// miniature or fixture of no tokenizer, a base of no public release.
 const NO_TEMPLATE: &[&str] = &[
-    "deepseek_v3_mini",
-    "deepseek_v3p2_mini",
-    "deepseek_v4_base",
+    "deepseek3(size=v3_mini)",
+    "deepseek3(size=v3p2_mini)",
+    "deepseek4(size=v4_base)",
     "ergo_mini",
     "ernie55_flash_mini",
-    "gigachat4_mini",
-    "glm5_a12b",
+    "gigachat4(size=mini)",
+    "glm5(size=a12b)",
     "infix_v1_mini",
-    "kimi_k3_fixture",
-    "kimi_k3_tiny",
+    "kimi_k3(size=k3_fixture)",
+    "kimi_k3(size=k3_tiny)",
 ];
 
 /// Speech models whose release has no text chat. An operator can still state

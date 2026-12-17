@@ -1798,6 +1798,25 @@ pub fn open_spelled(source: &poem::star::Source, entry: &str) -> Result<Program,
         .map_err(|e| Refused(format!("`{entry}`: {e:#}")))
 }
 
+/// [`open_spelled`], a release read onto the program by its family's
+/// importer under `importers` (`importers/<stem>.star`): for a family held
+/// in memory, rewritten by a test, which has no importer beside it.
+///
+/// # Errors
+///
+/// It spells no program, or the program does not open.
+pub fn open_spelled_with(
+    source: &poem::star::Source,
+    entry: &str,
+    importers: &Path,
+) -> Result<Program, Refused> {
+    let spelling = entry.strip_suffix(".poem").unwrap_or(entry);
+    let (stem, args) =
+        spelled_program(spelling).ok_or_else(|| Refused(format!("`{entry}` spells no program")))?;
+    Program::open_with_importers(source, &format!("{stem}.poem"), &args, importers)
+        .map_err(|e| Refused(format!("`{entry}`: {e:#}")))
+}
+
 /// How `stem`'s entry called with `args` is spelled ([`spelled_program`]).
 #[must_use]
 pub fn program_spelling(stem: &str, args: &poem::Args) -> String {
@@ -2146,9 +2165,10 @@ mod lb1_tests {
                 "bf16-mxfp4-kv-bf16@experts=mxfp4",
                 "fp8b128a8-mxfp4a8-kv-bf16@proj=fp8b128a8,experts=mxfp4a8",
             ]
-            .map(|w| crate::testing::deployment(&format!("deepseek_v4_flash_mini-{w}")));
-            let glm5 = ["bf16", "u4g64", "e4m3tile128a8"]
-                .map(|w| crate::testing::deployment(&format!("glm53_flash_mini-{w}-kv-bf16")));
+            .map(|w| crate::testing::deployment(&format!("deepseek4(size=v4_flash_mini)-{w}")));
+            let glm5 = ["bf16", "u4g64", "e4m3tile128a8"].map(|w| {
+                crate::testing::deployment(&format!("glm5_next(size=v53_flash_mini)-{w}-kv-bf16"))
+            });
             for dep in v4.into_iter().chain(glm5) {
                 let trace = dep.trace(platform);
                 let hinted = trace
