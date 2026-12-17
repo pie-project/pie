@@ -404,10 +404,12 @@ def qwen_image(c):
         s,
         forward,
         checkpoints = checkpoints,
-        facts = {
-            "latent.channels": 64,
-            "latent.spatial_compression": 16,
-            "latent.temporal_compression": 1,
-            "latent.first_frames": 1,
+        meta = {
+            "latent": {
+                "channels": 64,
+                "spatial_compression": 16,
+                "temporal_compression": 1,
+                "first_frames": 1,
+            },
         },
     )

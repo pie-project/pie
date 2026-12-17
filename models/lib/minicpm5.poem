@@ -123,7 +123,8 @@ def decoder_layer(l, c):
     return module(s, forward)
 
 # How a MiniCPM-5 MoE checkpoint is laid out: Transformers' safetensors
-# under `model.`, each expert's legs apart.
+# under `model.`, each expert's legs apart, or (mlx_lm's) each leg's experts
+# stacked under `mlp.switch_mlp.`.
 
 def read_bank(b, w, names):
     """The routed bank `w` from each expert's leg `names[e]`, stacked."""
@@ -159,9 +160,15 @@ def read_hf(b, s):
             e = lambda leg: [n("mlp.experts.{}.{}.weight".format(i, leg)) for i in range(count)]
             read_weight(b, f.router, n("mlp.gate.weight"))
             read_weight(b, f.bias, n("mlp.gate.e_score_correction_bias"))
-            read_bank(b, f.gate, e("gate_proj"))
-            read_bank(b, f.up, e("up_proj"))
-            read_bank(b, f.down, e("down_proj"))
+            if has(n("mlp.switch_mlp.gate_proj.weight")):
+                # mlx_lm's stacked banks.
+                read_weight(b, f.gate, n("mlp.switch_mlp.gate_proj.weight"))
+                read_weight(b, f.up, n("mlp.switch_mlp.up_proj.weight"))
+                read_weight(b, f.down, n("mlp.switch_mlp.down_proj.weight"))
+            else:
+                read_bank(b, f.gate, e("gate_proj"))
+                read_bank(b, f.up, e("up_proj"))
+                read_bank(b, f.down, e("down_proj"))
             read_weight(b, f.shared.gate, n("mlp.shared_experts.gate_proj.weight"))
             read_weight(b, f.shared.up, n("mlp.shared_experts.up_proj.weight"))
             read_weight(b, f.shared.down, n("mlp.shared_experts.down_proj.weight"))

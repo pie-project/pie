@@ -422,4 +422,5 @@ def qwen36_bonsai(c, layers = None, yarn = None):
         checkpoints = lambda b, s: checkpoints(b, s, c),
         parts = {"self": "draft_kv"} if ends_in_attn else {},
         precisions = precisions,
+        meta = {"draft": {"depth": 1}} if ends_in_attn else {},
     )

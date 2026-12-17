@@ -11,16 +11,14 @@
 
 export const modelStub = {
   name: () => 'mock-model',
-  architecture: () => 'qwen3_5',
+  meta: (): string => '{}',
   outputVocabSize: () => 151936,
   kvPageSize: () => 16,
   frameSize: () => 1,
   channelCapacity: () => 8,
   rsStateSize: () => 4096n,
   runAheadWindow: () => 4,
-  facts: (): Array<{ name: string; value: unknown }> => [],
-  draftDepth: () => 0,
-  switches: () => [{ name: 'mode', values: ['encode', 'denoise'] }],
+  switches: (): Array<{ name: string; values: string[] }> => [{ name: 'mode', values: ['encode', 'denoise'] }],
   lane: (switches: Array<[string, string]>) => ({
     inputs: switches.some(([k, v]) => k === 'mode' && v === 'denoise')
       ? [{ name: 'self_cond_ids', axis: 'row', width: 4, dtype: 'i32' }]

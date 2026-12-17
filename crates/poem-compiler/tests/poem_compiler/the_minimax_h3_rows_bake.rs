@@ -394,7 +394,8 @@ fn the_sharded_worlds_trace_and_bake() {
 
 fn the_generative_facts_state_the_readings_the_latent_and_two_shifts() {
     for deployment in ROWS {
-        let facts = row(deployment).facts().expect("facts");
+        let facts: serde_json::Value =
+            serde_json::from_str(&row(deployment).meta()).expect("meta is JSON");
         let names = trace(deployment, Platform::Cuda)
             .facts
             .declared("reading")
@@ -420,10 +421,7 @@ fn the_generative_facts_state_the_readings_the_latent_and_two_shifts() {
         );
         // The program runs its flow schedule as its `schedule` reading, at
         // the shifts its entry binds, and states none as a fact.
-        assert!(
-            !facts.iter().any(|(name, _)| name.starts_with("schedule.")),
-            "`{deployment}`"
-        );
+        assert!(facts.get("schedule").is_none(), "`{deployment}`");
         let entry = entry_of(deployment);
         assert_eq!(
             stated(entry, "video_shift"),
@@ -498,12 +496,11 @@ fn stated(entry: &str, key: &str) -> f64 {
         .unwrap_or_else(|| panic!("{entry} binds no `{key}`"))
 }
 
-/// The whole number `facts` states as `name`.
-fn int(facts: &poem::facts::Facts, name: &str) -> i64 {
-    match facts.iter().find(|(n, _)| n == name) {
-        Some((_, poem::facts::FactValue::Int(v))) => *v,
-        other => panic!("`{name}` is stated as {other:?}"),
-    }
+/// The whole number `meta` (a model's meta) states at `name`, a dotted path.
+fn int(meta: &serde_json::Value, name: &str) -> i64 {
+    meta.pointer(&format!("/{}", name.replace('.', "/")))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or_else(|| panic!("`{name}` is no stated whole number: {meta}"))
 }
 
 fn the_modulation_is_a_lane_vector_and_every_gated_fold_folds_its_residual() {

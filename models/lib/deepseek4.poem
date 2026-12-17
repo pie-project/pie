@@ -1226,6 +1226,7 @@ def deepseek4(c, kv_dtype = None):
         checkpoints = base_checkpoints if base else (v41_checkpoints if single_pass else flash_checkpoints),
         parts = parts,
         precisions = precisions,
+        meta = {"draft": {"depth": 1}} if s.mtp != None else {},
         # Over the release's FP8 and MXFP4, e4m3 activations in the blocks its
         # config states: 1x128 for V4, 1x32 for V4.1.
         acts = [] if base else ([dtype.fp8b32a8g32, dtype.mxfp4a8g32] if single_pass else [dtype.fp8b128a8, dtype.mxfp4a8]),

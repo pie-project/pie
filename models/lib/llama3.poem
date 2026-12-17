@@ -222,6 +222,7 @@ def llama3(c, layers = None):
         parts = parts,
         exclusive = [["mtp", "self"]] if mtp else [],
         precisions = precisions,
+        meta = {"draft": {"depth": 1}},
         # Over an FP8 export, e4m3 activations in 1x128 blocks, as its config
         # states; over an NVFP4 one, bf16.
         acts = [dtype.e4m3tile128a8, dtype.e4m3g128a8],

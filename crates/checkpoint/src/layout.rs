@@ -162,7 +162,10 @@ impl Layout {
 /// arguments and digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Records {
-    pub layout: Layout,
+    /// The backend layout its planes are in; none for a canonical artifact,
+    /// each weight stored as its program declares it, which every backend
+    /// lays out at load.
+    pub layout: Option<Layout>,
     pub source: Option<Source>,
 }
 
@@ -172,7 +175,16 @@ impl Records {
     #[must_use]
     pub fn of(backend: &str) -> Records {
         Records {
-            layout: Layout::of(backend),
+            layout: Some(Layout::of(backend)),
+            source: None,
+        }
+    }
+
+    /// The records of a canonical artifact, of no entry: no backend layout.
+    #[must_use]
+    pub fn canonical() -> Records {
+        Records {
+            layout: None,
             source: None,
         }
     }
@@ -192,7 +204,7 @@ impl Records {
     /// Each record, keyed as it is written among a file's attributes.
     #[must_use]
     pub fn encode(&self) -> Vec<(Value, Value)> {
-        let mut records = vec![self.layout.encode()];
+        let mut records: Vec<(Value, Value)> = self.layout.iter().map(Layout::encode).collect();
         records.extend(self.source.as_ref().map(Source::encode));
         records
     }

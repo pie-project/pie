@@ -100,6 +100,7 @@ fn load_req(trace: Trace, pp: u32) -> LoadRequest {
         ordinal: 0,
         frames_in_flight: u8::try_from(pp.max(1)).unwrap_or(1),
         steps: StepRules::default(),
+        contract: None,
     }
 }
 
@@ -564,14 +565,13 @@ fn import_qwen3_sim_zt(tmp: &Path, home: &Path) -> Vec<String> {
     write_qwen3_sim_snapshot(&snap_dir);
     let entry = gate_entry(tmp);
     let entry = entry.to_str().unwrap();
-    pack_snapshot_to_zt(&snap_dir, entry, Platform::Cuda, &zt_path);
-    let served = vec![
+    pack_snapshot_to_zt(&snap_dir, entry, &zt_path);
+    vec![
         "--arch".to_string(),
         entry.to_string(),
         "--weights".to_string(),
         zt_path.display().to_string(),
-    ];
-    served
+    ]
 }
 
 /// A worker's config under `home` mounting the chat driver at `/` with the
@@ -830,13 +830,18 @@ fn pie_serve_ep2_pull_rendezvous_registers_both_ep_runtimes_and_serves() {
 
     // Follower runs bare `pie-worker --engine cpu --join <rdv_addr> --auth-token-file <tok>`:
     // zero model, zero controller, zero --ep-group/--ep-rank/--ep-size flags!
-    let follower_cfg = write_cache_config(&tmp.path().join("ep-follower-home"), "");
+    let follower_cfg = write_cache_config(&tmp.path().join("ep-follower-home"), "")
+        .display()
+        .to_string();
     let mut follower_cmd = Command::new(pie_bin());
     follower_cmd.args([
         "-c",
-        &follower_cfg.display().to_string(),
+        &follower_cfg,
         "--engine",
         "cpu",
+        // Each EP runtime answers the chat route, either taking a turn.
+        "--driver",
+        "chatml.wasm",
         "--join",
         &rdv_str,
         "--auth-token-file",

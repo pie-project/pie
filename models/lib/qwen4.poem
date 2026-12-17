@@ -898,6 +898,7 @@ def qwen4(c, layers = None, experts = None, yarn = None):
         parts = {"mtp": "mtp", "vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
+        meta = {"draft": {"depth": c.draft_depth}},
         # Over an FP8 release's routed experts, e4m3 activations in 1x128
         # blocks; over an NVFP4 export's, NVFP4 ones, as each config states.
         acts = {"experts": [dtype.e4m3tile128a8, dtype.nvfp4a4]},

@@ -127,7 +127,10 @@ pub fn families() -> Families {
         let generative = catalog
             .deployments()
             .filter(|deployment| deployment.model.id == model.id)
-            .any(|deployment| deployment.try_generative().ok().flatten().is_some());
+            .any(|deployment| {
+                serde_json::from_str::<serde_json::Value>(&deployment.meta())
+                    .is_ok_and(|meta| meta.get("latent").is_some())
+            });
         match families
             .iter_mut()
             .find(|f| f.model_type == model.arch && f.package == package.name())
@@ -279,10 +282,11 @@ fn unsupported(mut checked: Checked, reason: &str) -> Checked {
 
 fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
     let checked = blank(source_name, Kind::Model);
-    let config: serde_json::Value = match std::fs::read(dir.join("config.json"))
+    let config: serde_json::Value = match std::fs::read_to_string(dir.join("config.json"))
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    {
+        .and_then(|text| {
+            serde_json::from_str(&checkpoint::file::snapshot::python_literals(&text)).ok()
+        }) {
         Some(config) => config,
         None => return unsupported(checked, "it states no `config.json`"),
     };

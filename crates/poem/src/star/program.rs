@@ -65,12 +65,9 @@ pub(crate) struct ModelGen<V> {
     /// precisions (`dtype.e4m3tile128a8`), each a stored dtype and the
     /// quantization of the activations a product over it reads.
     pub(crate) acts: V,
-    /// The facts it states by name for its guests (`{"latent.channels":
-    /// 32}`), a dict, empty where it states none.
-    pub(crate) facts: V,
-    /// Each denoiser input a prompt makes (`{"pooled": condition(...)}`), or
-    /// `None`.
-    pub(crate) conditions: V,
+    /// What it publishes of itself to its guests (`{"latent": {"channels":
+    /// 32}}`): a dict of plain values the host passes on as JSON, unread.
+    pub(crate) meta: V,
     /// The dimensions the family made it of (`c`), which its importer
     /// reads a release by, or `None`.
     pub(crate) dims: V,
@@ -95,8 +92,7 @@ impl<'v> Freeze for ModelGen<Value<'v>> {
             exclusive: self.exclusive.freeze(freezer)?,
             precisions: self.precisions.freeze(freezer)?,
             acts: self.acts.freeze(freezer)?,
-            facts: self.facts.freeze(freezer)?,
-            conditions: self.conditions.freeze(freezer)?,
+            meta: self.meta.freeze(freezer)?,
             dims: self.dims.freeze(freezer)?,
         })
     }
@@ -120,8 +116,7 @@ where
             "exclusive" => Some(self.exclusive.to_value()),
             "precisions" => Some(self.precisions.to_value()),
             "acts" => Some(self.acts.to_value()),
-            "facts" => Some(self.facts.to_value()),
-            "conditions" => Some(self.conditions.to_value()),
+            "meta" => Some(self.meta.to_value()),
             "dims" => Some(self.dims.to_value()),
             _ => None,
         }
@@ -131,13 +126,12 @@ where
         vec![
             "acts".into(),
             "checkpoints".into(),
-            "conditions".into(),
             "dims".into(),
             "exclusive".into(),
-            "facts".into(),
             "forward".into(),
             "kv".into(),
             "media".into(),
+            "meta".into(),
             "parts".into(),
             "precisions".into(),
             "state".into(),
@@ -170,15 +164,14 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// media.image(...)}`); `acts`,
     /// how it computes over the dtypes it stores (`[dtype.e4m3tile128a8]`:
     /// a product over block-FP8 codes reads e4m3 activations in 1x128
-    /// blocks), which a checkpoint served as stored takes; `facts`, what it
-    /// states of itself by name for its guests to read (`{"latent.channels":
-    /// 32}`), each a bool, an int, a float, a string, or a list of ints or of
-    /// numbers, which the host passes through unread; and `conditions`, each
-    /// denoiser input a prompt makes, by its name (`{"pooled":
-    /// condition([[encoded("clip", ...)]])}`); and `dims`, the dimensions the
-    /// family made it of, which its importer reads as `m.dims`. A program's entry returns one
-    /// from its `def model(...)`, or binds one as `MODEL`; `program` is this
-    /// builtin by another name, for a file whose own `model` hides it.
+    /// blocks), which a checkpoint served as stored takes; `meta`, what it
+    /// publishes of itself to its guests (`{"latent": {"channels": 32}}`), a
+    /// dict of bools, ints, floats, strings, `None`, and lists and dicts of
+    /// them, which the host passes on as JSON, unread; and `dims`, the
+    /// dimensions the family made it of, which its importer reads as
+    /// `m.dims`. A program's entry returns one from its `def model(...)`, or
+    /// binds one as `MODEL`; `program` is this builtin by another name, for a
+    /// file whose own `model` hides it.
     fn model<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
@@ -189,8 +182,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] exclusive: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] precisions: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] acts: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] facts: NoneOr<Value<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] conditions: NoneOr<Value<'v>>,
+        #[starlark(require = named, default = NoneOr::None)] meta: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] dims: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
@@ -265,20 +257,10 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocList::EMPTY));
         acts_of(acts)?;
-        let facts = facts
+        let meta = meta
             .into_option()
             .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
-        let stated = facts_of(facts)?;
-        let conditions = conditions.into_option().unwrap_or_else(Value::new_none);
-        if !conditions.is_none() {
-            if !stated.iter().any(|(name, _)| name.starts_with("latent.")) {
-                anyhow::bail!(
-                    "`model(..., conditions = ...)`: what a prompt makes is a denoiser's; state \
-                     its latent space (`facts = {{\"latent.channels\": ...}}`)"
-                );
-            }
-            conditions_of(conditions)?;
-        }
+        meta_of(meta)?;
         Ok(heap.alloc(Model {
             state,
             forward,
@@ -289,8 +271,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             exclusive,
             precisions,
             acts,
-            facts,
-            conditions,
+            meta,
             dims: dims.into_option().unwrap_or_else(Value::new_none),
         }))
     }
@@ -1286,22 +1267,11 @@ impl Program {
         Ok(stated)
     }
 
-    /// The facts the model states by name for its guests (`model(...,
-    /// facts = ...)`), in name order: empty where it states none.
+    /// What the model publishes of itself to its guests (`model(..., meta =
+    /// ...)`), as JSON: `{}` where it states nothing.
     #[must_use]
-    pub fn stated_facts(&self) -> crate::facts::Facts {
-        facts_of(self.frozen_model().facts.to_value()).expect("checked when the model was made")
-    }
-
-    /// Each denoiser input a prompt makes (`model(..., conditions = ...)`),
-    /// by the input's name.
-    #[must_use]
-    pub fn conditions(&self) -> Vec<(String, crate::generative::Condition)> {
-        let conditions = self.frozen_model().conditions.to_value();
-        if conditions.is_none() {
-            return Vec::new();
-        }
-        conditions_of(conditions).unwrap_or_default()
+    pub fn meta(&self) -> String {
+        meta_of(self.frozen_model().meta.to_value()).expect("checked when the model was made")
     }
 
     /// The kv dtype the model prefers (`model(..., kv = ...)`), if it states one.
@@ -1379,7 +1349,62 @@ impl Program {
         knobs: &Knobs,
         lowering: &crate::Lowering,
     ) -> Result<ModelContract, crate::import::Error> {
-        self.import_reading(src, Some(platform), knobs, lowering, self.importer.clone())
+        self.import_reading(
+            src,
+            Some(platform),
+            knobs,
+            lowering,
+            self.importer.clone(),
+            None,
+        )
+    }
+
+    /// The canonical artifact `src` (as [`Program::import_canonical`] reads
+    /// a release to) loaded on `platform` by `tp` ranks: each weight read by
+    /// its own name, then laid out as `lowering` lays the deployment's
+    /// weights (joined, tiled, and cut to each rank's share).
+    pub fn import_own(
+        &self,
+        src: &ztensor::Source,
+        platform: Platform,
+        knobs: &Knobs,
+        lowering: &crate::Lowering,
+        tp: u32,
+    ) -> Result<ModelContract, crate::import::Error> {
+        self.import_reading(src, Some(platform), knobs, lowering, None, Some(tp))
+    }
+
+    /// Each weight the program declares under `knobs`, served as they state,
+    /// by its canonical name at its declared dtype: what a canonical artifact
+    /// stores of it.
+    pub fn declared_weights(
+        &self,
+        knobs: &Knobs,
+    ) -> Result<Vec<crate::Weight>, crate::import::Error> {
+        struct Declaring;
+        impl Drop for Declaring {
+            fn drop(&mut self) {
+                crate::star::formats::DECLARING.with(|d| *d.borrow_mut() = None);
+            }
+        }
+        crate::star::formats::DECLARING.with(|d| *d.borrow_mut() = Some(Vec::new()));
+        let _declaring = Declaring;
+        let nothing =
+            ztensor::Source::merge(Vec::new()).map_err(|e| crate::import::Error::Illegible {
+                name: self.entry.clone(),
+                detail: format!("{e:#}"),
+            })?;
+        self.import_reading(
+            &nothing,
+            None,
+            knobs,
+            &crate::Lowering::default(),
+            None,
+            Some(1),
+        )?;
+        Ok(crate::star::formats::DECLARING
+            .with(|d| d.borrow_mut().take())
+            .unwrap_or_default())
     }
 
     /// The release `src` read onto the program under `knobs`, each weight by
@@ -1403,7 +1428,14 @@ impl Program {
             ),
             None => self.importer.clone(),
         };
-        self.import_reading(src, None, knobs, &crate::Lowering::default(), importer)
+        self.import_reading(
+            src,
+            None,
+            knobs,
+            &crate::Lowering::default(),
+            importer,
+            None,
+        )
     }
 
     /// The importer that reads a release onto this program, where there is
@@ -1431,7 +1463,7 @@ impl Program {
                     name: self.entry.clone(),
                     detail: format!("{e:#}"),
                 })?;
-        self.import_reading(src, Some(platform), knobs, lowering, importer)
+        self.import_reading(src, Some(platform), knobs, lowering, importer, None)
     }
 
     fn import_reading(
@@ -1441,6 +1473,7 @@ impl Program {
         knobs: &Knobs,
         lowering: &crate::Lowering,
         importer: Option<OwnedFrozenValue>,
+        own: Option<u32>,
     ) -> Result<ModelContract, crate::import::Error> {
         use crate::star::formats;
         let illegible = |detail: String| crate::import::Error::Illegible {
@@ -1512,7 +1545,7 @@ impl Program {
                 Some(own) => heap.access_owned_frozen_value(own),
                 None => checkpoints_of(model),
             };
-            if checkpoints.is_none() {
+            if own.is_none() && checkpoints.is_none() {
                 return Err(illegible(
                     "the model states no `checkpoints(b, s)` to read a checkpoint by, and no \
                      importer reads one onto it"
@@ -1540,7 +1573,7 @@ impl Program {
             let tiled = formats::TILED.with(|t| t.borrow().clone());
             let build = |reads: Vec<formats::Read>| -> Result<ModelContract, crate::import::Error> {
                 let mut built = match platform {
-                    Some(platform) => crate::import::Builder::new(src, 1, platform),
+                    Some(platform) => crate::import::Builder::new(src, own.unwrap_or(1), platform),
                     None => crate::import::Builder::canonical(src),
                 }
                 .tiling(&tiled);
@@ -1557,6 +1590,27 @@ impl Program {
                 Some(name) => crate::import::Error::Missing(name),
                 None => illegible(format!("{e}")),
             };
+            if own.is_some() {
+                let mut reads = Vec::new();
+                formats::own_reads(named, &mut reads);
+                let declaring = formats::DECLARING.with(|d| d.borrow().is_some());
+                if declaring {
+                    let weights = reads
+                        .into_iter()
+                        .filter_map(|read| match read {
+                            formats::Read::Own(w) => Some(w),
+                            _ => None,
+                        })
+                        .collect();
+                    formats::DECLARING.with(|d| *d.borrow_mut() = Some(weights));
+                    return Ok(ModelContract {
+                        alignment: 0,
+                        tensors: Vec::new(),
+                        groups: Vec::new(),
+                    });
+                }
+                return build(reads);
+            }
             formats::READS.with(|r| r.borrow_mut().clear());
             formats::YIELDED.with(|y| y.borrow_mut().clear());
             formats::missed();
@@ -2655,28 +2709,6 @@ impl Acts {
     }
 }
 
-/// `model(..., conditions = ...)`'s dict, each input's name to its
-/// `condition(...)`, in the order stated.
-fn conditions_of(v: Value<'_>) -> anyhow::Result<Vec<(String, crate::generative::Condition)>> {
-    let entries = dict_entries(v).ok_or_else(|| {
-        anyhow::anyhow!(
-            "`model(..., conditions = ...)` maps a denoiser input's name to its \
-             `condition(...)`, not {}",
-            v.get_type()
-        )
-    })?;
-    (entries.into_iter())
-        .map(|(input, condition)| {
-            let input = (input.unpack_str()).ok_or_else(|| {
-                anyhow::anyhow!("`model(..., conditions = ...)`: {input} names no input")
-            })?;
-            let condition = crate::star::generative::condition_of(condition)
-                .map_err(|why| anyhow::anyhow!("`conditions[{input:?}]`: {why}"))?;
-            Ok((input.to_string(), condition))
-        })
-        .collect()
-}
-
 /// The acts `acts` (`model(..., acts = ...)`) states.
 fn acts_of(acts: Value<'_>) -> anyhow::Result<Acts> {
     let said = || {
@@ -3312,78 +3344,68 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
     Ok(picks.len())
 }
 
-/// A model's named facts (`model(..., facts = ...)`): a dict of names to a
-/// bool, an int, a float, a string, or a list of ints or of numbers.
-fn facts_of(v: Value<'_>) -> anyhow::Result<crate::facts::Facts> {
-    use crate::facts::FactValue;
-    use starlark::values::UnpackValue;
-    let entries = dict_entries(v).ok_or_else(|| {
-        anyhow::anyhow!(
-            "`model(..., facts = ...)` maps each fact's name to its value, not {}",
+/// A model's `meta` (`model(..., meta = ...)`) as JSON: a dict keyed by
+/// strings whose values are plain (a bool, an int, a finite float, a string,
+/// `None`, or a list or such dict of them).
+fn meta_of(v: Value<'_>) -> anyhow::Result<String> {
+    if dict_entries(v).is_none() {
+        anyhow::bail!(
+            "`model(..., meta = ...)` is a dict of what the model publishes, not {}",
+            v.get_type()
+        );
+    }
+    fn plain(v: Value<'_>, at: &str) -> anyhow::Result<()> {
+        if v.is_none() || v.get_type() == "bool" || v.get_type() == "int" {
+            return Ok(());
+        }
+        if v.unpack_str().is_some() {
+            return Ok(());
+        }
+        if let Some(f) = v.downcast_ref::<StarlarkFloat>() {
+            if f.0.is_finite() {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "`model(..., meta = ...)`: `{at}` is a finite float, not {}",
+                f.0
+            );
+        }
+        if let Some(list) = ListRef::from_value(v) {
+            for (i, item) in list.iter().enumerate() {
+                plain(item, &format!("{at}[{i}]"))?;
+            }
+            return Ok(());
+        }
+        if let Some(entries) = dict_entries(v) {
+            for (key, item) in entries {
+                let key = key.unpack_str().ok_or_else(|| {
+                    let dict = if at.is_empty() {
+                        "it".to_string()
+                    } else {
+                        format!("`{at}`")
+                    };
+                    anyhow::anyhow!(
+                        "`model(..., meta = ...)`: {dict} is keyed by strings, not {key}"
+                    )
+                })?;
+                let at = if at.is_empty() {
+                    key.to_string()
+                } else {
+                    format!("{at}.{key}")
+                };
+                plain(item, &at)?;
+            }
+            return Ok(());
+        }
+        anyhow::bail!(
+            "`model(..., meta = ...)`: `{at}` is a bool, an int, a float, a string, None, or a \
+             list or dict of them, not {}",
             v.get_type()
         )
-    })?;
-    let int = |value: Value<'_>| {
-        (i64::unpack_value(value).ok().flatten()).filter(|_| value_is_int(value))
-    };
-    let float = |value: Value<'_>| value.downcast_ref::<StarlarkFloat>().map(|f| f.0);
-    let mut facts = BTreeMap::new();
-    for (key, value) in entries {
-        let name = (key.unpack_str())
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| {
-                anyhow::anyhow!("`model(..., facts = ...)`: a fact is named, not {key}")
-            })?;
-        let stated = if let Some(flag) = value.unpack_bool() {
-            Some(FactValue::Flag(flag))
-        } else if let Some(i) = int(value) {
-            Some(FactValue::Int(i))
-        } else if let Some(f) = float(value) {
-            Some(FactValue::Float(f))
-        } else if let Some(text) = value.unpack_str() {
-            Some(FactValue::Text(text.to_string()))
-        } else if let Some(list) = ListRef::from_value(value) {
-            let items: Vec<Value<'_>> = list.iter().collect();
-            if items.iter().all(|&item| int(item).is_some()) {
-                Some(FactValue::Ints(items.into_iter().filter_map(int).collect()))
-            } else {
-                (items.iter())
-                    .map(|&item| float(item).or_else(|| int(item).map(|i| i as f64)))
-                    .collect::<Option<Vec<f64>>>()
-                    .map(FactValue::Floats)
-            }
-        } else {
-            None
-        };
-        let stated = stated.ok_or_else(|| {
-            anyhow::anyhow!(
-                "`model(..., facts = ...)`: the fact `{name}` is a bool, an int, a float, a \
-                 string, or a list of ints or of numbers, not {}",
-                value.get_type()
-            )
-        })?;
-        if let FactValue::Float(f) = stated
-            && !f.is_finite()
-        {
-            anyhow::bail!(
-                "`model(..., facts = ...)`: the fact `{name}` is a finite float, not {f}"
-            );
-        }
-        if let FactValue::Floats(fs) = &stated
-            && let Some(f) = fs.iter().find(|f| !f.is_finite())
-        {
-            anyhow::bail!(
-                "`model(..., facts = ...)`: the fact `{name}` holds {f}, no finite float"
-            );
-        }
-        facts.insert(name.to_string(), stated);
     }
-    Ok(facts.into_iter().collect())
-}
-
-/// Whether `value` is a Starlark int (a bool is not).
-fn value_is_int(value: Value<'_>) -> bool {
-    value.get_type() == "int"
+    plain(v, "")?;
+    v.to_json()
+        .map_err(|e| anyhow::anyhow!("`model(..., meta = ...)`: {e}"))
 }
 
 /// The codes each group of an affine bank stored as `dtype` holds

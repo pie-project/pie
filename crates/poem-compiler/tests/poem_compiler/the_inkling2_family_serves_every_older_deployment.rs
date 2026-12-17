@@ -27,25 +27,42 @@ fn every_older_deployment_is_served_by_its_size_s_program() {
         .filter(|d| d.package().is_some_and(|p| p.name() == "inkling2"))
     {
         let entry = match d.model.id.as_str() {
-            "inkling2-mini" => "inkling2_mini.poem",
-            "inkling2-mini-l12-e16" => MINI,
-            "inkling2-mini-l24-e16" => "inkling2_mini_l24_e16.poem",
+            "inkling2-mini" => "inkling2_mini",
+            "inkling2-mini-l12-e16" => "inkling2_mini_l12_e16",
+            "inkling2-mini-l24-e16" => "inkling2_mini_l24_e16",
             id => panic!("`{}`: no program serves `{id}`", d.name),
         };
         let src = match d.deploy.weights[0].dtype {
             poem::Dtype::U4g64 => &mlx,
             _ => &native,
         };
-        let alike = gate(&d.name, entry, Some(src), None).unwrap_or_else(|e| panic!("{e}"));
+        // The deployment keeping the 4-bit release's experts packed
+        // (`[u4g64, nvfp4, mxfp8]`) is its size's program with
+        // `experts = "packed"`; stored at three dtypes, no one target is
+        // its, so it is served as stored instead.
+        if d.deploy.weights.len() > 1 {
+            let entry = format!("{entry}(experts=packed)");
+            let alike = gate(&d.name, &entry, Some(src), None).unwrap_or_else(|e| panic!("{e}"));
+            assert!(alike.contract, "{}: {alike:?}", d.name);
+            gated.0 += 1;
+            let alike =
+                gate_as_stored(&d.name, &entry, src, None).unwrap_or_else(|e| panic!("{e}"));
+            assert!(alike.contract, "{}: {alike:?}", d.name);
+            gated.1 += 1;
+            continue;
+        }
+        let entry = format!("{entry}.poem");
+        let alike = gate(&d.name, &entry, Some(src), None).unwrap_or_else(|e| panic!("{e}"));
         assert!(alike.contract, "{}: {alike:?}", d.name);
         gated.0 += 1;
         let alike =
-            gate_by_target(&d.name, entry, Some(src), None).unwrap_or_else(|e| panic!("{e}"));
+            gate_by_target(&d.name, &entry, Some(src), None).unwrap_or_else(|e| panic!("{e}"));
         assert!(alike.contract, "{}: {alike:?}", d.name);
         gated.1 += 1;
     }
-    // The older package's six deployments.
-    assert_eq!(gated, (6, 6));
+    // The older package's nine deployments: two widening a size each, and
+    // one a size keeping the 4-bit release's experts packed.
+    assert_eq!(gated, (9, 9));
 }
 
 #[test]

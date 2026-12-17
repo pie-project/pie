@@ -584,6 +584,7 @@ impl Engine for Xla {
             ordinal,
             frames_in_flight,
             steps,
+            contract: _,
         } = request;
         let mut boot = self.boot.clone();
         // A fire's inputs wait in the staging ring until it runs: one slot
@@ -660,7 +661,6 @@ impl Engine for Xla {
         let trace_name = shell.trace().name.clone();
         let (weight_bytes, pool_bytes) = shell.footprint();
         let paging = shell.paging();
-        let drafter = shell.trace().drafter;
         let pools = shell.pool_facts();
         shell
             .seat_tiers(
@@ -731,9 +731,6 @@ impl Engine for Xla {
             pages_per_lane: false,
             hold_for_arrivals: false,
             has_attn_page_mask: false,
-            draft_block: drafter.map_or(0, |d| d.rows),
-            draft_mask_token: drafter.map_or(0, |d| d.mask_token),
-            draft_proposals_from: drafter.map_or(1, |d| d.proposals_from),
             ports: PortMask::DEVICE_GEOMETRY
                 .with(eta_ir::registry::Port::AttnMask)
                 .with(eta_ir::registry::Port::Parents)

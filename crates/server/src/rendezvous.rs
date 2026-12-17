@@ -295,7 +295,9 @@ pub fn open_follower_backend(cfg: &FollowerBackendConfig) -> Result<Box<dyn Back
             if let Some(tok) = &cfg.auth_token {
                 cpu = cpu.with_auth_token(tok.clone());
             }
-            Ok(Box::new(cpu))
+            Ok(Box::new(
+                cpu.with_contract(runtime::engine::load::contract_for),
+            ))
         }
         #[cfg(feature = "backend-cuda")]
         "cuda" => {

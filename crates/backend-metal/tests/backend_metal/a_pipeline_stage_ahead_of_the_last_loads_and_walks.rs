@@ -127,6 +127,7 @@ fn takes_a_row_selected_readout_unattached(coord: engine::wire::ShardCoord) {
             ordinal: 0,
             frames_in_flight: 1,
             steps: Default::default(),
+            contract: None,
         })
         .expect("the miniature loads");
     engine

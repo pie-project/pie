@@ -1,5 +1,5 @@
 #![cfg(target_vendor = "apple")]
-use crate::common::{bytes, f32s, mask_words, u32s, vals};
+use crate::common::{bytes, f32s, mask_bits, mask_words, u32s, vals};
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
 use backend_metal::kernels_metal::{KvPool, PrefillPlan, RaggedTensor, Tensor, attn};
@@ -104,13 +104,13 @@ fn mpp_attention_over_a_bf16_pool_matches_fp64() {
                 (Some(100), 0),
             ] {
                 let mask: Vec<u8> = (0..m * np * page).map(|i| u8::from(i % 7 != 0)).collect();
-                let mb = upload(&mask);
+                let mb = upload(&mask_bits(&mask, np * page));
                 let eb = upload(&mask_words(&vec![u32::from(mode); m]));
                 let plan = PrefillPlan {
                     positions: tensor(&po, m, 1, Dtype::I32),
                     last_page_len: tensor(&po, m, 1, Dtype::I32),
                     request_of_token: tensor(&ow, m, 1, Dtype::I32),
-                    mask: tensor(&mb, mask.len(), 1, Dtype::U8),
+                    mask: tensor(&mb, mask.len() / 8, 1, Dtype::U8),
                     mask_enabled: tensor(&eb, m, 1, Dtype::U32),
                     mask_stride: (np * page) as u32,
                 };

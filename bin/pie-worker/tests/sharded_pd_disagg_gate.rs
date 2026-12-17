@@ -339,6 +339,7 @@ fn sharded_pd_hybrid_recurrent_windowed_continuation_gate() {
         ordinal: 0,
         frames_in_flight: 1,
         steps: engine::StepRules::default(),
+        contract: None,
     };
     let make_step = |tokens: &[u32], start_pos: u32, pages: &[u32]| Step {
         lanes: vec![Lane {

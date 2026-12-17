@@ -205,43 +205,6 @@ impl Package {
         res
     }
 
-    /// What `id`'s deployment `deploy` states of itself as a generative
-    /// model, if its package states it (`generative(m)`).
-    pub fn generative(
-        &self,
-        id: &str,
-        deploy: &Deploy,
-    ) -> anyhow::Result<Option<crate::generative::Generative>> {
-        self.stated(
-            id,
-            deploy,
-            "generative",
-            crate::star::generative::generative_of,
-        )
-    }
-
-    fn stated<T>(
-        &self,
-        id: &str,
-        deploy: &Deploy,
-        function: &str,
-        of: fn(Star<'_>) -> anyhow::Result<T>,
-    ) -> anyhow::Result<Option<T>> {
-        let Some(stating) = self.entry(function)? else {
-            return Ok(None);
-        };
-        Module::with_temp_heap(|module| {
-            let mut eval = Evaluator::new(&module);
-            let m = self.layout(id, deploy, &module, &mut eval)?;
-            let stating = module.heap().access_owned_frozen_value(&stating);
-            let stated = eval.eval_function(stating, &[m], &[]).map_err(error)?;
-            if stated.is_none() {
-                return Ok(None);
-            }
-            of(stated).map(Some)
-        })
-    }
-
     /// How `id`'s deployment `deploy` reads a still, if its package
     /// states a `media(id, deploy)` with an `image`.
     pub fn image(&self, id: &str, deploy: &Deploy) -> anyhow::Result<Option<ImageSpec>> {

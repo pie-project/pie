@@ -351,6 +351,7 @@ pub(super) fn loaded_flight(
             ordinal: 0,
             frames_in_flight: frames,
             steps: Default::default(),
+            contract: None,
         })
         .expect("the miniature loads");
     Some(Loaded {
