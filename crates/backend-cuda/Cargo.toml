@@ -99,7 +99,7 @@ backend-cuda = { path = ".", features = ["test-pins", "fault-injection"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 eta-dsl = { package = "pie-eta-dsl", path = "../eta-dsl" }
 inferlet = { path = "../inferlet" }
-poem = { package = "pie-poem", path = "../poem" }
+poem = { package = "pie-poem", path = "../poem", features = ["test-support"] }
 ztensor = { workspace = true }
 ztensor-compat = { workspace = true }
 tempfile = "3"

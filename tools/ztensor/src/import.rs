@@ -2524,7 +2524,8 @@ def checkpoints(b, s):
     read_weight(b, s.embed, "embed.weight")
     read_weight(b, s.head, "head.weight")
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 16), head = linear(16, 64), layers = [1, 2, 3]),
     forward,
     checkpoints = checkpoints,
@@ -2560,7 +2561,8 @@ def checkpoints(b, s):
     read_weight(b, s.head, "head.weight")
     read_stack(b, s.bank, [["experts.{}.w".format(e)] for e in range(4)])
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 16), head = linear(16, 64), bank = expert_bank(4, 8, 16)),
     forward,
     checkpoints = checkpoints,
@@ -2760,7 +2762,8 @@ def checkpoints(b, s):
     b.read(s.embed, "embed.weight")
     b.read(s.head, "head.weight")
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 64), head = linear(64, 64, dtype.u4g64), layers = [1]),
     forward,
     checkpoints = checkpoints,
@@ -2904,7 +2907,8 @@ def checkpoints(b, s):
     read_weight(b, s.proj, "proj.weight", quantized = "read")
     read_weight(b, s.head, "head.weight")
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 256), proj = linear(256, 128, group = "proj"), head = linear(128, 64), layers = [1]),
     forward,
     checkpoints = checkpoints,

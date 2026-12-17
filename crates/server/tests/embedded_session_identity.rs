@@ -27,7 +27,8 @@ def checkpoints(b, s):
     read_weight(b, s.embed, "embed.weight")
     read_weight(b, s.head, "head.weight")
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 16), head = linear(16, 64), layers = [1]),
     forward,
     checkpoints = checkpoints,

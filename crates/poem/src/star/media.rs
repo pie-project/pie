@@ -1,6 +1,6 @@
 //! A part's media: how the host cuts what a request carries (a still) into
 //! what the part's forward reads. A declared value, not a function: a model
-//! states it under its part's name (`model(..., media = {"vision":
+//! states it under its part's name (`program(..., media = {"vision":
 //! media.image(...)})`), and it goes where the part is cut.
 //!
 //! What size a still is read at, and the tokens it is spelled with, are no
@@ -135,7 +135,7 @@ mod tests {
         assert_eq!(image(0, 0).blocks(512, 512).unwrap(), (16, 16));
         assert_eq!(image(0, 0).tokens(512, 512).unwrap(), 256);
         // A newline after each row and a separator after the still:
-        // DeepSeek-OCR's 16 x 16 + 16 + 1.
+        // 16 x 16 + 16 + 1.
         assert_eq!(image(1, 1).tokens(512, 512).unwrap(), 273);
         // A still no whole number of blocks is refused, not sized.
         assert!(image(0, 0).blocks(500, 512).is_err());

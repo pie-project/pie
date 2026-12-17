@@ -31,7 +31,8 @@ def checkpoints(b, s):
             read_weight(b, l.adapter, "layers.{}.adapter.weight".format(i))
     read_weight(b, s.audio, "audio.weight", part = "audio")
 
-MODEL = model(
+def model():
+    return program(
     struct(
         embed = embed(64, 16),
         head = linear(16, 64),

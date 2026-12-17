@@ -72,7 +72,8 @@ def forward(s, inputs):
     x = ops.attn.{op}(s.embed(inputs.tokens()), s.kv_b, {HEADS}, {RANK}, {NOPE}, {VALUE})
     output("logits", ops.linear.lm_head(ops.gather.rows(x, inputs.readout_rows()), s.head))
 
-MODEL = model(struct(
+def model():
+    return program(struct(
     embed = embed({VOCAB}, {wide}),
     head = linear({read}, {VOCAB}),
     kv_b = linear({RANK}, {planed}),

@@ -23,7 +23,8 @@ def checkpoints(b, s):
     if s.vlm.tower != None:
         read_weight(b, s.vlm.tower.proj, "tower.proj.weight", part = "vision")
 
-MODEL = model(
+def model():
+    return program(
     struct(
         vlm = struct(
             embed = embed(64, 16),

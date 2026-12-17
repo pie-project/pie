@@ -528,7 +528,8 @@ GATE = struct(
     ),
 )
 
-MODEL = qwen3(GATE)
+def model():
+    return qwen3(GATE)
 "#;
 
 /// The gate's entry, written under `tmp` beside a copy of the shipped

@@ -113,13 +113,7 @@ impl Arch {
     ///
     /// A value that names no dtype.
     pub fn kv(&self) -> Result<Option<poem::Dtype>, Refused> {
-        let Some(value) = self.args.get("kv_dtype") else {
-            return Ok(None);
-        };
-        let word = value.to_string();
-        poem::star::dtype_of(word.trim_matches('"'))
-            .map(Some)
-            .ok_or_else(|| Refused(format!("-a kv_dtype={word}: no dtype is so spelled")))
+        self.args.kv().map_err(|why| Refused(format!("{why:#}")))
     }
 
     /// The text of the argument `key`, where one is stated.

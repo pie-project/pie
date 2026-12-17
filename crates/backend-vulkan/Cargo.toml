@@ -50,6 +50,7 @@ ash = { version = "0.38", default-features = false, features = [
 ], optional = true }
 
 [dev-dependencies]
+poem = { package = "pie-poem", path = "../poem", features = ["test-support"] }
 ztensor-compat = { workspace = true }
 # Tests read releases as `ztensor import` does.
 checkpoint = { path = "../checkpoint", features = ["import"] }

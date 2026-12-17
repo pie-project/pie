@@ -127,7 +127,7 @@ fn entries() -> BTreeSet<String> {
                 .to_string();
             let text = std::fs::read_to_string(&path).ok()?;
             text.lines()
-                .any(|line| line.starts_with("MODEL = ") || line.starts_with("def model("))
+                .any(|line| line.starts_with("def model("))
                 .then_some(name)
         })
         .collect()

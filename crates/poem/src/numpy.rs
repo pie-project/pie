@@ -173,7 +173,7 @@ mod tests {
     use super::*;
 
     /// `numpy.random.default_rng(10007 * layer).integers(0, bound, size=4)`
-    /// for DeepSeek-V4.1-Flash's Engram (`bound = (2**63 - 1) // 99092 // 2`),
+    /// for an n-gram embedding's hash (`bound = (2**63 - 1) // 99092 // 2`),
     /// printed by NumPy 2.4.4.
     #[test]
     fn the_engram_multiplier_draws_are_numpys() {

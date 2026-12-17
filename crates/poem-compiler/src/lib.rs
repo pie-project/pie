@@ -31,7 +31,7 @@ pub mod temporal;
 #[cfg(all(feature = "star", any(test, feature = "test-support")))]
 pub mod testing;
 pub mod tile;
-mod tree;
+use poem_ir::tree;
 pub mod unit;
 pub mod view_layout;
 pub mod zero_cliff;

@@ -23,7 +23,7 @@ fn refused(source: &Source, entry: &str) -> String {
 }
 
 fn entry(loads: &str, state: &str) -> String {
-    format!("{loads}\n{FORWARD}\nMODEL = model({state}, forward)\n")
+    format!("{loads}\n{FORWARD}\ndef model():\n    return program({state}, forward)\n")
 }
 
 #[test]
@@ -209,11 +209,11 @@ fn a_micro_model_declares_its_weights_at_its_top() {
     let source = files(&[
         (
             "lib/tiny.poem",
-            "def tiny(vocab, hidden):\n    s = struct(embed = embed(vocab, hidden, dtype.bf16), head = linear(hidden, vocab, dtype.bf16))\n\n    def forward(s, inputs):\n        output(\"logits\", s.head(s.embed(inputs.tokens())))\n\n    def checkpoints(b, s):\n        pass\n\n    return model(s, forward, checkpoints = checkpoints)\n",
+            "def tiny(vocab, hidden):\n    s = struct(embed = embed(vocab, hidden, dtype.bf16), head = linear(hidden, vocab, dtype.bf16))\n\n    def forward(s, inputs):\n        output(\"logits\", s.head(s.embed(inputs.tokens())))\n\n    def checkpoints(b, s):\n        pass\n\n    return program(s, forward, checkpoints = checkpoints)\n",
         ),
         (
             "tiny_8.poem",
-            "load(\"./lib/tiny.poem\", \"tiny\")\n\nMODEL = tiny(vocab = 8, hidden = 4)\n",
+            "load(\"./lib/tiny.poem\", \"tiny\")\n\ndef model():\n    return tiny(vocab = 8, hidden = 4)\n",
         ),
     ]);
     let program = opened(&source, "tiny_8.poem");
@@ -228,11 +228,14 @@ fn a_micro_model_declares_its_weights_at_its_top() {
 fn an_entry_binds_a_model() {
     let source = files(&[
         ("none.poem", "X = 1\n"),
-        ("wrong.poem", "MODEL = struct()\n"),
-        ("fwd.poem", "MODEL = model(struct(), 3)\n"),
+        ("wrong.poem", "def model():\n    return struct()\n"),
+        (
+            "fwd.poem",
+            "def model():\n    return program(struct(), 3)\n",
+        ),
     ]);
-    assert!(refused(&source, "none.poem").contains("binds no `MODEL`"));
-    assert!(refused(&source, "wrong.poem").contains("not `model(state, forward, ...)`"));
+    assert!(refused(&source, "none.poem").contains("defines no `model`"));
+    assert!(refused(&source, "wrong.poem").contains("not `program(state, forward, ...)`"));
     assert!(refused(&source, "fwd.poem").contains("`forward` is a function"));
 
     assert!(is_entry(&entry("", "struct()")));

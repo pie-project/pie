@@ -1,10 +1,10 @@
-//! Rust-side composite op helpers retained solely for Rust unit/integration
-//! tests and internal weight-turn desugaring (`ops::linear::turned`).
+//! Rust-side composite op helpers for tests that record a forward in Rust,
+//! built only under `cfg(test)` or the `test-support` feature.
 //!
-//! These are intentionally NOT declared in `ops/{attn,elemwise,linear,ssm}.rs`
-//! and are therefore NOT bound into Starlark (`ops.*`). All `.poem` models and
-//! `kernels/<backend>/**/*.poem` fusion patterns express these composites purely
-//! in Starlark via `load("//lib/...", ...)`.
+//! They are not declared in `ops/{attn,elemwise,linear,ssm}.rs` and so are
+//! not bound into Starlark (`ops.*`): `.poem` models and
+//! `kernels/<backend>/**/*.poem` fusion patterns spell these composites in
+//! Starlark via `load("//lib/...", ...)`.
 
 pub(crate) mod elemwise {
     use crate::declare::Weight;
@@ -95,13 +95,6 @@ pub(crate) mod elemwise {
 
     pub fn copy(x: &Value) -> Value {
         cast(x, x.dtype())
-    }
-
-    pub fn add_bias(bias: &Weight, out: &Value) -> Value {
-        let xf = cast(out, Dtype::F32);
-        let b = weight_val(&xf, bias);
-        let sum = add(&xf, &b);
-        cast(&sum, out.dtype())
     }
 
     pub fn hc_expand(x: &Value, streams: u32) -> Value {
@@ -376,61 +369,6 @@ pub(crate) mod elemwise {
         cast(&sum, r_in.dtype())
     }
 
-    pub fn hadamard(x: &Value, block: u32, signs: Option<&Value>) -> Value {
-        assert!(
-            block.is_power_of_two() && (64..=1024).contains(&block),
-            "a Hadamard block of {block} is not a power of two in [64, 1024]"
-        );
-        let w = u32::try_from(x.width()).expect("row width fits u32");
-        assert!(
-            w.is_multiple_of(block),
-            "row width {w} is not a multiple of Hadamard block {block}"
-        );
-        let mut cur = cast(x, Dtype::F32);
-        if let Some(s) = signs {
-            assert_eq!(
-                s.dtype(),
-                x.dtype(),
-                "the sign diagonal is {:?} and the activation is {:?}",
-                s.dtype(),
-                x.dtype()
-            );
-            let sw = u32::try_from(s.width()).expect("sign width fits u32");
-            assert!(
-                sw.is_multiple_of(block) && w.is_multiple_of(sw),
-                "sign width {sw} must be a multiple of block {block} dividing row width {w}"
-            );
-            cur = mul(&cur, s);
-        }
-        // Spelled op for op as `models/lib/elemwise.poem`'s `hadamard`, the
-        // trace the backends' `fused.hadamard` cover is written against: each
-        // scalar a fill of its own beside the value it meets. A spelling that
-        // shares them lowers to the ~13 elementwise launches a butterfly stage
-        // is, every turn, instead of the one FWHT kernel.
-        let cols = iota(x, w);
-        let stages = block.trailing_zeros();
-        for stage in 0..stages {
-            let half = (1u32 << stage) as f32;
-            let in_stride = mod_(&cols, &fill(&cols, 2.0 * half));
-            let upper = ge(&in_stride, &fill(&in_stride, half));
-            let below = sub(&cols, &fill(&cols, half));
-            let above = add(&cols, &fill(&cols, half));
-            let pv = peer(&cur, &select(&upper, &below, &above));
-            cur = select(&upper, &sub(&pv, &cur), &add(&cur, &pv));
-        }
-        let inv = fill(&cur, 1.0 / (block as f32).sqrt());
-        cast(&mul(&cur, &inv), x.dtype())
-    }
-
-    pub fn hadamard_plain(x: &Value, block: u32) -> Value {
-        hadamard(x, block, None)
-    }
-
-    pub fn hadamard_signed(x: &Value, block: u32, signs: &Weight) -> Value {
-        let sv = weight_val(x, signs);
-        hadamard(x, block, Some(&sv))
-    }
-
     pub fn sinusoid(t: &Value, dim: u32, max_period: f32, flip_sin_cos: bool, scale: f32) -> Value {
         assert_eq!(t.width(), 1, "a timestep is one scalar per row");
         assert_eq!(t.dtype(), Dtype::F32, "timesteps are fp32");
@@ -547,7 +485,7 @@ pub(crate) mod attn {
     use crate::declare::Weight;
     use crate::fact::Predicate;
     use crate::forward::Input;
-    use crate::ops::attn::{capture_scores, paged, plan};
+    use crate::ops::attn::{PagedOpts, capture_scores, paged, plan};
     use crate::record::Value;
     use poem_ir::Dtype;
 
@@ -694,22 +632,17 @@ pub(crate) mod attn {
                 &q,
                 &p,
                 pages,
-                window,
                 head_dim,
                 kv_heads,
                 sm_scale,
-                sinks.is_some(),
-                None,
-                false,
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-                None,
-                None,
-            );
+                PagedOpts {
+                    window,
+                    lse: sinks.is_some(),
+                    causal: false,
+                    ..PagedOpts::default()
+                },
+            )
+            .expect("a wide arm states no `ahead`, selection or bias");
             arms.push(match lse {
                 Some(lse) => sunk((o, lse)),
                 None => o,
@@ -726,22 +659,20 @@ pub(crate) mod attn {
                 &q,
                 &p,
                 pages,
-                window,
                 head_dim,
                 kv_heads,
                 sm_scale,
-                lse,
-                masks.as_ref(),
-                true,
-                None,
-                sel.as_ref(),
-                ratio,
-                per_head && sel.is_some(),
-                None,
-                None,
-                None,
-                None,
-            );
+                PagedOpts {
+                    window,
+                    lse,
+                    mask: masks.as_ref(),
+                    selection: sel.as_ref(),
+                    ratio,
+                    per_head: per_head && sel.is_some(),
+                    ..PagedOpts::default()
+                },
+            )
+            .expect("a selection's ratio is the one it names");
             arms.push(match lse {
                 Some(lse) => sunk((o, lse)),
                 None => o,

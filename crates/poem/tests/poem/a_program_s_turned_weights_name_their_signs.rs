@@ -20,7 +20,8 @@ def build():
         head = linear(64, 64, turn = turn, group = "head"),
     )
 
-MODEL = model(build(), forward)
+def model():
+    return program(build(), forward)
 "#;
 
 #[test]

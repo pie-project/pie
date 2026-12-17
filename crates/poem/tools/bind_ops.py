@@ -85,6 +85,7 @@ RESULTS = {"Value", "(Value, Value)", "(Value, Option<Value>)", "(Value, Value, 
 # an order or a default the op's own signature does not.
 BY_HAND = {
     "attn::kv_append",
+    "attn::paged",
     "conv::conv3d",
     "conv::upsample_nearest",
     "elemwise::mul",
@@ -102,9 +103,14 @@ BY_HAND = {
 }
 
 # Superseded in Starlark by unified / canonical spellings (`pattern.fill_any`,
-# `ops.elemwise.scale`, `ops.gather.rows`, `ops.gather.split_cols`).
+# `ops.elemwise.scale`, `ops.gather.rows`, `ops.gather.split_cols`), or
+# composites `models/lib/elemwise.poem` spells (`add_bias`, `hadamard`).
 NOT_BOUND = {
+    "elemwise::add_bias",
     "elemwise::fill_any",
+    "elemwise::hadamard",
+    "elemwise::hadamard_plain",
+    "elemwise::hadamard_signed",
     "elemwise::mul_scalar",
     "gather::gather_rows",
     "gather::split_rows",
@@ -155,9 +161,10 @@ def input_methods():
         yield "inputs", m.group(1), m.group(2), split(m.group(3)), (m.group(4) or "()").strip()
 
 
-def entry(module, name, params, call, receiver):
+def entry(module, name, params, call, receiver, fallible):
     """The table row binding `call`, a template whose `{passes}` the row's
-    unpacked parameters fill, but for a receiver the call names itself."""
+    unpacked parameters fill, but for a receiver the call names itself; a
+    `fallible` call's refusal is the binding's error."""
     names = ", ".join(f'"{p}"' for p, _ in params)
     row = ROW_NAMED.get(f"{module}::{name}")
 
@@ -186,7 +193,7 @@ def entry(module, name, params, call, receiver):
         f"        params: &[{names}],\n"
         "        call: |a, heap| {\n"
         f"{takes}"
-        f'            result(heap, dsl("{module}.{spelled}", || {call.format(passes=passes)})?)\n'
+        f'            result(heap, {"dsl_try" if fallible else "dsl"}("{module}.{spelled}", || {call.format(passes=passes)})?)\n'
         "        },\n"
         "    },\n"
     )
@@ -195,6 +202,10 @@ def entry(module, name, params, call, receiver):
 def table(rows, skipped, call, receiver=False):
     out = []
     for module, name, generic, params, result in rows:
+        # An op refusing its arguments returns them refused.
+        fallible = result.startswith("anyhow::Result<") and result.endswith(">")
+        if fallible:
+            result = result[len("anyhow::Result<"):-1]
         if receiver and name in NOT_GENERATED:
             continue
         if f"{module}::{name}" in NOT_BOUND:
@@ -205,7 +216,9 @@ def table(rows, skipped, call, receiver=False):
             continue
         if receiver:
             params = [("inputs", "&Input")] + params
-        out.append(entry(module, name, params, call.format(module=module, name=name), receiver))
+        out.append(
+            entry(module, name, params, call.format(module=module, name=name), receiver, fallible)
+        )
     return out
 
 
@@ -228,7 +241,7 @@ def main():
         "use crate::ops;\n"
         "use crate::star::bind::spelled::*;\n"
         "use crate::star::bind::{Op, result};\n"
-        "use crate::star::forward::dsl;\n\n"
+        "use crate::star::forward::{dsl, dsl_try};\n\n"
         f"pub(crate) const MODULES: &[&str] = &[{', '.join(repr(m).replace(chr(39), chr(34)) for m in MODULES)}];\n\n"
         "#[cfg(test)]\n"
         f"pub(crate) const NOT_GENERATED: &[&str] = &[{', '.join(repr(m).replace(chr(39), chr(34)) for m in NOT_GENERATED)}];\n\n"

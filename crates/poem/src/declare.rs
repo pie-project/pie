@@ -822,8 +822,8 @@ pub struct Precision {
 
 impl Precision {
     /// The stored dtypes that quantize their activations, by deployment-name
-    /// word: NVFP4 against NVFP4 (W4A4), and MXFP4 (W4A8) and DeepSeek's
-    /// 128x128-block FP8 (W8A8) against e4m3 in 1x128 blocks.
+    /// word: NVFP4 against NVFP4 (W4A4), and MXFP4 (W4A8) and 128x128-block
+    /// FP8 (W8A8) against e4m3 in 1x128 blocks.
     pub const ACTED: [Precision; 8] = [
         Precision {
             dtype: Dtype::Nvfp4,
@@ -847,8 +847,8 @@ impl Precision {
             dtype: Dtype::E4m3g128,
             act: Some(ActQuant::E4m3 { gran: 128 }),
         },
-        // DeepSeek-V4.1's release: MXFP8 dense weights (32x32 blocks) and
-        // MXFP4 experts, each against e4m3 in 1x32 blocks.
+        // MXFP8 dense weights (32x32 blocks) and MXFP4 experts, each against
+        // e4m3 in 1x32 blocks.
         Precision {
             dtype: Dtype::Fp8b32,
             act: Some(ActQuant::E4m3 { gran: 32 }),
@@ -857,7 +857,7 @@ impl Precision {
             dtype: Dtype::Mxfp4,
             act: Some(ActQuant::E4m3 { gran: 32 }),
         },
-        // An MXFP8 release (MiniMax-M3's, Hy4's): e4m3 codes under one ue8m0
+        // An MXFP8 release: e4m3 codes under one ue8m0
         // exponent a 1x32 block of each row, projections and experts alike,
         // against e4m3 in 1x32 blocks (W8A8, OCP MXFP8 on both sides).
         Precision {

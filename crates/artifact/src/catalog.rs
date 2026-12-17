@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use poem::star::{Shelf, Source};
+pub(crate) use poem_compiler::catalog::models_dirs;
 pub use poem_compiler::catalog::{Deployment, Refused, Stored, Tree, requantizes, strip_pp_suffix};
 pub use poem_compiler::identify::Unidentified;
 
@@ -38,23 +39,6 @@ impl Shipped {
 /// The models shipped, read again only where another directory is stated
 /// (`daemon::paths::set_share_dir`) or one appears.
 static SHIPPED: RwLock<Option<Arc<Shipped>>> = RwLock::new(None);
-
-/// Where the models shipped with pie are looked for: the directory
-/// `PIE_MODELS_DIR` names alone, where it names one, as for the tests and the
-/// tuners (`poem_compiler::catalog::models_dir`); nowhere in a browser.
-pub(crate) fn models_dirs() -> Vec<PathBuf> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        match std::env::var_os("PIE_MODELS_DIR") {
-            Some(dir) => vec![dir.into()],
-            None => daemon::paths::share_dirs("models"),
-        }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        Vec::new()
-    }
-}
 
 fn read_shipped() -> Result<Arc<Shipped>, Refused> {
     let dir = models_dirs().into_iter().find(|dir| dir.is_dir());
@@ -582,7 +566,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("lib")).unwrap();
         std::fs::write(
             dir.join("mine.poem"),
-            "load(\"./lib/mine.poem\", \"graph\")\nMODEL = model(struct(), graph)\n",
+            "load(\"./lib/mine.poem\", \"graph\")\ndef model():\n    return program(struct(), graph)\n",
         )
         .unwrap();
         std::fs::write(

@@ -1,5 +1,5 @@
-//! A program: one entry file that binds `MODEL = model(state, forward, ...)`,
-//! evaluated alone with the files it loads, each once. It names no
+//! A program: one entry file that defines `def model(...)` returning
+//! `program(state, forward, ...)`, evaluated alone with the files it loads, each once. It names no
 //! deployment; its sizes are its entry's arguments.
 //!
 //! A program's files are evaluated where a layout is declared, so the entry
@@ -28,9 +28,10 @@ use starlark::values::list::{AllocList, ListRef, UnpackList};
 
 use crate::star::media::Media;
 
+use crate::args::KV_DTYPE;
 use crate::star::formats::PartReads;
 use crate::star::module::Stage;
-use crate::star::package::{Evaluated, top_level_bindings};
+use crate::star::package::Evaluated;
 use crate::star::source::Source;
 use crate::star::tokenizers::SpecValue;
 use crate::star::values::DtypeValue;
@@ -139,18 +140,6 @@ where
     }
 }
 
-/// `program`: `model` by another name, for an entry whose own `def model(...)`
-/// hides the builtin from its file.
-pub(crate) fn aliases(builder: &mut GlobalsBuilder) {
-    let own = GlobalsBuilder::new().with(globals).build();
-    let model = own
-        .iter()
-        .find_map(|(name, value)| (name == "model").then_some(value))
-        .expect("`model` is a builtin");
-    builder.frozen_heap().add_reference(own.heap());
-    builder.set("program", model);
-}
-
 #[starlark_module]
 pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// A program's model: declared state `state`, the `forward(s, inputs)` it
@@ -169,10 +158,8 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
     /// dict of bools, ints, floats, strings, `None`, and lists and dicts of
     /// them, which the host passes on as JSON, unread; and `dims`, the
     /// dimensions the family made it of, which its importer reads as
-    /// `m.dims`. A program's entry returns one from its `def model(...)`, or
-    /// binds one as `MODEL`; `program` is this builtin by another name, for a
-    /// file whose own `model` hides it.
-    fn model<'v>(
+    /// `m.dims`. A program's entry returns one from its `def model(...)`.
+    fn program<'v>(
         #[starlark(require = pos)] state: Value<'v>,
         #[starlark(require = pos)] forward: Value<'v>,
         #[starlark(require = named, default = NoneOr::None)] checkpoints: NoneOr<Value<'v>>,
@@ -199,7 +186,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             .unwrap_or_else(|| heap.alloc(AllocDict::EMPTY));
         let stated = dict_entries(media).ok_or_else(|| {
             anyhow::anyhow!(
-                "`model(..., media = ...)` maps a part's name to its media, not {}",
+                "`program(..., media = ...)` maps a part's name to its media, not {}",
                 media.get_type()
             )
         })?;
@@ -209,7 +196,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
                 .is_some_and(|p| declared.parts.contains_key(p));
             if !named {
                 anyhow::bail!(
-                    "`model(..., media = ...)`: {part} is no part `parts` names; a media is a part's"
+                    "`program(..., media = ...)`: {part} is no part `parts` names; a media is a part's"
                 );
             }
             if value
@@ -217,7 +204,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
                 .is_none()
             {
                 anyhow::bail!(
-                    "`model(..., media = ...)`: the part {part}'s media is a `media.image(...)`, \
+                    "`program(..., media = ...)`: the part {part}'s media is a `media.image(...)`, \
                      not {}",
                     value.get_type()
                 );
@@ -226,7 +213,7 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
         let kv = kv.into_option().unwrap_or_else(Value::new_none);
         if !kv.is_none() && kv.downcast_ref::<DtypeValue>().is_none() {
             anyhow::bail!(
-                "`model(..., kv = ...)`: `kv` is a dtype, not {}",
+                "`program(..., kv = ...)`: `kv` is a dtype, not {}",
                 kv.get_type()
             );
         }
@@ -234,21 +221,21 @@ pub(crate) fn globals(builder: &mut GlobalsBuilder) {
             |v: Value<'v>| v.get_type() == "function" || v.get_type() == "builtin_function";
         if !callable(forward) {
             anyhow::bail!(
-                "`model(state, forward)`: `forward` is a function, not {}",
+                "`program(state, forward)`: `forward` is a function, not {}",
                 forward.get_type()
             );
         }
         let checkpoints = checkpoints.into_option().unwrap_or_else(Value::new_none);
         if !checkpoints.is_none() && !callable(checkpoints) {
             anyhow::bail!(
-                "`model(..., checkpoints = ...)`: `checkpoints` is a function, not {}",
+                "`program(..., checkpoints = ...)`: `checkpoints` is a function, not {}",
                 checkpoints.get_type()
             );
         }
         let precisions = precisions.into_option().unwrap_or_else(Value::new_none);
         if !precisions.is_none() && !callable(precisions) {
             anyhow::bail!(
-                "`model(..., precisions = ...)`: `precisions` is a function of the dtype a \
+                "`program(..., precisions = ...)`: `precisions` is a function of the dtype a \
                  deployment imports to, not {}",
                 precisions.get_type()
             );
@@ -571,14 +558,14 @@ struct Declared {
 }
 
 impl Declared {
-    /// What `model(..., parts = parts, exclusive = exclusive)` declares:
+    /// What `program(..., parts = parts, exclusive = exclusive)` declares:
     /// each part a field's name or a `part(...)`; each group's parts
     /// declared, each in one group at most; a field two parts share, theirs
     /// only where one group holds both.
     fn of(parts: Value<'_>, exclusive: Value<'_>) -> anyhow::Result<Declared> {
         let entries = dict_entries(parts).ok_or_else(|| {
             anyhow::anyhow!(
-                "`model(..., parts = ...)` maps each part's name to the field of the state it is \
+                "`program(..., parts = ...)` maps each part's name to the field of the state it is \
                  (`{{\"vision\": \"tower\"}}`), not {}",
                 parts.get_type()
             )
@@ -586,7 +573,7 @@ impl Declared {
         let mut declared = Declared::default();
         for (name, value) in entries {
             let Some(name) = name.unpack_str() else {
-                anyhow::bail!("`model(..., parts = ...)`: a part's name is a string, not {name}");
+                anyhow::bail!("`program(..., parts = ...)`: a part's name is a string, not {name}");
             };
             // A list of fields' names: a part whose weights hang under
             // several fields of the state, cut and probed together.
@@ -612,7 +599,7 @@ impl Declared {
                         .find(|(at, f)| fields[..*at].contains(f));
                     if fields.len() < 2 || twice.is_some() {
                         anyhow::bail!(
-                            "`model(..., parts = ...)`: the part `{name}` lists two fields or \
+                            "`program(..., parts = ...)`: the part `{name}` lists two fields or \
                              more, each once, not {value}"
                         );
                     }
@@ -622,7 +609,7 @@ impl Declared {
                     }
                 }
                 (None, None, _) => anyhow::bail!(
-                    "`model(..., parts = ...)`: the part `{name}` is a field's name, a list of \
+                    "`program(..., parts = ...)`: the part `{name}` is a field's name, a list of \
                      fields' names or a `part(...)`, not {value}"
                 ),
             };
@@ -632,7 +619,7 @@ impl Declared {
                 .find(|f| f.split('.').any(str::is_empty))
             {
                 anyhow::bail!(
-                    "`model(..., parts = ...)`: the part `{name}` is {stray:?}, no path of the \
+                    "`program(..., parts = ...)`: the part `{name}` is {stray:?}, no path of the \
                      state's fields"
                 );
             }
@@ -640,7 +627,7 @@ impl Declared {
         }
         let not_groups = || {
             anyhow::anyhow!(
-                "`model(..., exclusive = ...)` lists groups of parts' names \
+                "`program(..., exclusive = ...)` lists groups of parts' names \
                  (`[[\"mtp\", \"eagle\"]]`), not {exclusive}"
             )
         };
@@ -657,18 +644,18 @@ impl Declared {
             // name it.
             if members.is_empty() {
                 anyhow::bail!(
-                    "`model(..., exclusive = ...)`: a group holds a part or more, not {group}"
+                    "`program(..., exclusive = ...)`: a group holds a part or more, not {group}"
                 );
             }
             for (at, member) in members.iter().enumerate() {
                 if !declared.parts.contains_key(member) {
                     anyhow::bail!(
-                        "`model(..., exclusive = ...)`: `{member}` is no part `parts` names"
+                        "`program(..., exclusive = ...)`: `{member}` is no part `parts` names"
                     );
                 }
                 if members[..at].contains(member) || declared.group_of(member).is_some() {
                     anyhow::bail!(
-                        "`model(..., exclusive = ...)`: the part `{member}` is in one group at most, \
+                        "`program(..., exclusive = ...)`: the part `{member}` is in one group at most, \
                          once"
                     );
                 }
@@ -682,12 +669,12 @@ impl Declared {
                 let shared = pa.overlapping(pb);
                 match (a < b, shared, together) {
                     (true, Some((fa, fb)), false) if fa == fb => anyhow::bail!(
-                        "`model(..., parts = ...)`: the parts `{a}` and `{b}` are both the field \
+                        "`program(..., parts = ...)`: the parts `{a}` and `{b}` are both the field \
                          `{fa}`; parts share a field only in one `exclusive` group, never \
                          served together"
                     ),
                     (true, Some((fa, fb)), false) => anyhow::bail!(
-                        "`model(..., parts = ...)`: the part `{a}` is `{fa}` and `{b}` is `{fb}`, \
+                        "`program(..., parts = ...)`: the part `{a}` is `{fa}` and `{b}` is `{fb}`, \
                          the one within the other; parts overlap only in one `exclusive` group, \
                          never served together"
                     ),
@@ -695,7 +682,7 @@ impl Declared {
                 }
                 if a < b && shared.is_some() && (pa.fields.len() > 1 || pb.fields.len() > 1) {
                     anyhow::bail!(
-                        "`model(..., parts = ...)`: the parts `{a}` and `{b}` share a field, and \
+                        "`program(..., parts = ...)`: the parts `{a}` and `{b}` share a field, and \
                          one of them is several: parts that share a field are each that field"
                     );
                 }
@@ -724,7 +711,7 @@ impl Declared {
                 .collect();
             if stated != declared {
                 anyhow::bail!(
-                    "`model(...)`: the field `{field}` is `by_part` of {stated:?}, and `parts` \
+                    "`program(...)`: the field `{field}` is `by_part` of {stated:?}, and `parts` \
                      declares {declared:?} the field: a `by_part` holds the value of each part \
                      that is its field, and of no other"
                 );
@@ -735,7 +722,7 @@ impl Declared {
                 .find(|(_, place)| place.is(field) && !place.without.is_empty())
             {
                 anyhow::bail!(
-                    "`model(...)`: the part `{part}` is `{field}` without some of it, and \
+                    "`program(...)`: the part `{part}` is `{field}` without some of it, and \
                      `{field}` is `by_part`: each part's value is its own already"
                 );
             }
@@ -760,7 +747,7 @@ impl Declared {
             false
         }
         if nested(state, 0) {
-            anyhow::bail!("`model(...)`: a `by_part` is a field of the state, not below one");
+            anyhow::bail!("`program(...)`: a `by_part` is a field of the state, not below one");
         }
         Ok(())
     }
@@ -772,7 +759,7 @@ impl Declared {
 }
 
 /// A program: its entry and every file it loads, each evaluated once, and
-/// the `MODEL` its entry binds.
+/// the model its entry's `def model(...)` returns.
 pub struct Program {
     source: Source,
     entry: String,
@@ -875,8 +862,7 @@ impl Program {
 
     /// The program whose entry is the file at `entry` under `source`, its
     /// `def model(...)` called with `args` as keyword arguments: a config's
-    /// `[model] args`, a command line's `-a key=value`. An entry binding
-    /// `MODEL` takes none.
+    /// `[model] args`, a command line's `-a key=value`.
     pub fn open_with_args(source: &Source, entry: &str, args: &Args) -> anyhow::Result<Program> {
         Program::opened(
             source,
@@ -921,24 +907,14 @@ impl Program {
         let ast =
             starlark::syntax::AstModule::parse(&key, text, &starlark::syntax::Dialect::Extended)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let bound = top_level_bindings(&ast);
         let parameters = crate::star::package::entry_parameters(&ast);
         let called = parameters.is_some();
         let takes_kv = parameters.is_some_and(|p| p.iter().any(|p| p == KV_DTYPE));
-        match (bound.contains("MODEL"), called) {
-            (false, false) => anyhow::bail!(
-                "`{key}` binds no `MODEL` and defines no `model` its arguments call: a \
-                 program's entry defines `def model(...)`, each parameter with a default, or \
-                 binds `MODEL = model(...)`"
-            ),
-            (true, true) => anyhow::bail!(
-                "`{key}` binds `MODEL` and defines `model`: a program's entry does one"
-            ),
-            (true, false) if !args.is_empty() => anyhow::bail!(
-                "`{key}` binds `MODEL`, which takes no arguments, and is given `{args}`; an \
-                 entry taking arguments defines `def model(...)`"
-            ),
-            _ => {}
+        if !called {
+            anyhow::bail!(
+                "`{key}` defines no `model` its arguments call: a program's entry defines \
+                 `def model(...)`, each parameter with a default"
+            );
         }
         // Read once to check it and name its tokenizers, the dtypes a
         // deployment states not known yet: a trace reads it again with them.
@@ -951,12 +927,7 @@ impl Program {
         let (tokenizers, read) = stated_of(&key, &model, importer.as_ref(), None)?;
         let mut parts = PartReads::new();
         let declared = declared_parts(&model);
-        let state = model
-            .value()
-            .downcast_ref::<FrozenModel>()
-            .expect("a program's `MODEL` is a model")
-            .state
-            .to_value();
+        let state = model_of(&model).state.to_value();
         for (part, place) in &declared.parts {
             for field in &place.fields {
                 if below(state, &steps(field)).is_none() {
@@ -1038,15 +1009,12 @@ impl Program {
                     .collect()
             })
             .unwrap_or_default();
-        let frozen = model
-            .value()
-            .downcast_ref::<FrozenModel>()
-            .expect("a program's `MODEL` is a model");
+        let frozen = model_of(&model);
         if let Acts::ByGroup(by) = acts_of(frozen.acts.to_value())? {
             let declared: BTreeSet<&String> = groups.values().collect();
             if let Some(unknown) = by.keys().find(|g| !declared.contains(g)) {
                 anyhow::bail!(
-                    "`{key}`: `model(..., acts = ...)` names the group `{unknown}`, and the model \
+                    "`{key}`: `program(..., acts = ...)` names the group `{unknown}`, and the model \
                      declares {declared:?}"
                 );
             }
@@ -1102,10 +1070,9 @@ impl Program {
     /// `-a kv_dtype=e4m3` states it.
     fn args_under(&self, knobs: &Knobs) -> Args {
         match knobs.kv {
-            Some(kv) if self.takes_kv && self.args.get(KV_DTYPE).is_none() => self
-                .args
-                .clone()
-                .with(KV_DTYPE, Arg::Str(crate::star::values::word(kv))),
+            Some(kv) if self.takes_kv && self.args.get(KV_DTYPE).is_none() => {
+                self.args.clone().with_kv(kv)
+            }
             _ => self.args.clone(),
         }
     }
@@ -1224,7 +1191,7 @@ impl Program {
 
     /// The quantization of the activations each group of weights reads,
     /// served as `precisions` (as stored) holds them: that of the dtypes the
-    /// model states it computes over (`model(..., acts = ...)`), for every
+    /// model states it computes over (`program(..., acts = ...)`), for every
     /// group or for that one, where a weight of the group is held at one. A
     /// member whose dtype forms no acted pair with it (a release's bf16
     /// projection beside FP8 ones) reads its activations as they are, as a
@@ -1280,14 +1247,14 @@ impl Program {
         Ok(stated)
     }
 
-    /// What the model publishes of itself to its guests (`model(..., meta =
+    /// What the model publishes of itself to its guests (`program(..., meta =
     /// ...)`), as JSON: `{}` where it states nothing.
     #[must_use]
     pub fn meta(&self) -> String {
         meta_of(self.frozen_model().meta.to_value()).expect("checked when the model was made")
     }
 
-    /// The kv dtype the model prefers (`model(..., kv = ...)`), if it states one.
+    /// The kv dtype the model prefers (`program(..., kv = ...)`), if it states one.
     #[must_use]
     pub fn kv(&self) -> Option<Dtype> {
         self.frozen_model()
@@ -1492,6 +1459,7 @@ impl Program {
             name: self.entry.clone(),
             detail,
         };
+        let failed = |e: anyhow::Error| illegible(format!("{e:#}"));
         /// What an import reads while it runs, cleared after.
         struct Reading;
         impl Drop for Reading {
@@ -1505,12 +1473,9 @@ impl Program {
             }
         }
         let knobs = self.resolved(knobs);
-        self.acted(&knobs)
-            .map_err(|e| illegible(format!("{e:#}")))?;
-        let dead = self.dead(&knobs).map_err(|e| illegible(format!("{e:#}")))?;
-        let served = self
-            .served(&knobs)
-            .map_err(|e| illegible(format!("{e:#}")))?;
+        self.acted(&knobs).map_err(failed)?;
+        let dead = self.dead(&knobs).map_err(failed)?;
+        let served = self.served(&knobs).map_err(failed)?;
         let (_, _, model) = evaluate(
             &self.source,
             &self.entry,
@@ -1518,14 +1483,9 @@ impl Program {
             &knobs,
             &mut Evaluated::default(),
         )
-        .map_err(|e| illegible(format!("{e:#}")))?;
-        let policy = self
-            .policy(&model, &knobs)
-            .map_err(|e| illegible(format!("{e:#}")))?;
-        let _facts = Facts::set(
-            self.facts(&knobs, &policy)
-                .map_err(|e| illegible(format!("{e:#}")))?,
-        );
+        .map_err(failed)?;
+        let policy = self.policy(&model, &knobs).map_err(failed)?;
+        let _facts = Facts::set(self.facts(&knobs, &policy).map_err(failed)?);
         let fields = tokenizer_fields(&model)
             .into_iter()
             .map(|(name, value, _)| (name, value))
@@ -1552,7 +1512,7 @@ impl Program {
             let state = picked(state, &served, heap)
                 .and_then(|state| without(state, &dead, heap))
                 .and_then(|state| cut(state, knobs.layers, heap))
-                .map_err(|e| illegible(format!("{e:#}")))?;
+                .map_err(failed)?;
             let checkpoints = match &importer {
                 Some(own) => heap.access_owned_frozen_value(own),
                 None => checkpoints_of(model),
@@ -1572,7 +1532,7 @@ impl Program {
             });
             let m = {
                 let _stage = crate::star::module::StageGuard::enter(Stage::Declare);
-                crate::star::paths::named(heap, root).map_err(|e| illegible(format!("{e:#}")))?
+                crate::star::paths::named(heap, root).map_err(failed)?
             };
             let _stage = crate::star::module::StageGuard::enter(Stage::Formats);
             let stated = crate::star::paths::stated(m)
@@ -1649,7 +1609,7 @@ impl Program {
                         .to_string(),
                 ));
             }
-            let listed = Listed::of(listed, heap).map_err(|e| illegible(format!("{e:#}")))?;
+            let listed = Listed::of(listed, heap).map_err(failed)?;
             let eval = std::cell::RefCell::new(eval);
             let formats_read = listed
                 .into_iter()
@@ -2026,7 +1986,7 @@ impl Program {
     }
 
     /// The groups of parts the model serves one of at most
-    /// (`model(..., exclusive = [...])`), each in its declared order: a
+    /// (`program(..., exclusive = [...])`), each in its declared order: a
     /// model's drafters, say.
     pub fn exclusive(&self) -> &[Vec<String>] {
         &self.declared.exclusive
@@ -2049,13 +2009,7 @@ impl Program {
         let Some(target) = knobs.weights else {
             return Ok(BTreeMap::new());
         };
-        let stated_by = |model: &OwnedFrozenValue| {
-            model
-                .value()
-                .downcast_ref::<FrozenModel>()
-                .expect("a program's `MODEL` is a model")
-                .precisions
-        };
+        let stated_by = |model: &OwnedFrozenValue| model_of(model).precisions;
         if stated_by(model).to_value().is_none() {
             return Ok(BTreeMap::new());
         }
@@ -2064,11 +2018,7 @@ impl Program {
             let mut eval = Evaluator::new(&module);
             let heap = module.heap();
             let model = heap.access_owned_frozen_value(model);
-            let precisions = model
-                .downcast_ref::<FrozenModel>()
-                .expect("a program's `MODEL` is a model")
-                .precisions
-                .to_value();
+            let precisions = model_in(model).precisions.to_value();
             let stated = eval
                 .eval_function(precisions, &[heap.alloc(DtypeValue(target))], &[])
                 .map_err(|e| anyhow::anyhow!("`{}`: `precisions({target:?})`: {e}", self.entry))?;
@@ -2344,12 +2294,7 @@ impl Program {
             .filter(|(part, _)| knobs.parts.as_ref().is_some_and(|p| !p.contains(*part)))
             .flat_map(|(_, place)| &place.fields)
             .collect();
-        let state = model
-            .value()
-            .downcast_ref::<FrozenModel>()
-            .expect("a program's `MODEL` is a model")
-            .state
-            .to_value();
+        let state = model_of(&model).state.to_value();
         let mut found = Vec::new();
         leaves(state, "", &mut found);
         for (path, leaf) in found {
@@ -2426,10 +2371,7 @@ impl Program {
     }
 
     fn frozen_model(&self) -> &FrozenModel {
-        self.model
-            .value()
-            .downcast_ref::<FrozenModel>()
-            .expect("`open` checked `MODEL` is a model")
+        model_of(&self.model)
     }
 }
 
@@ -2581,10 +2523,7 @@ fn stated_of(
     src: Option<&ztensor::Source>,
 ) -> anyhow::Result<(Tokenizers, PartReads)> {
     use crate::star::formats;
-    let frozen = model
-        .value()
-        .downcast_ref::<FrozenModel>()
-        .expect("`open` checked `MODEL` is a model");
+    let frozen = model_of(model);
     let fields = tokenizer_fields(model);
     if frozen.checkpoints.is_none() && importer.is_none() {
         return Ok((
@@ -2717,7 +2656,7 @@ fn stated_of(
     let declared = declared_parts(model);
     if let Some(part) = parts.keys().find(|p| !declared.parts.contains_key(*p)) {
         anyhow::bail!(
-            "`{entry}`: part `{part}` is read but not declared in model(parts=): a model names \
+            "`{entry}`: part `{part}` is read but not declared in program(parts=): a model names \
              the parts a deployment may serve without"
         );
     }
@@ -2732,11 +2671,11 @@ fn stated_of(
 }
 
 /// The acted precisions a model states it computes over
-/// (`model(..., acts = ...)`): each a stored dtype and the quantization of
+/// (`program(..., acts = ...)`): each a stored dtype and the quantization of
 /// the activations a product over it reads.
 type Acted = Vec<(Dtype, poem_ir::ActQuant)>;
 
-/// What `model(..., acts = ...)` states: for every group alike (a list of
+/// What `program(..., acts = ...)` states: for every group alike (a list of
 /// acted precisions), or group by group (a dict of a group to one, or a
 /// list of them).
 enum Acts {
@@ -2754,11 +2693,11 @@ impl Acts {
     }
 }
 
-/// The acts `acts` (`model(..., acts = ...)`) states.
+/// The acts `acts` (`program(..., acts = ...)`) states.
 fn acts_of(acts: Value<'_>) -> anyhow::Result<Acts> {
     let said = || {
         anyhow::anyhow!(
-            "`model(..., acts = ...)` lists acted precisions (`[dtype.e4m3tile128a8]`), or \
+            "`program(..., acts = ...)` lists acted precisions (`[dtype.e4m3tile128a8]`), or \
              maps a group to one or a list of them (`{{\"experts\": dtype.nvfp4a4}}`), not {acts}"
         )
     };
@@ -2780,7 +2719,7 @@ fn acts_of(acts: Value<'_>) -> anyhow::Result<Acts> {
                 return Err(said());
             };
             if by_dtype.iter().any(|(d, _)| *d == dtype) {
-                anyhow::bail!("`model(..., acts = ...)` states {dtype:?}'s activations twice");
+                anyhow::bail!("`program(..., acts = ...)` states {dtype:?}'s activations twice");
             }
             by_dtype.push((dtype, act));
         }
@@ -2808,24 +2747,18 @@ fn dict_entries<'v>(dict: Value<'v>) -> Option<Vec<(Value<'v>, Value<'v>)>> {
     starlark::values::dict::DictRef::from_value(dict).map(|d| d.iter().collect())
 }
 
-/// The parts `model` declares (`model(..., parts = {...}, exclusive =
+/// The parts `model` declares (`program(..., parts = {...}, exclusive =
 /// [...])`): each part's place in the state, and the groups of them served
 /// one at most. `model` checked them.
 fn declared_parts(model: &OwnedFrozenValue) -> Declared {
-    let frozen = model
-        .value()
-        .downcast_ref::<FrozenModel>()
-        .expect("a program's `MODEL` is a model");
+    let frozen = model_of(model);
     Declared::of(frozen.parts.to_value(), frozen.exclusive.to_value())
-        .expect("`model(...)` checked its parts")
+        .expect("`program(...)` checked its parts")
 }
 
 /// The media `model` states for each of its parts, by the part's name.
 fn declared_media(model: &OwnedFrozenValue) -> BTreeMap<String, Media> {
-    let frozen = model
-        .value()
-        .downcast_ref::<FrozenModel>()
-        .expect("a program's `MODEL` is a model");
+    let frozen = model_of(model);
     dict_entries(frozen.media.to_value())
         .unwrap_or_default()
         .into_iter()
@@ -3071,7 +3004,7 @@ pub struct Knobs {
     /// The precision each group of weights (`linear(..., group = ...)`)
     /// quantizes its activations to; a group not named reads them as they
     /// are, so none named quantizes none. `None` leaves it to the model
-    /// (`model(..., acts = ...)`). Every group named is one the model declares.
+    /// (`program(..., acts = ...)`). Every group named is one the model declares.
     pub act: Option<BTreeMap<String, poem_ir::ActQuant>>,
     /// The model cut to its first so many layers: its state's `layers`
     /// that many long, fewer than the model's depth.
@@ -3188,7 +3121,7 @@ fn evaluate(
     let model = entry_model(&modules[key], key, args)?;
     if model.value().downcast_ref::<FrozenModel>().is_none() {
         anyhow::bail!(
-            "`{key}` binds `MODEL` to {}, not `model(state, forward, ...)`",
+            "`{key}`: `model(...)` returns {}, not `program(state, forward, ...)`",
             model.value().get_type()
         );
     }
@@ -3199,20 +3132,9 @@ fn evaluate(
 /// program's arguments.
 const ENTRY: &str = "model";
 
-/// The argument a family keeping its kv at a dtype it is given takes: the
-/// dtype's word (`"e4m3"`), which a deployment's kv knob states where its
-/// arguments do not.
-const KV_DTYPE: &str = "kv_dtype";
-
 /// The model the entry `entry` (at `key`) makes of `args`: what its
-/// `def model(...)` returns, called with them as keyword arguments, or the
-/// `MODEL` it binds.
+/// `def model(...)` returns, called with them as keyword arguments.
 fn entry_model(entry: &FrozenModule, key: &str, args: &Args) -> anyhow::Result<OwnedFrozenValue> {
-    if entry.names().any(|n| n.as_str() == "MODEL") {
-        return entry
-            .get("MODEL")
-            .map_err(|e| anyhow::anyhow!("`{key}`: {e}"));
-    }
     let function = entry
         .get(ENTRY)
         .map_err(|e| anyhow::anyhow!("`{key}`: {e}"))?;
@@ -3247,23 +3169,30 @@ fn entry_model(entry: &FrozenModule, key: &str, args: &Args) -> anyhow::Result<O
     })
 }
 
+/// The model `model` holds, which [`evaluate`] checked is one.
+fn model_of(model: &OwnedFrozenValue) -> &FrozenModel {
+    model_in(model.value())
+}
+
+/// [`model_of`], for a model value on a heap.
+fn model_in<'v>(model: Value<'v>) -> &'v FrozenModel {
+    model
+        .downcast_ref::<FrozenModel>()
+        .expect("`evaluate` checked the entry's model is a `program(...)`")
+}
+
 /// The state and forward of `model`, a model value on a heap.
 fn parts_of(model: Value<'_>) -> (Value<'_>, Value<'_>) {
     if let Some(m) = model.downcast_ref::<Model>() {
         return (m.state, m.forward);
     }
-    let m = model
-        .downcast_ref::<FrozenModel>()
-        .expect("a program's `MODEL` is a model");
+    let m = model_in(model);
     (m.state.to_value(), m.forward.to_value())
 }
 
 /// The fields of `model`'s state that hold a tokenizer: name, value, spec.
 fn tokenizer_fields(model: &OwnedFrozenValue) -> Vec<(String, FrozenValue, TokenizerSpec)> {
-    let frozen = model
-        .value()
-        .downcast_ref::<FrozenModel>()
-        .expect("a program's `MODEL` is a model");
+    let frozen = model_of(model);
     let mut fields = Vec::new();
     if let Some(s) = starlark::values::structs::FrozenStructRef::from_value(frozen.state) {
         for (name, value) in s.iter() {
@@ -3316,11 +3245,7 @@ fn checkpoints_of(model: Value<'_>) -> Value<'_> {
     if let Some(m) = model.downcast_ref::<Model>() {
         return m.checkpoints;
     }
-    model
-        .downcast_ref::<FrozenModel>()
-        .expect("a program's `MODEL` is a model")
-        .checkpoints
-        .to_value()
+    model_in(model).checkpoints.to_value()
 }
 
 /// Whether `new` (a program's trace) serves every lane `old` (another
@@ -3402,13 +3327,13 @@ pub fn same_lanes(old: &Recorded, new: &Recorded) -> Result<usize, String> {
     Ok(picks.len())
 }
 
-/// A model's `meta` (`model(..., meta = ...)`) as JSON: a dict keyed by
+/// A model's `meta` (`program(..., meta = ...)`) as JSON: a dict keyed by
 /// strings whose values are plain (a bool, an int, a finite float, a string,
 /// `None`, or a list or such dict of them).
 fn meta_of(v: Value<'_>) -> anyhow::Result<String> {
     if dict_entries(v).is_none() {
         anyhow::bail!(
-            "`model(..., meta = ...)` is a dict of what the model publishes, not {}",
+            "`program(..., meta = ...)` is a dict of what the model publishes, not {}",
             v.get_type()
         );
     }
@@ -3424,7 +3349,7 @@ fn meta_of(v: Value<'_>) -> anyhow::Result<String> {
                 return Ok(());
             }
             anyhow::bail!(
-                "`model(..., meta = ...)`: `{at}` is a finite float, not {}",
+                "`program(..., meta = ...)`: `{at}` is a finite float, not {}",
                 f.0
             );
         }
@@ -3443,7 +3368,7 @@ fn meta_of(v: Value<'_>) -> anyhow::Result<String> {
                         format!("`{at}`")
                     };
                     anyhow::anyhow!(
-                        "`model(..., meta = ...)`: {dict} is keyed by strings, not {key}"
+                        "`program(..., meta = ...)`: {dict} is keyed by strings, not {key}"
                     )
                 })?;
                 let at = if at.is_empty() {
@@ -3456,14 +3381,14 @@ fn meta_of(v: Value<'_>) -> anyhow::Result<String> {
             return Ok(());
         }
         anyhow::bail!(
-            "`model(..., meta = ...)`: `{at}` is a bool, an int, a float, a string, None, or a \
+            "`program(..., meta = ...)`: `{at}` is a bool, an int, a float, a string, None, or a \
              list or dict of them, not {}",
             v.get_type()
         )
     }
     plain(v, "")?;
     v.to_json()
-        .map_err(|e| anyhow::anyhow!("`model(..., meta = ...)`: {e}"))
+        .map_err(|e| anyhow::anyhow!("`program(..., meta = ...)`: {e}"))
 }
 
 /// The codes each group of an affine bank stored as `dtype` holds

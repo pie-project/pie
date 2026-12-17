@@ -1204,7 +1204,7 @@ mod tests {
     fn program(vocab: u32, end: u32) -> poem::star::Program {
         let entry = format!(
             "def read(b, s):\n    b.read_tokenizer(s.tok, [\"tokenizer.json\"])\n\
-             MODEL = model(struct(tok = tokenizer.byte_bpe(split = {SPLIT:?}, vocab = {vocab}, \
+             def model():\n    return program(struct(tok = tokenizer.byte_bpe(split = {SPLIT:?}, vocab = {vocab}, \
              specials = {{\"<|end|>\": {end}}})), lambda s, inputs: None, checkpoints = read)\n"
         );
         let source = poem::star::Source::files([("entry.poem", entry.as_str())]).unwrap();
@@ -1258,7 +1258,7 @@ mod tests {
              b.read_tokenizer(s.tokenizer_2, [\"tokenizer_2/tokenizer.json\"])\n\
              def tok(end):\n    return tokenizer.byte_bpe(split = {SPLIT:?}, vocab = 259, \
              specials = {{\"<|end|>\": 258}}, roles = {{\"end\": end}})\n\
-             MODEL = model(struct(tokenizer = tok(\"<|end|>\"), tokenizer_2 = tok(\"a\")), \
+             def model():\n    return program(struct(tokenizer = tok(\"<|end|>\"), tokenizer_2 = tok(\"a\")), \
              lambda s, inputs: None, checkpoints = read)\n"
         );
         let source = poem::star::Source::files([("entry.poem", entry.as_str())]).unwrap();

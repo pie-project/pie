@@ -34,7 +34,7 @@ thread_local! {
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
     /// The quantization of the activations each group of weights reads, by
     /// the group's name, as the model computes over what its checkpoint
-    /// stores (`model(..., acts = ...)`), where no `act` knob is given.
+    /// stores (`program(..., acts = ...)`), where no `act` knob is given.
     pub(crate) static FACT_ACT: std::cell::RefCell<std::collections::BTreeMap<String, poem_ir::ActQuant>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
     /// The weights whose activations' quantization is `FACT_ACT`'s, by

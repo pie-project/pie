@@ -1,27 +1,33 @@
-//! An op as a tree of its fields, with every `ValueId` marked, so the fusion
-//! matcher and the tensor-parallel pass read, compare and renumber an op of
-//! any family field by field without a hand-written walk per variant. It
-//! holds only the kinds of field ops have: no strings, maps or `f64`s.
+//! A value of any IR type as a tree of its fields, every `ValueId` marked,
+//! so one walk reads, compares or renumbers the values an op, a
+//! declaration, an output or a cover reads, field by field, without a
+//! hand-written walk per variant.
 
-use poem_ir::{Operation, ValueId};
 use serde::de::value::{MapDeserializer, SeqDeserializer};
-use serde::de::{self, Deserialize, IntoDeserializer};
+use serde::de::{self, Deserialize, DeserializeOwned, IntoDeserializer};
 use serde::ser::{self, Serialize};
+
+use crate::Operation;
+use crate::value::ValueId;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tree {
     Id(u32),
     F32(u32),
+    F64(u64),
     Int(i128),
     Bool(bool),
+    Str(String),
     Unit,
     None,
     Some(Box<Tree>),
     Seq(Vec<Tree>),
+    Map(Vec<(Tree, Tree)>),
     Struct(Vec<(&'static str, Tree)>),
     Variant(&'static str, Box<Tree>),
 }
 
+/// The tree of `op`'s fields.
 #[must_use]
 pub fn of(op: &Operation) -> Tree {
     op.serialize(Ser)
@@ -55,6 +61,10 @@ pub fn field<'t>(tree: &'t Tree, name: &str) -> Option<&'t Tree> {
 }
 
 /// The fields of the struct an op's family and variant wrap.
+///
+/// # Panics
+///
+/// Where `tree` is no op's fields.
 pub fn fields_mut(tree: &mut Tree) -> &mut Vec<(&'static str, Tree)> {
     match tree {
         Tree::Variant(_, inner) => fields_mut(inner),
@@ -63,14 +73,18 @@ pub fn fields_mut(tree: &mut Tree) -> &mut Vec<(&'static str, Tree)> {
     }
 }
 
-/// The values a field holds, through an `Option`, a list or an enum's
-/// variant (`NormWeight::Scale(w)`).
+/// The values a field holds, through an `Option`, a list, a map or an
+/// enum's variant (`NormWeight::Scale(w)`).
 #[must_use]
 pub fn ids(tree: &Tree) -> Vec<ValueId> {
     match tree {
         Tree::Id(id) => vec![ValueId(*id)],
         Tree::Some(inner) => ids(inner),
         Tree::Seq(items) => items.iter().flat_map(ids).collect(),
+        Tree::Map(items) => items
+            .iter()
+            .flat_map(|(k, v)| ids(k).into_iter().chain(ids(v)))
+            .collect(),
         Tree::Variant(_, inner) => ids(inner),
         _ => Vec::new(),
     }
@@ -86,19 +100,49 @@ pub fn remap(op: &Operation, f: &impl Fn(ValueId) -> ValueId) -> Operation {
 /// `tree` with every value renumbered by `f`.
 #[must_use]
 pub fn renumbered(tree: Tree, f: &impl Fn(ValueId) -> ValueId) -> Tree {
-    match tree {
-        Tree::Id(id) => Tree::Id(f(ValueId(id)).0),
-        Tree::Some(inner) => Tree::Some(Box::new(renumbered(*inner, f))),
-        Tree::Seq(items) => Tree::Seq(items.into_iter().map(|t| renumbered(t, f)).collect()),
+    walk(tree, &|v| Some(f(v))).expect("a renumbering to a value each cuts none")
+}
+
+/// `x`, a value of any IR type, with every value renumbered by `f`; `None`
+/// if `f` cuts one.
+///
+/// # Panics
+///
+/// Where `x` does not read back as the tree it was written to.
+pub fn renumber<T: Serialize + DeserializeOwned>(
+    x: &T,
+    f: &impl Fn(ValueId) -> Option<ValueId>,
+) -> Option<T> {
+    let tree = x.serialize(Ser).expect("an IR value serializes to a tree");
+    let tree = walk(tree, f)?;
+    Some(T::deserialize(De(tree)).expect("a renumbered IR value reads back"))
+}
+
+fn walk(tree: Tree, f: &impl Fn(ValueId) -> Option<ValueId>) -> Option<Tree> {
+    Some(match tree {
+        Tree::Id(id) => Tree::Id(f(ValueId(id))?.0),
+        Tree::Some(inner) => Tree::Some(Box::new(walk(*inner, f)?)),
+        Tree::Seq(items) => Tree::Seq(
+            items
+                .into_iter()
+                .map(|t| walk(t, f))
+                .collect::<Option<_>>()?,
+        ),
+        Tree::Map(items) => Tree::Map(
+            items
+                .into_iter()
+                .map(|(k, v)| Some((walk(k, f)?, walk(v, f)?)))
+                .collect::<Option<_>>()?,
+        ),
         Tree::Struct(fields) => Tree::Struct(
             fields
                 .into_iter()
-                .map(|(k, v)| (k, renumbered(v, f)))
-                .collect(),
+                .map(|(k, v)| Some((k, walk(v, f)?)))
+                .collect::<Option<_>>()?,
         ),
-        Tree::Variant(name, inner) => Tree::Variant(name, Box::new(renumbered(*inner, f))),
+        Tree::Variant(name, inner) => Tree::Variant(name, Box::new(walk(*inner, f)?)),
         leaf => leaf,
-    }
+    })
 }
 
 #[derive(Debug)]
@@ -125,13 +169,9 @@ impl de::Error for Error {
 }
 
 struct Ser;
-
-fn unheld(kind: &str) -> Error {
-    Error(format!("an op field is {kind}, which a tree does not hold"))
-}
-
-pub struct Items(Vec<Tree>, Option<&'static str>);
-pub struct Fields(Vec<(&'static str, Tree)>, Option<&'static str>);
+struct Items(Vec<Tree>, Option<&'static str>);
+struct Fields(Vec<(&'static str, Tree)>, Option<&'static str>);
+struct Entries(Vec<(Tree, Tree)>, Option<Tree>);
 
 fn wrap(variant: Option<&'static str>, tree: Tree) -> Tree {
     match variant {
@@ -147,7 +187,7 @@ impl ser::Serializer for Ser {
     type SerializeTuple = Items;
     type SerializeTupleStruct = Items;
     type SerializeTupleVariant = Items;
-    type SerializeMap = ser::Impossible<Tree, Error>;
+    type SerializeMap = Entries;
     type SerializeStruct = Fields;
     type SerializeStructVariant = Fields;
 
@@ -181,17 +221,19 @@ impl ser::Serializer for Ser {
     fn serialize_f32(self, v: f32) -> Result<Tree, Error> {
         Ok(Tree::F32(v.to_bits()))
     }
-    fn serialize_f64(self, _: f64) -> Result<Tree, Error> {
-        Err(unheld("an f64"))
+    fn serialize_f64(self, v: f64) -> Result<Tree, Error> {
+        Ok(Tree::F64(v.to_bits()))
     }
-    fn serialize_char(self, _: char) -> Result<Tree, Error> {
-        Err(unheld("a char"))
+    fn serialize_char(self, v: char) -> Result<Tree, Error> {
+        Ok(Tree::Str(v.to_string()))
     }
-    fn serialize_str(self, _: &str) -> Result<Tree, Error> {
-        Err(unheld("a string"))
+    fn serialize_str(self, v: &str) -> Result<Tree, Error> {
+        Ok(Tree::Str(v.to_string()))
     }
-    fn serialize_bytes(self, _: &[u8]) -> Result<Tree, Error> {
-        Err(unheld("bytes"))
+    fn serialize_bytes(self, v: &[u8]) -> Result<Tree, Error> {
+        Ok(Tree::Seq(
+            v.iter().map(|b| Tree::Int((*b).into())).collect(),
+        ))
     }
     fn serialize_none(self) -> Result<Tree, Error> {
         Ok(Tree::None)
@@ -218,8 +260,7 @@ impl ser::Serializer for Ser {
         name: &'static str,
         value: &T,
     ) -> Result<Tree, Error> {
-        let inner = value.serialize(Ser)?;
-        match (name, inner) {
+        match (name, value.serialize(Ser)?) {
             ("ValueId", Tree::Int(id)) => Ok(Tree::Id(
                 u32::try_from(id).map_err(|_| Error("a value id fits 32 bits".into()))?,
             )),
@@ -253,8 +294,8 @@ impl ser::Serializer for Ser {
     ) -> Result<Items, Error> {
         Ok(Items(Vec::with_capacity(len), Some(variant)))
     }
-    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Error> {
-        Err(unheld("a map"))
+    fn serialize_map(self, len: Option<usize>) -> Result<Entries, Error> {
+        Ok(Entries(Vec::with_capacity(len.unwrap_or(0)), None))
     }
     fn serialize_struct(self, _: &'static str, len: usize) -> Result<Fields, Error> {
         Ok(Fields(Vec::with_capacity(len), None))
@@ -319,6 +360,27 @@ macro_rules! fields {
 
 fields!(SerializeStruct, SerializeStructVariant);
 
+impl ser::SerializeMap for Entries {
+    type Ok = Tree;
+    type Error = Error;
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), Error> {
+        self.1 = Some(key.serialize(Ser)?);
+        Ok(())
+    }
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), Error> {
+        let key = self
+            .1
+            .take()
+            .ok_or_else(|| Error("a map value comes after its key".into()))?;
+        self.0.push((key, value.serialize(Ser)?));
+        Ok(())
+    }
+    fn end(self) -> Result<Tree, Error> {
+        Ok(Tree::Map(self.0))
+    }
+}
+
+#[doc(hidden)]
 pub struct De(Tree);
 
 impl<'de> IntoDeserializer<'de, Error> for Tree {
@@ -335,6 +397,7 @@ impl<'de> de::Deserializer<'de> for De {
         match self.0 {
             Tree::Id(id) => visitor.visit_u32(id),
             Tree::F32(bits) => visitor.visit_f32(f32::from_bits(bits)),
+            Tree::F64(bits) => visitor.visit_f64(f64::from_bits(bits)),
             Tree::Int(n) => match u64::try_from(n) {
                 Ok(n) => visitor.visit_u64(n),
                 Err(_) => visitor.visit_i64(
@@ -342,10 +405,12 @@ impl<'de> de::Deserializer<'de> for De {
                 ),
             },
             Tree::Bool(b) => visitor.visit_bool(b),
+            Tree::Str(s) => visitor.visit_string(s),
             Tree::Unit => visitor.visit_unit(),
             Tree::None => visitor.visit_none(),
             Tree::Some(inner) => visitor.visit_some(De(*inner)),
             Tree::Seq(items) => visitor.visit_seq(SeqDeserializer::new(items.into_iter())),
+            Tree::Map(items) => visitor.visit_map(MapDeserializer::new(items.into_iter())),
             Tree::Struct(fields) => visitor.visit_map(MapDeserializer::new(fields.into_iter())),
             Tree::Variant(..) => Err(Error("a variant read where no enum is".into())),
         }
@@ -375,6 +440,7 @@ impl<'de> de::Deserializer<'de> for De {
     ) -> Result<V::Value, Error> {
         match self.0 {
             Tree::Variant(name, inner) => visitor.visit_enum(Variant(name, *inner)),
+            Tree::Str(name) => visitor.visit_enum(name.into_deserializer()),
             other => Err(Error(format!("an enum read from {other:?}"))),
         }
     }

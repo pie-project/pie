@@ -15,7 +15,8 @@ def forward(s, inputs):
 def precisions(target):
     return {"table": dtype.bf16, "router": dtype.u8g64 if target == dtype.u4g64 else target}
 
-MODEL = model(
+def model():
+    return program(
     struct(
         embed = embed(64, 64, group = "table"),
         router = linear(64, 64, group = "router"),
@@ -133,7 +134,8 @@ def forward(s, inputs):
     x = s.embed(inputs.tokens())
     output("logits", s.c(s.b(s.a(x))))
 
-MODEL = model(
+def model():
+    return program(
     struct(
         embed = embed(256, 256, dtype.bf16),
         a = linear(256, 256, group = "proj"),
@@ -186,7 +188,8 @@ def forward(s, inputs):
     x = s.embed(inputs.tokens())
     output("logits", s.o(s.q(x)))
 
-MODEL = model(
+def model():
+    return program(
     struct(
         embed = embed(64, 64, group = "table"),
         q = linear(64, 64, bias = True, group = "proj"),

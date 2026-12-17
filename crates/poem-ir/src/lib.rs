@@ -15,6 +15,7 @@ pub mod regime;
 pub mod request;
 pub mod residency;
 pub mod trace;
+pub mod tree;
 pub mod value;
 
 pub use check::classes::{

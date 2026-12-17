@@ -66,22 +66,18 @@ impl ForwardHybrid for Micro {
             &q,
             &plan,
             pages,
-            self.window,
             self.head_dim,
             HEADS,
             SM_SCALE,
-            false,
-            mask.as_ref(),
-            self.causal,
-            None,
-            None,
-            None,
-            false,
-            None,
-            None,
-            None,
-            self.ahead,
+            ops::attn::PagedOpts {
+                window: self.window,
+                mask: mask.as_ref(),
+                causal: self.causal,
+                ahead: self.ahead,
+                ..Default::default()
+            },
         )
+        .unwrap()
         .0;
         let h = ops::linear::matmul(&a, &w("o", WIDTH, plane));
         poem::output("logits", &ops::linear::lm_head(&h, &table), None);

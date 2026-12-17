@@ -48,7 +48,8 @@ def forward(s, inputs):
 {mix}    x = ops.gather.rows(ops.gather.reshape(x, [128]), inputs.readout_rows())
     output("logits", ops.linear.lm_head(x, s.head))
 
-MODEL = model(struct(
+def model():
+    return program(struct(
     embed = embed({VOCAB}, 128),
     kv = state([tokens, 2, 8, 16]),
     down = weight([5, 8]),
