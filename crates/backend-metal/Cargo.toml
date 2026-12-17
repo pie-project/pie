@@ -104,6 +104,7 @@ backend-metal = { path = ".", features = ["fault-injection", "test-limits"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 backend-cpu = { path = "../backend-cpu" }
 media = { path = "../media" }
+shard = { path = "../shard" }
 poem = { package = "pie-poem", path = "../poem" }
 serde_json = "1"
 ztensor = { workspace = true }
