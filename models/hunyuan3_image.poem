@@ -7,8 +7,7 @@
 # `image.out` and `schedule`, the flow schedule it samples under (a static
 # shift of `c.flow_shift`). Groups: `proj` (every dense projection, the table
 # and the head), `experts` (the routed banks) and `router`. The router
-# computes; where `c.dense_bf16` states it (a full-size release), `proj` stays
-# at bf16 and only the experts import to the target.
+# computes; `proj` stays at bf16 and only the experts import to the target.
 
 load("./lib/elemwise.poem", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
@@ -248,12 +247,9 @@ def hunyuan3_image(c, kv = None):
         s.trunk(trunk_rows)
 
     def precisions(target):
-        # The router computes. A full-size release keeps every dense
-        # projection at bf16; only its routed experts import to the target.
-        held = {"router": compute(target)}
-        if c.dense_bf16:
-            held["proj"] = dtype.bf16
-        return held
+        # The router computes. The release keeps every dense projection at
+        # bf16; only its routed experts import to the target.
+        return {"router": compute(target), "proj": dtype.bf16}
 
     return program(
         s,
@@ -294,30 +290,6 @@ SIZES = {
         spatial_compression = 16,
         flow_shift = 3.0,
         train_steps = 1000,
-        dense_bf16 = True,
-    ),
-    # HunyuanImage 3's miniature: narrow and shallow, few experts.
-    "mini": struct(
-        layers = 2,
-        vocab = 133120,
-        hidden = 256,
-        q_heads = 4,
-        kv_heads = 2,
-        head_dim = 64,
-        experts = 8,
-        top_k = 2,
-        moe_inter = 256,
-        shared_inter = 256,
-        head_hidden = 64,
-        eps = 1e-5,
-        rope_theta = 10000.0,
-        rope_axes = 2,
-        t_freq_dim = 256,
-        latent_channels = 32,
-        spatial_compression = 16,
-        flow_shift = 3.0,
-        train_steps = 1000,
-        dense_bf16 = False,
     ),
 }
 

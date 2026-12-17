@@ -151,17 +151,9 @@ SIZES = {
         num_classes = 1000,
         eps = 1e-6,
     ),
-    # convnext-mini: a miniature of the family at test widths.
-    "mini": struct(
-        layers = 5,
-        depths = [1, 1, 2, 1],
-        dims = [64, 128, 128, 256],
-        num_classes = 1000,
-        eps = 1e-6,
-    ),
 }
 
 def model(size = "tiny"):
     """The convnext model at the size `size` names (`tiny`, `small`, `base`,
-    `large`, `mini`)."""
+    `large`)."""
     return convnext(sized("convnext", SIZES, size))

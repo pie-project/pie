@@ -19,7 +19,7 @@ fn a_pipeline_stage_ahead_of_the_last_loads_and_walks() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let whole = fixture_of("qwen35(size=micro)", None);
+    let whole = fixture_of("qwen3(layers=2,size=0p6b)", None);
     let stages = project_all_stages(&whole.trace, &MeshPlan::new(2, 1, 1)).expect("pp=2 projects");
     let first = stages
         .into_iter()

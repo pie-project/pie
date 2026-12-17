@@ -204,20 +204,6 @@ SIZES = {
         eps = 1e-5,
         pooling = "mean",
     ),
-    # An XLM-RoBERTa embedder at a test fixture's miniature width: two layers, a
-    # 4096-id table, pooled at `<s>`.
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 512,
-        max_pos = 514,
-        pos_offset = 2,
-        eps = 1e-5,
-        pooling = "cls",
-    ),
 }
 
 def model(size = "multilingual_e5_large", layers = None, kv_dtype = None):

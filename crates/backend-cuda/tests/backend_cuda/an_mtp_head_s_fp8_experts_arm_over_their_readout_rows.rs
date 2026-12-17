@@ -1,6 +1,6 @@
 //! An MTP head routes its drafted rows through block-FP8 experts over e4m3
-//! activations, as an FP8 release states (Qwen 4's; GLM-5.3's, its whole
-//! trunk block FP8 and its head over latent attention): a select whose
+//! activations, as an FP8 release states (GLM-5.3's, its whole trunk block
+//! FP8 and its head over latent attention): a select whose
 //! quantized activations no fused GLU takes, then the GLU on its own over
 //! the head's readout rows. Those rows are the fire's readouts, not its
 //! token window, so the GLU's fan is the eight picks its plane states, not
@@ -18,13 +18,9 @@ use poem_ir::Trace;
 
 /// Each miniature with its MTP head, held as its FP8 release stores it and
 /// computed over as it states: block FP8, eight picks a token, e4m3
-/// activations a 1x128 block. Qwen 4's is bf16 but for its routed experts;
-/// GLM-5.3's is block FP8 throughout (the head's routed banks too), cut to
-/// its three dense layers and one routed one.
-const ROWS: [&str; 2] = [
-    "qwen4(size=35b_a3b_mini)-mtp-bf16-e4m3tile128a8-kv-bf16@experts=e4m3tile128a8",
-    "glm5(experts=8,layers=7,size=v5p3)-mtp-e4m3tile128a8-kv-bf16-l4",
-];
+/// activations a 1x128 block. GLM-5.3's is block FP8 throughout (the head's
+/// routed banks too), cut to its three dense layers and one routed one.
+const ROWS: [&str; 1] = ["glm5(experts=8,layers=7,size=v5p3)-mtp-e4m3tile128a8-kv-bf16-l4"];
 /// Lanes and tokens a fire, each a load: their windows' rows divide no
 /// readout plane's.
 const SHAPES: [(u32, u32); 2] = [(4, 4096), (16, 2048)];

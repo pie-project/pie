@@ -224,7 +224,7 @@ const ROWS: [&str; 11] = [
     "llama3(layers=4,size=70b)-bf16-kv-bf16",
     "glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16",
     "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16",
-    "hunyuan4(size=mini)-bf16-kv-bf16",
+    "hunyuan4(experts=16,layers=6,size=preview)-bf16-kv-bf16",
     "minimax_m3(experts=8,layers=6,size=m3)-bf16-kv-bf16",
     "nemotron_h(experts=16,layers=6,size=nano)-bf16-kv-bf16",
     "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",

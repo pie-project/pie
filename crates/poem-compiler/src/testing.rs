@@ -6,9 +6,12 @@
 //! `{deployment}@{group}={precision},...`, e.g.
 //! `gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4`. A group is a group of the
 //! program's weights, or every weight whose name ends so (`.gate_up.gate`),
-//! the later over the earlier; a group not named is bf16.
+//! the later over the earlier; a group not named is bf16. A family may hold
+//! sizes of the tests' own, which no release has, beside the tests
+//! ([`SIZES`]): `flux2(size=mini)-bf16-kv-bf16` spells one as any size.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use poem::Precision;
 use poem::star::{Deploy, Knobs, Program, Source, precision_of};
@@ -16,8 +19,14 @@ use poem_ir::Dtype;
 
 use crate::catalog::{self, Deployment};
 
+/// The tests' own sizes of the repository's families: `<entry>.poem` here
+/// is read after the family's entry `models/<entry>.poem`, adding to its
+/// `SIZES`.
+const SIZES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sizes");
+
 /// The deployment `name` spells: a mix ([`mixed`]), else one
-/// [`catalog::deployment`] knows.
+/// [`catalog::deployment`] knows, else one of a size of the tests' own
+/// ([`sized`]).
 ///
 /// # Panics
 ///
@@ -28,7 +37,86 @@ pub fn deployment(name: &str) -> Deployment {
     mixed(name)
         .or_else(|| catalog::deployment(name).cloned())
         .or_else(|| catalog::parse(name))
+        .or_else(|| sized(name))
         .unwrap_or_else(|| panic!("`{name}` spells no deployment"))
+}
+
+/// The repository's programs with the family `entry` (`flux2.poem`) read
+/// with the tests' own sizes after it ([`SIZES`]); `None` where it has none.
+///
+/// # Panics
+///
+/// Where the repository's models cannot be read.
+#[must_use]
+pub fn sized_source(entry: &str) -> Option<Source> {
+    let sizes = std::fs::read_to_string(std::path::Path::new(SIZES).join(entry)).ok()?;
+    let models = catalog::models_dir();
+    let mut files = poem::star::shared_files(models)
+        .unwrap_or_else(|why| panic!("the models under {models:?}: {why:#}"));
+    let (_, text) = files.iter_mut().find(|(key, _)| key == entry)?;
+    text.push('\n');
+    text.push_str(&sizes);
+    Some(Source::files(files).expect("the files are held"))
+}
+
+/// The deployment `name` spells of a family read with the tests' own sizes
+/// after its entry ([`SIZES`]), its release read by its importer, once a
+/// process; `None` where the family has no sizes of the tests' own.
+///
+/// # Panics
+///
+/// Where the family with its tests' sizes does not open, or does not serve
+/// what `name` spells.
+#[must_use]
+pub fn sized(name: &str) -> Option<Deployment> {
+    static SIZED: LazyLock<Mutex<HashMap<String, Deployment>>> = LazyLock::new(Default::default);
+    if let Some(d) = SIZED.lock().expect("the sized lock").get(name) {
+        return Some(d.clone());
+    }
+    let (stem, rest) = name.split_once('-')?;
+    let program = Arc::new(with_sizes(stem)?);
+    let served = |deploy: Deploy| {
+        Deployment::of_target(Arc::clone(&program), deploy)
+            .unwrap_or_else(|why| panic!("`{name}` is not served: {}", why.0))
+    };
+    let deploy = served(catalog::one_rank(Dtype::Bf16, Dtype::Bf16))
+        .model
+        .parse(rest)
+        .unwrap_or_else(|| panic!("`{name}` spells no deployment of `{stem}`"));
+    let d = Deployment {
+        name: name.to_string(),
+        ..served(deploy)
+    };
+    Some(
+        SIZED
+            .lock()
+            .expect("the sized lock")
+            .entry(name.to_string())
+            .or_insert(d)
+            .clone(),
+    )
+}
+
+/// The program `stem` spells, its family read with the tests' own sizes
+/// after its entry ([`SIZES`]) and its release by its importer; `None`
+/// where the family has no sizes of the tests' own.
+///
+/// # Panics
+///
+/// Where the family with its tests' sizes does not open.
+fn with_sizes(stem: &str) -> Option<Program> {
+    let (file, args) = catalog::spelled_program(stem)?;
+    let entry = format!("{file}.poem");
+    let source = sized_source(&entry)?;
+    let models = catalog::models_dir();
+    let importers = models.parent().map_or_else(
+        || std::path::PathBuf::from("importers"),
+        |dir| dir.join("importers"),
+    );
+    Some(
+        Program::open_with_importers(&source, &entry, &args, &importers)
+            .unwrap_or_else(|why| panic!("`{stem}` does not open: {why:#}")),
+    )
 }
 
 /// `name` with deploy `words` (`-tp2`, `-l1`) after its own, before the
@@ -63,6 +151,11 @@ pub fn mixed(name: &str) -> Option<Deployment> {
         .split_once('-')
         .unwrap_or_else(|| panic!("`{name}` spells no deployment"));
     let deploy = catalog::spelled_deploy(entry, rest)
+        .or_else(|| {
+            let program = Arc::new(with_sizes(entry)?);
+            let plain = Deployment::of_target(program, catalog::one_rank(Dtype::Bf16, Dtype::Bf16));
+            plain.ok()?.model.parse(rest)
+        })
         .unwrap_or_else(|| panic!("`{name}` spells no deployment of `{entry}`"));
     Some(of_groups(name, entry, deploy, &groups))
 }
@@ -72,12 +165,14 @@ pub fn mixed(name: &str) -> Option<Deployment> {
 fn of_groups(name: &str, entry: &str, deploy: Deploy, groups: &[(&str, &str)]) -> Deployment {
     let (stem, args) =
         catalog::spelled_program(entry).unwrap_or_else(|| panic!("`{entry}` spells no program"));
-    let program = Program::open_with_args(
-        &Source::dir(catalog::models_dir()),
-        &format!("{stem}.poem"),
-        &args,
-    )
-    .unwrap_or_else(|why| panic!("`{entry}` does not open: {why:#}"));
+    let program = with_sizes(entry).unwrap_or_else(|| {
+        Program::open_with_args(
+            &Source::dir(catalog::models_dir()),
+            &format!("{stem}.poem"),
+            &args,
+        )
+        .unwrap_or_else(|why| panic!("`{entry}` does not open: {why:#}"))
+    });
     let mut knobs = Knobs {
         kv: Some(deploy.kv),
         compute: Some(Dtype::Bf16),

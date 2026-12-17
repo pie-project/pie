@@ -660,96 +660,6 @@ SIZES = {
         shared_inter = 1024,
         vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
     ),
-    # Qwen 3.5 at a test fixture's miniature width (`scripts/tiny_qwen35.py`
-    # writes its checkpoint): four layers, three gated-delta and one attention.
-    "tiny": struct(
-        vocab = 248320,
-        hidden = 256,
-        layers = 4,
-        attn_every = 4,
-        q_heads = 4,
-        kv_heads = 2,
-        head_dim = 64,
-        rotary_dim = 32,
-        theta = 10000000.0,
-        k_heads = 4,
-        v_heads = 8,
-        k_dim = 128,
-        v_dim = 128,
-        conv_kernel = 4,
-        norm_eps = 1e-6,
-        tied = True,
-        inter = 512,
-    ),
-    # Synthetic miniatures of no release, every layer a gated attention, for
-    # the engines' tests: `micro` dense, `a3b_micro` routed (an inferlet
-    # reads its depth and vocabulary), `a3b_uncached_bank` one layer whose
-    # expert banks outgrow a cache.
-    "micro": struct(
-        vocab = 256,
-        hidden = 128,
-        layers = 2,
-        attn_every = 1,
-        q_heads = 4,
-        kv_heads = 2,
-        head_dim = 64,
-        rotary_dim = 16,
-        theta = 10000000.0,
-        k_heads = 4,
-        v_heads = 4,
-        k_dim = 64,
-        v_dim = 64,
-        conv_kernel = 4,
-        norm_eps = 1e-6,
-        tied = True,
-        inter = 256,
-    ),
-    "a3b_micro": struct(
-        vocab = 2048,
-        hidden = 512,
-        layers = 4,
-        attn_every = 1,
-        q_heads = 8,
-        kv_heads = 2,
-        head_dim = 64,
-        rotary_dim = 64,
-        theta = 10000000.0,
-        k_heads = 8,
-        v_heads = 8,
-        k_dim = 64,
-        v_dim = 64,
-        conv_kernel = 4,
-        norm_eps = 1e-6,
-        tied = True,
-        routed = True,
-        experts = 32,
-        top_k = 4,
-        inter = 128,
-        shared_inter = 128,
-    ),
-    "a3b_uncached_bank": struct(
-        vocab = 2048,
-        hidden = 2048,
-        layers = 1,
-        attn_every = 1,
-        q_heads = 8,
-        kv_heads = 2,
-        head_dim = 64,
-        rotary_dim = 64,
-        theta = 10000000.0,
-        k_heads = 8,
-        v_heads = 8,
-        k_dim = 64,
-        v_dim = 64,
-        conv_kernel = 4,
-        norm_eps = 1e-6,
-        tied = True,
-        routed = True,
-        experts = 32,
-        top_k = 4,
-        inter = 512,
-        shared_inter = 512,
-    ),
     # Qwen 3.6 27B: its vision tower, its MTP head, and z-lab's DFlash block
     # drafter, drafting one at most.
     "3p6_27b": struct(
@@ -979,41 +889,8 @@ SIZES = {
     ),
 }
 
-# `micro` at the head widths the rotated-KV kernels key on.
-SIZES["micro_hd128"] = amended(SIZES["micro"], head_dim = 128, k_dim = 128, v_dim = 128)
-SIZES["micro_hd256"] = amended(SIZES["micro"], head_dim = 256, k_dim = 256, v_dim = 256)
-
 # Ornith-1.5 397B: Qwen 3.5 397B-A17B's configuration, its own release.
 SIZES["ornith1p5_397b"] = amended(SIZES["397b_a17b"], family = "Ornith 1.5")
-
-# The miniatures of a release: its widths at a few layers (and, routed, a few
-# of its experts), reading the release's first, text only and drafting by no
-# head.
-TEXT_ONLY = dict(vision = None, dflash = None, drafters = [])
-
-# Qwen 3.6 27B's miniature: its widths at eight layers.
-SIZES["3p6_27b_mini"] = amended(SIZES["3p6_27b"], layers = 8, **TEXT_ONLY)
-
-# Qwen 3.6 35B-A3B as a miniature: its first five layers and sixteen of its
-# routed experts, each beside a shared one, at the release's widths.
-SIZES["3p6_35b_a3b_mini"] = amended(SIZES["3p6_35b_a3b"], layers = 5, experts = 16, **TEXT_ONLY)
-
-# Qwen 3.6 35B-A3B's miniature at five layers and 64 of its routed experts.
-SIZES["3p6_35b_a3b_mini64"] = amended(SIZES["3p6_35b_a3b"], layers = 5, experts = 64, **TEXT_ONLY)
-
-# Qwen 3.8 27B's miniature: its widths at eight layers, over Qwen 3.8's
-# tokenizer.
-SIZES["3p8_27b_mini"] = amended(SIZES["3p8_27b"], layers = 8, **TEXT_ONLY)
-
-# Qwen 3.8 Max's miniature, reading the release's first layers and experts.
-SIZES["3p8_max_mini"] = amended(SIZES["3p8_max"], layers = 5, experts = 16)
-
-# Qwen3-Next 80B-A3B's miniature, reading the release's first layers and
-# experts.
-SIZES["next_80b_a3b_mini"] = amended(SIZES["next_80b_a3b"], layers = 8, experts = 16)
-
-# Ornith-1.5's miniature, reading the release's first layers and experts.
-SIZES["ornith1p5_397b_mini"] = amended(SIZES["ornith1p5_397b"], layers = 5, experts = 16, vision = None)
 
 def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, trunk_dtype = None, rotate_kv = False):
     """The size `size` names (`SIZES`), with the one drafter `drafter` names

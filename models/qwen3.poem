@@ -16,6 +16,7 @@
 # `yarn` (a factor) stretches its native 32768-token context as vLLM's YaRN
 # does.
 
+load("./lib/drafters.poem", "tapped_mtp")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/rope.poem", _yarn = "yarn")
@@ -65,56 +66,6 @@ def decoder_layer(c):
 
     return module(s, forward)
 
-def mtp_drafter(c):
-    """Qwen 3's MTP head: the trunk's residuals at `TAPS` fused, its own
-    table, attention over q, k and v from the embedding and the hidden state
-    apart, and its own head: the part `mtp`."""
-    hidden, hd = c.hidden, c.head_dim
-    q_width, kv_width = c.q_heads * hd, c.kv_heads * hd
-    sm_scale = f32(1.0 / f32(sqrt(hd)))
-    depth = 4
-    g = "mtp"
-    s = struct(
-        embed = embed(c.vocab, hidden, group = "table"),
-        fc = [linear(hidden, hidden, group = g) for _ in range(3)],
-        input_norm = rmsnorm(hidden, eps = c.norm_eps),
-        hidden_norm = rmsnorm(hidden, eps = c.norm_eps),
-        q_embed = linear(hidden, q_width, group = g),
-        q_hidden = linear(hidden, q_width, group = g),
-        k_embed = linear(hidden, kv_width, group = g),
-        k_hidden = linear(hidden, kv_width, group = g),
-        v_embed = linear(hidden, kv_width, group = g),
-        v_hidden = linear(hidden, kv_width, group = g),
-        o = linear(q_width, hidden, group = g),
-        mlp_norm = rmsnorm(hidden, eps = c.norm_eps),
-        mlp = swiglu(hidden, c.inter, group = g),
-        norm = rmsnorm(hidden, eps = c.norm_eps),
-        head = linear(hidden, c.vocab, group = "head"),
-        kv = state([tokens, 2, c.kv_heads, hd]),
-    )
-
-    def forward(s, inputs, fused, logits, scaling):
-        input_mtp = inputs.on(fact.drafts)
-        plan_mtp = ops.attn.plan(input_mtp, c.q_heads, c.kv_heads, hd, None)
-        dpos = inputs.positions().on(fact.drafts)
-        token = ops.sampling.argmax([logits.on(fact.drafts)])
-        e = s.input_norm(s.embed(token))
-        h = s.hidden_norm(fused)
-        q = residual_add(s.q_embed(e), s.q_hidden(h))
-        k = residual_add(s.k_embed(e), s.k_hidden(h))
-        v = residual_add(s.v_embed(e), s.v_hidden(h))
-        q, k = ops.elemwise.rope(q, dpos, hd, c.theta, rotary.full(), k = k, scaling = scaling)
-        ops.attn.kv_append(k, v, s.kv)
-        o = ops.attn.paged(q, plan_mtp, s.kv, None, hd, c.kv_heads, sm_scale)
-        r1 = residual_add(s.o(o), fused)
-        r2 = residual_add(s.mlp(s.mlp_norm(r1)), r1)
-        normed = s.norm(r2)
-        proposal = ops.linear.lm_head(ops.gather.rows(normed, input_mtp.readout_rows()), s.head)
-        output("mtp.logits", proposal)
-        output("mtp.drafts", ops.sampling.argmax([proposal] * depth))
-
-    return module(s, forward)
-
 def drafters_of(c):
     """The drafters a model of dimensions `c` may serve, by name: its MTP
     head where `c.drafters` names it, and drafting by itself (`self`)."""
@@ -140,7 +91,9 @@ def qwen3(c, yarn = None, drafters = None):
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
     )
     if drafts:
-        fields["mtp"] = mtp_drafter(c)
+        # Qwen 3's MTP head, its table and head apart from the trunk's: the
+        # part `mtp`.
+        fields["mtp"] = tapped_mtp(c, TAPS, state([tokens, 2, c.kv_heads, c.head_dim]), c.theta, c.norm_eps, "mtp", table = "table", head = "head")
     # Drafting by itself keeps the rows a draft layer's keys and values
     # would take: the part `self`.
     fields["draft_kv"] = state([tokens, 2, c.kv_heads, c.head_dim]) if "self" in drafters else None
@@ -213,18 +166,11 @@ SIZES = {
     "14b": struct(layers = 40, vocab = 151936, hidden = 5120, q_heads = 40, kv_heads = 8, head_dim = 128, inter = 17408, tied = False, theta = 1000000.0, norm_eps = 1e-6),
     # Qwen 3 32B (`Qwen/Qwen3-32B`): its head its own.
     "32b": struct(layers = 64, vocab = 151936, hidden = 5120, q_heads = 64, kv_heads = 8, head_dim = 128, inter = 25600, tied = False, theta = 1000000.0, norm_eps = 1e-6),
-    # At the simulator's widths: a random-weight two-layer slice (its golden
-    # Hugging Face's forward on the same weights).
-    "sim": struct(layers = 2, vocab = 512, hidden = 256, q_heads = 2, kv_heads = 1, head_dim = 128, inter = 256, tied = True, theta = 1000000.0, norm_eps = 1e-6),
 }
 
 # Qwen 3 4B's 2507 releases (`Qwen/Qwen3-4B-Instruct-2507`, and the
 # Thinking one): 4B's widths turning at theta 5e6.
 SIZES["4b_2507"] = amended(SIZES["4b"], theta = 5000000.0)
-
-# At the simulator's widths, four q heads a k / v head: the simulator's
-# gate of a k / v head replicated over columns.
-SIZES["sim4"] = amended(SIZES["sim"], q_heads = 4)
 
 def model(size = "0p6b", drafter = None, layers = None, yarn = None):
     """Qwen 3 of the size `size` names (`SIZES`), with the one drafter

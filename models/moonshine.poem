@@ -182,14 +182,13 @@ def moonshine_decoder(c):
     return module(s, forward)
 
 def moonshine(c):
-    """The Moonshine model of dimensions `c`; its tokenizer where
-    `c.tokenizer_vocab` states the release's id count."""
-    spelled = getattr(c, "tokenizer_vocab", None)
+    """The Moonshine model of dimensions `c`, its tokenizer of the id count
+    `c.tokenizer_vocab` states."""
     s = struct(
         conv = audio_stem(c),
         encoder = moonshine_encoder(c),
         decoder = moonshine_decoder(c),
-        tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS, roles = {"bos": "<s>"}) if spelled != None else None,
+        tokenizer = tokenizer.sentencepiece_bpe(vocab = c.tokenizer_vocab, prepend = "always", unk_id = 0, specials = SPECIALS, roles = {"bos": "<s>"}),
     )
 
     def forward(s, inputs):
@@ -234,19 +233,6 @@ SIZES = {
         theta = 10000.0,
         eps = 1e-5,
         tokenizer_vocab = 32768,
-    ),
-    # A miniature: no release, narrow and two layers each side, no tokenizer.
-    "mini": struct(
-        vocab = 4096,
-        d_model = 208,
-        heads = 4,
-        head_dim = 52,
-        rotary_dim = 32,
-        ffn = 416,
-        enc_layers = 2,
-        dec_layers = 2,
-        theta = 10000.0,
-        eps = 1e-5,
     ),
 }
 

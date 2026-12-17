@@ -112,8 +112,7 @@ def falcon(c, layers = None):
 # chat template); Falcon 40B (`tiiuae/falcon-40b`), 128 query heads over 8 kv
 # heads, their QKV stored grouped, two norms a block, its head the embedding
 # table (its Instruct release ships no chat template, so it is served here,
-# completions alone); and `mini`, a Falcon 7B miniature, two layers at a test
-# fixture's widths.
+# completions alone).
 D7B = struct(
     layers = 32,
     vocab = 65024,
@@ -156,20 +155,6 @@ SIZES = {
         inter = 32768,
         new_decoder_architecture = True,
         single_ln = False,
-        tied = True,
-        theta = 10000.0,
-        eps = 1e-5,
-    ),
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        hidden = 256,
-        q_heads = 4,
-        kv_heads = 1,
-        head_dim = 64,
-        inter = 1024,
-        new_decoder_architecture = False,
-        single_ln = True,
         tied = True,
         theta = 10000.0,
         eps = 1e-5,

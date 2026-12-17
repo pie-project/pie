@@ -236,31 +236,10 @@ SIZES = {
         eps = 1e-6,
         vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304, patch = 14, image_size = 224, norm_eps = 1e-6),
     ),
-    # Pi0's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
-    "mini": struct(
-        vocab = 16384,
-        hidden = 512,
-        layers = 2,
-        q_heads = 4,
-        kv_heads = 1,
-        head_dim = 128,
-        inter = 1024,
-        expert_hidden = 256,
-        expert_inter = 512,
-        action_dim = 32,
-        state_dim = 32,
-        chunk_size = 16,
-        steps = 10,
-        min_period = 0.004,
-        max_period = 4.0,
-        theta = 10000.0,
-        eps = 1e-6,
-        vision = struct(depth = 2, hidden = 256, heads = 4, inter = 512, patch = 14, image_size = 112, norm_eps = 1e-6),
-    ),
 }
 
 def model(size = "base", layers = None, kv_dtype = None):
     """Pi0 of the size `size` names (`SIZES`), `layers` deep where it is
-    given (a miniature reading its checkpoint's first layers), its kv rows at
+    given (reading its checkpoint's first layers), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
     return pi0(sized("Pi0", SIZES, size, layers = layers, kv_dtype = kv_dtype))

@@ -191,45 +191,25 @@ MISTRAL_7B_V0P3 = llama_dims(32, 4096, 32, 8, 14336, 1e-5, vocab = 32768, theta 
 MIXTRAL_8X7B = llama_dims(32, 4096, 32, 8, 14336, 1e-5, theta = 1000000.0, experts = 8, top_k = 2, tokenizer = sentencepiece(32000))
 MIXTRAL_8X22B = llama_dims(56, 6144, 48, 8, 16384, 1e-5, vocab = 32768, theta = 1000000.0, experts = 8, top_k = 2, tokenizer = MISTRAL_V3_TOKENIZER)
 
-def mini(kv_heads, eps, theta = 10000.0, **fields):
-    """A miniature: two layers at a test fixture's widths."""
-    return struct(
-        layers = 2,
-        vocab = 4096,
-        hidden = 256,
-        q_heads = 4,
-        kv_heads = kv_heads,
-        head_dim = 64,
-        inter = 512,
-        theta = theta,
-        eps = eps,
-        **fields
-    )
-
-# The sizes: each release, and miniatures of Llama 1, Llama 2, Mistral 7B
-# (attention over a 512-row sliding window) and Mixtral (four experts).
+# The sizes: each release.
 SIZES = {
     "1_7b": LLAMA1_7B,
     "1_13b": LLAMA1_13B,
     "1_30b": LLAMA1_30B,
     "1_65b": LLAMA1_65B,
-    "1_mini": mini(4, 1e-6),
     "2_7b": LLAMA2_7B,
     "2_7b_instruct": LLAMA2_7B,
     "2_13b": LLAMA2_13B,
     "2_13b_instruct": LLAMA2_13B,
     "2_70b": LLAMA2_70B,
     "2_70b_instruct": LLAMA2_70B,
-    "2_mini": mini(2, 1e-5),
     "mistral_7b_v0p1": MISTRAL_7B_V0P1,
     "mistral_7b_v0p1_instruct": MISTRAL_7B_V0P1,
     "mistral_7b_v0p3": MISTRAL_7B_V0P3,
     "mistral_7b_v0p3_instruct": MISTRAL_7B_V0P3,
-    "mistral_mini": mini(2, 1e-5, theta = 1000000.0, window = 512),
     "mixtral_8x7b": MIXTRAL_8X7B,
     "mixtral_8x7b_instruct": MIXTRAL_8X7B,
     "mixtral_8x22b": MIXTRAL_8X22B,
-    "mixtral_mini": mini(2, 1e-5, theta = 1000000.0, experts = 4, top_k = 2),
 }
 
 def model(size = "2_7b", layers = None, experts = None, kv_dtype = None):

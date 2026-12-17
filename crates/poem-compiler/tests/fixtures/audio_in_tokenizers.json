@@ -175,7 +175,7 @@
  {
   "source": "mlx-community/cohere-transcribe-03-2026-mlx-8bit mlx-int8/tokenizer.json, the blob CohereLabs/cohere-transcribe-03-2026 (gated) lists as its own",
   "entries": [
-   "cohere_transcribe(size=03_2026).poem"
+   "cohere_transcribe(size=2b).poem"
   ],
   "vocab": 16384,
   "kind": "sentencepiece_bpe",

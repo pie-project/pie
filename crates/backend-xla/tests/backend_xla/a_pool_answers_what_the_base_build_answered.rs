@@ -58,7 +58,7 @@ fn run(name: &str, layers: Option<u32>, context: u32, long: Option<u32>) {
 
 #[test]
 fn a_dense_model_answers_bit_for_bit() {
-    run("qwen35(size=micro)", None, 256, None);
+    run("qwen3(layers=2,size=0p6b)", None, 256, None);
 }
 
 /// The hybrids' decode conv runs as the pool's Mosaic kernel, whose output
@@ -68,7 +68,7 @@ fn a_dense_model_answers_bit_for_bit() {
 /// build.
 #[test]
 fn a_gated_delta_hybrid_answers_bit_for_bit() {
-    run("qwen35(size=tiny)", None, 256, None);
+    run("qwen35(layers=4,size=d0p8b)", None, 256, None);
 }
 
 #[test]
@@ -289,7 +289,7 @@ fn a_parked_working_set_decodes_on_as_it_would_have() {
         return;
     };
     let dir = std::env::temp_dir().join(format!("pie-xla-park-{}", std::process::id()));
-    for name in ["qwen35(size=micro)", "qwen35(size=tiny)"] {
+    for name in ["qwen3(layers=2,size=0p6b)", "qwen35(layers=4,size=d0p8b)"] {
         let stayed = parked(name, false, None, false);
         let moved = parked(name, true, Some(&dir), false);
         assert!(

@@ -15,7 +15,7 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "empirically_shifted_flow_sigmas")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "MISTRAL3_TOKENIZER", "QWEN3_TEXT_TOKENIZER")
 load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
@@ -553,40 +553,7 @@ SIZES = {
         vae_groups = 32,
         tokenizer = MISTRAL3_TOKENIZER,
     ),
-    # FLUX.2's miniature: narrow, two blocks of each kind, one tap read as the
-    # context itself.
-    "mini": struct(
-        layers = 4,
-        vocab = 0,
-        dim = 256,
-        heads = 2,
-        head_dim = 128,
-        inter = 768,
-        context_in = 192,
-        double_blocks = 2,
-        single_blocks = 2,
-        guidance_embeds = True,
-        te_hidden = 192,
-        te_vocab = 151936,
-        te_q_heads = 2,
-        te_kv_heads = 2,
-        te_head_dim = 128,
-        te_inter = 384,
-        te_theta = 1000000.0,
-        te_eps = 1e-6,
-        te_qk_norm = True,
-        te_taps = [2],
-        te_project = False,
-        vae_blocks = [32, 32, 32, 32],
-        vae_layers_per_block = 1,
-        vae_groups = 8,
-        tokenizer = QWEN3_TEXT_TOKENIZER,
-    ),
 }
-
-# FLUX.2's miniature with grouped-query text attention: three taps, each
-# projected into the context.
-SIZES["mini_gqa"] = amended(SIZES["mini"], te_hidden = 256, te_q_heads = 4, te_taps = [1, 2, 3], te_project = True)
 
 def model(size = "klein_4b"):
     """FLUX.2 of the size `size` names (`SIZES`)."""

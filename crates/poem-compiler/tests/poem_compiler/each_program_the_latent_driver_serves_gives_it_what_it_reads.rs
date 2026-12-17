@@ -22,20 +22,15 @@ const BOUND: [&str; 6] = [
 const ELSEWHERE: [&str; 5] = ["steps", "latent_cells", "pixels", "positions", "reference"];
 
 /// The programs of the diffusion families the driver serves.
-const SERVED: [&str; 14] = [
+const SERVED: [&str; 9] = [
     "flux(size=dev)",
     "flux(size=schnell)",
     "flux2(size=dev).poem",
     "flux2(size=klein_4b).poem",
     "flux2(size=klein_9b).poem",
-    "flux2(size=mini).poem",
-    "flux2(size=mini_gqa).poem",
-    "krea2(size=mini)",
     "krea2(size=12b)",
-    "p_image(size=mini)",
     "p_image(size=oss)",
     "qwen_image(size=2p1)",
-    "qwen_image(size=2p1_mini)",
     "z_image(size=turbo)",
 ];
 
@@ -78,27 +73,18 @@ const GOLDENS: [(&str, &str, &str); 7] = [
 /// Those it cannot: a prompt read under tokenizers no condition states, a conditioning the
 /// driver does not bind or does not meet, a clip, sound denoised beside the picture, no text
 /// encoder or tokenizer, or a canvas in the language model's own lane.
-const APART: [&str; 20] = [
-    "flux(size=mini)",
+const APART: [&str; 11] = [
     "flux3(size=klein)",
-    "flux3(size=klein_mini)",
     "hunyuan_video(size=13b)",
-    "hunyuan_video(size=mini)",
     "hunyuan3_image(size=80b_a13b)",
-    "hunyuan3_image(size=mini)",
     "kandinsky_sr(size=2p0)",
-    "kandinsky_sr(size=2p0_mini)",
     "ltx2(size=2p5)",
-    "ltx2(size=2p5_mini)",
     "sd15(size=base)",
     "sd35(size=large)",
     "sdxl(size=base_1p0)",
     "wan2(size=t2v_1p3b)",
-    "wan2(size=mini_d128)",
-    "wan2(size=mini_nano)",
     "wan2(size=t2v_a14b)",
     "wan2(size=ti2v_5b)",
-    "z_image(size=mini)",
 ];
 
 /// One encoding a condition states: the reading, its output and the tokenizer it is read by.
@@ -251,12 +237,6 @@ fn a_program_the_latent_driver_cannot_serve_reads_what_it_does_not_bind() {
     for entry in APART {
         opened(entry);
     }
-    // FLUX.1's miniature reads no text: its `pooled` is made of a prompt
-    // only where its conditions say how.
-    let flux1 = "flux(size=mini)";
-    let program = opened(flux1);
-    assert!(conditions(&program).is_empty());
-    assert!(unbound(flux1, &program).contains("pooled"));
 }
 
 fn goldens() -> serde_json::Value {

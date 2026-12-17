@@ -1,10 +1,9 @@
 # LTX-2 as a program: `def model(size, kv_dtype)` is the program its
 # arguments name (`-a size=2p5`), `ltx2(c)` the model of dimensions
 # `c`. Lightricks' audio-video DiT, its video and audio streams
-# attending each other, with, where `c.flagship` states them, a Gemma 4 12B
-# text encoder and its connector projections, and the causal 3D video VAE's
-# decoder. Its readings: `text` and `vae.decode` (the flagship's), `denoise`
-# and `schedule`, the flow schedule it samples under (its eight distilled
+# attending each other, with a Gemma 4 12B text encoder and its connector
+# projections, and the causal 3D video VAE's decoder. Its readings: `text`,
+# `vae.decode`, `denoise` and `schedule`, the flow schedule it samples under (its eight distilled
 # sigmas, resampled to the steps asked). Its DiT's and text encoder's
 # projections and table are the group `proj`, held at the deployment's
 # precision; the VAE states its own dtypes.
@@ -536,23 +535,21 @@ DISTILLED = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875]
 def ltx2(c, kv = None):
     """The LTX-2 model of dimensions `c`."""
     s = struct(
-        tokenizer = GEMMA4_TEXT_TOKENIZER if c.flagship else None,
+        tokenizer = GEMMA4_TEXT_TOKENIZER,
         dit = denoiser(c),
-        te = text_encoder(c, kv) if c.flagship else None,
-        vae = vae_decoder() if c.flagship else None,
+        te = text_encoder(c, kv),
+        vae = vae_decoder(),
     )
 
     def forward(s, inputs):
-        switch("reading", (["text"] if s.te != None else []) + ["denoise"] + (["vae.decode"] if s.vae != None else []) + ["schedule"])
+        switch("reading", ["text", "denoise", "vae.decode", "schedule"])
         switch("stream", ["latents", "audio", "context", "audio_context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, DISTILLED, TRAIN_STEPS)
-        if s.te != None:
-            s.te(reading("text"))
+        s.te(reading("text"))
         s.dit(reading("denoise"))
-        if s.vae != None:
-            s.vae(reading("vae.decode"))
+        s.vae(reading("vae.decode"))
 
     return program(
         s,
@@ -583,21 +580,6 @@ SIZES = {
         cross_dim = 4096,
         audio_cross_dim = 2048,
         conn_layers = 8,
-        flagship = True,
-    ),
-    # LTX-2.5's miniature: its transformer alone, narrow and shallow.
-    "2p5_mini": struct(
-        layers = 2,
-        vocab = 0,
-        heads = 2,
-        head_dim = 128,
-        audio_heads = 2,
-        audio_head_dim = 64,
-        channels = 128,
-        cross_dim = 256,
-        audio_cross_dim = 128,
-        conn_layers = 1,
-        flagship = False,
     ),
 }
 

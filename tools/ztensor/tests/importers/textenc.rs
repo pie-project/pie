@@ -1,13 +1,14 @@
 //! The text, protein and series encoders: each read whole from a release of
-//! its miniature, named as its published release names its tensors.
+//! a published size cut to a few layers, named as that release names its
+//! tensors.
 
 use crate::common::{Tensors, reads_whole};
 
-/// Transformers' `BertModel`, as `bert(size=mini)`'s release names it: two
-/// layers at 256 wide, a 4096-id table.
+/// Transformers' `BertModel`, as `bert(size=bge_small_en_v1p5)`'s release
+/// names it, cut to two layers at 384 wide.
 #[test]
 fn bert_reads_its_release_whole() {
-    let (vocab, h, inter) = (4096, 256, 512);
+    let (vocab, h, inter) = (30522, 384, 1536);
     let mut t = Tensors::new("");
     t.put("embeddings.word_embeddings.weight", &[vocab, h]);
     t.put("embeddings.position_embeddings.weight", &[512, h]);
@@ -24,15 +25,19 @@ fn bert_reads_its_release_whole() {
         t.biased(n("output.dense"), h, inter);
         t.norm(n("output.LayerNorm"), h);
     }
-    reads_whole("bert.poem", &["size=mini"], &t.release());
+    reads_whole(
+        "bert.poem",
+        &["layers=2", "size=bge_small_en_v1p5"],
+        &t.release(),
+    );
 }
 
-/// `ModernBertForMaskedLM`, as `modernbert(size=mini)`'s release names it:
-/// four layers at 256 wide (the first without an attention norm), its
+/// `ModernBertForMaskedLM`, as `modernbert(size=base)`'s release names it,
+/// cut to four layers at 768 wide (the first without an attention norm), its
 /// masked-LM head beside.
 #[test]
 fn modernbert_reads_its_release_whole() {
-    let (vocab, h, inter) = (4096, 256, 512);
+    let (vocab, h, inter) = (50368, 768, 1152);
     let mut t = Tensors::new("model.");
     t.put("embeddings.tok_embeddings.weight", &[vocab, h]);
     t.put("embeddings.norm.weight", &[h]);
@@ -52,7 +57,7 @@ fn modernbert_reads_its_release_whole() {
     t.linear("head.dense", h, h);
     t.put("head.norm.weight", &[h]);
     t.put("decoder.bias", &[vocab]);
-    reads_whole("modernbert.poem", &["size=mini"], &t.release());
+    reads_whole("modernbert.poem", &["layers=4", "size=base"], &t.release());
 }
 
 /// A Transformers (XLM-)RoBERTa encoder under `p`: one token type, learned
@@ -75,20 +80,24 @@ fn roberta(t: &mut Tensors, vocab: usize, h: usize, layers: usize, inter: usize,
     }
 }
 
-/// A bare `XLMRobertaModel`, as `xlm_roberta(size=mini)`'s release names
-/// it: two layers at 256 wide, 514 positions.
+/// A bare `XLMRobertaModel`, as `xlm_roberta(size=multilingual_e5_large)`'s
+/// release names it, cut to two layers: 1024 wide, 514 positions.
 #[test]
 fn xlm_roberta_reads_its_release_whole() {
     let mut t = Tensors::new("");
-    roberta(&mut t, 4096, 256, 2, 512, 514);
-    reads_whole("xlm_roberta.poem", &["size=mini"], &t.release());
+    roberta(&mut t, 250_002, 1024, 2, 4096, 514);
+    reads_whole(
+        "xlm_roberta.poem",
+        &["layers=2", "size=multilingual_e5_large"],
+        &t.release(),
+    );
 }
 
-/// `NomicBertModel`, as `nomic_embed(size=mini)`'s release names it: packed
-/// bias-free q, k and v, SwiGLU, no positions table.
+/// `NomicBertModel`, as `nomic_embed(size=text_v1p5)`'s release names it,
+/// cut to two layers: packed bias-free q, k and v, SwiGLU, no positions table.
 #[test]
 fn nomic_embed_reads_its_release_whole() {
-    let (vocab, h, inter) = (4096, 256, 512);
+    let (vocab, h, inter) = (30528, 768, 3072);
     let mut t = Tensors::new("");
     t.put("embeddings.word_embeddings.weight", &[vocab, h]);
     t.put("embeddings.token_type_embeddings.weight", &[2, h]);
@@ -103,15 +112,19 @@ fn nomic_embed_reads_its_release_whole() {
         t.linear(n("mlp.fc2"), h, inter);
         t.norm(n("norm2"), h);
     }
-    reads_whole("nomic_embed.poem", &["size=mini"], &t.release());
+    reads_whole(
+        "nomic_embed.poem",
+        &["layers=2", "size=text_v1p5"],
+        &t.release(),
+    );
 }
 
-/// Qwen 3 Embedding's `Qwen3Model`, as `qwen3_embed(size=mini)`'s release
-/// names it: two layers at 256 wide, four query heads over two kv heads of
-/// 64, its head the table.
+/// Qwen 3 Embedding's `Qwen3Model`, as `qwen3_embed(size=embedding_0p6b)`'s
+/// release names it, cut to two layers at 1024 wide: 16 query heads over 8 kv
+/// heads of 128, its head the table.
 #[test]
 fn qwen3_embed_reads_its_release_whole() {
-    let (vocab, h, q, kv, hd, inter) = (4096, 256, 4, 2, 64, 512);
+    let (vocab, h, q, kv, hd, inter) = (151669, 1024, 16, 8, 128, 3072);
     let mut t = Tensors::new("");
     t.put("embed_tokens.weight", &[vocab, h]);
     for l in 0..2 {
@@ -129,15 +142,19 @@ fn qwen3_embed_reads_its_release_whole() {
         t.linear(n("mlp.down_proj"), h, inter);
     }
     t.put("norm.weight", &[h]);
-    reads_whole("qwen3_embed.poem", &["size=mini"], &t.release());
+    reads_whole(
+        "qwen3_embed.poem",
+        &["layers=2", "size=embedding_0p6b"],
+        &t.release(),
+    );
 }
 
-/// `T5ForConditionalGeneration`, as `t5(size=mini)`'s release names it: two
-/// layers each side at 256 wide, the first layer's relative bias shared,
-/// its head the shared table.
+/// `T5ForConditionalGeneration`, as `t5(size=flan_base)`'s release names it,
+/// cut to two layers each side at 768 wide, the first layer's relative bias
+/// shared, its head the shared table.
 #[test]
 fn t5_reads_its_release_whole() {
-    let (vocab, d, heads, ff) = (4096, 256, 4, 512);
+    let (vocab, d, heads, ff) = (32128, 768, 12, 2048);
     let inner = heads * 64;
     let mut t = Tensors::new("");
     t.put("shared.weight", &[vocab, d]);
@@ -171,18 +188,18 @@ fn t5_reads_its_release_whole() {
         }
         t.put(format!("{side}.final_layer_norm.weight"), &[d]);
     }
-    reads_whole("t5.poem", &["size=mini"], &t.release());
+    reads_whole("t5.poem", &["layers=2", "size=flan_base"], &t.release());
 }
 
-/// A bare `BartModel`, as `bart(size=mini)`'s release names it: two layers
-/// each side at 256 wide, 128 positions behind two offset rows.
+/// A bare `BartModel`, as `bart(size=base)`'s release names it, cut to two
+/// layers each side at 768 wide, 1024 positions behind two offset rows.
 #[test]
 fn bart_reads_its_release_whole() {
-    let (vocab, d, ffn) = (4096, 256, 512);
+    let (vocab, d, ffn) = (50265, 768, 3072);
     let mut t = Tensors::new("");
     t.put("shared.weight", &[vocab, d]);
     for side in ["encoder", "decoder"] {
-        t.put(format!("{side}.embed_positions.weight"), &[130, d]);
+        t.put(format!("{side}.embed_positions.weight"), &[1026, d]);
         t.norm(format!("{side}.layernorm_embedding"), d);
         for l in 0..2 {
             let n = |leaf: &str| format!("{side}.layers.{l}.{leaf}");
@@ -201,7 +218,7 @@ fn bart_reads_its_release_whole() {
             t.norm(n("final_layer_norm"), d);
         }
     }
-    reads_whole("bart.poem", &["size=mini"], &t.release());
+    reads_whole("bart.poem", &["layers=2", "size=base"], &t.release());
 }
 
 /// A CLIP or SigLIP tower's layers under `prefix`: `layers` of width `h`,
@@ -219,38 +236,44 @@ fn tower(t: &mut Tensors, prefix: &str, layers: usize, h: usize, inter: usize) {
     }
 }
 
-/// `CLIPModel`, as `clip(size=mini)`'s release names it: two layers a tower
-/// at 256 wide, 16-pixel patches over an 8-patch side.
+/// `CLIPModel`, as `clip(size=vit_base_patch32)`'s release names it, cut to
+/// two layers a tower: text 512 wide, vision 768 wide, 32-pixel patches over
+/// a 7-patch side.
 #[test]
 fn clip_reads_its_release_whole() {
-    let (vocab, h, inter, proj) = (4096, 256, 512, 256);
+    let (vocab, th, ti, vh, vi, proj) = (49408, 512, 2048, 768, 3072, 512);
     let mut t = Tensors::new("");
-    t.put("text_model.embeddings.token_embedding.weight", &[vocab, h]);
-    t.put("text_model.embeddings.position_embedding.weight", &[77, h]);
-    tower(&mut t, "text_model", 2, h, inter);
-    t.norm("text_model.final_layer_norm", h);
-    t.put("text_projection.weight", &[proj, h]);
-    t.put("vision_model.embeddings.class_embedding", &[h]);
+    t.put("text_model.embeddings.token_embedding.weight", &[vocab, th]);
+    t.put("text_model.embeddings.position_embedding.weight", &[77, th]);
+    tower(&mut t, "text_model", 2, th, ti);
+    t.norm("text_model.final_layer_norm", th);
+    t.put("text_projection.weight", &[proj, th]);
+    t.put("vision_model.embeddings.class_embedding", &[vh]);
     t.put(
         "vision_model.embeddings.patch_embedding.weight",
-        &[h, 3, 16, 16],
+        &[vh, 3, 32, 32],
     );
     t.put(
         "vision_model.embeddings.position_embedding.weight",
-        &[1 + 8 * 8, h],
+        &[1 + 7 * 7, vh],
     );
-    t.norm("vision_model.pre_layrnorm", h);
-    tower(&mut t, "vision_model", 2, h, inter);
-    t.norm("vision_model.post_layernorm", h);
-    t.put("visual_projection.weight", &[proj, h]);
-    reads_whole("clip.poem", &["size=mini"], &t.release());
+    t.norm("vision_model.pre_layrnorm", vh);
+    tower(&mut t, "vision_model", 2, vh, vi);
+    t.norm("vision_model.post_layernorm", vh);
+    t.put("visual_projection.weight", &[proj, vh]);
+    reads_whole(
+        "clip.poem",
+        &["layers=2", "size=vit_base_patch32"],
+        &t.release(),
+    );
 }
 
-/// `SiglipModel`, as `siglip2(size=mini)`'s release names it: two layers a
-/// tower at 256 wide, the vision tower's pooling head one `in_proj`.
+/// `SiglipModel`, as `siglip2(size=base_patch16_224)`'s release names it,
+/// cut to two layers a tower at 768 wide, the vision tower's pooling head one
+/// `in_proj`.
 #[test]
 fn siglip2_reads_its_release_whole() {
-    let (vocab, h, inter, proj) = (4096, 256, 512, 256);
+    let (vocab, h, inter, proj) = (256000, 768, 3072, 768);
     let mut t = Tensors::new("");
     t.put("text_model.embeddings.token_embedding.weight", &[vocab, h]);
     t.put("text_model.embeddings.position_embedding.weight", &[64, h]);
@@ -264,7 +287,7 @@ fn siglip2_reads_its_release_whole() {
     t.put("vision_model.embeddings.patch_embedding.bias", &[h]);
     t.put(
         "vision_model.embeddings.position_embedding.weight",
-        &[8 * 8, h],
+        &[14 * 14, h],
     );
     tower(&mut t, "vision_model", 2, h, inter);
     t.norm("vision_model.post_layernorm", h);
@@ -275,14 +298,18 @@ fn siglip2_reads_its_release_whole() {
     t.norm("vision_model.head.layernorm", h);
     t.biased("vision_model.head.mlp.fc1", inter, h);
     t.biased("vision_model.head.mlp.fc2", h, inter);
-    reads_whole("siglip2.poem", &["size=mini"], &t.release());
+    reads_whole(
+        "siglip2.poem",
+        &["layers=2", "size=base_patch16_224"],
+        &t.release(),
+    );
 }
 
-/// `EsmForMaskedLM`, as `esm2(size=mini)`'s release names what it reads:
-/// two layers at 256 wide over 33 residue ids, its head beside.
+/// `EsmForMaskedLM`, as `esm2(size=t12_35m)`'s release names what it reads,
+/// cut to two layers at 480 wide over 33 residue ids, its head beside.
 #[test]
 fn esm2_reads_its_release_whole() {
-    let (vocab, h, inter) = (33, 256, 512);
+    let (vocab, h, inter) = (33, 480, 1920);
     let mut t = Tensors::new("");
     t.put("esm.embeddings.word_embeddings.weight", &[vocab, h]);
     for l in 0..2 {
@@ -300,14 +327,14 @@ fn esm2_reads_its_release_whole() {
     t.biased("lm_head.dense", h, h);
     t.norm("lm_head.layer_norm", h);
     t.put("lm_head.bias", &[vocab]);
-    reads_whole("esm2.poem", &["size=mini"], &t.release());
+    reads_whole("esm2.poem", &["layers=2", "size=t12_35m"], &t.release());
 }
 
-/// `ESMplusplusForMaskedLM`, as `esm_c(size=mini)`'s release names it: two
-/// layers at 256 wide, packed q, k and v under their norms.
+/// `ESMplusplusForMaskedLM`, as `esm_c(size=300m)`'s release names it, cut to
+/// two layers at 960 wide, packed q, k and v under their norms.
 #[test]
 fn esm_c_reads_its_release_whole() {
-    let (vocab, h, inter) = (64, 256, 512);
+    let (vocab, h, inter) = (64, 960, 2560);
     let mut t = Tensors::new("");
     t.put("embed.weight", &[vocab, h]);
     for l in 0..2 {
@@ -325,15 +352,15 @@ fn esm_c_reads_its_release_whole() {
     t.biased("sequence_head.0", h, h);
     t.norm("sequence_head.2", h);
     t.biased("sequence_head.3", vocab, h);
-    reads_whole("esm_c.poem", &["size=mini"], &t.release());
+    reads_whole("esm_c.poem", &["layers=2", "size=300m"], &t.release());
 }
 
-/// `ChronosBoltModelForForecasting`, as `chronos(size=mini)`'s release
-/// names it: two layers each side at 256 wide, 16-step patches in and nine
-/// quantiles of 64 steps out.
+/// `ChronosBoltModelForForecasting`, as `chronos(size=bolt_tiny)`'s release
+/// names it, cut to two layers each side at 256 wide: 16-step patches in and
+/// nine quantiles of 64 steps out.
 #[test]
 fn chronos_reads_its_release_whole() {
-    let (d, ff, heads) = (256, 512, 4);
+    let (d, ff, heads) = (256, 1024, 4);
     let mut t = Tensors::new("");
     t.put("shared.weight", &[2, d]);
     for (stem, input, out) in [
@@ -368,14 +395,18 @@ fn chronos_reads_its_release_whole() {
         }
         t.put(format!("{side}.final_layer_norm.weight"), &[d]);
     }
-    reads_whole("chronos.poem", &["size=mini"], &t.release());
+    reads_whole(
+        "chronos.poem",
+        &["layers=2", "size=bolt_tiny"],
+        &t.release(),
+    );
 }
 
-/// TimesFM 2.5, as `timesfm2(size=mini)`'s release names it: two layers at
-/// 256 wide, packed q, k and v, a point head and a quantile head.
+/// TimesFM 2.5, as `timesfm2(size=2p5_200m)`'s release names it, cut to two
+/// layers at 1280 wide: packed q, k and v, a point head and a quantile head.
 #[test]
 fn timesfm2_reads_its_release_whole() {
-    let (h, hd, patch_in) = (256, 64, 64);
+    let (h, hd, patch_in) = (1280, 80, 64);
     let mut t = Tensors::new("");
     t.biased("tokenizer.hidden_layer", h, patch_in);
     t.biased("tokenizer.output_layer", h, h);
@@ -394,12 +425,16 @@ fn timesfm2_reads_its_release_whole() {
         t.linear(n("ff1"), h, h);
     }
     for (stem, out) in [
-        ("output_projection_point", 32 * 10),
-        ("output_projection_quantiles", 64 * 10),
+        ("output_projection_point", 128 * 10),
+        ("output_projection_quantiles", 1024 * 10),
     ] {
         t.linear(format!("{stem}.hidden_layer"), h, h);
         t.linear(format!("{stem}.output_layer"), out, h);
         t.linear(format!("{stem}.residual_layer"), out, h);
     }
-    reads_whole("timesfm2.poem", &["size=mini"], &t.release());
+    reads_whole(
+        "timesfm2.poem",
+        &["layers=2", "size=2p5_200m"],
+        &t.release(),
+    );
 }

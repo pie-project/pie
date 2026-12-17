@@ -93,8 +93,7 @@ def gpt2(c, layers = None):
     )
 
 # The sizes: GPT-2 (`openai-community/gpt2`, 124M), Medium (355M), Large
-# (774M) and XL (1.5B); and a miniature, two layers at its own small widths,
-# for tests.
+# (774M) and XL (1.5B).
 SIZES = {
     "small": struct(
         layers = 12,
@@ -133,16 +132,6 @@ SIZES = {
         heads = 25,
         head_dim = 64,
         inter = 6400,
-        max_position = 1024,
-        eps = 1e-5,
-    ),
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 1024,
         max_position = 1024,
         eps = 1e-5,
     ),

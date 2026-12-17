@@ -67,8 +67,8 @@ fn a_lagged_window_fold_beside_a_compressed_kv_list_serves_the_folded_logits() {
     // much of the device beside the host memory its checkpoint holds.
     let _heavy = crate::common::one_heavy_load();
     lagged(
-        "deepseek4(size=v4_flash_mini)",
-        &fixture_of("deepseek4(size=v4_flash_mini)", None),
+        "deepseek4(experts=16,layers=5,size=v4_flash)",
+        &fixture_of("deepseek4(experts=16,layers=5,size=v4_flash)", None),
         1024,
         700,
     );

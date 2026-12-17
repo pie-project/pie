@@ -141,11 +141,6 @@ SIZES = {
     "14b": struct(layers = 48, vocab = 152064, hidden = 5120, q_heads = 40, kv_heads = 8, head_dim = 128, inter = 13824, tied = False, theta = 1000000.0, norm_eps = 1e-6),
     "32b": struct(layers = 64, vocab = 152064, hidden = 5120, q_heads = 40, kv_heads = 8, head_dim = 128, inter = 27648, tied = False, theta = 1000000.0, norm_eps = 1e-6),
     "72b": struct(layers = 80, vocab = 152064, hidden = 8192, q_heads = 64, kv_heads = 8, head_dim = 128, inter = 29568, tied = False, theta = 1000000.0, norm_eps = 1e-6),
-    # At a miniature's widths: four layers over a 32768-row table.
-    "mini": struct(layers = 4, vocab = 32768, hidden = 1024, q_heads = 8, kv_heads = 2, head_dim = 128, inter = 2816, tied = True, theta = 1000000.0, norm_eps = 1e-6),
-    # At the simulator's widths: two layers of Qwen 3 sim's shapes with
-    # Qwen 2.5's q, k and v biases.
-    "sim": struct(layers = 2, vocab = 512, hidden = 256, q_heads = 2, kv_heads = 1, head_dim = 128, inter = 256, tied = True, theta = 1000000.0, norm_eps = 1e-6),
 }
 
 # DeepSeek-R1-Distill-Qwen-1.5B (`deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B`):

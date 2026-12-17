@@ -1,6 +1,6 @@
 //! The FastConformer miniatures' `audio.conv` and `audio.encode` readings
-//! (Parakeet, Nemotron ASR, Cohere Transcribe) run on the host over two
-//! clips:
+//! (Parakeet, Nemotron ASR, Cohere Transcribe; each a size `mini` the test
+//! adds to the family's `SIZES`) run on the host over two clips:
 //!
 //! - their features and hidden rows are transformers' on the same weights and rows
 //!   (`conformer_encoders.f32`, written by `conformer_encoders.py`), each
@@ -32,6 +32,8 @@ const FRAMES: [usize; 2] = [40, 24];
 struct Family {
     /// The family's program, spelled with its size: `parakeet(size=mini)`.
     entry: &'static str,
+    /// The miniature's dimensions, the size `mini` the test adds.
+    mini: &'static str,
     /// The rows its subsampler makes of `FRAMES`.
     features: usize,
 }
@@ -39,14 +41,62 @@ struct Family {
 const FAMILIES: [Family; 3] = [
     Family {
         entry: "parakeet(size=mini)",
+        mini: "struct(
+            vocab = 4096,
+            enc_dim = 256,
+            enc_heads = 4,
+            enc_ffn = 512,
+            enc_layers = 2,
+            conv_kernel = 9,
+            conv_ch = 64,
+            sub_bands = 16,
+            dec_dim = 256,
+            dec_layers = 2,
+            durations = 5,
+            eps = 1e-5,
+        )",
         features: 5 + 3,
     },
     Family {
         entry: "nemotron_asr(size=mini)",
+        mini: "struct(
+            vocab = 4096,
+            enc_dim = 256,
+            enc_heads = 4,
+            enc_ffn = 512,
+            enc_layers = 2,
+            conv_kernel = 9,
+            chunk = 4,
+            left_chunks = 14,
+            conv_ch = 64,
+            sub_bands = 17,
+            dec_dim = 256,
+            dec_layers = 2,
+            eps = 1e-5,
+            prompts = 16,
+            prompt_ffn = 128,
+            prompt = 5,
+        )",
         features: 6 + 4,
     },
     Family {
         entry: "cohere_transcribe(size=mini)",
+        mini: "struct(
+            vocab = 4096,
+            enc_dim = 256,
+            enc_heads = 4,
+            enc_ffn = 512,
+            enc_layers = 2,
+            conv_kernel = 9,
+            conv_ch = 64,
+            sub_bands = 16,
+            dec_dim = 256,
+            dec_heads = 4,
+            dec_ffn = 512,
+            dec_layers = 2,
+            max_pos = 1024,
+            eps = 1e-5,
+        )",
         features: 5 + 3,
     },
 ];
@@ -244,7 +294,7 @@ fn conformer_encoders_answer_transformers() {
         };
         let want = take(CLIPS.iter().sum());
         let want_features = take(f.features);
-        let trace = traced(&Source::dir(models()), f);
+        let trace = traced(&source(f, &[]), f);
         let conv = distance(&features(&trace), want_features);
         let conv_f32 = distance(&features(&in_f32(trace.clone())), want_features);
         eprintln!(
@@ -277,7 +327,7 @@ fn conformer_encoders_answer_transformers() {
                 ("left_chunks = 14", "left_chunks = 15"),
                 ("    chunk = 4", "    chunk = 5"),
             ] {
-                let edited = in_f32(traced(&source(f, from, to), f));
+                let edited = in_f32(traced(&source(f, &[(from, to)]), f));
                 let apart = distance(&hidden(&edited, &CLIPS, &drawn), want);
                 eprintln!("{}, {to}: rel L2 {apart:.3e}", f.entry);
                 assert!(apart > SEEN, "{}, {to}: {apart} apart", f.entry);
@@ -287,9 +337,10 @@ fn conformer_encoders_answer_transformers() {
     assert!(golden.is_empty());
 }
 
-/// The family file `f` spells, in memory, `from` in it written `to`: opened
-/// with its arguments by [`traced`].
-fn source(f: &Family, from: &str, to: &str) -> Source {
+/// The family file `f` spells, in memory, its miniature added to `SIZES` and
+/// each `from` of `edits` in it written `to`: opened with its arguments by
+/// [`traced`].
+fn source(f: &Family, edits: &[(&str, &str)]) -> Source {
     let root = models();
     let read = |p: &std::path::Path| std::fs::read_to_string(p).expect("a model file is read");
     // `parakeet(size=mini)` is the file `parakeet.poem` called with its size.
@@ -297,7 +348,10 @@ fn source(f: &Family, from: &str, to: &str) -> Source {
         "{}.poem",
         f.entry.split_once('(').map_or(f.entry, |(stem, _)| stem)
     );
-    let entry = read(&root.join(&file)).replace(from, to);
+    let mut entry = read(&root.join(&file)) + &format!("\nSIZES[\"mini\"] = {}\n", f.mini);
+    for (from, to) in edits {
+        entry = entry.replace(from, to);
+    }
     let mut files = poem::star::shared_files(&root).expect("the shared files are read");
     files.retain(|(name, _)| *name != file);
     files.push((file, entry));

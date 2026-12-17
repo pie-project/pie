@@ -302,7 +302,11 @@ fn inkling2_reads_a_release_whole() {
             t.put_as(e("_outer_scale_denominator"), &[1], Dtype::F32);
         }
     }
-    reads_whole("inkling2.poem", &["size=mini_l12_e16"], &t.release());
+    reads_whole(
+        "inkling2.poem",
+        &["experts=16", "layers=12", "size=mini"],
+        &t.release(),
+    );
 }
 
 #[test]

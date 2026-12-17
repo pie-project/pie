@@ -107,7 +107,7 @@ fn a_k4_broken_user_overlay_falls_back_safely_on_gpu() {
     }
 
     let base_trace = poem_compiler::catalog::trace_of(
-        "qwen35(size=micro)",
+        "qwen3(layers=2,size=0p6b)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,

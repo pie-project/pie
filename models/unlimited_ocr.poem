@@ -1,6 +1,6 @@
 # Baidu's DeepSeek-V2 MHA MoE VLMs over the DeepSeek-OCR DeepEncoder as a
-# family (Unlimited-OCR, and Unlimited-SVG, its sizes `svg_3b` and
-# `svg_mini`): `def model(size, ...)` is the program its arguments name
+# family (Unlimited-OCR, and Unlimited-SVG, its size `svg_3b`):
+# `def model(size, ...)` is the program its arguments name
 # (`-a size=3b`), `unlimited_ocr(c)` the model of dimensions `c`,
 # `c.tokenizer` its release's tokenizer. 12 layers (layer 0 dense SwiGLU,
 # the rest a 64-expert top-6 greedy SwiGLU MoE beside 2 shared experts),
@@ -548,32 +548,12 @@ SIZES = {
     ),
 }
 
-# Unlimited-OCR's miniature: its shape at small widths, for tests and smoke runs, its DeepEncoder a part a deployment may serve without.
-SIZES["mini"] = amended(
-    SIZES["3b"],
-    vocab = 32768,
-    layers = 4,
-    dense_inter = 2048,
-    experts = 16,
-    vision = amended(
-        SIZES["3b"].vision,
-        sam_inter = 1536,
-        sam_depth = 2,
-        sam_global = [1],
-        clip_inter = 2048,
-        clip_depth = 2,
-    ),
-)
-
 # Unlimited-SVG (`baidu/Unlimited-SVG`): Unlimited-OCR's architecture, DeepEncoder and all, its own weights and tokens, its DeepEncoder a part a deployment may serve without.
 SIZES["svg_3b"] = amended(SIZES["3b"], adapter = "o_proj")
 
-# Unlimited-SVG's miniature: its shape at small widths, for tests and smoke runs, its DeepEncoder a part a deployment may serve without.
-SIZES["svg_mini"] = amended(SIZES["mini"], adapter = "o_proj")
-
 def model(size = "3b", layers = None, experts = None, kv_dtype = None):
     """Unlimited-OCR of the size `size` names (`SIZES`), `layers` deep and `experts` routed experts wide where
-    given (a miniature reading its checkpoint's first ones), its kv rows at
+    given (reading its checkpoint's first ones), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
     stated = {"experts": experts} if experts != None else {}
     return unlimited_ocr(sized("Unlimited-OCR", SIZES, size, layers = layers, kv_dtype = kv_dtype, **stated))

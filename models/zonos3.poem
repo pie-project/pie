@@ -12,7 +12,7 @@ load("./lib/peft.poem", "residual_lora")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "causal_conv", "rmsnorm", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "sized")
 load("./lib/ssm.poem", "gdn_gates")
 
 # ZONOS3's tokenizer: a byte-level BPE (`superbpe8192.json`, held as a string
@@ -271,9 +271,6 @@ SIZES = {
         ),
     ),
 }
-
-# A miniature: few layers and experts at narrow widths, for tests.
-SIZES["sim"] = amended(SIZES["mini"], layers = 4, experts = 16, moe_inter = 512, out_vocab = 8197)
 
 def model(size = "mini", kv_dtype = None):
     """ZONOS3 of the size `size` names (`SIZES`), its kv rows at the dtype

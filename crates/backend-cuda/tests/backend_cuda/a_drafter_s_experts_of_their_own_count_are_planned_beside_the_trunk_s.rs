@@ -19,6 +19,8 @@ use poem_ir::{Def, Linear, Operation, Trace};
 const ENTRY: &str = "deepseek4(size=v4p1_flash_mini).poem";
 /// The file of its family, whose `SIZES` the test restates.
 const FAMILY: &str = "deepseek4.poem";
+/// The miniature, a size of the tests' own read after its family's.
+const MINIATURE: &str = "../poem-compiler/tests/fixtures/sizes/deepseek4.poem";
 /// What the test restates of the miniature: its drafter's experts, eight
 /// against the trunk's sixteen, and every expert narrowed so the checkpoint
 /// stays small.
@@ -44,6 +46,10 @@ fn program() -> Program {
     let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
     let read = |path: &Path| std::fs::read_to_string(path).expect("a model's file is read");
     let mut family = read(&models.join(FAMILY));
+    family.push('\n');
+    family.push_str(&read(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join(MINIATURE),
+    ));
     for (from, to) in RESTATED {
         assert!(family.contains(from), "{FAMILY} states `{from}`");
         family = family.replace(from, to);

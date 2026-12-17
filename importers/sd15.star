@@ -215,6 +215,5 @@ def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`m.dims` its dimensions)."""
     c = m.dims
-    if s.tokenizer != None:
-        b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt"])
+    b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt"])
     return checkpoints_of(c)

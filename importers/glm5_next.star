@@ -171,11 +171,11 @@ def read_mtp(b, r, s, c):
     n = lambda leaf: "model.language_model.layers.{}.{}".format(c.layers, leaf)
     part = "mtp"
     t = lambda w, name: read_tensor(b, w, n(name), part = part)
-    t(m.enorm.w if m != None else None, "enorm.weight")
-    t(m.hnorm.w if m != None else None, "hnorm.weight")
+    t(m.pre_fc.embedding.w if m != None else None, "enorm.weight")
+    t(m.pre_fc.hidden.w if m != None else None, "hnorm.weight")
     eh = n("eh_proj.weight")
-    read_expr(b, m.e_proj if m != None else None, eh, lambda: src(eh).slice(1, 0, c.hidden), part = part)
-    read_expr(b, m.h_proj if m != None else None, eh, lambda: src(eh).slice(1, c.hidden, c.hidden), part = part)
+    read_expr(b, m.fc_embed if m != None else None, eh, lambda: src(eh).slice(1, 0, c.hidden), part = part)
+    read_expr(b, m.fc_hidden if m != None else None, eh, lambda: src(eh).slice(1, c.hidden, c.hidden), part = part)
     if m == None:
         return
     t(m.mixer_norm.w, "input_layernorm.weight")

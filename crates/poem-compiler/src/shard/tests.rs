@@ -168,11 +168,11 @@ const GLM_TOWER_BLOCKS: usize = 24;
 fn a_padded_qkv_split_takes_apart_each_ranks_heads() {
     const WORLD: u64 = 8;
     let split = crate::testing::deployment(
-        "mimo2(size=flash_mini)-e4m3g128a8-mxfp4a8-kv-bf16-tp8@experts=mxfp4a8",
+        "mimo2(experts=8,layers=6,size=flash)-e4m3g128a8-mxfp4a8-kv-bf16-tp8@experts=mxfp4a8",
     )
     .trace(Platform::Cuda);
     let whole = crate::testing::deployment(
-        "mimo2(size=flash_mini)-e4m3g128a8-mxfp4a8-kv-bf16@experts=mxfp4a8",
+        "mimo2(experts=8,layers=6,size=flash)-e4m3g128a8-mxfp4a8-kv-bf16@experts=mxfp4a8",
     )
     .trace(Platform::Cuda);
     let ops = |trace: &poem_ir::Trace| {
@@ -342,10 +342,7 @@ fn inkling_splits_through_its_convolutions_and_biased_attention() {
 /// are cut with its heads.
 #[test]
 fn a_diffusion_transformers_q_and_k_norm_their_shares() {
-    for row in [
-        "wan2(size=mini_d128)-bf16-kv-bf16",
-        "ltx2(size=2p5_mini)-bf16-kv-bf16",
-    ] {
+    for row in ["wan2(size=t2v_1p3b)-bf16-kv-bf16"] {
         let whole = crate::testing::deployment(row).trace(Platform::Cuda);
         let split =
             crate::testing::deployment(&crate::testing::with(row, "-tp2")).trace(Platform::Cuda);
@@ -394,7 +391,7 @@ fn a_diffusion_transformers_q_and_k_norm_their_shares() {
 /// on every rank: split two ways it runs every op one rank does.
 #[test]
 fn a_host_table_is_cut_by_its_rows_and_the_indexer_runs_whole() {
-    const ROW: &str = "qwen4(size=3p8_flash_next_mini)-bf16-kv-bf16";
+    const ROW: &str = "qwen4(experts=16,layers=4,size=3p8_flash_next)-bf16-kv-bf16";
     let whole = crate::catalog::deployment(ROW)
         .expect("the one-rank row")
         .trace(Platform::Cuda);

@@ -190,15 +190,13 @@ def whisper_decoder(c):
     return module(s, forward)
 
 def whisper(c):
-    """The Whisper model of dimensions `c`; its tokenizer where
-    `c.tokenizer_vocab` states the release's id count (a miniature, no
-    release, reads none)."""
-    spelled = getattr(c, "tokenizer_vocab", None)
+    """The Whisper model of dimensions `c`, its tokenizer of the id count
+    `c.tokenizer_vocab` states."""
     s = struct(
         conv = mel_stem(c),
         encoder = whisper_encoder(c),
         decoder = whisper_decoder(c),
-        tokenizer = spelled_tokenizer(spelled) if spelled != None else None,
+        tokenizer = spelled_tokenizer(c.tokenizer_vocab),
     )
 
     def forward(s, inputs):
@@ -272,19 +270,6 @@ SIZES = {
         max_tgt = 448,
         eps = 1e-5,
         tokenizer_vocab = 51866,
-    ),
-    # A miniature: no release, its widths narrow and two layers each side, no tokenizer.
-    "mini": struct(
-        vocab = 4096,
-        d_model = 256,
-        heads = 4,
-        ffn = 512,
-        enc_layers = 2,
-        dec_layers = 2,
-        mel_bins = 80,
-        max_src = 1500,
-        max_tgt = 448,
-        eps = 1e-5,
     ),
 }
 

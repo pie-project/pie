@@ -20,7 +20,7 @@ load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated", "rmsnorm_grouped_plus_one")
 load("./lib/rope.poem", _yarn = "yarn")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "sized")
 load("./lib/ssm.poem", "gdn_gates")
 load("./lib/text_tokenizers.poem", "QWEN38_SPECIALS", "QWEN38_TOKENIZER", "QWEN4_SPLIT_REGEX")
 
@@ -660,67 +660,7 @@ SIZES = {
     "35b_a3b": struct(**A3B),
     # Qwen 3.8 Flash Next: Qwen 4's graph at its own widths.
     "3p8_flash_next": struct(family = "Qwen 3.8 Flash Next", **FLASH_NEXT),
-    # A synthetic miniature of no release, for the engines' tests: Qwen 4's
-    # graph at toy widths.
-    "micro": struct(
-        layers = 4,
-        vocab = 256,
-        hidden = 64,
-        attn_every = 2,
-        q_heads = 4,
-        kv_heads = 2,
-        head_dim = 64,
-        rotary_dim = 16,
-        theta = 10000000.0,
-        yarn_native = 262144,
-        k_heads = 2,
-        v_heads = 4,
-        k_dim = 16,
-        v_dim = 16,
-        conv_kernel = 4,
-        streams = 4,
-        lowrank = 16,
-        experts = 8,
-        top_k = 2,
-        inter = 32,
-        shared_inter = 32,
-        ple_layer = 2,
-        ple_heads_per_ngram = 2,
-        ple_ngram = 3,
-        ple_base_vocab = 1000,
-        ple_divisible_by = 128,
-        ple_split_parts = 128,
-        ple_seed = 1234,
-        ple_conv_kernel = 4,
-        index_heads = 2,
-        index_head_dim = 16,
-        index_budget = 32,
-        index_ratio = 4,
-        eos = 3,
-        norm_eps = 1e-6,
-        # Its parts, which its tests do not serve, at toy widths.
-        mrope_sections = [4, 2, 2],
-        draft_depth = 2,
-        vision_depth = 1,
-        vision_hidden = 64,
-        vision_heads = 2,
-        vision_inter = 128,
-        vision_patch = 16,
-        vision_temporal = 2,
-        vision_merge = 2,
-        vision_grid_side = 4,
-        vision_theta = 10000.0,
-        vision_norm_eps = 1e-6,
-    ),
 }
-
-# Qwen 4 35B-A3B's miniature: four layers and sixteen experts of the whole
-# model's checkpoint, an n-gram table of its own widths, a two-block tower.
-SIZES["35b_a3b_mini"] = amended(SIZES["35b_a3b"], layers = 4, experts = 16, ple_base_vocab = 1250000, ple_split_parts = 8, vision_depth = 2)
-
-# Qwen 3.8 Flash Next's miniature: four layers and sixteen experts of the
-# whole model's checkpoint, an n-gram table of its own widths.
-SIZES["3p8_flash_next_mini"] = amended(SIZES["3p8_flash_next"], layers = 4, experts = 16, ple_base_vocab = 1250000, ple_split_parts = 8)
 
 def model(size = "35b_a3b", layers = None, experts = None, yarn = None):
     """Qwen 4 of the size `size` names (`SIZES`), `layers` deep and `experts`

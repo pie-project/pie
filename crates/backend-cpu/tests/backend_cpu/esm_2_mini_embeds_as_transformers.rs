@@ -1,4 +1,4 @@
-//! esm2-mini's program run on the host as one stream step (three lanes of
+//! ESM-2 at a miniature width (`MINI`) run on the host as one stream step (three lanes of
 //! residues: none masked, two masked, and one masked of three rows): its
 //! hidden rows are transformers' `EsmModel`'s on the same weights and ids
 //! (`esm_2_mini_embeddings.f32`, drawn by `esm_2_mini_embeddings.py`), within
@@ -14,6 +14,13 @@
 use backend_cpu::Forward;
 use backend_cpu::forward::{StreamLane, StreamStep, Values};
 use poem::star::{Knobs, Program, Source};
+
+/// ESM-2 35M's dimensions cut to the golden's width: two layers at 256 wide.
+const MINI: &str = r#"load("./esm2.poem", "SIZES", "esm2")
+load("./lib/sizes.poem", "amended")
+
+MODEL = esm2(amended(SIZES["t12_35m"], layers = 2, hidden = 256, heads = 4, head_dim = 64, inter = 512))
+"#;
 use poem::{Dtype, Platform};
 use poem_ir::{Request, Trace};
 
@@ -44,12 +51,14 @@ fn units(name: &str, count: usize) -> Vec<f32> {
         .collect()
 }
 
-/// esm2-mini's trace, its weights and activations the deployments' bf16.
+/// `MINI`'s trace, its weights and activations the deployments' bf16.
 fn trace() -> Trace {
     let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let size = poem::Args::parse(["size=mini"]).expect("the arguments parse");
-    let program = Program::open_with_args(&Source::dir(&models), "esm2.poem", &size)
-        .expect("the ESM-2 miniature's entry opens");
+    let mut files = poem::star::shared_files(&models).expect("the shared files are read");
+    files.push(("esm2_mini.poem".to_string(), MINI.to_string()));
+    let source = Source::files(files).expect("the files are held");
+    let program =
+        Program::open(&source, "esm2_mini.poem").expect("the ESM-2 miniature's entry opens");
     let knobs = Knobs {
         kv: Some(Dtype::Bf16),
         compute: Some(Dtype::Bf16),

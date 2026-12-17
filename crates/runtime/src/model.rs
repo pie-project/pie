@@ -609,17 +609,17 @@ mod absent_tokenizer_tests {
         .unwrap_or_else(|e| panic!("{entry}: {e:?}"))
     }
 
-    /// The miniatures of models that read no text start with no tokenizer
-    /// because their programs state none, whatever their vocabulary: a
-    /// vision tower's 1000 classes and a protein model's 33 tokens alike.
+    /// Models that read no text start with no tokenizer because their
+    /// programs state none, whatever their vocabulary: a vision tower's 1000
+    /// classes and a forecaster's two alike.
     #[test]
     fn a_program_stating_no_tokenizer_starts_without_one_whatever_its_vocabulary() {
         for entry in [
-            "vit(size=mini)",
-            "convnext(size=mini)",
-            "dino2(size=mini)",
-            "sam2(size=mini)",
-            "chronos(size=mini)",
+            "vit(layers=2,size=base)",
+            "convnext(size=tiny)",
+            "dino2(layers=2,size=base)",
+            "sam2(size=tiny)",
+            "chronos(layers=2,size=bolt_tiny)",
         ] {
             let served = program(entry);
             assert!(

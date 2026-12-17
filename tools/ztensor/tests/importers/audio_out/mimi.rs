@@ -132,31 +132,31 @@ pub fn mimi(t: &mut Tensors, p: &str, c: &Mimi) {
     );
 }
 
-/// The miniature, its dimensions those of the codec CSM's miniature holds.
-pub const MINI: Mimi = Mimi {
-    layers: 2,
-    hidden: 128,
-    heads: 2,
-    kv_heads: 2,
+/// Mimi (`kyutai/mimi`), the codec CSM-1B holds.
+pub const MIMI_24KHZ: Mimi = Mimi {
+    layers: 8,
+    hidden: 512,
+    heads: 8,
+    kv_heads: 8,
     head_dim: 64,
-    inter: 256,
+    inter: 2048,
     audio_ch: 1,
-    filters: 32,
-    ratios: &[4, 2],
+    filters: 64,
+    ratios: &[8, 6, 5, 4],
     compress: 2,
     kernel: 7,
     last_kernel: 3,
     res_kernel: 3,
-    codebook_dim: 64,
-    codebook_size: 256,
+    codebook_dim: 256,
+    codebook_size: 2048,
     semantic_books: 1,
-    acoustic_books: 3,
+    acoustic_books: 31,
     down_stride: 2,
 };
 
 #[test]
 fn mimi_reads_a_release_whole() {
     let mut t = Tensors::new("");
-    mimi(&mut t, "", &MINI);
-    reads_whole("mimi.poem", &["size=mini"], &t.release());
+    mimi(&mut t, "", &MIMI_24KHZ);
+    reads_whole("mimi.poem", &["size=24khz"], &t.release());
 }

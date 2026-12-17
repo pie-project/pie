@@ -25,23 +25,23 @@ struct Kokoro {
     n_fft_bins: usize,
 }
 
-const KOKORO_MINI: Kokoro = Kokoro {
+const KOKORO_82M: Kokoro = Kokoro {
     vocab: 178,
-    plbert_emb: 64,
-    plbert_dim: 128,
-    plbert_ffn: 256,
+    plbert_emb: 128,
+    plbert_dim: 768,
+    plbert_ffn: 2048,
     max_pos: 512,
-    hidden: 128,
-    style_dim: 64,
-    text_conv_layers: 2,
+    hidden: 512,
+    style_dim: 128,
+    text_conv_layers: 3,
     text_kernel: 5,
     max_dur: 50,
-    pred_layers: 2,
-    asr_res_ch: 32,
-    istft_ch: 128,
-    up_rates: &[4, 2],
-    res_kernels: &[3, 7],
-    res_dilations: 2,
+    pred_layers: 3,
+    asr_res_ch: 64,
+    istft_ch: 512,
+    up_rates: &[10, 6],
+    res_kernels: &[3, 7, 11],
+    res_dilations: 3,
     n_fft_bins: 22,
 };
 
@@ -179,5 +179,5 @@ fn release(c: &Kokoro) -> Release {
 
 #[test]
 fn kokoro_reads_a_release_whole() {
-    reads_whole("kokoro.poem", &["size=mini"], &release(&KOKORO_MINI));
+    reads_whole("kokoro.poem", &["size=82m"], &release(&KOKORO_82M));
 }

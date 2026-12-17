@@ -7,7 +7,7 @@ use std::path::Path;
 use poem::star::Source;
 
 const FAMILY: &str = "deepseek3.poem";
-const ENTRY: &str = "deepseek3(size=v3_mini).poem";
+const ENTRY: &str = "deepseek3(size=v3).poem";
 
 #[test]
 fn a_family_held_in_memory_is_read_by_its_importer() {
@@ -17,7 +17,7 @@ fn a_family_held_in_memory_is_read_by_its_importer() {
     files.retain(|(name, _)| name != FAMILY);
     files.push((
         FAMILY.to_string(),
-        family.replace("layers = 4,", "layers = 2,"),
+        family.replace("layers = 61,", "layers = 2,"),
     ));
     let source = Source::files(files).expect("the files are held");
 

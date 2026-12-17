@@ -259,16 +259,6 @@ SIZES = {
     ),
 }
 
-# chronos-mini: a miniature of the family at test widths.
-SIZES["mini"] = amended(
-    SIZES["bolt_tiny"],
-    layers = 2,
-    enc_layers = 2,
-    dec_layers = 2,
-    d_ff = 512,
-    max_enc = 256,
-)
-
 def model(size = "bolt_tiny", layers = None):
     """Chronos-Bolt of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers)."""

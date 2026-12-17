@@ -404,7 +404,7 @@ fn a_row_streamed_per_layer_table_serves_the_dense_logits() {
 #[test]
 fn a_row_streamed_embedding_serves_the_dense_logits() {
     let _device = crate::device_alone();
-    check("deepseek4(size=v4_flash_mini)");
+    check("deepseek4(experts=16,layers=5,size=v4_flash)");
 }
 
 /// Six layers' per-layer tables gathered alike: one rows shape whose slot
@@ -421,8 +421,12 @@ fn experts(model: &str) {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let fixture = fixture_of(model, None);
-    let shell = load(&fixture, false);
+    experts_of(model, &fixture_of(model, None));
+}
+
+/// [`experts`] over `fixture`, served as `model`.
+fn experts_of(model: &str, fixture: &Fixture) {
+    let shell = load(fixture, false);
     let facts = shell.pool_chunk_facts();
     drop(shell);
     assert!(
@@ -437,13 +441,47 @@ fn experts(model: &str) {
             .map(|shape| (shape.id, shape.kind, &shape.name))
             .collect::<Vec<_>>()
     );
-    check(model);
+    check_fixture(model, fixture);
+}
+
+/// Qwen 3.8 Flash Next cut to four layers and sixteen experts, its n-gram
+/// table at widths of its own (the release's too wide to seed): the family
+/// held in memory with that size, `cut`, added.
+const FLASH_NEXT_CUT: &str = r#"
+SIZES["cut"] = struct(family = "Qwen 3.8 Flash Next", **dict(FLASH_NEXT, layers = 4, experts = 16, ple_base_vocab = 1250000, ple_split_parts = 8))
+"#;
+
+/// The trace of [`FLASH_NEXT_CUT`] deployed as `rest` spells
+/// (`bf16-kv-bf16`).
+fn flash_next_cut(rest: &str) -> poem::Trace {
+    use poem_compiler::catalog::{Deployment, one_rank, open_spelled};
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let mut files = poem::star::shared_files(&models).expect("the shared files are read");
+    let family = std::fs::read_to_string(models.join("qwen4.poem")).expect("the family is read");
+    files.retain(|(name, _)| name != "qwen4.poem");
+    files.push(("qwen4.poem".to_string(), family + FLASH_NEXT_CUT));
+    let source = poem::star::Source::files(files).expect("the files are held");
+    let program = std::sync::Arc::new(
+        open_spelled(&source, "qwen4(size=cut)").unwrap_or_else(|why| panic!("{}", why.0)),
+    );
+    let plain = Deployment::of_target(
+        program.clone(),
+        one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16),
+    )
+    .unwrap_or_else(|why| panic!("{}", why.0));
+    let deploy = plain
+        .model
+        .parse(rest)
+        .unwrap_or_else(|| panic!("`{rest}` spells a deployment"));
+    Deployment::of_target(program, deploy)
+        .unwrap_or_else(|why| panic!("{}", why.0))
+        .trace(poem::Platform::Metal)
 }
 
 // The other miniatures with dense routed banks do not serve on this engine
 // today, for reasons apart from the cache: dots3_note(experts=16,layers=6) needs MLA
-// prefill, and mimo26-flash-mini's layout reads an experts dtype the bf16
-// fixture does not state.
+// prefill, and mimo2(experts=8,layers=6,size=flash)'s layout reads an
+// experts dtype the bf16 fixture does not state.
 
 /// A Mamba2 hybrid: its convs feed no deferred recurrence, so the shell
 /// buffers none in an rs list (as the recipe keeps none).
@@ -457,7 +495,16 @@ fn a_mixtures_dense_experts_serve_the_dense_logits_nemotron() {
 #[test]
 fn a_mixtures_dense_experts_serve_the_dense_logits_qwen4_3p8_flash_next() {
     let _device = crate::device_alone();
-    experts("qwen4(size=3p8_flash_next_mini)");
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let name = "qwen4(size=cut)-bf16-kv-bf16";
+    let fixture = super::a_scattered_pool_serves_the_same_logits::fixture_from(
+        flash_next_cut("bf16-kv-bf16"),
+        name,
+    );
+    experts_of(name, &fixture);
 }
 
 #[test]
@@ -476,7 +523,7 @@ fn a_mixtures_dense_experts_serve_the_dense_logits_qwen3() {
 #[test]
 fn a_mixtures_dense_experts_serve_the_dense_logits_dsv4() {
     let _device = crate::device_alone();
-    experts("deepseek4(size=v4_flash_mini)");
+    experts("deepseek4(experts=16,layers=5,size=v4_flash)");
 }
 
 /// A quantized deployment's routed banks (their codes, scales, zero points
@@ -487,8 +534,16 @@ fn quantized(name: &str, kind: WeightKind) {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);
-    let shell = load(&fixture, false);
+    quantized_of(
+        name,
+        &super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name),
+        kind,
+    );
+}
+
+/// [`quantized`] over `fixture`, served as `name`.
+fn quantized_of(name: &str, fixture: &Fixture, kind: WeightKind) {
+    let shell = load(fixture, false);
     let facts = shell.pool_chunk_facts();
     drop(shell);
     assert!(
@@ -500,7 +555,7 @@ fn quantized(name: &str, kind: WeightKind) {
             .map(|shape| (shape.id, shape.kind, &shape.name))
             .collect::<Vec<_>>()
     );
-    check_fixture(name, &fixture);
+    check_fixture(name, fixture);
 }
 
 /// Affine u4/64 experts (and dense planes).
@@ -580,10 +635,17 @@ fn quantized_per_layer_tables_serve_the_whole_logits() {
 #[test]
 fn a_mixtures_quantized_experts_serve_the_whole_logits_affine_u2() {
     let _device = crate::device_alone();
-    quantized(
-        "qwen4(size=3p8_flash_next_mini)-u4g64-u2g128-kv-bf16",
-        WeightKind::Expert,
+    if !backend_metal::device::present() {
+        eprintln!("skipping: no Metal device");
+        return;
+    }
+    let rest = "u4g64-u2g128-kv-bf16";
+    let name = format!("qwen4(size=cut)-{rest}");
+    let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture_of(
+        flash_next_cut(rest),
+        &name,
     );
+    quantized_of(&name, &fixture, WeightKind::Expert);
 }
 
 /// A 150-token prefill and `STEPS` greedy decodes on seat 0 of `shell`,

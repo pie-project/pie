@@ -37,16 +37,17 @@ struct Haru {
     kernels: &'static [u64],
 }
 
-const HARU_4B_MINI: Haru = Haru {
+/// Haru-4B cut to four layers, the last a gated GQA.
+const HARU_4B: Haru = Haru {
     layers: 4,
-    vocab: 32768,
-    inter: 4096,
-    head_layers: 2,
-    head_inter: 2048,
-    codec_dims: &[256, 128, 64],
-    dec_depths: &[2, 1, 1],
-    enc_depths: &[1, 1, 2],
-    kernels: &[8, 4],
+    vocab: 248_320,
+    inter: 9216,
+    head_layers: 4,
+    head_inter: 7680,
+    codec_dims: &[2048, 1024, 512, 256, 128, 64, 32],
+    dec_depths: &[8, 3, 3, 3, 3, 3, 3],
+    enc_depths: &[3, 3, 3, 3, 3, 3, 8],
+    kernels: &[16, 10, 10, 8, 4, 4],
 };
 
 const H: u64 = 2560;
@@ -226,18 +227,18 @@ struct Owl2 {
     grid_side: u64,
 }
 
-const OWL2_MINI: Owl2 = Owl2 {
-    vocab: 4096,
-    proj_dim: 256,
-    t_hidden: 256,
-    t_layers: 2,
-    t_inter: 512,
+const OWL2_BASE: Owl2 = Owl2 {
+    vocab: 49408,
+    proj_dim: 512,
+    t_hidden: 512,
+    t_layers: 12,
+    t_inter: 2048,
     t_max_pos: 16,
-    v_hidden: 256,
-    v_layers: 2,
-    v_inter: 512,
+    v_hidden: 768,
+    v_layers: 12,
+    v_inter: 3072,
     patch: 16,
-    grid_side: 8,
+    grid_side: 60,
 };
 
 /// An OWLv2 release of dimensions `c`.
@@ -355,19 +356,20 @@ struct Ergo {
     shared_inter: u64,
 }
 
-/// Its miniature's.
-const ERGO_MINI: Ergo = Ergo {
-    vocab: 32768,
-    hidden: 2048,
+/// Its 1.1T's first four layers: the dense one, then three of routed
+/// experts, the last global.
+const ERGO_1P1T_L4: Ergo = Ergo {
+    vocab: 262_144,
+    hidden: 8192,
     layers: 4,
-    q_heads: 16,
-    kv_heads: 2,
+    q_heads: 64,
+    kv_heads: 8,
     head_dim: 128,
     dense_layers: 1,
-    dense_inter: 4096,
-    experts: 16,
-    moe_inter: 1024,
-    shared_inter: 2048,
+    dense_inter: 32_768,
+    experts: 256,
+    moe_inter: 4096,
+    shared_inter: 8192,
 };
 
 /// An Ergo release of dimensions `c`.
@@ -483,25 +485,25 @@ struct Infix {
     shared_inter: u64,
 }
 
-/// Its miniature's.
-fn infix_v1_mini() -> Infix {
+/// InfiX-V1's, cut to four layers (the first full attention and dense).
+fn infix_v1_cut() -> Infix {
     Infix {
-        vocab: 32768,
-        hidden: 2048,
+        vocab: 129_280,
+        hidden: 4096,
         layers: 4,
-        q_heads: 16,
+        q_heads: 64,
         kv_heads: 4,
         head_dim: 128,
-        swa_q_heads: 16,
-        swa_kv_heads: 4,
+        swa_q_heads: 80,
+        swa_kv_heads: 8,
         swa_qk_dim: 192,
         swa_v_dim: 128,
         full_layers: vec![0],
         dense_layers: 1,
-        dense_inter: 4096,
-        experts: 16,
-        moe_inter: 512,
-        shared_inter: 512,
+        dense_inter: 15488,
+        experts: 288,
+        moe_inter: 1408,
+        shared_inter: 1408,
     }
 }
 
@@ -601,29 +603,37 @@ fn infix_release(c: &Infix, stacked: bool) -> Release {
 }
 
 #[test]
-fn haru_s_miniature_is_read_whole() {
-    reads_whole("haru.poem", &["size=4b_mini"], &haru_release(&HARU_4B_MINI));
-}
-
-#[test]
-fn owl2_s_miniature_is_read_whole() {
-    reads_whole("owl2.poem", &["size=mini"], &owl2_release(&OWL2_MINI));
-}
-
-#[test]
-fn ergo_s_miniature_is_read_whole() {
+fn haru_s_cut_is_read_whole() {
     reads_whole(
-        "ergo.poem",
-        &["size=mini"],
-        &ergo_release(&ERGO_MINI, false),
+        "haru.poem",
+        &["layers=4", "size=4b"],
+        &haru_release(&HARU_4B),
     );
 }
 
 #[test]
-fn infix_s_miniature_is_read_whole() {
+fn owl2_s_base_is_read_whole() {
+    reads_whole(
+        "owl2.poem",
+        &["size=base_patch16"],
+        &owl2_release(&OWL2_BASE),
+    );
+}
+
+#[test]
+fn ergo_s_first_layers_are_read_whole() {
+    reads_whole(
+        "ergo.poem",
+        &["layers=4", "size=1p1t"],
+        &ergo_release(&ERGO_1P1T_L4, false),
+    );
+}
+
+#[test]
+fn infix_s_cut_is_read_whole() {
     reads_whole(
         "infix.poem",
-        &["size=v1_mini"],
-        &infix_release(&infix_v1_mini(), false),
+        &["layers=4", "size=v1"],
+        &infix_release(&infix_v1_cut(), false),
     );
 }

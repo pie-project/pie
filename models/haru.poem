@@ -1,4 +1,4 @@
-# Haru as a program: `model(size)` is Haru of a size (`SIZES`), `haru(c)`
+# Haru as a program: `model(size, layers)` is Haru of a size (`SIZES`), `haru(c)`
 # the model of dimensions `c`; importers/haru.star reads its releases. Higurashi-AI's full-duplex
 # audio-text model: a 3:1 Gated DeltaNet + gated GQA Qwen3.5 trunk
 # (`lm.*`); where `c.audio` states one, the part `audio`: user/model
@@ -15,7 +15,7 @@ load("./lib/elemwise.poem", "gate_sigmoid_mul", "gated_residual_add", "modulate"
 load("./lib/peft.poem", "residual_lora")
 load("./lib/nn.poem", "causal_conv", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale", "rmsnorm_gated")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "sized")
 load("./lib/ssm.poem", "gdn_gates")
 load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
@@ -287,7 +287,7 @@ def haru(c):
         embed = embed(c.vocab, c.hidden, group = "dense"),
         layers = [decoder_layer(l, c) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
-        tokenizer = getattr(c, "tokenizer", TOKENIZER),
+        tokenizer = TOKENIZER,
     )
     if audio:
         fields["head"] = flow_head(c)
@@ -358,27 +358,7 @@ SIZES = {
     ),
 }
 
-# Haru-4B's miniature: four layers, a narrower MLP, a two-layer audio
-# head and a three-stage codec. Its checkpoint is its own; it ships no
-# tokenizer.
-SIZES["4b_mini"] = amended(
-    SIZES["4b"],
-    layers = 4,
-    vocab = 32768,
-    inter = 4096,
-    audio = amended(
-        SIZES["4b"].audio,
-        head_layers = 2,
-        head_inter = 2048,
-        codec_dims = [256, 128, 64],
-        dec_depths = [2, 1, 1],
-        enc_depths = [1, 1, 2],
-        strides = [4, 2],
-        kernels = [8, 4],
-    ),
-    tokenizer = None,
-)
-
-def model(size = "4b"):
-    """Haru of the size `size` names (`SIZES`)."""
-    return haru(sized("Haru", SIZES, size))
+def model(size = "4b", layers = None):
+    """Haru of the size `size` names (`SIZES`), `layers` deep where given (a
+    miniature reading its checkpoint's first layers)."""
+    return haru(sized("Haru", SIZES, size, layers = layers))

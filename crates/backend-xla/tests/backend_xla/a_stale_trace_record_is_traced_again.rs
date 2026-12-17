@@ -18,7 +18,7 @@ pub(crate) fn served(
 ) -> (Vec<Vec<f32>>, (u64, bool, u64), Option<std::path::PathBuf>) {
     // a context no other test loads at: a scope of the test's own, whose
     // records no other test's load reads while this one makes them stale
-    let mut model = Model::load_with("qwen35(size=micro)", None, context, 7, None);
+    let mut model = Model::load_with("qwen3(layers=2,size=0p6b)", None, context, 7, None);
     // the programs loading behind serving, all loaded (a record's that
     // does not load mended) before the first fire
     model

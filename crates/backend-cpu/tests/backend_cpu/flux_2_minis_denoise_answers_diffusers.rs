@@ -42,9 +42,7 @@ fn bf16(x: f32) -> f32 {
 }
 
 fn trace() -> Trace {
-    poem_compiler::catalog::parse(MINI)
-        .expect("the catalog holds flux2-mini")
-        .trace(Platform::Cerebras)
+    poem_compiler::testing::deployment(MINI).trace(Platform::Cerebras)
 }
 
 fn velocity(outs: &[Output]) -> Vec<f32> {

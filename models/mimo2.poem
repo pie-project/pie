@@ -15,7 +15,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "moe", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "lora")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "sized")
 
 # MiMo's byte-level BPE over NFC text (Qwen 2's vocabulary): 151643
 # merges' tokens and 32 added tokens after them, V2.6's audio and video
@@ -183,13 +183,6 @@ SIZES = {
         shards = 8,
     ),
 }
-
-# MiMo-V2.6 Flash as a miniature: its first six layers, eight of its experts.
-SIZES["flash_mini"] = amended(SIZES["flash"], layers = 6, full = [0, 5], experts = 8)
-
-# MiMo-V2.6 Pro as a miniature: the release's layers 0, 1, 2 and 7, eight
-# of its experts.
-SIZES["pro_mini"] = amended(SIZES["pro"], layers = 4, full = [0, 3], experts = 8)
 
 def model(size = "flash", layers = None, experts = None, experts_dtype = None):
     """MiMo-V2.6 of the size `size` names (`SIZES`), `layers` deep and

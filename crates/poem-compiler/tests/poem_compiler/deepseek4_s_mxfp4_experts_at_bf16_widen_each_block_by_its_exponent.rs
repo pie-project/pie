@@ -101,7 +101,7 @@ fn deepseek4_s_mxfp4_experts_at_bf16_widen_each_block_by_its_exponent() {
         seed_exponents(&file, scale);
     }
     let sink = imported(
-        "deepseek4(size=v4_flash_mini).poem",
+        "deepseek4(experts=16,layers=5,size=v4_flash).poem",
         poem::Dtype::Bf16,
         1,
         &dir.0,

@@ -135,12 +135,12 @@ def read_mtp(b, mtp, c):
     """The draft head, the part `mtp`, under `model.mtp_layers.0.`."""
     part = "mtp"
     at = lambda tail: "model.mtp_layers.0." + tail
-    read_tensor(b, mtp.enorm.w, at("enorm.weight"), part = part)
-    read_tensor(b, mtp.hnorm.w, at("hnorm.weight"), part = part)
+    read_tensor(b, mtp.pre_fc.embedding.w, at("enorm.weight"), part = part)
+    read_tensor(b, mtp.pre_fc.hidden.w, at("hnorm.weight"), part = part)
     eh = at("eh_proj.weight")
-    read_expr(b, mtp.e_proj, eh, lambda: src(eh).slice(1, 0, c.hidden), part = part)
-    read_expr(b, mtp.h_proj, eh, lambda: src(eh).slice(1, c.hidden, c.hidden), part = part)
-    read_tensor(b, mtp.attn_norm.w, at("input_layernorm.weight"), part = part)
+    read_expr(b, mtp.fc_embed, eh, lambda: src(eh).slice(1, 0, c.hidden), part = part)
+    read_expr(b, mtp.fc_hidden, eh, lambda: src(eh).slice(1, c.hidden, c.hidden), part = part)
+    read_tensor(b, mtp.mixer_norm.w, at("input_layernorm.weight"), part = part)
     read_tensor(b, mtp.mlp_norm.w, at("post_attention_layernorm.weight"), part = part)
     read_tensor(b, mtp.norm.w, at("final_layernorm.weight"), part = part)
     read_attention(b, mtp.attn, at, c, part)

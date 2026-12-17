@@ -851,9 +851,7 @@ mod tests {
     use crate::analysis::analyze;
 
     fn program(name: &str) -> Result<StreamProgram, String> {
-        let t = crate::catalog::parse(name)
-            .unwrap_or_else(|| panic!("{name} parses"))
-            .trace(poem_ir::Platform::Cerebras);
+        let t = crate::testing::deployment(name).trace(poem_ir::Platform::Cerebras);
         let a = analyze(&t).unwrap();
         lower(&t, &a, &classes(&t, "denoise", 64))
     }
@@ -954,8 +952,7 @@ mod tests {
     /// A decode trace has no stream reading's rows: its layers' nodes run for no class.
     #[test]
     fn a_reading_with_no_rows_is_refused() {
-        let t = crate::catalog::parse("flux2(size=mini)-bf16-kv-bf16")
-            .unwrap()
+        let t = crate::testing::deployment("flux2(size=mini)-bf16-kv-bf16")
             .trace(poem_ir::Platform::Cerebras);
         let a = analyze(&t).unwrap();
         let e = lower(&t, &a, &classes(&t, "nothing", 64)).unwrap_err();

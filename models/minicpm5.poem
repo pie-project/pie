@@ -8,14 +8,13 @@
 # dtype. A deployment imports its
 # weights to the dtype its `weights` knob states, the router (the group
 # `router`) kept at the compute dtype under 4-bit codes. A miniature
-# (`layers`, `experts`) reads the first layers and experts of the whole
-# model's checkpoint.
+# (`layers`) reads the first layers of the whole model's checkpoint.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./lib/nn.poem", "moe", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "lora")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "sized")
 
 # MiniCPM-5's tokenizer: byte-level BPE, its 130072 merges' vocabulary then
 # its added tokens, the first 22 of them spelling pieces of that vocabulary,
@@ -175,11 +174,6 @@ SIZES = {
         eps = 1e-6,
     ),
 }
-
-# Its miniature: the first four layers and sixteen of the routed experts,
-# eight a token, at the release's widths, read from a prefix of the whole
-# checkpoint. Its own top-k, so that it routes as the release does.
-SIZES["mini"] = amended(SIZES["15b_a2p5b"], layers = 4, experts = 16, top_k = 8)
 
 def model(size = "15b_a2p5b", layers = None, kv_dtype = None):
     """MiniCPM-5 MoE of the size `size` names (`SIZES`), `layers` deep where

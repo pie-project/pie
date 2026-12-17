@@ -160,29 +160,18 @@ def checkpoints_of(c):
 
     def read(reads, m, prefix):
         read_dit(reads, m.dit, prefix)
-        if m.te != None:
-            read_te(reads, m.te, "te.model.")
-        if m.vae != None:
-            read_vae(reads, m.vae, 2 * c.channels)
+        read_te(reads, m.te, "te.model.")
+        read_vae(reads, m.vae, 2 * c.channels)
 
     # Its patch embedder: any pipeline holds tensors under `dit.`.
-    image = lambda prefix: has(prefix + "all_x_embedder.2-1.weight")
-    entries = [checkpoint(
+    return [checkpoint(
         "hf",
-        recognizes = lambda checkpoint: image("dit."),
+        recognizes = lambda checkpoint: has("dit.all_x_embedder.2-1.weight"),
         extra = via(lambda reads, m: read(reads, m, "dit.")),
     )]
-    if not c.has_te:
-        entries.append(checkpoint(
-            "hf",
-            recognizes = lambda checkpoint: image(""),
-            extra = via(lambda reads, m: read(reads, m, "")),
-        ))
-    return entries
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`m.dims` its dimensions)."""
-    if s.tokenizer != None:
-        b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
+    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
     return checkpoints_of(m.dims)

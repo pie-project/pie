@@ -4,12 +4,12 @@
 //! the first's to the fire's own walk, byte for byte.
 
 use crate::backend::DeviceBoot;
-use crate::model_logits::{CONTEXT, PAGE, fixture, load_on};
+use crate::model_logits::{CONTEXT, DENSE, PAGE, fixture, load_on};
 use crate::runtime::laid_lengths::serve;
 
 #[test]
 fn every_laid_or_derived_fill_is_the_fires_own_walks() {
-    let fixture = fixture("qwen3(size=sim)", None);
+    let fixture = fixture(DENSE, None);
     let device = DeviceBoot {
         verify_fills: true,
         ..crate::gpu::device_boot()

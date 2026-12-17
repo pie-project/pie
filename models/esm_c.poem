@@ -151,17 +151,6 @@ SIZES = {
         theta = 10000.0,
         eps = 1e-5,
     ),
-    # ESM-C at a test fixture's miniature width: two layers at 256 wide.
-    "mini": struct(
-        layers = 2,
-        vocab = 64,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 512,
-        theta = 10000.0,
-        eps = 1e-5,
-    ),
 }
 
 def model(size = "300m", layers = None, kv_dtype = None):

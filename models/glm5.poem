@@ -19,6 +19,7 @@
 # release is read onto it by importers/glm5.star.
 
 load("./lib/attn.poem", "attend_mla", "index_rope")
+load("./lib/drafters.poem", "mtp")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "lora")
@@ -172,36 +173,16 @@ def decoder_layer(l, c, experts, keys):
 
 def mtp_drafter(c, experts):
     """Multi-token prediction draft head over trunk hidden states and logits:
-    the part `mtp`."""
-    s = struct(
-        enorm = rmsnorm(c.hidden, eps = c.norm_eps),
-        hnorm = rmsnorm(c.hidden, eps = c.norm_eps),
-        e_proj = linear(c.hidden, c.hidden, dtype.bf16),
-        h_proj = linear(c.hidden, c.hidden, dtype.bf16),
-        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        attn = attention(c, latent(c), ix = indexer(c, index_keys(c))),
-        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = glm5_moe(c, experts, "draft"),
-        norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    the part `mtp`, its attention indexed over latent rows of its own."""
+    return mtp(
+        c,
+        attention(c, latent(c), ix = indexer(c, index_keys(c))),
+        glm5_moe(c, experts, "draft"),
+        lambda: rmsnorm(c.hidden, eps = c.norm_eps),
+        dtype = dtype.bf16,
+        attend = lambda attn, x, rows, positions: attn(x, rows, positions, prefill_only = True)[0],
+        picks = 1,
     )
-
-    def forward(s, inputs, hidden, positions, logits, embed, head):
-        drafted = inputs.on(fact.drafts)
-        hidden = hidden.on(fact.drafts)
-        positions = positions.on(fact.drafts)
-        token = ops.sampling.argmax([logits.on(fact.drafts)])
-
-        e = s.enorm(embed(token))
-        h = s.hnorm(hidden)
-        fused = residual_add(s.e_proj(e), s.h_proj(h))
-        o, _ = s.attn(s.attn_norm(fused), drafted, positions, prefill_only = True)
-        r = residual_add(o, fused)
-        r = residual_add(s.mlp(s.mlp_norm(r)), r)
-        proposal = ops.linear.lm_head(s.norm(r), head)
-        output("mtp.logits", proposal)
-        output("mtp.drafts", ops.sampling.argmax([proposal]))
-
-    return module(s, forward)
 
 def glm5(c, experts = None):
     """The GLM-5 model of dimensions `c`, `experts` routed experts wide
@@ -236,7 +217,7 @@ def glm5(c, experts = None):
         x = s.final_norm(y)
         logits = ops.linear.lm_head(x, s.head)
         if getattr(s, "mtp", None) != None:
-            s.mtp(inputs, y, positions, logits, s.embed, s.head)
+            s.mtp(inputs, y, logits, s.embed, s.head, positions = positions)
         output("logits", logits)
 
     return program(

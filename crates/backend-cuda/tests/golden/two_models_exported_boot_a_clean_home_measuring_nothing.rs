@@ -64,8 +64,8 @@ fn two_models_exported_boot_a_clean_home_measuring_nothing() {
     let _ = std::fs::remove_dir_all(&clean);
     let fixtures = cache_dir();
     let models = [
-        fixture("qwen35(size=micro)", &fixtures),
-        fixture("qwen35(size=tiny)", &fixtures),
+        fixture("qwen3(layers=2,size=0p6b)", &fixtures),
+        fixture("qwen35(layers=4,size=d0p8b)", &fixtures),
     ];
     for fixture in &models {
         let timed = load(fixture, &measured).measured_at_load().to_vec();

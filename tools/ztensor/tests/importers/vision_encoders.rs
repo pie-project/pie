@@ -19,8 +19,8 @@ fn conv(t: &mut Tensors, stem: &str, shape: &[usize], bias: bool) {
 
 #[test]
 fn vit() {
-    // `vit(size=mini)`, as a bare `ViTModel` beside its classifier.
-    let (layers, h, inter, patch, side, classes) = (2, 256, 512, 16, 8, 1000);
+    // `vit(size=base)` two layers deep, as a bare `ViTModel` beside its classifier.
+    let (layers, h, inter, patch, side, classes) = (2, 768, 3072, 16, 14, 1000);
     let mut t = tensors();
     conv(
         &mut t,
@@ -43,13 +43,14 @@ fn vit() {
     }
     t.norm("layernorm", h);
     t.biased("classifier", classes, h);
-    reads_whole("vit.poem", &["size=mini"], &t.release());
+    reads_whole("vit.poem", &["size=base", "layers=2"], &t.release());
 }
 
 #[test]
 fn dino2() {
-    // `dino2(size=mini)`: four registers, a GELU MLP, under `dinov2.`.
-    let (layers, h, inter, patch, side, registers) = (2, 256, 512, 14, 8, 4);
+    // `dino2(size=registers_small)` two layers deep: four registers, a GELU
+    // MLP, under `dinov2.`.
+    let (layers, h, inter, patch, side, registers) = (2, 384, 1536, 14, 37, 4);
     let mut t = tensors();
     let e = |leaf: &str| format!("dinov2.embeddings.{leaf}");
     conv(
@@ -77,13 +78,18 @@ fn dino2() {
         t.put(n("layer_scale2.lambda1"), &[h]);
     }
     t.norm("dinov2.layernorm", h);
-    reads_whole("dino2.poem", &["size=mini"], &t.release());
+    reads_whole(
+        "dino2.poem",
+        &["size=registers_small", "layers=2"],
+        &t.release(),
+    );
 }
 
 #[test]
 fn dino3() {
-    // `dino3(size=mini)` as timm stores it: four registers, a GELU MLP.
-    let (layers, h, inter, registers) = (2, 256, 512, 4);
+    // `dino3(size=small)` two layers deep as timm stores it: four registers,
+    // a GELU MLP.
+    let (layers, h, inter, registers) = (2, 384, 1536, 4);
     let mut t = tensors();
     conv(&mut t, "patch_embed.proj", &[h, 3, 16, 16], true);
     t.put("cls_token", &[1, 1, h]);
@@ -100,13 +106,13 @@ fn dino3() {
         t.put(n("gamma_2"), &[h]);
     }
     t.norm("norm", h);
-    reads_whole("dino3.poem", &["size=mini"], &t.release());
+    reads_whole("dino3.poem", &["size=small", "layers=2"], &t.release());
 }
 
 #[test]
 fn convnext() {
-    // `convnext(size=mini)` as Transformers' `ConvNextForImageClassification`.
-    let (depths, d, classes) = ([1, 1, 2, 1], [64, 128, 128, 256], 1000);
+    // `convnext(size=tiny)` as Transformers' `ConvNextForImageClassification`.
+    let (depths, d, classes) = ([3, 3, 9, 3], [96, 192, 384, 768], 1000);
     let mut t = tensors();
     let p = "convnext.";
     conv(
@@ -134,19 +140,19 @@ fn convnext() {
     }
     t.norm(format!("{p}layernorm"), d[3]);
     t.biased("classifier", classes, d[3]);
-    reads_whole("convnext.poem", &["size=mini"], &t.release());
+    reads_whole("convnext.poem", &["size=tiny"], &t.release());
 }
 
 #[test]
 fn sam2() {
-    // `sam2(size=mini)` as Transformers' `Sam2VideoModel`; its background
+    // `sam2(size=tiny)` as Transformers' `Sam2VideoModel`; its background
     // position table 7 cells a side, as the released sizes' but base-plus.
-    let dims = [64, 128, 192, 256];
-    let blocks = [1, 1, 2, 1];
-    let (window, background, fpn, d) = (8, 7, 128, 128);
-    let (dec_layers, dec_mlp) = (1, 256);
-    let (m, mem_kv, mem_layers, mem_ffn) = (128, 64, 1, 256);
-    let (e, mem_out, fuser_layers, fuser_inter) = (128, 64, 1, 256);
+    let dims = [96, 192, 384, 768];
+    let blocks = [1, 2, 7, 2];
+    let (window, background, fpn, d) = (8, 7, 256, 256);
+    let (dec_layers, dec_mlp) = (2, 2048);
+    let (m, mem_kv, mem_layers, mem_ffn) = (256, 64, 4, 2048);
+    let (e, mem_out, fuser_layers, fuser_inter) = (256, 64, 2, 1024);
     let mut t = tensors();
     let square = |t: &mut Tensors, stem: &str, out: usize, inp: usize, k: usize| {
         conv(t, stem, &[out, inp, k, k], true);
@@ -291,15 +297,15 @@ fn sam2() {
         t.put(n("scale"), &[e]);
     }
     square(&mut t, "memory_encoder.projection", mem_out, e, 1);
-    reads_whole("sam2.poem", &["size=mini"], &t.release());
+    reads_whole("sam2.poem", &["size=tiny"], &t.release());
 }
 
 #[test]
 fn depth_anything2() {
-    // `depth_anything2(size=mini)` as Transformers'
+    // `depth_anything2(size=small)` as Transformers'
     // `DepthAnythingForDepthEstimation`.
-    let (layers, h, inter, side) = (4, 256, 512, 8);
-    let (neck, fh, head) = ([64, 64, 128, 128], 64, 32);
+    let (layers, h, inter, side) = (12, 384, 1536, 37);
+    let (neck, fh, head) = ([48, 96, 192, 384], 64, 32);
     let mut t = tensors();
     t.put("backbone.embeddings.cls_token", &[1, 1, h]);
     // (The release's `backbone.embeddings.mask_token`, for DINOv2's masked
@@ -361,10 +367,10 @@ fn depth_anything2() {
     conv(&mut t, "head.conv1", &[fh / 2, fh, 3, 3], true);
     conv(&mut t, "head.conv2", &[head, fh / 2, 3, 3], true);
     conv(&mut t, "head.conv3", &[1, head, 1, 1], true);
-    reads_whole("depth_anything2.poem", &["size=mini"], &t.release());
+    reads_whole("depth_anything2.poem", &["size=small"], &t.release());
 }
 
-/// `vggt(size=mini)`'s dimensions.
+/// A VGGT's dimensions.
 struct Vggt {
     layers: usize,
     cam_layers: usize,
@@ -490,25 +496,25 @@ fn vggt_dpt(
 
 #[test]
 fn vggt() {
-    // `vggt(size=mini)` as `facebook/VGGT-1B` stores it.
+    // `facebook/VGGT-1B` cut to two layers of each stack.
     let c = Vggt {
         layers: 2,
         cam_layers: 2,
-        dim: 256,
+        dim: 1024,
         head_dim: 64,
         patch: 14,
-        grid_side: 8,
-        dpt: [64, 128, 256, 256],
-        dpt_feat: 64,
-        dpt_mid1: 32,
-        dpt_mid2: 16,
-        track_feat: 64,
-        track_dim: 128,
+        grid_side: 37,
+        dpt: [256, 512, 1024, 1024],
+        dpt_feat: 256,
+        dpt_mid1: 128,
+        dpt_mid2: 32,
+        track_feat: 128,
+        track_dim: 384,
         track_layers: 2,
-        track_in: 132,
-        track_corr_in: 192,
-        track_flow_out: 66,
-        track_virtual: 16,
+        track_in: 388,
+        track_corr_in: 567,
+        track_flow_out: 130,
+        track_virtual: 64,
     };
     let mut t = tensors();
 
@@ -608,14 +614,15 @@ fn vggt() {
     }
     t.norm(format!("{up}.output_norm"), td);
     t.biased(format!("{up}.flow_head"), c.track_flow_out, td);
-    reads_whole("vggt.poem", &["size=mini"], &t.release());
+    reads_whole("vggt.poem", &["layers=2", "size=1b"], &t.release());
 }
 
 #[test]
 fn vjepa2() {
-    // `vjepa2(size=mini)` as Transformers' `VJEPA2Model`.
-    let (layers, h, inter) = (2, 256, 512);
-    let (pred_layers, ph, pred_inter, mask_tokens) = (2, 128, 256, 10);
+    // `vjepa2(size=vitl)` as Transformers' `VJEPA2Model`, cut to two layers
+    // of each stack.
+    let (layers, h, inter) = (2, 1024, 4096);
+    let (pred_layers, ph, pred_inter, mask_tokens) = (2, 384, 1536, 10);
     let mut t = tensors();
     let block = |t: &mut Tensors, stem: &str, h: usize, inter: usize| {
         t.norm(format!("{stem}.norm1"), h);
@@ -643,5 +650,5 @@ fn vjepa2() {
     }
     t.norm("predictor.layernorm", ph);
     t.biased("predictor.proj", h, ph);
-    reads_whole("vjepa2.poem", &["size=mini"], &t.release());
+    reads_whole("vjepa2.poem", &["layers=2", "size=vitl"], &t.release());
 }

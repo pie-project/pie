@@ -189,10 +189,8 @@ def checkpoints_of(c):
 
     def read(reads, m):
         read_dit(reads, m.dit)
-        if m.te != None:
-            read_text_encoder(reads, m.te)
-        if m.vae != None:
-            read_vae(reads, m.vae)
+        read_text_encoder(reads, m.te)
+        read_vae(reads, m.vae)
 
     return [
         # Its audio stream's attention to the video's: any pipeline holds
@@ -204,6 +202,5 @@ def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`m.dims` its dimensions)."""
     c = m.dims
-    if s.tokenizer != None:
-        b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
+    b.read_tokenizer(s.tokenizer, ["tokenizer/tokenizer.json"])
     return checkpoints_of(c)

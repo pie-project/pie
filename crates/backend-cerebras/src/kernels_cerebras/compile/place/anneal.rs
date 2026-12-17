@@ -982,12 +982,12 @@ mod tests {
         }
     }
 
-    /// qwen3-sim's decode units annealed: the same seed gives the same placement, the kept one is
+    /// Qwen 3 0.6B's first two layers' decode units annealed: the same seed gives the same placement, the kept one is
     /// priced no more than the search's and passes the check with no new kind of warning; the
     /// search's placement, kept, is the program byte for byte.
     #[test]
     fn the_annealer_keeps_a_cheaper_placement_that_checks() {
-        let p = decode_units("qwen3-sim-bf16-kv-bf16");
+        let p = decode_units("qwen3(layers=2,size=0p6b)-bf16-kv-bf16");
         let (a, ra) = super::stream(&p, 200_000, 7, false).unwrap();
         let (b, rb) = super::stream(&p, 200_000, 7, false).unwrap();
         assert_eq!(a.stream, b.stream, "deterministic");
@@ -1004,7 +1004,7 @@ mod tests {
         for w in &rep.warnings {
             assert!(had.contains(&kind(w)), "a new warning: {w}");
         }
-        eprintln!("qwen3-sim: {ra:?}; {}", rep.line());
+        eprintln!("qwen3: {ra:?}; {}", rep.line());
         // no moves: the search's program, its files byte for byte
         let (c, rc) = super::stream(&p, 0, 7, false).unwrap();
         assert!(!rc.changed);

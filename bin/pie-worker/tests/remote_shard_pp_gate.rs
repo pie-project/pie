@@ -491,10 +491,10 @@ fn remote_shard_exits_within_abort_grace_when_coordinator_killed() {
     );
 }
 
-/// `qwen3(size=sim)` at the gate's own 512-token tokenizer
-/// ([`write_qwen3_sim_snapshot`]'s), where the shipped entry states Qwen 3's
-/// release one: an entry of its own beside a copy of the shipped families,
-/// served by its path.
+/// Qwen 3 at the simulator's widths (two layers 256 wide, a 512-row table)
+/// and the gate's own 512-token tokenizer ([`write_qwen3_sim_snapshot`]'s):
+/// an entry of its own beside a copy of the shipped families, served by its
+/// path.
 const GATE_ENTRY: &str = r#"
 load("./qwen3.poem", "qwen3")
 load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")

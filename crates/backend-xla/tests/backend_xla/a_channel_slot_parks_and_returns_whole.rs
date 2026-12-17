@@ -14,7 +14,7 @@ fn a_channel_slot_parks_and_returns_whole() {
     let Some(_device) = crate::common_dit::device() else {
         return;
     };
-    let mut model = Model::load_with("qwen35(size=micro)", None, 256, 7, None);
+    let mut model = Model::load_with("qwen3(layers=2,size=0p6b)", None, 256, 7, None);
     let device = model.loaded.caps.device.domain;
     let facts = model.loaded.caps.chunks.clone();
     let shape = facts

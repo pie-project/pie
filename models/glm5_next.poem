@@ -21,13 +21,14 @@
 # (`-a size=v5p3_flash`); a release is read onto it by importers/glm5_next.star.
 
 load("./lib/attn.poem", "attend_mla", "index_layernorm_rope", "index_rope", "mla_latents")
+load("./lib/drafters.poem", "mtp")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/hyper.poem", "hc_expand", "hc_fold", "hc_gates", "hc_project", "hc_rmsnorm_f32")
 load("./lib/mlp.poem", "gating", "gelu_tanh", "glu")
 load("./lib/nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_gated_by")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "GLM5_TOKENIZER")
 
 # The tower's pixels, normalized as CLIP's.
@@ -310,37 +311,15 @@ def decoder_layer(l, c, experts):
 def mtp_head(c, experts):
     """Multi-token prediction draft head over trunk hidden rows and logits:
     the part `mtp`."""
-    s = struct(
-        enorm = rmsnorm(c.hidden, eps = c.norm_eps),
-        hnorm = rmsnorm(c.hidden, eps = c.norm_eps),
-        e_proj = linear(c.hidden, c.hidden, dtype.bf16),
-        h_proj = linear(c.hidden, c.hidden, dtype.bf16),
-        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        attn = mla_mixer(c),
-        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = moe_mlp(c, experts, "draft"),
-        norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    return mtp(
+        c,
+        mla_mixer(c),
+        moe_mlp(c, experts, "draft"),
+        lambda: rmsnorm(c.hidden, eps = c.norm_eps),
+        dtype = dtype.bf16,
+        attend = lambda attn, x, rows, positions: attn(x, rows, positions, prefill_only = True),
+        picks = 1,
     )
-
-    def forward(s, embed_mod, head_mod, inputs, hidden, positions, logits):
-        drafted = inputs.on(fact.drafts)
-        hidden = hidden.on(fact.drafts)
-        positions = positions.on(fact.drafts)
-        token = ops.sampling.argmax([logits.on(fact.drafts)])
-
-        e = s.enorm(embed_mod(token))
-        h = s.hnorm(hidden)
-        fused = residual_add(s.e_proj(e), s.h_proj(h))
-        x = s.mixer_norm(fused)
-        o = s.attn(x, drafted, positions, prefill_only = True)
-        r = residual_add(o, fused)
-        x = s.mlp_norm(r)
-        r = residual_add(s.mlp(x, None), r)
-        proposal = ops.linear.lm_head(s.norm(r), head_mod)
-        output("mtp.logits", proposal)
-        output("mtp.drafts", ops.sampling.argmax([proposal]))
-
-    return module(s, forward)
 
 def tower_block(c):
     """Vision transformer block with QK RMSNorm, 2D mRoPE, and clamped SwiGLU."""
@@ -433,7 +412,7 @@ def vision_tower(c):
 
 def glm5_next(c):
     """The GLM-5.3-Flash model of dimensions `c`: `c.layers` deep and
-    `c.experts` routed experts wide (a miniature reads its checkpoint's
+    `c.experts` routed experts wide (a cut reads its checkpoint's
     first layers and experts); its tower where `c.vision` states one, its
     draft head where `c.drafters` names `mtp`."""
     sees = c.vision
@@ -488,9 +467,9 @@ def glm5_next(c):
         x = s.final_norm(y)
         logits = ops.linear.lm_head(x, s.head)
 
-        mtp = getattr(s, "mtp", None)
-        if mtp != None:
-            mtp(s.embed, s.head, inputs, y, positions, logits)
+        drafter = getattr(s, "mtp", None)
+        if drafter != None:
+            drafter(inputs, y, logits, s.embed, s.head, positions = positions)
         output("logits", logits)
 
     # Imported to `target`: under the release's FP8 the KDA, latent up- and
@@ -568,12 +547,13 @@ SIZES = {
     ),
 }
 
-# GLM-5.3-Flash as a miniature: its first eight layers at full width (three
-# dense KDA, DSA + MoE, three KDA + MoE, DSA) with its first 32 routed
-# experts, no tower and no draft head.
-SIZES["v5p3_flash_mini"] = amended(SIZES["v5p3_flash"], layers = 8, experts = 32, vision = False, drafters = [])
-
-def model(size = "v5p3_flash", kv_dtype = None):
-    """GLM-5.3-Flash of the size `size` names (`SIZES`), its latent rows at
-    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return glm5_next(sized("GLM-5.3-Flash", SIZES, size, kv_dtype = kv_dtype))
+def model(size = "v5p3_flash", layers = None, experts = None, vision = True, kv_dtype = None):
+    """GLM-5.3-Flash of the size `size` names (`SIZES`), `layers` deep and
+    `experts` routed experts wide where they are given (a cut reading its
+    checkpoint's first layers and experts), with its tower unless `vision`
+    is false; its latent rows at the dtype `kv_dtype` names (`"e4m3"`), the
+    deployment's where none."""
+    fields = {"experts": experts} if experts != None else {}
+    if not vision:
+        fields["vision"] = False
+    return glm5_next(sized("GLM-5.3-Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, **fields))

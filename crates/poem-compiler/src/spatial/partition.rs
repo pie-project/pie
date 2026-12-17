@@ -673,10 +673,7 @@ mod tests {
             ("gemma4(size=e2b)-bf16-kv-bf16", false, 35u32, 1u32),
             ("flux2(size=mini)-bf16-kv-bf16", true, 4u32, 2u32),
         ] {
-            let t = crate::catalog::deployment(name)
-                .cloned()
-                .unwrap()
-                .trace(poem_ir::Platform::Cerebras);
+            let t = crate::testing::deployment(name).trace(poem_ir::Platform::Cerebras);
             let running: Vec<bool> = if stream {
                 let cs = crate::spatial::layer::stream::classes(&t, "denoise", 64);
                 (0..t.nodes.len())

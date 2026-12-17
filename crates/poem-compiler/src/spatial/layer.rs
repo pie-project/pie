@@ -1007,7 +1007,7 @@ mod tests {
     /// An op no phase runs is refused by name.
     #[test]
     fn an_op_without_a_phase_is_refused_by_name() {
-        let e = program("deepseek4(size=v4_flash_mini)-bf16-kv-bf16").unwrap_err();
+        let e = program("deepseek4(experts=16,layers=5,size=v4_flash)-bf16-kv-bf16").unwrap_err();
         assert!(
             e.contains("gather.concat_cols has no spatial lowering"),
             "{e}"

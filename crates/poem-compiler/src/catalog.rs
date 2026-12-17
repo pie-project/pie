@@ -1425,9 +1425,15 @@ mod lb1_tests {
                 "bf16-mxfp4-kv-bf16@experts=mxfp4",
                 "fp8b128a8-mxfp4a8-kv-bf16@proj=fp8b128a8,experts=mxfp4a8",
             ]
-            .map(|w| crate::testing::deployment(&format!("deepseek4(size=v4_flash_mini)-{w}")));
+            .map(|w| {
+                crate::testing::deployment(&format!(
+                    "deepseek4(experts=16,layers=5,size=v4_flash)-{w}"
+                ))
+            });
             let glm5 = ["bf16", "u4g64", "e4m3tile128a8"].map(|w| {
-                crate::testing::deployment(&format!("glm5_next(size=v5p3_flash_mini)-{w}-kv-bf16"))
+                crate::testing::deployment(&format!(
+                    "glm5_next(experts=32,layers=8,size=v5p3_flash)-{w}-kv-bf16"
+                ))
             });
             for dep in v4.into_iter().chain(glm5) {
                 let trace = dep.trace(platform);
@@ -1454,7 +1460,7 @@ mod lb1_tests {
         }
         assert!(
             checked >= 8,
-            "expected both DeepSeek-V4 and glm5_next mini deployments across 4 platforms, got {checked}"
+            "expected both DeepSeek-V4 and glm5_next cut deployments across 4 platforms, got {checked}"
         );
     }
 }

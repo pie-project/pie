@@ -117,9 +117,8 @@ def _huggingface(r, c, m, trunk, head):
         if w.res_blend != None:
             r.read(w.res_blend.norm, n("self_attention_res_norm.weight"))
             r.read(w.res_blend.proj, n("self_attention_res_proj.weight"))
-        if w.mlp_res != None:
-            r.read(w.mlp_res.norm, n("mlp_res_norm.weight"))
-            r.read(w.mlp_res.proj, n("mlp_res_proj.weight"))
+        r.read(w.mlp_res.norm, n("mlp_res_norm.weight"))
+        r.read(w.mlp_res.proj, n("mlp_res_proj.weight"))
         if hasattr(w.mixer, "q_a_proj"):
             _read_mla(r, n, w.mixer)
         else:
@@ -131,18 +130,14 @@ def _huggingface(r, c, m, trunk, head):
             r.read(f.down, n("mlp.down_proj.weight"))
             continue
         r.read(f.router, n("block_sparse_moe.gate.weight"))
-        if f.bias != None:
-            r.read(f.bias, n("block_sparse_moe.gate.e_score_correction_bias"))
-        lat = f.latent
-        if lat != None:
-            r.read(lat.down, n("block_sparse_moe.routed_expert_down_proj.weight"))
-            if lat.norm != None:
-                r.read(lat.norm.w, n("block_sparse_moe.routed_expert_norm.weight"))
-            r.read(lat.up, n("block_sparse_moe.routed_expert_up_proj.weight"))
+        r.read(f.bias, n("block_sparse_moe.gate.e_score_correction_bias"))
+        r.read(f.latent.down, n("block_sparse_moe.routed_expert_down_proj.weight"))
+        r.read(f.latent.norm.w, n("block_sparse_moe.routed_expert_norm.weight"))
+        r.read(f.latent.up, n("block_sparse_moe.routed_expert_up_proj.weight"))
 
         # The released checkpoint stores every expert leg as
         # compressed-tensors MXFP4 (`w1.weight_packed` beside
-        # `w1.weight_scale`); the fixture stores bf16 `w1.weight`.
+        # `w1.weight_scale`); a bf16 checkpoint, `w1.weight`.
         def leg(e, what):
             stem = n("block_sparse_moe.experts.{}.{}".format(e, what))
             return stem + ".weight_packed" if has(stem + ".weight_packed") else stem + ".weight"
@@ -160,10 +155,8 @@ def _huggingface(r, c, m, trunk, head):
         r.read(sh.gate, n(stem + ".gate_proj.weight"))
         r.read(sh.up, n(stem + ".up_proj.weight"))
         r.read(sh.down, n(stem + ".down_proj.weight"))
-    o = m.output_res
-    if o != None:
-        r.read(o.norm, trunk + "output_attn_res_norm.weight")
-        r.read(o.proj, trunk + "output_attn_res_proj.weight")
+    r.read(m.output_res.norm, trunk + "output_attn_res_norm.weight")
+    r.read(m.output_res.proj, trunk + "output_attn_res_proj.weight")
 
 def unsupported_gguf():
     """llama.cpp's GGUF of K3: recognized, to be refused by name."""

@@ -586,10 +586,9 @@ mod tests {
         };
         let deployments = [
             "qwen3(size=0p6b)-bf16-kv-bf16",
-            "qwen35(size=micro)-bf16-kv-bf16",
-            "qwen35(size=tiny)-bf16-kv-bf16",
+            "qwen35(layers=4,size=d0p8b)-bf16-kv-bf16",
             "nemotron_h(experts=16,layers=6,size=nano)-bf16-kv-bf16",
-            "mimo26-flash-mini-bf16-kv-bf16",
+            "mimo2(experts=8,layers=6,size=flash)-bf16-kv-bf16",
         ];
         for name in deployments {
             let Some(dep) = poem_compiler::catalog::deployment(name) else {

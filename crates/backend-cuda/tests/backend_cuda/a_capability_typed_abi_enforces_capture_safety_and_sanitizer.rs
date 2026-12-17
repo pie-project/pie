@@ -196,7 +196,7 @@ fn a_capability_typed_abi_enforces_capture_safety_and_sanitizer() {
     //    (excluded from CUDA Graph capture), while Dynamic EagerOnly on a live
     //    Shell falls back down the laminar tree during capture and matches logits.
     let base_trace = poem_compiler::catalog::trace_of(
-        "qwen35(size=micro)",
+        "qwen3(layers=2,size=0p6b)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,

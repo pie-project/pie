@@ -9,7 +9,7 @@ use backend_cpu::forward::{Output, Values};
 use backend_cpu::{Exchange, Forward, Group};
 use poem_ir::{Dtype, Platform, Request, Trace};
 
-const MICRO: &str = "qwen35(size=a3b_micro)";
+const MICRO: &str = "qwen35(experts=32,layers=4,size=a3b)";
 
 fn fnv(name: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;

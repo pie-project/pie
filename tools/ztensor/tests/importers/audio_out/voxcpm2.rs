@@ -24,24 +24,24 @@ struct Voxcpm2 {
     dit_layers: usize,
 }
 
-const VOXCPM2_MINI: Voxcpm2 = Voxcpm2 {
-    layers: 2,
-    vocab: 4096,
-    hidden: 512,
-    q_heads: 8,
+const VOXCPM2_2B: Voxcpm2 = Voxcpm2 {
+    layers: 28,
+    vocab: 73_448,
+    hidden: 2048,
+    q_heads: 16,
     kv_heads: 2,
-    head_dim: 64,
-    inter: 1024,
-    fsq_dim: 128,
-    res_layers: 2,
+    head_dim: 128,
+    inter: 6144,
+    fsq_dim: 512,
+    res_layers: 8,
     feat_dim: 64,
-    dit_dim: 256,
-    dit_heads: 4,
+    dit_dim: 1024,
+    dit_heads: 16,
     dit_kv_heads: 2,
-    dit_head_dim: 64,
-    dit_ffn: 512,
-    enc_layers: 2,
-    dit_layers: 2,
+    dit_head_dim: 128,
+    dit_ffn: 4096,
+    enc_layers: 12,
+    dit_layers: 12,
 };
 
 /// A stack of `n` GQA layers and its final norm under `p`.
@@ -132,5 +132,5 @@ fn release(c: &Voxcpm2) -> Release {
 
 #[test]
 fn voxcpm2_reads_a_release_whole() {
-    reads_whole("voxcpm2.poem", &["size=mini"], &release(&VOXCPM2_MINI));
+    reads_whole("voxcpm2.poem", &["size=2b"], &release(&VOXCPM2_2B));
 }

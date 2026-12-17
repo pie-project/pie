@@ -301,32 +301,10 @@ SIZES = {
         eps = 1e-5,
         vision = struct(depth = 12, hidden = 768, heads = 12, inter = 3072, patch = 16, image_size = 512, merge = 4, norm_eps = 1e-6),
     ),
-    # SmolVLA's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
-    "mini": struct(
-        vocab = 8192,
-        hidden = 256,
-        layers = 2,
-        q_heads = 4,
-        kv_heads = 2,
-        head_dim = 64,
-        inter = 512,
-        expert_hidden = 192,
-        expert_inter = 384,
-        self_attn_every = 2,
-        action_dim = 32,
-        state_dim = 32,
-        chunk_size = 16,
-        steps = 10,
-        min_period = 0.004,
-        max_period = 4.0,
-        theta = 100000.0,
-        eps = 1e-5,
-        vision = struct(depth = 2, hidden = 256, heads = 4, inter = 512, patch = 16, image_size = 128, merge = 4, norm_eps = 1e-6),
-    ),
 }
 
 def model(size = "base", layers = None, kv_dtype = None):
     """SmolVLA of the size `size` names (`SIZES`), `layers` deep where
-    given (a miniature reading its checkpoint's first ones), its kv rows at
+    given (reading its checkpoint's first ones), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
     return smolvla(sized("SmolVLA", SIZES, size, layers = layers, kv_dtype = kv_dtype), layers = layers)

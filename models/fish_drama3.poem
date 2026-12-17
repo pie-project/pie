@@ -255,16 +255,10 @@ SIZES = {
     ),
 }
 
-# A miniature: few layers and experts at narrow widths, for tests.
-SIZES["mini"] = amended(
-    SIZES["35b_a3b"],
-    layers = 4,
-    vocab = 32768,
-    experts = 16,
-    audio = amended(SIZES["35b_a3b"].audio, shared_layers = 1, mtp_layers = 2, inter = 2048),
-)
-
-def model(size = "35b_a3b", kv_dtype = None):
-    """Fish Drama-3 of the size `size` names (`SIZES`), its kv rows at the
-    dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return fish_drama3(sized("Fish Drama-3", SIZES, size, kv_dtype = kv_dtype))
+def model(size = "35b_a3b", layers = None, experts = None, kv_dtype = None):
+    """Fish Drama-3 of the size `size` names (`SIZES`), `layers` deep and
+    `experts` routed experts wide where they are given (a miniature reading
+    its checkpoint's first layers and experts); its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    c = sized("Fish Drama-3", SIZES, size, layers = layers, kv_dtype = kv_dtype)
+    return fish_drama3(amended(c, experts = experts) if experts != None else c)

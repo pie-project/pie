@@ -592,11 +592,11 @@ mod tests {
         .unwrap();
         set_overlay_dir(Some(&dir)).unwrap();
         let mine = open_spec("mine").map(|p| p.entry().to_string());
-        let embeds = open_spec("qwen35(size=tiny)").map(|p| p.identity());
+        let embeds = open_spec("qwen35(size=d0p8b)").map(|p| p.identity());
         set_overlay_dir(None).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(mine.unwrap(), "mine.poem");
-        assert_eq!(embeds.unwrap(), "qwen35.poem size=tiny");
+        assert_eq!(embeds.unwrap(), "qwen35.poem size=d0p8b");
         assert!(open_spec("mine").is_err());
     }
 

@@ -177,12 +177,11 @@ def detection_tower(c):
     return module(s, forward)
 
 def owl2(c):
-    """The OWLv2 model of dimensions `c`; CLIP's tokenizer unless
-    `c.tokenizer` states another (or none)."""
+    """The OWLv2 model of dimensions `c`, reading by CLIP's tokenizer."""
     s = struct(
         text = text_encoder(c),
         vision = detection_tower(c),
-        tokenizer = getattr(c, "tokenizer", TOKENIZER),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -240,29 +239,6 @@ SIZES = {
         image_size = 1008,
         grid_side = 72,
         eps = 1e-5,
-    ),
-    # OWLv2's miniature: two-layer text and vision encoders at narrow widths
-    # over 128-pixel stills. Its checkpoint is synthetic: it ships no tokenizer
-    # of its own vocabulary.
-    "mini": struct(
-        vocab = 4096,
-        proj_dim = 256,
-        t_hidden = 256,
-        t_layers = 2,
-        t_heads = 4,
-        t_head_dim = 64,
-        t_inter = 512,
-        t_max_pos = 16,
-        v_hidden = 256,
-        v_layers = 2,
-        v_heads = 4,
-        v_head_dim = 64,
-        v_inter = 512,
-        patch = 16,
-        image_size = 128,
-        grid_side = 8,
-        eps = 1e-5,
-        tokenizer = None,
     ),
 }
 

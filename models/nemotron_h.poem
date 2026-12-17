@@ -19,7 +19,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "relu2")
 load("./lib/nn.poem", "causal_conv", "rmsnorm")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "sized")
 
 # Nemotron's byte-level BPE, preferring whole tokens: 131072 ids, its
 # specials first.
@@ -321,10 +321,6 @@ SIZES = {
         # one switch for less of it, `medium_effort`.
     ),
 }
-
-# Nemotron-3 Nano 4B as a miniature: six layers of its mixers, the attention
-# last (not the release's first six, whose sixth is an MLP).
-SIZES["nano_4b_mini"] = amended(SIZES["nano_4b"], layers = 6, pattern = "M-M-M*")
 
 def model(size = "nano", layers = None, experts = None, kv_dtype = None):
     """Nemotron-3 of the size `size` names (`SIZES`), `layers` deep and

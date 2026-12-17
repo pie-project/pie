@@ -3,7 +3,7 @@
 //! ROCm `HipIpc`, the wire's mapping through `hipIpcOpenMemHandle`).
 //!
 //! Spawns a second OS process sharing `cuda:0` so `cudaIpcOpenMemHandle` runs
-//! across two genuine OS processes. On `qwen35(size=a3b_micro)` (2-rank MoE):
+//! across two genuine OS processes. On `qwen35(experts=32,layers=4,size=a3b)` (2-rank MoE):
 //! 1. Computes 1-rank MoE oracle logits (`want_logits`).
 //! 2. Runs 2-process `EP=2` forward BEFORE rebalance (`logits_before`) and
 //!    asserts agreement with 1-rank oracle.
@@ -38,7 +38,7 @@ use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_ir::{CommId, Trace};
 
-const MICRO: &str = "qwen35(size=a3b_micro)";
+const MICRO: &str = "qwen35(experts=32,layers=4,size=a3b)";
 const CEILING: u32 = 256;
 const PAGE: u32 = 16;
 const KV_BYTES: u64 = 64 << 20;
@@ -165,7 +165,7 @@ fn stage_micro(
         comm: core::ptr::null_mut(),
         steps: engine::StepRules::runtime(),
     })
-    .expect("stage qwen35(size=a3b_micro)")
+    .expect("stage qwen35(experts=32,layers=4,size=a3b)")
 }
 
 /// Builds a deterministic non-trivial cross-rank rebalance plan swapping half of
@@ -465,7 +465,7 @@ fn single_gpu_two_process_ep2_moe_cuda_ipc_rebalance_logits_gate() {
     let rmse_after_oracle = rel_rmse(&want_logits, &after);
     let rmse_before_after = rel_rmse(&before, &after);
     eprintln!(
-        "2-proc 1-GPU EP=2 MoE (qwen35(size=a3b_micro)) {IPC:?} rebalance: \
+        "2-proc 1-GPU EP=2 MoE (qwen35(experts=32,layers=4,size=a3b)) {IPC:?} rebalance: \
          before_vs_oracle={rmse_before_oracle:.6}, after_vs_oracle={rmse_after_oracle:.6}, \
          before_vs_after={rmse_before_after:.6}, rebal_host_syncs={host_syncs}"
     );

@@ -1,10 +1,9 @@
 # Z-Image as a program: `def model(size, kv_dtype)` is the program its
 # arguments name (`-a size=turbo`), `z_image(c)` the model of dimensions `c`;
 # `tap`, for tests alone, reads the denoiser out at the value it names. The
-# single-stream Z-Image DiT, with, where `c.has_te` and `c.has_vae` state
-# them, its Qwen3 4B text encoder and its FLUX VAE. Its readings: `text`
-# (with a text encoder), `denoise`, `vae.decode` and `vae.encode` (with a
-# VAE), and `schedule`, the flow schedule it samples under (Z-Image Turbo's
+# single-stream Z-Image DiT, with its Qwen3 4B text encoder and its FLUX
+# VAE. Its readings: `text`, `denoise`, `vae.decode`, `vae.encode` and
+# `schedule`, the flow schedule it samples under (Z-Image Turbo's
 # eight sigmas at its shift, resampled to the steps asked). Its DiT's and
 # text encoder's projections and table are the group `proj`, held at the
 # deployment's precision; the pad tokens' one-column tables, the group `pad`,
@@ -421,25 +420,22 @@ def z_image(c, tap = "", kv = dtype.bf16):
     if c.rope_dims[0] + c.rope_dims[1] + c.rope_dims[2] + c.rope_dims[3] != c.head_dim or c.heads * c.head_dim != c.dim:
         fail("the rotary axes cover the whole head, and heads × head_dim is the width")
     s = struct(
-        tokenizer = QWEN3_TEXT_TOKENIZER if c.has_te else None,
+        tokenizer = QWEN3_TEXT_TOKENIZER,
         dit = denoiser(c, tap),
-        te = qwen3_encoder(c, kv) if c.has_te else None,
-        vae = flux_vae(c) if c.has_vae else None,
+        te = qwen3_encoder(c, kv),
+        vae = flux_vae(c),
     )
 
     def forward(s, inputs):
-        vae_readings = ["vae.decode", "vae.encode"] if s.vae != None else []
-        switch("reading", (["text"] if s.te != None else []) + ["denoise"] + vae_readings + ["schedule"])
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
         switch("stream", ["latents", "context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, turbo_pinned(c), c.train_steps)
-        if s.te != None:
-            s.te(reading("text"))
+        s.te(reading("text"))
         s.dit(reading("denoise"))
-        if s.vae != None:
-            s.vae.decoder(reading("vae.decode"))
-            s.vae.encoder(reading("vae.encode"))
+        s.vae.decoder(reading("vae.decode"))
+        s.vae.encoder(reading("vae.encode"))
 
     return program(
         s,
@@ -458,8 +454,7 @@ def z_image(c, tap = "", kv = dtype.bf16):
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions: Turbo, with
-# its Qwen3 4B text encoder and FLUX VAE, distilled to eight steps; and the
-# miniature, its diffusion transformer alone, narrow and shallow.
+# its Qwen3 4B text encoder and FLUX VAE, distilled to eight steps.
 SIZES = {
     "turbo": struct(
         layers = 35,
@@ -486,7 +481,6 @@ SIZES = {
         t_flip = 1000.0,
         shift = 3.0,
         train_steps = 1000,
-        has_te = True,
         te_hidden = 2560,
         te_vocab = 151936,
         te_q_heads = 32,
@@ -496,41 +490,12 @@ SIZES = {
         te_theta = 1000000.0,
         te_eps = 1e-6,
         te_layers = 35,
-        has_vae = True,
         vae_blocks = [128, 256, 512, 512],
         vae_layers_per_block = 2,
         vae_groups = 32,
         vae_eps = 1e-6,
         vae_shift = 0.1159,
         vae_scale = 0.3611,
-    ),
-    "mini": struct(
-        layers = 6,
-        vocab = 0,
-        taps = True,
-        dim = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 682,
-        joint_layers = 2,
-        refiner_layers = 2,
-        cap_width = 64,
-        rope_dims = [16, 24, 24, 0],
-        eps = 1e-5,
-        final_ln_eps = 1e-6,
-        rope_theta = 256.0,
-        rope_axes = 3,
-        channels = 16,
-        patch = 2,
-        spatial_compression = 8,
-        adaln_dim = 256,
-        t_mid = 1024,
-        t_freq_dim = 256,
-        t_flip = 1000.0,
-        shift = 3.0,
-        train_steps = 1000,
-        has_te = False,
-        has_vae = False,
     ),
 }
 

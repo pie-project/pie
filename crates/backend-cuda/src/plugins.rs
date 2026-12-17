@@ -7093,7 +7093,7 @@ mod rocm_attn_manifest_tests {
             "::pie::attn::pie_paged_prefill_mfma<128, false, true, false>"
         );
 
-        // 3. deepseek4(size=v4_flash_mini) wide GQA (hd=512, q_heads=64, kv_heads=1, group=64):
+        // 3. deepseek4(experts=16,layers=5,size=v4_flash) wide GQA (hd=512, q_heads=64, kv_heads=1, group=64):
         //    prefill routes to `pie_paged_prefill_wide_mfma<512, false, true, false>`
         //    and never selects uncompilable `paged_decode<512, 64, 1>`.
         let mut dsv4_call = decode_call.clone();
@@ -10120,8 +10120,8 @@ mod sm_tma_safeguards {
         let mut checked = HashMap::<String, usize>::new();
 
         for name in [
-            "deepseek4(size=v4_flash_mini)-bf16-kv-bf16",
-            "deepseek4(size=v4_flash_mini)-fp8b128a8-mxfp4a8-kv-e4m3@proj=fp8b128a8,experts=mxfp4a8",
+            "deepseek4(experts=16,layers=5,size=v4_flash)-bf16-kv-bf16",
+            "deepseek4(experts=16,layers=5,size=v4_flash)-fp8b128a8-mxfp4a8-kv-e4m3@proj=fp8b128a8,experts=mxfp4a8",
             "deepseek4(size=v4p1_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
             "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
         ] {

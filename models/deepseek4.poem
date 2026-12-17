@@ -45,7 +45,7 @@ load("./lib/peft.poem", "residual_lora")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "sized")
 
 # DeepSeek-V4's tokenizer: byte-level BPE, its 128000 merges' vocabulary
 # then 1280 added tokens to 129279; its split the file's own.
@@ -1393,61 +1393,34 @@ SIZES = {
     ),
 }
 
-# A miniature of DeepSeek-V4-Flash (`deepseek-ai/DeepSeek-V4-Flash`): five
-# layers, sixteen experts.
-SIZES["v4_flash_mini"] = amended(
-    SIZES["v4_flash"],
-    layers = 5,
-    pool = [None, None, 4, 128, 4],
-    experts = 16,
-    draft_experts = 16,
-)
+def cut(size, layers, experts):
+    """The size `size` names, `layers` deep and `experts` routed experts
+    wide where they are given, as its checkpoint's first layers and experts
+    read: its drafters' experts no more than the trunk's, V4.1's pools,
+    index keys and Engram memories those of its layers kept, a decoder
+    starting past them dropped, and its DSpark stages reading its last
+    layers as the release's read its last."""
+    c = sized("DeepSeek-V4", SIZES, size)
+    fields = {}
+    if experts != None:
+        fields["experts"] = experts
+        for drafter in ["draft_experts", "dspark_experts"]:
+            if getattr(c, drafter, None) != None:
+                fields[drafter] = min(getattr(c, drafter), experts)
+    if layers != None and c.variant == "v41":
+        kept = lambda ls: [l for l in ls if l < layers]
+        targets = len(c.dspark_targets)
+        fields.update(
+            kv_sources = kept(c.kv_sources),
+            index_sources = kept(c.index_sources),
+            engram_layers = kept(c.engram_layers),
+            decoder = c.decoder if c.decoder != None and c.decoder < layers else None,
+            dspark_targets = [layers - targets + t for t in range(targets)],
+        )
+    return sized("DeepSeek-V4", SIZES, size, layers = layers, **fields)
 
-# A miniature of DeepSeek-V4-Pro (`deepseek-ai/DeepSeek-V4-Pro`): source
-# layers 0-4, the two hash-routed layers pooling at 128, the third hash-routed
-# layer with its indexer, then a bias-routed layer of each ratio; sixteen
-# experts.
-SIZES["v4_pro_mini"] = amended(
-    SIZES["v4_pro"],
-    layers = 5,
-    pool = [128, 128, 4, 128, 4],
-    experts = 16,
-    draft_experts = 16,
-)
-
-# A miniature of DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash`):
-# source layers 0,1,2,3,20,21,24,25 of the release, so every layer kind is
-# present once, with 16 of the 384 experts and an Engram table hashed at base
-# 20 000 instead of 16 000 000.
-SIZES["v4p1_flash_mini"] = amended(
-    SIZES["v4p1_flash"],
-    layers = 8,
-    experts = 16,
-    ratios = [0, 0, 2, 2, 1, 1, 1, 1],
-    kv_sources = [2, 4],
-    index_sources = [2, 4, 6],
-    engram_layers = [1],
-    engram_base_vocab = 20000,
-    decoder = 4,
-    dspark_targets = [5, 6, 7],
-    dspark_experts = 16,
-)
-
-# DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash`) truncated to its
-# first eight layers, every expert and Engram table as released.
-SIZES["v4p1_flash_trunc8"] = amended(
-    SIZES["v4p1_flash"],
-    drafters = [],
-    layers = 8,
-    ratios = [0, 0, 2, 2, 2, 2, 2, 2],
-    kv_sources = [2],
-    index_sources = [2],
-    engram_layers = [1],
-    decoder = None,
-    dspark_targets = [],
-)
-
-def model(size = "v4_flash", kv_dtype = None):
-    """DeepSeek-V4 of the size `size` names (`SIZES`), its kv rows at the
-    dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return deepseek4(sized("DeepSeek-V4", SIZES, size), kv_dtype = kv_dtype)
+def model(size = "v4_flash", layers = None, experts = None, kv_dtype = None):
+    """DeepSeek-V4 of the size `size` names (`SIZES`), `layers` deep and
+    `experts` routed experts wide where they are given (`cut`), its kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return deepseek4(cut(size, layers, experts), kv_dtype = kv_dtype)

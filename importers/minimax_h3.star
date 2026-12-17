@@ -1,14 +1,12 @@
 # How a release of MiniMax H3 is read onto the program
 # `models/minimax_h3.poem` makes: a pipeline's components under `dit.` and
-# `te.`, or (a miniature, which carries no text encoder) a bare transformer
-# state_dict. Each weight is read under its canonical name, the path of its
+# `te.`. Each weight is read under its canonical name, the path of its
 # field in the model's state.
 
 load("./lib/staged.star", "via")
 
 # How a MiniMax H3 checkpoint is laid out: a pipeline's components under
-# `dit.` and `te.`, or (for the miniature, which carries no text encoder) a
-# bare transformer state_dict. The fused qkv interleaves q, k and v head by
+# `dit.` and `te.`. The fused qkv interleaves q, k and v head by
 # head, and the adaLN projections' slices come in another order.
 
 def checkpoints_of(c, m):
@@ -103,27 +101,18 @@ def checkpoints_of(c, m):
         if dit.audio_out != None:
             read_biased(reads, dit.audio_out, at("final_layer.audio_out"))
 
-        if m.te != None:
-            read_te(reads, m.te, "te.model.language_model.")
+        read_te(reads, m.te, "te.model.language_model.")
 
     has_audio = m.dit.audio_patch != None
     matches_audio = lambda p: has(p + "audio_patch_proj.weight") if has_audio else (has(p + "video_patch_proj.weight") and not has(p + "audio_patch_proj.weight"))
-    out = [checkpoint(
+    return [checkpoint(
         "hf",
         recognizes = lambda checkpoint: has_prefix("dit.") and matches_audio("dit."),
         extra = via(lambda reads, m: read(reads, m, "dit.")),
     )]
-    if m.te == None:
-        out.append(checkpoint(
-            "hf",
-            recognizes = lambda checkpoint: not has_prefix("dit.") and matches_audio(""),
-            extra = via(lambda reads, m: read(reads, m, "")),
-        ))
-    return out
 
 def checkpoints(b, s, m):
     """The formats a release of the family is read in, onto the model `m`
     (`m.dims` its dimensions)."""
-    if s.tokenizer != None:
-        b.read_tokenizer(s.tokenizer, ["te/tokenizer.json", "tokenizer/tokenizer.json"])
+    b.read_tokenizer(s.tokenizer, ["te/tokenizer.json", "tokenizer/tokenizer.json"])
     return checkpoints_of(m.dims, s)

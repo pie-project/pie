@@ -24,7 +24,7 @@ const SPREAD_SHARE: f32 = 0.01;
 const ROWS: [&str; 3] = [
     "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
     "glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16",
-    "deepseek4(size=v4_flash_mini)-bf16-kv-bf16",
+    "deepseek4(experts=16,layers=5,size=v4_flash)-bf16-kv-bf16",
 ];
 
 struct Scratch(PathBuf);

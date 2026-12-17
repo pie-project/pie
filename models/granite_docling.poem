@@ -16,7 +16,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "lora")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "sized")
 
 # Granite's tokenizer: byte-level BPE (GPT-2's split), its added tokens past
 # the merges' vocabulary; the markers text and stills are framed with
@@ -277,16 +277,6 @@ SIZES = {
         vision = struct(hidden = 1152, inter = 4304, heads = 16, depth = 27, grid_side = 32, deepstack = [8, 16, 24], eps = 1e-6),
     ),
 }
-
-# Granite-Docling-v2 2B's miniature: its shape at a few layers, for tests and smoke runs, its vision tower and its MTP draft head parts a deployment may serve without.
-SIZES["mini"] = amended(
-    SIZES["2b"],
-    vocab = 32768,
-    layers = 4,
-    inter = 4096,
-    mtp_layers = 1,
-    vision = amended(SIZES["2b"].vision, depth = 4, grid_side = 16, deepstack = [1, 2, 3]),
-)
 
 def model(size = "2b", drafter = None, layers = None, kv_dtype = None):
     """Granite-Docling of the size `size` names (`SIZES`), drafting by its

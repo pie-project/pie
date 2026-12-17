@@ -187,18 +187,6 @@ SIZES = {
         eps = 1e-5,
         token_dropout = True,
     ),
-    # ESM-2 at a test fixture's miniature width: two layers at 256 wide.
-    "mini": struct(
-        layers = 2,
-        vocab = 33,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 512,
-        theta = 10000.0,
-        eps = 1e-5,
-        token_dropout = True,
-    ),
 }
 
 def model(size = "t12_35m", layers = None):

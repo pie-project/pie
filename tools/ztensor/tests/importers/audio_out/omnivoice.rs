@@ -23,22 +23,22 @@ struct OmniVoice {
     codec_rates: &'static [usize],
 }
 
-const OMNIVOICE_MINI: OmniVoice = OmniVoice {
-    layers: 2,
-    vocab: 4096,
-    hidden: 256,
-    q_heads: 4,
-    kv_heads: 2,
-    head_dim: 64,
-    inter: 512,
+const OMNIVOICE_0P6B: OmniVoice = OmniVoice {
+    layers: 28,
+    vocab: 151_676,
+    hidden: 1024,
+    q_heads: 16,
+    kv_heads: 8,
+    head_dim: 128,
+    inter: 3072,
     codebooks: 8,
     audio_vocab: 1025,
     codec_book: 1024,
     codec_dim: 64,
-    codec_proj: 256,
-    codec_latent: 128,
-    codec_width: 256,
-    codec_rates: &[4, 2],
+    codec_proj: 1024,
+    codec_latent: 256,
+    codec_width: 1024,
+    codec_rates: &[8, 5, 4, 2, 3],
 };
 
 /// The release, its audio tokenizer held if `audio`.
@@ -103,7 +103,7 @@ fn release(c: &OmniVoice, audio: bool) -> Release {
 fn omnivoice_reads_a_release_whole() {
     reads_whole(
         "omnivoice.poem",
-        &["size=mini"],
-        &release(&OMNIVOICE_MINI, true),
+        &["size=0p6b"],
+        &release(&OMNIVOICE_0P6B, true),
     );
 }

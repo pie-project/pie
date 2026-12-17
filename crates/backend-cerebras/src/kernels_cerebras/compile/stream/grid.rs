@@ -3322,8 +3322,7 @@ mod tests {
     use super::*;
 
     fn trace() -> Trace {
-        poem_compiler::catalog::parse("flux2(size=mini)-bf16-kv-bf16")
-            .expect("flux2-mini parses")
+        poem_compiler::testing::deployment("flux2(size=mini)-bf16-kv-bf16")
             .trace(poem_ir::Platform::Cerebras)
     }
 

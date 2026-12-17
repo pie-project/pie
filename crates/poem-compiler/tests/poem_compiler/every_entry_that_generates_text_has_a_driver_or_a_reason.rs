@@ -10,17 +10,14 @@ use std::path::Path;
 const NO_TEXT: &[&str] = &[
     "bart(size=base)",
     "bart(size=large)",
-    "bart(size=mini)",
     "chatterbox",
     "chronos(size=bolt_base)",
     "chronos(size=bolt_mini)",
     "chronos(size=bolt_small)",
     "chronos(size=bolt_tiny)",
-    "chronos(size=mini)",
     "clip(size=vit_base_patch32)",
     "clip(size=vit_large_patch14)",
     "clip(size=vit_large_patch14_336)",
-    "clip(size=mini)",
     "cohere_transcribe",
     "convnext",
     "csm",
@@ -31,10 +28,8 @@ const NO_TEXT: &[&str] = &[
     "esm2(size=t30_150m)",
     "esm2(size=t33_650m)",
     "esm2(size=t36_3b)",
-    "esm2(size=mini)",
     "esm_c(size=300m)",
     "esm_c(size=600m)",
-    "esm_c(size=mini)",
     "f5_tts",
     "fish_drama3",
     "t5(size=flan_base)",
@@ -68,16 +63,13 @@ const NO_TEXT: &[&str] = &[
     "sd35",
     "sdxl",
     "siglip2(size=base_patch16_224)",
-    "siglip2(size=mini)",
     "siglip2(size=so400m_patch14_384)",
     "siglip2(size=v1_so400m_patch14_384)",
     "smolvla",
     "stable_audio",
-    "t5(size=mini)",
     "t5(size=umt5_xxl)",
     "timesfm2(size=2p0_500m)",
     "timesfm2(size=2p5_200m)",
-    "timesfm2(size=mini)",
     "vggt",
     "vit",
     "vjepa2",
@@ -90,15 +82,7 @@ const NO_TEXT: &[&str] = &[
 
 /// Entries of no release, or whose release's template was never read: a
 /// miniature or fixture of no tokenizer, a base of no public release.
-const NO_TEMPLATE: &[&str] = &[
-    "deepseek3(size=v3_mini)",
-    "deepseek3(size=v3p2_mini)",
-    "deepseek4(size=v4_base)",
-    "gigachat4(size=mini)",
-    "glm5(size=a12b)",
-    "kimi_k3(size=fixture)",
-    "kimi_k3(size=tiny)",
-];
+const NO_TEMPLATE: &[&str] = &["deepseek4(size=v4_base)", "glm5(size=a12b)"];
 
 /// Speech models whose release has no text chat. An operator can still state
 /// `driver = "chatml.wasm"`, `args = { format = "qwen35" }` to talk to one as

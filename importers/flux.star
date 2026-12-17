@@ -257,8 +257,6 @@ def checkpoints(b, s, m):
     (`m.dims` its dimensions)."""
     c = m.dims
     # CLIP's, the `clip` reading's, then T5's, the `text` reading's.
-    if s.tokenizer != None:
-        b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt"])
-    if s.tokenizer_2 != None:
-        b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/tokenizer.json"])
+    b.read_tokenizer(s.tokenizer, ["tokenizer/vocab.json+tokenizer/merges.txt"])
+    b.read_tokenizer(s.tokenizer_2, ["tokenizer_2/tokenizer.json"])
     return checkpoints_of(c)

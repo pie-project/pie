@@ -73,9 +73,9 @@ def read_eagle(b, a):
     n = lambda leaf: "aux.layers.0." + leaf
     at = lambda f: f(a) if a != None else None
     for w, name in [
-        (at(lambda a: a.attn_norm.w), n("input_layernorm.weight")),
+        (at(lambda a: a.mixer_norm.w), n("input_layernorm.weight")),
         (at(lambda a: a.post_attn_norm.w), n("post_attention_layernorm.weight")),
-        (at(lambda a: a.pre_ffw_norm.w), n("pre_feedforward_layernorm.weight")),
+        (at(lambda a: a.mlp_norm.w), n("pre_feedforward_layernorm.weight")),
         (at(lambda a: a.post_ffw_norm.w), n("post_feedforward_layernorm.weight")),
         (at(lambda a: a.attn.q_norm.w), n("self_attn.q_norm.weight")),
         (at(lambda a: a.attn.k_norm.w), n("self_attn.k_norm.weight")),

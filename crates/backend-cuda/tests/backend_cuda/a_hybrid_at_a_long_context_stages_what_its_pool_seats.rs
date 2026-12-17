@@ -18,7 +18,7 @@ use poem_compiler::Budget;
 use poem_compiler::catalog::Deployment;
 use poem_ir::Trace;
 
-const ENTRY: &str = "qwen35(size=tiny).poem";
+const ENTRY: &str = "qwen35(layers=4,size=d0p8b).poem";
 /// Qwen 3.5's own context.
 const CONTEXT: u32 = 262_144;
 const LANES: u32 = 128;

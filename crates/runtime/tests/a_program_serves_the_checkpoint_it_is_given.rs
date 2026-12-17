@@ -294,9 +294,9 @@ fn a_server_serves_a_bare_entry_and_refuses_a_target_s_test_spelling() {
 #[test]
 fn a_bare_entry_opens_from_the_models_shipped() {
     let program =
-        runtime::catalog::open_spec("qwen35(size=tiny)").unwrap_or_else(|e| panic!("{}", e.0));
-    assert_eq!(program.identity(), "qwen35.poem size=tiny");
-    assert_eq!(program.depth(), Some(4));
+        runtime::catalog::open_spec("qwen35(size=d0p8b)").unwrap_or_else(|e| panic!("{}", e.0));
+    assert_eq!(program.identity(), "qwen35.poem size=d0p8b");
+    assert_eq!(program.depth(), Some(24));
     let Err(why) = runtime::catalog::open_spec("no_such_entry") else {
         panic!("an entry pie does not ship is refused");
     };

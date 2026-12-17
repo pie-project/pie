@@ -12,7 +12,7 @@ load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add")
 load("./lib/nn.poem", "rmsnorm_head")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
-load("./lib/sizes.poem", "amended", "sized")
+load("./lib/sizes.poem", "sized")
 load("./lib/vae.poem", "vae")
 
 def sr_block(c):
@@ -156,19 +156,6 @@ SIZES = {
         vae_shift = 0.1159,
     ),
 }
-
-# Kandinsky ImageSR 2.0's miniature: two narrow DiT layers over a narrow VAE.
-SIZES["2p0_mini"] = amended(
-    SIZES["2p0"],
-    layers = 2,
-    dim = 256,
-    heads = 2,
-    ff_dim = 1024,
-    time_dim = 64,
-    vae_blocks = [32, 32, 32, 32],
-    vae_layers_per_block = 1,
-    vae_groups = 8,
-)
 
 def model(size = "2p0"):
     """Kandinsky ImageSR of the size `size` names (`SIZES`)."""

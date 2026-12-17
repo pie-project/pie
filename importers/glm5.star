@@ -64,18 +64,18 @@ def read_mtp(b, s, hidden):
     m = s.mtp
     at = lambda tail: "model.layers.{}.{}".format(len(s.layers), tail)
     t = lambda w, name: read_tensor(b, w, at(name), part = "mtp")
-    t(m.enorm.w if m != None else None, "enorm.weight")
-    t(m.hnorm.w if m != None else None, "hnorm.weight")
+    t(m.pre_fc.embedding.w if m != None else None, "enorm.weight")
+    t(m.pre_fc.hidden.w if m != None else None, "hnorm.weight")
     eh = at("eh_proj.weight")
     if not b.reads_weights:
-        for w in [m.e_proj, m.h_proj] if m != None else [None]:
+        for w in [m.fc_embed, m.fc_hidden] if m != None else [None]:
             b.reads_leaf(w, eh)
         b.reads_part("mtp", eh)
     elif m != None:
         whole = dequantized(b, eh)
-        land(b, m.e_proj, whole.slice(1, 0, hidden))
-        land(b, m.h_proj, whole.slice(1, hidden, hidden))
-    t(m.attn_norm.w if m != None else None, "input_layernorm.weight")
+        land(b, m.fc_embed, whole.slice(1, 0, hidden))
+        land(b, m.fc_hidden, whole.slice(1, hidden, hidden))
+    t(m.mixer_norm.w if m != None else None, "input_layernorm.weight")
     t(m.mlp_norm.w if m != None else None, "post_attention_layernorm.weight")
     if m == None:
         # Probed with the part cut: the names its attention and experts

@@ -98,8 +98,7 @@ def gpt_neox(c, layers = None):
     )
 
 # The sizes: GPT-NeoX-20B (`EleutherAI/gpt-neox-20b`); Pythia
-# (`EleutherAI/pythia-*`) at 70M, 410M, 1B, 2.8B, 6.9B and 12B; and a
-# miniature, two layers at its own small widths, for tests.
+# (`EleutherAI/pythia-*`) at 70M, 410M, 1B, 2.8B, 6.9B and 12B.
 SIZES = {
     "20b": struct(
         layers = 44,
@@ -181,18 +180,6 @@ SIZES = {
         head_dim = 128,
         rotary_dim = 32,
         inter = 20480,
-        max_position = 2048,
-        theta = 10000.0,
-        eps = 1e-5,
-    ),
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        rotary_dim = 16,
-        inter = 1024,
         max_position = 2048,
         theta = 10000.0,
         eps = 1e-5,

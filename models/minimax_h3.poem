@@ -1,7 +1,7 @@
 # MiniMax H3 as a program: `minimax_h3(c)` is the model of dimensions `c`,
 # each size's in `SIZES`. FL2VA, a joint video-and-audio diffusion transformer,
-# or Image, its audio-disabled image transformer (`c.has_audio`), each with,
-# where `c.has_te` states it, the Qwen3-VL text encoder. Its readings:
+# or Image, its audio-disabled image transformer (`c.has_audio`), each with
+# the Qwen3-VL text encoder. Its readings:
 # `text` (the encoder's), `denoise` and `schedule`, the flow schedule it
 # samples under: FL2VA's video grid at a static shift of 12, Image's six
 # pinned sigmas resampled to the steps asked, and the audio and reference
@@ -361,20 +361,19 @@ def minimax_h3(c):
     if rotary_dim % 2 != 0 or rotary_dim > c.head_dim:
         fail("the three rotary axes cover {} of a {}-wide head".format(rotary_dim, c.head_dim))
     s = struct(
-        tokenizer = QWEN3_TEXT_TOKENIZER if c.has_te else None,
+        tokenizer = QWEN3_TEXT_TOKENIZER,
         dit = denoiser(c),
-        te = qwen3_encoder(c) if c.has_te else None,
+        te = qwen3_encoder(c),
     )
 
     def forward(s, inputs):
-        switch("reading", (["text"] if s.te != None else []) + ["denoise", "schedule"])
+        switch("reading", ["text", "denoise", "schedule"])
         switch("stream", ["context", "latents", "audio", "reference"] if c.has_audio else ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # Ahead of the towers, as FLUX.2's.
         sampling_schedule(reading("schedule"), c)
-        if s.te != None:
-            s.te(reading("text"))
+        s.te(reading("text"))
         s.dit(reading("denoise"))
 
     return program(
@@ -419,7 +418,6 @@ SIZES = {
         train_steps = 1,
         pinned_sigmas = None,
         has_audio = True,
-        has_te = True,
         te_hidden = 5120,
         te_vocab = 151936,
         te_q_heads = 64,
@@ -429,34 +427,6 @@ SIZES = {
         te_theta = 5000000.0,
         te_eps = 1e-6,
         te_layers = 50,
-    ),
-    # MiniMax H3 FL2VA's miniature: two blocks, 128 wide, no text encoder.
-    "mini": struct(
-        dim = 128,
-        heads = 2,
-        head_dim = 64,
-        inter = 256,
-        blocks = 2,
-        refiners = 1,
-        text_dim = 64,
-        t_freq = 32,
-        t_hidden = 128,
-        t_dim = 64,
-        rope_freqs = 8,
-        eps = 1e-5,
-        rope_theta = 10000.0,
-        latent_channels = 24,
-        audio_channels = 32,
-        patch = [1, 2, 2],
-        spatial_compression = 16,
-        temporal_compression = 4,
-        video_shift = 12.0,
-        audio_shift = 3.0,
-        reference_shift = 1.0,
-        train_steps = 1,
-        pinned_sigmas = None,
-        has_audio = True,
-        has_te = False,
     ),
 }
 
@@ -477,9 +447,6 @@ def image_of(c):
 
 # MiniMax H3 Image: the audio-disabled six-step image DiT with its Qwen3-VL text encoder.
 SIZES["image"] = image_of(SIZES["fl2va"])
-
-# MiniMax H3 Image's miniature: two blocks, 128 wide, no text encoder.
-SIZES["image_mini"] = image_of(SIZES["mini"])
 
 def model(size = "fl2va"):
     """MiniMax H3 of the size `size` names (`SIZES`)."""

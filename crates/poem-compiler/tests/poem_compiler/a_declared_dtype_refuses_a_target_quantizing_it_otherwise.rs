@@ -6,7 +6,7 @@
 use poem::Dtype;
 use poem_compiler::catalog::{one_rank, target};
 
-const ENTRY: &str = "qwen35(size=tiny,trunk_dtype=u4g64)";
+const ENTRY: &str = "qwen35(layers=4,size=d0p8b,trunk_dtype=u4g64)";
 
 #[test]
 fn a_declared_dtype_refuses_a_target_quantizing_it_otherwise() {
