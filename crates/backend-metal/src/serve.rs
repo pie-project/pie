@@ -1167,6 +1167,7 @@ struct PoolRoom<'r> {
     part_cap: u64,
     parts_bound: usize,
     addressing: Addressing,
+    can_ring: bool,
     adapter_plane: u64,
 }
 
@@ -1328,7 +1329,7 @@ impl PoolRoom<'_> {
                 seated.pages_per_slot,
             )?
             .with_act(self.act)?;
-        if self.addressing == Addressing::Refs {
+        if self.addressing == Addressing::Refs && self.can_ring {
             layout.state_floor = least;
         }
         let pages = u64::from(layout.list.map_or(0, |list| list.per_chunk)) * u64::from(total);
@@ -1807,6 +1808,7 @@ impl PreparedLoad<'_> {
                         part_cap,
                         parts_bound,
                         addressing,
+                        can_ring: false,
                         adapter_plane: weights.widest_bank_plane(),
                     }
                     .lay()
@@ -2056,6 +2058,7 @@ impl PreparedLoad<'_> {
             part_cap,
             parts_bound,
             addressing,
+            can_ring: weight_caches.iter().all(|cache| cache.fileless().is_none()),
             adapter_plane: weights.widest_bank_plane(),
         };
         let (mut paging, mut pool_bytes, mut layout) = room(tables_chunks).lay()?;
