@@ -302,7 +302,9 @@ def csm(c, kv_dt = None):
 
     s = struct(
         tokenizer = TOKENIZER,
-        text_embed = embed(c.text_vocab, c.hidden, dtype.bf16),
+        # The text's rows, then one of zeros (`text_vocab`): the token of a
+        # row that is a frame's codes alone, as the release embeds a frame.
+        text_embed = embed(c.text_vocab + 1, c.hidden, dtype.bf16),
         audio_embed = embed(n_audio_codes, c.hidden, dtype.bf16),
         backbone = llama_stack(c.layers, c.hidden, c.q_heads, c.kv_heads, c.head_dim, c.inter, c.theta, c.eps, dt, kv_dt, back_rope),
         lm_head = linear(c.hidden, c.vocab, dtype.bf16),
@@ -342,6 +344,8 @@ def csm(c, kv_dt = None):
 
         # Backbone: sum text token embedding + weighted 32-codebook audio frame,
         # predict codebook 0 logits and export backbone hidden state for depth.
+        # A frame's row is its codes alone: its token is the text's zero row,
+        # `text_vocab`.
         back_arm = reading("backbone")
         text = s.text_embed(back_arm.tokens())
         codes = back_arm.input("codes", dtype.i32, "row", c.num_codebooks)
