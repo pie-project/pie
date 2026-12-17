@@ -1,7 +1,7 @@
 use std::path::Path;
 
 /// What a served program states of itself beyond its weights: what it
-/// publishes to its guests (`model(..., meta = ...)`), and the inputs and
+/// publishes to its guests (`program(..., meta = ...)`), and the inputs and
 /// switches its trace binds.
 #[derive(serde::Serialize)]
 pub struct ServedFacts {

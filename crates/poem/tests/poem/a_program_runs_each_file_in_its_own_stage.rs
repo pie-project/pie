@@ -25,7 +25,8 @@ def forward(s, inputs):
     x = s.embed(inputs.tokens())
     output(\"logits\", ops.linear.lm_head(x, s.head))
 
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "
     );
     let trace = traced(&[("toy.poem", &entry)]).unwrap_or_else(|e| panic!("{e:#}"));
@@ -43,8 +44,7 @@ MODEL = model(s, forward)
 
 #[test]
 fn an_op_called_by_a_layout_is_an_error_at_its_line() {
-    let entry =
-        "\nX = ops.linear.matmul(None, None)\nMODEL = model(struct(), lambda s, inputs: None)\n";
+    let entry = "\nX = ops.linear.matmul(None, None)\ndef model():\n    return program(struct(), lambda s, inputs: None)\n";
     let why =
         traced(&[("toy.poem", entry)]).expect_err("a layout records no trace for an op to join");
     let why = format!("{why:#}");
@@ -64,7 +64,8 @@ def forward(s, inputs):
     y = ops.elemwise.add(x.on(fact.drafts), x.on(~fact.drafts))
     output(\"logits\", ops.linear.lm_head(y, s.head))
 
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "
     );
     let why = traced(&[("toy.poem", &entry)]).expect_err("two arms do not add");
@@ -84,7 +85,8 @@ fn a_library_is_loaded_by_any_file_that_needs_it() {
 def forward(s, inputs):
     output(\"logits\", read_out(s, s.embed(inputs.tokens())))
 
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "
     );
     let library = r#"

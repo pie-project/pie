@@ -127,10 +127,35 @@ fn table_of(args: &poem::Args) -> toml::Table {
 /// arguments state them: an import reads no deployment's.
 fn serve_spec_as_stored(spec: &SpecTarget, opened: &ztensor::Source) -> Result<String> {
     let entry = &spec.arch.file;
-    let program = spec
-        .arch
-        .open()
-        .map_err(|why| anyhow!("--arch {}", why.0))?;
+    let program = match &spec.importer {
+        // An importer named reads the release onto the architecture, in
+        // place of any the catalog holds for it.
+        Some(importer) => {
+            let (file, args) = spec
+                .arch
+                .entry_file()
+                .map_err(|why| anyhow!("--arch {}", why.0))?;
+            let dir = file
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let name = file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| anyhow!("--arch {entry}: names no file"))?;
+            poem::star::Program::open_with_importer(
+                &poem::star::Source::dir(dir),
+                name,
+                &args,
+                importer,
+            )
+            .map_err(|why| anyhow!("--arch {entry} --importer {}: {why:#}", importer.display()))?
+        }
+        None => spec
+            .arch
+            .open()
+            .map_err(|why| anyhow!("--arch {}", why.0))?,
+    };
     let stem = entry_stem(program.entry());
     let deployment =
         runtime::catalog::Deployment::of_program(program, &stem, opened, None, None, 1, 1)
@@ -2524,7 +2549,8 @@ def checkpoints(b, s):
     read_weight(b, s.embed, "embed.weight")
     read_weight(b, s.head, "head.weight")
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 16), head = linear(16, 64), layers = [1, 2, 3]),
     forward,
     checkpoints = checkpoints,
@@ -2560,7 +2586,8 @@ def checkpoints(b, s):
     read_weight(b, s.head, "head.weight")
     read_stack(b, s.bank, [["experts.{}.w".format(e)] for e in range(4)])
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 16), head = linear(16, 64), bank = expert_bank(4, 8, 16)),
     forward,
     checkpoints = checkpoints,
@@ -2760,7 +2787,8 @@ def checkpoints(b, s):
     b.read(s.embed, "embed.weight")
     b.read(s.head, "head.weight")
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 64), head = linear(64, 64, dtype.u4g64), layers = [1]),
     forward,
     checkpoints = checkpoints,
@@ -2904,7 +2932,8 @@ def checkpoints(b, s):
     read_weight(b, s.proj, "proj.weight", quantized = "read")
     read_weight(b, s.head, "head.weight")
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 256), proj = linear(256, 128, group = "proj"), head = linear(128, 64), layers = [1]),
     forward,
     checkpoints = checkpoints,

@@ -28,7 +28,8 @@ def forward(w, inputs):
     g = standardize(f, w.w_bias, w.w_scale)
     output("y", g)
 
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "#;
 
 #[test]

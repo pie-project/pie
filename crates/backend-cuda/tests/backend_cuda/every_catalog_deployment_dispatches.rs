@@ -75,7 +75,7 @@ struct Traced {
 fn traced(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) -> Vec<Traced> {
     let rows: Vec<_> = rows.collect();
     let traced =
-        poem_compiler::catalog::sweep_over(rows.iter().copied(), PLATFORM, |row, trace| Traced {
+        poem_compiler::testing::sweep_over(rows.iter().copied(), PLATFORM, |row, trace| Traced {
             name: row.name.clone(),
             ops: trace
                 .nodes
@@ -143,8 +143,8 @@ fn every_catalog_deployment_dispatches_every_case() {
         .iter()
         .filter_map(|(name, _)| poem_compiler::catalog::deployment(name));
     every_catalog_deployment_dispatches_over(
-        poem_compiler::catalog::targets(TARGETS)
-            .chain(poem_compiler::catalog::rows(ROWS))
+        poem_compiler::testing::targets(TARGETS)
+            .chain(poem_compiler::testing::rows(ROWS))
             .chain(exempted)
             .filter(|row| names.insert(row.name.clone())),
     );

@@ -55,7 +55,8 @@ def forward(s, inputs):
         x = l.p_down(ops.elemwise.silu(l.p_ia3(x)))
     output("logits", s.head(x))
 
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "#
     );
     let files = [

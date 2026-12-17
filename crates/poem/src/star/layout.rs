@@ -21,9 +21,6 @@ thread_local! {
     /// The dtype the deployment whose layout runs computes in: its first
     /// stated dtype's (`compute`), a weight's where it states none.
     pub(crate) static COMPUTE: Cell<Option<Dtype>> = const { Cell::new(None) };
-    /// The dtype the deployment whose layout runs keeps its kv in: a
-    /// `state` that states none is kept at it.
-    pub(crate) static KV: Cell<Option<Dtype>> = const { Cell::new(None) };
     /// The precision each leaf weight that states none is held at, by its
     /// name: a program's, as its deployment states it.
     pub(crate) static PRECISIONS: std::cell::RefCell<std::collections::BTreeMap<String, Precision>> =
@@ -34,7 +31,7 @@ thread_local! {
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
     /// The quantization of the activations each group of weights reads, by
     /// the group's name, as the model computes over what its checkpoint
-    /// stores (`model(..., acts = ...)`), where no `act` knob is given.
+    /// stores (`program(..., acts = ...)`), where no `act` knob is given.
     pub(crate) static FACT_ACT: std::cell::RefCell<std::collections::BTreeMap<String, poem_ir::ActQuant>> =
         const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
     /// The weights whose activations' quantization is `FACT_ACT`'s, by

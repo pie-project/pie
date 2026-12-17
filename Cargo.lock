@@ -4336,6 +4336,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "checkpoint",
+ "pie-poem",
  "pie-poem-ir",
  "serde",
  "serde_json",

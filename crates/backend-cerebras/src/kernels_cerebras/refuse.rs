@@ -150,7 +150,8 @@ mod tests {
                 None,
                 None,
                 None,
-            );
+            )
+            .unwrap();
             poem::output("o", &o, Some(&grid));
         }
     }

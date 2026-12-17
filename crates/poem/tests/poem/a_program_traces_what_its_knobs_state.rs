@@ -21,7 +21,8 @@ def forward(s, inputs):
         x = l.q(x)
     output("logits", s.head(x))
 
-MODEL = model(s, forward, kv = dtype.{kv})
+def model():
+    return program(s, forward, kv = dtype.{kv})
 "#;
 
 const FAMILY: &str = r#"
@@ -39,7 +40,7 @@ def tiny(vocab, hidden, layers, kv = None):
             x = l.q(x)
         output("logits", s.head(x))
 
-    return model(s, forward, kv = kv)
+    return program(s, forward, kv = kv)
 "#;
 
 fn program(entry: &str) -> Program {
@@ -65,8 +66,7 @@ fn old_at(kv: Dtype, weights: Dtype) -> poem::Trace {
         .unwrap_or_else(|e| panic!("{e:#}"))
 }
 
-const ENTRY: &str =
-    "load(\"./lib/tiny.poem\", \"tiny\")\n\nMODEL = tiny(vocab = 64, hidden = 16, layers = 2)\n";
+const ENTRY: &str = "load(\"./lib/tiny.poem\", \"tiny\")\n\ndef model():\n    return tiny(vocab = 64, hidden = 16, layers = 2)\n";
 
 #[test]
 fn a_program_traces_the_graph_its_dtypes_written_out_trace() {
@@ -92,7 +92,7 @@ fn its_kv_is_the_knob_s_then_the_model_s_then_bf16() {
     assert!(poem_ir::canon::difference(&old(Dtype::Bf16), &knobbed).is_some());
 
     let preferring = program(
-        "load(\"./lib/tiny.poem\", \"tiny\")\n\nMODEL = tiny(vocab = 64, hidden = 16, layers = 2, kv = dtype.e4m3)\n",
+        "load(\"./lib/tiny.poem\", \"tiny\")\n\ndef model():\n    return tiny(vocab = 64, hidden = 16, layers = 2, kv = dtype.e4m3)\n",
     );
     assert_eq!(preferring.kv(), Some(Dtype::E4m3));
     let own = preferring

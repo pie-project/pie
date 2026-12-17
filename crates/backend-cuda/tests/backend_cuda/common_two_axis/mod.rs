@@ -95,7 +95,8 @@ impl ForwardHybrid for TwoAxis {
             HEAD_DIM,
             SM_SCALE,
             RaggedMask::GroupBlockDiagonal,
-        );
+        )
+        .unwrap();
         let o = ops::gather::unpack_rows(&o, &perm);
         let y = ops::linear::matmul(&o, &w("o", WIDTH, HEAD_DIM));
         let out = ops::elemwise::residual_add(&x, &y);

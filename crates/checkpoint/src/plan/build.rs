@@ -22,7 +22,7 @@ use crate::types::{
 };
 
 /// The runs a copy list may hold: an NVFP4 bank's row tensor scales are one
-/// run a row (Qwen 3.8 Flash Next's 512-expert down bank is 1.3M of them).
+/// run a row (a 512-expert down bank holds 1.3M of them).
 const MAX_RUNS: usize = 1 << 22;
 
 pub fn build(

@@ -1,5 +1,5 @@
 //! A model states how it computes over the dtypes it stores
-//! (`model(..., acts = [...])`, each an acted precision): a group of
+//! (`program(..., acts = [...])`, each an acted precision): a group of
 //! weights held as stored at one such dtype quantizes its products'
 //! activations so, where no `act` knob is given. A product reading its
 //! activations at their own dtype (a head) reads them so still.
@@ -15,7 +15,8 @@ def forward(s, inputs):
     x = s.b(s.a(s.embed(inputs.tokens())))
     output("logits", ops.linear.lm_head(x, s.head))
 
-MODEL = model(
+def model():
+    return program(
     struct(
         embed = embed(64, 64),
         a = linear(64, 64, group = "proj"),

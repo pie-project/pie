@@ -35,7 +35,7 @@ transport = { path = "../transport", features = ["tcp"] }
 [dev-dependencies]
 # Tests read releases as `ztensor import` does.
 checkpoint = { path = "../checkpoint", features = ["import"] }
-poem = { package = "pie-poem", path = "../poem" }
+poem = { package = "pie-poem", path = "../poem", features = ["test-support"] }
 serde_json = "1"
 shard = { path = "../shard" }
 

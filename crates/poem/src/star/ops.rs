@@ -14,6 +14,10 @@
 //! `elemwise::reduce_sum`
 //! `elemwise::reduce_max`
 //! `elemwise::reduce_min`
+//! `elemwise::add_bias`
+//! `elemwise::hadamard`
+//! `elemwise::hadamard_plain`
+//! `elemwise::hadamard_signed`
 //! `gather::split_cols`
 //! `gather::split_rows`
 //! `gather::gather_rows`
@@ -23,7 +27,7 @@
 use crate::ops;
 use crate::star::bind::spelled::*;
 use crate::star::bind::{Op, result};
-use crate::star::forward::dsl;
+use crate::star::forward::{dsl, dsl_try};
 
 pub(crate) const MODULES: &[&str] = &[
     "attn",
@@ -60,75 +64,6 @@ pub(crate) static OPS: &[Op] = &[
     },
     Op {
         module: "attn",
-        name: "paged",
-        params: &[
-            "q",
-            "plan",
-            "pages",
-            "window",
-            "head_dim",
-            "kv_heads",
-            "sm_scale",
-            "lse",
-            "mask",
-            "causal",
-            "floor",
-            "selection",
-            "ratio",
-            "per_head",
-            "bias",
-            "extent",
-            "log_scaling",
-            "ahead",
-        ],
-        call: |a, heap| {
-            let q: Value = a.next()?;
-            let plan: Value = a.next()?;
-            let pages: ValueId = a.next()?;
-            let window: Option<u32> = a.next()?;
-            let head_dim: u32 = a.next()?;
-            let kv_heads: u32 = a.next()?;
-            let sm_scale: f32 = a.next()?;
-            let lse: Option<bool> = a.next()?;
-            let mask: Option<Value> = a.next()?;
-            let causal: Option<bool> = a.next()?;
-            let floor: Option<Value> = a.next()?;
-            let selection: Option<Value> = a.next()?;
-            let ratio: Option<u32> = a.next()?;
-            let per_head: Option<bool> = a.next()?;
-            let bias: Option<Value> = a.next()?;
-            let extent: Option<u32> = a.next()?;
-            let log_scaling: Option<(u32, f32)> = a.next()?;
-            let ahead: Option<u32> = a.next()?;
-            result(
-                heap,
-                dsl("attn.paged", || {
-                    ops::attn::paged(
-                        &q,
-                        &plan,
-                        pages,
-                        window,
-                        head_dim,
-                        kv_heads,
-                        sm_scale,
-                        lse.unwrap_or(false),
-                        mask.as_ref(),
-                        causal.unwrap_or(true),
-                        floor.as_ref(),
-                        selection.as_ref(),
-                        ratio,
-                        per_head.unwrap_or(false),
-                        bias.as_ref(),
-                        extent,
-                        log_scaling,
-                        ahead,
-                    )
-                })?,
-            )
-        },
-    },
-    Op {
-        module: "attn",
         name: "replay_floor",
         params: &["positions", "state", "mark"],
         call: |a, heap| {
@@ -154,7 +89,7 @@ pub(crate) static OPS: &[Op] = &[
             let head_dim: u32 = a.next()?;
             result(
                 heap,
-                dsl("attn.sink_rows", || {
+                dsl_try("attn.sink_rows", || {
                     ops::attn::sink_rows(&o, &lse, &sink, head_dim)
                 })?,
             )
@@ -607,7 +542,7 @@ pub(crate) static OPS: &[Op] = &[
             let top_k: Option<u32> = a.next()?;
             result(
                 heap,
-                dsl("attn.pool_lse", || {
+                dsl_try("attn.pool_lse", || {
                     ops::attn::pool_lse(
                         &q,
                         &positions,
@@ -648,7 +583,7 @@ pub(crate) static OPS: &[Op] = &[
             let mask: RaggedMask = a.next()?;
             result(
                 heap,
-                dsl("attn.ragged", || {
+                dsl_try("attn.ragged", || {
                     ops::attn::ragged(&q, &k, &v, &q_indptr, &kv_indptr, head_dim, sm_scale, mask)
                 })?,
             )
@@ -663,7 +598,7 @@ pub(crate) static OPS: &[Op] = &[
             let max_len: u32 = a.next()?;
             result(
                 heap,
-                dsl("attn.relative_bias", || {
+                dsl_try("attn.relative_bias", || {
                     ops::attn::relative_bias(&table, max_len)
                 })?,
             )
@@ -700,7 +635,7 @@ pub(crate) static OPS: &[Op] = &[
             let sm_scale: f32 = a.next()?;
             result(
                 heap,
-                dsl("attn.voxel", || {
+                dsl_try("attn.voxel", || {
                     ops::attn::voxel(&q, &k, &v, &grid, sm_scale)
                 })?,
             )
@@ -719,7 +654,7 @@ pub(crate) static OPS: &[Op] = &[
             let sm_scale: f32 = a.next()?;
             result(
                 heap,
-                dsl("attn.voxel_over", || {
+                dsl_try("attn.voxel_over", || {
                     ops::attn::voxel_over(&q, &k, &v, &grid, segment, sm_scale)
                 })?,
             )
@@ -737,7 +672,7 @@ pub(crate) static OPS: &[Op] = &[
             let head_dim: u32 = a.next()?;
             result(
                 heap,
-                dsl("attn.channel", || {
+                dsl_try("attn.channel", || {
                     ops::attn::channel(&q, &k, &v, &grid, head_dim)
                 })?,
             )
@@ -773,7 +708,7 @@ pub(crate) static OPS: &[Op] = &[
             let base: Option<f32> = a.next()?;
             result(
                 heap,
-                dsl("attn.rel_pos", || {
+                dsl_try("attn.rel_pos", || {
                     ops::attn::rel_pos(
                         &q,
                         &k,

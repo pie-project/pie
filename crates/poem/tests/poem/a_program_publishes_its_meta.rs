@@ -1,5 +1,5 @@
 //! A program publishes what its guests read of its model as meta
-//! (`model(..., meta = {...})`): a diffusion driver's latent space and
+//! (`program(..., meta = {...})`): a diffusion driver's latent space and
 //! what a prompt makes of its inputs, a draft head's depth, passed on as
 //! one JSON object, not read by the host.
 
@@ -11,7 +11,8 @@ fn entry(meta: &str) -> String {
 def forward(s, inputs):
     output("velocity", s.proj(inputs.input("latents", dtype.bf16, "row", 64)))
 
-MODEL = model(struct(proj = linear(64, 64)), forward{meta})
+def model():
+    return program(struct(proj = linear(64, 64)), forward{meta})
 "#
     )
 }

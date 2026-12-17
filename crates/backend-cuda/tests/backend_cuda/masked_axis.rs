@@ -68,8 +68,8 @@ fn the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot() {
     let rig = poem_compiler::catalog::deployment(MASKLESS_RIG);
     let mut names = std::collections::BTreeSet::new();
     the_masked_axis_over(
-        poem_compiler::catalog::targets(TARGETS)
-            .chain(poem_compiler::catalog::rows(ROWS))
+        poem_compiler::testing::targets(TARGETS)
+            .chain(poem_compiler::testing::rows(ROWS))
             .chain(rig)
             .filter(|row| names.insert(row.name.clone())),
     );
@@ -106,7 +106,7 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
 
     let rows: Vec<_> = rows.collect();
     let swept =
-        poem_compiler::catalog::sweep_over(rows.iter().copied(), Platform::Cuda, |row, trace| {
+        poem_compiler::testing::sweep_over(rows.iter().copied(), Platform::Cuda, |row, trace| {
             (
                 row.name.clone(),
                 masked_arms(&trace),

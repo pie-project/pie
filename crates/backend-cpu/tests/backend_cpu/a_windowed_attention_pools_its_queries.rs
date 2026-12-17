@@ -42,7 +42,7 @@ impl ForwardHybrid for Windowed {
         }
         let (q, pg) = conv::max_down(&conv::unwindows(&xw, &g, [w, w], SHARE), &g, [1, 2, 2]);
         let (qw, qp) = conv::windows(&q, &pg, [w / 2, w / 2], SHARE);
-        let o = attn::ragged(&qw, &xw, &xw, &qp, &kv, C as u32, scale, RaggedMask::None);
+        let o = attn::ragged(&qw, &xw, &xw, &qp, &kv, C as u32, scale, RaggedMask::None).unwrap();
         poem::output(
             "y",
             &conv::unwindows(&o, &pg, [w / 2, w / 2], SHARE),

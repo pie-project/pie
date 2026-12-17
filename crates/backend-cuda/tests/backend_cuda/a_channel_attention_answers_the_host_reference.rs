@@ -31,7 +31,11 @@ impl ForwardHybrid for Channels {
         let grid = inputs.grid();
         let x = inputs.input("qkv", Dtype::Bf16, InputAxis::Voxel, 3 * C as u32, None);
         let (q, k, v) = gather::split_qkv(&x, C as u32, C as u32);
-        poem::output("o", &attn::channel(&q, &k, &v, &grid, GROUP), Some(&grid));
+        poem::output(
+            "o",
+            &attn::channel(&q, &k, &v, &grid, GROUP).unwrap(),
+            Some(&grid),
+        );
     }
 }
 

@@ -57,7 +57,8 @@ impl ForwardHybrid for RelPos<'_> {
             case.chunks.map(|k| k.0),
             case.chunks.map(|k| k.1),
             None,
-        );
+        )
+        .unwrap();
         poem::output("o", &o, Some(&grid));
     }
 }

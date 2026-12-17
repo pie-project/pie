@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use poem::star::{Shelf, Source};
+pub(crate) use poem_compiler::catalog::models_dirs;
 pub use poem_compiler::catalog::{Deployment, Refused, Stored, Tree, requantizes, strip_pp_suffix};
 pub use poem_compiler::identify::Unidentified;
 
@@ -38,23 +39,6 @@ impl Shipped {
 /// The models shipped, read again only where another directory is stated
 /// (`daemon::paths::set_share_dir`) or one appears.
 static SHIPPED: RwLock<Option<Arc<Shipped>>> = RwLock::new(None);
-
-/// Where the models shipped with pie are looked for: the directory
-/// `PIE_MODELS_DIR` names alone, where it names one, as for the tests and the
-/// tuners (`poem_compiler::catalog::models_dir`); nowhere in a browser.
-pub(crate) fn models_dirs() -> Vec<PathBuf> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        match std::env::var_os("PIE_MODELS_DIR") {
-            Some(dir) => vec![dir.into()],
-            None => daemon::paths::share_dirs("models"),
-        }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        Vec::new()
-    }
-}
 
 fn read_shipped() -> Result<Arc<Shipped>, Refused> {
     let dir = models_dirs().into_iter().find(|dir| dir.is_dir());
@@ -292,7 +276,10 @@ pub fn open_entry(spec: &str, args: &poem::Args) -> Result<poem::star::Program, 
         });
     }
     let path = PathBuf::from(spec);
-    let root = path.parent().unwrap_or(Path::new("."));
+    let root = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let entry = path
         .file_name()
         .and_then(|f| f.to_str())
@@ -324,7 +311,7 @@ pub fn identify_entry(
     source: &ztensor::Source,
     metadata: &checkpoint::file::Metadata,
 ) -> Result<Deployment, Unidentified> {
-    let mut shelf = Shelf::over(held_source());
+    let mut shelf = Shelf::over(held_source()).with_importers(importers());
     let mut stems = entries();
     for (path, text) in overlay_files() {
         if let Some(stem) = path.strip_suffix(".poem")
@@ -430,9 +417,26 @@ fn held_entry(stem: &str, args: &poem::Args) -> Option<Result<poem::star::Progra
         return None;
     }
     Some(
-        poem::star::Program::open_with_args(&held_source(), &file, args)
+        poem::star::Program::open_with_importers(&held_source(), &file, args, &importers())
             .map_err(|e| Refused(format!("`{stem}`: {e:#}"))),
     )
+}
+
+/// The directories of importers the held entries are read by, each the
+/// `importers/` beside a models directory: the overlay's, then the shipped
+/// one's. An entry is read by the first holding its importer.
+fn importers() -> Vec<PathBuf> {
+    let overlay = OVERLAID
+        .read()
+        .expect("the catalog overlay lock poisoned")
+        .as_ref()
+        .and_then(|o| o.dir.clone());
+    overlay
+        .into_iter()
+        .chain(shipped().dir.clone())
+        .filter_map(|models| Some(models.parent()?.join("importers")))
+        .filter(|dir| dir.is_dir())
+        .collect()
 }
 
 /// Serves the architecture `arch` names under its arguments over the
@@ -582,7 +586,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("lib")).unwrap();
         std::fs::write(
             dir.join("mine.poem"),
-            "load(\"./lib/mine.poem\", \"graph\")\nMODEL = model(struct(), graph)\n",
+            "load(\"./lib/mine.poem\", \"graph\")\ndef model():\n    return program(struct(), graph)\n",
         )
         .unwrap();
         std::fs::write(

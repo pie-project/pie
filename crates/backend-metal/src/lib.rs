@@ -116,7 +116,7 @@ mod tests {
         let mut refused = std::collections::BTreeSet::new();
         let catalog = super::catalog();
         for row in
-            poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS))
+            poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS))
         {
             let Ok(trace) = row.try_trace(poem_ir::Platform::Metal) else {
                 continue;

@@ -58,22 +58,16 @@ impl ForwardHybrid for Micro {
                 &q.on(fact::has(fact::Mask)),
                 &plan,
                 pages,
-                None,
                 HEAD_DIM,
                 HEADS,
                 SM_SCALE,
-                false,
-                Some(&masked.mask()),
-                false,
-                None,
-                None,
-                None,
-                false,
-                None,
-                None,
-                None,
-                None,
+                ops::attn::PagedOpts {
+                    mask: Some(&masked.mask()),
+                    causal: false,
+                    ..Default::default()
+                },
             )
+            .unwrap()
             .0
         } else {
             ops::attn::attend(

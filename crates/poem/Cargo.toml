@@ -15,6 +15,8 @@ path = "src/lib.rs"
 [features]
 default = ["star"]
 star = ["dep:starlark", "dep:allocative", "dep:starlark_derive"]
+# The Rust-side composites (`ops::compat`) tests record a forward with.
+test-support = []
 
 [dependencies]
 poem-ir = { package = "pie-poem-ir", path = "../poem-ir" }
@@ -33,6 +35,7 @@ starlark_derive = { version = "0.14.2", optional = true }
 # Tests read releases as `ztensor import` does.
 checkpoint = { path = "../checkpoint", features = ["import"] }
 tempfile = "3"
+pie-poem = { path = ".", features = ["test-support"] }
 
 [lints]
 workspace = true
