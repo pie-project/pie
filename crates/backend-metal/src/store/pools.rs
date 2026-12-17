@@ -650,6 +650,40 @@ fn rs_rows(recipe: &ChunkRecipe, layout: &crate::rs::Layout) -> Result<RsRows> {
 /// File fills with no host address: `(to, bytes)` for the pool to write.
 type Unhosted = (u64, Vec<u8>);
 
+/// `len` bytes from `from` of `slab`, a host-visible buffer, as the host
+/// reads them.
+fn host_bytes(slab: &crate::device::alloc::Slab, from: u64, len: u64) -> Result<&[u8]> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use objc2_metal::MTLBuffer as _;
+        let have = slab.length() as u64;
+        if from.checked_add(len).is_none_or(|end| end > have) {
+            return Err(Fault::Ceiling {
+                what: "bytes read of a weight's own memory",
+                need: from.saturating_add(len),
+                have,
+            });
+        }
+        // SAFETY: in bounds (checked above) of a host-visible buffer the
+        // weight cache holds alive; no frame in flight writes it.
+        #[allow(unsafe_code)]
+        Ok(unsafe {
+            std::slice::from_raw_parts(
+                slab.contents()
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(usize::try_from(from).unwrap_or(usize::MAX)),
+                usize::try_from(len).unwrap_or(usize::MAX),
+            )
+        })
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = (slab, from, len);
+        Err(Fault::Deviceless)
+    }
+}
+
 #[derive(Debug)]
 pub struct Pools {
     paging: Paging,
@@ -1885,6 +1919,39 @@ impl Pools {
         unsafe { self.pool.narrow(bytes) }
     }
 
+    /// Where byte `offset` of the pool's buffer lies in the span's view.
+    #[must_use]
+    pub fn span_local(&self, offset: u64) -> u64 {
+        let (_, at, _) = self.span_view();
+        at + offset - self.span().0
+    }
+
+    /// Maps what a fire touches of the carve ([`Pool::touch`]): `ranges` in
+    /// the span view's bytes. Answers whether a heap was mapped.
+    pub fn touch(&mut self, ranges: &[(u64, u64)]) -> Result<bool> {
+        self.pool.touch(ranges)
+    }
+
+    /// Gives back what the fires mapped of the carve ([`Pool::untouch`]).
+    ///
+    /// # Safety
+    ///
+    /// As [`Pool::untouch`].
+    pub unsafe fn untouch(&mut self) -> Result<()> {
+        // SAFETY: the caller's contract.
+        unsafe { self.pool.untouch() }
+    }
+
+    /// `len` bytes at `offset` of the pool's buffer as host runs, those a
+    /// heap is mapped under alone ([`Pool::mapped_runs`]).
+    pub fn mapped_runs(
+        &self,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<(u64, u64, std::ptr::NonNull<u8>)>> {
+        self.pool.mapped_runs(offset, len)
+    }
+
     /// Backs the span's top `segments` for state ([`Pool::commit_span`]).
     pub fn commit_span(&mut self, segments: u32) -> Result<()> {
         self.pool.commit_span(segments)
@@ -2760,6 +2827,7 @@ impl Pools {
         self.weights_held = residency.held;
         let mut caches = std::mem::take(&mut self.weight_caches);
         let mut fills = Vec::new();
+        let mut host_fills = Vec::new();
         let taken = (|| -> Result<()> {
             for cache in &mut caches {
                 let shape = cache.shape.clone();
@@ -2819,16 +2887,63 @@ impl Pools {
                 }
                 let offset = |slot: u32| self.weight_slot(shape.per_chunk, shape.slot_bytes, slot);
                 let into = |at: u64| self.pool.view_at(at);
-                fills.extend(cache.take(frame, named, &into, &offset)?);
+                fills.extend(cache.take(frame, named, &into, &offset, &mut host_fills)?);
             }
             Ok(())
         })();
         self.weight_caches = caches;
         taken?;
         self.last_residency = Some(residency.clone());
-        // Slots filled from the serving file, on the host: no frame reads
-        // them (the caller drained every frame).
+        // Slots filled from the serving file, or from a weight's own memory,
+        // on the host: no frame reads them (the caller drained every frame).
+        self.fill_from_host(&host_fills)?;
         self.fill_from_files(&fills)
+    }
+
+    /// Writes each of `fills` (a weight's own host-visible bytes) into its
+    /// pool slot on the host: through its chunk's host address where the
+    /// chunk has one, else through the pool. No frame in flight reads the
+    /// pool.
+    fn fill_from_host(&mut self, fills: &[super::streamed::HostFill]) -> Result<()> {
+        let chunk_bytes = self.layout.chunk_bytes.max(1);
+        // Each chunk's host address once looked up: none where the chunk
+        // spans two of the sparse pool's heaps.
+        let mut bases: std::collections::HashMap<u64, Option<std::ptr::NonNull<u8>>> =
+            std::collections::HashMap::new();
+        for fill in fills {
+            let source = host_bytes(&fill.source, fill.from, fill.len)?;
+            let (mut at, mut done) = (fill.to, 0usize);
+            while done < source.len() {
+                let physical = at / chunk_bytes;
+                let within = at % chunk_bytes;
+                let take = (source.len() - done)
+                    .min(usize::try_from(chunk_bytes - within).unwrap_or(usize::MAX));
+                let base = *bases.entry(physical).or_insert_with(|| {
+                    u32::try_from(physical)
+                        .ok()
+                        .and_then(|physical| self.pool.chunk_host(physical).ok())
+                });
+                match base {
+                    // SAFETY: `take` bytes inside a committed chunk the
+                    // address names (`chunk_host` admitted it), which no
+                    // frame in flight reads; the source is the weight's
+                    // own memory, apart from the pool.
+                    #[allow(unsafe_code)]
+                    Some(base) => unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            source[done..].as_ptr(),
+                            base.as_ptr()
+                                .add(usize::try_from(within).unwrap_or(usize::MAX)),
+                            take,
+                        );
+                    },
+                    None => self.pool.write(at, &source[done..done + take])?,
+                }
+                done += take;
+                at += take as u64;
+            }
+        }
+        Ok(())
     }
 
     /// Whether `residency` changes, of the last one taken, only the slots
@@ -3130,14 +3245,15 @@ impl Pools {
     pub fn seats_every_atom(layout: &Layout, shapes: &[(u32, u32)]) -> bool {
         let segment = layout.segment_chunks.max(1);
         let above = layout.free_chunk().div_ceil(segment) * segment;
-        [above, 1 + layout.tables].into_iter().any(|mut first| {
+        [above, 1 + layout.tables].into_iter().any(|start| {
+            let mut first = start;
             for &(atoms, per_chunk) in shapes {
                 let Some(next) = first.checked_add(atoms.div_ceil(per_chunk.max(1))) else {
                     return false;
                 };
                 first = next;
             }
-            first <= layout.bottom_chunks()
+            layout.fits_held_weights(start, first)
         })
     }
 
@@ -3145,6 +3261,7 @@ impl Pools {
     /// of its own; `None` past the pool's bottom (the span's segment is the
     /// activation's).
     fn preseat_from(&self, mut first: u32) -> Option<engine::chunk::WeightResidency> {
+        let start = first;
         let mut resident = Vec::new();
         // A ring-filled shape is the engine's own: none of its atoms is seated.
         for cache in self.weight_caches.iter().filter(|cache| !cache.ringed()) {
@@ -3160,7 +3277,7 @@ impl Pools {
             );
             first = first.checked_add(cache.shape.count.div_ceil(per_chunk))?;
         }
-        (!resident.is_empty() && first <= self.layout.bottom_chunks()).then_some(
+        (!resident.is_empty() && self.layout.fits_held_weights(start, first)).then_some(
             engine::chunk::WeightResidency {
                 staging: Vec::new(),
                 resident,

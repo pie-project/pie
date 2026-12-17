@@ -365,7 +365,13 @@ pub struct Shell {
     pools: Pools,
     rs_layout: Option<std::sync::Arc<crate::rs::Layout>>,
     rs_buffers: Option<crate::rs::Buffers>,
-    scratch: Scratch,
+    /// Each rung's kernel scratch plane ([`Arena::scratch_at_of`]).
+    scratch: Vec<Scratch>,
+    /// The plane laid for a fire's own rows, by its rows and lanes rounded
+    /// up ([`scratch_bucket`]): what the fire maps of its rung's plane.
+    scratch_shadows: std::collections::HashMap<(u32, u32), Scratch>,
+    /// The paging the planes are laid under.
+    scratch_paging: Paging,
     /// Each rung's staged inputs, a frame in flight each, laid in the
     /// span under the kernel scratch plane; frames stage in the current
     /// rung's ([`Arena::current`]).
@@ -401,6 +407,9 @@ pub struct Shell {
     window_fills: Vec<(usize, Vec<(u64, u64, u32, u32)>)>,
     /// Own-row pages this fire's lanes took of `Shell::own_top`.
     own_used: u32,
+    /// The own-row chunks this fire's pages lie in, from the first: what
+    /// it maps of `Shell::own_top`.
+    own_reach: u32,
     /// The first ring piece (cow side) of each ring two lanes of this fire
     /// share.
     ring_shared: std::collections::HashSet<u32>,
@@ -1162,6 +1171,7 @@ struct PoolRoom<'r> {
     part_cap: u64,
     parts_bound: usize,
     addressing: Addressing,
+    can_ring: bool,
     adapter_plane: u64,
 }
 
@@ -1303,13 +1313,16 @@ impl PoolRoom<'_> {
         if let Some(ring) = &self.rows.ring {
             layout = layout.with_ring(ring.pieces);
         }
-        let layout = layout
+        let mut layout = layout
             .with_rs(
                 self.rows.rs.as_ref().map_or(0, |rs| rs.bytes),
                 self.rows.rs.as_ref().map_or(0, |rs| rs.tokens),
                 seated.pages_per_slot,
             )?
             .with_act(self.act)?;
+        if self.addressing == Addressing::Refs && self.can_ring {
+            layout.state_floor = least;
+        }
         let pages = u64::from(layout.list.map_or(0, |list| list.per_chunk)) * u64::from(total);
         // The state's bytes: the span above them is the fire's, which
         // the accounting already counts.
@@ -1461,15 +1474,6 @@ impl PreparedLoad<'_> {
             .map(|w| seated_paging.context().div_ceil(w.tokens.max(1)).max(1))
             .max()
             .unwrap_or(0);
-        let mut scratch = Scratch::reserve(
-            &device,
-            &boot.trace,
-            weights.table(),
-            &compiled,
-            &budgets,
-            seated_paging,
-            &tuning,
-        )?;
         let page_tables = rows.tables.len();
         let arms = boot.runahead.frames().max(1);
         let gathers = fallback::gathers(&boot.trace, &compiled, crate::window::CARRIES);
@@ -1549,6 +1553,26 @@ impl PreparedLoad<'_> {
             max_lanes: tokens.min(boot.budget.max_lanes),
             ..boot.budget.clone()
         };
+        // Each rung's kernel scratch plane, laid for its rows: a fire maps
+        // the plane of the rung it stages in, so a narrow rung's fires hold
+        // a narrow plane, and the widest's only fires as wide.
+        let mut scratch = rungs
+            .iter()
+            .map(|(tokens, _)| {
+                Scratch::reserve(
+                    &device,
+                    &boot.trace,
+                    weights.table(),
+                    &compiled,
+                    &Budgets {
+                        tokens: rung_budget(*tokens),
+                        ..budgets.clone()
+                    },
+                    seated_paging,
+                    &tuning,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut inputs = rungs
             .iter()
             .map(|(tokens, _)| {
@@ -1690,7 +1714,7 @@ impl PreparedLoad<'_> {
         .unwrap_or(usize::MAX);
         let tables_chunks = u32::try_from(
             (weights.bank_bytes()
-                + crate::arena::room(scratch.constant_bytes())
+                + crate::arena::room(scratch.first().map_or(0, Scratch::constant_bytes))
                 + weight_caches
                     .iter()
                     .map(|cache| crate::store::streamed::Cache::table_bytes_for(&cache.shape))
@@ -1707,9 +1731,10 @@ impl PreparedLoad<'_> {
         let rs_room = rs_rooms(&rungs, rs_layout.as_deref(), &rows, &boot.budget);
         let snapshots = crate::rs::snapshots(&boot.trace) > 0;
         let own = |tokens| own_row_chunks(&rows, tokens, boot.budget.max_lanes, snapshots);
+        let planes: Vec<u64> = scratch.iter().map(Scratch::bytes).collect();
         let carves = crate::arena::act_chunks(
             &rungs,
-            scratch.bytes(),
+            &planes,
             &io,
             &rs_room,
             arms as u64,
@@ -1779,6 +1804,7 @@ impl PreparedLoad<'_> {
                         part_cap,
                         parts_bound,
                         addressing,
+                        can_ring: false,
                         adapter_plane: weights.widest_bank_plane(),
                     }
                     .lay()
@@ -2029,6 +2055,7 @@ impl PreparedLoad<'_> {
             part_cap,
             parts_bound,
             addressing,
+            can_ring: weight_caches.iter().all(|cache| cache.fileless().is_none()),
             adapter_plane: weights.widest_bank_plane(),
         };
         let (mut paging, mut pool_bytes, mut layout) = room(tables_chunks).lay()?;
@@ -2311,7 +2338,7 @@ impl PreparedLoad<'_> {
         let mut arena = Arena::over(
             span_view.clone(),
             (span_at, span_bytes.saturating_sub(own_bytes)),
-            scratch.bytes(),
+            planes,
             rungs,
             io,
             rs_room,
@@ -2370,17 +2397,21 @@ impl PreparedLoad<'_> {
             true,
             true,
         )?;
-        // The kernel scratch plane in the pool's buffer: the arena counts in
-        // the span's view, and ends below a windowed load's own-row pages.
-        pools.zero_span(
-            pools.span().0 + (arena.scratch_at() - span_at),
-            scratch.bytes(),
-        )?;
-        scratch.seat(arena.store().clone(), arena.scratch_at());
+        // Each rung's kernel scratch plane in the pool's buffer: the arena
+        // counts in the span's view, and ends below a windowed load's
+        // own-row pages. A fire maps its rung's plane afresh, zeroed.
+        for (index, plane) in scratch.iter_mut().enumerate() {
+            plane.seat(arena.store().clone(), arena.scratch_at_of(index));
+        }
         pools.seat_weights(&device, &handles, weight_caches, &ring)?;
         weights.lay_banks(&handles, |bytes| pools.run_table(&device, bytes))?;
-        if scratch.constant_bytes() > 0 {
-            scratch.lay_constants(pools.run_table(&device, scratch.constant_bytes())?)?;
+        let constants = scratch.first().map_or(0, Scratch::constant_bytes);
+        if constants > 0 {
+            // One copy of the model's constants, every rung's plane reading it.
+            let region = pools.run_table(&device, constants)?;
+            for plane in &mut scratch {
+                plane.lay_constants(region.clone())?;
+            }
         }
         // The null chunk and the floor stand from the load on.
         pools.commit_segments(1)?;
@@ -2469,6 +2500,8 @@ impl PreparedLoad<'_> {
             rs_layout,
             rs_buffers,
             scratch,
+            scratch_shadows: std::collections::HashMap::new(),
+            scratch_paging: seated_paging,
             inputs,
             readout,
             readout_row_bytes,
@@ -2484,6 +2517,7 @@ impl PreparedLoad<'_> {
             window_snapshots: Vec::new(),
             window_fills: Vec::new(),
             own_used: 0,
+            own_reach: 0,
             ring_shared: std::collections::HashSet::new(),
             own_top,
             landed: BTreeMap::new(),
@@ -3694,6 +3728,9 @@ pub struct Prepared<'a> {
     caches: CacheTable,
     bindings: FireBindings,
     demand: Demand,
+    /// What the fire touches on the device, in the span's view: mapped as
+    /// it is enqueued ([`Pools::touch`]), so a dry fire maps none.
+    touched: Vec<(u64, u64)>,
 }
 
 impl PreparedPhase for Prepared<'_> {
@@ -3863,6 +3900,8 @@ impl engine::frame::Shell for Shell {
         // ran since the last fire (the load's tuning and warm runs before
         // the first, behind-serving slices between fires) is let go.
         crate::encode::reset_kernel_profile();
+        // What the fire touches of the carve is mapped before it runs.
+        self.pools.touch(&prepared.touched)?;
         let walked = self.walk_once(&prepared)?;
         fire_trace(|| "forward-encoded".to_string());
         let profile = crate::encode::kernel_profile();
@@ -3906,11 +3945,20 @@ impl engine::frame::Shell for Shell {
                     element,
                 ));
             }
-            let seat = &self.readout[self.arena.current()][prepared.arm];
+            let index = self.arena.current();
             let needed = total_slots.saturating_mul(self.readout_row_bytes);
-            if needed > seat.bytes() {
+            if needed > self.readout[index][prepared.arm].bytes() {
                 readout_overflow = Some(Buffer::zeroed(&self.device, needed)?);
+            } else if needed > 0 {
+                // The rows the fire reads back, mapped and hosted before
+                // its copies land in them.
+                let at = self.readout[index][prepared.arm].at(0);
+                self.pools.touch(&[(at, needed)])?;
+                let region = &mut self.readout[index][prepared.arm];
+                let (local, bytes) = region.extent();
+                region.host_at(span_host(&self.pools, local, bytes)?);
             }
+            let seat = &self.readout[index][prepared.arm];
             let mut next_slot = 0u32;
             for (source, name, base_offset, indices, width, element) in planned {
                 let row_bytes = u64::from(width) * element;
@@ -4435,9 +4483,30 @@ impl Shell {
 /// another rung lays there.
 /// The host runs of `bytes` at `at` of the span's buffer: the range counts
 /// the span from its own start.
+/// The rows and lanes a fire's scratch is laid for ([`Shell::scratch_shadows`]):
+/// its rows rounded up to a power of two to 256 and to a whole 256 past
+/// it, its lanes to a power of two, neither past the rung's (`tokens`,
+/// `lanes`). Few shapes, each laid once, none short of the fire.
+fn scratch_bucket(rows: u64, lanes: u64, tokens: u32, max_lanes: u32) -> (u32, u32) {
+    let rows = u32::try_from(rows).unwrap_or(u32::MAX).max(1);
+    let rows = if rows <= 256 {
+        rows.next_power_of_two()
+    } else {
+        rows.next_multiple_of(256)
+    }
+    .min(tokens.max(1));
+    let lanes = u32::try_from(lanes)
+        .unwrap_or(u32::MAX)
+        .max(1)
+        .next_power_of_two()
+        .min(max_lanes.max(1))
+        .min(rows);
+    (rows, lanes)
+}
+
 fn span_host(pools: &Pools, at: u64, bytes: u64) -> Result<Vec<(u64, u64, std::ptr::NonNull<u8>)>> {
     let (_, span_at, _) = pools.span_view();
-    pools.host_runs(pools.span().0 + (at - span_at), bytes)
+    pools.mapped_runs(pools.span().0 + (at - span_at), bytes)
 }
 
 /// An adapter landed in `Adapter` slots: its id, its slot refs, its clean host
@@ -4563,7 +4632,21 @@ impl Shell {
 
 #[cfg(test)]
 mod tables {
+    use crate::store::{Pools, layout::Layout};
+
     use super::tables_in_place;
+
+    #[test]
+    fn a_held_table_leaves_room_for_a_sequence() {
+        let chunk = 1 << 20;
+        let mut layout = Layout::new(chunk, 27, 1, 128, [chunk, 0], 1, 0, 16)
+            .expect("a ref-addressed sequence")
+            .with_tables(2);
+        layout.state_floor = Layout::least_chunks(chunk, [chunk, 0], 1, 16);
+        // Null, two table chunks and sixteen KV pages leave eight chunks for weights.
+        assert!(Pools::seats_every_atom(&layout, &[(8, 1)]));
+        assert!(!Pools::seats_every_atom(&layout, &[(9, 1)]));
+    }
 
     /// The per-load decision for a held load's token-id tables, a buffer
     /// of 100 chunks: read in place only where seating them is what takes

@@ -97,19 +97,34 @@ jobs:
       # `--all-targets` so benches and `tests/*.rs` that stopped compiling
       # are red here rather than nowhere.
       - name: cargo build (all targets)
-        run: cargo build --workspace --all-targets --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda
-      # nextest runs the test binaries side by side, where `cargo test` runs
-      # them one after another. It tests the package set the build above
-      # built, so it links what is already compiled rather than unifying
-      # features anew. inferlet holds the workspace's one doctest.
+        id: workspace-build
+        shell: bash
+        run: |
+          cargo build --workspace --all-targets --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda \
+            --message-format=json-render-diagnostics |
+            jq -ers '
+              map(select(.reason == "compiler-artifact" and .target.name == "backend_cerebras"
+                and .target.kind == ["lib"] and .profile.test and .executable != null))
+              | if length == 1 then .[0].executable
+                else error("expected one backend_cerebras unit test binary") end
+            ' > "$RUNNER_TEMP/backend-cerebras-test"
+      # The unit tests share the planner cache within one process. Run the
+      # binary from the workspace build so it uses the same features.
+      - name: test backend-cerebras (unit)
+        timeout-minutes: 60
+        working-directory: crates/backend-cerebras
+        run: /usr/bin/time -v timeout --kill-after=10s 59m "$(cat "$RUNNER_TEMP/backend-cerebras-test")" --test-threads=2
+      # nextest keeps the other binaries running side by side.
       # Left out: backend-xla's a_masked_prompt_runs_the_ladders_programs lays
       # every ladder program of a 0.8B hybrid over a dry device, 14.7 GB
       # resident at its peak, past what a 16 GB runner holds beside the other
       # binaries (it lost the runner); the TPU gate runs it.
-      - name: cargo test
+      - name: test workspace with nextest
+        if: ${{ !cancelled() && steps.workspace-build.outcome == 'success' }}
         run: |
           cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --no-fail-fast \
-            -E 'not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs))'
+            -E 'not (package(backend-cerebras) & kind(lib)) &
+                not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs))'
           cargo test --doc -p inferlet
       # The C library from C: its header compiles warning-free, its version
       # matches the library's, and a refused boot reports why.
@@ -279,7 +294,7 @@ jobs:
         working-directory: packages/kotlin
 
   browser:
-    name: "browser: wasm32 lint → Tint → serve in Chromium"
+    name: "browser: wasm32 lint → serve in Chromium"
     needs: languages
     runs-on: ubuntu-latest
     steps:
@@ -320,14 +335,13 @@ jobs:
       - run: |
           npm install --prefix tests/browser/tools playwright@1.63.0
           npx --prefix tests/browser/tools playwright install --with-deps chromium
-      - name: wasm32 lint
-        run: ./scripts/browser-check.sh
-      - name: kernels through Tint
-        run: |
-          cargo run -q -p backend-gpu --features wgsl --example dump_wgsl -- crates/backend-gpu/tools/wgsl
-          node tests/browser/tools/headless.mjs . crates/backend-gpu/tools/wgsl-check.html --timeout 900000
-        env:
-          PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
+      - uses: taiki-e/install-action@nextest
+      - name: wasm32, native and JavaScript lint
+        run: ./scripts/browser-check.sh lint
+      - name: test native WebGPU
+        run: ./scripts/browser-check.sh test
+      - name: build and run native WebGPU doctests
+        run: ./scripts/browser-check.sh doctest
       # The tab boots a random-weight miniature on SwiftShader; the artifact
       # is what `ztensor import --platform wgpu` packs.
       - name: serve in Chromium
@@ -353,6 +367,31 @@ jobs:
             "tests/browser/transport.html?n=20&model=models/tiny.wgpu.zt" \
             "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.wgpu.zt&config=budget_device%20%3D%20%221GiB%22%2C%20measure%20%3D%20false" \
             "tests/browser/server.html?model=models/tiny.wgpu.zt&measure=false"
+        env:
+          PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
+
+  browser-tint:
+    name: "browser: validate WGSL through Tint"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          features: wgpu
+          cache-key: ${{ runner.os }}-tint
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: bash scripts/ci/disable-microsoft-apt-source.sh
+      - run: |
+          npm install --prefix tests/browser/tools playwright@1.63.0
+          npx --prefix tests/browser/tools playwright install --with-deps chromium
+      - name: compile WGSL exporter
+        run: cargo build -p backend-gpu --features wgsl --example dump_wgsl
+      - name: kernels through Tint
+        run: |
+          target/debug/examples/dump_wgsl crates/backend-gpu/tools/wgsl
+          node tests/browser/tools/headless.mjs . crates/backend-gpu/tools/wgsl-check.html --timeout 900000
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
 
