@@ -1,9 +1,20 @@
 # Florence-2 (`microsoft/Florence-2-base`, `microsoft/Florence-2-large`) as
 # a family: `def model(size, ...)` is the program its arguments name
-# (`-a size=base`), `florence2(c)` the model of dimensions `c`. A 4-stage
-# DaViT dual-attention vision encoder (spatial and channel blocks, 2D
-# separable row/column position embeddings, a linear image projection; the
-# part `vision`) feeds a post-LN BART encoder-decoder with cross-attention.
+# (`-a size=base`), `florence2(c)` the model of dimensions `c`. Three
+# readings:
+#
+# - `see`: a still's pixels, stretched to the tower's square, through the
+#   DaViT tower (overlapping strided convolutions, each block a depthwise
+#   convolution before its window or channel attention and one before its
+#   MLP), its position and time embeddings and its projection: `"mean"`,
+#   the mean of the still's rows, and `"image"`, its rows in raster order.
+#   The encoder reads the mean first, then the rows.
+# - `encode`: BART's encoder over one lane, a still's rows (the `"image"`
+#   input, where `"still"` marks them) ahead of the text's tokens, at the
+#   positions from 0.
+# - `decode`: BART's decoder over its own rows, the encoder's rows the
+#   `"memory"` stream's input, one attention group.
+#
 # Its weights state no dtype: the deployment's precisions hold them;
 # imported to a target, the table and the tower stay at the compute dtype.
 # Its kv rows are kept at the `kv_dtype` it is given, else at the
@@ -12,7 +23,7 @@
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
-load("./lib/nn.poem", "layernorm")
+load("./lib/nn.poem", "conv3d", "layernorm")
 
 # BART's tokenizer as Florence-2 ships it: byte-level BPE (GPT-2's split),
 # its ends pinned where the release spells them, `<s>` before a text and
@@ -30,88 +41,170 @@ TOKENIZER = tokenizer.byte_bpe(
     roles = {"bos": "<s>", "eos": "</s>"},
 )
 
+# The release's normalization of a still's channels, each in [0, 1].
 MEAN = [0.485, 0.456, 0.406]
 STD = [0.229, 0.224, 0.225]
 
-def image(v):
-    """How a still is cut: into `v.patch`-pixel patches, a token each."""
-    return media.image(
-        patch = v.patch,
-        block = 1,
-        mrope = False,
-        mean = MEAN,
-        std = STD,
-    )
+# Each stage's patch embedding: its kernel, stride and padding, overlapping.
+STEMS = [(7, 4, 3), (3, 2, 1), (3, 2, 1), (3, 2, 1)]
 
-def davit_subblock(dim, heads, eps):
-    hd = dim // heads
-    sm_scale = f32(1.0 / f32(sqrt(hd)))
-    s = struct(
-        attn_norm = layernorm(dim, eps = eps),
+def gcd(a, b):
+    for _ in range(64):
+        if b == 0:
+            break
+        a, b = b, a % b
+    return a
+
+def stage_sides(side):
+    """The side of each stage's plane of a `side x side` still."""
+    out = []
+    for kernel, stride, pad in STEMS:
+        if side % stride != 0:
+            fail("a DaViT stage halves its plane evenly: a side of {} by {}".format(side, stride))
+        side = (side + 2 * pad - kernel) // stride + 1
+        out.append(side)
+    return out
+
+def window_share(side, window):
+    """The share of its rows a `side x side` plane pads to in whole windows."""
+    padded = (side + window - 1) // window * window
+    num, den = padded * padded, side * side
+    g = gcd(num, den)
+    return [num // g, den // g]
+
+def normalized(x):
+    """The pixel rows `x`, in [-1, 1] as a picture is handed to a model,
+    normalized as the release's processor does."""
+    planes = ops.gather.split_cols(x, [1, 1, 1])
+    return ops.gather.concat_cols([
+        p * (0.5 / std) + (0.5 - mean) / std
+        for p, mean, std in zip(planes, MEAN, STD)
+    ])
+
+def depthwise_residual(dim):
+    """`x` plus its channels each convolved alone by a 3 x 3 kernel."""
+    shape = conv([3, 3], [1, 1], [1, 1], depthwise = True)
+    s = struct(dw = conv3d(1, dim, 9, dtype.bf16, bias = dtype.f32))
+
+    def forward(s, x, grid):
+        return residual_add(s.dw(x, grid, shape)[0], x)
+
+    return module(s, forward)
+
+def attention_parts(dim, eps):
+    return dict(
+        norm = layernorm(dim, eps = eps),
         qkv = linear(dim, 3 * dim, bias = True, group = "tower"),
         proj = linear(dim, dim, bias = True, group = "tower"),
+    )
+
+def window_attention(dim, heads, eps, side, window):
+    """Attention within `window x window` windows of the normed plane,
+    padded with zeros at its bottom and right to whole windows, the padding
+    attended as the release attends it and cropped after."""
+    hd = dim // heads
+    share = window_share(side, window)
+    s = struct(**attention_parts(dim, eps))
+
+    def forward(s, x, grid):
+        rows, bounds = ops.conv.windows(s.norm(x), grid, [window, window], share)
+        q, k, v = ops.gather.split_qkv(s.qkv(rows), dim, dim)
+        o = ops.attn.dense(q, k, v, bounds, hd, f32(1.0 / f32(sqrt(hd))))
+        return residual_add(s.proj(ops.conv.unwindows(o, grid, [window, window], share)), x)
+
+    return module(s, forward)
+
+def channel_attention(dim, groups, eps):
+    """Attention of each of a still's channels over the others of its group,
+    their scores the product of their planes."""
+    s = struct(**attention_parts(dim, eps))
+
+    def forward(s, x, grid):
+        q, k, v = ops.gather.split_qkv(s.qkv(s.norm(x)), dim, dim)
+        return residual_add(s.proj(ops.attn.channel(q, k, v, grid, dim // groups)), x)
+
+    return module(s, forward)
+
+def davit_block(dim, attention, eps):
+    """A DaViT block: a depthwise convolution before its attention and one
+    before its MLP, every step a residual."""
+    s = struct(
+        conv1 = depthwise_residual(dim),
+        attn = attention,
+        conv2 = depthwise_residual(dim),
         ffn_norm = layernorm(dim, eps = eps),
         fc1 = linear(dim, 4 * dim, bias = True, group = "tower"),
         fc2 = linear(4 * dim, dim, bias = True, group = "tower"),
     )
 
-    def forward(s, y, segments):
-        q, k, v = ops.gather.split_qkv(s.qkv(s.attn_norm(y)), dim, dim)
-        o = ops.attn.dense(q, k, v, segments, hd, sm_scale)
-        y = residual_add(s.proj(o), y)
-        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.ffn_norm(y)), False)), y)
+    def forward(s, x, grid):
+        x = s.conv2(s.attn(s.conv1(x, grid), grid), grid)
+        return residual_add(s.fc2(ops.elemwise.gelu(s.fc1(s.ffn_norm(x)), False)), x)
 
     return module(s, forward)
 
-def davit_pair(dim, heads, eps):
+def davit_stage(v, i, side):
+    """Stage `i`: its overlapping patch embedding, normed after in the first
+    stage and before in the others, then its pairs of a window block and a
+    channel block."""
+    kernel, stride, pad = STEMS[i]
+    shape = conv([kernel, kernel], [stride, stride], [pad, pad])
+    into, dim = v.dims[i - 1] if i > 0 else 3, v.dims[i]
+    blocks = []
+    for _ in range(v.depths[i]):
+        blocks.append(davit_block(dim, window_attention(dim, v.heads[i], v.eps, side, v.window), v.eps))
+        blocks.append(davit_block(dim, channel_attention(dim, v.heads[i], v.eps), v.eps))
     s = struct(
-        spatial = davit_subblock(dim, heads, eps),
-        channel = davit_subblock(dim, heads, eps),
+        proj = conv3d(into, dim, kernel * kernel, dtype.bf16, bias = dtype.f32),
+        norm = layernorm(into if i > 0 else dim, eps = v.eps),
+        blocks = blocks,
     )
 
-    def forward(s, y, segments):
-        return s.channel(s.spatial(y, segments), segments)
-
-    return module(s, forward)
-
-def davit_stage(in_dim, out_dim, heads, depth, prenorm, eps):
-    s = struct(
-        norm = layernorm(in_dim if prenorm else out_dim, eps = eps),
-        proj = linear(in_dim, out_dim, bias = True, group = "tower"),
-        blocks = [davit_pair(out_dim, heads, eps) for _ in range(depth)],
-    )
-
-    def forward(s, y, segments):
-        y = s.proj(s.norm(y)) if prenorm else s.norm(s.proj(y))
-        for b in s.blocks:
-            y = b(y, segments)
-        return y
+    def forward(s, x, grid):
+        if i > 0:
+            x = s.norm(x)
+        x, grid = s.proj(x, grid, shape)
+        if i == 0:
+            x = s.norm(x)
+        for block in s.blocks:
+            x = block(x, grid)
+        return (x, grid)
 
     return module(s, forward)
 
 def vision_tower(v, out_dim):
-    patch_w = 3 * v.patch * v.patch
-    last_dim = v.dims[-1]
-    stages = []
-    for i in range(len(v.dims)):
-        in_d = patch_w if i == 0 else v.dims[i - 1]
-        stages.append(davit_stage(in_d, v.dims[i], v.heads[i], v.depths[i], i > 0, v.eps))
+    sides = stage_sides(v.image_size)
+    side, last = sides[-1], v.dims[-1]
+    whole = [1, side, side]
     s = struct(
-        stages = stages,
-        pos_embed = weight([2 * v.pos_max, last_dim // 2]),
-        image_proj = linear(last_dim, out_dim, group = "tower"),
+        stages = [davit_stage(v, i, sides[i]) for i in range(len(v.dims))],
+        # the column's and the row's embedding of each cell, [last, side,
+        # side] flat (the importer): one row, a still's whole table, which
+        # its rows place anywhere
+        pos_embed = weight([1, last * side * side]),
+        time_embed = weight([last]),
+        image_proj = linear(last, out_dim, group = "tower"),
         image_proj_norm = layernorm(out_dim, eps = v.eps),
     )
 
-    def forward(s, inputs):
-        y = ops.gather.pixels(inputs.pixels(patch_w), MEAN, STD, "chw", 1)
-        segments = inputs.patch_segments()
-        grid = inputs.patch_positions()
+    def forward(s, arm):
+        grid = arm.grid()
+        x = normalized(arm.input("pixels", dtype.f32, "voxel", 3)).cast(dtype.bf16)
         for stage in s.stages:
-            y = stage(y, segments)
-        ids, _ = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "axes", v.pos_max)
-        y = residual_add(ops.gather.embed_concat(ids, s.pos_embed, 2 * v.pos_max), y)
-        return s.image_proj_norm(s.image_proj(y))
+            x, grid = stage(x, grid)
+
+        one, _ = ops.gather.split_cols(x, 1)
+        still, still_grid = ops.conv.pixel_unshuffle(one, grid, whole)
+        first, _ = ops.gather.split_cols(still, 1)
+        table = ops.gather.embed(fill_like(first, 0.0).cast(dtype.i32), s.pos_embed, 1)
+        pos, _ = ops.conv.pixel_shuffle(table, still_grid, whole)
+        # a still is one frame: the first row of the time table
+        x = add_bias(s.time_embed, residual_add(pos, x))
+
+        mean, _ = ops.conv.avg_down(x, grid, whole, side * side)
+        project = lambda rows: s.image_proj_norm(s.image_proj(rows))
+        output("mean", project(mean), grid = still_grid)
+        output("image", project(x), grid = grid)
 
     return module(s, forward)
 
@@ -153,16 +246,14 @@ def bart_encoder(c, n_layers):
         layers = [bart_encoder_layer(c) for _ in range(n_layers)],
     )
 
-    def forward(s, arm, is_enc, towered, shared):
+    def forward(s, arm, shared):
         g = struct(perm = arm.row_permutation(), csr = arm.group_indptr())
-        y = shared(arm.tokens())
-        if towered != None:
-            enc_media = is_enc & fact.media
-            y = ops.gather.scatter_live_rows(
-                towered.on(enc_media),
-                arm.patch_routes().on(enc_media),
-                y.on(enc_media),
-            ).everywhere().on(is_enc)
+        # A still's rows lead the text's in one sequence: the rows `"still"`
+        # marks (1) read the tower's, `"image"`; the rest their tokens'.
+        dt = s.emb_norm.w.dtype
+        still = arm.input("still", dtype.f32, "row", 1)
+        image = arm.input("image", dt, "row", c.d_model)
+        y = ops.elemwise.select(still, image, shared(arm.tokens()))
         pos = ops.gather.embed(arm.positions(), s.pos_embed, c.max_pos)
         y = s.emb_norm(residual_add(y, pos))
         for layer in s.layers:
@@ -252,13 +343,13 @@ def florence2(c, layers = None):
     )
 
     def forward(s, inputs):
-        switch("reading", ["encode", "decode"])
+        switch("reading", ["see", "encode", "decode"])
         switch("stream", ["tokens", "memory"])
-        is_enc = fact.switch("reading", "encode")
-        enc_arm = inputs.on(is_enc)
-        towered = s.tower(enc_arm) if s.tower != None else None
-        s.encoder(enc_arm, is_enc, towered, s.shared)
-        s.decoder(inputs.on(fact.switch("reading", "decode")), s.shared)
+        reading = lambda name: inputs.on(fact.switch("reading", name))
+        if s.tower != None:
+            s.tower(reading("see"))
+        s.encoder(reading("encode"), s.shared)
+        s.decoder(reading("decode"), s.shared)
 
     # Imported to `target`, as the older package lays the family out: the
     # encoder's and decoder's projections at the target; the table and the
@@ -271,7 +362,6 @@ def florence2(c, layers = None):
         forward,
         dims = c,
         parts = {"vision": "tower"},
-        media = {"vision": image(c.vision)},
         precisions = precisions,
     )
 
@@ -291,9 +381,8 @@ SIZES = {
             dims = [128, 256, 512, 1024],
             heads = [4, 8, 16, 32],
             depths = [1, 1, 9, 1],
-            patch = 7,
+            window = 12,
             image_size = 768,
-            pos_max = 50,
             eps = 1e-5,
         ),
     ),
@@ -311,9 +400,8 @@ SIZES = {
             dims = [256, 512, 1024, 2048],
             heads = [8, 16, 32, 64],
             depths = [1, 1, 9, 1],
-            patch = 7,
+            window = 12,
             image_size = 768,
-            pos_max = 50,
             eps = 1e-5,
         ),
     ),
@@ -331,9 +419,8 @@ SIZES = {
             dims = [64, 128, 128, 256],
             heads = [2, 4, 4, 8],
             depths = [1, 1, 1, 1],
-            patch = 7,
-            image_size = 112,
-            pos_max = 32,
+            window = 4,
+            image_size = 128,
             eps = 1e-5,
         ),
     ),
