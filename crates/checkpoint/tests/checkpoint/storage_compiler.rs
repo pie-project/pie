@@ -507,7 +507,7 @@ fn a_serving_target_refuses_the_encode_a_conversion_target_runs() {
         .count();
     assert_eq!(
         encodes, 1,
-        "the conversion plan carries the encode, so `pie model import` writes \
+        "the conversion plan carries the encode, so `ztensor import` writes \
          the codes the load now insists on"
     );
 }
@@ -2311,7 +2311,7 @@ fn a_rank_3_bank_encodes_and_its_scales_keep_the_expert_axis() {
 
 /// An MLX affine bank is grouped by 32, 64 or 128 columns: its scales and
 /// zero points are laid a group each, by the group its spec states (a
-/// 2-bit bank at 32 or 128 used to be laid as if grouped by 64).
+/// 2-bit bank at 32 or 128 too).
 fn an_affine_encode_lays_its_scales_by_the_group_it_states() {
     for (bits, group) in [(2u8, 32u32), (2, 64), (2, 128), (4, 32), (4, 64), (8, 64)] {
         let spec = QuantSpec {

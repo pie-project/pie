@@ -749,10 +749,7 @@ impl ModelConfig {
     }
 }
 
-/// `[runtime]`. `runtime.submit_deadline` and `runtime.silence_timeout` were
-/// removed (no lane is dropped from a frame, and no process terminated, on
-/// a timer any more): a config that still carries either is refused at load
-/// as an unknown field. To migrate, delete the line.
+/// `[runtime]`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -1305,16 +1302,8 @@ mod tests {
         assert!(Config::parse(MINIMAL_METAL).unwrap().routes.is_empty());
     }
 
-    #[test]
-    fn a_driver_is_no_key_of_the_model() {
-        let why =
-            Config::parse(&MINIMAL_METAL.replace("[model]\n", "[model]\ndriver = \"chatml\"\n"))
-                .unwrap_err();
-        assert!(format!("{why:#}").contains("driver"), "{why:#}");
-    }
-
-    /// `[model]` holds four keys: `name`, `arch`, `args`, `weights`; each the
-    /// older configs stated beside them is an unknown key.
+    /// `[model]` holds four keys: `name`, `arch`, `args`, `weights`; any
+    /// other is an unknown key.
     #[test]
     fn the_model_is_named_by_its_arch_args_and_weights() {
         let cfg = Config::parse(&MINIMAL_METAL.replace(
@@ -1330,27 +1319,12 @@ mod tests {
         let unstated = Config::parse(MINIMAL_METAL).unwrap();
         let why = unstated.model.arch().unwrap_err().to_string();
         assert!(why.contains("--arch"), "{why}");
-        for (key, line) in [
-            ("spec", "spec = \"qwen35(size=d0p8b)\""),
-            ("source", "source = \"./x.zt\""),
-            ("driver", "driver = \"chatml\""),
-            ("driver_args", "driver_args = { thinks = false }"),
-            ("kv_dtype", "kv_dtype = \"e4m3\""),
-            ("weight_precision", "weight_precision = \"bf16\""),
-            ("skip_parts", "skip_parts = [\"vision\"]"),
-            ("drafter", "drafter = \"mtp\""),
-            (
-                "rope_scaling",
-                "rope_scaling = { rope_type = \"yarn\", factor = 4 }",
-            ),
-        ] {
-            let stated = MINIMAL_METAL.replace("[model]\n", &format!("[model]\n{line}\n"));
-            let why = Config::parse_file(&stated, None).unwrap_err();
-            assert!(
-                format!("{why:#}").contains(&format!("unknown key `model.{key}`")),
-                "{key}: {why:#}"
-            );
-        }
+        let stated = MINIMAL_METAL.replace("[model]\n", "[model]\ndtype = \"bf16\"\n");
+        let why = Config::parse_file(&stated, None).unwrap_err();
+        assert!(
+            format!("{why:#}").contains("unknown key `model.dtype`"),
+            "{why:#}"
+        );
         let kv = MINIMAL_METAL.replace("[model]\n", "[model]\nargs = { kv_dtype = \"q9\" }\n");
         assert!(Config::parse(&kv).is_err());
     }

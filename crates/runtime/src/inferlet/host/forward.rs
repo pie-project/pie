@@ -2313,8 +2313,8 @@ mod tests {
         use std::sync::atomic::Ordering;
 
         for failed in [false, true] {
-            // The channel is visible before the native completion, which is
-            // the ready-Take path that used to remove an unresolved fire.
+            // The channel is visible before the native completion: a
+            // cancelled ready-Take keeps the unresolved fire.
             let mirror = crate::engine::channel::HostRing::new(4, 1)
                 .binding(engine::ChannelId(0))
                 .memory;

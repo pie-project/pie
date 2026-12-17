@@ -188,7 +188,7 @@ fn type_checks(
     }
     let metadata = checkpoint::file::zt::describe(src)
         .unwrap_or_else(|why| panic!("the source does not describe: {why}"));
-    // As `pie model import` lowers it: a streaming decode that encodes the
+    // As `ztensor import` lowers it: a streaming decode that encodes the
     // u4g64 codes on the way in (a serving plan never converts).
     let target = StorageTarget {
         tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,

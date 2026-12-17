@@ -603,8 +603,8 @@ impl Seq {
         lane
     }
 
-    /// The lane as the runtime fires it: legacy page ids in a degenerate
-    /// pool, slot refs (`tables`, `fixed`) in a shared one.
+    /// The lane as the runtime fires it: the slot's own pages in a pool the
+    /// load fixed, slot refs (`tables`, `fixed`) in a shared one.
     pub fn lane_of(&mut self, context: u32, word: u64, refs: &mut Refs, tokens: Vec<u32>) -> Lane {
         use engine::chunk::{SlotKind, SlotRole};
         let rows = tokens.len() as u32;

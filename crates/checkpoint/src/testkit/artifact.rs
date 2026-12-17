@@ -1,5 +1,5 @@
 //! A serving artifact made from a source container, for tests of any
-//! backend: what `pie model import` writes, without the model package's
+//! backend: what `ztensor import` writes, without the model package's
 //! own import or the hub.
 //!
 //! A deployment loads from a serving artifact, whose planes are stored as

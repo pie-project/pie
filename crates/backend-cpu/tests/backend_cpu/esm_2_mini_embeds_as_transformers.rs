@@ -4,8 +4,8 @@
 //! (`esm_2_mini_embeddings.f32`, drawn by `esm_2_mini_embeddings.py`), within
 //! the bf16 tolerance (relative L2 1e-2, cosine 0.999).
 //!
-//! What it holds the program to is the release's `token_dropout`, which the
-//! older package reads not: a `<mask>`'s row zeroed, and every row of a lane
+//! What it holds the program to is the release's `token_dropout`: a
+//! `<mask>`'s row zeroed, and every row of a lane
 //! scaled by `(1 - 0.15 * 0.8)` over the share of its rows that are not
 //! `<mask>`, the lane's `<cls>` and `<eos>` counted among them. The third
 //! lane masks one row of three and the first masks none (so it is scaled by

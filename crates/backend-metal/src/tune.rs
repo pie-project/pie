@@ -356,9 +356,10 @@ impl Measured {
                     },
                     baseline: f.get(6).and_then(|b| b.parse().ok()),
                     times,
-                    spread: f.get(8).and_then(|v| v.parse().ok()).ok_or(format!(
-                        "`{line}` states no spread (measured by an older pie); measure again"
-                    ))?,
+                    spread: f
+                        .get(8)
+                        .and_then(|v| v.parse().ok())
+                        .ok_or(format!("`{line}` states no spread; measure again"))?,
                 });
             }
         }

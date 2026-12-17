@@ -83,8 +83,8 @@ impl Deployment {
         let precisions = program.stored_precisions(src).map_err(|e| said(&e))?;
         let digest = program.digest().map_err(|e| said(&e))?;
         let drafters: Vec<String> = program.exclusive().iter().flatten().cloned().collect();
-        // A weightless part (a drafter's rows alone) is the model's own, as
-        // an older deployment drafting by itself states no drafter.
+        // A weightless part (a drafter's rows alone) is the model's own: a
+        // deployment drafting by itself states no drafter.
         let weightless = program.weightless();
         let (served_drafters, served_parts): (Vec<String>, Vec<String>) = parts
             .iter()
@@ -349,8 +349,7 @@ impl Deployment {
             .unwrap_or(&entry);
         let name = program_spelling(stem, program.args());
         // Naming none, it drafts by itself where it can (its weightless
-        // drafter), as an older deployment naming none did: not where a cut
-        // leaves it nothing to draft by.
+        // drafter): not where a cut leaves it nothing to draft by.
         let mut knobs = knobs(parts.clone());
         if deploy.drafter.is_none() {
             let weightless = program.weightless();
@@ -820,7 +819,7 @@ fn is_program(files: &[(String, String)]) -> bool {
 
 /// A models directory's files: its entries and families at the top (each
 /// one file, by its stem), and the `lib/` helpers, spelled `//lib/` as the
-/// helpers load each other. It holds no package of the older style.
+/// helpers load each other.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tree {
     pub packages: Vec<(String, Vec<(String, String)>)>,

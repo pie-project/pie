@@ -1797,41 +1797,6 @@ fn pattern_globals(builder: &mut GlobalsBuilder) {
         Ok(NoneType)
     }
 
-    // ---- Legacy pass constructor (concrete [u32; 3] dims, zero DimExpr) ----
-    fn launch_pass<'v>(
-        entry: &str,
-        grid: Star<'v>,
-        block: Star<'v>,
-        #[starlark(default = NoneOr::None)] args: NoneOr<UnpackList<Star<'v>>>,
-        #[starlark(default = 0)] max_dynamic_smem: i32,
-        #[starlark(default = 0)] shared_mem_bytes: i32,
-    ) -> anyhow::Result<LaunchPassValue> {
-        Ok(LaunchPassValue {
-            pass: LaunchPass {
-                source: String::new(),
-                entry: entry.to_owned(),
-                grid: unpack_dim3(grid)?,
-                block: unpack_dim3(block)?,
-                max_dynamic_smem: u32::try_from(max_dynamic_smem).unwrap_or(0),
-                shared_mem_bytes: u32::try_from(shared_mem_bytes).unwrap_or(0),
-                cluster: 0,
-                cooperative: false,
-                arch_accelerated: false,
-                programmatic: false,
-                constants: Vec::new(),
-                threadgroup_mem: Vec::new(),
-                tier: 0,
-                page_strides_slot: None,
-                args: unpack_launch_args(args)?,
-                native: None,
-            },
-            step_key: None,
-            plan_bytes: 0,
-            scratch_bytes: 0,
-            zeroed_bytes: 0,
-        })
-    }
-
     fn cuda_launch<'v>(
         binary: &str,
         #[starlark(default = NoneOr::None)] entry: NoneOr<&str>,

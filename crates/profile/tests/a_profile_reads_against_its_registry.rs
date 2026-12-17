@@ -950,7 +950,7 @@ fn a_device_file_states_its_rates_and_a_layer_above_replaces_them() {
 }
 
 /// A user's file a load rewrites keeps every key this pie reads (a person's
-/// own decisions) and drops, by name, each it no longer reads: a removed
+/// own decisions) and drops, by name, each it does not read: a removed
 /// decision in a table, one written dotted, a stale inline table (alone: the
 /// keys after it stay), a `[rates]` key of an old schema, a
 /// `provenance.measured` item naming a removed decision.

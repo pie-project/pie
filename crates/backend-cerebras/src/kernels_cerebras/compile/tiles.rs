@@ -219,8 +219,8 @@ pub fn stage(plan: &Plan, params: &dyn Params, out: &Path) -> R<()> {
     cut::cut(&spec, params, &Out::new(out)?)
 }
 
-/// The param the cut asks for by its earlier name (`layers.0.attn_norm`, `layers.0.qkv`,
-/// `layers.0.attn.o_bias`, `layers.0.attn.banks.qkv`, `layers.0.o_proj`) under poem3's module path
+/// The param the cut asks for by its own name (`layers.0.attn_norm`, `layers.0.qkv`,
+/// `layers.0.attn.o_bias`, `layers.0.attn.banks.qkv`, `layers.0.o_proj`) under the program's module path
 /// for it (`layers.0.attn_norm.w`, `layers.0.attn.qkv`, `layers.0.attn.o_proj.bias`,
 /// `layers.0.attn.o`), where `has` holds no param of the name itself.
 pub fn named(name: &str, has: &dyn Fn(&str) -> bool) -> Option<String> {

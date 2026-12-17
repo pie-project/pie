@@ -2,13 +2,11 @@
 //! The host's half of a host-bridged collective, off the encoding thread.
 //!
 //! A collective whose exchange runs on the host (a cross-host tensor-parallel
-//! group's `comm::HostBridge`) used to end the command buffer for it: the
-//! encoding thread drained the GPU, read the operand, ran the exchange, wrote
-//! the result, and only then encoded on. Every collective cost a drain and a
-//! cold restart of the queue, and the encoding of the work past it sat
-//! behind the network.
+//! group's `comm::HostBridge`) does not end the command buffer for it, which
+//! would cost a drain and a cold restart of the queue, the encoding of the
+//! work past it behind the network.
 //!
-//! Here the GPU holds the result's landing in the buffer instead, as MLX's
+//! The GPU holds the result's landing in the buffer instead, as MLX's
 //! fast synch does for its RDMA collectives: a fence kernel publishes the
 //! operand's staging (system-coherent) and a rising value to the context's
 //! fence word, a one-thread kernel spins on the context's landed word, and

@@ -1297,13 +1297,13 @@ mod tests {
         assert_eq!(carried.named["tokenizer_2"].role("end"), Some(a[0]));
         assert_eq!(carried.named["tokenizer"].role("end"), Some(258));
 
-        // An older one carries its first tokenizer alone: the other is
+        // One that carries its first tokenizer alone: the other is
         // missing, and asking for it says how to have it.
-        let older: Vec<_> = objects
+        let partial: Vec<_> = objects
             .into_iter()
             .filter(|(name, _)| name.starts_with("tokenizer/"))
             .collect();
-        let carried = boot(&older);
+        let carried = boot(&partial);
         assert_eq!(carried.named.keys().collect::<Vec<_>>(), ["tokenizer"]);
         let why = &carried.missing["tokenizer_2"];
         assert!(why.contains("tokenizer_2/tokenizer.json"), "{why}");

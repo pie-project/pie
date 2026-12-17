@@ -311,7 +311,7 @@ impl Reading {
             host[k]
                 .as_array()
                 .cloned()
-                .ok_or_else(|| format!("host.json: no `{k}` (compiled by an older build?)"))
+                .ok_or_else(|| format!("host.json: no `{k}`"))
         };
         let classes = list("classes")?
             .iter()

@@ -1,4 +1,4 @@
-//! What ERNIE 5.5 reads that the older package dropped, run on the host
+//! What ERNIE 5.5 reads, run on the host
 //! from `models/ernie5.poem` and set against its reference's formula
 //! (baidu/vLLM-ERNIE, `models/ernie5_5/nvidia`), computed here in the
 //! reference's order. Where a piece reads a layer's weights, the same check

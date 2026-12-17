@@ -1,7 +1,6 @@
 //! A weight turned by signs the program's state holds names them by their
 //! path when the program's frozen model is walked: the signs are one
-//! declaration wherever they are met, as in an older package's layout,
-//! though freezing moves them.
+//! declaration wherever they are met, though freezing moves them.
 
 use poem::star::{Knobs, Program, Source};
 
