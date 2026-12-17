@@ -195,8 +195,7 @@ template of its own.
 | `lfm2_moe_24b_a2b` | `driver = "lfm"` | `driver_args = { format = "lfm25" }` |
 | `lfm2_moe_24b_a2b_mini` | `driver = "lfm"` | `driver_args = { format = "lfm25" }` |
 | `lfm2_moe_8b_a1b` | `driver = "lfm"` | `driver_args = { format = "lfm2" }` |
-| `lfm3_1p7b` | `driver = "lfm"` | `driver_args = { format = "lfm3" }` |
-| `lfm3_1p7b_mini` | `driver = "lfm"` | `driver_args = { format = "lfm3" }` |
+| `lfm3` | `driver = "lfm"` | `driver_args = { format = "lfm3" }` |
 | `llama1_13b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
 | `llama1_30b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |
 | `llama1_65b` | `driver = "turns"` | `driver_args = { stop = "</s>" }` |

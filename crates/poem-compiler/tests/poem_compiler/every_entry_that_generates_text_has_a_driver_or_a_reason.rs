@@ -207,7 +207,8 @@ fn root() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
 }
 
-/// The entries of `models/`: the files that bind `MODEL`.
+/// The entries of `models/`: the files that bind `MODEL` or define a
+/// family's `def model(...)`.
 fn entries() -> BTreeSet<String> {
     let dir = root().join("models");
     std::fs::read_dir(&dir)
@@ -221,7 +222,7 @@ fn entries() -> BTreeSet<String> {
                 .to_string();
             let text = std::fs::read_to_string(&path).ok()?;
             text.lines()
-                .any(|line| line.starts_with("MODEL = "))
+                .any(|line| line.starts_with("MODEL = ") || line.starts_with("def model("))
                 .then_some(name)
         })
         .collect()
@@ -251,9 +252,15 @@ fn every_entry_that_generates_text_has_a_driver_or_a_reason() {
     let entries = entries();
     let table = table();
     let mut said = BTreeSet::new();
+    let mut rows = BTreeSet::new();
     for (entry, driver, args) in &table {
-        assert!(entries.contains(entry), "the table's `{entry}` is no entry");
-        assert!(said.insert(entry.clone()), "`{entry}` has two rows");
+        // A family's row names it, or one of its sizes (`lfm2_moe(size=8b_a1b)`).
+        let stem = entry
+            .split_once('(')
+            .map_or(entry.as_str(), |(stem, _)| stem);
+        assert!(entries.contains(stem), "the table's `{entry}` is no entry");
+        assert!(rows.insert(entry.clone()), "`{entry}` has two rows");
+        said.insert(stem.to_string());
         assert!(
             root()
                 .join("drivers")
