@@ -200,7 +200,7 @@ impl Weights {
             .collect();
         emit::write(
             &path,
-            &Records::of("cuda"),
+            &Records::canonical(),
             &BTreeMap::new(),
             4096,
             &objects,

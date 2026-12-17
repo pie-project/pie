@@ -4,7 +4,7 @@
 //! checkpoint that stores it; a test without one names the precision of each
 //! group itself, after an `@`:
 //! `{deployment}@{group}={precision},...`, e.g.
-//! `gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4`. A group is a group of the
+//! `gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4`. A group is a group of the
 //! program's weights, or every weight whose name ends so (`.gate_up.gate`),
 //! the later over the earlier; a group not named is bf16.
 

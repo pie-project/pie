@@ -1,7 +1,7 @@
-# TRANSITION ONLY: the Nemotron ASR family sits under `lib/` (the shared helpers' place) while `../nemotron_asr.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/nemotron_asr.poem`.
-#
-# Nemotron-3.5 ASR Streaming (`nvidia/nemotron-3.5-asr-streaming-0.6b`) as a
-# program: `nemotron_asr(c)` is the model a size's entry binds. A streaming
+# The Nemotron-3.5 ASR Streaming family
+# (`nvidia/nemotron-3.5-asr-streaming-0.6b`): `def model(size, ...)` is the
+# program its arguments name (`-a size=0p6b`), `nemotron_asr(c)` the model of
+# dimensions `c`, read onto by `importers/nemotron_asr.star`. A streaming
 # FastConformer encoder (8x depthwise-separable 2D subsampling,
 # relative-position attention by chunks of rows over a window of chunks
 # before, a causal k=9 depthwise convolution with a LayerNorm), a 2-layer LSTM RNNT prediction
@@ -19,11 +19,7 @@
 
 load(
     "./lib/conformer.poem",
-    "ATTN_HF",
     "conformer_encoder",
-    "read_biased",
-    "read_conformer_layer",
-    "read_subsampler",
     "subsampler",
     "transducer_decoder",
 )
@@ -60,33 +56,6 @@ def prompt_projector(c):
 
     return module(s, forward)
 
-def read_prompt(b, p, c):
-    """Transformers' `prompt_projector.`: `linear_1` [ffn, enc_dim + prompts]
-    cut into the rows' columns and the prompt's column."""
-    name = "prompt_projector.linear_1.weight"
-    b.read_over(p.linear_1, name, lambda x: x.slice(1, 0, c.enc_dim))
-    b.read_over(p.prompt_1, name, lambda x: x.slice(1, c.enc_dim + c.prompt, 1).transmute([c.prompt_ffn], stored(name)))
-    b.read_over(p.bias_1, "prompt_projector.linear_1.bias", lambda x: x)
-    read_biased(b, p.linear_2, "prompt_projector.linear_2")
-
-def read_hf(b, s, c):
-    stems = ["conv_in", "layers.0.depthwise_conv", "layers.0.pointwise_conv", "layers.1.depthwise_conv", "layers.1.pointwise_conv"]
-    read_subsampler(b, s.conv, ["encoder.subsampling." + stem for stem in stems], names = NAMES)
-    read_biased(b, s.conv.out, "encoder.subsampling.linear")
-    for l, layer in enumerate(s.encoder.layers):
-        p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
-        read_conformer_layer(b, layer, p, ATTN_HF, "conv.norm")
-    read_prompt(b, s.encoder.prompt, c)
-    read_biased(b, s.encoder.proj, "encoder_projector")
-    b.read(s.decoder.embed, "decoder.embedding.weight")
-    for i, cell in enumerate(s.decoder.cells):
-        b.read(cell.ih.w, "decoder.lstm.weight_ih_l{}".format(i))
-        b.read(cell.ih.bias, "decoder.lstm.bias_ih_l{}".format(i))
-        b.read(cell.hh.w, "decoder.lstm.weight_hh_l{}".format(i))
-        b.read(cell.hh.bias, "decoder.lstm.bias_hh_l{}".format(i))
-    read_biased(b, s.decoder.dec_proj, "decoder.decoder_projector")
-    read_biased(b, s.decoder.joint_head, "joint.head")
-
 def nemotron_asr(c):
     """The Nemotron ASR model of dimensions `c`; its tokenizer where
     `c.tokenizer_vocab` states the release's id count."""
@@ -105,18 +74,67 @@ def nemotron_asr(c):
         s.encoder(reading("audio.encode"))
         s.decoder(reading("decode"))
 
-    def checkpoints(b, s):
-        if s.tokenizer != None:
-            b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-        return [
-            checkpoint(
-                "hf",
-                recognizes = lambda ckpt: has("prompt_projector.linear_1.weight") and has("joint.head.weight") and has("decoder.lstm.weight_ih_l0"),
-                extra = lambda b, s: read_hf(b, s, c),
-            ),
-        ]
-
     def precisions(target):
         return {"dense": compute(target)}
 
-    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
+    return program(s, forward, precisions = precisions, dims = c)
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Nemotron-3.5 ASR Streaming 0.6B (`nvidia/nemotron-3.5-asr-streaming-0.6b`); its language prompt at `default_prompt_id`, the release's auto-detection.
+    "0p6b": struct(
+        vocab = 13088,
+        enc_dim = 1024,
+        enc_heads = 8,
+        enc_ffn = 4096,
+        enc_layers = 24,
+        conv_kernel = 9,
+        chunk = 4,
+        left_chunks = 14,
+        conv_ch = 256,
+        sub_bands = 17,
+        dec_dim = 640,
+        dec_layers = 2,
+        eps = 1e-5,
+        prompts = 128,
+        prompt_ffn = 2048,
+        prompt = 101,
+        tokenizer_vocab = 13089,
+    ),
+    # A miniature: no release, narrow and two layers, no tokenizer.
+    "mini": struct(
+        vocab = 4096,
+        enc_dim = 256,
+        enc_heads = 4,
+        enc_ffn = 512,
+        enc_layers = 2,
+        conv_kernel = 9,
+        chunk = 4,
+        left_chunks = 14,
+        conv_ch = 64,
+        sub_bands = 17,
+        dec_dim = 256,
+        dec_layers = 2,
+        eps = 1e-5,
+        prompts = 16,
+        prompt_ffn = 128,
+        prompt = 5,
+    ),
+}
+
+def model(size = "0p6b", prompt = None):
+    """Nemotron-3.5 ASR Streaming of the size `size` names (`SIZES`), its
+    language prompt the id `prompt` where it is given (the release's
+    auto-detection where not)."""
+    if size not in SIZES:
+        fail("Nemotron ASR is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if prompt != None:
+        c = amended(c, prompt = prompt)
+    return nemotron_asr(c)

@@ -3,7 +3,7 @@
 
 use backend_cpu::Forward;
 use backend_cpu::forward::{StreamLane, StreamStep, Values};
-use poem::star::{Knobs, Program, Source};
+use poem::star::{Knobs, Source};
 use poem_ir::{Platform, Request, ValueId};
 
 /// The columns each row holds.
@@ -35,8 +35,8 @@ pub struct Schedule {
 
 impl Schedule {
     pub fn of(entry: &str) -> Schedule {
-        let trace = Program::open(&Source::dir(models()), entry)
-            .expect("the entry opens")
+        let trace = poem_compiler::catalog::open_spelled(&Source::dir(models()), entry)
+            .unwrap_or_else(|why| panic!("{entry}: {}", why.0))
             .trace(entry, Platform::Cerebras, &Knobs::default())
             .expect("the entry traces");
         let word = (trace.facts).word(&Request::new(1, false).switched("reading", "schedule"));

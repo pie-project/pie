@@ -781,6 +781,8 @@ pub struct Program {
     /// The `checkpoints(b, s, m)` of the importer that reads a release onto
     /// it ([`importer_at`]), where there is one.
     importer: Option<OwnedFrozenValue>,
+    /// The file that importer was read from.
+    importer_file: Option<std::path::PathBuf>,
     /// Whether its entry's `model(...)` takes a `kv_dtype`.
     takes_kv: bool,
     modules: BTreeMap<String, FrozenModule>,
@@ -860,7 +862,7 @@ impl Shelf {
 
     /// [`Program::open_with_args`].
     pub fn open_with_args(&mut self, entry: &str, args: &Args) -> anyhow::Result<Program> {
-        Program::opened(&self.source, entry, args, &mut self.library)
+        Program::opened(&self.source, entry, args, None, &mut self.library)
     }
 }
 
@@ -880,16 +882,38 @@ impl Program {
             source,
             entry,
             args,
+            None,
+            &mut crate::star::package::Evaluated::default(),
+        )
+    }
+
+    /// [`Program::open_with_args`], a release read onto it by
+    /// `importers/<entry's stem>.star` under `importers`, where there is one,
+    /// whatever `source` holds: for an entry held in memory, which has no
+    /// importer beside it.
+    pub fn open_with_importers(
+        source: &Source,
+        entry: &str,
+        args: &Args,
+        importers: &std::path::Path,
+    ) -> anyhow::Result<Program> {
+        Program::opened(
+            source,
+            entry,
+            args,
+            Some(importers),
             &mut crate::star::package::Evaluated::default(),
         )
     }
 
     /// [`Program::open_with_args`], the library files `library` holds
-    /// evaluated already not evaluated again, and those it lacks left in it.
+    /// evaluated already not evaluated again, and those it lacks left in it;
+    /// its importer looked for under `importers` where that is given.
     fn opened(
         source: &Source,
         entry: &str,
         args: &Args,
+        importers: Option<&std::path::Path>,
         library: &mut crate::star::package::Evaluated,
     ) -> anyhow::Result<Program> {
         // An in-memory source without the importer's codecs is read with the
@@ -940,9 +964,11 @@ impl Program {
         // Read once to check it and name its tokenizers, the dtypes a
         // deployment states not known yet: a trace reads it again with them.
         let (modules, order, model) = evaluate(source, &key, args, &Knobs::default(), library)?;
-        let importer = importer_at(source, &key)
-            .map(|file| imported_by(&file))
-            .transpose()?;
+        let importer_file = match importers {
+            Some(dir) => importer_in(dir, &key),
+            None => importer_at(source, &key),
+        };
+        let importer = importer_file.as_deref().map(imported_by).transpose()?;
         let (tokenizers, read) = stated_of(&key, &model, importer.as_ref(), None)?;
         let mut parts = PartReads::new();
         let declared = declared_parts(&model);
@@ -1065,6 +1091,7 @@ impl Program {
             entry: key,
             args: args.clone(),
             importer,
+            importer_file,
             takes_kv,
             modules,
             order,
@@ -1181,6 +1208,33 @@ impl Program {
         self.modules
             .get(file)
             .is_some_and(|m| m.names().any(|n| n.as_str() == name))
+    }
+
+    /// The sizes the entry's family states: its top-level `SIZES` dict's
+    /// keys, in its order, each what `-a size=...` names; none where it binds
+    /// no such dict (an entry of one size, or none).
+    #[must_use]
+    pub fn sizes(&self) -> Vec<String> {
+        let Some(sizes) = self
+            .modules
+            .get(&self.entry)
+            .filter(|m| m.names().any(|n| n.as_str() == "SIZES"))
+            .and_then(|m| m.get("SIZES").ok())
+        else {
+            return Vec::new();
+        };
+        starlark::values::dict::DictRef::from_value(sizes.value())
+            .map(|d| {
+                d.keys()
+                    .filter_map(|k| k.unpack_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The program its entry makes of `args` in place of its own.
+    pub fn with_args(&self, args: &Args) -> anyhow::Result<Program> {
+        Program::open_with_args(&self.source, &self.entry, args)
     }
 
     /// The model's tokenizers: each field of its state that holds one, by the
@@ -1423,7 +1477,7 @@ impl Program {
     /// The importer that reads a release onto this program, where there is
     /// one ([`importer_at`]).
     pub fn importer(&self) -> Option<std::path::PathBuf> {
-        importer_at(&self.source, &self.entry)
+        self.importer_file.clone()
     }
 
     /// [`Program::import_lowered`], the release read by the importer at
@@ -1591,6 +1645,12 @@ impl Program {
                         groups: Vec::new(),
                     });
                 }
+                // A weight whose values the program states is pushed from
+                // them (above), not read again as stored.
+                reads.retain(|read| match read {
+                    formats::Read::Own(w) => !stated.iter().any(|t| t.name == w.name),
+                    _ => true,
+                });
                 return build(reads);
             }
             formats::READS.with(|r| r.borrow_mut().clear());
@@ -2240,16 +2300,60 @@ impl Program {
             return Ok(None);
         };
         // (a target of no groups, which the model's policy lays out as is)
-        let stated = self
-            .model
-            .value()
-            .downcast_ref::<FrozenModel>()
-            .expect("a program's `MODEL` is a model")
-            .precisions
-            .to_value();
-        if affine_group(target).is_none() && stated.is_none() {
+        if affine_group(target).is_none() && self.frozen_model().precisions.to_value().is_none() {
             return Ok(None);
         }
+        self.first_laid(knobs, |path, leaf, dtype| {
+            if leaf.dtype.is_some() {
+                return None;
+            }
+            let group = affine_group(dtype)?;
+            let k = *leaf.kind.shape().last()?;
+            (!k.is_multiple_of(group)).then(|| {
+                format!(
+                    "`{path}` contracts over {k}, which is not a whole number of the \
+                     {group}-code groups {dtype:?} holds it in"
+                )
+            })
+        })
+    }
+
+    /// The first weight the program declares at a quantized dtype that
+    /// `knobs`' target would lay out at another quantized one (its group's
+    /// dtype as the model's `precisions(target)` states it, else the
+    /// target), named with both: the declaration holds the weight, so a
+    /// target quantizing it otherwise is refused, never silently passed
+    /// over. A weight declared at a compute dtype (`dtype.bf16`), or a
+    /// target laying it out at one, is no conflict. `None` where there is
+    /// none, or no target.
+    pub fn contradicted(&self, knobs: &Knobs) -> anyhow::Result<Option<String>> {
+        if knobs.weights.is_none() {
+            return Ok(None);
+        }
+        let quantized = |dtype: Dtype| crate::compute_dtype(dtype) != Some(dtype);
+        self.first_laid(knobs, |path, leaf, laid| {
+            let declared = leaf.dtype?.dtype;
+            (quantized(declared) && quantized(laid) && declared != laid).then(|| {
+                format!(
+                    "`{path}` is declared at {declared:?}, and the target would hold it \
+                     at {laid:?}"
+                )
+            })
+        })
+    }
+
+    /// The first finding `visit` makes of a leaf weight of a part `knobs`
+    /// serves and `knobs.precisions` holds none of, given the dtype its
+    /// target lays it out at: its group's as the model's `precisions(target)`
+    /// states it, else the target. `None` with no target.
+    fn first_laid(
+        &self,
+        knobs: &Knobs,
+        mut visit: impl FnMut(&str, &crate::star::module::DeferredLeaf, Dtype) -> Option<String>,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(target) = knobs.weights else {
+            return Ok(None);
+        };
         let knobs = self.resolved(knobs);
         let (_, _, model) = evaluate(
             &self.source,
@@ -2276,28 +2380,16 @@ impl Program {
         leaves(state, "", &mut found);
         for (path, leaf) in found {
             let under = |field: &&String| path == **field || path.starts_with(&format!("{field}."));
-            if leaf.dtype.is_some()
-                || knobs.precisions.contains_key(&path)
-                || unserved.iter().any(under)
-            {
+            if knobs.precisions.contains_key(&path) || unserved.iter().any(under) {
                 continue;
             }
-            let dtype = leaf
+            let laid = leaf
                 .group
                 .as_ref()
                 .and_then(|g| policy.get(g))
                 .map_or(target, |p| p.dtype);
-            let Some(group) = affine_group(dtype) else {
-                continue;
-            };
-            let shape = leaf.kind.shape();
-            if let Some(&k) = shape.last()
-                && !k.is_multiple_of(group)
-            {
-                return Ok(Some(format!(
-                    "`{path}` contracts over {k}, which is not a whole number of the \
-                     {group}-code groups {dtype:?} holds it in"
-                )));
+            if let Some(why) = visit(&path, leaf, laid) {
+                return Ok(Some(why));
             }
         }
         Ok(None)
@@ -3112,8 +3204,16 @@ fn evaluate(
         .map(|file| (file.clone(), library.modules[file].clone()))
         .collect();
     // Every file but the entry is a library: a family's file and the
-    // helpers under `lib/` alike stay evaluated for the next entry.
-    library.modules.retain(|file, _| file != key);
+    // helpers under `lib/` alike stay evaluated for the next entry. A
+    // library over the entry (a family loading another's file, opened as an
+    // entry here) goes with it, as its loads name a file no longer held.
+    let over: Vec<String> = library
+        .modules
+        .keys()
+        .filter(|file| library.order_of(file).iter().any(|f| f == key))
+        .cloned()
+        .collect();
+    library.modules.retain(|file, _| !over.contains(file));
     let model = entry_model(&modules[key], key, args)?;
     if model.value().downcast_ref::<FrozenModel>().is_none() {
         anyhow::bail!(
@@ -3211,11 +3311,14 @@ fn importer_at(source: &Source, entry: &str) -> Option<std::path::PathBuf> {
     let Source::Dir(models) = source else {
         return None;
     };
+    importer_in(&models.parent()?.join("importers"), entry)
+}
+
+/// The importer of the entry `entry` in the directory of importers
+/// `importers`: `<its stem>.star` there, where there is one.
+fn importer_in(importers: &std::path::Path, entry: &str) -> Option<std::path::PathBuf> {
     let stem = entry.rsplit('/').next()?.strip_suffix(".poem")?;
-    let file = models
-        .parent()?
-        .join("importers")
-        .join(format!("{stem}.star"));
+    let file = importers.join(format!("{stem}.star"));
     file.is_file().then_some(file)
 }
 

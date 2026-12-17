@@ -23,8 +23,7 @@ const NO_TEXT: &[&str] = &[
     "clip(size=clip_vit_base_patch32)",
     "clip(size=clip_vit_large_patch14)",
     "clip(size=clip_vit_large_patch14_336)",
-    "cohere_transcribe_03_2026",
-    "cohere_transcribe_mini",
+    "cohere_transcribe",
     "convnext_base",
     "convnext_large",
     "convnext_mini",
@@ -64,15 +63,12 @@ const NO_TEXT: &[&str] = &[
     "t5(size=flan_t5_large)",
     "t5(size=flan_t5_xl)",
     "t5(size=flan_t5_xxl)",
-    "florence2_base",
-    "florence2_large",
-    "florence2_mini",
+    "florence2",
     "flux1_mini",
     "flux3_klein",
     "flux3_klein_mini",
     "gemma4_diffusion_26b_a4b",
-    "granite_docling_2b",
-    "granite_docling_2b_mini",
+    "granite_docling",
     "hunyuan_video_13b",
     "hunyuan_video_mini",
     "hunyuanimage3_80b_a13b",
@@ -85,35 +81,22 @@ const NO_TEXT: &[&str] = &[
     "ltx25_mini",
     "mimi_24khz",
     "mimi_mini",
-    "minimax_h3_fl2va",
-    "minimax_h3_image",
-    "minimax_h3_image_mini",
-    "minimax_h3_mini",
-    "moondream2_2b",
-    "moondream2_mini",
-    "moonshine_base",
-    "moonshine_mini",
-    "moonshine_tiny",
-    "nemotron35_asr_0p6b",
-    "nemotron35_asr_mini",
+    "minimax_h3",
+    "moondream2",
+    "moonshine",
+    "nemotron_asr",
     "omnivoice_0p6b",
     "omnivoice_mini",
     "owl2_mini",
     "owlv2_base_patch16_ensemble",
     "owlv2_large_patch14_ensemble",
-    "parakeet_mini",
-    "parakeet_tdt_0p6b_v3",
-    "pi0_base",
-    "pi0_mini",
-    "qwen3_asr_0p6b",
-    "qwen3_asr_1p7b",
-    "qwen3_asr_1p7b_mini",
+    "parakeet",
+    "pi0",
+    "qwen3_asr",
     "qwen3_embed(size=qwen3_reranker_0p6b)",
     "qwen3_embed(size=qwen3_reranker_4b)",
     "qwen3_embed(size=qwen3_reranker_8b)",
-    "qwen3_tts_0p6b",
-    "qwen3_tts_1p7b",
-    "qwen3_tts_1p7b_mini",
+    "qwen3_tts",
     "sam2_mini",
     "sam2p1_hiera_base_plus",
     "sam2p1_hiera_large",
@@ -130,8 +113,7 @@ const NO_TEXT: &[&str] = &[
     "siglip2(size=mini)",
     "siglip2(size=siglip2_so400m_patch14_384)",
     "siglip2(size=siglip_so400m_patch14_384)",
-    "smolvla_base",
-    "smolvla_mini",
+    "smolvla",
     "stable_audio_mini",
     "stable_audio_open_1p0",
     "t5(size=mini)",
@@ -139,10 +121,7 @@ const NO_TEXT: &[&str] = &[
     "timesfm2(size=timesfm_2p0_500m)",
     "timesfm2(size=timesfm_2p5_200m)",
     "t5(size=umt5_xxl)",
-    "unlimited_ocr_3b",
-    "unlimited_ocr_mini",
-    "unlimited_svg_3b",
-    "unlimited_svg_mini",
+    "unlimited_ocr",
     "vggt_1b",
     "vggt_mini",
     "vit_base_patch16_224",
@@ -159,15 +138,8 @@ const NO_TEXT: &[&str] = &[
     "wan22_mini_nano",
     "wan22_t2v_a14b",
     "wan22_ti2v_5b",
-    "wav2vec2_base_960h",
-    "wav2vec2_large_xlsr_53",
-    "wav2vec2_mini",
-    "wavlm_large",
-    "whisper_base",
-    "whisper_large_v3",
-    "whisper_large_v3_turbo",
-    "whisper_mini",
-    "whisper_small",
+    "wav2vec2",
+    "whisper",
     "z_image_mini",
     "zonos3_mini",
     "zonos3_sim",
@@ -176,16 +148,16 @@ const NO_TEXT: &[&str] = &[
 /// Entries of no release, or whose release's template was never read: a
 /// miniature or fixture of no tokenizer, a base of no public release.
 const NO_TEMPLATE: &[&str] = &[
-    "deepseek_v3_mini",
-    "deepseek_v3p2_mini",
-    "deepseek_v4_base",
+    "deepseek3(size=v3_mini)",
+    "deepseek3(size=v3p2_mini)",
+    "deepseek4(size=v4_base)",
     "ergo_mini",
     "ernie55_flash_mini",
-    "gigachat4_mini",
-    "glm5_a12b",
+    "gigachat4(size=mini)",
+    "glm5(size=a12b)",
     "infix_v1_mini",
-    "kimi_k3_fixture",
-    "kimi_k3_tiny",
+    "kimi_k3(size=k3_fixture)",
+    "kimi_k3(size=k3_tiny)",
 ];
 
 /// Speech models whose release has no text chat. An operator can still state
@@ -194,20 +166,14 @@ const NO_TEMPLATE: &[&str] = &[
 const SPEECH: &[&str] = &["haru_4b", "haru_4b_mini"];
 
 /// Waiting for the `atem` driver, which writes the Muse releases' turns.
-const WAITING_FOR_ATEM: &[&str] = &[
-    "muse_glimmer_30b",
-    "muse_glimmer_30b_mini_l24",
-    "muse_glimmer_30b_mini_l8",
-    "muse_spark_open",
-    "muse_spark_open_mini_l4",
-    "muse_spark_open_mini_l8",
-];
+const WAITING_FOR_ATEM: &[&str] = &["muse_glimmer", "muse_spark"];
 
 fn root() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
 }
 
-/// The entries of `models/`: the files that bind `MODEL`.
+/// The entries of `models/`: the files that bind `MODEL`, and the families
+/// that define `def model(`, each by its stem.
 fn entries() -> BTreeSet<String> {
     let dir = root().join("models");
     std::fs::read_dir(&dir)
@@ -221,7 +187,7 @@ fn entries() -> BTreeSet<String> {
                 .to_string();
             let text = std::fs::read_to_string(&path).ok()?;
             text.lines()
-                .any(|line| line.starts_with("MODEL = "))
+                .any(|line| line.starts_with("MODEL = ") || line.starts_with("def model("))
                 .then_some(name)
         })
         .collect()
@@ -251,9 +217,15 @@ fn every_entry_that_generates_text_has_a_driver_or_a_reason() {
     let entries = entries();
     let table = table();
     let mut said = BTreeSet::new();
+    let mut rows = BTreeSet::new();
     for (entry, driver, args) in &table {
-        assert!(entries.contains(entry), "the table's `{entry}` is no entry");
-        assert!(said.insert(entry.clone()), "`{entry}` has two rows");
+        // A family's row names it, or one of its sizes (`lfm2_moe(size=8b_a1b)`).
+        let stem = entry
+            .split_once('(')
+            .map_or(entry.as_str(), |(stem, _)| stem);
+        assert!(entries.contains(stem), "the table's `{entry}` is no entry");
+        assert!(rows.insert(entry.clone()), "`{entry}` has two rows");
+        said.insert(stem.to_string());
         assert!(
             root()
                 .join("drivers")
@@ -271,8 +243,11 @@ fn every_entry_that_generates_text_has_a_driver_or_a_reason() {
     }
     for list in [NO_TEXT, NO_TEMPLATE, SPEECH, WAITING_FOR_ATEM] {
         for entry in list {
-            assert!(entries.contains(*entry), "the list's `{entry}` is no entry");
-            assert!(said.insert(entry.to_string()), "`{entry}` is listed twice");
+            // A list names an entry, or one of a family's sizes (`glm5(size=a12b)`).
+            let stem = entry.split_once('(').map_or(*entry, |(stem, _)| stem);
+            assert!(entries.contains(stem), "the list's `{entry}` is no entry");
+            assert!(rows.insert(entry.to_string()), "`{entry}` is listed twice");
+            said.insert(stem.to_string());
         }
     }
     let unsaid: Vec<_> = entries.difference(&said).collect();

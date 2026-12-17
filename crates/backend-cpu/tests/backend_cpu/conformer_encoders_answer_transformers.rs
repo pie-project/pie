@@ -36,6 +36,7 @@ const SEEN: f64 = 100.0 * ALIKE;
 const FRAMES: [usize; 2] = [40, 24];
 
 struct Family {
+    /// The family's program, spelled with its size: `parakeet(size=mini)`.
     entry: &'static str,
     deployment: &'static str,
     /// The rows its subsampler makes of `FRAMES`.
@@ -44,17 +45,17 @@ struct Family {
 
 const FAMILIES: [Family; 3] = [
     Family {
-        entry: "parakeet_mini.poem",
+        entry: "parakeet(size=mini)",
         deployment: "parakeet-mini-bf16-kv-bf16",
         features: 5 + 3,
     },
     Family {
-        entry: "nemotron35_asr_mini.poem",
+        entry: "nemotron_asr(size=mini)",
         deployment: "nemotron35-asr-mini-bf16-kv-bf16",
         features: 6 + 4,
     },
     Family {
-        entry: "cohere_transcribe_mini.poem",
+        entry: "cohere_transcribe(size=mini)",
         deployment: "cohere-transcribe-mini-bf16-kv-bf16",
         features: 5 + 3,
     },
@@ -115,14 +116,27 @@ fn models() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models")
 }
 
+/// The program `spelled` names: a family's file called with its arguments
+/// (`parakeet(size=mini)`), or an entry's file as it is.
+fn open_spelled(source: &Source, spelled: &str) -> Program {
+    let opened = match spelled.strip_suffix(')').and_then(|s| s.split_once('(')) {
+        Some((stem, args)) => {
+            let args =
+                poem::Args::parse(args.split(',')).unwrap_or_else(|e| panic!("{spelled}: {e:#}"));
+            Program::open_with_args(source, &format!("{stem}.poem"), &args)
+        }
+        None => Program::open(source, spelled),
+    };
+    opened.unwrap_or_else(|e| panic!("{spelled}: {e:#}"))
+}
+
 fn traced(source: &Source, f: &Family) -> Trace {
     let knobs = Knobs {
         kv: Some(Dtype::Bf16),
         compute: Some(Dtype::Bf16),
         ..Default::default()
     };
-    Program::open(source, f.entry)
-        .unwrap_or_else(|e| panic!("{}: {e:#}", f.entry))
+    open_spelled(source, f.entry)
         .trace(f.deployment, Platform::Cuda, &knobs)
         .unwrap_or_else(|e| panic!("{}: {e:#}", f.entry))
 }

@@ -25,11 +25,11 @@ const ELSEWHERE: [&str; 5] = ["steps", "latent_cells", "pixels", "positions", "r
 const SERVED: [&str; 14] = [
     "flux1_dev.poem",
     "flux1_schnell.poem",
-    "flux2_dev.poem",
-    "flux2_klein_4b.poem",
-    "flux2_klein_9b.poem",
-    "flux2_mini.poem",
-    "flux2_mini_gqa.poem",
+    "flux2(size=dev).poem",
+    "flux2(size=klein_4b).poem",
+    "flux2(size=klein_9b).poem",
+    "flux2(size=mini).poem",
+    "flux2(size=mini_gqa).poem",
     "krea2_mini.poem",
     "krea_2.poem",
     "p_image_mini.poem",
@@ -43,17 +43,17 @@ const SERVED: [&str; 14] = [
 /// (`tests/drivers/latent_goldens.py`).
 const GOLDENS: [(&str, &str, &str); 7] = [
     (
-        "flux2_dev.poem",
+        "flux2(size=dev).poem",
         "flux2-dev",
         "mistralai--Mistral-Small-3.1-24B-Instruct-2503",
     ),
     (
-        "flux2_klein_4b.poem",
+        "flux2(size=klein_4b).poem",
         "flux2-klein",
         "black-forest-labs--FLUX.2-klein-4B/tokenizer",
     ),
     (
-        "flux2_klein_9b.poem",
+        "flux2(size=klein_9b).poem",
         "flux2-klein",
         "black-forest-labs--FLUX.2-klein-4B/tokenizer",
     ),
@@ -147,8 +147,7 @@ fn conditions(program: &Program) -> Vec<(String, Vec<Vec<Encoding>>)> {
 }
 
 fn opened(entry: &str) -> Program {
-    Program::open(&Source::dir(crate::programs::models()), entry)
-        .unwrap_or_else(|e| panic!("{entry}: {e:#}"))
+    crate::programs::program(entry)
 }
 
 /// The inputs `entry` reads that the driver neither binds, nor makes as its conditions state,
