@@ -10,7 +10,7 @@ use poem_ir::{Dtype, Platform};
 const NORM_PROGRAM: &str = r#"
 load("lib/norm.poem", "layernorm", "layernorm_no_scale", "rmsnorm", "rmsnorm_no_scale", "rmsnorm_per_head", "rmsnorm_plus_one", "standardize")
 
-SPECS = [spec("norm-parity", template = template("gemma"), tokenizer = tokenizer())]
+SPECS = [spec("norm-parity", tokenizer = tokenizer())]
 
 def model(c, deploy):
     s = struct(

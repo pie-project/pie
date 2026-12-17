@@ -36,7 +36,6 @@ load("//lib/peft.poem", "lora", "dora", "ia3")
 
 SPECS = [spec(
     "{MODEL}",
-    template = template("raw", stop = ["<eos>"]),
     tokenizer = tokenizer(markers = [["<eos>"]]),
     vocab = {VOCAB},
     layers = 1,

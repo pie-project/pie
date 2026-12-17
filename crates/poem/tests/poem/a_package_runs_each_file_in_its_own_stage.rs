@@ -6,9 +6,8 @@ use poem::star::{Deploy, Package};
 use poem::{Dtype, Platform};
 
 const HEADER: &str = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer(markers = [["<eos>"]])
-SPECS = [spec("toy", template = TEMPLATE, tokenizer = TOKENIZER, vocab = 16, hidden = 8)]
+SPECS = [spec("toy", tokenizer = TOKENIZER, vocab = 16, hidden = 8)]
 "#;
 
 fn deploy() -> Deploy {
@@ -74,7 +73,7 @@ def model(c, deploy):
     let why = format!("{why:#}");
     assert!(why.contains("ops.linear.matmul"), "{why}");
     assert!(
-        why.contains("toy/toy.poem:8"),
+        why.contains("toy/toy.poem:7"),
         "at the line that calls one: {why}"
     );
 }

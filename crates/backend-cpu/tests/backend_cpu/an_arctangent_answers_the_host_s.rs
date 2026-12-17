@@ -10,7 +10,7 @@ use poem_ir::{Dtype, Platform};
 const WIDTH: usize = 8;
 
 const PROGRAM: &str = r#"
-SPECS = [spec("atan", template = template("raw"), tokenizer = tokenizer())]
+SPECS = [spec("atan", tokenizer = tokenizer())]
 
 def model(c, deploy):
     def forward(s, inputs):

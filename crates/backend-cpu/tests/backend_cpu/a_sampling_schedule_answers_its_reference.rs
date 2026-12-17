@@ -20,10 +20,10 @@ const PROGRAM: &str = r#"
 load("lib/audio_schedules.poem", "cosine_times", "epss_sway_times", "exponential_sigmas", "falling_sway_times")
 
 SPECS = [
-    spec("epss", template = template("raw"), tokenizer = tokenizer(), which = "epss"),
-    spec("falling", template = template("raw"), tokenizer = tokenizer(), which = "falling"),
-    spec("cosine", template = template("raw"), tokenizer = tokenizer(), which = "cosine"),
-    spec("exponential", template = template("raw"), tokenizer = tokenizer(), which = "exponential"),
+    spec("epss", tokenizer = tokenizer(), which = "epss"),
+    spec("falling", tokenizer = tokenizer(), which = "falling"),
+    spec("cosine", tokenizer = tokenizer(), which = "cosine"),
+    spec("exponential", tokenizer = tokenizer(), which = "exponential"),
 ]
 
 def model(c, deploy):

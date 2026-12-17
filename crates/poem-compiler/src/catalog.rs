@@ -469,8 +469,6 @@ impl Deployment {
                 .filter(|d| !weightless.contains(d))
                 .collect(),
             taps: false,
-            // A program states no template: a driver assembles its turns.
-            template: None,
             tokenizer: poem::star::Tokenizer {
                 markers: Vec::new(),
                 pinned,

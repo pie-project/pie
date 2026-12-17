@@ -17,13 +17,11 @@ Deployments follow the naming convention
 Quantized checkpoint formats (block FP8, per-channel FP8, MXFP8, NVFP4) are
 decoded by `//pie/codec.poem`.
 
-## Tokenizers, templates, and media
+## Tokenizers and media
 
-No Rust code names a model family:
+No Rust code names a model family, and a model states no chat format: the
+driver serving it assembles its turns.
 
-- `template(format, …)` configures a built-in chat format (`chatml`, `harmony`,
-  `gemma`, `deepseek`, `dots`, `glm`, `kimi`, `kimi3`, `inkling`, `atem`,
-  `mimo`, `minimax`, `hy`, `lines`, `raw`).
 - `tokenizer(markers, pinned, parts)` declares required vocabulary markers and
   pinned token IDs.
 - `media(id, deploy)` declares how the host resizes and cuts images into RGB
