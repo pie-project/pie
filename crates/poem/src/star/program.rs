@@ -1645,6 +1645,12 @@ impl Program {
                         groups: Vec::new(),
                     });
                 }
+                // A weight whose values the program states is pushed from
+                // them (above), not read again as stored.
+                reads.retain(|read| match read {
+                    formats::Read::Own(w) => !stated.iter().any(|t| t.name == w.name),
+                    _ => true,
+                });
                 return build(reads);
             }
             formats::READS.with(|r| r.borrow_mut().clear());
