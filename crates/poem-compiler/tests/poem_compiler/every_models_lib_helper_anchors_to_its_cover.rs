@@ -228,14 +228,14 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
     // stays its own GEMM launch (28 plain `linear.matmul`, not composites),
     // where a `post_anchor` form let the anchored region take the product in.
     let targets: [(&str, usize); 6] = [
-        ("qwen3-0.6b-bf16-kv-bf16", 290),
+        ("qwen3(size=0p6b)-bf16-kv-bf16", 290),
         ("qwen35(size=d0p8b)-bf16-kv-bf16", 378),
         (
             "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16",
             550,
         ),
         ("qwen35(size=d9b)-bf16-kv-bf16", 400),
-        ("gemma4-e2b-bf16-kv-bf16", 500),
+        ("gemma4_e2b-bf16-kv-bf16", 500),
         (
             "gpt_oss(drafter=dflash,size=20b)-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4,drafter=u4g64",
             450,

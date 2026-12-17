@@ -365,8 +365,8 @@ fn a_lane_parked_to_disk_serves_the_never_parked_logits() {
         return;
     }
     let parked: Vec<Kind> = [
-        "qwen3-micro-text",
-        "gemma4-e4b-mini-l1",
+        "qwen35(size=micro)",
+        "gemma4_e4b_mini_l1",
         "qwen35(size=tiny)",
     ]
     .into_iter()
@@ -387,7 +387,7 @@ fn a_ref_lane_stating_no_ring_is_refused() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let fixture = fixture_of("gemma4-e4b-mini-l1", None);
+    let fixture = fixture_of("gemma4_e4b_mini_l1", None);
     let mut shell = load_with(&fixture, CONTEXT);
     assert!(shell.pool_ring().is_some(), "a windowed load lays rings");
     let layout = shell.pool_layout();

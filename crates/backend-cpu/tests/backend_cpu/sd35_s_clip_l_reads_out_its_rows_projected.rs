@@ -31,7 +31,7 @@ fn trace() -> Trace {
         ..Default::default()
     };
     program
-        .trace("sd35-mini", Platform::Cuda, &knobs)
+        .trace("sd35_mini", Platform::Cuda, &knobs)
         .expect("the SD 3.5 miniature traces")
 }
 
@@ -62,7 +62,7 @@ fn sd35_s_clip_l_reads_out_its_rows_projected() {
         inputs: Vec::new(),
         tokens: (0..TOKENS as u32).collect(),
     };
-    let mut forward = Forward::new(trace.clone(), None, &plane).expect("sd35-mini loads");
+    let mut forward = Forward::new(trace.clone(), None, &plane).expect("sd35_mini loads");
     let outs = forward.stream(&step).expect("the text reading runs");
     let projected = match outs.iter().find(|o| o.name == "projected") {
         Some(Output {

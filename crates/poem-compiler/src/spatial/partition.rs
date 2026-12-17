@@ -467,7 +467,7 @@ pub fn partition(trace: &Trace, running: &[bool]) -> Vec<Option<BlockId>> {
         }
     } else if nb == 1 {
         // Single-block model: absorb an immediate scalar-weight multiply on the
-        // residual output (e.g., `gemma4-e4b-mini-l1` `layer_scalar`) if present.
+        // residual output (e.g., `gemma4_e4b_mini_l1` `layer_scalar`) if present.
         let last_add = blocks[0].last_add;
         let mut add_outs = Vec::new();
         trace.nodes[last_add].op.outputs(&mut add_outs);

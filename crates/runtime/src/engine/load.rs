@@ -756,7 +756,7 @@ mod tests {
     }
 
     fn the_rows_first_fits_wins_hides_are_reachable_by_name() {
-        let name = "gemma4-e4b-vision-bf16-kv-bf16";
+        let name = "gemma4_e4b-bf16-kv-bf16";
         assert!(
             catalog().deployment(name).is_some(),
             "`{name}` is the row this override exists to reach, and the \

@@ -14,7 +14,7 @@ const STEPS: u32 = 4;
 /// of a 201088 vocabulary (where the miscompile bit), qwen3's 64 groups.
 const DEPLOYMENTS: [&str; 2] = [
     "gpt_oss(experts=16,layers=5,size=20b)-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4",
-    "qwen3-8b-u4g64-kv-bf16",
+    "qwen3(size=8b)-u4g64-kv-bf16",
 ];
 
 fn argmax(row: &[f32]) -> usize {

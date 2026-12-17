@@ -15,7 +15,7 @@ use poem_compiler::Budget;
 use poem_ir::Trace;
 
 /// A dense model whose package states q, k and v apart.
-const ROW: &str = "qwen3-0.6b-bf16-kv-bf16";
+const ROW: &str = "qwen3(size=0p6b)-bf16-kv-bf16";
 const CEILING: u32 = 256;
 const PAGE: u32 = 16;
 
@@ -223,11 +223,11 @@ const ROWS: [&str; 11] = [
     ROW,
     "llama33_70b_mini_l4-bf16-kv-bf16",
     "glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16",
-    "gemma4-e4b-mini-l6-bf16-kv-bf16",
+    "gemma4_e4b_mini_l6-bf16-kv-bf16",
     "hunyuan4(size=mini)-bf16-kv-bf16",
     "minimax_m3(experts=8,layers=6,size=m3)-bf16-kv-bf16",
     "nemotron_h(experts=16,layers=6,size=nano)-bf16-kv-bf16",
-    "qwen3-30b-a3b-mini-bf16-kv-bf16",
+    "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
     "qwen35(size=d0p8b)-bf16-kv-bf16",
     "dots3_note(experts=16,layers=6)-bf16-kv-bf16",
     "inkling(experts=8,layers=7,size=l66)-bf16-kv-bf16",

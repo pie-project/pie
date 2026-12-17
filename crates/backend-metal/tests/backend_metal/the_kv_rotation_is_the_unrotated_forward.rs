@@ -31,7 +31,7 @@ use poem_compiler::Budget;
 use poem_compiler::catalog::{import_of, trace_of};
 use poem_ir::{Elemwise, Operation};
 
-// ---- the micro_text shape (must match the package's `qwen3-micro-text`) --------------
+// ---- the micro_text shape (must match the package's `qwen35(size=micro)`) --------------
 const HIDDEN: usize = 128;
 const LAYERS: usize = 2;
 const Q_HEADS: usize = 4;
@@ -94,7 +94,7 @@ fn write_safetensors(path: &Path, tensors: &[(String, Vec<u64>, Vec<f32>)]) {
     std::fs::write(path, file).expect("the fixture safetensors writes");
 }
 
-/// Every plane `qwen3-micro-text` imports under the transformers layout, filled
+/// Every plane `qwen35(size=micro)` imports under the transformers layout, filled
 /// with synthetic f32. Norm weights are near zero (rmsnorm here is the +1 form,
 /// so a ~0 weight gives a ~unit scale); projections are small gaussians.
 pub(crate) fn synth_fixture(dir: &Path) {
@@ -184,7 +184,7 @@ fn word(query_len: u32) -> u64 {
     FACTS
         .get_or_init(|| {
             trace_of(
-                "qwen3-micro-text",
+                "qwen35(size=micro)",
                 Dtype::Bf16,
                 Dtype::Bf16,
                 Platform::Metal,
@@ -234,9 +234,9 @@ fn hadamards(trace: &poem_ir::Trace) -> usize {
 /// decide whether an unsupported dtype is fatal or merely "not reached".
 pub(crate) fn try_load(dir: &Path, w: Dtype, rotate: bool) -> Result<Shell, String> {
     let id = if rotate {
-        "qwen3-micro-text-rotated"
+        "qwen35(rotate_kv=true,size=micro)"
     } else {
-        "qwen3-micro-text"
+        "qwen35(size=micro)"
     };
     // The trace the import lays its contract out for: the lowered one a load
     // serves (its projections of one activation joined), not the package's own.
@@ -365,13 +365,13 @@ fn the_kv_rotation_is_the_unrotated_forward() {
     // path emits NOT ONE Hadamard, so every shipped deployment is byte-unchanged; the
     // rotated path emits exactly four per attention layer (q, k, v, o).
     let off_trace = trace_of(
-        "qwen3-micro-text",
+        "qwen35(size=micro)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Metal,
     );
     let on_trace = trace_of(
-        "qwen3-micro-text-rotated",
+        "qwen35(rotate_kv=true,size=micro)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Metal,

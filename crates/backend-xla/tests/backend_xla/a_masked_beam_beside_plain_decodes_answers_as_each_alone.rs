@@ -44,7 +44,7 @@ fn a_masked_beam_beside_plain_decodes_answers_as_each_alone() {
     let Some(_device) = crate::common_dit::device() else {
         return;
     };
-    let mut model = Model::load_with("qwen3-micro-text", None, 256, 7, None);
+    let mut model = Model::load_with("qwen35(size=micro)", None, 256, 7, None);
     let vocab = model.vocab;
     let mut refs = Refs::of(&model);
     // Lane `l` batched in slot `l`, alone in slot `LANES + l`; the beam's

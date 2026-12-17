@@ -18,7 +18,7 @@ fn a_load_walks_every_readout_tier_its_set_states() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let fixture = fixture_of("qwen3-micro-text", None);
+    let fixture = fixture_of("qwen35(size=micro)", None);
     let mut shell: Shell = load_with(&fixture, 256);
     let steps = shell.step_shapes();
     assert!(!steps.is_empty(), "the load states a step set");

@@ -1163,7 +1163,7 @@ mod tests {
         let srv = SliceStreamServer::bind(SocketAddr::from(([127, 0, 0, 1], 0)), canonical, None)
             .unwrap();
         let req = RankSliceRequest {
-            model_tag: "qwen3-0.6b-bf16-kv-bf16-pp1of2".into(),
+            model_tag: "qwen3(size=0p6b)-bf16-kv-bf16-pp1of2".into(),
             tp_rank: 0,
             tp_world: 1,
             params: vec![ParamSliceRequest {

@@ -65,7 +65,7 @@ fn a_sorted_routed_prompt_answers_its_decodes() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let fixture = deployed_fixture("qwen3-30b-a3b-mini-u4g64-kv-bf16");
+    let fixture = deployed_fixture("qwen3_moe(experts=16,layers=4,size=30b_a3b)-u4g64-kv-bf16");
     let mut shell = Load {
         context: CONTEXT,
         measure: engine::rates::Measuring::Skip,

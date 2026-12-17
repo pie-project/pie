@@ -14,7 +14,7 @@ use poem_compiler::project::{MeshPlan, project_all_stages};
 use poem_compiler::shard::infer::Experts;
 use poem_ir::{Dtype, Platform, Request, Trace};
 
-const MICRO: &str = "qwen3-a3b-micro";
+const MICRO: &str = "qwen35(size=a3b_micro)";
 
 fn fnv(name: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;

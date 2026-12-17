@@ -46,17 +46,17 @@ struct Family {
 const FAMILIES: [Family; 3] = [
     Family {
         entry: "parakeet(size=mini)",
-        deployment: "parakeet-mini-bf16-kv-bf16",
+        deployment: "parakeet(size=mini)-bf16-kv-bf16",
         features: 5 + 3,
     },
     Family {
         entry: "nemotron_asr(size=mini)",
-        deployment: "nemotron35-asr-mini-bf16-kv-bf16",
+        deployment: "nemotron_asr(size=mini)-bf16-kv-bf16",
         features: 6 + 4,
     },
     Family {
         entry: "cohere_transcribe(size=mini)",
-        deployment: "cohere-transcribe-mini-bf16-kv-bf16",
+        deployment: "cohere_transcribe(size=mini)-bf16-kv-bf16",
         features: 5 + 3,
     },
 ];

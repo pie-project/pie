@@ -7,7 +7,7 @@ use poem_ir::{ClassSet, Platform, Trace};
 /// A text whose bake withdraws a mask a copy carries. (Qwen3's one
 /// withdrawn mask is its score capture, whose rows no copy scatters back: it
 /// splits at every bucket.)
-const SERVED: &str = "gemma4-e2b";
+const SERVED: &str = "gemma4_e2b";
 
 const PAGE: i32 = 4;
 

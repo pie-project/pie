@@ -156,7 +156,7 @@ fn a_walked_split_shares_with_the_neural_engine() {
     let tails: Vec<u32> = (256..=288).chain([300, 512, 544, 800]).collect();
     a_split_load("qwen35(size=d0p8b)-u4g64-kv-bf16", true, &tails);
     a_split_load(
-        "gemma4-e4b-mini-l1-u4g64-kv-bf16",
+        "gemma4_e4b_mini_l1-u4g64-kv-bf16",
         false,
         &[256, 272, 300, 512],
     );

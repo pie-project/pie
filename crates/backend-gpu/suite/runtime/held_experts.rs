@@ -12,7 +12,7 @@ use crate::backend::{Lane, Seated, Shell};
 use crate::model_logits::{argmax, fixture, load_capped_with, near, word};
 
 /// Four MoE layers of 32 experts of 384 KiB each.
-const MODEL: &str = "qwen3-a3b-micro";
+const MODEL: &str = "qwen35(size=a3b_micro)";
 const LAYER_EXPERTS: u64 = 32;
 
 /// Kv pages of 28 tokens (56 KiB): no chunk near the target holds a whole

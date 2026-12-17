@@ -29,7 +29,7 @@ fn a_load_measuring_nothing_admits_its_own_pool() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let fixture = fixture_of("qwen3-micro-text", None);
+    let fixture = fixture_of("qwen35(size=micro)", None);
     let refused: Vec<(u32, String)> = (0..LOADS)
         .filter_map(|at| load(&fixture).err().map(|why| (at, why)))
         .collect();

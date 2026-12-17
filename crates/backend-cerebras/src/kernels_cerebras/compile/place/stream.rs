@@ -221,7 +221,7 @@ mod tests {
         .unwrap();
         same(&p, "flux2-mini denoise in 38 columns");
         // (as `stream::compile_decode` builds it: a row a step, 64 positions)
-        let t = trace("qwen3-0.6b-bf16-kv-bf16");
+        let t = trace("qwen3(size=0p6b)-bf16-kv-bf16");
         let classes = poem_compiler::spatial::layer::stream::decode_classes(&t, 1);
         let mut s =
             crate::kernels_cerebras::compile::stream::shape(&t, "decode", &classes).unwrap();
@@ -239,6 +239,6 @@ mod tests {
             crate::kernels_cerebras::compile::floorplan::stream::Bounds::system(),
         )
         .unwrap();
-        same(&p, "qwen3-0.6b units");
+        same(&p, "qwen3(size=0p6b) units");
     }
 }

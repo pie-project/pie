@@ -25,7 +25,7 @@ fn decode(model: &str, lanes: u32) -> (tempfile::TempDir, Reading) {
 
 #[test]
 fn a_paged_programs_lanes_pages_and_rows_are_its_state_roots() {
-    let (dir, r) = decode("qwen3-0.6b-bf16-kv-bf16-l2", 4);
+    let (dir, r) = decode("qwen3(size=0p6b)-bf16-kv-bf16-l2", 4);
     let g = r.paging.expect("its attention columns page");
     assert_eq!(g.lanes, 4);
     assert!(g.pages > 1 && g.size >= 64, "{g:?}");

@@ -27,7 +27,7 @@ use shard::group::ShardGroup;
 use shard::{Shard, ShardCore};
 
 const VULKAN_ZT: &str = "/tmp/pie-bench-home-vk/qwen3-0.6b.vulkan.zt";
-const DEPLOYMENT: &str = "qwen3-0.6b-bf16-kv-bf16";
+const DEPLOYMENT: &str = "qwen3(size=0p6b)-bf16-kv-bf16";
 
 fn run_solo(
     backend: Box<dyn DeviceDriver>,

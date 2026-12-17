@@ -398,7 +398,7 @@ fn check_fixture(model: &str, fixture: &Fixture) {
 #[test]
 fn a_row_streamed_per_layer_table_serves_the_dense_logits() {
     let _device = crate::device_alone();
-    check("gemma4-e4b-mini-l1");
+    check("gemma4_e4b_mini_l1");
 }
 
 #[test]
@@ -412,7 +412,7 @@ fn a_row_streamed_embedding_serves_the_dense_logits() {
 #[test]
 fn row_streamed_tables_gathered_alike_serve_the_dense_logits() {
     let _device = crate::device_alone();
-    check("gemma4-e4b-mini-l6");
+    check("gemma4_e4b_mini_l6");
 }
 
 /// A mixture's dense routed banks, an expert at a time.
@@ -457,7 +457,7 @@ fn a_mixtures_dense_experts_serve_the_dense_logits_nemotron() {
 #[test]
 fn a_mixtures_dense_experts_serve_the_dense_logits_qwen38_flash_next() {
     let _device = crate::device_alone();
-    experts("qwen38-flash-next-mini");
+    experts("qwen38_flash_next(size=mini)");
 }
 
 #[test]
@@ -469,7 +469,7 @@ fn a_mixtures_dense_experts_serve_the_dense_logits_minimax() {
 #[test]
 fn a_mixtures_dense_experts_serve_the_dense_logits_qwen3() {
     let _device = crate::device_alone();
-    experts("qwen3-30b-a3b-mini");
+    experts("qwen3_moe(experts=16,layers=4,size=30b_a3b)");
 }
 
 /// Experts the recipe cuts into 27 pieces on their output axis.
@@ -507,7 +507,10 @@ fn quantized(name: &str, kind: WeightKind) {
 #[test]
 fn a_mixtures_quantized_experts_serve_the_whole_logits_affine() {
     let _device = crate::device_alone();
-    quantized("qwen3-30b-a3b-mini-u4g64-kv-bf16", WeightKind::Expert);
+    quantized(
+        "qwen3_moe(experts=16,layers=4,size=30b_a3b)-u4g64-kv-bf16",
+        WeightKind::Expert,
+    );
 }
 
 /// MXFP4 experts (bf16 dense planes).
@@ -566,7 +569,7 @@ fn a_mixtures_released_experts_and_mxfp8_tables_serve_the_whole_logits() {
 #[test]
 fn quantized_per_layer_tables_serve_the_whole_logits() {
     let _device = crate::device_alone();
-    quantized("gemma4-e4b-mini-l6-u4g64-kv-bf16", WeightKind::Rows);
+    quantized("gemma4_e4b_mini_l6-u4g64-kv-bf16", WeightKind::Rows);
 }
 
 /// Affine u2/128 experts (and a u4/32 n-gram table, u4/64 and u8/64 dense
@@ -575,7 +578,7 @@ fn quantized_per_layer_tables_serve_the_whole_logits() {
 fn a_mixtures_quantized_experts_serve_the_whole_logits_affine_u2() {
     let _device = crate::device_alone();
     quantized(
-        "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16",
+        "qwen38_flash_next(size=mini)-u4g64-u2g128-kv-bf16",
         WeightKind::Expert,
     );
 }
@@ -629,7 +632,10 @@ fn an_unclaimed_quantized_weight_is_read_whole_in_place() {
         return;
     }
     for (name, kind) in [
-        ("qwen3-30b-a3b-mini-u4g64-kv-bf16", WeightKind::Expert),
+        (
+            "qwen3_moe(experts=16,layers=4,size=30b_a3b)-u4g64-kv-bf16",
+            WeightKind::Expert,
+        ),
         (
             "deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
             WeightKind::Expert,
@@ -690,7 +696,7 @@ fn a_weight_read_in_place_through_several_windows_serves_the_same_logits() {
         return;
     }
     for name in [
-        "qwen3-30b-a3b-mini-u4g64-kv-bf16",
+        "qwen3_moe(experts=16,layers=4,size=30b_a3b)-u4g64-kv-bf16",
         "deepseek4(size=v41_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
     ] {
         let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);

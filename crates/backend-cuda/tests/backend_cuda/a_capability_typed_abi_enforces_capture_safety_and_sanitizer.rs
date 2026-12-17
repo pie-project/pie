@@ -14,7 +14,7 @@
 //!    - A `Dynamic` `EagerOnly` cover on a live `Shell` with CUDA Graphs armed
 //!      is skipped during graph capture (falling back down the laminar tree)
 //!      while still arming graphs and matching baseline logits bit-for-bit.
-//! 3. **Zero new eager regions**: verifies `qwen3-8b` and `qwen3-30b-a3b`
+//! 3. **Zero new eager regions**: verifies `qwen3(size=8b)` and `qwen3_moe(size=30b_a3b)`
 //!    have 0 `eager_only` regions under the capability-typed ABI.
 
 use std::path::{Path, PathBuf};
@@ -196,7 +196,7 @@ fn a_capability_typed_abi_enforces_capture_safety_and_sanitizer() {
     //    (excluded from CUDA Graph capture), while Dynamic EagerOnly on a live
     //    Shell falls back down the laminar tree during capture and matches logits.
     let base_trace = poem_compiler::catalog::trace_of(
-        "qwen3-micro-text",
+        "qwen35(size=micro)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,
@@ -321,7 +321,7 @@ fn a_capability_typed_abi_enforces_capture_safety_and_sanitizer() {
     // 4. Zero new eager regions on Qwen3-8B and Qwen3-30B-A3B under standard CUDA fusions.
     let cuda_catalog = poem_compiler::kernels::builtin_catalog("cuda");
     let empty = std::collections::BTreeMap::new();
-    for model in ["qwen3-8b", "qwen3-30b-a3b"] {
+    for model in ["qwen3(size=8b)", "qwen3_moe(size=30b_a3b)"] {
         let t = poem_compiler::catalog::trace_of(model, Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
         let t = poem_compiler::fuse::select::annotate_specs(t, &cuda_catalog, &empty);
         let (t, _) =

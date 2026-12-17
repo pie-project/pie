@@ -22,7 +22,7 @@ fn fixture() -> Option<PathBuf> {
 
 /// The micro model of the qwen4 package: its widths are toys, its layers
 /// the real model's kinds.
-const MICRO: &str = "qwen38-flash-next-micro";
+const MICRO: &str = "qwen38_flash_next(size=micro)";
 
 fn package() -> &'static poem::star::Package {
     poem_compiler::catalog::package_of(MICRO).expect("the qwen4 package holds its micro model")

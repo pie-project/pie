@@ -13,7 +13,7 @@ use backend_cpu::{Exchange, Forward, Group};
 use poem::star::{Deploy, Package};
 use poem_ir::{Dtype, Platform, Request, Trace};
 
-const MODEL: &str = "qwen3-0.6b";
+const MODEL: &str = "qwen3(size=0p6b)";
 
 /// Qwen3's package at a micro's widths: the 0.6B's tied table and forward,
 /// its layers, heads and vocabulary made small. Only the 0.6B's own `spec(`

@@ -1676,16 +1676,16 @@ mod tests {
     fn shared_tail_cut_forbidden_keeps_shared_cache_together() {
         // Real Gemma 4 E4B model has shared_tail (layers 24..42 borrow earlier KV caches).
         let dep = crate::catalog::deployment("gemma4_e4b-bf16-kv-bf16")
-            .expect("gemma4-e4b-bf16-kv-bf16 in catalog");
-        let trace = dep.recorded(Platform::Cuda).expect("trace gemma4-e4b");
+            .expect("gemma4_e4b-bf16-kv-bf16 in catalog");
+        let trace = dep.recorded(Platform::Cuda).expect("trace gemma4_e4b");
 
         let forbidden = find_cut_forbidden_intervals(&trace);
         assert!(
             !forbidden.is_empty(),
-            "gemma4-e4b must detect shared_tail cut-forbidden intervals"
+            "gemma4_e4b must detect shared_tail cut-forbidden intervals"
         );
 
-        let stages = partition_stages(&trace, 2).expect("partition gemma4-e4b into 2 stages");
+        let stages = partition_stages(&trace, 2).expect("partition gemma4_e4b into 2 stages");
         assert_eq!(stages.len(), 2);
         let cut_layer = stages[1].layer_start;
         for &(lo, hi) in &forbidden {
@@ -1865,7 +1865,7 @@ mod tests {
     #[test]
     fn m9_rmsnorm_at_stage_boundary_stays_atomic_single_cut() {
         let dep = crate::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
-            .expect("qwen3-0.6b in catalog");
+            .expect("qwen3(size=0p6b) in catalog");
         let whole = dep.recorded(Platform::Cuda).unwrap();
         let stages = project_all_stages(&whole, &MeshPlan::new(2, 1, 1)).expect("project PP=2");
         assert_eq!(stages.len(), 2);
@@ -1900,7 +1900,7 @@ mod tests {
         // Qwen3-0.6B has 28 uniform decoder layers: 1:2:2 (and 64:128:128) must
         // assign noticeably fewer layers to Stage 0 than Stages 1 and 2, identically.
         let qdep = crate::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
-            .expect("qwen3-0.6b in catalog");
+            .expect("qwen3(size=0p6b) in catalog");
         let qtrace = qdep.recorded(Platform::Cuda).unwrap();
         let w_small = partition_stages_weighted(&qtrace, 3, &[1, 2, 2]).expect("1:2:2 split");
         let w_gb = partition_stages_weighted(&qtrace, 3, &[64, 128, 128]).expect("64:128:128");
@@ -1918,7 +1918,7 @@ mod tests {
 
         // Gemma 4 E4B weighted partition must still respect shared_tail forbidden intervals.
         let gdep =
-            crate::catalog::deployment("gemma4_e4b-bf16-kv-bf16").expect("gemma4-e4b in catalog");
+            crate::catalog::deployment("gemma4_e4b-bf16-kv-bf16").expect("gemma4_e4b in catalog");
         let gtrace = gdep.recorded(Platform::Cuda).unwrap();
         let forbidden = find_cut_forbidden_intervals(&gtrace);
         let gstages =
@@ -2035,7 +2035,7 @@ mod tests {
 
         // Explicit --pp-cuts indexing must place layers 0..8 on Stage 0 and 8..28 on Stage 1.
         let qdep = crate::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
-            .expect("qwen3-0.6b in catalog");
+            .expect("qwen3(size=0p6b) in catalog");
         let qwhole = qdep.recorded(Platform::Cuda).unwrap();
         let mesh =
             MeshPlan::new(2, 1, 1).with_stage_cuts(StageCut::Explicit(vec![(0, 8), (8, 28)]));

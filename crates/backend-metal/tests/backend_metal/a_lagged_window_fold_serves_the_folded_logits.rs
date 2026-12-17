@@ -35,8 +35,8 @@ fn a_lagged_window_fold_serves_the_folded_logits() {
     // much of the device beside the host memory its checkpoint holds.
     let _heavy = crate::common::one_heavy_load();
     lagged(
-        "gemma4-e4b-mini-l1",
-        &fixture_of("gemma4-e4b-mini-l1", None),
+        "gemma4_e4b_mini_l1",
+        &fixture_of("gemma4_e4b_mini_l1", None),
         1024,
         40,
     );

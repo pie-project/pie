@@ -1157,7 +1157,7 @@ mod tests {
             "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
             // one unit on the band
             "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
-            "gemma4-e2b-bf16-kv-bf16",
+            "gemma4_e2b-bf16-kv-bf16",
         ];
         let mut plans = Vec::new();
         for m in models {

@@ -29,7 +29,7 @@ fn a_tensor_parallel_rank_lands_its_share() {
         return;
     }
     let deployment = poem_compiler::catalog::deployments()
-        .find(|d| d.name == "qwen3-0.6b-bf16-kv-bf16")
+        .find(|d| d.name == "qwen3(size=0p6b)-bf16-kv-bf16")
         .expect("the deployment is listed");
     let rank_trace =
         project_all_stages(&deployment.trace(Platform::Metal), &MeshPlan::new(1, 2, 1))

@@ -58,7 +58,7 @@ fn run(name: &str, layers: Option<u32>, context: u32, long: Option<u32>) {
 
 #[test]
 fn a_dense_model_answers_bit_for_bit() {
-    run("qwen3-micro-text", None, 256, None);
+    run("qwen35(size=micro)", None, 256, None);
 }
 
 /// The hybrids' decode conv runs as the pool's Mosaic kernel, whose output
@@ -75,7 +75,7 @@ fn a_gated_delta_hybrid_answers_bit_for_bit() {
 fn a_wide_model_answers_bit_for_bit_past_a_tall_prompt() {
     // kv rows of whole pool rows (8 heads of 128): the tall prompt's pages
     // land by block and by the Mosaic kernel straight into the pool
-    run("qwen3-0.6b", Some(2), 1024, Some(700));
+    run("qwen3(size=0p6b)", Some(2), 1024, Some(700));
 }
 
 #[test]
@@ -87,12 +87,17 @@ fn a_wide_hybrid_answers_bit_for_bit() {
 
 #[test]
 fn a_routed_model_answers_bit_for_bit() {
-    run("qwen3-30b-a3b-mini", None, 256, None);
+    run(
+        "qwen3_moe(experts=16,layers=4,size=30b_a3b)",
+        None,
+        256,
+        None,
+    );
 }
 
 #[test]
 fn a_windowed_model_answers_bit_for_bit_past_its_window() {
-    run("gemma4-e4b-mini-l1", None, 1024, Some(700));
+    run("gemma4_e4b_mini_l1", None, 1024, Some(700));
 }
 
 #[test]
@@ -279,7 +284,7 @@ fn a_parked_working_set_decodes_on_as_it_would_have() {
         return;
     };
     let dir = std::env::temp_dir().join(format!("pie-xla-park-{}", std::process::id()));
-    for name in ["qwen3-micro-text", "qwen35(size=tiny)"] {
+    for name in ["qwen35(size=micro)", "qwen35(size=tiny)"] {
         let stayed = parked(name, false, None, false);
         let moved = parked(name, true, Some(&dir), false);
         assert!(
@@ -342,7 +347,7 @@ fn a_wide_decode_of_many_lanes_answers_bit_for_bit() {
     let Some(_device) = crate::common_dit::device() else {
         return;
     };
-    let name = "qwen3-0.6b";
+    let name = "qwen3(size=0p6b)";
     let bytes = encode(&many_lanes(name, Some(2)));
     let tag = "qwen3-0.6b-many";
     if let Ok(dir) = std::env::var("PIE_XLA_GOLDEN_DUMP") {

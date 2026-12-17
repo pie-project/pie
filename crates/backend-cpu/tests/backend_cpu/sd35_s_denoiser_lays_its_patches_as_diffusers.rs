@@ -53,7 +53,7 @@ fn trace() -> Trace {
         ..Default::default()
     };
     program
-        .trace("sd35-mini", Platform::Cuda, &knobs)
+        .trace("sd35_mini", Platform::Cuda, &knobs)
         .expect("the SD 3.5 miniature traces")
 }
 
@@ -159,7 +159,7 @@ fn served(trace: &Trace, d: &Drawn) -> Vec<f32> {
         ],
         tokens: Vec::new(),
     };
-    let mut forward = Forward::new(trace.clone(), None, &plane).expect("sd35-mini loads");
+    let mut forward = Forward::new(trace.clone(), None, &plane).expect("sd35_mini loads");
     let outs = forward.stream(&step).expect("the denoise step runs");
     match outs.iter().find(|o| o.name == "velocity") {
         Some(Output {
