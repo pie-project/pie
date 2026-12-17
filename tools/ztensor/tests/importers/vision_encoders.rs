@@ -136,3 +136,160 @@ fn convnext() {
     t.biased("classifier", classes, d[3]);
     reads_whole("convnext.poem", &["size=mini"], &t.release());
 }
+
+#[test]
+fn sam2() {
+    // `sam2(size=mini)` as Transformers' `Sam2VideoModel`; its background
+    // position table 7 cells a side, as the released sizes' but base-plus.
+    let dims = [64, 128, 192, 256];
+    let blocks = [1, 1, 2, 1];
+    let (window, background, fpn, d) = (8, 7, 128, 128);
+    let (dec_layers, dec_mlp) = (1, 256);
+    let (m, mem_kv, mem_layers, mem_ffn) = (128, 64, 1, 256);
+    let (e, mem_out, fuser_layers, fuser_inter) = (128, 64, 1, 256);
+    let mut t = tensors();
+    let square = |t: &mut Tensors, stem: &str, out: usize, inp: usize, k: usize| {
+        conv(t, stem, &[out, inp, k, k], true);
+    };
+
+    // The Hiera backbone and its FPN neck.
+    square(
+        &mut t,
+        "vision_encoder.backbone.patch_embed.projection",
+        dims[0],
+        3,
+        7,
+    );
+    t.put(
+        "vision_encoder.backbone.pos_embed",
+        &[1, dims[0], background, background],
+    );
+    t.put(
+        "vision_encoder.backbone.pos_embed_window",
+        &[1, dims[0], window, window],
+    );
+    let (mut flat, mut prev) = (0, dims[0]);
+    for (stage, &dim) in dims.iter().enumerate() {
+        for _ in 0..blocks[stage] {
+            let n = |leaf: &str| format!("vision_encoder.backbone.blocks.{flat}.{leaf}");
+            t.norm(n("layer_norm1"), prev);
+            if prev != dim {
+                t.biased(n("proj"), dim, prev);
+            }
+            t.biased(n("attn.qkv"), 3 * dim, prev);
+            t.biased(n("attn.proj"), dim, dim);
+            t.norm(n("layer_norm2"), dim);
+            t.biased(n("mlp.proj_in"), 4 * dim, dim);
+            t.biased(n("mlp.proj_out"), dim, 4 * dim);
+            (flat, prev) = (flat + 1, dim);
+        }
+    }
+    for i in 0..4 {
+        square(
+            &mut t,
+            &format!("vision_encoder.neck.convs.{i}"),
+            fpn,
+            dims[3 - i],
+            1,
+        );
+    }
+    square(&mut t, "mask_decoder.conv_s0", d / 8, fpn, 1);
+    square(&mut t, "mask_decoder.conv_s1", d / 4, fpn, 1);
+
+    // The mask upscaler: ConvTranspose2d weights `[in, out, 2, 2]`.
+    for (stem, inp, out) in [("upscale_conv1", d, d / 4), ("upscale_conv2", d / 4, d / 8)] {
+        t.put(format!("mask_decoder.{stem}.weight"), &[inp, out, 2, 2]);
+        t.put(format!("mask_decoder.{stem}.bias"), &[out]);
+    }
+    t.norm("mask_decoder.upscale_layer_norm", d / 4);
+
+    // The Two-Way mask decoder and its prompt embeddings.
+    t.put("mask_decoder.obj_score_token.weight", &[1, d]);
+    t.put("mask_decoder.iou_token.weight", &[1, d]);
+    t.put("mask_decoder.mask_tokens.weight", &[4, d]);
+    t.put("prompt_encoder.point_embed.weight", &[4, d]);
+    t.put("prompt_encoder.not_a_point_embed.weight", &[1, d]);
+    t.put("prompt_encoder.no_mask_embed.weight", &[1, d]);
+    let attn = |t: &mut Tensors, stem: &str, inner: usize| {
+        for p in ["q_proj", "k_proj", "v_proj"] {
+            t.biased(format!("{stem}.{p}"), inner, d);
+        }
+        t.biased(format!("{stem}.o_proj"), d, inner);
+    };
+    for l in 0..dec_layers {
+        let n = |leaf: &str| format!("mask_decoder.transformer.layers.{l}.{leaf}");
+        attn(&mut t, &n("self_attn"), d);
+        attn(&mut t, &n("cross_attn_token_to_image"), d / 2);
+        attn(&mut t, &n("cross_attn_image_to_token"), d / 2);
+        for i in 1..=4 {
+            t.norm(n(&format!("layer_norm{i}")), d);
+        }
+        t.biased(n("mlp.proj_in"), dec_mlp, d);
+        t.biased(n("mlp.proj_out"), d, dec_mlp);
+    }
+    attn(
+        &mut t,
+        "mask_decoder.transformer.final_attn_token_to_image",
+        d / 2,
+    );
+    t.norm("mask_decoder.transformer.layer_norm_final_attn", d);
+    let mlp3 = |t: &mut Tensors, stem: &str, out: usize| {
+        t.biased(format!("{stem}.proj_in"), d, d);
+        t.biased(format!("{stem}.layers.0"), d, d);
+        t.biased(format!("{stem}.proj_out"), out, d);
+    };
+    for i in 0..4 {
+        mlp3(
+            &mut t,
+            &format!("mask_decoder.output_hypernetworks_mlps.{i}"),
+            d / 8,
+        );
+    }
+    mlp3(&mut t, "mask_decoder.iou_prediction_head", 4);
+    mlp3(&mut t, "mask_decoder.pred_obj_score_head", 1);
+    mlp3(&mut t, "object_pointer_proj", d);
+
+    // Memory attention.
+    for l in 0..mem_layers {
+        let n = |leaf: &str| format!("memory_attention.layers.{l}.{leaf}");
+        for i in 1..=3 {
+            t.norm(n(&format!("layer_norm{i}")), m);
+        }
+        for p in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+            t.biased(n(&format!("self_attn.{p}")), m, m);
+        }
+        t.biased(n("cross_attn_image.q_proj"), m, m);
+        t.biased(n("cross_attn_image.k_proj"), m, mem_kv);
+        t.biased(n("cross_attn_image.v_proj"), m, mem_kv);
+        t.biased(n("cross_attn_image.o_proj"), m, m);
+        t.biased(n("linear1"), mem_ffn, m);
+        t.biased(n("linear2"), m, mem_ffn);
+    }
+    t.norm("memory_attention.layer_norm", m);
+
+    // The memory encoder.
+    let chs = [1, 4, 16, 64, e];
+    for i in 0..4 {
+        let stem = format!("memory_encoder.mask_downsampler.layers.{i}");
+        square(&mut t, &format!("{stem}.conv"), chs[i + 1], chs[i], 3);
+        t.norm(format!("{stem}.layer_norm"), chs[i + 1]);
+    }
+    square(
+        &mut t,
+        "memory_encoder.mask_downsampler.final_conv",
+        e,
+        e,
+        1,
+    );
+    square(&mut t, "memory_encoder.feature_projection", e, e, 1);
+    for l in 0..fuser_layers {
+        let n = |leaf: &str| format!("memory_encoder.memory_fuser.layers.{l}.{leaf}");
+        square(&mut t, &n("depthwise_conv"), e, 1, 7);
+        t.norm(n("layer_norm"), e);
+        t.biased(n("pointwise_conv1"), fuser_inter, e);
+        t.biased(n("pointwise_conv2"), e, fuser_inter);
+        t.put(n("scale"), &[e]);
+    }
+    square(&mut t, "memory_encoder.projection", mem_out, e, 1);
+    reads_whole("sam2.poem", &["size=mini"], &t.release());
+}
