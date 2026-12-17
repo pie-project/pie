@@ -737,6 +737,39 @@ mod tests {
         }
     }
 
+    /// A scoring epilogue's row reductions (the log-softmax's max and sum,
+    /// the rank's count) keep 32 partials a row at any vocabulary, two
+    /// buffers of two words each: at 40 rows of 248,320, 20 KB a
+    /// reduction, where a partial a 32 elements kept 5 MB.
+    #[test]
+    fn a_scoring_stages_reductions_keep_32_partials_a_row() {
+        let (vocab, len) = (248_320u32, 40u32);
+        let traced = shipped::score(vocab, len);
+        let package = shipped::package(&traced, vocab);
+        let plan = &package.plans[0];
+        let extents = Extents {
+            sampled_rows: len,
+            row_count: len,
+            token_count: len,
+            ..Extents::default()
+        };
+        let tables = session::stage_tables(plan, &extents).expect("the stage lays out");
+        let stepping = session::Stepping::of(plan);
+        let launches = stepping.launches(&tables.descriptors);
+        let partials = u64::from(len) * 32 * 16;
+        let mut reductions = 0;
+        for launch in &launches.each {
+            let tag = plan.ops[launch.nodes[0] as usize].tag;
+            if !eta_compiler::codegen::steps::is_reduce(tag) {
+                continue;
+            }
+            reductions += 1;
+            let keeps = launch.keeps.expect("a reduction's partials");
+            assert_eq!(keeps.bytes, partials, "reduction {tag:#x}: {keeps:?}");
+        }
+        assert!(reductions >= 3, "the stage's reductions: {reductions}");
+    }
+
     /// A scoring epilogue's top-k of every row selects each row on its own
     /// (`steps::Ladder::SelectRows`): its temporary area is each row's
     /// select state, the same at every vocabulary, where a sort of its rows

@@ -15,7 +15,7 @@ const PINNED: &[(&str, u16, u64)] = &[
 
 /// The stepwise WGSL emitter's version and the fingerprint of what it
 /// writes: every call's module, in the order a stage's steps index them.
-const WGSL_PINNED: (u16, u64) = (16, 0x57a7_f093_543b_b204);
+const WGSL_PINNED: (u16, u64) = (17, 0x833a_286a_1916_a4ba);
 
 fn wgsl_fingerprint() -> u64 {
     let mut bytes = Vec::new();

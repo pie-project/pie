@@ -341,30 +341,32 @@ pub fn sort_rounds(plan: &LaunchStagePlan, at: usize) -> u32 {
     rounds.min(SORT_ROUNDS)
 }
 
-/// The fold levels a reduce over `at`'s argument needs: one per 32-fold
-/// until a row is one cell. A row of unknown length gets the full ladder.
+/// The fold levels a reduce over `at`'s argument needs: the first's, to
+/// [`FIRST_PARTS`] partials a row, then one per 32-fold until a row is one
+/// cell. A row of unknown length gets the full ladder.
 #[must_use]
 pub fn reduce_levels(plan: &LaunchStagePlan, at: usize) -> u32 {
     let Some(mut len) = last_extent(plan, at) else {
         return REDUCE_LEVELS;
     };
-    let first = plan.ops.get(at).map_or(32, |op| first_fan(op.tag));
     let mut levels = 0;
     while len > 1 && levels < REDUCE_LEVELS {
-        len = len.div_ceil(if levels == 0 { first } else { 32 });
+        len = if levels == 0 {
+            len.min(FIRST_PARTS)
+        } else {
+            len.div_ceil(32)
+        };
         levels += 1;
     }
     levels
 }
 
-/// The lanes a job of a reduction's first level folds (the runtime's
-/// `red_fan0`): 32, but 8 for a `gumbel_argmax`, whose lanes each hash the
-/// rng and take two logs, so a row spreads over four times the
-/// invocations. Every level above folds 32.
-#[must_use]
-pub const fn first_fan(tag: u8) -> u64 {
-    if tag == tags::GUMBEL_ARGMAX { 8 } else { 32 }
-}
+/// The partials a reduction's first level leaves of a row (the runtime's
+/// `RED_PARTS`): the row in runs, each a workgroup's job, as many as one
+/// job of a level above folds (32), so a row's partials, the reduction's
+/// temporary area, are 32 at any length, and the level above them the
+/// last. A row shorter leaves an element a run. Every level above folds 32.
+pub const FIRST_PARTS: u64 = 32;
 
 /// Whether `at`'s argument is one row, which the one-row select handles.
 #[must_use]

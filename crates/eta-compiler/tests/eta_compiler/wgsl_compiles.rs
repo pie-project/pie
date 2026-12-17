@@ -354,9 +354,9 @@ fn a_stepwise_module_compiles() {
     };
     let stepwise = emit_launch_steps("guest_pass", &plan).expect("the stepwise shape emits");
 
-    // iota, exp, a reduce of three 32-fold levels and its finish, and the
-    // sort's seed, 16 rounds, pre, finish and pack.
-    assert_eq!(stepwise.steps.len(), 26, "every rung is its own dispatch");
+    // iota, exp, a reduce of two levels (a row to 32 partials, then their
+    // 32-fold) and its finish, and the sort's seed, 16 rounds, pre, finish and pack.
+    assert_eq!(stepwise.steps.len(), 25, "every rung is its own dispatch");
 
     // Every call of the closed set is a module of its own, and each compiles.
     let calls = step_calls();

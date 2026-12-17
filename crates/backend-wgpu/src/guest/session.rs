@@ -1840,6 +1840,8 @@ fn build_stage(
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod reduce_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod top_k_tests;
 
 #[cfg(test)]

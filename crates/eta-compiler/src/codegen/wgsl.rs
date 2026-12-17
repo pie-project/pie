@@ -74,8 +74,8 @@ pub const SELECT_GROUPS: u64 = 32;
 /// as its cells lay them: a sort, a top-k or a pivot two buffers of two
 /// words an element of that argument (`sort_cell`; a pivot's `pivot_*`
 /// lie within them), a reduction two buffers of two words a group of each
-/// row its first level folds (`tmp_v`; 32 elements, a `gumbel_argmax`'s 8:
-/// `steps::first_fan`), any other node none. Saturates past a
+/// row its first level leaves (`tmp_v`; [`steps::FIRST_PARTS`], or the row's
+/// elements if fewer), any other node none. Saturates past a
 /// `u64`, which no scratch holds.
 #[must_use]
 pub const fn temporary_bytes(tag: u8, len: u64, rows: u64) -> u64 {
@@ -83,8 +83,13 @@ pub const fn temporary_bytes(tag: u8, len: u64, rows: u64) -> u64 {
         len.saturating_mul(16)
     } else if is_reduce(tag) {
         let rows = if rows == 0 { 1 } else { rows };
-        rows.saturating_mul((len / rows).div_ceil(steps::first_fan(tag)))
-            .saturating_mul(16)
+        let row = len / rows;
+        rows.saturating_mul(if row < steps::FIRST_PARTS {
+            row
+        } else {
+            steps::FIRST_PARTS
+        })
+        .saturating_mul(16)
     } else {
         0
     }
@@ -479,7 +484,14 @@ pub struct Stepwise {
 /// through, sees no other way out of a switch whose cases all return).
 /// 14: the stepwise modules as emitted since the distributed-serving merge
 /// (a01199c32), which changed their text without a bump.
-pub const WGSL_STEP_EMITTER_VERSION: u16 = 16;
+/// 15: values read where they lie (`wgsl_rows`): every load through the
+/// chain table, and the seat at group 1.
+/// 16: a top-k of every row selects each row on its own
+/// (`Ladder::SelectRows`, the `rows_*` steps).
+/// 17: a reduction's first level leaves `steps::FIRST_PARTS` partials a
+/// row, each run of the row a workgroup's job (`red_level0`), every kind's:
+/// not one per 32 elements (a `gumbel_argmax`'s 8).
+pub const WGSL_STEP_EMITTER_VERSION: u16 = 17;
 
 /// The binding of the record a step module reads its node, rung, selector
 /// and bases from ([`StepUniform`]), beside the runtime's (0, 1 and 4): a
@@ -513,22 +525,28 @@ pub fn step_jobs(call: u32, rung: u32, len: u32, rows: u32) -> Option<u64> {
     let rows = rows.max(1);
     let row = len / rows;
     match calls().get(call as usize)? {
-        Call::ReduceLevel(reduce) => {
+        // The first level a workgroup a job (`red_level0`): a row's
+        // `FIRST_PARTS` runs.
+        Call::ReduceLevel(_) if rung == 0 => {
+            if row <= 1 {
+                return Some(0);
+            }
+            Some(u64::from(rows) * u64::from(row).min(steps::FIRST_PARTS) * u64::from(WORKGROUP))
+        }
+        Call::ReduceLevel(_) => {
             // `red_n_in`: the row folded by each level below this one.
-            let fan0 = if matches!(reduce, Reduce::GumbelArgmax) {
-                8
-            } else {
-                32
-            };
-            let fan_at = |level: u32| if level == 0 { fan0 } else { 32 };
-            let mut n_in = row;
+            let mut n_in = u64::from(row);
             for level in 0..rung {
-                n_in = n_in.div_ceil(fan_at(level));
+                n_in = if level == 0 {
+                    n_in.min(steps::FIRST_PARTS)
+                } else {
+                    n_in.div_ceil(32)
+                };
             }
             if n_in <= 1 {
                 return Some(0);
             }
-            Some(u64::from(rows) * u64::from(n_in.div_ceil(fan_at(rung))))
+            Some(u64::from(rows) * n_in.div_ceil(32))
         }
         Call::ReduceFinish(_) => Some(u64::from(rows)),
         // Every row's select across `SEL_GROUPS` workgroups a row, as many
@@ -1213,7 +1231,8 @@ mod stepwise_tests {
     /// The runtime's temporaries are what [`super::temporary_bytes`] states
     /// of them: a sort's, top-k's or pivot's two buffers of two words an
     /// element of the value it runs over, a reduction's two buffers of two
-    /// words a 32-element group of a row, a pivot's select state below
+    /// words a partial of a row ([`super::steps::FIRST_PARTS`]), a pivot's
+    /// select state below
     /// the area ([`super::selects`]), and a select of every row's state, a
     /// row's [`super::SELECT_WORDS`] in the area (eta-exec's `Stepping`).
     #[test]
@@ -1228,20 +1247,13 @@ mod stepwise_tests {
             tags::REDUCE_MAX,
             tags::REDUCE_MIN,
             tags::REDUCE_ARGMAX,
+            // A draw's as well.
+            tags::GUMBEL_ARGMAX,
         ] {
-            assert_eq!(temporary_bytes(tag, 151_936, 1), 4748 * 16);
-            assert_eq!(temporary_bytes(tag, 4 * 151_936, 4), 4 * 4748 * 16);
-            assert_eq!(temporary_bytes(tag, 5, 0), 16, "a row of one group");
+            assert_eq!(temporary_bytes(tag, 151_936, 1), 32 * 16);
+            assert_eq!(temporary_bytes(tag, 4 * 151_936, 4), 4 * 32 * 16);
+            assert_eq!(temporary_bytes(tag, 5, 0), 5 * 16, "a row of five runs");
         }
-        // A draw's first level folds 8 lanes a job.
-        assert_eq!(
-            temporary_bytes(tags::GUMBEL_ARGMAX, 151_936, 1),
-            18_992 * 16
-        );
-        assert_eq!(
-            temporary_bytes(tags::GUMBEL_ARGMAX, 4 * 151_936, 4),
-            4 * 18_992 * 16
-        );
         assert_eq!(temporary_bytes(tags::ADD, 151_936, 1), 0);
         assert_eq!(temporary_bytes(tags::SORT_DESC, u64::MAX, 1), u64::MAX);
         assert!(selects(tags::PIVOT_THRESHOLD) && selects(tags::TOP_K));
@@ -1529,13 +1541,17 @@ mod job_tests {
     /// loop bounds or fans change, this fails, and `step_jobs` follows.
     #[test]
     fn the_job_counts_mirror_the_runtime() {
+        let parts = alloc::format!("const RED_PARTS : u32 = {}u;", super::steps::FIRST_PARTS);
         for line in [
-            "fn red_fan0(kind : u32) -> u32 { return select(32u, 8u, kind == RED_GUMBEL); }",
-            "    let fan = select(32u, red_fan0(kind), l == 0u);",
-            "    n = (n + fan - 1u) / fan;",
+            parts.as_str(),
+            "  return min(len, RED_PARTS);",
+            "    if (l == 0u) { n = min(n, RED_PARTS); } else { n = (n + 31u) / 32u; }",
             "  let n_in = red_n_in(len, kind, level);",
             "  if (n_in <= 1u) { return; }",
-            "  let fan = select(32u, red_fan0(kind), level == 0u);",
+            "  let fan = 32u;",
+            "  if (len <= 1u) { return; }",
+            "  let n_out = red_stride_k(len, kind);",
+            "  for (var job : u32 = grid.x; job < rows * n_out; job = job + grid.y) {",
             "  let n_out = (n_in + fan - 1u) / fan;",
             "  let total = rows * n_out;",
             "  for (var job : u32 = tid; job < total; job = job + lanes) {",
