@@ -494,7 +494,7 @@ fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
     const ROWS_OFF: &str = "[compiler]\nsynth_regions = false\n";
     for (model, routed, kvs) in [
         ("gemma4-e4b-mini-l1", false, &[Dtype::Bf16, Dtype::E4m3][..]),
-        ("glm45_air_mini", true, &[Dtype::Bf16, Dtype::E4m3]),
+        ("glm4(experts=16,layers=4,size=v45_air)", true, &[Dtype::Bf16, Dtype::E4m3]),
         ("qwen3-micro-text", false, &[Dtype::Bf16]),
     ] {
         for &kv in kvs {
@@ -599,8 +599,8 @@ const REORDERED: &str =
 /// and whether it routes its rows to experts.
 #[cfg(feature = "cuda")]
 const ANCHORED: [(&str, &[u32], bool); 4] = [
-    ("glm45_air_mini", &[37, 100], true),
-    ("glm47_mini", &[37, 100], true),
+    ("glm4(experts=16,layers=4,size=v45_air)", &[37, 100], true),
+    ("glm4(experts=16,layers=5,size=v47)", &[37, 100], true),
     ("gemma4-e4b-mini-l1", &[37, 100], false),
     ("qwen3-micro-text", &[37, 100], false),
 ];

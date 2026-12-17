@@ -109,9 +109,7 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
         "qwen3-",
         "qwen36-",
         // The programs, by their entries.
-        "glm45",
-        "glm46-",
-        "glm47",
+        "glm4(",
         "llama31_",
         "llama33_",
         "minimax_m25",
