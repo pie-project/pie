@@ -90,7 +90,7 @@ const APART: [&str; 20] = [
     "kandinsky_imagesr_2p0_mini.poem",
     "ltx25.poem",
     "ltx25_mini.poem",
-    "sd15_base.poem",
+    "sd15(size=base)",
     "sd35_large.poem",
     "sdxl_base_1p0.poem",
     "wan21_t2v_1p3b.poem",
