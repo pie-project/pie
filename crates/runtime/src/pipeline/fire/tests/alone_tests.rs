@@ -148,8 +148,10 @@ async fn a_save_inside_a_fire_never_holds_up_the_reply() {
         (facts.windowed[0].window, facts.windowed[0].bytes) = (1024, facts.record_bytes);
         facts.total_chunks = facts.act_chunks_max() + 5 + 65 + spare;
         facts.segment_chunks = facts.total_chunks;
-        let mut held = crate::store::registry::EngineStores::default();
-        held.shared = Some(Arc::new(Mutex::new(SharedPool::new(&facts, 1024).unwrap())));
+        let held = crate::store::registry::EngineStores {
+            shared: Some(Arc::new(Mutex::new(SharedPool::new(&facts, 1024).unwrap()))),
+            ..Default::default()
+        };
         let model = crate::store::registry::register_model_with_chunks(16, &[held]);
         let (model, stores, mut ctx) = device_of(101 + at, model);
         let lane = set(model, &stores, 64, 59);
@@ -172,8 +174,10 @@ async fn a_save_inside_a_fire_never_holds_up_the_reply() {
             _ => {}
         }
         let planner = crate::planner::planner_of(ctx.id).unwrap();
-        let mut ask = crate::planner::Demand::default();
-        ask.rs.slots = 2;
+        let [mut page, mut ask] = [crate::planner::Demand::default(); 2];
+        (page.kv_pages, ask.rs.slots) = (1, 2);
+        // A running reply: its own pages never wait behind a newcomer's ask.
+        drop(planner.grant_now(ctx.id, page).unwrap());
         let other = uuid::Uuid::new_v4();
         planner.register(other);
         let waiting = &mut Box::pin(planner.acquire(other, other, ask));
@@ -190,7 +194,10 @@ async fn a_save_inside_a_fire_never_holds_up_the_reply() {
             }]))
         };
         let ask = reserve(&mut ctx, on, &stores, id, &fail, &sets, &[], &ids, 0, plan);
-        let reserved = ask.now_or_never().expect("never waits").expect("goes on");
+        let reserved = ask
+            .now_or_never()
+            .unwrap_or_else(|| panic!("case {at} waits"));
+        let reserved = reserved.expect("goes on");
         assert_eq!(reserved.rs.snapshots.len(), kept, "case {at}");
         let stands = stores.rs.lock().unwrap().holds_checkpoints();
         assert_eq!(stands, ["shared", "read"].contains(&idle), "case {at}");
