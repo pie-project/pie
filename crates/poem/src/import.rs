@@ -1278,7 +1278,20 @@ fn computed(src: &ztensor::Source, w: &Weight, expr: Expr) -> Result<Vec<TensorC
     let blocks = expr.sources().into_iter().try_fold(true, |all, part| {
         Ok::<bool, Error>(all && stored_block(src, part)? && stored_encoding(src, part)? != want)
     })?;
-    if !blocks || !matches!(want, Encoding::Quant(_)) {
+    // Blocks that hold `w`'s weights in another layout (TQ1_0 for PTQ1_0) are
+    // moved whole, rows and all, and transcoded as the cast `declare` adds.
+    let transcoded = match &want {
+        Encoding::Quant(to) => expr.sources().into_iter().try_fold(true, |all, part| {
+            Ok::<bool, Error>(
+                all && matches!(
+                    stored_encoding(src, part)?,
+                    Encoding::Quant(from) if from.scheme.transcodes_to(to.scheme)
+                ),
+            )
+        })?,
+        Encoding::Raw(_) => false,
+    };
+    if transcoded || !blocks || !matches!(want, Encoding::Quant(_)) {
         let mut out = Vec::new();
         let mut contract = declare(src, w, expr)?;
         contract.expr = hoist_repacks(w, &contract.encoding, contract.expr, &mut out);
@@ -1476,6 +1489,14 @@ fn planes(
         // bytes — no decode to fp, no re-encode. `ladder` copies the source expr
         // through unchanged because stored == want.
         if stored_encoding(src, &from)? == encoding(w.dtype) {
+            return Ok(vec![copy(src, w, from)?]);
+        }
+        // The same weights in another block layout (TQ1_0 for PTQ1_0): `ladder`
+        // transcodes the block bytes, no decode to fp and no re-encode.
+        if let (Encoding::Quant(stored), Encoding::Quant(want)) =
+            (stored_encoding(src, &from)?, encoding(w.dtype))
+            && stored.scheme.transcodes_to(want.scheme)
+        {
             return Ok(vec![copy(src, w, from)?]);
         }
         if placed_road_covers(w) {
@@ -3428,6 +3449,11 @@ fn ladder(name: &str, expr: Expr, stored: &Encoding, want: &Encoding) -> Result<
         }),
         (Encoding::Raw(_), Encoding::Quant(_)) => Ok(expr.cast(want.clone())),
         (Encoding::Quant(_), Encoding::Raw(_)) => Ok(expr.cast(want.clone())),
+        // A block stored in another layout of the same weights (TQ1_0's halves
+        // are PTQ1_0 blocks) is transcoded: its numbers land as they are.
+        (Encoding::Quant(s), Encoding::Quant(w)) if s.scheme.transcodes_to(w.scheme) => {
+            Ok(expr.cast(want.clone()))
+        }
         (Encoding::Quant(_), Encoding::Quant(_)) => Err(Error::Incompatible {
             name: name.to_string(),
             stored: stored.clone(),

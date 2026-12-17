@@ -23,6 +23,11 @@
 //! plain + one signed) rather than the fork's single node. Numeric equivalence of
 //! that spelling and of the block-1024 normalized-Sylvester `H` and the signs
 //! themselves is checked offline against the oracle activation dumps.
+//!
+//! Loyal 6GB (`qwen36-27b-loyal`) is the same trunk with the signs on the
+//! other side (`explicit-post`: the weight is stored `W·H·S`), so each of its
+//! turns is the plain FWHT and then the sign diagonal, and its embedding and
+//! head are stored unturned.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -129,8 +134,75 @@ fn the_bonsai_forward_wires_the_hadamard_rotation_every_case() {
     the_bonsai_flag_declares_three_width_keyed_sign_banks();
     a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform(poem_compiler::catalog::sample());
     the_bonsai_forward_rotates_every_site_by_input_width();
-    the_attention_q_k_v_share_the_one_rotated_input();
+    the_attention_q_k_v_share_the_one_rotated_input("qwen36-27b-bonsai", Dtype::Bf16);
     every_metal_rotation_lands_on_the_butterfly_kernel();
+    the_loyal_forward_signs_each_input_after_its_turn();
+    the_attention_q_k_v_share_the_one_rotated_input("qwen36-27b-loyal", Dtype::Ptq1_0);
+}
+
+/// The sign width of the multiply that takes a plain Hadamard's output `x_out`,
+/// or `None` when nothing signs it: Loyal's post-sign turn.
+fn signed_after(trace: &Trace, x_out: ValueId) -> Option<(u32, ValueId)> {
+    trace.nodes.iter().find_map(|node| match &node.op {
+        Operation::Elemwise(Elemwise::Binary {
+            x,
+            y,
+            op: poem_ir::BinaryOp::Mul,
+            z,
+        }) if *x == x_out && matches!(trace.values[y.0 as usize].def, Def::Weight(_)) => {
+            Some((signed_width(trace, Some(*y))?, *z))
+        }
+        _ => None,
+    })
+}
+
+/// Loyal turns every input it turns as `S·(H·x)`: no Hadamard of its forward is
+/// signed before its butterfly, and each one's output is multiplied by the sign
+/// bank of its width. The sites are Bonsai's mixer, FFN and `ssm_out`/o-proj
+/// inputs, without the head and the embedding, which Loyal stores unturned.
+fn the_loyal_forward_signs_each_input_after_its_turn() {
+    let trace = trace_of(
+        "qwen36-27b-loyal",
+        Dtype::Ptq1_0,
+        Dtype::Bf16,
+        Platform::Metal,
+    );
+    let mut widths: BTreeMap<u32, usize> = BTreeMap::new();
+    for (block, signs, x_out) in find_hadamards(&trace) {
+        assert_eq!(block, 1024, "the Loyal transform is block-1024");
+        assert!(
+            signs.is_none(),
+            "a Loyal turn signs after its butterfly, never before"
+        );
+        let (width, _) = signed_after(&trace, x_out)
+            .unwrap_or_else(|| panic!("a Loyal turn's output {x_out:?} is never signed"));
+        *widths.entry(width).or_default() += 1;
+    }
+    assert_eq!(
+        widths,
+        BTreeMap::from([(5120, 128), (6144, 64), (17408, 64)]),
+        "Loyal turns the mixer and FFN gate/up inputs (5120 × 128), ssm_out and \
+         o-proj (6144 × 64) and ffn_down (17408 × 64), and not its ends"
+    );
+
+    // Its plain butterflies land on Metal's one FWHT kernel too.
+    use poem_compiler::fuse::select::annotate_specs;
+    let catalog = poem_compiler::kernels::builtin_catalog("metal");
+    let covered = annotate_specs(trace, &catalog, &BTreeMap::new());
+    let fused = covered
+        .covers
+        .iter()
+        .filter(|c| {
+            c.candidates
+                .first()
+                .and_then(|cand| cand.call.as_ref())
+                .is_some_and(|call| call.symbol == "fused.hadamard")
+        })
+        .count();
+    assert_eq!(
+        fused, 256,
+        "each of Loyal's 256 turns is one `fused.hadamard`"
+    );
 }
 
 /// Every rotation the Bonsai forward spells is covered whole by Metal's
@@ -174,18 +246,14 @@ fn every_metal_rotation_lands_on_the_butterfly_kernel() {
 /// leaves the Hadamard COUNT unchanged (the count-based assertion above cannot
 /// see it) but diverges the trunk. This is a pure graph-structure check — no
 /// GGUF, no Metal.
-fn the_attention_q_k_v_share_the_one_rotated_input() {
-    let trace = trace_of(
-        "qwen36-27b-bonsai",
-        Dtype::Bf16,
-        Dtype::Bf16,
-        Platform::Metal,
-    );
+fn the_attention_q_k_v_share_the_one_rotated_input(id: &str, weights: Dtype) {
+    let trace = trace_of(id, weights, Dtype::Bf16, Platform::Metal);
 
-    // Every ValueId a Hadamard produces (the rotated copies), by raw index.
+    // Every rotated copy, by raw index: what a Hadamard produces, or the sign
+    // multiply after it where the signs come after (Loyal).
     let rotated: BTreeSet<u32> = find_hadamards(&trace)
         .into_iter()
-        .map(|(_, _, x_out)| x_out.0)
+        .map(|(_, _, x_out)| signed_after(&trace, x_out).map_or(x_out, |(_, z)| z).0)
         .collect();
 
     let weight_name = |w: ValueId| -> &str {
@@ -251,7 +319,7 @@ fn the_attention_q_k_v_share_the_one_rotated_input() {
     }
     assert!(
         checked >= 1,
-        "the qwen36-27b-bonsai trace carried no full-attention layer to guard",
+        "the {id} trace carried no full-attention layer to guard",
     );
 }
 
@@ -294,6 +362,7 @@ fn the_bonsai_flag_declares_three_width_keyed_sign_banks() {
 }
 
 /// The non-Bonsai half of [`the_bonsai_forward_wires_the_hadamard_rotation_every_case`]
+/// (Loyal is Bonsai's trunk, and turns as it does)
 /// over every row and split the catalog builds, not a sample of them.
 #[test]
 #[ignore = "every row: the nightly sweep"]
@@ -313,8 +382,8 @@ fn a_non_bonsai_qwen36_27b_wires_no_hadamard_on_any_platform(
         );
     }
 
-    // Every non-Bonsai listed deployment stays Hadamard-free.
-    for row in rows.filter(|row| !row.name.contains("bonsai")) {
+    // Every listed deployment but Bonsai's and Loyal's stays Hadamard-free.
+    for row in rows.filter(|row| !row.name.contains("bonsai") && !row.name.contains("loyal")) {
         let trace = row.trace(Platform::Metal);
         let (total, ..) = tally(&trace);
         assert_eq!(

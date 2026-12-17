@@ -1,6 +1,11 @@
 # Ternary-Bonsai 27B: Qwen3.6-27B's hybrid GDN + gated-attention trunk with
 # block-1024 online-Hadamard rotated weights and three width-keyed sign banks
 # (`bonsai.hidden`, `bonsai.ssm`, `bonsai.ffn_down`) decoded from GGUF metadata.
+#
+# Loyal 6GB (`LoyalAI/loyal-6gb`) is the same trunk in ggml's TQ1_0 blocks
+# (landed as PTQ1_0, every weight kept), stored with the signs after the
+# Hadamard (`prism.hadamard.sign_mode` `explicit-post`: `W·H·S`, so an input
+# turns by `S·H`) and with its embedding and head unrotated.
 
 load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
@@ -80,6 +85,40 @@ SPECS = [
         ],
     ),
     spec(
+        "qwen36-27b-loyal",
+        template = TEMPLATE_CHATML,
+        tokenizer = TOKENIZER,
+        arch = "qwen3_5",
+        layers = 64,
+        vocab = 248320,
+        hidden = 5120,
+        attn_every = 4,
+        q_heads = 24,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 48,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        inter = 17408,
+        norm_eps = 1e-6,
+        bonsai_block = 1024,
+        # `W·H·S`: each turned input takes its signs after the Hadamard.
+        signs_after = True,
+        # The embedding (Q2_K) and head (Q3_K) are stored unturned. The
+        # embedding is served decoded; the head, which every decoded token
+        # reads whole, is stored in 4 bits like an MLX 4-bit head.
+        plain_ends = True,
+        head_weights = dtype.u8g64,
+        schema = [
+            # The TQ1_0 decoder weights land as PTQ1_0 blocks of the same trits.
+            schema(weights = dtype.ptq1_0, kv = dtype.bf16),
+        ],
+    ),
+    spec(
         "qwen36-27b-bonsai-mini",
         mini = True,
         template = TEMPLATE_CHATML,
@@ -112,12 +151,18 @@ SPECS = [
 # Submodules: rotated gated attention, rotated GDN recurrence, and pre-norm
 # decoder layer with LoRA banks.
 
+def turn_of(c, signs):
+    """The `turn` of a weight stored against `signs`: before or after the Hadamard."""
+    if hasattr(c, "signs_after") and c.signs_after:
+        return (signs, c.bonsai_block, "after")
+    return (signs, c.bonsai_block)
+
 def gated_attn(c, proj, kv, bonsai, scaling):
     """Gated GQA with plus-one per-head q/k norms and Bonsai input rotations."""
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
-    hidden_turn = (bonsai.hidden, c.bonsai_block)
-    ssm_turn = (bonsai.ssm, c.bonsai_block)
+    hidden_turn = turn_of(c, bonsai.hidden)
+    ssm_turn = turn_of(c, bonsai.ssm)
     s = struct(
         qg_proj = linear(c.hidden, 2 * c.q_heads * hd, proj, turn = hidden_turn),
         k_proj = linear(c.hidden, c.kv_heads * hd, proj, turn = hidden_turn),
@@ -152,8 +197,8 @@ def gdn(c, proj, ba, conv_state, delta_state, bonsai):
     k_w = c.k_heads * c.k_dim
     v_w = c.v_heads * c.v_dim
     qkv = 2 * k_w + v_w
-    hidden_turn = (bonsai.hidden, c.bonsai_block)
-    ssm_turn = (bonsai.ssm, c.bonsai_block)
+    hidden_turn = turn_of(c, bonsai.hidden)
+    ssm_turn = turn_of(c, bonsai.ssm)
     s = struct(
         in_qkv = linear(c.hidden, qkv, proj, turn = hidden_turn),
         in_z = linear(c.hidden, v_w, proj, turn = hidden_turn),
@@ -202,8 +247,8 @@ def decoder_layer(l, c, proj, ba, kv_dt, bonsai, scaling):
             c.hidden,
             c.inter,
             proj,
-            turn_in = (bonsai.hidden, c.bonsai_block),
-            turn_out = (bonsai.ffn_down, c.bonsai_block),
+            turn_in = turn_of(c, bonsai.hidden),
+            turn_out = turn_of(c, bonsai.ffn_down),
         ),
         lora = residual_lora(c.hidden),
     )
@@ -225,7 +270,8 @@ def model(c, deploy):
     w = deploy.weights[0]
     dense = compute(w)
     fp8 = w in [dtype.e4m3tile128, dtype.e4m3tile128a8]
-    head_at = dtype.bf16 if fp8 else w
+    plain_ends = hasattr(c, "plain_ends") and c.plain_ends
+    head_at = c.head_weights if hasattr(c, "head_weights") else (dtype.bf16 if fp8 or plain_ends else w)
     layers = deploy.layers or c.layers
     scaling = yarn(deploy, 262144)
 
@@ -235,14 +281,14 @@ def model(c, deploy):
         ssm = weight([1, c.v_heads * c.v_dim]),
         ffn_down = weight([1, c.inter]),
     )
-    hidden_turn = (bonsai.hidden, c.bonsai_block)
+    ends_turn = None if plain_ends else turn_of(c, bonsai.hidden)
     ends_in_attn = (layers - 1) % c.attn_every == c.attn_every - 1
 
     # Ternary-Bonsai's token embedding is gathered whole, so it is served decoded;
     # GDN beta/alpha stay bf16 and unrotated.
     s = struct(
-        embed = embed(c.vocab, c.hidden, dense, turn = hidden_turn),
-        head = linear(c.hidden, c.vocab, head_at, turn = hidden_turn),
+        embed = embed(c.vocab, c.hidden, dense, turn = ends_turn),
+        head = linear(c.hidden, c.vocab, head_at, turn = ends_turn),
         layers = [decoder_layer(l, c, w, dense, deploy.kv, bonsai, scaling) for l in range(layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         draft_kv = state([tokens, 2, c.kv_heads, c.head_dim], deploy.kv) if ends_in_attn else None,
@@ -269,6 +315,7 @@ def model(c, deploy):
 
 def checkpoints(m):
     c = m.spec
+    after = hasattr(c, "signs_after") and c.signs_after
     block_size_key = "prism.hadamard.block_size"
     sign_mode_key = "prism.hadamard.sign_mode"
     sign_widths_key = "prism.hadamard.sign_widths"
@@ -296,9 +343,12 @@ def checkpoints(m):
 
     def decode_signs():
         mode = attribute_value(sign_mode_key)
-        if mode == "identity":
+        if after:
+            if mode != "explicit-post":
+                fail("{} `{}` is not explicit-post".format(sign_mode_key, mode))
+        elif mode == "identity":
             return {}
-        if mode not in [None, "explicit"]:
+        elif mode not in [None, "explicit"]:
             fail("{} `{}` is not identity|explicit".format(sign_mode_key, mode))
         block = attribute_value(block_size_key)
         if block != c.bonsai_block:
@@ -458,13 +508,18 @@ def checkpoints(m):
         ]:
             reads.read_expr(sign, src(key).transmute(sign.shape, stored(key)))
 
+    # A GGUF of signs after the Hadamard is Loyal's; any other is Bonsai's.
+    gguf_format = checkpoint(
+        "gguf",
+        map = [],
+        recognizes = lambda ckpt: attribute_value(sign_values_key) != None and
+                                  (attribute_value(sign_mode_key) == "explicit-post") == after,
+        extra = gguf,
+    )
+    if after:
+        return [gguf_format]
     return [
-        checkpoint(
-            "gguf",
-            map = [],
-            recognizes = lambda ckpt: attribute_value(sign_values_key) != None,
-            extra = gguf,
-        ),
+        gguf_format,
         checkpoint(
             "mlx",
             map = [],

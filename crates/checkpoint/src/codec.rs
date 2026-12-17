@@ -7,6 +7,7 @@ pub mod mxfp8;
 pub mod nvfp4;
 pub mod ptq1_0;
 pub mod rows;
+pub mod tq1_0;
 
 use crate::error::Error;
 

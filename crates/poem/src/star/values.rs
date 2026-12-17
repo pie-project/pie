@@ -202,16 +202,19 @@ fn weight_methods(builder: &mut MethodsBuilder) {
     /// The weight is stored against inputs turned by `H·S`, the blockwise
     /// Hadamard of `block` over the layout's `[1, width]` sign diagonal
     /// `signs`: a product turns its input so first, a table's rows back.
+    /// With `after = True` the signs follow the Hadamard, `S·H`.
     fn turned<'v>(
         this: &WeightValue,
         #[starlark(require = pos)] signs: Value<'v>,
         #[starlark(require = named)] block: u32,
+        #[starlark(require = named, default = false)] after: bool,
     ) -> anyhow::Result<WeightValue> {
         let mut w = this.0.clone();
         w.turn = Some(Box::new(crate::Turn {
             signs: weight(signs)?,
             block,
             origin: crate::star::paths::origin(signs),
+            after,
         }));
         Ok(WeightValue(w))
     }

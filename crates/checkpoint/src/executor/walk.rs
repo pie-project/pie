@@ -913,8 +913,67 @@ fn decode_gguf_block_into(scheme: QuantScheme, block: &[u8], values: &mut [f32])
         QuantScheme::Ptq1_0 => {
             values.copy_from_slice(&crate::codec::ptq1_0::decode_block(block));
         }
+        QuantScheme::GgufTq1_0 => crate::codec::tq1_0::decode_block_into(block, values),
         other => unreachable!("{other:?} reports no GGUF block layout"),
     }
+}
+
+/// `bytes`, whole blocks of `transform.from`, landed as the blocks of
+/// `transform.to` holding the same weights (TQ1_0's halves as PTQ1_0).
+fn transcode_bytes(bytes: &[u8], transform: &TransformSpec) -> Result<Vec<u8>, Error> {
+    let (Some(from), Some(to)) = (transform.from, transform.to) else {
+        return Err(invalid("host Transcode names no source and target scheme"));
+    };
+    if !matches!((from, to), (QuantScheme::GgufTq1_0, QuantScheme::Ptq1_0)) {
+        return Err(invalid(format!(
+            "host Transcode lands TQ1_0 as PTQ1_0, not {from:?} as {to:?}"
+        )));
+    }
+    let (block_bytes, out_bytes) = (
+        crate::codec::tq1_0::BLOCK_BYTES,
+        2 * crate::codec::ptq1_0::BLOCK_BYTES,
+    );
+    if !bytes.len().is_multiple_of(block_bytes) {
+        return Err(invalid(format!(
+            "host Transcode read {} bytes, not whole {block_bytes}-byte {from:?} blocks",
+            bytes.len()
+        )));
+    }
+    let blocks = bytes.len() / block_bytes;
+    let mut out = vec![0u8; blocks * out_bytes];
+    let run = |source: &[u8], chunk: &mut [u8]| {
+        for (block, out) in source
+            .chunks_exact(block_bytes)
+            .zip(chunk.chunks_exact_mut(out_bytes))
+        {
+            crate::codec::tq1_0::transcode_to_ptq1_0(block, out);
+        }
+    };
+    let workers = if blocks < (1 << 15) {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(blocks)
+    };
+    if workers <= 1 {
+        run(bytes, &mut out);
+        return Ok(out);
+    }
+    let per_worker = blocks.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut rest = &mut out[..];
+        let mut start = 0usize;
+        while start < blocks {
+            let count = per_worker.min(blocks - start);
+            let (chunk, tail) = std::mem::take(&mut rest).split_at_mut(count * out_bytes);
+            rest = tail;
+            let source = &bytes[start * block_bytes..(start + count) * block_bytes];
+            scope.spawn(move || run(source, chunk));
+            start += count;
+        }
+    });
+    Ok(out)
 }
 
 impl Walk<'_, '_> {
@@ -1322,6 +1381,7 @@ impl Walk<'_, '_> {
                 TileMapKind::Decode => {
                     self.decode_bytes(outputs.first().copied(), &input, &transform)?
                 }
+                TileMapKind::Transcode => transcode_bytes(&input, &transform)?,
                 TileMapKind::Repack => {
                     let input = input.into_owned();
                     self.repack_bytes(&input, &transform)?
@@ -1346,11 +1406,6 @@ impl Walk<'_, '_> {
                         max_tile_bytes,
                     );
                 }
-                other => {
-                    return Err(invalid(format!(
-                        "host storage executor does not implement {other:?} transforms"
-                    )));
-                }
             }
         };
         let tile = if max_tile_bytes == 0 {
@@ -1360,7 +1415,9 @@ impl Walk<'_, '_> {
         };
         if let Some(dest) = dest {
             let source_stride = source.map(|source| &source.stride).unwrap_or(&dest.stride);
-            if kind == TileMapKind::Cast {
+            // A cast and a transcode land other bytes than they read: what
+            // they produce fills the destination.
+            if matches!(kind, TileMapKind::Cast | TileMapKind::Transcode) {
                 let _ = source_stride;
                 require_cast_output_fits(output.len(), &dest.stride)?;
             } else if transform.scale_blocks.is_empty()
