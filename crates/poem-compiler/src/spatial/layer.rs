@@ -973,7 +973,10 @@ mod tests {
             ("gemma4_e4b-bf16-kv-bf16", 4),
             ("gemma4_12b-bf16-kv-bf16", 2),
             ("gpt_oss_20b-bf16-mxfp4-kv-bf16@experts=mxfp4", 2),
-            ("qwen3_30b_a3b_mini-bf16-kv-bf16", 1),
+            (
+                "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
+                1,
+            ),
         ] {
             let p = program(name).unwrap_or_else(|e| panic!("{e}"));
             let forms: Vec<String> = p.bodies.iter().map(form).collect();
