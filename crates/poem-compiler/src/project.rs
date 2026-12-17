@@ -1707,7 +1707,7 @@ mod tests {
                 MeshPlan::new(2, 2, 2),
             ),
             (
-                "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
+                "deepseek4(size=v41_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
                 MeshPlan::new(2, 2, 2),
             ),
         ];
@@ -2013,7 +2013,7 @@ mod tests {
             ),
             ("qwen38_flash_next_mini-bf16-kv-bf16", 4u32),
             (
-                "deepseek_v41_flash_mini-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
+                "deepseek4(size=v41_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
                 8u32,
             ),
             ("gpt_oss_20b_mini-bf16-mxfp4-kv-bf16@experts=mxfp4", 5u32),

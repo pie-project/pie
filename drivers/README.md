@@ -99,13 +99,13 @@ template of its own.
 | `deepseek3(size=r1)` | `driver = "deepseek"` | `driver_args = { format = "r1" }` |
 | `deepseek3(size=v3)` | `driver = "deepseek"` | `driver_args = { format = "v3" }` |
 | `deepseek3(size=v3p2)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `deepseek_v41_flash` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `deepseek_v41_flash_mini` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `deepseek_v41_flash_trunc8` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `deepseek_v4_flash` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `deepseek_v4_flash_mini` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `deepseek_v4_pro` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
-| `deepseek_v4_pro_mini` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
+| `deepseek4(size=v41_flash)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
+| `deepseek4(size=v41_flash_mini)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
+| `deepseek4(size=v41_flash_trunc8)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
+| `deepseek4(size=v4_flash)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
+| `deepseek4(size=v4_flash_mini)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
+| `deepseek4(size=v4_pro)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
+| `deepseek4(size=v4_pro_mini)` | `driver = "deepseek"` | `driver_args = { format = "v4" }` |
 | `devstral_small_24b` | `driver = "inst"` | `driver_args = { format = "devstral" }` |
 | `dots3_note_prev` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
 | `dots3_note_prev_mini` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
@@ -338,7 +338,7 @@ template of its own.
 
 Where a release could not be held to its template:
 
-- `deepseek3(size=v3p2)`, `deepseek_v4_*` and `deepseek_v41_*`: the releases state no
+- `deepseek3(size=v3p2)` and `deepseek4(size=...)`: the releases state no
   default for thinking; these formats think unless a request says otherwise
   (`think_default = false` turns that around). They write no tools, so a request
   that offers any is refused. V4.1's own encoder adds an effort line and a system

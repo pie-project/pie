@@ -75,7 +75,7 @@ const MODELS: &[&str] = &[
     // Mamba state beside attention, routed experts.
     "nemotron_h_nano_mini",
     // Compressed pools and hash-routed layers.
-    "deepseek_v4_flash_mini",
+    "deepseek4(size=v4_flash_mini)",
     // Dots3's normed k.
     "dots3_note_prev_mini",
     // Lightning attention beside full, routed experts.
@@ -3207,7 +3207,7 @@ fn golden_rows() {
     }
     let cache = cache_dir();
     let models = std::env::var("PIE_GOLDEN_MODELS")
-        .map_or_else(|_| vec!["deepseek_v4_flash_mini".to_string()], |_| models());
+        .map_or_else(|_| vec!["deepseek4(size=v4_flash_mini)".to_string()], |_| models());
     let want = std::env::var_os("PIE_GOLDEN_CHECK").map(|path| {
         std::fs::read_to_string(&path)
             .unwrap_or_else(|why| panic!("{}: {why}", Path::new(&path).display()))
@@ -4133,7 +4133,7 @@ fn golden_staged_experts() {
     }
     let cache = cache_dir();
     let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
-        |_| vec!["deepseek_v4_flash_mini-u4g64-u2g64-kv-bf16@proj=u4g64,dense=u4g64,experts=u2g64,.gate_up.gate=u2g32,.4.mlp.gate_up.gate=u2g64".to_string()],
+        |_| vec!["deepseek4(size=v4_flash_mini)-u4g64-u2g64-kv-bf16@proj=u4g64,dense=u4g64,experts=u2g64,.gate_up.gate=u2g32,.4.mlp.gate_up.gate=u2g64".to_string()],
         |_| models(),
     );
     for model in models {

@@ -178,7 +178,7 @@ const NO_TEXT: &[&str] = &[
 const NO_TEMPLATE: &[&str] = &[
     "deepseek3(size=v3_mini)",
     "deepseek3(size=v3p2_mini)",
-    "deepseek_v4_base",
+    "deepseek4(size=v4_base)",
     "ergo_mini",
     "ernie55_flash_mini",
     "gigachat4_mini",
