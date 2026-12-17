@@ -4,6 +4,9 @@ use crate::kernels_metal::error::Error;
 use crate::kernels_metal::tensor::{KvPool, Tensor};
 use dtype::Dtype;
 
+/// The rows of a fire the split serves.
+pub const ROWS: std::ops::Range<u32> = 8..129;
+
 /// The slices `rows` rows split into, aiming at `target` slices
 /// (`kernel.sdpa.split`) over the rows' 8-row groups.
 pub fn split_count(rows: u32, target: u32) -> u32 {
@@ -141,7 +144,7 @@ pub fn try_tables(
         return Ok(false);
     }
     if requests == 0
-        || !(8..=128).contains(&q.rows)
+        || !ROWS.contains(&q.rows)
         || !(head_dim == 256 || (head_dim == 128 && !q8))
         || pool.page_size != 32
         || q.dtype != Dtype::Bf16
