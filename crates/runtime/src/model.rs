@@ -136,7 +136,6 @@ pub fn register(
         image: deployment.image().map_err(|why| {
             anyhow!("`{model_id}` states a still front end this runtime refuses: {why:#}")
         })?,
-        deployment: deployment.clone(),
         facts,
         inputs,
         classes,
@@ -318,7 +317,6 @@ pub(crate) fn reset() {
 
 pub struct Model {
     name: String,
-    deployment: crate::catalog::Deployment,
     image: Option<poem::star::ImageSpec>,
     facts: poem_ir::Facts,
     inputs: Vec<poem_ir::InputDecl>,
