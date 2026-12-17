@@ -833,7 +833,7 @@ mod tests {
     fn programs(names: &[&str]) -> Vec<(String, Vec<u8>)> {
         names
             .iter()
-            .map(|name| (name.to_string(), ::policy::testing::component(name)))
+            .map(|name| (name.to_string(), ::policy_testing::component(name)))
             .collect()
     }
 
@@ -1173,7 +1173,7 @@ mod tests {
         broken.push(("garbled".to_string(), vec![0, 1, 2, 3]));
         assert!(rig.host.reload(broken).await.is_err());
         // Two policies may not write one column.
-        let route = ::policy::testing::component("test-route");
+        let route = ::policy_testing::component("test-route");
         assert!(
             rig.host
                 .reload(vec![("a".into(), route.clone()), ("b".into(), route)])

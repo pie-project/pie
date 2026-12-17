@@ -1068,6 +1068,13 @@ impl LoadedPacks {
                         code: lcode as i32,
                     });
                 }
+                if let Err(fault) = crate::program::compile::function_spill(&pass.entry, func) {
+                    // SAFETY: unloading the module we just loaded on failure before returning.
+                    unsafe {
+                        let _ = dr::cuModuleUnload(module);
+                    }
+                    return Err(fault);
+                }
                 let smem = pass.max_dynamic_smem.max(pass.shared_mem_bytes);
                 if smem > 48 * 1024 {
                     // SAFETY: `func` is a live CUfunction handle.
@@ -3143,10 +3150,7 @@ impl LoadedPacks {
             } else {
                 0
             };
-            let kv_pool_mode = if matches!(
-                call.symbol.as_str(),
-                "fused.pool_attention" | "fused.pool_attention_floored"
-            ) {
+            let kv_pool_mode = if spec.whole_pool {
                 KvPoolMode::Whole
             } else {
                 KvPoolMode::Auto

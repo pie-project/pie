@@ -1922,10 +1922,7 @@ pub(crate) fn create_cpu_shard_group(
                 && let engine::load::Checkpoint::Path(path) = &req.checkpoint
                 && let Ok(contract) = runtime::engine::load::contract_for(&req.trace, path)
             {
-                req.contract = Some(
-                    serde_json::to_string(&contract)
-                        .map_err(|e| anyhow!("the stage {s} contract does not encode: {e}"))?,
-                );
+                req.contract = Some(contract);
             }
             shard_plans.insert(
                 shard_id,

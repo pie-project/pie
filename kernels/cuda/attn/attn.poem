@@ -4330,6 +4330,7 @@ kernel(
     "fused.pool_attention",
     target = "cuda",
     stage = "post_anchor",
+    whole_pool = True,
     ins = ["q", "plan", "cache", "positions", "requests", "entries", "sink", "selection", "floor"],
     outs = ["o_rot", "o_out"],
     variants = [
@@ -4341,6 +4342,8 @@ kernel(
     "fused.pool_attention_floored",
     target = "cuda",
     stage = "post_anchor",
+    whole_pool = True,
+    sole_reader = True,
     ins = ["q", "plan", "cache", "positions", "requests", "entries", "sink", "selection", "floor"],
     outs = ["o_rot", "o_out"],
     variants = [

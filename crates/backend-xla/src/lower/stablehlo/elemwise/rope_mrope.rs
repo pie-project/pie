@@ -95,7 +95,7 @@ pub fn interleaved(
 
 /// Pair `i` of the first `r/2` reads axis `t` for `i < s0`, `h` for the
 /// next `s1`, `w` for the next `s2`, `t` past them; pairs `(i, i + r/2)` at
-/// `theta^(-2i/r)`, the head's own ladder (Qwen2-VL's text turn).
+/// `theta^(-2i/r)`, the head's own ladder.
 pub fn sections(
     f: &mut Func,
     q: Operand,

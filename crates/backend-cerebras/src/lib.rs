@@ -22,16 +22,13 @@ pub mod units;
 pub mod vm;
 pub mod wafer;
 
-use std::path::Path;
-
-use checkpoint::contract::ModelContract;
 use poem_ir::Trace;
 
 pub use backend::CerebrasEngine;
 pub use config::Config;
 
 /// The runtime's import contract for a trace over a checkpoint.
-pub type ContractFor = fn(&Trace, &Path) -> std::result::Result<ModelContract, String>;
+pub type ContractFor = checkpoint::contract::ContractFor<Trace>;
 
 /// The engine the `[cerebras]` boot table describes: the model forward as a wafer program,
 /// guests on the host.

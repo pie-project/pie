@@ -997,7 +997,7 @@ mod tests {
     }
 
     fn component(name: &str) -> Vec<u8> {
-        ::policy::testing::component(name)
+        ::policy_testing::component(name)
     }
 
     /// A port whose rounds a test runs itself, `test-watch` loaded.
@@ -1387,8 +1387,8 @@ mod tests {
     fn every_built_in_policy_loads_and_imports_no_cluster_writes() {
         use ::policy::tables::COLUMNS;
         let mut loaded = Vec::new();
-        for name in ::policy::testing::names() {
-            let component = ::policy::testing::component(&name);
+        for name in ::policy_testing::names() {
+            let component = ::policy_testing::component(&name);
             match manual().load(&name, &component) {
                 Ok(imports) => {
                     let writes: Vec<_> = imports

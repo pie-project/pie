@@ -293,6 +293,10 @@ impl TensorContract {
     }
 }
 
+/// How a backend asks for the contract a trace's params land from a
+/// checkpoint by (the runtime's `contract_for`), over the trace type `T`.
+pub type ContractFor<T> = fn(&T, &std::path::Path) -> Result<ModelContract, String>;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelContract {
     pub alignment: u32,

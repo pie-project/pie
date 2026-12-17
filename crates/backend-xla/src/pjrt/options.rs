@@ -34,8 +34,8 @@ pub struct CompileOptionsProto {
 
 /// The TPU compiler's flags every program builds under (part of a cached
 /// program's key). A conditional's arms share their caller's instruction
-/// overlay, so entering one does not wait for its code to load (v6e
-/// qwen3(size=0p6b), 2048-token prefill: a ~5 us overlay wait at each layer's kv
+/// overlay, so entering one does not wait for its code to load (v6e,
+/// a 0.6B dense decoder's 2048-token prefill: a ~5 us overlay wait at each layer's kv
 /// append and attention case, 250 us a prompt).
 pub const TPU_FLAGS: [(&str, bool); 1] = [("xla_tpu_prefer_conditional_same_overlay", true)];
 

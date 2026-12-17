@@ -99,19 +99,13 @@ fn decode_zt_leaf_f32(leaf: ztensor::Leaf, bytes: &[u8], expected: usize) -> Res
         f: impl Fn([u8; N]) -> f32,
     ) -> Result<Vec<f32>> {
         let need = expected * N;
-        if bytes.len() < need {
+        if bytes.len() != need {
             return Err(Error::Load(format!(
-                "ztensor {tag} plane short: {} bytes for {expected} elements",
+                "ztensor {tag} plane holds {} bytes, not the {need} of {expected} elements",
                 bytes.len()
             )));
         }
-        Ok(bytes[..need]
-            .as_chunks::<N>()
-            .0
-            .iter()
-            .copied()
-            .map(f)
-            .collect())
+        Ok(bytes.as_chunks::<N>().0.iter().copied().map(f).collect())
     }
     match leaf {
         ztensor::Leaf::F32 => decode::<4>("F32", bytes, expected, f32::from_le_bytes),
@@ -132,8 +126,7 @@ fn decode_zt_leaf_f32(leaf: ztensor::Leaf, bytes: &[u8], expected: usize) -> Res
 /// runtime's `contract_for`): how a canonical artifact, its weights by their
 /// canonical names, lands as the planes the trace reads.
 #[cfg(not(target_arch = "wasm32"))]
-pub type ContractFn =
-    fn(&Trace, &Path) -> std::result::Result<checkpoint::contract::ModelContract, String>;
+pub type ContractFor = checkpoint::contract::ContractFor<Trace>;
 
 /// The planes of `trace` read from the canonical artifact at `path` by the
 /// contract `contract` states for it: its weights by their canonical names
@@ -169,6 +162,20 @@ fn weights_by_contract(
             .iter()
             .find(|d| d.name == param.name)
             .ok_or_else(|| said(&format!("`{}`", param.name), &"no plane of its load"))?;
+        let lands: Vec<u64> = decl
+            .shape
+            .iter()
+            .map(|&d| u64::try_from(d).unwrap_or(u64::MAX))
+            .collect();
+        if lands != param.shape {
+            return Err(said(
+                &format!("`{}`", param.name),
+                &format!(
+                    "lands as {:?}, but the trace declares {:?}",
+                    decl.shape, param.shape
+                ),
+            ));
+        }
         let bytes = host
             .tensors
             .get(&param.name)
@@ -192,13 +199,11 @@ fn weights_by_contract(
     Ok((served_weights(decoded), weight_bytes))
 }
 
-/// Loads all checkpoint parameters referenced by `trace` directly from a canonical
-/// `.zt` file into a shared `WeightFn` (zero extra disk cache bytes).
-///
-/// Always decodes the full unsharded checkpoint plane (`tensor.entry().shape`) via
-/// `ztensor::Tensor::bytes()` so `crate::Forward::with_mesh` can apply exact
-/// per-rank `Split::Cut` slicing for any `TP >= 1`.
-pub fn weights_from_zt(path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
+/// The params of `trace` from a rank-slice cache at `path`
+/// (`checkpoint::stream::fetch_rank_slices_to_cache`), which stores each
+/// under the param's own name.
+#[cfg(not(target_arch = "wasm32"))]
+fn weights_of_slices(path: &Path, trace: &Trace) -> Result<(WeightFn, u64)> {
     let src = ztensor::Source::open(path)
         .map_err(|e| Error::Load(format!("cannot open ztensor {}: {e}", path.display())))?;
 
@@ -284,7 +289,7 @@ pub struct CpuBackend {
     /// How a canonical artifact lands as a trace's planes, where the boot
     /// gives one.
     #[cfg(not(target_arch = "wasm32"))]
-    contract: Option<ContractFn>,
+    contract: Option<ContractFor>,
     mesh: Option<MeshComm>,
     auth_token: Option<String>,
     trace: Option<Trace>,
@@ -365,7 +370,7 @@ impl CpuBackend {
     /// canonical names) by the contract `contract` states.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
-    pub fn with_contract(mut self, contract: ContractFn) -> Self {
+    pub fn with_contract(mut self, contract: ContractFor) -> Self {
         self.contract = Some(contract);
         self
     }
@@ -379,38 +384,49 @@ impl CpuBackend {
         }
     }
 
-    /// The weights of `trace` from the `.zt` at `path`: each param by its own
-    /// name, or, where it stores some under no name of a param (a canonical
-    /// artifact), as the contract lays them out.
+    /// The weights of `plan`'s trace from the artifact at `path`: a wasm32
+    /// build plans no checkpoint load, so it reads none.
+    fn artifact_weights(&self, path: &Path, plan: &ShardLoadPlan) -> Result<(WeightFn, u64)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.weights_of(path, &plan.request.trace, plan.request.contract.as_ref())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = plan;
+            Err(Error::Load(format!(
+                "checkpoint {}: a wasm32 build plans no checkpoint load",
+                path.display()
+            )))
+        }
+    }
+
+    /// The weights of `trace` from the artifact at `path`, laid out by the
+    /// contract the load sent, else the one the boot's contract function
+    /// states for it; a load with neither is refused.
+    #[cfg(not(target_arch = "wasm32"))]
     fn weights_of(
         &self,
         path: &Path,
         trace: &Trace,
-        sent: Option<&str>,
+        sent: Option<&checkpoint::contract::ModelContract>,
     ) -> Result<(WeightFn, u64)> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(sent) = sent {
-            let contract = serde_json::from_str(sent).map_err(|e| {
-                Error::Load(format!("the contract sent for {}: {e}", path.display()))
-            })?;
-            return weights_by_contract(path, trace, &contract);
+        if let Some(contract) = sent {
+            return weights_by_contract(path, trace, contract);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(contract) = self.contract {
-            let src = ztensor::Source::open(path)
-                .map_err(|e| Error::Load(format!("cannot open ztensor {}: {e}", path.display())))?;
-            let named = trace.params.iter().all(|p| src.get(&p.name).is_some());
-            if !named {
-                let contract = contract(trace, path).map_err(|e| {
-                    Error::Load(format!(
-                        "checkpoint {}: no contract reads it: {e}",
-                        path.display()
-                    ))
-                })?;
-                return weights_by_contract(path, trace, &contract);
-            }
-        }
-        weights_from_zt(path, trace)
+        let contract_for = self.contract.ok_or_else(|| {
+            Error::Load(format!(
+                "checkpoint {}: the load sent no contract and the backend holds none",
+                path.display()
+            ))
+        })?;
+        let contract = contract_for(trace, path).map_err(|e| {
+            Error::Load(format!(
+                "checkpoint {}: no contract reads it: {e}",
+                path.display()
+            ))
+        })?;
+        weights_by_contract(path, trace, &contract)
     }
 
     /// Creates a [`CpuBackend`] backed by a custom weight generator.
@@ -745,11 +761,7 @@ impl Backend for CpuBackend {
         if self.weights.is_none() {
             match &plan.request.checkpoint {
                 Checkpoint::Path(path) => {
-                    let (wfn, bytes) = self.weights_of(
-                        path,
-                        &plan.request.trace,
-                        plan.request.contract.as_deref(),
-                    )?;
+                    let (wfn, bytes) = self.artifact_weights(path, &plan)?;
                     self.weights = Some(wfn);
                     weight_bytes = bytes;
                 }
@@ -758,8 +770,8 @@ impl Backend for CpuBackend {
                     stream_addr,
                     model_tag,
                 } => {
-                    let resolved = if local_path.is_file() {
-                        local_path.clone()
+                    let (wfn, bytes) = if local_path.is_file() {
+                        self.artifact_weights(local_path, &plan)?
                     } else {
                         #[cfg(not(target_arch = "wasm32"))]
                         {
@@ -801,7 +813,7 @@ impl Backend for CpuBackend {
                                 checkpoint::stream::DEFAULT_BLOB_CACHE_BYTES,
                             )
                             .map_err(|e| Error::Load(format!("remote weight slice stream: {e}")))?;
-                            mat.path
+                            weights_of_slices(&mat.path, &plan.request.trace)?
                         }
                         #[cfg(target_arch = "wasm32")]
                         {
@@ -811,11 +823,6 @@ impl Backend for CpuBackend {
                             ));
                         }
                     };
-                    let (wfn, bytes) = self.weights_of(
-                        &resolved,
-                        &plan.request.trace,
-                        plan.request.contract.as_deref(),
-                    )?;
                     self.weights = Some(wfn);
                     weight_bytes = bytes;
                 }
