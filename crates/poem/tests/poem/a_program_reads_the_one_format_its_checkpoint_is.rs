@@ -45,13 +45,12 @@ MODEL = model(
 "#;
 
 const OLD: &str = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer(markers = [["<eos>"]])
 
 load("//pie/codec.poem", read_weight = "weight")
 
 SPECS = [
-    spec("m", template = TEMPLATE, tokenizer = TOKENIZER, parts = ["vision"],
+    spec("m", tokenizer = TOKENIZER, parts = ["vision"],
          schema = [schema(weights = dtype.bf16, kv = dtype.bf16)]),
 ]
 

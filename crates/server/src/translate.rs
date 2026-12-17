@@ -178,37 +178,49 @@ fn driver(spec: &str) -> Result<(&'static [u8], &'static str)> {
     }
 }
 
-/// The file the runtime's own `prefill` inferlet (`inferlets/prefill`) is
-/// shipped as: `share/pie/inferlets/prefill.wasm`.
+/// The files the runtime's own inferlets (`inferlets/<name>`) are shipped
+/// as, `share/pie/inferlets/<name>.wasm`, and the names the runtime launches
+/// each by: `prefill`, which runs a pass another worker offloads, and
+/// `warm`, which times the host cover before ready.
 #[cfg(not(target_arch = "wasm32"))]
-pub const PREFILL_COMPONENT: &str = "prefill";
+pub const RUNTIME_INFERLETS: [(&str, &str); 2] = [
+    ("prefill", runtime::offload::prefill::PROGRAM),
+    ("warm", runtime::bootstrap::WARM_PROGRAM),
+];
 
-/// Every built-in inferlet, as `pie serve` registers them: the runtime's
-/// `prefill`, read once a process where [`daemon::paths::share_dirs`] finds
-/// it, and none where it is not (a worker then runs no pass another offloads
-/// to it; `pie doctor` says so). The browser registers none, so a wasm32
-/// build carries none.
+/// Every built-in inferlet, as `pie serve` registers them: the runtime's own
+/// ([`RUNTIME_INFERLETS`]), each read once a process where
+/// [`daemon::paths::share_dirs`] finds it, and none where it is not (without
+/// `prefill` a worker runs no pass another offloads to it; without `warm`
+/// the host cover is the estimate; `pie doctor` says so). The browser
+/// registers none, so a wasm32 build carries none.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn builtins() -> Vec<runtime::bootstrap::BuiltinProgram> {
-    static PREFILL: std::sync::OnceLock<Option<runtime::bootstrap::BuiltinProgram>> =
+    static BUILTINS: std::sync::OnceLock<Vec<runtime::bootstrap::BuiltinProgram>> =
         std::sync::OnceLock::new();
-    let prefill = PREFILL.get_or_init(|| {
-        let read = daemon::paths::inferlet_component(PREFILL_COMPONENT)
-            .map_err(anyhow::Error::from)
-            .and_then(|(path, component)| held(PREFILL_COMPONENT, component, &path.display()));
-        match read {
-            Ok((component, source)) => Some(runtime::bootstrap::BuiltinProgram {
-                name: runtime::offload::prefill::PROGRAM,
-                component,
-                source,
-            }),
-            Err(error) => {
-                tracing::warn!(%error, "no `prefill` inferlet: this worker runs no offloaded pass");
-                None
-            }
-        }
-    });
-    prefill.iter().copied().collect()
+    BUILTINS
+        .get_or_init(|| {
+            RUNTIME_INFERLETS
+                .iter()
+                .filter_map(|&(file, name)| {
+                    let read = daemon::paths::inferlet_component(file)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|(path, component)| held(file, component, &path.display()));
+                    match read {
+                        Ok((component, source)) => Some(runtime::bootstrap::BuiltinProgram {
+                            name,
+                            component,
+                            source,
+                        }),
+                        Err(error) => {
+                            tracing::warn!(%error, inferlet = file, "a runtime inferlet is not installed");
+                            None
+                        }
+                    }
+                })
+                .collect()
+        })
+        .clone()
 }
 
 fn runtime_config(

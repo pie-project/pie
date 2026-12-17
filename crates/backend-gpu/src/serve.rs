@@ -679,17 +679,7 @@ fn declared_width(trace: &Trace, want: RuntimeInput) -> u64 {
 }
 
 fn patch_fold(trace: &Trace) -> u32 {
-    trace
-        .nodes
-        .iter()
-        .filter_map(|node| match node.op {
-            Operation::Gather(Gather::PoolRows { side, .. } | Gather::MergeRows { side, .. }) => {
-                Some(side.saturating_mul(side))
-            }
-            _ => None,
-        })
-        .fold(1u32, |fold, block| fold.saturating_mul(block.max(1)))
-        .max(1)
+    trace.patch_fold()
 }
 
 fn place_routes(

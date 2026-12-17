@@ -344,7 +344,6 @@ def mtp_head(c, num_experts, kv, rope_cfg):
             hidden = r
             chain.append(draft)
         output("mtp.drafts", ops.sampling.argmax(chain))
-        draft_depth(c.draft_depth)
 
     return module(s, forward)
 

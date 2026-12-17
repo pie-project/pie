@@ -44,7 +44,6 @@ def make_layer(c):
         r#"{body}
 SPECS = [spec(
     "{MODEL}",
-    template = template("raw", stop = ["<eos>"]),
     tokenizer = tokenizer(markers = [["<eos>"]]),
     vocab = 64,
     layers = 1,

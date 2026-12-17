@@ -2,15 +2,16 @@
 # `def model(size, ...)` is the program its arguments name (`-a size=2b`),
 # `qwen3_vl(c)` the model of dimensions `c`. A ViT with 2D RoPE, bilinear
 # position embeddings, a spatial 2x2 patch merger and post-shuffle DeepStack
-# mergers (the part `vision`) feeds an M-RoPE Qwen3 trunk, dense or (where
-# `c.routed`) routed experts, with per-head Q/K RMSNorm; read from Hugging
-# Face or mlx_vlm safetensors. A deployment quantizes the activations of the
-# groups `proj` (the trunk's projections) and `experts` (the routed banks)
-# by its `act` knob, and imports its weights to the dtype its `weights` knob
-# states, the router and the tower at the compute dtype, the table and the
-# head there too unless the target is the 4-bit codes. Its kv rows are kept
-# at the `kv_dtype` it is given, else at the deployment's kv dtype. A
-# release is read onto it by `importers/qwen3_vl.star`.
+# mergers (the part `vision`) feeds an M-RoPE Qwen3 trunk (dense or, where
+# `c.routed`, routed experts, with per-head Q/K RMSNorm), which adds each
+# DeepStack merger's rows to the stills' rows after the layer of its index;
+# read from Hugging Face or mlx_vlm safetensors. A deployment quantizes the
+# activations of the groups `proj` (the trunk's projections) and `experts`
+# (the routed banks) by its `act` knob, and imports its weights to the dtype
+# its `weights` knob states, the router and the tower at the compute dtype,
+# the table and the head there too unless the target is the 4-bit codes. Its
+# kv rows are kept at the `kv_dtype` it is given, else at the deployment's
+# kv dtype. A release is read onto it by `importers/qwen3_vl.star`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -108,9 +109,10 @@ def vision_merger(th, out, eps, postshuffle = False):
         fc2 = linear(merged, out, bias = True, group = "tower"),
     )
 
+    # Its activation is the exact GELU, as Transformers' merger computes it.
     def forward(s, y):
         folded = s.norm(ops.gather.merge_rows(y, MERGE)) if postshuffle else ops.gather.merge_rows(s.norm(y), MERGE)
-        return s.fc2(gelu_tanh(s.fc1(folded)))
+        return s.fc2(ops.elemwise.gelu(s.fc1(folded), False))
 
     return module(s, forward)
 
@@ -126,6 +128,9 @@ def vision_tower(v, out):
         merger = vision_merger(th, out, v.eps, postshuffle = False),
     )
 
+    # The merged rows, and beside them each DeepStack merger's, in the order
+    # of the blocks they follow: the trunk adds the i-th to the stills' rows
+    # after its i-th layer.
     def forward(s, inputs):
         x = ops.gather.pixels(inputs.pixels(3 * PATCH * PATCH), MEAN, STD, "chw", TEMPORAL)
         segments = inputs.patch_segments()
@@ -133,14 +138,12 @@ def vision_tower(v, out):
         y = s.patch_embed(x)
         ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", v.grid_side)
         y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), y)
-        ds_sum = None
+        stacked = []
         for idx, b in enumerate(s.blocks):
             y = b(y, grid, segments)
             if idx in v.deepstack:
-                feat = s.deepstack[v.deepstack.index(idx)](y)
-                ds_sum = feat if ds_sum == None else residual_add(feat, ds_sum)
-        out_v = s.merger(y)
-        return residual_add(out_v, ds_sum) if ds_sum != None else out_v
+                stacked.append(s.deepstack[v.deepstack.index(idx)](y))
+        return (s.merger(y), stacked)
 
     return module(s, forward)
 
@@ -206,14 +209,19 @@ def qwen3_vl(c, layers = None, experts = None):
 
     def forward(s, inputs):
         vision = s.tower != None
-        towered = s.tower(inputs) if vision else None
+        towered, stacked = s.tower(inputs) if vision else (None, [])
         y = s.embed(inputs.tokens())
         if towered != None:
             imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
         positions = inputs.mrope_positions() if vision else inputs.positions()
-        for layer in s.layers:
+        for l, layer in enumerate(s.layers):
             y = layer(y, inputs, positions, vision)
+            # DeepStack: the i-th merger's rows are added to the stills'
+            # rows after the i-th layer, every other row's left as it is.
+            if l < len(stacked):
+                zero = ops.elemwise.scale(0.0, y).on(fact.media)
+                y = residual_add(ops.gather.scatter_live_rows(stacked[l], inputs.patch_routes(), zero).everywhere(), y)
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed if s.head == None else s.head))
 

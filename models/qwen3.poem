@@ -149,7 +149,6 @@ def mtp_drafter(c):
         proposal = ops.linear.lm_head(ops.gather.rows(normed, input_mtp.readout_rows()), s.head)
         output("mtp.logits", proposal)
         output("mtp.drafts", ops.sampling.argmax([proposal] * depth))
-        draft_depth(1)
 
     return module(s, forward)
 
@@ -210,7 +209,6 @@ def qwen3(c, layers = None, yarn = None, drafters = None):
             proposal = logits.on(fact.drafts)
             output("mtp.logits", proposal)
             output("mtp.drafts", ops.sampling.argmax([proposal, proposal, proposal, proposal]))
-            draft_depth(1)
         output("logits", logits)
 
     # Imported to `target`, as the older package lays the family out: the

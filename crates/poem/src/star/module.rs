@@ -850,11 +850,10 @@ mod tests {
     #[test]
     fn module_deferred_leaf_aliasing_and_checkpoints_emit_identical_trace_and_contract() {
         let manual_src = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer(markers = [["<eos>"]])
 
 SPECS = [
-    spec("m", template = TEMPLATE, tokenizer = TOKENIZER, hidden = 16, vocab = 64, layers = 2),
+    spec("m", tokenizer = TOKENIZER, hidden = 16, vocab = 64, layers = 2),
 ]
 
 def model(c, deploy):
@@ -904,11 +903,10 @@ def checkpoints(m):
 "#;
 
         let modern_src = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer(markers = [["<eos>"]])
 
 SPECS = [
-    spec("m", template = TEMPLATE, tokenizer = TOKENIZER, hidden = 16, vocab = 64, layers = 2),
+    spec("m", tokenizer = TOKENIZER, hidden = 16, vocab = 64, layers = 2),
 ]
 
 def proj_pair(hidden, dt, kv_state):
@@ -1041,9 +1039,8 @@ def checkpoints(m):
     #[test]
     fn stage_purity_and_strict_checkpoint_kinds_are_enforced() {
         let bad_fwd = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer(markers = [["<eos>"]])
-SPECS = [spec("m", template = TEMPLATE, tokenizer = TOKENIZER)]
+SPECS = [spec("m", tokenizer = TOKENIZER)]
 
 def model(c, deploy):
     s = struct(e = embed(8, 8, dtype.bf16))
@@ -1065,9 +1062,8 @@ def model(c, deploy):
         );
 
         let bad_decl = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer(markers = [["<eos>"]])
-SPECS = [spec("m", template = TEMPLATE, tokenizer = TOKENIZER)]
+SPECS = [spec("m", tokenizer = TOKENIZER)]
 
 def model(c, deploy):
     _ = ops.elemwise.fill(None, 1.0)
@@ -1084,9 +1080,8 @@ def model(c, deploy):
         );
 
         let bad_kind = r#"
-TEMPLATE = template("raw", stop = ["<eos>"])
 TOKENIZER = tokenizer(markers = [["<eos>"]])
-SPECS = [spec("m", template = TEMPLATE, tokenizer = TOKENIZER)]
+SPECS = [spec("m", tokenizer = TOKENIZER)]
 
 def model(c, deploy):
     return module(struct(e = embed(8, 8, dtype.bf16)), lambda s, inputs: output("logits", s.e(inputs.tokens())))
@@ -1125,13 +1120,11 @@ load("//lib/attn.poem", "attend")
 load("//lib/elemwise.poem", "residual_add")
 load("//lib/nn.poem", "rmsnorm", "swiglu")
 
-TEMPLATE = template("chatml", stop = ["<|im_end|>"])
 TOKENIZER = tokenizer(markers = [["<|im_end|>"]])
 
 SPECS = [
     spec(
         "example-tiny",
-        template = TEMPLATE,
         tokenizer = TOKENIZER,
         vocab = 64,
         layers = 2,
@@ -1325,7 +1318,6 @@ def checkpoints(m):
                 r#"
 SPECS = [spec(
     "op-test",
-    template = template("chatml", stop = ["<|im_end|>"]),
     tokenizer = tokenizer(markers = [["<|im_end|>"]]),
     vocab = 32,
     layers = 1,
@@ -1396,7 +1388,6 @@ load("//lib/peft.poem", "lora", "dora", "ia3")
 
 SPECS = [spec(
     "peft-path-test",
-    template = template("raw", stop = ["<eos>"]),
     tokenizer = tokenizer(markers = [["<eos>"]]),
     vocab = 32,
     layers = 1,

@@ -110,11 +110,7 @@ template of its own.
 | `dots3_note(size=prev)` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
 | `ergo_1p1t` | `driver = "ergo"` | |
 | `ernie55_flash` | `driver = "invoke"` | `driver_args = { format = "ernie" }` |
-| `falcon1_mini` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `falcon_11b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `falcon_40b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `falcon_7b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `falcon_7b_instruct` | `driver = "turns"` | `driver_args = { format = "falcon" }` |
+| `falcon` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }`; size=7b_instruct: `driver_args = { format = "falcon" }` |
 | `flux1_dev` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `flux1_schnell` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `flux2(size=dev)` | `driver = "latent"` | `driver_args = { format = "flux2" }` |
@@ -146,29 +142,18 @@ template of its own.
 | `gemma4_sim` | `driver = "gemma"` | `driver_args = { format = "gemma4_e" }` |
 | `gigachat4(size=37b_a4b)` | `driver = "invoke"` | `driver_args = { format = "gigachat" }` |
 | `gigachat4(size=708b_a41b)` | `driver = "invoke"` | `driver_args = { format = "gigachat" }` |
+| `glm4(experts=16,layers=4,size=v45_air)` | `driver = "glm"` | `driver_args = { format = "glm45" }` |
+| `glm4(experts=16,layers=5,size=v47)` | `driver = "glm"` | `driver_args = { format = "glm47" }` |
 | `glm4(size=v45)` | `driver = "glm"` | `driver_args = { format = "glm45" }` |
 | `glm4(size=v45_air)` | `driver = "glm"` | `driver_args = { format = "glm45" }` |
-| `glm4(experts=16,layers=4,size=v45_air)` | `driver = "glm"` | `driver_args = { format = "glm45" }` |
 | `glm4(size=v46)` | `driver = "glm"` | `driver_args = { format = "glm45" }` |
 | `glm4(size=v47)` | `driver = "glm"` | `driver_args = { format = "glm47" }` |
-| `glm4(experts=16,layers=5,size=v47)` | `driver = "glm"` | `driver_args = { format = "glm47" }` |
+| `glm5(experts=8,layers=7,size=v53)` | `driver = "glm"` | `driver_args = { format = "glm53" }` |
 | `glm5(size=v53)` | `driver = "glm"` | `driver_args = { format = "glm53" }` |
 | `glm5_next(size=v53_flash)` | `driver = "glm"` | `driver_args = { format = "glm53_flash" }` |
 | `glm5_next(size=v53_flash_mini)` | `driver = "glm"` | `driver_args = { format = "glm53_flash" }` |
-| `glm5(experts=8,layers=7,size=v53)` | `driver = "glm"` | `driver_args = { format = "glm53" }` |
-| `gpt2_large` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt2_medium` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt2_mini` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt2_small` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt2_xl` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_20b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_mini` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_pythia_12b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_pythia_1b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_pythia_2p8b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_pythia_410m` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_pythia_6p9b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `gpt_neox_pythia_70m` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
+| `gpt2` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
+| `gpt_neox` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `gpt_oss` | `driver = "harmony"` | |
 | `gte_multilingual_base` | `driver = "embed"` | `driver_args = { format = "gte" }` |
 | `hunyuan4(size=mini)` | `driver = "hunyuan"` | |

@@ -14,9 +14,9 @@ const PROGRAM: &str = r#"
 load("lib/pool.poem", "pooled_embedding")
 
 SPECS = [
-    spec("pool-cls", template = template("raw"), tokenizer = tokenizer(), pooling = "cls"),
-    spec("pool-last", template = template("raw"), tokenizer = tokenizer(), pooling = "last"),
-    spec("pool-mean", template = template("raw"), tokenizer = tokenizer(), pooling = "mean"),
+    spec("pool-cls", tokenizer = tokenizer(), pooling = "cls"),
+    spec("pool-last", tokenizer = tokenizer(), pooling = "last"),
+    spec("pool-mean", tokenizer = tokenizer(), pooling = "mean"),
 ]
 
 def model(c, deploy):

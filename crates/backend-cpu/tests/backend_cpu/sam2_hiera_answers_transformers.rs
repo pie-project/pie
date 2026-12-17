@@ -19,7 +19,7 @@ use backend_cpu::forward::{StreamLane, StreamStep, Values};
 use checkpoint::types::{DType, Encoding};
 use poem_ir::{Conv, Operation, Platform, Request, Trace};
 
-const DEPLOYMENT: &str = "sam2.1-hiera-tiny-bf16-kv-bf16";
+const DEPLOYMENT: &str = "sam2(size=tiny)-bf16-kv-bf16";
 const SIDE: u32 = 1024;
 
 /// A little-endian f32 `.npy`, C order: its shape and values.

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Write the golden scenarios into crates/inferlet-wire/tests/golden/ (the\n*.scenario.json files; the harness writes the *.expected.json beside them)."""
+"""Write the golden scenarios into drivers/compat/tests/golden/ (the
+*.scenario.json files; the harness writes the *.expected.json beside them)."""
 import json
 from pathlib import Path
 
