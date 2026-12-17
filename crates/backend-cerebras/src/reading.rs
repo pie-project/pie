@@ -1929,9 +1929,20 @@ impl Denoise {
                 sigmas.len()
             ));
         }
+        // The step count is the first timestep over the first sigma: a
+        // schedule starting at no noise, or with no timestep, states none.
+        let (Some(&t0), s0) = (timesteps.first(), sigmas[0]) else {
+            return Err(format!("`{}`'s schedule reads out no timestep", trace.name));
+        };
+        if s0 == 0.0 || t0 == 0.0 || !(t0 / s0).is_finite() {
+            return Err(format!(
+                "`{}`'s schedule starts at timestep {t0} over sigma {s0}: no step count",
+                trace.name
+            ));
+        }
         Ok(Denoise {
             sigmas: sigmas[..=n].to_vec(),
-            train_steps: (timesteps[0] / sigmas[0]).round() as u32,
+            train_steps: (t0 / s0).round() as u32,
             latent: "latents".into(),
             timestep: "timestep".into(),
             velocity: "velocity".into(),

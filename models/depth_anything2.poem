@@ -12,6 +12,7 @@
 
 load("./lib/elemwise.poem", "add_bias", "relu", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def conv_transpose_2d(in_ch, out_ch, factor):
     """Exact non-overlapping ConvTranspose2d (`k == stride == factor`) via linear + pixel_shuffle."""
@@ -209,7 +210,6 @@ def depth_anything2(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -262,28 +262,16 @@ SIZES = {
         head_hidden = 32,
         eps = 1e-6,
     ),
-    # depth-anything2-mini: a miniature of the family at test widths.
-    "mini": struct(
-        layers = 4,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 512,
-        patch = 14,
-        image_size = 112,
-        grid_side = 8,
-        out_indices = [1, 2, 3, 4],
-        neck_hidden = [64, 64, 128, 128],
-        fusion_hidden = 64,
-        head_hidden = 32,
-        eps = 1e-6,
-    ),
 }
 
-def model(size = "small", layers = None):
+def config(size = "small", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("depth_anything2", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "small", layers = None, **overrides):
     """The depth_anything2 model at the size `size` names (`small`, `base`,
     `large`, `mini`), `layers` deep where it is given (a miniature reading
     its checkpoint's first layers)."""
-    if size not in SIZES:
-        fail("depth_anything2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return depth_anything2(SIZES[size], layers)
+    return depth_anything2(config(size = size, layers = layers, **overrides))

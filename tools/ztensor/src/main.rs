@@ -5,7 +5,6 @@ use daemon::ui;
 mod check;
 mod facts;
 mod import;
-mod importer;
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -56,6 +55,15 @@ enum Command {
     Info {
         /// Path to a `.zt` serving artifact (or directory containing one).
         path: PathBuf,
+
+        /// The architecture serving it (`qwen35.poem`), for what its model
+        /// publishes.
+        #[arg(long, value_name = "FILE|PATH")]
+        arch: Option<String>,
+
+        /// One of the architecture's arguments (`-a size=4b`). Repeatable.
+        #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
+        args: Vec<String>,
     },
 
     /// Check whether a local checkpoint or adapter directory is supported by the catalog.
@@ -91,7 +99,8 @@ pub struct ImportArgs {
     #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
     pub args: Vec<String>,
 
-    /// The importer reading the checkpoint onto `--arch` (`importers/qwen35.star`);
+    /// The importer reading the checkpoint onto `--arch` (`importers/qwen35.poem`,
+    /// loading its family's `../models/<family>.poem` for its `config`);
     /// unnamed, the one beside the installed models of the entry's stem, or
     /// the entry's own reads.
     #[arg(long, value_name = "PATH", requires = "arch")]
@@ -135,6 +144,14 @@ pub struct CheckArgs {
     /// Read directory paths from stdin (one per line) and emit JSONL results.
     #[arg(long, conflicts_with = "source")]
     pub many: bool,
+
+    /// The architecture serving a `.zt` (`qwen35.poem`), as `[model] arch`.
+    #[arg(long, value_name = "FILE|PATH")]
+    pub arch: Option<String>,
+
+    /// One of the architecture's arguments (`-a size=4b`). Repeatable.
+    #[arg(short = 'a', long = "arg", value_name = "KEY=VAL", requires = "arch")]
+    pub args: Vec<String>,
 }
 
 struct CliObserver {
@@ -302,7 +319,17 @@ fn apply_catalog_overlay(models_dir: Option<&Path>, config_path: Option<&Path>) 
     Ok(())
 }
 
-fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
+/// The architecture `--arch` and its `-a` arguments state, if any.
+fn arch_of(file: Option<&str>, args: &[String]) -> Result<Option<runtime::arch::Arch>> {
+    file.map(|file| {
+        runtime::arch::parse_args(args)
+            .map(|args| runtime::arch::Arch::new(file, args))
+            .map_err(|why| anyhow!(why))
+    })
+    .transpose()
+}
+
+fn inspect_artifact(path: &Path, arch: Option<&runtime::arch::Arch>) -> Result<ArtifactInfo> {
     let root = if path.is_dir() {
         let mut found = checkpoint::file::read::discover_zt_files(path);
         if found.is_empty() {
@@ -328,13 +355,11 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
         .sum();
     let tensors = metadata.weights().count();
-    let arch = checkpoint::file::serve::source_of(&root)?
-        .map(|source| runtime::arch::Arch::recorded(&source));
     let attributes = checkpoint::file::zt::read_attributes(&root)?;
     let written_by = attributes.get(VERSION_KEY).cloned();
     let source = attributes.get(SOURCE_KEY).cloned();
     let trace_platform = import::default_host_platform();
-    let served = facts::of_artifact(&root, arch.as_ref(), trace_platform);
+    let served = facts::of_artifact(&root, arch, trace_platform);
     let entry = arch.map(|arch| format!("{}{}", arch.file, arch.flags()));
 
     Ok(ArtifactInfo {
@@ -426,13 +451,17 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                 Outcome::Noop(msg) => Answer::noop(msg),
             }
         }
-        Command::Info { path } => Answer::report(inspect_artifact(&path)?),
+        Command::Info { path, arch, args } => {
+            let arch = arch_of(arch.as_deref(), &args)?;
+            Answer::report(inspect_artifact(&path, arch.as_ref())?)
+        }
         Command::Families => Answer::report(FamiliesReport(check::families())),
         Command::Check(args) => {
             let platform = check::platform_of(args.platform.as_deref(), cli.config.as_deref())?;
+            let arch = arch_of(args.arch.as_deref(), &args.args)?;
             if !args.many {
                 let source = args.source.as_deref().unwrap_or_default();
-                let checked = check::check(source, platform)?;
+                let checked = check::check(source, platform, arch.as_ref())?;
                 Answer::report(CheckedReport(checked))
             } else {
                 let lines: Vec<String> = std::io::stdin()
@@ -440,7 +469,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
                     .lines()
                     .collect::<std::io::Result<_>>()
                     .context("reading the sources on standard input")?;
-                check::check_many(&lines, platform, |source, res| {
+                check::check_many(&lines, platform, arch.as_ref(), |source, res| {
                     let line = match res {
                         Ok(checked) => serde_json::to_string(&checked),
                         Err(why) => serde_json::to_string(&CheckFailed {

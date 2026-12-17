@@ -214,8 +214,7 @@ impl Drop for NvrtcMod {
 
 #[test]
 fn a_k3_macro_p2p_and_tier2_so_gate_passes_on_gpu() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 

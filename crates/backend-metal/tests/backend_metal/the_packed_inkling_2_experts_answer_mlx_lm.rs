@@ -37,7 +37,7 @@ use poem::Platform;
 
 use super::a_scattered_pool_serves_the_same_logits::{Fixture, Load, argmax, word};
 
-const PACKED: &str = "inkling2(experts=packed,size=mini)-u4g64-nvfp4-mxfp8-kv-bf16";
+const PACKED: &str = "inkling2(packed=true,size=mini)-u4g64-nvfp4-mxfp8-kv-bf16";
 const WIDENED: &str = "inkling2(size=mini)-u4g64-kv-bf16";
 
 /// mlx-lm's logits: the text's tokens, and the last `rows.len()` positions'

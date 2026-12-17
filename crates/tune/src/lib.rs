@@ -73,6 +73,9 @@ pub struct TuneRequest<'a> {
     pub rates: bool,
     /// The serving mix the search judges a candidate by (`--mix`).
     pub mix: Mix,
+    /// The architecture serving the check models (`--arch`, `-a`): a
+    /// `.zt` names none.
+    pub arch: Option<&'a runtime::arch::Arch>,
 }
 
 impl<'a> TuneRequest<'a> {
@@ -95,6 +98,7 @@ impl<'a> TuneRequest<'a> {
             dissect: &[],
             rates: false,
             mix: Mix::default(),
+            arch: None,
         }
     }
 }
@@ -116,36 +120,21 @@ pub struct Tuned {
 }
 
 /// The deployment `backend`'s loads of `artifact` read it by: the
-/// architecture `arch` names (else the one the artifact records it was
-/// imported for) serving it as stored on that backend, spelled `<entry>-<deploy>`, as the
-/// compiler's catalog reads a target.
+/// architecture `arch` serving it as stored on that backend, spelled
+/// `<entry>-<deploy>`, as the compiler's catalog reads a target.
 ///
 /// # Errors
 ///
-/// An artifact that records no architecture where `arch` names none, or one
-/// the architecture does not serve.
+/// An artifact the architecture does not serve.
 pub fn served_as(
     artifact: &Path,
-    arch: Option<&runtime::arch::Arch>,
+    arch: &runtime::arch::Arch,
     backend: &str,
 ) -> Result<String, String> {
-    let arch = match arch {
-        Some(arch) => arch.clone(),
-        None => checkpoint::file::serve::source_of(artifact)
-            .map_err(|why| why.to_string())?
-            .map(|source| runtime::arch::Arch::recorded(&source))
-            .ok_or_else(|| {
-                format!(
-                    "`{}` records no architecture it was imported for; import it again with \
-                     `ztensor import --arch <family>.poem`",
-                    artifact.display()
-                )
-            })?,
-    };
     let platform = platform_of(backend)?;
     runtime::catalog::clear_program();
     let served =
-        runtime::catalog::serve_program(&arch, artifact, Some(platform)).map_err(|why| why.0)?;
+        runtime::catalog::serve_program(arch, artifact, Some(platform)).map_err(|why| why.0)?;
     Ok(format!("{}-{}", served.name, served.deploy))
 }
 
@@ -175,7 +164,7 @@ fn pick_models(
     if req.no_check {
         return Ok(Vec::new());
     }
-    let found = artifacts(req.artifacts, backend);
+    let found = artifacts(req.artifacts, req.arch, backend);
     if req.check.is_empty() {
         if found.is_empty() && req.check_estimate {
             return Err(format!(
@@ -190,14 +179,20 @@ fn pick_models(
     for name in req.check {
         let candidate = Path::new(name);
         if candidate.is_file() {
+            let arch = req.arch.ok_or_else(|| {
+                format!(
+                    "`{name}` is served by the architecture that reads it: state it with \
+                     `--arch <family>.poem` and its `-a` arguments"
+                )
+            })?;
             picked.push((
                 candidate.to_path_buf(),
-                served_as(candidate, None, backend)?,
+                served_as(candidate, arch, backend)?,
             ));
             continue;
         }
         if candidate.is_dir() {
-            let in_dir = artifacts(candidate, backend);
+            let in_dir = artifacts(candidate, req.arch, backend);
             if let Some(first) = in_dir.into_iter().next() {
                 picked.push(first);
                 continue;
@@ -224,10 +219,18 @@ fn pick_models(
     Ok(picked)
 }
 
-/// The `.zt` artifacts under `store` (flat or one directory deep) laid out
-/// for `backend` that serve, as `(path, deployment)`, smallest file first.
-fn artifacts(store: &Path, backend: &str) -> Vec<(std::path::PathBuf, String)> {
+/// The `.zt` artifacts under `store` (flat or one directory deep) `arch`
+/// serves on `backend`, as `(path, deployment)`, smallest file first: none
+/// where no architecture is stated.
+fn artifacts(
+    store: &Path,
+    arch: Option<&runtime::arch::Arch>,
+    backend: &str,
+) -> Vec<(std::path::PathBuf, String)> {
     let mut out: Vec<(u64, std::path::PathBuf, String)> = Vec::new();
+    let Some(arch) = arch else {
+        return Vec::new();
+    };
     let Ok(entries) = std::fs::read_dir(store) else {
         return Vec::new();
     };
@@ -235,7 +238,7 @@ fn artifacts(store: &Path, backend: &str) -> Vec<(std::path::PathBuf, String)> {
         if path.extension().is_none_or(|e| e != "zt") {
             return;
         }
-        let Ok(deployment) = served_as(&path, None, backend) else {
+        let Ok(deployment) = served_as(&path, arch, backend) else {
             return;
         };
         let bytes = std::fs::metadata(&path).map_or(u64::MAX, |m| m.len());
@@ -999,11 +1002,7 @@ mod canonical_tests {
         let dir = std::env::temp_dir().join(format!("tune-canonical-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tiny.zt");
-        let records = checkpoint::layout::Records::canonical().with_source(
-            "tiny.poem",
-            &Default::default(),
-            "digest",
-        );
+        let records = checkpoint::layout::Records::canonical();
         checkpoint::file::write::Writer::create_serving(
             &path,
             &std::collections::BTreeMap::new(),

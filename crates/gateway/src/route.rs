@@ -71,13 +71,28 @@ impl RoutingHandle {
         self.routing.clone()
     }
 
-    // Only a launch takes a seat on a worker: a ping, an upload, a query or
-    // a terminate holds no KV and no lane, so it is never refused here.
+    // Only a launch or a served request takes a seat on a worker: a ping,
+    // an upload, a query or a terminate holds no KV and no lane, so it is
+    // never refused here.
     pub fn admit(&self, req: &Request) -> AdmissionDecision {
-        if !matches!(&req.message, client::ClientMessage::LaunchProcess { .. }) {
+        if !req.message.starts_work() {
             return AdmissionDecision::Admit;
         }
         admit(&self.routing.borrow())
+    }
+
+    /// The model `asked` is for, among the pools of the workers a request
+    /// can be dispatched to ([`model::pick`]).
+    ///
+    /// # Errors
+    ///
+    /// No pool, or several equally, serve its path and it names none.
+    pub fn pick_model(&self, asked: model::Asked<'_>) -> Result<Option<String>, model::Unrouted> {
+        let table = self.routing.borrow();
+        let eligible: HashSet<WorkerId> = select_candidates(&table, &self.connected.borrow(), None)
+            .into_iter()
+            .collect();
+        model::pick(&table, &eligible, asked)
     }
 
     /// The eligible workers, in the table's order.

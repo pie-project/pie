@@ -12,6 +12,7 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def patch_stem(c):
     shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
@@ -111,7 +112,6 @@ def vit(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
@@ -156,25 +156,16 @@ SIZES = {
         num_classes = 1000,
         eps = 1e-12,
     ),
-    # vit-mini: a miniature of the family at test widths.
-    "mini": struct(
-        layers = 2,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 512,
-        patch = 16,
-        image_size = 128,
-        grid_side = 8,
-        num_classes = 1000,
-        eps = 1e-12,
-    ),
 }
 
-def model(size = "base", layers = None):
+def config(size = "base", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("vit", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "base", layers = None, **overrides):
     """The vit model at the size `size` names (`base`, `large`, `huge`,
     `mini`), `layers` deep where it is given (a miniature reading its
     checkpoint's first layers)."""
-    if size not in SIZES:
-        fail("vit is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return vit(SIZES[size], layers)
+    return vit(config(size = size, layers = layers, **overrides), layers)

@@ -85,7 +85,7 @@ fn an_epilogue_past_a_regions_lanes_is_split_and_answers_the_same() {
             regions,
             "{lanes} lanes' epilogue regions"
         );
-        if !backend_cuda::device::present() {
+        if !crate::common::require_device() {
             continue;
         }
         let context = Context::bind(0, None).expect("a CUDA context");

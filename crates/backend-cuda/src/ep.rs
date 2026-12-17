@@ -898,7 +898,7 @@ mod tests {
 
     fn lowered() -> Trace {
         let whole = poem_compiler::catalog::trace_of(
-            "qwen35(size=a3b_micro)",
+            "qwen35(experts=32,layers=4,size=a3b)",
             Dtype::Bf16,
             Dtype::Bf16,
             Platform::Cuda,

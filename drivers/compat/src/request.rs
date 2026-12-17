@@ -1,5 +1,6 @@
 //! The normalized chat request every protocol parses its wire format into.
 
+use crate::image::Picture;
 use crate::reply::Finish;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +45,9 @@ pub struct Message {
     pub reasoning: String,
     /// The encoded pictures (PNG, JPEG, ...) of a user turn's `parts`.
     pub images: Vec<Vec<u8>>,
+    /// The pictures given by URL, each an index in `images` (empty until
+    /// fetched) and its URL; [`crate::fetch::pictures`] fetches them.
+    pub remote: Vec<(usize, String)>,
     /// Tool calls an assistant turn made (empty for every other role).
     pub tool_calls: Vec<ToolCall>,
     /// For a [`Role::Tool`] message: the name of the tool that answered.
@@ -62,6 +66,7 @@ impl Message {
             content: String::new(),
             reasoning: String::new(),
             images: Vec::new(),
+            remote: Vec::new(),
             tool_calls: Vec::new(),
             tool_name: None,
             tool_call_id: None,
@@ -86,6 +91,17 @@ impl Message {
     pub fn push_image(&mut self, bytes: Vec<u8>) {
         self.parts.push(Part::Image(self.images.len()));
         self.images.push(bytes);
+    }
+
+    /// Appends a picture: its bytes, or its URL to fetch them from.
+    pub fn push_picture(&mut self, picture: Picture) {
+        match picture {
+            Picture::Bytes(bytes) => self.push_image(bytes),
+            Picture::Remote(url) => {
+                self.remote.push((self.images.len(), url));
+                self.push_image(Vec::new());
+            }
+        }
     }
 }
 

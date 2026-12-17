@@ -56,16 +56,20 @@ jobs:
       - name: a component builds against the inferlet library
         if: inputs.package == 'inferlet'
         run: |
-          python -m pip install componentize-py
+          python -m pip install 'componentize-py>=0.25,<0.26'
           mkdir -p "$RUNNER_TEMP/app"
           cat > "$RUNNER_TEMP/app/app.py" <<'PY'
-          from inferlet import chat, model, reasoning, session, tokenizer
+          from inferlet import chat, frames, grammar, media, model, session, tokenizer
+          from inferlet.eta import ForwardPass, Pipeline, WorkingSet
           from wit_world.exports import Run as RunBase
 
           class Run(RunBase):
               async def run(self, input: str) -> str:
+                  fmt = chat.Format.named(input)
                   _ = (model.name(), model.switches(), model.frame_size(), model.rs_state_size(),
-                       tokenizer.encode("hi"), chat.stop_tokens(), chat.Decoder(), reasoning.Decoder())
+                       tokenizer.encode("hi"), fmt.stop_tokens(), fmt.prompt(None, input),
+                       grammar.Grammar, media.Image, frames.Frames,
+                       WorkingSet(), Pipeline(), ForwardPass())
                   session.send(input)
                   return "ok"
           PY

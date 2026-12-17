@@ -4,9 +4,10 @@
 
 use crate::common::{Release, Tensors, reads_whole};
 
-/// The miniature's dimensions, as `models/fish_drama3.poem` states them.
+/// The size `35b_a3b`'s dimensions, as `models/fish_drama3.poem` states
+/// them, cut to the first `LAYERS` layers and `EXPERTS` experts.
 const LAYERS: usize = 4;
-const VOCAB: usize = 32768;
+const VOCAB: usize = 252_288;
 const HIDDEN: usize = 2048;
 const ATTN_EVERY: usize = 4;
 const Q_HEADS: usize = 16;
@@ -22,9 +23,9 @@ const MOE_INTER: usize = 512;
 const SHARED_INTER: usize = 512;
 const CODEBOOKS: usize = 10;
 const CB_VOCAB: usize = 4096;
-const SHARED_LAYERS: usize = 1;
-const MTP_LAYERS: usize = 2;
-const AUDIO_INTER: usize = 2048;
+const SHARED_LAYERS: usize = 4;
+const MTP_LAYERS: usize = 9;
+const AUDIO_INTER: usize = 6144;
 
 fn release() -> Release {
     let h = HIDDEN;
@@ -114,5 +115,9 @@ fn release() -> Release {
 
 #[test]
 fn fish_drama3_reads_a_release_whole() {
-    reads_whole("fish_drama3.poem", &["size=mini"], &release());
+    reads_whole(
+        "fish_drama3.poem",
+        &["size=35b_a3b", "layers=4", "experts=16"],
+        &release(),
+    );
 }

@@ -928,7 +928,7 @@ fn a_refused_evacuation_moves_nothing() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    for model in ["qwen35(size=micro)", "qwen35(size=tiny)"] {
+    for model in ["qwen3(layers=2,size=0p6b)", "qwen35(layers=4,size=d0p8b)"] {
         let fixture = fixture(model);
         const STEPS: usize = 8;
         let profiles = Profiles::new(&format!("refused-evacuation-{model}"));
@@ -995,7 +995,7 @@ fn a_refused_evacuation_moves_nothing() {
 #[test]
 fn a_scattered_dense_pool_serves_the_same_logits() {
     let _device = crate::device_alone();
-    check("qwen35(size=micro)", false);
+    check("qwen3(layers=2,size=0p6b)", false);
 }
 
 #[test]
@@ -1007,7 +1007,7 @@ fn a_scattered_windowed_pool_serves_the_same_logits() {
 #[test]
 fn a_scattered_hybrid_pool_serves_the_same_logits() {
     let _device = crate::device_alone();
-    check("qwen35(size=tiny)", true);
+    check("qwen35(layers=4,size=d0p8b)", true);
 }
 
 /// Caps each buffer of a pool loaded while it lives at one segment, so a
@@ -1043,8 +1043,8 @@ fn a_pool_over_buffers_serves_the_same_logits() {
         return;
     }
     let _over = OverBuffers::cap();
-    check("qwen35(size=micro)", false);
-    check("qwen35(size=tiny)", true);
+    check("qwen3(layers=2,size=0p6b)", false);
+    check("qwen35(layers=4,size=d0p8b)", true);
 }
 
 /// The range over four buffers or fewer, every buffer past the first reached
@@ -1060,8 +1060,8 @@ fn a_pool_over_a_few_buffers_serves_the_same_logits() {
         return;
     }
     for (model, hybrid) in [
-        ("qwen35(size=micro)", false),
-        ("qwen35(size=tiny)", true),
+        ("qwen3(layers=2,size=0p6b)", false),
+        ("qwen35(layers=4,size=d0p8b)", true),
         ("lfm2_moe(layers=5,size=24b_a2b)", true),
         ("nemotron_h(experts=16,layers=6,size=nano)", true),
     ] {
@@ -1092,7 +1092,7 @@ fn a_record_in_pieces_serves_the_whole_records_logits() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let model = "qwen35(size=tiny)";
+    let model = "qwen35(layers=4,size=d0p8b)";
     const CHUNK: u64 = 256 << 10;
     let pieces = load_near(&fixture(model), CONTEXT, Some(CHUNK))
         .pool_layout()
@@ -1125,7 +1125,7 @@ fn a_reserved_hybrid_pool_states_shared_chunks() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let name = "qwen38_flash_next(size=mini)-bf16-kv-bf16";
+    let name = "qwen4(experts=16,layers=4,size=3p8_flash_next)-bf16-kv-bf16";
     let trace = poem_compiler::catalog::deployment(name)
         .expect("the deployment is listed")
         .trace(Platform::Metal);

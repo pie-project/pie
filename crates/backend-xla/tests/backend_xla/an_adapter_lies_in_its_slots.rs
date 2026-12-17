@@ -229,7 +229,7 @@ fn an_adapter_lies_in_its_slots() {
     };
     crate::common_llm::set_knob("SLOTS", 8);
     crate::common_llm::set_knob("TOKENS", 256);
-    let mut model = Model::load_with("qwen35(size=micro)", None, 256, 7, None);
+    let mut model = Model::load_with("qwen3(layers=2,size=0p6b)", None, 256, 7, None);
     let seats = model.engine.shell().expect("loaded").bank_seats();
     let lora_a: Vec<_> = seats
         .iter()

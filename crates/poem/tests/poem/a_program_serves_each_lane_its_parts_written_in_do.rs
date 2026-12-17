@@ -31,7 +31,8 @@ def forward(s, inputs):
         drafted = inputs.on(fact.drafts)
         output("draft", s.mtp(s.embed(drafted.tokens())))
 
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "#;
 
 const ENTRY: &str = r#"
@@ -54,7 +55,8 @@ def checkpoints(b, s):
     read_weight(b, s.vision, "vision", part = "vision")
     read_weight(b, s.mtp, "mtp", part = "mtp")
 
-MODEL = model(
+def model():
+    return program(
     struct(
         embed = embed(64, 16),
         head = linear(16, 64),
@@ -68,7 +70,7 @@ MODEL = model(
 )
 "#;
 
-const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.star");
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.poem");
 
 fn program(entry: &str) -> Program {
     let entry = format!("load(\"./lib/checkpoints.poem\", \"read_weight\")\n{entry}");

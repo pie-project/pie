@@ -56,9 +56,7 @@ pub fn bf16(x: f32) -> f32 {
 }
 
 pub fn trace() -> Trace {
-    poem_compiler::catalog::parse(MINI)
-        .expect("the catalog holds flux2-mini")
-        .trace(poem_ir::Platform::Cerebras)
+    poem_compiler::testing::deployment(MINI).trace(poem_ir::Platform::Cerebras)
 }
 
 /// The param `name`'s values (`count` of them): a norm's gain near one, else uniform with the

@@ -286,9 +286,19 @@ pub fn teacher_forced_logits(
         .ok_or_else(|| format!("no catalog row `{deployment}`"))?;
     let trace = row.trace(poem::Platform::Cuda);
     let source = ztensor::Source::open(artifact).map_err(|e| e.to_string())?;
-    let contract =
-        poem::import::own_contract(&source, &trace.params, row.deploy.tp, poem::Platform::Cuda)
-            .map_err(|e| e.to_string())?;
+    // Read as serving reads a canonical artifact: lowered for the platform,
+    // so a joined param resolves to the legs the file stores.
+    let served = row.program();
+    let contract = served
+        .program
+        .import_own(
+            &source,
+            poem::Platform::Cuda,
+            &served.knobs,
+            &row.lowering(poem::Platform::Cuda),
+            row.deploy.tp,
+        )
+        .map_err(|e| e.to_string())?;
     drop(source);
     let target =
         checkpoint::plan::StorageTarget::for_backend(checkpoint::types::BackendKind::Cuda, 0, 1);

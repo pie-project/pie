@@ -19,5 +19,3 @@ pub mod host;
 pub mod runtime;
 #[cfg(feature = "host")]
 pub mod tables;
-#[cfg(feature = "testing")]
-pub mod testing;

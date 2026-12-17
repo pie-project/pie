@@ -1,5 +1,5 @@
 # OpenAI CLIP as a program: `def model(size, ...)` is the program its arguments
-# name (`-a size=clip_vit_base_patch32`), `clip(c)` the model of dimensions
+# name (`-a size=vit_base_patch32`), `clip(c)` the model of dimensions
 # `c`. A dual encoder: a causal pre-LN QuickGELU text Transformer (paged kv,
 # `text_projection`) and a bidirectional pre-LN QuickGELU ViT (`pre_layrnorm`,
 # `class_embedding`, `visual_projection`) over a biasless Conv2d patch stem,
@@ -13,8 +13,10 @@
 # deployment's kv dtype. It is given pixels; it states no media.
 
 load("./lib/elemwise.poem", "residual_add")
+load("./lib/mlp.poem", "quick_gelu")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/norm.poem", "l2_normalize")
+load("./lib/sizes.poem", "amended", "sized")
 
 # CLIP's tokenizer: byte-level BPE over a lowercased, NFC-normalized text,
 # its whitespace runs collapsed, each word's last piece marked `</w>`; split
@@ -32,11 +34,6 @@ TOKENIZER = tokenizer.byte_bpe(
     # Its post-processor wraps a text as `<|startoftext|> … <|endoftext|>`.
     roles = {"bos": "<|startoftext|>", "eos": "<|endoftext|>"},
 )
-
-def quick_gelu(x):
-    """CLIP QuickGELU activation `x * sigmoid(1.702 * x)` in F32."""
-    xf = x.cast(dtype.f32)
-    return (xf * (xf * 1.702).sigmoid()).cast(x.dtype)
 
 def clip_text_layer(c):
     dim = c.t_hidden
@@ -190,20 +187,13 @@ def clip(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # clip-vit-base-patch32: the release's dimensions.
-    "clip_vit_base_patch32": struct(
+    "vit_base_patch32": struct(
         layers = 12,
         vocab = 49408,
         v_hidden = 768,
@@ -224,7 +214,7 @@ SIZES = {
         eps = 1e-5,
     ),
     # clip-vit-large-patch14: the release's dimensions.
-    "clip_vit_large_patch14": struct(
+    "vit_large_patch14": struct(
         layers = 24,
         vocab = 49408,
         v_hidden = 1024,
@@ -244,59 +234,19 @@ SIZES = {
         proj_dim = 768,
         eps = 1e-5,
     ),
-    # clip-vit-large-patch14-336: the release's dimensions.
-    "clip_vit_large_patch14_336": struct(
-        layers = 24,
-        vocab = 49408,
-        v_hidden = 1024,
-        v_inter = 4096,
-        v_heads = 16,
-        v_head_dim = 64,
-        v_layers = 24,
-        patch = 14,
-        image_size = 336,
-        grid_side = 24,
-        t_hidden = 768,
-        t_inter = 3072,
-        t_heads = 12,
-        t_head_dim = 64,
-        t_layers = 12,
-        max_pos = 77,
-        proj_dim = 768,
-        eps = 1e-5,
-    ),
-    # clip-mini: a miniature of the family at test widths.
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        v_hidden = 256,
-        v_inter = 512,
-        v_heads = 4,
-        v_head_dim = 64,
-        v_layers = 2,
-        patch = 16,
-        image_size = 128,
-        grid_side = 8,
-        t_hidden = 256,
-        t_inter = 512,
-        t_heads = 4,
-        t_head_dim = 64,
-        t_layers = 2,
-        max_pos = 77,
-        proj_dim = 256,
-        eps = 1e-5,
-    ),
 }
 
-def model(size = "clip_vit_base_patch32", layers = None, kv_dtype = None):
+# clip-vit-large-patch14-336: the release's dimensions.
+SIZES["vit_large_patch14_336"] = amended(SIZES["vit_large_patch14"], image_size = 336, grid_side = 24)
+
+def config(size = "vit_base_patch32", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("CLIP", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "vit_base_patch32", layers = None, kv_dtype = None, **overrides):
     """CLIP of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("CLIP is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return clip(c, layers = layers)
+    return clip(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides), layers = layers)

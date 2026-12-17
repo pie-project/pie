@@ -2,7 +2,7 @@
 # (`SIZES`), `phi2(c)` the model of dimensions `c`. Parallel attention and
 # GELU-tanh MLP blocks sharing one `input_layernorm`, biased Q/K/V/O, MLP
 # and LM head projections, partial RoPE (`c.rotary_dim` of each head's
-# dims), read from Hugging Face safetensors by `importers/phi2.star`. Its
+# dims), read from Hugging Face safetensors by `importers/phi2.poem`. Its
 # weights state no dtype: the
 # deployment's precisions hold them. A deployment importing its weights to
 # one dtype (its `weights` knob) keeps the table and the head as
@@ -72,12 +72,11 @@ def decoder_layer(c):
 
     return module(s, forward)
 
-def phi2(c, layers = None):
-    """The Phi-2 model of dimensions `c`, `layers` deep (`c.layers` if none)."""
-    layers = layers or c.layers
+def phi2(c):
+    """The Phi-2 model of dimensions `c`."""
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
-        layers = [decoder_layer(c) for _ in range(layers)],
+        layers = [decoder_layer(c) for _ in range(c.layers)],
         final_layernorm = layernorm(c.hidden, eps = c.eps),
         head = linear(c.hidden, c.vocab, bias = True, group = "head"),
         tokenizer = TOKENIZER,
@@ -99,12 +98,11 @@ def phi2(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
 # The sizes: Phi-2 (`microsoft/phi-2`), 32 parallel blocks, 32 of each
-# head's 80 dims rotated; and a miniature at a test fixture's widths.
+# head's 80 dims rotated.
 SIZES = {
     "2p7b": struct(
         layers = 32,
@@ -118,22 +116,16 @@ SIZES = {
         theta = 10000.0,
         eps = 1e-5,
     ),
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        hidden = 256,
-        q_heads = 4,
-        kv_heads = 4,
-        head_dim = 64,
-        rotary_dim = 32,
-        inter = 1024,
-        theta = 10000.0,
-        eps = 1e-5,
-    ),
 }
 
-def model(size = "2p7b", layers = None, kv_dtype = None):
+def config(size = "2p7b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Phi-2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "2p7b", layers = None, kv_dtype = None, **overrides):
     """Phi-2 of the size `size` names (`SIZES`), `layers` deep where given
     (a miniature reading its checkpoint's first layers), its kv rows at the
     dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return phi2(sized("Phi-2", SIZES, size, layers = layers, kv_dtype = kv_dtype))
+    return phi2(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

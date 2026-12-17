@@ -1,4 +1,4 @@
 # PLEX 1.1 policies are core wasm modules, made components after the build
-# (scripts/build-policies.sh, policy::testing): a policy imports only the contract, no WASI.
+# (scripts/build-policies.sh, policy-testing): a policy imports only the contract, no WASI.
 [build]
 target = "wasm32-unknown-unknown"

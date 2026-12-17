@@ -12,36 +12,24 @@
 # `proj` (attention and the dense MLP), `experts` and `router` (routed),
 # `selfcond` (the self-conditioning MLP), `table` (the embedding, at the
 # compute dtype under an import). Its kv rows are kept at the `kv_dtype` it
-# is given, else at the deployment's kv dtype. `importers/gemma4_diffusion.star`
+# is given, else at the deployment's kv dtype. `importers/gemma4_diffusion.poem`
 # reads a release onto it.
 
 load("./lib/attn.poem", "logit_softcap", _attend = "attend")
 load("./lib/elemwise.poem", "residual_add")
-load("./gemma4.poem", "TOKENIZER")
 load("./lib/mlp.poem", "gating", "glu")
-load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
+load("./lib/nn.poem", "geglu", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_no_scale")
 load("./lib/peft.poem", "residual_lora")
-
-def geglu(hidden, inter, group):
-    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`)."""
-    s = struct(
-        gate = linear(hidden, inter, group = group),
-        up = linear(hidden, inter, group = group),
-        down = linear(inter, hidden, group = group),
-    )
-
-    def forward(s, x):
-        return s.down(glu(s.gate(x), gating.geglu_tanh(), up = s.up(x)))
-
-    return module(s, forward)
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "GEMMA4_TOKENIZER")
 
 def self_conditioning(c):
     """Block-diffusion self-conditioning signal mixed into denoised embeddings."""
     root = f32(sqrt(c.hidden))
     s = struct(
         pre_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = geglu(c.hidden, c.inter, "selfcond"),
+        mlp = geglu(c.hidden, c.inter, group = "selfcond"),
     )
 
     def forward(s, y, embed, inputs, denoise):
@@ -149,7 +137,7 @@ def decoder_layer(c, is_global, experts, kv):
         attn = attention(c, is_global, kv),
         post_attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = geglu(c.hidden, c.inter, "proj"),
+        mlp = geglu(c.hidden, c.inter, group = "proj"),
         moe = moe(c, experts),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         scalar = weight([1]),
@@ -167,12 +155,8 @@ def decoder_layer(c, is_global, experts, kv):
 
     return module(s, forward)
 
-def diffusion_gemma(c, layers = None, experts = None):
-    """The DiffusionGemma model of dimensions `c`, `layers` deep and
-    `experts` wide (`c`'s if none: a miniature reads its checkpoint's
-    first)."""
-    layers = layers or c.layers
-    experts = experts or c.experts
+def diffusion_gemma(c):
+    """The DiffusionGemma model of dimensions `c`."""
     full_at = lambda l: l % c.full_every == c.full_every - 1
     root = f32(sqrt(c.hidden))
 
@@ -186,11 +170,11 @@ def diffusion_gemma(c, layers = None, experts = None):
         embed = embed(c.vocab, c.hidden, group = "table"),
         self_cond = self_conditioning(c),
         layers = [
-            decoder_layer(c, full_at(l), experts, kv_state(full_at(l)))
-            for l in range(layers)
+            decoder_layer(c, full_at(l), c.experts, kv_state(full_at(l)))
+            for l in range(c.layers)
         ],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
+        tokenizer = getattr(c, "tokenizer", None) or GEMMA4_TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -219,7 +203,6 @@ def diffusion_gemma(c, layers = None, experts = None):
     return program(
         s,
         forward,
-        dims = amended(c, layers = layers, experts = experts),
         precisions = precisions,
     )
 
@@ -251,20 +234,16 @@ SIZES = {
     ),
 }
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+def config(size = "26b_a4b", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    stated = {"experts": experts} if experts != None else {}
+    return sized("DiffusionGemma", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **stated)
 
-def model(size = "26b_a4b", layers = None, experts = None, kv_dtype = None):
+def model(size = "26b_a4b", layers = None, experts = None, kv_dtype = None, **overrides):
     """DiffusionGemma of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first), its kv rows at the dtype `kv_dtype` names
     (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("DiffusionGemma is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return diffusion_gemma(c, layers = layers, experts = experts)
+    return diffusion_gemma(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))

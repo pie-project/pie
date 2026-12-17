@@ -1,5 +1,5 @@
 # T5 / Flan-T5 / UMT5 as a program: `def model(size, ...)` is the program its
-# arguments name (`-a size=flan_t5_base`), `t5(c)` the model of dimensions `c`.
+# arguments name (`-a size=flan_base`), `t5(c)` the model of dimensions `c`.
 # A pre-RMSNorm encoder-decoder with unscaled attention, T5's relative-position
 # bucket bias (layer 0's shared by every layer, or each layer its own where
 # `c.per_layer_bias`), gated-GELU FFNs, cross-attention over the encoder's
@@ -14,6 +14,8 @@
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_encoders.poem", "t5_layer")
 
 # T5's SentencePiece unigram (Flan-T5's): 32000 pieces and 100 sentinels.
 T5_TOKENIZER = tokenizer.unigram(
@@ -35,49 +37,22 @@ UMT5_TOKENIZER = tokenizer.unigram(
     roles = {"eos": "</s>"},
 )
 
-def t5_encoder_layer(c):
-    inner = c.heads * c.d_kv
-    s = struct(
-        attn_norm = rmsnorm(c.d_model, eps = c.eps),
-        q = linear(c.d_model, inner, group = "proj"),
-        k = linear(c.d_model, inner, group = "proj"),
-        v = linear(c.d_model, inner, group = "proj"),
-        o = linear(inner, c.d_model, group = "proj"),
-        rel_bias = weight([c.rel_buckets, c.heads]) if c.per_layer_bias else None,
-        ffn_norm = rmsnorm(c.d_model, eps = c.eps),
-        wi_0 = linear(c.d_model, c.d_ff, group = "proj"),
-        wi_1 = linear(c.d_model, c.d_ff, group = "proj"),
-        wo = linear(c.d_ff, c.d_model, group = "proj"),
-    )
-
-    def forward(s, y, arm, rows, shared_table):
-        table = (
-            ops.elemwise.relative_bucket_bias(arm, s.rel_bias, c.max_len, c.rel_buckets, float(c.rel_max_dist), True)
-            if s.rel_bias != None
-            else shared_table
-        )
-        x = s.attn_norm(y)
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(s.q(x), rows.perm),
-            ops.gather.pack_rows(s.k(x), rows.perm),
-            ops.gather.pack_rows(s.v(x), rows.perm),
-            rows.csr,
-            rows.csr,
-            c.d_kv,
-            1.0,
-            ops.attn.relative_bias(table, c.max_len),
-        )
-        y = residual_add(s.o(ops.gather.unpack_rows(o, rows.perm)), y)
-        x = s.ffn_norm(y)
-        act = glu(s.wi_0(x), gating.geglu_tanh(), up = s.wi_1(x))
-        return residual_add(s.wo(act), y)
-
-    return module(s, forward)
-
 def t5_encoder(c, n_layers):
     s = struct(
         rel_bias = None if c.per_layer_bias else weight([c.rel_buckets, c.heads]),
-        layers = [t5_encoder_layer(c) for _ in range(n_layers)],
+        layers = [
+            t5_layer(
+                c.d_model,
+                c.heads,
+                c.d_kv,
+                c.d_ff,
+                c.max_len,
+                c.eps,
+                buckets = c.rel_buckets if c.per_layer_bias else None,
+                max_distance = float(c.rel_max_dist),
+            )
+            for _ in range(n_layers)
+        ],
         final_norm = rmsnorm(c.d_model, eps = c.eps),
     )
 
@@ -204,18 +179,12 @@ def t5(c, layers = None):
     def precisions(target):
         return {"table": compute(target), "head": compute(target)}
 
-    return program(s, forward, dims = c, precisions = precisions)
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+    return program(s, forward, precisions = precisions)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Flan-T5 base (`google/flan-t5-base`): twelve layers each side at 768 wide.
-    "flan_t5_base": struct(
+    "flan_base": struct(
         layers = 12,
         dec_layers = 12,
         vocab = 32128,
@@ -230,7 +199,7 @@ SIZES = {
         eps = 1e-6,
     ),
     # Flan-T5 large (`google/flan-t5-large`): 24 layers each side at 1024 wide.
-    "flan_t5_large": struct(
+    "flan_large": struct(
         layers = 24,
         dec_layers = 24,
         vocab = 32128,
@@ -245,7 +214,7 @@ SIZES = {
         eps = 1e-6,
     ),
     # Flan-T5 XL (`google/flan-t5-xl`): 24 layers each side at 2048 wide.
-    "flan_t5_xl": struct(
+    "flan_xl": struct(
         layers = 24,
         dec_layers = 24,
         vocab = 32128,
@@ -260,7 +229,7 @@ SIZES = {
         eps = 1e-6,
     ),
     # Flan-T5 XXL (`google/flan-t5-xxl`): 24 layers each side at 4096 wide.
-    "flan_t5_xxl": struct(
+    "flan_xxl": struct(
         layers = 24,
         dec_layers = 24,
         vocab = 32128,
@@ -291,29 +260,15 @@ SIZES = {
         eps = 1e-6,
         tokenizer = UMT5_TOKENIZER,
     ),
-    # T5 at a test fixture's miniature width: two layers each side at 256 wide.
-    "mini": struct(
-        layers = 2,
-        dec_layers = 2,
-        vocab = 4096,
-        d_model = 256,
-        d_kv = 64,
-        heads = 4,
-        d_ff = 512,
-        rel_buckets = 32,
-        rel_max_dist = 128,
-        max_len = 64,
-        per_layer_bias = False,
-        eps = 1e-6,
-    ),
 }
 
-def model(size = "flan_t5_base", layers = None):
+def config(size = "flan_base", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("T5", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "flan_base", layers = None, **overrides):
     """T5 of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers)."""
-    if size not in SIZES:
-        fail("T5 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    return t5(c, layers = layers)
+    return t5(config(size = size, layers = layers, **overrides), layers = layers)

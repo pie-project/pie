@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::io::Write;
 
-use poem_compiler::catalog::targets;
+use poem_compiler::testing::targets;
 use poem_compiler::{Budget, Budgets, DeviceProfile, PATCH_LATTICE_FLOOR, PatchLadder};
 use poem_compiler::{VoxelLadder, compile_axes, fuse, shard};
 use poem_ir::{Dtype, Platform, RowAxis, Trace, Ty};

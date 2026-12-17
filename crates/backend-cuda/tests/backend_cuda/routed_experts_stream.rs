@@ -4,7 +4,7 @@ use poem_ir::Trace;
 
 fn micro() -> Trace {
     poem_compiler::catalog::trace_of(
-        "qwen35(size=a3b_micro)",
+        "qwen35(experts=32,layers=4,size=a3b)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,
@@ -19,8 +19,7 @@ fn full_demand(trace: &Trace) -> u64 {
 
 #[test]
 fn routed_experts_stream_every_case() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     a_plan_opens_no_tier_at_all();

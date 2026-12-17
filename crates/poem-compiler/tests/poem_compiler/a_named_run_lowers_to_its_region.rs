@@ -8,9 +8,7 @@ use poem_loop::Shape;
 use poem_loop::interp::{Arg, eval};
 
 fn flux2_mini() -> Trace {
-    poem_compiler::catalog::parse("flux2(size=mini)-bf16-kv-bf16")
-        .expect("the catalog holds flux2-mini")
-        .trace(Platform::Cerebras)
+    poem_compiler::testing::deployment("flux2(size=mini)-bf16-kv-bf16").trace(Platform::Cerebras)
 }
 
 fn first(trace: &Trace, pick: impl Fn(&Operation) -> bool) -> u32 {

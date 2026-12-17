@@ -1,125 +1,22 @@
 # Z-Image as a program: `def model(size, kv_dtype)` is the program its
 # arguments name (`-a size=turbo`), `z_image(c)` the model of dimensions `c`;
 # `tap`, for tests alone, reads the denoiser out at the value it names. The
-# single-stream Z-Image DiT, with, where `c.has_te` and `c.has_vae` state
-# them, its Qwen3 4B text encoder and its FLUX VAE. Its readings: `text`
-# (with a text encoder), `denoise`, `vae.decode` and `vae.encode` (with a
-# VAE), and `schedule`, the flow schedule it samples under (Z-Image Turbo's
+# single-stream Z-Image DiT, with its Qwen3 4B text encoder and its FLUX
+# VAE. Its readings: `text`, `denoise`, `vae.decode`, `vae.encode` and
+# `schedule`, the flow schedule it samples under (Z-Image Turbo's
 # eight sigmas at its shift, resampled to the steps asked). Its DiT's and
 # text encoder's projections and table are the group `proj`, held at the
 # deployment's precision; the pad tokens' one-column tables, the group `pad`,
-# compute; the VAE states its own dtypes. `importers/z_image.star` reads a
+# compute; the VAE states its own dtypes. `importers/z_image.poem` reads a
 # release onto it.
 
 load("./lib/elemwise.poem", "add_bias", "clamp", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "standardize")
-load("./lib/schedules.poem", "pinned_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "pinned_flow_sigmas")
+load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
-
-def group_norm(channels, groups, eps):
-    s = struct(
-        w = weight([channels], dtype.f32),
-        bias = weight([channels], dtype.f32),
-    )
-
-    def forward(s, x, grid, silu = False):
-        return ops.conv.group_norm(x, grid, groups, s.w, s.bias, eps, silu)
-
-    return module(s, forward)
-
-def vae_resnet(c_in, c_out, groups, eps):
-    shape3 = conv([3, 3], [1, 1], [1, 1])
-    shape1 = conv([1, 1], [1, 1], [0, 0])
-    s = struct(
-        norm1 = group_norm(c_in, groups, eps),
-        conv1 = conv3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
-        norm2 = group_norm(c_out, groups, eps),
-        conv2 = conv3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
-        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
-    )
-
-    def forward(s, x, grid):
-        h = s.conv1(s.norm1(x, grid, True), grid, shape3)[0]
-        h = s.conv2(s.norm2(h, grid, True), grid, shape3)[0]
-        skip = s.shortcut(x, grid, shape1)[0] if s.shortcut != None else x
-        return ops.elemwise.add(skip, h)
-
-    return module(s, forward)
-
-def vae_attention(channels, groups, eps):
-    sm_scale = f32(1.0 / f32(sqrt(channels)))
-    s = struct(
-        norm = group_norm(channels, groups, eps),
-        q = linear(channels, channels, dtype.bf16, bias = True),
-        k = linear(channels, channels, dtype.bf16, bias = True),
-        v = linear(channels, channels, dtype.bf16, bias = True),
-        out = linear(channels, channels, dtype.bf16, bias = True),
-    )
-
-    def forward(s, x, grid):
-        h = s.norm(x, grid, False)
-        o = ops.attn.voxel(s.q(h), s.k(h), s.v(h), grid, sm_scale)
-        return ops.elemwise.add(x, s.out(o))
-
-    return module(s, forward)
-
-def vae_mid(channels, groups, eps):
-    s = struct(
-        res0 = vae_resnet(channels, channels, groups, eps),
-        attn = vae_attention(channels, groups, eps),
-        res1 = vae_resnet(channels, channels, groups, eps),
-    )
-
-    def forward(s, x, grid):
-        h = s.res0(x, grid)
-        h = s.attn(h, grid)
-        return s.res1(h, grid)
-
-    return module(s, forward)
-
-def vae_up_block(c_prev, channels, layers_per_block, upsample, groups, eps):
-    shape3 = conv([3, 3], [1, 1], [1, 1])
-    resnets = []
-    prev = c_prev
-    for _ in range(layers_per_block + 1):
-        resnets.append(vae_resnet(prev, channels, groups, eps))
-        prev = channels
-    s = struct(
-        resnets = resnets,
-        upsample = conv3d(channels, channels, 9, dtype.bf16, bias = dtype.f32) if upsample else None,
-    )
-
-    def forward(s, h, grid):
-        for res in s.resnets:
-            h = res(h, grid)
-        if s.upsample != None:
-            up, grid = ops.conv.upsample_nearest(h, grid, [1, 2, 2], False)
-            h = s.upsample(up, grid, shape3)[0]
-        return h, grid
-
-    return module(s, forward)
-
-def vae_down_block(c_prev, channels, layers_per_block, downsample, groups, eps):
-    stride_shape = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
-    resnets = []
-    prev = c_prev
-    for _ in range(layers_per_block):
-        resnets.append(vae_resnet(prev, channels, groups, eps))
-        prev = channels
-    s = struct(
-        resnets = resnets,
-        downsample = conv3d(channels, channels, 9, dtype.bf16, bias = dtype.f32) if downsample else None,
-    )
-
-    def forward(s, h, grid):
-        for res in s.resnets:
-            h = res(h, grid)
-        if s.downsample != None:
-            h, grid = s.downsample(h, grid, stride_shape)
-        return h, grid
-
-    return module(s, forward)
+load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
 def vae_decoder(c, shift):
     blocks = c.vae_blocks
@@ -130,12 +27,12 @@ def vae_decoder(c, shift):
     up = []
     c_prev = top
     for i, ch in enumerate(reversed(blocks)):
-        up.append(vae_up_block(c_prev, ch, c.vae_layers_per_block, i + 1 != len(blocks), c.vae_groups, c.vae_eps))
+        up.append(vae_up_block(c_prev, ch, c.vae_layers_per_block + 1, i + 1 != len(blocks), c.vae_eps, c.vae_groups))
         c_prev = ch
     s = struct(
         shift = shift,
         conv_in = conv3d(c.channels, top, 9, dtype.bf16, bias = dtype.f32),
-        mid = vae_mid(top, c.vae_groups, c.vae_eps),
+        mid = vae_mid(top, c.vae_eps, c.vae_groups, nested = True),
         up = up,
         norm_out = group_norm(blocks[0], c.vae_groups, c.vae_eps),
         conv_out = conv3d(blocks[0], rgb, 9, dtype.bf16, bias = dtype.f32),
@@ -164,14 +61,14 @@ def vae_encoder(c, shift):
     down = []
     c_prev = blocks[0]
     for i, ch in enumerate(blocks):
-        down.append(vae_down_block(c_prev, ch, c.vae_layers_per_block, i + 1 != len(blocks), c.vae_groups, c.vae_eps))
+        down.append(vae_down_block(c_prev, ch, c.vae_layers_per_block, i + 1 != len(blocks), c.vae_eps, c.vae_groups))
         c_prev = ch
     s = struct(
         shift = shift,
         scale = weight([c.channels], values = [c.vae_scale] * c.channels),
         conv_in = conv3d(rgb, blocks[0], 9, dtype.bf16, bias = dtype.f32),
         down = down,
-        mid = vae_mid(top, c.vae_groups, c.vae_eps),
+        mid = vae_mid(top, c.vae_eps, c.vae_groups, nested = True),
         norm_out = group_norm(top, c.vae_groups, c.vae_eps),
         conv_out = conv3d(top, c.channels, 9, dtype.bf16, bias = dtype.f32),
     )
@@ -523,30 +420,26 @@ def z_image(c, tap = "", kv = dtype.bf16):
     if c.rope_dims[0] + c.rope_dims[1] + c.rope_dims[2] + c.rope_dims[3] != c.head_dim or c.heads * c.head_dim != c.dim:
         fail("the rotary axes cover the whole head, and heads × head_dim is the width")
     s = struct(
-        tokenizer = QWEN3_TEXT_TOKENIZER if c.has_te else None,
+        tokenizer = QWEN3_TEXT_TOKENIZER,
         dit = denoiser(c, tap),
-        te = qwen3_encoder(c, kv) if c.has_te else None,
-        vae = flux_vae(c) if c.has_vae else None,
+        te = qwen3_encoder(c, kv),
+        vae = flux_vae(c),
     )
 
     def forward(s, inputs):
-        vae_readings = ["vae.decode", "vae.encode"] if s.vae != None else []
-        switch("reading", (["text"] if s.te != None else []) + ["denoise"] + vae_readings + ["schedule"])
+        switch("reading", ["text", "denoise", "vae.decode", "vae.encode", "schedule"])
         switch("stream", ["latents", "context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        pinned_flow_sigmas(reading("schedule"), 64, turbo_pinned(c), c.train_steps)
-        if s.te != None:
-            s.te(reading("text"))
+        pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, turbo_pinned(c), c.train_steps)
+        s.te(reading("text"))
         s.dit(reading("denoise"))
-        if s.vae != None:
-            s.vae.decoder(reading("vae.decode"))
-            s.vae.encoder(reading("vae.encode"))
+        s.vae.decoder(reading("vae.decode"))
+        s.vae.encoder(reading("vae.encode"))
 
     return program(
         s,
         forward,
-        dims = c,
         # The pad tokens' one-column tables compute: no target's groups span them.
         precisions = lambda target: {"pad": compute(target)},
         meta = {
@@ -560,8 +453,7 @@ def z_image(c, tap = "", kv = dtype.bf16):
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions: Turbo, with
-# its Qwen3 4B text encoder and FLUX VAE, distilled to eight steps; and the
-# miniature, its diffusion transformer alone, narrow and shallow.
+# its Qwen3 4B text encoder and FLUX VAE, distilled to eight steps.
 SIZES = {
     "turbo": struct(
         layers = 35,
@@ -588,7 +480,6 @@ SIZES = {
         t_flip = 1000.0,
         shift = 3.0,
         train_steps = 1000,
-        has_te = True,
         te_hidden = 2560,
         te_vocab = 151936,
         te_q_heads = 32,
@@ -598,7 +489,6 @@ SIZES = {
         te_theta = 1000000.0,
         te_eps = 1e-6,
         te_layers = 35,
-        has_vae = True,
         vae_blocks = [128, 256, 512, 512],
         vae_layers_per_block = 2,
         vae_groups = 32,
@@ -606,39 +496,15 @@ SIZES = {
         vae_shift = 0.1159,
         vae_scale = 0.3611,
     ),
-    "mini": struct(
-        layers = 6,
-        vocab = 0,
-        taps = True,
-        dim = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 682,
-        joint_layers = 2,
-        refiner_layers = 2,
-        cap_width = 64,
-        rope_dims = [16, 24, 24, 0],
-        eps = 1e-5,
-        final_ln_eps = 1e-6,
-        rope_theta = 256.0,
-        rope_axes = 3,
-        channels = 16,
-        patch = 2,
-        spatial_compression = 8,
-        adaln_dim = 256,
-        t_mid = 1024,
-        t_freq_dim = 256,
-        t_flip = 1000.0,
-        shift = 3.0,
-        train_steps = 1000,
-        has_te = False,
-        has_vae = False,
-    ),
 }
 
-def model(size = "turbo", kv_dtype = None):
+def config(size = "turbo", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Z-Image", SIZES, size, overrides = overrides)
+
+def model(size = "turbo", kv_dtype = None, **overrides):
     """Z-Image of the size `size` names (`SIZES`), its text encoder's kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    if size not in SIZES:
-        fail("Z-Image is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return z_image(SIZES[size], kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return z_image(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

@@ -1,5 +1,5 @@
 # Chronos-Bolt as a program: `def model(size, ...)` is the program its
-# arguments name (`-a size=chronos_bolt_tiny`), `chronos(c)` the model of
+# arguments name (`-a size=bolt_tiny`), `chronos(c)` the model of
 # dimensions `c`. A T5 encoder-decoder time-series forecaster: a ReLU residual
 # patch input projection, a pre-RMSNorm encoder with a bidirectional relative
 # bucket bias, a pre-RMSNorm decoder with a unidirectional one and
@@ -14,6 +14,7 @@
 
 load("./lib/elemwise.poem", "relu", "residual_add")
 load("./lib/nn.poem", "rmsnorm")
+load("./lib/sizes.poem", "amended", "sized")
 
 def patch_residual_block(in_dim, hidden_dim, out_dim):
     """Chronos-Bolt ReLU residual block `output(relu(hidden(x))) + residual(x)`."""
@@ -174,20 +175,13 @@ def chronos(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # chronos-bolt-tiny: the release's dimensions.
-    "chronos_bolt_tiny": struct(
+    "bolt_tiny": struct(
         layers = 4,
         enc_layers = 4,
         dec_layers = 4,
@@ -206,7 +200,7 @@ SIZES = {
         eps = 1e-6,
     ),
     # chronos-bolt-mini: the release's dimensions.
-    "chronos_bolt_mini": struct(
+    "bolt_mini": struct(
         layers = 4,
         enc_layers = 4,
         dec_layers = 4,
@@ -225,7 +219,7 @@ SIZES = {
         eps = 1e-6,
     ),
     # chronos-bolt-small: the release's dimensions.
-    "chronos_bolt_small": struct(
+    "bolt_small": struct(
         layers = 6,
         enc_layers = 6,
         dec_layers = 6,
@@ -244,7 +238,7 @@ SIZES = {
         eps = 1e-6,
     ),
     # chronos-bolt-base: the release's dimensions.
-    "chronos_bolt_base": struct(
+    "bolt_base": struct(
         layers = 12,
         enc_layers = 12,
         dec_layers = 12,
@@ -262,33 +256,15 @@ SIZES = {
         max_dec = 64,
         eps = 1e-6,
     ),
-    # chronos-mini: a miniature of the family at test widths.
-    "mini": struct(
-        layers = 2,
-        enc_layers = 2,
-        dec_layers = 2,
-        vocab = 2,
-        d_model = 256,
-        d_ff = 512,
-        heads = 4,
-        head_dim = 64,
-        patch_size = 16,
-        pred_len = 64,
-        num_quantiles = 9,
-        rel_buckets = 32,
-        rel_max_dist = 128.0,
-        max_enc = 256,
-        max_dec = 64,
-        eps = 1e-6,
-    ),
 }
 
-def model(size = "chronos_bolt_tiny", layers = None):
+def config(size = "bolt_tiny", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Chronos-Bolt", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "bolt_tiny", layers = None, **overrides):
     """Chronos-Bolt of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers)."""
-    if size not in SIZES:
-        fail("Chronos-Bolt is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    return chronos(c, layers = layers)
+    return chronos(config(size = size, layers = layers, **overrides), layers = layers)

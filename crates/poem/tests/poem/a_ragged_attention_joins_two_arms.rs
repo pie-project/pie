@@ -72,7 +72,8 @@ impl ForwardHybrid for CrossAttention {
             HEAD_DIM,
             0.25,
             RaggedMask::None,
-        );
+        )
+        .unwrap();
         let o = ops::gather::unpack_rows(&o, &audio.row_permutation());
         let out = ops::linear::matmul(&o, &wo);
         poem::output("velocity", &out, None);

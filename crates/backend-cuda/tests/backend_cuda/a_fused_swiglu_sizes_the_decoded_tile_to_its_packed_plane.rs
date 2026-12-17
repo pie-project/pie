@@ -227,8 +227,7 @@ fn fire(fixture: &Fixture, knobs: Knobs) -> backend_cuda::Result<(Vec<f32>, Vec<
 /// read.
 #[test]
 fn a_fused_swiglu_sizes_the_decoded_tile_to_its_packed_plane() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let fixture = fixture();

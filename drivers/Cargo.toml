@@ -5,7 +5,7 @@
 # are. `compat` is no driver: the library the drivers share.
 [workspace]
 resolver = "2"
-members = ["asr", "chatml", "compat", "deepseek", "embed", "ergo", "florence", "gemma", "glm", "harmony", "hunyuan", "inkling", "inst", "invoke", "kimi", "latent", "lfm", "llama", "mimo", "minimax", "nemotron", "qwen4", "tts", "turns"]
+members = ["asr", "chatml", "compat", "deepseek", "embed", "ergo", "florence", "gemma", "glm", "harmony", "hunyuan", "inkling", "inst", "invoke", "kimi", "latent", "lfm", "llama", "marked", "mimo", "minimax", "nemotron", "qwen4", "tts", "turns"]
 
 [profile.release]
 lto = true

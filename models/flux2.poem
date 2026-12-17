@@ -8,14 +8,16 @@
 # the latent's size and the step count). Its DiT's and text encoder's
 # projections and table are the group `proj`, held at the deployment's
 # precision; the VAE states its own dtypes. How a diffusers pipeline
-# (`dit.`, `te.`, `vae.`) is read onto it is `importers/flux2.star`.
+# (`dit.`, `te.`, `vae.`) is read onto it is `importers/flux2.poem`.
 
 load("./lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
-load("./lib/schedules.poem", "empirically_shifted_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "empirically_shifted_flow_sigmas")
+load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "MISTRAL3_TOKENIZER", "QWEN3_TEXT_TOKENIZER")
+load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
 def embedder(dim):
     """Two-layer SiLU timestep or guidance embedder."""
@@ -321,116 +323,8 @@ def text_encoder(c, kv):
 
     return module(s, forward)
 
-def group_norm(ch, groups):
-    """Spatial GroupNorm over a 2D/3D voxel grid with optional fused SiLU."""
-    eps = 1e-6
-    s = struct(
-        w = weight([ch], dtype.f32),
-        bias = weight([ch], dtype.f32),
-    )
-
-    def forward(s, x, grid, silu = False):
-        return ops.conv.group_norm(x, grid, groups, s.w, s.bias, eps, silu)
-
-    return module(s, forward)
-
-def vae_resnet(c_in, c_out, groups):
-    """2D GroupNorm-SiLU-Conv residual block."""
-    shape3 = conv([3, 3], [1, 1], [1, 1])
-    shape1 = conv([1, 1], [1, 1], [0, 0])
-    s = struct(
-        norm1 = group_norm(c_in, groups),
-        conv1 = conv3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
-        norm2 = group_norm(c_out, groups),
-        conv2 = conv3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
-        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
-    )
-
-    def forward(s, x, grid):
-        h = s.conv1(s.norm1(x, grid, True), grid, shape3)[0]
-        h = s.conv2(s.norm2(h, grid, True), grid, shape3)[0]
-        skip = s.shortcut(x, grid, shape1)[0] if s.shortcut != None else x
-        return ops.elemwise.add(skip, h)
-
-    return module(s, forward)
-
-def vae_mid_attn(ch, groups):
-    """Single-head spatial voxel self-attention inside the VAE mid block."""
-    sm_scale = f32(1.0 / f32(sqrt(ch)))
-    s = struct(
-        norm = group_norm(ch, groups),
-        q = linear(ch, ch, dtype.bf16, bias = True),
-        k = linear(ch, ch, dtype.bf16, bias = True),
-        v = linear(ch, ch, dtype.bf16, bias = True),
-        out = linear(ch, ch, dtype.bf16, bias = True),
-    )
-
-    def forward(s, x, grid):
-        h = s.norm(x, grid, False)
-        o = ops.attn.voxel(s.q(h), s.k(h), s.v(h), grid, sm_scale)
-        return ops.elemwise.add(x, s.out(o))
-
-    return module(s, forward)
-
-def vae_mid(ch, groups):
-    """VAE mid block: ResNet, spatial attention, ResNet."""
-    s = struct(
-        res0 = vae_resnet(ch, ch, groups),
-        attn = vae_mid_attn(ch, groups),
-        res1 = vae_resnet(ch, ch, groups),
-    )
-
-    def forward(s, x, grid):
-        h = s.res0(x, grid)
-        h = s.attn(h, grid)
-        return s.res1(h, grid)
-
-    return module(s, forward)
-
-def vae_up_block(c_prev, ch, n_resnets, has_upsample, groups):
-    """VAE decoder upsampling stage."""
-    shape3 = conv([3, 3], [1, 1], [1, 1])
-    resnets = []
-    cur = c_prev
-    for _ in range(n_resnets):
-        resnets.append(vae_resnet(cur, ch, groups))
-        cur = ch
-    s = struct(
-        resnets = resnets,
-        upsample = conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if has_upsample else None,
-    )
-
-    def forward(s, h, grid):
-        for res in s.resnets:
-            h = res(h, grid)
-        if s.upsample != None:
-            up, grid = ops.conv.upsample_nearest(h, grid, [1, 2, 2], False)
-            h = s.upsample(up, grid, shape3)[0]
-        return (h, grid)
-
-    return module(s, forward)
-
-def vae_down_block(c_prev, ch, n_resnets, has_downsample, groups):
-    """VAE encoder downsampling stage."""
-    shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
-    resnets = []
-    cur = c_prev
-    for _ in range(n_resnets):
-        resnets.append(vae_resnet(cur, ch, groups))
-        cur = ch
-    s = struct(
-        resnets = resnets,
-        downsample = conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if has_downsample else None,
-    )
-
-    def forward(s, h, grid):
-        for res in s.resnets:
-            h = res(h, grid)
-        if s.downsample != None:
-            h, grid = s.downsample(h, grid, shape_down)
-        return (h, grid)
-
-    return module(s, forward)
+# The VAE's GroupNorm epsilon.
+VAE_EPS = 1e-6
 
 def vae_decoder(blocks, layers_per_block, groups):
     """2D VAE decoder from post-quant latents to RGB pixels."""
@@ -441,13 +335,13 @@ def vae_decoder(blocks, layers_per_block, groups):
     up = []
     c_prev = top
     for i, ch in enumerate(reversed(blocks)):
-        up.append(vae_up_block(c_prev, ch, layers_per_block + 1, i + 1 < len(blocks), groups))
+        up.append(vae_up_block(c_prev, ch, layers_per_block + 1, i + 1 < len(blocks), VAE_EPS, groups))
         c_prev = ch
     s = struct(
         conv_in = conv3d(vae_ch, top, 9, dtype.bf16, bias = dtype.f32),
-        mid = vae_mid(top, groups),
+        mid = vae_mid(top, VAE_EPS, groups, nested = True),
         up = up,
-        norm_out = group_norm(blocks[0], groups),
+        norm_out = group_norm(blocks[0], groups, VAE_EPS),
         conv_out = conv3d(blocks[0], rgb, 9, dtype.bf16, bias = dtype.f32),
     )
 
@@ -472,13 +366,13 @@ def vae_encoder(blocks, layers_per_block, groups):
     down = []
     c_prev = blocks[0]
     for i, ch in enumerate(blocks):
-        down.append(vae_down_block(c_prev, ch, layers_per_block, i + 1 < len(blocks), groups))
+        down.append(vae_down_block(c_prev, ch, layers_per_block, i + 1 < len(blocks), VAE_EPS, groups))
         c_prev = ch
     s = struct(
         conv_in = conv3d(rgb, blocks[0], 9, dtype.bf16, bias = dtype.f32),
         down = down,
-        mid = vae_mid(top, groups),
-        norm_out = group_norm(top, groups),
+        mid = vae_mid(top, VAE_EPS, groups, nested = True),
+        norm_out = group_norm(top, groups, VAE_EPS),
         conv_out = conv3d(top, 2 * vae_ch, 9, dtype.bf16, bias = dtype.f32),
     )
 
@@ -551,7 +445,7 @@ def flux2(c):
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # Ahead of the towers: stated after the VAE, its nodes split the
         # text tower's capture unit and the plan refused to compile.
-        empirically_shifted_flow_sigmas(reading("schedule"), 64, 4, 1000)  # a token a 2×2 patch
+        empirically_shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, 4, TRAIN_STEPS)  # a token a 2×2 patch
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
@@ -559,7 +453,6 @@ def flux2(c):
     return program(
         s,
         forward,
-        dims = c,
         meta = {
             "latent": {
                 "channels": 32,
@@ -659,68 +552,14 @@ SIZES = {
         vae_groups = 32,
         tokenizer = MISTRAL3_TOKENIZER,
     ),
-    # FLUX.2's miniature: narrow, two blocks of each kind, one tap read as the
-    # context itself.
-    "mini": struct(
-        layers = 4,
-        vocab = 0,
-        dim = 256,
-        heads = 2,
-        head_dim = 128,
-        inter = 768,
-        context_in = 192,
-        double_blocks = 2,
-        single_blocks = 2,
-        guidance_embeds = True,
-        te_hidden = 192,
-        te_vocab = 151936,
-        te_q_heads = 2,
-        te_kv_heads = 2,
-        te_head_dim = 128,
-        te_inter = 384,
-        te_theta = 1000000.0,
-        te_eps = 1e-6,
-        te_qk_norm = True,
-        te_taps = [2],
-        te_project = False,
-        vae_blocks = [32, 32, 32, 32],
-        vae_layers_per_block = 1,
-        vae_groups = 8,
-        tokenizer = QWEN3_TEXT_TOKENIZER,
-    ),
-    # FLUX.2's miniature with grouped-query text attention: three taps, each
-    # projected into the context.
-    "mini_gqa": struct(
-        layers = 4,
-        vocab = 0,
-        dim = 256,
-        heads = 2,
-        head_dim = 128,
-        inter = 768,
-        context_in = 192,
-        double_blocks = 2,
-        single_blocks = 2,
-        guidance_embeds = True,
-        te_hidden = 256,
-        te_vocab = 151936,
-        te_q_heads = 4,
-        te_kv_heads = 2,
-        te_head_dim = 128,
-        te_inter = 384,
-        te_theta = 1000000.0,
-        te_eps = 1e-6,
-        te_qk_norm = True,
-        te_taps = [1, 2, 3],
-        te_project = True,
-        vae_blocks = [32, 32, 32, 32],
-        vae_layers_per_block = 1,
-        vae_groups = 8,
-        tokenizer = QWEN3_TEXT_TOKENIZER,
-    ),
 }
 
-def model(size = "klein_4b"):
+def config(size = "klein_4b", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("FLUX.2", SIZES, size, overrides = overrides)
+
+def model(size = "klein_4b", **overrides):
     """FLUX.2 of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("FLUX.2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return flux2(SIZES[size])
+    return flux2(config(size = size, **overrides))

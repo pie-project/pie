@@ -83,8 +83,7 @@ fn noising_prologue() -> TraceContainer {
 
 #[test]
 fn the_forward_reads_the_latent_its_prologue_put() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let weights = Weights::random(&trace(), 0x3c);

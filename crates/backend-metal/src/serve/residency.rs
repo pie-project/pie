@@ -48,6 +48,13 @@ impl Shell {
                 self.rehost(left);
                 return Err(fault);
             }
+            // What the fires mapped at the rung left lies where its regions
+            // did: given back, the next fire maps what it touches at `to`'s.
+            // SAFETY: drained above, on the one thread that submits.
+            if let Err(fault) = unsafe { self.pools.untouch() } {
+                self.rehost(left);
+                return Err(fault);
+            }
             self.arena.set_current(to);
             if let Err(fault) = host_rung(
                 &self.pools,

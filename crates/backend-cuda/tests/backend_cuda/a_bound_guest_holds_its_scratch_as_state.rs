@@ -178,8 +178,7 @@ fn fire(
 /// slots bound again lay nothing.
 #[test]
 fn a_pair_taken_again_at_the_same_refs_is_laid_again() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("guest-pair-retaken", &Micro, Platform::Cuda);
@@ -317,8 +316,7 @@ fn a_pair_taken_again_at_the_same_refs_is_laid_again() {
 /// taking; an unpark's fresh room reads zero though garbage lay there.
 #[test]
 fn a_guests_state_reads_zero_when_its_slots_change_owner() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("guest-state-owner", &Micro, Platform::Cuda);
@@ -469,8 +467,7 @@ fn a_guests_state_reads_zero_when_its_slots_change_owner() {
 /// refused by name on A's stale claim.
 #[test]
 fn a_parked_instance_s_shed_room_is_another_s_and_its_unpark_claims_again() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("guest-park-claims", &Micro, Platform::Cuda);
@@ -579,8 +576,7 @@ fn a_parked_instance_s_shed_room_is_another_s_and_its_unpark_claims_again() {
 /// refused on a stale claim.
 #[test]
 fn an_evacuation_moves_a_kept_park_s_claim_and_tables() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("guest-kept-evac", &Micro, Platform::Cuda);
@@ -753,8 +749,7 @@ fn an_evacuation_moves_a_kept_park_s_claim_and_tables() {
 /// now, and the fires would read them.
 #[test]
 fn a_pair_whose_members_are_all_parked_is_laid_again_where_a_move_left_it() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("guest-pair-relay", &Micro, Platform::Cuda);
@@ -918,8 +913,7 @@ fn a_pair_whose_members_are_all_parked_is_laid_again_where_a_move_left_it() {
 /// where they went.
 #[test]
 fn an_evacuation_refused_late_moves_nothing() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("guest-evacuation-atomic", &Micro, Platform::Cuda);

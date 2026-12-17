@@ -70,19 +70,3 @@ impl fmt::Display for KernelError {
 }
 
 impl std::error::Error for KernelError {}
-
-/// Refuses a trace holding an op `lacks` says the backend has no kernel for, by the first
-/// one's name: at load, so no fire of it is planned.
-///
-/// # Errors
-/// [`KernelError::Unsupported`], naming the op.
-pub fn refuse_ops(
-    trace: &poem_ir::Trace,
-    lacks: impl Fn(&poem_ir::Operation) -> bool,
-) -> std::result::Result<(), KernelError> {
-    use poem_ir::Operands;
-    match trace.nodes.iter().find(|node| lacks(&node.op)) {
-        Some(node) => Err(KernelError::Unsupported { op: node.op.name() }),
-        None => Ok(()),
-    }
-}

@@ -1,19 +1,17 @@
-//! The format each plane of a serving artifact is stored at, as its objects
-//! state it.
+//! The format each weight of a `.zt` file is stored at, as its objects'
+//! types state it.
 
 use std::collections::BTreeMap;
 
 use dtype::Dtype;
 
-/// What an artifact's objects state of the weights they are
-/// (`ztensor::format::plane_of`): each one's format, by the object's name;
-/// none where `src` is no artifact stating it (a release's tensors). An
-/// artifact some of whose objects state it and some not, or one stating a
-/// format this build does not spell, is refused.
-pub fn artifact_formats(src: &ztensor::Source) -> Result<Option<BTreeMap<String, Dtype>>, String> {
-    use ztensor::format::plane_of::{PlaneOf, Role};
+/// The format each object of `src` stores its weight at, by the object's
+/// name: the format whose type its own is (`g64_u4_bf16_b_bf16`, `u4g64`;
+/// `g128x128_e4m3_e8m0_n`, `fp8b128`), else its plain elements' type. An
+/// object of a type no format spells is left out, for a load that reads
+/// it to refuse by name.
+pub fn artifact_formats(src: &ztensor::Source) -> Result<BTreeMap<String, Dtype>, String> {
     let mut formats = BTreeMap::new();
-    let mut unstated = Vec::new();
     for name in src.names() {
         let tensor = src
             .tensor(name)
@@ -21,29 +19,16 @@ pub fn artifact_formats(src: &ztensor::Source) -> Result<Option<BTreeMap<String,
         if ztensor::vocab::profile_in(tensor.attributes()).is_some() {
             continue;
         }
-        match PlaneOf::of(tensor.attributes()).map_err(|e| format!("`{name}`: {e}"))? {
-            None => unstated.push(name.to_string()),
-            Some(PlaneOf { role, .. }) if role != Role::Codes => {}
-            Some(PlaneOf { format, .. }) => {
-                let dtype = Dtype::ALL
-                    .iter()
-                    .copied()
-                    .find(|d| d.spelling() == format)
-                    .ok_or_else(|| {
-                        format!("`{name}` is stored `{format}`, a format this build does not spell")
-                    })?;
-                formats.insert(name.to_string(), dtype);
-            }
+        let Some(term) = tensor.term() else {
+            continue;
+        };
+        let spelled = Dtype::ALL
+            .iter()
+            .copied()
+            .find(|d| !d.placed() && ztensor::Term::parse(d.term()).is_ok_and(|t| t == *term));
+        if let Some(dtype) = spelled {
+            formats.insert(name.to_string(), dtype);
         }
     }
-    if formats.is_empty() {
-        return Ok(None);
-    }
-    if let Some(first) = unstated.first() {
-        return Err(format!(
-            "the artifact states the format of some planes and not of `{first}` ({} in all)",
-            unstated.len()
-        ));
-    }
-    Ok(Some(formats))
+    Ok(formats)
 }

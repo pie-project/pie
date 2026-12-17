@@ -6,7 +6,8 @@ use crate::common::{Dtype, Tensors, reads_whole};
 
 #[test]
 fn phi2_reads_its_release_whole() {
-    let (vocab, h, heads, hd, inter) = (4096, 256, 4, 64, 1024);
+    // Phi-2 cut to two layers.
+    let (vocab, h, heads, hd, inter) = (51200, 2560, 32, 80, 10240);
     let mut t = Tensors::new("");
     t.put("model.embed_tokens.weight", &[vocab, h]);
     t.norm("model.final_layernorm", h);
@@ -21,7 +22,7 @@ fn phi2_reads_its_release_whole() {
         t.biased(format!("{s}mlp.fc1"), inter, h);
         t.biased(format!("{s}mlp.fc2"), h, inter);
     }
-    reads_whole("phi2.poem", &["size=mini"], &t.release());
+    reads_whole("phi2.poem", &["size=2p7b", "layers=2"], &t.release());
 }
 
 /// A Qwen 3.5-shaped stack's dimensions, as a release names its tensors.
@@ -119,7 +120,7 @@ fn hybrid(c: &Hybrid) -> Tensors {
 }
 
 #[test]
-fn qwen36_reads_its_release_whole() {
+fn qwen35_3p6_reads_its_release_whole() {
     let release = hybrid(&Hybrid {
         vocab: 248_320,
         hidden: 2048,
@@ -133,11 +134,15 @@ fn qwen36_reads_its_release_whole() {
         next: false,
     })
     .release();
-    reads_whole("qwen36.poem", &["size=35b_a3b_mini"], &release);
+    reads_whole(
+        "qwen35.poem",
+        &["experts=16", "layers=5", "size=3p6_35b_a3b", "vision=false"],
+        &release,
+    );
 }
 
 #[test]
-fn qwen38_reads_its_release_whole() {
+fn qwen35_3p8_reads_its_release_whole() {
     let release = hybrid(&Hybrid {
         vocab: 248_320,
         hidden: 5120,
@@ -151,11 +156,15 @@ fn qwen38_reads_its_release_whole() {
         next: false,
     })
     .release();
-    reads_whole("qwen38.poem", &["size=27b_mini"], &release);
+    reads_whole(
+        "qwen35.poem",
+        &["layers=8", "size=3p8_27b", "vision=false"],
+        &release,
+    );
 }
 
 #[test]
-fn ornith15_reads_its_release_whole() {
+fn qwen35_ornith1p5_reads_its_release_whole() {
     let release = hybrid(&Hybrid {
         vocab: 248_320,
         hidden: 4096,
@@ -169,11 +178,20 @@ fn ornith15_reads_its_release_whole() {
         next: false,
     })
     .release();
-    reads_whole("ornith15.poem", &["size=397b_mini"], &release);
+    reads_whole(
+        "qwen35.poem",
+        &[
+            "experts=16",
+            "layers=5",
+            "size=ornith1p5_397b",
+            "vision=false",
+        ],
+        &release,
+    );
 }
 
 #[test]
-fn qwen3_next_reads_its_release_whole() {
+fn qwen35_next_reads_its_release_whole() {
     let release = hybrid(&Hybrid {
         vocab: 151_936,
         hidden: 2048,
@@ -187,7 +205,11 @@ fn qwen3_next_reads_its_release_whole() {
         next: true,
     })
     .release();
-    reads_whole("qwen3_next.poem", &["size=80b_a3b_mini"], &release);
+    reads_whole(
+        "qwen35.poem",
+        &["experts=16", "layers=8", "size=next_80b_a3b"],
+        &release,
+    );
 }
 
 /// A Llama trunk under `model.`: `n` layers of width `h`, `q` and `kv`
@@ -237,11 +259,12 @@ fn mistral3_reads_its_release_whole() {
 
 #[test]
 fn phi4_reads_its_release_whole() {
-    let (vocab, h, q, kv, hd, inter) = (32768, 1024, 8, 2, 128, 2048);
+    // Phi-4-mini cut to two layers, its head the table.
+    let (vocab, h, q, kv, hd, inter) = (200_064, 3072, 24, 8, 128, 8192);
     let mut t = Tensors::new("");
     t.put("model.embed_tokens.weight", &[vocab, h]);
     t.put("model.norm.weight", &[h]);
-    for l in 0..4 {
+    for l in 0..2 {
         let s = format!("model.layers.{l}.");
         t.put(format!("{s}input_layernorm.weight"), &[h]);
         t.put(format!("{s}post_attention_layernorm.weight"), &[h]);
@@ -250,7 +273,7 @@ fn phi4_reads_its_release_whole() {
         t.linear(format!("{s}mlp.gate_up_proj"), 2 * inter, h);
         t.linear(format!("{s}mlp.down_proj"), h, inter);
     }
-    reads_whole("phi4.poem", &["size=mini_sim"], &t.release());
+    reads_whole("phi4.poem", &["size=mini_3p8b", "layers=2"], &t.release());
 }
 
 #[test]
@@ -261,9 +284,9 @@ fn nanbeige4_reads_its_release_whole() {
 
 #[test]
 fn falcon_reads_its_release_whole() {
-    // Falcon-7B's layout: one norm a layer, multi-query attention fused as
-    // `[Q | K | V]`, no biases, the head the table.
-    let (vocab, h, q, kv, hd, inter) = (4096, 256, 4, 1, 64, 1024);
+    // Falcon-7B cut to two layers: one norm a layer, multi-query attention
+    // fused as `[Q | K | V]`, no biases, the head the table.
+    let (vocab, h, q, kv, hd, inter) = (65024, 4544, 71, 1, 64, 18176);
     let mut t = Tensors::new("");
     t.put("transformer.word_embeddings.weight", &[vocab, h]);
     t.norm("transformer.ln_f", h);
@@ -279,13 +302,13 @@ fn falcon_reads_its_release_whole() {
         t.linear(format!("{s}mlp.dense_h_to_4h"), inter, h);
         t.linear(format!("{s}mlp.dense_4h_to_h"), h, inter);
     }
-    reads_whole("falcon.poem", &["size=mini"], &t.release());
+    reads_whole("falcon.poem", &["size=7b", "layers=2"], &t.release());
 }
 
 #[test]
 fn gpt2_reads_its_release_whole() {
-    // Bare names, each Conv1D stored `[in, out]`.
-    let (vocab, positions, h, inter) = (4096, 1024, 256, 1024);
+    // GPT-2 cut to two layers: bare names, each Conv1D stored `[in, out]`.
+    let (vocab, positions, h, inter) = (50257, 1024, 768, 3072);
     let mut t = Tensors::new("");
     t.put("wte.weight", &[vocab, h]);
     t.put("wpe.weight", &[positions, h]);
@@ -304,12 +327,13 @@ fn gpt2_reads_its_release_whole() {
             t.put(format!("{s}{leaf}.bias"), &[out]);
         }
     }
-    reads_whole("gpt2.poem", &["size=mini"], &t.release());
+    reads_whole("gpt2.poem", &["size=small", "layers=2"], &t.release());
 }
 
 #[test]
 fn gpt_neox_reads_its_release_whole() {
-    let (vocab, h, inter) = (4096, 256, 1024);
+    // Pythia-70M cut to two layers.
+    let (vocab, h, inter) = (50304, 512, 2048);
     let mut t = Tensors::new("");
     t.put("gpt_neox.embed_in.weight", &[vocab, h]);
     t.norm("gpt_neox.final_layer_norm", h);
@@ -323,19 +347,23 @@ fn gpt_neox_reads_its_release_whole() {
         t.biased(format!("{s}mlp.dense_h_to_4h"), inter, h);
         t.biased(format!("{s}mlp.dense_4h_to_h"), h, inter);
     }
-    reads_whole("gpt_neox.poem", &["size=mini"], &t.release());
+    reads_whole(
+        "gpt_neox.poem",
+        &["size=pythia_70m", "layers=2"],
+        &t.release(),
+    );
 }
 
 #[test]
 fn ernie5_reads_its_release_whole() {
-    // ERNIE-5.5 Flash's miniature at its own widths, bf16 throughout: four
-    // hyper-connected streams, VHA attention but for its MLA layer 3, a
-    // dense first MLP, then latent-routed experts one by one.
-    let (layers, vocab, h, streams, rope, index_head, pool) = (4, 32768, 2048, 4, 64, 128, 128);
-    let (heads, head_dim, q_lora, kv_latent, o_groups, o_lora) = (16, 256, 512, 256, 4, 256);
+    // ERNIE-5.5 Flash cut to eight layers and sixteen experts, bf16
+    // throughout: four hyper-connected streams, VHA attention but for its
+    // MLA layer 7, a dense first MLP, then latent-routed experts one by one.
+    let (layers, vocab, h, streams, rope, index_head, pool) = (8, 201_216, 4096, 4, 64, 128, 128);
+    let (heads, head_dim, q_lora, kv_latent, o_groups, o_lora) = (64, 512, 1024, 512, 8, 1024);
     let (mla_heads, mla_q_lora, mla_kv_lora, mla_qk_nope, mla_v_dim, index_heads) =
-        (16, 512, 512, 128, 128, 16);
-    let (dense_inter, experts, moe_latent, moe_inter, shared_inter) = (4096, 16, 1024, 512, 512);
+        (64, 1024, 512, 192, 256, 64);
+    let (dense_inter, experts, moe_latent, moe_inter, shared_inter) = (14336, 16, 2048, 2048, 2048);
     let mix = streams * (streams + 2);
     let mut t = Tensors::new("");
     t.put("model.embed_tokens.weight", &[vocab, h]);
@@ -368,7 +396,7 @@ fn ernie5_reads_its_release_whole() {
         let s = format!("{n}self_attn.");
         t.put(format!("{s}vha_postmix_U"), &[heads, 16]);
         t.put(format!("{s}vha_postmix_V"), &[heads, 16]);
-        if l == 3 {
+        if l == 7 {
             let v = mla_heads * mla_v_dim;
             t.linear(format!("{s}q_a_proj"), mla_q_lora, h);
             t.put(format!("{s}q_a_layernorm.weight"), &[mla_q_lora]);
@@ -440,15 +468,19 @@ fn ernie5_reads_its_release_whole() {
         t.linear(format!("{m}shared_experts.w3"), shared_inter, h);
         t.linear(format!("{m}shared_experts.w2"), h, shared_inter);
     }
-    reads_whole("ernie5.poem", &["size=mini"], &t.release());
+    reads_whole(
+        "ernie5.poem",
+        &["experts=16", "layers=8", "size=flash"],
+        &t.release(),
+    );
 }
 
 #[test]
 fn minicpm5_reads_its_release_whole() {
-    // MiniCPM-5 15B-A2.5B cut to two layers, the first dense, and sixteen
-    // experts, each expert's legs apart.
+    // MiniCPM-5 15B-A2.5B cut to two layers, the first dense, each of its
+    // 160 experts' legs apart.
     let (vocab, h, q, kv, hd, dense_inter, experts, inter) =
-        (130_560, 2048, 32, 2, 128, 8192, 16, 512);
+        (130_560, 2048, 32, 2, 128, 8192, 160, 512);
     let mut t = Tensors::new("");
     t.put("model.embed_tokens.weight", &[vocab, h]);
     t.put("model.norm.weight", &[h]);
@@ -483,14 +515,18 @@ fn minicpm5_reads_its_release_whole() {
         t.linear(format!("{n}mlp.shared_experts.up_proj"), inter, h);
         t.linear(format!("{n}mlp.shared_experts.down_proj"), h, inter);
     }
-    reads_whole("minicpm5.poem", &["size=mini", "layers=2"], &t.release());
+    reads_whole(
+        "minicpm5.poem",
+        &["size=15b_a2p5b", "layers=2"],
+        &t.release(),
+    );
 }
 
 #[test]
 fn llama_reads_its_release_whole() {
-    // Mixtral's miniature: a Llama trunk whose MLPs route over four experts,
-    // each expert's `w1`, `w3` and `w2` apart.
-    let (vocab, h, q, kv, hd, inter, experts) = (4096, 256, 4, 2, 64, 512, 4);
+    // Mixtral 8x7B cut to two layers: a Llama trunk whose MLPs route over
+    // eight experts, each expert's `w1`, `w3` and `w2` apart.
+    let (vocab, h, q, kv, hd, inter, experts) = (32000, 4096, 32, 8, 128, 14336, 8);
     let mut t = Tensors::new("");
     t.put("model.embed_tokens.weight", &[vocab, h]);
     t.put("model.norm.weight", &[h]);
@@ -511,7 +547,11 @@ fn llama_reads_its_release_whole() {
             t.linear(format!("{x}w2"), h, inter);
         }
     }
-    reads_whole("llama.poem", &["size=mixtral_mini"], &t.release());
+    reads_whole(
+        "llama.poem",
+        &["layers=2", "size=mixtral_8x7b"],
+        &t.release(),
+    );
 }
 
 #[test]
@@ -523,12 +563,12 @@ fn llama3_reads_its_release_whole() {
 
 #[test]
 fn llama4_reads_its_release_whole() {
-    // Llama 4's miniature as released: multimodal, every second layer routed
-    // over eight experts stacked (gate and up fused, `[experts, hidden, 2 *
-    // inter]`), beside a two-block ViT.
+    // Llama 4 Maverick cut to four layers and eight experts, as released:
+    // multimodal, every second layer routed over its experts stacked (gate
+    // and up fused, `[experts, hidden, 2 * inter]`), beside its ViT.
     let (vocab, h, q, kv, hd, inter, moe_inter, shared, experts) =
-        (32768, 1024, 8, 2, 128, 2048, 1024, 1024, 8);
-    let (depth, th, ti, side, adapter) = (2, 512, 1024, 224, 512);
+        (202_048, 5120, 40, 8, 128, 16384, 8192, 8192, 8);
+    let (depth, th, ti, side, adapter) = (34, 1408, 5632, 336, 4096);
     let p = "language_model.model.";
     let mut t = Tensors::new("");
     t.put(format!("{p}embed_tokens.weight"), &[vocab, h]);
@@ -581,5 +621,9 @@ fn llama4_reads_its_release_whole() {
         t.norm(format!("{n}input_layernorm"), th);
         t.norm(format!("{n}post_attention_layernorm"), th);
     }
-    reads_whole("llama4.poem", &["size=mini"], &t.release());
+    reads_whole(
+        "llama4.poem",
+        &["experts=8", "layers=4", "size=maverick"],
+        &t.release(),
+    );
 }

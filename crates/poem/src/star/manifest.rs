@@ -1,142 +1,31 @@
 //! What a program's deployment states of its model (its parts, drafters,
 //! tokenizer contract, depth and vocabulary) and its deployment's name.
 
-use std::collections::BTreeMap;
-use std::fmt;
-
-use allocative::Allocative;
-use starlark::any::ProvidesStaticType;
-use starlark::starlark_simple_value;
-use starlark::values::{NoSerialize, StarlarkValue};
-use starlark_derive::starlark_value;
-
 use crate::star::run::Deploy;
 use crate::star::values::{precision_word, word};
 use crate::{Dtype, Precision};
 
-/// What a model asks of its tokenizer: markers the vocabulary holds, markers
-/// pinned at an id, and the markers each part adds when served.
-#[derive(Clone, Debug, Default, PartialEq, Eq, ProvidesStaticType, NoSerialize, Allocative)]
-pub struct Tokenizer {
-    pub markers: Vec<Vec<String>>,
-    pub pinned: Vec<(String, u32)>,
-    /// Roles the model gives single tokens (`"pad"` → `"<|endoftext|>"`),
-    /// resolved to ids at load and answered to a guest by `tokenizer.role`.
-    pub roles: Vec<(String, String)>,
-    pub parts: BTreeMap<String, Vec<Vec<String>>>,
-}
-
-starlark_simple_value!(Tokenizer);
-
-impl fmt::Display for Tokenizer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "tokenizer({} marker groups)", self.markers.len())
-    }
-}
-
-#[starlark_value(type = "tokenizer")]
-impl<'v> StarlarkValue<'v> for Tokenizer {}
-
-impl Tokenizer {
-    #[must_use]
-    pub fn markers_for(&self, parts: &[String]) -> Vec<Vec<String>> {
-        let mut markers = self.markers.clone();
-        for part in parts {
-            if let Some(groups) = self.parts.get(part) {
-                markers.extend(groups.iter().cloned());
-            }
-        }
-        markers
-    }
-}
-
 /// What a program's deployment states of its model: its parts, drafters,
 /// tokenizer contract, depth and vocabulary.
-#[derive(Clone, Debug, ProvidesStaticType, NoSerialize, Allocative)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Model {
     pub id: String,
-    /// A miniature: a published model's widths at fewer layers or experts,
-    /// which reads a prefix of its whole model's checkpoint.
-    pub mini: bool,
     /// The parts its checkpoint may carry besides the text trunk, in the
     /// order a deployment's name spells them.
     pub parts: Vec<String>,
     /// The drafters it pairs with.
     pub drafters: Vec<String>,
-    /// Whether a deployment may tap it: end its forward at a named
-    /// intermediate and read that out instead (`-tap.{key}`).
-    pub taps: bool,
-    pub tokenizer: Tokenizer,
-    /// The architecture its media front-ends are chosen by.
-    pub arch: String,
+    /// Markers its tokenizer holds pinned at an id.
+    pub pinned: Vec<(String, u32)>,
+    /// Roles the model gives single tokens (`"pad"` → `"<|endoftext|>"`),
+    /// resolved to ids at load and answered to a guest by `tokenizer.role`.
+    pub roles: Vec<(String, String)>,
     /// Its depth and vocabulary, as the runtime states them to an inferlet.
     pub layers: u32,
     pub vocab: u32,
-    /// Serving schemas attached directly to this model via `schema(...)`
-    /// (defaults to a single `bf16` weights / `bf16` KV entry when omitted).
-    #[allocative(skip)]
-    pub configs: Vec<Deploy>,
 }
-
-impl PartialEq for Model {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-            && self.mini == other.mini
-            && self.parts == other.parts
-            && self.drafters == other.drafters
-            && self.taps == other.taps
-            && self.tokenizer == other.tokenizer
-            && self.arch == other.arch
-            && self.layers == other.layers
-            && self.vocab == other.vocab
-            && self.configs == other.configs
-    }
-}
-
-impl Eq for Model {}
-
-starlark_simple_value!(Model);
-
-impl fmt::Display for Model {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "spec({:?})", self.id)
-    }
-}
-
-#[starlark_value(type = "model")]
-impl<'v> StarlarkValue<'v> for Model {}
 
 impl Model {
-    /// Whether the model has the parts and the drafter `deploy` serves.
-    pub fn admits(&self, deploy: &Deploy) -> anyhow::Result<()> {
-        if let Some(part) = deploy.parts.iter().find(|p| !self.parts.contains(p)) {
-            anyhow::bail!("`{}` carries no {part} part", self.id);
-        }
-        if let Some(drafter) = &deploy.drafter
-            && !self.drafters.contains(drafter)
-        {
-            anyhow::bail!("`{}` pairs with no {drafter} drafter", self.id);
-        }
-        if let Some(tap) = &deploy.tap
-            && !self.taps
-        {
-            anyhow::bail!(
-                "`{}` reads out no intermediate; it takes no tap {tap}",
-                self.id
-            );
-        }
-        if deploy.tp == 0 || deploy.ep == 0 {
-            anyhow::bail!("a deployment runs on at least one rank");
-        }
-        if deploy.tp > 1 && deploy.ep > 1 {
-            anyhow::bail!("a deployment splits its ranks by tensor or by expert, not both yet");
-        }
-        if deploy.weights.is_empty() {
-            anyhow::bail!("a deployment of `{}` states no weight precision", self.id);
-        }
-        Ok(())
-    }
-
     /// The name a deployment of this model is served under:
     /// `{id}[-{part}…][-{drafter}]-{weights…}-kv-{kv}[-l{n}][-e{n}][-yarn{f}][-tap.{key}][-tp{n}][-ep{n}]`, its parts in
     /// the order the model states them.

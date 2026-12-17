@@ -2,9 +2,6 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
 use checkpoint::contract::ModelContract;
-use checkpoint::file::Metadata;
-use checkpoint::file::read::parse_metadata;
-use checkpoint::file::zt;
 use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 
 pub use poem_ir::{Platform, Trace};
@@ -29,17 +26,11 @@ pub fn trace(name: &str, platform: Platform) -> Result<Trace> {
 /// What a deployment config changes about the deployment its checkpoint
 /// states: a checkpoint fixes the model, the precision its weights are stored
 /// at and the parts and drafter it carries; a config may leave parts off,
-/// serve without the drafter, store the kv at another dtype, and split across
-/// ranks.
+/// store the kv at another dtype, and split across ranks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Overrides {
-    /// The precision the config expects; a checkpoint stored at another is
-    /// refused rather than re-quantized.
-    pub precision: Option<Vec<poem::Precision>>,
     pub kv: Option<poem_ir::Dtype>,
     pub off: Vec<String>,
-    /// `Some(None)` serves without the checkpoint's drafter.
-    pub drafter: Option<Option<String>>,
     pub tp: Option<u32>,
     /// The expert-parallel ranks the deployment spreads its routed experts
     /// over, each running its own tokens.
@@ -50,48 +41,12 @@ pub struct Overrides {
     /// Slots each expert rank holds past its share of a layer's experts,
     /// for replicas of the busiest.
     pub expert_replicas: Option<u32>,
-    /// A YaRN factor to stretch the model's native context by, where its
-    /// model turns one.
-    pub yarn: Option<u32>,
-    /// The native context `yarn` stretches, where the config states it; else
-    /// the length the checkpoint's config.json declares.
-    pub yarn_original: Option<u32>,
 }
 
-/// The config.json an artifact carries, if any.
-fn carried_config(artifact: &Path) -> Option<Vec<u8>> {
-    let metadata = parse_metadata(artifact).ok()?;
-    checkpoint::file::read::read_object(&metadata, checkpoint::file::serve::CONFIG_OBJECT)
-        .ok()
-        .flatten()
-}
-
-/// Expected trunk layer count (`num_hidden_layers` from `config.json` / carried
-/// `.zt` metadata, or `deploy.layers` / `model.layers` from the shipped catalog)
-/// for validating PP block recovery before cutting stages.
+/// The trunk layer count the deployment `deployment_name` states, which a
+/// pipeline's block recovery is checked against before it cuts stages.
 #[must_use]
-pub fn expected_layers(checkpoint: &Path, deployment_name: &str) -> Option<u32> {
-    let config_bytes = if checkpoint.is_dir() {
-        std::fs::read(checkpoint.join("config.json")).ok()
-    } else {
-        carried_config(checkpoint)
-    };
-    if let Some(bytes) = config_bytes
-        && let Ok(doc) = serde_json::from_str::<serde_json::Value>(
-            &checkpoint::file::snapshot::python_literals(&String::from_utf8_lossy(&bytes)),
-        )
-        && let Some(n) = doc
-            .get("num_hidden_layers")
-            .or_else(|| {
-                doc.get("text_config")
-                    .and_then(|t| t.get("num_hidden_layers"))
-            })
-            .and_then(serde_json::Value::as_u64)
-        && let Ok(n) = u32::try_from(n)
-        && n > 0
-    {
-        return Some(n);
-    }
+pub fn expected_layers(deployment_name: &str) -> Option<u32> {
     deployment(deployment_name)
         .ok()
         .map(|d| d.deploy.layers.unwrap_or(d.model.layers))
@@ -115,15 +70,6 @@ fn composed(
     mut deploy: poem::star::Deploy,
     overrides: &Overrides,
 ) -> Result<poem::star::Deploy> {
-    if let Some(precision) = &overrides.precision
-        && *precision != deploy.weights
-    {
-        return Err(anyhow!(
-            "`{base}` stores its weights at {:?} and the config asks for {precision:?}; import \
-             the checkpoint at that precision to serve it",
-            deploy.weights
-        ));
-    }
     if let Some(kv) = overrides.kv {
         deploy.kv = kv;
     }
@@ -135,26 +81,11 @@ fn composed(
         }
         deploy.parts.retain(|have| have != part);
     }
-    match &overrides.drafter {
-        None => {}
-        Some(None) => deploy.drafter = None,
-        Some(Some(drafter)) if deploy.drafter.as_deref() == Some(drafter.as_str()) => {}
-        Some(Some(drafter)) => {
-            return Err(anyhow!(
-                "the config drafts with {drafter} and `{base}` carries {}; import the \
-                 checkpoint with that drafter to serve it",
-                deploy.drafter.as_deref().unwrap_or("no drafter")
-            ));
-        }
-    }
     if let Some(tp) = overrides.tp {
         deploy.tp = tp;
     }
     if let Some(ep) = overrides.ep {
         deploy.ep = ep;
-    }
-    if let Some(factor) = overrides.yarn {
-        deploy.yarn = Some(factor);
     }
     Ok(deploy)
 }
@@ -171,44 +102,23 @@ pub fn open_source(checkpoint: &Path) -> Result<ztensor::Source> {
         .with_context(|| format!("open the checkpoint {checkpoint:?}"))
 }
 
-/// Whether `checkpoint` is a `.zt` artifact `ztensor import` wrote: a file
-/// whose objects state each plane's format.
+/// Whether `checkpoint` is a `.zt` container, whose tensors a program
+/// binds by name.
 pub(crate) fn is_artifact(checkpoint: &Path) -> bool {
-    checkpoint.is_file()
-        && checkpoint::file::snapshot::open(checkpoint)
-            .ok()
-            .and_then(|src| checkpoint::file::formats::artifact_formats(&src).ok())
-            .flatten()
-            .is_some()
+    checkpoint::file::serve::is_artifact(checkpoint)
 }
 
 /// Why `checkpoint` is not served where no program serves it: it is no
-/// `.zt` artifact (pie serves artifacts alone), or one whose architecture
-/// the boot does not state (one serves by the architecture and arguments it
-/// was imported for).
+/// `.zt` container (pie serves those alone), or the boot names no program
+/// to bind its tensors (`[model] arch` and `args`).
 fn refuse_an_artifact_no_program_serves(checkpoint: &Path) -> anyhow::Error {
     if !is_artifact(checkpoint) {
         return not_an_artifact(checkpoint);
     }
-    match checkpoint::file::serve::source_of(checkpoint) {
-        Err(why) => why.into(),
-        Ok(Some(source)) => {
-            let args: String = source
-                .args
-                .iter()
-                .map(|(key, value)| format!(" -a {key}={value}"))
-                .collect();
-            anyhow!(
-                "{checkpoint:?} was imported for `--arch {}{args}`: serve it so \
-                 (`[model] arch` and `args`)",
-                source.arch
-            )
-        }
-        Ok(None) => anyhow!(
-            "{checkpoint:?} states no architecture it was imported for; import it again \
-             with `ztensor import --arch <file.poem>`"
-        ),
-    }
+    anyhow!(
+        "{checkpoint:?} is served by the program that reads it: state it (`[model] arch` \
+         and `args`)"
+    )
 }
 
 /// Why `checkpoint`, no `.zt` artifact, is not served.
@@ -218,14 +128,6 @@ pub(crate) fn not_an_artifact(checkpoint: &Path) -> anyhow::Error {
          `ztensor import --arch <file.poem> {} -o <out.zt>`",
         checkpoint.display()
     )
-}
-
-pub fn checkpoint_metadata(checkpoint: &Path) -> Result<Metadata> {
-    if checkpoint.is_dir() {
-        parse_metadata(checkpoint).map_err(|error| anyhow!("reading {checkpoint:?}: {error}"))
-    } else {
-        zt::parse(checkpoint).map_err(|error| anyhow!("reading {checkpoint:?}: {error}"))
-    }
 }
 
 /// The contract `trace`'s params land from `checkpoint` by: the served
@@ -380,125 +282,5 @@ mod tests {
         assert_eq!(draft_depth_of(r#"{"draft": {"block": {"rows": 16}}}"#), 0);
         assert_eq!(draft_depth_of("{}"), 0);
         assert_eq!(draft_depth_of("not json"), 0);
-    }
-
-    /// A sparse safetensors snapshot of a Hugging Face BertModel 384 wide
-    /// and `layers` deep (all-MiniLM-L6-v2's and bge-small-en-v1.5's
-    /// geometry), its pooler included and no config.json beside it: only
-    /// the header is written, the data a hole.
-    fn a_bert_snapshot(dir: &Path, layers: usize) {
-        let (hidden, inter) = (384u64, 1536u64);
-        let mut tensors: Vec<(String, Vec<u64>)> = vec![
-            (
-                "embeddings.word_embeddings.weight".into(),
-                vec![30522, hidden],
-            ),
-            (
-                "embeddings.position_embeddings.weight".into(),
-                vec![512, hidden],
-            ),
-            (
-                "embeddings.token_type_embeddings.weight".into(),
-                vec![2, hidden],
-            ),
-            ("embeddings.LayerNorm.weight".into(), vec![hidden]),
-            ("embeddings.LayerNorm.bias".into(), vec![hidden]),
-            ("pooler.dense.weight".into(), vec![hidden, hidden]),
-            ("pooler.dense.bias".into(), vec![hidden]),
-        ];
-        for l in 0..layers {
-            let n = |leaf: &str| format!("encoder.layer.{l}.{leaf}");
-            for proj in [
-                "attention.self.query",
-                "attention.self.key",
-                "attention.self.value",
-                "attention.output.dense",
-            ] {
-                tensors.push((n(&format!("{proj}.weight")), vec![hidden, hidden]));
-                tensors.push((n(&format!("{proj}.bias")), vec![hidden]));
-            }
-            tensors.extend([
-                (n("intermediate.dense.weight"), vec![inter, hidden]),
-                (n("intermediate.dense.bias"), vec![inter]),
-                (n("output.dense.weight"), vec![hidden, inter]),
-                (n("output.dense.bias"), vec![hidden]),
-            ]);
-            for norm in ["attention.output.LayerNorm", "output.LayerNorm"] {
-                tensors.push((n(&format!("{norm}.weight")), vec![hidden]));
-                tensors.push((n(&format!("{norm}.bias")), vec![hidden]));
-            }
-        }
-        let mut header = String::from("{");
-        let mut offset = 0u64;
-        for (index, (name, shape)) in tensors.iter().enumerate() {
-            let bytes = shape.iter().product::<u64>() * 4;
-            if index > 0 {
-                header.push(',');
-            }
-            let dims: Vec<String> = shape.iter().map(ToString::to_string).collect();
-            header.push_str(&format!(
-                "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{offset},{}]}}",
-                dims.join(","),
-                offset + bytes
-            ));
-            offset += bytes;
-        }
-        header.push('}');
-        std::fs::create_dir_all(dir).expect("create the snapshot directory");
-        let path = dir.join("model.safetensors");
-        let mut head = (header.len() as u64).to_le_bytes().to_vec();
-        head.extend_from_slice(header.as_bytes());
-        std::fs::write(&path, &head).expect("write the header");
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .and_then(|file| file.set_len(head.len() as u64 + offset))
-            .expect("leave the data a hole");
-    }
-
-    /// How many of the tensors `metadata` lists no plane of `contract` reads.
-    ///
-    /// A deployment that fits a checkpoint while leaving some of its tensors
-    /// unread is a weaker reading of it than one that reads them: a 12-layer
-    /// encoder fits a 6-layer deployment of the same width (it reads layers
-    /// 0..6 and drops the rest), and nothing but the count of what is left over
-    /// tells the two apart when no configuration states the depth. Leftovers are
-    /// not refused outright: releases carry tensors no deployment reads (a BERT
-    /// pooler, a `position_ids` buffer, a vision tower a text deployment skips).
-    fn unread(metadata: &Metadata, contract: &ModelContract) -> usize {
-        let read: std::collections::HashSet<&str> = contract
-            .tensors
-            .iter()
-            .flat_map(|tensor| tensor.expr.sources())
-            .collect();
-        metadata
-            .weights()
-            .filter(|tensor| !read.contains(tensor.name.as_str()))
-            .count()
-    }
-
-    #[test]
-    fn a_deeper_checkpoint_is_not_read_as_a_shallower_entry_of_its_width() {
-        for (layers, expected) in [
-            (12, "bert(size=bge_small_en_v1p5)"),
-            (6, "bert(size=all_minilm_l6_v2)"),
-        ] {
-            let dir = tempfile::tempdir().expect("a scratch directory");
-            a_bert_snapshot(dir.path(), layers);
-            let source = open_source(dir.path()).expect("open the snapshot");
-            let metadata = checkpoint_metadata(dir.path()).expect("read the snapshot");
-
-            let served = crate::catalog::identify_entry(dir.path(), &source, &metadata)
-                .unwrap_or_else(|why| panic!("{layers} layers are read by no one entry: {why}"));
-            assert_eq!(served.model.id, expected, "{layers} layers");
-            let contract = served
-                .contract(&source, Platform::Cuda)
-                .expect("the entry reads the snapshot");
-            assert_eq!(
-                unread(&metadata, &contract),
-                2,
-                "`{expected}` leaves only the pooler unread"
-            );
-        }
     }
 }

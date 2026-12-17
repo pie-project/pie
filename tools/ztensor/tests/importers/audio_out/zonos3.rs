@@ -30,8 +30,8 @@ struct Zonos3 {
     cond_buckets: &'static [usize],
 }
 
-const ZONOS3_SIM: Zonos3 = Zonos3 {
-    layers: 4,
+const ZONOS3_MINI: Zonos3 = Zonos3 {
+    layers: 11,
     vocab: 8197,
     hidden: 1024,
     attn_every: 4,
@@ -43,10 +43,10 @@ const ZONOS3_SIM: Zonos3 = Zonos3 {
     conv_kernel: 4,
     dense_layers: 1,
     dense_inter: 2048,
-    experts: 16,
+    experts: 64,
     moe_latent: 256,
-    moe_inter: 512,
-    out_vocab: 8197,
+    moe_inter: 1536,
+    out_vocab: 40_980,
     n_codebooks: 10,
     audio_vocab: 4098,
     speaker_dim: 192,
@@ -113,5 +113,5 @@ fn release(c: &Zonos3, audio: bool) -> Release {
 
 #[test]
 fn zonos3_reads_a_release_whole() {
-    reads_whole("zonos3.poem", &["size=sim"], &release(&ZONOS3_SIM, true));
+    reads_whole("zonos3.poem", &["size=mini"], &release(&ZONOS3_MINI, true));
 }

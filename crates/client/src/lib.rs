@@ -1,6 +1,7 @@
 pub mod edge;
 pub mod message;
 pub mod props;
+pub mod route;
 
 pub use edge::{GatewayFrame, WorkerFrame};
 pub use message::{

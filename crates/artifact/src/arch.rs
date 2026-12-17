@@ -2,7 +2,7 @@
 //! (`[model] arch`, `--arch qwen35.poem`) and its arguments (`[model] args`,
 //! `-a size=4b`), which its entry's `def model(...)` is called with.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use poem::{Arg, Args};
 
@@ -52,25 +52,13 @@ impl Arch {
         Ok(Arch::new(file, args))
     }
 
-    /// The architecture an artifact records it was imported for, by its file
-    /// name among the installed models.
-    #[must_use]
-    pub fn recorded(source: &checkpoint::layout::Source) -> Arch {
-        let args = source
-            .args
-            .iter()
-            .map(|(key, literal)| (key.as_str(), Arg::parse(literal)))
-            .collect();
-        Arch::new(&source.arch, args)
-    }
-
     /// Whether `file` names a path rather than an installed model.
     #[must_use]
     pub fn is_path(&self) -> bool {
         self.file.contains('/') || self.file.contains('\\')
     }
 
-    /// The file's name, as an artifact records it (`qwen35.poem`).
+    /// The file's name (`qwen35.poem`).
     #[must_use]
     pub fn file_name(&self) -> &str {
         Path::new(&self.file)
@@ -88,16 +76,6 @@ impl Arch {
             .unwrap_or(&self.file)
     }
 
-    /// The arguments as an artifact records them: each value as `-a` takes
-    /// it back.
-    #[must_use]
-    pub fn recorded_args(&self) -> checkpoint::layout::Args {
-        self.args
-            .iter()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect()
-    }
-
     /// `-a key=value` of each argument, as a command line states them.
     #[must_use]
     pub fn flags(&self) -> String {
@@ -113,13 +91,7 @@ impl Arch {
     ///
     /// A value that names no dtype.
     pub fn kv(&self) -> Result<Option<poem::Dtype>, Refused> {
-        let Some(value) = self.args.get("kv_dtype") else {
-            return Ok(None);
-        };
-        let word = value.to_string();
-        poem::star::dtype_of(word.trim_matches('"'))
-            .map(Some)
-            .ok_or_else(|| Refused(format!("-a kv_dtype={word}: no dtype is so spelled")))
+        self.args.kv().map_err(|why| Refused(format!("{why:#}")))
     }
 
     /// The text of the argument `key`, where one is stated.
@@ -139,8 +111,21 @@ impl Arch {
     /// A file without its `.poem` extension, no such model, or arguments
     /// its entry refuses.
     pub fn open(&self) -> Result<poem::star::Program, Refused> {
+        self.open_with_importer(None)
+    }
+
+    /// [`Self::open`], a release read onto it by the importer at `importer`
+    /// where one is given, whatever the file is named.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_with_importer(
+        &self,
+        importer: Option<&Path>,
+    ) -> Result<poem::star::Program, Refused> {
         let (entry, args) = self.entry()?;
-        crate::catalog::open_entry(&entry, &args)
+        crate::catalog::open_entry(&entry, &args, importer)
     }
 
     /// The entry [`Self::open`] opens, a path or an installed one's stem,
@@ -165,32 +150,6 @@ impl Arch {
             self.file,
             crate::catalog::entries().join(", ")
         )))
-    }
-
-    /// The file [`Self::open`] reads, on disk, and the arguments it is
-    /// called with: what an importer reads a release onto.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::open`], or an installed entry no models directory holds
-    /// as a file.
-    pub fn entry_file(&self) -> Result<(PathBuf, Args), Refused> {
-        let (entry, args) = self.entry()?;
-        if self.is_path() {
-            return Ok((PathBuf::from(entry), args));
-        }
-        let file = format!("{entry}.poem");
-        crate::catalog::models_dirs()
-            .into_iter()
-            .map(|dir| dir.join(&file))
-            .find(|path| path.is_file())
-            .map(|path| (path, args))
-            .ok_or_else(|| {
-                Refused(format!(
-                    "--arch {}: no models directory holds `{file}` as a file",
-                    self.file
-                ))
-            })
     }
 }
 
@@ -240,30 +199,12 @@ mod tests {
     }
 
     #[test]
-    fn an_arch_records_its_file_name_and_literal_args() {
+    fn an_arch_states_its_file_name_and_literal_args() {
         let arch = named("./models/qwen35.poem", &["size=4b", "layers=2"]);
         assert!(arch.is_path());
         assert_eq!(arch.file_name(), "qwen35.poem");
         assert_eq!(arch.stem(), "qwen35");
         assert_eq!(arch.flags(), " -a layers=2 -a size=4b");
-        assert_eq!(
-            arch.recorded_args(),
-            checkpoint::layout::Args::from([
-                ("layers".to_string(), "2".to_string()),
-                ("size".to_string(), "4b".to_string()),
-            ])
-        );
-    }
-
-    #[test]
-    fn a_recorded_arch_reads_back_as_it_was_stated() {
-        let arch = named("qwen35.poem", &["size=4b", "layers=2", "name=\"2\""]);
-        let source = checkpoint::layout::Source {
-            arch: arch.file_name().to_string(),
-            args: arch.recorded_args(),
-            digest: String::new(),
-        };
-        assert_eq!(Arch::recorded(&source), arch);
     }
 
     #[test]

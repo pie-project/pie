@@ -19,10 +19,10 @@ use poem_ir::{Attn, KernelStage, Operation, Trace};
 /// layers replay.
 const UNFLOORED: [&str; 3] = [
     "qwen3(size=0p6b)-bf16-kv-bf16",
-    "deepseek4(size=v4_flash_mini)-bf16-kv-bf16",
+    "deepseek4(experts=16,layers=5,size=v4_flash)-bf16-kv-bf16",
     "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
 ];
-const FLOORED: &str = "deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4";
+const FLOORED: &str = "deepseek4(size=v4p1_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4";
 const SYMBOL: &str = "fused.pool_attention_floored";
 
 /// How a load annotates: before the fix, unconditional post-anchor

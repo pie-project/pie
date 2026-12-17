@@ -18,16 +18,18 @@
 # kv, the index keys bf16 there.
 #
 # `def model(size, ...)` is the program its arguments name
-# (`-a size=v53_flash`); a release is read onto it by importers/glm5_next.star.
+# (`-a size=v5p3_flash`); a release is read onto it by importers/glm5_next.poem.
 
 load("./lib/attn.poem", "attend_mla", "index_layernorm_rope", "index_rope", "mla_latents")
+load("./lib/drafters.poem", "mtp")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
-load("./glm5.poem", "TOKENIZER")
 load("./lib/hyper.poem", "hc_expand", "hc_fold", "hc_gates", "hc_project", "hc_rmsnorm_f32")
 load("./lib/mlp.poem", "gating", "gelu_tanh", "glu")
 load("./lib/nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_gated_by")
 load("./lib/peft.poem", "residual_lora")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "GLM5_TOKENIZER")
 
 # The tower's pixels, normalized as CLIP's.
 MEAN = [0.48145466, 0.4578275, 0.40821073]
@@ -309,37 +311,15 @@ def decoder_layer(l, c, experts):
 def mtp_head(c, experts):
     """Multi-token prediction draft head over trunk hidden rows and logits:
     the part `mtp`."""
-    s = struct(
-        enorm = rmsnorm(c.hidden, eps = c.norm_eps),
-        hnorm = rmsnorm(c.hidden, eps = c.norm_eps),
-        e_proj = linear(c.hidden, c.hidden, dtype.bf16),
-        h_proj = linear(c.hidden, c.hidden, dtype.bf16),
-        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        attn = mla_mixer(c),
-        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = moe_mlp(c, experts, "draft"),
-        norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    return mtp(
+        c,
+        mla_mixer(c),
+        moe_mlp(c, experts, "draft"),
+        lambda: rmsnorm(c.hidden, eps = c.norm_eps),
+        dtype = dtype.bf16,
+        attend = lambda attn, x, rows, positions: attn(x, rows, positions, prefill_only = True),
+        picks = 1,
     )
-
-    def forward(s, embed_mod, head_mod, inputs, hidden, positions, logits):
-        drafted = inputs.on(fact.drafts)
-        hidden = hidden.on(fact.drafts)
-        positions = positions.on(fact.drafts)
-        token = ops.sampling.argmax([logits.on(fact.drafts)])
-
-        e = s.enorm(embed_mod(token))
-        h = s.hnorm(hidden)
-        fused = residual_add(s.e_proj(e), s.h_proj(h))
-        x = s.mixer_norm(fused)
-        o = s.attn(x, drafted, positions, prefill_only = True)
-        r = residual_add(o, fused)
-        x = s.mlp_norm(r)
-        r = residual_add(s.mlp(x, None), r)
-        proposal = ops.linear.lm_head(s.norm(r), head_mod)
-        output("mtp.logits", proposal)
-        output("mtp.drafts", ops.sampling.argmax([proposal]))
-
-    return module(s, forward)
 
 def tower_block(c):
     """Vision transformer block with QK RMSNorm, 2D mRoPE, and clamped SwiGLU."""
@@ -430,28 +410,20 @@ def vision_tower(c):
 
     return module(s, forward)
 
-def kept_at(c, kv_dtype):
-    """`c`, stating `kv` the dtype `kv_dtype` names (`"e4m3"`), or None where
-    it names none: the deployment's."""
-    fields = {k: getattr(c, k) for k in dir(c)}
-    fields["kv"] = getattr(dtype, kv_dtype) if kv_dtype != None else None
-    return struct(**fields)
-
-def glm5_next(c, kv_dtype = None):
+def glm5_next(c):
     """The GLM-5.3-Flash model of dimensions `c`: `c.layers` deep and
-    `c.experts` routed experts wide (a miniature reads its checkpoint's
+    `c.experts` routed experts wide (a cut reads its checkpoint's
     first layers and experts); its tower where `c.vision` states one, its
     draft head where `c.drafters` names `mtp`."""
-    c = kept_at(c, kv_dtype)
-    sees = getattr(c, "vision", False)
-    drafts = "mtp" in getattr(c, "drafters", [])
+    sees = c.vision
+    drafts = "mtp" in c.drafters
     fields = dict(
         # mlx stores its table and head at four bits; the release, unquantized.
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = linear(c.hidden, c.vocab, group = "table"),
         layers = [decoder_layer(l, c, c.experts) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        tokenizer = TOKENIZER,
+        tokenizer = GLM5_TOKENIZER,
     )
     parts = {}
     media = {}
@@ -495,9 +467,9 @@ def glm5_next(c, kv_dtype = None):
         x = s.final_norm(y)
         logits = ops.linear.lm_head(x, s.head)
 
-        mtp = getattr(s, "mtp", None)
-        if mtp != None:
-            mtp(s.embed, s.head, inputs, y, positions, logits)
+        drafter = getattr(s, "mtp", None)
+        if drafter != None:
+            drafter(inputs, y, logits, s.embed, s.head, positions = positions)
         output("logits", logits)
 
     # Imported to `target`: under the release's FP8 the KDA, latent up- and
@@ -511,7 +483,6 @@ def glm5_next(c, kv_dtype = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = parts,
         media = media,
         precisions = precisions,
@@ -526,7 +497,7 @@ SIZES = {
     # GLM-5.3-Flash (zai-org/GLM-5.3-Flash): 45 layers of KDA linear attention
     # with a DSA latent attention every fourth, three dense, then 288 routed
     # experts; its vision tower and its MTP draft head the layer after the last.
-    "v53_flash": struct(
+    "v5p3_flash": struct(
         layers = 45,
         vocab = 154880,
         experts = 288,
@@ -573,59 +544,21 @@ SIZES = {
         vision_merge = 2,
         vision_theta = 10000.0,
     ),
-    # GLM-5.3-Flash as a miniature: its first eight layers at full width (three
-    # dense KDA, DSA + MoE, three KDA + MoE, DSA) with its first 32 routed
-    # experts.
-    "v53_flash_mini": struct(
-        layers = 8,
-        vocab = 154880,
-        experts = 32,
-        hidden = 4096,
-        dense_layers = 3,
-        full_attn_every = 4,
-        mla_heads = 64,
-        q_lora_rank = 1536,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 256,
-        qk_rope_head_dim = 0,
-        v_head_dim = 256,
-        kda_heads = 64,
-        kda_head_dim = 128,
-        kda_f_rank = 128,
-        kda_conv_kernel = 4,
-        kda_gate_floor = -5.0,
-        index_heads = 32,
-        index_head_dim = 128,
-        index_top_k = 2048,
-        index_kpool = 4,
-        streams = 4,
-        gate_eps = 1e-6,
-        alpha = 2.0,
-        sinkhorn = 20,
-        dense_inter = 12288,
-        top_k = 8,
-        moe_inter = 2048,
-        shared_inter = 2048,
-        moe_renorm = True,
-        moe_scaling = 2.5,
-        swiglu_limit = 10.0,
-        theta = 10000.0,
-        norm_eps = 1e-5,
-        vision_hidden = 1024,
-        vision_heads = 16,
-        vision_depth = 24,
-        vision_inter = 4096,
-        vision_merger_inter = 10240,
-        vision_patch = 14,
-        vision_temporal = 2,
-        vision_merge = 2,
-        vision_theta = 10000.0,
-    ),
 }
 
-def model(size = "v53_flash", kv_dtype = None):
-    """GLM-5.3-Flash of the size `size` names (`SIZES`), its latent rows at
-    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("GLM-5.3-Flash is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return glm5_next(SIZES[size], kv_dtype = kv_dtype)
+def config(size = "v5p3_flash", layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    fields = {"experts": experts} if experts != None else {}
+    if not vision:
+        fields["vision"] = False
+    return sized("GLM-5.3-Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **fields)
+
+def model(size = "v5p3_flash", layers = None, experts = None, vision = True, kv_dtype = None, **overrides):
+    """GLM-5.3-Flash of the size `size` names (`SIZES`), `layers` deep and
+    `experts` routed experts wide where they are given (a cut reading its
+    checkpoint's first layers and experts), with its tower unless `vision`
+    is false; its latent rows at the dtype `kv_dtype` names (`"e4m3"`), the
+    deployment's where none."""
+    return glm5_next(config(size = size, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, **overrides))

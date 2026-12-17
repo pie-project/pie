@@ -10,10 +10,13 @@ import org.pieproject.server.PieServer
 @Serializable data class Prompt(val prompt: String)
 
 val server = PieServer.start(
-    model = File(context.filesDir, "qwen.zt"),
-    home = File(context.cacheDir, "pie"),
+    model = File(context.filesDir, "qwen35-0.8b-u4.zt"),
+    cacheDir = File(context.cacheDir, "pie"),
     languages = listOf(PieServer.Language.python),
-)
+) {
+    arch = "qwen35.poem"                       // as the model was imported
+    args = buildJsonObject { put("size", "d0p8b"); put("dtype", "u4g64") }
+}
 val client = server.connect()
 val name = server.install(File(context.filesDir, "main.py"))
 client.launch(name, Prompt("Hi!")).events.collect { event ->
@@ -28,7 +31,7 @@ client.launch(name, Prompt("Hi!")).events.collect { event ->
 server.shutdown()
 ```
 
-Pass `listen = "127.0.0.1:8080"` to expose `/_pie/ws` and the OpenAI-compatible HTTP routes, or use `PieClient.connect("ws://host:port")` against a remote `pie serve`.
+`PieClient.connect("ws://host:port")` connects to a remote `pie serve`. The HTTP APIs (OpenAI, Anthropic, Gemini) are served only where a route mounts a driver for them: `routes = mapOf("/" to PieServer.Route("chatml.wasm", buildJsonObject { put("format", "qwen35") }))` in the configuration, `[routes]` for `pie serve` (`drivers/README.md` gives each model's). With no route, only `/_pie/*` answers.
 
 ## Handles
 

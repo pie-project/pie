@@ -21,12 +21,71 @@ fn fixture() -> Option<PathBuf> {
 }
 
 /// The micro the fixture was generated for: Qwen 4's graph, its widths
-/// toys, its layers the real model's kinds.
-const MICRO: &str = "qwen38_flash_next(size=micro)";
+/// toys, its layers the real model's kinds; a size the test adds to the
+/// family's `SIZES` ([`MICRO_SIZE`]).
+const MICRO: &str = "qwen4(size=micro)";
 
+const MICRO_SIZE: &str = r#"
+SIZES["micro"] = struct(
+    layers = 4,
+    vocab = 256,
+    hidden = 64,
+    attn_every = 2,
+    q_heads = 4,
+    kv_heads = 2,
+    head_dim = 64,
+    rotary_dim = 16,
+    theta = 10000000.0,
+    yarn_native = 262144,
+    k_heads = 2,
+    v_heads = 4,
+    k_dim = 16,
+    v_dim = 16,
+    conv_kernel = 4,
+    streams = 4,
+    lowrank = 16,
+    experts = 8,
+    top_k = 2,
+    inter = 32,
+    shared_inter = 32,
+    ple_layer = 2,
+    ple_heads_per_ngram = 2,
+    ple_ngram = 3,
+    ple_base_vocab = 1000,
+    ple_divisible_by = 128,
+    ple_split_parts = 128,
+    ple_seed = 1234,
+    ple_conv_kernel = 4,
+    index_heads = 2,
+    index_head_dim = 16,
+    index_budget = 32,
+    index_ratio = 4,
+    eos = 3,
+    norm_eps = 1e-6,
+    mrope_sections = [4, 2, 2],
+    draft_depth = 2,
+    vision_depth = 1,
+    vision_hidden = 64,
+    vision_heads = 2,
+    vision_inter = 128,
+    vision_patch = 16,
+    vision_temporal = 2,
+    vision_merge = 2,
+    vision_grid_side = 4,
+    vision_theta = 10000.0,
+    vision_norm_eps = 1e-6,
+)
+"#;
+
+/// The family held in memory, [`MICRO_SIZE`] added, opened as [`MICRO`].
 fn program() -> poem::star::Program {
     let models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    poem_compiler::catalog::open_spelled(&poem::star::Source::dir(models), MICRO)
+    let mut files = poem::star::shared_files(&models).expect("the shared files are read");
+    let family = std::fs::read_to_string(models.join("qwen4.poem")).expect("the family is read");
+    files.retain(|(name, _)| name != "qwen4.poem");
+    files.push(("qwen4.poem".to_string(), family + MICRO_SIZE));
+    let source = poem::star::Source::files(files).expect("the files are held");
+    poem_compiler::catalog::open_spelled(&source, MICRO)
         .unwrap_or_else(|why| panic!("the micro model opens: {}", why.0))
 }
 
@@ -132,7 +191,7 @@ fn load(
     .expect("the micro shell loads")
 }
 
-/// A Qwen3.5 shell (`qwen35(size=tiny)`: gated-delta layers and attention, no
+/// A Qwen3.5 shell (`qwen35(layers=4,size=d0p8b)`: gated-delta layers and attention, no
 /// PLE) over its own synthetic checkpoint.
 fn ready_gdn() -> Option<Shell> {
     if !backend_metal::device::present() {
@@ -140,7 +199,10 @@ fn ready_gdn() -> Option<Shell> {
         return None;
     }
     let fixture: &'static _ = Box::leak(Box::new(
-        super::a_scattered_pool_serves_the_same_logits::fixture_of("qwen35(size=tiny)", None),
+        super::a_scattered_pool_serves_the_same_logits::fixture_of(
+            "qwen35(layers=4,size=d0p8b)",
+            None,
+        ),
     ));
     let shell = load(fixture.trace.clone(), &fixture.contract, &fixture.container);
     Some(serving(shell, fixture.trace.clone()))
@@ -414,8 +476,7 @@ fn a_gdn_buffered_fold_is_the_fold_it_replaces() {
 /// decode or a prompt piece of another sequence), answers as it does in a
 /// fire of its own: its logits, and the state its replay folds; the folding
 /// lane answers as alone too. A beam's lanes replay their lineage beside
-/// other sequences' decodes so (as backend-gpu's suite and CUDA's
-/// golden_logits state it).
+/// other sequences' decodes so (as backend-gpu's suite states it).
 #[test]
 fn a_replaying_lane_beside_a_folding_lane_answers_as_alone() {
     let _device = crate::device_alone();

@@ -1,7 +1,7 @@
 # The Nemotron-3.5 ASR Streaming family
 # (`nvidia/nemotron-3.5-asr-streaming-0.6b`): `def model(size, ...)` is the
 # program its arguments name (`-a size=0p6b`), `nemotron_asr(c)` the model of
-# dimensions `c`, read onto by `importers/nemotron_asr.star`. A streaming
+# dimensions `c`, read onto by `importers/nemotron_asr.poem`. A streaming
 # FastConformer encoder (8x depthwise-separable 2D subsampling,
 # relative-position attention by chunks of rows over a window of chunks
 # before, a causal k=9 depthwise convolution with a LayerNorm), a 2-layer LSTM RNNT prediction
@@ -25,6 +25,7 @@ load(
 )
 
 load("./lib/elemwise.poem", "relu")
+load("./lib/sizes.poem", "sized")
 
 NAMES = ["conv_in", "dw0", "pw0", "dw1", "pw1"]
 
@@ -77,13 +78,7 @@ def nemotron_asr(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions, dims = c)
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+    return program(s, forward, precisions = precisions)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -107,34 +102,17 @@ SIZES = {
         prompt = 101,
         tokenizer_vocab = 13089,
     ),
-    # A miniature: no release, narrow and two layers, no tokenizer.
-    "mini": struct(
-        vocab = 4096,
-        enc_dim = 256,
-        enc_heads = 4,
-        enc_ffn = 512,
-        enc_layers = 2,
-        conv_kernel = 9,
-        chunk = 4,
-        left_chunks = 14,
-        conv_ch = 64,
-        sub_bands = 17,
-        dec_dim = 256,
-        dec_layers = 2,
-        eps = 1e-5,
-        prompts = 16,
-        prompt_ffn = 128,
-        prompt = 5,
-    ),
 }
 
-def model(size = "0p6b", prompt = None):
+def config(size = "0p6b", prompt = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    fields = {"prompt": prompt} if prompt != None else {}
+    return sized("Nemotron ASR", SIZES, size, overrides = overrides, **fields)
+
+def model(size = "0p6b", prompt = None, **overrides):
     """Nemotron-3.5 ASR Streaming of the size `size` names (`SIZES`), its
     language prompt the id `prompt` where it is given (the release's
     auto-detection where not)."""
-    if size not in SIZES:
-        fail("Nemotron ASR is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if prompt != None:
-        c = amended(c, prompt = prompt)
-    return nemotron_asr(c)
+    return nemotron_asr(config(size = size, prompt = prompt, **overrides))

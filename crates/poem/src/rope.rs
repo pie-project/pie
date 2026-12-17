@@ -77,7 +77,7 @@ impl RopeScaling {
     /// The scaling a `rope_scaling` dict states, `max_position` the
     /// checkpoint's `max_position_embeddings` (what dynamic NTK and LongRoPE
     /// read beside the dict); `None` for a rotation that turns as stated
-    /// (`"default"`, Gemma's `"proportional"`, a dict without a type).
+    /// (`"default"`, `"proportional"`, a dict without a type).
     pub fn of(d: &impl Entries, max_position: Option<u32>) -> anyhow::Result<Option<Self>> {
         let kind = match d.text("rope_type")? {
             Some(kind) => kind,
@@ -334,7 +334,7 @@ mod tests {
         );
     }
 
-    /// Llama 3.1's table, against vLLM's `Llama3RotaryEmbedding` at head 128.
+    /// A `"llama3"` table at factor 8, against vLLM's at head 128.
     #[test]
     fn llama3_keeps_the_short_waves_and_stretches_the_long() {
         let d = Dict(
@@ -355,7 +355,7 @@ mod tests {
         close(f.inv_freq[63], plain(63) / 8.0);
     }
 
-    /// Qwen's YaRN at factor 4 over 32768, head 128: the attention factor
+    /// YaRN at factor 4 over 32768, head 128: the attention factor
     /// is 0.1 ln 4 + 1, the fastest pair kept, the slowest interpolated.
     #[test]
     fn yarn_ramps_between_kept_and_interpolated() {

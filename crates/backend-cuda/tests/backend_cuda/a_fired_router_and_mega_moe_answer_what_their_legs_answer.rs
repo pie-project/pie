@@ -45,14 +45,20 @@ const ROWS: [(&str, bool); 4] = [
         "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
         true,
     ),
-    ("glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16", false),
-    ("deepseek4(size=v4_flash_mini)-bf16-kv-bf16", true),
-    ("qwen35(size=a3b_micro)-bf16-kv-bf16", false),
+    (
+        "glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16",
+        false,
+    ),
+    (
+        "deepseek4(experts=16,layers=5,size=v4_flash)-bf16-kv-bf16",
+        true,
+    ),
+    ("qwen35(experts=32,layers=4,size=a3b)-bf16-kv-bf16", false),
 ];
 
 /// The row whose fused router is its pair's to the bit, and whose mega-MoE
 /// is held to its apart kernels' own reach under another tuning.
-const CHAOTIC: &str = "deepseek4(size=v4_flash_mini)-bf16-kv-bf16";
+const CHAOTIC: &str = "deepseek4(experts=16,layers=5,size=v4_flash)-bf16-kv-bf16";
 
 /// The share of the flags-off logits' spread a fused leg may move a logit:
 /// the kernels' own bf16 bound, carried through the row.

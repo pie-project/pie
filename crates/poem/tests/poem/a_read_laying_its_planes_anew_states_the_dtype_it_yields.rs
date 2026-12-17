@@ -30,7 +30,8 @@ def read(b, s):
 def checkpoints(b, s):
     return [checkpoint("hf", recognizes = lambda ckpt: has("proj.weight"), extra = read)]
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, {COLS}, dtype.bf16), proj = linear({COLS}, {ROWS})),
     forward,
     checkpoints = checkpoints,

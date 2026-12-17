@@ -146,38 +146,27 @@ fn serving_artifact_every_case() {
     every_weight_carries_a_layout_ztensor_itself_defines();
     a_mounted_artifact_is_served_and_verified_out_of_memory();
     a_chunked_mount_is_verified_across_its_seams();
-    an_artifact_states_a_programs_entry();
+    an_artifact_names_no_program();
 }
 
-/// The arguments the program fixture is imported under.
-fn args() -> checkpoint::layout::Args {
-    checkpoint::layout::Args::from([("layers".to_string(), "2".to_string())])
-}
-
-fn an_artifact_states_a_programs_entry() {
+fn an_artifact_names_no_program() {
     let fixture = Fixture::write("layout", 4096);
-    // A package's import names no entry.
-    assert_eq!(serve::source_of(&fixture.path).unwrap(), None);
-
-    let program = fixture.dir.join("program.zt");
-    let bytes = plane(9, 4096);
-    emit::write(
-        &program,
-        &Records::canonical().with_source("tiny_lm.poem", &args(), "d1"),
-        &provenance(),
-        4096,
-        &[leaf("embed", &bytes)],
-        |object, plane, _| panic!("{object}/{plane} is handed in"),
-    )
-    .unwrap();
-    let source = serve::source_of(&program).unwrap().unwrap();
-    assert_eq!(
-        source,
-        checkpoint::layout::Source {
-            arch: "tiny_lm.poem".to_string(),
-            args: args(),
-            digest: "d1".to_string(),
-        }
+    assert!(serve::is_artifact(&fixture.path));
+    let attributes = ztensor::read::manifest_of(&fixture.path)
+        .unwrap()
+        .and_then(|manifest| manifest.attributes);
+    let entries = match attributes {
+        Some(ztensor::format::cbor::Value::Map(entries)) => entries,
+        Some(other) => panic!("a serving artifact's attributes are a map: {other:?}"),
+        None => Vec::new(),
+    };
+    let keys: Vec<&str> = entries
+        .iter()
+        .filter_map(|(key, _)| key.as_text())
+        .collect();
+    assert!(
+        keys.iter().all(|key| !key.starts_with("pie.")),
+        "a serving artifact states its provenance alone: {keys:?}"
     );
 }
 

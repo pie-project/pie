@@ -172,11 +172,21 @@ pub fn contract_at(
     layers: u32,
     dir: &Path,
 ) -> Result<checkpoint::contract::ModelContract, String> {
+    contract_of(crate::programs::program(entry), weights, Some(layers), dir)
+}
+
+/// [`contract_at`] of `program`.
+fn contract_of(
+    program: poem::star::Program,
+    weights: poem::Dtype,
+    layers: Option<u32>,
+    dir: &Path,
+) -> Result<checkpoint::contract::ModelContract, String> {
     let d = poem_compiler::catalog::Deployment::of_target(
-        crate::programs::program(entry),
+        program,
         poem::star::Deploy {
             weights: vec![poem::Precision::of(weights)],
-            layers: Some(layers),
+            layers,
             ..poem_compiler::catalog::one_rank(poem::Dtype::Bf16, poem::Dtype::Bf16)
         },
     )
@@ -221,17 +231,6 @@ fn plan_of(
     checkpoint::plan::compile_streaming(&held, contract, target).map_err(|e| format!("{e:#}"))
 }
 
-/// The plan of the import of `entry` (one dtype, its first `layers` layers)
-/// over the checkpoint in `dir`, or why it has none.
-pub fn planned(
-    entry: &str,
-    weights: poem::Dtype,
-    layers: u32,
-    dir: &Path,
-) -> Result<checkpoint::plan::LoadPlan, String> {
-    plan_of(&contract_at(entry, weights, layers, dir)?, dir)
-}
-
 /// The plan of the import of `entry` (its first `layers` layers) over the
 /// checkpoint in `dir`, each group kept as the checkpoint stores it, or why
 /// it has none.
@@ -243,9 +242,53 @@ pub fn planned_as_stored(
     plan_of(&contract_as_stored(entry, layers, dir)?, dir)
 }
 
-/// [`imported`] with each group kept as the checkpoint stores it.
-pub fn imported_as_stored(entry: &str, layers: u32, dir: &Path) -> MemorySink {
-    let plan = planned_as_stored(entry, layers, dir).unwrap_or_else(|e| panic!("{e}"));
+/// `contract` cut to the tensors `planes` name and what they read of the
+/// contract's own, so an import of it lands those planes alone and leaves
+/// the rest (the vocabulary's tables, the planes no test reads) unbuilt.
+fn only(
+    contract: &checkpoint::contract::ModelContract,
+    planes: &[&str],
+) -> checkpoint::contract::ModelContract {
+    let by_name: std::collections::HashMap<&str, &checkpoint::contract::TensorContract> = contract
+        .tensors
+        .iter()
+        .map(|t| (t.name.as_str(), t))
+        .collect();
+    let mut kept = std::collections::HashSet::new();
+    let mut next: Vec<&str> = planes.to_vec();
+    while let Some(name) = next.pop() {
+        let Some(tensor) = by_name.get(name) else {
+            let mut names: Vec<_> = by_name.keys().collect();
+            names.sort();
+            panic!("no plane `{name}` of {names:?}")
+        };
+        if !kept.insert(name) {
+            continue;
+        }
+        next.extend(tensor.expr.outputs());
+        next.extend(tensor.scales.as_ref().map(|s| s.of.as_str()));
+        next.extend(tensor.zero_points.as_deref());
+    }
+    checkpoint::contract::ModelContract {
+        tensors: contract
+            .tensors
+            .iter()
+            .filter(|t| kept.contains(t.name.as_str()))
+            .cloned()
+            .collect(),
+        ..contract.clone()
+    }
+}
+
+/// The import by `contract` of the checkpoint in `dir`, run for `planes`
+/// alone: the whole import must plan, and the planes land as it lands them.
+fn landed(
+    contract: &checkpoint::contract::ModelContract,
+    dir: &Path,
+    planes: &[&str],
+) -> MemorySink {
+    plan_of(contract, dir).unwrap_or_else(|e| panic!("{e}"));
+    let plan = plan_of(&only(contract, planes), dir).unwrap_or_else(|e| panic!("{e}"));
     let mut sink = MemorySink::default();
     checkpoint::executor::Execution::new(&plan, dir)
         .streaming()
@@ -255,17 +298,35 @@ pub fn imported_as_stored(entry: &str, layers: u32, dir: &Path) -> MemorySink {
     sink
 }
 
+/// [`imported`] with each group kept as the checkpoint stores it.
+pub fn imported_as_stored(entry: &str, layers: u32, dir: &Path, planes: &[&str]) -> MemorySink {
+    let contract = contract_as_stored(entry, layers, dir).unwrap_or_else(|e| panic!("{e}"));
+    landed(&contract, dir, planes)
+}
+
 /// The import of `entry` (one dtype, its first `layers` layers) over the
-/// checkpoint in `dir`, run: the planes it lands.
-pub fn imported(entry: &str, weights: poem::Dtype, layers: u32, dir: &Path) -> MemorySink {
-    let plan = planned(entry, weights, layers, dir).unwrap_or_else(|e| panic!("{e}"));
-    let mut sink = MemorySink::default();
-    checkpoint::executor::Execution::new(&plan, dir)
-        .streaming()
-        .sink(&mut sink)
-        .run()
-        .unwrap_or_else(|e| panic!("the import runs: {e}"));
-    sink
+/// checkpoint in `dir`, run for the planes `planes` names: those it lands.
+pub fn imported(
+    entry: &str,
+    weights: poem::Dtype,
+    layers: u32,
+    dir: &Path,
+    planes: &[&str],
+) -> MemorySink {
+    let contract = contract_at(entry, weights, layers, dir).unwrap_or_else(|e| panic!("{e}"));
+    landed(&contract, dir, planes)
+}
+
+/// [`imported`] of `program`, uncut: a family a test holds in memory at the
+/// depth it reads ([`crate::programs::sized`]).
+pub fn imported_of(
+    program: poem::star::Program,
+    weights: poem::Dtype,
+    dir: &Path,
+    planes: &[&str],
+) -> MemorySink {
+    let contract = contract_of(program, weights, None, dir).unwrap_or_else(|e| panic!("{e}"));
+    landed(&contract, dir, planes)
 }
 
 /// The bf16 plane `plane` the import landed.

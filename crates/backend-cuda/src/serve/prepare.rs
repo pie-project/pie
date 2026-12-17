@@ -3131,7 +3131,7 @@ mod tests {
             .unwrap_or_else(|why| panic!("{name} bakes: {why}"));
             crate::exports::grouped_classes(&trace, &compiled)
         };
-        let grouped = compiled("z_image(size=mini)-bf16-kv-bf16");
+        let grouped = compiled("z_image(size=turbo)-bf16-kv-bf16");
         let classes: Vec<u32> = grouped.iter().map(|class| class as u32).collect();
         assert!(
             classes.len() >= 2,

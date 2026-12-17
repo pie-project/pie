@@ -8,6 +8,8 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add", "sinusoid")
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "swiglu")
 load("./lib/audio_schedules.poem", "cosine_times")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH")
+load("./lib/sizes.poem", "sized")
 
 # Chatterbox's tokenizer: BPE over characters, split at word and punctuation
 # runs, each space of the text the token `[SPACE]`. The file wraps no text,
@@ -386,15 +388,15 @@ def chatterbox(c, kv_dt = None):
         switch("reading", ["s3gen.encode", "s3gen.cfm", "s3gen.vocoder", "t3.cond", "t3", "schedule"])
         switch("stream", ["speech", "text", "context"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        # The S3Gen CFM's cosine times, 64 wide.
-        cosine_times(reading("schedule"), 64)
+        # The S3Gen CFM's cosine times, `SCHEDULE_WIDTH` wide.
+        cosine_times(reading("schedule"), SCHEDULE_WIDTH)
         s.cond_enc(reading("t3.cond"))
         s.t3(reading("t3"))
         s.s3_enc(reading("s3gen.encode"))
         s.s3_cfm(reading("s3gen.cfm"))
         s.vocoder(reading("s3gen.vocoder"))
 
-    return program(s, forward, dims = c)
+    return program(s, forward)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -439,51 +441,15 @@ SIZES = {
         hifi_res_dilations = [1, 3, 5],
         hifi_out = 18,
     ),
-    # A miniature: few layers and narrow widths, for tests.
-    "mini": struct(
-        layers = 2,
-        vocab = 8194,
-        hidden = 256,
-        q_heads = 4,
-        kv_heads = 4,
-        head_dim = 64,
-        inter = 512,
-        text_vocab = 704,
-        text_max_pos = 2050,
-        speech_max_pos = 4100,
-        t3_spk_dim = 256,
-        perceiver_queries = 32,
-        theta = 500000.0,
-        eps = 1e-5,
-        s3_vocab = 6561,
-        mel_bins = 80,
-        flow_spk_dim = 192,
-        flow_enc_dim = 128,
-        flow_enc_heads = 4,
-        flow_enc_ffn = 256,
-        flow_enc_layers = 1,
-        flow_up_layers = 1,
-        cfm_dim = 128,
-        cfm_heads = 4,
-        cfm_head_dim = 32,
-        cfm_ffn = 256,
-        cfm_time_in = 128,
-        cfm_time_dim = 256,
-        cfm_mid_blocks = 1,
-        cfm_tf_layers = 1,
-        cfm_groups = 8,
-        hifi_ch = 128,
-        hifi_rates = [4, 2],
-        hifi_kernels = [8, 5],
-        hifi_res_kernels = [3, 7],
-        hifi_res_dilations = [1, 3],
-        hifi_out = 18,
-    ),
 }
 
-def model(size = "0p5b", kv_dtype = None):
+def config(size = "0p5b", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Chatterbox", SIZES, size, overrides = overrides)
+
+def model(size = "0p5b", kv_dtype = None, **overrides):
     """Chatterbox of the size `size` names (`SIZES`), T3's kv rows at the
     dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Chatterbox is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return chatterbox(SIZES[size], getattr(dtype, kv_dtype) if kv_dtype != None else None)
+    return chatterbox(config(size = size, **overrides), getattr(dtype, kv_dtype) if kv_dtype != None else None)

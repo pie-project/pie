@@ -34,9 +34,9 @@ public final class PieServer: Sendable {
         /// The architecture serving the artifact (`qwen35.poem`), as it was
         /// imported with `ztensor import --arch`.
         public var arch: String? = nil
-        /// The architecture's arguments (`["size": "d0p8b"]`), each as `-a`
-        /// states it in text.
-        public var args: [String: String]? = nil
+        /// The architecture's arguments (`["size": "d0p8b"]`), as `-a`
+        /// states them.
+        public var args: [String: Arg]? = nil
         /// The drivers that answer the HTTP API, each at a path prefix
         /// (`["/": Route(driver: "chatml.wasm", args: ["format": "qwen35"])]`),
         /// as `pie serve`'s `[routes]`. nil mounts none: only `/_pie/*` answers.
@@ -75,7 +75,7 @@ public final class PieServer: Sendable {
     /// A route's driver: its file among the package's `drivers`
     /// (`chatml.wasm`) or a path, and the options handed to it with each
     /// request.
-    public struct Route: Encodable, Sendable {
+    public struct Route: Encodable, Sendable, Hashable {
         public var driver: String
         public var args: [String: Arg]?
 
@@ -86,7 +86,7 @@ public final class PieServer: Sendable {
     }
 
     /// One of a route's options.
-    public enum Arg: Encodable, Sendable, ExpressibleByStringLiteral, ExpressibleByBooleanLiteral,
+    public enum Arg: Encodable, Sendable, Hashable, ExpressibleByStringLiteral, ExpressibleByBooleanLiteral,
         ExpressibleByIntegerLiteral, ExpressibleByFloatLiteral
     {
         case string(String)
@@ -153,10 +153,10 @@ public final class PieServer: Sendable {
         configuration: Configuration = Configuration(),
         languages: [Language] = []
     ) async throws -> PieServer {
+        var configuration = configuration
         if let dir = configuration.cacheDirectory {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
-        var configuration = configuration
         configuration.shareDirectory = Bundle.module.url(forResource: "pie", withExtension: nil, subdirectory: "Resources/share")
         let config = try String(decoding: JSONEncoder().encode(configuration), as: UTF8.self)
         let handle = try await blocking {

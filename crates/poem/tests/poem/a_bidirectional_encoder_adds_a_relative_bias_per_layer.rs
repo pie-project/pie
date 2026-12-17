@@ -52,8 +52,9 @@ impl ForwardHybrid for Encoder {
                 &indptr,
                 HEAD_DIM,
                 1.0,
-                ops::attn::relative_bias(&table, MAX_LEN),
-            );
+                ops::attn::relative_bias(&table, MAX_LEN).unwrap(),
+            )
+            .unwrap();
             let o = ops::gather::unpack_rows(&o, &perm);
             let y = ops::linear::matmul(&o, &w(&format!("l{l}.o"), WIDTH, HEADS * HEAD_DIM));
             x = ops::elemwise::residual_add(&x, &y);
@@ -218,8 +219,9 @@ fn a_table_that_disagrees_with_its_max_len_or_is_not_f32_is_refused() {
                 &indptr,
                 HEAD_DIM,
                 1.0,
-                ops::attn::relative_bias(&table, MAX_LEN),
-            );
+                ops::attn::relative_bias(&table, MAX_LEN).unwrap(),
+            )
+            .unwrap();
             poem::output("hidden", &o, None);
         }
     }

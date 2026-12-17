@@ -4,8 +4,9 @@
 //! `/_pie/blobs/{hash}` for the worker to fetch as a [`BlobRef`].
 //!
 //! Nothing here is storage. A body is held by the [`BlobLease`] its request
-//! took, and is evicted when the last lease on it drops: the exchange ended,
-//! however it ended. Two requests carrying the same bytes share one entry.
+//! took, and is evicted when the last lease on it drops: the response's head
+//! came back (the worker read the body as it admitted the request), or the
+//! exchange ended without one. Two requests carrying the same bytes share one entry.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -18,12 +19,12 @@ use axum::routing::get;
 use bytes::Bytes;
 use fabric::gateway::BlobRef;
 
+use client::ServeBody;
+use client::route::BLOBS_PATH;
+
 /// The largest body sent inline in the request; anything longer goes by
 /// [`BlobRef`].
-pub const INLINE_MAX: usize = 64 * 1024;
-
-/// The path a held body is served at, under the gateway's origin.
-pub const BLOBS_PATH: &str = "/_pie/blobs";
+const INLINE_MAX: usize = ServeBody::INLINE_MAX;
 
 #[derive(Clone, Debug)]
 pub struct Blob {

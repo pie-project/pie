@@ -75,19 +75,23 @@ fn qwen(c: &Qwen) -> Tensors {
 #[test]
 fn qwen3_reads_a_release_whole() {
     let c = Qwen {
-        vocab: 512,
-        hidden: 256,
+        vocab: 151936,
+        hidden: 1024,
         layers: 2,
-        q_heads: 2,
-        kv_heads: 1,
+        q_heads: 16,
+        kv_heads: 8,
         head_dim: 128,
-        inter: 256,
+        inter: 3072,
         tied: true,
         biased: false,
         qk_norm: true,
         experts: None,
     };
-    reads_whole("qwen3.poem", &["size=sim"], &qwen(&c).release());
+    reads_whole(
+        "qwen3.poem",
+        &["size=0p6b", "layers=2"],
+        &qwen(&c).release(),
+    );
 }
 
 #[test]
@@ -115,19 +119,23 @@ fn qwen3_moe_reads_a_release_whole() {
 #[test]
 fn qwen25_reads_a_release_whole() {
     let c = Qwen {
-        vocab: 512,
-        hidden: 256,
+        vocab: 151936,
+        hidden: 896,
         layers: 2,
-        q_heads: 2,
-        kv_heads: 1,
-        head_dim: 128,
-        inter: 256,
+        q_heads: 14,
+        kv_heads: 2,
+        head_dim: 64,
+        inter: 4864,
         tied: true,
         biased: true,
         qk_norm: false,
         experts: None,
     };
-    reads_whole("qwen25.poem", &["size=sim"], &qwen(&c).release());
+    reads_whole(
+        "qwen25.poem",
+        &["layers=2", "size=0p5b"],
+        &qwen(&c).release(),
+    );
 }
 
 #[test]
@@ -390,22 +398,22 @@ fn qwen4_reads_a_release_whole() {
         experts: 16,
         inter: 512,
         shared_inter: 512,
-        ple_base_vocab: 1250000,
+        ple_base_vocab: 10000000,
         ple_divisible_by: 512,
-        ple_split_parts: 8,
-        vision_depth: 2,
+        ple_split_parts: 128,
+        vision_depth: 27,
         vision_hidden: 1152,
         vision_inter: 4304,
     };
     reads_whole(
         "qwen4.poem",
-        &["size=35b_a3b_mini"],
+        &["experts=16", "layers=4", "size=35b_a3b"],
         &qwen4_hf(&c).release(),
     );
 }
 
 #[test]
-fn qwen38_flash_next_reads_a_release_whole() {
+fn qwen4_3p8_flash_next_reads_a_release_whole() {
     let c = Qwen4 {
         layers: 4,
         vocab: 248320,
@@ -422,16 +430,16 @@ fn qwen38_flash_next_reads_a_release_whole() {
         experts: 16,
         inter: 640,
         shared_inter: 640,
-        ple_base_vocab: 1250000,
+        ple_base_vocab: 20000000,
         ple_divisible_by: 128,
-        ple_split_parts: 8,
+        ple_split_parts: 128,
         vision_depth: 27,
         vision_hidden: 1152,
         vision_inter: 4304,
     };
     reads_whole(
-        "qwen38_flash_next.poem",
-        &["size=mini"],
+        "qwen4.poem",
+        &["experts=16", "layers=4", "size=3p8_flash_next"],
         &qwen4_hf(&c).release(),
     );
 }
@@ -557,6 +565,13 @@ fn flux2_stored(name: &str, shape: &[u64]) -> Option<(String, Vec<u64>)> {
             }
         }
         ["te", "embed"] => Some(("te.model.embed_tokens.weight".to_string(), shape.to_vec())),
+        // Each tap's projection, a column block of the context embedder's
+        // (FLUX.2 [klein]'s three taps).
+        ["te", "proj", "0"] => Some((
+            "dit.context_embedder.weight".to_string(),
+            vec![shape[0], 3 * shape[1]],
+        )),
+        ["te", "proj", _] => None,
         ["te", "layers", l, rest @ ..] => {
             let n = |s: &str| format!("te.model.layers.{l}.{s}");
             let stored = match rest {
@@ -585,7 +600,7 @@ fn flux2_stored(name: &str, shape: &[u64]) -> Option<(String, Vec<u64>)> {
 
 #[test]
 fn flux2_reads_a_release_whole() {
-    let args = ["size=mini"];
+    let args = ["size=klein_4b"];
     let declared = program("flux2.poem", &args)
         .declared_weights(&Knobs::default())
         .expect("FLUX.2 declares its weights");

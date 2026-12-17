@@ -16,6 +16,7 @@ pub mod demux;
 pub mod prompt;
 
 use crate::args::Args;
+use crate::vision::Vision;
 use crate::{Effort, Message};
 use inferlet::pieces::{Encoded, Mark, Pieces};
 use serde_json::Value;
@@ -109,6 +110,8 @@ pub struct Variant {
     /// A system message past the first is a turn of its own; otherwise the
     /// template writes the first alone (Qwen3-VL).
     pub later_systems: bool,
+    /// How the release reads a picture; `None` refuses one.
+    pub vision: Option<Vision>,
 }
 
 const QWEN: &str = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
@@ -129,6 +132,7 @@ const FORMATS: &[Named] = &[
     }),
     ("qwen25_vl", || Variant {
         tools: ToolSyntax::None,
+        vision: Some(Vision::qwen25()),
         default_system: Some("You are a helpful assistant.".into()),
         ..qwen3_instruct()
     }),
@@ -144,11 +148,15 @@ const FORMATS: &[Named] = &[
     }),
     ("qwen3_vl", || Variant {
         later_systems: false,
+        vision: Some(Vision::qwen()),
         ..qwen3_instruct()
     }),
     ("qwen3_next", qwen3_next),
     // Qwen 3.6's too.
-    ("qwen35", qwen35),
+    ("qwen35", || Variant {
+        vision: Some(Vision::qwen()),
+        ..qwen35()
+    }),
     // Qwen3.8's 27B and Flash, and the Bonsai over Qwen 3.6's 27B.
     ("qwen38", || Variant {
         preserve_thinking: true,
@@ -182,6 +190,7 @@ fn qwen35() -> Variant {
         default_tools_system: None,
         trims: true,
         later_systems: true,
+        vision: None,
     }
 }
 
@@ -293,7 +302,7 @@ impl Specials {
 }
 
 /// Encodes one run of a prompt, its marks kept ([`inferlet::pieces::encode_marked`]).
-pub type Encode = fn(&[(Mark, &str)]) -> Vec<u32>;
+pub type Encode = fn(&[(Mark, &str)]) -> Result<Vec<u32>, String>;
 
 /// What a turn opens on, and what it ends on.
 const TURN: &str = "<|im_start|>";
@@ -337,8 +346,12 @@ impl Template {
     /// mark, and is encoded as though it did: a tokenizer that marks the first
     /// word of what it is handed (SentencePiece's space ahead of a text) marks
     /// none there.
-    pub fn encode(&self, p: &Pieces) -> Encoded {
-        p.encode(|run| {
+    ///
+    /// # Errors
+    ///
+    /// What the tokenizer's `encode` refuses.
+    pub fn encode(&self, p: &Pieces) -> Result<Encoded, String> {
+        p.try_encode(|run| {
             if matches!(run.first(), Some((Mark::Control, text)) if text.starts_with(TURN)) {
                 return (self.encode)(run);
             }
@@ -346,23 +359,29 @@ impl Template {
                 .into_iter()
                 .chain(run.iter().copied())
                 .collect();
-            let mut tokens = (self.encode)(&within);
+            let mut tokens = (self.encode)(&within)?;
             if tokens.first() != Some(&self.specials.im_start) {
                 return (self.encode)(run);
             }
             tokens.remove(0);
-            tokens
+            Ok(tokens)
         })
     }
 
     /// A text of its own, a raw prompt: behind the bos, once. All of it is
-    /// the client's to mark.
-    pub fn raw(&self, text: &str) -> Vec<u32> {
-        let mut tokens = (self.encode)(&[(Mark::Control, text)]);
+    /// the client's to mark. With it, how many tokens stand ahead of it.
+    ///
+    /// # Errors
+    ///
+    /// What the tokenizer's `encode` refuses.
+    pub fn raw(&self, text: &str) -> Result<(Vec<u32>, usize), String> {
+        let mut tokens = (self.encode)(&[(Mark::Control, text)])?;
+        let mut prefix = 0;
         if let Some(bos) = self.bos.filter(|bos| tokens.first() != Some(bos)) {
             tokens.insert(0, bos);
+            prefix = 1;
         }
-        tokens
+        Ok((tokens, prefix))
     }
 
     /// A message's text, without its outer spaces where the variant trims.
@@ -931,60 +950,8 @@ pub fn retojson(text: &str) -> String {
 mod tests {
     use super::*;
 
-    /// The added tokens of a ChatML tokenizer the tests' byte tokenizer takes.
-    const ADDED: &[&str] = &[
-        "<|im_start|>",
-        "<|im_end|>",
-        "<|endoftext|>",
-        "<think>",
-        "</think>",
-        "<tool_call>",
-        "</tool_call>",
-        "<tool_response>",
-        "</tool_response>",
-        "<|vision_start|>",
-        "<|image_pad|>",
-        "<|vision_end|>",
-    ];
-    const FIRST: u32 = 1000;
-
-    /// A tokenizer of bytes that takes an added token only where the whole of
-    /// its literal is control, as [`inferlet::pieces::encode_marked`] does.
-    pub(super) fn encode(run: &[(Mark, &str)]) -> Vec<u32> {
-        let text: String = run.iter().map(|(_, text)| *text).collect();
-        let control: Vec<bool> = run
-            .iter()
-            .flat_map(|(mark, text)| std::iter::repeat_n(*mark == Mark::Control, text.len()))
-            .collect();
-        let mut tokens = Vec::new();
-        let mut at = 0;
-        while at < text.len() {
-            let added = ADDED.iter().position(|literal| {
-                text.as_bytes()[at..].starts_with(literal.as_bytes())
-                    && control[at..at + literal.len()].iter().all(|c| *c)
-            });
-            if let Some(i) = added {
-                tokens.push(FIRST + i as u32);
-                at += ADDED[i].len();
-            } else {
-                tokens.push(text.as_bytes()[at].into());
-                at += 1;
-            }
-        }
-        tokens
-    }
-
-    /// `tokens` as text, an added token between `[` and `]`.
-    fn shown(tokens: &[u32]) -> String {
-        let bytes = tokens.iter().flat_map(|&token| match token {
-            token if token >= FIRST => {
-                format!("[{}]", ADDED[(token - FIRST) as usize]).into_bytes()
-            }
-            byte => vec![byte as u8],
-        });
-        String::from_utf8(bytes.collect()).unwrap()
-    }
     use crate::{Role, ToolCall};
+    pub(super) use marked::{encode, shown};
 
     /// What `write` writes, as plain text.
     fn text(write: impl FnOnce(&mut Pieces)) -> String {
@@ -996,7 +963,11 @@ mod tests {
     #[test]
     fn a_variant_is_read_from_args_and_refused_by_name() {
         use serde_json::json;
-        assert_eq!(Variant::of_args(&json!({"format": "qwen35"})), Ok(qwen35()));
+        let pictured = Variant {
+            vision: Some(Vision::qwen()),
+            ..qwen35()
+        };
+        assert_eq!(Variant::of_args(&json!({"format": "qwen35"})), Ok(pictured));
         let over =
             json!({"format": "qwen38", "tools": "json", "reasoning_effort": false, "trims": true});
         assert_eq!(
@@ -1109,7 +1080,7 @@ mod tests {
     fn spelled(t: &Template, write: impl FnOnce(&mut Pieces)) -> String {
         let mut p = Pieces::new();
         write(&mut p);
-        shown(&t.encode(&p).tokens)
+        shown(&t.encode(&p).unwrap().tokens)
     }
 
     fn assistant(content: &str, calls: &[(&str, &str)]) -> Message {

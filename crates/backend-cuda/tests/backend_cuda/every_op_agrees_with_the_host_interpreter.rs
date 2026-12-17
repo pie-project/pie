@@ -1098,8 +1098,7 @@ fn every_op_agrees_with_the_host_interpreter() {
         .flat_map(|row| SHAPES.iter().map(|&(r, w)| case(row.tag, r, w)))
         .collect();
     coverage(&cases);
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     // A substring of a case's name narrows the run, for a failure's repro.

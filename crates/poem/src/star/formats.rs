@@ -722,6 +722,31 @@ pub(crate) fn note_leaf_yielding(
     });
 }
 
+/// Notes, where the weights' reads are surveyed, the tensors each read `b`'s
+/// own methods stated so far lands, and lets them go.
+pub(crate) fn note_reads() {
+    let reads = READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    for read in &reads {
+        if let Some((w, names)) = read.sources() {
+            note_leaf(w, names);
+        }
+    }
+}
+
+/// The weights whose reads, surveyed, state no dtype they yield, with the
+/// tensors each reads; none where no survey runs.
+pub(crate) fn unstated_leaves() -> Vec<(Weight, Vec<String>)> {
+    LEAVES.with(|l| {
+        l.borrow().as_ref().map_or_else(Vec::new, |leaves| {
+            leaves
+                .values()
+                .filter(|(_, _, stated)| stated.is_none())
+                .map(|(w, names, _)| (w.clone(), names.clone()))
+                .collect()
+        })
+    })
+}
+
 /// Whether the tensors `pushed` a read lands are `w`'s planes at its dtype:
 /// its codes at their encoding, and, for FP8 codes, their f32 factors at
 /// the extents its scaling counts. None where no plane layout of `w`'s dtype
@@ -1288,7 +1313,7 @@ impl<'v> StarlarkValue<'v> for StatedValue {}
 pub(crate) fn formats(builder: &mut GlobalsBuilder) {
     /// A declarative checkpoint weight map for format `kind` (`"hf"`, `"gguf"`,
     /// or `"mlx"`): maps checkpoint tensor patterns `map` onto model weight
-    /// paths via the importer codec's `mapped` (`importers/lib/codec.star`), optionally guarded by
+    /// paths via the importer codec's `mapped` (`importers/lib/codec.poem`), optionally guarded by
     /// `recognizes(checkpoint)`, asserting `states` (a list of `config`/
     /// `attribute` entries or a dict `{config_key: attr_path_or_number}`), and
     /// optionally calling `extra(reads, m)` for bespoke tails.
@@ -1299,6 +1324,7 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = NoneOr::None)] states: NoneOr<Value<'v>>,
         #[starlark(require = named, default = NoneOr::None)] extra: NoneOr<Value<'v>>,
         #[starlark(require = named, default = "refuse")] quantized: &str,
+        #[starlark(require = named, default = NoneOr::None)] told: NoneOr<Value<'v>>,
         heap: Heap<'v>,
     ) -> anyhow::Result<Value<'v>> {
         if !matches!(name, "hf" | "gguf" | "mlx") {
@@ -1325,6 +1351,13 @@ pub(crate) fn formats(builder: &mut GlobalsBuilder) {
             ("states", states),
             ("extra", extra),
             ("quantized", heap.alloc(quantized)),
+            (
+                "told",
+                match told {
+                    NoneOr::Other(f) => f,
+                    NoneOr::None => Value::new_none(),
+                },
+            ),
         ])))
     }
 

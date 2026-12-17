@@ -678,8 +678,8 @@ mod tests {
         "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
         "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
         "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
-        "qwen36(drafter=dflash2,size=35b_a3b)-dflash2-u4g64-kv-bf16",
-        "qwen38(drafter=dspark,size=27b)-dspark-u4g64-kv-bf16",
+        "qwen35(drafter=dflash2,size=3p6_35b_a3b)-dflash2-u4g64-kv-bf16",
+        "qwen35(drafter=dspark,size=3p8_27b)-dspark-u4g64-kv-bf16",
     ];
 
     #[test]
@@ -687,16 +687,12 @@ mod tests {
         use std::collections::{BTreeMap, BTreeSet};
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::catalog::targets(TARGETS).chain(crate::catalog::rows(ROWS)) {
+        for row in crate::testing::targets(TARGETS).chain(crate::testing::rows(ROWS)) {
             let name = row.origin_name();
             smallest_by_pkg
                 .entry(name)
                 .and_modify(|cur| {
-                    if row.model.layers < cur.model.layers
-                        || (row.model.layers == cur.model.layers
-                            && row.model.mini
-                            && !cur.model.mini)
-                    {
+                    if row.model.layers < cur.model.layers {
                         *cur = row;
                     }
                 })
@@ -752,16 +748,12 @@ mod tests {
         use std::collections::BTreeMap;
 
         let mut smallest_by_pkg: BTreeMap<&str, &crate::catalog::Deployment> = BTreeMap::new();
-        for row in crate::catalog::targets(TARGETS).chain(crate::catalog::rows(ROWS)) {
+        for row in crate::testing::targets(TARGETS).chain(crate::testing::rows(ROWS)) {
             let name = row.origin_name();
             smallest_by_pkg
                 .entry(name)
                 .and_modify(|cur| {
-                    if row.model.layers < cur.model.layers
-                        || (row.model.layers == cur.model.layers
-                            && row.model.mini
-                            && !cur.model.mini)
-                    {
+                    if row.model.layers < cur.model.layers {
                         *cur = row;
                     }
                 })

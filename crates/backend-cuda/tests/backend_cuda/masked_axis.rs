@@ -15,8 +15,8 @@ const ROWS: &[&str] = &[
     "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
     "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
     "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
-    "qwen36(drafter=dflash2,size=35b_a3b)-dflash2-u4g64-kv-bf16",
-    "qwen38(drafter=dspark,size=27b)-dspark-u4g64-kv-bf16",
+    "qwen35(drafter=dflash2,size=3p6_35b_a3b)-dflash2-u4g64-kv-bf16",
+    "qwen35(drafter=dspark,size=3p8_27b)-dspark-u4g64-kv-bf16",
 ];
 
 fn masked_arms(trace: &Trace) -> usize {
@@ -68,8 +68,8 @@ fn the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot() {
     let rig = poem_compiler::catalog::deployment(MASKLESS_RIG);
     let mut names = std::collections::BTreeSet::new();
     the_masked_axis_over(
-        poem_compiler::catalog::targets(TARGETS)
-            .chain(poem_compiler::catalog::rows(ROWS))
+        poem_compiler::testing::targets(TARGETS)
+            .chain(poem_compiler::testing::rows(ROWS))
             .chain(rig)
             .filter(|row| names.insert(row.name.clone())),
     );
@@ -93,20 +93,16 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
         "llama3(layers=4,size=70b)-",
         "llama3(size=70b)-",
         "llama3(size=8b)-",
-        "minimax_m2(size=m25)",
-        "minimax_m2(size=m27)-",
+        "minimax_m2(size=m2p5)",
+        "minimax_m2(size=m2p7)-",
         "minimax_m3(",
-        "ornith15(",
-        "qwen3_next(",
         "qwen35(",
-        "qwen36(",
-        "qwen38(",
     ];
     const GAPPED: [&str; 3] = ["deepseek4(", "glm5(size=a12b)", "kimi_k3("];
 
     let rows: Vec<_> = rows.collect();
     let swept =
-        poem_compiler::catalog::sweep_over(rows.iter().copied(), Platform::Cuda, |row, trace| {
+        poem_compiler::testing::sweep_over(rows.iter().copied(), Platform::Cuda, |row, trace| {
             (
                 row.name.clone(),
                 masked_arms(&trace),

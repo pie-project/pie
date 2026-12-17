@@ -1,5 +1,5 @@
-//! The families that see and read: each read whole from a release of its
-//! miniature, named as its published release names its tensors.
+//! The families that see and read: each read whole from a release of one
+//! of its sizes, named as its published release names its tensors.
 
 use crate::common::{Dtype, Release, Tensors, reads_whole};
 
@@ -69,11 +69,11 @@ const STATE: usize = 32;
 
 #[test]
 fn pi0_reads_lerobot_s_release_whole() {
-    // The miniature; the table held by the tied `lm_head` alone. The
-    // expert's `lm_head`, which the policy never reads, is left out.
-    let (vocab, h, layers, q, kv, eh) = (16_384, 512, 2, 4 * 128, 128, 256);
-    let (inter, expert_inter) = (1024, 512);
-    let (depth, th, ti, grid) = (2, 256, 512, 8);
+    // Two layers of the base; the table held by the tied `lm_head` alone.
+    // The expert's `lm_head`, which the policy never reads, is left out.
+    let (vocab, h, layers, q, kv, eh) = (257_152, 2048, 2, 8 * 256, 256, 1024);
+    let (inter, expert_inter) = (16_384, 4096);
+    let (depth, th, ti, grid) = (27, 1152, 4304, 16);
     let mut held = Vec::new();
     let mut put = |name: String, shape: Vec<usize>| held.push((name, shape));
     let pg = "paligemma_with_expert.paligemma.";
@@ -110,14 +110,14 @@ fn pi0_reads_lerobot_s_release_whole() {
         vec![h, th],
     );
     siglip_layers(&mut put, &v, depth, th, ti);
-    reads_whole("pi0.poem", &["size=mini"], &written(held));
+    reads_whole("pi0.poem", &["layers=2", "size=base"], &written(held));
 }
 
 #[test]
 fn smolvla_reads_lerobot_s_release_whole() {
-    let (vocab, h, layers, q, kv) = (8192, 256, 2, 4 * 64, 2 * 64);
-    let (inter, eh, expert_inter) = (512, 192, 384);
-    let (depth, th, ti, grid) = (2, 256, 512, 8);
+    let (vocab, h, layers, q, kv) = (49_280, 960, 2, 15 * 64, 5 * 64);
+    let (inter, eh, expert_inter) = (2560, 720, 2048);
+    let (depth, th, ti, grid) = (12, 768, 3072, 32);
     let mut held = Vec::new();
     let mut put = |name: String, shape: Vec<usize>| held.push((name, shape));
     let vlm = "model.vlm_with_expert.vlm.";
@@ -170,15 +170,15 @@ fn smolvla_reads_lerobot_s_release_whole() {
     }
     reads_whole(
         "smolvla.poem",
-        &["size=mini"],
+        &["layers=2", "size=base"],
         &written(seen.into_iter().collect()),
     );
 }
 
 #[test]
 fn florence2_reads_microsoft_s_release_whole() {
-    let (vocab, d, ffn, layers, max_pos) = (8192, 256, 512, 2, 256);
-    let (dims, depths, pos_max) = ([64, 128, 128, 256], [1, 1, 1, 1], 32);
+    let (vocab, d, ffn, layers, max_pos) = (51_289, 768, 3072, 2, 1024);
+    let (dims, depths, pos_max) = ([128, 256, 512, 1024], [1, 1, 9, 1], 50);
     let mut held = Vec::new();
     let mut put = |name: String, shape: Vec<usize>| held.push((name, shape));
     let lm = "language_model.model.";
@@ -228,6 +228,9 @@ fn florence2_reads_microsoft_s_release_whole() {
                 ("channel_block", "channel_attn"),
             ] {
                 let b = |leaf: &str| format!("vision_tower.blocks.{si}.{bi}.{block}.{leaf}");
+                for conv in ["conv1", "conv2"] {
+                    biased(&mut put, b(&format!("{conv}.fn.dw")), vec![out, 1, 3, 3]);
+                }
                 biased(&mut put, b(&format!("{attn}.norm")), vec![out]);
                 biased(&mut put, b(&format!("{attn}.fn.qkv")), vec![3 * out, out]);
                 biased(&mut put, b(&format!("{attn}.fn.proj")), vec![out, out]);
@@ -244,15 +247,19 @@ fn florence2_reads_microsoft_s_release_whole() {
             vec![pos_max, last / 2],
         );
     }
+    put(
+        "visual_temporal_embed.pos_idx_to_embed".into(),
+        vec![100, last],
+    );
     put("image_projection".into(), vec![last, d]);
     biased(&mut put, "image_proj_norm".into(), vec![d]);
-    reads_whole("florence2.poem", &["size=mini"], &written(held));
+    reads_whole("florence2.poem", &["layers=2", "size=base"], &written(held));
 }
 
 #[test]
 fn moondream2_reads_its_release_whole() {
-    let (vocab, h, layers, heads, hd, inter) = (16_384, 512, 4, 8, 64, 1024);
-    let (depth, th, ti, grid, inner) = (2, 256, 512, 16, 512);
+    let (vocab, h, layers, heads, hd, inter) = (51_200, 2048, 2, 32, 64, 8192);
+    let (depth, th, ti, grid, inner) = (27, 1152, 4304, 27, 8192);
     let mut held = Vec::new();
     let mut put = |name: String, shape: Vec<usize>| held.push((name, shape));
     put("model.text.wte".into(), vec![vocab, h]);
@@ -281,13 +288,13 @@ fn moondream2_reads_its_release_whole() {
     biased(&mut put, v("post_ln"), vec![th]);
     biased(&mut put, v("proj_mlp.fc1"), vec![inner, 2 * th]);
     biased(&mut put, v("proj_mlp.fc2"), vec![h, inner]);
-    reads_whole("moondream2.poem", &["size=mini"], &written(held));
+    reads_whole("moondream2.poem", &["layers=2", "size=2b"], &written(held));
 }
 
 #[test]
 fn granite_docling_reads_ibm_s_release_whole_with_its_mtp_head() {
-    let (vocab, h, layers, q, kv, inter) = (32_768, 2048, 4, 16 * 128, 4 * 128, 4096);
-    let (depth, th, ti, grid, deepstack, mtp) = (4, 1152, 4304, 16, 3, 1);
+    let (vocab, h, layers, q, kv, inter) = (133_800, 2048, 4, 16 * 128, 4 * 128, 8192);
+    let (depth, th, ti, grid, deepstack, mtp) = (27, 1152, 4304, 32, 3, 3);
     let mut held = Vec::new();
     let mut put = |name: String, shape: Vec<usize>| held.push((name, shape));
     let t = |leaf: &str| format!("model.text_model.{leaf}");
@@ -330,15 +337,15 @@ fn granite_docling_reads_ibm_s_release_whole_with_its_mtp_head() {
     biased(&mut put, p("connector.ln_out"), vec![h]);
     reads_whole(
         "granite_docling.poem",
-        &["size=mini", "drafter=mtp"],
+        &["size=2b", "layers=4", "drafter=mtp"],
         &written(held),
     );
 }
 
 #[test]
 fn paddleocr_vl_reads_paddle_s_release_whole() {
-    let (vocab, h, layers, q, kv, inter) = (32_768, 512, 4, 8 * 128, 2 * 128, 1024);
-    let (depth, th, ti, grid) = (4, 512, 1024, 16);
+    let (vocab, h, layers, q, kv, inter) = (103_424, 1024, 2, 16 * 128, 2 * 128, 3072);
+    let (depth, th, ti, grid) = (27, 1152, 4304, 27);
     let mut held = Vec::new();
     let mut put = |name: String, shape: Vec<usize>| held.push((name, shape));
     put("model.embed_tokens.weight".into(), vec![vocab, h]);
@@ -363,14 +370,18 @@ fn paddleocr_vl_reads_paddle_s_release_whole() {
     biased(&mut put, "mlp_AR.pre_norm".into(), vec![th]);
     biased(&mut put, "mlp_AR.linear_1".into(), vec![merged, merged]);
     biased(&mut put, "mlp_AR.linear_2".into(), vec![h, merged]);
-    reads_whole("paddleocr_vl.poem", &["size=mini"], &written(held));
+    reads_whole(
+        "paddleocr_vl.poem",
+        &["layers=2", "size=1p8"],
+        &written(held),
+    );
 }
 
 #[test]
 fn qwen25_vl_reads_qwen_s_release_whole() {
-    // The miniature ties its head to the table.
-    let (vocab, h, layers, q, kv, inter) = (32_768, 1024, 4, 8 * 128, 2 * 128, 2048);
-    let (depth, th, ti) = (4, 512, 1024);
+    // The 3B ties its head to the table.
+    let (vocab, h, layers, q, kv, inter) = (151_936, 2048, 2, 16 * 128, 2 * 128, 11_008);
+    let (depth, th, ti) = (32, 1280, 3420);
     let mut held = Vec::new();
     let mut put = |name: String, shape: Vec<usize>| held.push((name, shape));
     put("model.embed_tokens.weight".into(), vec![vocab, h]);
@@ -400,14 +411,14 @@ fn qwen25_vl_reads_qwen_s_release_whole() {
     biased(&mut put, "visual.merger.mlp.0".into(), vec![merged, merged]);
     biased(&mut put, "visual.merger.mlp.2".into(), vec![h, merged]);
     put("visual.merger.ln_q.weight".into(), vec![th]);
-    reads_whole("qwen25_vl.poem", &["size=mini"], &written(held));
+    reads_whole("qwen25_vl.poem", &["layers=2", "size=3b"], &written(held));
 }
 
 #[test]
 fn qwen3_vl_reads_qwen_s_release_whole() {
-    // The miniature: dense, its head tied to the table.
-    let (vocab, h, layers, hd, q, kv, inter) = (32_768, 1024, 4, 128, 8 * 128, 4 * 128, 2048);
-    let (depth, th, ti, grid, deepstack) = (4, 512, 1024, 16, 3);
+    // The 2B: dense, its head tied to the table.
+    let (vocab, h, layers, hd, q, kv, inter) = (151_936, 2048, 2, 128, 16 * 128, 8 * 128, 6144);
+    let (depth, th, ti, grid, deepstack) = (24, 1024, 4096, 48, 3);
     let mut held = Vec::new();
     let mut put = |name: String, shape: Vec<usize>| held.push((name, shape));
     let lm = "model.language_model.";
@@ -441,16 +452,17 @@ fn qwen3_vl_reads_qwen_s_release_whole() {
         biased(&mut put, format!("{stem}.linear_fc1"), vec![merged, merged]);
         biased(&mut put, format!("{stem}.linear_fc2"), vec![h, merged]);
     }
-    reads_whole("qwen3_vl.poem", &["size=mini"], &written(held));
+    reads_whole("qwen3_vl.poem", &["layers=2", "size=2b"], &written(held));
 }
 
 #[test]
 fn unlimited_ocr_reads_baidu_s_release_whole() {
-    // The miniature: layer 0 dense, the rest 16 routed experts beside the
-    // shared ones; a SAM tower 2 deep (its block 1 global), a CLIP tower 2.
-    let (vocab, h, layers, dense_inter, experts) = (32_768, 1280, 4, 2048, 16);
+    // The 3B cut to two layers and 16 routed experts: layer 0 dense, layer 1
+    // the routed experts beside the shared ones.
+    let (vocab, h, layers, dense_inter, experts) = (129_280, 1280, 2, 6848, 16);
     let (moe_inter, shared_inter) = (896, 1792);
-    let (sam_inter, sam_depth, sam_global, clip_inter, clip_depth) = (1536, 2, [1], 2048, 2);
+    let (sam_inter, sam_depth, sam_global, clip_inter, clip_depth) =
+        (3072, 12, [2, 5, 8, 11], 4096, 24);
     let mut held = Vec::new();
     let mut put = |name: String, shape: Vec<usize>| held.push((name, shape));
     put("model.embed_tokens.weight".into(), vec![vocab, h]);
@@ -520,5 +532,9 @@ fn unlimited_ocr_reads_baidu_s_release_whole() {
     biased(&mut put, "model.projector.layers".into(), vec![h, 2048]);
     put("model.image_newline".into(), vec![h]);
     put("model.view_seperator".into(), vec![h]);
-    reads_whole("unlimited_ocr.poem", &["size=mini"], &written(held));
+    reads_whole(
+        "unlimited_ocr.poem",
+        &["experts=16", "layers=2", "size=3b"],
+        &written(held),
+    );
 }

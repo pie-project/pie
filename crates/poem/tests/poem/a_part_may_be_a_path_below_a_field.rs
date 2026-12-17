@@ -23,7 +23,8 @@ def checkpoints(b, s):
     if s.vlm.tower != None:
         read_weight(b, s.vlm.tower.proj, "tower.proj.weight", part = "vision")
 
-MODEL = model(
+def model():
+    return program(
     struct(
         vlm = struct(
             embed = embed(64, 16),
@@ -37,7 +38,7 @@ MODEL = model(
 )
 "#;
 
-const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.star");
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.poem");
 
 fn program(entry: &str) -> anyhow::Result<Program> {
     let source = Source::files([("m.poem", entry), ("lib/checkpoints.poem", CHECKPOINTS)])?;

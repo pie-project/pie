@@ -27,7 +27,7 @@
 //! We ALSO measure the memory win straight from the allocation layer
 //! (`pool_demand` over each deployment's real trace): a packed head is `head_dim/2 + 2`
 //! bytes vs `head_dim * 2` for bf16, so the cache is ~3.9x smaller at head_dim
-//! 256 and ~3.88x at 128. Both head_dims are exercised — they are the two blocks
+//! 256, every Qwen3.5 release's head width: one of the two blocks
 //! the `KvU4` write/read kernels ship (`SDPA_KV_U4_WIDTHS = [128, 256]`).
 
 use std::path::Path;
@@ -38,15 +38,21 @@ use backend_metal::store::pool_demand;
 use backend_metal::{Boot, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_compiler::catalog::{import_of, trace_of};
+use poem_compiler::catalog::{one_rank, trace_of};
 
-// ---- the micro_text shape (head_dim is the free axis this test sweeps) -------
-const HIDDEN: usize = 128;
-const LAYERS: usize = 2;
-const Q_HEADS: usize = 4;
+// ---- Qwen3.5 0.8B's widths, four layers deep (three gated-delta, one attention)
+const HIDDEN: usize = 1024;
+const LAYERS: usize = 4;
+const ATTN_EVERY: usize = 4;
+const Q_HEADS: usize = 8;
 const KV_HEADS: usize = 2;
-const INTER: usize = 256;
-const VOCAB: usize = 256;
+const K_HEADS: usize = 16;
+const V_HEADS: usize = 16;
+const K_DIM: usize = 128;
+const V_DIM: usize = 128;
+const CONV: usize = 4;
+const INTER: usize = 3584;
+const VOCAB: usize = 248_320;
 
 const PROMPT: &[u32] = &[7, 42, 11, 200, 3, 99, 128, 65];
 const STEPS: usize = 3;
@@ -98,9 +104,8 @@ fn write_safetensors(path: &Path, tensors: &[(String, Vec<u64>, Vec<f32>)]) {
     std::fs::write(path, file).expect("the fixture safetensors writes");
 }
 
-/// Every plane `micro_text` imports under the transformers layout, at `head_dim`,
-/// filled with synthetic f32 (same salting/scales as the `the_kv_rotation_is_the_unrotated_forward` fixture, generalized
-/// to a configurable head_dim).
+/// Every plane the model imports under the transformers layout, at `head_dim`,
+/// filled with synthetic f32 (same salting/scales as the `the_kv_rotation_is_the_unrotated_forward` fixture).
 fn synth_fixture(dir: &Path, head_dim: usize) {
     let layer = |l: usize, leaf: &str| format!("model.language_model.layers.{l}.{leaf}");
     let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
@@ -133,37 +138,80 @@ fn synth_fixture(dir: &Path, head_dim: usize) {
             vec![HIDDEN as u64],
             0.01,
         );
-        // Gated attention: q_proj carries q AND gate, so 2 * q_heads * head_dim rows.
-        push(
-            layer(l, "self_attn.q_proj.weight"),
-            vec![(2 * Q_HEADS * head_dim) as u64, HIDDEN as u64],
-            0.05,
-        );
-        push(
-            layer(l, "self_attn.k_proj.weight"),
-            vec![(KV_HEADS * head_dim) as u64, HIDDEN as u64],
-            0.05,
-        );
-        push(
-            layer(l, "self_attn.v_proj.weight"),
-            vec![(KV_HEADS * head_dim) as u64, HIDDEN as u64],
-            0.05,
-        );
-        push(
-            layer(l, "self_attn.o_proj.weight"),
-            vec![HIDDEN as u64, (Q_HEADS * head_dim) as u64],
-            0.05,
-        );
-        push(
-            layer(l, "self_attn.q_norm.weight"),
-            vec![head_dim as u64],
-            0.01,
-        );
-        push(
-            layer(l, "self_attn.k_norm.weight"),
-            vec![head_dim as u64],
-            0.01,
-        );
+        if (l + 1) % ATTN_EVERY != 0 {
+            // A gated-delta layer: q, k and v one projection, z, b and a
+            // beside it, a causal conv over the three.
+            let qkv = (2 * K_HEADS * K_DIM + V_HEADS * V_DIM) as u64;
+            push(
+                layer(l, "linear_attn.in_proj_qkv.weight"),
+                vec![qkv, HIDDEN as u64],
+                0.05,
+            );
+            push(
+                layer(l, "linear_attn.in_proj_z.weight"),
+                vec![(V_HEADS * V_DIM) as u64, HIDDEN as u64],
+                0.05,
+            );
+            push(
+                layer(l, "linear_attn.in_proj_b.weight"),
+                vec![V_HEADS as u64, HIDDEN as u64],
+                0.05,
+            );
+            push(
+                layer(l, "linear_attn.in_proj_a.weight"),
+                vec![V_HEADS as u64, HIDDEN as u64],
+                0.05,
+            );
+            push(
+                layer(l, "linear_attn.conv1d.weight"),
+                vec![qkv, 1, CONV as u64],
+                0.5,
+            );
+            push(layer(l, "linear_attn.dt_bias"), vec![V_HEADS as u64], 0.5);
+            push(layer(l, "linear_attn.A_log"), vec![V_HEADS as u64], 1.0);
+            push(
+                layer(l, "linear_attn.norm.weight"),
+                vec![V_DIM as u64],
+                0.01,
+            );
+            push(
+                layer(l, "linear_attn.out_proj.weight"),
+                vec![HIDDEN as u64, (V_HEADS * V_DIM) as u64],
+                0.05,
+            );
+        } else {
+            // Gated attention: q_proj carries q AND gate, so 2 * q_heads * head_dim rows.
+            push(
+                layer(l, "self_attn.q_proj.weight"),
+                vec![(2 * Q_HEADS * head_dim) as u64, HIDDEN as u64],
+                0.05,
+            );
+            push(
+                layer(l, "self_attn.k_proj.weight"),
+                vec![(KV_HEADS * head_dim) as u64, HIDDEN as u64],
+                0.05,
+            );
+            push(
+                layer(l, "self_attn.v_proj.weight"),
+                vec![(KV_HEADS * head_dim) as u64, HIDDEN as u64],
+                0.05,
+            );
+            push(
+                layer(l, "self_attn.o_proj.weight"),
+                vec![HIDDEN as u64, (Q_HEADS * head_dim) as u64],
+                0.05,
+            );
+            push(
+                layer(l, "self_attn.q_norm.weight"),
+                vec![head_dim as u64],
+                0.01,
+            );
+            push(
+                layer(l, "self_attn.k_norm.weight"),
+                vec![head_dim as u64],
+                0.01,
+            );
+        }
         push(
             layer(l, "mlp.gate_proj.weight"),
             vec![INTER as u64, HIDDEN as u64],
@@ -188,7 +236,7 @@ fn word(query_len: u32) -> u64 {
     FACTS
         .get_or_init(|| {
             trace_of(
-                "qwen35(size=micro)",
+                "qwen35(layers=4,size=d0p8b)",
                 Dtype::Bf16,
                 Dtype::Bf16,
                 Platform::Metal,
@@ -209,33 +257,28 @@ enum Deployment {
     RotatedU4,
 }
 
-/// The package's model `deployment` names at `head_dim`, and its kv dtype.
-fn model_of(deployment: Deployment, head_dim: u32) -> (String, Dtype) {
+/// The package's model `deployment` names, and its kv dtype.
+fn model_of(deployment: Deployment) -> (&'static str, Dtype) {
     match deployment {
-        Deployment::PlainBf16 => (format!("qwen35(size=micro_hd{head_dim})"), Dtype::Bf16),
-        Deployment::RotatedBf16 => (
-            format!("qwen35(rotate_kv=true,size=micro_hd{head_dim})"),
-            Dtype::Bf16,
-        ),
-        Deployment::RotatedU4 => (
-            format!("qwen35(rotate_kv=true,size=micro_hd{head_dim})"),
-            Dtype::KvU4,
-        ),
+        Deployment::PlainBf16 => ("qwen35(layers=4,size=d0p8b)", Dtype::Bf16),
+        Deployment::RotatedBf16 => ("qwen35(layers=4,rotate_kv=true,size=d0p8b)", Dtype::Bf16),
+        Deployment::RotatedU4 => ("qwen35(layers=4,rotate_kv=true,size=d0p8b)", Dtype::KvU4),
     }
 }
 
-fn load(dir: &Path, deployment: Deployment, head_dim: u32) -> Shell {
-    let (id, kv) = model_of(deployment, head_dim);
+fn load(dir: &Path, deployment: Deployment) -> Shell {
+    let (id, kv) = model_of(deployment);
     // The trace the import lays its contract out for: the lowered one a load
     // serves (its projections of one activation joined), not the package's own.
-    let trace = poem_compiler::catalog::lowered(
-        trace_of(&id, Dtype::Bf16, kv, Platform::Metal),
-        &poem_compiler::catalog::one_rank(Dtype::Bf16, kv),
-    )
-    .expect("the micro text lowers");
+    let deploy = one_rank(Dtype::Bf16, kv);
+    let trace =
+        poem_compiler::catalog::lowered(trace_of(id, Dtype::Bf16, kv, Platform::Metal), &deploy)
+            .expect("the model lowers");
     let source = ztensor_compat::index(dir.join("model.safetensors")).expect("the fixture indexes");
-    let contract =
-        import_of(&id, Dtype::Bf16, kv, &source, Platform::Metal).expect("the fixture imports");
+    let contract = poem_compiler::catalog::deployment(&format!("{id}-{deploy}"))
+        .unwrap_or_else(|| panic!("no program serves `{id}`"))
+        .contract(&source, Platform::Metal)
+        .expect("the fixture imports");
     drop(source);
     Shell::load(Boot {
         kv_budget: crate::full_pool(&trace, 16, 128, 4),
@@ -258,7 +301,7 @@ fn load(dir: &Path, deployment: Deployment, head_dim: u32) -> Shell {
         measure: engine::rates::Measuring::Time,
     })
     .and_then(|mut shell| shell.raise_whole().map(|()| shell))
-    .expect("the micro_text shell loads")
+    .expect("the shell loads")
 }
 
 /// Prefill the prompt then greedily decode `STEPS`, returning every logit row.
@@ -361,13 +404,13 @@ fn argmaxes(rows: &[Vec<f32>]) -> Vec<usize> {
     rows.iter().map(|r| argmax(r)).collect()
 }
 
-/// KV-cache bytes the store's demand accounting reserves for `deployment` at `head_dim`,
-/// summed over the deployment's real trace (both layers, key and value planes). This is
+/// KV-cache bytes the store's demand accounting reserves for `deployment`,
+/// summed over the deployment's real trace (its attention's key and value planes). This is
 /// the allocation layer — the same `row_stride` fork `reserve` uses — so the
 /// number is what the pool would allocate, not a hand estimate.
-fn kv_cache_bytes(deployment: Deployment, head_dim: u32, paging: Paging) -> u64 {
-    let (id, kv) = model_of(deployment, head_dim);
-    let trace = trace_of(&id, Dtype::Bf16, kv, Platform::Metal);
+fn kv_cache_bytes(deployment: Deployment, paging: Paging) -> u64 {
+    let (id, kv) = model_of(deployment);
+    let trace = trace_of(id, Dtype::Bf16, kv, Platform::Metal);
     pool_demand(&trace, paging).expect("the KV cache sizes")
 }
 
@@ -379,13 +422,9 @@ fn the_rotated_packed_kv_serves() {
         return;
     }
 
-    // head_dim 256 (the shipping flagship geometry) and 128 — the two blocks the
-    // packed KvU4 write/read kernels ship (SDPA_KV_U4_WIDTHS = [128, 256]). The
-    // micro_text's own head_dim is 64, which the packed kernels do NOT serve, so
-    // this test uses the parameterized micro_text_*_hd deployments at 128 and 256.
-    for &head_dim in &[256u32, 128] {
-        serve_case(head_dim);
-    }
+    // head_dim 256, every Qwen3.5 release's: one of the two blocks the packed
+    // KvU4 write/read kernels ship (SDPA_KV_U4_WIDTHS = [128, 256]).
+    serve_case(256);
 }
 
 fn serve_case(head_dim: u32) {
@@ -393,8 +432,8 @@ fn serve_case(head_dim: u32) {
     // Any paging gives the same ratio (both dtypes scale by the same cell count);
     // we use the shell's paging so the byte figures are the ones it reserves.
     let paging = Paging::of(16, 128, 4, 4 * 128 / 16).expect("paging");
-    let bf16_bytes = kv_cache_bytes(Deployment::PlainBf16, head_dim, paging);
-    let u4_bytes = kv_cache_bytes(Deployment::RotatedU4, head_dim, paging);
+    let bf16_bytes = kv_cache_bytes(Deployment::PlainBf16, paging);
+    let u4_bytes = kv_cache_bytes(Deployment::RotatedU4, paging);
     let ratio = u4_bytes as f64 / bf16_bytes as f64;
     // packed head = head_dim/2 + 2 bytes; bf16 head = head_dim * 2 bytes.
     let want = (f64::from(head_dim) / 2.0 + 2.0) / (f64::from(head_dim) * 2.0);
@@ -417,12 +456,12 @@ fn serve_case(head_dim: u32) {
     std::fs::create_dir_all(&dir).expect("the fixture dir exists");
     synth_fixture(&dir, head_dim as usize);
 
-    let baseline = run(&mut load(&dir, Deployment::PlainBf16, head_dim), 0);
-    let rot_only = run(&mut load(&dir, Deployment::RotatedBf16, head_dim), 1);
+    let baseline = run(&mut load(&dir, Deployment::PlainBf16), 0);
+    let rot_only = run(&mut load(&dir, Deployment::RotatedBf16), 1);
     // The 4-bit path is fed the baseline's tokens: its error is measured on the
     // same contexts, step by step.
     let rot_u4 = run_fed(
-        &mut load(&dir, Deployment::RotatedU4, head_dim),
+        &mut load(&dir, Deployment::RotatedU4),
         2,
         &argmaxes(&baseline),
     );

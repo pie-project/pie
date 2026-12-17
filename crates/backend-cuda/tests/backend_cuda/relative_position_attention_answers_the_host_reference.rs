@@ -57,7 +57,8 @@ impl ForwardHybrid for RelPos<'_> {
             case.chunks.map(|k| k.0),
             case.chunks.map(|k| k.1),
             None,
-        );
+        )
+        .unwrap();
         poem::output("o", &o, Some(&grid));
     }
 }
@@ -253,8 +254,7 @@ fn device_against_host(case: &Case, seed: u64, knobs: Knobs) -> f32 {
 
 #[test]
 fn relative_position_attention_answers_the_host_reference() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let cases = [

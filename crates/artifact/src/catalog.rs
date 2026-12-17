@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use poem::star::{Shelf, Source};
+pub(crate) use poem_compiler::catalog::models_dirs;
 pub use poem_compiler::catalog::{Deployment, Refused, Stored, Tree, requantizes, strip_pp_suffix};
 pub use poem_compiler::identify::Unidentified;
 
@@ -38,23 +39,6 @@ impl Shipped {
 /// The models shipped, read again only where another directory is stated
 /// (`daemon::paths::set_share_dir`) or one appears.
 static SHIPPED: RwLock<Option<Arc<Shipped>>> = RwLock::new(None);
-
-/// Where the models shipped with pie are looked for: the directory
-/// `PIE_MODELS_DIR` names alone, where it names one, as for the tests and the
-/// tuners (`poem_compiler::catalog::models_dir`); nowhere in a browser.
-pub(crate) fn models_dirs() -> Vec<PathBuf> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        match std::env::var_os("PIE_MODELS_DIR") {
-            Some(dir) => vec![dir.into()],
-            None => daemon::paths::share_dirs("models"),
-        }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        Vec::new()
-    }
-}
 
 fn read_shipped() -> Result<Arc<Shipped>, Refused> {
     let dir = models_dirs().into_iter().find(|dir| dir.is_dir());
@@ -261,13 +245,20 @@ pub fn open_spec(spec: &str) -> Result<poem::star::Program, Refused> {
         && !spec.ends_with(".poem")
         && let Some((stem, args)) = poem_compiler::catalog::spelled_program(spec)
     {
-        return open_entry(stem, &args);
+        return open_entry(stem, &args, None);
     }
-    open_entry(spec, &poem::Args::new())
+    open_entry(spec, &poem::Args::new(), None)
 }
 
-/// [`open_spec`], its entry's `def model(...)` called with `args`.
-pub fn open_entry(spec: &str, args: &poem::Args) -> Result<poem::star::Program, Refused> {
+/// [`open_spec`], its entry's `def model(...)` called with `args`, a
+/// release read onto it by the importer at `importer` where one is given
+/// (an entry built on a family it loads, read as that family's releases
+/// are), else by the one beside its entry.
+pub fn open_entry(
+    spec: &str,
+    args: &poem::Args,
+    importer: Option<&Path>,
+) -> Result<poem::star::Program, Refused> {
     // An entry is served bare: `{entry}-{deploy}` is the catalog's test
     // spelling of a target, not a name a server serves.
     if !spec.contains('/')
@@ -280,7 +271,7 @@ pub fn open_entry(spec: &str, args: &poem::Args) -> Result<poem::star::Program, 
         )));
     }
     if !spec.contains('/') && !spec.ends_with(".poem") {
-        return held_entry(spec, args).unwrap_or_else(|| {
+        return held_entry(spec, args, importer).unwrap_or_else(|| {
             require()?;
             Err(Refused(match shipped().dir.as_deref() {
                 Some(dir) => format!(
@@ -292,25 +283,45 @@ pub fn open_entry(spec: &str, args: &poem::Args) -> Result<poem::star::Program, 
         });
     }
     let path = PathBuf::from(spec);
-    let root = path.parent().unwrap_or(Path::new("."));
+    let root = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let entry = path
         .file_name()
         .and_then(|f| f.to_str())
         .ok_or_else(|| Refused(format!("`{spec}` names no file")))?;
-    poem::star::Program::open_with_args(&poem::star::Source::dir(root), entry, args)
-        .map_err(|e| Refused(format!("`{spec}` ({path:?}): {e:#}")))
+    let source = poem::star::Source::dir(root);
+    match importer {
+        Some(importer) => poem::star::Program::open_with_importer(&source, entry, args, importer),
+        None => poem::star::Program::open_with_args(&source, entry, args),
+    }
+    .map_err(|e| Refused(format!("`{spec}` ({path:?}): {e:#}")))
 }
 
-/// The entries shipped with pie, each by its stem.
+/// The entries this process serves, each by its stem: those shipped with
+/// pie, an overlaid file of an entry's name in its place, and the overlay's
+/// own beside them.
 #[must_use]
 pub fn entries() -> Vec<String> {
-    shipped()
+    let mut stems: Vec<String> = shipped()
         .tree
         .packages
         .iter()
         .filter(|(_, files)| matches!(&files[..], [(_, text)] if poem::star::is_entry(text)))
         .map(|(name, _)| name.clone())
-        .collect()
+        .collect();
+    for (path, text) in overlay_files() {
+        if let Some(stem) = path.strip_suffix(".poem")
+            && !stem.contains('/')
+        {
+            stems.retain(|held| held != stem);
+            if poem::star::is_entry(&text) {
+                stems.push(stem.to_string());
+            }
+        }
+    }
+    stems
 }
 
 /// The entry that reads the checkpoint at `checkpoint` (a directory or a
@@ -324,18 +335,8 @@ pub fn identify_entry(
     source: &ztensor::Source,
     metadata: &checkpoint::file::Metadata,
 ) -> Result<Deployment, Unidentified> {
-    let mut shelf = Shelf::over(held_source());
-    let mut stems = entries();
-    for (path, text) in overlay_files() {
-        if let Some(stem) = path.strip_suffix(".poem")
-            && !stem.contains('/')
-        {
-            stems.retain(|held| held != stem);
-            if poem::star::is_entry(&text) {
-                stems.push(stem.to_string());
-            }
-        }
-    }
+    let mut shelf = Shelf::over(held_source()).with_importers(importers());
+    let stems = entries();
     let mut shut: Vec<(String, String)> = Vec::new();
     let programs = stems.iter().filter_map(|stem| {
         let opened = shelf.open(&format!("{stem}.poem"));
@@ -417,9 +418,13 @@ fn held_source() -> Source {
 }
 
 /// The entry `stem` the overlay holds or pie ships (`models/<stem>.poem`),
-/// opened over the libraries of both; none where neither holds a file so
-/// named.
-fn held_entry(stem: &str, args: &poem::Args) -> Option<Result<poem::star::Program, Refused>> {
+/// opened over the libraries of both, read by the importer at `importer`
+/// where one is given; none where neither holds a file so named.
+fn held_entry(
+    stem: &str,
+    args: &poem::Args,
+    importer: Option<&Path>,
+) -> Option<Result<poem::star::Program, Refused>> {
     let file = format!("{stem}.poem");
     let shipped = shipped();
     let ships =
@@ -429,26 +434,47 @@ fn held_entry(stem: &str, args: &poem::Args) -> Option<Result<poem::star::Progra
     if !ships && !overlay_files().iter().any(|(path, _)| *path == file) {
         return None;
     }
+    let source = held_source();
     Some(
-        poem::star::Program::open_with_args(&held_source(), &file, args)
-            .map_err(|e| Refused(format!("`{stem}`: {e:#}"))),
+        match importer {
+            Some(importer) => {
+                poem::star::Program::open_with_importer(&source, &file, args, importer)
+            }
+            None => poem::star::Program::open_with_importers(&source, &file, args, &importers()),
+        }
+        .map_err(|e| Refused(format!("`{stem}`: {e:#}"))),
     )
 }
 
+/// The directories of importers the held entries are read by, each the
+/// `importers/` beside a models directory: the overlay's, then the shipped
+/// one's. An entry is read by the first holding its importer.
+fn importers() -> Vec<PathBuf> {
+    let overlay = OVERLAID
+        .read()
+        .expect("the catalog overlay lock poisoned")
+        .as_ref()
+        .and_then(|o| o.dir.clone());
+    overlay
+        .into_iter()
+        .chain(shipped().dir.clone())
+        .filter_map(|models| Some(models.parent()?.join("importers")))
+        .filter(|dir| dir.is_dir())
+        .collect()
+}
+
 /// Serves the architecture `arch` names under its arguments over the
-/// checkpoint at `checkpoint` (an artifact `ztensor import` wrote), as the
-/// checkpoint stores it, its kv at `args.kv_dtype`, else the model's own:
-/// the deployment every lookup by its name finds from now on. An artifact
-/// is laid out for `platform` at load; one imported for another architecture or other arguments is refused by
-/// name, and one imported from an edited program serves with a warning.
+/// checkpoint at `checkpoint`, its kv at `args.kv_dtype`, else the model's
+/// own: the deployment every lookup by its name finds from now on. A `.zt`
+/// is a container of tensors the program binds by name, each laid out for
+/// `platform` at load: arguments that read fewer of them (fewer layers)
+/// serve, and a tensor the program reads and the file lacks is refused by
+/// name. A release is read through the program's own import.
 pub fn serve_program(
     arch: &crate::arch::Arch,
     checkpoint: &Path,
     platform: Option<poem::Platform>,
 ) -> Result<Deployment, Refused> {
-    let said = &arch.file;
-    let source = checkpoint::file::serve::source_of(checkpoint)
-        .map_err(|e| Refused(format!("`{said}`: {e}")))?;
     let kv = arch.kv()?;
     let program = arch.open()?;
     // Named by its entry and its arguments, as an import spells it.
@@ -457,43 +483,21 @@ pub fn serve_program(
         .and_then(|s| s.to_str())
         .unwrap_or("model");
     let name = poem_compiler::catalog::program_spelling(stem, program.args());
-    let recorded = arch.recorded_args();
-    if let Some(source) = &source {
-        source
-            .check(arch.file_name(), &recorded, "")
-            .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
-    }
     let src = checkpoint::file::snapshot::open(checkpoint)
         .map_err(|e| Refused(format!("open the checkpoint {checkpoint:?}: {e}")))?;
-    let formats = checkpoint::file::formats::artifact_formats(&src)
-        .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
-    let deployment = match formats {
-        // A canonical artifact states no layout: each platform lays its
-        // weights out, and each rank cuts its share, at load.
-        // One that records no architecture it was imported for is imported
-        // again: it is served by the one it names.
-        Some(_) if source.is_none() => {
-            return Err(Refused(format!(
-                "{checkpoint:?} states no architecture it was imported for; import it again \
-                 with `ztensor import --arch <file.poem>`"
-            )));
-        }
-        Some(formats) => {
-            let platform = platform.ok_or_else(|| {
-                Refused(format!(
-                    "{checkpoint:?} is an artifact, laid out for the platform it is served \
-                     on, and the boot names none"
-                ))
-            })?;
-            Deployment::of_canonical(program, &name, &src, &formats, None, kv, 1, 1, platform)?
-        }
-        None => Deployment::of_program(program, &name, &src, None, kv, 1, 1)?,
+    let deployment = if checkpoint::file::serve::is_artifact(checkpoint) {
+        let formats = checkpoint::file::formats::artifact_formats(&src)
+            .map_err(|why| Refused(format!("{checkpoint:?}: {why}")))?;
+        let platform = platform.ok_or_else(|| {
+            Refused(format!(
+                "{checkpoint:?} is laid out at load for the platform it is served on, and \
+                 the boot names none"
+            ))
+        })?;
+        Deployment::of_canonical(program, &name, &src, &formats, None, kv, 1, 1, platform)?
+    } else {
+        Deployment::of_program(program, &name, &src, None, kv, 1, 1)?
     };
-    if let Some(source) = &source
-        && let Ok(Some(warning)) = source.check(arch.file_name(), &recorded, &deployment.digest())
-    {
-        tracing::warn!(?checkpoint, "{warning}");
-    }
     serve(deployment.clone());
     Ok(deployment)
 }
@@ -526,14 +530,23 @@ pub fn clear_program() {
 mod tests {
     use super::*;
 
+    /// Held by each test reading the process's catalog: one overlaying it
+    /// ([`set_overlay_dir`]) would otherwise show the others its entries.
+    fn catalog() -> std::sync::MutexGuard<'static, ()> {
+        static CATALOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        CATALOG.lock().expect("the catalog lock is poisoned")
+    }
+
     #[test]
     fn the_shipped_tree_holds_the_program_entries() {
+        let _catalog = catalog();
         assert!(shipped_tree().packages.iter().any(|(n, _)| n == "qwen35"));
         require().unwrap();
     }
 
     #[test]
     fn every_shipped_entry_opens_by_its_name() {
+        let _catalog = catalog();
         let entries = entries();
         assert!(entries.iter().any(|stem| stem == "qwen35"));
         let shut: Vec<String> = entries
@@ -578,11 +591,12 @@ mod tests {
 
     #[test]
     fn an_overlaid_entry_and_library_are_what_a_stem_opens() {
+        let _catalog = catalog();
         let dir = std::env::temp_dir().join(format!("pie-overlaid-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("lib")).unwrap();
         std::fs::write(
             dir.join("mine.poem"),
-            "load(\"./lib/mine.poem\", \"graph\")\nMODEL = model(struct(), graph)\n",
+            "load(\"./lib/mine.poem\", \"graph\")\ndef model():\n    return program(struct(), graph)\n",
         )
         .unwrap();
         std::fs::write(
@@ -592,16 +606,17 @@ mod tests {
         .unwrap();
         set_overlay_dir(Some(&dir)).unwrap();
         let mine = open_spec("mine").map(|p| p.entry().to_string());
-        let embeds = open_spec("qwen35(size=tiny)").map(|p| p.identity());
+        let embeds = open_spec("qwen35(size=d0p8b)").map(|p| p.identity());
         set_overlay_dir(None).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(mine.unwrap(), "mine.poem");
-        assert_eq!(embeds.unwrap(), "qwen35.poem size=tiny");
+        assert_eq!(embeds.unwrap(), "qwen35.poem size=d0p8b");
         assert!(open_spec("mine").is_err());
     }
 
     #[test]
     fn an_overlay_replaces_and_adds_packages() {
+        let _catalog = catalog();
         let shipped = shipped_tree();
         let tree = shipped
             .clone()
@@ -621,6 +636,7 @@ mod tests {
 
     #[test]
     fn an_overlay_of_a_good_package_serves() {
+        let _catalog = catalog();
         let shipped = shipped_tree();
         let (_, files) = shipped.packages.iter().find(|(n, _)| n == "qwen4").unwrap();
         let edited = format!("# edited\n{}", files[0].1);
@@ -631,6 +647,7 @@ mod tests {
 
     #[test]
     fn an_overlay_refuses_what_a_models_directory_cannot_hold() {
+        let _catalog = catalog();
         for path in ["notes.txt", ".poem", "a/b/c.poem"] {
             let refused = shipped_tree().overlay([(path.to_string(), String::new())]);
             assert!(refused.is_err(), "{path}");
@@ -639,6 +656,7 @@ mod tests {
 
     #[test]
     fn on_disk_reads_overlay_files_without_writing() {
+        let _catalog = catalog();
         let tmp = tempfile::tempdir().unwrap();
         let shipped = shipped_tree();
         let (_, files) = shipped.packages.iter().find(|(n, _)| n == "qwen4").unwrap();

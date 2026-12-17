@@ -73,10 +73,10 @@ pub(crate) const BLOCK_CELLS: u64 = 1024;
 /// The most lanes whose outputs one generated region reads. A region's ops
 /// run in one kernel, each its own straight-line block, so a region reading
 /// one output a lane (an embedder's epilogue putting each lane's row) grows
-/// with its lanes, and its threads spill: on CUDA, 464 bytes a thread at
-/// 16 lanes, 1464 at 32, 3496 at 64, against the 2048 a load reserves
-/// (`[engine] spill_per_thread`). A run past it is cut into regions of this
-/// many lanes, launched one after another.
+/// with its lanes, and its threads spill: a load reserves the most any of
+/// its kernels spills for every thread the device holds at once, so a run
+/// past this many lanes is cut into regions of this many, launched one after
+/// another, which holds each region's spill to what its lanes need.
 pub const LANES_PER_REGION: usize = 32;
 
 pub(crate) fn fused_partition(

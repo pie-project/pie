@@ -18,8 +18,7 @@ const DEPTH: u32 = 3;
 
 #[test]
 fn an_output_of_ids_reads_as_stored() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let container = TraceContainer {

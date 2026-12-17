@@ -20,17 +20,11 @@
 
 pub mod task;
 
+use compat::vision::{Frame, Vision};
 use compat::{ChatRequest, Finish, Finished, Host, Role, emit_json, reply};
 use inferlet::eta::prelude::*;
 use inferlet::{media, model};
 
-/// The release's `decoder_start_token_id`, and its `eos_token_id`.
-const END: u32 = 2;
-/// The release's `forced_bos_token_id`: the decoder's first token.
-const BOS: u32 = 0;
-/// The token a still's encoder rows stand in for: the tower's rows take
-/// their places (the `"still"` input marks them).
-const PAD: u32 = 1;
 /// The tower's stride: a plane of `side / STRIDE` a side.
 const STRIDE: u32 = 32;
 /// The release's processor's square.
@@ -48,7 +42,7 @@ async fn serve(
     let said = florence
         .answer(&ask, max_tokens)
         .await
-        .map_err(|why| -> inferlet::Response { compat::ApiError::openai_server(why).into() })?;
+        .map_err(|why| -> inferlet::Response { call.protocol.server(why).into() })?;
     let mut done = Finished::new(said.finish, said.content);
     done.prompt_tokens = said.prompt_tokens;
     done.completion_tokens = said.tokens.len();
@@ -99,6 +93,43 @@ struct Said {
     finish: Finish,
 }
 
+/// The tokens the release's generation runs on, as the model states them.
+struct Tokens {
+    /// The `eos` role's: the release's `decoder_start_token_id` and its
+    /// `eos_token_id`.
+    end: u32,
+    /// The `bos` role's: the release's `forced_bos_token_id`, the decoder's
+    /// first token.
+    bos: u32,
+    /// `<pad>`: what a still's encoder rows stand in for, the tower's rows
+    /// taking their places (the `"still"` input marks them).
+    pad: u32,
+    /// The first of the processor's added tokens (`<od>`), as the model's
+    /// meta states it.
+    added_from: u32,
+}
+
+impl Tokens {
+    /// The model's, refused where it states one of them none.
+    fn of_model() -> std::result::Result<Tokens, String> {
+        let added_from = inferlet::meta::meta_value()
+            .get("added_from")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+            .ok_or(
+                "this model's meta states no `added_from`, the first id of the tokens \
+                 Florence-2's processor adds",
+            )?;
+        Ok(Tokens {
+            end: inferlet::tokenizer::role("eos")?,
+            bos: inferlet::tokenizer::role("bos")?,
+            pad: inferlet::tokenizer::token_id("<pad>")
+                .ok_or("this model's tokenizer has no `<pad>`")?,
+            added_from,
+        })
+    }
+}
+
 /// Florence-2's two readings, as the model bound states them.
 struct Florence {
     /// The encoder's output width.
@@ -107,6 +138,7 @@ struct Florence {
     memory: String,
     vocab: u32,
     side: u32,
+    tokens: Tokens,
 }
 
 impl Florence {
@@ -154,17 +186,19 @@ impl Florence {
             memory: memory.name,
             vocab: model::output_vocab_size(),
             side,
+            tokens: Tokens::of_model()?,
         })
     }
 
     async fn answer(&self, ask: &Ask, max_tokens: usize) -> std::result::Result<Said, String> {
+        let Tokens { end, bos, pad, .. } = self.tokens;
         let (prompt, answer) = task::prompt(&ask.text);
         let mut text = model::encode(&prompt);
-        if text.first() != Some(&BOS) {
-            text.insert(0, BOS);
+        if text.first() != Some(&bos) {
+            text.insert(0, bos);
         }
-        if text.last() != Some(&END) {
-            text.push(END);
+        if text.last() != Some(&end) {
+            text.push(end);
         }
         let pipe = Pipeline::new();
         let (image, size) = match &ask.picture {
@@ -175,7 +209,7 @@ impl Florence {
             None => (Vec::new(), (0, 0)),
         };
         let run = image.len() / self.hidden as usize;
-        let mut tokens = vec![PAD; run];
+        let mut tokens = vec![pad; run];
         tokens.extend_from_slice(&text);
 
         let memory = self.encode(&tokens, &image, &pipe).await?;
@@ -190,7 +224,7 @@ impl Florence {
         beside
             .reserve(rows)
             .map_err(|e| format!("reserve the memory's slots: {e}"))?;
-        let mut ids = vec![END, BOS];
+        let mut ids = vec![end, bos];
         let mut logits = self.step(&ids, 0, &memory, rows, [&ws, &beside], &pipe)?;
         let mut finish = Finish::Length;
         while ids.len() - 1 < max_tokens {
@@ -202,7 +236,7 @@ impl Florence {
             }
             let next = argmax(&row);
             ids.push(next);
-            if next == END {
+            if next == end {
                 finish = Finish::Stop;
                 break;
             }
@@ -217,7 +251,9 @@ impl Florence {
         }
         pipe.close();
 
-        let written = task::spelled(&ids, |run| model::decode(run).unwrap_or_default());
+        let written = task::spelled(&ids, self.tokens.added_from, |run| {
+            model::decode(run).unwrap_or_default()
+        });
         let content = match task::answer(&written, answer, size.0, size.1) {
             serde_json::Value::String(text) => text,
             v => v.to_string(),
@@ -231,21 +267,21 @@ impl Florence {
         })
     }
 
-    /// The picture of `bytes` stretched to the square, and its own size
-    /// (width, height).
+    /// The picture of `bytes` stretched to the square (bicubic, as the
+    /// release's processor resamples), and its own size (width, height).
     fn picture(&self, bytes: &[u8]) -> std::result::Result<(media::Frames, (u32, u32)), String> {
-        let blob = inferlet::frames::Blob::from_bytes(bytes, "");
-        let mut frames = media::Frames::decode(&blob).map_err(|e| format!("image: {e}"))?;
-        if frames.count() > 1 {
-            frames = frames.frame(0).map_err(|e| format!("image: {e}"))?;
-        }
-        let size = (frames.width(), frames.height());
-        if size != (self.side, self.side) {
-            frames = frames
-                .resize(self.side, self.side, media::Filter::Bicubic)
-                .map_err(|e| format!("image: {e}"))?;
-        }
-        Ok((frames, size))
+        let stretched = Vision {
+            frame: Frame::Fixed {
+                height: self.side,
+                width: self.side,
+            },
+            filter: media::Filter::Bicubic,
+            prefix: "",
+            pad: "",
+            suffix: "",
+        };
+        let (frames, (height, width)) = stretched.frames(bytes)?;
+        Ok((frames, (width, height)))
     }
 
     /// The tower's rows of the stretched picture `frames`: its mean row,
@@ -336,7 +372,7 @@ impl Florence {
         let ids: Vec<i32> = tokens
             .iter()
             .map(|&t| t as i32)
-            .chain(std::iter::repeat_n(PAD as i32, rows as usize))
+            .chain(std::iter::repeat_n(self.tokens.pad as i32, rows as usize))
             .collect();
         pass.embed(&Channel::from(ids), &Channel::from([0u32, k, k + rows]))?;
         pass.input(1, &self.memory, memory)?;

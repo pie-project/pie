@@ -37,7 +37,8 @@ fn attn(t: &mut Tensors, n: &str, width: usize, q: usize, kv: usize, hd: usize, 
 
 #[test]
 fn gemma2_reads_a_release_whole() {
-    let (vocab, h, layers, q, kv, hd, inter) = (4096, 256, 4, 4, 2, 128, 512);
+    // Gemma 2 2B cut to two layers.
+    let (vocab, h, layers, q, kv, hd, inter) = (256_000, 2304, 2, 8, 4, 256, 9216);
     let mut t = Tensors::new("model.");
     t.put("embed_tokens.weight", &[vocab, h]);
     t.put("norm.weight", &[h]);
@@ -47,13 +48,14 @@ fn gemma2_reads_a_release_whole() {
         attn(&mut t, &n, h, q, kv, hd, false);
         mlp(&mut t, &n, h, inter);
     }
-    reads_whole("gemma2.poem", &["size=mini"], &t.release());
+    reads_whole("gemma2.poem", &["layers=2", "size=2b"], &t.release());
 }
 
 #[test]
 fn gemma3_reads_a_release_whole() {
-    let (vocab, h, layers, q, kv, hd, inter) = (32768, 1024, 6, 8, 2, 128, 2816);
-    let (depth, th, ti, side) = (2, 512, 1024, 224 / 14);
+    // Gemma 3 4B's trunk cut to two layers, beside its whole SigLIP tower.
+    let (vocab, h, layers, q, kv, hd, inter) = (262_208, 2560, 2, 8, 4, 256, 10240);
+    let (depth, th, ti, side) = (27, 1152, 4304, 896 / 14);
     let mut t = Tensors::new("language_model.model.");
     t.put("embed_tokens.weight", &[vocab, h]);
     t.put("norm.weight", &[h]);
@@ -83,7 +85,7 @@ fn gemma3_reads_a_release_whole() {
     t.put("mm_soft_emb_norm.weight", &[th]);
     // Stored input-major: the program reads it turned.
     t.put("mm_input_projection_weight", &[th, h]);
-    reads_whole("gemma3.poem", &["size=mini"], &t.release());
+    reads_whole("gemma3.poem", &["layers=2", "size=4b"], &t.release());
 }
 
 const HEAD_DIM: usize = 256;
@@ -91,9 +93,9 @@ const GLOBAL_HEAD_DIM: usize = 512;
 
 #[test]
 fn gemma4_reads_a_release_whole() {
-    // The simulator's slice: per-layer embeddings, no shared tail, no tower.
+    // E2B's first two layers: per-layer embeddings, no shared tail, no tower.
     let (vocab, h, layers, q, kv, global_kv, inter, full_every, ple) =
-        (512, 256, 2, 2, 1, 1, 256, 5, 256);
+        (262_144, 1536, 2, 8, 1, 1, 6144, 5, 256);
     let mut t = Tensors::new("model.language_model.");
     t.put("embed_tokens.weight", &[vocab, h]);
     t.put("norm.weight", &[h]);
@@ -116,7 +118,11 @@ fn gemma4_reads_a_release_whole() {
     t.linear("per_layer_model_projection", layers * ple, h);
     t.put("per_layer_projection_norm.weight", &[ple]);
     t.put("embed_tokens_per_layer.weight", &[vocab, layers * ple]);
-    reads_whole("gemma4.poem", &["size=sim"], &t.release());
+    reads_whole(
+        "gemma4.poem",
+        &["size=e2b", "layers=2", "vision=false"],
+        &t.release(),
+    );
 }
 
 #[test]

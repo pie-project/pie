@@ -1,9 +1,8 @@
 use crate::Tokenizer;
 
-/// Marker tokens the vocabulary must hold, and markers pinned at an id.
+/// Markers the vocabulary must hold pinned at an id.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Contract {
-    pub markers: Vec<Vec<String>>,
     pub pinned: Vec<(String, u32)>,
 }
 
@@ -77,15 +76,6 @@ pub fn roles<'a>(
 
 impl Contract {
     pub fn verify(&self, tokenizer: &Tokenizer) -> Result<(), Fault> {
-        for group in &self.markers {
-            for marker in group {
-                if tokenizer.token_to_id(marker).is_none() {
-                    return Err(Fault::Missing {
-                        marker: marker.clone(),
-                    });
-                }
-            }
-        }
         for (marker, want) in &self.pinned {
             match tokenizer.token_to_id(marker) {
                 None => {

@@ -3,7 +3,7 @@
 # attention and exact-GELU MLP blocks over full RoPE: one shared
 # `input_layernorm` a block where `c.single_ln`, else `ln_attn` and `ln_mlp`;
 # its head the embedding table where `c.tied`. Read from Hugging Face
-# safetensors by `importers/falcon.star`. Its weights state no dtype: the
+# safetensors by `importers/falcon.poem`. Its weights state no dtype: the
 # deployment's precisions hold them, the table at the compute dtype of the
 # target a deployment imports to (`precisions(target)`).
 
@@ -99,7 +99,6 @@ def falcon(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
@@ -112,8 +111,7 @@ def falcon(c, layers = None):
 # chat template); Falcon 40B (`tiiuae/falcon-40b`), 128 query heads over 8 kv
 # heads, their QKV stored grouped, two norms a block, its head the embedding
 # table (its Instruct release ships no chat template, so it is served here,
-# completions alone); and `mini`, a Falcon 7B miniature, two layers at a test
-# fixture's widths.
+# completions alone).
 D7B = struct(
     layers = 32,
     vocab = 65024,
@@ -160,24 +158,16 @@ SIZES = {
         theta = 10000.0,
         eps = 1e-5,
     ),
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        hidden = 256,
-        q_heads = 4,
-        kv_heads = 1,
-        head_dim = 64,
-        inter = 1024,
-        new_decoder_architecture = False,
-        single_ln = True,
-        tied = True,
-        theta = 10000.0,
-        eps = 1e-5,
-    ),
 }
 
-def model(size = "7b", layers = None, kv_dtype = None):
+def config(size = "7b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Falcon", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "7b", layers = None, kv_dtype = None, **overrides):
     """Falcon of the size `size` names (`SIZES`), `layers` deep where given
     (a miniature reading its checkpoint's first layers), its kv rows at the
     dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return falcon(sized("Falcon", SIZES, size, layers = layers, kv_dtype = kv_dtype))
+    return falcon(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

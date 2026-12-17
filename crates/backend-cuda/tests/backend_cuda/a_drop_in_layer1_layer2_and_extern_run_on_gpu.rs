@@ -242,13 +242,12 @@ fn write_checkpoint(path: &Path, trace: &Trace) {
 
 #[test]
 fn a_drop_in_layer1_ptx_with_graph_patching_matches_baseline_on_gpu() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 
     let base_trace = poem_compiler::catalog::trace_of(
-        "qwen35(size=micro)",
+        "qwen3(layers=2,size=0p6b)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,
@@ -444,8 +443,7 @@ optim(
 
 #[test]
 fn a_layer2_so_plugin_enforces_global_capture_policing_and_abi() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 
@@ -660,8 +658,7 @@ const PieKernelVtable* pie_kernel_bad_abi(void) { return &BAD_ABI_VT; }
 
 #[test]
 fn a_three_replay_gpu_canary_passes_clean_ptx_and_rejects_padding_clobber() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 

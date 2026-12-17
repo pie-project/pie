@@ -7,7 +7,8 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # OmniVoice's tokenizer, Qwen 3's and its markers after: byte-level BPE,
 # 151643 merges' vocabulary then 33 added tokens.
@@ -197,7 +198,6 @@ def omnivoice(c):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"audio": ["codec_dec", "codec_q"]},
     )
 
@@ -225,30 +225,14 @@ SIZES = {
         codec_width = 1024,
         codec_rates = [8, 5, 4, 2, 3],
     ),
-    # A miniature: few layers at narrow widths, for tests.
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        hidden = 256,
-        q_heads = 4,
-        kv_heads = 2,
-        head_dim = 64,
-        inter = 512,
-        theta = 1000000.0,
-        eps = 1e-6,
-        codebooks = 8,
-        audio_vocab = 1025,
-        codec_book = 1024,
-        codec_dim = 64,
-        codec_proj = 256,
-        codec_latent = 128,
-        codec_width = 256,
-        codec_rates = [4, 2],
-    ),
 }
 
-def model(size = "0p6b"):
+def config(size = "0p6b", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("OmniVoice", SIZES, size, overrides = overrides)
+
+def model(size = "0p6b", **overrides):
     """OmniVoice of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("OmniVoice is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return omnivoice(SIZES[size])
+    return omnivoice(config(size = size, **overrides))

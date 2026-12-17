@@ -7,8 +7,8 @@ use poem::{Attn, Operation, Platform, Trace};
 use poem_ir::Ssm;
 
 const FULL: &str = "inkling2(size=mini)-bf16-kv-bf16";
-const MINI: &str = "inkling2(size=mini_l12_e16)-bf16-kv-bf16";
-const MINI_WHOLE: &str = "inkling2(size=mini_l24_e16)-bf16-kv-bf16";
+const MINI: &str = "inkling2(experts=16,layers=12,size=mini)-bf16-kv-bf16";
+const MINI_WHOLE: &str = "inkling2(experts=16,size=mini)-bf16-kv-bf16";
 const MLX: &str = "inkling2(size=mini)-u4g64-kv-bf16";
 
 fn trace(deployment: &str, platform: Platform) -> Trace {

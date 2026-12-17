@@ -10,12 +10,13 @@
 # precisions hold them; imported to a target, the table, the tower and the
 # draft head stay at the compute dtype. Its kv rows are kept at the
 # `kv_dtype` it is given, else at the deployment's kv dtype. A release is
-# read onto it by `importers/granite_docling.star`.
+# read onto it by `importers/granite_docling.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "lora")
+load("./lib/sizes.poem", "sized")
 
 # Granite's tokenizer: byte-level BPE (GPT-2's split), its added tokens past
 # the merges' vocabulary; the markers text and stills are framed with
@@ -249,7 +250,6 @@ def granite_docling(c, layers = None, drafter = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"vision": "tower", "mtp": "mtp"} if drafter == "mtp" else {"vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
@@ -275,35 +275,19 @@ SIZES = {
         mtp_layers = 3,
         vision = struct(hidden = 1152, inter = 4304, heads = 16, depth = 27, grid_side = 32, deepstack = [8, 16, 24], eps = 1e-6),
     ),
-    # Granite-Docling-v2 2B's miniature: its shape at a few layers, for tests and smoke runs, its vision tower and its MTP draft head parts a deployment may serve without.
-    "mini": struct(
-        vocab = 32768,
-        hidden = 2048,
-        layers = 4,
-        q_heads = 16,
-        kv_heads = 4,
-        head_dim = 128,
-        inter = 4096,
-        theta = 10000000.0,
-        eps = 1e-5,
-        embed_scale = 12.0,
-        residual_scale = 0.22,
-        attn_scale = 0.0078125,
-        logits_scaling = 8.0,
-        mtp_layers = 1,
-        vision = struct(hidden = 1152, inter = 4304, heads = 16, depth = 4, grid_side = 16, deepstack = [1, 2, 3], eps = 1e-6),
-    ),
 }
 
-def model(size = "2b", drafter = None, layers = None, kv_dtype = None):
+def config(size = "2b", drafter = None, layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Granite-Docling", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return c
+
+def model(size = "2b", drafter = None, layers = None, kv_dtype = None, **overrides):
     """Granite-Docling of the size `size` names (`SIZES`), drafting by its
     MTP head where `drafter` names it (`"mtp"`), by none where it names none,
     `layers` deep where given (a miniature reading its checkpoint's first
     ones), its kv rows at the dtype `kv_dtype` names (`"e4m3"`), the
     deployment's where none."""
-    if size not in SIZES:
-        fail("Granite-Docling is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
-    return granite_docling(c, layers = layers, drafter = drafter)
+    return granite_docling(config(size = size, drafter = drafter, layers = layers, kv_dtype = kv_dtype, **overrides), drafter = drafter)

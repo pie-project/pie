@@ -119,7 +119,7 @@ const LLAMA_8B_LAYERS: usize = 32;
 #[test]
 fn a_vision_tower_cuts_as_a_trunk_does() {
     let deployment =
-        crate::testing::deployment("glm5_next(size=v53_flash)-vision-u4g64-kv-bf16-tp2");
+        crate::testing::deployment("glm5_next(size=v5p3_flash)-vision-u4g64-kv-bf16-tp2");
     let trace = deployment.trace(Platform::Cuda);
     let shard = |name: &str| {
         &trace
@@ -148,7 +148,7 @@ fn a_vision_tower_cuts_as_a_trunk_does() {
             .filter(|node| poem_ir::Operands::name(&node.op) == "collective.all_reduce")
             .count()
     };
-    let text = crate::testing::deployment("glm5_next(size=v53_flash)-u4g64-kv-bf16-tp2")
+    let text = crate::testing::deployment("glm5_next(size=v5p3_flash)-u4g64-kv-bf16-tp2")
         .trace(Platform::Cuda);
     assert_eq!(
         reduces(&trace),
@@ -168,11 +168,11 @@ const GLM_TOWER_BLOCKS: usize = 24;
 fn a_padded_qkv_split_takes_apart_each_ranks_heads() {
     const WORLD: u64 = 8;
     let split = crate::testing::deployment(
-        "mimo2(size=flash_mini)-e4m3g128a8-mxfp4a8-kv-bf16-tp8@experts=mxfp4a8",
+        "mimo2(experts=8,layers=6,size=flash)-e4m3g128a8-mxfp4a8-kv-bf16-tp8@experts=mxfp4a8",
     )
     .trace(Platform::Cuda);
     let whole = crate::testing::deployment(
-        "mimo2(size=flash_mini)-e4m3g128a8-mxfp4a8-kv-bf16@experts=mxfp4a8",
+        "mimo2(experts=8,layers=6,size=flash)-e4m3g128a8-mxfp4a8-kv-bf16@experts=mxfp4a8",
     )
     .trace(Platform::Cuda);
     let ops = |trace: &poem_ir::Trace| {
@@ -342,10 +342,7 @@ fn inkling_splits_through_its_convolutions_and_biased_attention() {
 /// are cut with its heads.
 #[test]
 fn a_diffusion_transformers_q_and_k_norm_their_shares() {
-    for row in [
-        "wan2(size=mini_d128)-bf16-kv-bf16",
-        "ltx2(size=2p5_mini)-bf16-kv-bf16",
-    ] {
+    for row in ["wan2(size=t2v_1p3b)-bf16-kv-bf16"] {
         let whole = crate::testing::deployment(row).trace(Platform::Cuda);
         let split =
             crate::testing::deployment(&crate::testing::with(row, "-tp2")).trace(Platform::Cuda);
@@ -394,7 +391,7 @@ fn a_diffusion_transformers_q_and_k_norm_their_shares() {
 /// on every rank: split two ways it runs every op one rank does.
 #[test]
 fn a_host_table_is_cut_by_its_rows_and_the_indexer_runs_whole() {
-    const ROW: &str = "qwen38_flash_next(size=mini)-bf16-kv-bf16";
+    const ROW: &str = "qwen4(experts=16,layers=4,size=3p8_flash_next)-bf16-kv-bf16";
     let whole = crate::catalog::deployment(ROW)
         .expect("the one-rank row")
         .trace(Platform::Cuda);
@@ -434,7 +431,7 @@ fn a_host_table_is_cut_by_its_rows_and_the_indexer_runs_whole() {
 #[test]
 fn deepseek_v4_splits_its_weighted_experts_dspark_and_kv_norm() {
     for row in [
-        "deepseek4(size=v41_flash_mini)-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
+        "deepseek4(size=v4p1_flash_mini)-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
         "deepseek4(size=v4_base)-bf16-kv-bf16",
     ] {
         let whole = crate::testing::deployment(row).trace(Platform::Cuda);
@@ -624,7 +621,7 @@ fn a_product_of_two_routes_reads_them_reduced() {
 fn deepseek_v4_cut_by_its_experts_reduces_each_moe_once() {
     use super::infer::Experts;
     use crate::project::{MeshPlan, project_all_stages};
-    const ROW: &str = "deepseek4(size=v41_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8";
+    const ROW: &str = "deepseek4(size=v4p1_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8";
     let dep = crate::testing::deployment(ROW);
     for platform in [Platform::Metal, Platform::Cuda] {
         let whole = (dep.recorded(platform)).unwrap_or_else(|why| panic!("{}", why.0));
@@ -727,7 +724,7 @@ fn heads_the_ranks_cannot_split_leave_their_attention_whole() {
     use crate::project::{MeshPlan, project_all_stages};
     use poem_ir::{Split, Trace};
     let deployment = crate::testing::deployment(
-        "deepseek4(size=v41_flash)-dspark-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
+        "deepseek4(size=v4p1_flash)-dspark-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
     );
     let mut whole = deployment.trace(poem_ir::Platform::Metal);
     for param in &mut whole.params {
@@ -767,7 +764,7 @@ fn heads_the_ranks_cannot_split_leave_their_attention_whole() {
 fn a_dspark_head_is_cut_by_its_vocabulary() {
     use super::infer::Experts;
     use crate::project::{MeshPlan, project_all_stages};
-    const ROW: &str = "deepseek4(size=v41_flash_mini)-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8";
+    const ROW: &str = "deepseek4(size=v4p1_flash_mini)-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8";
     let whole = crate::testing::deployment(ROW)
         .recorded(Platform::Metal)
         .unwrap_or_else(|why| panic!("{}", why.0));

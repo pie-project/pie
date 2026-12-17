@@ -1,21 +1,20 @@
 # Wan 2.1 / 2.2 as a program: `def model(size)` is the program its
 # arguments name (`-a size=t2v_1p3b`), `wan2(c)` the model of dimensions
-# `c`. The Wan video DiT, with, where `c.whole` states them, its
-# UMT5-XXL text encoder and its causal 3D VAE (Wan 2.1's 16-channel or Wan
-# 2.2's residual 48-channel). The denoiser reads its text context zero-padded
-# to 512 rows where it is whole. Its readings: `text` and `vae.decode`,
-# `vae.encode` (a whole model's), `denoise` and `schedule`, the flow schedule
+# `c`. The Wan video DiT, with its UMT5-XXL text encoder and its causal 3D
+# VAE (Wan 2.1's 16-channel or Wan 2.2's residual 48-channel). The denoiser
+# reads its text context zero-padded to 512 rows. Its readings: `text`,
+# `vae.decode`, `vae.encode`, `denoise` and `schedule`, the flow schedule
 # it samples under (a static shift of `c.shift`). Its DiT's and text
 # encoder's projections and table are the group `proj`, held at the
 # deployment's precision; the VAE computes in bf16. Read from a diffusers
-# pipeline (`dit.`, `te.`, `vae.`) or, for a denoiser alone, a bare
-# transformer.
+# pipeline (`dit.`, `te.`, `vae.`).
 
 load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
-load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "layernorm", "rmsnorm", conv_3d = "conv3d")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
-load("./lib/schedules.poem", "experts_by_boundary", "shifted_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "experts_by_boundary", "shifted_flow_sigmas")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_encoders.poem", "t5_encoder")
 load("./lib/text_tokenizers.poem", "UMT5_TOKENIZER")
 
 def embedder(in_dim, dim, act = "silu"):
@@ -143,7 +142,7 @@ def denoiser(c):
     dim = c.dim
     patch_dims = [1, 2, 2]
     patch = c.channels * 4
-    context_len = 512 if c.whole else None
+    context_len = 512
     eps = 1e-6
     s = struct(
         patch_embed = linear(patch, dim, group = "proj", bias = True),
@@ -190,71 +189,21 @@ def denoiser(c):
 
     return module(s, forward)
 
-def text_layer(hidden, heads, head_dim, inter, buckets, max_tokens):
-    """UMT5-XXL encoder layer: relative-bucket self-attention and GeGLU FFN."""
-    inner = heads * head_dim
-    eps = 1e-6
-    s = struct(
-        attn_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, inner, group = "proj"),
-        k = linear(hidden, inner, group = "proj"),
-        v = linear(hidden, inner, group = "proj"),
-        o = linear(inner, hidden, group = "proj"),
-        rel_bias = weight([buckets, heads]),
-        ffn_norm = rmsnorm(hidden, eps = eps),
-        wi_0 = linear(hidden, inter, group = "proj"),
-        wi_1 = linear(hidden, inter, group = "proj"),
-        wo = linear(inter, hidden, group = "proj"),
-    )
-
-    def forward(s, y, arm, rows):
-        table = ops.elemwise.relative_bucket_bias(arm, s.rel_bias, max_tokens, buckets, 128.0, True)
-        x = s.attn_norm(y)
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(s.q(x), rows.perm),
-            ops.gather.pack_rows(s.k(x), rows.perm),
-            ops.gather.pack_rows(s.v(x), rows.perm),
-            rows.csr,
-            rows.csr,
-            head_dim,
-            1.0,
-            ops.attn.relative_bias(table, max_tokens),
-        )
-        y = residual_add(s.o(ops.gather.unpack_rows(o, rows.perm)), y)
-
-        x = s.ffn_norm(y)
-        act = glu(s.wi_0(x), gating.geglu_tanh(), up = s.wi_1(x))
-        return residual_add(s.wo(act), y)
-
-    return module(s, forward)
-
 def text_encoder():
-    """UMT5-XXL text encoder."""
-    hidden = 4096
-    vocab = 256384
-    heads = 64
-    head_dim = 64
-    inter = 10240
-    layers = 24
-    buckets = 32
-    max_tokens = 512
-    eps = 1e-6
-    s = struct(
-        embed = embed(vocab, hidden, dtype.bf16),
-        layers = [text_layer(hidden, heads, head_dim, inter, buckets, max_tokens) for _ in range(layers)],
-        final_norm = rmsnorm(hidden, eps = eps),
+    """UMT5-XXL text encoder, each layer its own relative bias."""
+    return t5_encoder(
+        vocab = 256384,
+        hidden = 4096,
+        heads = 64,
+        head_dim = 64,
+        inter = 10240,
+        layers = 24,
+        buckets = 32,
+        max_tokens = 512,
+        eps = 1e-6,
+        per_layer = True,
+        embed_dtype = dtype.bf16,
     )
-
-    def forward(s, arm):
-        rows = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
-        y = s.embed(arm.tokens())
-        for layer in s.layers:
-            y = layer(y, arm, rows)
-        out = s.final_norm(y)
-        output("hidden", out)
-        return out
-
-    return module(s, forward)
 
 def vae_resnet(c_in, c_out, plane, vdt):
     """Causal 3D VAE residual block with per-conv frame cache."""
@@ -537,23 +486,21 @@ def wan2(c):
     s = struct(
         dit = denoiser(c),
         dit2 = denoiser(c) if two_experts(c) else None,
-        te = text_encoder() if c.whole else None,
-        vae = vae(c, dtype.bf16) if c.whole else None,
-        tokenizer = UMT5_TOKENIZER if c.whole else None,
+        te = text_encoder(),
+        vae = vae(c, dtype.bf16),
+        tokenizer = UMT5_TOKENIZER,
     )
 
     def forward(s, inputs):
-        vae_readings = ["vae.decode", "vae.encode"] if s.vae != None else []
         denoise = ["denoise"] + (["denoise_2"] if s.dit2 != None else [])
-        switch("reading", (["text"] if s.te != None else []) + denoise + vae_readings + ["schedule"])
+        switch("reading", ["text"] + denoise + ["vae.decode", "vae.encode", "schedule"])
         switch("stream", ["latents", "context"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        sigmas = shifted_flow_sigmas(reading("schedule"), 64, c.shift, 1000)
+        sigmas = shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS)
         if s.dit2 != None:
-            experts_by_boundary(sigmas, c.boundary, 1000)
-        if s.te != None:
-            s.te(reading("text"))
+            experts_by_boundary(sigmas, c.boundary, TRAIN_STEPS)
+        s.te(reading("text"))
         # Every expert's token rows, then every expert's voxels: each axis is
         # one stretch of the script.
         denoised = [s.dit(reading("denoise"))]
@@ -561,13 +508,11 @@ def wan2(c):
             denoised.append(s.dit2(reading("denoise_2")))
         for d in denoised:
             output("velocity", ops.conv.unpatchify(d.rows, d.tgrid, d.patch, d.grid))
-        if s.vae != None:
-            s.vae(reading("vae.decode"), reading("vae.encode"))
+        s.vae(reading("vae.decode"), reading("vae.encode"))
 
     return program(
         s,
         forward,
-        dims = c,
         meta = {
             "latent": {
                 "channels": c.channels,
@@ -595,7 +540,6 @@ SIZES = {
         freq_dim = 256,
         shift = 3.0,
         spatial_compression = 8,
-        whole = True,
     ),
     # Wan 2.2 T2V-A14B: two 14B Wan video DiTs over UMT5-XXL, with Wan 2.1's
     # 16-channel VAE. The high-noise expert (`transformer`) denoises the steps
@@ -616,7 +560,6 @@ SIZES = {
         experts = 2,
         boundary = 0.875,
         spatial_compression = 8,
-        whole = True,
     ),
     # Wan 2.2 TI2V-5B: the Wan video DiT over UMT5-XXL, with Wan 2.2's residual
     # 48-channel VAE.
@@ -633,44 +576,15 @@ SIZES = {
         freq_dim = 256,
         shift = 5.0,
         spatial_compression = 16,
-        whole = True,
-    ),
-    # A Wan 2.2 miniature: its denoiser alone, 256 wide.
-    "mini_d128": struct(
-        layers = 2,
-        vocab = 0,
-        dim = 256,
-        heads = 2,
-        head_dim = 128,
-        ffn = 512,
-        dit_layers = 2,
-        channels = 16,
-        text_dim = 64,
-        freq_dim = 256,
-        shift = 5.0,
-        spatial_compression = 16,
-        whole = False,
-    ),
-    # A Wan 2.2 miniature: its denoiser alone, 48 wide.
-    "mini_nano": struct(
-        layers = 2,
-        vocab = 0,
-        dim = 48,
-        heads = 2,
-        head_dim = 24,
-        ffn = 128,
-        dit_layers = 2,
-        channels = 16,
-        text_dim = 64,
-        freq_dim = 32,
-        shift = 5.0,
-        spatial_compression = 16,
-        whole = False,
     ),
 }
 
-def model(size = "t2v_1p3b"):
+def config(size = "t2v_1p3b", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Wan", SIZES, size, overrides = overrides)
+
+def model(size = "t2v_1p3b", **overrides):
     """Wan of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("Wan is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return wan2(SIZES[size])
+    return wan2(config(size = size, **overrides))

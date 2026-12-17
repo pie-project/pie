@@ -1,7 +1,7 @@
 # The Cohere Transcribe family (`CohereLabs/cohere-transcribe-03-2026`):
 # `def model(size, ...)` is the program its arguments name
-# (`-a size=03_2026`), `cohere_transcribe(c)` the model of dimensions `c`,
-# read onto by `importers/cohere_transcribe.star`. A FastConformer
+# (`-a size=2b`), `cohere_transcribe(c)` the model of dimensions `c`,
+# read onto by `importers/cohere_transcribe.poem`. A FastConformer
 # audio encoder (8x depthwise-separable 2D subsampling, Macaron FFN,
 # relative-position self-attention, a GLU depthwise k=9 convolution with
 # BatchNorm, every projection biased) and a pre-LN Transformer seq2seq
@@ -22,6 +22,7 @@ load(
 )
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 NAMES = ["conv0", "conv2", "conv3", "conv5", "conv6"]
 
@@ -146,18 +147,12 @@ def cohere_transcribe(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions, dims = c)
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+    return program(s, forward, precisions = precisions)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Cohere Transcribe (`CohereLabs/cohere-transcribe-03-2026`).
-    "03_2026": struct(
+    "2b": struct(
         vocab = 16384,
         enc_dim = 1280,
         enc_heads = 8,
@@ -174,31 +169,15 @@ SIZES = {
         eps = 1e-5,
         tokenizer_vocab = 16384,
     ),
-    # A miniature: no release, narrow and two layers each side.
-    "mini": struct(
-        vocab = 4096,
-        enc_dim = 256,
-        enc_heads = 4,
-        enc_ffn = 512,
-        enc_layers = 2,
-        conv_kernel = 9,
-        conv_ch = 64,
-        sub_bands = 16,
-        dec_dim = 256,
-        dec_heads = 4,
-        dec_ffn = 512,
-        dec_layers = 2,
-        max_pos = 1024,
-        eps = 1e-5,
-    ),
 }
 
-def model(size = "03_2026", kv_dtype = None):
+def config(size = "2b", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Cohere Transcribe", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "2b", kv_dtype = None, **overrides):
     """Cohere Transcribe of the size `size` names (`SIZES`); its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Cohere Transcribe is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return cohere_transcribe(c)
+    return cohere_transcribe(config(size = size, kv_dtype = kv_dtype, **overrides))

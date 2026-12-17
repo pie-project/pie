@@ -1214,11 +1214,8 @@ mod tests {
             taps: Vec::new(),
             anneal: Default::default(),
         };
-        let trace = |m: &str| {
-            poem_compiler::catalog::parse(m)
-                .unwrap_or_else(|| panic!("{m} parses"))
-                .trace(poem_ir::Platform::Cerebras)
-        };
+        let trace =
+            |m: &str| poem_compiler::testing::deployment(m).trace(poem_ir::Platform::Cerebras);
         let mini = trace("flux2(size=mini)-bf16-kv-bf16");
         keep();
         // compile on load's text and denoise, the stream regime's denoise, the VAE's grid and

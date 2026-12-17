@@ -17,7 +17,7 @@ use poem_ir::Platform;
 fn every_streamed_bank_is_read_through_a_cache() {
     for name in [
         "inkling(experts=8,layers=7,size=small)-u4g64-kv-bf16",
-        "deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        "deepseek4(size=v4p1_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
         "gpt_oss(experts=16,layers=5,size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
         "gpt_oss(drafter=dflash,size=20b)-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4,drafter=u4g64",
     ] {

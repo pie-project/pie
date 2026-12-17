@@ -41,10 +41,11 @@ fn micro() -> Program {
         assert!(entry.contains(from), "the entry states `{from}`");
         entry = entry.replace(from, to);
     }
-    let mut files = vec![(ENTRY.to_string(), entry)];
-    files.extend(poem::star::shared_files(&models).expect("the shared files are read"));
+    let mut files = poem::star::shared_files(&models).expect("the shared files are read");
+    files.retain(|(name, _)| name != ENTRY);
+    files.push((ENTRY.to_string(), entry));
     let source = Source::files(files).expect("the files are held");
-    let args = poem::Args::parse(["size=m25", "layers=4", "experts=16"])
+    let args = poem::Args::parse(["size=m2p5", "layers=4", "experts=16"])
         .expect("the miniature's arguments parse");
     Program::open_with_args(&source, ENTRY, &args).unwrap_or_else(|why| panic!("{why:#}"))
 }

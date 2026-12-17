@@ -221,6 +221,16 @@ impl KvRows {
     pub const fn bytes(self) -> u64 {
         self.data() + self.scales()
     }
+
+    /// The columns a row codes: the width of the head it stands for.
+    #[must_use]
+    pub const fn columns(self) -> u64 {
+        match self {
+            Self::Fp8Mla576 | Self::Mx8 | Self::Nv4 => 512,
+            Self::Fp4Keys => 128,
+            Self::Fp8 { width } => width as u64,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

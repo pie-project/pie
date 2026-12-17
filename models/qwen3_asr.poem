@@ -1,6 +1,6 @@
 # The Qwen3-ASR family (`Qwen/Qwen3-ASR-{0.6B,1.7B}`): `def model(size, ...)`
 # is the program its arguments name (`-a size=1p7b`), `qwen3_asr(c)` the
-# model of dimensions `c`, read onto by `importers/qwen3_asr.star`. A
+# model of dimensions `c`, read onto by `importers/qwen3_asr.poem`. A
 # Whisper-style audio encoder (three strided convolutions over the log-mel,
 # pre-norm layers attending within windows) in front of a dense Qwen3 thinker
 # that reads the encoder's rows in place of its audio tokens' embeddings (the
@@ -13,7 +13,8 @@
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/sizes.poem", "amended", "sized")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # The release's added tokens a clip and a transcript are framed with.
 SPECIALS = {
@@ -36,6 +37,42 @@ TOKENIZER = tokenizer.byte_bpe(
     split = QWEN2_SPLIT_REGEX,
     specials = SPECIALS,
 )
+
+# The languages Qwen3-ASR names, by ISO-639-1 code (Cantonese `yue`,
+# Filipino `fil` and `tl`, as the model card has them).
+LANGUAGES = {
+    "zh": "Chinese",
+    "en": "English",
+    "yue": "Cantonese",
+    "ar": "Arabic",
+    "de": "German",
+    "fr": "French",
+    "es": "Spanish",
+    "pt": "Portuguese",
+    "id": "Indonesian",
+    "it": "Italian",
+    "ko": "Korean",
+    "ru": "Russian",
+    "th": "Thai",
+    "vi": "Vietnamese",
+    "ja": "Japanese",
+    "tr": "Turkish",
+    "hi": "Hindi",
+    "ms": "Malay",
+    "nl": "Dutch",
+    "sv": "Swedish",
+    "da": "Danish",
+    "fi": "Finnish",
+    "pl": "Polish",
+    "cs": "Czech",
+    "fil": "Filipino",
+    "tl": "Filipino",
+    "fa": "Persian",
+    "el": "Greek",
+    "ro": "Romanian",
+    "hu": "Hungarian",
+    "mk": "Macedonian",
+}
 
 def strided_conv(c_out, c_in):
     s = struct(
@@ -222,13 +259,31 @@ def qwen3_asr(c):
     def precisions(target):
         return {"tower": compute(target)}
 
-    return program(s, forward, precisions = precisions, dims = c)
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+    # What the asr driver hears a clip by and spells a transcription with:
+    # Whisper's log-mel (the host computes it from `audio`), the encoder's
+    # chunks and attention windows, and the chat turn a clip sits in, its
+    # `{context}` the request's prompt and `{language}` the language said.
+    meta = {
+        "audio": {
+            "rate": 16000,
+            "mels": c.audio_mels,
+            "n_fft": 400,
+            "hop": 160,
+            "chunk": c.audio_chunk,
+            "window": c.audio_window,
+            "convs": 3,
+        },
+        "transcribe": {
+            "head": "<|im_start|>system\n{context}<|im_end|>\n<|im_start|>user\n<|audio_start|>",
+            "pad": "<|audio_pad|>",
+            "tail": "<|audio_end|><|im_end|>\n<|im_start|>assistant\n",
+            "answer": "language {language}<asr_text>",
+            "unknown_language": "None",
+            "stops": ["<|im_end|>", "<|endoftext|>"],
+            "languages": LANGUAGES,
+        },
+    }
+    return program(s, forward, precisions = precisions, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -280,19 +335,19 @@ SIZES = {
     ),
 }
 
-def model(size = "0p6b", layers = None, audio_layers = None, kv_dtype = None):
+def config(size = "0p6b", layers = None, audio_layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Qwen3-ASR", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    if audio_layers != None:
+        c = amended(c, audio_layers = audio_layers)
+    return c
+
+def model(size = "0p6b", layers = None, audio_layers = None, kv_dtype = None, **overrides):
     """Qwen3-ASR of the size `size` names (`SIZES`); `layers` thinker layers
     and `audio_layers` encoder layers deep where they are given (a miniature
     reading its checkpoint's first layers: `size=1p7b`, `layers=2`,
     `audio_layers=2` is the 1.7B miniature); its kv rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Qwen3-ASR is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    if audio_layers != None:
-        c = amended(c, audio_layers = audio_layers)
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return qwen3_asr(c)
+    return qwen3_asr(config(size = size, layers = layers, audio_layers = audio_layers, kv_dtype = kv_dtype, **overrides))

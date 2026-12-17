@@ -1352,8 +1352,7 @@ mod tests {
             taps: Vec::new(),
             anneal: Default::default(),
         };
-        let t = poem_compiler::catalog::parse("flux2(size=mini)-bf16-kv-bf16")
-            .unwrap()
+        let t = poem_compiler::testing::deployment("flux2(size=mini)-bf16-kv-bf16")
             .trace(poem_ir::Platform::Cerebras);
         let l = crate::kernels_cerebras::compile::stream::gemm::lower(&t, &o, &[])
             .unwrap_or_else(|e| panic!("{e}"));

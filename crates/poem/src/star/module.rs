@@ -860,7 +860,8 @@ def forward(s, inputs):
     logits = ops.linear.matmul(x, s.head)
     output("logits", logits)
 
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "#;
 
         let modern_src = r#"
@@ -890,7 +891,8 @@ def forward(s, inputs):
         x = l(x)
     output("logits", s.head(x))
 
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "#;
 
         let t_manual = traced(&[("m.poem", manual_src)]).unwrap_or_else(|e| panic!("{e:#}"));
@@ -924,7 +926,8 @@ def forward(s, inputs):
     _ = linear(8, 8, dtype.bf16)
     output("logits", s.e(inputs.tokens()))
 
-MODEL = model(struct(e = embed(8, 8, dtype.bf16)), forward)
+def model():
+    return program(struct(e = embed(8, 8, dtype.bf16)), forward)
 "#;
         let err = format!("{:#}", traced(&[("m.poem", bad_fwd)]).unwrap_err());
         assert!(
@@ -934,7 +937,8 @@ MODEL = model(struct(e = embed(8, 8, dtype.bf16)), forward)
 
         let bad_decl = r#"
 _ = ops.elemwise.fill(None, 1.0)
-MODEL = model(struct(), lambda s, inputs: None)
+def model():
+    return program(struct(), lambda s, inputs: None)
 "#;
         let err = format!("{:#}", traced(&[("m.poem", bad_decl)]).unwrap_err());
         assert!(
@@ -956,7 +960,8 @@ def forward(s, inputs):
     x = s.embed(inputs.tokens())
 {body}
     output("logits", s.head(ops.gather.rows(y, inputs.readout_rows())))
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "#
             )
         };
@@ -1026,7 +1031,8 @@ def forward(s, inputs):
         x = l.down(l.up(x))
     output("logits", s.head(x))
 
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "#;
         let trace = traced(&[
             (

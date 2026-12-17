@@ -305,7 +305,9 @@ impl Inner {
         pinned: Option<WorkerId>,
         open: &Arc<AtomicBool>,
     ) -> Result<(ReqId, TokenRx, WorkerId), SessionError> {
-        if let ClientMessage::LaunchProcess { props, session, .. } = &mut input.message {
+        if let ClientMessage::LaunchProcess { props, session, .. }
+        | ClientMessage::Serve { props, session, .. } = &mut input.message
+        {
             client::props::from_client(props).map_err(SessionError::Launch)?;
             client::props::check_session(session.as_deref()).map_err(SessionError::Launch)?;
         }

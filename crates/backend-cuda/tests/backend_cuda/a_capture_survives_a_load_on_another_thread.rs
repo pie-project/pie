@@ -46,8 +46,7 @@ fn capture_beside(beside: impl FnOnce()) -> Result<(), String> {
 
 #[test]
 fn a_capture_survives_a_load_on_another_thread() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let cases: [(&str, fn()); 6] = [

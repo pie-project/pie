@@ -1,5 +1,5 @@
 # Qwen 3 Embedding & Reranker as a program: `def model(size, ...)` is the
-# program its arguments name (`-a size=qwen3_embedding_0p6b`), `qwen3_embed(c)`
+# program its arguments name (`-a size=embedding_0p6b`), `qwen3_embed(c)`
 # the model of dimensions `c`. A causal Qwen 3 dense trunk (per-head q and k
 # RMS norms, full RoPE, a SwiGLU MLP). An embedder (`c.reranker` False) emits
 # each lane's L2-normalized pooled hidden state as `"embeddings"`, one row a
@@ -16,10 +16,9 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/pool.poem", "pooled", "pooled_embedding")
-load("./qwen25.poem", QWEN25_SPECIALS = "SPECIALS")
-load("./qwen3.poem", "SPECIALS", "TOKENIZER")
 load("./lib/rope.poem", _yarn = "yarn")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "QWEN25_SPECIALS", "QWEN2_SPLIT_REGEX", "QWEN3_SPECIALS", "QWEN3_TOKENIZER")
 
 NATIVE = 32768
 
@@ -30,7 +29,7 @@ EMBED_TOKENIZER = tokenizer.byte_bpe(
     vocab = 151669,
     split = QWEN2_SPLIT_REGEX,
     nfc = True,
-    specials = SPECIALS,
+    specials = QWEN3_SPECIALS,
     roles = {"eos": "<|endoftext|>"},
 )
 
@@ -77,18 +76,16 @@ def decoder_layer(c):
 # (`embed_tokens.weight`, `layers.{l}.*`, `norm.weight`), Qwen3-Reranker
 # releases keep it (and `lm_head.weight` where the head is untied).
 
-def qwen3_embed(c, layers = None, yarn = None):
-    """The Qwen 3 embedder or reranker of dimensions `c`, `layers` deep
-    (`c.layers` if none), its context stretched `yarn` times where a factor
-    is given."""
-    layers = layers or c.layers
+def qwen3_embed(c, yarn = None):
+    """The Qwen 3 embedder or reranker of dimensions `c`, its context
+    stretched `yarn` times where a factor is given."""
     rope_cfg = _yarn(struct(yarn = yarn), NATIVE)
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = linear(c.hidden, c.vocab, group = "head") if (c.reranker and not c.tied) else None,
-        layers = [decoder_layer(c) for _ in range(layers)],
+        layers = [decoder_layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        tokenizer = getattr(c, "tokenizer", None) or (TOKENIZER if c.reranker else EMBED_TOKENIZER),
+        tokenizer = getattr(c, "tokenizer", None) or (QWEN3_TOKENIZER if c.reranker else EMBED_TOKENIZER),
     )
 
     def forward(s, inputs):
@@ -115,22 +112,15 @@ def qwen3_embed(c, layers = None, yarn = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         # Over FP8, e4m3 activations in 1x128 blocks.
         acts = [dtype.e4m3g128a8],
     )
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
-
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Qwen3-Embedding-0.6B (`Qwen/Qwen3-Embedding-0.6B`): last-token pooled.
-    "qwen3_embedding_0p6b": struct(
+    "embedding_0p6b": struct(
         layers = 28,
         vocab = 151669,
         hidden = 1024,
@@ -145,7 +135,7 @@ SIZES = {
         norm_eps = 1e-6,
     ),
     # Qwen3-Embedding-4B (`Qwen/Qwen3-Embedding-4B`): last-token pooled.
-    "qwen3_embedding_4b": struct(
+    "embedding_4b": struct(
         layers = 36,
         vocab = 151665,
         hidden = 2560,
@@ -161,7 +151,7 @@ SIZES = {
         tokenizer = EMBED_TOKENIZER_151665,
     ),
     # Qwen3-Embedding-8B (`Qwen/Qwen3-Embedding-8B`): last-token pooled.
-    "qwen3_embedding_8b": struct(
+    "embedding_8b": struct(
         layers = 36,
         vocab = 151665,
         hidden = 4096,
@@ -177,7 +167,7 @@ SIZES = {
         tokenizer = EMBED_TOKENIZER_151665,
     ),
     # Qwen3-Reranker-0.6B (`Qwen/Qwen3-Reranker-0.6B`): its last token's logits.
-    "qwen3_reranker_0p6b": struct(
+    "reranker_0p6b": struct(
         layers = 28,
         vocab = 151669,
         hidden = 1024,
@@ -192,7 +182,7 @@ SIZES = {
         norm_eps = 1e-6,
     ),
     # Qwen3-Reranker-4B (`Qwen/Qwen3-Reranker-4B`): its last token's logits.
-    "qwen3_reranker_4b": struct(
+    "reranker_4b": struct(
         layers = 36,
         vocab = 151669,
         hidden = 2560,
@@ -208,7 +198,7 @@ SIZES = {
     ),
     # Qwen3-Reranker-8B (`Qwen/Qwen3-Reranker-8B`): its last token's logits,
     # through its own head.
-    "qwen3_reranker_8b": struct(
+    "reranker_8b": struct(
         layers = 36,
         vocab = 151669,
         hidden = 4096,
@@ -222,32 +212,16 @@ SIZES = {
         theta = 1000000.0,
         norm_eps = 1e-6,
     ),
-    # Qwen 3 Embedding at a miniature's widths: two layers over a 4096-row table.
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        hidden = 256,
-        q_heads = 4,
-        kv_heads = 2,
-        head_dim = 64,
-        inter = 512,
-        tied = True,
-        reranker = False,
-        pooling = "last",
-        theta = 1000000.0,
-        norm_eps = 1e-6,
-    ),
 }
 
-def model(size = "qwen3_embedding_0p6b", layers = None, kv_dtype = None):
+def config(size = "embedding_0p6b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Qwen 3 Embedding", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "embedding_0p6b", layers = None, kv_dtype = None, **overrides):
     """Qwen 3 Embedding of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Qwen 3 Embedding is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return qwen3_embed(c, layers = layers)
+    return qwen3_embed(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

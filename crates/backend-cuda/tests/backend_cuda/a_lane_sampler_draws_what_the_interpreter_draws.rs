@@ -358,8 +358,7 @@ fn state_masks() {
 #[test]
 fn a_lane_sampler_draws_what_the_interpreter_draws() {
     state_masks();
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     for rank in [false, true] {
@@ -383,8 +382,7 @@ fn a_lane_sampler_draws_what_the_interpreter_draws() {
 #[test]
 fn a_wide_fire_s_lanes_draw_what_the_interpreter_draws() {
     state_masks();
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     // The device's units, read in its context.

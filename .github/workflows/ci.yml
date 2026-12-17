@@ -97,20 +97,28 @@ jobs:
       # `--all-targets` so benches and `tests/*.rs` that stopped compiling
       # are red here rather than nowhere.
       - name: cargo build (all targets)
-        run: cargo build --workspace --all-targets --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda
-      # nextest runs the test binaries side by side, where `cargo test` runs
-      # them one after another. It tests the package set the build above
-      # built, so it links what is already compiled rather than unifying
-      # features anew. inferlet holds the workspace's one doctest.
+        id: workspace-build
+        shell: bash
+        run: |
+          cargo build --workspace --all-targets --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda \
+            --message-format=json-render-diagnostics |
+            jq -ers '
+              map(select(.reason == "compiler-artifact" and .target.name == "backend_cerebras"
+                and .target.kind == ["lib"] and .profile.test and .executable != null))
+              | if length == 1 then .[0].executable
+                else error("expected one backend_cerebras unit test binary") end
+            ' > "$RUNNER_TEMP/backend-cerebras-test"
+      # The unit tests share the planner cache within one process. Run the
+      # binary from the workspace build so it uses the same features.
+      - name: test backend-cerebras (unit)
+        timeout-minutes: 60
+        working-directory: crates/backend-cerebras
+        run: /usr/bin/time -v timeout --kill-after=10s 59m "$(cat "$RUNNER_TEMP/backend-cerebras-test")" --test-threads=2
+      # nextest keeps the other binaries running side by side.
       # Left out: backend-xla's a_masked_prompt_runs_the_ladders_programs lays
       # every ladder program of a 0.8B hybrid over a dry device, 14.7 GB
       # resident at its peak, past what a 16 GB runner holds beside the other
       # binaries (it lost the runner); the TPU gate runs it.
-      # backend-cerebras's own tests run in one process, as `cargo test` runs them: most
-      # of them plan the shipping models (`target::searched`), a floorplan
-      # search of minutes each that the one process keeps for every later
-      # test. Under nextest, a process to a test, each searched them again:
-      # 4 to 8 minutes a test.
       # A build of pie builds no wasm: the tests that boot on a stock policy
       # or read a driver read these, staged in the checkout.
       - name: drivers, inferlets and policies
@@ -118,15 +126,13 @@ jobs:
           bash scripts/build-drivers.sh
           bash scripts/build-inferlets.sh
           bash scripts/build-policies.sh
-      - name: cargo test
+      # backend-cerebras's unit tests run in their own step above; its
+      # integration tests plan full models and stay off this runner.
+      - name: test workspace with nextest
+        if: ${{ !cancelled() && steps.workspace-build.outcome == 'success' }}
         run: |
-          cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --no-fail-fast \
-            -E 'not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs)) & not (package(backend-cerebras) & kind(lib))'
-          # (its binary as the build above made it: `cargo test -p` would
-          # unify features anew and rebuild)
-          bin=$(cargo test --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --lib --no-run --message-format=json \
-            | jq -r 'select(.profile.test and .target.name == "backend_cerebras") | .executable')
-          (cd crates/backend-cerebras && "$bin")
+          cargo nextest run --workspace --exclude pie-server-py --exclude pie-server-node --exclude backend-cuda --exclude backend-cerebras --no-fail-fast \
+            -E 'not (package(backend-xla) & test(=a_prompt_length_reuses_its_programs::a_masked_prompt_runs_the_ladders_programs))'
           cargo test --doc -p inferlet
       # The C library from C: its header compiles warning-free, its version
       # matches the library's, and a refused boot reports why.
@@ -204,7 +210,7 @@ jobs:
           python -m pip install -e ../client dist/*.whl
           python -c "from pie import _engine, server; from pie.config import Config; print(Config().to_toml()); assert all((server._SHARE_DIR / f).is_file() for f in ('policies/default.wasm', 'drivers/chatml.wasm', 'models/qwen35.poem')), 'the wheel ships no share/pie'"
           python -c "import asyncio, pie.server as s; asyncio.run(s.Server(s.Config()).__aenter__())" 2>&1 | grep -q 'config' && echo "a bad config is refused"
-          [ ! -d ../../../importers ] || python -c "from pie import server; assert any((server._SHARE_DIR / 'importers').glob('*.star')), 'the wheel ships no importers'"
+          python -c "from pie import server; assert any((server._SHARE_DIR / 'importers').glob('*.poem')), 'the wheel ships no importers'"
 
   # `examples/` is its own workspace, so `cargo build --workspace` never
   # touches the inferlet library's only consumers.
@@ -310,7 +316,7 @@ jobs:
         working-directory: packages/kotlin
 
   browser:
-    name: "browser: wasm32 lint → Tint → serve in Chromium"
+    name: "browser: wasm32 lint → serve in Chromium"
     needs: languages
     runs-on: ubuntu-latest
     steps:
@@ -351,24 +357,24 @@ jobs:
       - run: |
           npm install --prefix tests/browser/tools playwright@1.63.0
           npx --prefix tests/browser/tools playwright install --with-deps chromium
-      - name: wasm32 lint
-        run: ./scripts/browser-check.sh
-      - name: kernels through Tint
-        run: |
-          cargo run -q -p backend-gpu --features wgsl --example dump_wgsl -- crates/backend-gpu/tools/wgsl
-          node tests/browser/tools/headless.mjs . crates/backend-gpu/tools/wgsl-check.html --timeout 900000
-        env:
-          PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
-      # The tab boots a random-weight miniature on SwiftShader; the artifact
-      # is what `ztensor import --arch qwen35.poem -a size=tiny` packs, served
-      # by the same architecture and arguments (`arch=`, `args=`).
+      - uses: taiki-e/install-action@nextest
+      - name: wasm32, native and JavaScript lint
+        run: ./scripts/browser-check.sh lint
+      - name: test native WebGPU
+        run: ./scripts/browser-check.sh test
+      - name: build and run native WebGPU doctests
+        run: ./scripts/browser-check.sh doctest
+      # The tab boots a random-weight miniature on SwiftShader: Qwen 3.5 at
+      # the widths its arguments state over its 0.8B, the artifact what
+      # `ztensor import --arch qwen35.poem` packs under them, served by the
+      # same architecture and arguments (`arch=`, `args=`).
       - name: serve in Chromium
         run: |
           [[ -x ~/.cargo/bin/wasm-bindgen ]] || cargo install wasm-bindgen-cli --locked --version "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')"
           cargo build --release -p ztensor-cli
           python3 scripts/tiny_qwen35.py "$RUNNER_TEMP/snapshot" --tokenizer ~/qwen35-tokenizer
           mkdir -p tests/browser/models
-          target/release/ztensor import "$RUNNER_TEMP/snapshot" --arch qwen35.poem -a size=tiny -a dtype=u4g64 --out tests/browser/models/tiny.wgpu.zt
+          target/release/ztensor import "$RUNNER_TEMP/snapshot" --arch qwen35.poem -a size=d0p8b -a vision=false -a hidden=256 -a layers=4 -a q_heads=4 -a head_dim=64 -a rotary_dim=32 -a k_heads=4 -a v_heads=8 -a inter=512 -a trunk_dtype=u4g64 --out tests/browser/models/tiny.zt
           ./packages/javascript/server-web/build.sh release
           mkdir -p "$RUNNER_TEMP/lang-root"
           for l in python javascript; do tar xzf "$RUNNER_TEMP/languages/pie-language-$l.tar.gz" -C "$RUNNER_TEMP/lang-root"; done
@@ -376,16 +382,41 @@ jobs:
           # SwiftShader is too slow to time the roofline rates on (a measuring
           # tab ran past the 900 s timeout): the tabs measure nothing
           # (`measure = false`, each rate served by the estimate), so their
-          # budget holds only the model and its pools, as before.
+          # budget holds only the model and its pools.
           # The pages are independent, and each spends minutes in SwiftShader
           # on one core: they open side by side.
           # Temporary: the load times resident_workgroups even with measure = false
           # (~870 s on SwiftShader); the timeout goes back to 900 s once that's fixed.
           node tests/browser/tools/headless.mjs . --timeout 1800000 \
-            "tests/browser/transport.html?n=20&model=models/tiny.wgpu.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22tiny%22%2C%22dtype%22%3A%22u4g64%22%7D" \
-            "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.wgpu.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22tiny%22%2C%22dtype%22%3A%22u4g64%22%7D&config=budget_device%20%3D%20%221GiB%22%2C%20measure%20%3D%20false" \
-            "tests/browser/server.html?model=models/tiny.wgpu.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22tiny%22%2C%22dtype%22%3A%22u4g64%22%7D&measure=false" \
-            "tests/browser/chat.html?model=models/tiny.wgpu.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22tiny%22%2C%22dtype%22%3A%22u4g64%22%7D&measure=false"
+            "tests/browser/transport.html?n=20&model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%2C%22trunk_dtype%22%3A%22u4g64%22%7D" \
+            "tests/browser/index.html?auto&max_tokens=4&model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%2C%22trunk_dtype%22%3A%22u4g64%22%7D&config=budget_device%20%3D%20%221GiB%22%2C%20measure%20%3D%20false" \
+            "tests/browser/server.html?model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%2C%22trunk_dtype%22%3A%22u4g64%22%7D&measure=false" \
+            "tests/browser/chat.html?model=models/tiny.zt&arch=qwen35.poem&args=%7B%22size%22%3A%22d0p8b%22%2C%22vision%22%3Afalse%2C%22hidden%22%3A256%2C%22layers%22%3A4%2C%22q_heads%22%3A4%2C%22head_dim%22%3A64%2C%22rotary_dim%22%3A32%2C%22k_heads%22%3A4%2C%22v_heads%22%3A8%2C%22inter%22%3A512%2C%22trunk_dtype%22%3A%22u4g64%22%7D&measure=false"
+        env:
+          PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
+
+  browser-tint:
+    name: "browser: validate WGSL through Tint"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          features: wgpu
+          cache-key: ${{ runner.os }}-tint
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: bash scripts/ci/disable-microsoft-apt-source.sh
+      - run: |
+          npm install --prefix tests/browser/tools playwright@1.63.0
+          npx --prefix tests/browser/tools playwright install --with-deps chromium
+      - name: compile WGSL exporter
+        run: cargo build -p backend-gpu --features wgsl --example dump_wgsl
+      - name: kernels through Tint
+        run: |
+          target/debug/examples/dump_wgsl crates/backend-gpu/tools/wgsl
+          node tests/browser/tools/headless.mjs . crates/backend-gpu/tools/wgsl-check.html --timeout 900000
         env:
           PIE_CHROME_ARGS: --use-webgpu-adapter=swiftshader --enable-unsafe-swiftshader
 

@@ -1,5 +1,5 @@
 # TimesFM 2.0 and 2.5 as a program: `def model(size, ...)` is the program its
-# arguments name (`-a size=timesfm_2p5_200m`), `timesfm2(c)` the model of
+# arguments name (`-a size=2p5_200m`), `timesfm2(c)` the model of
 # dimensions `c`. A patched causal decoder-only time-series Transformer: SiLU
 # residual patch input blocks, per-dimension softplus query scaling, causal
 # paged self-attention, ReLU MLPs and residual forecast heads (2.0: NoPE, a
@@ -17,6 +17,7 @@
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "relu", "residual_add")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head")
+load("./lib/sizes.poem", "sized")
 
 def per_dim_scale(q, scaling, head_dim):
     """Per-head-dimension query scaling `softplus(s) / (ln(2) * sqrt(head_dim))`."""
@@ -141,20 +142,13 @@ def timesfm2(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # timesfm-2.0-500m: the release's dimensions.
-    "timesfm_2p0_500m": struct(
+    "2p0_500m": struct(
         layers = 50,
         hidden = 1280,
         heads = 16,
@@ -177,7 +171,7 @@ SIZES = {
         eps = 1e-6,
     ),
     # timesfm-2.5-200m: the release's dimensions.
-    "timesfm_2p5_200m": struct(
+    "2p5_200m": struct(
         layers = 20,
         hidden = 1280,
         heads = 16,
@@ -199,40 +193,16 @@ SIZES = {
         theta = 10000.0,
         eps = 1e-6,
     ),
-    # timesfm2-mini: a miniature of the family at test widths.
-    "mini": struct(
-        layers = 2,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 256,
-        patch_len = 32,
-        horizon_len = 32,
-        num_quantiles = 10,
-        quantile_horizon_len = 64,
-        freq_size = 0,
-        qkv_packed = True,
-        attn_bias = False,
-        mlp_bias = False,
-        out_bias = False,
-        qk_norm = True,
-        post_norms = True,
-        mlp_layernorm = False,
-        rotary = True,
-        theta = 10000.0,
-        eps = 1e-6,
-    ),
 }
 
-def model(size = "timesfm_2p5_200m", layers = None, kv_dtype = None):
+def config(size = "2p5_200m", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("TimesFM 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "2p5_200m", layers = None, kv_dtype = None, **overrides):
     """TimesFM 2 of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("TimesFM 2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return timesfm2(c, layers = layers)
+    return timesfm2(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides), layers = layers)

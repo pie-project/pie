@@ -365,9 +365,9 @@ fn a_lane_parked_to_disk_serves_the_never_parked_logits() {
         return;
     }
     let parked: Vec<Kind> = [
-        "qwen35(size=micro)",
+        "qwen3(layers=2,size=0p6b)",
         "gemma4(layers=1,size=e4b,vision=false)",
-        "qwen35(size=tiny)",
+        "qwen35(layers=4,size=d0p8b)",
     ]
     .into_iter()
     .flat_map(check)

@@ -105,7 +105,8 @@ impl ForwardHybrid for DoubleBlock {
             HEAD_DIM,
             SM_SCALE,
             RaggedMask::GroupBlockDiagonal,
-        );
+        )
+        .unwrap();
         let o = ops::gather::unpack_rows(&o, &perm);
         let (o_txt, o_img) = (
             o.on(fact::switch_is("stream", "text")),

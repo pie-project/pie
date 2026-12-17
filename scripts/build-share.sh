@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fill a `share/pie` with what pie reads: the policies, the drivers and the
 # runtime's own inferlets, built, the models, and the importers `ztensor
-# import` reads a release by (where the checkout has them). Every package and archive ships one, and
+# import` reads a release by. Every package and archive ships one, and
 # `crates/daemon/src/paths.rs` says where pie looks for it.
 #
 #   scripts/build-share.sh SHARE_DIR     e.g. <prefix>/share/pie
@@ -21,9 +21,8 @@ mkdir -p "$out/models"
 cp "$root"/models/*.poem "$out/models/"
 cp -R "$root/models/lib" "$out/models/lib"
 echo "== models in $out/models"
-if [ -d "$root/importers" ]; then
-  mkdir -p "$out/importers"
-  (cd "$root/importers" && find . -name '*.star' | tar -cf - -T -) | (cd "$out/importers" && tar -xf -)
-  echo "== importers in $out/importers"
-fi
+mkdir -p "$out/importers"
+(cd "$root/importers" && find . -name '*.poem' | tar -cf - -T -) | (cd "$out/importers" && tar -xf -)
+test -f "$out/importers/lib/codec.poem"
+echo "== importers in $out/importers"
 python3 "$root/scripts/build-path-audit.py" "$out"

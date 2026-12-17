@@ -1,5 +1,3 @@
-#![allow(clippy::too_many_arguments)]
-
 pub mod args;
 pub mod declare;
 pub mod fact;
@@ -22,6 +20,7 @@ pub use args::{Arg, Args};
 pub use declare::*;
 pub use fact::Predicate;
 pub use forward::*;
+#[cfg(any(test, feature = "test-support"))]
 pub use ops::elemwise::ModulateForm;
 pub use poem_ir::{
     Attn, BlockDrafter, CacheRow, Collective, ConvOut, Def, Dim, Dtype, Elemwise, GateActivation,

@@ -137,7 +137,7 @@ test-slot-fill = []
 # Tests read releases as `ztensor import` does.
 checkpoint = { path = "../checkpoint", features = ["import"] }
 tempfile = "3"
-policy = { path = "../policy", default-features = false, features = ["testing"] }
+policy-testing = { path = "../policy-testing" }
 wasmtime = { version = "49", default-features = false, features = ["wat"] }
 
 [lints]

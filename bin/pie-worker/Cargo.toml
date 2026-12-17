@@ -49,7 +49,7 @@ comm = { path = "../../crates/comm" }
 controller = { path = "../../crates/controller" }
 engine = { path = "../../crates/engine" }
 gateway = { path = "../../crates/gateway" }
-poem = { package = "pie-poem", path = "../../crates/poem" }
+poem = { package = "pie-poem", path = "../../crates/poem", features = ["test-support"] }
 poem-compiler = { package = "pie-poem-compiler", path = "../../crates/poem-compiler" }
 poem-ir = { package = "pie-poem-ir", path = "../../crates/poem-ir" }
 pool = { path = "../../crates/pool" }

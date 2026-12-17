@@ -1,6 +1,6 @@
 # The Qwen3-TTS family (12 Hz): `def model(size, ...)` is the program its
 # arguments name (`-a size=1p7b`), `qwen3_tts(c)` the model of dimensions
-# `c`, read onto by `importers/qwen3_tts.star`. The talker (a dense Qwen3
+# `c`, read onto by `importers/qwen3_tts.poem`. The talker (a dense Qwen3
 # stack over text and summed codec codes), the code predictor reading out
 # the later codebooks through a bank of heads, and the speech tokenizer's
 # codec (quantizer, prenet, decoder), each its own reading. The talker's
@@ -11,7 +11,8 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "copy", "residual_add", _snake = "snake")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "standardize")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/sizes.poem", "amended", "sized")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # Qwen3-TTS's tokenizer, Qwen's: byte-level BPE over its `vocab.json` and
 # `merges.txt`, 151643 merged pieces, then the added tokens its
@@ -359,13 +360,60 @@ def qwen3_tts(c):
             return {"dense": compute(target), "talker": dtype.u8g64}
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions, dims = c)
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+    # What the guest that speaks through it reads: the codec's control codes
+    # (the release's `talker_config.codec_*_id`), the audio's rate and a
+    # frame's samples, how far a decode reads back (the decoder's causal
+    # reach, 10 frames) and the frames of a stream's first and later pieces,
+    # the speakers (each one's codec id, and the dialect it speaks its
+    # language in) and languages by the release's ids, the turn the talker
+    # reads and its markers, and the release's sampling.
+    meta = {
+        "codec": {
+            "pad": 2148,
+            "bos": 2149,
+            "eos": 2150,
+            "think": 2154,
+            "no_think": 2155,
+            "think_bos": 2156,
+            "think_eos": 2157,
+        },
+        "rate": 24000,
+        "frame_samples": 1920,
+        "pacing": {"context": 10, "first": 18, "least": 20},
+        "speakers": {
+            "serena": {"id": 3066},
+            "vivian": {"id": 3065},
+            "uncle_fu": {"id": 3010},
+            "ryan": {"id": 3061},
+            "aiden": {"id": 2861},
+            "ono_anna": {"id": 2873},
+            "sohee": {"id": 2864},
+            "eric": {"id": 2875, "dialect": {"language": "zh", "id": 2062}},
+            "dylan": {"id": 2878, "dialect": {"language": "zh", "id": 2074}},
+        },
+        "default_speaker": "ryan",
+        "languages": {
+            "zh": {"name": "chinese", "id": 2055},
+            "en": {"name": "english", "id": 2050},
+            "de": {"name": "german", "id": 2053},
+            "it": {"name": "italian", "id": 2070},
+            "pt": {"name": "portuguese", "id": 2071},
+            "es": {"name": "spanish", "id": 2054},
+            "ja": {"name": "japanese", "id": 2058},
+            "ko": {"name": "korean", "id": 2064},
+            "fr": {"name": "french", "id": 2061},
+            "ru": {"name": "russian", "id": 2069},
+        },
+        "prompt": {
+            "open": "<|im_start|>assistant\n",
+            "close": "<|im_end|>\n<|im_start|>assistant\n",
+            "pad": "<tts_pad>",
+            "text_bos": "<tts_text_bos>",
+            "text_eos": "<tts_text_eod>",
+        },
+        "sampling": {"temperature": 0.9, "top_k": 50, "repetition_penalty": 1.05},
+    }
+    return program(s, forward, precisions = precisions, meta = meta)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -453,19 +501,21 @@ SIZES = {
     ),
 }
 
-def model(size = "0p6b", layers = None, pred_layers = None, codec_layers = None):
+def config(size = "0p6b", layers = None, pred_layers = None, codec_layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Qwen3-TTS", SIZES, size, layers = layers, overrides = overrides)
+    if pred_layers != None:
+        c = amended(c, pred_layers = pred_layers)
+    if codec_layers != None:
+        c = amended(c, codec_layers = codec_layers)
+    return c
+
+def model(size = "0p6b", layers = None, pred_layers = None, codec_layers = None, **overrides):
     """Qwen3-TTS of the size `size` names (`SIZES`); its talker `layers`,
     its code predictor `pred_layers` and its codec decoder `codec_layers`
     deep where they are given (a miniature reading its checkpoint's first
     layers: `size=1p7b`, each 2, is the 1.7B miniature). Its kv rows are
     held bf16."""
-    if size not in SIZES:
-        fail("Qwen3-TTS is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    if pred_layers != None:
-        c = amended(c, pred_layers = pred_layers)
-    if codec_layers != None:
-        c = amended(c, codec_layers = codec_layers)
-    return qwen3_tts(c)
+    return qwen3_tts(config(size = size, layers = layers, pred_layers = pred_layers, codec_layers = codec_layers, **overrides))

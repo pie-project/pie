@@ -80,10 +80,10 @@ pub fn build_with<P>(
         out.tokens.extend_from_slice(ids);
         out.end();
     } else if let Some(raw) = &req.raw_prompt {
-        out.tokens.extend(encode(&[(Mark::Control, raw)]));
+        out.tokens.extend(encode(&[(Mark::Control, raw)])?);
         out.end();
     } else {
-        out.push(&template::open(effort(req)?, &req.tools), encode);
+        out.push(&template::open(effort(req)?, &req.tools), encode)?;
         out.end();
         // Told not to preserve thinking, the encoder drops the reasoning of
         // every turn before the last user's.
@@ -94,13 +94,13 @@ pub fn build_with<P>(
         .map_or(&[][..], |user| &req.messages[..user]);
         for m in in_call_order(&req.messages) {
             match m.role {
-                Role::System => out.push(&template::system(texts(m)), encode),
+                Role::System => out.push(&template::system(texts(m)), encode)?,
                 Role::User => {
                     let [head, end] = template::user();
-                    out.push(&[head], encode);
+                    out.push(&[head], encode)?;
                     for part in &m.parts {
                         match part {
-                            Part::Text(text) => out.push(&[template::text(text)], encode),
+                            Part::Text(text) => out.push(&[template::text(text)], encode)?,
                             Part::Image(i) => {
                                 let (span, image) = see(&m.images[*i])?;
                                 out.at.push(out.tokens.len() as u32 + span.run);
@@ -109,7 +109,7 @@ pub fn build_with<P>(
                             }
                         }
                     }
-                    out.push(&[end], encode);
+                    out.push(&[end], encode)?;
                 }
                 Role::Assistant => {
                     let calls: Vec<(&str, &str)> = m
@@ -123,26 +123,28 @@ pub fn build_with<P>(
                         &m.reasoning
                     };
                     let turn = template::assistant(reasoning, texts(m), &calls)?;
-                    out.push(&turn, encode);
+                    out.push(&turn, encode)?;
                 }
-                Role::Tool => out.push(&template::result(texts(m)), encode),
+                Role::Tool => out.push(&template::result(texts(m)), encode)?,
             }
             out.end();
         }
-        out.push(&template::cue(thinks(req)), encode);
+        out.push(&template::cue(thinks(req)), encode)?;
     }
-    // The prefill needs at least one token.
+    // The prefill needs at least one token: an empty prompt is the bos.
     if out.tokens.is_empty() {
-        out.tokens.push(0);
+        out.tokens
+            .push(inferlet::model::role("bos").ok_or(crate::prompt::EMPTY)?);
     }
     Ok(out)
 }
 
 impl<P> Prompt<P> {
-    fn push(&mut self, pieces: &[Piece], encode: Encode) {
+    fn push(&mut self, pieces: &[Piece], encode: Encode) -> Result<(), String> {
         for piece in pieces {
-            self.tokens.extend(piece.encode(encode));
+            self.tokens.extend(piece.encode(encode)?);
         }
+        Ok(())
     }
 
     fn end(&mut self) {

@@ -9,6 +9,7 @@
 load("./lib/elemwise.poem", "modulate", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/norm.poem", "layernorm_no_scale")
+load("./lib/sizes.poem", "sized")
 
 # Kokoro's tokenizer: its phonemes (the G2P's output, outside the model)
 # one character at a time, each the id `config.json`'s `vocab` maps it to,
@@ -354,7 +355,7 @@ def kokoro(c):
         s.prosody(reading("prosody_conv"))
         s.vocoder(reading("vocoder"))
 
-    return program(s, forward, dims = c)
+    return program(s, forward)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -383,34 +384,14 @@ SIZES = {
         n_fft_bins = 22,
         eps = 1e-5,
     ),
-    # A miniature: two ALBERT layers and narrow widths, for tests.
-    "mini": struct(
-        layers = 2,
-        vocab = 178,
-        plbert_emb = 64,
-        plbert_dim = 128,
-        plbert_heads = 2,
-        plbert_ffn = 256,
-        plbert_layers = 2,
-        max_pos = 512,
-        hidden = 128,
-        style_dim = 64,
-        text_conv_layers = 2,
-        text_kernel = 5,
-        max_dur = 50,
-        pred_layers = 2,
-        asr_res_ch = 32,
-        istft_ch = 128,
-        up_rates = [4, 2],
-        res_kernels = [3, 7],
-        res_dilations = [1, 3],
-        n_fft_bins = 22,
-        eps = 1e-5,
-    ),
 }
 
-def model(size = "82m"):
+def config(size = "82m", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Kokoro", SIZES, size, overrides = overrides)
+
+def model(size = "82m", **overrides):
     """Kokoro of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("Kokoro is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return kokoro(SIZES[size])
+    return kokoro(config(size = size, **overrides))

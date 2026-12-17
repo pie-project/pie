@@ -7,34 +7,28 @@
 # `image.out` and `schedule`, the flow schedule it samples under (a static
 # shift of `c.flow_shift`). Groups: `proj` (every dense projection, the table
 # and the head), `experts` (the routed banks) and `router`. The router
-# computes; where `c.dense_bf16` states it (a full-size release), `proj` stays
-# at bf16 and only the experts import to the target.
+# computes; `proj` stays at bf16 and only the experts import to the target.
 
 load("./lib/elemwise.poem", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
-load("./lib/schedules.poem", "shifted_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "shifted_flow_sigmas")
+load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "HUNYUAN_IMAGE_3_TOKENIZER")
+load("./lib/vae.poem", "group_norm")
 
-def group_norm(channels, groups = 32, eps = 1e-5):
-    s = struct(
-        w = weight([channels], dtype.f32),
-        bias = weight([channels], dtype.f32),
-    )
-
-    def forward(s, x, g, silu = False):
-        return ops.conv.group_norm(x, g, groups, s.w, s.bias, eps, silu)
-
-    return module(s, forward)
+# The U-Nets' GroupNorm: its groups and epsilon.
+NORM_GROUPS = 32
+NORM_EPS = 1e-5
 
 def resblock(c_in, c_out, emb):
     conv3 = conv([1, 3, 3], [1, 1, 1], [0, 1, 1])
     conv1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
     s = struct(
-        norm_in = group_norm(c_in),
+        norm_in = group_norm(c_in, NORM_GROUPS, NORM_EPS),
         conv_in = conv3d(c_in, c_out, 9, bias = dtype.f32),
         emb = linear(emb, 2 * c_out, group = "proj", bias = True),
-        norm_out = group_norm(c_out),
+        norm_out = group_norm(c_out, NORM_GROUPS, NORM_EPS),
         conv_out = conv3d(c_out, c_out, 9, bias = dtype.f32),
         skip = conv3d(c_in, c_out, 1, bias = dtype.f32) if c_in != c_out else None,
     )
@@ -213,7 +207,7 @@ def image_out(c):
     s = struct(
         time_embed = embedder(c.t_freq_dim, c.hidden, c.hidden),
         res = resblock(c.hidden, c.head_hidden, c.hidden),
-        norm_out = group_norm(c.head_hidden),
+        norm_out = group_norm(c.head_hidden, NORM_GROUPS, NORM_EPS),
         conv_out = conv3d(c.head_hidden, c.latent_channels, 9, bias = dtype.f32),
     )
 
@@ -248,22 +242,18 @@ def hunyuan3_image(c, kv = None):
         s.image_out(reading("image.out"))
         # Between the image towers and the trunk: stated first, its row lane
         # and the trunk's token unit would be split by the towers' units.
-        shifted_flow_sigmas(reading("schedule"), 64, c.flow_shift, c.train_steps)
+        shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.flow_shift, c.train_steps)
         trunk_rows = inputs.on(~fact.switch("reading", "image.in") & ~fact.switch("reading", "image.out") & ~fact.switch("reading", "schedule"))
         s.trunk(trunk_rows)
 
     def precisions(target):
-        # The router computes. A full-size release keeps every dense
-        # projection at bf16; only its routed experts import to the target.
-        held = {"router": compute(target)}
-        if c.dense_bf16:
-            held["proj"] = dtype.bf16
-        return held
+        # The router computes. The release keeps every dense projection at
+        # bf16; only its routed experts import to the target.
+        return {"router": compute(target), "proj": dtype.bf16}
 
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         meta = {
             "latent": {
@@ -299,36 +289,16 @@ SIZES = {
         spatial_compression = 16,
         flow_shift = 3.0,
         train_steps = 1000,
-        dense_bf16 = True,
-    ),
-    # HunyuanImage 3's miniature: narrow and shallow, few experts.
-    "mini": struct(
-        layers = 2,
-        vocab = 133120,
-        hidden = 256,
-        q_heads = 4,
-        kv_heads = 2,
-        head_dim = 64,
-        experts = 8,
-        top_k = 2,
-        moe_inter = 256,
-        shared_inter = 256,
-        head_hidden = 64,
-        eps = 1e-5,
-        rope_theta = 10000.0,
-        rope_axes = 2,
-        t_freq_dim = 256,
-        latent_channels = 32,
-        spatial_compression = 16,
-        flow_shift = 3.0,
-        train_steps = 1000,
-        dense_bf16 = False,
     ),
 }
 
-def model(size = "80b_a13b", kv_dtype = None):
+def config(size = "80b_a13b", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("HunyuanImage 3", SIZES, size, overrides = overrides)
+
+def model(size = "80b_a13b", kv_dtype = None, **overrides):
     """HunyuanImage 3 of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at the deployment's."""
-    if size not in SIZES:
-        fail("HunyuanImage 3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return hunyuan3_image(SIZES[size], kv = getattr(dtype, kv_dtype) if kv_dtype != None else None)
+    return hunyuan3_image(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else None)

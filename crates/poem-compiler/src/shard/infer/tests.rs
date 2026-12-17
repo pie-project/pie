@@ -176,8 +176,8 @@ fn resumed_walks_infer_as_fresh_ones(
 #[test]
 fn a_resumed_walk_infers_as_a_fresh_one() {
     let rows = [
-        "kimi_k3(size=k31_pro)-bf16-mxfp4-kv-bf16@experts=mxfp4",
-        "kimi_k3(size=k31_pro)-bf16-mxfp4-kv-bf16-tp8@experts=mxfp4",
+        "kimi_k3(size=k3p1_pro)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        "kimi_k3(size=k3p1_pro)-bf16-mxfp4-kv-bf16-tp8@experts=mxfp4",
     ];
     // Each looked up by name: walking `splits()` to filter it builds all of them.
     resumed_walks_infer_as_fresh_ones(

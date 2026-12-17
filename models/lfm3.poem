@@ -11,12 +11,13 @@
 # precisions hold them, or its `weights` knob. Its norms and conv taps
 # compute in the deployment's compute dtype; its kv rows are kept at the
 # `kv_dtype` it is given, else at the deployment's kv dtype. A release is
-# read onto it by importers/lfm3.star.
+# read onto it by importers/lfm3.poem.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "gate_sigmoid_mul_heads", "residual_add")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/peft.poem", "lora")
+load("./lib/sizes.poem", "sized")
 
 # LFM's byte-level BPE, preferring whole tokens: 124893 merges' tokens and
 # its added tokens after them, the last at 125032.
@@ -140,7 +141,7 @@ def lfm3(c, layers = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed))
 
-    return program(s, forward, dims = c)
+    return program(s, forward)
 
 # The sizes of the release, each its dimensions.
 SIZES = {
@@ -162,16 +163,15 @@ SIZES = {
     ),
 }
 
-def model(size = "1p7b", layers = None, kv_dtype = None):
+def config(size = "1p7b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("LFM3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "1p7b", layers = None, kv_dtype = None, **overrides):
     """LFM3 of the size `size` names (`SIZES`), `layers` deep where given (a
     miniature reading its checkpoint's first layers: `layers = 5` is conv,
     conv, full, conv, sliding); its kv rows at the dtype `kv_dtype` names
     (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("LFM3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        fields = {k: getattr(c, k) for k in dir(c)}
-        fields["kv"] = getattr(dtype, kv_dtype)
-        c = struct(**fields)
-    return lfm3(c, layers = layers)
+    return lfm3(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

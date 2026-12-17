@@ -12,6 +12,7 @@
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def patch_stem(c):
     shape_p = conv([c.patch, c.patch], [c.patch, c.patch], [0, 0])
@@ -140,7 +141,6 @@ def dino2(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -229,27 +229,17 @@ SIZES = {
         use_swiglu = True,
         eps = 1e-6,
     ),
-    # dino2-mini: a miniature of the family at test widths.
-    "mini": struct(
-        layers = 2,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 512,
-        patch = 14,
-        image_size = 112,
-        grid_side = 8,
-        num_register_tokens = 4,
-        use_swiglu = False,
-        eps = 1e-6,
-    ),
 }
 
-def model(size = "base", layers = None):
+def config(size = "base", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("dino2", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "base", layers = None, **overrides):
     """The dino2 model at the size `size` names (`base`, `large`,
     `registers_small`, `registers_base`, `registers_large`,
-    `registers_giant`, `mini`), `layers` deep where it is given (a miniature
+    `registers_giant`), `layers` deep where it is given (a miniature
     reading its checkpoint's first layers)."""
-    if size not in SIZES:
-        fail("dino2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return dino2(SIZES[size], layers)
+    return dino2(config(size = size, layers = layers, **overrides))

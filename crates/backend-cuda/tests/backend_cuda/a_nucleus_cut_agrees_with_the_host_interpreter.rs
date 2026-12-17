@@ -338,8 +338,7 @@ fn a_cut_keeps_the_same_elements_every_fire() {
 
 #[test]
 fn a_nucleus_cut_agrees_with_the_host_interpreter_every_case() {
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     a_vocabulary_wide_cut_matches_bit_for_bit();

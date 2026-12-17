@@ -62,6 +62,14 @@ def gelu_tanh(x):
     """Tanh-approximated GELU activation."""
     return ops.elemwise.gelu(x, True)
 
+# QuickGELU's sigmoid gain: `x · sigmoid(QUICK_GELU_GAIN · x)` approximates GELU.
+QUICK_GELU_GAIN = 1.702
+
+def quick_gelu(x):
+    """QuickGELU `x · sigmoid(1.702 · x)` in F32, at `x`'s dtype."""
+    xf = x.cast(dtype.f32)
+    return (xf * (xf * QUICK_GELU_GAIN).sigmoid()).cast(x.dtype)
+
 def relu2(x):
     """Squared ReLU `max(x, 0)^2` in F32."""
     r = x.cast(dtype.f32).max(0.0)

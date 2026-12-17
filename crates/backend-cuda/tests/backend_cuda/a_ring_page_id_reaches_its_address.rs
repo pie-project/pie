@@ -15,8 +15,7 @@ const SLOTS: u32 = 2;
 // fill copy at.
 #[test]
 fn a_ring_page_id_reaches_its_address() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem_compiler::catalog::trace_of(

@@ -30,7 +30,8 @@ def checkpoints(b, s):
     if which == "dflash2":
         read_weight(b, d.fc if d != None else None, "aux.conv.weight", part = which)
 
-MODEL = model(
+def model():
+    return program(
     struct(
         embed = embed(64, 16),
         head = linear(16, 64),
@@ -43,7 +44,7 @@ MODEL = model(
 )
 "#;
 
-const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.star");
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.poem");
 
 fn program(entry: &str) -> anyhow::Result<Program> {
     let source = Source::files([("m.poem", entry), ("lib/checkpoints.poem", CHECKPOINTS)])?;

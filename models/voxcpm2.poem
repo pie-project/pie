@@ -8,6 +8,8 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add", "sinusoid")
 load("./lib/nn.poem", "rmsnorm", "swiglu")
 load("./lib/audio_schedules.poem", "falling_sway_times")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH")
+load("./lib/sizes.poem", "sized")
 
 # VoxCPM2's tokenizer: SentencePiece-style BPE, a word marker before every
 # span between specials, bytes it cannot spell as `<0xNN>` pieces, and each
@@ -231,14 +233,14 @@ def voxcpm2(c, kv_dt = None):
         switch("reading", ["base_lm", "residual_lm", "feat_encode", "feat_decode", "schedule"])
         switch("stream", ["text", "audio", "cls"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        # The feature decoder's CFM times, swayed, 64 wide.
-        falling_sway_times(reading("schedule"), 64)
+        # The feature decoder's CFM times, swayed, `SCHEDULE_WIDTH` wide.
+        falling_sway_times(reading("schedule"), SCHEDULE_WIDTH)
         s.base(reading("base_lm"))
         s.res(reading("residual_lm"))
         s.enc(reading("feat_encode"))
         s.dec(reading("feat_decode"))
 
-    return program(s, forward, dims = c)
+    return program(s, forward)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -264,33 +266,15 @@ SIZES = {
         theta = 10000.0,
         eps = 1e-5,
     ),
-    # A miniature: few layers and narrow widths, for tests.
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        hidden = 512,
-        q_heads = 8,
-        kv_heads = 2,
-        head_dim = 64,
-        inter = 1024,
-        fsq_dim = 128,
-        res_layers = 2,
-        feat_dim = 64,
-        dit_dim = 256,
-        dit_heads = 4,
-        dit_kv_heads = 2,
-        dit_head_dim = 64,
-        dit_ffn = 512,
-        enc_layers = 2,
-        dit_layers = 2,
-        theta = 10000.0,
-        eps = 1e-5,
-    ),
 }
 
-def model(size = "2b", kv_dtype = None):
+def config(size = "2b", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("VoxCPM2", SIZES, size, overrides = overrides)
+
+def model(size = "2b", kv_dtype = None, **overrides):
     """VoxCPM2 of the size `size` names (`SIZES`), its kv rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("VoxCPM2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return voxcpm2(SIZES[size], getattr(dtype, kv_dtype) if kv_dtype != None else None)
+    return voxcpm2(config(size = size, **overrides), getattr(dtype, kv_dtype) if kv_dtype != None else None)

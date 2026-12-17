@@ -15,8 +15,7 @@ const fn voxels() -> u32 {
 
 #[test]
 fn the_cell_the_channel_holds_is_the_clip_the_convolution_reads() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let weights = Weights::random(&trace(), 0x5a);

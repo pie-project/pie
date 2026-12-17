@@ -617,6 +617,11 @@ async fn session_driver(
             cluster_props,
             executors,
             ..
+        }
+        | ClientMessage::Serve {
+            cluster_props,
+            executors,
+            ..
         } = &mut message
         {
             *cluster_props = req.cluster_props;
@@ -827,8 +832,14 @@ async fn run_turn(
             Ok(Control::Continue) => {}
             Ok(Control::Abort) => {
                 tracing::debug!(%req_id, "gateway piggybacked abort");
-                if !terminal && let Some(pid) = &process_id {
-                    let _ = runtime::server::send_client_message(client_id, terminate(pid));
+                if !terminal {
+                    match (&process_id, corr) {
+                        (Some(pid), _) => {
+                            let _ = runtime::server::send_client_message(client_id, terminate(pid));
+                        }
+                        (None, Some(corr)) => runtime::server::forget_frame(client_id, corr),
+                        (None, None) => {}
+                    }
                 }
                 return TurnEnd::Aborted;
             }

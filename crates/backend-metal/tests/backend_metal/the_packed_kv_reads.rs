@@ -421,7 +421,7 @@ fn read_over(rig: &Rig, pool: &KvPool, op: Op, f: &Fires) -> (Vec<f32>, Option<V
                 pool,
                 None,
                 head_dim as u32,
-                true,
+                attn::Front::Causal,
                 f.sm_scale,
                 ot,
             )

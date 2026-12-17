@@ -55,80 +55,76 @@ fn reads_spelled(arch: &str, args: &[&str], spelled: impl Fn(&Params) -> Tensors
 
 #[test]
 fn z_image() {
-    reads_spelled("z_image.poem", &["size=mini"], z_image_spelled);
+    reads_spelled("z_image.poem", &["size=turbo"], z_image_spelled);
 }
 
 #[test]
 fn flux() {
-    reads_spelled("flux.poem", &["size=mini"], flux_spelled);
+    reads_spelled("flux.poem", &["size=dev"], flux_spelled);
 }
 
 #[test]
 fn flux3() {
-    reads_spelled("flux3.poem", &["size=klein_mini"], flux3_spelled);
+    reads_spelled("flux3.poem", &["size=klein"], flux3_spelled);
 }
 
 #[test]
 fn sd15() {
-    reads_spelled("sd15.poem", &["size=mini"], |p| unet_spelled(p, false));
+    reads_spelled("sd15.poem", &["size=base"], |p| unet_spelled(p, false));
 }
 
 #[test]
 fn sd35() {
-    reads_spelled("sd35.poem", &["size=mini"], sd35_spelled);
+    reads_spelled("sd35.poem", &["size=medium"], sd35_spelled);
 }
 
 #[test]
 fn sdxl() {
-    reads_spelled("sdxl.poem", &["size=mini"], |p| unet_spelled(p, true));
+    reads_spelled("sdxl.poem", &["size=base_1p0"], |p| unet_spelled(p, true));
 }
 
 #[test]
 fn krea2() {
-    reads_spelled("krea2.poem", &["size=mini"], krea2_spelled);
+    reads_spelled("krea2.poem", &["size=12b"], krea2_spelled);
 }
 
 #[test]
 fn qwen_image() {
-    reads_spelled("qwen_image.poem", &["size=2p1_mini"], qwen_image_spelled);
+    reads_spelled("qwen_image.poem", &["size=2p1"], qwen_image_spelled);
 }
 
 #[test]
 fn p_image() {
-    reads_spelled("p_image.poem", &["size=mini"], p_image_spelled);
+    reads_spelled("p_image.poem", &["size=oss"], p_image_spelled);
 }
 
 #[test]
 fn hunyuan_video() {
-    reads_spelled("hunyuan_video.poem", &["size=mini"], hunyuan_video_spelled);
+    reads_spelled("hunyuan_video.poem", &["size=13b"], hunyuan_video_spelled);
 }
 
 #[test]
 fn hunyuan3_image() {
     reads_spelled(
         "hunyuan3_image.poem",
-        &["size=mini"],
+        &["size=80b_a13b"],
         hunyuan3_image_spelled,
     );
 }
 
 #[test]
 fn ltx2() {
-    reads_spelled("ltx2.poem", &["size=2p5_mini"], ltx2_spelled);
+    reads_spelled("ltx2.poem", &["size=2p5"], ltx2_spelled);
 }
 
 #[test]
 fn wan2() {
-    reads_spelled("wan2.poem", &["size=mini_nano"], wan_spelled);
+    reads_spelled("wan2.poem", &["size=t2v_1p3b"], wan_spelled);
 }
 
 #[test]
 fn kandinsky_sr() {
-    reads_spelled(
-        "kandinsky_sr.poem",
-        &["size=2p0_mini"],
-        kandinsky_sr_spelled,
-    );
+    reads_spelled("kandinsky_sr.poem", &["size=2p0"], kandinsky_sr_spelled);
 }
 
 /// A release's tensors spelled from a deployment's weights: `names` gives,

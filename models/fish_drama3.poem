@@ -11,8 +11,9 @@ load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/nn.poem", "causal_conv", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated")
+load("./lib/sizes.poem", "amended", "sized")
 load("./lib/ssm.poem", "gdn_gates")
-load("./lib/tokenizers.poem", "QWEN4_SPLIT_REGEX")
+load("./lib/text_tokenizers.poem", "QWEN4_SPLIT_REGEX")
 
 # Fish Drama-3's tokenizer, Qwen 3.5's and its audio and speaker tokens
 # after: byte-level BPE, 248044 merges' vocabulary then 4172 added tokens
@@ -212,7 +213,6 @@ def fish_drama3(c):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"audio": "audio_dec"},
         precisions = precisions,
         # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
@@ -252,49 +252,18 @@ SIZES = {
             inter = 6144,
         ),
     ),
-    # A miniature: few layers and experts at narrow widths, for tests.
-    "mini": struct(
-        layers = 4,
-        vocab = 32768,
-        hidden = 2048,
-        attn_every = 4,
-        q_heads = 16,
-        kv_heads = 2,
-        head_dim = 256,
-        rotary_dim = 64,
-        k_heads = 16,
-        v_heads = 32,
-        k_dim = 128,
-        v_dim = 128,
-        conv_kernel = 4,
-        experts = 16,
-        top_k = 8,
-        moe_inter = 512,
-        shared_inter = 512,
-        theta = 10000000.0,
-        eps = 1e-6,
-        audio = struct(
-            codebooks = 10,
-            cb_vocab = 4096,
-            shared_layers = 1,
-            mtp_layers = 2,
-            inter = 2048,
-        ),
-    ),
 }
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+def config(size = "35b_a3b", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Fish Drama-3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return amended(c, experts = experts) if experts != None else c
 
-def model(size = "35b_a3b", kv_dtype = None):
-    """Fish Drama-3 of the size `size` names (`SIZES`), its kv rows at the
-    dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Fish Drama-3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return fish_drama3(c)
+def model(size = "35b_a3b", layers = None, experts = None, kv_dtype = None, **overrides):
+    """Fish Drama-3 of the size `size` names (`SIZES`), `layers` deep and
+    `experts` routed experts wide where they are given (a miniature reading
+    its checkpoint's first layers and experts); its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return fish_drama3(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))

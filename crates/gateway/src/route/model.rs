@@ -10,9 +10,10 @@
 //! Anything else is refused, asking for `x-pie-model`. A cluster of one pool
 //! takes every request, matched or not.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use fabric::control::{Role, RoutingTable};
+use ids::WorkerId;
 
 /// The header a client names its model by.
 pub const MODEL_HEADER: &str = "x-pie-model";
@@ -55,24 +56,32 @@ pub struct Asked<'a> {
     pub body: &'a [u8],
 }
 
-/// The model `asked` is for: `None` where the cluster has one pool (or
-/// none), which takes it.
+/// The model `asked` is for, among the pools of the workers in `eligible`
+/// (healthy, linked, of a whole expert-parallel group): `None` where those
+/// are one pool (or none), which takes it.
 ///
 /// # Errors
 ///
 /// No pool, or several equally, serve its path and it names none.
-pub fn pick(table: &RoutingTable, asked: Asked<'_>) -> Result<Option<String>, Unrouted> {
+pub fn pick(
+    table: &RoutingTable,
+    eligible: &HashSet<WorkerId>,
+    asked: Asked<'_>,
+) -> Result<Option<String>, Unrouted> {
     if let Some(named) = asked.header.map(str::trim).filter(|m| !m.is_empty()) {
         return Ok(Some(named.to_string()));
     }
     // Each pool's longest prefix of the path.
     let mut pools: BTreeMap<&str, Option<usize>> = BTreeMap::new();
-    for worker in table.workers.iter().filter(|w| w.role == Role::Decode) {
+    for worker in table
+        .workers
+        .iter()
+        .filter(|w| w.role == Role::Decode && eligible.contains(&w.id))
+    {
         let best = worker
             .routes
             .iter()
-            .filter(|prefix| mounts(prefix, asked.path))
-            .map(String::len)
+            .filter_map(|prefix| client::route::rank(prefix, asked.path))
             .max();
         let pool = pools.entry(worker.model.as_str()).or_default();
         *pool = (*pool).max(best);
@@ -105,15 +114,6 @@ pub fn pick(table: &RoutingTable, asked: Asked<'_>) -> Result<Option<String>, Un
     })
 }
 
-/// Whether `prefix` mounts `path`: at a segment boundary, so `/a` mounts
-/// `/a` and `/a/b` but not `/ab`.
-fn mounts(prefix: &str, path: &str) -> bool {
-    match path.strip_prefix(prefix) {
-        Some(rest) => rest.is_empty() || prefix.ends_with('/') || rest.starts_with('/'),
-        None => false,
-    }
-}
-
 fn is_json(content_type: Option<&str>) -> bool {
     content_type
         .and_then(|stated| stated.split(';').next())
@@ -137,7 +137,6 @@ fn body_model(body: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use fabric::control::{Health, RoutableWorker, WorkerStatus};
-    use ids::WorkerId;
 
     fn worker(id: u64, model: &str, routes: &[&str]) -> RoutableWorker {
         RoutableWorker {
@@ -151,6 +150,10 @@ mod tests {
             ep_group: None,
             routes: routes.iter().map(|r| (*r).to_string()).collect(),
         }
+    }
+
+    fn every(table: &RoutingTable) -> HashSet<WorkerId> {
+        table.workers.iter().map(|w| w.id).collect()
     }
 
     fn table(workers: Vec<RoutableWorker>) -> RoutingTable {
@@ -183,18 +186,21 @@ mod tests {
             header: Some(" chat-b "),
             ..at("/nowhere")
         };
-        assert_eq!(pick(&cluster(), asked), Ok(Some("chat-b".into())));
+        assert_eq!(
+            pick(&cluster(), &every(&cluster()), asked),
+            Ok(Some("chat-b".into()))
+        );
     }
 
     #[test]
     fn the_unique_longest_prefix_picks_the_pool() {
-        let picked = pick(&cluster(), at("/v1/images/generations"));
+        let picked = pick(&cluster(), &every(&cluster()), at("/v1/images/generations"));
         assert_eq!(picked, Ok(Some("picture".into())));
     }
 
     #[test]
     fn a_prefix_mounts_only_whole_segments() {
-        let picked = pick(&cluster(), at("/v1/imagesx"));
+        let picked = pick(&cluster(), &every(&cluster()), at("/v1/imagesx"));
         assert!(matches!(picked, Err(Unrouted::Ambiguous { .. })));
     }
 
@@ -205,7 +211,10 @@ mod tests {
             body: br#"{"messages": [{"model": "picture"}], "model": "chat-b"}"#,
             ..at("/v1/chat/completions")
         };
-        assert_eq!(pick(&cluster(), asked), Ok(Some("chat-b".into())));
+        assert_eq!(
+            pick(&cluster(), &every(&cluster()), asked),
+            Ok(Some("chat-b".into()))
+        );
     }
 
     #[test]
@@ -215,7 +224,7 @@ mod tests {
             body: br#"{"model": "chat-b"}"#,
             ..at("/v1/audio")
         };
-        let Err(refused) = pick(&cluster(), form) else {
+        let Err(refused) = pick(&cluster(), &every(&cluster()), form) else {
             panic!("a form is not peeked")
         };
         assert_eq!(
@@ -230,15 +239,26 @@ mod tests {
             ..at("/v1/chat")
         };
         assert!(matches!(
-            pick(&cluster(), elsewhere),
+            pick(&cluster(), &every(&cluster()), elsewhere),
             Err(Unrouted::Ambiguous { .. })
         ));
+    }
+
+    /// A pool with no worker a request could reach is no candidate: it
+    /// makes no tie.
+    #[test]
+    fn an_unreachable_pool_ties_with_none() {
+        let reachable: HashSet<WorkerId> = [WorkerId(1), WorkerId(4)].into();
+        let picked = pick(&cluster(), &reachable, at("/v1/chat"));
+        assert!(matches!(picked, Err(Unrouted::Ambiguous { ref models, .. }) if models.len() == 2));
+        let reachable: HashSet<WorkerId> = [WorkerId(3)].into();
+        assert_eq!(pick(&cluster(), &reachable, at("/v1/chat")), Ok(None));
     }
 
     #[test]
     fn a_path_no_pool_mounts_is_refused() {
         assert_eq!(
-            pick(&cluster(), at("/other")),
+            pick(&cluster(), &every(&cluster()), at("/other")),
             Err(Unrouted::NoPool {
                 path: "/other".into()
             })
@@ -248,7 +268,10 @@ mod tests {
     #[test]
     fn one_pool_takes_every_request() {
         let one = table(vec![worker(1, "only", &["/v1"]), worker(2, "only", &[])]);
-        assert_eq!(pick(&one, at("/other")), Ok(None));
-        assert_eq!(pick(&table(Vec::new()), at("/v1")), Ok(None));
+        assert_eq!(pick(&one, &every(&one), at("/other")), Ok(None));
+        assert_eq!(
+            pick(&table(Vec::new()), &every(&table(Vec::new())), at("/v1")),
+            Ok(None)
+        );
     }
 }

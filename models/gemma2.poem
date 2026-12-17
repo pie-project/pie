@@ -6,14 +6,14 @@
 # no dtype: the deployment's precisions hold them, the attentions' and MLPs'
 # projections the group `proj`, the table the group `table` (at the
 # compute dtype under an import). Its kv rows are kept at the `kv_dtype` it
-# is given, else at the deployment's kv dtype. `importers/gemma2.star` reads
+# is given, else at the deployment's kv dtype. `importers/gemma2.poem` reads
 # a release onto it.
 
 load("./lib/attn.poem", "attend", "logit_softcap")
 load("./lib/elemwise.poem", "residual_add")
-load("./lib/mlp.poem", "gating", "glu")
-load("./lib/nn.poem", "rmsnorm")
-load("./lib/tokenizers.poem", "TEXT_TAGS", "markup")
+load("./lib/nn.poem", "geglu", "rmsnorm")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "TEXT_TAGS", "markup")
 
 # Gemma's tokenizer: SentencePiece BPE (spaces as `▁`, no dummy prefix,
 # bytes it cannot spell as `<0xNN>`), its 256000 ids. Its markers
@@ -35,19 +35,6 @@ TOKENIZER = tokenizer.sentencepiece_bpe(
     roles = {"bos": "<bos>"},
     text = markup(TEXT_TAGS),
 )
-
-def geglu(hidden, inter):
-    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`)."""
-    s = struct(
-        gate = linear(hidden, inter, group = "proj"),
-        up = linear(hidden, inter, group = "proj"),
-        down = linear(inter, hidden, group = "proj"),
-    )
-
-    def forward(s, x):
-        return s.down(glu(s.gate(x), gating.geglu_tanh(), up = s.up(x)))
-
-    return module(s, forward)
 
 def attention(c, is_global, kv):
     """Local sliding-window (even layers) or global (odd layers) GQA."""
@@ -91,7 +78,7 @@ def decoder_layer(c, is_global, kv):
         attn = attention(c, is_global, kv),
         post_attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        mlp = geglu(c.hidden, c.inter),
+        mlp = geglu(c.hidden, c.inter, group = "proj"),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
     )
 
@@ -103,14 +90,12 @@ def decoder_layer(c, is_global, kv):
 
     return module(s, forward)
 
-def gemma2(c, layers = None):
-    """The Gemma 2 model of dimensions `c`, `layers` deep (`c.layers` if
-    none: a miniature reads its checkpoint's first layers)."""
-    layers = layers or c.layers
+def gemma2(c):
+    """The Gemma 2 model of dimensions `c`."""
     kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None))
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
-        layers = [decoder_layer(c, l % 2 == 1, kv()) for l in range(layers)],
+        layers = [decoder_layer(c, l % 2 == 1, kv()) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
     )
@@ -132,7 +117,6 @@ def gemma2(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
@@ -182,36 +166,16 @@ SIZES = {
         softcap = 30.0,
         norm_eps = 1e-6,
     ),
-    # A miniature of its own: four layers at small widths, a 4096-row table.
-    "mini": struct(
-        vocab = 4096,
-        hidden = 256,
-        layers = 4,
-        q_heads = 4,
-        kv_heads = 2,
-        head_dim = 128,
-        inter = 512,
-        window = 256,
-        query_pre_attn_scalar = 128,
-        theta = 10000.0,
-        softcap = 30.0,
-        norm_eps = 1e-6,
-    ),
 }
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+def config(size = "2b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Gemma 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
 
-def model(size = "2b", layers = None, kv_dtype = None):
+def model(size = "2b", layers = None, kv_dtype = None, **overrides):
     """Gemma 2 of the size `size` names (`SIZES`), `layers` deep where it is
     given (a miniature reading its checkpoint's first layers), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Gemma 2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return gemma2(c, layers = layers)
+    return gemma2(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

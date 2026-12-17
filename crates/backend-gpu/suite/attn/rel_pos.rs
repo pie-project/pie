@@ -28,7 +28,8 @@ impl ForwardHybrid for RelPos {
             None,
             None,
             None,
-        );
+        )
+        .unwrap();
         poem::output("o", &o, Some(&grid));
     }
 }

@@ -1,7 +1,7 @@
-# GigaChat-4 as a program: `def model(size)` is the program its argument
-# names (`-a size=708b_a41b`), `gigachat4(c)` the model of dimensions `c`,
-# each size's in `SIZES`; a release is read onto it by
-# importers/gigachat4.star. Pre- and post-GatedNorm
+# GigaChat-4 as a program: `def model(size, layers)` is the program
+# its arguments name (`-a size=708b_a41b`), `gigachat4(c)` the model of
+# dimensions `c`, each size's in `SIZES`; a release is read onto it by
+# importers/gigachat4.poem. Pre- and post-GatedNorm
 # (RMSNorm with a 16-wide SiLU-sigmoid bottleneck gate), Gated DeltaNet
 # mixers with a gated MLA every `c.mla_every`th layer (its DSA lightning
 # indexer picking the keys it reads), clamped SwiGLU MoE (sigmoid and bias
@@ -20,6 +20,7 @@ load("./lib/peft.poem", "residual_lora")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "causal_conv", "moe", "rmsnorm")
 load("./lib/norm.poem", "rmsnorm_gated")
+load("./lib/sizes.poem", "sized")
 load("./lib/ssm.poem", "gdn_gates")
 
 # GigaChat-4's tokenizer: byte-level BPE under its split, its 128000 merges'
@@ -244,7 +245,7 @@ def gigachat4(c):
         head = linear(c.hidden, c.vocab, group = "dense"),
         layers = [decoder_layer(l, c, top_k) for l in range(c.layers)],
         final_norm = gated_norm(c.hidden, c.eps, c.gate_weight),
-        tokenizer = getattr(c, "tokenizer", TOKENIZER),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -263,7 +264,6 @@ def gigachat4(c):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
         # config states (`activation_scheme: dynamic`).
@@ -354,52 +354,15 @@ SIZES = {
         gate_weight = 2.0,
         eps = 1e-6,
     ),
-    # GigaChat-4's miniature: four layers (the last a gated MLA), 16 routed
-    # experts, at narrow widths. Its checkpoint is synthetic (vocab 32768): it
-    # ships no tokenizer of its own.
-    "mini": struct(
-        layers = 4,
-        vocab = 32768,
-        hidden = 2560,
-        dense_layers = 1,
-        dense_inter = 4096,
-        mla_every = 4,
-        mla_heads = 16,
-        q_lora_rank = 512,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        theta = 100000.0,
-        rope_factor = 32.0,
-        rope_beta_fast = 32.0,
-        rope_beta_slow = 1.0,
-        rope_original_max_position = 32768,
-        # 0.1 * ln(32) + 1: YaRN's mscale at factor 32, mscale_all_dim 1.
-        attn_mscale = 1.3465735902799727,
-        index_heads = 16,
-        index_head_dim = 128,
-        index_top_k = 512,
-        k_heads = 16,
-        v_heads = 32,
-        k_dim = 128,
-        v_dim = 128,
-        conv_kernel = 4,
-        experts = 16,
-        top_k = 8,
-        moe_inter = 512,
-        shared_inter = 512,
-        scaling = 2.5,
-        swiglu_limit = 10.0,
-        softcap = 30.0,
-        gate_weight = 2.0,
-        eps = 1e-6,
-        tokenizer = None,
-    ),
 }
 
-def model(size = "37b_a4b"):
-    """GigaChat-4 of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("GigaChat-4 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return gigachat4(SIZES[size])
+def config(size = "37b_a4b", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("GigaChat-4", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "37b_a4b", layers = None, **overrides):
+    """GigaChat-4 of the size `size` names (`SIZES`), `layers` deep where
+    given (a miniature reading its checkpoint's first layers)."""
+    return gigachat4(config(size = size, layers = layers, **overrides))

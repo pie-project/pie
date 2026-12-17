@@ -8,6 +8,7 @@ pub mod demux;
 pub mod notation;
 
 use crate::args::Args;
+use crate::vision::Vision;
 use crate::{ChatRequest, Message, Part, Role, Thinking, ToolChoice};
 use inferlet::pieces::{Pieces, Span};
 use inferlet::stand_in::{CHARS, literal};
@@ -31,13 +32,15 @@ pub enum Format {
     Gemma4,
 }
 
-/// The template as `args` state it: `{ format, thought_cue }`.
+/// The template as `args` state it: `{ format, thought_cue, image_size }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     pub format: Format,
     /// With thinking off the cue ends in a thought channel opened and
     /// closed (Gemma 4's 12B, 26B-A4B and 31B; not its E2B and E4B).
     pub thought_cue: bool,
+    /// How the release reads a picture; `None` refuses one (Gemma 2).
+    pub vision: Option<Vision>,
 }
 
 /// What `args.format` names.
@@ -54,6 +57,7 @@ impl Variant {
         Self {
             format,
             thought_cue,
+            vision: None,
         }
     }
 
@@ -63,12 +67,23 @@ impl Variant {
         let mut args = Args::of("Gemma", args)?;
         let mut variant = args.format(FORMATS)?;
         args.flag("thought_cue", &mut variant.thought_cue)?;
-        // A miniature's square, which its pictures are read at
-        // ([`crate::vision::Vision::of`]).
-        args.take("image_size");
+        // A miniature's square, which its pictures are read at.
+        let side = Vision::side(args.take("image_size"))?;
         args.finish()?;
         if variant.thought_cue && variant.format != Format::Gemma4 {
             return Err("`args.thought_cue`: this `format` has no thought channel".into());
+        }
+        variant.vision = match variant.format {
+            Format::Gemma2 => None,
+            Format::Gemma3 => Some(Vision::gemma3(side.unwrap_or(896))),
+            Format::Gemma4 => Some(Vision::gemma4()),
+        };
+        if side.is_some() && variant.format != Format::Gemma3 {
+            return Err(
+                "`args.image_size` is the side of Gemma 3's square: this `format` reads no \
+                 fixed one"
+                    .into(),
+            );
         }
         Ok(variant)
     }

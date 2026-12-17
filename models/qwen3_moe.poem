@@ -5,7 +5,7 @@
 # with no shared expert. Its weights state no dtype: the deployment's
 # precisions hold them. How a release is read onto it (Transformers'
 # safetensors as released, Qwen's block FP8, ModelOpt's NVFP4, mlx_lm's
-# conversion) is `importers/qwen3_moe.star`. A deployment quantizes the
+# conversion) is `importers/qwen3_moe.poem`. A deployment quantizes the
 # activations of the groups `proj` (the attentions' projections) and
 # `experts` (the routed banks) by its `act` knob, and imports its weights to
 # the dtype its `weights` knob states, each group as `precisions(target)`
@@ -15,7 +15,8 @@
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "attention", "rmsnorm")
-load("./qwen3.poem", "TOKENIZER")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "QWEN3_TOKENIZER")
 
 # The dtypes a release keeps its planes at, its tables at the compute dtype
 # beside them: Qwen's block FP8 and ModelOpt's NVFP4. A target is a stored
@@ -61,18 +62,16 @@ def layer(c, n_experts):
 
     return module(s, forward)
 
-def qwen3_moe(c, layers = None, experts = None):
-    """The Qwen 3 MoE model of dimensions `c`, `layers` deep and `experts`
-    experts wide (`c.layers`, `c.experts` if none: a miniature reads its
-    checkpoint's first ones)."""
-    layers = layers or c.layers
+def qwen3_moe(c, experts = None):
+    """The Qwen 3 MoE model of dimensions `c`, `experts` experts wide
+    (`c.experts` if none: a miniature reads its checkpoint's first ones)."""
     n_experts = experts or c.experts
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = linear(c.hidden, c.vocab, group = "head"),
-        layers = [layer(c, n_experts) for _ in range(layers)],
+        layers = [layer(c, n_experts) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
-        tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
+        tokenizer = getattr(c, "tokenizer", None) or QWEN3_TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -93,7 +92,6 @@ def qwen3_moe(c, layers = None, experts = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         # Over the FP8 releases, e4m3 activations in 1x128 blocks; over an NVFP4
         # export's routed experts, NVFP4 ones, its attention's bf16.
@@ -124,10 +122,14 @@ SIZES = {
     "coder_480b_a35b": moe(62, 6144, 96, 8, 160, 2560, 10000000.0),
 }
 
-def model(size = "30b_a3b", layers = None, experts = None):
+def config(size = "30b_a3b", layers = None, experts = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Qwen 3 MoE", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "30b_a3b", layers = None, experts = None, **overrides):
     """Qwen 3 MoE of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts: `layers=4, experts=16`)."""
-    if size not in SIZES:
-        fail("Qwen 3 MoE is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return qwen3_moe(SIZES[size], layers = layers, experts = experts)
+    return qwen3_moe(config(size = size, layers = layers, **overrides), experts = experts)

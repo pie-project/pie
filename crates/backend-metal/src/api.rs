@@ -1,8 +1,6 @@
 #![allow(unsafe_code)]
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use checkpoint::contract::ModelContract;
 use engine::Engine;
 use engine::adapter::AdapterRegistration;
 use engine::caps::{Capabilities, DeviceFacts, FireLimits};
@@ -27,7 +25,7 @@ use crate::serve::{Attached, Boot, Landed, Lane, Seated, Shell, StepView};
 use crate::settle::Done;
 use crate::weights::AdapterPlane;
 
-pub type ContractFor = fn(&Trace, &Path) -> std::result::Result<ModelContract, String>;
+pub type ContractFor = checkpoint::contract::ContractFor<Trace>;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeviceBoot {
@@ -875,7 +873,7 @@ impl Engine for Metal {
             ordinal,
             frames_in_flight,
             steps,
-            contract: _,
+            contract,
         } = request;
 
         if ordinal > 0 {
@@ -890,7 +888,10 @@ impl Engine for Metal {
                     .into(),
             ));
         };
-        let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
+        let contract = match contract {
+            Some(sent) => sent,
+            None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
+        };
 
         let (working_set, outside, caches) = {
             let device = crate::device::Context::bind().map_err(fault)?;
@@ -2607,7 +2608,7 @@ mod held_tables {
     /// never whole beside the dense planes.
     #[test]
     fn a_held_load_charges_a_token_id_table_at_its_floor() {
-        const NAME: &str = "deepseek4(size=v41_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
+        const NAME: &str = "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
         let trace = poem_compiler::testing::deployment(NAME).trace(poem_ir::Platform::Metal);
         let host = mxfp8_rows(&trace);
         assert!(host.len() >= 2, "{NAME} gathers no MXFP8 table: {host:?}");
@@ -2661,7 +2662,7 @@ mod held_tables {
     #[test]
     fn a_tensor_parallel_rank_streams_its_band_of_a_table_and_its_routed_banks() {
         use poem_compiler::project::{MeshPlan, project_all_stages};
-        const NAME: &str = "deepseek4(size=v41_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
+        const NAME: &str = "deepseek4(size=v4p1_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8";
         let dep = poem_compiler::testing::deployment(NAME);
         let whole = dep
             .recorded(poem_ir::Platform::Metal)

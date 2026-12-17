@@ -21,22 +21,22 @@ struct F5Tts {
     time_in: usize,
 }
 
-/// The miniature, as its entry states it.
-const MINI: F5Tts = F5Tts {
-    layers: 2,
+/// F5-TTS v1 Base, as its entry states it.
+const BASE: F5Tts = F5Tts {
+    layers: 22,
     vocab: 2546,
     mel_dim: 100,
-    text_dim: 128,
-    text_ffn: 256,
-    text_layers: 2,
+    text_dim: 512,
+    text_ffn: 1024,
+    text_layers: 4,
     text_kernel: 7,
-    dim: 256,
-    heads: 4,
+    dim: 1024,
+    heads: 16,
     head_dim: 64,
-    ffn: 512,
-    conv_pos_kernel: 7,
-    conv_pos_groups: 4,
-    time_in: 128,
+    ffn: 2048,
+    conv_pos_kernel: 31,
+    conv_pos_groups: 16,
+    time_in: 256,
 };
 
 /// An F5-TTS checkpoint of dimensions `c` as the release spells it (all
@@ -84,5 +84,5 @@ fn release(c: &F5Tts) -> Release {
 
 #[test]
 fn f5_tts_reads_a_release_whole() {
-    reads_whole("f5_tts.poem", &["size=mini"], &release(&MINI));
+    reads_whole("f5_tts.poem", &["size=base"], &release(&BASE));
 }

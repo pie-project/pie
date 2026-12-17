@@ -12,6 +12,7 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def vit_block(dim, head_dim, inter, rope_dims, rotary_dim, theta, eps):
     """Pre-LN ViT block with 3D factorized RoPE and exact GELU MLP."""
@@ -124,7 +125,6 @@ def vjepa2(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
@@ -182,38 +182,16 @@ SIZES = {
         pred_rotary_dim = 30,
         eps = 1e-6,
     ),
-    # vjepa2-mini: a miniature of the family at test widths.
-    "mini": struct(
-        layers = 2,
-        vocab = 10,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 512,
-        in_chans = 3,
-        patch_size = 16,
-        tubelet_size = 2,
-        image_size = 64,
-        frames_per_clip = 4,
-        rope_dims = [20, 20, 20, 0],
-        rotary_dim = 60,
-        rope_theta = 10000.0,
-        pred_hidden = 128,
-        pred_layers = 2,
-        pred_heads = 4,
-        pred_head_dim = 32,
-        pred_inter = 256,
-        pred_mask_tokens = 10,
-        pred_rope_dims = [10, 10, 10, 0],
-        pred_rotary_dim = 30,
-        eps = 1e-6,
-    ),
 }
 
-def model(size = "vitl", layers = None):
-    """The vjepa2 model at the size `size` names (`vitl`, `vitg`, `mini`),
+def config(size = "vitl", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("vjepa2", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "vitl", layers = None, **overrides):
+    """The vjepa2 model at the size `size` names (`vitl`, `vitg`),
     `layers` deep where it is given (a miniature reading its checkpoint's
     first layers)."""
-    if size not in SIZES:
-        fail("vjepa2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return vjepa2(SIZES[size], layers)
+    return vjepa2(config(size = size, layers = layers, **overrides), layers)

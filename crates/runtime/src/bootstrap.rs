@@ -1041,9 +1041,7 @@ async fn bootstrap_inner(config: Config) -> Result<BootstrapHandle> {
         if let Some(Some(tracker)) = vm_trackers.get(engine)
             && let Some(planner) = crate::planner::planner_for(arena_model_idx, engine)
         {
-            tracker.set_debt_handler(std::sync::Arc::new(move |debt, _update| {
-                let _ = planner.preempt_for_pin_debt(debt);
-            }));
+            tracker.set_debt_handler(planner.pin_debt_handler());
         }
     }
     // After the gates and the planner it orders exist.
@@ -1614,19 +1612,11 @@ fn init_wasmtime(runtime: &RuntimeConfig) -> Result<wasmtime::Engine> {
         .map_err(|error| anyhow::anyhow!("the inferlet sandbox's wasmtime engine: {error:#}"))
 }
 
-/// Apple's platforms other than macOS (iOS, visionOS, tvOS, watchOS) give an
-/// app no executable memory: inferlets run as Pulley bytecode, with memories
-/// allocated on demand.
+/// Where an app may not JIT, inferlets run as the policies do
+/// ([`policy::runtime::interpret_where_no_jit`]).
 #[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
 fn configure_execution(wasm_config: &mut wasmtime::Config, _runtime: &RuntimeConfig) -> Result<()> {
-    wasm_config.target("pulley64").map_err(|error| {
-        anyhow::anyhow!("pulley64 is compiled in where an app may not JIT: {error:#}")
-    })?;
-    wasm_config.signals_based_traps(false);
-    wasm_config.memory_reservation(0);
-    wasm_config.memory_guard_size(0);
-    wasm_config.memory_init_cow(false);
-    Ok(())
+    policy::runtime::interpret_where_no_jit(wasm_config).map_err(|error| anyhow::anyhow!(error))
 }
 
 /// The pooling allocator, its instance count held to what this process's

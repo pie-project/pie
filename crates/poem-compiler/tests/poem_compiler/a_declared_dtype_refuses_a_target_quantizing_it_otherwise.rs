@@ -1,12 +1,12 @@
 //! A weight a program declares at a quantized dtype is held at it: Qwen 3.5
-//! at `dtype=u4g64` declares its trunk's projections so. A target that would
+//! at `trunk_dtype=u4g64` declares its trunk's projections so. A target that would
 //! quantize them otherwise (u4g32) is refused, naming the weight and both
 //! dtypes; the declared dtype's own target, and a compute dtype's, are not.
 
 use poem::Dtype;
 use poem_compiler::catalog::{one_rank, target};
 
-const ENTRY: &str = "qwen35(dtype=u4g64,size=tiny)";
+const ENTRY: &str = "qwen35(layers=4,size=d0p8b,trunk_dtype=u4g64)";
 
 #[test]
 fn a_declared_dtype_refuses_a_target_quantizing_it_otherwise() {

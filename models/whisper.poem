@@ -1,7 +1,7 @@
 # The Whisper family (`openai/whisper-{large-v3-turbo,large-v3,small,base}`):
 # `def model(size, ...)` is the program its arguments name
 # (`-a size=small`), `whisper(c)` the model of dimensions `c`, read onto by
-# `importers/whisper.star`. A 2-layer Conv1d log-mel
+# `importers/whisper.poem`. A 2-layer Conv1d log-mel
 # stem (stride 1 + stride 2, GELU), learned positions, a bidirectional pre-LN
 # Transformer encoder, and a causal pre-LN Transformer decoder with
 # cross-attention and its head tied to the token table. Three readings: the
@@ -16,6 +16,7 @@
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def spelled_tokenizer(ids):
     """The multilingual tokenizer of `ids` ids: byte-level BPE, the added
@@ -189,15 +190,13 @@ def whisper_decoder(c):
     return module(s, forward)
 
 def whisper(c):
-    """The Whisper model of dimensions `c`; its tokenizer where
-    `c.tokenizer_vocab` states the release's id count (a miniature, no
-    release, reads none)."""
-    spelled = getattr(c, "tokenizer_vocab", None)
+    """The Whisper model of dimensions `c`, its tokenizer of the id count
+    `c.tokenizer_vocab` states."""
     s = struct(
         conv = mel_stem(c),
         encoder = whisper_encoder(c),
         decoder = whisper_decoder(c),
-        tokenizer = spelled_tokenizer(spelled) if spelled != None else None,
+        tokenizer = spelled_tokenizer(c.tokenizer_vocab),
     )
 
     def forward(s, inputs):
@@ -212,13 +211,7 @@ def whisper(c):
     def precisions(target):
         return {"table": compute(target)}
 
-    return program(s, forward, precisions = precisions, dims = c)
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+    return program(s, forward, precisions = precisions)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -278,27 +271,15 @@ SIZES = {
         eps = 1e-5,
         tokenizer_vocab = 51866,
     ),
-    # A miniature: no release, its widths narrow and two layers each side, no tokenizer.
-    "mini": struct(
-        vocab = 4096,
-        d_model = 256,
-        heads = 4,
-        ffn = 512,
-        enc_layers = 2,
-        dec_layers = 2,
-        mel_bins = 80,
-        max_src = 1500,
-        max_tgt = 448,
-        eps = 1e-5,
-    ),
 }
 
-def model(size = "base", kv_dtype = None):
+def config(size = "base", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Whisper", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "base", kv_dtype = None, **overrides):
     """Whisper of the size `size` names (`SIZES`); its kv rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Whisper is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return whisper(c)
+    return whisper(config(size = size, kv_dtype = kv_dtype, **overrides))

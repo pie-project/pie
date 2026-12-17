@@ -32,7 +32,7 @@ const STEPS: u32 = 30;
 const PROMPT: u32 = 37;
 
 /// The model: Qwen3.5's miniature (gated delta, 128-wide heads).
-const MODEL: &str = "qwen35(size=tiny)";
+const MODEL: &str = "qwen35(layers=4,size=d0p8b)";
 
 struct Served {
     steps: Vec<Vec<f32>>,
@@ -182,7 +182,7 @@ fn a_lagged_lane_answers_the_folding_lane() {
     let Some(folding) = served(0) else {
         return;
     };
-    let lags: Vec<u32> = std::env::var("PIE_GOLDEN_LAGS").map_or_else(
+    let lags: Vec<u32> = std::env::var("PIE_LAGS").map_or_else(
         |_| vec![1, 2, 3, 9],
         |lags| {
             lags.split(',')
@@ -204,7 +204,7 @@ fn a_lagged_lane_answers_the_folding_lane() {
                 .fold(0f32, |most, (a, b)| most.max((a - b).abs()));
             worst = worst.max(apart / scale.max(f32::MIN_POSITIVE));
             moved += usize::from(got != want);
-            if std::env::var_os("PIE_GOLDEN_LAG_STEPS").is_some() {
+            if std::env::var_os("PIE_LAG_STEPS").is_some() {
                 println!(
                     "lag {lag} step: apart {:e}",
                     apart / scale.max(f32::MIN_POSITIVE)

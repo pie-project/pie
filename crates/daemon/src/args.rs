@@ -17,6 +17,34 @@ pub struct GlobalArgs {
     pub metrics_listen: Option<String>,
 }
 
+/// The flags that name what a serving daemon serves: the architecture, its
+/// arguments, the weights, and the driver at `/`.
+#[derive(clap::Args, Clone, Debug, Default)]
+pub struct ModelArgs {
+    /// The architecture serving the weights: a model file (`<family>.poem`,
+    /// one of `share/pie/models`) or a path to one, as `[model] arch`.
+    #[arg(long, value_name = "FILE|PATH")]
+    pub arch: Option<String>,
+
+    /// One of the architecture's arguments (`-a size=4b`), as `[model] args`
+    /// states it: a TOML scalar, else the text as written. Repeatable.
+    #[arg(short = 'a', long = "arg", value_name = "KEY=VAL")]
+    pub args: Vec<String>,
+
+    /// The `.zt` artifact served, as `ztensor import` wrote it, as `[model]
+    /// weights`. Optional where `--config <path>` states it, or a worker
+    /// `--join`s a mesh.
+    #[arg(long, value_name = "PATH")]
+    pub weights: Option<String>,
+
+    /// The driver that answers every HTTP path but `/_pie/*`: shorthand for
+    /// the route `/` (`[routes] "/" = "chatml.wasm"`), by its file among the
+    /// install's drivers or by path (`./my_driver.wasm`).
+    /// With no route, those paths answer 404.
+    #[arg(long, value_name = "FILE|PATH")]
+    pub driver: Option<String>,
+}
+
 impl Default for GlobalArgs {
     fn default() -> Self {
         Self {

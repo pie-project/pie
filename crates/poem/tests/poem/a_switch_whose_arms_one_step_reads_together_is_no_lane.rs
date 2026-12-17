@@ -27,7 +27,8 @@ def forward(s, inputs):
     )
     output("logits", s.head(ops.gather.unpack_rows(o, tok.perm)))
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 64), q = linear(64, 64), head = linear(64, 64)),
     forward,
 )
@@ -41,7 +42,8 @@ def forward(s, inputs):
     output("memory", s.q(mem_arm.input("memory", dtype.bf16, "row", 64)))
     output("logits", s.head(s.embed(tok_arm.tokens())))
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 64), q = linear(64, 64), head = linear(64, 64)),
     forward,
 )

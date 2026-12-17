@@ -12,7 +12,7 @@ pub mod prompt;
 pub use compat::formats::gemma as template;
 
 use compat::turn::{Opened, past_thinking};
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
+use compat::{ApiError, ChatProtocol, ChatRequest, Host};
 use inferlet::guide::Guide;
 use inferlet::stand_in::StandIns;
 
@@ -25,8 +25,7 @@ async fn serve(
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
     let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
-    let prefix = model.prefix_tokens(&call.req);
-    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+    let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
     Ok(reply.await)
@@ -35,8 +34,6 @@ async fn serve(
 /// What the template says of the loaded model.
 struct Model {
     variant: Variant,
-    /// How it reads a picture, where it does.
-    vision: Option<compat::vision::Vision>,
     /// The tokens that end its turn.
     stops: Vec<u32>,
     bos: u32,
@@ -77,16 +74,8 @@ impl Model {
             channel,
             stand_ins,
             variant,
-            vision: compat::vision::Vision::of(args)?,
         })
     }
-}
-
-/// How many tokens [`prompt::build`] puts ahead of a completion's text.
-fn prefix_tokens(req: &ChatRequest, model: &Model) -> usize {
-    req.raw_prompt.as_ref().map_or(0, |raw| {
-        usize::from(inferlet::model::encode(raw).first() != Some(&model.bos))
-    })
 }
 
 /// The grammar a request holds the output to, live.
@@ -108,21 +97,17 @@ impl Model {
         Self::of(args)
     }
 
-    fn prefix_tokens(&self, req: &ChatRequest) -> usize {
-        prefix_tokens(req, self)
-    }
-
     fn open(
         &self,
         protocol: &ChatProtocol,
         req: &ChatRequest,
         host: &Host,
-    ) -> Result<Opened<Demux>, String> {
+    ) -> Result<Opened<Demux>, ApiError> {
         // A grammar that cannot be built is the request's mistake, a 400 in
         // its protocol's shape; what the template cannot hold is too.
-        let guide = guide(req, self).map_err(|e| emit_error(protocol.invalid(e)))?;
-        let prompt = prompt::build(req, &self.variant, self.vision.as_ref(), self.bos)
-            .map_err(|e| emit_error(protocol.invalid(e)))?;
+        let guide = guide(req, self).map_err(|e| protocol.invalid(e))?;
+        let prompt =
+            prompt::build(req, &self.variant, self.bos).map_err(|e| protocol.invalid(e))?;
         let close = self
             .channel
             .filter(|_| prompt.thinking)
@@ -145,6 +130,7 @@ impl Model {
                 images: prompt.images,
                 at: prompt.at,
                 ends: prompt.ends,
+                prefix: prompt.prefix,
             },
             guide,
             read: demux,

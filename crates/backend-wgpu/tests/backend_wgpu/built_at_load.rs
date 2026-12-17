@@ -5,7 +5,7 @@
 use backend_gpu::serve::Serve as _;
 
 use crate::backend::{Api, Shell};
-use crate::model_logits::{CONTEXT, fixture, load};
+use crate::model_logits::{CONTEXT, DENSE, fixture, load};
 
 /// Builds baseline kernel `name`, which no fire of the load asks for, as a
 /// fire that reached one no walk named would.
@@ -21,7 +21,7 @@ fn build(shell: &Shell, name: &str) -> Vec<&'static str> {
 
 #[test]
 fn the_bind_walks_builds_are_the_loads_and_any_other_is_counted() {
-    let Some(mut shell) = load(&fixture("qwen3(size=sim)", None), CONTEXT) else {
+    let Some(mut shell) = load(&fixture(DENSE, None), CONTEXT) else {
         return;
     };
     shell.built_serving();

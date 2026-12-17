@@ -68,6 +68,8 @@ pub struct ProcessCtx {
     serve_sink: Option<crate::inferlet::host::serve::ServeSink>,
     /// Whether the served response's body stream is opened.
     serve_opened: bool,
+    /// Whether the opened body stream was finished whole.
+    serve_finished: bool,
 }
 
 /// How a process's working sets key what they share.
@@ -118,7 +120,8 @@ impl WasiView for ProcessCtx {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub struct PieHttpHooks {
-    network_allowed: bool,
+    /// `network_allowed_hosts`: a request goes only to an address it lets.
+    network: crate::inferlet::sandbox::NetworkPolicy,
     /// The process whose guest sends: it waits on the outside until the
     /// response comes back ([`crate::inferlet::process::away_while`]).
     pid: ProcessId,
@@ -127,7 +130,7 @@ pub struct PieHttpHooks {
 #[cfg(not(target_arch = "wasm32"))]
 impl WasiHttpHooks for PieHttpHooks {
     fn is_supported_scheme(&mut self, scheme: &http::uri::Scheme) -> bool {
-        self.network_allowed
+        self.network.allow
             && (*scheme == http::uri::Scheme::HTTP || *scheme == http::uri::Scheme::HTTPS)
     }
 
@@ -151,8 +154,12 @@ impl WasiHttpHooks for PieHttpHooks {
     > {
         _ = fut;
         let pid = self.pid;
+        let network = self.network.clone();
         Box::new(async move {
             use http_body_util::BodyExt;
+            if !network.is_unrestricted() {
+                allowed(&network, request.uri()).await?;
+            }
             let (response, io) = crate::inferlet::process::away_while(
                 pid,
                 wasmtime_wasi_http::default_send_request(request, options),
@@ -164,6 +171,28 @@ impl WasiHttpHooks for PieHttpHooks {
             ))
         })
     }
+}
+
+/// Whether every address `uri`'s host resolves to is one `network` lets,
+/// as its sockets are held to.
+#[cfg(not(target_arch = "wasm32"))]
+async fn allowed(
+    network: &crate::inferlet::sandbox::NetworkPolicy,
+    uri: &http::Uri,
+) -> Result<(), wasmtime_wasi_http::Error> {
+    use wasmtime_wasi_http::Error;
+    let host = uri.host().ok_or(Error::HttpRequestUriInvalid)?;
+    let tls = uri.scheme() == Some(&http::uri::Scheme::HTTPS);
+    let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<_> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| Error::DestinationNotFound)?
+        .collect();
+    if addrs.is_empty() || !addrs.iter().all(|addr| network.check(addr)) {
+        return Err(Error::DestinationIpProhibited);
+    }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -255,7 +284,7 @@ impl ProcessCtx {
             http_ctx: WasiHttpCtx::new(),
             #[cfg(not(target_arch = "wasm32"))]
             http_hooks: PieHttpHooks {
-                network_allowed: policy.network.allow,
+                network: policy.network.clone(),
                 pid: id,
             },
             scratch_dir,
@@ -281,6 +310,7 @@ impl ProcessCtx {
             live: Some(super::teardown::Live::new()),
             serve_sink: None,
             serve_opened: false,
+            serve_finished: false,
             limits: wasmtime::StoreLimitsBuilder::new()
                 .memory_size(policy.memory_limit)
                 .build(),
@@ -378,6 +408,16 @@ impl ProcessCtx {
     /// Whether the served response's body stream is opened: its head went out.
     pub(crate) fn serve_opened(&self) -> bool {
         self.serve_opened
+    }
+
+    /// Whether the opened body stream was finished whole.
+    pub(crate) fn serve_finished(&self) -> bool {
+        self.serve_finished
+    }
+
+    /// Marks the opened body stream finished whole.
+    pub(crate) fn finish_serve_stream(&mut self) {
+        self.serve_finished = true;
     }
 
     /// Marks the served response's body stream opened: false where it was.

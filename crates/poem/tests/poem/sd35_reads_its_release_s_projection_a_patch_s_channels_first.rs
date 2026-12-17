@@ -3,8 +3,8 @@
 //! patch's cell `(p, q)` (diffusers' unpatchify, `nhwpqc -> nchpwq`). The
 //! program's unpatchify takes a patch's channels first, cell `p * patch + q`
 //! of channel `c` at row `c * patch² + p * patch + q`, and `read_patch_out`
-//! (importers/sd35.star) reads the release's rows into that order, the
-//! weight's and the bias's alike.
+//! (importers/sd35.poem) reads the release's rows into that order, the
+//! weight's and the bias's alike: a probe's importer reads by it.
 
 use poem::Platform;
 use poem::star::{Knobs, Program, Source};
@@ -14,34 +14,43 @@ const PATCH: usize = 2;
 const DIM: usize = 4;
 
 const ENTRY: &str = r#"
-load("./sd35.star", "read_patch_out")
-load("./lib/staged.star", "via")
-
 def forward(s, inputs):
     output("y", s.proj(s.embed(inputs.tokens())))
+
+def model():
+    return program(
+    struct(embed = embed(8, 4), proj = linear(4, 64, bias = True)),
+    forward,
+)
+"#;
+
+/// The probe's importer, reading its projection as SD 3.5's does.
+const IMPORTER: &str = r#"
+load("./sd35.poem", "read_patch_out")
+load("./lib/staged.poem", "via")
 
 def read(reads, s):
     reads.read(s.embed, "embed.weight")
     read_patch_out(reads, s.proj, "proj_out", 16, 2)
 
-MODEL = model(
-    struct(embed = embed(8, 4), proj = linear(4, 64, bias = True)),
-    forward,
-    checkpoints = lambda b, s: [checkpoint("hf", recognizes = lambda ckpt: has("proj_out.weight"), extra = via(read))],
-)
+def checkpoints(b, s, m):
+    return [checkpoint("hf", recognizes = lambda ckpt: has("proj_out.weight"), extra = via(read))]
 "#;
 
-/// The entry beside SD 3.5's importer and the staging it loads.
-fn source() -> Source {
-    let importers = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../importers");
-    let read =
-        |file: &str| std::fs::read_to_string(importers.join(file)).expect("the importer reads");
-    Source::files([
-        ("probe.poem".to_string(), ENTRY.to_string()),
-        ("sd35.star".to_string(), read("sd35.star")),
-        ("lib/staged.star".to_string(), read("lib/staged.star")),
-    ])
-    .expect("the files are held")
+/// The probe beside the shipped models, and its importer beside SD 3.5's
+/// and the staging and codec it loads, under `dir`: the source and the importer.
+fn source(dir: &std::path::Path) -> (Source, std::path::PathBuf) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let importers = dir.join("importers");
+    std::fs::create_dir_all(importers.join("lib")).unwrap();
+    for file in ["sd35.poem", "lib/staged.poem", "lib/codec.poem"] {
+        std::fs::copy(root.join("importers").join(file), importers.join(file)).unwrap();
+    }
+    let importer = importers.join("probe.poem");
+    std::fs::write(&importer, IMPORTER).unwrap();
+    let mut files = poem::star::shared_files(&root.join("models")).expect("the models read");
+    files.push(("probe.poem".to_string(), ENTRY.to_string()));
+    (Source::files(files).expect("the files are held"), importer)
 }
 
 /// `v` stored bf16: every value written is a small whole number, exact.
@@ -89,7 +98,9 @@ fn landed() -> std::collections::BTreeMap<String, Vec<f32>> {
         .unwrap();
     writer.finish().unwrap();
 
-    let program = Program::open(&source(), "probe.poem").unwrap();
+    let (source, importer) = source(dir.path());
+    let program =
+        Program::open_with_importer(&source, "probe.poem", &poem::Args::new(), &importer).unwrap();
     let src = ztensor::Source::open(&path).unwrap();
     let contract = program
         .import(&src, Platform::Cuda, &Knobs::default())

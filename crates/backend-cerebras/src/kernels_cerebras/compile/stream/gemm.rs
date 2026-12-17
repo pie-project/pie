@@ -2033,9 +2033,7 @@ mod tests {
     use super::*;
 
     fn trace(name: &str) -> Trace {
-        poem_compiler::catalog::parse(name)
-            .unwrap_or_else(|| panic!("{name} parses"))
-            .trace(poem_ir::Platform::Cerebras)
+        poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cerebras)
     }
 
     /// flux2-mini's denoise lowers into ops over the array, every matmul a GEMM, the joint

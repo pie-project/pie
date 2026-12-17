@@ -10,54 +10,18 @@
 # its MTP head (`mtp`). How a release is read onto it (Hugging Face
 # safetensors as released, Qwen's block FP8, compressed-tensors' per-channel
 # FP8, ModelOpt's NVFP4, an AWQ or GPTQ int4 export imported to u4g64) is
-# `importers/qwen3.star`. A deployment quantizes the activations of the
+# `importers/qwen3.poem`. A deployment quantizes the activations of the
 # group `proj` by its `act` knob, and imports its weights to the dtype its
 # `weights` knob states, each group as `precisions(target)` lays it out.
 # `yarn` (a factor) stretches its native 32768-token context as vLLM's YaRN
 # does.
 
+load("./lib/drafters.poem", "tapped_mtp")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/rope.poem", _yarn = "yarn")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
-
-# Qwen 3's tokenizer: byte-level BPE, its 151643 merges' vocabulary then 26
-# added tokens, each pinned where the release spells it.
-SPECIALS = {
-    "<|endoftext|>": 151643,
-    "<|im_start|>": 151644,
-    "<|im_end|>": 151645,
-    "<|object_ref_start|>": 151646,
-    "<|object_ref_end|>": 151647,
-    "<|box_start|>": 151648,
-    "<|box_end|>": 151649,
-    "<|quad_start|>": 151650,
-    "<|quad_end|>": 151651,
-    "<|vision_start|>": 151652,
-    "<|vision_end|>": 151653,
-    "<|vision_pad|>": 151654,
-    "<|image_pad|>": 151655,
-    "<|video_pad|>": 151656,
-    "<tool_call>": 151657,
-    "</tool_call>": 151658,
-    "<|fim_prefix|>": 151659,
-    "<|fim_middle|>": 151660,
-    "<|fim_suffix|>": 151661,
-    "<|fim_pad|>": 151662,
-    "<|repo_name|>": 151663,
-    "<|file_sep|>": 151664,
-    "<tool_response>": 151665,
-    "</tool_response>": 151666,
-    "<think>": 151667,
-    "</think>": 151668,
-}
-
-TOKENIZER = tokenizer.byte_bpe(
-    vocab = 151669,
-    split = QWEN2_SPLIT_REGEX,
-    nfc = True,
-    specials = SPECIALS,
-)
+load("./lib/sizes.poem", "amended", "sized")
+load("./lib/text_tokenizers.poem", "QWEN3_TOKENIZER")
 
 # Qwen 3's native context, which YaRN stretches (its card: factor 4 over
 # 32768 tokens).
@@ -102,72 +66,16 @@ def decoder_layer(c):
 
     return module(s, forward)
 
-def mtp_drafter(c):
-    """Qwen 3's MTP head: the trunk's residuals at `TAPS` fused, its own
-    table, attention over q, k and v from the embedding and the hidden state
-    apart, and its own head: the part `mtp`."""
-    hidden, hd = c.hidden, c.head_dim
-    q_width, kv_width = c.q_heads * hd, c.kv_heads * hd
-    sm_scale = f32(1.0 / f32(sqrt(hd)))
-    depth = 4
-    g = "mtp"
-    s = struct(
-        embed = embed(c.vocab, hidden, group = "table"),
-        fc = [linear(hidden, hidden, group = g) for _ in range(3)],
-        input_norm = rmsnorm(hidden, eps = c.norm_eps),
-        hidden_norm = rmsnorm(hidden, eps = c.norm_eps),
-        q_embed = linear(hidden, q_width, group = g),
-        q_hidden = linear(hidden, q_width, group = g),
-        k_embed = linear(hidden, kv_width, group = g),
-        k_hidden = linear(hidden, kv_width, group = g),
-        v_embed = linear(hidden, kv_width, group = g),
-        v_hidden = linear(hidden, kv_width, group = g),
-        o = linear(q_width, hidden, group = g),
-        mlp_norm = rmsnorm(hidden, eps = c.norm_eps),
-        mlp = swiglu(hidden, c.inter, group = g),
-        norm = rmsnorm(hidden, eps = c.norm_eps),
-        head = linear(hidden, c.vocab, group = "head"),
-        kv = state([tokens, 2, c.kv_heads, hd]),
-    )
-
-    def forward(s, inputs, fused, logits, scaling):
-        input_mtp = inputs.on(fact.drafts)
-        plan_mtp = ops.attn.plan(input_mtp, c.q_heads, c.kv_heads, hd, None)
-        dpos = inputs.positions().on(fact.drafts)
-        token = ops.sampling.argmax([logits.on(fact.drafts)])
-        e = s.input_norm(s.embed(token))
-        h = s.hidden_norm(fused)
-        q = residual_add(s.q_embed(e), s.q_hidden(h))
-        k = residual_add(s.k_embed(e), s.k_hidden(h))
-        v = residual_add(s.v_embed(e), s.v_hidden(h))
-        q, k = ops.elemwise.rope(q, dpos, hd, c.theta, rotary.full(), k = k, scaling = scaling)
-        ops.attn.kv_append(k, v, s.kv)
-        o = ops.attn.paged(q, plan_mtp, s.kv, None, hd, c.kv_heads, sm_scale)
-        r1 = residual_add(s.o(o), fused)
-        r2 = residual_add(s.mlp(s.mlp_norm(r1)), r1)
-        normed = s.norm(r2)
-        proposal = ops.linear.lm_head(ops.gather.rows(normed, input_mtp.readout_rows()), s.head)
-        output("mtp.logits", proposal)
-        output("mtp.drafts", ops.sampling.argmax([proposal] * depth))
-
-    return module(s, forward)
-
-def turns_at(theta):
-    """What a Qwen configuration states of a rope turning at `theta`, under
-    the key of Transformers 4 and that of 5: no weight's shape shows it."""
-    return {"rope_theta": theta, "rope_parameters.rope_theta": theta}
-
 def drafters_of(c):
     """The drafters a model of dimensions `c` may serve, by name: its MTP
     head where `c.drafters` names it, and drafting by itself (`self`)."""
     return [d for d in getattr(c, "drafters", []) if d == "mtp"] + ["self"]
 
-def qwen3(c, layers = None, yarn = None, drafters = None):
-    """The Qwen 3 dense model of dimensions `c`, `layers` deep (`c.layers`
-    if none), its context stretched `yarn` times where a factor is given;
+def qwen3(c, yarn = None, drafters = None):
+    """The Qwen 3 dense model of dimensions `c`, its context stretched
+    `yarn` times where a factor is given;
     with the drafters `drafters` names, of those it may serve
     (`drafters_of`): all of them, one served at most, where it names none."""
-    layers = layers or c.layers
     rope_cfg = _yarn(struct(yarn = yarn), NATIVE)
     available = drafters_of(c)
     if drafters == None:
@@ -179,15 +87,17 @@ def qwen3(c, layers = None, yarn = None, drafters = None):
     fields = dict(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
-        layers = [decoder_layer(c) for _ in range(layers)],
+        layers = [decoder_layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
     )
     if drafts:
-        fields["mtp"] = mtp_drafter(c)
+        # Qwen 3's MTP head, its table and head apart from the trunk's: the
+        # part `mtp`.
+        fields["mtp"] = tapped_mtp(c, TAPS, state([tokens, 2, c.kv_heads, c.head_dim]), c.theta, c.norm_eps, "mtp", table = "table", head = "head")
     # Drafting by itself keeps the rows a draft layer's keys and values
     # would take: the part `self`.
     fields["draft_kv"] = state([tokens, 2, c.kv_heads, c.head_dim]) if "self" in drafters else None
-    fields["tokenizer"] = getattr(c, "tokenizer", None) or TOKENIZER
+    fields["tokenizer"] = getattr(c, "tokenizer", None) or QWEN3_TOKENIZER
     s = struct(**fields)
 
     def forward(s, inputs):
@@ -231,7 +141,6 @@ def qwen3(c, layers = None, yarn = None, drafters = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = parts,
         exclusive = [list(parts.keys())] if len(parts) > 1 else [],
         precisions = precisions,
@@ -249,9 +158,6 @@ SIZES = {
     "1p7b": struct(layers = 28, vocab = 151936, hidden = 2048, q_heads = 16, kv_heads = 8, head_dim = 128, inter = 6144, tied = True, theta = 1000000.0, norm_eps = 1e-6),
     # Qwen 3 4B (`Qwen/Qwen3-4B`): its embedding tied as the head.
     "4b": struct(layers = 36, vocab = 151936, hidden = 2560, q_heads = 32, kv_heads = 8, head_dim = 128, inter = 9728, tied = True, theta = 1000000.0, norm_eps = 1e-6),
-    # Qwen 3 4B's 2507 releases (`Qwen/Qwen3-4B-Instruct-2507`, and the
-    # Thinking one): 4B's widths turning at theta 5e6.
-    "4b_2507": struct(layers = 36, vocab = 151936, hidden = 2560, q_heads = 32, kv_heads = 8, head_dim = 128, inter = 9728, tied = True, theta = 5000000.0, norm_eps = 1e-6),
     # Qwen 3 8B (`Qwen/Qwen3-8B`): its head its own, and an MTP draft head a
     # checkpoint may ship beside it.
     "8b": struct(layers = 36, vocab = 151936, hidden = 4096, q_heads = 32, kv_heads = 8, head_dim = 128, inter = 12288, tied = False, theta = 1000000.0, norm_eps = 1e-6, drafters = ["mtp"]),
@@ -259,19 +165,21 @@ SIZES = {
     "14b": struct(layers = 40, vocab = 151936, hidden = 5120, q_heads = 40, kv_heads = 8, head_dim = 128, inter = 17408, tied = False, theta = 1000000.0, norm_eps = 1e-6),
     # Qwen 3 32B (`Qwen/Qwen3-32B`): its head its own.
     "32b": struct(layers = 64, vocab = 151936, hidden = 5120, q_heads = 64, kv_heads = 8, head_dim = 128, inter = 25600, tied = False, theta = 1000000.0, norm_eps = 1e-6),
-    # At the simulator's widths: a random-weight two-layer slice (its golden
-    # Hugging Face's forward on the same weights).
-    "sim": struct(layers = 2, vocab = 512, hidden = 256, q_heads = 2, kv_heads = 1, head_dim = 128, inter = 256, tied = True, theta = 1000000.0, norm_eps = 1e-6),
-    # At the simulator's widths, four q heads a k / v head: the simulator's
-    # gate of a k / v head replicated over columns.
-    "sim4": struct(layers = 2, vocab = 512, hidden = 256, q_heads = 4, kv_heads = 1, head_dim = 128, inter = 256, tied = True, theta = 1000000.0, norm_eps = 1e-6),
 }
 
-def model(size = "0p6b", drafter = None, layers = None, yarn = None):
+# Qwen 3 4B's 2507 releases (`Qwen/Qwen3-4B-Instruct-2507`, and the
+# Thinking one): 4B's widths turning at theta 5e6.
+SIZES["4b_2507"] = amended(SIZES["4b"], theta = 5000000.0)
+
+def config(size = "0p6b", drafter = None, layers = None, yarn = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Qwen 3", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "0p6b", drafter = None, layers = None, yarn = None, **overrides):
     """Qwen 3 of the size `size` names (`SIZES`), with the one drafter
     `drafter` names of those it may serve (`drafters_of`), or none; `layers`
     deep where it is given (a miniature reading its checkpoint's first
     layers); its context stretched `yarn` times where a factor is given."""
-    if size not in SIZES:
-        fail("Qwen 3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return qwen3(SIZES[size], layers = layers, yarn = yarn, drafters = [drafter] if drafter != None else [])
+    return qwen3(config(size = size, layers = layers, **overrides), yarn = yarn, drafters = [drafter] if drafter != None else [])

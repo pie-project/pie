@@ -15,8 +15,8 @@
 //! bug). We ALSO run the same forward in f32 and show the deviation collapses
 //! toward zero — that is what distinguishes "just rounding" from "a real bug".
 //!
-//! The harness builds a tiny dense, attention-only qwen_3 text (`micro_text`)
-//! with deterministic synthetic weights written as a real safetensors file, then
+//! The harness builds Qwen3.5 0.8B cut to four layers (three gated-delta, one
+//! attention) with deterministic synthetic weights written as a real safetensors file, then
 //! runs the full Metal forward twice — once with `rotate_kv=false` (the shipped
 //! path) and once with `rotate_kv=true` — over the SAME weights,
 //! and compares the returned logits row by row. It mirrors the load/fire harness
@@ -28,17 +28,25 @@ use std::sync::OnceLock;
 use backend_metal::{Boot, Lane, Shell};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
-use poem_compiler::catalog::{import_of, trace_of};
+use poem_compiler::catalog::{deployment, one_rank, trace_of};
 use poem_ir::{Elemwise, Operation};
 
-// ---- the micro_text shape (must match the package's `qwen35(size=micro)`) --------------
-const HIDDEN: usize = 128;
-const LAYERS: usize = 2;
-const Q_HEADS: usize = 4;
+// ---- the shape of `MODEL`: Qwen3.5 0.8B's widths, four layers deep -----------
+const MODEL: &str = "qwen35(layers=4,size=d0p8b)";
+const ROTATED: &str = "qwen35(layers=4,rotate_kv=true,size=d0p8b)";
+const HIDDEN: usize = 1024;
+const LAYERS: usize = 4;
+const ATTN_EVERY: usize = 4;
+const Q_HEADS: usize = 8;
 const KV_HEADS: usize = 2;
-const HEAD_DIM: usize = 64;
-const INTER: usize = 256;
-const VOCAB: usize = 256;
+const HEAD_DIM: usize = 256;
+const K_HEADS: usize = 16;
+const V_HEADS: usize = 16;
+const K_DIM: usize = 128;
+const V_DIM: usize = 128;
+const CONV: usize = 4;
+const INTER: usize = 3584;
+const VOCAB: usize = 248_320;
 
 const PROMPT: &[u32] = &[7, 42, 11, 200, 3, 99, 128, 65];
 const STEPS: usize = 3;
@@ -94,7 +102,7 @@ fn write_safetensors(path: &Path, tensors: &[(String, Vec<u64>, Vec<f32>)]) {
     std::fs::write(path, file).expect("the fixture safetensors writes");
 }
 
-/// Every plane `qwen35(size=micro)` imports under the transformers layout, filled
+/// Every plane `MODEL` imports under the transformers layout, filled
 /// with synthetic f32. Norm weights are near zero (rmsnorm here is the +1 form,
 /// so a ~0 weight gives a ~unit scale); projections are small gaussians.
 pub(crate) fn synth_fixture(dir: &Path) {
@@ -129,37 +137,80 @@ pub(crate) fn synth_fixture(dir: &Path) {
             vec![HIDDEN as u64],
             0.01,
         );
-        // Gated attention: q_proj carries q AND gate, so 2 * q_heads * head_dim rows.
-        push(
-            layer(l, "self_attn.q_proj.weight"),
-            vec![(2 * Q_HEADS * HEAD_DIM) as u64, HIDDEN as u64],
-            0.05,
-        );
-        push(
-            layer(l, "self_attn.k_proj.weight"),
-            vec![(KV_HEADS * HEAD_DIM) as u64, HIDDEN as u64],
-            0.05,
-        );
-        push(
-            layer(l, "self_attn.v_proj.weight"),
-            vec![(KV_HEADS * HEAD_DIM) as u64, HIDDEN as u64],
-            0.05,
-        );
-        push(
-            layer(l, "self_attn.o_proj.weight"),
-            vec![HIDDEN as u64, (Q_HEADS * HEAD_DIM) as u64],
-            0.05,
-        );
-        push(
-            layer(l, "self_attn.q_norm.weight"),
-            vec![HEAD_DIM as u64],
-            0.01,
-        );
-        push(
-            layer(l, "self_attn.k_norm.weight"),
-            vec![HEAD_DIM as u64],
-            0.01,
-        );
+        if (l + 1) % ATTN_EVERY != 0 {
+            // A gated-delta layer: q, k and v one projection, z, b and a
+            // beside it, a causal conv over the three.
+            let qkv = (2 * K_HEADS * K_DIM + V_HEADS * V_DIM) as u64;
+            push(
+                layer(l, "linear_attn.in_proj_qkv.weight"),
+                vec![qkv, HIDDEN as u64],
+                0.05,
+            );
+            push(
+                layer(l, "linear_attn.in_proj_z.weight"),
+                vec![(V_HEADS * V_DIM) as u64, HIDDEN as u64],
+                0.05,
+            );
+            push(
+                layer(l, "linear_attn.in_proj_b.weight"),
+                vec![V_HEADS as u64, HIDDEN as u64],
+                0.05,
+            );
+            push(
+                layer(l, "linear_attn.in_proj_a.weight"),
+                vec![V_HEADS as u64, HIDDEN as u64],
+                0.05,
+            );
+            push(
+                layer(l, "linear_attn.conv1d.weight"),
+                vec![qkv, 1, CONV as u64],
+                0.5,
+            );
+            push(layer(l, "linear_attn.dt_bias"), vec![V_HEADS as u64], 0.5);
+            push(layer(l, "linear_attn.A_log"), vec![V_HEADS as u64], 1.0);
+            push(
+                layer(l, "linear_attn.norm.weight"),
+                vec![V_DIM as u64],
+                0.01,
+            );
+            push(
+                layer(l, "linear_attn.out_proj.weight"),
+                vec![HIDDEN as u64, (V_HEADS * V_DIM) as u64],
+                0.05,
+            );
+        } else {
+            // Gated attention: q_proj carries q AND gate, so 2 * q_heads * head_dim rows.
+            push(
+                layer(l, "self_attn.q_proj.weight"),
+                vec![(2 * Q_HEADS * HEAD_DIM) as u64, HIDDEN as u64],
+                0.05,
+            );
+            push(
+                layer(l, "self_attn.k_proj.weight"),
+                vec![(KV_HEADS * HEAD_DIM) as u64, HIDDEN as u64],
+                0.05,
+            );
+            push(
+                layer(l, "self_attn.v_proj.weight"),
+                vec![(KV_HEADS * HEAD_DIM) as u64, HIDDEN as u64],
+                0.05,
+            );
+            push(
+                layer(l, "self_attn.o_proj.weight"),
+                vec![HIDDEN as u64, (Q_HEADS * HEAD_DIM) as u64],
+                0.05,
+            );
+            push(
+                layer(l, "self_attn.q_norm.weight"),
+                vec![HEAD_DIM as u64],
+                0.01,
+            );
+            push(
+                layer(l, "self_attn.k_norm.weight"),
+                vec![HEAD_DIM as u64],
+                0.01,
+            );
+        }
         push(
             layer(l, "mlp.gate_proj.weight"),
             vec![INTER as u64, HIDDEN as u64],
@@ -182,15 +233,7 @@ pub(crate) fn synth_fixture(dir: &Path) {
 fn word(query_len: u32) -> u64 {
     static FACTS: OnceLock<poem_ir::Facts> = OnceLock::new();
     FACTS
-        .get_or_init(|| {
-            trace_of(
-                "qwen35(size=micro)",
-                Dtype::Bf16,
-                Dtype::Bf16,
-                Platform::Metal,
-            )
-            .facts
-        })
+        .get_or_init(|| trace_of(MODEL, Dtype::Bf16, Dtype::Bf16, Platform::Metal).facts)
         .word(&Request::new(query_len, false))
 }
 
@@ -229,25 +272,22 @@ fn hadamards(trace: &poem_ir::Trace) -> usize {
     count
 }
 
-/// Load a `micro_text` shell over the shared fixture at weight dtype `w`, with
+/// Load a `MODEL` shell over the shared fixture at weight dtype `w`, with
 /// the rotation on or off. Returns the load error as a string so a caller can
 /// decide whether an unsupported dtype is fatal or merely "not reached".
 pub(crate) fn try_load(dir: &Path, w: Dtype, rotate: bool) -> Result<Shell, String> {
-    let id = if rotate {
-        "qwen35(rotate_kv=true,size=micro)"
-    } else {
-        "qwen35(size=micro)"
-    };
+    let id = if rotate { ROTATED } else { MODEL };
     // The trace the import lays its contract out for: the lowered one a load
     // serves (its projections of one activation joined), not the package's own.
-    let trace = poem_compiler::catalog::lowered(
-        trace_of(id, w, Dtype::Bf16, Platform::Metal),
-        &poem_compiler::catalog::one_rank(w, Dtype::Bf16),
-    )
-    .expect("the micro text lowers");
+    let deploy = one_rank(w, Dtype::Bf16);
+    let trace =
+        poem_compiler::catalog::lowered(trace_of(id, w, Dtype::Bf16, Platform::Metal), &deploy)
+            .expect("the model lowers");
     let source = ztensor_compat::index(dir.join("model.safetensors")).map_err(|e| e.to_string())?;
-    let contract =
-        import_of(id, w, Dtype::Bf16, &source, Platform::Metal).map_err(|e| e.to_string())?;
+    let contract = deployment(&format!("{id}-{deploy}"))
+        .ok_or_else(|| format!("no program serves `{id}`"))?
+        .contract(&source, Platform::Metal)
+        .map_err(|e| e.to_string())?;
     drop(source);
     Shell::load(Boot {
         kv_budget: crate::full_pool(&trace, 16, 128, 4),
@@ -275,7 +315,7 @@ pub(crate) fn try_load(dir: &Path, w: Dtype, rotate: bool) -> Result<Shell, Stri
 
 /// The bf16 path is the shipped one — it must load.
 fn load(dir: &Path, w: Dtype, rotate: bool) -> Shell {
-    try_load(dir, w, rotate).expect("the micro_text shell loads")
+    try_load(dir, w, rotate).expect("the shell loads")
 }
 
 /// [`run`], a refusal returned rather than panicked on: whether a dtype's
@@ -364,18 +404,8 @@ fn the_kv_rotation_is_the_unrotated_forward() {
     // ---- Non-regression / structural check (no device needed): the default
     // path emits NOT ONE Hadamard, so every shipped deployment is byte-unchanged; the
     // rotated path emits exactly four per attention layer (q, k, v, o).
-    let off_trace = trace_of(
-        "qwen35(size=micro)",
-        Dtype::Bf16,
-        Dtype::Bf16,
-        Platform::Metal,
-    );
-    let on_trace = trace_of(
-        "qwen35(rotate_kv=true,size=micro)",
-        Dtype::Bf16,
-        Dtype::Bf16,
-        Platform::Metal,
-    );
+    let off_trace = trace_of(MODEL, Dtype::Bf16, Dtype::Bf16, Platform::Metal);
+    let on_trace = trace_of(ROTATED, Dtype::Bf16, Dtype::Bf16, Platform::Metal);
     let (off_h, on_h) = (hadamards(&off_trace), hadamards(&on_trace));
     assert_eq!(
         off_h, 0,
@@ -383,7 +413,7 @@ fn the_kv_rotation_is_the_unrotated_forward() {
     );
     assert_eq!(
         on_h,
-        4 * LAYERS,
+        4 * (LAYERS / ATTN_EVERY),
         "the rotated path emits four Hadamards (q,k,v,o) per attention layer"
     );
 

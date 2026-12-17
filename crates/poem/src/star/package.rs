@@ -30,7 +30,6 @@ pub(crate) fn globals() -> &'static Globals {
             .with(crate::star::forward::ops)
             .with(crate::star::formats::formats)
             .with(crate::star::program::globals)
-            .with(crate::star::program::aliases)
             .with(crate::star::media::globals)
             .with(crate::star::tokenizers::globals)
             .build()
@@ -161,28 +160,25 @@ impl Evaluated {
     }
 }
 
-/// Whether the file at `key` is a library's: a helper, whose names are never
-/// a package's entries.
+/// Whether the file at `key` is a library's: a helper under a `lib/`
+/// directory (the root's, or a tree's under it: `models/lib/`), whose names
+/// are never a package's entries.
 pub(crate) fn is_library(key: &str) -> bool {
-    key.starts_with("lib/")
+    key.starts_with("lib/") || key.contains("/lib/")
 }
 
 /// Whether `text` is a program's entry: a file that defines `model` taking
-/// the program's arguments ([`entry_parameters`]) or binds `MODEL` at its top.
+/// the program's arguments ([`entry_parameters`]).
 #[must_use]
 pub fn is_entry(text: &str) -> bool {
-    let Ok(ast) = AstModule::parse("entry", text.to_string(), &Dialect::Extended) else {
-        return false;
-    };
-    let bound = top_level_bindings(&ast);
-    bound.contains("MODEL") || entry_parameters(&ast).is_some()
+    AstModule::parse("entry", text.to_string(), &Dialect::Extended)
+        .is_ok_and(|ast| entry_parameters(&ast).is_some())
 }
 
 /// The files of the models directory `models` an entry may load: every file
-/// under its `lib/`, keyed `lib/<name>`, and every file at its top that
-/// binds no `MODEL`, keyed by its name: a
-/// family's code, wherever it lives, a family's `def model(...)` entry among
-/// them, since another entry may load it. For a test that opens an entry,
+/// under its `lib/`, keyed `lib/<name>`, and every file at its top, keyed by
+/// its name: a family's code, wherever it lives, a family's `def model(...)`
+/// entry among them, since another entry may load it. For a test that opens an entry,
 /// its text edited, beside them.
 ///
 /// # Errors
@@ -210,57 +206,46 @@ pub fn shared_files(models: &std::path::Path) -> anyhow::Result<Vec<(String, Str
         .into_iter()
         .map(|(name, text)| (format!("lib/{name}"), text))
         .collect();
-    for (name, text) in poems(models)? {
-        let shared = AstModule::parse(&name, text.clone(), &Dialect::Extended)
-            .map(|ast| top_level_bindings(&ast))
-            .is_ok_and(|bound| !bound.contains("MODEL"));
-        if shared {
-            files.push((name, text));
-        }
-    }
+    files.extend(poems(models)?);
     files.sort();
     Ok(files)
 }
 
-/// The names `ast` binds at its top: by assignment, `def` or `load`.
-pub(crate) fn top_level_bindings(ast: &AstModule) -> BTreeSet<String> {
-    use starlark::syntax::ast::{AssignTargetP, StmtP};
-    fn targets(
-        target: &AssignTargetP<starlark::syntax::ast::AstNoPayload>,
-        out: &mut BTreeSet<String>,
-    ) {
-        match target {
-            AssignTargetP::Identifier(ident) => {
-                out.insert(ident.node.ident.clone());
-            }
-            AssignTargetP::Tuple(items) => {
-                for item in items {
-                    targets(&item.node, out);
-                }
-            }
-            AssignTargetP::Index(_) | AssignTargetP::Dot(..) => {}
-        }
-    }
-    fn walk(stmt: &starlark::syntax::ast::AstStmt, out: &mut BTreeSet<String>) {
+/// The literal defaults of the `def model(...)` at the top of `ast` (a
+/// string, number or bool; `None` and computed ones are left out).
+pub(crate) fn entry_defaults(ast: &AstModule) -> crate::Args {
+    use starlark::syntax::ast::{AstLiteral, ExprP, ParameterP, StmtP};
+    fn find(
+        stmt: &starlark::syntax::ast::AstStmt,
+    ) -> Option<&starlark::syntax::ast::DefP<starlark::syntax::ast::AstNoPayload>> {
         match &stmt.node {
-            StmtP::Statements(stmts) => {
-                for stmt in stmts {
-                    walk(stmt, out);
-                }
-            }
-            StmtP::Assign(assign) => targets(&assign.lhs.node, out),
-            StmtP::Def(def) => {
-                out.insert(def.name.node.ident.clone());
-            }
-            _ => {}
+            StmtP::Statements(stmts) => stmts.iter().find_map(find),
+            StmtP::Def(def) if def.name.node.ident == "model" => Some(def),
+            _ => None,
         }
     }
-    let mut out = BTreeSet::new();
-    walk(ast.statement(), &mut out);
-    for load in ast.loads() {
-        out.extend(load.symbols.keys().map(|local| (*local).to_string()));
+    let mut args = crate::Args::new();
+    let Some(def) = find(ast.statement()) else {
+        return args;
+    };
+    for param in &def.params {
+        let ParameterP::Normal(name, _, Some(default)) = &param.node else {
+            continue;
+        };
+        let arg = match &default.node {
+            ExprP::Literal(AstLiteral::String(s)) => crate::Arg::Str(s.node.clone()),
+            ExprP::Literal(AstLiteral::Int(i)) => match i.node.to_string().parse() {
+                Ok(i) => crate::Arg::Int(i),
+                Err(_) => continue,
+            },
+            ExprP::Literal(AstLiteral::Float(f)) => crate::Arg::Float(f.node),
+            ExprP::Identifier(id) if id.node.ident == "True" => crate::Arg::Bool(true),
+            ExprP::Identifier(id) if id.node.ident == "False" => crate::Arg::Bool(false),
+            _ => continue,
+        };
+        args.set(&name.node.ident, arg);
     }
-    out
+    args
 }
 
 /// The parameters of the `def model(...)` at the top of `ast`, where it

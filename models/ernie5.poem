@@ -4,7 +4,7 @@
 # (VHA) and gated MLA with a DSA lightning indexer (the layers
 # `c.mla_layers`), a leading dense SiTU layer, then latent SiTU MoE beside a
 # shared SiTU expert, read from Hugging Face safetensors by
-# `importers/ernie5.star`. Its weights state no dtype: the deployment's
+# `importers/ernie5.poem`. Its weights state no dtype: the deployment's
 # precisions hold them; its kv rows, pooled entries and index keys are kept
 # at the `kv_dtype` it is given, else at the deployment's kv dtype. Groups: the projections (`proj`, the
 # dense and shared SiTU MLPs among them), the routed experts (`experts`),
@@ -385,7 +385,7 @@ def ernie5(c):
         layers = [decoder_layer(l, c, top_k) for l in range(c.layers)],
         hc_out = hc_head(c),
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        tokenizer = getattr(c, "tokenizer", TOKENIZER),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -416,7 +416,6 @@ def ernie5(c):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         # Over the release's FP8 and its MXFP4 experts, e4m3 activations in 1x128
         # blocks, as its config states.
@@ -426,9 +425,7 @@ def ernie5(c):
 # The sizes: ERNIE-5.5 Flash (`baidu/ERNIE-5.5-Flash-Preview`), 43 layers,
 # gated MLA at layers 7, 14, 21, 28, 35 and 42, compressed-pool VHA
 # elsewhere, one dense layer, then 512 latent routed experts, ten a token,
-# beside a shared one; and its miniature, four layers (the last gated MLA),
-# 16 routed experts, at narrow widths, of a synthetic checkpoint (vocab
-# 32768) that ships no tokenizer of its own.
+# beside a shared one.
 SIZES = {
     "flash": struct(
         layers = 43,
@@ -475,57 +472,19 @@ SIZES = {
         norm_eps = 1e-6,
         multimax = True,
     ),
-    "mini": struct(
-        layers = 4,
-        vocab = 32768,
-        hidden = 2048,
-        mla_layers = [3],
-        heads = 16,
-        head_dim = 256,
-        q_lora = 512,
-        kv_latent = 256,
-        o_groups = 4,
-        o_lora = 256,
-        rope_dim = 64,
-        theta = 8000000.0,
-        compress_theta = 160000.0,
-        window = 128,
-        pool_ratio = 128,
-        vha_rank = 16,
-        mla_heads = 16,
-        mla_q_lora = 512,
-        mla_kv_lora = 512,
-        mla_qk_nope = 128,
-        mla_qk_rope = 64,
-        mla_v_dim = 128,
-        index_heads = 16,
-        index_head_dim = 128,
-        index_top_k = 512,
-        streams = 4,
-        gate_eps = 1e-6,
-        alpha = 2.0,
-        sinkhorn = 20,
-        dense_layers = 1,
-        dense_inter = 4096,
-        experts = 16,
-        top_k = 6,
-        moe_latent = 1024,
-        moe_inter = 512,
-        shared_inter = 512,
-        scaling = 3.0,
-        split_routing = True,
-        learned_scaling = True,
-        situ_beta = 4.0,
-        situ_cap = 25.0,
-        norm_eps = 1e-6,
-        multimax = True,
-        tokenizer = None,
-    ),
 }
 
-def model(size = "flash", layers = None, kv_dtype = None):
-    """ERNIE-5.5 Flash of the size `size` names (`SIZES`), `layers` deep
-    where given (a miniature reading its checkpoint's first layers), its kv
-    rows, pooled entries and index keys at the dtype `kv_dtype` names
-    (`"e4m3"`), the deployment's where none."""
-    return ernie5(sized("ERNIE-5.5 Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype))
+def config(size = "flash", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    fields = {"experts": experts} if experts != None else {}
+    return sized("ERNIE-5.5 Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **fields)
+
+def model(size = "flash", layers = None, experts = None, kv_dtype = None, **overrides):
+    """ERNIE-5.5 Flash of the size `size` names (`SIZES`), `layers` deep and
+    `experts` routed experts wide where they are given (a miniature reading
+    its checkpoint's first layers and experts), its kv rows, pooled entries
+    and index keys at the dtype `kv_dtype` names (`"e4m3"`), the
+    deployment's where none."""
+    return ernie5(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))

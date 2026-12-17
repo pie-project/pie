@@ -93,7 +93,7 @@ fn an_adapter_in_slots_is_one_landing_through_the_table() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let fixture = fixture_of("qwen35(size=micro)", None);
+    let fixture = fixture_of("qwen3(layers=2,size=0p6b)", None);
     let mut shell = load_with(&fixture, CONTEXT);
     let layout = shell.pool_layout();
     let adapter = layout

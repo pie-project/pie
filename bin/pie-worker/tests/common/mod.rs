@@ -27,23 +27,23 @@ pub fn pie_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pie-worker")
 }
 
-/// The architecture the artifact at `zt` was imported for, and its
-/// arguments: what a worker serves it by.
+/// The architecture serving the artifact at `zt`, and its arguments:
+/// `PIE_ZT_ARCH` (`qwen3.poem size=0p6b`), else the one [`DEFAULT_CUDA_ZT`]
+/// is served by. A `.zt` names no program: the worker states it.
 pub fn arch_of(zt: &Path) -> runtime::arch::Arch {
-    let source = checkpoint::file::serve::source_of(zt)
-        .unwrap_or_else(|why| panic!("{}: {why}", zt.display()))
-        .unwrap_or_else(|| {
-            panic!(
-                "{} records no architecture it was imported for: import it again with \
-                 `ztensor import --arch <family>.poem`",
-                zt.display()
-            )
-        });
-    runtime::arch::Arch::recorded(&source)
+    let stated = std::env::var("PIE_ZT_ARCH").unwrap_or_else(|_| "qwen3.poem size=0p6b".into());
+    let mut words = stated.split_whitespace();
+    let file = words
+        .next()
+        .unwrap_or_else(|| panic!("PIE_ZT_ARCH names no architecture for {}", zt.display()));
+    let args: Vec<&str> = words.collect();
+    let args = runtime::arch::parse_args(&args)
+        .unwrap_or_else(|why| panic!("PIE_ZT_ARCH for {}: {why}", zt.display()));
+    runtime::arch::Arch::new(file, args)
 }
 
-/// The arguments serving the artifact at `zt`: `--arch`, each `-a` it was
-/// imported under, `--weights`.
+/// The arguments serving the artifact at `zt`: `--arch`, each `-a` of
+/// [`arch_of`], `--weights`.
 pub fn served_by(zt: &Path) -> Vec<String> {
     let arch = arch_of(zt);
     let mut args = vec!["--arch".to_string(), arch.file.clone()];
@@ -56,8 +56,8 @@ pub fn served_by(zt: &Path) -> Vec<String> {
     args
 }
 
-/// A worker's arguments with each artifact among them served by the
-/// architecture it was imported for ([`served_by`]), where they state no
+/// A worker's arguments with each artifact among them served by its
+/// architecture ([`served_by`]), where they state no
 /// `--weights` of their own.
 pub fn with_entries(args: &[&str]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len() + 1);
@@ -419,6 +419,7 @@ impl TestCluster {
                     listen: gateway_http_addr,
                     worker_listen: gateway_worker_addr,
                     controller: controller_addr.to_string(),
+                    advertise: None,
                 })
                 .await
                 .expect("start TestCluster gateway");
@@ -1124,11 +1125,10 @@ pub fn write_user_profile_override(
 /// Imports a local Safetensors/GGUF snapshot directory into a canonical
 /// `.zt` for the program `entry` (a model entry's stem, or its path),
 /// in-process: each weight under its canonical name at the dtype the program
-/// declares it, served as stored, stating the format of each and the entry it
-/// was imported for. Every platform lays it out, and each rank cuts its share
-/// of it, at load.
+/// declares it, served as stored, each quantized weight one object whose
+/// type states its format. Every platform lays it out, and each rank cuts
+/// its share of it, at load.
 pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
-    use ztensor::format::plane_of::{PlaneOf, Role};
     let opened = runtime::engine::load::open_source(snap_dir).expect("open snapshot source");
     let metadata =
         checkpoint::file::read::parse_metadata(snap_dir).expect("parse snapshot metadata");
@@ -1141,7 +1141,6 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
     let served =
         runtime::catalog::Deployment::of_program(program, &stem, &opened, None, None, 1, 1)
             .unwrap_or_else(|why| panic!("{entry}: {}", why.0));
-    let digest = served.digest();
     let s = served.program();
     let contract = s
         .program
@@ -1163,10 +1162,7 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
         .run()
         .expect("execute load plan");
 
-    // Recorded by its file's name, as pie.source/2 states an architecture.
-    let arch = format!("{stem}.poem");
-    let records =
-        checkpoint::layout::Records::canonical().with_source(&arch, &Default::default(), &digest);
+    let records = checkpoint::layout::Records::canonical();
     let mut writer = checkpoint::file::write::Writer::create_serving(
         out_zt,
         &std::collections::BTreeMap::new(),
@@ -1190,23 +1186,20 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
         }
         writer.group(object, planes).expect("group planes");
     }
-    for w in &declared {
-        let format = w.dtype.spelling().to_string();
-        for (name, role) in [
-            (poem::scales_name(&w.name), Role::Scales),
-            (poem::biases_name(&w.name), Role::Biases),
-            (poem::global_scales_name(&w.name), Role::GlobalScales),
-            (poem::input_scales_name(&w.name), Role::InputScales),
-            (w.name.clone(), Role::Codes),
-        ] {
-            writer.plane_of(
-                name,
-                PlaneOf {
-                    format: format.clone(),
-                    role,
-                },
-            );
+    let held: std::collections::BTreeSet<&str> =
+        plan.tensors.iter().map(|decl| decl.name.as_str()).collect();
+    for w in declared.iter().filter(|w| w.dtype.elem().is_none()) {
+        let scales = poem::scales_name(&w.name);
+        if plan.attachments.iter().any(|a| name_of(a.tensor) == w.name)
+            || !held.contains(w.name.as_str())
+            || !held.contains(scales.as_str())
+        {
+            continue;
         }
+        let term = ztensor::Term::parse(w.dtype.term()).expect("a format is a type");
+        writer
+            .group_as(w.name.clone(), [w.name.clone(), scales], Some(term))
+            .expect("group planes");
     }
 
     let cfg_bytes = std::fs::read(snap_dir.join("config.json")).unwrap_or_else(|_| b"{}".to_vec());

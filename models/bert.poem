@@ -15,6 +15,7 @@
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm")
 load("./lib/pool.poem", "pooled_embedding")
+load("./lib/sizes.poem", "sized")
 
 # BERT's uncased WordPiece (MiniLM, BGE, Nomic): 30522 ids, its five specials
 # where `bert-base-uncased` pins them.
@@ -130,16 +131,9 @@ def bert(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         # Each lane pooled to one normalized vector: what `/v1/embeddings` asks.
     )
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -217,31 +211,16 @@ SIZES = {
         eps = 1e-12,
         pooling = "cls",
     ),
-    # A BERT embedder at a test fixture's miniature width: two layers, a
-    # 4096-id table, pooled at `[CLS]`.
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 512,
-        max_pos = 512,
-        pos_offset = 0,
-        eps = 1e-12,
-        pooling = "cls",
-    ),
 }
 
-def model(size = "all_minilm_l6_v2", layers = None, kv_dtype = None):
+def config(size = "all_minilm_l6_v2", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("BERT", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "all_minilm_l6_v2", layers = None, kv_dtype = None, **overrides):
     """BERT of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("BERT is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return bert(c, layers = layers)
+    return bert(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

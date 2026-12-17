@@ -72,7 +72,8 @@ def forward(s, inputs):
     x = ops.attn.{op}(s.embed(inputs.tokens()), s.kv_b, {HEADS}, {RANK}, {NOPE}, {VALUE})
     output("logits", ops.linear.lm_head(ops.gather.rows(x, inputs.readout_rows()), s.head))
 
-MODEL = model(struct(
+def model():
+    return program(struct(
     embed = embed({VOCAB}, {wide}),
     head = linear({read}, {VOCAB}),
     kv_b = linear({RANK}, {planed}),
@@ -156,8 +157,7 @@ MODEL = model(struct(
 
 #[test]
 fn an_mla_absorb_answers_its_formula() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     answers_its_formula("mla_absorb_q", NOPE, RANK, false);

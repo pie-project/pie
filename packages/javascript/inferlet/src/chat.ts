@@ -2,9 +2,10 @@
 //
 // A model's chat format is named as `drivers/README.md` names it,
 // `<driver>/<format>` (`chatml/qwen3`); a bare format names the one driver
-// that has it. The formats are the drivers' own (`drivers/chat` in the Pie
-// repository), written out as data in `formats.json` beside this module; a
-// test there checks this table against them.
+// that has it. The formats are the drivers' own (`drivers/compat/src/formats`
+// in the Pie repository), written out as data in the Python package's
+// `formats.json`, which `npm run formats` copies beside this module before a
+// build or a test; a test there checks that table against them.
 //
 //   const fmt = chat.Format.named(input.format);
 //   const prompt = fmt.prompt('You are terse.', 'Count from one.');

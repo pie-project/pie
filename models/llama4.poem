@@ -7,7 +7,7 @@
 # `c.moe_step`-th layer's MLP routed (top-k sigmoid among `c.experts`, beside
 # a shared expert), the rest dense; and, where `c.vision` states one, the
 # Llama 4 ViT with its pixel-shuffle adapter: the part `vision`. Read from
-# Hugging Face safetensors by `importers/llama4.star`. Its weights state no
+# Hugging Face safetensors by `importers/llama4.poem`. Its weights state no
 # dtype but the router's (bf16): the deployment's precisions hold them, the
 # table, the head and the tower at the compute dtype of the target a
 # deployment imports to (`precisions(target)`).
@@ -241,7 +241,6 @@ def llama4(c):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
         precisions = precisions,
@@ -252,8 +251,7 @@ def llama4(c):
 # keys L2-normed, its rotation llama3-scaled; Llama 4 Maverick
 # (`meta-llama/Llama-4-Maverick-17B-128E-Instruct`), 128 experts in every
 # other layer, one a row, its rotation unscaled; each with its ViT, the part
-# `vision`. And a miniature: four layers, eight experts in every other one,
-# and a two-block ViT, at a test fixture's widths.
+# `vision`.
 SIZES = {
     "scout": struct(
         layers = 48,
@@ -325,53 +323,22 @@ SIZES = {
             norm_eps = 1e-5,
         ),
     ),
-    "mini": struct(
-        layers = 4,
-        vocab = 32768,
-        hidden = 1024,
-        q_heads = 8,
-        kv_heads = 2,
-        head_dim = 128,
-        inter = 2048,
-        moe_inter = 1024,
-        shared_inter = 1024,
-        experts = 8,
-        top_k = 1,
-        moe_step = 2,
-        no_rope_every = 4,
-        use_qk_norm = True,
-        chunk_size = 512,
-        attn_scale = 0.1,
-        floor_scale = 512.0,
-        theta = 500000.0,
-        rope_factor = 16.0,
-        rope_low_freq_factor = 1.0,
-        rope_high_freq_factor = 1.0,
-        rope_original_max_position = 8192,
-        norm_eps = 1e-5,
-        vision = struct(
-            depth = 2,
-            hidden = 512,
-            heads = 8,
-            inter = 1024,
-            patch = 14,
-            image_size = 224,
-            merge = 2,
-            adapter_dim = 512,
-            theta = 10000.0,
-            norm_eps = 1e-5,
-        ),
-    ),
 }
 
-def model(size = "scout", experts = None, layers = None, kv_dtype = None):
-    """Llama 4 of the size `size` names (`SIZES`), `layers` deep and its
-    MLPs routed among `experts` where they are given (a miniature reading
-    its checkpoint's first layers and experts); its kv rows at the dtype
-    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    c = sized("Llama 4", SIZES, size, layers = layers, kv_dtype = kv_dtype)
+def config(size = "scout", experts = None, layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Llama 4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
     if experts != None:
         if experts < 1 or experts > c.experts:
             fail("Llama 4 `{}` routes {} experts: a cut keeps 1 to {}, not {}".format(size, c.experts, c.experts, experts))
         c = amended(c, experts = experts)
-    return llama4(c)
+    return c
+
+def model(size = "scout", experts = None, layers = None, kv_dtype = None, **overrides):
+    """Llama 4 of the size `size` names (`SIZES`), `layers` deep and its
+    MLPs routed among `experts` where they are given (a miniature reading
+    its checkpoint's first layers and experts); its kv rows at the dtype
+    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return llama4(config(size = size, experts = experts, layers = layers, kv_dtype = kv_dtype, **overrides))

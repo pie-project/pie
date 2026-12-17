@@ -20,9 +20,8 @@
 #![allow(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use checkpoint::contract::ModelContract;
 use engine::Engine;
 use engine::adapter::AdapterRegistration;
 use engine::caps::{Capabilities, DeviceFacts, FireLimits};
@@ -41,7 +40,7 @@ use poem_ir::Trace;
 use crate::error::Fault;
 use crate::serve::{Boot, Lane, Seated, Shell};
 
-pub type ContractFor = fn(&Trace, &Path) -> std::result::Result<ModelContract, String>;
+pub type ContractFor = checkpoint::contract::ContractFor<Trace>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceBoot {
@@ -584,7 +583,7 @@ impl Engine for Xla {
             ordinal,
             frames_in_flight,
             steps,
-            contract: _,
+            contract,
         } = request;
         let mut boot = self.boot.clone();
         // A fire's inputs wait in the staging ring until it runs: one slot
@@ -599,7 +598,10 @@ impl Engine for Xla {
                 "the xla shell lands a checkpoint or nothing runs".into(),
             ));
         };
-        let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
+        let contract = match contract {
+            Some(sent) => sent,
+            None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
+        };
         let patches = patch_ladder(&trace, &budgets);
         let voxels = poem_compiler::VoxelLadder::of(
             &trace,

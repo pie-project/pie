@@ -32,6 +32,7 @@ interface media {
     use types.{error};
     use blob.{blob};
     use frames.{frames};
+    use channel.{channel};
 
     // A visual span's extent in merged-token units.
     record merged-grid {
@@ -71,27 +72,39 @@ interface media {
         grid: func() -> merged-grid;
     }
 
-    // A host-side handle to a preprocessed audio clip: the model's log-mel
-    // features, which the engine's audio encoder + projector turn into
-    // soft-token KV. Like `image`, an encoded clip becomes ordinary context
-    // KV.
+    // A host-side handle to a clip as its model hears it: its log-mel,
+    // `mels` bands of `frames` frames, the figures (rate, bands, window,
+    // hop) the model's program states under `meta.audio`. A model reads it
+    // through its own readings: a driver puts runs of it on a channel a pass
+    // binds as an input, and the features never enter linear memory.
     resource audio {
 
-        // Encoded audio (WAV / RIFF) held in `b`, decoded where it is: the
-        // host decodes to mono PCM, resamples to the model's rate, and
-        // computes its log-mel features. Errors if the model has no audio
-        // front-end or the bytes don't decode.
+        // Encoded audio (WAV / RIFF: integer PCM or float, any channels and
+        // rate) held in `b`, decoded where it is: the host mixes it to mono,
+        // resamples it to the model's rate and computes its log-mel. Errors
+        // if the model states no `meta.audio`, the bytes are no WAV (the
+        // container they are is named), or the clip is shorter than a frame.
         decode: static func(b: borrow<blob>) -> result<audio, error>;
 
-        // A stable content hash of the PREPROCESSED clip — log-mel features,
-        // not source bytes. The cache statute in this interface's header binds
-        // audio runs exactly as it binds visual ones. 32 bytes.
+        // A stable content hash of the log-mel, not the source bytes, so two
+        // encodings of one clip collide. 32 bytes.
         digest: func() -> list<u8>;
 
-        // The token rows this clip occupies == audio soft tokens.
-        token-count: func() -> u32;
+        // Its bands.
+        mels: func() -> u32;
 
-        // How far the 1-D sequence cursor advances past this clip.
-        position-span: func() -> u32;
+        // Its frames, one a hop.
+        frames: func() -> u32;
+
+        // Its length, in seconds of the samples decoded.
+        seconds: func() -> f64;
+
+        // Put `count` runs of `len` frames from frame `start` into `ch`'s
+        // cell, each `[mels][len]` row-major and one after the next, as f32:
+        // `channel.put`'s seed, for a pass that binds `ch` as an input. A
+        // run past the clip, or a channel that is not this many f32, is
+        // refused by name.
+        to-channel: func(ch: borrow<channel>, start: u32, len: u32, count: u32)
+            -> result<_, error>;
     }
 }

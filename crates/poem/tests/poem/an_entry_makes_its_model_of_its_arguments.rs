@@ -92,14 +92,3 @@ fn a_model_needing_an_argument_is_no_entry() {
         "{why:#}"
     );
 }
-
-#[test]
-fn an_entry_binding_model_takes_no_arguments() {
-    let bound = FAMILY.replace("def model(", "def family(") + "\nMODEL = family()\n";
-    assert_eq!(open(&bound, &Args::new()).unwrap().depth(), Some(2));
-    let why = open(&bound, &args(&["size=large"])).unwrap_err();
-    assert!(format!("{why:#}").contains("takes no arguments"), "{why:#}");
-    let both = FAMILY.to_string() + "\nMODEL = model()\n";
-    let why = open(&both, &Args::new()).unwrap_err();
-    assert!(format!("{why:#}").contains("does one"), "{why:#}");
-}

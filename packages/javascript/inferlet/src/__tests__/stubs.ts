@@ -289,4 +289,23 @@ class ImageStub {
   }
 }
 
-export const mediaStub = { Image: ImageStub, Audio: ImageStub };
+class AudioStub {
+  static decode(b: { data: Uint8Array }) {
+    if (b.data.length === 0) throw witErr('empty audio');
+    return new AudioStub();
+  }
+  digest() {
+    return new Uint8Array([1, 2]);
+  }
+  mels() {
+    return 128;
+  }
+  frames() {
+    return 3;
+  }
+  seconds() {
+    return 0.03;
+  }
+}
+
+export const mediaStub = { Image: ImageStub, Audio: AudioStub };

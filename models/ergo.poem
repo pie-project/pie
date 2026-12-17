@@ -1,5 +1,5 @@
 # Amazon Ergo as a program: `model(size)` is the model of a size
-# (`SIZES`), `ergo(c)` that of dimensions `c`; importers/ergo.star reads
+# (`SIZES`), `ergo(c)` that of dimensions `c`; importers/ergo.poem reads
 # its releases. Hybrid local-sliding and global
 # GQA with per-head QK RMSNorm, learned orthogonal residual gates
 # (`sigmoid(w) * branch + sqrt(1 - sigmoid(w)^2) * residual`), leading dense
@@ -14,7 +14,8 @@ load("./lib/mlp.poem", "relu2")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_no_scale")
 load("./lib/peft.poem", "lora")
-load("./lib/tokenizers.poem", "TEXT_TAGS", "markup")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "TEXT_TAGS", "markup")
 
 # Ergo's tokenizer: SentencePiece-style BPE (byte fallback, no leading space
 # marker), its 262144 pieces, of which the release's 249 added tokens are
@@ -214,14 +215,13 @@ def decoder_layer(l, c):
     return module(s, forward)
 
 def ergo(c):
-    """The Ergo model of dimensions `c`; the release's tokenizer unless
-    `c.tokenizer` states another (or none)."""
+    """The Ergo model of dimensions `c`, reading by the release's tokenizer."""
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = linear(c.hidden, c.vocab, group = "head"),
         layers = [decoder_layer(l, c) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
-        tokenizer = getattr(c, "tokenizer", TOKENIZER),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -261,33 +261,15 @@ SIZES = {
         theta = 1000000.0,
         eps = 1e-12,
     ),
-    # Ergo's miniature: four layers at narrower widths, the last global; one
-    # dense layer, then sixteen routed experts, eight a token. Its checkpoint is
-    # synthetic: it ships no tokenizer of its own vocabulary.
-    "mini": struct(
-        vocab = 32768,
-        hidden = 2048,
-        layers = 4,
-        q_heads = 16,
-        kv_heads = 2,
-        head_dim = 128,
-        window = 512,
-        global_every = 4,
-        dense_layers = 1,
-        dense_inter = 4096,
-        experts = 16,
-        top_k = 8,
-        moe_inter = 1024,
-        shared_inter = 2048,
-        scaling = 2.8284271247461903,
-        theta = 1000000.0,
-        eps = 1e-12,
-        tokenizer = None,
-    ),
 }
 
-def model(size = "1p1t"):
-    """Ergo of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("Ergo is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return ergo(SIZES[size])
+def config(size = "1p1t", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Ergo", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "1p1t", layers = None, **overrides):
+    """Ergo of the size `size` names (`SIZES`), `layers` deep where given
+    (reading its checkpoint's first layers)."""
+    return ergo(config(size = size, layers = layers, **overrides))

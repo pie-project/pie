@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-support"))]
 pub use super::compat::linear::glu;
 use super::*;
 use poem_ir::RouteScore;

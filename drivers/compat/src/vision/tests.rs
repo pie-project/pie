@@ -9,9 +9,14 @@ const QWEN: Frame = Frame::Smart {
     min_side: None,
 };
 
-fn frame_of(format: &str) -> Frame {
-    Vision::of(&json!({ "format": format }))
+fn vision_of(format: &str) -> Option<Vision> {
+    crate::formats::named::Format::named(format)
         .unwrap()
+        .vision()
+}
+
+fn frame_of(format: &str) -> Frame {
+    vision_of(format)
         .unwrap_or_else(|| panic!("`{format}` reads stills"))
         .frame
 }
@@ -52,7 +57,7 @@ fn a_still_under_the_least_side_is_framed_as_one_scaled_up_to_it() {
     assert_eq!(smart(Some(28)).size(148, 1).unwrap(), (4144, 28));
     assert_eq!(smart(Some(28)).size(27, 27).unwrap(), (336, 336));
     assert_eq!(smart(Some(28)).size(28, 28).unwrap(), (336, 336));
-    // As the runtime's PaddleOCR-VL stills were recorded at.
+    // A still over the least side, raised to the least area.
     assert_eq!(smart(Some(28)).size(120, 200).unwrap(), (280, 448));
     assert!(smart(Some(28)).size(0, 148).is_err());
     assert_eq!(frame_of("paddleocr_vl"), smart(Some(28)));
@@ -216,11 +221,14 @@ fn a_still_is_stretched_to_a_fixed_frame_and_an_empty_one_refused() {
     assert_eq!(gemma3.size(1, 1).unwrap(), (896, 896));
     assert!(gemma3.size(0, 10).is_err());
     // A miniature's tower reads a smaller square, as its deployment says.
-    let mini = Vision::of(&json!({ "format": "gemma3", "image_size": 224 }))
-        .unwrap()
-        .unwrap();
+    let gemma = |args| crate::formats::gemma::Variant::of_args(&args);
+    let mini = gemma(json!({ "format": "gemma3", "image_size": 224 })).unwrap();
+    let mini = mini.vision.unwrap();
     assert_eq!(mini.frame.size(480, 640).unwrap(), (224, 224));
-    let why = Vision::of(&json!({ "format": "gemma3", "image_size": 0 })).unwrap_err();
+    let why = gemma(json!({ "format": "gemma3", "image_size": 0 })).unwrap_err();
+    assert!(why.contains("image_size"), "{why}");
+    // A square is Gemma 3's alone: another release's is refused.
+    let why = gemma(json!({ "format": "gemma4", "image_size": 224 })).unwrap_err();
     assert!(why.contains("image_size"), "{why}");
 }
 
@@ -228,11 +236,7 @@ fn a_still_is_stretched_to_a_fixed_frame_and_an_empty_one_refused() {
 fn unlimited_ocr_reads_a_still_on_its_base_view() {
     // Scaled to fit 1024 pixels and centered on gray, as the processor pads
     // it with `crop_to_patches` off.
-    let laid = Vision::of(&json!({ "format": "unlimited_ocr" }))
-        .unwrap()
-        .unwrap()
-        .laid(280, 728)
-        .unwrap();
+    let laid = vision_of("unlimited_ocr").unwrap().laid(280, 728).unwrap();
     assert_eq!(laid.canvas, (1024, 1024));
     assert_eq!(laid.still, (394, 1024));
     assert_eq!(laid.at, (315, 0));
@@ -251,24 +255,24 @@ fn granite_docling_reads_a_still_as_one_tile() {
 
 #[test]
 fn a_release_that_reads_no_stills_has_no_vision() {
-    for args in [
-        json!({ "format": "qwen3" }),
-        json!({}),
-        json!({ "format": "v4" }),
-    ] {
-        assert_eq!(Vision::of(&args).unwrap(), None, "{args}");
+    for format in ["chatml/qwen3", "deepseek/v4", "glm/glm53", "gemma/gemma2"] {
+        assert_eq!(vision_of(format), None, "{format}");
     }
+    // A release's vision is its format's and its args': GLM-5.3 stated to
+    // take pictures reads them as its Flash does.
+    let glm = crate::formats::glm::Variant::of_args(&json!({"format": "glm53", "vision": true}));
+    assert_eq!(glm.unwrap().vision, Some(Vision::glm53_flash()));
 }
 
 #[test]
 fn a_picture_s_run_is_its_pad_between_its_markers() {
-    let ids = |run: &[(Mark, &str)]| -> Vec<u32> {
-        match run {
+    let ids = |run: &[(Mark, &str)]| -> Result<Vec<u32>, String> {
+        Ok(match run {
             [(Mark::Control, "<|vision_start|>")] => vec![1],
             [(Mark::Control, "<|image_pad|>")] => vec![2],
             [(Mark::Control, "<|vision_end|>")] => vec![3],
             _ => vec![8, 9],
-        }
+        })
     };
     let span = Vision::qwen().span(4, ids).unwrap();
     assert_eq!(span.tokens, vec![1, 2, 2, 2, 2, 3]);

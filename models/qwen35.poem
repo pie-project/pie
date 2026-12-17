@@ -1,8 +1,9 @@
-# The Qwen 3.5 family: `def model(size, drafter, ...)` is the program its
-# arguments name (`-a size=d4b`), `qwen35(c)` the model of dimensions `c`,
-# which the families built on Qwen 3.5's trunk call. Its weights state no
-# dtype, unless `dtype` declares the trunk's projections at one: the
-# deployment's precisions hold the rest. Its kv rows are kept at the
+# The Qwen 3.5 family, and the releases built as it is (Qwen 3.6, Qwen 3.8,
+# Qwen3-Next and Ornith 1.5, each sizes of its own): `def model(size,
+# drafter, ...)` is the program its arguments name (`-a size=d4b`,
+# `-a size=3p6_27b`), `qwen35(c)` the model of dimensions `c`. Its weights
+# state no dtype, unless `trunk_dtype` declares the trunk's projections at
+# one: the deployment's precisions hold the rest. Its kv rows are kept at the
 # `kv_dtype` it is given, else at the deployment's kv dtype.
 #
 # Served so far: the trunk (gated attention every `attn_every` layers,
@@ -12,7 +13,7 @@
 # names: self-drafting where a dense one ends in an attention (`self`), the
 # MTP or EAGLE draft head (`mtp`, `eagle`, where `c.drafters` names them) or
 # a DFlash-family block drafter (`c.dflash.name`, where `c.dflash` states
-# one), each a part; read from its releases by `importers/qwen35.star`. A
+# one), each a part; read from its releases by `importers/qwen35.poem`. A
 # deployment quantizes the activations of the groups `proj` (the attentions'
 # and recurrences' projections) and `experts` (the routed banks) by its `act`
 # knob, and imports its weights to the dtype its `weights` knob states, each
@@ -25,101 +26,9 @@ load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated")
 load("./lib/peft.poem", "residual_lora")
+load("./lib/sizes.poem", "amended", "sized")
 load("./lib/ssm.poem", "gdn_gates")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX", "QWEN4_SPLIT_REGEX")
-
-# The Qwen 3.5 tokenizer: byte-level BPE, its 248044 merges' vocabulary
-# then 26 added tokens, each pinned where the release spells it. Its markers
-# are (`<|im_end|>`, `<|vision_start|>`, ...) among these.
-QWEN35_SPECIALS = {
-    "<|endoftext|>": 248044,
-    "<|im_start|>": 248045,
-    "<|im_end|>": 248046,
-    "<|object_ref_start|>": 248047,
-    "<|object_ref_end|>": 248048,
-    "<|box_start|>": 248049,
-    "<|box_end|>": 248050,
-    "<|quad_start|>": 248051,
-    "<|quad_end|>": 248052,
-    "<|vision_start|>": 248053,
-    "<|vision_end|>": 248054,
-    "<|vision_pad|>": 248055,
-    "<|image_pad|>": 248056,
-    "<|video_pad|>": 248057,
-    "<tool_call>": 248058,
-    "</tool_call>": 248059,
-    "<|fim_prefix|>": 248060,
-    "<|fim_middle|>": 248061,
-    "<|fim_suffix|>": 248062,
-    "<|fim_pad|>": 248063,
-    "<|repo_name|>": 248064,
-    "<|file_sep|>": 248065,
-    "<tool_response>": 248066,
-    "</tool_response>": 248067,
-    "<think>": 248068,
-    "</think>": 248069,
-}
-
-TOKENIZER = tokenizer.byte_bpe(
-    vocab = 248070,
-    split = QWEN4_SPLIT_REGEX,
-    nfc = True,
-    specials = QWEN35_SPECIALS,
-)
-
-# Qwen 3.8's: Qwen 3.5's, and its audio tokens pinned after.
-QWEN38_SPECIALS = dict(QWEN35_SPECIALS, **{
-    "<|audio_start|>": 248070,
-    "<|audio_end|>": 248071,
-    "<tts_pad>": 248072,
-    "<tts_text_bos>": 248073,
-    "<tts_text_eod>": 248074,
-    "<tts_text_bos_single>": 248075,
-    "<|audio_pad|>": 248076,
-})
-
-QWEN38_TOKENIZER = tokenizer.byte_bpe(
-    vocab = 248077,
-    split = QWEN4_SPLIT_REGEX,
-    nfc = True,
-    specials = QWEN38_SPECIALS,
-)
-
-# Qwen 3's, which Qwen 3.5 3B and Qwen3-Next keep: byte-level BPE, its
-# 151643 merges' vocabulary then 26 added tokens.
-QWEN3_TOKENIZER = tokenizer.byte_bpe(
-    vocab = 151669,
-    split = QWEN2_SPLIT_REGEX,
-    nfc = True,
-    specials = {
-        "<|endoftext|>": 151643,
-        "<|im_start|>": 151644,
-        "<|im_end|>": 151645,
-        "<|object_ref_start|>": 151646,
-        "<|object_ref_end|>": 151647,
-        "<|box_start|>": 151648,
-        "<|box_end|>": 151649,
-        "<|quad_start|>": 151650,
-        "<|quad_end|>": 151651,
-        "<|vision_start|>": 151652,
-        "<|vision_end|>": 151653,
-        "<|vision_pad|>": 151654,
-        "<|image_pad|>": 151655,
-        "<|video_pad|>": 151656,
-        "<tool_call>": 151657,
-        "</tool_call>": 151658,
-        "<|fim_prefix|>": 151659,
-        "<|fim_middle|>": 151660,
-        "<|fim_suffix|>": 151661,
-        "<|fim_pad|>": 151662,
-        "<|repo_name|>": 151663,
-        "<|file_sep|>": 151664,
-        "<tool_response>": 151665,
-        "</tool_response>": 151666,
-        "<think>": 151667,
-        "</think>": 151668,
-    },
-)
+load("./lib/text_tokenizers.poem", "QWEN35_TOKENIZER", "QWEN38_TOKENIZER", "QWEN3_TOKENIZER")
 
 # The vision tower: 16-pixel patches, two frames deep, merged 2x2 into the
 # trunk's width, each placed on a 48-square grid of learned positions.
@@ -216,10 +125,10 @@ def gated_attn(c, kv):
     hd = c.head_dim
     sm_scale = f32(1.0 / f32(sqrt(hd)))
     s = struct(
-        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, trunk_dtype(c), group = "proj"),
-        k_proj = linear(c.hidden, c.kv_heads * hd, trunk_dtype(c), group = "proj"),
-        v_proj = linear(c.hidden, c.kv_heads * hd, trunk_dtype(c), group = "proj"),
-        o_proj = linear(c.q_heads * hd, c.hidden, trunk_dtype(c), group = "proj"),
+        qg_proj = linear(c.hidden, 2 * c.q_heads * hd, trunk_dtype_of(c), group = "proj"),
+        k_proj = linear(c.hidden, c.kv_heads * hd, trunk_dtype_of(c), group = "proj"),
+        v_proj = linear(c.hidden, c.kv_heads * hd, trunk_dtype_of(c), group = "proj"),
+        o_proj = linear(c.q_heads * hd, c.hidden, trunk_dtype_of(c), group = "proj"),
         q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
         kv = kv,
@@ -260,15 +169,15 @@ def gdn(c, conv_state, delta_state):
     v_w = c.v_heads * c.v_dim
     qkv = 2 * k_w + v_w
     s = struct(
-        in_qkv = linear(c.hidden, qkv, trunk_dtype(c), group = "proj"),
-        in_z = linear(c.hidden, v_w, trunk_dtype(c), group = "proj"),
+        in_qkv = linear(c.hidden, qkv, trunk_dtype_of(c), group = "proj"),
+        in_z = linear(c.hidden, v_w, trunk_dtype_of(c), group = "proj"),
         in_b = linear(c.hidden, c.v_heads, group = "ba"),
         in_a = linear(c.hidden, c.v_heads, group = "ba"),
         conv = causal_conv(qkv, c.conv_kernel),
         dt_bias = weight([c.v_heads]),
         a_log = weight([c.v_heads], dtype.f32),
         norm = weight([c.v_dim], dtype.f32),
-        out_proj = linear(v_w, c.hidden, trunk_dtype(c), group = "proj"),
+        out_proj = linear(v_w, c.hidden, trunk_dtype_of(c), group = "proj"),
         conv_state = conv_state,
         delta_state = delta_state,
     )
@@ -311,7 +220,7 @@ def decoder_layer(l, c):
             shared_gate = True,
             group = "experts",
             router_group = "router",
-        ) if routed(c) else swiglu(c.hidden, c.inter, trunk_dtype(c)),
+        ) if routed(c) else swiglu(c.hidden, c.inter, trunk_dtype_of(c)),
         lora = residual_lora(c.hidden),
     )
 
@@ -338,16 +247,10 @@ def mtp_head(c, eagle = False):
     one gated-attention layer over kv of its own."""
     norm = lambda: rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True)
     kv = state([tokens, 2, c.kv_heads, c.head_dim], kv_of(c))
-    return mtp(c, gated_attn(c, kv), swiglu(c.hidden, c.inter, trunk_dtype(c)), norm, eagle = eagle, dtype = trunk_dtype(c))
+    return mtp(c, gated_attn(c, kv), swiglu(c.hidden, c.inter, trunk_dtype_of(c)), norm, eagle = eagle, dtype = trunk_dtype_of(c))
 
 # How a Qwen 3.5 checkpoint is laid out: Hugging Face safetensors (multimodal
 # or text-only) and MLX (norms stored less one).
-
-def at(x, path):
-    """The value at the dotted `path` below `x`, `None` where any step is."""
-    for step in path.split("."):
-        x = getattr(x, step, None)
-    return x
 
 def dflash_variants(c):
     """The DFlash-family block drafters `c.dflash` states: one, or a list of
@@ -357,20 +260,10 @@ def dflash_variants(c):
         return []
     return stated if type(stated) == "list" else [stated]
 
-def trunk_dtype(c):
-    """The dtype `c` declares its trunk's projections at (`model(dtype =
-    ...)`), None where they are held as released."""
+def trunk_dtype_of(c):
+    """The dtype `c` declares its trunk's projections at (`model(trunk_dtype
+    = ...)`), None where they are held as released."""
     return getattr(c, "trunk_dtype", None)
-
-def dtype_named(word):
-    """The dtype `word` spells (`"u4g64"`)."""
-    return getattr(dtype, word)
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
 
 def drafters_of(c, layers):
     """The drafters a model of dimensions `c`, `layers` deep, may serve, by
@@ -395,7 +288,7 @@ def qwen35(c, layers = None, drafters = None):
         drafters = available
     for d in drafters:
         if d not in available:
-            fail("Qwen 3.5 of these dimensions drafts by {}, not `{}`".format(available or "none", d))
+            fail("{} of these dimensions drafts by {}, not `{}`".format(getattr(c, "family", "Qwen 3.5"), available or "none", d))
     # The heads it serves are the ones its checkpoint is read for.
     c = amended(c, drafters = [d for d in drafters if d in ["mtp", "eagle"]])
     # A dense model ending in an attention drafts by itself; a routed one
@@ -426,7 +319,7 @@ def qwen35(c, layers = None, drafters = None):
     # A dense model ending in an attention, drafting by itself, keeps the
     # rows a draft layer's keys and values would take: the part `self`.
     fields["draft_kv"] = state([tokens, 2, c.kv_heads, c.head_dim], kv_of(c)) if ends_in_attn else None
-    fields["tokenizer"] = getattr(c, "tokenizer", None) or TOKENIZER
+    fields["tokenizer"] = getattr(c, "tokenizer", None) or QWEN35_TOKENIZER
     s = struct(**fields)
 
     def forward(s, inputs):
@@ -523,10 +416,9 @@ def qwen35(c, layers = None, drafters = None):
     def precisions(target):
         fp8 = target in [dtype.e4m3tile128, dtype.e4m3tile128a8]
         table = compute(target) if fp8 else target
-        held = {
-            "table": table,
-            "ba": compute(target) if fp8 else target,
-        }
+        held = {"table": table}
+        if c.attn_every != 1:
+            held["ba"] = compute(target) if fp8 else target
         if not c.tied:
             held["head"] = table
         if routed(c):
@@ -542,7 +434,6 @@ def qwen35(c, layers = None, drafters = None):
     return program(
         s,
         forward,
-        dims = c,
         meta = {"draft": draft} if draft else {},
         parts = parts,
         media = media,
@@ -555,7 +446,11 @@ def qwen35(c, layers = None, drafters = None):
         acts = acts,
     )
 
-# Each size by the name `-a size=...` gives it, of its dimensions.
+# Each size by the name `-a size=...` gives it, of its dimensions: Qwen
+# 3.5's by its width (`d4b`, `a3b`), the releases built as it is by their
+# version first (`3p6_27b`, `3p8_max`, `next_80b_a3b`, `ornith1p5_397b`),
+# each naming its family (`family`) where it is not Qwen 3.5, and its
+# tokenizer (`tokenizer`) where it is not Qwen 3.5's.
 SIZES = {
     # Qwen 3.5 0.8B: the dense family's smallest released size, its vision tower
     # a part a deployment may serve without, and its draft heads, MTP or EAGLE,
@@ -763,134 +658,265 @@ SIZES = {
         shared_inter = 1024,
         vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
     ),
-    # Qwen 3.5 at a test fixture's miniature width (`scripts/tiny_qwen35.py`
-    # writes its checkpoint): four layers, three gated-delta and one attention.
-    "tiny": struct(
+    # Qwen 3.6 27B: its vision tower, its MTP head, and z-lab's DFlash block
+    # drafter, drafting one at most.
+    "3p6_27b": struct(
+        family = "Qwen 3.6",
+        layers = 64,
         vocab = 248320,
-        hidden = 256,
-        layers = 4,
+        hidden = 5120,
         attn_every = 4,
-        q_heads = 4,
-        kv_heads = 2,
-        head_dim = 64,
-        rotary_dim = 32,
+        q_heads = 24,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
         theta = 10000000.0,
-        k_heads = 4,
-        v_heads = 8,
+        k_heads = 16,
+        v_heads = 48,
         k_dim = 128,
         v_dim = 128,
         conv_kernel = 4,
         norm_eps = 1e-6,
-        tied = True,
-        inter = 512,
+        tied = False,
+        inter = 17408,
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
+        dflash = struct(
+            name = "dflash",
+            config = struct(
+                taps = [1, 16, 31, 46, 61],
+                windows = [2048, 2048, 2048, 2048, None],
+                q_heads = 32,
+                kv_heads = 8,
+                head_dim = 128,
+                inter = 17408,
+                theta = 10000000.0,
+                block = 16,
+                mask_token = 248070,
+                proposals_from = 1,
+                conv = None,
+                readout = None,
+                bidirectional = False,
+            ),
+        ),
+        drafters = ["mtp"],
     ),
-    # Synthetic miniatures of no release, every layer a gated attention, for
-    # the engines' tests: `micro` dense, `a3b_micro` routed (an inferlet
-    # reads its depth and vocabulary), `a3b_uncached_bank` one layer whose
-    # expert banks outgrow a cache.
-    "micro": struct(
-        vocab = 256,
-        hidden = 128,
-        layers = 2,
-        attn_every = 1,
-        q_heads = 4,
-        kv_heads = 2,
-        head_dim = 64,
-        rotary_dim = 16,
-        theta = 10000000.0,
-        k_heads = 4,
-        v_heads = 4,
-        k_dim = 64,
-        v_dim = 64,
-        conv_kernel = 4,
-        norm_eps = 1e-6,
-        tied = True,
-        inter = 256,
-    ),
-    "a3b_micro": struct(
-        vocab = 2048,
-        hidden = 512,
-        layers = 4,
-        attn_every = 1,
-        q_heads = 8,
-        kv_heads = 2,
-        head_dim = 64,
-        rotary_dim = 64,
-        theta = 10000000.0,
-        k_heads = 8,
-        v_heads = 8,
-        k_dim = 64,
-        v_dim = 64,
-        conv_kernel = 4,
-        norm_eps = 1e-6,
-        tied = True,
-        routed = True,
-        experts = 32,
-        top_k = 4,
-        inter = 128,
-        shared_inter = 128,
-    ),
-    "a3b_uncached_bank": struct(
-        vocab = 2048,
+    # Qwen 3.6 35B-A3B: routed experts, its vision tower, its MTP head, and two
+    # block drafters, z-lab's DFlash and DFlash2, drafting one at most.
+    "3p6_35b_a3b": struct(
+        family = "Qwen 3.6",
+        layers = 40,
+        vocab = 248320,
         hidden = 2048,
-        layers = 1,
-        attn_every = 1,
-        q_heads = 8,
+        attn_every = 4,
+        q_heads = 16,
         kv_heads = 2,
-        head_dim = 64,
+        head_dim = 256,
         rotary_dim = 64,
         theta = 10000000.0,
-        k_heads = 8,
-        v_heads = 8,
-        k_dim = 64,
-        v_dim = 64,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
         conv_kernel = 4,
         norm_eps = 1e-6,
-        tied = True,
+        tied = False,
         routed = True,
-        experts = 32,
-        top_k = 4,
+        experts = 256,
+        top_k = 8,
         inter = 512,
         shared_inter = 512,
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304),
+        vision_with_mtp = False,
+        dflash = [
+            struct(
+                name = "dflash",
+                config = struct(
+                    taps = [1, 6, 11, 16, 22, 27, 32, 37],
+                    windows = [4096, 4096, 4096, 4096, 4096, None],
+                    q_heads = 32,
+                    kv_heads = 8,
+                    head_dim = 128,
+                    inter = 6144,
+                    theta = 10000000.0,
+                    block = 16,
+                    mask_token = 248077,
+                    proposals_from = 1,
+                    conv = None,
+                    readout = None,
+                    bidirectional = False,
+                ),
+            ),
+            struct(
+                name = "dflash2",
+                config = struct(
+                    taps = [1, 6, 11, 16, 22, 27, 32, 37],
+                    windows = [2048, 2048, 2048, 2048, 2048, 2048],
+                    q_heads = 32,
+                    kv_heads = 8,
+                    head_dim = 128,
+                    inter = 6144,
+                    theta = 10000000.0,
+                    block = 8,
+                    mask_token = 248077,
+                    proposals_from = 1,
+                    conv = struct(taps = 2, group = 16),
+                    readout = struct(kind = "selector", rank = 256, top_k = 16),
+                    bidirectional = True,
+                ),
+            ),
+        ],
+        drafters = ["mtp"],
+    ),
+    # Qwen 3.8 27B: its vision tower, its MTP head, and two block drafters,
+    # z-lab's DFlash2 and DSpark, drafting one at most; over Qwen 3.8's tokenizer.
+    "3p8_27b": struct(
+        family = "Qwen 3.8",
+        layers = 64,
+        vocab = 248320,
+        hidden = 5120,
+        attn_every = 4,
+        q_heads = 24,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 48,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        inter = 17408,
+        vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304, pad_token = 248056),
+        dflash = [
+            struct(
+                name = "dflash2",
+                config = struct(
+                    with_vision = True,
+                    taps = [5, 19, 33, 47, 61],
+                    windows = [2048, 2048, 2048, 2048, 2048],
+                    q_heads = 32,
+                    kv_heads = 8,
+                    head_dim = 128,
+                    inter = 17408,
+                    theta = 10000000.0,
+                    block = 8,
+                    mask_token = 248070,
+                    proposals_from = 1,
+                    conv = struct(taps = 2, group = 16),
+                    readout = struct(kind = "selector", rank = 256, top_k = 16),
+                    bidirectional = True,
+                ),
+            ),
+            struct(
+                name = "dspark",
+                config = struct(
+                    taps = [1, 16, 31, 46, 61],
+                    windows = [None, None, None, None, None],
+                    q_heads = 32,
+                    kv_heads = 8,
+                    head_dim = 128,
+                    inter = 17408,
+                    theta = 10000000.0,
+                    block = 15,
+                    mask_token = 248200,
+                    proposals_from = 0,
+                    conv = None,
+                    readout = struct(kind = "markov", rank = 256, top_k = 16),
+                    bidirectional = False,
+                ),
+            ),
+        ],
+        drafters = ["mtp"],
+        tokenizer = QWEN38_TOKENIZER,
+    ),
+    # Qwen 3.8 Max: routed experts, text only, over Qwen 3.8's tokenizer.
+    "3p8_max": struct(
+        family = "Qwen 3.8",
+        layers = 92,
+        vocab = 248320,
+        hidden = 8192,
+        attn_every = 4,
+        q_heads = 64,
+        kv_heads = 4,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 128,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 512,
+        top_k = 10,
+        inter = 2048,
+        shared_inter = 2048,
+        tokenizer = QWEN38_TOKENIZER,
+    ),
+    # Qwen3-Next 80B-A3B: routed experts behind GDN and gated attention, text
+    # only, over Qwen 3's tokenizer; its release fuses each GDN's projections head
+    # by head.
+    "next_80b_a3b": struct(
+        family = "Qwen3-Next",
+        layers = 48,
+        vocab = 151936,
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = False,
+        routed = True,
+        experts = 512,
+        top_k = 10,
+        inter = 512,
+        shared_inter = 512,
+        tokenizer = QWEN3_TOKENIZER,
     ),
 }
 
-# `micro` at the head widths the rotated-KV kernels key on.
-SIZES["micro_hd128"] = amended(SIZES["micro"], head_dim = 128, k_dim = 128, v_dim = 128)
-SIZES["micro_hd256"] = amended(SIZES["micro"], head_dim = 256, k_dim = 256, v_dim = 256)
+# Ornith-1.5 397B: Qwen 3.5 397B-A17B's configuration, its own release.
+SIZES["ornith1p5_397b"] = amended(SIZES["397b_a17b"], family = "Ornith 1.5")
 
-def sized_model(family, sizes, size, drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, dtype = None, rotate_kv = False):
-    """`family`'s model of the size `size` names (a key of `sizes`), with the
-    one drafter `drafter` names of those it may serve (`drafters_of`), or
-    none; `layers` deep and `experts` routed experts wide where they are
-    given (a miniature reading its checkpoint's first layers and experts);
-    its vision tower unless `vision` is false; its kv rows at the dtype
-    `kv_dtype` names (`"e4m3"`), the deployment's where none; its trunk's
-    projections declared at the dtype `dtype` names (`"u4g64"`), and so
-    imported to it, as released where none; its attentions' K and V cached
-    turned by a Hadamard where `rotate_kv`."""
-    # `dtype` here is the word `-a dtype=` spells, and shadows the `dtype`
-    # module: name a dtype through `dtype_named`, never `dtype.<name>`.
-    if size not in sizes:
-        fail("{} is of the sizes {}, not `{}`".format(family, sorted(sizes.keys()), size))
-    c = sizes[size]
-    if layers != None:
-        c = amended(c, layers = layers)
+def config(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, trunk_dtype = None, rotate_kv = False, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    family = getattr(SIZES[size], "family", "Qwen 3.5") if size in SIZES else "Qwen 3.5"
+    fields = {}
     if experts != None:
-        if not routed(c):
-            fail("{} `{}` routes no experts: `experts` is a routed size's".format(family, size))
-        c = amended(c, experts = experts)
+        fields["experts"] = experts
     if not vision:
-        c = amended(c, vision = None)
-    if kv_dtype != None:
-        c = amended(c, kv = dtype_named(kv_dtype))
-    if dtype != None:
-        c = amended(c, trunk_dtype = dtype_named(dtype))
+        fields["vision"] = None
+    if trunk_dtype != None:
+        fields["trunk_dtype"] = getattr(dtype, trunk_dtype)
     if rotate_kv:
-        c = amended(c, rotate_kv = True)
-    return qwen35(c, drafters = [drafter] if drafter != None else [])
+        fields["rotate_kv"] = True
+    c = sized(family, SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **fields)
+    if experts != None and not routed(c):
+        fail("{} `{}` routes no experts: `experts` is a routed size's".format(family, size))
+    return amended(c, drafters = [d for d in [drafter] if d in ["mtp", "eagle"]])
 
-def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, dtype = None, rotate_kv = False):
-    """Qwen 3.5 of the size `size` names (`SIZES`); the rest as
-    `sized_model` takes them."""
-    return sized_model("Qwen 3.5", SIZES, size, drafter, layers, experts, vision, kv_dtype, dtype, rotate_kv)
+def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, trunk_dtype = None, rotate_kv = False, **overrides):
+    """The size `size` names (`SIZES`), with the one drafter `drafter` names
+    of those it may serve (`drafters_of`), or none; `layers` deep and
+    `experts` routed experts wide where they are given (a miniature reading
+    its checkpoint's first layers and experts); its vision tower unless
+    `vision` is false; its kv rows at the dtype `kv_dtype` names (`"e4m3"`),
+    the deployment's where none; its trunk's projections declared at the
+    dtype `trunk_dtype` names (`"u4g64"`), and so imported to it, as released
+    where none; its attentions' K and V cached turned by a Hadamard where
+    `rotate_kv`."""
+    return qwen35(config(size = size, drafter = drafter, layers = layers, experts = experts, vision = vision, kv_dtype = kv_dtype, trunk_dtype = trunk_dtype, rotate_kv = rotate_kv, **overrides), drafters = [drafter] if drafter != None else [])

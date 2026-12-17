@@ -806,6 +806,7 @@ pub fn compose_bridge(
                 shape: ty.shape.clone(),
                 encoding: ty.encoding.clone(),
                 profile: None,
+                factors: None,
             });
             file_offset = file_offset.saturating_add(span_bytes);
 
@@ -1051,6 +1052,7 @@ mod tests {
             shape: shape.to_vec(),
             encoding: Encoding::Raw(dtype),
             profile: None,
+            factors: None,
         }
     }
 

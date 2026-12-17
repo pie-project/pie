@@ -1056,8 +1056,7 @@ fn bf16_suites() -> Vec<Suite> {
 /// computes without `exp` or `log` is the interpreter's bit for bit.
 #[test]
 fn every_bf16_suite_step_agrees_with_the_host_interpreter() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let context = Context::bind(0, None).expect("a CUDA context");
@@ -1079,8 +1078,7 @@ fn every_bf16_suite_step_agrees_with_the_host_interpreter() {
 
 #[test]
 fn every_suite_step_agrees_with_the_host_interpreter() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let context = Context::bind(0, None).expect("a CUDA context");
@@ -1111,8 +1109,7 @@ fn every_suite_step_agrees_with_the_host_interpreter() {
 /// beam step registers once they have.
 #[test]
 fn a_cold_registration_compiles_while_a_lane_fires() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let context = Context::bind(0, None).expect("a CUDA context");

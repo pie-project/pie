@@ -9,14 +9,14 @@
 # the deployment's precisions hold them, the trunk's projections the group
 # `proj`, the table `table`, the tower's `tower` (both at the compute dtype under
 # an import). Its kv rows are kept at the `kv_dtype` it is given, else at the
-# deployment's kv dtype. `importers/gemma3.star` reads a release onto it.
+# deployment's kv dtype. `importers/gemma3.poem` reads a release onto it.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
-load("./lib/mlp.poem", "gating", "glu")
-load("./lib/nn.poem", "layernorm", "rmsnorm", "rmsnorm_head")
+load("./lib/nn.poem", "geglu", "layernorm", "rmsnorm", "rmsnorm_head")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/tokenizers.poem", "TEXT_TAGS", "markup")
+load("./lib/sizes.poem", "amended", "sized")
+load("./lib/text_tokenizers.poem", "TEXT_TAGS", "markup")
 
 # The tags Gemma 3 adds past Gemma 2's.
 WEB_TAGS = ["a", "html", "body", "img", "span", "bbox", "ul", "li", "div", "iframe", "footer"]
@@ -59,19 +59,6 @@ def image(t):
         mean = MEAN,
         std = STD,
     )
-
-def geglu(hidden, inter):
-    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`)."""
-    s = struct(
-        gate = linear(hidden, inter, group = "proj"),
-        up = linear(hidden, inter, group = "proj"),
-        down = linear(inter, hidden, group = "proj"),
-    )
-
-    def forward(s, x):
-        return s.down(glu(s.gate(x), gating.geglu_tanh(), up = s.up(x)))
-
-    return module(s, forward)
 
 def attention(c, is_global, kv):
     """Sliding or global GQA with per-head plus-one QK RMSNorm and
@@ -122,7 +109,7 @@ def decoder_layer(c, is_global, kv):
         attn = attention(c, is_global, kv),
         post_attn_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         pre_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        mlp = geglu(c.hidden, c.inter),
+        mlp = geglu(c.hidden, c.inter, group = "proj"),
         post_ffw_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         lora = residual_lora(c.hidden),
     )
@@ -190,17 +177,15 @@ def vision_tower(c, t):
 
     return module(s, forward)
 
-def gemma3(c, layers = None):
-    """The Gemma 3 model of dimensions `c`, `layers` deep (`c.layers` if
-    none: a miniature reads its checkpoint's first layers); with a vision
-    tower where `c.vision` states one."""
-    layers = layers or c.layers
+def gemma3(c):
+    """The Gemma 3 model of dimensions `c`, with a vision tower where
+    `c.vision` states one."""
     t = getattr(c, "vision", None)
     full_at = lambda l: l % c.full_every == c.full_every - 1
     kv = lambda: state([tokens, 2, c.kv_heads, c.head_dim], getattr(c, "kv", None))
     fields = dict(
         embed = embed(c.vocab, c.hidden, group = "table"),
-        layers = [decoder_layer(c, full_at(l), kv()) for l in range(layers)],
+        layers = [decoder_layer(c, full_at(l), kv()) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
     )
@@ -242,7 +227,6 @@ def gemma3(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
@@ -354,51 +338,20 @@ SIZES = {
             norm_eps = 1e-6,
         ),
     ),
-    # Gemma 3 as a miniature: six layers at small widths and a two-block tower on 224-pixel stills.
-    "mini": struct(
-        vocab = 32768,
-        hidden = 1024,
-        layers = 6,
-        q_heads = 8,
-        kv_heads = 2,
-        head_dim = 128,
-        inter = 2816,
-        window = 512,
-        full_every = 6,
-        query_pre_attn_scalar = 128,
-        theta_local = 10000.0,
-        theta_global = 1000000.0,
-        rope_factor = 8.0,
-        norm_eps = 1e-6,
-        vision = struct(
-            depth = 2,
-            hidden = 512,
-            heads = 8,
-            inter = 1024,
-            patch = 14,
-            image_size = 224,
-            pool = 4,
-            norm_eps = 1e-6,
-        ),
-    ),
 }
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+def config(size = "4b", layers = None, vision = True, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Gemma 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    if not vision:
+        c = amended(c, vision = None)
+    return c
 
-def model(size = "4b", layers = None, vision = True, kv_dtype = None):
+def model(size = "4b", layers = None, vision = True, kv_dtype = None, **overrides):
     """Gemma 3 of the size `size` names (`SIZES`), `layers` deep where it is
     given (a miniature reading its checkpoint's first layers); its vision
     tower, where the size has one, unless `vision` is false; its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Gemma 3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if not vision:
-        c = amended(c, vision = None)
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return gemma3(c, layers = layers)
+    return gemma3(config(size = size, layers = layers, vision = vision, kv_dtype = kv_dtype, **overrides))

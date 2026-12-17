@@ -103,8 +103,8 @@ fn clip_of(clips: &[Clip], r: usize) -> Option<(usize, Clip)> {
 
 /// `attn.rel_pos`'s projected relative positions: row `t` (of `2·longest − 1`, each `c` wide)
 /// is `w · P(longest − 1 − t)`, `w` `[c, c]` (out, in) and `P(r)` the interleaved sinusoid
-/// `[sin(r·f_m), cos(r·f_m)]`, `f_m = 1 / base^(2m / c)`, both in f32 as HF's Parakeet
-/// computes them.
+/// `[sin(r·f_m), cos(r·f_m)]`, `f_m = 1 / base^(2m / c)`, the frequencies and the sinusoid
+/// both in f32.
 pub(crate) fn rel_pos_table(w: &[f32], c: usize, base: f32, longest: usize) -> Vec<f32> {
     let span = (2 * longest).saturating_sub(1);
     let inv: Vec<f32> = (0..c / 2)

@@ -222,9 +222,9 @@ fn logits(trace: &Trace, joins: &[Join], unjoined: &Trace, tag: &str, prompt: &[
 const ROWS: [&str; 11] = [
     ROW,
     "llama3(layers=4,size=70b)-bf16-kv-bf16",
-    "glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16",
+    "glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16",
     "gemma4(layers=6,size=e4b,vision=false)-bf16-kv-bf16",
-    "hunyuan4(size=mini)-bf16-kv-bf16",
+    "hunyuan4(experts=16,layers=6,size=preview)-bf16-kv-bf16",
     "minimax_m3(experts=8,layers=6,size=m3)-bf16-kv-bf16",
     "nemotron_h(experts=16,layers=6,size=nano)-bf16-kv-bf16",
     "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
@@ -244,7 +244,7 @@ const APART_OPEN: [&str; 1] = ["muse_glimmer(layers=8,size=30b)-bf16-kv-bf16"];
 #[test]
 #[ignore = "the engine's apart forms of these rows are open"]
 fn the_open_rows_answer_apart_what_they_answer_joined() {
-    if !backend_cuda::device::present() {
+    if !crate::common::require_device() {
         return;
     }
     for name in APART_OPEN {
@@ -254,8 +254,7 @@ fn the_open_rows_answer_apart_what_they_answer_joined() {
 
 #[test]
 fn a_joined_projection_answers_what_its_legs_answer() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let failed: Vec<String> = ROWS
@@ -345,6 +344,6 @@ fn check(name: &str) {
 /// The rows that route their tokens to experts and whose step a last-bit
 /// difference routes apart from its legs'.
 const ROUTED: [&str; 2] = [
-    "glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16",
+    "glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16",
     "minimax_m3(experts=8,layers=6,size=m3)-bf16-kv-bf16",
 ];

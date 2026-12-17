@@ -8,8 +8,12 @@ import PieLanguagePython
 
 struct Prompt: Encodable { let prompt: String }
 
-let model = Bundle.main.url(forResource: "qwen", withExtension: "zt")!
-let server = try await PieServer.start(model: model, languages: [.python])
+var configuration = PieServer.Configuration()
+configuration.arch = "qwen35.poem"                          // as the model was imported
+configuration.args = ["size": "d0p8b", "dtype": "u4g64"]
+
+let model = Bundle.main.url(forResource: "qwen35-0.8b-u4", withExtension: "zt")!
+let server = try await PieServer.start(model: model, configuration: configuration, languages: [.python])
 let client = try await server.connect()
 let name = try await server.install(contentsOf: Bundle.main.url(forResource: "main", withExtension: "py")!)
 
@@ -26,6 +30,8 @@ await server.shutdown()
 ```
 
 `PieClient.connect(to:)` connects to a remote `pie-server` or `pie-gateway`.
+
+The HTTP APIs (OpenAI, Anthropic, Gemini) are served only where a route mounts a driver for them: `configuration.routes = ["/": .init(driver: "chatml.wasm", args: ["format": "qwen35"])]` (`drivers/README.md` gives each model's). With no route, only `/_pie/*` answers.
 
 ## Handles
 
@@ -62,11 +68,11 @@ A refusal throws `PieError.handleFailed(code, reason)`, whose `code` is a `Handl
 Import Qwen3.5 0.8B at 4-bit weights:
 
 ```bash
-ztensor import /path/to/Qwen3.5-0.8B --arch qwen35.poem -a size=d0p8b -a dtype=u4g64 -o qwen35-0.8b-u4.zt
+ztensor import /path/to/Qwen3.5-0.8B --arch qwen35.poem -a size=d0p8b -a trunk_dtype=u4g64 -o qwen35-0.8b-u4.zt
 ```
 
 and serve it by the same architecture and arguments (`Configuration.arch =
-"qwen35.poem"`, `Configuration.args = ["size": "d0p8b", "dtype": "u4g64"]`), as stored.
+"qwen35.poem"`, `Configuration.args = ["size": "d0p8b", "trunk_dtype": "u4g64"]`), as stored.
 
 ```bash
 ./build-xcframework.sh                  # ../c → build/PieServerCore.xcframework, share/pie → Resources

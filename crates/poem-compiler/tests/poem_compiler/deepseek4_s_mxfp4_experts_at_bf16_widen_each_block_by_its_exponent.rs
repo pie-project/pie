@@ -2,31 +2,53 @@
 //! routed expert MXFP4, e2m1 pairs a byte (`I8`) beside one e8m0 exponent a
 //! 1x32 block of each row (`.scale`). Each routed bank must land as its
 //! codes times two to its block's exponent less 127, its experts' legs
-//! stacked. Checked on the miniature's first layer, every value of the
-//! routed down bank; the rest of the fixture is bf16, as no other weight
-//! here is read through the banks' reader.
+//! stacked. Checked at narrow widths ([`NARROW`]) on its first layer, every
+//! value of the routed down bank; the rest of the fixture is bf16, as no
+//! other weight here is read through the banks' reader.
 
 use crate::release_values::{
-    Held, Scratch, bf16, bytes, e2m1, e8m0, imported, plane, seed_any, seed_exponents, write_sparse,
+    Held, Scratch, bf16, bytes, e2m1, e8m0, imported_of, plane, seed_any, seed_exponents,
+    write_sparse,
 };
 
-const VOCAB: u64 = 129_280;
-const HIDDEN: u64 = 4096;
+/// DeepSeek-V4-Flash's first layer at narrow widths, sixteen experts: a
+/// size the test adds to the family's `SIZES`.
+const NARROW: &str = r#"
+SIZES["narrow"] = sized(
+    "DeepSeek-V4",
+    SIZES,
+    "v4_flash",
+    layers = 1,
+    vocab = 1024,
+    hidden = 256,
+    heads = 4,
+    q_lora = 256,
+    o_groups = 2,
+    o_lora = 256,
+    experts = 16,
+    draft_experts = 16,
+    moe_inter = 256,
+    shared_inter = 256,
+)
+"#;
+
+const VOCAB: u64 = 1024;
+const HIDDEN: u64 = 256;
 const STREAMS: u64 = 4;
-const HEADS: u64 = 64;
+const HEADS: u64 = 4;
 const HEAD_DIM: u64 = 512;
-const Q_LORA: u64 = 1024;
+const Q_LORA: u64 = 256;
 const KV_LATENT: u64 = 512;
-const O_GROUPS: u64 = 8;
-const O_LORA: u64 = 1024;
+const O_GROUPS: u64 = 2;
+const O_LORA: u64 = 256;
 const EXPERTS: u64 = 16;
 const TOP_K: u64 = 6;
-const INTER: u64 = 2048;
-const SHARED_INTER: u64 = 2048;
+const INTER: u64 = 256;
+const SHARED_INTER: u64 = 256;
 
 /// The header of DeepSeek-V4-Flash's first layer (hash-routed, no pool) at
-/// the miniature's widths, its routed experts MXFP4 as released and the
-/// rest bf16.
+/// [`NARROW`]'s widths, its routed experts MXFP4 as released and the rest
+/// bf16.
 fn release() -> Vec<Held> {
     let mut t: Vec<Held> = Vec::new();
     let mut put = |name: String, shape: Vec<u64>, dtype: &'static str| t.push((name, shape, dtype));
@@ -100,12 +122,8 @@ fn deepseek4_s_mxfp4_experts_at_bf16_widen_each_block_by_its_exponent() {
         seed_any(&file, leg);
         seed_exponents(&file, scale);
     }
-    let sink = imported(
-        "deepseek4(size=v4_flash_mini).poem",
-        poem::Dtype::Bf16,
-        1,
-        &dir.0,
-    );
+    let program = crate::programs::sized("deepseek4.poem", NARROW, "deepseek4(size=narrow)");
+    let sink = imported_of(program, poem::Dtype::Bf16, &dir.0, &["layers.0.mlp.down"]);
     let got = plane(&sink, "layers.0.mlp.down");
     let mut i = 0;
     for (leg, scale) in &legs {

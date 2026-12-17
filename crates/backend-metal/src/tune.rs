@@ -43,8 +43,11 @@ struct Bank {
     fp16: bool,
 }
 
-/// The catalog's quantised bank shapes, `(n, k, banks)`, heaviest
-/// (`n * k * banks`) first; `the_census_is_the_catalogs` keeps it current.
+/// The shapes the full grid measures, as `(n, k, banks)`, heaviest
+/// (`n * k * banks`) first: quantised projection shapes of 2-D banks from
+/// 3840 to 73728 rows and 3840 to 32768 columns, each weighed by how many
+/// banks of it a large program holds. Stated here, as [`QUICK`] is, so a
+/// full grid measures the same shapes whatever programs the catalog serves.
 const CENSUS: &[(u32, u32, u32)] = &[
     (43008, 5376, 394),
     (59136, 8192, 160),
@@ -74,7 +77,7 @@ const CENSUS: &[(u32, u32, u32)] = &[
 
 /// The shapes the quick grid measures, as `(n, k, banks)`: stated here and not
 /// picked out of [`CENSUS`], so what it measures, and how it weighs it, stays
-/// the same when the catalog's models change.
+/// the same when the catalog's programs change.
 const QUICK: [(u32, u32, u32); 8] = [
     (34816, 5120, 846),
     (43008, 5376, 394),

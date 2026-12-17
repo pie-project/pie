@@ -8,6 +8,7 @@ from abc import abstractmethod
 import weakref
 
 from componentize_py_types import Result, Ok, Err, Some
+from ..imports import blob
 from ..imports import frames
 from ..imports import grammar
 from ..imports import working_set
@@ -62,7 +63,7 @@ async def receive() -> Optional[str]:
     Receives an incoming message from the remote user client
     """
     raise NotImplementedError
-def send_file(data: bytes, name: Optional[str]) -> None:
+def send_file(data: blob.Blob, name: Optional[str]) -> None:
     """
     Sends a file to the remote user client, under a suggested file name
     if it has one.
@@ -77,12 +78,12 @@ def send_file(data: bytes, name: Optional[str]) -> None:
     the host keeps the last component and the client sanitises again.
     """
     raise NotImplementedError
-async def receive_file() -> Optional[bytes]:
+async def receive_file() -> Optional[blob.Blob]:
     """
     Receives an incoming file from the remote user client
     """
     raise NotImplementedError
-def file(name: str) -> Optional[bytes]:
+def file(name: str) -> Optional[blob.Blob]:
     """
     The file the client attached to this run under `name`
     (`pie run --file name=path`), or none.
@@ -141,7 +142,7 @@ def receive_blocking() -> Optional[str]:
     arrives.
     """
     raise NotImplementedError
-def receive_file_blocking() -> Optional[bytes]:
+def receive_file_blocking() -> Optional[blob.Blob]:
     """
     `receive-file` for the same guests.
     """

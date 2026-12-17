@@ -14,6 +14,7 @@
 
 load("./lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "relu", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def layernorm_head(head_dim, eps = 1e-6):
     """Per-head affine LayerNorm (`s.w`, `s.bias` of `[head_dim]`)."""
@@ -413,7 +414,6 @@ def vggt(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
@@ -448,40 +448,15 @@ SIZES = {
         rope_theta = 100.0,
         eps = 1e-6,
     ),
-    # vggt-mini: a miniature of the family at test widths.
-    "mini": struct(
-        layers = 2,
-        embed_dim = 256,
-        heads = 4,
-        head_dim = 64,
-        patch_layers = 2,
-        agg_layers = 2,
-        cam_layers = 2,
-        cam_heads = 4,
-        cam_head_dim = 128,
-        img_size = 112,
-        patch_size = 14,
-        grid_side = 8,
-        dpt_dims = [64, 128, 256, 256],
-        dpt_feat = 64,
-        dpt_mid1 = 32,
-        dpt_mid2 = 16,
-        track_feat = 64,
-        track_dim = 128,
-        track_heads = 4,
-        track_layers = 2,
-        track_in = 132,
-        track_corr_in = 192,
-        track_flow_out = 66,
-        track_virtual = 16,
-        rope_theta = 100.0,
-        eps = 1e-6,
-    ),
 }
 
-def model(size = "1b", layers = None):
-    """The vggt model at the size `size` names (`1b`, `mini`), `layers` deep
+def config(size = "1b", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("vggt", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "1b", layers = None, **overrides):
+    """The vggt model at the size `size` names (`1b`), `layers` deep
     where it is given (a miniature reading its checkpoint's first layers)."""
-    if size not in SIZES:
-        fail("vggt is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return vggt(SIZES[size], layers)
+    return vggt(config(size = size, layers = layers, **overrides), layers)

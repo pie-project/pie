@@ -28,7 +28,7 @@
 # on nvfp4 the window MXFP8, the pools NVFP4 and the keys FP4.
 #
 # `def model(size, ...)` is the program its arguments name (`-a size=v4_pro`);
-# a release is read onto it by importers/deepseek4.star.
+# a release is read onto it by importers/deepseek4.poem.
 
 load("./lib/attn.poem", "merge_lse", "sink")
 load("./lib/elemwise.poem", "ple_gate", "residual_add")
@@ -45,6 +45,7 @@ load("./lib/peft.poem", "residual_lora")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head")
 load("./lib/norm.poem", "rmsnorm_grouped_plus_one", "rmsnorm_no_scale")
+load("./lib/sizes.poem", "sized")
 
 # DeepSeek-V4's tokenizer: byte-level BPE, its 128000 merges' vocabulary
 # then 1280 added tokens to 129279; its split the file's own.
@@ -1216,7 +1217,6 @@ def deepseek4(c, kv_dtype = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = parts,
         precisions = precisions,
         meta = {"draft": {"depth": 1}} if s.mtp != None else {},
@@ -1304,7 +1304,7 @@ SIZES = {
     # DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash`): CSA2, Single-Pass mHC, Engram
     # and a causal encoder-decoder, and DSpark's block draft head a checkpoint may
     # ship beside it.
-    "v41_flash": struct(
+    "v4p1_flash": struct(
         drafters = ["dspark"],
         layers = 40,
         vocab = 129280,
@@ -1390,191 +1390,43 @@ SIZES = {
         swiglu_limit = 7.0,
         norm_eps = 1e-5,
     ),
-    # A miniature of DeepSeek-V4-Flash (`deepseek-ai/DeepSeek-V4-Flash`): five
-    # layers, sixteen experts.
-    "v4_flash_mini": struct(
-        drafters = ["mtp"],
-        layers = 5,
-        vocab = 129280,
-        variant = "v4_flash",
-        hidden = 4096,
-        pool = [None, None, 4, 128, 4],
-        num_hash_layers = 3,
-        heads = 64,
-        head_dim = 512,
-        q_lora = 1024,
-        kv_latent = 512,
-        o_groups = 8,
-        o_lora = 1024,
-        rope_dim = 64,
-        theta = 10000.0,
-        compress_theta = 160000.0,
-        window = 128,
-        index_heads = 64,
-        index_head_dim = 128,
-        index_top_k = 512,
-        streams = 4,
-        gate_eps = 1e-6,
-        alpha = 2.0,
-        sinkhorn = 20,
-        experts = 16,
-        top_k = 6,
-        moe_inter = 2048,
-        shared_inter = 2048,
-        renorm = True,
-        scaling = 1.5,
-        swiglu_limit = 10.0,
-        norm_eps = 1e-6,
-        draft_experts = 16,
-    ),
-    # A miniature of DeepSeek-V4-Pro (`deepseek-ai/DeepSeek-V4-Pro`): source
-    # layers 0-4, the two hash-routed layers pooling at 128, the third hash-routed
-    # layer with its indexer, then a bias-routed layer of each ratio; sixteen
-    # experts.
-    "v4_pro_mini": struct(
-        layers = 5,
-        vocab = 129280,
-        variant = "v4_flash",
-        hidden = 7168,
-        pool = [128, 128, 4, 128, 4],
-        num_hash_layers = 3,
-        heads = 128,
-        head_dim = 512,
-        q_lora = 1536,
-        kv_latent = 512,
-        o_groups = 16,
-        o_lora = 1024,
-        rope_dim = 64,
-        theta = 10000.0,
-        compress_theta = 160000.0,
-        window = 128,
-        index_heads = 64,
-        index_head_dim = 128,
-        index_top_k = 1024,
-        streams = 4,
-        gate_eps = 1e-6,
-        alpha = 2.0,
-        sinkhorn = 20,
-        experts = 16,
-        top_k = 6,
-        moe_inter = 3072,
-        shared_inter = 3072,
-        renorm = True,
-        scaling = 2.5,
-        swiglu_limit = 10.0,
-        norm_eps = 1e-6,
-        draft_experts = 16,
-    ),
-    # A miniature of DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash`):
-    # source layers 0,1,2,3,20,21,24,25 of the release, so every layer kind is
-    # present once, with 16 of the 384 experts and an Engram table hashed at base
-    # 20 000 instead of 16 000 000.
-    "v41_flash_mini": struct(
-        drafters = ["dspark"],
-        layers = 8,
-        vocab = 129280,
-        variant = "v41",
-        hidden = 5120,
-        heads = 64,
-        head_dim = 512,
-        q_lora = 1280,
-        kv_latent = 512,
-        o_groups = 8,
-        o_lora = 1024,
-        rope_dim = 64,
-        theta = 10000.0,
-        compress_theta = 160000.0,
-        window = 128,
-        index_heads = 32,
-        index_head_dim = 128,
-        index_top_k = 512,
-        streams = 4,
-        gate_eps = 1e-6,
-        alpha = 2.0,
-        sinkhorn = 20,
-        experts = 16,
-        top_k = 6,
-        moe_inter = 2304,
-        shared_inter = 2304,
-        renorm = True,
-        scaling = 1.5,
-        swiglu_limit = 10.0,
-        norm_eps = 1e-20,
-        ratios = [0, 0, 2, 2, 1, 1, 1, 1],
-        kv_sources = [2, 4],
-        index_sources = [2, 4, 6],
-        engram_layers = [1],
-        engram_ngram = 4,
-        engram_heads = 8,
-        engram_head_dim = 256,
-        engram_base_vocab = 20000,
-        engram_compressed_vocab = 99092,
-        engram_pad = 2,
-        decoder = 4,
-        dspark_targets = [5, 6, 7],
-        dspark_stages = 3,
-        dspark_block = 5,
-        dspark_noise = 128799,
-        dspark_experts = 16,
-        dspark_top_k = 3,
-        dspark_rank = 256,
-    ),
-    # DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash`) truncated to its
-    # first eight layers, every expert and Engram table as released.
-    "v41_flash_trunc8": struct(
-        layers = 8,
-        vocab = 129280,
-        variant = "v41",
-        hidden = 5120,
-        heads = 64,
-        head_dim = 512,
-        q_lora = 1280,
-        kv_latent = 512,
-        o_groups = 8,
-        o_lora = 1024,
-        rope_dim = 64,
-        theta = 10000.0,
-        compress_theta = 160000.0,
-        window = 128,
-        index_heads = 32,
-        index_head_dim = 128,
-        index_top_k = 512,
-        streams = 4,
-        gate_eps = 1e-6,
-        alpha = 2.0,
-        sinkhorn = 20,
-        experts = 384,
-        top_k = 6,
-        moe_inter = 2304,
-        shared_inter = 2304,
-        renorm = True,
-        scaling = 1.5,
-        swiglu_limit = 10.0,
-        norm_eps = 1e-20,
-        ratios = [0, 0, 2, 2, 2, 2, 2, 2],
-        kv_sources = [2],
-        index_sources = [2],
-        engram_layers = [1],
-        engram_ngram = 4,
-        engram_heads = 8,
-        engram_head_dim = 256,
-        engram_base_vocab = 16000000,
-        engram_compressed_vocab = 99092,
-        engram_pad = 2,
-        decoder = None,
-        dspark_targets = [],
-        dspark_stages = 3,
-        dspark_block = 5,
-        dspark_noise = 128799,
-        dspark_experts = 128,
-        dspark_top_k = 3,
-        dspark_rank = 256,
-    ),
 }
 
-def model(size = "v4_flash", kv_dtype = None):
-    """DeepSeek-V4 of the size `size` names (`SIZES`), its kv rows at the
-    dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("DeepSeek-V4 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return deepseek4(SIZES[size], kv_dtype = kv_dtype)
+def cut(size, layers, experts, overrides = {}):
+    """The size `size` names, `layers` deep and `experts` routed experts
+    wide where they are given, as its checkpoint's first layers and experts
+    read: its drafters' experts no more than the trunk's, V4.1's pools,
+    index keys and Engram memories those of its layers kept, a decoder
+    starting past them dropped, and its DSpark stages reading its last
+    layers as the release's read its last; each of `overrides` stated over
+    the field it names."""
+    c = sized("DeepSeek-V4", SIZES, size, overrides = overrides)
+    fields = {}
+    if experts != None:
+        fields["experts"] = experts
+        for drafter in ["draft_experts", "dspark_experts"]:
+            if getattr(c, drafter, None) != None:
+                fields[drafter] = min(getattr(c, drafter), experts)
+    if layers != None and c.variant == "v41":
+        kept = lambda ls: [l for l in ls if l < layers]
+        targets = len(c.dspark_targets)
+        fields.update(
+            kv_sources = kept(c.kv_sources),
+            index_sources = kept(c.index_sources),
+            engram_layers = kept(c.engram_layers),
+            decoder = c.decoder if c.decoder != None and c.decoder < layers else None,
+            dspark_targets = [layers - targets + t for t in range(targets)],
+        )
+    return sized("DeepSeek-V4", SIZES, size, layers = layers, **fields)
+
+def config(size = "v4_flash", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return cut(size, layers, experts, overrides)
+
+def model(size = "v4_flash", layers = None, experts = None, kv_dtype = None, **overrides):
+    """DeepSeek-V4 of the size `size` names (`SIZES`), `layers` deep and
+    `experts` routed experts wide where they are given (`cut`), its kv rows
+    at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return deepseek4(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides), kv_dtype = kv_dtype)

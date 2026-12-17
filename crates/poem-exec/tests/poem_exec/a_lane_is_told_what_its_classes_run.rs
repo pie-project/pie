@@ -57,7 +57,7 @@ type Told<'a> = (&'a [(&'a str, &'a str)], (bool, bool, &'a [&'a str]));
 
 #[test]
 fn a_lane_is_told_what_its_classes_run_every_case() {
-    let rows: [(&str, &[Told]); 5] = [
+    let rows: [(&str, &[Told]); 4] = [
         (
             "flux2(size=klein_4b)-bf16-kv-bf16",
             &[
@@ -75,7 +75,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "z_image(size=mini)-bf16-kv-bf16",
+            "z_image(size=turbo)-bf16-kv-bf16",
             &[
                 (
                     &[("reading", "denoise"), ("stream", "latents")],
@@ -88,7 +88,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "flux2(size=mini)-bf16-kv-bf16",
+            "wan2(size=t2v_1p3b)-bf16-kv-bf16",
             &[
                 (
                     &[("reading", "denoise"), ("stream", "latents")],
@@ -101,20 +101,7 @@ fn a_lane_is_told_what_its_classes_run_every_case() {
             ],
         ),
         (
-            "wan2(size=mini_nano)-bf16-kv-bf16",
-            &[
-                (
-                    &[("reading", "denoise"), ("stream", "latents")],
-                    (false, false, &["velocity"]),
-                ),
-                (
-                    &[("reading", "denoise"), ("stream", "context")],
-                    (false, false, &[]),
-                ),
-            ],
-        ),
-        (
-            "hunyuan3_image(size=mini)-bf16-kv-bf16",
+            "hunyuan3_image(size=80b_a13b)-bf16-kv-bf16",
             &[
                 (&[("reading", "text")], (true, true, &["hidden", "logits"])),
                 (

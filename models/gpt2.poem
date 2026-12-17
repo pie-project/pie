@@ -7,7 +7,7 @@
 # `precisions(target)` lays them out. Its norms, biases and position table
 # compute in the deployment's compute dtype; its kv rows are kept at the
 # deployment's kv dtype, or at `c.kv` where it states one. Read from Hugging
-# Face safetensors by `importers/gpt2.star`.
+# Face safetensors by `importers/gpt2.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -88,13 +88,11 @@ def gpt2(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
 # The sizes: GPT-2 (`openai-community/gpt2`, 124M), Medium (355M), Large
-# (774M) and XL (1.5B); and a miniature, two layers at its own small widths,
-# for tests.
+# (774M) and XL (1.5B).
 SIZES = {
     "small": struct(
         layers = 12,
@@ -136,20 +134,16 @@ SIZES = {
         max_position = 1024,
         eps = 1e-5,
     ),
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 1024,
-        max_position = 1024,
-        eps = 1e-5,
-    ),
 }
 
-def model(size = "small", layers = None, kv_dtype = None):
+def config(size = "small", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("GPT-2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "small", layers = None, kv_dtype = None, **overrides):
     """GPT-2 of the size `size` names (`SIZES`), `layers` deep where given
     (a miniature reading its checkpoint's first layers), its kv rows at the
     dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return gpt2(sized("GPT-2", SIZES, size, layers = layers, kv_dtype = kv_dtype))
+    return gpt2(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

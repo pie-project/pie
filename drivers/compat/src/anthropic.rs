@@ -8,14 +8,14 @@
 //!
 //! Supported: `system` (string or text blocks), `messages` with `text`,
 //! `tool_use` and `tool_result` blocks and a user's `image` blocks (a
-//! `base64` source), `tools` (custom tools with `input_schema`),
-//! `tool_choice` (`auto`/`any`/`tool`/`none`), `thinking`
+//! `base64` source, or a `url` one, fetched), `tools` (custom tools with
+//! `input_schema`), `tool_choice` (`auto`/`any`/`tool`/`none`), `thinking`
 //! (`enabled`/`disabled`; off when absent, as the API says),
 //! `stop_sequences`, `temperature`, `top_p`, `top_k`, `max_tokens`
 //! (required), `stream`.
 //!
-//! Refused with 400: an image by `url` source, document blocks, built-in
-//! tool types, and more than one candidate. `anthropic-version` and
+//! Refused with 400: an image `url` that is no http(s) URL, document
+//! blocks, built-in tool types, and more than one candidate. `anthropic-version` and
 //! `metadata` are ignored.
 
 use serde::Deserialize;
@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::chat::Pictures;
 use crate::error::ApiError;
+use crate::image::Picture;
 use crate::reply::{Finish, Finished, Host};
 use crate::request::{ChatRequest, Message, Role, Thinking, ToolCall, ToolChoice};
 use crate::sse::SseEvent;
@@ -53,16 +54,20 @@ fn invalid(message: impl Into<String>) -> ApiError {
     ApiError::anthropic(message)
 }
 
-/// The bytes of an `image` block: a `base64` source, its payload beside its
-/// `media_type`. A `url` source would have this server fetch it, which it
-/// cannot.
-fn image_of(block: &Value, what: &str) -> Result<Vec<u8>, ApiError> {
+/// The picture of an `image` block: a `base64` source, its payload beside
+/// its `media_type`, or a `url` source, fetched.
+fn image_of(block: &Value, what: &str) -> Result<Picture, ApiError> {
     let source = block.get("source").unwrap_or(&Value::Null);
     match source.get("type").and_then(Value::as_str) {
         Some("base64") => {
             let data = source.get("data").and_then(Value::as_str).unwrap_or("");
             crate::image::base64(data)
+                .map(Picture::Bytes)
                 .map_err(|_| invalid(format!("{what}: the image's `data` is not valid base64")))
+        }
+        Some("url") => {
+            let url = source.get("url").and_then(Value::as_str).unwrap_or("");
+            crate::image::remote(url).map_err(|e| invalid(format!("{what}: {e}")))
         }
         Some(other) => Err(invalid(format!(
             "{what}: an image source of type `{other}` is not supported; send its bytes as a `base64` source"
@@ -114,7 +119,7 @@ fn push_result(
     };
     for block in blocks {
         if block.get("type").and_then(Value::as_str) == Some("image") {
-            message.push_image(image_of(block, what)?);
+            message.push_picture(image_of(block, what)?);
         } else {
             push_texts(message, &Value::Array(vec![block.clone()]), what)?;
         }
@@ -159,7 +164,7 @@ pub(crate) fn parse(body: Value, pictures: Pictures) -> Result<ChatRequest, ApiE
                                     block.get("text").and_then(Value::as_str).unwrap_or(""),
                                 );
                             }
-                            Some("image") => message.push_image(image_of(block, &what)?),
+                            Some("image") => message.push_picture(image_of(block, &what)?),
                             Some("tool_result") => {
                                 let id = block
                                     .get("tool_use_id")
@@ -551,12 +556,19 @@ mod tests {
     }
 
     #[test]
-    fn an_image_the_server_would_fetch_is_refused() {
-        let why = turn(json!([
+    fn an_image_by_url_is_fetched() {
+        let req = turn(json!([
             {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}},
         ]))
-        .expect_err("a url source is refused");
+        .expect("a url source parses");
+        let user = req.messages.last().unwrap();
+        assert_eq!(user.remote, [(0, "https://example.com/a.png".to_string())]);
+        assert_eq!(user.parts, [Part::Image(0)]);
+        let why = turn(json!([
+            {"type": "image", "source": {"type": "url", "url": "file:///etc/a.png"}},
+        ]))
+        .expect_err("a url that is no http(s) is refused");
         assert_eq!(why.status, 400);
-        assert!(why.body.to_string().contains("base64"), "{}", why.body);
+        assert!(why.body.to_string().contains("http(s)"), "{}", why.body);
     }
 }

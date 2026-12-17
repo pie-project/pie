@@ -27,6 +27,7 @@ use std::fmt;
 use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
+use starlark::eval::Evaluator;
 use starlark::starlark_simple_value;
 use starlark::values::dict::DictRef;
 use starlark::values::list::{ListRef, UnpackList};
@@ -173,6 +174,12 @@ impl StateDecl {
     }
 }
 
+/// The kv dtype of the deployment a model is declared for, which the
+/// evaluator declaring it carries (`Evaluator::extra`): a `state` stating no
+/// dtype is kept at it.
+#[derive(ProvidesStaticType)]
+pub(crate) struct DeployedKv(pub(crate) Dtype);
+
 /// A state a layout holds.
 #[derive(Debug, Clone, ProvidesStaticType, NoSerialize, Allocative)]
 pub struct StateValue(#[allocative(skip)] pub StateDecl);
@@ -231,6 +238,7 @@ fn declare(builder: &mut GlobalsBuilder) {
     fn state<'v>(
         #[starlark(require = pos)] shape: UnpackList<Star<'v>>,
         #[starlark(require = pos)] dtype: Option<Star<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<StateValue> {
         crate::star::module::require_declare("state")?;
         let (dtype, rows) = match dtype.filter(|d| !d.is_none()) {
@@ -245,11 +253,14 @@ fn declare(builder: &mut GlobalsBuilder) {
             }
             // Stating none, a state is kept at the deployment's kv dtype.
             None => {
-                let kv = crate::star::layout::KV
-                    .with(std::cell::Cell::get)
+                let kv = eval
+                    .extra
+                    .and_then(|e| e.downcast_ref::<DeployedKv>())
+                    .map(|kv| kv.0)
                     .ok_or_else(|| {
                         anyhow::anyhow!(
-                            "a state states no dtype and its deployment keeps its kv in none"
+                            "a state states no dtype outside `def model`, where no deployment's \
+                             kv dtype is given"
                         )
                     })?;
                 (kv, None)
@@ -791,20 +802,19 @@ mod tests {
 
     /// The state `expr` declares under a deployment keeping its kv at `kv`.
     fn declared_at(kv: Dtype, expr: &str) -> anyhow::Result<StateDecl> {
-        let before = crate::star::layout::KV.with(|c| c.replace(Some(kv)));
-        let result = Module::with_temp_heap(|module| {
+        let deployed = DeployedKv(kv);
+        Module::with_temp_heap(|module| {
             let ast = AstModule::parse("t.poem", expr.to_string(), &Dialect::Extended)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let mut eval = Evaluator::new(&module);
+            eval.extra = Some(&deployed);
             let v = eval
                 .eval_module(ast, crate::star::package::globals())
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             v.downcast_ref::<StateValue>()
                 .map(|s| s.0.clone())
                 .ok_or_else(|| anyhow::anyhow!("not a state: {v}"))
-        });
-        crate::star::layout::KV.with(|c| c.set(before));
-        result
+        })
     }
 
     /// The latent a family keeping its kv at `kv` declares: fp8 rows under

@@ -2,7 +2,7 @@
 # `facebook/wav2vec2-large-xlsr-53`, `microsoft/wavlm-large`) as one family:
 # `def model(size, ...)` is the program its arguments name
 # (`-a size=wavlm_large`), `wav2vec2(c)` the model of dimensions `c`, read
-# onto by `importers/wav2vec2.star`. A strided Conv1d
+# onto by `importers/wav2vec2.poem`. A strided Conv1d
 # raw-waveform feature extractor (a GroupNorm on its first layer, or a
 # LayerNorm on each), a feature projection, a grouped convolutional position
 # embedding, a bidirectional post-LN or (`c.stable_ln`) pre-LN Transformer
@@ -16,6 +16,7 @@
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def grouped_pos_conv(dim, groups, kernel):
     g_ch = dim // groups
@@ -174,13 +175,7 @@ def wav2vec2(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, precisions = precisions, dims = c)
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+    return program(s, forward, precisions = precisions)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -250,33 +245,14 @@ SIZES = {
         has_ctc_head = False,
         eps = 1e-5,
     ),
-    # A miniature: no release, three convolutions, two layers.
-    "mini": struct(
-        layers = 2,
-        vocab = 32,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        ffn = 512,
-        conv_dims = [64, 64, 64],
-        conv_kernels = [10, 3, 2],
-        conv_strides = [5, 2, 2],
-        conv_bias = False,
-        feat_norm = "group",
-        conv_pos_kernel = 16,
-        conv_pos_groups = 4,
-        stable_ln = False,
-        rel_buckets = 0,
-        max_rel_dist = 0.0,
-        max_rel_pos = 0,
-        has_ctc_head = True,
-        eps = 1e-5,
-    ),
 }
 
-def model(size = "base_960h"):
+def config(size = "base_960h", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Wav2Vec2", SIZES, size, overrides = overrides)
+
+def model(size = "base_960h", **overrides):
     """Wav2Vec2 or WavLM of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("Wav2Vec2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    return wav2vec2(c)
+    return wav2vec2(config(size = size, **overrides))

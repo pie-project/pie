@@ -78,7 +78,7 @@ describe('media', () => {
   });
 
   it('decodes audio from a blob', () => {
-    expect(media.Audio.decode(new Uint8Array([2])).tokenCount()).toBe(3);
+    expect(media.Audio.decode(new Uint8Array([2])).frames()).toBe(3);
     expect(() => media.Audio.decode(new Uint8Array())).toThrow(media.MediaError);
   });
 

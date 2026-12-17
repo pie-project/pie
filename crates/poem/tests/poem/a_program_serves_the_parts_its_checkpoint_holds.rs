@@ -24,7 +24,8 @@ def checkpoints(b, s):
         read_weight(b, s.vision.proj, "vision.proj.weight", part = "vision")
         read_weight(b, s.vision.norm, "vision.norm.weight", part = "vision")
 
-MODEL = model(
+def model():
+    return program(
     struct(
         embed = embed(64, 16),
         head = linear(16, 64),
@@ -36,7 +37,7 @@ MODEL = model(
 )
 "#;
 
-const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.star");
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.poem");
 
 fn program(entry: &str) -> anyhow::Result<Program> {
     let source = Source::files([("m.poem", entry), ("lib/checkpoints.poem", CHECKPOINTS)])?;
@@ -155,7 +156,7 @@ fn a_part_is_declared_and_a_field_of_the_state() {
     );
     let why = format!("{:#}", program(&stray).unwrap_err());
     assert!(
-        why.contains("part `eyes` is read but not declared in model(parts=)"),
+        why.contains("part `eyes` is read but not declared in program(parts=)"),
         "{why}"
     );
     // Declared, and no field of the state.
@@ -172,7 +173,7 @@ fn a_part_is_declared_and_a_field_of_the_state() {
     let undeclared = ENTRY.replace("    parts = {\"vision\": \"vision\"},\n", "");
     let why = format!("{:#}", program(&undeclared).unwrap_err());
     assert!(
-        why.contains("part `vision` is read but not declared in model(parts=)"),
+        why.contains("part `vision` is read but not declared in program(parts=)"),
         "{why}"
     );
 }

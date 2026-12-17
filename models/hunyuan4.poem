@@ -1,12 +1,12 @@
 # Tencent Hy4 as a program: `def model(size, ...)` is the program its
-# arguments name (`-a size=mini`), `hunyuan4(c)` the model of dimensions
+# arguments name (`-a size=preview`), `hunyuan4(c)` the model of dimensions
 # `c`, each size's in `SIZES`; a release is read onto it by
-# importers/hunyuan4.star. Four-stream
+# importers/hunyuan4.poem. Four-stream
 # hyper-connections around gated latent attention with per-head sinks (a
 # lightning indexer ranking keys at the first layer and every fourth from
 # the second, the layers between reading the last ranking), a dense layer
 # then routed clamped-SwiGLU experts beside a shared one; where `c.drafters`
-# names `mtp`, a multi-token draft head (the part `mtp`). Its weights state
+# names `mtp` (`drafter = "mtp"`), a multi-token draft head (the part `mtp`). Its weights state
 # no dtype: the deployment's precisions hold them. Its latent rows and index
 # keys are kept at the deployment's kv dtype, under an e4m3 kv the latent as
 # vLLM's fp8 rows and the index keys bf16. Groups: the projections and the
@@ -17,7 +17,8 @@
 # dtype.
 
 load("./lib/attn.poem", "attend_mla", "index_rope")
-load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("./lib/drafters.poem", "mtp")
+load("./lib/elemwise.poem", "gate_sigmoid_mul")
 load(
     "./lib/hyper.poem",
     "hc_collapse",
@@ -29,6 +30,7 @@ load(
 )
 load("./lib/peft.poem", "lora")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
+load("./lib/sizes.poem", "amended", "sized")
 
 # Hy4's tokenizer: byte-level BPE, its 120000 merges' vocabulary then 832
 # added tokens, each pinned where the release spells it: 35 named, and
@@ -262,50 +264,26 @@ def decoder_layer(l, c, kv, keys):
     return module(s, forward)
 
 def mtp_drafter(c, kv, keys):
-    """Multi-token prediction draft head over trunk hidden states and logits."""
-    s = struct(
-        enorm = rmsnorm(c.hidden, eps = c.norm_eps),
-        hnorm = rmsnorm(c.hidden, eps = c.norm_eps),
-        e_proj = linear(c.hidden, c.hidden, group = "fusion"),
-        h_proj = linear(c.hidden, c.hidden, group = "fusion"),
-        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        attn = attention(c, kv, ix = indexer(c, keys)),
-        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = hy4_moe(c, "draft_experts"),
-        norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    """Multi-token prediction draft head over trunk hidden states and logits:
+    its own ranking of the latent rows it keeps, its attention reading the
+    drafted rows alone."""
+    norm = lambda: rmsnorm(c.hidden, eps = c.norm_eps)
+    attend = lambda attn, x, rows, positions: attn(x, rows, positions, prefill_only = True)[0]
+    return mtp(
+        c,
+        attention(c, kv, ix = indexer(c, keys)),
+        hy4_moe(c, "draft_experts"),
+        norm,
+        attend = attend,
+        picks = 1,
+        group = "fusion",
     )
-
-    def forward(s, inputs, hidden, positions, logits, embed, head):
-        drafted = inputs.on(fact.drafts)
-        hidden = hidden.on(fact.drafts)
-        positions = positions.on(fact.drafts)
-        token = ops.sampling.argmax([logits.on(fact.drafts)])
-
-        e = s.enorm(embed(token))
-        h = s.hnorm(hidden)
-        fused = residual_add(s.e_proj(e), s.h_proj(h))
-        o, _ = s.attn(s.attn_norm(fused), drafted, positions, prefill_only = True)
-        r = residual_add(o, fused)
-        r = residual_add(s.mlp(s.mlp_norm(r)), r)
-        proposal = ops.linear.lm_head(s.norm(r), head)
-        output("mtp.logits", proposal)
-        output("mtp.drafts", ops.sampling.argmax([proposal]))
-
-    return module(s, forward)
 
 # The weights and forward of Hy4.
 
-def kept_at(c, kv_dtype):
-    """`c`, stating `kv` the dtype `kv_dtype` names (`"e4m3"`), or None where
-    it names none: the deployment's."""
-    fields = {k: getattr(c, k) for k in dir(c)}
-    fields["kv"] = getattr(dtype, kv_dtype) if kv_dtype != None else None
-    return struct(**fields)
-
-def hunyuan4(c, kv_dtype = None):
+def hunyuan4(c):
     """The Hy4 model of dimensions `c`; with its MTP draft head (the part
     `mtp`) where `c.drafters` names it."""
-    c = kept_at(c, kv_dtype)
     latent = lambda: state([tokens, [c.kv_lora_rank, c.qk_rope_head_dim]], kv_rows.fp8 if getattr(c, "kv", None) == dtype.e4m3 else None)
     index_keys = lambda: state([tokens, c.index_head_dim], dtype.bf16 if getattr(c, "kv", None) == dtype.e4m3 else None)
 
@@ -339,7 +317,7 @@ def hunyuan4(c, kv_dtype = None):
         logits = ops.linear.lm_head(x, s.head)
 
         if s.mtp != None:
-            s.mtp(inputs, x, positions, logits, s.embed, s.head)
+            s.mtp(inputs, x, logits, s.embed, s.head, positions = positions)
         output("logits", logits)
 
     # Imported to `target`, each by its recipe: the
@@ -362,7 +340,6 @@ def hunyuan4(c, kv_dtype = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"mtp": "mtp"} if drafts else {},
         precisions = precisions,
         meta = {"draft": {"depth": 1}} if drafts else {},
@@ -408,44 +385,23 @@ SIZES = {
         norm_eps = 1e-5,
         experts_under = {dtype.u4g64: dtype.u2g64},
     ),
-    # Hy4's miniature: its first six layers at full width with sixteen routed
-    # experts (the dense layer, the ranking layers 0, 1 and 5 and the reading
-    # layers 2-4); its indexer keeps sixteen keys, so the ranking is read at
-    # probe lengths. Its checkpoint is its own, its banks as deep as its experts.
-    "mini": struct(
-        layers = 6,
-        vocab = 120832,
-        hidden = 6144,
-        dense_layers = 1,
-        heads = 64,
-        q_lora_rank = 2048,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 192,
-        qk_rope_head_dim = 64,
-        v_head_dim = 256,
-        theta = 10000000.0,
-        index_heads = 32,
-        index_head_dim = 128,
-        index_top_k = 16,
-        index_norm_eps = 1e-6,
-        streams = 4,
-        gate_eps = 1e-6,
-        alpha = 2.0,
-        dense_inter = 18432,
-        experts = 16,
-        top_k = 8,
-        moe_inter = 2048,
-        shared_inter = 2048,
-        renorm = True,
-        scaling = 2.827,
-        swiglu_limit = 10.0,
-        norm_eps = 1e-5,
-    ),
 }
 
-def model(size = "preview", kv_dtype = None):
-    """Hy4 of the size `size` names (`SIZES`); its latent rows at the dtype
-    `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Hy4 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return hunyuan4(SIZES[size], kv_dtype = kv_dtype)
+def config(size = "preview", drafter = None, layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    stated = {"experts": experts} if experts != None else {}
+    c = sized("Hy4", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **stated)
+    if drafter != None and drafter not in c.drafters:
+        fail("Hy4 `{}` drafts by {}, not `{}`".format(size, c.drafters, drafter))
+    return amended(c, drafters = [drafter] if drafter != None else [])
+
+def model(size = "preview", drafter = None, layers = None, experts = None, kv_dtype = None, **overrides):
+    """Hy4 of the size `size` names (`SIZES`), with its MTP draft head where
+    `drafter` names it (`"mtp"`), none where it names none; `layers` deep
+    and `experts` routed experts wide where they are given (a miniature
+    reading its checkpoint's first layers and experts: `size = "preview",
+    layers = 6, experts = 16`); its latent rows at the dtype `kv_dtype`
+    names (`"e4m3"`), the deployment's where none."""
+    return hunyuan4(config(size = size, drafter = drafter, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))

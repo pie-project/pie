@@ -19,7 +19,7 @@ mod join;
 pub mod sampling;
 
 pub use crate::demux::{Calls, Event, Held, Named, Read, Unnamed, past_thinking};
-use crate::error::{refusal, reply};
+use crate::error::reply;
 use crate::models;
 use crate::prompt::Prompt;
 use crate::{
@@ -52,7 +52,7 @@ pub struct Call {
 /// names) at the request's arrival time;
 /// or the response that already answers it: the model list a
 /// `GET /v1/models` asks for, the request's mistake in its protocol's
-/// shape, or `load`'s refusal as a server error.
+/// shape, or `load`'s refusal as a server error in that shape.
 pub fn open<M>(
     req: &Request,
     args: &Value,
@@ -81,7 +81,7 @@ pub fn open<M>(
     if let Some(table) = family.as_object_mut() {
         table.remove("model");
     }
-    let model = load(&family, incoming.time).map_err(ApiError::openai_server)?;
+    let model = load(&family, incoming.time).map_err(|why| Response::from(protocol.server(why)))?;
     let call = Call {
         incoming,
         protocol,
@@ -91,48 +91,59 @@ pub fn open<M>(
     Ok((call, model))
 }
 
-/// `call` served: each choice opened by `open` and generated until a token
-/// of `stops` (or the request's own ends), the reply out in the request's
-/// protocol, streamed where it asks. `prefix_tokens` is how many tokens the
-/// prompt puts ahead of a completion's text, which a completion's echo does
-/// not spell.
+/// `call` served: its pictures given by URL fetched, each choice opened by
+/// `open` and generated until a token of `stops` (or the request's own
+/// ends), the reply out in the request's protocol, streamed where it asks.
+/// A picture that cannot be fetched, a choice `open` refuses, or one the
+/// host fails answers the request in its protocol's error shape.
 pub async fn serve<R: Read>(
     call: Call,
-    prefix_tokens: usize,
     stops: &[u32],
-    open: impl Fn(&ChatProtocol, &ChatRequest, &Host) -> Result<Opened<R>, String>,
+    open: impl Fn(&ChatProtocol, &ChatRequest, &Host) -> Result<Opened<R>, ApiError>,
 ) -> Response {
     let Call {
         incoming,
         protocol,
-        req,
+        mut req,
         short_id,
     } = call;
-    let host = Host {
+    if let Err(why) = crate::fetch::pictures(&mut req).await {
+        return protocol.invalid(why).into();
+    }
+    let mut host = Host {
         short_id,
         created: incoming.time,
         model: inferlet::model::name(),
-        prefix_tokens,
+        prefix_tokens: 0,
     };
+    // Each choice's prompt is the request's: what stands ahead of a
+    // completion's text is the same in every one.
+    let prefix = std::cell::Cell::new(0);
     let out = RefCell::new(Out::default());
     let outcomes = join_all((0..req.options.n).map(|index| {
         let choice = req.choice_request(index);
-        let (protocol, host, open, out) = (&protocol, &host, &open, &out);
+        let (protocol, host, open, out, prefix) = (&protocol, &host, &open, &out, &prefix);
         async move {
             // Ahead of the stream's first frame: a grammar that cannot be
             // built and a conversation the template refuses are the
             // request's mistakes.
             let opened = open(protocol, &choice, host)?;
-            generate(protocol, choice, host, opened, stops, out).await
+            prefix.set(opened.prompt.prefix);
+            let host = Host {
+                prefix_tokens: opened.prompt.prefix,
+                ..host.clone()
+            };
+            generate(protocol, choice, &host, opened, stops, out).await
         }
     }))
     .await
     .into_iter()
     .collect::<Result<Vec<_>, _>>();
     let mut out = out.into_inner();
+    host.prefix_tokens = prefix.get();
     match outcomes {
         // A stream begun and failed is dropped: the client's is aborted.
-        Err(why) => refusal(why),
+        Err(error) => error.into(),
         Ok(outcomes) if protocol.streams(&req) => {
             out.send(sse_done(&protocol, &req, &host, &outcomes));
             out.finish()
@@ -359,7 +370,7 @@ async fn generate<R: Read>(
     opened: Opened<R>,
     stops: &[u32],
     out_: &RefCell<Out>,
-) -> Result<Finished, String> {
+) -> Result<Finished, ApiError> {
     let streaming = protocol.streams(&req);
     let Opened {
         prompt,
@@ -524,7 +535,7 @@ async fn generate<R: Read>(
     if let Err(e) = ran {
         match step::stopped(&e) {
             Some(reason) => stop_reason = Some(reason),
-            None => return Err(e),
+            None => return Err(protocol.server(e)),
         }
     }
     let cached_tokens = inferlet::session::cached_tokens() as usize;

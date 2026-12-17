@@ -18,6 +18,7 @@ pub mod law;
 pub mod profile;
 pub mod reload;
 pub mod sanitize;
+mod serves;
 pub mod settle;
 pub mod store;
 pub mod top;
@@ -26,4 +27,5 @@ pub use dispatch::{
     Dispatch, DispatchAttn, DispatchCollective, DispatchConv, DispatchElemwise, DispatchFused,
     DispatchGather, DispatchLinear, DispatchProbe, DispatchSampling, DispatchSsm,
 };
-pub use error::{Error, KernelError, Result, refuse_ops};
+pub use error::{Error, KernelError, Result};
+pub use serves::{Feature, admit};

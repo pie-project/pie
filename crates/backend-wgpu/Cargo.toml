@@ -61,12 +61,12 @@ wgpu = { version = "30", default-features = false, features = [
 
 [dev-dependencies]
 # Tests read releases as `ztensor import` does.
-checkpoint = { path = "../checkpoint", features = ["import"] }
+checkpoint = { path = "../checkpoint", features = ["import", "testkit"] }
 backend-wgpu = { path = ".", features = ["test-limits"] }
 eta-compiler = { path = "../eta-compiler", features = ["contract"] }
 # The CPU oracle the score capture is held against.
 backend-cpu = { path = "../backend-cpu" }
-poem = { package = "pie-poem", path = "../poem" }
+poem = { package = "pie-poem", path = "../poem", features = ["test-support"] }
 shard = { path = "../shard" }
 ztensor = { workspace = true }
 ztensor-compat = { workspace = true }

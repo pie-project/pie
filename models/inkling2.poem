@@ -1,4 +1,4 @@
-# Inkling 2: `def model(size, experts, kv_dtype)` is the program its
+# Inkling 2: `def model(size, layers, experts, packed, kv_dtype)` is the program its
 # arguments name (`-a size=mini`), `inkling2(c)` the model of dimensions
 # `c`. The text tower: a looped
 # transformer whose middle layers run `c.passes` passes over shared
@@ -15,16 +15,17 @@
 # where mlx-community's conversion stores them); the message gates
 # (`dense`), the routed experts (`experts`, widened from the release's
 # NVFP4 and MXFP8 codes) and the router (`router`), always at the compute
-# dtype. With `experts = "packed"` the routed experts are kept as
+# dtype. With `packed` the routed experts are kept as
 # mlx-community's 4-bit release packs them instead: NVFP4 before the layer
 # `c.mx_from`, MXFP8 from it on. A release is read onto it by
-# importers/inkling2.star.
+# importers/inkling2.poem.
 
 load("./lib/attn.poem", "logit_softcap")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "message_mix", "res_blend", "residual_add")
 load("./lib/mlp.poem", "gating")
 load("./lib/nn.poem", "moe", "rmsnorm")
 load("./lib/norm.poem", "l2_clip", "rmsnorm_no_scale")
+load("./lib/sizes.poem", "amended", "sized")
 
 # Inkling 2's tokenizer: Inkling's split over its own 199998 merges'
 # vocabulary, then 60 added tokens, each pinned where the release spells
@@ -247,13 +248,10 @@ def conv_residual_scale(c):
 # input with its blocks, and reading the previous pass's last block and
 # output as messages), the layers after it, and the head over the blocks.
 
-def inkling2(c, experts = "widened"):
+def inkling2(c, packed = False):
     """The Inkling 2 model of dimensions `c`, its routed experts widened to
-    the compute dtype (`experts = "widened"`) or kept as mlx-community's
-    4-bit release packs them (`"packed"`)."""
-    if experts not in ["widened", "packed"]:
-        fail("Inkling 2's routed experts are `widened` or `packed`, not `{}`".format(experts))
-    packed = experts == "packed"
+    the compute dtype, or kept as mlx-community's 4-bit release packs them
+    where `packed`."""
     # A packed bank holds the release's codes and scales as stored, so the
     # down projection's residual scale (the MLP conv's, which a widened
     # bank folds into its weights) rides on the routing weights instead:
@@ -324,17 +322,13 @@ def inkling2(c, experts = "widened"):
             return {"dense": held, "router": held}
         return {"dense": held, "experts": held, "router": held}
 
-    # The importer reads the experts as they are held.
-    dims = {k: getattr(c, k) for k in dir(c)}
-    dims["packed"] = packed
     return program(
         s,
         forward,
-        dims = struct(**dims),
         precisions = precisions,
     )
 
-# The sizes of the release and its miniatures, each its dimensions.
+# The sizes of the release, each its dimensions.
 SIZES = {
     # Inkling 2 Mini (thinkingmachines/Inkling-2-Mini), the text tower: 24
     # layers, the middle twelve looped three passes over shared weights, 128
@@ -375,31 +369,23 @@ SIZES = {
     ),
 }
 
-def miniature(c, layers, loop_end, experts):
-    fields = {k: getattr(c, k) for k in dir(c)}
-    fields.update(layers = layers, loop_end = loop_end, experts = experts)
-    return struct(**fields)
+def config(size = "mini", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Inkling 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    if layers != None:
+        c = amended(c, loop_end = min(c.loop_end, layers))
+    if experts != None:
+        c = amended(c, experts = experts)
+    # Its importer reads the experts as they are held.
+    return amended(c, packed = packed)
 
-# Inkling 2 Mini's miniature: one full-attention layer before the loop and
-# the loop's first six layers, with sixteen experts, reading a prefix of the
-# whole model's checkpoint (its first layers, its first experts).
-SIZES["mini_l12_e16"] = miniature(SIZES["mini"], 12, 12, 16)
-
-# Inkling 2 Mini's miniature of every layer (the loop whole, the MXFP8
-# experts of the last ones) with sixteen experts, reading the whole model's
-# checkpoint (its first experts).
-SIZES["mini_l24_e16"] = miniature(SIZES["mini"], 24, 18, 16)
-
-def model(size = "mini", experts = "widened", kv_dtype = None):
-    """Inkling 2 of the size `size` names (`SIZES`), its routed experts
-    widened (`"widened"`) or kept as mlx-community's 4-bit release packs
-    them (`"packed"`); its caches at the dtype `kv_dtype` names (`"e4m3"`),
-    the deployment's where none."""
-    if size not in SIZES:
-        fail("Inkling 2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        fields = {k: getattr(c, k) for k in dir(c)}
-        fields["kv"] = getattr(dtype, kv_dtype)
-        c = struct(**fields)
-    return inkling2(c, experts = experts)
+def model(size = "mini", layers = None, experts = None, packed = False, kv_dtype = None, **overrides):
+    """Inkling 2 of the size `size` names (`SIZES`), `layers` deep and
+    `experts` routed experts wide where they are given (a miniature reading
+    its checkpoint's first layers and experts, the loop cut where the layers
+    end), its routed experts widened, or kept as mlx-community's 4-bit
+    release packs them where `packed`; its caches at the dtype `kv_dtype`
+    names (`"e4m3"`), the deployment's where none."""
+    return inkling2(config(size = size, layers = layers, experts = experts, packed = packed, kv_dtype = kv_dtype, **overrides), packed = packed)

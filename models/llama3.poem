@@ -6,12 +6,13 @@
 # names, a part: by itself (`self`, its draft layer's kv rows alone) or,
 # where `c.mtp` states it, by its MTP head (`mtp`). Read from Hugging Face
 # safetensors, as released (bf16) or as NVIDIA ModelOpt exports them (FP8 a
-# tensor, NVFP4), by `importers/llama3.star`. Its weights state no dtype:
+# tensor, NVFP4), by `importers/llama3.poem`. Its weights state no dtype:
 # the deployment's precisions hold them. A deployment quantizes the
 # activations of the group `proj` (every trunk projection) by its `act`
 # knob, and imports its weights to the dtype its `weights` knob states, each
 # group as `precisions(target)` lays it out.
 
+load("./lib/drafters.poem", "tapped_mtp")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/sizes.poem", "sized")
@@ -56,55 +57,6 @@ def layer(c, kv):
 
     return module(s, forward)
 
-def drafter_head(c, kv):
-    """The MTP head: the next token's embedding and the trunk's fused taps,
-    one attention and MLP over both, its own head."""
-    q_width = c.q_heads * c.head_dim
-    kv_width = c.kv_heads * c.head_dim
-    sm_scale = f32(1.0 / f32(sqrt(c.head_dim)))
-    depth = 4
-    g = "draft"
-    s = struct(
-        embed = embed(c.vocab, c.hidden, group = g),
-        fc = [linear(c.hidden, c.hidden, group = g) for _ in range(3)],
-        input_norm = rmsnorm(c.hidden, eps = c.eps),
-        hidden_norm = rmsnorm(c.hidden, eps = c.eps),
-        q_embed = linear(c.hidden, q_width, group = g),
-        q_hidden = linear(c.hidden, q_width, group = g),
-        k_embed = linear(c.hidden, kv_width, group = g),
-        k_hidden = linear(c.hidden, kv_width, group = g),
-        v_embed = linear(c.hidden, kv_width, group = g),
-        v_hidden = linear(c.hidden, kv_width, group = g),
-        o = linear(q_width, c.hidden, group = g),
-        mlp_norm = rmsnorm(c.hidden, eps = c.eps),
-        mlp = swiglu(c.hidden, c.inter, group = g),
-        norm = rmsnorm(c.hidden, eps = c.eps),
-        head = linear(c.hidden, c.vocab, group = g),
-        kv = kv,
-    )
-
-    def forward(s, inputs, fused, logits):
-        input_mtp = inputs.on(fact.drafts)
-        plan_mtp = ops.attn.plan(input_mtp, c.q_heads, c.kv_heads, c.head_dim, None)
-        dpos = inputs.positions().on(fact.drafts)
-        token = ops.sampling.argmax([logits.on(fact.drafts)])
-        e = s.input_norm(s.embed(token))
-        h = s.hidden_norm(fused)
-        q = residual_add(s.q_embed(e), s.q_hidden(h))
-        k = residual_add(s.k_embed(e), s.k_hidden(h))
-        v = residual_add(s.v_embed(e), s.v_hidden(h))
-        q, k = ops.elemwise.rope(q, dpos, c.head_dim, 10000.0, rotary.full(), k = k)
-        ops.attn.kv_append(k, v, s.kv)
-        o = ops.attn.paged(q, plan_mtp, s.kv, None, c.head_dim, c.kv_heads, sm_scale)
-        r1 = residual_add(s.o(o), fused)
-        r2 = residual_add(s.mlp(s.mlp_norm(r1)), r1)
-        normed = s.norm(r2)
-        proposal = ops.linear.lm_head(ops.gather.rows(normed, input_mtp.readout_rows()), s.head)
-        output("mtp.logits", proposal)
-        output("mtp.drafts", ops.sampling.argmax([proposal] * depth))
-
-    return module(s, forward)
-
 DRAFTERS = ["mtp", "self"]
 
 def llama3(c, drafter = None):
@@ -122,7 +74,9 @@ def llama3(c, drafter = None):
         final_norm = rmsnorm(c.hidden, eps = c.eps),
     )
     if mtp:
-        fields["mtp"] = drafter_head(c, kv())
+        # The MTP head over the trunk's taps, its table and head its own,
+        # turning at 10000.
+        fields["mtp"] = tapped_mtp(c, MTP_TAPS, kv(), 10000.0, c.eps, "draft")
     # Drafting by itself keeps the rows a draft layer's keys and values
     # would take: the part `self`.
     fields["draft_kv"] = kv() if drafter == "self" else None
@@ -177,7 +131,6 @@ def llama3(c, drafter = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = parts,
         exclusive = [[drafter]] if drafter != None else [],
         precisions = precisions,
@@ -259,10 +212,16 @@ SIZES = {
     ),
 }
 
-def model(size = "8b", drafter = None, layers = None, kv_dtype = None):
+def config(size = "8b", drafter = None, layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Llama 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "8b", drafter = None, layers = None, kv_dtype = None, **overrides):
     """Llama 3 of the size `size` names (`SIZES`), with the one drafter
     `drafter` names (`self`, or `mtp` where the size has the head), or none;
     `layers` deep where given (a miniature reading its checkpoint's first
     layers: `layers = 4` of `70b`); its kv rows at the dtype `kv_dtype`
     names (`"e4m3"`), the deployment's where none."""
-    return llama3(sized("Llama 3", SIZES, size, layers = layers, kv_dtype = kv_dtype), drafter = drafter)
+    return llama3(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides), drafter = drafter)

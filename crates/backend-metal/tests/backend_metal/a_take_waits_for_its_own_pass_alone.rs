@@ -138,6 +138,7 @@ fn bind(
             let slots = (next..next + ring.footprint.slots).collect();
             next += ring.footprint.slots;
             engine::RingSlots {
+                chunks: None,
                 channel: ring.channel,
                 slots,
             }
@@ -346,7 +347,7 @@ fn a_take_answers_its_pass_while_a_sharers_frame_flies() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let fixture = fixture_of("qwen35(size=micro)", None);
+    let fixture = fixture_of("qwen3(layers=2,size=0p6b)", None);
     let (serial, _) = prompt_take(&fixture, false);
     let (held, took) = prompt_take(&fixture, true);
     assert_eq!(held, serial, "the take answers the cell frame 1 put");
@@ -423,7 +424,7 @@ fn a_reader_ring_is_reused_as_the_host_takes_under_two_passes_in_flight() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let fixture = fixture_of("qwen35(size=micro)", None);
+    let fixture = fixture_of("qwen3(layers=2,size=0p6b)", None);
     let serial = reader_cells(&fixture, 6, false);
     let airborne = reader_cells(&fixture, 6, true);
     assert_eq!(serial.len(), 6, "a cell a pass");

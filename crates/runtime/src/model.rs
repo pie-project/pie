@@ -185,7 +185,7 @@ fn packaged(
     let named = if placeholder {
         BTreeMap::new()
     } else {
-        let roles = &deployment.model.tokenizer.roles;
+        let roles = &deployment.model.roles;
         let named = tokenizers::Named::new(
             tokenizer.clone(),
             roles.iter().map(|(role, token)| (role, token)),
@@ -195,8 +195,7 @@ fn packaged(
     };
     if !placeholder {
         let contract = tokenizer::contract::Contract {
-            markers: deployment.markers(),
-            pinned: deployment.model.tokenizer.pinned.clone(),
+            pinned: deployment.model.pinned.clone(),
         };
         contract
             .verify(&tokenizer)
@@ -290,7 +289,7 @@ pub struct Model {
     vocab_size: u32,
     num_layers: u32,
     /// What it publishes of itself to its guests, as JSON
-    /// (`model(..., meta = ...)`), unread.
+    /// (`program(..., meta = ...)`), unread.
     meta: String,
     identity: state::ModelIdentity,
 }
@@ -576,7 +575,7 @@ impl Model {
     }
 
     /// What it publishes of itself to its guests, as JSON: its program's
-    /// `model(..., meta = ...)`, `{}` where it states none.
+    /// `program(..., meta = ...)`, `{}` where it states none.
     pub fn meta(&self) -> &str {
         &self.meta
     }
@@ -609,17 +608,17 @@ mod absent_tokenizer_tests {
         .unwrap_or_else(|e| panic!("{entry}: {e:?}"))
     }
 
-    /// The miniatures of models that read no text start with no tokenizer
-    /// because their programs state none, whatever their vocabulary: a
-    /// vision tower's 1000 classes and a protein model's 33 tokens alike.
+    /// Models that read no text start with no tokenizer because their
+    /// programs state none, whatever their vocabulary: a vision tower's 1000
+    /// classes and a forecaster's two alike.
     #[test]
     fn a_program_stating_no_tokenizer_starts_without_one_whatever_its_vocabulary() {
         for entry in [
-            "vit(size=mini)",
-            "convnext(size=mini)",
-            "dino2(size=mini)",
-            "sam2(size=mini)",
-            "chronos(size=mini)",
+            "vit(layers=2,size=base)",
+            "convnext(size=tiny)",
+            "dino2(layers=2,size=base)",
+            "sam2(size=tiny)",
+            "chronos(layers=2,size=bolt_tiny)",
         ] {
             let served = program(entry);
             assert!(

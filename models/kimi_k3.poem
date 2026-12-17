@@ -2,8 +2,8 @@
 # dimensions `c`, each size's in `SIZES`. KDA linear attention with gated absorbed
 # MLA every `c.full_attn_every` layers (Kimi-K3.1's MLA keys picked by a DSA
 # indexer, where `c.index_heads` states one), one dense SiTU layer then
-# routed SiTU experts (in a latent subspace where `c.moe_latent` states
-# one), the residual stream carried as AttnRes blocks.
+# routed SiTU experts in a latent subspace `c.moe_latent` wide, the
+# residual stream carried as AttnRes blocks.
 #
 # Its routed banks state no dtype: they are the group `experts`, held at
 # the deployment's precision (the release's compressed-tensors MXFP4, or
@@ -11,7 +11,7 @@
 # the deployment's kv dtype.
 #
 # `def model(size, ...)` is the program its arguments name (`-a
-# size=k31_pro`); a release is read onto it by importers/kimi_k3.star.
+# size=k3p1_pro`); a release is read onto it by importers/kimi_k3.poem.
 
 load("./lib/attn.poem", "attend_mla", "mla_latents")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add", _res_blend = "res_blend")
@@ -19,7 +19,8 @@ load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "causal_conv", "layernorm", "rmsnorm")
 load("./lib/norm.poem", "rmsnorm_gated_by")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/tokenizers.poem", "KIMI_SPLIT_REGEX")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "KIMI_SPLIT_REGEX")
 
 # Kimi's token ids: its tiktoken ranks, then the reserved tail its
 # `tokenizer_config.json` names.
@@ -167,51 +168,39 @@ def situ_mlp(hidden, inter, beta, up_cap):
 
     return module(s, forward)
 
-def moe_latent(hidden, latent_dim, use_norm, eps):
-    """Latent projection pair wrapping routed experts (`down`, optional `norm`, `up`)."""
+def moe_latent(hidden, latent_dim, eps):
+    """Latent projection pair wrapping routed experts (`down`, `norm`, `up`)."""
     s = struct(
         down = linear(hidden, latent_dim, dtype.bf16),
-        norm = rmsnorm(latent_dim, dtype.bf16, eps = eps) if use_norm else None,
+        norm = rmsnorm(latent_dim, dtype.bf16, eps = eps),
         up = linear(latent_dim, hidden, dtype.bf16),
     )
 
     def forward(s, x, routed_fn):
-        routed = routed_fn(s.down(x))
-        r = s.norm(routed) if s.norm != None else routed
-        return s.up(r)
+        return s.up(s.norm(routed_fn(s.down(x))))
 
     return module(s, forward)
 
 def moe_mlp(c, num_experts, top_k):
-    """Routed SiTU MoE (optionally in a latent subspace) beside a shared SiTU expert."""
-    moe_in = c.moe_latent if c.moe_latent != None else c.hidden
+    """Routed SiTU MoE in a latent subspace beside a shared SiTU expert."""
     s = struct(
         router = linear(c.hidden, num_experts, dtype.bf16),
-        bias = weight([num_experts], dtype.f32) if c.moe_bias else None,
-        gate = expert_bank(num_experts, c.moe_inter, moe_in, group = "experts"),
-        up = expert_bank(num_experts, c.moe_inter, moe_in, group = "experts"),
-        down = expert_bank(num_experts, moe_in, c.moe_inter, group = "experts"),
-        latent = moe_latent(c.hidden, c.moe_latent, c.moe_latent_norm, c.norm_eps) if c.moe_latent != None else None,
+        bias = weight([num_experts], dtype.f32),
+        gate = expert_bank(num_experts, c.moe_inter, c.moe_latent, group = "experts"),
+        up = expert_bank(num_experts, c.moe_inter, c.moe_latent, group = "experts"),
+        down = expert_bank(num_experts, c.moe_latent, c.moe_inter, group = "experts"),
+        latent = moe_latent(c.hidden, c.moe_latent, c.norm_eps),
         shared = situ_mlp(c.hidden, c.shared_inter, c.situ_beta, c.situ_cap),
     )
 
     def forward(s, x):
-        logits = s.router(x)
-        if s.bias != None:
-            routes, scores = ops.linear.moe_route(
-                logits,
-                num_experts,
-                top_k,
-                routing.sigmoid(renormalize = c.moe_renorm, scaling = c.routed_scaling),
-                bias = s.bias,
-            )
-        else:
-            routes, scores = ops.linear.moe_route(
-                logits,
-                num_experts,
-                top_k,
-                routing.sigmoid(renormalize = c.moe_renorm, scaling = c.routed_scaling),
-            )
+        routes, scores = ops.linear.moe_route(
+            s.router(x),
+            num_experts,
+            top_k,
+            routing.sigmoid(renormalize = True, scaling = c.routed_scaling),
+            bias = s.bias,
+        )
 
         def run_routed(z):
             gate = ops.linear.indexed_matmul(z, s.gate, routes, top_k)
@@ -222,17 +211,13 @@ def moe_mlp(c, num_experts, top_k):
                 scores,
             )
 
-        routed = s.latent(x, run_routed) if s.latent != None else run_routed(x)
-        return residual_add(s.shared(x), routed)
+        return residual_add(s.shared(x), s.latent(x, run_routed))
 
     return module(s, forward)
 
 def decoder_layer(l, c, is_mla, num_experts, top_k):
     """AttnRes decoder layer: KDA or MLA mixer (LoRA-adapted) + dense or routed SiTU MLP."""
-    every = c.attn_res == "every"
-    # Under `every` the first layer has no closed block to blend with, so its
-    # blend planes are never read.
-    blend_at = l > 0 if every else (l > 0 and l % c.res_block == 0)
+    # The first layer has no closed block to blend with: it has no blend.
     opens_block = l % c.res_block == 0
     has_dsa = hasattr(c, "index_heads") and c.index_heads != None
     ix = dsa_indexer(c, state([tokens, c.index_head_dim])) if is_mla and has_dsa else None
@@ -247,8 +232,8 @@ def decoder_layer(l, c, is_mla, num_experts, top_k):
         else situ_mlp(c.hidden, c.dense_inter, c.situ_beta, c.situ_cap)
     )
     s = struct(
-        res_blend = res_blend(c.hidden, c.norm_eps) if blend_at else None,
-        mlp_res = res_blend(c.hidden, c.norm_eps) if every else None,
+        res_blend = res_blend(c.hidden, c.norm_eps) if l > 0 else None,
+        mlp_res = res_blend(c.hidden, c.norm_eps),
         mixer = mixer,
         mixer_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
         mlp_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
@@ -259,32 +244,22 @@ def decoder_layer(l, c, is_mla, num_experts, top_k):
     def forward(s, carried, inputs):
         y, blocks = carried
 
-        # The sublayer input: under `every`, a blend of the closed blocks and
-        # the running prefix sum `y`; under `at_block_start`, `y` itself,
-        # re-blended where a block opens.
-        h = y
-        if s.res_blend != None:
-            if every:
-                if blocks:
-                    h = s.res_blend(y, blocks)
-            else:
-                y = s.res_blend(y, blocks)
-                blocks = blocks + [y]
-                h = y
+        # The sublayer input: a blend of the closed blocks and the running
+        # prefix sum `y`.
+        h = s.res_blend(y, blocks) if s.res_blend != None and blocks else y
 
         # Where a block opens the prefix sum is banked and restarts from this
         # layer's attention output.
-        fresh = False
-        if every and opens_block:
+        fresh = opens_block
+        if opens_block:
             blocks = blocks + [y]
-            fresh = True
 
         x = s.mixer_norm(h)
         o = s.mixer(x, inputs)
         o = s.lora(x, o)
         y = o if fresh else residual_add(o, y)
 
-        h = s.mlp_res(y, blocks) if s.mlp_res != None and blocks else y
+        h = s.mlp_res(y, blocks) if blocks else y
         x = s.mlp_norm(h)
         y = residual_add(s.mlp(x), y)
         return (y, blocks)
@@ -303,7 +278,7 @@ def kimi_k3(c, layers = None, experts = None):
     num_experts = experts or c.experts
     top_k = min(c.top_k, num_experts)
 
-    is_mla = lambda l: (l + 1) % c.full_attn_every == 0 or (c.last_full_layer != None and l == c.last_full_layer)
+    is_mla = lambda l: (l + 1) % c.full_attn_every == 0 or l == c.last_full_layer
     has_mla = any([is_mla(l) for l in range(num_layers)])
 
     s = struct(
@@ -314,14 +289,12 @@ def kimi_k3(c, layers = None, experts = None):
             for l in range(num_layers)
         ],
         final_norm = rmsnorm(c.hidden, dtype.bf16, eps = c.norm_eps),
-        output_res = res_blend(c.hidden, c.norm_eps) if c.attn_res == "every" else None,
-        # Kimi's tiktoken ranks and their reserved tail, where the table
-        # holds their ids (a narrow fixture's does not).
-        tokenizer = KIMI_TOKENIZER if c.vocab >= KIMI_VOCAB else None,
+        output_res = res_blend(c.hidden, c.norm_eps),
+        tokenizer = KIMI_TOKENIZER,
     )
 
     def forward(s, inputs):
-        # a slice of KDA layers alone (kimik3-tiny) has no latent cache to plan
+        # a cut of KDA layers alone has no latent cache to plan
         if has_mla:
             ops.attn.mla_plan(inputs, c.mla_heads, c.kv_lora_rank)
         y = s.embed(inputs.tokens())
@@ -329,7 +302,7 @@ def kimi_k3(c, layers = None, experts = None):
         blocks = []
         for layer in s.layers:
             y, blocks = layer((y, blocks), inputs)
-        if s.output_res != None and blocks:
+        if blocks:
             y = s.output_res(y, blocks)
         x = s.final_norm(y)
         x = ops.gather.rows(x, inputs.readout_rows())
@@ -338,13 +311,12 @@ def kimi_k3(c, layers = None, experts = None):
     return program(
         s,
         forward,
-        dims = c,
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Kimi-K3 2.8T: the released model.
-    "k3_2p8t": struct(
+    "2p8t": struct(
         layers = 93,
         vocab = 163840,
         hidden = 7168,
@@ -352,7 +324,6 @@ SIZES = {
         full_attn_every = 4,
         last_full_layer = 92,
         res_block = 12,
-        attn_res = "every",
         gate_floor = -5.0,
         mla_heads = 96,
         q_lora_rank = 1536,
@@ -371,16 +342,13 @@ SIZES = {
         moe_inter = 3072,
         shared_inter = 6144,
         moe_latent = 3584,
-        moe_latent_norm = True,
-        moe_bias = True,
-        moe_renorm = True,
         dense_inter = 33792,
         situ_beta = 4.0,
         situ_cap = 25.0,
         norm_eps = 1e-5,
     ),
     # Kimi-K3.1 Pro: Kimi-K3 with a DSA indexer on its MLA layers.
-    "k31_pro": struct(
+    "k3p1_pro": struct(
         layers = 93,
         vocab = 163840,
         hidden = 7168,
@@ -388,7 +356,6 @@ SIZES = {
         full_attn_every = 4,
         last_full_layer = 92,
         res_block = 12,
-        attn_res = "every",
         gate_floor = -5.0,
         mla_heads = 96,
         q_lora_rank = 1536,
@@ -410,203 +377,21 @@ SIZES = {
         moe_inter = 3072,
         shared_inter = 6144,
         moe_latent = 3584,
-        moe_latent_norm = True,
-        moe_bias = True,
-        moe_renorm = True,
         dense_inter = 33792,
-        situ_beta = 4.0,
-        situ_cap = 25.0,
-        norm_eps = 1e-5,
-    ),
-    # Kimi-K3's miniature: eight layers, 32 experts, AttnRes blocks of four.
-    "k3_mini": struct(
-        layers = 8,
-        vocab = 163840,
-        hidden = 7168,
-        dense_layers = 1,
-        full_attn_every = 4,
-        last_full_layer = 92,
-        res_block = 4,
-        attn_res = "every",
-        gate_floor = -5.0,
-        mla_heads = 96,
-        q_lora_rank = 1536,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        kda_heads = 96,
-        kda_head_dim = 128,
-        kda_f_rank = 128,
-        kda_conv_kernel = 4,
-        kda_norm_eps = 1e-5,
-        experts = 32,
-        top_k = 16,
-        routed_scaling = 1.0,
-        moe_inter = 3072,
-        shared_inter = 6144,
-        moe_latent = 3584,
-        moe_latent_norm = True,
-        moe_bias = True,
-        moe_renorm = True,
-        dense_inter = 33792,
-        situ_beta = 4.0,
-        situ_cap = 25.0,
-        norm_eps = 1e-5,
-    ),
-    # Kimi-K3.1 Pro's miniature: eight layers, 32 experts, AttnRes blocks of four.
-    "k31_pro_mini": struct(
-        layers = 8,
-        vocab = 163840,
-        hidden = 7168,
-        dense_layers = 1,
-        full_attn_every = 4,
-        last_full_layer = 92,
-        res_block = 4,
-        attn_res = "every",
-        gate_floor = -5.0,
-        mla_heads = 96,
-        q_lora_rank = 1536,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        index_heads = 32,
-        index_head_dim = 128,
-        index_top_k = 2048,
-        kda_heads = 96,
-        kda_head_dim = 128,
-        kda_f_rank = 128,
-        kda_conv_kernel = 4,
-        kda_norm_eps = 1e-5,
-        experts = 32,
-        top_k = 16,
-        routed_scaling = 1.0,
-        moe_inter = 3072,
-        shared_inter = 6144,
-        moe_latent = 3584,
-        moe_latent_norm = True,
-        moe_bias = True,
-        moe_renorm = True,
-        dense_inter = 33792,
-        situ_beta = 4.0,
-        situ_cap = 25.0,
-        norm_eps = 1e-5,
-    ),
-    # Kimi-K3's first four layers with every expert (a per-layer reading against other engines), AttnRes blocks of two.
-    "k3_l4": struct(
-        layers = 4,
-        vocab = 163840,
-        hidden = 7168,
-        dense_layers = 1,
-        full_attn_every = 4,
-        last_full_layer = 92,
-        res_block = 2,
-        attn_res = "every",
-        gate_floor = -5.0,
-        mla_heads = 96,
-        q_lora_rank = 1536,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        kda_heads = 96,
-        kda_head_dim = 128,
-        kda_f_rank = 128,
-        kda_conv_kernel = 4,
-        kda_norm_eps = 1e-5,
-        experts = 896,
-        top_k = 16,
-        routed_scaling = 1.0,
-        moe_inter = 3072,
-        shared_inter = 6144,
-        moe_latent = 3584,
-        moe_latent_norm = True,
-        moe_bias = True,
-        moe_renorm = True,
-        dense_inter = 33792,
-        situ_beta = 4.0,
-        situ_cap = 25.0,
-        norm_eps = 1e-5,
-    ),
-    # `kimik3`: a small fixture of Kimi-K3's architecture (2048 wide, 64 experts).
-    "k3_fixture": struct(
-        layers = 8,
-        vocab = 163840,
-        hidden = 2048,
-        dense_layers = 1,
-        full_attn_every = 4,
-        last_full_layer = None,
-        res_block = 4,
-        attn_res = "at_block_start",
-        gate_floor = 0.0,
-        mla_heads = 16,
-        q_lora_rank = 768,
-        kv_lora_rank = 256,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        kda_heads = 16,
-        kda_head_dim = 128,
-        kda_f_rank = 128,
-        kda_conv_kernel = 4,
-        kda_norm_eps = 1e-5,
-        experts = 64,
-        top_k = 6,
-        routed_scaling = 2.0,
-        moe_inter = 1024,
-        shared_inter = 1024,
-        moe_latent = None,
-        moe_latent_norm = False,
-        moe_bias = False,
-        moe_renorm = False,
-        dense_inter = 5632,
-        situ_beta = 1.0,
-        situ_cap = None,
-        norm_eps = 1e-5,
-    ),
-    # `kimik3-tiny`: the simulator's gate (kda_tiny.py's), one KDA layer at hidden 256.
-    "k3_tiny": struct(
-        layers = 1,
-        vocab = 512,
-        hidden = 256,
-        dense_layers = 1,
-        full_attn_every = 4,
-        last_full_layer = 92,
-        res_block = 12,
-        attn_res = "every",
-        gate_floor = -5.0,
-        mla_heads = 2,
-        q_lora_rank = 1536,
-        kv_lora_rank = 512,
-        qk_nope_head_dim = 128,
-        qk_rope_head_dim = 64,
-        v_head_dim = 128,
-        kda_heads = 2,
-        kda_head_dim = 128,
-        kda_f_rank = 128,
-        kda_conv_kernel = 4,
-        kda_norm_eps = 1e-5,
-        experts = 8,
-        top_k = 2,
-        routed_scaling = 1.0,
-        moe_inter = 256,
-        shared_inter = 512,
-        moe_latent = None,
-        moe_latent_norm = False,
-        moe_bias = True,
-        moe_renorm = True,
-        dense_inter = 256,
         situ_beta = 4.0,
         situ_cap = 25.0,
         norm_eps = 1e-5,
     ),
 }
 
-def model(size = "k3_2p8t", layers = None, experts = None):
+def config(size = "2p8t", layers = None, experts = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Kimi-K3", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "2p8t", layers = None, experts = None, **overrides):
     """Kimi-K3 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts)."""
-    if size not in SIZES:
-        fail("Kimi-K3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return kimi_k3(SIZES[size], layers = layers, experts = experts)
+    return kimi_k3(config(size = size, layers = layers, **overrides), experts = experts)

@@ -2,33 +2,57 @@
 //! routed expert MXFP4, e2m1 pairs a byte (`I8`) beside one e8m0 exponent a
 //! 1x32 block of each row (`.weight_scale_inv`). Each routed bank must land
 //! as its codes times two to its block's exponent less 127, its experts'
-//! legs stacked. Checked on the miniature's first two layers (the dense one,
-//! the first routed one), every value of the routed down bank; the rest of
-//! the fixture is bf16, as no other weight here is read through the banks'
-//! reader.
+//! legs stacked. Checked at narrow widths ([`NARROW`]) on its first two
+//! layers (the dense one, the first routed one) and sixteen of its experts,
+//! every value of the routed down bank; the rest of the fixture is bf16, as
+//! no other weight here is read through the banks' reader.
 
 use crate::release_values::{
-    Held, Scratch, bf16, bytes, e2m1, e8m0, imported, plane, seed_any, seed_exponents, write_sparse,
+    Held, Scratch, bf16, bytes, e2m1, e8m0, imported_of, plane, seed_any, seed_exponents,
+    write_sparse,
 };
 
-const VOCAB: u64 = 32768;
-const HIDDEN: u64 = 2048;
+/// ERNIE-5.5-Flash's first two layers at narrow widths, sixteen experts: a
+/// size the test adds to the family's `SIZES`.
+const NARROW: &str = r#"
+SIZES["narrow"] = sized(
+    "ERNIE-5.5 Flash",
+    SIZES,
+    "flash",
+    layers = 2,
+    vocab = 1024,
+    hidden = 256,
+    heads = 4,
+    q_lora = 256,
+    o_groups = 2,
+    o_lora = 256,
+    dense_inter = 512,
+    experts = 16,
+    moe_latent = 256,
+    moe_inter = 256,
+    shared_inter = 256,
+)
+"#;
+
+const VOCAB: u64 = 1024;
+const HIDDEN: u64 = 256;
 const STREAMS: u64 = 4;
-const HEADS: u64 = 16;
-const HEAD_DIM: u64 = 256;
-const Q_LORA: u64 = 512;
-const KV_LATENT: u64 = 256;
-const O_GROUPS: u64 = 4;
+const HEADS: u64 = 4;
+const HEAD_DIM: u64 = 512;
+const Q_LORA: u64 = 256;
+const KV_LATENT: u64 = 512;
+const O_GROUPS: u64 = 2;
 const O_LORA: u64 = 256;
 const POOL: u64 = 128;
-const DENSE_INTER: u64 = 4096;
+const DENSE_INTER: u64 = 512;
 const EXPERTS: u64 = 16;
-const LATENT: u64 = 1024;
-const INTER: u64 = 512;
-const SHARED_INTER: u64 = 512;
+const LATENT: u64 = 256;
+const INTER: u64 = 256;
+const SHARED_INTER: u64 = 256;
 
-/// The header of ERNIE-5.5-Flash's first two layers at the miniature's
-/// widths, its routed experts MXFP4 as released and the rest bf16.
+/// The header of ERNIE-5.5-Flash's first two layers and sixteen of its
+/// experts at [`NARROW`]'s widths, its routed experts MXFP4 as released and
+/// the rest bf16.
 fn release() -> Vec<Held> {
     let mut t: Vec<Held> = Vec::new();
     let mut put = |name: String, shape: Vec<u64>, dtype: &'static str| t.push((name, shape, dtype));
@@ -135,7 +159,8 @@ fn ernie5_s_mxfp4_experts_at_bf16_widen_each_block_by_its_exponent() {
         seed_any(&file, leg);
         seed_exponents(&file, &format!("{leg}_scale_inv"));
     }
-    let sink = imported("ernie5(size=mini).poem", poem::Dtype::Bf16, 2, &dir.0);
+    let program = crate::programs::sized("ernie5.poem", NARROW, "ernie5(size=narrow)");
+    let sink = imported_of(program, poem::Dtype::Bf16, &dir.0, &["layers.1.mlp.down"]);
     let got = plane(&sink, "layers.1.mlp.down");
     let mut i = 0;
     for leg in &legs {

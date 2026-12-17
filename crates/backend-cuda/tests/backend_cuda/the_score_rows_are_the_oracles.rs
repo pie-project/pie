@@ -274,8 +274,7 @@ fn apart(got: &[f32], want: &[f32]) -> f32 {
 
 #[test]
 fn the_score_rows_are_the_oracles() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let plain = trace_hybrid("score-micro", &Micro { scores: false }, Platform::Cuda);

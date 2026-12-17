@@ -1,17 +1,17 @@
 //! A program's tokenizers are the fields of its state that hold one: none,
 //! one or two, each with the paths `checkpoints(b, s)` reads it from; the
 //! kinds' defaults are the spec's; and the split regexes of
-//! `models/lib/tokenizers.poem` arrive byte for byte.
+//! `models/lib/text_tokenizers.poem` arrive byte for byte.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use poem::star::{Program, Source};
 use tokenizer::{Kind, Prepend, Split, TokenizerSpec};
 
-const LIB: &str = include_str!("../../../../models/lib/tokenizers.poem");
+const LIB: &str = include_str!("../../../../models/lib/text_tokenizers.poem");
 
 fn program(entry: &str) -> anyhow::Result<Program> {
-    let source = Source::files([("m.poem", entry), ("lib/tokenizers.poem", LIB)])?;
+    let source = Source::files([("m.poem", entry), ("lib/text_tokenizers.poem", LIB)])?;
     Program::open(&source, "m.poem")
 }
 
@@ -28,7 +28,7 @@ const FORWARD: &str = "def forward(s, inputs):\n    pass\n";
 #[test]
 fn a_model_with_no_tokenizer_names_none() {
     let p = opened(&format!(
-        "{FORWARD}\ndef checkpoints(b, s):\n    pass\n\nMODEL = model(struct(patch = linear(3, 4, dtype.bf16)), forward, checkpoints = checkpoints)\n"
+        "{FORWARD}\ndef checkpoints(b, s):\n    pass\n\ndef model():\n    return program(struct(patch = linear(3, 4, dtype.bf16)), forward, checkpoints = checkpoints)\n"
     ));
     assert!(p.tokenizers().is_empty());
 }
@@ -36,7 +36,7 @@ fn a_model_with_no_tokenizer_names_none() {
 #[test]
 fn a_model_with_one_tokenizer_names_it_and_where_it_is_read() {
     let p = opened(&format!(
-        r#"load("./lib/tokenizers.poem", "QWEN4_SPLIT_REGEX")
+        r#"load("./lib/text_tokenizers.poem", "QWEN4_SPLIT_REGEX")
 {FORWARD}
 def checkpoints(b, s):
     b.read_tokenizer(s.tok, ["tokenizer.json", "tiktoken.model"])
@@ -50,7 +50,8 @@ s = struct(
     ),
     embed = embed(248320, 8, dtype.bf16),
 )
-MODEL = model(s, forward, checkpoints = checkpoints)
+def model():
+    return program(s, forward, checkpoints = checkpoints)
 "#
     ));
     let (spec, paths) = &p.tokenizers()["tok"];
@@ -99,7 +100,8 @@ s = struct(
     t5_tok = tokenizer.unigram(vocab = 32128, prepend_always = True, unk_id = 2, specials = {{"<pad>": 0, "</s>": 1, "<unk>": 2}}),
     clip_embed = embed(49408, 8, dtype.bf16),
 )
-MODEL = model(s, forward, checkpoints = checkpoints)
+def model():
+    return program(s, forward, checkpoints = checkpoints)
 "#
     ));
     let names: Vec<&str> = p.tokenizers().keys().map(String::as_str).collect();
@@ -130,7 +132,7 @@ MODEL = model(s, forward, checkpoints = checkpoints)
 #[test]
 fn a_tokenizer_no_checkpoint_reads_has_no_paths() {
     let p = opened(&format!(
-        "{FORWARD}\nMODEL = model(struct(tok = tokenizer.wordpiece(vocab = 30522, unk_id = 100)), forward)\n"
+        "{FORWARD}\ndef model():\n    return program(struct(tok = tokenizer.wordpiece(vocab = 30522, unk_id = 100)), forward)\n"
     ));
     let (spec, paths) = &p.tokenizers()["tok"];
     assert!(paths.is_empty());
@@ -154,7 +156,8 @@ s = struct(
     a = tokenizer.byte_bpe(vocab = 1, split = ["x", "y"]),
     b = tokenizer.byte_bpe(vocab = 1, split = ["x"]),
 )
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "#
     ));
     let t = p.tokenizers();
@@ -165,7 +168,7 @@ MODEL = model(s, forward)
     assert_eq!(split("a"), Some(Split::Steps(vec!["x".into(), "y".into()])));
     assert_eq!(split("b"), Some(Split::One("x".into())));
     let why = refused(&format!(
-        "{FORWARD}\nMODEL = model(struct(a = tokenizer.byte_bpe(vocab = 1, split = [])), forward)\n"
+        "{FORWARD}\ndef model():\n    return program(struct(a = tokenizer.byte_bpe(vocab = 1, split = [])), forward)\n"
     ));
     assert!(why.contains("at least one regex"), "{why}");
 }
@@ -180,7 +183,8 @@ s = struct(
     c = tokenizer.wordpiece(vocab = 9, unk_id = 1, prefix = "@@", lowercase = True),
     d = tokenizer.sentencepiece_bpe(vocab = 32000, unk_id = 0),
 )
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "#
     ));
     let t = p.tokenizers();
@@ -220,12 +224,12 @@ MODEL = model(s, forward)
         }
     );
     let why = refused(&format!(
-        "{FORWARD}\nMODEL = model(struct(t = tokenizer.sentencepiece_bpe(vocab = 1, prepend = \"sometimes\", unk_id = 0)), forward)\n"
+        "{FORWARD}\ndef model():\n    return program(struct(t = tokenizer.sentencepiece_bpe(vocab = 1, prepend = \"sometimes\", unk_id = 0)), forward)\n"
     ));
     assert!(why.contains("`prepend` is"), "{why}");
     // `char_bpe` has no `lowercase`: CLIP's is a `byte_bpe`.
     assert!(program(&format!(
-        "{FORWARD}\nMODEL = model(struct(t = tokenizer.char_bpe(vocab = 1, lowercase = True)), forward)\n"
+        "{FORWARD}\ndef model():\n    return program(struct(t = tokenizer.char_bpe(vocab = 1, lowercase = True)), forward)\n"
     ))
     .is_err());
 }
@@ -234,7 +238,7 @@ MODEL = model(s, forward)
 fn a_read_names_a_field_once_and_some_path() {
     let entry = |body: &str| {
         format!(
-            "{FORWARD}\nOTHER = tokenizer.byte_bpe(vocab = 2)\n\ndef checkpoints(b, s):\n{body}\n\nMODEL = model(struct(tok = tokenizer.byte_bpe(vocab = 2)), forward, checkpoints = checkpoints)\n"
+            "{FORWARD}\nOTHER = tokenizer.byte_bpe(vocab = 2)\n\ndef checkpoints(b, s):\n{body}\n\ndef model():\n    return program(struct(tok = tokenizer.byte_bpe(vocab = 2)), forward, checkpoints = checkpoints)\n"
         )
     };
     let why = refused(&entry("    b.read_tokenizer(OTHER, [\"t.json\"])"));
@@ -258,7 +262,7 @@ fn a_read_names_a_field_once_and_some_path() {
 #[test]
 fn a_gguf_checkpoint_names_its_own_metadata_as_a_candidate() {
     let p = opened(&format!(
-        "{FORWARD}\ndef checkpoints(b, s):\n    b.read_tokenizer(s.tok, [\"tokenizer.json\", \"gguf:tokenizer.ggml\"])\n\nMODEL = model(struct(tok = tokenizer.byte_bpe(vocab = 2, split = \"x\")), forward, checkpoints = checkpoints)\n"
+        "{FORWARD}\ndef checkpoints(b, s):\n    b.read_tokenizer(s.tok, [\"tokenizer.json\", \"gguf:tokenizer.ggml\"])\n\ndef model():\n    return program(struct(tok = tokenizer.byte_bpe(vocab = 2, split = \"x\")), forward, checkpoints = checkpoints)\n"
     ));
     let (_, paths) = &p.tokenizers()["tok"];
     assert_eq!(paths, &["tokenizer.json", tokenizer::GGUF_METADATA]);
@@ -271,14 +275,15 @@ const QWEN2: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N
 #[test]
 fn the_split_regexes_arrive_byte_for_byte() {
     let p = opened(&format!(
-        r#"load("./lib/tokenizers.poem", "KIMI_SPLIT_REGEX", "QWEN4_SPLIT_REGEX", "QWEN2_SPLIT_REGEX")
+        r#"load("./lib/text_tokenizers.poem", "KIMI_SPLIT_REGEX", "QWEN4_SPLIT_REGEX", "QWEN2_SPLIT_REGEX")
 {FORWARD}
 s = struct(
     kimi = tokenizer.byte_bpe(vocab = 1, split = KIMI_SPLIT_REGEX),
     qwen4 = tokenizer.byte_bpe(vocab = 1, split = QWEN4_SPLIT_REGEX),
     qwen2 = tokenizer.byte_bpe(vocab = 1, split = QWEN2_SPLIT_REGEX),
 )
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "#
     ));
     for (field, want) in [("kimi", KIMI), ("qwen4", QWEN4), ("qwen2", QWEN2)] {

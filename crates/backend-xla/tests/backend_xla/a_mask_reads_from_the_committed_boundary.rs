@@ -46,7 +46,7 @@ fn a_mask_reads_from_the_committed_boundary() {
     let Some(_device) = crate::common_dit::device() else {
         return;
     };
-    let mut model = Model::load_with("qwen35(size=micro)", None, 256, 7, None);
+    let mut model = Model::load_with("qwen3(layers=2,size=0p6b)", None, 256, 7, None);
     let facts = model.loaded.caps.chunks.clone();
     let shell = model.engine.shell_mut().expect("loaded");
     let mut refs = Refs::of_facts(facts);

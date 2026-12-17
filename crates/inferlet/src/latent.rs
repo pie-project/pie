@@ -69,21 +69,24 @@ impl PromptTemplate {
     /// one `bos` first (a pattern may have written it), and `eos` last where
     /// the pattern writes nothing after the prompt (T5 reads the text alone).
     /// A role the model does not state adds nothing.
-    #[must_use]
-    pub fn tokens(
+    ///
+    /// # Errors
+    ///
+    /// What `encode` fails with.
+    pub fn tokens<E>(
         &self,
         prompt: &str,
         (bos, eos): (Option<u32>, Option<u32>),
-        encode: impl Fn(&[(Mark, &str)]) -> Vec<u32>,
-    ) -> Vec<u32> {
-        let written = self.pieces(prompt).encode(encode).tokens;
+        encode: impl FnMut(&[(Mark, &str)]) -> Result<Vec<u32>, E>,
+    ) -> Result<Vec<u32>, E> {
+        let written = self.pieces(prompt).try_encode(encode)?.tokens;
         let first = written.first().copied();
         let mut ids: Vec<u32> = bos.filter(|&bos| first != Some(bos)).into_iter().collect();
         ids.extend(written);
         if self.after.is_empty() {
             ids.extend(eos);
         }
-        ids
+        Ok(ids)
     }
 }
 
@@ -608,10 +611,11 @@ mod tests {
     use super::*;
 
     /// A token a character, its code point.
-    fn chars(run: &[(Mark, &str)]) -> Vec<u32> {
-        run.iter()
+    fn chars(run: &[(Mark, &str)]) -> Result<Vec<u32>, ()> {
+        Ok(run
+            .iter()
             .flat_map(|(_, text)| text.chars().map(u32::from))
-            .collect()
+            .collect())
     }
 
     #[test]
@@ -619,24 +623,24 @@ mod tests {
         let bare = PromptTemplate::default();
         let eos = (None, Some(1));
         assert_eq!(PromptTemplate::new("{}", 0).unwrap(), bare);
-        assert_eq!(bare.tokens("ab", eos, chars), [97, 98, 1]);
-        assert_eq!(bare.tokens("", eos, chars), [1]);
-        assert_eq!(bare.tokens("ab", (None, None), chars), [97, 98]);
+        assert_eq!(bare.tokens("ab", eos, chars).unwrap(), [97, 98, 1]);
+        assert_eq!(bare.tokens("", eos, chars).unwrap(), [1]);
+        assert_eq!(bare.tokens("ab", (None, None), chars).unwrap(), [97, 98]);
         let turn = PromptTemplate::new("<{}>", 0).unwrap();
-        assert_eq!(turn.tokens("ab", eos, chars), [60, 97, 98, 62]);
+        assert_eq!(turn.tokens("ab", eos, chars).unwrap(), [60, 97, 98, 62]);
     }
 
     #[test]
     fn a_prompt_starts_with_one_stated_bos() {
         let bos = (Some(60), None);
         let bare = PromptTemplate::default();
-        assert_eq!(bare.tokens("ab", bos, chars), [60, 97, 98]);
-        assert_eq!(bare.tokens("", bos, chars), [60]);
+        assert_eq!(bare.tokens("ab", bos, chars).unwrap(), [60, 97, 98]);
+        assert_eq!(bare.tokens("", bos, chars).unwrap(), [60]);
         // A pattern that writes it already, and one that does not.
         let wrote = PromptTemplate::new("<{}>", 0).unwrap();
-        assert_eq!(wrote.tokens("a", bos, chars), [60, 97, 62]);
+        assert_eq!(wrote.tokens("a", bos, chars).unwrap(), [60, 97, 62]);
         let not = PromptTemplate::new("[{}]", 0).unwrap();
-        assert_eq!(not.tokens("a", bos, chars), [60, 91, 97, 93]);
+        assert_eq!(not.tokens("a", bos, chars).unwrap(), [60, 91, 97, 93]);
     }
 
     #[test]

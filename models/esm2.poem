@@ -1,5 +1,5 @@
 # ESM-2 protein language models as a program: `def model(size, ...)` is the
-# program its arguments name (`-a size=esm2_t12_35m`), `esm2(c)` the model of
+# program its arguments name (`-a size=t12_35m`), `esm2(c)` the model of
 # dimensions `c`. A pre-LayerNorm bidirectional encoder with NeoX rotary
 # positions, ragged unmasked attention over each lane's rows, an exact-GELU FFN
 # and a final LayerNorm, under its masked-LM head (`dense -> GELU -> LayerNorm
@@ -18,6 +18,7 @@
 
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 # ESM's residue vocabulary, as its `vocab.txt` lists it: its markers, one
 # token a residue, split on whitespace as its tokenizer splits.
@@ -134,18 +135,12 @@ def esm2(c, layers = None):
     def precisions(target):
         return {"table": compute(target), "head": compute(target)}
 
-    return program(s, forward, dims = c, precisions = precisions)
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+    return program(s, forward, precisions = precisions)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # ESM-2 35M (`facebook/esm2_t12_35M_UR50D`): twelve layers at 480 wide.
-    "esm2_t12_35m": struct(
+    "t12_35m": struct(
         layers = 12,
         vocab = 33,
         hidden = 480,
@@ -157,7 +152,7 @@ SIZES = {
         token_dropout = True,
     ),
     # ESM-2 150M (`facebook/esm2_t30_150M_UR50D`): 30 layers at 640 wide.
-    "esm2_t30_150m": struct(
+    "t30_150m": struct(
         layers = 30,
         vocab = 33,
         hidden = 640,
@@ -169,7 +164,7 @@ SIZES = {
         token_dropout = True,
     ),
     # ESM-2 650M (`facebook/esm2_t33_650M_UR50D`): 33 layers at 1280 wide.
-    "esm2_t33_650m": struct(
+    "t33_650m": struct(
         layers = 33,
         vocab = 33,
         hidden = 1280,
@@ -181,7 +176,7 @@ SIZES = {
         token_dropout = True,
     ),
     # ESM-2 3B (`facebook/esm2_t36_3B_UR50D`): 36 layers at 2560 wide.
-    "esm2_t36_3b": struct(
+    "t36_3b": struct(
         layers = 36,
         vocab = 33,
         hidden = 2560,
@@ -192,26 +187,15 @@ SIZES = {
         eps = 1e-5,
         token_dropout = True,
     ),
-    # ESM-2 at a test fixture's miniature width: two layers at 256 wide.
-    "mini": struct(
-        layers = 2,
-        vocab = 33,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 512,
-        theta = 10000.0,
-        eps = 1e-5,
-        token_dropout = True,
-    ),
 }
 
-def model(size = "esm2_t12_35m", layers = None):
+def config(size = "t12_35m", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("ESM-2", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "t12_35m", layers = None, **overrides):
     """ESM-2 of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers)."""
-    if size not in SIZES:
-        fail("ESM-2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    return esm2(c, layers = layers)
+    return esm2(config(size = size, layers = layers, **overrides))

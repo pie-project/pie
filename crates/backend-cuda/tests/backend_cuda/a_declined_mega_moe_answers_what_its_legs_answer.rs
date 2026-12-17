@@ -14,7 +14,7 @@ use poem_ir::{Binding, Trace};
 
 /// Rows whose routed MLPs the mega-MoE forms: GLM's bf16 banks under the
 /// weighted sum.
-const ROWS: [&str; 1] = ["glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16"];
+const ROWS: [&str; 1] = ["glm4(experts=16,layers=4,size=v4p5_air)-bf16-kv-bf16"];
 const CEILING: u32 = 256;
 struct Scratch(PathBuf);
 
@@ -107,8 +107,7 @@ fn logits(trace: &Trace, container: &Path, mega: bool, prompt: &[u32]) -> Vec<f3
 
 #[test]
 fn a_declined_mega_moe_answers_what_its_legs_answer() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     // A backend whose fusions hold no mega-MoE (ROCm) never forms one, so

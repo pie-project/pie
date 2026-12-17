@@ -12,7 +12,7 @@ fn program(home: &Path) -> Result<String> {
     std::fs::create_dir_all(&lib)?;
     std::fs::write(
         lib.join("checkpoints.poem"),
-        include_str!("../../../importers/lib/codec.star"),
+        include_str!("../../../importers/lib/codec.poem"),
     )?;
     let entry = home.join("tiny_lm.poem");
     std::fs::write(
@@ -27,7 +27,8 @@ def checkpoints(b, s):
     read_weight(b, s.embed, "embed.weight")
     read_weight(b, s.head, "head.weight")
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 16), head = linear(16, 64), layers = [1]),
     forward,
     checkpoints = checkpoints,
@@ -42,7 +43,7 @@ MODEL = model(
 fn artifact_at(path: &Path) -> Result<()> {
     use checkpoint::types::{DType, Encoding, TensorDecl, TensorId};
     let mut writer = checkpoint::file::write::Writer::create(path, &Default::default())?;
-    for (id, name) in ["embed.weight", "head.weight"].into_iter().enumerate() {
+    for (id, name) in ["embed", "head"].into_iter().enumerate() {
         let decl = TensorDecl {
             id: TensorId(u32::try_from(id)?),
             name: name.to_string(),

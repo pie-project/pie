@@ -7,7 +7,7 @@
 # the head the last's. Its weights state no dtype: the deployment's
 # precisions hold them; its kv rows are kept at the `kv_dtype` it is given,
 # else at the deployment's kv dtype. Read from Transformers' safetensors by
-# `importers/nanbeige4.star`; a miniature (`layers`) reads the first layers of
+# `importers/nanbeige4.poem`; a miniature (`layers`) reads the first layers of
 # the whole model's checkpoint.
 
 load("./lib/attn.poem", "attend")
@@ -76,12 +76,11 @@ def layer(c):
 
     return module(s, forward)
 
-def nanbeige4(c, layers = None):
-    """The Nanbeige 4 model of dimensions `c`, `layers` deep (`c.layers` if
-    none: a miniature reads its checkpoint's first layers); the head untied."""
+def nanbeige4(c):
+    """The Nanbeige 4 model of dimensions `c`; the head untied."""
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
-        layers = [layer(c) for _ in range(layers or c.layers)],
+        layers = [layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         head = linear(c.hidden, c.vocab, group = "head"),
         tokenizer = TOKENIZER,
@@ -102,7 +101,6 @@ def nanbeige4(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
     )
 
 # The sizes: Nanbeige 4.3 3B (`Nanbeige/Nanbeige4.3-3B`), 22 layers looped
@@ -122,9 +120,15 @@ SIZES = {
     ),
 }
 
-def model(size = "3b", layers = None, kv_dtype = None):
+def config(size = "3b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Nanbeige 4.3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "3b", layers = None, kv_dtype = None, **overrides):
     """Nanbeige 4.3 of the size `size` names (`SIZES`), `layers` deep where
     given (a miniature reading its checkpoint's first layers, still looped
     `passes` times), its kv rows at the dtype `kv_dtype` names (`"e4m3"`), the
     deployment's where none."""
-    return nanbeige4(sized("Nanbeige 4.3", SIZES, size, layers = layers, kv_dtype = kv_dtype))
+    return nanbeige4(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

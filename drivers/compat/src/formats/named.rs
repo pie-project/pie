@@ -50,7 +50,6 @@ pub const NAMES: &[&str] = &[
     "inst/v1",
     "inst/v3",
     "inst/v3_tight",
-    "inst/v7",
     "invoke/dots",
     "invoke/ernie",
     "invoke/gigachat",
@@ -199,8 +198,13 @@ impl Format {
     /// release's own, a miniature's square side not stated.
     #[must_use]
     pub fn vision(&self) -> Option<crate::vision::Vision> {
-        let (_, format) = self.name.split_once('/')?;
-        crate::vision::Vision::of(&json!({ "format": format })).ok()?
+        match &self.family {
+            Family::Chatml(v) => v.vision.clone(),
+            Family::Gemma(v) => v.vision.clone(),
+            Family::Glm(v) => v.vision.clone(),
+            Family::Turns(t) => t.vision.clone(),
+            _ => None,
+        }
     }
 
     /// Its full name, `<driver>/<format>`.
@@ -340,7 +344,7 @@ impl Format {
             prompt::after_bos(raw, bos, inferlet::model::encode)
         };
         let pieces = match prompt::completion(req, text) {
-            Some(pieces) => pieces,
+            Some((pieces, _)) => pieces,
             None => {
                 let spans = (req.messages.iter())
                     .map(|m| m.images.iter().map(|b| see(b)).collect())
@@ -351,7 +355,9 @@ impl Format {
                 self.pieces(req, &spans, now)?
             }
         };
-        Ok(prompt::encoded(&pieces, inferlet::pieces::encode_marked))
+        prompt::encoded(&pieces, inferlet::pieces::encode_marked, || {
+            inferlet::model::role("bos")
+        })
     }
 
     /// `req` encoded by a template that encodes as it writes (ChatML's,

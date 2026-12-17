@@ -611,8 +611,9 @@ pub fn mrope_blocked(
     )
 }
 
-/// Qwen2-VL's text form: pair `i` turns at the head's own frequency by the
-/// axis whose section holds it, the temporal one past the sections.
+/// Pair `i` turns at the head's own frequency, `theta^(-2i / rotary_dim)`,
+/// by the temporal position for the first `s0` pairs, the row's for the
+/// next `s1`, the column's for the next `s2`, the temporal one past them.
 pub fn mrope_sections(
     ctx: &Ctx<'_>,
     q: Tensor,

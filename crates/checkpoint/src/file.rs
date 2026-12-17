@@ -8,9 +8,46 @@ pub mod snapshot;
 pub mod write;
 pub mod zt;
 
-pub use zt::encoding_of;
+pub use zt::{encoding_of, plane_in, typed_factors};
 
 use crate::types::{CheckpointFormat, DType, Encoding, FileId, TensorId};
+
+/// The name of the block factors the plane `name` (stored `encoding` at
+/// `shape`) is read under, `beside` telling the encoding and shape of a
+/// tensor stored next to it: for e4m3 codes, plain factors as
+/// `<name>_scale_inv` (exponents stored as bytes there are an MXFP8 codec's
+/// own scale, not block factors), e8m0 exponents as `<stem>.scale`, or plain
+/// factors as `<stem>.weight_scale`, one a 128x128 block of a projection
+/// (more than the one of a tensor scaled whole). Any other plane has none.
+pub fn fp8_block_factors(
+    name: &str,
+    encoding: &Encoding,
+    shape: &[i64],
+    beside: impl Fn(&str) -> Option<(Encoding, Vec<i64>)>,
+) -> Option<String> {
+    if !matches!(encoding, Encoding::Raw(DType::E4m3)) {
+        return None;
+    }
+    let inverse = format!("{name}_scale_inv");
+    if beside(&inverse).is_some_and(|(e, _)| !matches!(e, Encoding::Raw(DType::U8))) {
+        return Some(inverse);
+    }
+    let stem = name.strip_suffix(".weight")?;
+    let exponents = format!("{stem}.scale");
+    if beside(&exponents).is_some_and(|(e, _)| matches!(e, Encoding::Raw(DType::E8m0))) {
+        return Some(exponents);
+    }
+    let factors = format!("{stem}.weight_scale");
+    let blocks: Vec<i64> = shape.iter().map(|n| (n + 127) / 128).collect();
+    beside(&factors)
+        .is_some_and(|(e, held)| {
+            matches!(e, Encoding::Raw(DType::F32 | DType::Bf16))
+                && shape.len() == 2
+                && held == blocks
+                && blocks.iter().product::<i64>() > 1
+        })
+        .then_some(factors)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Metadata {
@@ -122,6 +159,10 @@ pub struct RawTensor {
     /// What the object stands for that is no tensor of the model's
     /// (`ztensor::vocab::Profile`): its tokenizer, its configuration.
     pub profile: Option<String>,
+    /// The plane holding its block factors, where its object's type states
+    /// one (a `.zt` group's gain beside block-FP8 codes): what a cast from
+    /// it reads them through.
+    pub factors: Option<String>,
 }
 
 impl Metadata {
@@ -180,33 +221,26 @@ impl<'a> Sources<'a> {
         self.metadata.tensors.get(*self.by_name.get(name)? as usize)
     }
 
-    /// The block factors an FP8 plane is read under: f32 factors beside it as
-    /// `<name>_scale_inv`, (DeepSeek's release layout) e8m0 exponents beside
-    /// it as `<stem>.scale`, or (compressed-tensors' block FP8) plain factors
-    /// as `<stem>.weight_scale`, one a 128x128 block. A plane that is not FP8
-    /// has none.
+    /// The block factors the FP8 plane `raw` is read under: those its
+    /// object's type states, for a `.zt`'s; a release's as
+    /// [`fp8_block_factors`] names them beside it.
     pub fn fp8_block_scale(&self, raw: &RawTensor) -> Option<&'a RawTensor> {
-        if !matches!(raw.encoding, Encoding::Raw(DType::E4m3)) {
+        if let Some(factors) = &raw.factors {
+            return self.by_name(factors);
+        }
+        let typed = self
+            .metadata
+            .files
+            .iter()
+            .any(|file| file.id == raw.file_id && file.format == CheckpointFormat::Zt);
+        if typed {
             return None;
         }
-        // MXFP8 exponents stored as bytes are read as e8m0 by the codec's own scale.
-        self.by_name(&format!("{}_scale_inv", raw.name))
-            .filter(|scale| !matches!(scale.encoding, Encoding::Raw(DType::U8)))
-            .or_else(|| {
-                let stem = raw.name.strip_suffix(".weight")?;
-                self.by_name(&format!("{stem}.scale"))
-                    .filter(|scale| matches!(scale.encoding, Encoding::Raw(DType::E8m0)))
-                    .or_else(|| {
-                        let blocks: Vec<i64> = raw.shape.iter().map(|n| (n + 127) / 128).collect();
-                        self.by_name(&format!("{stem}.weight_scale"))
-                            .filter(|scale| {
-                                matches!(scale.encoding, Encoding::Raw(DType::F32 | DType::Bf16))
-                                    && raw.shape.len() == 2
-                                    && scale.shape == blocks
-                                    && blocks.iter().product::<i64>() > 1
-                            })
-                    })
-            })
+        let name = fp8_block_factors(&raw.name, &raw.encoding, &raw.shape, |n| {
+            self.by_name(n)
+                .map(|t| (t.encoding.clone(), t.shape.clone()))
+        })?;
+        self.by_name(&name)
     }
 
     pub fn tensor(&self, id: TensorId) -> Option<&'a RawTensor> {

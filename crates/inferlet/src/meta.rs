@@ -1,5 +1,5 @@
 //! What a model publishes of itself to its guests ([`model::meta`]: the
-//! JSON its program states, `model(..., meta = {...})`), read into what a
+//! JSON its program states, `program(..., meta = {...})`), read into what a
 //! guest runs by: a draft head's depth and a block drafter's shape
 //! (`draft`), a diffusion model's latent space (`latent`), noise schedule
 //! (`schedule`) and what a prompt makes of its inputs (`conditions`). The

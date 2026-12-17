@@ -29,13 +29,14 @@ fn written(held: Vec<Held>) -> Release {
 mod deepseek3 {
     use super::*;
 
-    /// A DeepSeek-V3 release's tensors at the miniature's dimensions
-    /// (`size=v3_mini`): Hugging Face names under `model.`, each expert
-    /// apart, bf16 (the score bias f32).
-    fn v3_mini() -> Vec<Held> {
-        let (vocab, hidden, layers, dense_layers, heads) = (32768, 2048, 4, 1, 16);
-        let (q_lora_rank, kv_lora_rank, nope, rope, v_head_dim) = (512, 512, 128, 64, 128);
-        let (dense_inter, experts, moe_inter) = (4096, 8, 1024);
+    /// A DeepSeek-V3 release's tensors, its first four layers (three dense)
+    /// and eight of its experts (`experts=8,layers=4,size=v3`): Hugging
+    /// Face names under `model.`, each expert apart, bf16 (the score bias
+    /// f32).
+    fn v3_cut() -> Vec<Held> {
+        let (vocab, hidden, layers, dense_layers, heads) = (129_280, 7168, 4, 3, 128);
+        let (q_lora_rank, kv_lora_rank, nope, rope, v_head_dim) = (1536, 512, 128, 64, 128);
+        let (dense_inter, experts, moe_inter) = (18432, 8, 2048);
         let mut tensors: Vec<Held> = Vec::new();
         let mut put = |name: String, shape: Vec<u64>| tensors.push((name, shape, "BF16"));
         put("model.embed_tokens.weight".into(), vec![vocab, hidden]);
@@ -87,8 +88,12 @@ mod deepseek3 {
     fn deepseek3_reads_a_release_of_its_smallest_size_whole() {
         // The importer's format states the rope's turn, as a Transformers
         // configuration spells it.
-        let release = written(v3_mini()).with_file("config.json", r#"{"rope_theta": 10000.0}"#);
-        reads_whole("deepseek3.poem", &["size=v3_mini"], &release);
+        let release = written(v3_cut()).with_file("config.json", r#"{"rope_theta": 10000.0}"#);
+        reads_whole(
+            "deepseek3.poem",
+            &["experts=8", "layers=4", "size=v3"],
+            &release,
+        );
     }
 }
 
@@ -158,41 +163,65 @@ mod deepseek4 {
 mod kimi_k3 {
     use super::*;
 
-    /// The tensors `kimi_k3_tiny.txt` lists (frozen from a trace, spelled as
-    /// the family's release spells them): a line is a
-    /// dtype, a shape (`512x256`) and a name.
-    fn tiny() -> Vec<Held> {
-        let text = include_str!(
-            "../../../../crates/poem-compiler/tests/poem_compiler/releases/kimi_k3_tiny.txt"
-        );
-        text.lines()
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(|line| {
-                let mut words = line.split(' ');
-                let (Some(dtype), Some(shape), Some(name), None) =
-                    (words.next(), words.next(), words.next(), words.next())
-                else {
-                    panic!("kimi_k3_tiny.txt: `{line}`");
-                };
-                assert!(
-                    !name.contains('{'),
-                    "kimi_k3_tiny.txt spells no index set: `{line}`"
-                );
-                let dtype = match dtype {
-                    "BF16" => "BF16",
-                    "F32" => "F32",
-                    other => panic!("kimi_k3_tiny.txt stores no `{other}`"),
-                };
-                let shape = shape.split('x').map(|d| d.parse().unwrap()).collect();
-                (name.to_string(), shape, dtype)
-            })
-            .collect()
+    /// Kimi-K3's first layer as its release spells it (`layers=1,size=2p8t`):
+    /// a KDA mixer, the dense SiTU MLP and the AttnRes blends, bf16 (the
+    /// decays and the dt bias f32).
+    fn first_layer() -> Vec<Held> {
+        let (vocab, hidden, heads, head_dim, f_rank, dense_inter) =
+            (163_840, 7168, 96, 128, 128, 33792);
+        let width = heads * head_dim;
+        let trunk = "language_model.model.";
+        let n = |leaf: &str| format!("{trunk}layers.0.{leaf}");
+        let a = |leaf: &str| n(&format!("self_attn.{leaf}"));
+        let mut t: Vec<Held> = vec![
+            (
+                "language_model.lm_head.weight".into(),
+                vec![vocab, hidden],
+                "BF16",
+            ),
+            (
+                format!("{trunk}embed_tokens.weight"),
+                vec![vocab, hidden],
+                "BF16",
+            ),
+            (format!("{trunk}norm.weight"), vec![hidden], "BF16"),
+            (
+                format!("{trunk}output_attn_res_norm.weight"),
+                vec![hidden],
+                "BF16",
+            ),
+            (
+                format!("{trunk}output_attn_res_proj.weight"),
+                vec![1, hidden],
+                "BF16",
+            ),
+            (n("input_layernorm.weight"), vec![hidden], "BF16"),
+            (n("post_attention_layernorm.weight"), vec![hidden], "BF16"),
+            (n("mlp_res_norm.weight"), vec![hidden], "BF16"),
+            (n("mlp_res_proj.weight"), vec![1, hidden], "BF16"),
+            (n("mlp.gate_proj.weight"), vec![dense_inter, hidden], "BF16"),
+            (n("mlp.up_proj.weight"), vec![dense_inter, hidden], "BF16"),
+            (n("mlp.down_proj.weight"), vec![hidden, dense_inter], "BF16"),
+            (a("A_log"), vec![heads], "F32"),
+            (a("dt_bias"), vec![width], "F32"),
+            (a("b_proj.weight"), vec![heads, hidden], "BF16"),
+            (a("f_a_proj.weight"), vec![f_rank, hidden], "BF16"),
+            (a("f_b_proj.weight"), vec![width, f_rank], "BF16"),
+            (a("g_proj.weight"), vec![width, hidden], "BF16"),
+            (a("o_norm.weight"), vec![head_dim], "F32"),
+            (a("o_proj.weight"), vec![hidden, width], "BF16"),
+        ];
+        for x in ["q", "k", "v"] {
+            t.push((a(&format!("{x}_proj.weight")), vec![width, hidden], "BF16"));
+            t.push((a(&format!("{x}_conv1d.weight")), vec![width, 1, 4], "BF16"));
+        }
+        t
     }
 
     #[test]
     fn kimi_k3_reads_a_release_of_its_smallest_size_whole() {
-        let release = written(tiny());
-        reads_whole("kimi_k3.poem", &["size=k3_tiny"], &release);
+        let release = written(first_layer());
+        reads_whole("kimi_k3.poem", &["layers=1", "size=2p8t"], &release);
     }
 }
 
@@ -246,7 +275,7 @@ mod glm4 {
         let release = written(air_mini());
         reads_whole(
             "glm4.poem",
-            &["experts=16", "layers=4", "size=v45_air"],
+            &["experts=16", "layers=4", "size=v4p5_air"],
             &release,
         );
     }
@@ -384,7 +413,7 @@ mod glm5 {
         let release = written(glm5(&GLM53_MINI));
         reads_whole(
             "glm5.poem",
-            &["experts=8", "layers=7", "size=v53"],
+            &["experts=8", "layers=7", "size=v5p3"],
             &release,
         );
     }
@@ -393,8 +422,9 @@ mod glm5 {
 mod glm5_next {
     use super::*;
 
-    /// GLM-5.3-Flash's miniature: its first eight layers, 32 experts, no
-    /// tower and no draft head.
+    /// GLM-5.3-Flash cut to its first eight layers and 32 experts, its
+    /// release written with its draft head (the layer after the last) and
+    /// read without its tower.
     const LAYERS: u64 = 8;
     const EXPERTS: u64 = 32;
 
@@ -432,17 +462,25 @@ mod glm5_next {
         bf("lm_head.weight".into(), vec![VOCAB, HIDDEN]);
         let width = 2 * STREAMS + STREAMS * STREAMS;
         let kda = KDA_HEADS * KDA_HEAD;
-        for l in 0..LAYERS {
+        for l in 0..=LAYERS {
             let n = |leaf: &str| lm(&format!("layers.{l}.{leaf}"));
+            let draft = l == LAYERS;
             bf(n("input_layernorm.weight"), vec![HIDDEN]);
             bf(n("post_attention_layernorm.weight"), vec![HIDDEN]);
-            for mix in ["attn", "ffn"] {
-                f32s.push((n(&format!("hc_{mix}_scale")), vec![3]));
-                f32s.push((n(&format!("hc_{mix}_base")), vec![width]));
-                f32s.push((n(&format!("hc_{mix}_fn")), vec![width, STREAMS * HIDDEN]));
+            if draft {
+                bf(n("enorm.weight"), vec![HIDDEN]);
+                bf(n("hnorm.weight"), vec![HIDDEN]);
+                bf(n("eh_proj.weight"), vec![HIDDEN, 2 * HIDDEN]);
+                bf(n("shared_head.norm.weight"), vec![HIDDEN]);
+            } else {
+                for mix in ["attn", "ffn"] {
+                    f32s.push((n(&format!("hc_{mix}_scale")), vec![3]));
+                    f32s.push((n(&format!("hc_{mix}_base")), vec![width]));
+                    f32s.push((n(&format!("hc_{mix}_fn")), vec![width, STREAMS * HIDDEN]));
+                }
             }
             let a = |leaf: &str| n(&format!("self_attn.{leaf}"));
-            if (l + 1).is_multiple_of(FULL_ATTN_EVERY) {
+            if draft || (l + 1).is_multiple_of(FULL_ATTN_EVERY) {
                 bf(a("q_a_proj.weight"), vec![Q_LORA, HIDDEN]);
                 bf(a("q_a_layernorm.weight"), vec![Q_LORA]);
                 bf(a("q_b_proj.weight"), vec![MLA_HEADS * NOPE, Q_LORA]);
@@ -534,7 +572,11 @@ mod glm5_next {
     #[test]
     fn glm5_next_reads_a_release_of_its_smallest_size_whole() {
         let release = written(glm5_next());
-        reads_whole("glm5_next.poem", &["size=v53_flash_mini"], &release);
+        reads_whole(
+            "glm5_next.poem",
+            &["experts=32", "layers=8", "size=v5p3_flash", "vision=false"],
+            &release,
+        );
     }
 }
 
@@ -622,7 +664,7 @@ mod minimax_m2 {
                 "experts=16",
                 "experts_dtype=e4m3tile128",
                 "layers=4",
-                "size=m25",
+                "size=m2p5",
             ],
             &release,
         );
@@ -745,61 +787,97 @@ mod minimax_m3 {
 mod minimax_h3 {
     use super::*;
 
-    /// The miniature's width, its heads' width, and the adaLN projections'
-    /// rows a block (both modalities' runs stacked).
-    const DIM: u64 = 128;
-    const HEAD: u64 = 64;
-    const ADALN: u64 = 2304;
-    const BLOCKS: u64 = 2;
-    const REFINE: u64 = 1;
+    /// FL2VA's DiT: its width, its attention's (56 heads), its heads', its
+    /// MLP's, its timestep embedding's, and its blocks.
+    const DIM: u64 = 5376;
+    const INNER: u64 = 56 * 128;
+    const HEAD: u64 = 128;
+    const INTER: u64 = 14_336;
+    const T_FREQ: u64 = 256;
+    const T_DIM: u64 = 2688;
+    const TEXT: u64 = 5120;
+    const BLOCKS: u64 = 50;
+    const REFINE: u64 = 2;
 
-    /// A bf16 release of MiniMax H3's miniature: a bare transformer (no
-    /// `dit.`, no text encoder), as a trace of it spells it.
+    /// FL2VA's Qwen3-VL text encoder: its width, vocabulary, attention's
+    /// widths, MLP and layers.
+    const TE_HIDDEN: u64 = 5120;
+    const TE_VOCAB: u64 = 151_936;
+    const TE_Q: u64 = 64 * 128;
+    const TE_KV: u64 = 8 * 128;
+    const TE_INTER: u64 = 25_600;
+    const TE_LAYERS: u64 = 50;
+
+    /// A bf16 release of MiniMax H3 FL2VA: the pipeline's transformer under
+    /// `dit.` (each block's adaLN rows both modalities' runs stacked) and its
+    /// text encoder under `te.`.
     fn minimax_h3() -> Vec<Held> {
         let mut tensors: Vec<Held> = Vec::new();
         let mut put = |name: String, shape: Vec<u64>| tensors.push((name, shape, "BF16"));
         let mut biased = |stem: &str, out: u64, inp: u64| {
-            put(format!("{stem}.weight"), vec![out, inp]);
-            put(format!("{stem}.bias"), vec![out]);
+            put(format!("dit.{stem}.weight"), vec![out, inp]);
+            put(format!("dit.{stem}.bias"), vec![out]);
         };
         biased("video_patch_proj", DIM, 96);
         biased("audio_patch_proj", DIM, 32);
-        biased("condition_proj", DIM, 64);
-        biased("time_embedder.proj_in", DIM, 32);
-        biased("time_embedder.proj_out", 64, DIM);
-        biased("final_layer.adaln_proj.linear", 2 * DIM, 64);
+        biased("condition_proj", DIM, TEXT);
+        biased("time_embedder.proj_in", DIM, T_FREQ);
+        biased("time_embedder.proj_out", T_DIM, DIM);
+        biased("final_layer.adaln_proj.linear", 2 * DIM, T_DIM);
         biased("final_layer.video_out", 96, DIM);
         biased("final_layer.audio_out", 32, DIM);
         let mut put = |name: String, shape: Vec<u64>| tensors.push((name, shape, "BF16"));
-        put("token_refiner.final_norm.weight".into(), vec![DIM]);
-        put("final_layer.norm.weight".into(), vec![DIM]);
+        put("dit.token_refiner.final_norm.weight".into(), vec![DIM]);
+        put("dit.final_layer.norm.weight".into(), vec![DIM]);
         let block = |put: &mut dyn FnMut(String, Vec<u64>), at: String, adaln: bool| {
             put(format!("{at}.norm1.weight"), vec![DIM]);
             put(format!("{at}.norm2.weight"), vec![DIM]);
-            put(format!("{at}.attn.qkv_proj.weight"), vec![3 * DIM, DIM]);
+            put(format!("{at}.attn.qkv_proj.weight"), vec![3 * INNER, DIM]);
             put(format!("{at}.attn.q_norm.weight"), vec![HEAD]);
             put(format!("{at}.attn.k_norm.weight"), vec![HEAD]);
-            put(format!("{at}.attn.out_proj.weight"), vec![DIM, DIM]);
-            put(format!("{at}.mlp.fc1.weight"), vec![4 * DIM, DIM]);
-            put(format!("{at}.mlp.fc2.weight"), vec![DIM, 2 * DIM]);
+            put(format!("{at}.attn.out_proj.weight"), vec![DIM, INNER]);
+            put(format!("{at}.mlp.fc1.weight"), vec![2 * INTER, DIM]);
+            put(format!("{at}.mlp.fc2.weight"), vec![DIM, INTER]);
             if adaln {
-                put(format!("{at}.adaln_proj.linear.weight"), vec![ADALN, 64]);
-                put(format!("{at}.adaln_proj.linear.bias"), vec![ADALN]);
+                put(
+                    format!("{at}.adaln_proj.linear.weight"),
+                    vec![18 * DIM, T_DIM],
+                );
+                put(format!("{at}.adaln_proj.linear.bias"), vec![18 * DIM]);
             }
         };
         for i in 0..REFINE {
-            block(&mut put, format!("token_refiner.blocks.{i}"), false);
+            block(&mut put, format!("dit.token_refiner.blocks.{i}"), false);
         }
         for i in 0..BLOCKS {
-            block(&mut put, format!("blocks.{i}"), true);
+            block(&mut put, format!("dit.blocks.{i}"), true);
+        }
+        let te = "te.model.language_model.";
+        put(
+            format!("{te}embed_tokens.weight"),
+            vec![TE_VOCAB, TE_HIDDEN],
+        );
+        for l in 0..TE_LAYERS {
+            let n = |leaf: &str| format!("{te}layers.{l}.{leaf}");
+            put(n("input_layernorm.weight"), vec![TE_HIDDEN]);
+            put(n("self_attn.q_proj.weight"), vec![TE_Q, TE_HIDDEN]);
+            put(n("self_attn.k_proj.weight"), vec![TE_KV, TE_HIDDEN]);
+            put(n("self_attn.v_proj.weight"), vec![TE_KV, TE_HIDDEN]);
+            put(n("self_attn.o_proj.weight"), vec![TE_HIDDEN, TE_Q]);
+            put(n("self_attn.q_norm.weight"), vec![HEAD]);
+            put(n("self_attn.k_norm.weight"), vec![HEAD]);
+            put(n("post_attention_layernorm.weight"), vec![TE_HIDDEN]);
+            put(n("mlp.gate_proj.weight"), vec![TE_INTER, TE_HIDDEN]);
+            put(n("mlp.up_proj.weight"), vec![TE_INTER, TE_HIDDEN]);
+            put(n("mlp.down_proj.weight"), vec![TE_HIDDEN, TE_INTER]);
         }
         tensors
     }
 
     #[test]
-    fn minimax_h3_reads_a_release_of_its_smallest_size_whole() {
+    fn minimax_h3_reads_a_release_of_fl2va_whole() {
         let release = written(minimax_h3());
-        reads_whole("minimax_h3.poem", &["size=mini"], &release);
+        reads_whole("minimax_h3.poem", &["size=fl2va"], &release);
     }
 }
 
@@ -818,8 +896,9 @@ mod mimo2 {
         shards: u64,
     }
 
-    /// The Flash miniature: its first six layers, eight of its experts.
-    const FLASH_MINI: Mimo2 = Mimo2 {
+    /// Flash cut to its first six layers and eight of its experts
+    /// (`experts=8,layers=6,size=flash`).
+    const FLASH_CUT: Mimo2 = Mimo2 {
         layers: 6,
         hidden: 4096,
         full: &[0, 5],
@@ -912,10 +991,10 @@ mod mimo2 {
 
     #[test]
     fn mimo2_reads_a_release_of_its_smallest_size_whole() {
-        let release = written(mimo2_release(&FLASH_MINI));
+        let release = written(mimo2_release(&FLASH_CUT));
         reads_whole(
             "mimo2.poem",
-            &["experts_dtype=mxfp4", "size=flash_mini"],
+            &["experts=8", "experts_dtype=mxfp4", "layers=6", "size=flash"],
             &release,
         );
     }
@@ -1075,27 +1154,31 @@ mod hunyuan4 {
     #[test]
     fn hunyuan4_reads_a_release_of_its_smallest_size_whole() {
         let release = written(hunyuan4_release());
-        reads_whole("hunyuan4.poem", &["size=mini"], &release);
+        reads_whole(
+            "hunyuan4.poem",
+            &["size=preview", "layers=6", "experts=16"],
+            &release,
+        );
     }
 }
 
 mod gigachat4 {
     use super::*;
 
-    /// GigaChat-4's miniature.
+    /// GigaChat-4 37B-A4B cut to four layers (the last a gated MLA).
     const LAYERS: u64 = 4;
-    const VOCAB: u64 = 32768;
+    const VOCAB: u64 = 128256;
     const HIDDEN: u64 = 2560;
     const DENSE_LAYERS: u64 = 1;
-    const DENSE_INTER: u64 = 4096;
-    const MLA_HEADS: u64 = 16;
-    const Q_LORA_RANK: u64 = 512;
-    const INDEX_HEADS: u64 = 16;
+    const DENSE_INTER: u64 = 8192;
+    const MLA_HEADS: u64 = 32;
+    const Q_LORA_RANK: u64 = 1536;
+    const INDEX_HEADS: u64 = 64;
     const K_HEADS: u64 = 16;
     const V_HEADS: u64 = 32;
-    const EXPERTS: u64 = 16;
-    const MOE_INTER: u64 = 512;
-    const SHARED_INTER: u64 = 512;
+    const EXPERTS: u64 = 192;
+    const MOE_INTER: u64 = 768;
+    const SHARED_INTER: u64 = 768;
 
     const KV_LORA_RANK: u64 = 512;
     const QK_NOPE: u64 = 128;
@@ -1130,7 +1213,7 @@ mod gigachat4 {
         t.push((format!("{stem}.down_proj.weight"), vec![h, inter], "BF16"));
     }
 
-    /// GigaChat-4's miniature, bf16: Transformers' names under `model.`,
+    /// GigaChat-4 37B-A4B's cut, bf16: Transformers' names under `model.`,
     /// each expert's legs apart.
     fn gigachat4_release() -> Vec<Held> {
         let h = HIDDEN;
@@ -1209,7 +1292,7 @@ mod gigachat4 {
     #[test]
     fn gigachat4_reads_a_release_of_its_smallest_size_whole() {
         let release = written(gigachat4_release());
-        reads_whole("gigachat4.poem", &["size=mini"], &release);
+        reads_whole("gigachat4.poem", &["layers=4", "size=37b_a4b"], &release);
     }
 }
 

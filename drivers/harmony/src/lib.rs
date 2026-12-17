@@ -2,17 +2,16 @@
 //! APIs.
 //!
 //! Its `main` reads each request and serves it by [`compat::turn`]:
-//! the prompt is the template's ([`template`], [`prompt`]), the answer read
+//! the prompt is the template's ([`template`]), the answer read
 //! by the message each token is in ([`demux`]).
 
+pub use compat::formats::harmony as template;
 pub use compat::formats::harmony::demux;
 pub use compat::formats::harmony::forced;
-pub mod prompt;
-pub use compat::formats::harmony as template;
 
 use compat::guide::Format;
 use compat::turn::{Named, Opened};
-use compat::{ChatProtocol, ChatRequest, Host, emit_error};
+use compat::{ApiError, ChatProtocol, ChatRequest, Host};
 use inferlet::guide::Guide;
 
 use crate::demux::{Demux, Marks};
@@ -25,8 +24,7 @@ async fn serve(
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
     let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
-    let prefix = 0;
-    let reply = compat::turn::serve(call, prefix, &model.tokens.stops, |protocol, req, host| {
+    let reply = compat::turn::serve(call, &model.tokens.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
     Ok(reply.await)
@@ -110,12 +108,15 @@ impl Model {
         protocol: &ChatProtocol,
         req: &ChatRequest,
         host: &Host,
-    ) -> Result<Opened<Named<Demux>>, String> {
+    ) -> Result<Opened<Named<Demux>>, ApiError> {
         // A grammar that cannot be built and a conversation the template
         // refuses are the request's mistakes, a 400 in its protocol's shape.
-        let invalid = |e: String| emit_error(protocol.invalid(e));
+        let invalid = |e: String| protocol.invalid(e);
         let guide = guide(req, self).map_err(invalid)?;
-        let prompt = prompt::build(req, self.time).map_err(invalid)?;
+        let prompt = compat::prompt::build(req, compat::prompt::as_is, |_| {
+            template::write(req, self.time)
+        })
+        .map_err(invalid)?;
         let raw = req.raw_prompt.is_some() || req.prompt_tokens.is_some();
         let callable = !req.callable_tools().is_empty();
         let bytes = |token| inferlet::model::token_bytes(&[token]).concat();

@@ -54,8 +54,7 @@ fn reference(x: &[f32], [t, h, w]: [usize; 3]) -> Vec<f32> {
 
 #[test]
 fn a_max_pool_keeps_each_blocks_largest() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping the max pool gate: no CUDA device");
+    if !crate::common::require_device() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("pie-max-pool-{}", std::process::id()));

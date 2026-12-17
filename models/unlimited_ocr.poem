@@ -1,6 +1,6 @@
 # Baidu's DeepSeek-V2 MHA MoE VLMs over the DeepSeek-OCR DeepEncoder as a
-# family (Unlimited-OCR, and Unlimited-SVG, its sizes `svg_3b` and
-# `svg_mini`): `def model(size, ...)` is the program its arguments name
+# family (Unlimited-OCR, and Unlimited-SVG, its size `svg_3b`):
+# `def model(size, ...)` is the program its arguments name
 # (`-a size=3b`), `unlimited_ocr(c)` the model of dimensions `c`,
 # `c.tokenizer` its release's tokenizer. 12 layers (layer 0 dense SwiGLU,
 # the rest a 64-expert top-6 greedy SwiGLU MoE beside 2 shared experts),
@@ -23,13 +23,14 @@
 # experts take it, and the table, the head, the router, the shared experts
 # and the tower stay at the compute dtype. Its kv rows are kept at the
 # `kv_dtype` it is given, else at the deployment's kv dtype. A release is
-# read onto it by `importers/unlimited_ocr.star`.
+# read onto it by `importers/unlimited_ocr.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
-load("./lib/mlp.poem", "gating", "glu")
+load("./lib/mlp.poem", "gating", "glu", "quick_gelu")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "lora", "residual_lora")
+load("./lib/sizes.poem", "amended", "sized")
 
 # Unlimited-OCR's and Unlimited-SVG's tokenizer: DeepSeek-V3's byte-level
 # BPE (its split left unchecked), its ends and image placeholder pinned
@@ -290,11 +291,6 @@ def padded(s, p, qs, k, qx, full, o, segments):
     keep = (log_r - log_z).sigmoid()
     return ((o.cast(dtype.f32) - s.v_bias) * keep + s.v_bias).cast(o.dtype)
 
-def quick_gelu(x):
-    """CLIP QuickGELU `x * sigmoid(1.702 x)` in F32."""
-    xf = x.cast(dtype.f32)
-    return (xf * (xf * 1.702).sigmoid()).cast(x.dtype)
-
 def clip_block(v):
     dim, heads = v.clip_hidden, v.clip_heads
     hd = dim // heads
@@ -465,16 +461,14 @@ def decoder_layer(l, c, n_experts, top_k):
 
     return module(s, forward)
 
-def unlimited_ocr(c, layers = None, experts = None):
-    """The model of dimensions `c`, `layers` deep (`c.layers` if none), each
-    MoE layer of `experts` experts (`c.experts` if none), its DeepEncoder the
-    part `vision`."""
-    n_experts = experts or c.experts
+def unlimited_ocr(c):
+    """The model of dimensions `c`, its DeepEncoder the part `vision`."""
+    n_experts = c.experts
     top_k = min(c.top_k, n_experts)
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = linear(c.hidden, c.vocab, group = "head"),
-        layers = [decoder_layer(l, c, n_experts, top_k) for l in range(layers or c.layers)],
+        layers = [decoder_layer(l, c, n_experts, top_k) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tower = vision_tower(c.vision, c.hidden),
         tokenizer = TOKENIZER,
@@ -507,7 +501,6 @@ def unlimited_ocr(c, layers = None, experts = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"vision": "tower"},
         media = {"vision": image(c.vision)},
         precisions = precisions,
@@ -552,126 +545,20 @@ SIZES = {
             clip_eps = 1e-5,
         ),
     ),
-    # Unlimited-OCR's miniature: its shape at small widths, for tests and smoke runs, its DeepEncoder a part a deployment may serve without.
-    "mini": struct(
-        vocab = 32768,
-        hidden = 1280,
-        layers = 4,
-        q_heads = 10,
-        kv_heads = 10,
-        head_dim = 128,
-        dense_layers = 1,
-        dense_inter = 2048,
-        experts = 16,
-        top_k = 6,
-        moe_inter = 896,
-        shared_inter = 1792,
-        theta = 10000.0,
-        eps = 1e-6,
-        adapter = "residual",
-        vision = struct(
-            patch = 16,
-            grid = 64,
-            block = 4,
-            sam_hidden = 768,
-            sam_inter = 1536,
-            sam_heads = 12,
-            sam_depth = 2,
-            sam_window = 14,
-            sam_global = [1],
-            sam_neck = 256,
-            sam_down = [512, 1024],
-            sam_eps = 1e-6,
-            clip_hidden = 1024,
-            clip_inter = 2048,
-            clip_heads = 16,
-            clip_depth = 2,
-            clip_eps = 1e-5,
-        ),
-    ),
-    # Unlimited-SVG (`baidu/Unlimited-SVG`): Unlimited-OCR's architecture, DeepEncoder and all, its own weights and tokens, its DeepEncoder a part a deployment may serve without.
-    "svg_3b": struct(
-        vocab = 129280,
-        hidden = 1280,
-        layers = 12,
-        q_heads = 10,
-        kv_heads = 10,
-        head_dim = 128,
-        dense_layers = 1,
-        dense_inter = 6848,
-        experts = 64,
-        top_k = 6,
-        moe_inter = 896,
-        shared_inter = 1792,
-        theta = 10000.0,
-        eps = 1e-6,
-        adapter = "o_proj",
-        vision = struct(
-            patch = 16,
-            grid = 64,
-            block = 4,
-            sam_hidden = 768,
-            sam_inter = 3072,
-            sam_heads = 12,
-            sam_depth = 12,
-            sam_window = 14,
-            sam_global = [2, 5, 8, 11],
-            sam_neck = 256,
-            sam_down = [512, 1024],
-            sam_eps = 1e-6,
-            clip_hidden = 1024,
-            clip_inter = 4096,
-            clip_heads = 16,
-            clip_depth = 24,
-            clip_eps = 1e-5,
-        ),
-    ),
-    # Unlimited-SVG's miniature: its shape at small widths, for tests and smoke runs, its DeepEncoder a part a deployment may serve without.
-    "svg_mini": struct(
-        vocab = 32768,
-        hidden = 1280,
-        layers = 4,
-        q_heads = 10,
-        kv_heads = 10,
-        head_dim = 128,
-        dense_layers = 1,
-        dense_inter = 2048,
-        experts = 16,
-        top_k = 6,
-        moe_inter = 896,
-        shared_inter = 1792,
-        theta = 10000.0,
-        eps = 1e-6,
-        adapter = "o_proj",
-        vision = struct(
-            patch = 16,
-            grid = 64,
-            block = 4,
-            sam_hidden = 768,
-            sam_inter = 1536,
-            sam_heads = 12,
-            sam_depth = 2,
-            sam_window = 14,
-            sam_global = [1],
-            sam_neck = 256,
-            sam_down = [512, 1024],
-            sam_eps = 1e-6,
-            clip_hidden = 1024,
-            clip_inter = 2048,
-            clip_heads = 16,
-            clip_depth = 2,
-            clip_eps = 1e-5,
-        ),
-    ),
 }
 
-def model(size = "3b", layers = None, experts = None, kv_dtype = None):
+# Unlimited-SVG (`baidu/Unlimited-SVG`): Unlimited-OCR's architecture, DeepEncoder and all, its own weights and tokens, its DeepEncoder a part a deployment may serve without.
+SIZES["svg_3b"] = amended(SIZES["3b"], adapter = "o_proj")
+
+def config(size = "3b", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    stated = {"experts": experts} if experts != None else {}
+    return sized("Unlimited-OCR", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **stated)
+
+def model(size = "3b", layers = None, experts = None, kv_dtype = None, **overrides):
     """Unlimited-OCR of the size `size` names (`SIZES`), `layers` deep and `experts` routed experts wide where
-    given (a miniature reading its checkpoint's first ones), its kv rows at
+    given (reading its checkpoint's first ones), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Unlimited-OCR is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
-    return unlimited_ocr(c, layers = layers, experts = experts)
+    return unlimited_ocr(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))

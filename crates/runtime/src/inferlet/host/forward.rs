@@ -1007,10 +1007,10 @@ impl ProcessCtx {
                         Resource::new_borrow(image.rep());
                     std::sync::Arc::clone(&self.ctx().table.get(&handle)?.span)
                 }
-                MediaSpan::Audio(audio) => {
-                    let handle: Resource<crate::inferlet::host::media::Audio> =
-                        Resource::new_borrow(audio.rep());
-                    std::sync::Arc::clone(&self.ctx().table.get(&handle)?.span)
+                MediaSpan::Audio(_) => {
+                    return Ok(Err("an audio clip is no span: its model's own readings \
+                         take its log-mel, by `audio.to-channel`"
+                        .to_string()));
                 }
             };
             attached.push(crate::pipeline::media::Bound {

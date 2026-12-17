@@ -11,7 +11,7 @@
 //! its `args`).
 
 use compat::embeddings::{self, EmbeddingRequest, Input, Widths};
-use compat::{ApiError, Incoming, emit_error};
+use compat::{ApiError, Incoming};
 use inferlet::eta::prelude::*;
 use serde_json::Value;
 
@@ -24,7 +24,28 @@ async fn serve(
     incoming.asks_for("/v1/embeddings")?;
     let req = embeddings::parse(&incoming.body)?;
     let cut = Cut::of_args(&args).map_err(ApiError::openai_server)?;
-    let (vectors, tokens) = embed(&req, &cut).await.map_err(compat::refusal)?;
+    let lane = model::lane_of(&[])
+        .map_err(|e| ApiError::openai_server(format!("this model binds no plain lane: {e}")))?;
+    let width = lane
+        .outputs
+        .iter()
+        .find(|o| o.name == "embeddings")
+        .map(|o| o.width)
+        .ok_or_else(|| {
+            ApiError::openai_server(
+                "this model reads out no `embeddings`; the embed driver serves embedders",
+            )
+        })?;
+    embeddings::dimensions_fit(req.dimensions, width, &cut.widths)?;
+    let ids = tokens(&req, model::encode, model::role("bos"), model::role("eos"));
+    let seat = model::max_sequence_tokens();
+    for (i, ids) in ids.iter().enumerate() {
+        embeddings::input_fits(i, ids.len() as u32, seat)?;
+    }
+    let tokens: u64 = ids.iter().map(|ids| ids.len() as u64).sum();
+    let vectors = embed(&req, &cut, &lane, width, &ids)
+        .await
+        .map_err(ApiError::openai_server)?;
     let body = embeddings::body(&model::name(), &vectors, req.encoding, tokens);
     Ok(compat::reply(&body))
 }
@@ -151,24 +172,17 @@ fn batches(ids: &[Vec<u32>], max: u32) -> Vec<std::ops::Range<usize>> {
     out
 }
 
-async fn embed(req: &EmbeddingRequest, cut: &Cut) -> Result<(Vec<Vec<f32>>, u64)> {
-    let lane = model::lane_of(&[]).map_err(|e| format!("this model binds no plain lane: {e}"))?;
-    let width = lane
-        .outputs
-        .iter()
-        .find(|o| o.name == "embeddings")
-        .map(|o| o.width)
-        .ok_or("this model reads out no `embeddings`; the embed driver serves embedders")?;
-    embeddings::dimensions_fit(req.dimensions, width, &cut.widths).map_err(emit_error)?;
-    let ids = tokens(req, model::encode, model::role("bos"), model::role("eos"));
-    let seat = model::max_sequence_tokens();
-    for (i, ids) in ids.iter().enumerate() {
-        embeddings::input_fits(i, ids.len() as u32, seat).map_err(emit_error)?;
-    }
-    let used: u64 = ids.iter().map(|ids| ids.len() as u64).sum();
-
+/// The vector of each input of `ids` (`req`'s, each fitting the model),
+/// read out of `lane`'s `width` columns and cut as `cut` says.
+async fn embed(
+    req: &EmbeddingRequest,
+    cut: &Cut,
+    lane: &model::LaneDecl,
+    width: u32,
+    ids: &[Vec<u32>],
+) -> Result<Vec<Vec<f32>>> {
     let max = model::max_pass_rows().max(1);
-    let batches = batches(&ids, max);
+    let batches = batches(ids, max);
 
     let mut vectors = Vec::with_capacity(ids.len());
     for batch in batches {
@@ -195,7 +209,7 @@ async fn embed(req: &EmbeddingRequest, cut: &Cut) -> Result<(Vec<Vec<f32>>, u64)
             vectors.push(v);
         }
     }
-    Ok((vectors, used))
+    Ok(vectors)
 }
 
 /// One input's pass, submitted on `pipe`, and the channel its vector lands

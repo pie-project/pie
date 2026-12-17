@@ -20,19 +20,19 @@ struct StableAudio {
     vae_dilations: usize,
 }
 
-const MINI: StableAudio = StableAudio {
-    layers: 2,
-    dim: 256,
-    kv_heads: 2,
+const OPEN_1P0: StableAudio = StableAudio {
+    layers: 24,
+    dim: 1536,
+    kv_heads: 12,
     head_dim: 64,
-    ffn: 512,
-    cond_dim: 128,
+    ffn: 6144,
+    cond_dim: 768,
     latent_dim: 64,
-    fourier_dim: 32,
+    fourier_dim: 128,
     audio_ch: 2,
-    vae_channels: &[32, 32, 64],
-    vae_strides: &[2, 4],
-    vae_dilations: 2,
+    vae_channels: &[128, 128, 256, 512, 1024, 2048],
+    vae_strides: &[2, 4, 4, 8, 8],
+    vae_dilations: 3,
 };
 
 fn snake(t: &mut Tensors, p: &str, ch: usize) {
@@ -129,5 +129,5 @@ fn release(c: &StableAudio) -> Release {
 
 #[test]
 fn stable_audio_reads_a_release_whole() {
-    reads_whole("stable_audio.poem", &["size=mini"], &release(&MINI));
+    reads_whole("stable_audio.poem", &["size=open_1p0"], &release(&OPEN_1P0));
 }

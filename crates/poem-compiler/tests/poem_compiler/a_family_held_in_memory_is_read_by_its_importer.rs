@@ -7,7 +7,7 @@ use std::path::Path;
 use poem::star::Source;
 
 const FAMILY: &str = "deepseek3.poem";
-const ENTRY: &str = "deepseek3(size=v3_mini).poem";
+const ENTRY: &str = "deepseek3(size=v3).poem";
 
 #[test]
 fn a_family_held_in_memory_is_read_by_its_importer() {
@@ -17,7 +17,7 @@ fn a_family_held_in_memory_is_read_by_its_importer() {
     files.retain(|(name, _)| name != FAMILY);
     files.push((
         FAMILY.to_string(),
-        family.replace("layers = 4,", "layers = 2,"),
+        family.replace("layers = 61,", "layers = 2,"),
     ));
     let source = Source::files(files).expect("the files are held");
 
@@ -32,7 +32,7 @@ fn a_family_held_in_memory_is_read_by_its_importer() {
     let importers = models.join("../importers");
     let program = poem_compiler::catalog::open_spelled_with(&source, ENTRY, &importers)
         .unwrap_or_else(|why| panic!("{why:#}"));
-    assert_eq!(program.importer(), Some(importers.join("deepseek3.star")));
+    assert_eq!(program.importer(), Some(importers.join("deepseek3.poem")));
     // Its mapping names the format it reads (`hf`); with none, it has none.
     let release = ztensor::Source::merge(Vec::new()).expect("an empty release opens");
     let knobs = poem::star::Knobs::default();

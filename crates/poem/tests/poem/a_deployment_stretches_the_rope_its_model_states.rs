@@ -16,7 +16,8 @@ def forward(s, inputs):
     q = ops.elemwise.rope(s.q(x), inputs.positions(), 16, 10000.0, rotary.partial(16), scaling = {scaling})
     output("logits", ops.linear.lm_head(q, s.head))
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 64), q = linear(64, 64), head = linear(64, 64)),
     forward,
 )

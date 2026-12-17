@@ -2,9 +2,7 @@
 //! submitting and settling frames, and the guest program plane around them.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use checkpoint::contract::ModelContract;
 use engine::adapter::AdapterRegistration;
 use engine::caps::{Capabilities, DeviceFacts, FireLimits};
 use engine::channel::{ChannelId, ChannelRegistration, RegisteredChannel};
@@ -25,7 +23,7 @@ use crate::program::{Place, Programs, Refusal};
 use crate::serve::{Boot, Clips, Landed, Lane, Media, Seated, Serve, Shell, StepView};
 use crate::settle::Done;
 
-pub type ContractFor = fn(&Trace, &Path) -> std::result::Result<ModelContract, String>;
+pub type ContractFor = checkpoint::contract::ContractFor<Trace>;
 
 /// A step fired and not yet read: each lane's readout policy, and its rows
 /// once the host has them.
@@ -1110,7 +1108,7 @@ where
             ordinal,
             frames_in_flight,
             steps,
-            contract: _,
+            contract,
         } = request;
 
         if ordinal > 0 {
@@ -1125,7 +1123,10 @@ where
                 B::KIND
             )));
         };
-        let contract = (self.contract_for)(&trace, &path).map_err(Error::Load)?;
+        let contract = match contract {
+            Some(sent) => sent,
+            None => (self.contract_for)(&trace, &path).map_err(Error::Load)?,
+        };
 
         let patches = patch_ladder(&trace, &budgets);
         let voxels = poem_compiler::VoxelLadder::of(

@@ -4,15 +4,15 @@
 # GLU depthwise convolution), and the LSTM cell of a transducer's prediction
 # network.
 #
-# Their readers are `importers/lib/conformer.star`'s.
+# Their readers are `importers/lib/conformer.poem`'s.
 #
 # Each conformer projection is in the group `proj`; the subsampler's output
 # projection, each layer's projection of the relative positions, the
 # encoder's own projection and a prediction network's weights are in `dense`,
 # which a family keeps at the compute dtype.
 
-load("./elemwise.poem", "residual_add")
-load("./nn.poem", "conv3d", "layernorm")
+load("//lib/elemwise.poem", "residual_add")
+load("//lib/nn.poem", "conv3d", "layernorm")
 
 # A subsampler's convolutions, by their field names: the stem, then each depthwise one and its pointwise.
 CONVS = ["conv0", "dw0", "pw0", "dw1", "pw1"]

@@ -44,7 +44,7 @@ fn events(running: &[ProcessId], waiting: &[ProcessId], exits: &[ProcessId]) -> 
 }
 
 fn run(worker: &Worker, events: Vec<Event>) {
-    let policy = ::policy::testing::component("default");
+    let policy = ::policy_testing::component("default");
     schedule::install(None);
     enact_on("default", &policy, worker, events);
 }

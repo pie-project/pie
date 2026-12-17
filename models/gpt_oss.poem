@@ -11,13 +11,15 @@
 # `precisions(target)` lays them out (the router 8-bit under 4-bit codes,
 # the experts MXFP4 as every release stores them). Its norms, biases and sinks compute in the deployment's compute
 # dtype; its kv rows are kept at the `kv_dtype` it is given, else at the
-# deployment's kv dtype. A release is read onto it by importers/gpt_oss.star.
+# deployment's kv dtype. A release is read onto it by importers/gpt_oss.poem.
 
 load("./lib/attn.poem", "attend")
+load("./lib/drafters.poem", "dflash")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu", "moe_bias_sum")
-load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
+load("./lib/nn.poem", "rmsnorm")
 load("./lib/peft.poem", "lora")
+load("./lib/sizes.poem", "amended", "sized")
 
 # The o200k_harmony tokenizer: byte-level BPE preferring whole tokens,
 # 199998 merges' tokens and the harmony format's added tokens after them, the
@@ -124,91 +126,16 @@ def decoder_layer(l, c, experts):
 
     return module(s, forward)
 
-def dflash_attention(c, d):
-    """DFlash biased GQA with plus-one per-head q/k norms over paged kv."""
-    dq, dkv, hd = d.q_heads, d.kv_heads, d.head_dim
-    sm_scale = f32(1.0 / f32(sqrt(hd)))
-    s = struct(
-        q_proj = linear(c.hidden, dq * hd, bias = True, group = "drafter"),
-        k_proj = linear(c.hidden, dkv * hd, bias = True, group = "drafter"),
-        v_proj = linear(c.hidden, dkv * hd, bias = True, group = "drafter"),
-        o_proj = linear(dq * hd, c.hidden, bias = True, group = "drafter"),
-        q_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
-        k_norm = rmsnorm_head(hd, eps = c.norm_eps, plus_one = True),
-        kv = state([tokens, 2, dkv, hd]),
-    )
-
-    def forward(s, x, inputs, positions, block_inputs = None):
-        if block_inputs == None:
-            k, v = s.k_proj(x), s.v_proj(x)
-            k = s.k_norm(k)
-            k = ops.elemwise.rope(k, positions, hd, d.theta, rotary.partial(hd))
-            ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
-            return None
-
-        plan = ops.attn.plan(block_inputs, dq, dkv, hd, None)
-        q, k, v = s.q_proj(x), s.k_proj(x), s.v_proj(x)
-        q, k = s.q_norm(q), s.k_norm(k)
-        q, k = ops.elemwise.rope(q, positions, hd, d.theta, rotary.partial(hd), k = k)
-        ops.attn.kv_append(k, v, inputs.kv(s.kv), inputs.write_page(s.kv), inputs.write_offset(s.kv))
-        o = ops.attn.paged(q, plan, inputs.kv(s.kv), None, hd, dkv, sm_scale, causal = False)
-        return s.o_proj(o)
-
-    return module(s, forward)
-
-def dflash_block(c, d):
-    """One DFlash draft block: plus-one pre-norm biased GQA + SwiGLU MLP."""
-    s = struct(
-        mixer_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        attn = dflash_attention(c, d),
-        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        mlp = swiglu(c.hidden, d.inter, group = "drafter"),
-    )
-
-    def forward(s, h, inputs, block_inputs, positions):
-        h = residual_add(s.attn(s.mixer_norm(h), inputs, positions, block_inputs = block_inputs), h)
-        return residual_add(s.mlp(s.mlp_norm(h)), h)
-
-    return module(s, forward)
-
-def dflash_drafter(c, d):
-    """DFlash block drafter fusing tapped trunk residuals into draft hidden states."""
-    s = struct(
-        fc = [linear(c.hidden, c.hidden, group = "drafter") for _ in range(len(d.taps))],
-        hidden_norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-        blocks = [dflash_block(c, d) for _ in range(d.blocks)],
-        norm = rmsnorm(c.hidden, eps = c.norm_eps, plus_one = True),
-    )
-
-    def forward(s, inputs, fused, h_block, block_draft):
-        h_ctx = s.hidden_norm(fused)
-        ctx_positions = inputs.positions().on(~block_draft)
-        for b in s.blocks:
-            b.attn(h_ctx, inputs, ctx_positions)
-
-        input_block = inputs.on(block_draft)
-        block_positions = inputs.positions().on(block_draft)
-        h = h_block
-        for b in s.blocks:
-            h = b(h, inputs, input_block, block_positions)
-        return s.norm(h)
-
-    return module(s, forward)
-
-def gpt_oss(c, layers = None, experts = None):
-    """The gpt-oss model of dimensions `c`, `layers` deep and `experts` wide
-    (`c.layers` and `c.experts` if none: a miniature reads its checkpoint's
-    first layers and experts); with a DFlash drafter where `c.dflash` states
-    one."""
-    layers = layers or c.layers
-    experts = experts or c.experts
+def gpt_oss(c):
+    """The gpt-oss model of dimensions `c`, with a DFlash drafter where
+    `c.dflash` states one."""
     d = getattr(c, "dflash", None)
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = linear(c.hidden, c.vocab, group = "head"),
-        layers = [decoder_layer(l, c, experts) for l in range(layers)],
+        layers = [decoder_layer(l, c, c.experts) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        dflash = dflash_drafter(c, d) if d != None else None,
+        dflash = dflash(c, d, group = "drafter", bias = True) if d != None else None,
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
     )
 
@@ -262,13 +189,12 @@ def gpt_oss(c, layers = None, experts = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"dflash": "dflash"} if d != None else {},
         precisions = precisions,
     )
 
 # The trunk every size shares but its depth and experts.
-def sized(layers, experts):
+def trunk(layers, experts):
     return struct(
         layers = layers,
         experts = experts,
@@ -294,9 +220,9 @@ def sized(layers, experts):
 # The sizes of the releases, each its dimensions.
 SIZES = {
     # openai/gpt-oss-20b.
-    "20b": sized(24, 32),
+    "20b": trunk(24, 32),
     # openai/gpt-oss-120b.
-    "120b": sized(36, 128),
+    "120b": trunk(36, 128),
 }
 
 # The drafters a size may be served with: z-lab's DFlash block drafter for
@@ -305,7 +231,7 @@ DRAFTERS = {
     "20b": {
         "dflash": struct(
             taps = [1, 6, 11, 16, 21],
-            blocks = 8,
+            windows = [None] * 8,
             q_heads = 64,
             kv_heads = 8,
             head_dim = 64,
@@ -318,22 +244,24 @@ DRAFTERS = {
     },
 }
 
-def model(size = "20b", drafter = None, layers = None, experts = None, kv_dtype = None):
+def config(size = "20b", drafter = None, layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    stated = {"experts": experts} if experts != None else {}
+    c = sized("gpt-oss", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **stated)
+    if drafter != None:
+        offered = DRAFTERS.get(size, {})
+        if drafter not in offered:
+            fail("gpt-oss `{}` is served with the drafters {}, not `{}`".format(size, sorted(offered.keys()), drafter))
+        c = amended(c, **{drafter: offered[drafter]})
+    return c
+
+def model(size = "20b", drafter = None, layers = None, experts = None, kv_dtype = None, **overrides):
     """gpt-oss of the size `size` names (`SIZES`), with the drafter
     `drafter` names (`DRAFTERS`), or none; `layers` deep and `experts`
     routed experts wide where they are given (a miniature reading its
     checkpoint's first layers and experts: `size = "20b", layers = 5,
     experts = 16`); its kv rows at the dtype `kv_dtype` names (`"e4m3"`), the
     deployment's where none."""
-    if size not in SIZES:
-        fail("gpt-oss is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    fields = {k: getattr(c, k) for k in dir(c)}
-    if drafter != None:
-        offered = DRAFTERS.get(size, {})
-        if drafter not in offered:
-            fail("gpt-oss `{}` is served with the drafters {}, not `{}`".format(size, sorted(offered.keys()), drafter))
-        fields[drafter] = offered[drafter]
-    if kv_dtype != None:
-        fields["kv"] = getattr(dtype, kv_dtype)
-    return gpt_oss(struct(**fields), layers = layers, experts = experts)
+    return gpt_oss(config(size = size, drafter = drafter, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))

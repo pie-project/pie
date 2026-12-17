@@ -18,8 +18,8 @@ const ROWS: &[&str] = &[
     "qwen35(drafter=mtp,size=d9b)-mtp-u4g64-kv-bf16",
     "qwen35(drafter=dflash,size=d9b)-dflash-u4g64-kv-bf16",
     "qwen35(drafter=eagle,size=d0p8b)-eagle-u4g64-kv-bf16",
-    "qwen36(drafter=dflash2,size=35b_a3b)-dflash2-u4g64-kv-bf16",
-    "qwen38(drafter=dspark,size=27b)-dspark-u4g64-kv-bf16",
+    "qwen35(drafter=dflash2,size=3p6_35b_a3b)-dflash2-u4g64-kv-bf16",
+    "qwen35(drafter=dspark,size=3p8_27b)-dspark-u4g64-kv-bf16",
 ];
 
 const SHELL: &str = "backend-metal";
@@ -68,7 +68,7 @@ fn refused() -> BTreeMap<&'static str, &'static Refusal> {
 fn stopped() -> BTreeMap<String, BTreeSet<String>> {
     let refused = refused();
     let mut stopped = BTreeMap::new();
-    for row in poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS)) {
+    for row in poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS)) {
         let blocked: BTreeSet<String> = ops_of(&row.name)
             .into_iter()
             .filter(|op| refused.contains_key(op.as_str()))
@@ -135,7 +135,7 @@ fn every_refusal_is_still_carried() {
 
 fn every_catalog_deployment_traces() {
     let mut empty = Vec::new();
-    for row in poem_compiler::catalog::targets(TARGETS).chain(poem_compiler::catalog::rows(ROWS)) {
+    for row in poem_compiler::testing::targets(TARGETS).chain(poem_compiler::testing::rows(ROWS)) {
         let trace = row.trace(PLATFORM);
         if trace.nodes.is_empty() {
             empty.push(row.name.clone());

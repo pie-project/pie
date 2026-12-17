@@ -1708,11 +1708,11 @@ mod tests {
                 MeshPlan::new(2, 2, 1),
             ),
             (
-                "qwen38_flash_next(size=mini)-bf16-kv-bf16",
+                "qwen4(experts=16,layers=4,size=3p8_flash_next)-bf16-kv-bf16",
                 MeshPlan::new(2, 2, 2),
             ),
             (
-                "deepseek4(size=v41_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
+                "deepseek4(size=v4p1_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
                 MeshPlan::new(2, 2, 2),
             ),
         ];
@@ -2018,9 +2018,12 @@ mod tests {
                 "qwen35(drafter=mtp,size=d0p8b)-vision-mtp-bf16-kv-bf16",
                 24u32,
             ),
-            ("qwen38_flash_next(size=mini)-bf16-kv-bf16", 4u32),
             (
-                "deepseek4(size=v41_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
+                "qwen4(experts=16,layers=4,size=3p8_flash_next)-bf16-kv-bf16",
+                4u32,
+            ),
+            (
+                "deepseek4(size=v4p1_flash_mini)-fp8b32a8g32-mxfp4a8g32-kv-bf16@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
                 8u32,
             ),
             (
@@ -2090,8 +2093,8 @@ mod tests {
         // refused with `"PP cuts need N recovered blocks, found M"`.
         for (dep_name, expected_err) in [
             (
-                "kimi_k3(size=k3_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
-                "PP cuts need 8 recovered blocks, found 6",
+                "kimi_k3(experts=32,layers=8,size=2p8t)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+                "PP cuts need 8 recovered blocks, found 7",
             ),
             (
                 "nemotron_h(layers=9,size=super)-bf16-nvfp4a4-e4m3tile128a8-kv-e4m3@proj=e4m3tile128a8,shared=e4m3tile128a8,experts=nvfp4a4",

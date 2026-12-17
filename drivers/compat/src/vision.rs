@@ -146,117 +146,135 @@ impl Vision {
         )
     }
 
-    /// How the release `args.format` names reads a still, where it
-    /// reads them; `args.image_size` states a fixed square's side
-    /// where it is not the release's (a miniature's).
+    /// Qwen 2.5-VL's: 14-pixel patches in 2 x 2 blocks.
+    #[must_use]
+    pub fn qwen25() -> Vision {
+        Vision::marked(
+            Frame::Smart {
+                factor: 28,
+                min_pixels: 3136,
+                max_pixels: 12_845_056,
+                min_side: None,
+            },
+            QWEN_MARKERS,
+        )
+    }
+
+    /// PaddleOCR-VL's: Qwen 2.5-VL's blocks within its own bounds, a still
+    /// under one block's side first scaled up to it.
+    #[must_use]
+    pub fn paddleocr() -> Vision {
+        Vision::marked(
+            Frame::Smart {
+                factor: 28,
+                min_pixels: 112_896,
+                max_pixels: 1_003_520,
+                min_side: Some(28),
+            },
+            ("<|IMAGE_START|>", "<|IMAGE_PLACEHOLDER|>", "<|IMAGE_END|>"),
+        )
+    }
+
+    /// Gemma 3's: a square of `side` (896 for the release's tower, smaller
+    /// for a miniature's), the still stretched to it.
+    #[must_use]
+    pub fn gemma3(side: u32) -> Vision {
+        Vision::marked(
+            Frame::Fixed {
+                height: side,
+                width: side,
+            },
+            ("<start_of_image>", "<image_soft_token>", "<end_of_image>"),
+        )
+    }
+
+    /// Gemma 4's: 280 soft tokens of 3 x 3 pooled 16-pixel patches.
+    #[must_use]
+    pub fn gemma4() -> Vision {
+        Vision::marked(
+            Frame::Budget {
+                factor: 48,
+                max_pixels: 280 * 9 * 256,
+            },
+            ("<|image>", "<|image|>", "<image|>"),
+        )
+    }
+
+    /// Granite-Docling's: one 512-pixel tile of 16-pixel patches in 2 x 2
+    /// blocks, the still stretched to it (the processor's `crop_to_patches`
+    /// off).
+    #[must_use]
+    pub fn granite_docling() -> Vision {
+        Vision::marked(
+            Frame::Fixed {
+                height: 512,
+                width: 512,
+            },
+            ("<fake_token_around_image><row_1_col_1>", "<image>", "\n"),
+        )
+    }
+
+    /// Unlimited-OCR's 1024-pixel base view: the still scaled to fit,
+    /// centered on a gray square (the processor's `crop_to_patches` off);
+    /// its 16 x 16 tokens, a newline after each row and a separator after
+    /// the last, are each `<image>`.
+    #[must_use]
+    pub fn unlimited_ocr() -> Vision {
+        Vision::marked(
+            Frame::Pad {
+                canvas: Box::new(Frame::Fixed {
+                    height: 1024,
+                    width: 1024,
+                }),
+                pad: Pad {
+                    enlarge_below: None,
+                    place: Place::Center,
+                    fill: [127; 3],
+                    round: Round::Nearest,
+                },
+            },
+            ("", "<image>", ""),
+        )
+    }
+
+    /// GLM-5.3-Flash's: whole 28-pixel blocks, between 16 and 8000 of them,
+    /// the still at the top left of a black canvas.
+    #[must_use]
+    pub fn glm53_flash() -> Vision {
+        let least = 16 * 28 * 28;
+        Vision::marked(
+            Frame::Pad {
+                canvas: Box::new(Frame::Ceil {
+                    factor: 28,
+                    min_pixels: least,
+                    max_pixels: 8000 * 28 * 28,
+                }),
+                pad: Pad {
+                    enlarge_below: Some(least),
+                    place: Place::Start,
+                    fill: [0; 3],
+                    round: Round::Down,
+                },
+            },
+            ("<|begin_of_image|>", "<|image|>", "<|end_of_image|>"),
+        )
+    }
+
+    /// The side of a fixed square `args.image_size` states, where it states
+    /// one.
     ///
     /// # Errors
     ///
     /// An `image_size` that is no side.
-    pub fn of(args: &serde_json::Value) -> Result<Option<Vision>, String> {
-        let side = match args.get("image_size") {
-            None => None,
-            Some(v) => Some(
+    pub fn side(stated: Option<serde_json::Value>) -> Result<Option<u32>, String> {
+        stated
+            .map(|v| {
                 v.as_u64()
                     .and_then(|v| u32::try_from(v).ok())
                     .filter(|&v| v > 0)
-                    .ok_or_else(|| format!("`args.image_size` is a side, not {v}"))?,
-            ),
-        };
-        let format = args.get("format").and_then(serde_json::Value::as_str);
-        Ok(format.and_then(|format| Self::of_format(format, side)))
-    }
-
-    fn of_format(format: &str, side: Option<u32>) -> Option<Vision> {
-        Some(match format {
-            "qwen35" | "qwen3_vl" => Vision::qwen(),
-            "qwen25_vl" => Vision::marked(
-                Frame::Smart {
-                    factor: 28,
-                    min_pixels: 3136,
-                    max_pixels: 12_845_056,
-                    min_side: None,
-                },
-                QWEN_MARKERS,
-            ),
-            "paddleocr_vl" => Vision::marked(
-                Frame::Smart {
-                    factor: 28,
-                    min_pixels: 112_896,
-                    max_pixels: 1_003_520,
-                    min_side: Some(28),
-                },
-                ("<|IMAGE_START|>", "<|IMAGE_PLACEHOLDER|>", "<|IMAGE_END|>"),
-            ),
-            "gemma3" => {
-                let side = side.unwrap_or(896);
-                Vision::marked(
-                    Frame::Fixed {
-                        height: side,
-                        width: side,
-                    },
-                    ("<start_of_image>", "<image_soft_token>", "<end_of_image>"),
-                )
-            }
-            // One 512-pixel tile of 16-pixel patches in 2 x 2 blocks, the
-            // still stretched to it (the processor's `crop_to_patches` off).
-            "granite_docling" => Vision::marked(
-                Frame::Fixed {
-                    height: 512,
-                    width: 512,
-                },
-                ("<fake_token_around_image><row_1_col_1>", "<image>", "\n"),
-            ),
-            // The 1024-pixel base view: the still scaled to fit, centered on
-            // a gray square (the processor's `crop_to_patches` off); its
-            // 16 x 16 tokens, a newline after each row and a separator after
-            // the last, are each `<image>`.
-            "unlimited_ocr" => Vision::marked(
-                Frame::Pad {
-                    canvas: Box::new(Frame::Fixed {
-                        height: 1024,
-                        width: 1024,
-                    }),
-                    pad: Pad {
-                        enlarge_below: None,
-                        place: Place::Center,
-                        fill: [127; 3],
-                        round: Round::Nearest,
-                    },
-                },
-                ("", "<image>", ""),
-            ),
-            // 280 soft tokens of 3 x 3 pooled 16-pixel patches.
-            "gemma4" | "gemma4_e" => Vision::marked(
-                Frame::Budget {
-                    factor: 48,
-                    max_pixels: 280 * 9 * 256,
-                },
-                ("<|image>", "<|image|>", "<image|>"),
-            ),
-            // Whole 28-pixel blocks, between 16 and 8000 of them, the still at
-            // the top left of a black canvas.
-            "glm53_flash" => {
-                let least = 16 * 28 * 28;
-                Vision::marked(
-                    Frame::Pad {
-                        canvas: Box::new(Frame::Ceil {
-                            factor: 28,
-                            min_pixels: least,
-                            max_pixels: 8000 * 28 * 28,
-                        }),
-                        pad: Pad {
-                            enlarge_below: Some(least),
-                            place: Place::Start,
-                            fill: [0; 3],
-                            round: Round::Down,
-                        },
-                    },
-                    ("<|begin_of_image|>", "<|image|>", "<|end_of_image|>"),
-                )
-            }
-            _ => return None,
-        })
+                    .ok_or_else(|| format!("`args.image_size` is a side, not {v}"))
+            })
+            .transpose()
     }
 
     /// How an `h` × `w` still is laid out.
@@ -276,12 +294,26 @@ impl Vision {
     /// Bytes that are no picture, a still the frame refuses, or markers the
     /// model's tokenizer does not spell.
     pub fn picture(&self, bytes: &[u8]) -> Result<(Span, media::Image), String> {
+        let (frames, _) = self.frames(bytes)?;
+        let image = media::Image::from_frames(&frames).map_err(|e| format!("image: {e}"))?;
+        let span = self.span(image.token_count(), inferlet::pieces::encode_marked)?;
+        Ok((span, image))
+    }
+
+    /// The still of `bytes`, decoded (its first frame) and laid out as the
+    /// family reads it, and its own `(height, width)`.
+    ///
+    /// # Errors
+    ///
+    /// Bytes that are no picture, or a still the frame refuses.
+    pub fn frames(&self, bytes: &[u8]) -> Result<(media::Frames, (u32, u32)), String> {
         let blob = inferlet::frames::Blob::from_bytes(bytes, "");
         let mut frames = media::Frames::decode(&blob).map_err(|e| format!("image: {e}"))?;
         if frames.count() > 1 {
             frames = frames.frame(0).map_err(|e| format!("image: {e}"))?;
         }
-        let laid = self.laid(frames.height(), frames.width())?;
+        let size = (frames.height(), frames.width());
+        let laid = self.laid(size.0, size.1)?;
         let (sh, sw) = laid.still;
         if (sh, sw) != (frames.height(), frames.width()) {
             frames = frames
@@ -302,9 +334,7 @@ impl Vision {
                 )
                 .map_err(|e| format!("image: {e}"))?;
         }
-        let image = media::Image::from_frames(&frames).map_err(|e| format!("image: {e}"))?;
-        let span = self.span(image.token_count(), inferlet::pieces::encode_marked)?;
-        Ok((span, image))
+        Ok((frames, size))
     }
 
     /// A run of `count` pads between the prefix and the suffix, each as
@@ -312,20 +342,20 @@ impl Vision {
     ///
     /// # Errors
     ///
-    /// A pad that is not one token.
+    /// What `encode` refuses, or a pad that is not one token.
     pub fn span(
         &self,
         count: u32,
-        encode: impl Fn(&[(Mark, &str)]) -> Vec<u32>,
+        encode: impl Fn(&[(Mark, &str)]) -> Result<Vec<u32>, String>,
     ) -> Result<Span, String> {
         let spelled = |text: &str| {
             if text.is_empty() {
-                Vec::new()
+                Ok(Vec::new())
             } else {
                 encode(&[(Mark::Control, text)])
             }
         };
-        let [pad] = spelled(self.pad)[..] else {
+        let [pad] = spelled(self.pad)?[..] else {
             return Err(format!(
                 "this model's tokenizer spells `{}` as other than one token: a picture's run is \
                  one token, repeated",
@@ -333,10 +363,10 @@ impl Vision {
             ));
         };
         Ok(Span::new(
-            &spelled(self.prefix),
+            &spelled(self.prefix)?,
             pad,
             count,
-            &spelled(self.suffix),
+            &spelled(self.suffix)?,
         ))
     }
 }

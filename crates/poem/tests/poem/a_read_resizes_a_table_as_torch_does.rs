@@ -22,7 +22,8 @@ def read(b, s):
     b.push(tensor("pos.sum", out("bkg.resized").transmute([2, 2, 2, 11], f32).bias_by(out("win.tiled")), f32, internal = True))
     b.push(tensor(s.pos.name, out("pos.sum").transmute([1, 88], f32), f32, shape = s.pos.shape))
 
-MODEL = model(
+def model():
+    return program(
     struct(pos = embed(1, 88, dtype.f32)),
     forward,
     checkpoints = lambda b, s: [checkpoint("hf", recognizes = lambda ckpt: has("bkg"), extra = read)],

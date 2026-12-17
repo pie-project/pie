@@ -13,8 +13,11 @@
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/nn.poem", "attention", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale")
-load("./lib/schedules.poem", "pinned_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_encoders.poem", "clip_encoder")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER", "LLAMA3_TOKENIZER")
+load("./lib/vae.poem", "group_norm", "vae_mid", "vae_resnet")
 
 def embedder(in_dim, dim):
     """Two-layer SiLU embedder for timestep, pooled vector, or guidance."""
@@ -270,106 +273,6 @@ def llama_encoder(c, kv):
 
     return module(s, forward)
 
-def clip_layer(hidden, heads, head_dim, inter, eps, kv):
-    """CLIP-L causal text encoder layer with QuickGELU MLP."""
-    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
-    s = struct(
-        norm1 = layernorm(hidden, eps = eps),
-        q = linear(hidden, hidden, group = "proj", bias = True),
-        k = linear(hidden, hidden, group = "proj", bias = True),
-        v = linear(hidden, hidden, group = "proj", bias = True),
-        o = linear(hidden, hidden, group = "proj", bias = True),
-        norm2 = layernorm(hidden, eps = eps),
-        fc1 = linear(hidden, inter, group = "proj", bias = True),
-        fc2 = linear(inter, hidden, group = "proj", bias = True),
-        kv = state([tokens, 2, heads, head_dim], kv),
-    )
-
-    def forward(s, y, arm, plan):
-        x = s.norm1(y)
-        ops.attn.kv_append(s.k(x), s.v(x), s.kv)
-        o = ops.attn.paged(s.q(x), plan, arm.kv(s.kv), None, head_dim, heads, sm_scale)
-        y = residual_add(s.o(o), y)
-        h = s.fc1(s.norm2(y)).cast(dtype.f32)
-        h = (h * (h * 1.702).sigmoid()).cast(y.dtype)
-        return residual_add(s.fc2(h), y)
-
-    return module(s, forward)
-
-def clip_encoder(c, kv):
-    """CLIP-L pooled text encoder."""
-    s = struct(
-        embed = embed(c.clip_vocab, c.clip_hidden, dtype.bf16),
-        pos_embed = weight([c.clip_max_pos, c.clip_hidden], dtype.bf16),
-        layers = [
-            clip_layer(c.clip_hidden, c.clip_heads, c.clip_head_dim, c.clip_inter, c.clip_eps, kv)
-            for _ in range(c.clip_layers)
-        ],
-        final_norm = layernorm(c.clip_hidden, eps = c.clip_eps),
-    )
-
-    def forward(s, arm):
-        plan = ops.attn.plan(arm, c.clip_heads, c.clip_heads, c.clip_head_dim, None)
-        pos = ops.gather.embed(arm.positions(), s.pos_embed, c.clip_max_pos)
-        y = residual_add(pos, s.embed(arm.tokens()))
-        for layer in s.layers:
-            y = layer(y, arm, plan)
-        out = s.final_norm(y)
-        output("hidden", out)
-        return out
-
-    return module(s, forward)
-
-def group_norm(ch, groups, eps):
-    s = struct(w = weight([ch], dtype.f32), bias = weight([ch], dtype.f32))
-
-    def forward(s, x, grid, silu = False):
-        return ops.conv.group_norm(x, grid, groups, s.w, s.bias, eps, silu)
-
-    return module(s, forward)
-
-def vae_resnet(c_in, c_out, groups, eps):
-    """Causal 3D ResNet block with GroupNorm and replicate-padded 3x3x3 convolutions."""
-    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "replicate")
-    shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
-    s = struct(
-        norm1 = group_norm(c_in, groups, eps),
-        conv1 = conv3d(c_in, c_out, 27, dtype.bf16, bias = dtype.f32),
-        norm2 = group_norm(c_out, groups, eps),
-        conv2 = conv3d(c_out, c_out, 27, dtype.bf16, bias = dtype.f32),
-        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
-    )
-
-    def forward(s, x, grid):
-        h = s.conv1(s.norm1(x, grid, True), grid, shape3)[0]
-        h = s.conv2(s.norm2(h, grid, True), grid, shape3)[0]
-        skip = s.shortcut(x, grid, shape1)[0] if s.shortcut != None else x
-        return ops.elemwise.add(skip, h)
-
-    return module(s, forward)
-
-def vae_mid(ch, groups, eps):
-    """Causal 3D VAE mid block with per-frame spatial self-attention."""
-    sm_scale = f32(1.0 / f32(sqrt(ch)))
-    s = struct(
-        res0 = vae_resnet(ch, ch, groups, eps),
-        norm = group_norm(ch, groups, eps),
-        q = linear(ch, ch, dtype.bf16, bias = True),
-        k = linear(ch, ch, dtype.bf16, bias = True),
-        v = linear(ch, ch, dtype.bf16, bias = True),
-        out = linear(ch, ch, dtype.bf16, bias = True),
-        res1 = vae_resnet(ch, ch, groups, eps),
-    )
-
-    def forward(s, x, grid):
-        h = s.res0(x, grid)
-        n = s.norm(h, grid, False)
-        o = ops.attn.voxel_over(s.q(n), s.k(n), s.v(n), grid, segment(frames = 1), sm_scale)
-        h = ops.elemwise.add(h, s.out(o))
-        return s.res1(h, grid)
-
-    return module(s, forward)
-
 def vae(c):
     """AutoencoderKLHunyuanVideo 16-channel causal 3D VAE (4x temporal, 8x spatial)."""
     top = c.vae_blocks[-1]
@@ -386,7 +289,7 @@ def vae(c):
     for i, ch in enumerate(reversed(c.vae_blocks)):
         stage = []
         for _ in range(c.vae_layers_per_block + 1):
-            stage.append(vae_resnet(c_prev, ch, c.vae_groups, c.eps))
+            stage.append(vae_resnet(c_prev, ch, c.eps, c.vae_groups, causal = "replicate"))
             c_prev = ch
         up_res.append(stage)
         up_conv.append(conv3d(ch, ch, 27, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
@@ -396,7 +299,7 @@ def vae(c):
     for i, ch in enumerate(c.vae_blocks):
         stage = []
         for _ in range(c.vae_layers_per_block):
-            stage.append(vae_resnet(c_prev, ch, c.vae_groups, c.eps))
+            stage.append(vae_resnet(c_prev, ch, c.eps, c.vae_groups, causal = "replicate"))
             c_prev = ch
         dn_res.append(stage)
         dn_conv.append(conv3d(ch, ch, 27, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
@@ -405,7 +308,7 @@ def vae(c):
         quant_conv = conv3d(2 * c.latent_ch, c.latent_ch, 1, dtype.bf16, bias = dtype.f32),
         post_quant_conv = conv3d(c.latent_ch, c.latent_ch, 1, dtype.bf16, bias = dtype.f32),
         dec_in = conv3d(c.latent_ch, top, 27, dtype.bf16, bias = dtype.f32),
-        dec_mid = vae_mid(top, c.vae_groups, c.eps),
+        dec_mid = vae_mid(top, c.eps, c.vae_groups, causal = "replicate", per_frame = True),
         dec_up_res = up_res,
         dec_up_conv = up_conv,
         dec_norm = group_norm(c.vae_blocks[0], c.vae_groups, c.eps),
@@ -413,7 +316,7 @@ def vae(c):
         enc_in = conv3d(3, c.vae_blocks[0], 27, dtype.bf16, bias = dtype.f32),
         enc_dn_res = dn_res,
         enc_dn_conv = dn_conv,
-        enc_mid = vae_mid(top, c.vae_groups, c.eps),
+        enc_mid = vae_mid(top, c.eps, c.vae_groups, causal = "replicate", per_frame = True),
         enc_norm = group_norm(top, c.vae_groups, c.eps),
         enc_out = conv3d(top, 2 * c.latent_ch, 27, dtype.bf16, bias = dtype.f32),
     )
@@ -464,11 +367,21 @@ def hunyuan_video(c, kv = dtype.bf16):
     s = struct(
         dit = denoiser(c),
         te = llama_encoder(c, kv),
-        clip = clip_encoder(c, kv),
+        clip = clip_encoder(
+            c.clip_vocab,
+            c.clip_hidden,
+            c.clip_heads,
+            c.clip_head_dim,
+            c.clip_inter,
+            c.clip_layers,
+            c.clip_max_pos,
+            c.clip_eps,
+            kv,
+            embed_dtype = dtype.bf16,
+        ),
         vae = vae(c),
-        # A miniature's encoders embed too few rows to spell the releases' pieces.
-        tokenizer = LLAMA3_TOKENIZER if c.te_vocab >= 128259 else None,
-        tokenizer_2 = CLIP_L_TOKENIZER if c.clip_vocab >= 49408 else None,
+        tokenizer = LLAMA3_TOKENIZER,
+        tokenizer_2 = CLIP_L_TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -476,7 +389,7 @@ def hunyuan_video(c, kv = dtype.bf16):
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        pinned_flow_sigmas(reading("schedule"), 64, flow_pinned(c), 1000)
+        pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, flow_pinned(c), TRAIN_STEPS)
         s.te(reading("text"))
         s.clip(reading("clip"))
         s.dit(reading("denoise"))
@@ -485,7 +398,6 @@ def hunyuan_video(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        dims = c,
         meta = {
             "latent": {
                 "channels": c.latent_ch,
@@ -543,55 +455,15 @@ SIZES = {
         vae_groups = 32,
         vae_scale = 0.476986,
     ),
-    # HunyuanVideo's miniature: narrow and shallow, every encoder too.
-    "mini": struct(
-        layers = 2,
-        vocab = 0,
-        dim = 256,
-        heads = 2,
-        head_dim = 128,
-        inter = 1024,
-        latent_ch = 16,
-        patch_t = 1,
-        patch = 2,
-        text_dim = 128,
-        pooled_in = 128,
-        refiner_layers = 1,
-        double_blocks = 2,
-        single_blocks = 2,
-        guidance_embeds = True,
-        rope_dims = [16, 56, 56, 0],
-        rope_theta = 256.0,
-        eps = 1e-6,
-        shift = 7.0,
-        steps = 4,
-        te_vocab = 1024,
-        te_hidden = 128,
-        te_q_heads = 2,
-        te_kv_heads = 2,
-        te_head_dim = 64,
-        te_inter = 256,
-        te_layers = 2,
-        te_theta = 500000.0,
-        te_eps = 1e-5,
-        clip_vocab = 1024,
-        clip_hidden = 128,
-        clip_heads = 2,
-        clip_head_dim = 64,
-        clip_inter = 256,
-        clip_layers = 2,
-        clip_max_pos = 77,
-        clip_eps = 1e-5,
-        vae_blocks = [32, 32, 32, 32],
-        vae_layers_per_block = 1,
-        vae_groups = 8,
-        vae_scale = 0.476986,
-    ),
 }
 
-def model(size = "13b", kv_dtype = None):
+def config(size = "13b", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("HunyuanVideo", SIZES, size, overrides = overrides)
+
+def model(size = "13b", kv_dtype = None, **overrides):
     """HunyuanVideo of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    if size not in SIZES:
-        fail("HunyuanVideo is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return hunyuan_video(SIZES[size], kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return hunyuan_video(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

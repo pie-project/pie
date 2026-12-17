@@ -16,6 +16,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
+marked = { path = "../marked" }
+inferlet = { path = "../../crates/inferlet", features = ["testing"] }
 grammar = { path = "../../crates/grammar" }
 tokenizer = { path = "../../crates/tokenizer" }
 

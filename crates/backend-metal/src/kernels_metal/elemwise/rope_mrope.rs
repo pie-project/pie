@@ -133,9 +133,12 @@ fn validate(
     })
 }
 
+/// Both of `q` and `k` turned by `entry` over the head's whole ladder:
+/// pair `i` of `rotary_dim / 2` at `theta^(-2i / rotary_dim)`.
 #[allow(clippy::too_many_arguments)]
-pub fn interleaved(
+fn full_ladder(
     ctx: &Ctx<'_>,
+    entry: &'static str,
     q: Tensor,
     k: Tensor,
     positions: Tensor,
@@ -145,9 +148,7 @@ pub fn interleaved(
     theta: f32,
 ) -> Result<(), Error> {
     const OP: &str = "elemwise.rope";
-    let entry = dtype_dispatch!(OP, q.dtype, { Bf16 => "rope_mrope_interleaved_bfloat16" });
     let geom = validate(OP, q, k, positions, sections, rotary_dim, head_dim)?;
-
     let pairs = rotary_dim / 2;
     let base = theta.log2();
     rotate(
@@ -176,8 +177,27 @@ pub fn interleaved(
     )
 }
 
-/// Qwen2-VL's text form: pair `i` turns at the head's own frequency by the
-/// axis whose section holds it, the temporal one past the sections.
+#[allow(clippy::too_many_arguments)]
+pub fn interleaved(
+    ctx: &Ctx<'_>,
+    q: Tensor,
+    k: Tensor,
+    positions: Tensor,
+    sections: [u32; AXES as usize],
+    rotary_dim: u32,
+    head_dim: u32,
+    theta: f32,
+) -> Result<(), Error> {
+    let entry =
+        dtype_dispatch!("elemwise.rope", q.dtype, { Bf16 => "rope_mrope_interleaved_bfloat16" });
+    full_ladder(
+        ctx, entry, q, k, positions, sections, rotary_dim, head_dim, theta,
+    )
+}
+
+/// Pair `i` turns at the head's own frequency, `theta^(-2i / rotary_dim)`,
+/// by the temporal position for the first `s0` pairs, the row's for the
+/// next `s1`, the column's for the next `s2`, the temporal one past them.
 #[allow(clippy::too_many_arguments)]
 pub fn sections(
     ctx: &Ctx<'_>,
@@ -189,35 +209,10 @@ pub fn sections(
     head_dim: u32,
     theta: f32,
 ) -> Result<(), Error> {
-    const OP: &str = "elemwise.rope";
-    let entry = dtype_dispatch!(OP, q.dtype, { Bf16 => "rope_mrope_sections_bfloat16" });
-    let geom = validate(OP, q, k, positions, sections, rotary_dim, head_dim)?;
-
-    let pairs = rotary_dim / 2;
-    let base = theta.log2();
-    rotate(
-        ctx,
-        OP,
-        entry,
-        q,
-        positions,
-        base,
-        head_dim,
-        pairs,
-        geom.num_q_heads,
-        sections,
-    )?;
-    rotate(
-        ctx,
-        OP,
-        entry,
-        k,
-        positions,
-        base,
-        head_dim,
-        pairs,
-        geom.num_kv_heads,
-        sections,
+    let entry =
+        dtype_dispatch!("elemwise.rope", q.dtype, { Bf16 => "rope_mrope_sections_bfloat16" });
+    full_ladder(
+        ctx, entry, q, k, positions, sections, rotary_dim, head_dim, theta,
     )
 }
 

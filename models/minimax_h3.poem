@@ -1,20 +1,21 @@
 # MiniMax H3 as a program: `minimax_h3(c)` is the model of dimensions `c`,
 # each size's in `SIZES`. FL2VA, a joint video-and-audio diffusion transformer,
-# or Image, its audio-disabled image transformer (`c.has_audio`), each with,
-# where `c.has_te` states it, the Qwen3-VL text encoder. Its readings:
+# or Image, its audio-disabled image transformer (`c.has_audio`), each with
+# the Qwen3-VL text encoder. Its readings:
 # `text` (the encoder's), `denoise` and `schedule`, the flow schedule it
 # samples under: FL2VA's video grid at a static shift of 12, Image's six
 # pinned sigmas resampled to the steps asked, and the audio and reference
 # streams each on a grid of their own shift. Its projections and the
 # encoder's table are the group `proj`, held at the deployment's precision.
 # `def model(size)` is the program its argument names (`-a size=image`); a
-# release is read onto it by importers/minimax_h3.star.
+# release is read onto it by importers/minimax_h3.poem.
 
 load("./lib/elemwise.poem", "add_bias", "copy", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "rmsnorm", "rmsnorm_head", "swiglu")
-load("./lib/schedules.poem", "stream_flow_sigmas")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "stream_flow_sigmas")
+load("./lib/sizes.poem", "amended", "sized")
+load("./lib/text_tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # Qwen3-VL's, the text encoder's: byte-level BPE, its 151643 merges'
 # vocabulary then 26 added tokens.
@@ -348,11 +349,11 @@ def denoiser(c):
     return module(s, forward)
 
 def sampling_schedule(arm, c):
-    streams = [("audio", c.audio_shift), ("reference", 1.0)] if c.has_audio else [("reference", 1.0)]
+    streams = [("audio", c.audio_shift), ("reference", c.reference_shift)] if c.has_audio else [("reference", c.reference_shift)]
     if c.pinned_sigmas != None:
-        stream_flow_sigmas(arm, 64, c.train_steps, pinned = c.pinned_sigmas, streams = streams)
+        stream_flow_sigmas(arm, SCHEDULE_WIDTH, c.train_steps, pinned = c.pinned_sigmas, streams = streams)
     else:
-        stream_flow_sigmas(arm, 64, c.train_steps, shift = c.video_shift, streams = streams)
+        stream_flow_sigmas(arm, SCHEDULE_WIDTH, c.train_steps, shift = c.video_shift, streams = streams)
 
 def minimax_h3(c):
     """The MiniMax H3 model of dimensions `c`."""
@@ -360,26 +361,24 @@ def minimax_h3(c):
     if rotary_dim % 2 != 0 or rotary_dim > c.head_dim:
         fail("the three rotary axes cover {} of a {}-wide head".format(rotary_dim, c.head_dim))
     s = struct(
-        tokenizer = QWEN3_TEXT_TOKENIZER if c.has_te else None,
+        tokenizer = QWEN3_TEXT_TOKENIZER,
         dit = denoiser(c),
-        te = qwen3_encoder(c) if c.has_te else None,
+        te = qwen3_encoder(c),
     )
 
     def forward(s, inputs):
-        switch("reading", (["text"] if s.te != None else []) + ["denoise", "schedule"])
+        switch("reading", ["text", "denoise", "schedule"])
         switch("stream", ["context", "latents", "audio", "reference"] if c.has_audio else ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
         # Ahead of the towers, as FLUX.2's.
         sampling_schedule(reading("schedule"), c)
-        if s.te != None:
-            s.te(reading("text"))
+        s.te(reading("text"))
         s.dit(reading("denoise"))
 
     return program(
         s,
         forward,
-        dims = c,
         meta = {
             "latent": {
                 "channels": c.latent_channels,
@@ -414,10 +413,10 @@ SIZES = {
         temporal_compression = 4,
         video_shift = 12.0,
         audio_shift = 3.0,
+        reference_shift = 1.0,
         train_steps = 1,
         pinned_sigmas = None,
         has_audio = True,
-        has_te = True,
         te_hidden = 5120,
         te_vocab = 151936,
         te_q_heads = 64,
@@ -427,97 +426,33 @@ SIZES = {
         te_theta = 5000000.0,
         te_eps = 1e-6,
         te_layers = 50,
-    ),
-    # MiniMax H3 Image: the audio-disabled six-step image DiT with its Qwen3-VL text encoder.
-    "image": struct(
-        dim = 5376,
-        heads = 56,
-        head_dim = 128,
-        inter = 14336,
-        blocks = 50,
-        refiners = 2,
-        text_dim = 5120,
-        t_freq = 256,
-        t_hidden = 5376,
-        t_dim = 2688,
-        rope_freqs = 16,
-        eps = 1e-5,
-        rope_theta = 10000.0,
-        latent_channels = 24,
-        patch = [1, 2, 2],
-        spatial_compression = 16,
-        temporal_compression = 1,
-        video_shift = 12.0,
-        train_steps = 1,
-        pinned_sigmas = [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132],
-        has_audio = False,
-        has_te = True,
-        te_hidden = 5120,
-        te_vocab = 151936,
-        te_q_heads = 64,
-        te_kv_heads = 8,
-        te_head_dim = 128,
-        te_inter = 25600,
-        te_theta = 5000000.0,
-        te_eps = 1e-6,
-        te_layers = 50,
-    ),
-    # MiniMax H3 FL2VA's miniature: two blocks, 128 wide, no text encoder.
-    "mini": struct(
-        dim = 128,
-        heads = 2,
-        head_dim = 64,
-        inter = 256,
-        blocks = 2,
-        refiners = 1,
-        text_dim = 64,
-        t_freq = 32,
-        t_hidden = 128,
-        t_dim = 64,
-        rope_freqs = 8,
-        eps = 1e-5,
-        rope_theta = 10000.0,
-        latent_channels = 24,
-        audio_channels = 32,
-        patch = [1, 2, 2],
-        spatial_compression = 16,
-        temporal_compression = 4,
-        video_shift = 12.0,
-        audio_shift = 3.0,
-        train_steps = 1,
-        pinned_sigmas = None,
-        has_audio = True,
-        has_te = False,
-    ),
-    # MiniMax H3 Image's miniature: two blocks, 128 wide, no text encoder.
-    "image_mini": struct(
-        dim = 128,
-        heads = 2,
-        head_dim = 64,
-        inter = 256,
-        blocks = 2,
-        refiners = 1,
-        text_dim = 64,
-        t_freq = 32,
-        t_hidden = 128,
-        t_dim = 64,
-        rope_freqs = 8,
-        eps = 1e-5,
-        rope_theta = 10000.0,
-        latent_channels = 24,
-        patch = [1, 2, 2],
-        spatial_compression = 16,
-        temporal_compression = 1,
-        video_shift = 12.0,
-        train_steps = 1,
-        pinned_sigmas = [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132],
-        has_audio = False,
-        has_te = False,
     ),
 }
 
-def model(size = "fl2va"):
+# The six sigmas MiniMax H3 Image samples at.
+IMAGE_SIGMAS = [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132]
+
+def image_of(c):
+    """The audio-disabled image transformer of FL2VA's dimensions `c`:
+    single-frame, sampled at `IMAGE_SIGMAS`."""
+    return amended(
+        c,
+        audio_channels = None,
+        audio_shift = None,
+        temporal_compression = 1,
+        pinned_sigmas = IMAGE_SIGMAS,
+        has_audio = False,
+    )
+
+# MiniMax H3 Image: the audio-disabled six-step image DiT with its Qwen3-VL text encoder.
+SIZES["image"] = image_of(SIZES["fl2va"])
+
+def config(size = "fl2va", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("MiniMax H3", SIZES, size, overrides = overrides)
+
+def model(size = "fl2va", **overrides):
     """MiniMax H3 of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("MiniMax H3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return minimax_h3(SIZES[size])
+    return minimax_h3(config(size = size, **overrides))

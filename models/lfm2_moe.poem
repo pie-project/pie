@@ -11,10 +11,11 @@
 # experts are the group `experts`, the router `router`, the convolutions'
 # projections and the dense MLPs `proj`, the table `table`. Its kv rows are
 # kept at the `kv_dtype` it is given, else at the deployment's kv dtype. A
-# release is read onto it by importers/lfm2_moe.star.
+# release is read onto it by importers/lfm2_moe.poem.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "moe", "rmsnorm", "swiglu")
+load("./lib/sizes.poem", "sized")
 
 # LFM2.5's byte-level BPE, preferring whole tokens: 124893 merges' tokens
 # and its added tokens after them, the last at 125016.
@@ -136,7 +137,7 @@ def lfm2_moe(c, layers = None, experts = None):
         x = ops.gather.rows(s.final_norm(y), inputs.readout_rows())
         output("logits", ops.linear.lm_head(x, s.embed))
 
-    return program(s, forward, dims = c)
+    return program(s, forward)
 
 # The sizes of the releases, each its dimensions.
 SIZES = {
@@ -182,17 +183,17 @@ SIZES = {
     ),
 }
 
-def model(size = "8b_a1b", layers = None, experts = None, kv_dtype = None):
+def config(size = "8b_a1b", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("LFM2 MoE", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+    return c
+
+def model(size = "8b_a1b", layers = None, experts = None, kv_dtype = None, **overrides):
     """LFM2 MoE of the size `size` names (`SIZES`), `layers` deep and
     `experts` wide where they are given (a miniature reading its
     checkpoint's first layers and experts: `size = "24b_a2b", layers = 5` is
     two dense layers and three routed); its kv rows at the dtype `kv_dtype`
     names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("LFM2 MoE is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        fields = {k: getattr(c, k) for k in dir(c)}
-        fields["kv"] = getattr(dtype, kv_dtype)
-        c = struct(**fields)
-    return lfm2_moe(c, layers = layers, experts = experts)
+    return lfm2_moe(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides), experts = experts)

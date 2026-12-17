@@ -44,8 +44,8 @@ rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 # The policies, built at test time for the tests that load them by bytes
-# (`policy::testing`).
-policy = { path = "../policy", default-features = false, features = ["testing"] }
+# (`policy-testing`).
+policy-testing = { path = "../policy-testing" }
 
 [lints]
 workspace = true

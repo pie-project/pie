@@ -71,8 +71,12 @@ pub struct Checked {
 
 /// Checks local folder paths concurrently (`AT_ONCE` worker threads) and invokes `on_each`
 /// with `(source, Result<Checked>)` as each finishes.
-pub fn check_many<S, F>(lines: &[S], platform: Platform, on_each: F)
-where
+pub fn check_many<S, F>(
+    lines: &[S],
+    platform: Platform,
+    arch: Option<&runtime::arch::Arch>,
+    on_each: F,
+) where
     S: AsRef<str> + Sync,
     F: Fn(&str, Result<Checked>) + Sync,
 {
@@ -89,7 +93,7 @@ where
                     let Some(source) = next.lock().expect("sources poisoned").next() else {
                         return;
                     };
-                    on_each(source, check(source, platform));
+                    on_each(source, check(source, platform, arch));
                 }
             });
         }
@@ -121,7 +125,7 @@ pub fn families() -> Families {
     let families = runtime::catalog::entries()
         .into_iter()
         .filter_map(|stem| {
-            let program = runtime::catalog::open_entry(&stem, &poem::Args::new()).ok()?;
+            let program = runtime::catalog::open_entry(&stem, &poem::Args::new(), None).ok()?;
             let generative = serde_json::from_str::<serde_json::Value>(&program.meta())
                 .is_ok_and(|meta| meta.get("latent").is_some());
             Some(Family {
@@ -164,8 +168,13 @@ fn configured_platform(doc: &str) -> Result<Option<Platform>> {
     crate::import::parse_platform(kind).map(Some)
 }
 
-/// Checks a local checkpoint/adapter directory or packed `.zt` artifact at `source`.
-pub fn check(source: &str, platform: Platform) -> Result<Checked> {
+/// Checks a local checkpoint/adapter directory or packed `.zt` artifact at
+/// `source`: a `.zt` as the architecture `arch` serves it.
+pub fn check(
+    source: &str,
+    platform: Platform,
+    arch: Option<&runtime::arch::Arch>,
+) -> Result<Checked> {
     runtime::catalog::require().map_err(|why| anyhow::anyhow!("{why}"))?;
     let path = Path::new(source);
     if path.is_file()
@@ -173,36 +182,36 @@ pub fn check(source: &str, platform: Platform) -> Result<Checked> {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("zt"))
     {
-        return Ok(of_zt_file(source, path, platform));
+        return Ok(of_zt_file(source, path, platform, arch));
     }
     if !path.is_dir() {
         bail!("{source}: expected a local checkpoint/adapter directory or `.zt` artifact");
     }
-    Ok(of_folder(source, path, platform))
+    Ok(of_folder(source, path, platform, arch))
 }
 
-pub(crate) fn of_zt_file(source: &str, path: &Path, platform: Platform) -> Checked {
+pub(crate) fn of_zt_file(
+    source: &str,
+    path: &Path,
+    platform: Platform,
+    arch: Option<&runtime::arch::Arch>,
+) -> Checked {
     let checked = blank(source, Kind::Model);
-    // One imported for an architecture is served by it, as stored.
-    let source = match checkpoint::file::serve::source_of(path) {
-        Ok(Some(source)) => source,
-        Ok(None) => {
-            return unsupported(
-                checked,
-                "it records no architecture it was imported for; import it again with \
-                 `ztensor import --arch <family>.poem`",
-            );
-        }
-        Err(e) => return unsupported(checked, &format!("cannot read `.zt` header: {e}")),
+    // A `.zt` is served by the architecture that binds its tensors.
+    let Some(arch) = arch else {
+        return unsupported(
+            checked,
+            "it is served by the architecture that reads it: state it with `--arch \
+             <family>.poem` and its `-a` arguments",
+        );
     };
-    let arch = runtime::arch::Arch::recorded(&source);
     let entry = match arch.open() {
         Ok(program) => program.identity(),
         Err(why) => {
             return unsupported(
                 checked,
                 &format!(
-                    "it was imported for `--arch {}{}`, which this build serves no program of: {}",
+                    "`--arch {}{}` is no program this build serves: {}",
                     arch.file,
                     arch.flags(),
                     why.0
@@ -210,7 +219,7 @@ pub(crate) fn of_zt_file(source: &str, path: &Path, platform: Platform) -> Check
             );
         }
     };
-    match entry_serves(&arch, path, platform) {
+    match entry_serves(arch, path, platform) {
         Ok(served) => {
             let quant = quant_of(&served);
             Checked {
@@ -249,7 +258,12 @@ fn quant_of(served: &runtime::catalog::Deployment) -> Option<String> {
     Some(poem::star::precision_word(*last))
 }
 
-fn of_folder(source: &str, dir: &Path, platform: Platform) -> Checked {
+fn of_folder(
+    source: &str,
+    dir: &Path,
+    platform: Platform,
+    arch: Option<&runtime::arch::Arch>,
+) -> Checked {
     if dir.join("stanza.json").is_file() {
         return stanza(source, dir, platform);
     }
@@ -259,7 +273,7 @@ fn of_folder(source: &str, dir: &Path, platform: Platform) -> Checked {
     if !dir.join("config.json").is_file() {
         let zts = checkpoint::file::read::discover_zt_files(dir);
         if let [only] = zts.as_slice() {
-            return of_zt_file(source, only, platform);
+            return of_zt_file(source, only, platform, arch);
         }
     }
     model(source, dir, platform)
@@ -299,7 +313,7 @@ fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
         None => return unsupported(checked, "it states no `config.json`"),
     };
     let opened = runtime::engine::load::open_source(dir)
-        .and_then(|source| Ok((source, runtime::engine::load::checkpoint_metadata(dir)?)));
+        .and_then(|source| Ok((source, crate::import::checkpoint_metadata(dir)?)));
     // A model entry reads it as it is stored, or several alike: one is then
     // the import's to name (`--arch`).
     if let Ok((source, metadata)) = &opened {

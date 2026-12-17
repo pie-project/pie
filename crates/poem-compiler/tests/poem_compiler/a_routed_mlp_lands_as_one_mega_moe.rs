@@ -67,11 +67,11 @@ fn a_routed_mlp_lands_as_one_mega_moe() {
             Fold::First { shared: true },
         ),
         (
-            "deepseek4(size=v4_flash_mini)-fp8b128a8-mxfp4a8-kv-e4m3@proj=fp8b128a8,experts=mxfp4a8",
+            "deepseek4(experts=16,layers=5,size=v4_flash)-fp8b128a8-mxfp4a8-kv-e4m3@proj=fp8b128a8,experts=mxfp4a8",
             Fold::First { shared: true },
         ),
         ("deepseek4(size=v4_flash)-bf16-kv-bf16", Fold::Weighted),
-        ("glm4(size=v47)-bf16-kv-bf16", Fold::Weighted),
+        ("glm4(size=v4p7)-bf16-kv-bf16", Fold::Weighted),
     ] {
         let trace = poem_compiler::testing::deployment(deployment).trace(Platform::Cuda);
         let layers = trace
@@ -107,8 +107,8 @@ fn a_bank_the_mega_moe_does_not_take_stays_with_the_grouped_experts() {
             None,
         ),
         (
-            "glm4(size=v47)",
-            "glm4(size=v47)-bf16-nvfp4a4-kv-bf16",
+            "glm4(size=v4p7)",
+            "glm4(size=v4p7)-bf16-nvfp4a4-kv-bf16",
             Dtype::Nvfp4,
             Some(ActQuant::Nvfp4),
         ),

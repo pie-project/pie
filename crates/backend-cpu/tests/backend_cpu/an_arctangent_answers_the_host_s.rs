@@ -14,7 +14,8 @@ def forward(s, inputs):
     x = inputs.input("x", dtype.f32, "row", 8)
     output("y", x.atan())
 
-MODEL = model(struct(), forward)
+def model():
+    return program(struct(), forward)
 "#;
 
 #[test]

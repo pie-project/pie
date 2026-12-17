@@ -1,6 +1,6 @@
 //! A Mamba-2 and a KDA miniature served on XLA against the CUDA reference:
-//! backend-cuda's golden-logits probe (`golden_logits.rs`) seeds each
-//! model's checkpoint by plane name and serves it over a fixed script of
+//! a CUDA run seeds each model's checkpoint by plane name and serves it
+//! over a fixed script of
 //! prefills and greedy decodes; here the same seeded planes are served
 //! over the same script, and each step's readout row is set beside the
 //! CUDA one's top tokens. The two backends sum in other orders, so the
@@ -29,7 +29,7 @@ use crate::common_llm::{Model, Refs, Seq};
 /// linear attention beside full.
 const MODELS: &[&str] = &[
     "nemotron_h(experts=16,layers=6,size=nano)",
-    "glm5_next(size=v53_flash_mini)",
+    "glm5_next(experts=32,layers=8,size=v5p3_flash)",
 ];
 
 /// The probe's context.
@@ -196,7 +196,7 @@ fn draws(name: &str, start: u64, len: usize) -> impl Iterator<Item = u64> {
 /// `PIE_XLA_REF_JOINED=1`, where the CUDA plan joins planes this plan keeps
 /// apart (gpt-oss: `attn.qkv` rows q, k, v; `mlp.gate_up` each expert's
 /// gate rows then up rows; their biases alike), its slices of the joined
-/// plane's sequence, as golden_logits seeds the joined plane.
+/// plane's sequence, as the CUDA run seeds the joined plane.
 fn seeded_bits(name: &str, count: usize, trace: &Trace) -> Vec<u64> {
     let joined = std::env::var("PIE_XLA_REF_JOINED").is_ok_and(|v| v == "1");
     let shape_of = |leg: &str| -> Option<Vec<u64>> {

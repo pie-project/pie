@@ -7,9 +7,7 @@
 
 use backend_cpu::forward::{Output, Values};
 use backend_cpu::{Exchange, Forward, Group};
-use poem_ir::{Dtype, Platform, Request, Trace};
-
-const MICRO: &str = "qwen35(size=a3b_micro)";
+use poem_ir::{Request, Trace};
 
 fn fnv(name: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -136,7 +134,7 @@ fn same(got: &[f32], want: &[f32], what: &str) {
 
 #[test]
 fn an_expert_parallel_group_answers_what_one_rank_answers() {
-    let whole = poem_compiler::catalog::trace_of(MICRO, Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
+    let whole = crate::qwen35_micro::trace();
     for ranks in [2u32, 4, 8] {
         let lowered = poem_compiler::expert::lower(whole.clone(), ranks, 0)
             .unwrap_or_else(|why| panic!("the micro's MoE lowers at {ranks}: {why}"));

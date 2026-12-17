@@ -316,15 +316,11 @@ impl Work<'_> {
     }
 }
 
-/// The provenance the file at `path` states, if any.
-pub fn source_of(path: &Path) -> Result<Option<crate::layout::Source>, Error> {
-    let Ok(Some(manifest)) = ztensor::read::manifest_of(path) else {
-        return Ok(None);
-    };
-    let Some(attributes) = manifest.attributes.as_ref() else {
-        return Ok(None);
-    };
-    crate::layout::Source::decode(attributes).map_err(|why| refuse(path, why))
+/// Whether the file at `path` is a `.zt` container, its tensors bound by
+/// name at load.
+#[must_use]
+pub fn is_artifact(path: &Path) -> bool {
+    path.is_file() && matches!(ztensor::read::manifest_of(path), Ok(Some(_)))
 }
 
 /// The manifest of the artifact at `path`, read without opening its
@@ -346,22 +342,6 @@ pub fn rebuild(source: Option<&str>) -> String {
     match source {
         Some(source) => format!("ztensor import --force {source}"),
         None => "ztensor import --force <this deployment's checkpoint>".to_string(),
-    }
-}
-
-fn refuse(path: &Path, why: Error) -> Error {
-    let say = |what: String| {
-        format!(
-            "{what} This file is how this machine holds the model, not a cache of a \
-             boot, so nothing here rewrites it and nothing here deletes it — run `{}` \
-             to write it again.",
-            rebuild(Some(&path.to_string_lossy())),
-        )
-    };
-    match why {
-        Error::Unsupported(what) => Error::Unsupported(say(what)),
-        Error::Checkpoint(what) => Error::Checkpoint(say(what)),
-        other => other,
     }
 }
 

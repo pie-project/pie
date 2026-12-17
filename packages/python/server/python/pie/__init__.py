@@ -3,10 +3,9 @@ of `@pie-project/server`.
 
     import asyncio
     from pie.server import Server
-    from pie.config import Config, ServerConfig, ModelConfig, EngineConfig, Route
+    from pie.config import Config, ModelConfig, EngineConfig, Route
 
     cfg = Config(
-        server=ServerConfig(listen="127.0.0.1:0"),  # port 0: a free one; see server.url
         model=ModelConfig(arch="qwen35.poem", args={"size": "d0p8b"}, weights="./qwen35-0.8b.zt"),
         routes={"/": Route(driver="chatml.wasm", args={"format": "qwen35"})},
         engine=EngineConfig(type="cuda", device=["cuda:0"]),

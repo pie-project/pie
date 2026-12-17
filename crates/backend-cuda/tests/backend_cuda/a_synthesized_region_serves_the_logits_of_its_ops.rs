@@ -349,7 +349,7 @@ const DECODES: usize = 4;
 
 /// The models served: Qwen3's residual norms, Gemma 4's sandwich norms.
 const MODELS: [&str; 5] = [
-    "qwen35(size=micro)",
+    "qwen3(layers=2,size=0p6b)",
     "gemma4(layers=1,size=e4b,vision=false)",
     "dots3_note(experts=16,layers=6)",
     "gemma4(layers=30,size=e4b,vision=false)",
@@ -400,8 +400,7 @@ fn served_from(
 #[test]
 fn a_synthesized_region_serves_the_logits_of_its_ops() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     for model in MODELS {
@@ -439,8 +438,7 @@ fn a_synthesized_region_serves_the_logits_of_its_ops() {
 #[test]
 fn an_anchored_region_serves_the_logits_of_its_ops() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     const ROWS_OFF: &str = "[compiler]\nsynth_regions = false\n";
@@ -487,8 +485,7 @@ fn an_anchored_region_serves_the_logits_of_its_ops() {
 #[test]
 fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     const ROWS_OFF: &str = "[compiler]\nsynth_regions = false\n";
@@ -499,11 +496,11 @@ fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
             &[Dtype::Bf16, Dtype::E4m3][..],
         ),
         (
-            "glm4(experts=16,layers=4,size=v45_air)",
+            "glm4(experts=16,layers=4,size=v4p5_air)",
             true,
             &[Dtype::Bf16, Dtype::E4m3],
         ),
-        ("qwen35(size=micro)", false, &[Dtype::Bf16]),
+        ("qwen3(layers=2,size=0p6b)", false, &[Dtype::Bf16]),
     ] {
         for &kv in kvs {
             let fixture = packed_fixture_kv(model, kv);
@@ -607,10 +604,10 @@ const REORDERED: &str =
 /// and whether it routes its rows to experts.
 #[cfg(feature = "cuda")]
 const ANCHORED: [(&str, &[u32], bool); 4] = [
-    ("glm4(experts=16,layers=4,size=v45_air)", &[37, 100], true),
-    ("glm4(experts=16,layers=5,size=v47)", &[37, 100], true),
+    ("glm4(experts=16,layers=4,size=v4p5_air)", &[37, 100], true),
+    ("glm4(experts=16,layers=5,size=v4p7)", &[37, 100], true),
     ("gemma4(layers=1,size=e4b,vision=false)", &[37, 100], false),
-    ("qwen35(size=micro)", &[37, 100], false),
+    ("qwen3(layers=2,size=0p6b)", &[37, 100], false),
 ];
 
 /// Two models loaded and served at once in one process, a thread each, as a
@@ -629,8 +626,7 @@ const ANCHORED: [(&str, &[u32], bool); 4] = [
 #[test]
 fn two_models_served_at_once_answer_what_each_answers_alone() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let fixtures: Vec<Fixture> = MODELS[..2].iter().copied().map(fixture).collect();
@@ -665,8 +661,7 @@ fn two_models_served_at_once_answer_what_each_answers_alone() {
 #[test]
 fn a_second_load_times_no_decode_product_again() {
     let _one = serialized();
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     // One of each family: dots3's loads time none.

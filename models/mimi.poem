@@ -12,6 +12,7 @@
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "elu", "residual_add")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 def seanet_resblock(ch, compress, kernel):
     mid = ch // compress
@@ -246,7 +247,7 @@ def mimi(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, dims = c, precisions = precisions)
+    return program(s, forward, precisions = precisions)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -275,35 +276,14 @@ SIZES = {
         acoustic_books = 31,
         down_stride = 2,
     ),
-    # A miniature: no release, narrow, two ratios and four codebooks.
-    "mini": struct(
-        layers = 2,
-        vocab = 256,
-        hidden = 128,
-        heads = 2,
-        kv_heads = 2,
-        head_dim = 64,
-        inter = 256,
-        window = 64,
-        theta = 10000.0,
-        eps = 1e-5,
-        audio_ch = 1,
-        num_filters = 32,
-        ratios = [4, 2],
-        compress = 2,
-        kernel_size = 7,
-        last_kernel_size = 3,
-        res_kernel = 3,
-        codebook_dim = 64,
-        codebook_size = 256,
-        semantic_books = 1,
-        acoustic_books = 3,
-        down_stride = 2,
-    ),
 }
 
-def model(size = "24khz"):
+def config(size = "24khz", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Mimi", SIZES, size, overrides = overrides)
+
+def model(size = "24khz", **overrides):
     """Mimi of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("Mimi is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return mimi(SIZES[size])
+    return mimi(config(size = size, **overrides))

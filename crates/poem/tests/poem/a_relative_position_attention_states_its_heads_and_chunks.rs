@@ -36,7 +36,8 @@ impl ForwardHybrid for RelPos {
             self.chunk,
             self.left,
             None,
-        );
+        )
+        .unwrap();
         poem::output("o", &o, Some(&grid));
     }
 }
@@ -149,7 +150,8 @@ def checkpoints(b, s):
     b.read(s.bias_u, "bias_u")
     b.read(s.bias_v, "bias_v")
 
-MODEL = model(
+def model():
+    return program(
     struct(
         rel_k = weight([128, 128], dtype.bf16),
         bias_u = weight([4, 32], dtype.f32),

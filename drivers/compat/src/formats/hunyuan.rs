@@ -357,6 +357,47 @@ fn tojson(value: &Value) -> String {
     }
 }
 
+/// The release's one template, as a [`crate::tagged`] driver serves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Template;
+
+impl crate::tagged::Family for Template {
+    const DRIVER: &'static str = "Hunyuan";
+    const STOPS: &'static [&'static str] = &STOPS;
+
+    fn of_args(args: &Value) -> Result<Self, String> {
+        check_args(args).map(|()| Self)
+    }
+
+    fn think(&self) -> Option<(&'static str, &'static str)> {
+        Some((THINK, THINK_END))
+    }
+
+    fn cue_opens(&self, req: &ChatRequest) -> bool {
+        cue_opens(req)
+    }
+
+    fn write(
+        &self,
+        req: &ChatRequest,
+        _images: &mut Vec<inferlet::media::Image>,
+    ) -> Result<Pieces, String> {
+        write(req)
+    }
+
+    fn tool_call_grammar(&self, tools: &[String], one: bool) -> Option<String> {
+        tool_call_grammar(tools, one)
+    }
+
+    fn calls(&self) -> crate::tagged::CallSyntax {
+        crate::tagged::CallSyntax::Turn(turn_calls())
+    }
+
+    fn held(&self, name: String, arguments: String, tools: &[String]) -> Vec<(String, String)> {
+        crate::tagged::one(typed, name, &arguments, tools)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

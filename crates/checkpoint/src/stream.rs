@@ -1122,14 +1122,12 @@ mod tests {
     }
 
     #[test]
-    fn streamed_serving_artifact_preserves_records_meta_and_blocks() {
+    fn streamed_serving_artifact_preserves_its_provenance_meta_and_blocks() {
         use std::collections::BTreeMap;
 
         let tmp = tempfile::tempdir().unwrap();
         let canonical = tmp.path().join("canonical.serving.zt");
-        let args = crate::layout::Args::from([("size".to_string(), "\"0.6b\"".to_string())]);
-        let records =
-            crate::layout::Records::canonical().with_source("qwen3.poem", &args, "sha256:abc123");
+        let records = crate::layout::Records::canonical();
         let meta_cfg = br#"{"architectures":["Qwen3ForCausalLM"]}"#;
         let layer_w = vec![0x3cu8; 4096];
         let mut provenance = BTreeMap::new();
@@ -1182,13 +1180,17 @@ mod tests {
         )
         .expect("stream serving artifact");
 
-        // 1. Its entry intact.
-        let source = crate::file::serve::source_of(&mat.path)
-            .expect("decode source")
-            .expect("a streamed .zt carries its source record");
-        assert_eq!(source.arch, "qwen3.poem");
-        assert_eq!(source.args, args);
-        assert_eq!(source.digest, "sha256:abc123");
+        // 1. Its provenance intact, and no record of a program.
+        let attributes = ztensor::read::manifest_of(&mat.path)
+            .expect("read the manifest")
+            .and_then(|manifest| manifest.attributes)
+            .expect("a streamed .zt carries its attributes");
+        assert_eq!(
+            attributes
+                .get(crate::file::serve::SOURCE_KEY)
+                .and_then(ztensor::format::cbor::Value::as_text),
+            Some("Qwen/Qwen3-0.6B")
+        );
 
         // 2. Opens as `Artifact` with block digests, its configuration intact, and zero tiling faults.
         let artifact = crate::file::serve::Artifact::open(&mat.path).expect("Artifact::open");

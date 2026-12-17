@@ -5,7 +5,7 @@
 # LoRA beside it, a SwiGLU MLP and an untied head; and, where `c.vision`
 # states one, Pixtral's 2D-RoPE vision tower with Mistral 3's 2x2 patch
 # merger and GELU projector: the part `vision`. Read from Hugging Face
-# safetensors by `importers/mistral3.star`. Its weights state no dtype: the
+# safetensors by `importers/mistral3.poem`. Its weights state no dtype: the
 # deployment's precisions hold them, the table, the head and the tower at the
 # compute dtype of the target a deployment imports to (`precisions(target)`).
 
@@ -158,17 +158,16 @@ def vision_tower(c, t):
 
     return module(s, forward)
 
-def mistral3(c, layers = None):
-    """The Mistral 3 model of dimensions `c`, `layers` deep (`c.layers` if
-    none); with Pixtral's tower where `c.vision` states one."""
-    layers = layers or c.layers
+def mistral3(c):
+    """The Mistral 3 model of dimensions `c`; with Pixtral's tower where
+    `c.vision` states one."""
     t = getattr(c, "vision", None)
     window = getattr(c, "window", None)
     full_at = lambda l: window == None or l % c.full_every == 0
     fields = dict(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = linear(c.hidden, c.vocab, group = "head"),
-        layers = [decoder_layer(c, full_at(l)) for l in range(layers)],
+        layers = [decoder_layer(c, full_at(l)) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = TOKENIZER,
     )
@@ -199,7 +198,6 @@ def mistral3(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"vision": "tower"} if t != None else {},
         media = {"vision": image(t)} if t != None else {},
         precisions = precisions,
@@ -210,9 +208,7 @@ def mistral3(c, layers = None):
 # layer and Pixtral's tower, the part `vision`; Devstral Small 24B
 # (`mistralai/Devstral-Small-2505`), its trunk, text only; Ministral 8B
 # (`mistralai/Ministral-8B-Instruct-2410`), one layer in four attending over
-# every row, the rest over a 32768-row sliding window; and a miniature, four
-# layers, one in four full and the rest over a 512-row window, and a
-# two-block tower, at a test fixture's widths.
+# every row, the rest over a 32768-row sliding window.
 SIZES = {
     "small_3p1_24b": struct(
         layers = 40,
@@ -261,35 +257,16 @@ SIZES = {
         window = 32768,
         full_every = 4,
     ),
-    "mini": struct(
-        layers = 4,
-        vocab = 32768,
-        hidden = 1024,
-        q_heads = 8,
-        kv_heads = 2,
-        head_dim = 128,
-        inter = 4096,
-        theta = 1000000000.0,
-        norm_eps = 1e-5,
-        window = 512,
-        full_every = 4,
-        vision = struct(
-            depth = 2,
-            hidden = 512,
-            heads = 8,
-            head_dim = 64,
-            inter = 1024,
-            patch = 14,
-            merge = 2,
-            image_size = 224,
-            theta = 10000.0,
-            norm_eps = 1e-5,
-        ),
-    ),
 }
 
-def model(size = "small_3p1_24b", layers = None, kv_dtype = None):
+def config(size = "small_3p1_24b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Mistral 3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "small_3p1_24b", layers = None, kv_dtype = None, **overrides):
     """Mistral 3 of the size `size` names (`SIZES`), `layers` deep where
-    given (a miniature reading its checkpoint's first layers), its kv rows at
+    given (reading its checkpoint's first layers), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return mistral3(sized("Mistral 3", SIZES, size, layers = layers, kv_dtype = kv_dtype))
+    return mistral3(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

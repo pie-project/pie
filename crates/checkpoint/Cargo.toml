@@ -15,8 +15,7 @@ path = "src/lib.rs"
 
 
 [features]
-default = ["testkit"]
-
+# Synthetic checkpoints and reference readers the backends' tests build.
 testkit = []
 # The readers of every format but `.zt` and the codecs converting them:
 # what `ztensor import` reads a release with. A server loads `.zt` alone.

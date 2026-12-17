@@ -33,19 +33,20 @@ curl -fsSL https://pie-project.org/install.sh | bash        # Linux, macOS, WSL
 irm https://pie-project.org/install.ps1 | iex               # Windows PowerShell
 ```
 
-Import a model from Hugging Face:
+Import a checkpoint into a `.zt` artifact for the architecture that serves it
+(a model file among `share/pie/models`, and its arguments), then serve it:
 
 ```bash
-pie config init
-pie model import Qwen/Qwen3.5-0.8B
+hf download Qwen/Qwen3.5-0.8B --local-dir qwen3.5-0.8b
+ztensor import qwen3.5-0.8b --arch qwen35.poem -a size=d0p8b -o qwen3.5-0.8b.zt
+pie-server --arch qwen35.poem -a size=d0p8b --weights qwen3.5-0.8b.zt
 ```
 
-The checkpoint's tensors tell which model it is. Where two models store theirs
-alike, as Qwen 3.6 and Qwen 3.8 27B do, the import lists them, and you name
-one:
+`ztensor families` lists the architectures; where two store their weights
+alike, as Qwen 3.6 and Qwen 3.8 27B do, `--arch` and `-a` say which one:
 
 ```bash
-pie model import Qwen/Qwen3.8-27B --arch qwen38.poem -a size=27b
+ztensor import qwen3.8-27b --arch qwen35.poem -a size=3p8_27b -o qwen3.8-27b.zt
 ```
 
 See the [install guide](https://pie-project.org/docs/install) for manual
@@ -98,7 +99,7 @@ the token it publishes. More in [`examples/`](examples):
 
 ## Run & serve
 
-Run an inferlet one-shot, or submit it to a running `pie serve` with
+Run an inferlet on a running `pie-server` with `pie`, or with
 [`pie-client`](https://pypi.org/project/pie-client/):
 
 ```bash
@@ -106,7 +107,7 @@ pie run main.py -- --prompt "The capital of France is"
 pie-client submit --path main.py -- --prompt "The capital of France is"
 ```
 
-`pie serve` also speaks the OpenAI, Anthropic, and Gemini APIs on the same
+`pie-server` also speaks the OpenAI, Anthropic, and Gemini APIs on the same
 port, through the [driver](drivers/README.md) mounted at a path prefix
 (`--driver <name>` for `/`, or `[routes]` in the configuration). Pie's own
 endpoints are under `/_pie/`; with no driver mounted, every other path answers
@@ -168,7 +169,8 @@ To embed in a process, use [`pie-server`](https://pypi.org/project/pie-server/)
 ## Build from source
 
 ```bash
-cargo build --release -p pie --bin pie --features metal   # or: cuda, vulkan, wgpu, rocm, xla
+cargo build --release -p pie-server --features metal   # or: cuda, vulkan, wgpu, rocm, xla
+cargo build --release -p pie -p ztensor-cli
 ```
 
 ## Community & License

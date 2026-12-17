@@ -31,6 +31,18 @@ export function page() {
   return { log, params, modelUrl, results, check, verdict, finish, fail };
 }
 
+/** The `packages` param (JSON: a path under a models directory, such as
+ * `my_family.poem`, to the URL of its text from the page) as the texts a
+ * boot lays over the models the package ships. */
+export async function packagesOf(params) {
+  const urls = Object.entries(JSON.parse(params.get("packages") ?? "{}"));
+  return Object.fromEntries(await Promise.all(urls.map(async ([path, url]) => {
+    const r = await fetch(new URL(url, location.href));
+    if (!r.ok) throw new Error(`${url}: ${r.status}`);
+    return [path, await r.text()];
+  })));
+}
+
 export function loadRuntime(params) {
   return pie.load({ log: params.get("log") ?? undefined, worker: params.get("worker") !== "0" });
 }

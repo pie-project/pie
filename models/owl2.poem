@@ -1,5 +1,5 @@
 # OWLv2 as a program: `model(size)` is the model of a size
-# (`SIZES`), `owl2(c)` that of dimensions `c`; importers/owl2.star reads
+# (`SIZES`), `owl2(c)` that of dimensions `c`; importers/owl2.poem reads
 # its releases. An open-vocabulary object
 # detector: a causal CLIP text encoder embedding the class queries, and a
 # CLIP ViT backbone with class-token feature fusion and per-patch class,
@@ -12,7 +12,9 @@
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
+load("./lib/mlp.poem", "quick_gelu")
 load("./lib/nn.poem", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 # CLIP's tokenizer: byte-level BPE over lowercased, NFC-normalized text, its
 # whitespace collapsed, each word's last piece ending in `</w>`; its split
@@ -30,11 +32,6 @@ TOKENIZER = tokenizer.byte_bpe(
     # What the release wraps every encoding in.
     roles = {"bos": "<|startoftext|>", "eos": "<|endoftext|>"},
 )
-
-def quick_gelu(x):
-    """CLIP QuickGELU activation `x * sigmoid(1.702 * x)` in F32."""
-    xf = x.cast(dtype.f32)
-    return (xf * (xf * 1.702).sigmoid()).cast(x.dtype)
 
 def elu_plus_one(x):
     """Positive logit scale `ELU(x) + 1 = x + 1 (x > 0) else exp(x)`."""
@@ -180,12 +177,11 @@ def detection_tower(c):
     return module(s, forward)
 
 def owl2(c):
-    """The OWLv2 model of dimensions `c`; CLIP's tokenizer unless
-    `c.tokenizer` states another (or none)."""
+    """The OWLv2 model of dimensions `c`, reading by CLIP's tokenizer."""
     s = struct(
         text = text_encoder(c),
         vision = detection_tower(c),
-        tokenizer = getattr(c, "tokenizer", TOKENIZER),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -198,7 +194,7 @@ def owl2(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return program(s, forward, dims = c, precisions = precisions)
+    return program(s, forward, precisions = precisions)
 
 # The sizes `model(size)` names, each the dimensions `owl2(c)` is made of.
 SIZES = {
@@ -244,33 +240,14 @@ SIZES = {
         grid_side = 72,
         eps = 1e-5,
     ),
-    # OWLv2's miniature: two-layer text and vision encoders at narrow widths
-    # over 128-pixel stills. Its checkpoint is synthetic: it ships no tokenizer
-    # of its own vocabulary.
-    "mini": struct(
-        vocab = 4096,
-        proj_dim = 256,
-        t_hidden = 256,
-        t_layers = 2,
-        t_heads = 4,
-        t_head_dim = 64,
-        t_inter = 512,
-        t_max_pos = 16,
-        v_hidden = 256,
-        v_layers = 2,
-        v_heads = 4,
-        v_head_dim = 64,
-        v_inter = 512,
-        patch = 16,
-        image_size = 128,
-        grid_side = 8,
-        eps = 1e-5,
-        tokenizer = None,
-    ),
 }
 
-def model(size = "base_patch16"):
+def config(size = "base_patch16", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("OWLv2", SIZES, size, overrides = overrides)
+
+def model(size = "base_patch16", **overrides):
     """OWLv2 of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("OWLv2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return owl2(SIZES[size])
+    return owl2(config(size = size, **overrides))

@@ -180,12 +180,12 @@ fn whisper_attn(t: &mut Tensors, p: &str, d: usize) {
 
 #[test]
 fn whisper_reads_a_release_whole() {
-    let (d, ffn, mels, vocab) = (256, 512, 80, 4096);
+    let (d, ffn, mels, vocab, layers) = (512, 2048, 80, 51_865, 6);
     let mut t = Tensors::new("model.encoder.");
     t.conv1d("conv1", d, mels, 3, true);
     t.conv1d("conv2", d, d, 3, true);
     t.put("embed_positions.weight", &[1500, d]);
-    for l in 0..2 {
+    for l in 0..layers {
         let p = format!("layers.{l}.");
         t.norm(format!("{p}self_attn_layer_norm"), d);
         whisper_attn(&mut t, &format!("{p}self_attn."), d);
@@ -197,7 +197,7 @@ fn whisper_reads_a_release_whole() {
     t.under("model.decoder.");
     t.put("embed_tokens.weight", &[vocab, d]);
     t.put("embed_positions.weight", &[448, d]);
-    for l in 0..2 {
+    for l in 0..layers {
         let p = format!("layers.{l}.");
         t.norm(format!("{p}self_attn_layer_norm"), d);
         whisper_attn(&mut t, &format!("{p}self_attn."), d);
@@ -208,18 +208,18 @@ fn whisper_reads_a_release_whole() {
         t.biased(format!("{p}fc2"), d, ffn);
     }
     t.norm("layer_norm", d);
-    reads_whole("whisper.poem", &["size=mini"], &t.release());
+    reads_whole("whisper.poem", &["size=base"], &t.release());
 }
 
 #[test]
 fn moonshine_reads_a_release_whole() {
-    let (d, ffn, vocab) = (208, 416, 4096);
+    let (d, ffn, vocab, layers) = (288, 1152, 32_768, 6);
     let mut t = Tensors::new("model.encoder.");
     t.conv1d("conv1", d, 1, 127, false);
     t.norm("groupnorm", d);
     t.conv1d("conv2", 2 * d, d, 7, true);
     t.conv1d("conv3", d, 2 * d, 3, true);
-    for l in 0..2 {
+    for l in 0..layers {
         let p = format!("layers.{l}.");
         t.put(format!("{p}input_layernorm.weight"), &[d]);
         for x in ["q", "k", "v", "o"] {
@@ -232,7 +232,7 @@ fn moonshine_reads_a_release_whole() {
     t.put("layer_norm.weight", &[d]);
     t.under("model.decoder.");
     t.put("embed_tokens.weight", &[vocab, d]);
-    for l in 0..2 {
+    for l in 0..layers {
         let p = format!("layers.{l}.");
         t.put(format!("{p}input_layernorm.weight"), &[d]);
         for x in ["q", "k", "v", "o"] {
@@ -245,22 +245,22 @@ fn moonshine_reads_a_release_whole() {
         t.biased(format!("{p}mlp.fc2"), d, ffn);
     }
     t.put("norm.weight", &[d]);
-    reads_whole("moonshine.poem", &["size=mini"], &t.release());
+    reads_whole("moonshine.poem", &["size=tiny"], &t.release());
 }
 
 #[test]
 fn wav2vec2_reads_a_release_whole() {
-    let (h, ffn, groups, kernel, vocab) = (256, 512, 4, 16, 32);
+    let (h, ffn, groups, kernel, vocab, layers) = (768, 3072, 16, 128, 32, 12);
     let mut t = Tensors::new("wav2vec2.");
     let mut cin = 1;
-    for (i, k) in [10, 3, 2].into_iter().enumerate() {
+    for (i, k) in [10, 3, 3, 3, 3, 2, 2].into_iter().enumerate() {
         let p = format!("feature_extractor.conv_layers.{i}.");
-        t.put(format!("{p}conv.weight"), &[64, cin, k]);
+        t.put(format!("{p}conv.weight"), &[512, cin, k]);
         // Group-normed: only the first layer holds a norm.
         if i == 0 {
-            t.norm(format!("{p}layer_norm"), 64);
+            t.norm(format!("{p}layer_norm"), 512);
         }
-        cin = 64;
+        cin = 512;
     }
     t.norm("feature_projection.layer_norm", cin);
     t.biased("feature_projection.projection", h, cin);
@@ -276,7 +276,7 @@ fn wav2vec2_reads_a_release_whole() {
     );
     t.put(format!("{pos}bias"), &[h]);
     t.norm("encoder.layer_norm", h);
-    for l in 0..2 {
+    for l in 0..layers {
         let p = format!("encoder.layers.{l}.");
         t.norm(format!("{p}layer_norm"), h);
         t.norm(format!("{p}final_layer_norm"), h);
@@ -288,7 +288,7 @@ fn wav2vec2_reads_a_release_whole() {
     }
     t.under("");
     t.biased("lm_head", vocab, h);
-    reads_whole("wav2vec2.poem", &["size=mini"], &t.release());
+    reads_whole("wav2vec2.poem", &["size=base_960h"], &t.release());
 }
 
 /// How a release names a FastConformer.
@@ -302,11 +302,12 @@ enum Layout {
     Cohere,
 }
 
-/// A FastConformer encoder of `layers` layers, `d` wide, its subsampler's
-/// `ch` channels over `bands` bands, as `layout` names it.
+/// A FastConformer encoder of `layers` layers, `d` wide (8 heads, its FFNs
+/// `4 d`), its subsampler's `ch` channels over `bands` bands, as `layout`
+/// names it.
 fn conformer(t: &mut Tensors, layout: Layout, layers: usize, d: usize, ch: usize, bands: usize) {
-    let heads = 4;
-    let ffn = 2 * d;
+    let heads = 8;
+    let ffn = 4 * d;
     let (sub, stems, out) = match layout {
         Layout::Parakeet => (
             "encoder.subsampling.",
@@ -420,33 +421,33 @@ fn transducer(t: &mut Tensors, d: usize, dd: usize, vocab: usize, outs: usize) {
 #[test]
 fn parakeet_reads_a_release_whole() {
     let mut t = Tensors::new("");
-    conformer(&mut t, Layout::Parakeet, 2, 256, 64, 16);
-    transducer(&mut t, 256, 256, 4096, 4096 + 5);
-    reads_whole("parakeet.poem", &["size=mini"], &t.release());
+    conformer(&mut t, Layout::Parakeet, 24, 1024, 256, 16);
+    transducer(&mut t, 1024, 640, 8193, 8193 + 5);
+    reads_whole("parakeet.poem", &["size=tdt_0p6b_v3"], &t.release());
 }
 
 #[test]
 fn nemotron_asr_reads_a_release_whole() {
-    let (d, prompts, ffn) = (256, 16, 128);
+    let (d, prompts, ffn) = (1024, 128, 2048);
     let mut t = Tensors::new("");
-    conformer(&mut t, Layout::Nemotron, 2, d, 64, 17);
+    conformer(&mut t, Layout::Nemotron, 24, d, 256, 17);
     t.biased("prompt_projector.linear_1", ffn, d + prompts);
     t.biased("prompt_projector.linear_2", d, ffn);
-    transducer(&mut t, d, 256, 4096, 4096);
-    reads_whole("nemotron_asr.poem", &["size=mini"], &t.release());
+    transducer(&mut t, d, 640, 13_088, 13_088);
+    reads_whole("nemotron_asr.poem", &["size=0p6b"], &t.release());
 }
 
 #[test]
 fn cohere_transcribe_reads_a_release_whole() {
-    let (d, dd, ffn, vocab) = (256, 256, 512, 4096);
+    let (d, dd, ffn, vocab, layers) = (1280, 1024, 4096, 16_384, 8);
     let mut t = Tensors::new("");
-    conformer(&mut t, Layout::Cohere, 2, d, 64, 16);
+    conformer(&mut t, Layout::Cohere, 48, d, 256, 16);
     t.biased("encoder_decoder_proj", dd, d);
     t.under("transf_decoder.");
     t.put("_embedding.token_embedding.weight", &[vocab, dd]);
     t.put("_embedding.position_embedding.pos_enc", &[1024, dd]);
     t.norm("_embedding.layer_norm", dd);
-    for l in 0..2 {
+    for l in 0..layers {
         let p = format!("_decoder.layers.{l}.");
         for n in ["layer_norm_1", "layer_norm_2", "layer_norm_3"] {
             t.norm(format!("{p}{n}"), dd);
@@ -462,5 +463,5 @@ fn cohere_transcribe_reads_a_release_whole() {
     t.norm("_decoder.final_layer_norm", dd);
     t.under("");
     t.biased("log_softmax.mlp.layer0", vocab, dd);
-    reads_whole("cohere_transcribe.poem", &["size=mini"], &t.release());
+    reads_whole("cohere_transcribe.poem", &["size=2b"], &t.release());
 }

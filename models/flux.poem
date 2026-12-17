@@ -10,11 +10,13 @@
 # dtypes. Read from a diffusers pipeline or BFL's (ComfyUI's) single file.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
-load("./lib/mlp.poem", "gating", "glu")
-load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head")
+load("./lib/nn.poem", "rmsnorm_head")
 load("./lib/norm.poem", "layernorm_no_scale")
-load("./lib/schedules.poem", "pinned_flow_sigmas", "resolution_shifted_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "pinned_flow_sigmas", "resolution_shifted_flow_sigmas")
+load("./lib/sizes.poem", "sized")
+load("./lib/text_encoders.poem", "clip_encoder", "t5_encoder")
 load("./lib/text_tokenizers.poem", "CLIP_L_TOKENIZER", "T5_TOKENIZER")
+load("./lib/vae.poem", "vae")
 
 def encoding(reading, tokenizer, tokens, output = "hidden", rows = "all"):
     """A prompt as the text reading `reading` writes it, for a guest to
@@ -194,227 +196,6 @@ def denoiser(c):
 
     return module(s, forward)
 
-def clip_layer(hidden, heads, head_dim, inter, eps, kv):
-    """CLIP-L causal text encoder layer with QuickGELU MLP."""
-    sm_scale = f32(1.0 / f32(sqrt(head_dim)))
-    s = struct(
-        norm1 = layernorm(hidden, eps = eps),
-        q = linear(hidden, hidden, group = "proj", bias = True),
-        k = linear(hidden, hidden, group = "proj", bias = True),
-        v = linear(hidden, hidden, group = "proj", bias = True),
-        o = linear(hidden, hidden, group = "proj", bias = True),
-        norm2 = layernorm(hidden, eps = eps),
-        fc1 = linear(hidden, inter, group = "proj", bias = True),
-        fc2 = linear(inter, hidden, group = "proj", bias = True),
-        kv = state([tokens, 2, heads, head_dim], kv),
-    )
-
-    def forward(s, y, arm, plan):
-        pages = arm.kv(s.kv)
-        x = s.norm1(y)
-        ops.attn.kv_append(s.k(x), s.v(x), pages, arm.write_page(s.kv), arm.write_offset(s.kv))
-        o = ops.attn.paged(s.q(x), plan, pages, None, head_dim, heads, sm_scale)
-        y = residual_add(s.o(o), y)
-        h = s.fc1(s.norm2(y)).cast(dtype.f32)
-        h = (h * (h * 1.702).sigmoid()).cast(y.dtype)
-        return residual_add(s.fc2(h), y)
-
-    return module(s, forward)
-
-def clip_encoder(c, kv):
-    """CLIP-L pooled text encoder."""
-    s = struct(
-        embed = embed(c.clip_vocab, c.clip_hidden, group = "proj"),
-        pos_embed = weight([c.clip_max_pos, c.clip_hidden], dtype.bf16),
-        layers = [
-            clip_layer(c.clip_hidden, c.clip_heads, c.clip_head_dim, c.clip_inter, c.clip_eps, kv)
-            for _ in range(c.clip_layers)
-        ],
-        final_norm = layernorm(c.clip_hidden, eps = c.clip_eps),
-    )
-
-    def forward(s, arm):
-        plan = ops.attn.plan(arm, c.clip_heads, c.clip_heads, c.clip_head_dim, None)
-        pos = ops.gather.embed(arm.positions(), s.pos_embed, c.clip_max_pos)
-        y = residual_add(pos, s.embed(arm.tokens()))
-        for layer in s.layers:
-            y = layer(y, arm, plan)
-        out = s.final_norm(y)
-        output("hidden", out)
-        return out
-
-    return module(s, forward)
-
-def t5_layer(hidden, heads, head_dim, inter, max_tokens, eps):
-    """T5-v1.1-XXL bidirectional encoder layer with shared relative-bucket bias and GeGLU."""
-    inner = heads * head_dim
-    s = struct(
-        attn_norm = rmsnorm(hidden, eps = eps),
-        q = linear(hidden, inner, group = "proj"),
-        k = linear(hidden, inner, group = "proj"),
-        v = linear(hidden, inner, group = "proj"),
-        o = linear(inner, hidden, group = "proj"),
-        ffn_norm = rmsnorm(hidden, eps = eps),
-        wi_0 = linear(hidden, inter, group = "proj"),
-        wi_1 = linear(hidden, inter, group = "proj"),
-        wo = linear(inter, hidden, group = "proj"),
-    )
-
-    def forward(s, y, rows, table):
-        x = s.attn_norm(y)
-        o = ops.attn.ragged(
-            ops.gather.pack_rows(s.q(x), rows.perm),
-            ops.gather.pack_rows(s.k(x), rows.perm),
-            ops.gather.pack_rows(s.v(x), rows.perm),
-            rows.csr,
-            rows.csr,
-            head_dim,
-            1.0,
-            ops.attn.relative_bias(table, max_tokens),
-        )
-        y = residual_add(s.o(ops.gather.unpack_rows(o, rows.perm)), y)
-        x = s.ffn_norm(y)
-        act = glu(s.wi_0(x), gating.geglu_tanh(), up = s.wi_1(x))
-        return residual_add(s.wo(act), y)
-
-    return module(s, forward)
-
-def t5_encoder(c):
-    """T5-v1.1-XXL text encoder with layer-0 shared relative attention bias."""
-    s = struct(
-        embed = embed(c.t5_vocab, c.t5_hidden, group = "proj"),
-        rel_bias = weight([c.t5_buckets, c.t5_heads]),
-        layers = [
-            t5_layer(c.t5_hidden, c.t5_heads, c.t5_head_dim, c.t5_inter, c.t5_max_tokens, c.t5_eps)
-            for _ in range(c.t5_layers)
-        ],
-        final_norm = rmsnorm(c.t5_hidden, eps = c.t5_eps),
-    )
-
-    def forward(s, arm):
-        rows = struct(perm = arm.row_permutation(), csr = arm.lane_indptr())
-        table = ops.elemwise.relative_bucket_bias(arm, s.rel_bias, c.t5_max_tokens, c.t5_buckets, 128.0, True)
-        y = s.embed(arm.tokens())
-        for layer in s.layers:
-            y = layer(y, rows, table)
-        out = s.final_norm(y)
-        output("hidden", out)
-        return out
-
-    return module(s, forward)
-
-def group_norm(ch, groups, eps):
-    s = struct(w = weight([ch], dtype.f32), bias = weight([ch], dtype.f32))
-
-    def forward(s, x, grid, silu = False):
-        return ops.conv.group_norm(x, grid, groups, s.w, s.bias, eps, silu)
-
-    return module(s, forward)
-
-def vae_resnet(c_in, c_out, groups, eps):
-    shape3 = conv([3, 3], [1, 1], [1, 1])
-    shape1 = conv([1, 1], [1, 1], [0, 0])
-    s = struct(
-        norm1 = group_norm(c_in, groups, eps),
-        conv1 = conv3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
-        norm2 = group_norm(c_out, groups, eps),
-        conv2 = conv3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
-        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
-    )
-
-    def forward(s, x, grid):
-        h = s.conv1(s.norm1(x, grid, True), grid, shape3)[0]
-        h = s.conv2(s.norm2(h, grid, True), grid, shape3)[0]
-        skip = s.shortcut(x, grid, shape1)[0] if s.shortcut != None else x
-        return ops.elemwise.add(skip, h)
-
-    return module(s, forward)
-
-def vae_mid(ch, groups, eps):
-    sm_scale = f32(1.0 / f32(sqrt(ch)))
-    s = struct(
-        res0 = vae_resnet(ch, ch, groups, eps),
-        norm = group_norm(ch, groups, eps),
-        q = linear(ch, ch, dtype.bf16, bias = True),
-        k = linear(ch, ch, dtype.bf16, bias = True),
-        v = linear(ch, ch, dtype.bf16, bias = True),
-        out = linear(ch, ch, dtype.bf16, bias = True),
-        res1 = vae_resnet(ch, ch, groups, eps),
-    )
-
-    def forward(s, x, grid):
-        h = s.res0(x, grid)
-        n = s.norm(h, grid, False)
-        h = ops.elemwise.add(h, s.out(ops.attn.voxel(s.q(n), s.k(n), s.v(n), grid, sm_scale)))
-        return s.res1(h, grid)
-
-    return module(s, forward)
-
-def vae(c):
-    """FLUX.1 16-channel AutoencoderKL VAE without quant/post-quant convolutions."""
-    top = c.vae_blocks[-1]
-    shape3 = conv([3, 3], [1, 1], [1, 1])
-    shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
-    up_res, up_conv = [], []
-    c_prev = top
-    for i, ch in enumerate(reversed(c.vae_blocks)):
-        stage = []
-        for _ in range(c.vae_layers_per_block + 1):
-            stage.append(vae_resnet(c_prev, ch, c.vae_groups, c.eps))
-            c_prev = ch
-        up_res.append(stage)
-        up_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
-    dn_res, dn_conv = [], []
-    c_prev = c.vae_blocks[0]
-    for i, ch in enumerate(c.vae_blocks):
-        stage = []
-        for _ in range(c.vae_layers_per_block):
-            stage.append(vae_resnet(c_prev, ch, c.vae_groups, c.eps))
-            c_prev = ch
-        dn_res.append(stage)
-        dn_conv.append(conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if i + 1 < len(c.vae_blocks) else None)
-    s = struct(
-        dec_in = conv3d(c.latent_ch, top, 9, dtype.bf16, bias = dtype.f32),
-        dec_mid = vae_mid(top, c.vae_groups, c.eps),
-        dec_up_res = up_res,
-        dec_up_conv = up_conv,
-        dec_norm = group_norm(c.vae_blocks[0], c.vae_groups, c.eps),
-        dec_out = conv3d(c.vae_blocks[0], 3, 9, dtype.bf16, bias = dtype.f32),
-        enc_in = conv3d(3, c.vae_blocks[0], 9, dtype.bf16, bias = dtype.f32),
-        enc_dn_res = dn_res,
-        enc_dn_conv = dn_conv,
-        enc_mid = vae_mid(top, c.vae_groups, c.eps),
-        enc_norm = group_norm(top, c.vae_groups, c.eps),
-        enc_out = conv3d(top, 2 * c.latent_ch, 9, dtype.bf16, bias = dtype.f32),
-    )
-
-    def forward(s, decode_arm, encode_arm):
-        dgrid = decode_arm.grid()
-        z = decode_arm.input("latents", dtype.bf16, "voxel", c.latent_ch)
-        z = (z.cast(dtype.f32) * (1.0 / c.vae_scale) + c.vae_shift).cast(z.dtype)
-        h = s.dec_mid(s.dec_in(z, dgrid, shape3)[0], dgrid)
-        for stage, upc in zip(s.dec_up_res, s.dec_up_conv):
-            for res in stage:
-                h = res(h, dgrid)
-            if upc != None:
-                h, dgrid = ops.conv.upsample_nearest(h, dgrid, [1, 2, 2], False)
-                h = upc(h, dgrid, shape3)[0]
-        output("pixels", s.dec_out(s.dec_norm(h, dgrid, True), dgrid, shape3)[0], grid = dgrid)
-
-        egrid = encode_arm.grid()
-        eh = s.enc_in(encode_arm.input("pixels", dtype.bf16, "voxel", 3), egrid, shape3)[0]
-        for stage, dnc in zip(s.enc_dn_res, s.enc_dn_conv):
-            for res in stage:
-                eh = res(eh, egrid)
-            if dnc != None:
-                eh, egrid = dnc(eh, egrid, shape_down)
-        eh = s.enc_out(s.enc_norm(s.enc_mid(eh, egrid), egrid, True), egrid, shape3)[0]
-        mean, _ = ops.gather.split_cols(eh, c.latent_ch)
-        ez = ((mean.cast(dtype.f32) - c.vae_shift) * c.vae_scale).cast(mean.dtype)
-        output("pixels", ez, grid = egrid)
-
-    return module(s, forward)
-
 def flow_pinned(c):
     """The `c.steps` sigmas of the flow at shift `c.shift`."""
     n = max(c.steps, 1)
@@ -430,12 +211,11 @@ def flux(c, kv = dtype.bf16):
         fail("plain MHA: heads * head_dim must equal dim")
     s = struct(
         dit = denoiser(c),
-        te = t5_encoder(c),
-        clip = clip_encoder(c, kv),
-        vae = vae(c),
-        # A miniature's encoders embed too few rows to spell the releases' pieces.
-        tokenizer = CLIP_L_TOKENIZER if c.clip_vocab >= 49408 else None,
-        tokenizer_2 = T5_TOKENIZER if c.t5_vocab >= 32100 else None,
+        te = t5_encoder(c.t5_vocab, c.t5_hidden, c.t5_heads, c.t5_head_dim, c.t5_inter, c.t5_layers, c.t5_buckets, c.t5_max_tokens, c.t5_eps),
+        clip = clip_encoder(c.clip_vocab, c.clip_hidden, c.clip_heads, c.clip_head_dim, c.clip_inter, c.clip_layers, c.clip_max_pos, c.clip_eps, kv),
+        vae = vae(c.latent_ch, c.vae_blocks, c.vae_layers_per_block, c.vae_groups, c.eps, c.vae_scale, shift = c.vae_shift),
+        tokenizer = CLIP_L_TOKENIZER,
+        tokenizer_2 = T5_TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -445,36 +225,31 @@ def flux(c, kv = dtype.bf16):
         reading = lambda name: inputs.on(fact.switch("reading", name))
         if getattr(c, "shift_seq", None) != None:
             # The release's resolution-dependent shift over its 2×2-patched tokens.
-            resolution_shifted_flow_sigmas(reading("schedule"), 64, 4, c.shift_seq, c.shift_range, 1000)
+            resolution_shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, 4, c.shift_seq, c.shift_range, TRAIN_STEPS)
         else:
-            pinned_flow_sigmas(reading("schedule"), 64, flow_pinned(c), 1000)
+            pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, flow_pinned(c), TRAIN_STEPS)
         s.te(reading("text"))
         s.clip(reading("clip"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
 
     # A prompt is T5's rows, cut or padded to the release's length, and
-    # CLIP-L's pooled at its end of text: each read in its own tokenizer, so
-    # a miniature, which has none, states neither.
-    reads_text = s.tokenizer != None and s.tokenizer_2 != None
-    meta = {
-        "latent": {
-            "channels": c.latent_ch,
-            "spatial_compression": 8,
-            "temporal_compression": 1,
-            "first_frames": 1,
-        },
-    }
-    if reads_text:
-        meta["conditions"] = [
-            {"input": "context", "blocks": [[encoding("text", "tokenizer_2", c.prompt_tokens)]]},
-            {"input": "pooled", "blocks": [[encoding("clip", "tokenizer", c.clip_max_pos, rows = "end")]]},
-        ]
+    # CLIP-L's pooled at its end of text: each read in its own tokenizer.
     return program(
         s,
         forward,
-        dims = c,
-        meta = meta,
+        meta = {
+            "latent": {
+                "channels": c.latent_ch,
+                "spatial_compression": 8,
+                "temporal_compression": 1,
+                "first_frames": 1,
+            },
+            "conditions": [
+                {"input": "context", "blocks": [[encoding("text", "tokenizer_2", c.prompt_tokens)]]},
+                {"input": "pooled", "blocks": [[encoding("clip", "tokenizer", c.clip_max_pos, rows = "end")]]},
+            ],
+        },
     )
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
@@ -572,56 +347,15 @@ SIZES = {
         vae_scale = 0.3611,
         vae_shift = 0.1159,
     ),
-    # FLUX.1's miniature: narrow, two blocks of each kind, two-layer encoders.
-    "mini": struct(
-        layers = 2,
-        vocab = 0,
-        dim = 256,
-        heads = 2,
-        head_dim = 128,
-        inter = 1024,
-        latent_ch = 16,
-        patch = 2,
-        context_in = 128,
-        pooled_in = 128,
-        double_blocks = 2,
-        single_blocks = 2,
-        guidance_embeds = True,
-        rope_dims = [16, 56, 56, 0],
-        rope_theta = 10000.0,
-        eps = 1e-6,
-        shift = 3.0,
-        steps = 4,
-        clip_vocab = 1024,
-        clip_hidden = 128,
-        clip_heads = 2,
-        clip_head_dim = 64,
-        clip_inter = 256,
-        clip_layers = 2,
-        clip_max_pos = 77,
-        clip_eps = 1e-5,
-        t5_vocab = 1024,
-        t5_hidden = 128,
-        t5_heads = 2,
-        t5_head_dim = 64,
-        t5_inter = 256,
-        t5_layers = 2,
-        t5_buckets = 32,
-        t5_max_tokens = 64,
-        # The T5 ids a prompt is cut or padded to, as the release's pipeline reads one.
-        prompt_tokens = 64,
-        t5_eps = 1e-6,
-        vae_blocks = [32, 32, 32, 32],
-        vae_layers_per_block = 1,
-        vae_groups = 8,
-        vae_scale = 0.3611,
-        vae_shift = 0.1159,
-    ),
 }
 
-def model(size = "dev", kv_dtype = None):
+def config(size = "dev", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("FLUX.1", SIZES, size, overrides = overrides)
+
+def model(size = "dev", kv_dtype = None, **overrides):
     """FLUX.1 of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    if size not in SIZES:
-        fail("FLUX.1 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return flux(SIZES[size], kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return flux(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

@@ -46,8 +46,7 @@ fn up<T: Copy>(values: &[T]) -> Buffer {
 #[test]
 fn an_expert_parallel_wire_carries_tokens_out_and_back() {
     let _alone = crate::alone();
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let world = ranks();

@@ -1,7 +1,7 @@
 #![cfg(all(feature = "device", feature = "cuda"))]
 
 //! Poem 3.0 Phase 4 live-GPU end-to-end continual synthesis & hot-swap test:
-//! 1. Boots `qwen35(size=micro)` with `synth_regions = false` (`synth_anchors = false`),
+//! 1. Boots `qwen3(layers=2,size=0p6b)` with `synth_regions = false` (`synth_anchors = false`),
 //!    CUDA Graphs armed, and captures baseline prefill + decode logits & `cover_fingerprint`.
 //! 2. Profiles uncovered canonical subgraphs with [`poem_exec::profile::profile_uncovered`].
 //! 3. Synthesizes `Binding::SynthRegion` covers out of band, loads `Regions`, and validates a
@@ -223,16 +223,15 @@ fn run_nan_padded_gpu_sanitizer_gate() {
 
 #[test]
 fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 
     // 1. Verify out-of-band NaN-padded GPU Sanitizer Graduation Gate.
     run_nan_padded_gpu_sanitizer_gate();
 
-    // 2. Boot `qwen35(size=micro)` with synth_regions off (uncovered chains).
-    let model = "qwen35(size=micro)";
+    // 2. Boot `qwen3(layers=2,size=0p6b)` with synth_regions off (uncovered chains).
+    let model = "qwen3(layers=2,size=0p6b)";
     let base_trace =
         poem_compiler::catalog::trace_of(model, Dtype::Bf16, Dtype::Bf16, Platform::Cuda);
     let dir = std::env::temp_dir().join(format!("pie-hotswap-{model}-{}", std::process::id()));
@@ -336,7 +335,7 @@ fn a_piepack_hot_swaps_at_step_boundary_after_sanitizer_gate() {
     );
     assert!(
         !regions_map.is_empty(),
-        "continual synthesis should discover synth regions on qwen35(size=micro)"
+        "continual synthesis should discover synth regions on qwen3(layers=2,size=0p6b)"
     );
     let proposed_regions = backend_cuda::synth::Regions::load(
         &proposed_trace,

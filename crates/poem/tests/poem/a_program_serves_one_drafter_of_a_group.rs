@@ -1,4 +1,4 @@
-//! Parts a model serves one at most (`model(..., exclusive = [...])`), its
+//! Parts a model serves one at most (`program(..., exclusive = [...])`), its
 //! drafters: a deployment serves the one it names, else the first its
 //! checkpoint holds; two parts of a group may be one field of the state, one
 //! of them without some of what the field holds (EAGLE, the MTP head but for
@@ -40,7 +40,8 @@ def checkpoints(b, s):
     read_weight(b, s.head, "head.weight")
     read_drafts(b, s)
 
-MODEL = model(
+def model():
+    return program(
     struct(
         embed = embed(64, 16),
         head = linear(16, 64),
@@ -60,7 +61,7 @@ MODEL = model(
 )
 "#;
 
-const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.star");
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.poem");
 
 fn program(entry: &str) -> anyhow::Result<Program> {
     let source = Source::files([("m.poem", entry), ("lib/checkpoints.poem", CHECKPOINTS)])?;

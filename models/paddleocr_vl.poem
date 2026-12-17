@@ -7,13 +7,14 @@
 # precisions hold them; imported to a target, the table, the head and the
 # tower stay at the compute dtype. Its kv rows are kept at the `kv_dtype` it
 # is given, else at the deployment's kv dtype. A release is read onto it by
-# `importers/paddleocr_vl.star`.
+# `importers/paddleocr_vl.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "layernorm", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
+load("./lib/sizes.poem", "sized")
 
 # ERNIE 4.5's tokenizer: SentencePiece-style BPE over `▁`-marked spaces,
 # bytes it cannot spell as `<0xNN>` pieces; the markers text and stills are
@@ -157,14 +158,13 @@ def decoder_layer(c):
 
     return module(s, forward)
 
-def paddleocr_vl(c, layers = None):
+def paddleocr_vl(c):
     """The PaddleOCR-VL model of dimensions `c`, `layers` deep (`c.layers`
     if none), its vision tower the part `vision`."""
-    layers = layers or c.layers
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = linear(c.hidden, c.vocab, group = "head"),
-        layers = [decoder_layer(c) for _ in range(layers)],
+        layers = [decoder_layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tower = vision_tower(c.vision, c.hidden),
         tokenizer = TOKENIZER,
@@ -191,7 +191,6 @@ def paddleocr_vl(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
@@ -213,29 +212,16 @@ SIZES = {
         mrope_sections = [16, 24, 24],
         vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304, grid_side = 27, eps = 1e-6, proj_eps = 1e-5),
     ),
-    # PaddleOCR-VL's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
-    "mini": struct(
-        vocab = 32768,
-        hidden = 512,
-        layers = 4,
-        q_heads = 8,
-        kv_heads = 2,
-        head_dim = 128,
-        inter = 1024,
-        theta = 500000.0,
-        eps = 1e-5,
-        mrope_sections = [16, 24, 24],
-        vision = struct(depth = 4, hidden = 512, heads = 8, inter = 1024, grid_side = 16, eps = 1e-6, proj_eps = 1e-5),
-    ),
 }
 
-def model(size = "1p8", layers = None, kv_dtype = None):
+def config(size = "1p8", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("PaddleOCR-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "1p8", layers = None, kv_dtype = None, **overrides):
     """PaddleOCR-VL of the size `size` names (`SIZES`), `layers` deep where
-    given (a miniature reading its checkpoint's first ones), its kv rows at
+    given (reading its checkpoint's first ones), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("PaddleOCR-VL is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
-    return paddleocr_vl(c, layers = layers)
+    return paddleocr_vl(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

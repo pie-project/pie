@@ -1,5 +1,5 @@
-# InfiX-V1 as a program: `model(size)` is the model of a size
-# (`SIZES`), `infix(c)` that of dimensions `c`; importers/infix.star reads
+# InfiX-V1 as a program: `model(size, layers)` is the model of a size
+# (`SIZES`), `infix(c)` that of dimensions `c`; importers/infix.poem reads
 # its releases. Hybrid full GQA and
 # asymmetric sliding-window GQA (q/k and v of their own widths, padded to
 # one head width), each with per-head QK RMSNorm, partial RoPE and learned
@@ -14,6 +14,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/peft.poem", "residual_lora")
+load("./lib/sizes.poem", "sized")
 
 # InfiX-V1's tokenizer: byte-level BPE, its 128000 merges' vocabulary then
 # 1280 added tokens, each pinned where the release spells it (800 numbered
@@ -205,14 +206,13 @@ def decoder_layer(l, c):
     return module(s, forward)
 
 def infix(c):
-    """The InfiX-V1 model of dimensions `c`; the release's tokenizer unless
-    `c.tokenizer` states another (or none)."""
+    """The InfiX-V1 model of dimensions `c`."""
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = linear(c.hidden, c.vocab, group = "head"),
         layers = [decoder_layer(l, c) for l in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
-        tokenizer = getattr(c, "tokenizer", TOKENIZER),
+        tokenizer = TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -266,43 +266,15 @@ SIZES = {
         swiglu_limit = 16.0,
         eps = 1e-5,
     ),
-    # InfiX-V1's miniature: four layers at narrower widths, the first full
-    # attention and dense, the rest sliding over sixteen routed experts, eight a
-    # token, the last clamped. Its checkpoint is synthetic: it ships no
-    # tokenizer of its own vocabulary.
-    "v1_mini": struct(
-        vocab = 32768,
-        hidden = 2048,
-        layers = 4,
-        q_heads = 16,
-        kv_heads = 4,
-        head_dim = 128,
-        swa_q_heads = 16,
-        swa_kv_heads = 4,
-        swa_qk_dim = 192,
-        swa_v_dim = 128,
-        swa_padded = 256,
-        rotary_dim = 64,
-        theta = 10000000.0,
-        swa_theta = 50000.0,
-        window = 512,
-        full_layers = [0],
-        dense_layers = 1,
-        dense_inter = 4096,
-        experts = 16,
-        top_k = 8,
-        moe_inter = 512,
-        shared_inter = 512,
-        scaling = 2.0,
-        limit_from_layer = 3,
-        swiglu_limit = 16.0,
-        eps = 1e-5,
-        tokenizer = None,
-    ),
 }
 
-def model(size = "v1"):
-    """InfiX-V1 of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("InfiX-V1 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return infix(SIZES[size])
+def config(size = "v1", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("InfiX-V1", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "v1", layers = None, **overrides):
+    """InfiX-V1 of the size `size` names (`SIZES`), `layers` deep where given
+    (a miniature reading its checkpoint's first layers)."""
+    return infix(config(size = size, layers = layers, **overrides))

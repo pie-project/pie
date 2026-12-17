@@ -33,8 +33,7 @@ fn floats(raw: &[u8]) -> Vec<f32> {
 
 #[test]
 fn a_floor_launch_lands_the_rows_its_staged_window_names() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let device = backend_cuda::device::Context::bind(0, None).expect("bind cuda device 0");

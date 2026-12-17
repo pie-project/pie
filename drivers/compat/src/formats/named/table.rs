@@ -1,6 +1,7 @@
 //! The Python and JavaScript SDKs' chat formats: this module's, written out
-//! as data (`formats.json` in each SDK's package). The test here writes the
-//! table from the formats and checks the SDKs ship it as written; set
+//! as data (`formats.json` in the Python SDK's package, which the JavaScript
+//! SDK's build copies). The test here writes the table from the formats and
+//! checks the SDK ships it as written; set
 //! `PIE_WRITE_FORMATS=1` to write it again after a format changes.
 //!
 //! A prompt is its runs, each encoded whole (`encode_marked`), of pieces the
@@ -80,21 +81,21 @@ fn literal_id(literal: &str) -> Option<u32> {
 }
 
 /// Each piece of a run is a token of its own, recorded with its call.
-fn recorded(run: &[(Mark, &str)]) -> Vec<u32> {
+fn recorded(run: &[(Mark, &str)]) -> Result<Vec<u32>, String> {
     let call = CALLS.replace(CALLS.get() + 1);
-    PIECES.with_borrow_mut(|pieces| {
+    Ok(PIECES.with_borrow_mut(|pieces| {
         (run.iter().filter(|(_, text)| !text.is_empty()))
             .map(|(m, text)| {
                 pieces.push((call, *m, (*text).to_string()));
                 PIECE + (pieces.len() - 1) as u32
             })
             .collect()
-    })
+    }))
 }
 
 /// A text encoded whole, unmarked: as a template's own text is read.
 fn recorded_plain(text: &str) -> Vec<u32> {
-    recorded(&[(Mark::Control, text)])
+    recorded(&[(Mark::Control, text)]).unwrap()
 }
 
 /// The runs a recorded prompt's tokens spell: each encoding call's pieces
@@ -118,7 +119,7 @@ fn spelled(tokens: &[u32]) -> Runs {
             }
             runs.last_mut().unwrap().push((Mark::Control, text));
         } else {
-            assert_eq!(tokens, [0], "a prompt of nothing is one token, 0");
+            panic!("{token} is no token a recorded text spells");
         }
     }
     runs
@@ -365,24 +366,18 @@ fn table() -> String {
 }
 
 #[test]
-fn the_sdks_ship_the_formats_as_written() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let shipped = [
-        root.join("packages/python/inferlet/src/inferlet/formats.json"),
-        root.join("packages/javascript/inferlet/src/formats.json"),
-    ];
+fn the_sdk_ships_the_formats_as_written() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/python/inferlet/src/inferlet/formats.json");
     let written = table();
-    let write = std::env::var_os("PIE_WRITE_FORMATS").is_some();
-    for path in shipped {
-        if write {
-            std::fs::write(&path, &written).unwrap();
-            continue;
-        }
-        let shipped = std::fs::read_to_string(&path).unwrap_or_default();
-        assert!(
-            shipped == written,
-            "{} is not the formats as written; run this test with PIE_WRITE_FORMATS=1",
-            path.display()
-        );
+    if std::env::var_os("PIE_WRITE_FORMATS").is_some() {
+        std::fs::write(&path, &written).unwrap();
+        return;
     }
+    let shipped = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        shipped == written,
+        "{} is not the formats as written; run this test with PIE_WRITE_FORMATS=1",
+        path.display()
+    );
 }

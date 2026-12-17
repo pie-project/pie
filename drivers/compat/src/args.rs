@@ -23,9 +23,6 @@
 
 use serde_json::{Map, Value};
 
-/// Where an operator finds the format of a model.
-pub const TABLE: &str = "drivers/README.md lists each model's";
-
 /// A driver's `args` as it reads them. What it has not read by
 /// [`Args::finish`] is refused by name.
 #[derive(Clone, Debug)]
@@ -74,7 +71,7 @@ impl Args {
     pub fn format<T: Clone>(&mut self, formats: &[(&str, T)]) -> Result<T, String> {
         self.stated_format(formats)?.ok_or_else(|| {
             format!(
-                "the {} driver needs `args.format`: {}; {TABLE}",
+                "the {} driver needs `args.format`, the chat format of the model it serves: {}",
                 self.driver,
                 one_of(formats)
             )
@@ -96,7 +93,7 @@ impl Args {
             .map(|(_, format)| Some(format.clone()))
             .ok_or_else(|| {
                 format!(
-                    "the {} driver's `args.format` is {}, not {stated}; {TABLE}",
+                    "the {} driver's `args.format` is {}, not {stated}",
                     self.driver,
                     one_of(formats)
                 )
@@ -242,23 +239,21 @@ mod tests {
         for (args, said) in [
             (
                 json!({}),
-                "the example driver needs `args.format`: \"a\", \"b\" or \"c\"; \
-                 drivers/README.md lists each model's",
+                "the example driver needs `args.format`, the chat format of the model it \
+                 serves: \"a\", \"b\" or \"c\"",
             ),
             (
                 json!(null),
-                "the example driver needs `args.format`: \"a\", \"b\" or \"c\"; \
-                 drivers/README.md lists each model's",
+                "the example driver needs `args.format`, the chat format of the model it \
+                 serves: \"a\", \"b\" or \"c\"",
             ),
             (
                 json!({"format": "d"}),
-                "the example driver's `args.format` is \"a\", \"b\" or \"c\", not \"d\"; \
-                 drivers/README.md lists each model's",
+                "the example driver's `args.format` is \"a\", \"b\" or \"c\", not \"d\"",
             ),
             (
                 json!({"format": 1}),
-                "the example driver's `args.format` is \"a\", \"b\" or \"c\", not 1; \
-                 drivers/README.md lists each model's",
+                "the example driver's `args.format` is \"a\", \"b\" or \"c\", not 1",
             ),
             (
                 json!({"format": "a", "trims": "no"}),

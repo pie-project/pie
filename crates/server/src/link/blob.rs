@@ -1,9 +1,7 @@
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
+use client::route::BLOBS_PATH;
 use fabric::gateway::BlobRef;
-
-/// Where a gateway serves the bodies it holds for in-flight requests.
-const BLOBS_PATH: &str = "/_pie/blobs";
 
 /// The bytes of `blob` from the gateway replica holding it, asked for once:
 /// any answer but the blob fails by the blob and the status, a 502 as any

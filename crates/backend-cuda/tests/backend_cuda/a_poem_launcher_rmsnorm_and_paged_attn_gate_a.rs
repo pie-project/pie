@@ -3,7 +3,7 @@
 //! Phase K1 Hard Exit Gate on L40S GPU:
 //! 1. Verifies `fused.rmsnorm` executes via `kernels/cuda/elemwise/{elemwise.poem,norm.cu}`
 //!    (`KernelImpl::PoemConfigure` + NVRTC JIT, with `"fused.rmsnorm"` deleted from
-//!    `backend-cuda`'s `try_pack_cover`) on `qwen35(size=micro)` with CUDA Graphs armed,
+//!    `backend-cuda`'s `try_pack_cover`) on `qwen3(layers=2,size=0p6b)` with CUDA Graphs armed,
 //!    passing Gate A (`min_row_cos >= 0.9999`) against `backend-cpu` oracle.
 //! 2. Verifies `attn.paged` (`kernels/cuda/attn/{attn.poem,paged.cu}`) configures via
 //!    `eval_configure_variants`, compiles via `backend_cuda::jit::compile_nvrtc`, executes
@@ -119,8 +119,7 @@ fn write_checkpoint(path: &Path, trace: &Trace) -> std::collections::HashMap<Str
 
 #[test]
 fn a_poem_launcher_rmsnorm_runs_end_to_end_with_cuda_graph_gate_a() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 
@@ -143,7 +142,7 @@ fn a_poem_launcher_rmsnorm_runs_end_to_end_with_cuda_graph_gate_a() {
     let ckpt = dir.join("qwen3-micro.zt");
 
     let trace = poem_compiler::catalog::trace_of(
-        "qwen35(size=micro)",
+        "qwen3(layers=2,size=0p6b)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,
@@ -223,7 +222,7 @@ fn a_poem_launcher_rmsnorm_runs_end_to_end_with_cuda_graph_gate_a() {
         .count();
     assert!(
         rms_covers > 0,
-        "qwen35(size=micro) must bind fused.rmsnorm covers (executed via PoemConfigure + norm.cu)"
+        "qwen3(layers=2,size=0p6b) must bind fused.rmsnorm covers (executed via PoemConfigure + norm.cu)"
     );
     assert!(
         !gpu.armed_buckets().is_empty(),
@@ -249,7 +248,7 @@ fn a_poem_launcher_rmsnorm_runs_end_to_end_with_cuda_graph_gate_a() {
         .remove(0);
     assert!(
         gpu.attn_paged_dispatches() > 0,
-        "qwen35(size=micro) serving must dispatch attn.paged through Tier-1 PoemConfigure Run path"
+        "qwen3(layers=2,size=0p6b) serving must dispatch attn.paged through Tier-1 PoemConfigure Run path"
     );
 
     // 4. Compare against `fuse_chains = false` (same CUDA matmul/attn, NO fused.rmsnorm)
@@ -452,8 +451,7 @@ fn cpu_paged_attn_ref(
 
 #[test]
 fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
 
@@ -984,8 +982,7 @@ fn a_poem_paged_attn_step_prepare_once_and_all_regimes_gate_a_with_cuda_graph() 
 
 #[test]
 fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping L40S P2 test: no CUDA device");
+    if !crate::common::require_device() {
         return;
     }
     let device = Context::bind(0, None).expect("bind GPU 0");
@@ -1439,8 +1436,7 @@ fn p2_vectorized_uint4_elemwise_gate_a_and_l40s_bench() {
 
 #[test]
 fn a_real_qwen3_serving_dispatches_attn_paged_with_greedy_and_throughput() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device");
+    if !crate::common::require_device() {
         return;
     }
     let hf_dir = std::env::var_os("PIE_TEST_QWEN3_06B_DIR")

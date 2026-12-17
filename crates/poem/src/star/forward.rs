@@ -47,6 +47,12 @@ pub(crate) fn dsl<R>(what: &str, op: impl FnOnce() -> R) -> anyhow::Result<R> {
         .map_err(|panic| anyhow::anyhow!("{what}: {}", panic_message(&*panic)))
 }
 
+/// [`dsl`] of an op that refuses its arguments with an error of its own,
+/// named by `what` as a panic is.
+pub(crate) fn dsl_try<R>(what: &str, op: impl FnOnce() -> anyhow::Result<R>) -> anyhow::Result<R> {
+    dsl(what, op)?.map_err(|why| anyhow::anyhow!("{what}: {why:#}"))
+}
+
 /// What a panic said.
 pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
     panic

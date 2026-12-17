@@ -59,7 +59,8 @@ def forward(s, inputs):
         x = ops.elemwise.add(x, l.down(m))
     output("logits", s.head(x))
 
-MODEL = model(s, forward)
+def model():
+    return program(s, forward)
 "#
     );
     let files = [

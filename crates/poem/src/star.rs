@@ -19,21 +19,17 @@ mod paths;
 pub mod pattern;
 mod program;
 mod run;
-pub mod schema;
-mod source;
+pub mod source;
 mod state;
 mod tokenizers;
 mod values;
 
 pub use formats::Shared;
-pub use manifest::{Model, Tokenizer, dtype_of, precision_of};
+pub use manifest::{Model, dtype_of, precision_of};
 pub use media::{Image, Media};
 pub use package::{is_entry, shared_files};
 pub use paths::{AliasOf, aliases, renamed};
 pub use program::{Fit, Holding, Knobs, Program, Shelf, same_lanes};
 pub use run::{Deploy, ImageSpec};
-pub use schema::{
-    AxisRegistry, InstantiatedPackage, Rejection, Schema, SchemaField, SchemaType, SchemaVal,
-};
 pub use source::{Source, normalize};
 pub use values::{precision_word, word};

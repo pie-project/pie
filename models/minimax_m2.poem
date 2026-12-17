@@ -8,73 +8,14 @@
 # Its kv rows are kept at the `kv_dtype` it is given, else at the
 # deployment's kv dtype, e4m3 where it states none.
 #
-# `def model(size, ...)` is the program its arguments name (`-a size=m27`); a
-# release is read onto it by importers/minimax_m2.star.
+# `def model(size, ...)` is the program its arguments name (`-a size=m2p7`); a
+# release is read onto it by importers/minimax_m2.poem.
 
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "attention", "rmsnorm")
-
-# MiniMax's byte-level BPE split: its contractions trailing a cased word,
-# a slash kept after punctuation.
-MINIMAX_SPLIT_REGEX = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-
-# The MiniMax tokenizers' first 52 added tokens, after their 200000 merges'
-# vocabulary: M3's too.
-MINIMAX_SPECIALS = {
-    "]!p~[": 200000,
-    "<fim_prefix>": 200001,
-    "<fim_middle>": 200002,
-    "<fim_suffix>": 200003,
-    "<fim_pad>": 200004,
-    "<reponame>": 200005,
-    "<filename>": 200006,
-    "<gh_stars>": 200007,
-    "<issue_start>": 200008,
-    "<issue_comment>": 200009,
-    "<issue_closed>": 200010,
-    "<jupyter_start>": 200011,
-    "<jupyter_text>": 200012,
-    "<jupyter_code>": 200013,
-    "<jupyter_output>": 200014,
-    "<empty_output>": 200015,
-    "<commit_before>": 200016,
-    "<commit_msg>": 200017,
-    "<commit_after>": 200018,
-    "]~b]": 200019,
-    "[e~[": 200020,
-    "]!d~[": 200021,
-    "<function_call>": 200022,
-    "<code_interpreter>": 200023,
-    "]<]speech[>[": 200024,
-    "]<]image[>[": 200025,
-    "]<]video[>[": 200026,
-    "]<]start of speech[>[": 200027,
-    "]<]end of speech[>[": 200028,
-    "]<]start of image[>[": 200029,
-    "]<]end of image[>[": 200030,
-    "]<]start of video[>[": 200031,
-    "]<]end of video[>[": 200032,
-    "]<]vision pad[>[": 200033,
-    "]~!b[": 200034,
-    "<jupyter_error>": 200035,
-    "<add_file>": 200036,
-    "<delete_file>": 200037,
-    "<rename_file>": 200038,
-    "<edit_file>": 200039,
-    "<commit_message>": 200040,
-    "<empty_source_file>": 200041,
-    "<repo_struct>": 200042,
-    "<code_context>": 200043,
-    "<file_content>": 200044,
-    "<source_files>": 200045,
-    "<pr_start>": 200046,
-    "<review_comment>": 200047,
-    "<filepath>": 200048,
-    "<file_sep>": 200049,
-    "<think>": 200050,
-    "</think>": 200051,
-}
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "MINIMAX_SPECIALS", "MINIMAX_SPLIT_REGEX")
 
 # The MiniMax-M2 tokenizer (one file in M2, M2.5 and M2.7): 54 added tokens.
 TOKENIZER = tokenizer.byte_bpe(
@@ -133,18 +74,17 @@ def layer(c, experts, experts_dtype = None):
 
     return module(s, forward)
 
-def minimax_m2(c, layers = None, experts = None, kv_dtype = None, experts_dtype = None):
-    """The MiniMax-M2 model of dimensions `c`, `layers` deep and `experts`
-    routed experts wide (`c`'s if none: a miniature reads its checkpoint's
-    first layers and experts), its kv rows at the dtype `kv_dtype` names,
+def minimax_m2(c, experts = None, kv_dtype = None, experts_dtype = None):
+    """The MiniMax-M2 model of dimensions `c`, `experts` routed experts wide
+    (`c.experts` if none: a miniature reads its checkpoint's first ones),
+    its kv rows at the dtype `kv_dtype` names,
     its routed banks at the dtype `experts_dtype` names (the deployment's
     where none)."""
-    layers = layers or c.layers
     experts = experts or c.experts
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = linear(c.hidden, c.vocab, group = "head"),
-        layers = [layer(c, experts, getattr(dtype, experts_dtype) if experts_dtype != None else None) for _ in range(layers)],
+        layers = [layer(c, experts, getattr(dtype, experts_dtype) if experts_dtype != None else None) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tokenizer = TOKENIZER,
     )
@@ -165,7 +105,6 @@ def minimax_m2(c, layers = None, experts = None, kv_dtype = None, experts_dtype 
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.e4m3,
         # Over the release's block FP8, e4m3 activations in 1x128 blocks; over an
@@ -178,22 +117,7 @@ def minimax_m2(c, layers = None, experts = None, kv_dtype = None, experts_dtype 
 # M2.5's first four layers and sixteen of its routed experts).
 SIZES = {
     # MiniMax-M2.5 (MiniMaxAI/MiniMax-M2.5): 62 layers of 256 routed experts.
-    "m25": struct(
-        layers = 62,
-        vocab = 200064,
-        hidden = 3072,
-        q_heads = 48,
-        kv_heads = 8,
-        head_dim = 128,
-        rotary_dim = 64,
-        experts = 256,
-        top_k = 8,
-        inter = 1536,
-        theta = 5000000.0,
-        eps = 1e-6,
-    ),
-    # MiniMax-M2.7 (MiniMaxAI/MiniMax-M2.7): M2.5's dimensions, a longer context.
-    "m27": struct(
+    "m2p5": struct(
         layers = 62,
         vocab = 200064,
         hidden = 3072,
@@ -209,13 +133,20 @@ SIZES = {
     ),
 }
 
-def model(size = "m25", layers = None, experts = None, kv_dtype = None, experts_dtype = None):
+# MiniMax-M2.7 (MiniMaxAI/MiniMax-M2.7): M2.5's dimensions, a longer context.
+SIZES["m2p7"] = SIZES["m2p5"]
+
+def config(size = "m2p5", layers = None, experts = None, kv_dtype = None, experts_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("MiniMax-M2", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "m2p5", layers = None, experts = None, kv_dtype = None, experts_dtype = None, **overrides):
     """MiniMax-M2 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts); its kv rows at the dtype
     `kv_dtype` names (`"bf16"`), e4m3 where none; its routed banks at the
     dtype `experts_dtype` names (`"e4m3tile128"`, as released), the
     deployment's where none."""
-    if size not in SIZES:
-        fail("MiniMax-M2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return minimax_m2(SIZES[size], layers = layers, experts = experts, kv_dtype = kv_dtype, experts_dtype = experts_dtype)
+    return minimax_m2(config(size = size, layers = layers, **overrides), experts = experts, kv_dtype = kv_dtype, experts_dtype = experts_dtype)

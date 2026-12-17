@@ -246,8 +246,7 @@ fn logits(arm: Arm, prompt: &[u32]) -> Vec<f32> {
 #[cfg(feature = "cuda")]
 #[test]
 fn a_tiled_projection_answers_what_the_row_major_one_answers() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return;
     }
     let prompt: Vec<u32> = (0..23).map(|t| (t * 37 + 5) % VOCAB).collect();

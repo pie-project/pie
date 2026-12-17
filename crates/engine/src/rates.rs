@@ -1445,9 +1445,9 @@ fn lost(
 /// what it measured: the file keeps every section and key this pie still
 /// reads (a person's own decisions), drops each it does not read (said, by
 /// name), gains `measured` (each key it states replacing the file's) and how
-/// it was measured. The file must read back; a key that comes back short is
-/// said (`lost`) and the file saved all the same, since a load measures what
-/// it lacks. Its path, said.
+/// it was measured. The file must read back whole: one that would not, or
+/// a key of `measured` that would come back short (`lost`), is refused
+/// by name and nothing is written. Its path, said.
 pub fn save_rates(save: &SaveTo<'_>, measured: &profile::rates::Rates) -> Result<String, String> {
     let existing = std::fs::read_to_string(&save.path).ok().map(|text| {
         let (kept, dropped) = save.registry.prune(&text);
@@ -1470,13 +1470,17 @@ pub fn save_rates(save: &SaveTo<'_>, measured: &profile::rates::Rates) -> Result
             save.path.display()
         )
     })?;
-    for (key, wrote, back) in lost(measured, &read.tuned.rates) {
-        tracing::error!(
-            profile = %save.path.display(),
-            "`[rates] {key}`: {wrote} entries written, {back} read back: the next load measures \
-             it again ({})",
+    let short: Vec<String> = lost(measured, &read.tuned.rates)
+        .into_iter()
+        .map(|(key, wrote, back)| format!("`[rates] {key}` ({wrote} entries written, {back} read)"))
+        .collect();
+    if !short.is_empty() {
+        return Err(format!(
+            "{}: the measured rates would not read back whole: {} ({})",
+            save.path.display(),
+            short.join(", "),
             read.skipped_rates.join(", ")
-        );
+        ));
     }
     if let Some(dir) = save.path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;

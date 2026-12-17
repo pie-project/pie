@@ -1,7 +1,7 @@
 // `@pie-project/server`: what `pie serve` boots, inside a Node process.
 //
 //   import { Server } from '@pie-project/server';
-//   const server = await Server.start({ server: { listen: '127.0.0.1:0' }, model: { name: 'default', arch: 'qwen35.poem', weights: './qwen35-0.8b.zt' } });
+//   const server = await Server.start({ model: './qwen35-0.8b.zt', config: { model: { arch: 'qwen35.poem', args: { size: 'd0p8b' } } } });
 //   const client = await server.connect();
 //   ...
 //   await server.shutdown();
@@ -175,8 +175,7 @@ export class Server {
    * (`[model] weights`) and gives the rest of `pie serve`'s config as an
    * object, its architecture in `config.model` (`arch`, `args`); a bare
    * config — TOML text, or an object of the file's shape — is accepted as
-   * well. `server.listen` at port 0 asks the OS
-   * for a free port; `url` says which. Resolves once the engine is serving,
+   * well. Resolves once the engine is serving,
    * with every registered language component installed.
    */
   static async start(options) {

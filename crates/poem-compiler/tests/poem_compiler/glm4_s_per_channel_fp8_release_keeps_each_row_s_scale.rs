@@ -81,7 +81,7 @@ fn release(experts: u64, depth: u64) -> Vec<Held> {
 fn a_routed_bank_at_the_release_s_width_plans() {
     let dir = Scratch::new("glm45-air-fp8-plans");
     write_sparse(&dir.0.join("model.safetensors"), &release(128, 46));
-    if let Err(why) = planned_as_stored("glm4(size=v45_air)", 2, &dir.0) {
+    if let Err(why) = planned_as_stored("glm4(size=v4p5_air)", 2, &dir.0) {
         panic!("GLM-4.5-Air-FP8 imported as stored does not plan: {why}");
     }
 }
@@ -102,7 +102,12 @@ fn a_routed_bank_holds_each_row_s_scale_over_its_spans() {
             value.to_le_bytes()[i % 4]
         });
     }
-    let sink = imported_as_stored("glm4(experts=16,layers=4,size=v45_air)", 2, &dir.0);
+    let sink = imported_as_stored(
+        "glm4(experts=16,layers=4,size=v4p5_air)",
+        2,
+        &dir.0,
+        &["layers.1.mlp.gate", "layers.1.mlp.gate.scales"],
+    );
     let (rows, cols) = (
         usize::try_from(INTER).unwrap(),
         usize::try_from(HIDDEN).unwrap(),
@@ -142,7 +147,7 @@ fn a_routed_bank_holds_each_row_s_scale_over_its_spans() {
 fn a_deployment_at_the_release_s_precision_reads_it_as_stored() {
     let dir = Scratch::new("glm45-air-fp8-target");
     write_sparse(&dir.0.join("model.safetensors"), &release(16, 4));
-    let entry = "glm4(experts=16,layers=4,size=v45_air)";
+    let entry = "glm4(experts=16,layers=4,size=v4p5_air)";
     let stored = contract_as_stored(entry, 2, &dir.0).unwrap_or_else(|e| panic!("{e}"));
     let target = contract_at(entry, poem::Dtype::E4m3g128, 2, &dir.0)
         .unwrap_or_else(|e| panic!("GLM-4.5-Air-FP8 deployed at e4m3g128 does not import: {e}"));

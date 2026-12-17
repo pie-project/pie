@@ -138,7 +138,7 @@ fn a_guest_over_two_lanes_reads_each_lanes_own_row() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let fixture = fixture_of("qwen35(size=micro)", None);
+    let fixture = fixture_of("qwen3(layers=2,size=0p6b)", None);
     let mut shell = load_with(&fixture, CONTEXT);
     let mut vocab = 0;
     for slot in 0..3u32 {

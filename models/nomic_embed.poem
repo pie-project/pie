@@ -1,6 +1,6 @@
 # Modern bidirectional embedders (Nomic Embed, Arctic-Embed L v2.0, GTE
 # multilingual) as a program: `def model(size, ...)` is the program its
-# arguments name (`-a size=nomic_embed_text_v1p5`), `nomic_embed(c)` the model
+# arguments name (`-a size=text_v1p5`), `nomic_embed(c)` the model
 # of dimensions `c`. A post-LayerNorm bidirectional encoder, its attention
 # unmasked over each lane's rows kept at the deployment's kv dtype, positions
 # by NeoX RoPE (`c.rotary`, linearly scaled by `c.rope_factor` where it states
@@ -15,6 +15,7 @@
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm", "swiglu")
 load("./lib/pool.poem", "pooled_embedding")
+load("./lib/sizes.poem", "sized")
 
 # BERT's uncased WordPiece (Nomic Embed's): 30522 ids, its five specials.
 BERT_TOKENIZER = tokenizer.wordpiece(
@@ -119,9 +120,8 @@ def encoder_layer(c):
 
     return module(s, forward)
 
-def nomic_embed(c, layers = None):
-    """The embedder of dimensions `c`, `layers` deep (`c.layers` if none)."""
-    layers = layers or c.layers
+def nomic_embed(c):
+    """The embedder of dimensions `c`."""
     pos_len = c.max_pos - c.pos_offset
     rope_cfg = {"rope_type": "linear", "factor": c.rope_factor} if (c.rotary and c.rope_factor > 0.0) else None
     s = struct(
@@ -129,7 +129,7 @@ def nomic_embed(c, layers = None):
         pos_embed = None if c.rotary else weight([pos_len, c.hidden]),
         tok_type_bias = weight([c.hidden]),
         emb_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps),
-        layers = [encoder_layer(c) for _ in range(layers)],
+        layers = [encoder_layer(c) for _ in range(c.layers)],
         tokenizer = getattr(c, "tokenizer", None) or BERT_TOKENIZER,
     )
 
@@ -150,22 +150,15 @@ def nomic_embed(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # Nomic Embed Text v1.5 (`nomic-ai/nomic-embed-text-v1.5`): twelve layers at
     # 768 wide, NeoX RoPE (theta 1000), packed bias-free QKV, SwiGLU, its rows
     # mean-pooled.
-    "nomic_embed_text_v1p5": struct(
+    "text_v1p5": struct(
         layers = 12,
         vocab = 30528,
         hidden = 768,
@@ -230,38 +223,16 @@ SIZES = {
         pooling = "cls",
         tokenizer = XLMR_TOKENIZER,
     ),
-    # A Nomic-style embedder at a test fixture's miniature width: two layers, a
-    # 4096-id table, its rows mean-pooled.
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 512,
-        max_pos = 2048,
-        pos_offset = 0,
-        rotary = True,
-        theta = 1000.0,
-        rope_factor = 0.0,
-        qkv_packed = True,
-        qkv_bias = False,
-        mlp_kind = "swiglu",
-        down_bias = False,
-        eps = 1e-12,
-        pooling = "mean",
-    ),
 }
 
-def model(size = "nomic_embed_text_v1p5", layers = None, kv_dtype = None):
+def config(size = "text_v1p5", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("The Nomic-style embedder", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "text_v1p5", layers = None, kv_dtype = None, **overrides):
     """The Nomic-style embedder of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("The Nomic-style embedder is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return nomic_embed(c, layers = layers)
+    return nomic_embed(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

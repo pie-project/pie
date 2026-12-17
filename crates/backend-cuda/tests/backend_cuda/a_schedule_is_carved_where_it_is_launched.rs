@@ -60,9 +60,15 @@ impl ForwardHybrid for TokensAndLatents {
         );
         let plan = ops::attn::plan(&txt, HEADS, HEADS, HEAD_DIM, None);
         let o = ops::attn::paged(
-            &q, &plan, pages, None, HEAD_DIM, HEADS, SM_SCALE, false, None, true, None, None, None,
-            false, None, None, None, None,
+            &q,
+            &plan,
+            pages,
+            HEAD_DIM,
+            HEADS,
+            SM_SCALE,
+            ops::attn::PagedOpts::default(),
         )
+        .unwrap()
         .0;
         let h = ops::linear::matmul(&o, &w("txt.o", WIDTH, HEAD_DIM));
         poem::output("hidden", &h, None);
@@ -123,8 +129,7 @@ fn epilogue(rows: u32, width: u32) -> TraceContainer {
 
 #[test]
 fn the_token_class_fires_alone() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let plan = plan();

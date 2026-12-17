@@ -7,7 +7,7 @@
 # knob as `precisions(target)` lays them out. Its norms and biases compute in
 # the deployment's compute dtype; its kv rows are kept at the deployment's kv
 # dtype, or at `c.kv` where it states one. Read from Hugging Face
-# safetensors by `importers/gpt_neox.star`.
+# safetensors by `importers/gpt_neox.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -93,13 +93,11 @@ def gpt_neox(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
 
 # The sizes: GPT-NeoX-20B (`EleutherAI/gpt-neox-20b`); Pythia
-# (`EleutherAI/pythia-*`) at 70M, 410M, 1B, 2.8B, 6.9B and 12B; and a
-# miniature, two layers at its own small widths, for tests.
+# (`EleutherAI/pythia-*`) at 70M, 410M, 1B, 2.8B, 6.9B and 12B.
 SIZES = {
     "20b": struct(
         layers = 44,
@@ -185,22 +183,16 @@ SIZES = {
         theta = 10000.0,
         eps = 1e-5,
     ),
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        rotary_dim = 16,
-        inter = 1024,
-        max_position = 2048,
-        theta = 10000.0,
-        eps = 1e-5,
-    ),
 }
 
-def model(size = "20b", layers = None, kv_dtype = None):
+def config(size = "20b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("GPT-NeoX", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "20b", layers = None, kv_dtype = None, **overrides):
     """GPT-NeoX of the size `size` names (`SIZES`), `layers` deep where
     given (a miniature reading its checkpoint's first layers), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    return gpt_neox(sized("GPT-NeoX", SIZES, size, layers = layers, kv_dtype = kv_dtype))
+    return gpt_neox(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

@@ -12,6 +12,7 @@ load("./lib/peft.poem", "residual_lora")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "causal_conv", "rmsnorm", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated")
+load("./lib/sizes.poem", "sized")
 load("./lib/ssm.poem", "gdn_gates")
 
 # ZONOS3's tokenizer: a byte-level BPE (`superbpe8192.json`, held as a string
@@ -230,7 +231,6 @@ def zonos3(c):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"audio": "audio_in"},
         precisions = precisions,
     )
@@ -269,50 +269,15 @@ SIZES = {
             cond_buckets = [11, 11, 31],
         ),
     ),
-    # A miniature: few layers and experts at narrow widths, for tests.
-    "sim": struct(
-        layers = 4,
-        vocab = 8197,
-        hidden = 1024,
-        attn_every = 4,
-        q_heads = 16,
-        kv_heads = 4,
-        head_dim = 32,
-        pad_head_dim = 64,
-        gdn_heads = 4,
-        gdn_dim = 128,
-        conv_kernel = 4,
-        dense_layers = 1,
-        dense_inter = 2048,
-        experts = 16,
-        top_k = 2,
-        moe_latent = 256,
-        moe_inter = 512,
-        out_vocab = 8197,
-        theta = 10000.0,
-        softcap = 15.0,
-        eps = 1e-5,
-        audio = struct(
-            n_codebooks = 10,
-            audio_vocab = 4098,
-            speaker_dim = 192,
-            cond_buckets = [11, 11, 31],
-        ),
-    ),
 }
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+def config(size = "mini", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("ZONOS3", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
 
-def model(size = "mini", kv_dtype = None):
+def model(size = "mini", kv_dtype = None, **overrides):
     """ZONOS3 of the size `size` names (`SIZES`), its kv rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("ZONOS3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return zonos3(c)
+    return zonos3(config(size = size, kv_dtype = kv_dtype, **overrides))

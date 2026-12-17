@@ -6,13 +6,14 @@
 # the deployment's precisions hold them; imported to a target, the table,
 # the head and the tower stay at the compute dtype. Its kv rows are kept at
 # the `kv_dtype` it is given, else at the deployment's kv dtype. A release
-# is read onto it by `importers/moondream2.star`.
+# is read onto it by `importers/moondream2.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "layernorm")
 load("./lib/peft.poem", "residual_lora")
+load("./lib/sizes.poem", "sized")
 
 # The tokenizer the release's code loads, `moondream/starmie-v1`: byte-level
 # BPE, its split left unchecked. Its end is 0, and the tokens the release
@@ -131,13 +132,12 @@ def phi_layer(c):
 
     return module(s, forward)
 
-def moondream2(c, layers = None):
-    """The Moondream 2 model of dimensions `c`, `layers` deep (`c.layers` if
-    none), its vision tower the part `vision`."""
-    layers = layers or c.layers
+def moondream2(c):
+    """The Moondream 2 model of dimensions `c`, its vision tower the part
+    `vision`."""
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
-        layers = [phi_layer(c) for _ in range(layers)],
+        layers = [phi_layer(c) for _ in range(c.layers)],
         post_ln = layernorm(c.hidden, eps = c.eps),
         head = linear(c.hidden, c.vocab, bias = True, group = "head"),
         tower = vision_tower(c.vision, c.hidden),
@@ -164,7 +164,6 @@ def moondream2(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"vision": "tower"},
         media = {"vision": image(c.vision)},
         precisions = precisions,
@@ -192,29 +191,16 @@ SIZES = {
         eps = 1e-5,
         vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304, patch = 14, grid_side = 27, proj_inner = 8192, eps = 1e-5),
     ),
-    # Moondream 2's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
-    "mini": struct(
-        vocab = 16384,
-        hidden = 512,
-        layers = 4,
-        q_heads = 8,
-        kv_heads = 8,
-        head_dim = 64,
-        rotary_dim = 32,
-        inter = 1024,
-        theta = 10000.0,
-        eps = 1e-5,
-        vision = struct(depth = 2, hidden = 256, heads = 4, inter = 512, patch = 14, grid_side = 16, proj_inner = 512, eps = 1e-5),
-    ),
 }
 
-def model(size = "2b", layers = None, kv_dtype = None):
+def config(size = "2b", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Moondream 2", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "2b", layers = None, kv_dtype = None, **overrides):
     """Moondream 2 of the size `size` names (`SIZES`), `layers` deep where
-    given (a miniature reading its checkpoint's first ones), its kv rows at
+    given (reading its checkpoint's first ones), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Moondream 2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
-    return moondream2(c, layers = layers)
+    return moondream2(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

@@ -109,11 +109,12 @@ dirs = "7.0"
 tokio = { version = "1.53", features = ["rt-multi-thread", "time"] }
 
 [dev-dependencies]
+poem = { package = "pie-poem", path = "../poem", features = ["test-support"] }
 # Tests read releases as `ztensor import` does.
 checkpoint = { path = "../checkpoint", features = ["import"] }
-# The policies, built at test time (`policy::testing`); a test that boots a
+# The policies, built at test time (`policy-testing`); a test that boots a
 # worker on a policy by name reads `scripts/build-policies.sh`'s.
-policy = { path = "../policy", default-features = false, features = ["testing"] }
+policy-testing = { path = "../policy-testing" }
 pool = { path = "../pool" }
 tempfile = "3"
 # The blob fetch's test builds reqwest's client, which takes its TLS provider

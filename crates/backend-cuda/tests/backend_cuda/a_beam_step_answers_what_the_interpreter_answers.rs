@@ -115,8 +115,7 @@ fn fired_over(
 
 #[test]
 fn a_beam_step_answers_what_the_interpreter_answers() {
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     for case in beam_stage() {
@@ -147,8 +146,7 @@ fn a_beam_step_answers_what_the_interpreter_answers() {
 /// it, lands among the top.
 #[test]
 fn a_split_row_answers_what_the_interpreter_answers() {
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     // CUDA's `expf` and `logf` (Programming Guide, Table 13): 2 and 1 ulp.
@@ -245,8 +243,7 @@ fn bind_case(
 #[test]
 fn groups_splitting_in_one_wave_answer_as_each_alone() {
     use eta_ir::registry::Stage;
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let context = Context::bind(0, None).expect("a device context");
@@ -386,8 +383,7 @@ fn sampler_step() -> eta_ir::container::TraceContainer {
 fn a_split_select_beside_lane_samplers_answers_as_alone() {
     use eta_compiler::eval::interp::{Instance, NoKernels, PassInputs, Value};
     use eta_ir::registry::Stage;
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let context = Context::bind(0, None).expect("a device context");

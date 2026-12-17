@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use crate::common::bf16_bits;
+use crate::common::{bf16, bf16_bits};
 use backend_cuda::serve::{Clips, Seated};
 use backend_cuda::{Boot, Graphs, Knobs, Lane, Recording, Shell};
 use poem::ops::{attn, conv};
@@ -47,17 +47,13 @@ impl ForwardHybrid for Windowed {
         }
         let (q, pg) = conv::max_down(&conv::unwindows(&xw, &g, [w, w], SHARE), &g, [1, 2, 2]);
         let (qw, qp) = conv::windows(&q, &pg, [w / 2, w / 2], SHARE);
-        let o = attn::ragged(&qw, &xw, &xw, &qp, &kv, C as u32, scale, RaggedMask::None);
+        let o = attn::ragged(&qw, &xw, &xw, &qp, &kv, C as u32, scale, RaggedMask::None).unwrap();
         poem::output(
             "y",
             &conv::unwindows(&o, &pg, [w / 2, w / 2], SHARE),
             Some(&pg),
         );
     }
-}
-
-fn bf16(x: f32) -> f32 {
-    f32::from_bits(u32::from(bf16_bits(x)) << 16)
 }
 
 fn drawn(seed: u64, n: usize) -> Vec<f32> {
@@ -124,8 +120,7 @@ fn scratch() -> PathBuf {
 
 #[test]
 fn a_windowed_attention_pools_its_queries() {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping the windowed attention gate: no CUDA device");
+    if !crate::common::require_device() {
         return;
     }
     let dir = scratch();

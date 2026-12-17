@@ -14,9 +14,9 @@ use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 
 use super::outputs::contract_for;
 use crate::backend;
-use crate::model_logits::fixture;
+use crate::model_logits::{DENSE, fixture};
 
-const MODEL: &str = "qwen3(size=sim)";
+const MODEL: &str = DENSE;
 const TOKENS: u32 = 256;
 
 #[test]

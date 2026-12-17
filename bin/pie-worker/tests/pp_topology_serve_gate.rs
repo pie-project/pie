@@ -263,7 +263,7 @@ fn serve_cmd(zt: &Path, home: &Path, controller: SocketAddr, budget_bytes: u64) 
         "--max-context",
         "2048",
     ]);
-    cmd.args(common::served_by(&zt));
+    cmd.args(common::served_by(zt));
     if BACKEND.engine != "metal" {
         cmd.args(["--budget-host", "268435456"]);
     }

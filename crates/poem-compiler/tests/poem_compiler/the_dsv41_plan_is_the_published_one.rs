@@ -10,7 +10,7 @@ use poem_ir::{Attn, Builtin, CacheRow, Fact, Operands, Operation, Platform, Samp
 #[test]
 fn the_dsv41_plan_is_the_published_one() {
     let row = poem_compiler::testing::deployment(
-        "deepseek4(size=v41_flash)-bf16-mxfp4-kv-bf16@experts=mxfp4",
+        "deepseek4(size=v4p1_flash)-bf16-mxfp4-kv-bf16@experts=mxfp4",
     );
     let trace = row.trace(Platform::Cuda);
     let rows_of = |name: &str| {
@@ -169,7 +169,7 @@ fn the_dsv41_plan_is_the_published_one() {
 #[test]
 fn the_dsv41_dspark_head_drafts_through_its_stages() {
     let row = poem_compiler::testing::deployment(
-        "deepseek4(size=v41_flash_mini)-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
+        "deepseek4(size=v4p1_flash_mini)-dspark-fp8b32a8g32-mxfp4a8g32-kv-nvfp4@proj=fp8b32a8g32,experts=mxfp4a8g32,table=mxfp8",
     );
     let trace = row.trace(Platform::Cuda);
     let kv_rows: Vec<&str> = trace

@@ -169,7 +169,7 @@ jobs:
           test -f "$HOME/.local/share/pie/inferlets/warm.wasm"
           test -f "$HOME/.local/share/pie/models/qwen35.poem"
           test -f "$HOME/.local/share/pie/models/lib/nn.poem"
-          [ ! -d importers ] || test -n "$(ls "$HOME/.local/share/pie/importers"/*.star)"
+          [ ! -d importers ] || test -n "$(ls "$HOME/.local/share/pie/importers"/*.poem)"
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -194,7 +194,7 @@ jobs:
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\inferlets\warm.wasm")) { throw "missing warm.wasm" }
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\models\qwen35.poem")) { throw "missing qwen35.poem" }
           if (-not (Test-Path "$env:LOCALAPPDATA\Pie\share\pie\models\lib\nn.poem")) { throw "missing lib\nn.poem" }
-          if ((Test-Path importers) -and -not (Get-ChildItem "$env:LOCALAPPDATA\Pie\share\pie\importers" -Filter *.star -ErrorAction SilentlyContinue)) { throw "missing importers" }
+          if (-not (Get-ChildItem "$env:LOCALAPPDATA\Pie\share\pie\importers" -Filter *.poem -ErrorAction SilentlyContinue)) { throw "missing importers" }
 
   notes:
     name: "release: notes"

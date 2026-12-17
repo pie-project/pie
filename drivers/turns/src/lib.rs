@@ -14,7 +14,7 @@ pub use compat::formats::turns as template;
 
 use compat::turn::{Event, Opened, Read};
 
-use compat::{ChatProtocol, ChatRequest, Finish, Host, emit_error};
+use compat::{ApiError, ChatProtocol, ChatRequest, Finish, Host};
 use inferlet::guide::Guide;
 use inferlet::tokenizer::TextDecoder;
 
@@ -26,11 +26,8 @@ async fn serve(
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
     let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
-    model
-        .admit(&call.protocol, &call.req)
-        .map_err(compat::refusal)?;
-    let prefix = model.prefix_tokens(&call.req);
-    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+    model.admit(&call.protocol, &call.req)?;
+    let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
     Ok(reply.await)
@@ -43,16 +40,6 @@ struct Model {
     stops: Vec<u32>,
     /// The token its tokenizer opens a text on, if any.
     bos: Option<u32>,
-    /// How it reads a picture, where it does.
-    vision: Option<compat::vision::Vision>,
-}
-
-/// How many tokens [`prompt::build`] puts ahead of a completion's text.
-fn prefix_tokens(req: &ChatRequest, model: &Model) -> usize {
-    match (&req.raw_prompt, model.bos) {
-        (Some(raw), Some(bos)) => usize::from(inferlet::model::encode(raw).first() != Some(&bos)),
-        _ => 0,
-    }
 }
 
 /// The grammar a request holds the output to, live.
@@ -62,9 +49,9 @@ fn guide(req: &ChatRequest, stops: &[u32]) -> Result<Option<Guide>, String> {
 
 /// What the template cannot hold is the request's mistake: a 400 in its
 /// protocol's shape, with the reason.
-fn admit(template: &Template, protocol: &ChatProtocol, req: &ChatRequest) -> Result<(), String> {
+fn admit(template: &Template, protocol: &ChatProtocol, req: &ChatRequest) -> Result<(), ApiError> {
     match template.refuses(req) {
-        Some(why) => Err(emit_error(protocol.invalid(why))),
+        Some(why) => Err(protocol.invalid(why)),
         None => Ok(()),
     }
 }
@@ -77,16 +64,11 @@ impl Model {
             stops: template.stop_ids(inferlet::tokenizer::token_id)?,
             template,
             bos: inferlet::model::role("bos"),
-            vision: compat::vision::Vision::of(args)?,
         })
     }
 
-    fn admit(&self, protocol: &ChatProtocol, req: &ChatRequest) -> Result<(), String> {
+    fn admit(&self, protocol: &ChatProtocol, req: &ChatRequest) -> Result<(), ApiError> {
         admit(&self.template, protocol, req)
-    }
-
-    fn prefix_tokens(&self, req: &ChatRequest) -> usize {
-        prefix_tokens(req, self)
     }
 
     fn open(
@@ -94,18 +76,17 @@ impl Model {
         protocol: &ChatProtocol,
         req: &ChatRequest,
         _host: &Host,
-    ) -> Result<Opened<Plain>, String> {
+    ) -> Result<Opened<Plain>, ApiError> {
         // A grammar that cannot be built is the request's mistake, a 400 in
         // its protocol's shape; what the template cannot hold is too.
-        let guide = guide(req, &self.stops).map_err(|e| emit_error(protocol.invalid(e)))?;
+        let guide = guide(req, &self.stops).map_err(|e| protocol.invalid(e))?;
         let prompt = prompt::build(
             req,
             &self.template,
             self.bos,
-            self.vision.as_ref(),
             inferlet::pieces::encode_marked,
         )
-        .map_err(|e| emit_error(protocol.invalid(e)))?;
+        .map_err(|e| protocol.invalid(e))?;
         Ok(Opened {
             prompt,
             guide,
@@ -184,9 +165,7 @@ mod tests {
         let (protocol, req) = parse_chat(&envelope).unwrap();
         let template = Template::of_args(args).unwrap();
         let error = admit(&template, &protocol, &req).err()?;
-        let error: Value = serde_json::from_str(&error).unwrap();
-        let message = error["body"]["error"]["message"].as_str().unwrap();
-        Some((error["status"].as_u64().unwrap(), message.into()))
+        Some((u64::from(error.status), error.message().into()))
     }
 
     #[test]

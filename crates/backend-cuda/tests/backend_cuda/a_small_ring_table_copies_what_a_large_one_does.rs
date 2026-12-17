@@ -9,8 +9,7 @@ use backend_cuda::serve::ring_table::{RUN_BYTES, RingTable};
 /// both reused while earlier copies stand.
 #[test]
 fn a_small_ring_table_copies_what_a_large_one_does() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     const RUNS: usize = 4001;

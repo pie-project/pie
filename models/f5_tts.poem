@@ -11,6 +11,8 @@ load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "s
 load("./lib/nn.poem", "conv3d", "layernorm")
 load("./lib/norm.poem", "layernorm_no_scale")
 load("./lib/audio_schedules.poem", "epss_sway_times")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH")
+load("./lib/sizes.poem", "sized")
 
 # F5-TTS's tokenizer, its `vocab.txt` read by character (`list_str_to_idx`):
 # each character of the text the line it is on, a space the first line, a
@@ -179,13 +181,13 @@ def f5_tts(c):
     def forward(s, inputs):
         switch("reading", ["text_embed", "conv_pos", "dit", "schedule"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        # The sampling times, F5-TTS's EPSS and sway, 64 wide.
-        epss_sway_times(reading("schedule"), 64)
+        # The sampling times, F5-TTS's EPSS and sway, `SCHEDULE_WIDTH` wide.
+        epss_sway_times(reading("schedule"), SCHEDULE_WIDTH)
         s.dit(reading("dit"))
         s.text(reading("text_embed"))
         s.in_emb(reading("conv_pos"))
 
-    return program(s, forward, dims = c)
+    return program(s, forward)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -209,29 +211,14 @@ SIZES = {
         theta = 10000.0,
         eps = 1e-6,
     ),
-    # A miniature: two DiT layers and narrow widths, for tests.
-    "mini": struct(
-        layers = 2,
-        vocab = 2546,
-        mel_dim = 100,
-        text_dim = 128,
-        text_ffn = 256,
-        text_layers = 2,
-        text_kernel = 7,
-        dim = 256,
-        heads = 4,
-        head_dim = 64,
-        ffn = 512,
-        conv_pos_kernel = 7,
-        conv_pos_groups = 4,
-        time_in = 128,
-        theta = 10000.0,
-        eps = 1e-6,
-    ),
 }
 
-def model(size = "base"):
+def config(size = "base", **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("F5-TTS", SIZES, size, overrides = overrides)
+
+def model(size = "base", **overrides):
     """F5-TTS of the size `size` names (`SIZES`)."""
-    if size not in SIZES:
-        fail("F5-TTS is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return f5_tts(SIZES[size])
+    return f5_tts(config(size = size, **overrides))

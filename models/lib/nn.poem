@@ -78,12 +78,13 @@ def swiglu(hidden, inter, dtype = None, bias = False, turn_in = None, turn_out =
 
     return module(s, forward)
 
-def geglu(hidden, inter, dtype = None, bias = False):
-    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`)."""
+def geglu(hidden, inter, dtype = None, bias = False, group = None):
+    """GeGLU-tanh feed-forward block (`s.gate`, `s.up`, `s.down`), its
+    projections declared in `group` where one is named."""
     s = struct(
-        gate = linear(hidden, inter, dtype, bias = bias),
-        up = linear(hidden, inter, dtype, bias = bias),
-        down = linear(inter, hidden, dtype, bias = bias),
+        gate = linear(hidden, inter, dtype, bias = bias, group = group),
+        up = linear(hidden, inter, dtype, bias = bias, group = group),
+        down = linear(inter, hidden, dtype, bias = bias, group = group),
     )
 
     def forward(s, x):
@@ -227,19 +228,6 @@ def attention(
         ops.attn.kv_append(k, v, s.kv)
         o = attend(q, inputs, s.kv, q_heads, kv_heads, head_dim, sm_scale, mask = True, scores = scores)
         return s.o(o)
-
-    return module(s, forward)
-
-def conv1d(in_ch, out_ch, taps, dtype = None, bias = False):
-    """1D convolution (`s.w`, optional `s.bias`) evaluated via `ops.conv.conv3d`."""
-    bias_dt = dtype if bias == True else bias
-    s = struct(
-        w = weight([out_ch, in_ch * taps], dtype),
-        bias = weight([out_ch], bias_dt) if bias else None,
-    )
-
-    def forward(s, x, grid, shape, cache = None):
-        return ops.conv.conv3d(x, grid, s.w, s.bias, shape, cache)
 
     return module(s, forward)
 

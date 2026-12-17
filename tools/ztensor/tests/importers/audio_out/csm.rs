@@ -34,15 +34,15 @@ fn llama(
 
 #[test]
 fn csm_reads_a_release_whole() {
-    let (vocab, text_vocab, hidden, books) = (256, 4096, 256, 4);
-    let (depth_hidden, depth_inter) = (128, 256);
+    let (vocab, text_vocab, hidden, books) = (2051, 128_256, 2048, 32);
+    let (depth_hidden, depth_inter) = (1024, 8192);
     let mut t = Tensors::new("");
     t.put("embed_text_tokens.weight", &[text_vocab, hidden]);
     t.put(
         "depth_decoder.model.embed_tokens.weight",
         &[books * vocab, hidden],
     );
-    llama(&mut t, "backbone_model.", 2, hidden, 4, 2, 64, 512);
+    llama(&mut t, "backbone_model.", 16, hidden, 32, 8, 64, 8192);
     t.linear("lm_head", vocab, hidden);
     t.linear(
         "depth_decoder.model.inputs_embeds_projector",
@@ -52,19 +52,19 @@ fn csm_reads_a_release_whole() {
     llama(
         &mut t,
         "depth_decoder.model.",
-        2,
+        4,
         depth_hidden,
+        8,
         2,
-        1,
-        64,
+        128,
         depth_inter,
     );
     t.put(
         "depth_decoder.codebooks_head.weight",
         &[books - 1, depth_hidden, vocab],
     );
-    mimi(&mut t, "codec_model.", &super::mimi::MINI);
-    reads_whole("csm.poem", &["size=mini"], &t.release());
+    mimi(&mut t, "codec_model.", &super::mimi::MIMI_24KHZ);
+    reads_whole("csm.poem", &["size=1b"], &t.release());
 }
 
 /// A frame's row is its codes alone, as the release embeds a frame: the
@@ -72,13 +72,13 @@ fn csm_reads_a_release_whole() {
 /// names.
 #[test]
 fn csm_s_text_table_ends_in_a_row_for_a_frame() {
-    let program = program("csm.poem", &["size=mini"]);
+    let program = program("csm.poem", &["size=1b"]);
     let weights = program
         .declared_weights(&poem::star::Knobs::default())
-        .expect("the miniature declares its weights");
+        .expect("CSM-1B declares its weights");
     let table = weights
         .iter()
         .find(|w| w.name.starts_with("text_embed"))
-        .expect("the miniature declares its text table");
-    assert_eq!(table.shape, [4096 + 1, 256], "{}", table.name);
+        .expect("CSM-1B declares its text table");
+    assert_eq!(table.shape, [128_256 + 1, 2048], "{}", table.name);
 }

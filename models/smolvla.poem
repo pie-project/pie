@@ -9,10 +9,11 @@
 # table, the head, the tower and the action expert stay at the compute
 # dtype. Its kv rows are kept at the `kv_dtype` it is given, else at the
 # deployment's kv dtype. A release is read onto it by
-# `importers/smolvla.star`.
+# `importers/smolvla.poem`.
 
 load("./lib/elemwise.poem", "residual_add", "sinusoid")
 load("./lib/nn.poem", "attention", "layernorm", "rmsnorm", "swiglu")
+load("./lib/sizes.poem", "sized")
 
 # SmolVLM2's tokenizer: byte-level BPE (individual digits split apart; its
 # split left unchecked), its ends and image markers pinned where the release
@@ -270,7 +271,6 @@ def smolvla(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"vision": "vlm.tower"},
         media = {"vision": image(c.vision)},
         precisions = precisions,
@@ -300,37 +300,16 @@ SIZES = {
         eps = 1e-5,
         vision = struct(depth = 12, hidden = 768, heads = 12, inter = 3072, patch = 16, image_size = 512, merge = 4, norm_eps = 1e-6),
     ),
-    # SmolVLA's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
-    "mini": struct(
-        vocab = 8192,
-        hidden = 256,
-        layers = 2,
-        q_heads = 4,
-        kv_heads = 2,
-        head_dim = 64,
-        inter = 512,
-        expert_hidden = 192,
-        expert_inter = 384,
-        self_attn_every = 2,
-        action_dim = 32,
-        state_dim = 32,
-        chunk_size = 16,
-        steps = 10,
-        min_period = 0.004,
-        max_period = 4.0,
-        theta = 100000.0,
-        eps = 1e-5,
-        vision = struct(depth = 2, hidden = 256, heads = 4, inter = 512, patch = 16, image_size = 128, merge = 4, norm_eps = 1e-6),
-    ),
 }
 
-def model(size = "base", layers = None, kv_dtype = None):
+def config(size = "base", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("SmolVLA", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "base", layers = None, kv_dtype = None, **overrides):
     """SmolVLA of the size `size` names (`SIZES`), `layers` deep where
-    given (a miniature reading its checkpoint's first ones), its kv rows at
+    given (reading its checkpoint's first ones), its kv rows at
     the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("SmolVLA is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
-    return smolvla(c, layers = layers)
+    return smolvla(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides), layers = layers)

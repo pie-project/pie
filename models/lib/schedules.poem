@@ -9,6 +9,14 @@
 # fires `denoise` where `k` is 0 and `denoise_{k+1}` otherwise.
 # The host never knows a schedule: a model states the arithmetic here.
 
+# The width of the `sigmas` and `timesteps` rows a family's schedule reads
+# out: a schedule of up to 63 steps.
+SCHEDULE_WIDTH = 64
+
+# The diffusion steps a flow-matching denoiser was trained over: its
+# timestep is `sigma · TRAIN_STEPS`.
+TRAIN_STEPS = 1000
+
 def _inputs(arm, width):
     """The lane's `steps` and `latent_cells` rows and each column's index
     `i` of a `width` row."""

@@ -34,9 +34,9 @@ use poem_ir::InputAxis;
 use super::outputs::contract_for;
 use super::slots::Slots;
 use crate::backend;
-use crate::model_logits::fixture;
+use crate::model_logits::{DENSE, fixture};
 
-const MODEL: &str = "qwen3(size=sim)";
+const MODEL: &str = DENSE;
 const PAGE: u32 = 16;
 /// The prompt every beam shares, folded: one page.
 const PROMPT: u32 = PAGE;

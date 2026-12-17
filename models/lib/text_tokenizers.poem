@@ -1,3 +1,29 @@
+# The tokenizers model files share, as their releases ship them, and the
+# pre-tokenizer split regexes and added markup they are stated with: what a
+# rank file or a GGUF table does not state, and a `tokenizer.byte_bpe` must.
+# Raw strings: each regex is the regex byte for byte.
+
+# Kimi K2's tiktoken split (Han runs apart from other letters).
+KIMI_SPLIT_REGEX = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+# Qwen 4's tiktoken split, and the GGUF `qwen35` pre-tokenizer's (one regex).
+QWEN4_SPLIT_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+# The GGUF `qwen2` pre-tokenizer's split.
+QWEN2_SPLIT_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+# The markup tags the Gemma vocabulary (Ergo's too) adds as tokens, which are
+# ordinary text: HTML a request holds is read as a release reads it.
+TEXT_TAGS = [
+    "table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td",
+    "h1", "h2", "h3", "h4", "h5", "h6", "blockquote",
+    "strong", "em", "b", "i", "u", "s", "sub", "sup", "code",
+]
+
+def markup(tags):
+    """The opening and closing tag of each of `tags`."""
+    return ["<{}{}>".format(slash, tag) for tag in tags for slash in ["", "/"]]
+
 # The tokenizers of the diffusion families' text encoders, and of Muse's and
 # HunyuanImage 3's language models, as their releases ship them (`tokenizer.json`): each the vocabulary it spells, the added
 # tokens a prompt is framed with pinned at their ids, and the
@@ -5,8 +31,6 @@
 # `merges.txt` in its place. The roles `bos` and `eos` are stated where the
 # release's own tokenizer wraps a text with them, and only there: Qwen's
 # wraps with neither.
-
-load("./tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 # Qwen 3's and Qwen3-VL's (Z-Image's, FLUX.3's, Qwen-Image's, Krea-2's and
 # P-Image's encoders): byte-level BPE, its 151643 merges' vocabulary then
@@ -189,4 +213,269 @@ HUNYUAN_IMAGE_3_TOKENIZER = tokenizer.byte_bpe(
         "<guidance>": 130082,
     },
     roles = {"pad": "<pad>"},
+)
+
+# Qwen 2.5's added tokens: 22 after its 151643 merges' vocabulary, each
+# pinned where the release spells it.
+QWEN25_SPECIALS = {
+    "<|endoftext|>": 151643,
+    "<|im_start|>": 151644,
+    "<|im_end|>": 151645,
+    "<|object_ref_start|>": 151646,
+    "<|object_ref_end|>": 151647,
+    "<|box_start|>": 151648,
+    "<|box_end|>": 151649,
+    "<|quad_start|>": 151650,
+    "<|quad_end|>": 151651,
+    "<|vision_start|>": 151652,
+    "<|vision_end|>": 151653,
+    "<|vision_pad|>": 151654,
+    "<|image_pad|>": 151655,
+    "<|video_pad|>": 151656,
+    "<tool_call>": 151657,
+    "</tool_call>": 151658,
+    "<|fim_prefix|>": 151659,
+    "<|fim_middle|>": 151660,
+    "<|fim_suffix|>": 151661,
+    "<|fim_pad|>": 151662,
+    "<|repo_name|>": 151663,
+    "<|file_sep|>": 151664,
+}
+
+# Qwen 3's added tokens: Qwen 2.5's, then its tool-response and thinking
+# markers.
+QWEN3_SPECIALS = dict(QWEN25_SPECIALS, **{
+    "<tool_response>": 151665,
+    "</tool_response>": 151666,
+    "<think>": 151667,
+    "</think>": 151668,
+})
+
+# Qwen 3's (its dense and MoE models', Qwen3-Embedding's rerankers', Qwen
+# 3.5 3B's and Qwen3-Next's): byte-level BPE, its 151643 merges' vocabulary
+# then 26 added tokens.
+QWEN3_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 151669,
+    split = QWEN2_SPLIT_REGEX,
+    nfc = True,
+    specials = QWEN3_SPECIALS,
+)
+
+# GLM-4.5's byte-level BPE split: GPT-4's but for its case-sensitive
+# contractions and letters.
+GLM4_SPLIT_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+# The GLM tokenizers' added tokens, in their order: GLM-4.5's from 151329,
+# GLM-5's from 154820, each after its merges' vocabulary.
+GLM_ADDED = [
+    "<|endoftext|>",
+    "[MASK]",
+    "[gMASK]",
+    "[sMASK]",
+    "<sop>",
+    "<eop>",
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>",
+    "<|observation|>",
+    "<|begin_of_image|>",
+    "<|end_of_image|>",
+    "<|begin_of_video|>",
+    "<|end_of_video|>",
+    "<|begin_of_audio|>",
+    "<|end_of_audio|>",
+    "<|begin_of_transcription|>",
+    "<|end_of_transcription|>",
+    "<|code_prefix|>",
+    "<|code_middle|>",
+    "<|code_suffix|>",
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+    "<arg_key>",
+    "</arg_key>",
+    "<arg_value>",
+    "</arg_value>",
+    "/nothink",
+    "<|begin_of_box|>",
+    "<|end_of_box|>",
+    "<|image|>",
+    "<|video|>",
+]
+
+def glm_tokenizer(at):
+    """A GLM tokenizer, its added tokens `GLM_ADDED` from the id `at`."""
+    return tokenizer.byte_bpe(
+        vocab = at + len(GLM_ADDED),
+        split = GLM4_SPLIT_REGEX,
+        prefer_whole_token = True,
+        specials = {name: at + i for i, name in enumerate(GLM_ADDED)},
+    )
+
+# The GLM-4.5 / 4.6 / 4.7 tokenizer (one file in all four releases).
+GLM4_TOKENIZER = glm_tokenizer(151329)
+
+# GLM-5's (one file in GLM-5, 5.1 and 5.3, and GLM-5 Next's): GLM-4.5's
+# added tokens after a larger merges' vocabulary.
+GLM5_TOKENIZER = glm_tokenizer(154820)
+
+# MiniMax's byte-level BPE split: its contractions trailing a cased word,
+# a slash kept after punctuation.
+MINIMAX_SPLIT_REGEX = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
+# The MiniMax tokenizers' first 52 added tokens, after their 200000 merges'
+# vocabulary: M2's and M3's.
+MINIMAX_SPECIALS = {
+    "]!p~[": 200000,
+    "<fim_prefix>": 200001,
+    "<fim_middle>": 200002,
+    "<fim_suffix>": 200003,
+    "<fim_pad>": 200004,
+    "<reponame>": 200005,
+    "<filename>": 200006,
+    "<gh_stars>": 200007,
+    "<issue_start>": 200008,
+    "<issue_comment>": 200009,
+    "<issue_closed>": 200010,
+    "<jupyter_start>": 200011,
+    "<jupyter_text>": 200012,
+    "<jupyter_code>": 200013,
+    "<jupyter_output>": 200014,
+    "<empty_output>": 200015,
+    "<commit_before>": 200016,
+    "<commit_msg>": 200017,
+    "<commit_after>": 200018,
+    "]~b]": 200019,
+    "[e~[": 200020,
+    "]!d~[": 200021,
+    "<function_call>": 200022,
+    "<code_interpreter>": 200023,
+    "]<]speech[>[": 200024,
+    "]<]image[>[": 200025,
+    "]<]video[>[": 200026,
+    "]<]start of speech[>[": 200027,
+    "]<]end of speech[>[": 200028,
+    "]<]start of image[>[": 200029,
+    "]<]end of image[>[": 200030,
+    "]<]start of video[>[": 200031,
+    "]<]end of video[>[": 200032,
+    "]<]vision pad[>[": 200033,
+    "]~!b[": 200034,
+    "<jupyter_error>": 200035,
+    "<add_file>": 200036,
+    "<delete_file>": 200037,
+    "<rename_file>": 200038,
+    "<edit_file>": 200039,
+    "<commit_message>": 200040,
+    "<empty_source_file>": 200041,
+    "<repo_struct>": 200042,
+    "<code_context>": 200043,
+    "<file_content>": 200044,
+    "<source_files>": 200045,
+    "<pr_start>": 200046,
+    "<review_comment>": 200047,
+    "<filepath>": 200048,
+    "<file_sep>": 200049,
+    "<think>": 200050,
+    "</think>": 200051,
+}
+
+# Gemma 4's tokenizer: SentencePiece BPE (spaces as `▁`, no dummy prefix,
+# bytes it cannot spell as `<0xNN>`), 262144 ids, its added tokens pinned
+# where the release spells them. A still is framed by `<|image>`, its soft
+# tokens `<|image|>` and `<image|>`.
+GEMMA4_TOKENIZER = tokenizer.sentencepiece_bpe(
+    vocab = 262144,
+    prepend = "none",
+    unk_id = 3,
+    specials = {
+        "<pad>": 0,
+        "<eos>": 1,
+        "<bos>": 2,
+        "<unk>": 3,
+        "<mask>": 4,
+        "<|tool>": 46,
+        "<tool|>": 47,
+        "<|tool_call>": 48,
+        "<tool_call|>": 49,
+        "<|tool_response>": 50,
+        "<tool_response|>": 51,
+        "<|\"|>": 52,
+        "<|think|>": 98,
+        "<|channel>": 100,
+        "<channel|>": 101,
+        "<|turn>": 105,
+        "<turn|>": 106,
+        "<|image>": 255999,
+        "<|audio>": 256000,
+        "<|image|>": 258880,
+        "<|audio|>": 258881,
+        "<image|>": 258882,
+        "<audio|>": 258883,
+        "<|video|>": 258884,
+    },
+)
+
+# Qwen 3.5's added tokens: 26 after its 248044 merges' vocabulary, each
+# pinned where the release spells it. Its markers are (`<|im_end|>`,
+# `<|vision_start|>`, ...) among these.
+QWEN35_SPECIALS = {
+    "<|endoftext|>": 248044,
+    "<|im_start|>": 248045,
+    "<|im_end|>": 248046,
+    "<|object_ref_start|>": 248047,
+    "<|object_ref_end|>": 248048,
+    "<|box_start|>": 248049,
+    "<|box_end|>": 248050,
+    "<|quad_start|>": 248051,
+    "<|quad_end|>": 248052,
+    "<|vision_start|>": 248053,
+    "<|vision_end|>": 248054,
+    "<|vision_pad|>": 248055,
+    "<|image_pad|>": 248056,
+    "<|video_pad|>": 248057,
+    "<tool_call>": 248058,
+    "</tool_call>": 248059,
+    "<|fim_prefix|>": 248060,
+    "<|fim_middle|>": 248061,
+    "<|fim_suffix|>": 248062,
+    "<|fim_pad|>": 248063,
+    "<|repo_name|>": 248064,
+    "<|file_sep|>": 248065,
+    "<tool_response>": 248066,
+    "</tool_response>": 248067,
+    "<think>": 248068,
+    "</think>": 248069,
+}
+
+# Qwen 3.5's (Qwen 3.6's and Ternary-Bonsai's): byte-level BPE, its 248044
+# merges' vocabulary then its added tokens.
+QWEN35_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 248070,
+    split = QWEN4_SPLIT_REGEX,
+    nfc = True,
+    specials = QWEN35_SPECIALS,
+)
+
+# Qwen 3.8's added tokens: Qwen 3.5's, and its audio tokens pinned after.
+QWEN38_SPECIALS = dict(QWEN35_SPECIALS, **{
+    "<|audio_start|>": 248070,
+    "<|audio_end|>": 248071,
+    "<tts_pad>": 248072,
+    "<tts_text_bos>": 248073,
+    "<tts_text_eod>": 248074,
+    "<tts_text_bos_single>": 248075,
+    "<|audio_pad|>": 248076,
+})
+
+# Qwen 3.8's (Qwen 3.8 Flash Next's too): Qwen 3.5's form over its added
+# tokens.
+QWEN38_TOKENIZER = tokenizer.byte_bpe(
+    vocab = 248077,
+    split = QWEN4_SPLIT_REGEX,
+    nfc = True,
+    specials = QWEN38_SPECIALS,
 )

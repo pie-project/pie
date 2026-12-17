@@ -18,7 +18,8 @@ def checkpoints(b, s):
     read_weight(b, s.embed, "embed.weight")
     read_weight(b, s.head, "head.weight")
 
-MODEL = model(
+def model():
+    return program(
     struct(embed = embed(64, 16), head = linear(16, 64), layers = [1]),
     forward,
     checkpoints = checkpoints,
@@ -30,7 +31,7 @@ MODEL = model(
 fn artifact_at(path: &Path) -> Result<()> {
     use checkpoint::types::{DType, Encoding, TensorDecl, TensorId};
     let mut writer = checkpoint::file::write::Writer::create(path, &Default::default())?;
-    for (id, name) in ["embed.weight", "head.weight"].into_iter().enumerate() {
+    for (id, name) in ["embed", "head"].into_iter().enumerate() {
         let decl = TensorDecl {
             id: TensorId(u32::try_from(id)?),
             name: name.to_string(),
@@ -77,7 +78,7 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     std::fs::write(models.join("tiny_lm.poem"), ENTRY)?;
     std::fs::write(
         models.join("lib/checkpoints.poem"),
-        include_str!("../../../importers/lib/codec.star"),
+        include_str!("../../../importers/lib/codec.poem"),
     )?;
     // Nor a policy.
     let Err(why) = Server::embed(&artifact, &settings) else {
@@ -87,7 +88,7 @@ fn an_embedded_server_boots_from_its_packages_share() -> Result<()> {
     let missing = share.join("policies").join("default.wasm");
     assert!(why.contains(&missing.display().to_string()), "{why}");
 
-    std::fs::write(&missing, policy::testing::component("default"))?;
+    std::fs::write(&missing, policy_testing::component("default"))?;
     let server = Server::embed(&artifact, &settings)?;
     server.open_session()?;
     server.shutdown();

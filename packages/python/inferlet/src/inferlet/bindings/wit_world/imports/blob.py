@@ -39,6 +39,13 @@ class Blob:
         raise NotImplementedError
     def bytes(self) -> bytes:
         raise NotImplementedError
+    def find(self, needle: bytes, start: int) -> Optional[int]:
+        """
+        Where `needle` first starts at or after `start`, searched where
+        the bytes are: a guest finds a form's boundaries without reading
+        the parts between them.
+        """
+        raise NotImplementedError
     def __enter__(self) -> Self:
         """Returns self"""
         return self

@@ -705,6 +705,25 @@ impl pie::policy::terminate::Host for Ctx {
     }
 }
 
+/// Apple's platforms other than macOS (iOS, visionOS, tvOS, watchOS) give an
+/// app no executable memory: a component there runs as Pulley bytecode, with
+/// memories allocated on demand. Every wasm engine of the process is
+/// configured by this one.
+///
+/// # Errors
+/// Where Pulley is not compiled in.
+#[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
+pub fn interpret_where_no_jit(config: &mut wasmtime::Config) -> Result<(), String> {
+    config
+        .target("pulley64")
+        .map_err(|error| format!("pulley64 is compiled in where an app may not JIT: {error:#}"))?;
+    config.signals_based_traps(false);
+    config.memory_reservation(0);
+    config.memory_guard_size(0);
+    config.memory_init_cow(false);
+    Ok(())
+}
+
 /// The wasm engine every policy shares, and the thread that ticks its
 /// epoch every millisecond: a deadline costs a policy nothing until it is
 /// passed.
@@ -714,6 +733,8 @@ pub fn engine() -> &'static Engine {
         let mut config = wasmtime::Config::new();
         config.wasm_component_model(true);
         config.epoch_interruption(true);
+        #[cfg(all(target_vendor = "apple", not(target_os = "macos")))]
+        interpret_where_no_jit(&mut config).expect("a wasm engine");
         let engine = Engine::new(&config).expect("a wasm engine");
         let ticker = engine.clone();
         std::thread::Builder::new()
@@ -752,21 +773,39 @@ pub struct Program {
 
 impl Program {
     /// `wasm` is a component, or a core module carrying its component type,
-    /// as a PLEX policy is built: it is made that component here.
+    /// as a PLEX policy is built: it is made that component here, encoded
+    /// and compiled once a process for the same bytes.
     pub fn load(name: &str, wasm: &[u8]) -> Result<Program, String> {
+        static COMPILED: OnceLock<Mutex<HashMap<Vec<u8>, Component>>> = OnceLock::new();
         let engine = engine();
-        let encoded;
-        let wasm = if is_core_module(wasm) {
-            encoded = wit_component::ComponentEncoder::default()
-                .module(wasm)
-                .and_then(|encoder| encoder.validate(true).encode())
-                .map_err(|e| format!("not a PLEX component: {e:#}"))?;
-            &encoded[..]
-        } else {
-            wasm
+        let compiled = COMPILED.get_or_init(Mutex::default);
+        let held = compiled
+            .lock()
+            .expect("the compiled policy table poisoned")
+            .get(wasm)
+            .cloned();
+        let component = match held {
+            Some(component) => component,
+            None => {
+                let encoded;
+                let bytes = if is_core_module(wasm) {
+                    encoded = wit_component::ComponentEncoder::default()
+                        .module(wasm)
+                        .and_then(|encoder| encoder.validate(true).encode())
+                        .map_err(|e| format!("not a PLEX component: {e:#}"))?;
+                    &encoded[..]
+                } else {
+                    wasm
+                };
+                let component =
+                    Component::new(engine, bytes).map_err(|e| format!("not a component: {e:#}"))?;
+                compiled
+                    .lock()
+                    .expect("the compiled policy table poisoned")
+                    .insert(wasm.to_vec(), component.clone());
+                component
+            }
         };
-        let component =
-            Component::new(engine, wasm).map_err(|e| format!("not a component: {e:#}"))?;
         let mut imports = Vec::new();
         for (import, _) in component.component_type().imports(engine) {
             let bare = import.split('@').next().unwrap_or(import).to_string();

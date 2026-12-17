@@ -104,8 +104,7 @@ fn ring_bytes(rig: &Rig, slots: &[u32], ring: &Endpoint) -> (u64, Vec<u8>) {
 
 #[test]
 fn a_closed_channel_is_kept_until_its_last_instance_closes() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let weights = Weights::random(&trace(), 0x71);

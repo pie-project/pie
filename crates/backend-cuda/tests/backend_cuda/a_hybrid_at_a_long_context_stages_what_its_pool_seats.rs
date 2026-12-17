@@ -9,16 +9,15 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::fnv;
+use crate::common::{contract_of, fnv};
 use backend_cuda::Lane;
-use checkpoint::contract::ModelContract;
 use poem::star::{Program, Source};
 use poem::{Dtype, Platform, Request};
 use poem_compiler::Budget;
 use poem_compiler::catalog::Deployment;
 use poem_ir::Trace;
 
-const ENTRY: &str = "qwen35(size=tiny).poem";
+const ENTRY: &str = "qwen35(layers=4,size=d0p8b).poem";
 /// Qwen 3.5's own context.
 const CONTEXT: u32 = 262_144;
 const LANES: u32 = 128;
@@ -88,17 +87,10 @@ fn write_planes(path: &Path, trace: &Trace) {
     writer.finish().expect("the checkpoint closes");
 }
 
-fn contract_of(container: &Path, trace: &Trace) -> ModelContract {
-    let source = ztensor::Source::open(container).expect("the container opens");
-    poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
-        .expect("a container of the plan's own planes is read by its own names")
-}
-
 /// The miniature, imported, loaded at [`CONTEXT`] tokens for `lanes`
 /// lanes and fires of `ceiling` rows; `None` with no CUDA device.
 fn load(lanes: u32, ceiling: u32) -> Option<(backend_cuda::Shell, Trace, String, Scratch)> {
-    if !backend_cuda::device::present() {
-        eprintln!("skipping: no CUDA device on this machine");
+    if !crate::common::require_device() {
         return None;
     }
     let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);

@@ -316,7 +316,7 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
         "dots3_note(experts=16,layers=6)-bf16-kv-bf16",
         "qwen3_asr(size=0p6b)-bf16-kv-bf16",
         "qwen3_tts(size=0p6b)-bf16-kv-bf16",
-        "wan2(size=mini_nano)-bf16-kv-bf16",
+        "wan2(size=t2v_1p3b)-bf16-kv-bf16",
     ];
     let mut catalog_failures = Vec::new();
     for dep_id in extra_families {

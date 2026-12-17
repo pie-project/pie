@@ -1,5 +1,5 @@
 # ModernBERT as a program: `def model(size, ...)` is the program its arguments
-# name (`-a size=modernbert_base`), `modernbert(c)` the model of dimensions
+# name (`-a size=base`), `modernbert(c)` the model of dimensions
 # `c`. A pre-LayerNorm (bias-free) bidirectional encoder: global RoPE attention
 # every `c.global_every` layers, local sliding-window attention between, each
 # over its rows kept at the deployment's kv dtype; a packed GeGLU MLP; layer
@@ -17,6 +17,7 @@ load("./lib/attn.poem", "two_sided")
 load("./lib/elemwise.poem", "add_bias", "residual_add")
 load("./lib/nn.poem", "layernorm")
 load("./lib/pool.poem", "pooled_embedding")
+load("./lib/sizes.poem", "sized")
 
 # ModernBERT's byte-level BPE (OLMo's, NFC first): 50368 ids, its markers
 # where the release pins them.
@@ -103,14 +104,12 @@ def mlm_head(c):
 
     return module(s, forward)
 
-def modernbert(c, layers = None):
-    """The ModernBERT encoder of dimensions `c`, `layers` deep (`c.layers` if
-    none), its MLM head the part `mlm`."""
-    layers = layers or c.layers
+def modernbert(c):
+    """The ModernBERT encoder of dimensions `c`, its MLM head the part `mlm`."""
     s = struct(
         tok_embed = embed(c.vocab, c.hidden, group = "table"),
         emb_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
-        layers = [encoder_layer(c, i) for i in range(layers)],
+        layers = [encoder_layer(c, i) for i in range(c.layers)],
         final_norm = layernorm(c.hidden, dtype.bf16, eps = c.eps, bias = False),
         head = mlm_head(c),
         tokenizer = TOKENIZER,
@@ -133,23 +132,16 @@ def modernbert(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"mlm": "head"},
         precisions = precisions,
         # Each lane pooled to one normalized vector: what `/v1/embeddings` asks.
     )
 
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
-
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # ModernBERT base (`answerdotai/ModernBERT-base`): 22 layers at 768 wide, its
     # rows mean-pooled, its masked-LM head a part.
-    "modernbert_base": struct(
+    "base": struct(
         layers = 22,
         vocab = 50368,
         hidden = 768,
@@ -165,7 +157,7 @@ SIZES = {
     ),
     # ModernBERT large (`answerdotai/ModernBERT-large`): 28 layers at 1024 wide,
     # its rows mean-pooled, its masked-LM head a part.
-    "modernbert_large": struct(
+    "large": struct(
         layers = 28,
         vocab = 50368,
         hidden = 1024,
@@ -179,33 +171,16 @@ SIZES = {
         eps = 1e-5,
         pooling = "mean",
     ),
-    # ModernBERT at a test fixture's miniature width: four layers, a 4096-id
-    # table.
-    "mini": struct(
-        layers = 4,
-        vocab = 4096,
-        hidden = 256,
-        heads = 4,
-        head_dim = 64,
-        inter = 512,
-        global_every = 3,
-        local_window = 128,
-        global_theta = 160000.0,
-        local_theta = 10000.0,
-        eps = 1e-5,
-        pooling = "mean",
-    ),
 }
 
-def model(size = "modernbert_base", layers = None, kv_dtype = None):
+def config(size = "base", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("ModernBERT", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "base", layers = None, kv_dtype = None, **overrides):
     """ModernBERT of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("ModernBERT is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return modernbert(c, layers = layers)
+    return modernbert(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides))

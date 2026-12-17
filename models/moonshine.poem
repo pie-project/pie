@@ -1,7 +1,7 @@
 # The Moonshine family (`UsefulSensors/moonshine-{base,tiny}`):
 # `def model(size, ...)` is the program its arguments name (`-a size=base`),
 # `moonshine(c)` the model of dimensions `c`, read onto by
-# `importers/moonshine.star`. A 3-layer strided Conv1d
+# `importers/moonshine.poem`. A 3-layer strided Conv1d
 # raw-waveform stem (k=127/s=64 + tanh + GroupNorm(1) + k=7/s=3 + GELU +
 # k=3/s=2 + GELU), a bidirectional pre-LN Transformer encoder with partial
 # RoPE and a GELU FFN, and a causal pre-LN Transformer decoder with partial
@@ -16,6 +16,7 @@ load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm")
+load("./lib/sizes.poem", "sized")
 
 # The release's SentencePiece BPE (byte fallback, `▁` prepended to every
 # segment) and the specials a transcript is framed with; the release puts
@@ -181,14 +182,13 @@ def moonshine_decoder(c):
     return module(s, forward)
 
 def moonshine(c):
-    """The Moonshine model of dimensions `c`; its tokenizer where
-    `c.tokenizer_vocab` states the release's id count."""
-    spelled = getattr(c, "tokenizer_vocab", None)
+    """The Moonshine model of dimensions `c`, its tokenizer of the id count
+    `c.tokenizer_vocab` states."""
     s = struct(
         conv = audio_stem(c),
         encoder = moonshine_encoder(c),
         decoder = moonshine_decoder(c),
-        tokenizer = tokenizer.sentencepiece_bpe(vocab = spelled, prepend = "always", unk_id = 0, specials = SPECIALS, roles = {"bos": "<s>"}) if spelled != None else None,
+        tokenizer = tokenizer.sentencepiece_bpe(vocab = c.tokenizer_vocab, prepend = "always", unk_id = 0, specials = SPECIALS, roles = {"bos": "<s>"}),
     )
 
     def forward(s, inputs):
@@ -202,13 +202,7 @@ def moonshine(c):
     def precisions(target):
         return {"table": compute(target)}
 
-    return program(s, forward, precisions = precisions, dims = c)
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+    return program(s, forward, precisions = precisions)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
@@ -240,27 +234,15 @@ SIZES = {
         eps = 1e-5,
         tokenizer_vocab = 32768,
     ),
-    # A miniature: no release, narrow and two layers each side, no tokenizer.
-    "mini": struct(
-        vocab = 4096,
-        d_model = 208,
-        heads = 4,
-        head_dim = 52,
-        rotary_dim = 32,
-        ffn = 416,
-        enc_layers = 2,
-        dec_layers = 2,
-        theta = 10000.0,
-        eps = 1e-5,
-    ),
 }
 
-def model(size = "tiny", kv_dtype = None):
+def config(size = "tiny", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Moonshine", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "tiny", kv_dtype = None, **overrides):
     """Moonshine of the size `size` names (`SIZES`); its kv rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Moonshine is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return moonshine(c)
+    return moonshine(config(size = size, kv_dtype = kv_dtype, **overrides))

@@ -59,16 +59,14 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     if boot.world.size > 1 && boot.comm.is_null() {
         device.set_rank(boot.world.rank);
     }
-    // The local memory kernels spill to, reserved for every thread before
-    // the ceiling below reads the card's room: the pool sizes around it,
-    // and a region that spills within it never asks the device for more.
+    // A stated reservation of the local memory kernels spill to is laid
+    // for every thread before the ceiling below reads the card's room;
+    // without one, each kernel reserves what it reports as it loads
+    // (`Regions::load`, before the pool reads the room it sizes in).
     #[cfg(not(feature = "rocm"))]
-    crate::program::compile::reserve_spill(
-        "[engine] spill_per_thread",
-        boot.knobs
-            .spill_per_thread
-            .unwrap_or(super::SPILL_PER_THREAD),
-    )?;
+    if let Some(bytes) = boot.knobs.spill_per_thread {
+        crate::program::compile::reserve_spill("[engine] spill_per_thread", bytes)?;
+    }
     // What the card may hold while this load runs, resolved here before the
     // load takes anything: every later reading of its room is under it.
     let ceiling = crate::store::load_ceiling(boot.allowance, true)?;
@@ -983,6 +981,16 @@ pub(super) fn bake(boot: &mut Boot<'_>) -> Result<Baked> {
     })
 }
 
+/// What a trace may ask of this backend beyond the ops every backend runs: ROCm ships no
+/// relative-position or channel attention.
+#[cfg(not(feature = "rocm"))]
+const SERVES: &[poem_exec::Feature] = poem_exec::Feature::ALL;
+#[cfg(feature = "rocm")]
+const SERVES: &[poem_exec::Feature] = &[
+    poem_exec::Feature::SegmentPool,
+    poem_exec::Feature::ImageMarks,
+];
+
 impl Shell {
     pub fn load(boot: Boot<'_>) -> Result<Shell> {
         Self::stage(boot)?.finish()
@@ -994,16 +1002,7 @@ impl Shell {
     /// collectives.
     pub fn stage(boot: Boot<'_>) -> Result<Staged> {
         let mut boot = boot;
-        // ROCm ships no relative-position or channel attention: refused by name before anything loads.
-        #[cfg(feature = "rocm")]
-        poem_exec::refuse_ops(&boot.trace, |op| {
-            matches!(
-                op,
-                poem_ir::Operation::Attn(
-                    poem_ir::Attn::RelPos { .. } | poem_ir::Attn::Channel { .. }
-                )
-            )
-        })?;
+        poem_exec::admit(&boot.trace, SERVES)?;
         let rules = boot.steps.clone();
         let expert_ranks = boot.expert.size;
         crate::program::launch::state_queue_masks(&boot.knobs.queue_masks);
@@ -1040,7 +1039,9 @@ impl Shell {
             boot.knobs.weights_held,
         );
         // Every generated kernel compiled and loaded now, before a fire can
-        // ask for one.
+        // ask for one; each grows the context's spill reservation to what it
+        // reports, so the room read below is what is left after the most
+        // any of them spills.
         let regions =
             crate::synth::Regions::load(&boot.trace, &folded, &anchored, &device.ctx().tuning())?;
         let (free_before, device_total) = crate::store::device_memory()?;

@@ -229,7 +229,7 @@ impl Guide {
 /// For tests: `turn` through a guide cut after every one of its tokens. The
 /// one that takes it up allows the same tokens, at every token after, as the
 /// one never cut, and ends where it does, at the turn's end and not before.
-#[doc(hidden)]
+#[cfg(any(test, feature = "testing"))]
 pub fn check_cuts(guide: impl Fn() -> Guide, turn: &[u32]) {
     for cut in 0..=turn.len() {
         let (mut whole, mut taken_up) = (guide(), guide());

@@ -41,8 +41,7 @@ fn spilling(bytes: u32) -> Vec<u8> {
 
 #[test]
 fn a_module_that_spills_past_the_device_is_refused_by_name() {
-    if !backend_cuda::device::present() {
-        eprintln!("no device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let context = Context::bind(0, None).expect("a device context");

@@ -22,7 +22,8 @@ def checkpoints(b, s):
         read_weight(b, l.o, "layers.{}.o.weight".format(i))
 
 e = embed(64, 16)
-MODEL = model(
+def model():
+    return program(
     struct(
         tok = tokenizer.byte_bpe(vocab = 64),
         embed = e,
@@ -34,7 +35,7 @@ MODEL = model(
 )
 "#;
 
-const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.star");
+const CHECKPOINTS: &str = include_str!("../../../../importers/lib/codec.poem");
 
 fn program(entry: &str) -> Program {
     let source = Source::files([("m.poem", entry), ("lib/checkpoints.poem", CHECKPOINTS)]).unwrap();

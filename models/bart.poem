@@ -1,5 +1,5 @@
 # BART as a program: `def model(size, ...)` is the program its arguments name
-# (`-a size=bart_base`), `bart(c)` the model of dimensions `c`. A
+# (`-a size=base`), `bart(c)` the model of dimensions `c`. A
 # post-LayerNorm encoder-decoder with offset-2 learned positions, an embedding
 # LayerNorm, exact-GELU FFNs, a bidirectional ragged encoder, a causal decoder
 # over its rows kept at the deployment's kv dtype, cross-attention over the
@@ -14,6 +14,7 @@
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm")
+load("./lib/sizes.poem", "amended", "sized")
 
 # BART's byte-level BPE (GPT-2's merges): 50265 ids, its markers.
 TOKENIZER = tokenizer.byte_bpe(
@@ -165,18 +166,12 @@ def bart(c, layers = None):
     def precisions(target):
         return {"table": compute(target)}
 
-    return program(s, forward, dims = c, precisions = precisions)
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
+    return program(s, forward, precisions = precisions)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # BART base (`facebook/bart-base`): six layers each side at 768 wide.
-    "bart_base": struct(
+    "base": struct(
         enc_layers = 6,
         dec_layers = 6,
         vocab = 50265,
@@ -187,7 +182,7 @@ SIZES = {
         eps = 1e-5,
     ),
     # BART large (`facebook/bart-large`): twelve layers each side at 1024 wide.
-    "bart_large": struct(
+    "large": struct(
         enc_layers = 12,
         dec_layers = 12,
         vocab = 50265,
@@ -197,28 +192,19 @@ SIZES = {
         max_pos = 1024,
         eps = 1e-5,
     ),
-    # BART at a test fixture's miniature width: two layers each side at 256 wide.
-    "mini": struct(
-        enc_layers = 2,
-        dec_layers = 2,
-        vocab = 4096,
-        d_model = 256,
-        heads = 4,
-        ffn = 512,
-        max_pos = 128,
-        eps = 1e-5,
-    ),
 }
 
-def model(size = "bart_base", layers = None, kv_dtype = None):
+def config(size = "base", layers = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("BART", SIZES, size, kv_dtype = kv_dtype, overrides = overrides)
+    if layers != None:
+        c = amended(c, layers = layers)
+    return c
+
+def model(size = "base", layers = None, kv_dtype = None, **overrides):
     """BART of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("BART is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    if kv_dtype != None:
-        c = amended(c, kv = getattr(dtype, kv_dtype))
-    return bart(c, layers = layers)
+    return bart(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides), layers = layers)

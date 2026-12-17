@@ -3,7 +3,7 @@
 //! Nothing here names a model.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use checkpoint::contract::ModelContract;
@@ -71,18 +71,12 @@ impl Deployment {
     ) -> Result<Deployment, Refused> {
         let entry = program.entry().to_string();
         let said = |why: &dyn std::fmt::Display| Refused(format!("`{entry}`: {why:#}"));
-        if artifact_formats(src).map_err(|e| said(&e))?.is_some() {
-            return Err(said(
-                &"this checkpoint is an artifact, laid out at load for the platform it serves \
-                  on (`Deployment::of_canonical`)",
-            ));
-        }
         let parts = program
             .serving_parts(src, None, drafter)
             .map_err(|e| said(&e))?;
         let precisions = program.stored_precisions(src).map_err(|e| said(&e))?;
         let digest = program.digest().map_err(|e| said(&e))?;
-        let drafters: Vec<String> = program.exclusive().iter().flatten().cloned().collect();
+        let drafters = drafters_of(&program);
         // A weightless part (a drafter's rows alone) is the model's own: a
         // deployment drafting by itself states no drafter.
         let weightless = program.weightless();
@@ -94,20 +88,7 @@ impl Deployment {
         // Its weights named with their activations' quantization, as the
         // model computes over what it stores (`model(..., acts = ...)`):
         // the program applies it, given no `act` knob.
-        let act = program.stored_acts(&precisions).map_err(|e| said(&e))?;
-        let groups = program.groups();
-        let mut stored: Vec<poem::Precision> = precisions
-            .iter()
-            .map(|(name, p)| poem::Precision {
-                act: groups
-                    .get(name)
-                    .and_then(|g| act.get(g).copied())
-                    .filter(|a| poem::Precision::pairs(p.dtype, *a)),
-                ..*p
-            })
-            .collect();
-        stored.sort_by_key(|p| format!("{p:?}"));
-        stored.dedup();
+        let stored = stated_weights(&program, &precisions).map_err(|e| said(&e))?;
         let kv = kv.or(program.kv()).unwrap_or(Dtype::Bf16);
         let knobs = Knobs {
             kv: Some(kv),
@@ -158,10 +139,8 @@ impl Deployment {
             })
         };
         let weightless = program.weightless().clone();
-        let drafters: Vec<String> = program.exclusive().iter().flatten().cloned().collect();
-        let parts: BTreeSet<String> = program
-            .parts()
-            .filter(|p| !drafters.iter().any(|d| d == p) && !weightless.contains(*p))
+        let drafters = drafters_of(&program);
+        let parts: BTreeSet<String> = trunk_parts(&program, &drafters)
             .filter(|p| held(p))
             .map(str::to_string)
             .collect();
@@ -180,7 +159,6 @@ impl Deployment {
         };
         let kv = kv.or(program.kv()).unwrap_or(Dtype::Bf16);
         let digest = program.digest().map_err(|e| said(&e))?;
-        let objects: BTreeSet<&str> = formats.keys().map(String::as_str).collect();
         let mut tried = Vec::new();
         for candidate in candidates {
             let mut serving = parts.clone();
@@ -200,20 +178,7 @@ impl Deployment {
                 continue;
             }
             let precisions = program.artifact_precisions(formats, &[]);
-            let act = program.stored_acts(&precisions).map_err(|e| said(&e))?;
-            let groups = program.groups();
-            let mut stored: Vec<poem::Precision> = precisions
-                .iter()
-                .map(|(weight, p)| poem::Precision {
-                    act: groups
-                        .get(weight)
-                        .and_then(|g| act.get(g).copied())
-                        .filter(|a| poem::Precision::pairs(p.dtype, *a)),
-                    ..*p
-                })
-                .collect();
-            stored.sort_by_key(|p| format!("{p:?}"));
-            stored.dedup();
+            let stored = stated_weights(&program, &precisions).map_err(|e| said(&e))?;
             let knobs = Knobs {
                 kv: Some(kv),
                 precisions,
@@ -252,24 +217,8 @@ impl Deployment {
             Arc::get_mut(&mut served.served)
                 .expect("one owner yet")
                 .stored = Stored::Canonical;
-            // What the served weights read, by their canonical names.
-            let s = served.program();
-            let read: BTreeSet<String> = s
-                .program
-                .declared_weights(&s.knobs)
-                .map_err(|e| said(&e))?
-                .into_iter()
-                .map(|w| w.name)
-                .collect();
-            let unread: Vec<&str> = objects
-                .iter()
-                .filter(|o| !read.contains(**o))
-                .copied()
-                .collect();
-            if !unread.is_empty() {
-                tried.push(format!("{candidate:?}: reads none of {unread:?}"));
-                continue;
-            }
+            // Its tensors bound by name: one it reads and the file lacks is
+            // refused by name; one it reads none of is left on disk.
             match served.contract(src, platform) {
                 Ok(_) => return Ok(served),
                 Err(why) => tried.push(format!("{candidate:?}: {why}")),
@@ -313,7 +262,7 @@ impl Deployment {
             )));
         };
         let declared: BTreeSet<&str> = program.parts().collect();
-        let drafters: Vec<String> = program.exclusive().iter().flatten().cloned().collect();
+        let drafters = drafters_of(&program);
         let mut parts: BTreeSet<String> = BTreeSet::new();
         for part in &deploy.parts {
             if !declared.contains(part.as_str()) || drafters.contains(part) {
@@ -359,8 +308,7 @@ impl Deployment {
                 parts: Some(drafting),
                 ..knobs.clone()
             };
-            if by_itself.parts != knobs.parts
-                && program.trace(&name, Platform::Cuda, &by_itself).is_ok()
+            if by_itself.parts != knobs.parts && program.trace(&name, SHAPES_ON, &by_itself).is_ok()
             {
                 knobs = by_itself;
             }
@@ -407,7 +355,7 @@ impl Deployment {
         deploy: Deploy,
         digest: String,
     ) -> Result<Deployment, Refused> {
-        let drafters: Vec<String> = program.exclusive().iter().flatten().cloned().collect();
+        let drafters = drafters_of(&program);
         let weightless = program.weightless().clone();
         let (spelled, pinned, roles) = program
             .tokenizers()
@@ -430,7 +378,7 @@ impl Deployment {
         // Its vocabulary as an inferlet sizes a distribution: the width of
         // the logits it scores, padded past the ids its tokenizer spells.
         let traced = program
-            .trace(name, Platform::Cuda, &knobs)
+            .trace(name, SHAPES_ON, &knobs)
             .map_err(|e| Refused(format!("{e:#}")))?;
         let vocab = logits_width(&traced).unwrap_or(spelled);
         // A program's model is named by its entry's stem and its arguments
@@ -441,28 +389,18 @@ impl Deployment {
             .unwrap_or(program.entry());
         let id = program_spelling(stem, program.args());
         let model = Model {
-            id: id.clone(),
-            mini: false,
-            parts: program
-                .parts()
-                .filter(|p| !drafters.iter().any(|d| d == p) && !weightless.contains(*p))
+            id,
+            parts: trunk_parts(&program, &drafters)
                 .map(str::to_string)
                 .collect(),
             drafters: drafters
                 .into_iter()
                 .filter(|d| !weightless.contains(d))
                 .collect(),
-            taps: false,
-            tokenizer: poem::star::Tokenizer {
-                markers: Vec::new(),
-                pinned,
-                roles,
-                parts: std::collections::BTreeMap::new(),
-            },
-            arch: id,
+            pinned,
+            roles,
             layers: knobs.layers.or(program.depth()).unwrap_or(0),
             vocab,
-            configs: Vec::new(),
         };
         Ok(Deployment {
             name: name.to_string(),
@@ -625,12 +563,53 @@ impl Deployment {
     pub fn meta(&self) -> String {
         self.served.program.meta()
     }
+}
 
-    /// The marker groups the tokenizer must hold for the parts served.
-    #[must_use]
-    pub fn markers(&self) -> Vec<Vec<String>> {
-        self.model.tokenizer.markers_for(&self.deploy.parts)
-    }
+/// The platform a deployment's platform-invariant facts are read off: the
+/// width of its logits and whether a drafter traces beside its parts. A
+/// recording needs a platform, which moves only how its attention and its
+/// weights are laid out, never what its outputs are or which parts trace.
+const SHAPES_ON: Platform = Platform::Cuda;
+
+/// The drafters `program` may serve by: each of its exclusive groups'.
+fn drafters_of(program: &Program) -> Vec<String> {
+    program.exclusive().iter().flatten().cloned().collect()
+}
+
+/// `program`'s parts a deployment serves besides its drafter: those that are
+/// no drafter and carry weights.
+fn trunk_parts<'a>(program: &'a Program, drafters: &'a [String]) -> impl Iterator<Item = &'a str> {
+    let weightless = program.weightless();
+    program
+        .parts()
+        .filter(move |p| !drafters.iter().any(|d| d == p) && !weightless.contains(*p))
+}
+
+/// The precisions a deployment of `program` serving its weights at
+/// `precisions` lists: each with its activations' quantization, as the model
+/// computes over what it holds (`model(..., acts = ...)`), once each, in the
+/// order its name spells them.
+fn stated_weights(
+    program: &Program,
+    precisions: &BTreeMap<String, poem::Precision>,
+) -> Result<Vec<poem::Precision>, String> {
+    let act = program
+        .stored_acts(precisions)
+        .map_err(|e| format!("{e:#}"))?;
+    let groups = program.groups();
+    let mut stored: Vec<poem::Precision> = precisions
+        .iter()
+        .map(|(weight, p)| poem::Precision {
+            act: groups
+                .get(weight)
+                .and_then(|g| act.get(g).copied())
+                .filter(|a| poem::Precision::pairs(p.dtype, *a)),
+            ..*p
+        })
+        .collect();
+    stored.sort_by_key(|p| poem::star::precision_word(*p));
+    stored.dedup();
+    Ok(stored)
 }
 
 /// The still a served program reads, where it reads one.
@@ -741,18 +720,8 @@ pub const RANKS: [u32; 3] = [2, 4, 8];
 /// The contract `trace`'s params land from `checkpoint`, a raw checkpoint,
 /// by: the import contract of the program target `trace` names.
 pub fn contract_for(trace: &Trace, checkpoint: &Path) -> Result<ModelContract, String> {
-    let said = |error: &dyn std::fmt::Display| format!("{error:#}");
     let source = checkpoint::file::snapshot::open(checkpoint)
         .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
-    if checkpoint::file::serve::source_of(checkpoint)
-        .map_err(|e| said(&e))?
-        .is_some()
-    {
-        return Err(format!(
-            "{checkpoint:?} is an artifact `ztensor import` wrote, which serves by the \
-             program entry it was imported for, not by this build's catalog"
-        ));
-    }
     let (base_name, stage_tp) = strip_pp_suffix(&trace.name);
     let deployment = parse(base_name).ok_or_else(|| {
         format!(
@@ -810,7 +779,7 @@ pub fn strip_pp_suffix(name: &str) -> (&str, Option<u32>) {
 }
 
 /// Whether `files`, a package of a tree, are a program's entry instead
-/// (`MODEL = model(...)`, one file at the top of the models directory): one
+/// (`def model(...)`, one file at the top of the models directory): one
 /// `Program::open` reads alone, never a package of the catalog. A tree holds
 /// it as it holds the packages, so one written over a package replaces it.
 fn is_program(files: &[(String, String)]) -> bool {
@@ -989,34 +958,41 @@ impl std::fmt::Display for Unmatched {
 
 impl std::error::Error for Unmatched {}
 
+/// Where the models shipped with pie are looked for: the directory
+/// `PIE_MODELS_DIR` names alone, where it names one, else the share
+/// directories (`daemon::paths::share_dirs`); nowhere in a browser.
+#[must_use]
+pub fn models_dirs() -> Vec<PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match std::env::var_os("PIE_MODELS_DIR") {
+            Some(dir) => vec![dir.into()],
+            None => daemon::paths::share_dirs("models"),
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Vec::new()
+    }
+}
+
 /// The `models/` the tests and the tuners read: the directory
-/// `PIE_MODELS_DIR` names (a binary run away from any), else that of the
-/// checkout the working directory is in, as cargo runs a test of any profile,
-/// else what pie finds as `share/pie/models` (`daemon::paths::share_dirs`).
-/// The checkout comes before an installed share: an edit to its
-/// `models/*.poem` is what its tests check.
+/// `PIE_MODELS_DIR` names, else that of the checkout this crate is built in,
+/// else the first of [`models_dirs`] that is one. The checkout comes before
+/// an installed share: an edit to its `models/*.poem` is what its tests
+/// check.
 ///
 /// # Panics
 ///
-/// When `PIE_MODELS_DIR` is unset and neither a checkout around the working
-/// directory nor any of the share directories holds a `models/`: the message
-/// names each place looked.
+/// Where none of those is a directory: the message names each place looked.
 #[must_use]
 pub fn models_dir() -> &'static Path {
-    static DIR: LazyLock<std::path::PathBuf> = LazyLock::new(|| {
-        if let Some(dir) = std::env::var_os("PIE_MODELS_DIR") {
-            return dir.into();
-        }
-        let checkout = std::env::current_dir().ok().and_then(|dir| {
-            dir.ancestors()
-                .find(|dir| dir.join(FIXTURES).is_dir())
-                .map(|checkout| checkout.join("models"))
-        });
-        #[cfg(not(target_arch = "wasm32"))]
-        let shared = daemon::paths::share_dirs("models");
-        #[cfg(target_arch = "wasm32")]
-        let shared = Vec::new();
-        let looked: Vec<std::path::PathBuf> = checkout.into_iter().chain(shared).collect();
+    static DIR: LazyLock<PathBuf> = LazyLock::new(|| {
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+        let looked: Vec<PathBuf> = match std::env::var_os("PIE_MODELS_DIR") {
+            Some(_) => models_dirs(),
+            None => std::iter::once(checkout).chain(models_dirs()).collect(),
+        };
         match looked.iter().find(|dir| dir.is_dir()) {
             Some(dir) => dir.clone(),
             None => panic!(
@@ -1026,9 +1002,6 @@ pub fn models_dir() -> &'static Path {
     });
     &DIR
 }
-
-/// The tests' own packages, in a checkout.
-const FIXTURES: &str = "crates/poem-compiler/tests/fixtures";
 
 /// The deployment `name` names: a program's target.
 #[must_use]
@@ -1076,7 +1049,11 @@ fn spelled(name: &str) -> Option<&'static Deployment> {
 }
 
 /// [`target`] under its test spelling, `name`, once a process.
-fn spelled_target(name: &str, stem: &str, deploy: Deploy) -> Result<&'static Deployment, Refused> {
+pub(crate) fn spelled_target(
+    name: &str,
+    stem: &str,
+    deploy: Deploy,
+) -> Result<&'static Deployment, Refused> {
     if let Some(d) = SPELLED
         .lock()
         .expect("the spellings' lock is poisoned")
@@ -1130,7 +1107,7 @@ pub fn open_spelled(source: &poem::star::Source, entry: &str) -> Result<Program,
 }
 
 /// [`open_spelled`], a release read onto the program by its family's
-/// importer under `importers` (`importers/<stem>.star`): for a family held
+/// importer under `importers` (`importers/<stem>.poem`): for a family held
 /// in memory, rewritten by a test, which has no importer beside it.
 ///
 /// # Errors
@@ -1144,8 +1121,13 @@ pub fn open_spelled_with(
     let spelling = entry.strip_suffix(".poem").unwrap_or(entry);
     let (stem, args) =
         spelled_program(spelling).ok_or_else(|| Refused(format!("`{entry}` spells no program")))?;
-    Program::open_with_importers(source, &format!("{stem}.poem"), &args, importers)
-        .map_err(|e| Refused(format!("`{entry}`: {e:#}")))
+    Program::open_with_importers(
+        source,
+        &format!("{stem}.poem"),
+        &args,
+        &[importers.to_path_buf()],
+    )
+    .map_err(|e| Refused(format!("`{entry}`: {e:#}")))
 }
 
 /// How `stem`'s entry called with `args` is spelled ([`spelled_program`]).
@@ -1172,54 +1154,6 @@ pub fn entries() -> &'static [String] {
             .collect()
     });
     &ENTRIES
-}
-
-/// Each of [`entries`] imported to each of `formats` (its weights' one dtype
-/// and its kv), one rank and no part, under its test spelling
-/// ([`deployment`]): what a sweep checks of the programs, which no catalog
-/// row lists. A format a program refuses is left out, its reason printed; a
-/// program that admits none of them panics, since the sweep would pass over
-/// it unseen.
-pub fn targets(formats: &[(Dtype, Dtype)]) -> impl Iterator<Item = &'static Deployment> + use<> {
-    let entries = entries();
-    let slots: Vec<std::sync::Mutex<Vec<&'static Deployment>>> = entries
-        .iter()
-        .map(|_| std::sync::Mutex::default())
-        .collect();
-    let refused = std::sync::Mutex::new(Vec::new());
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    on_threads(entries.len(), || {
-        loop {
-            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(stem) = entries.get(at) else { break };
-            let mut admitted = Vec::new();
-            for &(weights, kv) in formats {
-                let deploy = one_rank(weights, kv);
-                let name = format!("{stem}-{deploy}");
-                match spelled_target(&name, stem, deploy) {
-                    Ok(d) => admitted.push(d),
-                    Err(why) => eprintln!("no target `{name}`: {}", why.0),
-                }
-            }
-            if admitted.is_empty() {
-                refused
-                    .lock()
-                    .expect("the refusals' lock is poisoned")
-                    .push(stem.as_str());
-            }
-            *slots[at].lock().expect("target slot") = admitted;
-        }
-    });
-    let refused = refused
-        .into_inner()
-        .expect("the refusals' lock is poisoned");
-    assert!(
-        refused.is_empty(),
-        "these programs admit none of {formats:?}, so a sweep passes over them: {refused:?}"
-    );
-    slots
-        .into_iter()
-        .flat_map(|slot| slot.into_inner().expect("target slot"))
 }
 
 /// The [`Deploy`] `rest` spells of the program `stem`, by its model's parts
@@ -1286,73 +1220,6 @@ fn opened(entry: &str) -> Result<Arc<Program>, Refused> {
         .entry(entry.to_string())
         .or_insert_with(|| Arc::new(program))
         .clone())
-}
-
-/// The programs' targets `names` spell ([`deployment`]): a sweep's rows past
-/// its formats, as a split, a part or a drafter. A target its program
-/// refuses is left out, its reason printed; a name that spells none panics.
-pub fn rows<'a>(names: &'a [&'a str]) -> impl Iterator<Item = &'static Deployment> + use<'a> {
-    names.iter().filter_map(|name| {
-        let (stem, deploy) = name
-            .split_once('-')
-            .and_then(|(stem, rest)| Some((stem, spelled_deploy(stem, rest)?)))
-            .unwrap_or_else(|| panic!("`{name}` spells no target of a program"));
-        spelled_target(name, stem, deploy)
-            .inspect_err(|why| eprintln!("no target `{name}`: {}", why.0))
-            .ok()
-    })
-}
-
-/// `work` on as many threads as `items` and the machine allow, up to 32, each
-/// taking items until none are left. On wasm32, which spawns no thread, the
-/// caller's thread takes them all.
-fn on_threads(items: usize, work: impl Fn() + Sync) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = items;
-        work();
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .clamp(1, 32)
-            .min(items.max(1));
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(&work);
-            }
-        });
-    }
-}
-
-/// `f` over each of `rows` with its trace on `platform`, where that builds:
-/// tracing each once, on up to 32 threads. The results come back in the
-/// order `rows` lists.
-pub fn sweep_over<'a, T: Send>(
-    rows: impl IntoIterator<Item = &'a Deployment>,
-    platform: Platform,
-    f: impl Fn(&Deployment, Trace) -> T + Sync,
-) -> Vec<T> {
-    let items: Vec<&Deployment> = rows.into_iter().collect();
-    let slots: Vec<std::sync::Mutex<Option<T>>> =
-        items.iter().map(|_| std::sync::Mutex::new(None)).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    on_threads(items.len(), || {
-        loop {
-            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(item) = items.get(idx) else {
-                break;
-            };
-            if let Ok(trace) = item.try_trace(platform) {
-                *slots[idx].lock().expect("sweep slot") = Some(f(item, trace));
-            }
-        }
-    });
-    slots
-        .into_iter()
-        .filter_map(|slot| slot.into_inner().expect("sweep slot"))
-        .collect()
 }
 
 /// The deployment `name` spells: the test spelling of a program's target
@@ -1425,9 +1292,15 @@ mod lb1_tests {
                 "bf16-mxfp4-kv-bf16@experts=mxfp4",
                 "fp8b128a8-mxfp4a8-kv-bf16@proj=fp8b128a8,experts=mxfp4a8",
             ]
-            .map(|w| crate::testing::deployment(&format!("deepseek4(size=v4_flash_mini)-{w}")));
+            .map(|w| {
+                crate::testing::deployment(&format!(
+                    "deepseek4(experts=16,layers=5,size=v4_flash)-{w}"
+                ))
+            });
             let glm5 = ["bf16", "u4g64", "e4m3tile128a8"].map(|w| {
-                crate::testing::deployment(&format!("glm5_next(size=v53_flash_mini)-{w}-kv-bf16"))
+                crate::testing::deployment(&format!(
+                    "glm5_next(experts=32,layers=8,size=v5p3_flash)-{w}-kv-bf16"
+                ))
             });
             for dep in v4.into_iter().chain(glm5) {
                 let trace = dep.trace(platform);
@@ -1454,7 +1327,7 @@ mod lb1_tests {
         }
         assert!(
             checked >= 8,
-            "expected both DeepSeek-V4 and glm5_next mini deployments across 4 platforms, got {checked}"
+            "expected both DeepSeek-V4 and glm5_next cut deployments across 4 platforms, got {checked}"
         );
     }
 }

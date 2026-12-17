@@ -8,6 +8,7 @@ use poem_ir::{
 
 pub mod attn;
 pub mod collective;
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod compat;
 pub mod conv;
 pub mod elemwise;

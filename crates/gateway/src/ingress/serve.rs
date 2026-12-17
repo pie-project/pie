@@ -3,22 +3,25 @@
 //! the model the request names, and the driver's response comes back as it
 //! sent it.
 //!
-//! The gateway reads no API here. The request crosses as a
+//! The gateway reads no API here: it picks the request's model
+//! ([`crate::route::model`]) and relays the rest untouched. The request
+//! crosses as a
 //! [`ClientMessage::Serve`]: method, path, query, headers (less the
 //! connection's own and credentials, [`UNFORWARDED`]) and the body: inline up
 //! to [`ServeBody::INLINE_MAX`], past it by reference to the copy the gateway
-//! holds at `/_pie/blobs/{hash}` until the response ends.
+//! holds at `/_pie/blobs/{hash}` until the response's head comes back.
 //! The answer is a [`ServerMessage::ServeHead`] (the status and headers),
 //! the body's [`ServerMessage::ServeChunk`]s, then
 //! [`ServerMessage::ServeEnd`]; a [`ServerMessage::ServeAbort`] cuts the
 //! connection, so a body cut short is never taken for a whole one. A request
-//! no route takes is a 404.
+//! no route takes is a 404, and one of a method no driver serves a 405.
 //!
 //! A request whose worker is lost before its head is sent runs again; once
 //! the client has the head it is not.
 //!
-//! These paths carry no authentication: every request runs as tenant
-//! `default` unless an `x-plex-tenant` header names another. Hints (props,
+//! These paths carry no authentication of their own: a request runs as the
+//! tenant of the identity its edge verified (`x-pie-identity`), else as
+//! tenant `default`. Hints (props,
 //! to the runtime) come from `x-plex-hint-<name>` headers (JSON if it
 //! parses); `x-plex-session` names the session; `x-pie-model` names the
 //! model.
@@ -35,20 +38,16 @@ use ids::TenantId;
 use serde_json::Value;
 
 use crate::GatewayState;
-use crate::blob::{BlobLease, Staged};
+use crate::blob::Staged;
 use crate::ingress::identity::REQUEST_ID_HEADER;
 use crate::route::model::{self, Asked, Unrouted};
 use crate::session::{Identity, SessionError, SessionHandle, TokenRx, TurnInput};
 
 const PROP_HEADER_PREFIX: &str = "x-plex-hint-";
-const TENANT_HEADER: &str = "x-plex-tenant";
 const SESSION_HEADER: &str = "x-plex-session";
 
 /// The correlation id of a relayed request: one per turn.
 const CORR: u32 = 1;
-
-/// The runtime's answer to a request no route takes starts so.
-const NO_ROUTE: &str = "no route serves";
 
 /// Headers no driver is handed: the connection's own, the body's length
 /// (the body crosses whole), credentials (these paths carry no
@@ -85,18 +84,16 @@ const UNRETURNED: &[&str] = &[
     "content-length",
 ];
 
+/// The tenant a request runs as: its verified identity's, else `default`.
 pub fn tenant(headers: &HeaderMap) -> String {
-    headers
-        .get(TENANT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .filter(|t| !t.is_empty() && !t.contains('/'))
-        .unwrap_or("default")
-        .to_string()
+    identity(headers).tenant.0
 }
 
+/// Who a request is: the identity its edge verified, else user `http` of
+/// tenant `default`.
 fn identity(headers: &HeaderMap) -> Identity {
-    Identity {
-        tenant: TenantId(tenant(headers)),
+    crate::ingress::identity::extract(headers).unwrap_or_else(|_| Identity {
+        tenant: TenantId("default".to_string()),
         user: "http".to_string(),
         client_ip: None,
         request_id: headers
@@ -104,7 +101,7 @@ fn identity(headers: &HeaderMap) -> Identity {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
             .filter(|s| !s.is_empty()),
-    }
+    })
 }
 
 /// The hints the request's `x-plex-hint-*` headers state.
@@ -167,6 +164,15 @@ pub async fn relay(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    if client::route::is_reserved(uri.path()) {
+        return unknown(uri).await;
+    }
+    if !client::route::METHODS.contains(&method.as_str()) {
+        return said(
+            StatusCode::METHOD_NOT_ALLOWED,
+            format!("a driver serves no `{method}` request"),
+        );
+    }
     let body = match body {
         Ok(body) => body,
         Err(why) => return why.into_response(),
@@ -181,7 +187,7 @@ pub async fn relay(
             .and_then(|v| v.to_str().ok()),
         body: &body,
     };
-    let want_model = match model::pick(&state.routing.table_watch().borrow(), asked) {
+    let want_model = match state.routing.pick_model(asked) {
         Ok(want_model) => want_model,
         Err(why @ Unrouted::NoPool { .. }) => return said(StatusCode::NOT_FOUND, why.to_string()),
         Err(why) => return said(StatusCode::BAD_REQUEST, why.to_string()),
@@ -217,6 +223,8 @@ pub async fn relay(
                 .get(SESSION_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string),
+            cluster_props: Props::default(),
+            executors: Vec::new(),
         },
         blobs,
         priority: Priority::Normal,
@@ -238,17 +246,16 @@ pub async fn relay(
         match rx.recv().await {
             Some(Tokens::Chunk(ServerMessage::ServeHead {
                 status, headers, ..
-            })) => return streamed(status, &headers, (handle, lease), rx),
+            })) => {
+                // The worker read the body as it admitted the request, and a
+                // request with its head out never runs again: the held copy
+                // has no reader left.
+                drop(lease);
+                return streamed(status, &headers, handle, rx);
+            }
             Some(Tokens::Chunk(ServerMessage::Response {
                 ok: false, result, ..
-            })) => {
-                let status = if result.starts_with(NO_ROUTE) {
-                    StatusCode::NOT_FOUND
-                } else {
-                    StatusCode::BAD_GATEWAY
-                };
-                return said(status, result);
-            }
+            })) => return said(StatusCode::BAD_GATEWAY, result),
             Some(Tokens::Chunk(ServerMessage::ServeAbort { reason, .. })) => {
                 let status = if rx.lost() {
                     StatusCode::SERVICE_UNAVAILABLE
@@ -280,7 +287,7 @@ pub async fn relay(
 fn streamed(
     status: u16,
     headers: &[(String, String)],
-    held: (SessionHandle, Option<BlobLease>),
+    held: SessionHandle,
     rx: TokenRx,
 ) -> Response {
     let body = futures::stream::unfold(Some((rx, held)), |state| async move {

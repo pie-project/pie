@@ -1,6 +1,7 @@
-# Qwen 4: `def model(size, layers, experts, yarn)` is the program its
-# arguments name (`-a size=35b_a3b`), `qwen4(c)` the model of dimensions `c`
-# (Qwen 3.8 Flash Next's too). Hyper-connected streams over gated delta-net
+# Qwen 4, and Qwen 3.8 Flash Next (`Qwen/Qwen3.8-Flash-Next`), its graph at
+# widths of its own: `def model(size, layers, experts, yarn)` is the program
+# its arguments name (`-a size=35b_a3b`, `-a size=3p8_flash_next`),
+# `qwen4(c)` the model of dimensions `c`. Hyper-connected streams over gated delta-net
 # layers with a full attention every fourth (its keys picked by a
 # block-sparse indexer), routed experts beside a shared one at every layer,
 # an n-gram embedding (PLE) at one layer; a multi-token draft head (the part
@@ -8,7 +9,7 @@
 # the deployment's precisions hold them, each group as `precisions(target)`
 # lays it out. How a release is read onto it (Transformers' safetensors,
 # ModelOpt's NVFP4 export of them, mlx_lm's and mlx_vlm's conversions, and
-# mlx-community's later ones) is `importers/qwen4.star`. The indexer's
+# mlx-community's later ones) is `importers/qwen4.poem`. The indexer's
 # projection, four heads scored as one selection, stays whole across
 # tensor-parallel ranks.
 
@@ -18,10 +19,10 @@ load("./lib/hyper.poem", "hc_expand", "hc_inject", "hc_mix")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated", "rmsnorm_grouped_plus_one")
-load("./qwen35.poem", "IMAGE", "QWEN38_SPECIALS", "QWEN38_TOKENIZER")
 load("./lib/rope.poem", _yarn = "yarn")
+load("./lib/sizes.poem", "sized")
 load("./lib/ssm.poem", "gdn_gates")
-load("./lib/tokenizers.poem", "QWEN4_SPLIT_REGEX")
+load("./lib/text_tokenizers.poem", "QWEN38_SPECIALS", "QWEN38_TOKENIZER", "QWEN4_SPLIT_REGEX")
 
 # Qwen 4's: Qwen 3.8's ranks and added tokens read as tiktoken reads them, the
 # text not normalized and a whole token taken before any merge. Qwen 3.8 Flash
@@ -389,6 +390,20 @@ def tower_merger(c):
 
     return module(s, forward)
 
+MEAN = [0.5, 0.5, 0.5]
+STD = [0.5, 0.5, 0.5]
+
+def image(c):
+    """How a still is cut: into `c.vision_patch`-square patches in
+    `c.vision_merge`-square merge blocks, its tokens placed by M-RoPE."""
+    return media.image(
+        patch = c.vision_patch,
+        block = c.vision_merge,
+        mrope = True,
+        mean = MEAN,
+        std = STD,
+    )
+
 def vision_tower(c):
     """Qwen vision tower merging patches into `c.hidden`-wide rows: the part `vision`."""
     th = c.vision_hidden
@@ -405,7 +420,7 @@ def vision_tower(c):
     )
 
     def forward(s, inputs):
-        x = ops.gather.pixels(inputs.pixels(3 * patch * patch), [0.5, 0.5, 0.5], [0.5, 0.5, 0.5], "chw", temporal)
+        x = ops.gather.pixels(inputs.pixels(3 * patch * patch), MEAN, STD, "chw", temporal)
         segments = inputs.patch_segments()
         grid = inputs.patch_positions()
 
@@ -421,12 +436,12 @@ def vision_tower(c):
 
     return module(s, forward)
 
-def qwen4(c, layers = None, experts = None, yarn = None):
-    """The Qwen 4 model of dimensions `c`, `layers` deep and `experts` wide
-    (`c`'s if none: a miniature reads its checkpoint's first layers and
-    experts), its context stretched `yarn` times where a factor is given."""
-    num_layers = layers or c.layers
-    num_experts = experts or c.experts
+def qwen4(c, yarn = None):
+    """The Qwen 4 model of dimensions `c` (a miniature reads its
+    checkpoint's first layers and experts), its context stretched `yarn`
+    times where a factor is given."""
+    num_layers = c.layers
+    num_experts = c.experts
     rope_cfg = _yarn(struct(yarn = yarn), c.yarn_native)
 
     # An attention's keys and values, two planes of its kv heads a token; its
@@ -522,9 +537,8 @@ def qwen4(c, layers = None, experts = None, yarn = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"mtp": "mtp", "vision": "tower"},
-        media = {"vision": IMAGE},
+        media = {"vision": image(c)},
         precisions = precisions,
         meta = {"draft": {"depth": c.draft_depth}},
         # Over an FP8 release's routed experts, e4m3 activations in 1x128
@@ -586,21 +600,78 @@ A3B = dict(
     tokenizer = QWEN4_TOKENIZER,
 )
 
+# Qwen 3.8 Flash Next's dimensions (`Qwen/Qwen3.8-Flash-Next`), over Qwen 3.8's
+# tokenizer.
+FLASH_NEXT = dict(
+    layers = 48,
+    vocab = 248320,
+    hidden = 2560,
+    attn_every = 4,
+    q_heads = 24,
+    kv_heads = 2,
+    head_dim = 256,
+    rotary_dim = 64,
+    theta = 10000000.0,
+    yarn_native = 262144,
+    mrope_sections = [11, 11, 10],
+    k_heads = 16,
+    v_heads = 48,
+    k_dim = 128,
+    v_dim = 128,
+    conv_kernel = 4,
+    streams = 4,
+    lowrank = 320,
+    experts = 512,
+    top_k = 10,
+    inter = 640,
+    shared_inter = 640,
+    ple_layer = 1,
+    ple_heads_per_ngram = 8,
+    ple_ngram = 3,
+    ple_base_vocab = 20000000,
+    ple_divisible_by = 128,
+    ple_split_parts = 128,
+    ple_seed = 1234,
+    ple_conv_kernel = 4,
+    index_heads = 4,
+    index_head_dim = 128,
+    index_budget = 2048,
+    index_ratio = 4,
+    draft_depth = 2,
+    eos = 248044,
+    norm_eps = 1e-6,
+    vision_depth = 27,
+    vision_hidden = 1152,
+    vision_heads = 16,
+    vision_inter = 4304,
+    vision_patch = 16,
+    vision_temporal = 2,
+    vision_merge = 2,
+    vision_grid_side = 48,
+    vision_theta = 10000.0,
+    vision_norm_eps = 1e-6,
+)
+
 # The sizes, by name.
 SIZES = {
     # Qwen 4 35B-A3B: hyper-connected streams over gated delta-net layers,
     # routed experts, an n-gram embedding, its MTP head and vision tower.
     "35b_a3b": struct(**A3B),
-    # Its miniature: four layers and sixteen experts of the whole model's
-    # checkpoint, an n-gram table of its own widths, a two-block tower.
-    "35b_a3b_mini": struct(**dict(A3B, layers = 4, experts = 16, ple_base_vocab = 1250000, ple_split_parts = 8, vision_depth = 2)),
+    # Qwen 3.8 Flash Next: Qwen 4's graph at its own widths.
+    "3p8_flash_next": struct(family = "Qwen 3.8 Flash Next", **FLASH_NEXT),
 }
 
-def model(size = "35b_a3b", layers = None, experts = None, yarn = None):
+def config(size = "35b_a3b", layers = None, experts = None, yarn = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    family = getattr(SIZES[size], "family", "Qwen 4") if size in SIZES else "Qwen 4"
+    fields = {"experts": experts} if experts != None else {}
+    return sized(family, SIZES, size, layers = layers, overrides = overrides, **fields)
+
+def model(size = "35b_a3b", layers = None, experts = None, yarn = None, **overrides):
     """Qwen 4 of the size `size` names (`SIZES`), `layers` deep and `experts`
     routed experts wide where they are given (a miniature reading its
     checkpoint's first layers and experts); its context stretched `yarn`
     times where a factor is given."""
-    if size not in SIZES:
-        fail("Qwen 4 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return qwen4(SIZES[size], layers = layers, experts = experts, yarn = yarn)
+    return qwen4(config(size = size, layers = layers, experts = experts, yarn = yarn, **overrides), yarn = yarn)

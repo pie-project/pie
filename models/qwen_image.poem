@@ -4,17 +4,19 @@
 # RoPE, shared 4x AdaNorm modulation and SwiGLU MLPs, a Qwen3-VL text encoder
 # and the AutoencoderKLQwenImage21 VAE. Its readings: `text`, `denoise`,
 # `vae.decode`, `vae.encode` and `schedule`, the flow schedule it samples
-# under (a static shift of 3). Its DiT's and text encoder's projections and
-# table are the group `proj`, held at the deployment's precision; the VAE
-# states its own dtypes. Read from a diffusers pipeline (`dit.`, `te.`,
-# `vae.`) or a bare transformer.
+# under (the release's resolution-dependent shift). Its DiT's and text encoder's
+# projections and table are the group `proj`, held at the deployment's
+# precision; the VAE states its own dtypes. Read from a diffusers pipeline
+# (`dit.`, `te.`, `vae.`) or a bare transformer.
 
 load("./lib/elemwise.poem", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale")
-load("./lib/schedules.poem", "resolution_shifted_flow_sigmas", "shifted_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "resolution_shifted_flow_sigmas")
+load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
+load("./lib/vae.poem", "vae_mid", "vae_resnet")
 
 def embedder(dim):
     s = struct(
@@ -168,43 +170,6 @@ def text_encoder(c, kv):
 
     return module(s, forward)
 
-def vae_resnet(c_in, c_out, eps):
-    shape3 = conv([3, 3], [1, 1], [1, 1])
-    shape1 = conv([1, 1], [1, 1], [0, 0])
-    s = struct(
-        norm1 = rmsnorm(c_in, dtype.f32, eps = eps),
-        conv1 = conv3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
-        norm2 = rmsnorm(c_out, dtype.f32, eps = eps),
-        conv2 = conv3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
-        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
-    )
-
-    def forward(s, x, grid):
-        h = s.conv1(ops.elemwise.silu(s.norm1(x)), grid, shape3)[0]
-        h = s.conv2(ops.elemwise.silu(s.norm2(h)), grid, shape3)[0]
-        skip = s.shortcut(x, grid, shape1)[0] if s.shortcut != None else x
-        return ops.elemwise.add(skip, h)
-
-    return module(s, forward)
-
-def vae_mid(ch, eps):
-    sm_scale = f32(1.0 / f32(sqrt(ch)))
-    s = struct(
-        res0 = vae_resnet(ch, ch, eps),
-        norm = rmsnorm(ch, dtype.f32, eps = eps),
-        to_qkv = linear(ch, 3 * ch, dtype.bf16, bias = True),
-        proj = linear(ch, ch, dtype.bf16, bias = True),
-        res1 = vae_resnet(ch, ch, eps),
-    )
-
-    def forward(s, x, grid):
-        h = s.res0(x, grid)
-        q, k, v = ops.gather.split_qkv(s.to_qkv(s.norm(h)), ch, ch)
-        h = ops.elemwise.add(h, s.proj(ops.attn.voxel(q, k, v, grid, sm_scale)))
-        return s.res1(h, grid)
-
-    return module(s, forward)
-
 def vae(c):
     shape3 = conv([3, 3], [1, 1], [1, 1])
     shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
@@ -284,11 +249,8 @@ def qwen_image(c, kv = dtype.bf16):
         switch("stream", ["context", "latents"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        if getattr(c, "shift_seq", None) != None:
-            # The release's resolution-dependent shift, a token a latent cell.
-            resolution_shifted_flow_sigmas(reading("schedule"), 64, 1, c.shift_seq, c.shift_range, 1000, terminal = c.shift_terminal)
-        else:
-            shifted_flow_sigmas(reading("schedule"), 64, 3.0, 1000)
+        # The release's resolution-dependent shift, a token a latent cell.
+        resolution_shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, 1, c.shift_seq, c.shift_range, TRAIN_STEPS, terminal = c.shift_terminal)
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
@@ -296,7 +258,6 @@ def qwen_image(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        dims = c,
         meta = {
             "latent": {
                 "channels": 64,
@@ -342,41 +303,15 @@ SIZES = {
         shift_range = [0.5, 0.9],
         shift_terminal = 0.02,
     ),
-    # Qwen-Image 2.1's miniature: its DiT, text encoder and VAE narrow and two
-    # layers deep.
-    "2p1_mini": struct(
-        layers = 4,
-        vocab = 0,
-        dim = 256,
-        heads = 2,
-        head_dim = 128,
-        inter = 768,
-        in_ch = 64,
-        context_in = 256,
-        dit_layers = 2,
-        rope_dims = [16, 56, 56, 0],
-        rope_theta = 10000.0,
-        eps = 1e-6,
-        te_hidden = 256,
-        te_vocab = 151936,
-        te_q_heads = 2,
-        te_kv_heads = 2,
-        te_head_dim = 128,
-        te_inter = 512,
-        te_theta = 5000000.0,
-        te_eps = 1e-6,
-        te_layers = 2,
-        vae_dec_blocks = [32, 32],
-        vae_enc_blocks = [32, 32],
-        vae_dec_resnets = 1,
-        vae_enc_resnets = 1,
-        vae_img_ch = 4,
-    ),
 }
 
-def model(size = "2p1", kv_dtype = None):
+def config(size = "2p1", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Qwen-Image", SIZES, size, overrides = overrides)
+
+def model(size = "2p1", kv_dtype = None, **overrides):
     """Qwen-Image of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    if size not in SIZES:
-        fail("Qwen-Image is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return qwen_image(SIZES[size], kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return qwen_image(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

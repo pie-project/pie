@@ -15,7 +15,7 @@ fn a_fire_the_load_did_not_prepare_is_counted() {
     let Some(_device) = crate::common_dit::device() else {
         return;
     };
-    let mut model = Model::load_with("qwen35(size=micro)", None, 256, 7, None);
+    let mut model = Model::load_with("qwen3(layers=2,size=0p6b)", None, 256, 7, None);
     let live = model.engine.live();
     assert_eq!(live.tallied(Tally::Compiled), 0, "nothing served yet");
     let vocab = model.vocab;

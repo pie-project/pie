@@ -146,6 +146,28 @@ async function packageTexts(packages) {
   return Object.fromEntries(texts);
 }
 
+/**
+ * The boot settings from `Server.start`'s `config`, which takes the Node
+ * host's shape as well: `model.{arch,args}` become `arch` and `args`, and
+ * `server` (a listener, which a tab has none of) is dropped. `routes` and the
+ * other keys are the settings' own.
+ */
+function settingsOf(config) {
+  if (typeof config === "string") return config;
+  const { model, server: _listener, ...settings } = config;
+  if (model !== undefined) {
+    if (model === null || typeof model !== "object" || Array.isArray(model)) {
+      throw new Error("Server.start: `config.model` is a table (`arch`, `args`)");
+    }
+    const { arch, args, ...rest } = model;
+    const unknown = Object.keys(rest).filter((key) => key !== "name" && key !== "weights");
+    if (unknown.length > 0) throw new Error(`Server.start: config.model.${unknown[0]} is not read in the browser`);
+    if (arch !== undefined) settings.arch = arch;
+    if (args !== undefined) settings.args = args;
+  }
+  return JSON.stringify(settings);
+}
+
 /** One running pie in this tab, with the surface of the Node host. */
 export class Server {
   #summary;
@@ -159,7 +181,8 @@ export class Server {
   /**
    * Boot the runtime and the WebGPU engine. `model` is the URL of a
    * `.zt` artifact served with Range support; `config` the boot config
-   * (an object, or TOML text). `packages` lays poem files over the ones this
+   * (an object, or TOML text), in the Node host's shape as well
+   * (`model: { arch, args }`, `routes`). `packages` lays poem files over the ones this
    * package ships, as `[runtime] models_dir` does for `pie-server`: a path
    * under that directory (`qwen3.poem`) to its text or a URL, refused here if
    * it does not load. Resolves once the weights are on the device, with every
@@ -170,7 +193,7 @@ export class Server {
     if (!backend) await load({ worker, log, wasmUrl });
     const summary = await bootLazy(
       model,
-      typeof config === "string" ? config : JSON.stringify(config),
+      settingsOf(config),
       onProgress,
       await packageTexts(packages),
     );

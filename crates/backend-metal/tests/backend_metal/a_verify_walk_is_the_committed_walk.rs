@@ -6,6 +6,7 @@
 //! lane's replayed rows folded first and its own rows landed, a lane longer
 //! than one staged pass and a prompt lane's snapshots among them.
 
+use crate::common::bf16_nearest;
 use backend_metal::device::{Buffer, Context, Handles, Pipelines};
 use backend_metal::encode::Sink;
 use backend_metal::kernels_metal::ssm::{
@@ -41,14 +42,8 @@ fn unit(at: u64) -> f32 {
     (noise(at) as f32 / u32::MAX as f32) * 2.0 - 1.0
 }
 
-fn bf16(v: f32) -> [u8; 2] {
-    let bits = v.to_bits();
-    let rounding = 0x7fff + ((bits >> 16) & 1);
-    (((bits + rounding) >> 16) as u16).to_le_bytes()
-}
-
 fn bf16s(n: u64, value: impl Fn(u64) -> f32) -> Vec<u8> {
-    (0..n).flat_map(|at| bf16(value(at))).collect()
+    (0..n).flat_map(|at| bf16_nearest(value(at))).collect()
 }
 
 fn f32s(n: u64, value: impl Fn(u64) -> f32) -> Vec<u8> {

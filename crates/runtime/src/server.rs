@@ -283,6 +283,10 @@ struct Session {
     /// Frames naming a lent handle, or a handle an earlier frame here names,
     /// in order: each handle's frames run as sent, once it lands.
     pub(super) waiting: VecDeque<ClientMessage>,
+    /// The driver serving each of this session's served requests, by its
+    /// correlation id, while its response runs: a cancelled request or a
+    /// closed session ends it.
+    pub(super) serving: Arc<std::sync::Mutex<HashMap<u32, ProcessId>>>,
     out_tx: mpsc::Sender<WireServerMessage>,
 }
 
@@ -306,6 +310,7 @@ impl Session {
             file_waiters: HashMap::new(),
             handles,
             waiting: VecDeque::new(),
+            serving: Arc::default(),
             out_tx,
         }
     }
@@ -323,6 +328,16 @@ impl Session {
             } else {
                 process::detach(process_id);
             }
+        }
+        let serving: Vec<ProcessId> = self
+            .serving
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, process_id)| process_id)
+            .collect();
+        for process_id in serving {
+            process::terminate(process_id, Err("client disconnected".to_string()));
         }
 
         self.handles.closed();
@@ -367,6 +382,10 @@ impl ServiceHandler for Session {
                 self.run_waiting().await;
             }
             SessionMessage::Forget(corr_id) => {
+                let served = self.serving.lock().unwrap().remove(&corr_id);
+                if let Some(process_id) = served {
+                    process::terminate(process_id, Err("the request was cancelled".to_string()));
+                }
                 self.waiting
                     .retain(|frame| frame.corr_id() != Some(corr_id));
                 self.run_waiting().await;
@@ -548,9 +567,22 @@ impl Session {
                 body,
                 props,
                 session,
+                cluster_props,
+                executors,
             } => {
-                self.handle_serve(corr_id, method, path, query, headers, body, props, session)
-                    .await
+                self.handle_serve(
+                    corr_id,
+                    method,
+                    path,
+                    query,
+                    headers,
+                    body,
+                    props,
+                    session,
+                    cluster_props,
+                    executors,
+                )
+                .await
             }
 
             ClientMessage::ReadHandle {

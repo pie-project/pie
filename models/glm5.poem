@@ -15,18 +15,16 @@
 # deployment's kv dtype; on an e4m3 kv as one fp8 row a token, the
 # indexers' keys bf16.
 #
-# `def model(size, ...)` is the program its arguments name (`-a size=v53`); a
-# release is read onto it by importers/glm5.star.
+# `def model(size, ...)` is the program its arguments name (`-a size=v5p3`); a
+# release is read onto it by importers/glm5.poem.
 
 load("./lib/attn.poem", "attend_mla", "index_rope")
-load("./glm4.poem", "glm_tokenizer")
+load("./lib/drafters.poem", "mtp")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "lora")
-
-# GLM-5's tokenizer (one file in GLM-5, 5.1 and 5.3): GLM-4.5's added
-# tokens after a larger merges' vocabulary.
-TOKENIZER = glm_tokenizer(154820)
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "GLM5_TOKENIZER")
 
 def indexer(c, keys):
     """Lightning indexer picking the `index_top_k` keys each query reads.
@@ -175,50 +173,20 @@ def decoder_layer(l, c, experts, keys):
 
 def mtp_drafter(c, experts):
     """Multi-token prediction draft head over trunk hidden states and logits:
-    the part `mtp`."""
-    s = struct(
-        enorm = rmsnorm(c.hidden, eps = c.norm_eps),
-        hnorm = rmsnorm(c.hidden, eps = c.norm_eps),
-        e_proj = linear(c.hidden, c.hidden, dtype.bf16),
-        h_proj = linear(c.hidden, c.hidden, dtype.bf16),
-        attn_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        attn = attention(c, latent(c), ix = indexer(c, index_keys(c))),
-        mlp_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        mlp = glm5_moe(c, experts, "draft"),
-        norm = rmsnorm(c.hidden, eps = c.norm_eps),
+    the part `mtp`, its attention indexed over latent rows of its own."""
+    return mtp(
+        c,
+        attention(c, latent(c), ix = indexer(c, index_keys(c))),
+        glm5_moe(c, experts, "draft"),
+        lambda: rmsnorm(c.hidden, eps = c.norm_eps),
+        dtype = dtype.bf16,
+        attend = lambda attn, x, rows, positions: attn(x, rows, positions, prefill_only = True)[0],
+        picks = 1,
     )
 
-    def forward(s, inputs, hidden, positions, logits, embed, head):
-        drafted = inputs.on(fact.drafts)
-        hidden = hidden.on(fact.drafts)
-        positions = positions.on(fact.drafts)
-        token = ops.sampling.argmax([logits.on(fact.drafts)])
-
-        e = s.enorm(embed(token))
-        h = s.hnorm(hidden)
-        fused = residual_add(s.e_proj(e), s.h_proj(h))
-        o, _ = s.attn(s.attn_norm(fused), drafted, positions, prefill_only = True)
-        r = residual_add(o, fused)
-        r = residual_add(s.mlp(s.mlp_norm(r)), r)
-        proposal = ops.linear.lm_head(s.norm(r), head)
-        output("mtp.logits", proposal)
-        output("mtp.drafts", ops.sampling.argmax([proposal]))
-
-    return module(s, forward)
-
-def kept_at(c, kv_dtype):
-    """`c`, stating `kv` the dtype `kv_dtype` names (`"e4m3"`), or None where
-    it names none: the deployment's."""
-    fields = {k: getattr(c, k) for k in dir(c)}
-    fields["kv"] = getattr(dtype, kv_dtype) if kv_dtype != None else None
-    return struct(**fields)
-
-def glm5(c, layers = None, experts = None, kv_dtype = None):
-    """The GLM-5 model of dimensions `c`, `layers` deep and `experts` routed
-    experts wide (`c`'s if none: a miniature reads its checkpoint's first
-    layers and experts)."""
-    c = kept_at(c, kv_dtype)
-    layers = layers or c.layers
+def glm5(c, experts = None):
+    """The GLM-5 model of dimensions `c`, `experts` routed experts wide
+    (`c.experts` if none: a miniature reads its checkpoint's first ones)."""
     experts = experts or c.experts
     # Whether layer `l` runs an indexer of its own.
     ranks = lambda l: max(l - c.index_offset + 1, 0) % c.index_freq == 0
@@ -228,10 +196,10 @@ def glm5(c, layers = None, experts = None, kv_dtype = None):
         head = linear(c.hidden, c.vocab, dtype.bf16),
         layers = [
             decoder_layer(l, c, experts, index_keys(c) if ranks(l) else None)
-            for l in range(layers)
+            for l in range(c.layers)
         ],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
-        tokenizer = getattr(c, "tokenizer", TOKENIZER),
+        tokenizer = getattr(c, "tokenizer", GLM5_TOKENIZER),
     )
     if drafts:
         fields["mtp"] = mtp_drafter(c, experts)
@@ -249,13 +217,12 @@ def glm5(c, layers = None, experts = None, kv_dtype = None):
         x = s.final_norm(y)
         logits = ops.linear.lm_head(x, s.head)
         if getattr(s, "mtp", None) != None:
-            s.mtp(inputs, y, positions, logits, s.embed, s.head)
+            s.mtp(inputs, y, logits, s.embed, s.head, positions = positions)
         output("logits", logits)
 
     return program(
         s,
         forward,
-        dims = c,
         parts = {"mtp": "mtp"} if drafts else {},
         meta = {"draft": {"depth": 1}} if drafts else {},
         # Over FP8, e4m3 activations in 1x128 blocks; over an NVFP4 export's
@@ -272,7 +239,7 @@ def glm5(c, layers = None, experts = None, kv_dtype = None):
 SIZES = {
     # GLM-5.3 (zai-org/GLM-5.3): 78 MLA layers, three dense, then 256 routed
     # experts beside a shared one; its MTP draft head the layer after the last.
-    "v53": struct(
+    "v5p3": struct(
         layers = 78,
         vocab = 154880,
         hidden = 6144,
@@ -343,11 +310,15 @@ SIZES = {
     ),
 }
 
-def model(size = "v53", layers = None, experts = None, kv_dtype = None):
+def config(size = "v5p3", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("GLM-5", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
+
+def model(size = "v5p3", layers = None, experts = None, kv_dtype = None, **overrides):
     """GLM-5 of the size `size` names (`SIZES`), `layers` deep and `experts`
     routed experts wide where they are given (a miniature reading its
     checkpoint's first layers and experts); its latent rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("GLM-5 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return glm5(SIZES[size], layers = layers, experts = experts, kv_dtype = kv_dtype)
+    return glm5(config(size = size, layers = layers, kv_dtype = kv_dtype, **overrides), experts = experts)

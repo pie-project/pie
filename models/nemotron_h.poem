@@ -13,12 +13,13 @@
 # or its `weights` knob as `precisions(target)` lays them out; the router
 # computes at bf16. Its kv rows are kept at the `kv_dtype` it is given,
 # else at the deployment's kv dtype. A release is read onto it by
-# importers/nemotron_h.star.
+# importers/nemotron_h.poem.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "relu2")
 load("./lib/nn.poem", "causal_conv", "rmsnorm")
+load("./lib/sizes.poem", "sized")
 
 # Nemotron's byte-level BPE, preferring whole tokens: 131072 ids, its
 # specials first.
@@ -168,12 +169,10 @@ def hybrid_layer(c, mamba = None, attn = None, moe = None, mlp = None):
 
     return module(s, forward)
 
-def nemotron_h(c, layers = None, experts = None):
-    """The Nemotron-3 model of dimensions `c`, `layers` deep and `experts`
-    wide (`c.layers` and `c.experts` if none: a miniature reads its
-    checkpoint's first layers and experts)."""
-    n_layers = layers or c.layers
-    n_experts = experts or c.experts
+def nemotron_h(c):
+    """The Nemotron-3 model of dimensions `c`."""
+    n_layers = c.layers
+    n_experts = c.experts
     top_k = min(c.top_k, n_experts)
     latent = getattr(c, "latent", None)
     # Nano (routed experts on the residual itself) holds its attention and
@@ -218,7 +217,6 @@ def nemotron_h(c, layers = None, experts = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         # Over Super's and Ultra's FP8 projections, e4m3 activations in 1x128
         # blocks, and over their NVFP4 experts, NVFP4 ones, as their configs state.
@@ -259,26 +257,6 @@ SIZES = {
         layers = 42,
         vocab = 131072,
         pattern = "M-M-M-MM-M-M*-M-M*-M-M-M*-M-M-MM*-MMM-M-M-",
-        hidden = 3136,
-        heads = 40,
-        kv_heads = 8,
-        head_dim = 128,
-        mamba_heads = 96,
-        mamba_head_dim = 80,
-        groups = 8,
-        state_dim = 128,
-        conv_kernel = 4,
-        experts = 0,
-        top_k = 0,
-        inter = 12544,
-        eps = 1e-5,
-    ),
-    # Nemotron-3 Nano 4B as a miniature: six layers of its mixers, the attention
-    # last (not the release's first six, whose sixth is an MLP).
-    "nano_4b_mini": struct(
-        layers = 6,
-        vocab = 131072,
-        pattern = "M-M-M*",
         hidden = 3136,
         heads = 40,
         kv_heads = 8,
@@ -343,17 +321,17 @@ SIZES = {
     ),
 }
 
-def model(size = "nano", layers = None, experts = None, kv_dtype = None):
+def config(size = "nano", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    fields = {"experts": experts} if experts != None else {}
+    return sized("Nemotron-3", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides, **fields)
+
+def model(size = "nano", layers = None, experts = None, kv_dtype = None, **overrides):
     """Nemotron-3 of the size `size` names (`SIZES`), `layers` deep and
     `experts` routed experts wide where they are given (a miniature reading
     its checkpoint's first layers and experts: `size = "nano", layers = 6,
     experts = 16`); its kv rows at the dtype `kv_dtype` names (`"e4m3"`), the
     deployment's where none."""
-    if size not in SIZES:
-        fail("Nemotron-3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if kv_dtype != None:
-        fields = {k: getattr(c, k) for k in dir(c)}
-        fields["kv"] = getattr(dtype, kv_dtype)
-        c = struct(**fields)
-    return nemotron_h(c, layers = layers, experts = experts)
+    return nemotron_h(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides))

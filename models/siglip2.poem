@@ -1,5 +1,5 @@
 # SigLIP 2 and SigLIP as a program: `def model(size, ...)` is the program its
-# arguments name (`-a size=siglip2_base_patch16_224`), `siglip2(c)` the model
+# arguments name (`-a size=base_patch16_224`), `siglip2(c)` the model
 # of dimensions `c`. A dual encoder: a pre-LayerNorm ViT (gelu_tanh MLPs,
 # learned positions over its patches, a Multihead Attention Pooling head) and a
 # bidirectional pre-LayerNorm text encoder with a linear head, each emitting
@@ -18,6 +18,7 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "layernorm")
 load("./lib/norm.poem", "l2_normalize")
+load("./lib/sizes.poem", "sized")
 
 # SigLIP 2's tokenizer, Gemma's: SentencePiece BPE over pieces split at
 # spaces (each a `▁`), no prefix space, bytes falling back.
@@ -193,20 +194,13 @@ def siglip2(c, layers = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
     )
-
-def amended(c, **fields):
-    """`c`, `fields` stated over what it states."""
-    stated = {k: getattr(c, k) for k in dir(c)}
-    stated.update(fields)
-    return struct(**stated)
 
 # Each size by the name `-a size=...` gives it, of its dimensions.
 SIZES = {
     # siglip2-base-patch16-224: the release's dimensions.
-    "siglip2_base_patch16_224": struct(
+    "base_patch16_224": struct(
         layers = 12,
         vocab = 256000,
         v_hidden = 768,
@@ -227,7 +221,7 @@ SIZES = {
         eps = 1e-6,
     ),
     # siglip2-so400m-patch14-384: the release's dimensions.
-    "siglip2_so400m_patch14_384": struct(
+    "so400m_patch14_384": struct(
         layers = 27,
         vocab = 256000,
         v_hidden = 1152,
@@ -248,7 +242,7 @@ SIZES = {
         eps = 1e-6,
     ),
     # siglip-so400m-patch14-384: the release's dimensions.
-    "siglip_so400m_patch14_384": struct(
+    "v1_so400m_patch14_384": struct(
         layers = 27,
         vocab = 32000,
         v_hidden = 1152,
@@ -269,35 +263,15 @@ SIZES = {
         eps = 1e-6,
         tokenizer = SIGLIP_TOKENIZER,
     ),
-    # siglip2-mini: a miniature of the family at test widths.
-    "mini": struct(
-        layers = 2,
-        vocab = 4096,
-        v_hidden = 256,
-        v_inter = 512,
-        v_heads = 4,
-        v_head_dim = 64,
-        v_layers = 2,
-        patch = 16,
-        image_size = 128,
-        grid_side = 8,
-        t_hidden = 256,
-        t_inter = 512,
-        t_heads = 4,
-        t_head_dim = 64,
-        t_layers = 2,
-        max_pos = 64,
-        proj_dim = 256,
-        eps = 1e-6,
-    ),
 }
 
-def model(size = "siglip2_base_patch16_224", layers = None):
+def config(size = "base_patch16_224", layers = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("SigLIP 2", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "base_patch16_224", layers = None, **overrides):
     """SigLIP 2 of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers)."""
-    if size not in SIZES:
-        fail("SigLIP 2 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
-    if layers != None:
-        c = amended(c, layers = layers)
-    return siglip2(c, layers = layers)
+    return siglip2(config(size = size, layers = layers, **overrides), layers = layers)

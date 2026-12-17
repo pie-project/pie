@@ -730,17 +730,29 @@ impl Run<'_> {
                 turn:
                     poem_ir::Turn::Mrope {
                         sections,
-                        form: MropeForm::Interleaved,
+                        form,
                         rotary_dim,
                         ..
                     },
                 ..
             } => {
+                let f = match form {
+                    MropeForm::Interleaved => elemwise::rope_mrope::interleaved,
+                    MropeForm::Blocked => elemwise::rope_mrope::blocked,
+                    MropeForm::Split => elemwise::rope_mrope::split,
+                    MropeForm::Sections => elemwise::rope_mrope::sections,
+                };
+                let mode = match form {
+                    MropeForm::Interleaved => "mrope_interleaved",
+                    MropeForm::Blocked => "mrope_blocked",
+                    MropeForm::Split => "mrope_split",
+                    MropeForm::Sections => "mrope_sections",
+                };
                 if self.try_elemwise_rope(
                     *q,
                     Some(*k),
                     *positions,
-                    "mrope_interleaved",
+                    mode,
                     *head_dim,
                     *rotary_dim,
                     *rotary_dim / 2,
@@ -755,151 +767,7 @@ impl Run<'_> {
                 )? {
                     return Ok(());
                 }
-                elemwise::rope_mrope::interleaved(
-                    self.ctx(),
-                    self.tensor(*q)?,
-                    self.tensor(*k)?,
-                    self.tensor(*positions)?,
-                    *sections,
-                    *rotary_dim,
-                    *head_dim,
-                    *theta,
-                )
-            }
-            Elemwise::Rope {
-                q,
-                k: Some(k),
-                positions,
-                head_dim,
-                theta,
-                freqs: None,
-                q_out: _,
-                k_out: _,
-                turn:
-                    poem_ir::Turn::Mrope {
-                        sections,
-                        form: MropeForm::Split,
-                        rotary_dim,
-                        ..
-                    },
-                ..
-            } => {
-                if self.try_elemwise_rope(
-                    *q,
-                    Some(*k),
-                    *positions,
-                    "mrope_split",
-                    *head_dim,
-                    *rotary_dim,
-                    *rotary_dim / 2,
-                    *theta,
-                    false,
-                    false,
-                    *sections,
-                    1.0,
-                    0.0,
-                    0.0,
-                    1.0,
-                )? {
-                    return Ok(());
-                }
-                elemwise::rope_mrope::split(
-                    self.ctx(),
-                    self.tensor(*q)?,
-                    self.tensor(*k)?,
-                    self.tensor(*positions)?,
-                    *sections,
-                    *rotary_dim,
-                    *head_dim,
-                    *theta,
-                )
-            }
-            Elemwise::Rope {
-                q,
-                k: Some(k),
-                positions,
-                head_dim,
-                theta,
-                freqs: None,
-                q_out: _,
-                k_out: _,
-                turn:
-                    poem_ir::Turn::Mrope {
-                        sections,
-                        form: MropeForm::Sections,
-                        rotary_dim,
-                        ..
-                    },
-                ..
-            } => {
-                if self.try_elemwise_rope(
-                    *q,
-                    Some(*k),
-                    *positions,
-                    "mrope_sections",
-                    *head_dim,
-                    *rotary_dim,
-                    *rotary_dim / 2,
-                    *theta,
-                    false,
-                    false,
-                    *sections,
-                    1.0,
-                    0.0,
-                    0.0,
-                    1.0,
-                )? {
-                    return Ok(());
-                }
-                elemwise::rope_mrope::sections(
-                    self.ctx(),
-                    self.tensor(*q)?,
-                    self.tensor(*k)?,
-                    self.tensor(*positions)?,
-                    *sections,
-                    *rotary_dim,
-                    *head_dim,
-                    *theta,
-                )
-            }
-            Elemwise::Rope {
-                q,
-                k: Some(k),
-                positions,
-                head_dim,
-                theta,
-                freqs: None,
-                q_out: _,
-                k_out: _,
-                turn:
-                    poem_ir::Turn::Mrope {
-                        sections,
-                        form: MropeForm::Blocked,
-                        rotary_dim,
-                        ..
-                    },
-                ..
-            } => {
-                if self.try_elemwise_rope(
-                    *q,
-                    Some(*k),
-                    *positions,
-                    "mrope_blocked",
-                    *head_dim,
-                    *rotary_dim,
-                    *rotary_dim / 2,
-                    *theta,
-                    false,
-                    false,
-                    *sections,
-                    1.0,
-                    0.0,
-                    0.0,
-                    1.0,
-                )? {
-                    return Ok(());
-                }
-                elemwise::rope_mrope::blocked(
+                f(
                     self.ctx(),
                     self.tensor(*q)?,
                     self.tensor(*k)?,

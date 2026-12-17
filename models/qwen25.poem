@@ -4,7 +4,7 @@
 # and v biases and full RoPE, a SwiGLU MLP, the embedding tied as the head
 # where `c.tied`. Its weights state no dtype: the deployment's precisions
 # hold them. Its kv rows are kept at the deployment's kv dtype. How a
-# release is read onto it is `importers/qwen25.star`. A deployment quantizes
+# release is read onto it is `importers/qwen25.poem`. A deployment quantizes
 # the activations of the group `proj` (the attentions' and MLPs'
 # projections) by its `act` knob, and imports its weights to the dtype its
 # `weights` knob states, each group as `precisions(target)` lays it out.
@@ -15,40 +15,16 @@ load("./lib/elemwise.poem", "residual_add")
 load("./lib/nn.poem", "attention", "rmsnorm", "swiglu")
 load("./lib/peft.poem", "residual_lora")
 load("./lib/rope.poem", _yarn = "yarn")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
+load("./lib/sizes.poem", "amended", "sized")
+load("./lib/text_tokenizers.poem", "QWEN25_SPECIALS", "QWEN2_SPLIT_REGEX")
 
 # Qwen 2.5's tokenizer: byte-level BPE, its 151643 merges' vocabulary then 22
-# added tokens, each pinned where the release spells it.
-SPECIALS = {
-    "<|endoftext|>": 151643,
-    "<|im_start|>": 151644,
-    "<|im_end|>": 151645,
-    "<|object_ref_start|>": 151646,
-    "<|object_ref_end|>": 151647,
-    "<|box_start|>": 151648,
-    "<|box_end|>": 151649,
-    "<|quad_start|>": 151650,
-    "<|quad_end|>": 151651,
-    "<|vision_start|>": 151652,
-    "<|vision_end|>": 151653,
-    "<|vision_pad|>": 151654,
-    "<|image_pad|>": 151655,
-    "<|video_pad|>": 151656,
-    "<tool_call>": 151657,
-    "</tool_call>": 151658,
-    "<|fim_prefix|>": 151659,
-    "<|fim_middle|>": 151660,
-    "<|fim_suffix|>": 151661,
-    "<|fim_pad|>": 151662,
-    "<|repo_name|>": 151663,
-    "<|file_sep|>": 151664,
-}
-
+# added tokens.
 TOKENIZER = tokenizer.byte_bpe(
     vocab = 151665,
     split = QWEN2_SPLIT_REGEX,
     nfc = True,
-    specials = SPECIALS,
+    specials = QWEN25_SPECIALS,
 )
 
 # DeepSeek-R1-Distill-Qwen's: Qwen 2.5's merges, its added tokens DeepSeek's
@@ -116,16 +92,14 @@ def decoder_layer(c):
 
     return module(s, forward)
 
-def qwen25(c, layers = None, yarn = None):
-    """The Qwen 2.5 model of dimensions `c`, `layers` deep (`c.layers` if
-    none: a miniature reads its checkpoint's first layers), its context
-    stretched `yarn` times where a factor is given."""
-    layers = layers or c.layers
+def qwen25(c, yarn = None):
+    """The Qwen 2.5 model of dimensions `c`, its context stretched `yarn`
+    times where a factor is given."""
     rope_cfg = _yarn(struct(yarn = yarn), NATIVE)
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
-        layers = [decoder_layer(c) for _ in range(layers)],
+        layers = [decoder_layer(c) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.norm_eps),
         tokenizer = getattr(c, "tokenizer", None) or TOKENIZER,
     )
@@ -151,7 +125,6 @@ def qwen25(c, layers = None, yarn = None):
     return program(
         s,
         forward,
-        dims = c,
         precisions = precisions,
         # Over FP8, e4m3 activations in 1x128 blocks.
         acts = [dtype.e4m3tile128a8, dtype.e4m3g128a8],
@@ -167,21 +140,21 @@ SIZES = {
     "14b": struct(layers = 48, vocab = 152064, hidden = 5120, q_heads = 40, kv_heads = 8, head_dim = 128, inter = 13824, tied = False, theta = 1000000.0, norm_eps = 1e-6),
     "32b": struct(layers = 64, vocab = 152064, hidden = 5120, q_heads = 40, kv_heads = 8, head_dim = 128, inter = 27648, tied = False, theta = 1000000.0, norm_eps = 1e-6),
     "72b": struct(layers = 80, vocab = 152064, hidden = 8192, q_heads = 64, kv_heads = 8, head_dim = 128, inter = 29568, tied = False, theta = 1000000.0, norm_eps = 1e-6),
-    # DeepSeek-R1-Distill-Qwen-1.5B (`deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B`):
-    # 1.5B's graph, its head its own, turning at theta 1e4, over DeepSeek's
-    # tokenizer.
-    "r1_distill_1p5b": struct(layers = 28, vocab = 151936, hidden = 1536, q_heads = 12, kv_heads = 2, head_dim = 128, inter = 8960, tied = False, theta = 10000.0, norm_eps = 1e-6, tokenizer = R1_DISTILL_TOKENIZER),
-    # At a miniature's widths: four layers over a 32768-row table.
-    "mini": struct(layers = 4, vocab = 32768, hidden = 1024, q_heads = 8, kv_heads = 2, head_dim = 128, inter = 2816, tied = True, theta = 1000000.0, norm_eps = 1e-6),
-    # At the simulator's widths: two layers of Qwen 3 sim's shapes with
-    # Qwen 2.5's q, k and v biases.
-    "sim": struct(layers = 2, vocab = 512, hidden = 256, q_heads = 2, kv_heads = 1, head_dim = 128, inter = 256, tied = True, theta = 1000000.0, norm_eps = 1e-6),
 }
 
-def model(size = "0p5b", layers = None, yarn = None):
+# DeepSeek-R1-Distill-Qwen-1.5B (`deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B`):
+# 1.5B's graph, its head its own, turning at theta 1e4, over DeepSeek's
+# tokenizer.
+SIZES["r1_distill_1p5b"] = amended(SIZES["1p5b"], tied = False, theta = 10000.0, tokenizer = R1_DISTILL_TOKENIZER)
+
+def config(size = "0p5b", layers = None, yarn = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("Qwen 2.5", SIZES, size, layers = layers, overrides = overrides)
+
+def model(size = "0p5b", layers = None, yarn = None, **overrides):
     """Qwen 2.5 of the size `size` names (`SIZES`), `layers` deep where it
     is given (a miniature reading its checkpoint's first layers); its
     context stretched `yarn` times where a factor is given."""
-    if size not in SIZES:
-        fail("Qwen 2.5 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return qwen25(SIZES[size], layers = layers, yarn = yarn)
+    return qwen25(config(size = size, layers = layers, **overrides), yarn = yarn)

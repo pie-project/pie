@@ -127,9 +127,7 @@ mod tests {
     use crate::kernels_cerebras::compile::stream::build::Program;
 
     fn trace(name: &str) -> poem_ir::Trace {
-        poem_compiler::catalog::parse(name)
-            .unwrap_or_else(|| panic!("{name} parses"))
-            .trace(poem_ir::Platform::Cerebras)
+        poem_compiler::testing::deployment(name).trace(poem_ir::Platform::Cerebras)
     }
 
     /// `p` placed by the placer pinned to it, emitted: every file the same; its links sorted

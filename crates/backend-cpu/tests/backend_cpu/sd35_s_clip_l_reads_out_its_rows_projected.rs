@@ -6,24 +6,21 @@
 //! but the final norm's bias and the projection: each final row is then the
 //! bias, and each projected row the projection of it.
 
+use crate::common::bf16;
 use backend_cpu::Forward;
 use backend_cpu::forward::{Output, StreamLane, StreamStep, Values};
-use poem::star::{Knobs, Source};
+use poem::star::Knobs;
 use poem::{Dtype, Platform};
 use poem_ir::{Request, Trace};
 
 const TOKENS: usize = 8;
 const HIDDEN: usize = 64;
 
-fn bf16(x: f32) -> f32 {
-    let bits = x.to_bits();
-    f32::from_bits(bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff_0000)
-}
-
 /// sd35-mini's trace, its weights and activations the deployments' bf16.
 fn trace() -> Trace {
-    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let program = poem_compiler::catalog::open_spelled(&Source::dir(&models), "sd35(size=mini)")
+    let source = poem_compiler::testing::sized_source("sd35.poem")
+        .expect("the tests hold an SD 3.5 miniature");
+    let program = poem_compiler::catalog::open_spelled(&source, "sd35(size=mini)")
         .expect("the SD 3.5 miniature's entry opens");
     let knobs = Knobs {
         kv: Some(Dtype::Bf16),

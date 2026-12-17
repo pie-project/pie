@@ -199,12 +199,6 @@ pub struct Prospect {
     pub ranking: crate::experts::Ranking,
 }
 
-/// The cache root's subdirectory a load's repacked planes are kept in.
-const REPACKED: &str = "repacked";
-
-/// How many bytes of repacked planes the cache keeps.
-const REPACKED_BYTES: u64 = 64 << 30;
-
 pub fn prospect(
     trace: &Trace,
     contract: &ModelContract,
@@ -765,9 +759,8 @@ impl Weights {
                 .sink(&mut sink);
             // A repack's result is kept under the cache root, so a second
             // boot reads it rather than repacking again.
-            if let Some(dir) = crate::disk::dir(REPACKED) {
-                landing =
-                    landing.blob_store(checkpoint::blobs::BlobStore::open(dir, REPACKED_BYTES)?);
+            if let Some(root) = crate::disk::root() {
+                landing = landing.blob_store(checkpoint::blobs::BlobStore::under(&root)?);
             }
             landing.run()?;
             if let Some(ring) = &sink.ring {
@@ -2709,7 +2702,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     fn banked() -> Trace {
         let trace = poem_compiler::catalog::trace_of(
-            "qwen35(size=micro)",
+            "qwen3(layers=2,size=0p6b)",
             Dtype::Bf16,
             Dtype::Bf16,
             Platform::Cuda,

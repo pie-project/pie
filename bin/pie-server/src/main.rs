@@ -29,28 +29,8 @@ struct Cli {
     #[command(flatten)]
     global: daemon::GlobalArgs,
 
-    /// The architecture serving the weights: a model file (`qwen35.poem`,
-    /// one of `share/pie/models`) or a path to one, as `[model] arch`.
-    #[arg(long, value_name = "FILE|PATH")]
-    arch: Option<String>,
-
-    /// One of the architecture's arguments (`-a size=4b`), as `[model] args`
-    /// states it: a TOML scalar, else the text as written. Repeatable.
-    #[arg(short = 'a', long = "arg", value_name = "KEY=VAL")]
-    args: Vec<String>,
-
-    /// The `.zt` artifact served, as `ztensor import` wrote it, as `[model]
-    /// weights`. Optional when `--config <path>`
-    /// states it.
-    #[arg(long, value_name = "PATH")]
-    weights: Option<String>,
-
-    /// The driver that answers every HTTP path but `/_pie/*`: shorthand for
-    /// the route `/` (`[routes] "/" = "chatml.wasm"`), by its file among the
-    /// install's drivers or by path (`./my_driver.wasm`).
-    /// With no route, those paths answer 404.
-    #[arg(long, value_name = "FILE|PATH")]
-    driver: Option<String>,
+    #[command(flatten)]
+    model: daemon::ModelArgs,
 
     /// Client HTTP/WebSocket listen address (`host:port`, default `127.0.0.1:8080`).
     #[arg(long, value_name = "ADDR")]
@@ -96,10 +76,10 @@ struct Cli {
 impl Cli {
     fn common_overrides(&self) -> CommonOverrides {
         CommonOverrides {
-            weights: self.weights.clone(),
-            arch: self.arch.clone(),
-            args: self.args.clone(),
-            driver: self.driver.clone(),
+            weights: self.model.weights.clone(),
+            arch: self.model.arch.clone(),
+            args: self.model.args.clone(),
+            driver: self.model.driver.clone(),
             listen: self.listen,
             engine: self.engine.clone(),
             devices: self.devices.clone(),
@@ -204,6 +184,7 @@ async fn run_async(
             listen: client_listen,
             worker_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             controller: ctrl_addr.clone(),
+            advertise: None,
         },
         control_link,
     )

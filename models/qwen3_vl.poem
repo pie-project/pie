@@ -11,50 +11,15 @@
 # its `weights` knob states, the router and the tower at the compute dtype,
 # the table and the head there too unless the target is the 4-bit codes. Its
 # kv rows are kept at the `kv_dtype` it is given, else at the deployment's
-# kv dtype. A release is read onto it by `importers/qwen3_vl.star`.
+# kv dtype. A release is read onto it by `importers/qwen3_vl.poem`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/peft.poem", "residual_lora")
-load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
-
-# Qwen 3's tokenizer: byte-level BPE, its 151643 merges' vocabulary then 26
-# added tokens, each pinned where the release spells it.
-TOKENIZER = tokenizer.byte_bpe(
-    vocab = 151669,
-    split = QWEN2_SPLIT_REGEX,
-    nfc = True,
-    specials = {
-        "<|endoftext|>": 151643,
-        "<|im_start|>": 151644,
-        "<|im_end|>": 151645,
-        "<|object_ref_start|>": 151646,
-        "<|object_ref_end|>": 151647,
-        "<|box_start|>": 151648,
-        "<|box_end|>": 151649,
-        "<|quad_start|>": 151650,
-        "<|quad_end|>": 151651,
-        "<|vision_start|>": 151652,
-        "<|vision_end|>": 151653,
-        "<|vision_pad|>": 151654,
-        "<|image_pad|>": 151655,
-        "<|video_pad|>": 151656,
-        "<tool_call>": 151657,
-        "</tool_call>": 151658,
-        "<|fim_prefix|>": 151659,
-        "<|fim_middle|>": 151660,
-        "<|fim_suffix|>": 151661,
-        "<|fim_pad|>": 151662,
-        "<|repo_name|>": 151663,
-        "<|file_sep|>": 151664,
-        "<tool_response>": 151665,
-        "</tool_response>": 151666,
-        "<think>": 151667,
-        "</think>": 151668,
-    },
-)
+load("./lib/sizes.poem", "sized")
+load("./lib/text_tokenizers.poem", "QWEN3_TOKENIZER")
 
 # The tower's frames: 16-pixel patches, two frames deep, merged 2x2.
 PATCH = 16
@@ -192,19 +157,17 @@ def decoder_layer(c, experts):
 
     return module(s, forward)
 
-def qwen3_vl(c, layers = None, experts = None):
-    """The Qwen3-VL model of dimensions `c`, `layers` deep (`c.layers` if
-    none) and, where routed, `experts` of its experts (`c.experts` if none),
-    its vision tower the part `vision`."""
-    layers = layers or c.layers
+def qwen3_vl(c, experts = None):
+    """The Qwen3-VL model of dimensions `c` and, where routed, `experts` of
+    its experts (`c.experts` if none), its vision tower the part `vision`."""
     experts = (experts or c.experts) if c.routed else 0
     s = struct(
         embed = embed(c.vocab, c.hidden, group = "table"),
         head = None if c.tied else linear(c.hidden, c.vocab, group = "head"),
-        layers = [decoder_layer(c, experts) for _ in range(layers)],
+        layers = [decoder_layer(c, experts) for _ in range(c.layers)],
         final_norm = rmsnorm(c.hidden, eps = c.eps),
         tower = vision_tower(c.vision, c.hidden),
-        tokenizer = TOKENIZER,
+        tokenizer = QWEN3_TOKENIZER,
     )
 
     def forward(s, inputs):
@@ -242,7 +205,6 @@ def qwen3_vl(c, layers = None, experts = None):
     return program(
         s,
         forward,
-        dims = c,
         parts = {"vision": "tower"},
         media = {"vision": IMAGE},
         precisions = precisions,
@@ -319,33 +281,19 @@ SIZES = {
         mrope_sections = [24, 20, 20],
         vision = struct(depth = 27, hidden = 1152, heads = 16, inter = 4304, grid_side = 48, deepstack = [8, 16, 24], eps = 1e-6),
     ),
-    # Qwen3-VL's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
-    "mini": struct(
-        vocab = 32768,
-        hidden = 1024,
-        layers = 4,
-        q_heads = 8,
-        kv_heads = 4,
-        head_dim = 128,
-        inter = 2048,
-        tied = True,
-        routed = False,
-        theta = 5000000.0,
-        eps = 1e-6,
-        mrope_sections = [24, 20, 20],
-        vision = struct(depth = 4, hidden = 512, heads = 8, inter = 1024, grid_side = 16, deepstack = [1, 2, 3], eps = 1e-6),
-    ),
 }
 
-def model(size = "2b", layers = None, experts = None, kv_dtype = None):
-    """Qwen3-VL of the size `size` names (`SIZES`), `layers` deep and `experts` routed experts wide where
-    given (a miniature reading its checkpoint's first ones), its kv rows at
-    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
-    if size not in SIZES:
-        fail("Qwen3-VL is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    c = SIZES[size]
+def config(size = "2b", layers = None, experts = None, kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    c = sized("Qwen3-VL", SIZES, size, layers = layers, kv_dtype = kv_dtype, overrides = overrides)
     if experts != None and not c.routed:
         fail("Qwen3-VL `{}` routes no experts: `experts` is a routed size's".format(size))
-    if kv_dtype != None:
-        c = struct(**dict([(k, getattr(c, k)) for k in dir(c)], kv = getattr(dtype, kv_dtype)))
-    return qwen3_vl(c, layers = layers, experts = experts)
+    return c
+
+def model(size = "2b", layers = None, experts = None, kv_dtype = None, **overrides):
+    """Qwen3-VL of the size `size` names (`SIZES`), `layers` deep and `experts` routed experts wide where
+    given (reading its checkpoint's first ones), its kv rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    return qwen3_vl(config(size = size, layers = layers, experts = experts, kv_dtype = kv_dtype, **overrides), experts = experts)

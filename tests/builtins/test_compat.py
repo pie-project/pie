@@ -1,4 +1,4 @@
-"""Acceptance tests for the API-compatible built-in inferlets.
+"""Acceptance tests for the OpenAI, Anthropic and Gemini HTTP APIs the drivers serve.
 
 These run against a live `pie serve` and speak to it the way real clients
 do: the official `openai`, `anthropic` and `google-genai` packages when they
@@ -827,6 +827,30 @@ def test_completions_prompt_logprobs(http: Http):
     assert status == 200 and json.loads(text)["choices"][0]["logprobs"] is None, text
 
 
+def test_completions_prompt_logprobs_long(http: Http):
+    # A prompt of thousands of tokens is scored in passes of many rows: each
+    # pass's epilogue (a log-softmax over the whole vocabulary a row, a
+    # rank, the likeliest tokens) must fit the scratch a lane is given, so
+    # it is served as a short prompt is, every row scored.
+    sentence = "The quick brown fox jumps over the lazy dog near the river bank. "
+    prompt = sentence * 300
+    status, _, text = http.post(
+        "/v1/completions",
+        {"prompt": prompt, "max_tokens": 1, "temperature": 0, "echo": True, "logprobs": 1, "prompt_logprobs": 1},
+    )
+    assert status == 200, text[:2000]
+    choice = json.loads(text)["choices"][0]
+    rows = choice["prompt_logprobs"]
+    assert rows[0] is None and len(rows) >= 3000, len(rows)
+    for at, row in enumerate(rows[1:], start=1):
+        assert row and any(entry["rank"] >= 1 for entry in row.values()), (at, row)
+        assert all(math.isfinite(entry["logprob"]) and entry["logprob"] <= 0.0 for entry in row.values()), (at, row)
+    # A repeated sentence is predictable once seen: its later copies are
+    # scored as near certain, as the model reads them, not as noise.
+    tail = [v for v in choice["logprobs"]["token_logprobs"][-200:] if v is not None]
+    assert len(tail) == 200 and sum(tail) / len(tail) > -1.0, sum(tail) / len(tail)
+
+
 def test_completions_streaming(http: Http):
     status, _, resp = http.post(
         "/v1/completions",
@@ -1005,7 +1029,7 @@ def test_chat_token_ids(http: Http):
 def test_speculative_image_tokens_match(http: Http):
     status, text = http.get("/v1/models")
     assert status == 200, text
-    if not any(model["id"].startswith("qwen38(") and "size=27b" in model["id"] for model in json.loads(text)["data"]):
+    if not any(model["id"].startswith("qwen35(") and "size=3p8_27b" in model["id"] for model in json.loads(text)["data"]):
         raise Skip("requires Qwen3.8-27B drafting by DFlash2 beside its tower")
     red = (
         "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQ"
@@ -1442,6 +1466,7 @@ TESTS = [
     test_completions,
     test_sampling_arms,
     test_completions_prompt_logprobs,
+    test_completions_prompt_logprobs_long,
     test_completions_streaming,
     test_completions_verbatim,
     test_completions_stop_strings,

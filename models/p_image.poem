@@ -14,8 +14,10 @@ load("./lib/elemwise.poem", "add_bias", "clamp", "copy", "gated_residual_add", "
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "layernorm", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_no_scale", "standardize")
-load("./lib/schedules.poem", "pinned_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "pinned_flow_sigmas")
+load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
+load("./lib/vae.poem", "group_norm", "vae_resnet")
 
 def dit_attention(c):
     """Multi-head attention with per-head Q/K RMSNorm and 3-axis NeoX RoPE."""
@@ -289,14 +291,6 @@ def text_encoder(c, kv):
 
     return module(s, forward)
 
-def group_norm(ch, groups, eps):
-    s = struct(w = weight([ch], dtype.f32), bias = weight([ch], dtype.f32))
-
-    def forward(s, x, grid, silu = False):
-        return ops.conv.group_norm(x, grid, groups, s.w, s.bias, eps, silu)
-
-    return module(s, forward)
-
 def vae_vit_block(c):
     """AutoencoderKLPH3Image ViT decoder block with Q/K RMSNorm, 3-axis RoPE, SwiGLU, and LayerScale."""
     dim = c.vae_dec_dim
@@ -342,25 +336,6 @@ def vae_vit_block(c):
 
     return module(s, forward)
 
-def vae_enc_resnet(c_in, c_out, groups, eps):
-    shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "zero")
-    shape1 = conv([1, 1, 1], [1, 1, 1], [0, 0, 0])
-    s = struct(
-        norm1 = group_norm(c_in, groups, eps),
-        conv1 = conv3d(c_in, c_out, 27, dtype.bf16, bias = dtype.f32),
-        norm2 = group_norm(c_out, groups, eps),
-        conv2 = conv3d(c_out, c_out, 27, dtype.bf16, bias = dtype.f32),
-        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
-    )
-
-    def forward(s, x, grid):
-        h = s.conv1(s.norm1(x, grid, True), grid, shape3)[0]
-        h = s.conv2(s.norm2(h, grid, True), grid, shape3)[0]
-        skip = s.shortcut(x, grid, shape1)[0] if s.shortcut != None else x
-        return ops.elemwise.add(skip, h)
-
-    return module(s, forward)
-
 def vae(c):
     """AutoencoderKLPH3Image: 36-layer ViT 16x decoder and 6-stage 3D ResNet encoder."""
     shape3 = conv([3, 3, 3], [1, 1, 1], [0, 1, 1], causal = "zero")
@@ -374,7 +349,7 @@ def vae(c):
     for ch, has_down in zip(c.vae_enc_blocks, c.vae_enc_down):
         stage = []
         for _ in range(c.vae_enc_resnets):
-            stage.append(vae_enc_resnet(c_prev, ch, c.vae_groups, c.vae_eps))
+            stage.append(vae_resnet(c_prev, ch, c.vae_eps, c.vae_groups, causal = "zero"))
             c_prev = ch
         dn_res.append(stage)
         dn_conv.append(conv3d(ch, ch, 27, dtype.bf16, bias = dtype.f32) if has_down else None)
@@ -472,7 +447,7 @@ def p_image(c, kv = dtype.bf16):
         switch("stream", ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        pinned_flow_sigmas(reading("schedule"), 64, c.pinned_sigmas, 1)
+        pinned_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.pinned_sigmas, 1)
         dec_arm = reading("vae.decode")
         s.te(reading("text"))
         dec_tokens = s.vae(dec_arm)
@@ -482,7 +457,6 @@ def p_image(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        dims = c,
         meta = {
             "latent": {
                 "channels": c.latent_ch,
@@ -558,59 +532,15 @@ SIZES = {
             3.276226282119751, 3.1627357006073, 2.2816812992095947, 2.6127843856811523,
         ],
     ),
-    # P-Image's miniature: narrow and shallow, every component too.
-    "mini": struct(
-        layers = 4,
-        vocab = 0,
-        hidden = 256,
-        dim = 256,
-        heads = 2,
-        head_dim = 128,
-        inter = 512,
-        blocks = 2,
-        refiners = 1,
-        text_dim = 128,
-        t_freq = 64,
-        t_hidden = 256,
-        t_dim = 128,
-        latent_ch = 24,
-        patch = 2,
-        rope_freqs = 8,
-        rope_theta = 10000.0,
-        eps = 1e-5,
-        shift = 12.0,
-        pinned_sigmas = [1.0, 0.881923, 0.528718],
-        te_vocab = 151936,
-        te_hidden = 128,
-        te_q_heads = 2,
-        te_kv_heads = 2,
-        te_head_dim = 128,
-        te_inter = 256,
-        te_theta = 5000000.0,
-        te_eps = 1e-6,
-        te_taps = [2, 4],
-        vae_dec_dim = 128,
-        vae_dec_heads = 2,
-        vae_dec_head_dim = 64,
-        vae_dec_inter = 256,
-        vae_dec_layers = 2,
-        vae_dec_rope_dim = 48,
-        vae_dec_rope_theta = 100.0,
-        vae_dec_eps = 1e-5,
-        spatial_compression = 16,
-        vae_enc_blocks = [32, 32, 32, 32, 32, 32],
-        vae_enc_down = [True, True, True, True, False, False],
-        vae_enc_resnets = 1,
-        vae_groups = 8,
-        vae_eps = 1e-6,
-        latents_mean = [0.0] * 24,
-        latents_std = [1.0] * 24,
-    ),
 }
 
-def model(size = "oss", kv_dtype = None):
+def config(size = "oss", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("P-Image", SIZES, size, overrides = overrides)
+
+def model(size = "oss", kv_dtype = None, **overrides):
     """P-Image of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    if size not in SIZES:
-        fail("P-Image is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return p_image(SIZES[size], kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return p_image(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

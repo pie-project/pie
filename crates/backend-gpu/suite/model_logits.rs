@@ -155,8 +155,50 @@ pub struct Fixture {
     pub container: PathBuf,
 }
 
-/// The model's fixture, cut to `layers` where stated.
+/// Qwen 3 at the simulator's widths: a random-weight two-layer slice 256
+/// wide over a 512-row table, the suite's own entry ([`DENSE_ENTRY`]) beside
+/// the shipped families.
+pub const DENSE: &str = "qwen3_dense";
+
+/// [`DENSE`]'s entry: Qwen 3's family at its widths, drafting by nothing.
+const DENSE_ENTRY: &str = r#"
+load("./qwen3.poem", "qwen3")
+
+def model():
+    return qwen3(
+        struct(
+            layers = 2,
+            vocab = 512,
+            hidden = 256,
+            q_heads = 2,
+            kv_heads = 1,
+            head_dim = 128,
+            inter = 256,
+            tied = True,
+            theta = 1000000.0,
+            norm_eps = 1e-6,
+        ),
+        drafters = [],
+    )
+"#;
+
+/// [`DENSE`]'s program, its entry opened beside the shipped families.
+fn dense() -> poem::star::Program {
+    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let file = format!("{DENSE}.poem");
+    let mut files = poem::star::shared_files(&models).expect("the shared files are read");
+    files.push((file.clone(), DENSE_ENTRY.to_string()));
+    let source = poem::star::Source::files(files).expect("the files are held");
+    poem::star::Program::open(&source, &file)
+        .unwrap_or_else(|why| panic!("the entry `{file}` opens: {why:#}"))
+}
+
+/// The model's fixture, cut to `layers` where stated: [`DENSE`] its own
+/// entry's, any other the catalog's.
 pub fn fixture(model: &str, layers: Option<u32>) -> Fixture {
+    if model == DENSE {
+        return fixture_in(Some(&dense()), model, layers, "");
+    }
     fixture_in(None, model, layers, "")
 }
 
@@ -572,12 +614,12 @@ fn seats(model: &str, layers: Option<u32>) {
 
 #[test]
 fn a_dense_miniature_serves_two_lanes() {
-    seats("qwen3(size=sim)", None);
+    seats(DENSE, None);
 }
 
 #[test]
 fn a_hybrid_miniature_serves_two_lanes() {
-    seats("qwen35(size=tiny)", None);
+    seats("qwen35(layers=4,size=d0p8b)", None);
 }
 
 #[test]
@@ -595,8 +637,8 @@ fn every_fire_is_served_from_what_the_load_built() {
     use engine::fire::{FoldLen, Lineage, RsVerb};
     let tokens: Vec<u32> = (0..CONTEXT).map(|at| (at * 37 + 11) % 256).collect();
     for model in [
-        "qwen3(size=sim)",
-        "qwen35(size=tiny)",
+        DENSE,
+        "qwen35(layers=4,size=d0p8b)",
         "gemma4(layers=1,size=e4b,vision=false)",
     ] {
         let fixture = fixture(model, None);
@@ -696,7 +738,7 @@ fn every_fire_is_served_from_what_the_load_built() {
 /// block holds its image already reads that image).
 #[test]
 fn a_decodes_bodies_replay_their_logits_across_buckets_and_a_yield() {
-    let fixture = fixture("qwen3(size=sim)", None);
+    let fixture = fixture(DENSE, None);
     let Some(mut shell) = load(&fixture, CONTEXT) else {
         return;
     };
@@ -740,7 +782,7 @@ fn a_served_miniature_is_in_the_ledger_whole() {
     // The driver reports what it holds the process, every device summed:
     // no other test holds one while this one reads it.
     crate::gpu::sole();
-    let fixture = fixture("qwen3(size=sim)", None);
+    let fixture = fixture(DENSE, None);
     let _alone = loading();
     let Some(mut shell) = load_alone(
         &fixture,
@@ -779,7 +821,7 @@ fn a_park_is_told_landed_once_it_has_read_its_slots() {
     use backend_gpu::backend::Buffer as _;
     use engine::chunk::{SlotCopy, SlotKind};
     use engine::transfer::MemoryDomain;
-    let fixture = fixture("qwen3(size=sim)", None);
+    let fixture = fixture(DENSE, None);
     let Some(mut shell) = load_with(
         &fixture,
         PAGE,
@@ -875,7 +917,7 @@ fn a_masked_beam_beside_plain_decodes_answers_as_each_alone() {
     const LANES: u32 = PLAIN + 1;
     const PROMPT: u32 = 40;
     const STEPS: u32 = 6;
-    let fixture = fixture("qwen3(size=sim)", None);
+    let fixture = fixture(DENSE, None);
     // Each lane's slot pair: batched in slot `l`, alone in slot `LANES + l`.
     let Some(mut shell) = load_lanes(&fixture, PAGE, CONTEXT, 2 * LANES, 256) else {
         return;
@@ -1194,12 +1236,12 @@ fn scattered_at(model: &str, chunk: Option<u64>) -> Vec<Vec<f32>> {
 
 #[test]
 fn a_scattered_dense_pool_serves_the_same_logits() {
-    scattered("qwen3(size=sim)");
+    scattered(DENSE);
 }
 
 #[test]
 fn a_scattered_hybrid_pool_serves_the_same_logits() {
-    scattered("qwen35(size=tiny)");
+    scattered("qwen35(layers=4,size=d0p8b)");
 }
 
 #[test]
@@ -1207,17 +1249,17 @@ fn a_scattered_windowed_pool_serves_the_same_logits() {
     scattered("gemma4(layers=1,size=e4b,vision=false)");
 }
 
-/// A record cut over several slots (a chunk smaller than it, as
-/// `PIE_GOLDEN_CHUNK` forces on CUDA): the same logits, bit for bit, as the
+/// A record cut over several slots (a chunk smaller than it, as the
+/// backend's `CHUNK` variable forces): the same logits, bit for bit, as the
 /// record in one slot, its pieces scattered and evacuated as above.
 #[test]
 fn a_record_in_pieces_serves_the_same_logits() {
-    let whole = scattered("qwen35(size=tiny)");
+    let whole = scattered("qwen35(layers=4,size=d0p8b)");
     let chunk = std::env::var(backend::CHUNK)
         .map_or(64 << 10, |bytes| bytes.parse().expect("the chunk is bytes"));
-    let pieces = scattered_at("qwen35(size=tiny)", Some(chunk));
+    let pieces = scattered_at("qwen35(layers=4,size=d0p8b)", Some(chunk));
     same(
-        "qwen35(size=tiny): a record in pieces against one whole",
+        "qwen35(layers=4,size=d0p8b): a record in pieces against one whole",
         &pieces,
         &whole,
     );
@@ -1225,13 +1267,13 @@ fn a_record_in_pieces_serves_the_same_logits() {
 
 /// A model with a compressed kv pool: its compressor state, rows of the list
 /// slots it describes, moves with the slots an evacuation moves.
-/// Ignored: deepseek4(size=v4_flash_mini) does not serve here, before the pool as after
+/// Ignored: deepseek4(experts=16,layers=5,size=v4_flash) does not serve here, before the pool as after
 /// (before it, its side planes overran a binding; now its index top-k
 /// refuses the index pool's pitch).
 #[test]
-#[ignore = "deepseek4(size=v4_flash_mini) does not serve on this backend"]
+#[ignore = "deepseek4(experts=16,layers=5,size=v4_flash) does not serve on this backend"]
 fn a_scattered_compressed_pool_serves_the_same_logits() {
-    scattered("deepseek4(size=v4_flash_mini)");
+    scattered("deepseek4(experts=16,layers=5,size=v4_flash)");
 }
 
 /// A lane folding every row it brings this fire (`Lane::window` of a
@@ -1677,7 +1719,7 @@ fn a_tier_round_trip_is_bit_exact_for_every_parked_shape() {
     use backend_gpu::backend::Buffer as _;
     use engine::chunk::{SlotCopy, SlotShape};
     use engine::transfer::MemoryDomain;
-    let fixture = fixture("qwen35(size=tiny)", None);
+    let fixture = fixture("qwen35(layers=4,size=d0p8b)", None);
     let Some(mut shell) = load_with(
         &fixture,
         PAGE,
@@ -1848,7 +1890,7 @@ const POISON_SEATS: usize = 8;
 /// seats and on seats another lane held.
 #[test]
 fn a_hybrid_miniature_over_a_poisoned_pool_answers_finite() {
-    const MODEL: &str = "qwen35(size=tiny)";
+    const MODEL: &str = "qwen35(layers=4,size=d0p8b)";
     let fixture = fixture(MODEL, None);
     let Some(mut shell) = load_lanes(&fixture, PAGE, CONTEXT, POISON_SEATS as u32, 256) else {
         return;
@@ -2026,7 +2068,7 @@ pub fn load_capped_with(
 fn state_lent_in_the_span_outlives_a_narrow_rungs_fires() {
     use engine::chunk::{SlotCopy, SlotKind};
     use engine::transfer::MemoryDomain;
-    let fixture = fixture("qwen3(size=sim)", None);
+    let fixture = fixture(DENSE, None);
     let Some(mut shell) = load_with(
         &fixture,
         PAGE,
@@ -2154,7 +2196,7 @@ fn state_lent_in_the_span_outlives_a_narrow_rungs_fires() {
 /// is refused for that extent.
 #[test]
 fn a_masked_fire_after_a_partial_fold_admits_the_committed_keys() {
-    let fixture = fixture("qwen3(size=sim)", None);
+    let fixture = fixture(DENSE, None);
     let Some(mut shell) = load(&fixture, CONTEXT) else {
         return;
     };
@@ -2241,7 +2283,7 @@ fn a_masked_fire_after_a_partial_fold_admits_the_committed_keys() {
 /// slots answers the same, bit for bit.
 #[test]
 fn a_stated_position_rotates_and_bounds_no_key() {
-    let fixture = fixture("qwen3(size=sim)", None);
+    let fixture = fixture(DENSE, None);
     let Some(mut shell) = load(&fixture, CONTEXT) else {
         return;
     };

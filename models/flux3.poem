@@ -4,17 +4,19 @@
 # (`black-forest-labs/flux-3-image-klein`): triple-mode then single-stream DiT
 # blocks, a Qwen3-VL text encoder read at its taps, and the AutoencoderKLFlux2
 # VAE. Its readings: `text`, `denoise`, `vae.decode`, `vae.encode` and
-# `schedule`, the flow schedule it samples under (a static shift of 6.93). Its
-# DiT's and text encoder's projections and table are the group `proj`, held at
-# the deployment's precision; the VAE states its own dtypes. Read from a
-# diffusers pipeline (`dit.`, `te.`, `vae.`) or a bare transformer.
+# `schedule`, the flow schedule it samples under (a static shift of
+# `c.shift`). Its DiT's and text encoder's projections and table are the group
+# `proj`, held at the deployment's precision; the VAE states its own dtypes.
+# Read from a diffusers pipeline (`dit.`, `te.`, `vae.`) or a bare transformer.
 
 load("./lib/elemwise.poem", "add_bias", "gated_residual_add", "modulate", "residual_add", "sinusoid")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "conv3d", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "layernorm_no_scale", "standardize")
-load("./lib/schedules.poem", "shifted_flow_sigmas")
+load("./lib/schedules.poem", "SCHEDULE_WIDTH", "TRAIN_STEPS", "shifted_flow_sigmas")
+load("./lib/sizes.poem", "sized")
 load("./lib/text_tokenizers.poem", "QWEN3_TEXT_TOKENIZER")
+load("./lib/vae.poem", "group_norm", "vae_down_block", "vae_mid", "vae_up_block")
 
 def embedder(dim):
     s = struct(
@@ -254,93 +256,8 @@ def text_encoder(c, kv):
 
     return module(s, forward)
 
-def group_norm(ch, groups):
-    s = struct(w = weight([ch], dtype.f32), bias = weight([ch], dtype.f32))
-
-    def forward(s, x, grid, silu = False):
-        return ops.conv.group_norm(x, grid, groups, s.w, s.bias, 1e-6, silu)
-
-    return module(s, forward)
-
-def vae_resnet(c_in, c_out, groups):
-    shape3 = conv([3, 3], [1, 1], [1, 1])
-    shape1 = conv([1, 1], [1, 1], [0, 0])
-    s = struct(
-        norm1 = group_norm(c_in, groups),
-        conv1 = conv3d(c_in, c_out, 9, dtype.bf16, bias = dtype.f32),
-        norm2 = group_norm(c_out, groups),
-        conv2 = conv3d(c_out, c_out, 9, dtype.bf16, bias = dtype.f32),
-        shortcut = conv3d(c_in, c_out, 1, dtype.bf16, bias = dtype.f32) if c_in != c_out else None,
-    )
-
-    def forward(s, x, grid):
-        h = s.conv1(s.norm1(x, grid, True), grid, shape3)[0]
-        h = s.conv2(s.norm2(h, grid, True), grid, shape3)[0]
-        skip = s.shortcut(x, grid, shape1)[0] if s.shortcut != None else x
-        return ops.elemwise.add(skip, h)
-
-    return module(s, forward)
-
-def vae_mid_attn(ch, groups):
-    sm_scale = f32(1.0 / f32(sqrt(ch)))
-    s = struct(
-        norm = group_norm(ch, groups),
-        q = linear(ch, ch, dtype.bf16, bias = True),
-        k = linear(ch, ch, dtype.bf16, bias = True),
-        v = linear(ch, ch, dtype.bf16, bias = True),
-        out = linear(ch, ch, dtype.bf16, bias = True),
-    )
-
-    def forward(s, x, grid):
-        h = s.norm(x, grid, False)
-        return ops.elemwise.add(x, s.out(ops.attn.voxel(s.q(h), s.k(h), s.v(h), grid, sm_scale)))
-
-    return module(s, forward)
-
-def vae_mid(ch, groups):
-    s = struct(res0 = vae_resnet(ch, ch, groups), attn = vae_mid_attn(ch, groups), res1 = vae_resnet(ch, ch, groups))
-
-    def forward(s, x, grid):
-        return s.res1(s.attn(s.res0(x, grid), grid), grid)
-
-    return module(s, forward)
-
-def vae_up_block(c_prev, ch, n_resnets, has_upsample, groups):
-    shape3 = conv([3, 3], [1, 1], [1, 1])
-    resnets = []
-    cur = c_prev
-    for _ in range(n_resnets):
-        resnets.append(vae_resnet(cur, ch, groups))
-        cur = ch
-    s = struct(resnets = resnets, upsample = conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if has_upsample else None)
-
-    def forward(s, h, grid):
-        for res in s.resnets:
-            h = res(h, grid)
-        if s.upsample != None:
-            up, grid = ops.conv.upsample_nearest(h, grid, [1, 2, 2], False)
-            h = s.upsample(up, grid, shape3)[0]
-        return (h, grid)
-
-    return module(s, forward)
-
-def vae_down_block(c_prev, ch, n_resnets, has_downsample, groups):
-    shape_down = conv([3, 3], [2, 2], [0, 0], pad_back = [0, 1, 1])
-    resnets = []
-    cur = c_prev
-    for _ in range(n_resnets):
-        resnets.append(vae_resnet(cur, ch, groups))
-        cur = ch
-    s = struct(resnets = resnets, downsample = conv3d(ch, ch, 9, dtype.bf16, bias = dtype.f32) if has_downsample else None)
-
-    def forward(s, h, grid):
-        for res in s.resnets:
-            h = res(h, grid)
-        if s.downsample != None:
-            h, grid = s.downsample(h, grid, shape_down)
-        return (h, grid)
-
-    return module(s, forward)
+# The VAE's GroupNorm epsilon.
+VAE_EPS = 1e-6
 
 def vae(c):
     in_ch = 128
@@ -353,12 +270,12 @@ def vae(c):
     up = []
     c_prev = top
     for i, ch in enumerate(reversed(c.vae_blocks)):
-        up.append(vae_up_block(c_prev, ch, c.vae_layers_per_block + 1, i + 1 < len(c.vae_blocks), c.vae_groups))
+        up.append(vae_up_block(c_prev, ch, c.vae_layers_per_block + 1, i + 1 < len(c.vae_blocks), VAE_EPS, c.vae_groups))
         c_prev = ch
     down = []
     c_prev = c.vae_blocks[0]
     for i, ch in enumerate(c.vae_blocks):
-        down.append(vae_down_block(c_prev, ch, c.vae_layers_per_block, i + 1 < len(c.vae_blocks), c.vae_groups))
+        down.append(vae_down_block(c_prev, ch, c.vae_layers_per_block, i + 1 < len(c.vae_blocks), VAE_EPS, c.vae_groups))
         c_prev = ch
     s = struct(
         bn_zero = weight([in_ch]),
@@ -368,14 +285,14 @@ def vae(c):
         quant_conv = conv3d(2 * vae_ch, vae_ch, 1, dtype.bf16, bias = dtype.f32),
         post_quant_conv = conv3d(vae_ch, vae_ch, 1, dtype.bf16, bias = dtype.f32),
         dec_in = conv3d(vae_ch, top, 9, dtype.bf16, bias = dtype.f32),
-        dec_mid = vae_mid(top, c.vae_groups),
+        dec_mid = vae_mid(top, VAE_EPS, c.vae_groups, nested = True),
         dec_up = up,
-        dec_norm = group_norm(c.vae_blocks[0], c.vae_groups),
+        dec_norm = group_norm(c.vae_blocks[0], c.vae_groups, VAE_EPS),
         dec_out = conv3d(c.vae_blocks[0], rgb, 9, dtype.bf16, bias = dtype.f32),
         enc_in = conv3d(rgb, c.vae_blocks[0], 9, dtype.bf16, bias = dtype.f32),
         enc_down = down,
-        enc_mid = vae_mid(top, c.vae_groups),
-        enc_norm = group_norm(top, c.vae_groups),
+        enc_mid = vae_mid(top, VAE_EPS, c.vae_groups, nested = True),
+        enc_norm = group_norm(top, c.vae_groups, VAE_EPS),
         enc_out = conv3d(top, 2 * vae_ch, 9, dtype.bf16, bias = dtype.f32),
     )
 
@@ -419,7 +336,7 @@ def flux3(c, kv = dtype.bf16):
         switch("stream", ["context", "latents", "reference"])
         switch("positions", ["computed", "given"])
         reading = lambda name: inputs.on(fact.switch("reading", name))
-        shifted_flow_sigmas(reading("schedule"), 64, 6.93, 1000)
+        shifted_flow_sigmas(reading("schedule"), SCHEDULE_WIDTH, c.shift, TRAIN_STEPS)
         s.te(reading("text"))
         s.dit(reading("denoise"))
         s.vae(reading("vae.decode"), reading("vae.encode"))
@@ -430,7 +347,6 @@ def flux3(c, kv = dtype.bf16):
     return program(
         s,
         forward,
-        dims = c,
         meta = {
             "latent": {
                 "channels": 32,
@@ -457,6 +373,7 @@ SIZES = {
         single_blocks = 28,
         rope_theta = 10000.0,
         flow_map = True,
+        shift = 6.93,
         te_hidden = 2560,
         te_vocab = 151936,
         te_q_heads = 32,
@@ -470,37 +387,15 @@ SIZES = {
         vae_layers_per_block = 2,
         vae_groups = 32,
     ),
-    # FLUX.3 [klein]'s miniature: narrow, two blocks of each kind, one tap.
-    "klein_mini": struct(
-        layers = 4,
-        vocab = 0,
-        dim = 256,
-        heads = 2,
-        head_dim = 128,
-        inter = 768,
-        context_in = 192,
-        double_blocks = 2,
-        single_blocks = 2,
-        rope_theta = 10000.0,
-        flow_map = True,
-        te_hidden = 192,
-        te_vocab = 151936,
-        te_q_heads = 2,
-        te_kv_heads = 2,
-        te_head_dim = 128,
-        te_inter = 384,
-        te_theta = 5000000.0,
-        te_eps = 1e-6,
-        te_taps = [2],
-        vae_blocks = [32, 32, 32, 32],
-        vae_layers_per_block = 1,
-        vae_groups = 8,
-    ),
 }
 
-def model(size = "klein", kv_dtype = None):
+def config(size = "klein", kv_dtype = None, **overrides):
+    """The dimensions `model` is built of, of its arguments: what its
+    importer reads a release by (`config(**m.args)`), each field of the size
+    stated over by an argument of its name (`hidden = 256`)."""
+    return sized("FLUX.3", SIZES, size, overrides = overrides)
+
+def model(size = "klein", kv_dtype = None, **overrides):
     """FLUX.3 of the size `size` names (`SIZES`), its text encoders' kv rows
     at the dtype `kv_dtype` names (`"e4m3"`), else at bf16."""
-    if size not in SIZES:
-        fail("FLUX.3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
-    return flux3(SIZES[size], kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)
+    return flux3(config(size = size, **overrides), kv = getattr(dtype, kv_dtype) if kv_dtype != None else dtype.bf16)

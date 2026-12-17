@@ -10,7 +10,7 @@ pub use compat::formats::deepseek::demux;
 pub use compat::formats::deepseek::prompt;
 
 use compat::turn::Opened;
-use compat::{ChatProtocol, ChatRequest, Host, ResponseFormat, emit_error};
+use compat::{ApiError, ChatProtocol, ChatRequest, Host, ResponseFormat};
 use inferlet::guide::Guide;
 use inferlet::tokenizer::token_id;
 
@@ -23,8 +23,7 @@ async fn serve(
     args: serde_json::Value,
 ) -> Result<inferlet::Response, inferlet::Response> {
     let (call, model) = compat::turn::open(&req, &args, false, Model::load)?;
-    let prefix = model.prefix_tokens(&call.req);
-    let reply = compat::turn::serve(call, prefix, &model.stops, |protocol, req, host| {
+    let reply = compat::turn::serve(call, &model.stops, |protocol, req, host| {
         model.open(protocol, req, host)
     });
     Ok(reply.await)
@@ -59,24 +58,19 @@ impl Model {
         Ok(Self { t, stops })
     }
 
-    /// The BOS a raw prompt opens on.
-    fn prefix_tokens(&self, _req: &ChatRequest) -> usize {
-        self.t.prefix().len()
-    }
-
     fn open(
         &self,
         protocol: &ChatProtocol,
         req: &ChatRequest,
         host: &Host,
-    ) -> Result<Opened<Demux>, String> {
+    ) -> Result<Opened<Demux>, ApiError> {
         let t = &self.t;
         // A grammar that cannot be built is the request's mistake, a 400 in
         // its protocol's shape.
         let mut matcher = prompt::tools_written(req, t)
             .and_then(|()| guide(req, &self.stops, t.calls_tools()))
-            .map_err(|e| emit_error(protocol.invalid(e)))?;
-        let prompt = prompt::build(req, t)?;
+            .map_err(|e| protocol.invalid(e))?;
+        let prompt = prompt::build(req, t).map_err(|e| protocol.invalid(e))?;
         // A grammar that holds from the first token (a forced call, a JSON
         // response_format) past a cue that opened a thinking block: the model
         // reasons first, and the answer is held once the block closes. A
@@ -122,6 +116,7 @@ impl Model {
                 images: Vec::new(),
                 at: Vec::new(),
                 ends: prompt.ends,
+                prefix: prompt.prefix,
             },
             guide: matcher,
             read: demux,

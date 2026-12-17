@@ -1,11 +1,11 @@
 use super::*;
 use poem_ir::Turn;
 
+#[cfg(any(test, feature = "test-support"))]
 pub use super::compat::elemwise::{
-    ModulateForm, add_bias, copy, gated_residual_add, hadamard, hadamard_plain, hadamard_signed,
-    hc_collapse, hc_expand, hc_fold, hc_gates, hc_project, hc_rmsnorm_f32, layernorm_no_scale,
-    modulate, residual_add, rmsnorm, rmsnorm_no_scale, rmsnorm_per_head, rmsnorm_per_head_plus_one,
-    sinusoid,
+    ModulateForm, copy, gated_residual_add, hc_collapse, hc_expand, hc_fold, hc_gates, hc_project,
+    hc_rmsnorm_f32, layernorm_no_scale, modulate, residual_add, rmsnorm, rmsnorm_no_scale,
+    rmsnorm_per_head, rmsnorm_per_head_plus_one, sinusoid,
 };
 pub use poem_ir::ops::elemwise::Yarn;
 
@@ -781,4 +781,66 @@ pub fn rope_axes(
         &[x, positions],
     );
     x_out
+}
+
+pub fn add_bias(bias: &Weight, out: &Value) -> Value {
+    let xf = cast(out, Dtype::F32);
+    let b = weight_val(&xf, bias);
+    let sum = add(&xf, &b);
+    cast(&sum, out.dtype())
+}
+
+pub fn hadamard(x: &Value, block: u32, signs: Option<&Value>) -> Value {
+    assert!(
+        block.is_power_of_two() && (64..=1024).contains(&block),
+        "a Hadamard block of {block} is not a power of two in [64, 1024]"
+    );
+    let w = u32::try_from(x.width()).expect("row width fits u32");
+    assert!(
+        w.is_multiple_of(block),
+        "row width {w} is not a multiple of Hadamard block {block}"
+    );
+    let mut cur = cast(x, Dtype::F32);
+    if let Some(s) = signs {
+        assert_eq!(
+            s.dtype(),
+            x.dtype(),
+            "the sign diagonal is {:?} and the activation is {:?}",
+            s.dtype(),
+            x.dtype()
+        );
+        let sw = u32::try_from(s.width()).expect("sign width fits u32");
+        assert!(
+            sw.is_multiple_of(block) && w.is_multiple_of(sw),
+            "sign width {sw} must be a multiple of block {block} dividing row width {w}"
+        );
+        cur = mul(&cur, s);
+    }
+    // Spelled op for op as `models/lib/elemwise.poem`'s `hadamard`, the
+    // trace the backends' `fused.hadamard` cover is written against: each
+    // scalar a fill of its own beside the value it meets. A spelling that
+    // shares them lowers to the ~13 elementwise launches a butterfly stage
+    // is, every turn, instead of the one FWHT kernel.
+    let cols = iota(x, w);
+    let stages = block.trailing_zeros();
+    for stage in 0..stages {
+        let half = (1u32 << stage) as f32;
+        let in_stride = mod_(&cols, &fill(&cols, 2.0 * half));
+        let upper = ge(&in_stride, &fill(&in_stride, half));
+        let below = sub(&cols, &fill(&cols, half));
+        let above = add(&cols, &fill(&cols, half));
+        let pv = peer(&cur, &select(&upper, &below, &above));
+        cur = select(&upper, &sub(&pv, &cur), &add(&cur, &pv));
+    }
+    let inv = fill(&cur, 1.0 / (block as f32).sqrt());
+    cast(&mul(&cur, &inv), x.dtype())
+}
+
+pub fn hadamard_plain(x: &Value, block: u32) -> Value {
+    hadamard(x, block, None)
+}
+
+pub fn hadamard_signed(x: &Value, block: u32, signs: &Weight) -> Value {
+    let sv = weight_val(x, signs);
+    hadamard(x, block, Some(&sv))
 }

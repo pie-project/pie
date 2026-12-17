@@ -41,6 +41,7 @@ import weakref
 from componentize_py_types import Result, Ok, Err, Some
 from ..imports import blob
 from ..imports import frames
+from ..imports import channel
 import componentize_py_async_support
 from componentize_py_async_support.streams import StreamReader, StreamWriter, ByteStreamReader, ByteStreamWriter
 from componentize_py_async_support.futures import FutureReader, FutureWriter
@@ -111,38 +112,55 @@ class Image:
 
 class Audio:
     """
-    A host-side handle to a preprocessed audio clip: the model's log-mel
-    features, which the engine's audio encoder + projector turn into
-    soft-token KV. Like `image`, an encoded clip becomes ordinary context
-    KV.
+    A host-side handle to a clip as its model hears it: its log-mel,
+    `mels` bands of `frames` frames, the figures (rate, bands, window,
+    hop) the model's program states under `meta.audio`. A model reads it
+    through its own readings: a driver puts runs of it on a channel a pass
+    binds as an input, and the features never enter linear memory.
     """
     
     @classmethod
     def decode(cls, b: blob.Blob) -> Self:
         """
-        Encoded audio (WAV / RIFF) held in `b`, decoded where it is: the
-        host decodes to mono PCM, resamples to the model's rate, and
-        computes its log-mel features. Errors if the model has no audio
-        front-end or the bytes don't decode.
+        Encoded audio (WAV / RIFF: integer PCM or float, any channels and
+        rate) held in `b`, decoded where it is: the host mixes it to mono,
+        resamples it to the model's rate and computes its log-mel. Errors
+        if the model states no `meta.audio`, the bytes are no WAV (the
+        container they are is named), or the clip is shorter than a frame.
         
         Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """
         raise NotImplementedError
     def digest(self) -> bytes:
         """
-        A stable content hash of the PREPROCESSED clip — log-mel features,
-        not source bytes. The cache statute in this interface's header binds
-        audio runs exactly as it binds visual ones. 32 bytes.
+        A stable content hash of the log-mel, not the source bytes, so two
+        encodings of one clip collide. 32 bytes.
         """
         raise NotImplementedError
-    def token_count(self) -> int:
+    def mels(self) -> int:
         """
-        The token rows this clip occupies == audio soft tokens.
+        Its bands.
         """
         raise NotImplementedError
-    def position_span(self) -> int:
+    def frames(self) -> int:
         """
-        How far the 1-D sequence cursor advances past this clip.
+        Its frames, one a hop.
+        """
+        raise NotImplementedError
+    def seconds(self) -> float:
+        """
+        Its length, in seconds of the samples decoded.
+        """
+        raise NotImplementedError
+    def to_channel(self, ch: channel.Channel, start: int, len: int, count: int) -> None:
+        """
+        Put `count` runs of `len` frames from frame `start` into `ch`'s
+        cell, each `[mels][len]` row-major and one after the next, as f32:
+        `channel.put`'s seed, for a pass that binds `ch` as an input. A
+        run past the clip, or a channel that is not this many f32, is
+        refused by name.
+        
+        Raises: `componentize_py_types.Err(wit_world.imports.str)`
         """
         raise NotImplementedError
     def __enter__(self) -> Self:

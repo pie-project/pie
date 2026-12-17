@@ -45,7 +45,8 @@ impl ForwardHybrid for LastJointBlock {
             HEAD_DIM,
             0.35,
             RaggedMask::GroupBlockDiagonal,
-        );
+        )
+        .unwrap();
         let o = ops::gather::unpack_rows(&o, &perm);
         let o_img = o.on(!fact::switch_is("stream", "text"));
         let out = ops::linear::matmul(&o_img, &w("img.o"));

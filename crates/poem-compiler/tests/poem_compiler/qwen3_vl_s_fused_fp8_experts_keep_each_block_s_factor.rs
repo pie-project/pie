@@ -5,8 +5,9 @@
 //! block (`[experts, hidden / 128, 2 * inter / 128]`). Each leg of each
 //! expert must land as its `[rows, cols]` transpose: imported as stored,
 //! its codes and its block factors each transposed; at bf16 (gate and up
-//! joined), each code times its block's factor. Checked on the release's first layer, its gate,
-//! up and down banks given values.
+//! joined), each code times its block's factor. Checked on the release's
+//! first layer, its gate, up and down banks given values, sixteen experts
+//! wide (the entry's miniature), each expert at the release's widths.
 
 use std::path::Path;
 
@@ -15,11 +16,11 @@ use crate::release_values::{
     write_sparse,
 };
 
-const ENTRY: &str = "qwen3_vl(size=30b_a3b).poem";
+const ENTRY: &str = "qwen3_vl(experts=16,size=30b_a3b).poem";
 const VOCAB: u64 = 151_936;
 const HIDDEN: usize = 2048;
 const INTER: usize = 768;
-const EXPERTS: usize = 128;
+const EXPERTS: usize = 16;
 const HEADS: u64 = 32;
 const KV_HEADS: u64 = 4;
 const HEAD: u64 = 128;
@@ -155,14 +156,17 @@ const LEGS: [(&str, &str, usize, usize, usize, usize); 3] = [
 
 /// The experts checked whole; the rest by a stride through every value.
 fn checked(e: usize, r: usize, c: usize) -> bool {
-    matches!(e, 0 | 1 | 77 | 127) || (e * 7 + r * 13 + c).is_multiple_of(97)
+    matches!(e, 0 | 1 | 9 | 15) || (e * 7 + r * 13 + c).is_multiple_of(97)
 }
 
 #[test]
 fn a_fused_fp8_bank_lands_as_stored_each_leg_transposed() {
     let dir = Scratch::new("qwen3-vl-fused-fp8");
     let path = seeded(&dir);
-    let sink = imported_as_stored(ENTRY, 1, &dir.0);
+    let planes = LEGS.map(|(leg, ..)| format!("layers.0.mlp.{leg}"));
+    let scales = LEGS.map(|(leg, ..)| format!("layers.0.mlp.{leg}.scales"));
+    let planes: Vec<&str> = planes.iter().chain(&scales).map(String::as_str).collect();
+    let sink = imported_as_stored(ENTRY, 1, &dir.0, &planes);
     let stem = "model.language_model.layers.0.mlp.experts.";
     for (leg, name, at, rows, cols, width) in LEGS {
         let codes = bytes(&path, &format!("{stem}{name}"));
@@ -209,7 +213,13 @@ fn a_fused_fp8_bank_lands_as_stored_each_leg_transposed() {
 fn a_fused_fp8_bank_at_bf16_widens_each_code_by_its_block_s_factor() {
     let dir = Scratch::new("qwen3-vl-fused-fp8-bf16");
     let path = seeded(&dir);
-    let sink = imported(ENTRY, poem::Dtype::Bf16, 1, &dir.0);
+    let sink = imported(
+        ENTRY,
+        poem::Dtype::Bf16,
+        1,
+        &dir.0,
+        &["layers.0.mlp.gate_up", "layers.0.mlp.down"],
+    );
     let stem = "model.language_model.layers.0.mlp.experts.";
     for (leg, name, at, rows, cols, width) in LEGS {
         let codes = bytes(&path, &format!("{stem}{name}"));

@@ -222,6 +222,8 @@ pie-tart
 
 # Derived JavaScript-facing WIT world (npm run derive-wit / generate-bindings)
 packages/javascript/inferlet/wit/
+# The chat formats, copied from the Python package's (npm run formats)
+packages/javascript/inferlet/src/formats.json
 
 # Run output and scratch: `out/` was committed once already.
 out/

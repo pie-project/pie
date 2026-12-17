@@ -5,6 +5,7 @@
 //! forms that do not vary apart ([`Format`], a route's `args`).
 
 use crate::args::Args;
+use crate::vision::Vision;
 use crate::{ChatRequest, Effort, Message, Part, Role, Thinking};
 use inferlet::pieces::{Pieces, Span};
 use serde_json::{Map, Value};
@@ -48,38 +49,38 @@ pub enum Format {
 
 /// Where the releases differ, as a route's `args` state it:
 /// `{ format, vision }`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Variant {
     pub format: Format,
     /// The release takes pictures (GLM-5.3-Flash).
-    pub vision: bool,
+    pub vision: Option<Vision>,
 }
 
 /// The tokens a picture's encoded bytes stand as, asked for as it is written.
 pub type See<'a> = dyn FnMut(&[u8]) -> Result<Span, String> + 'a;
 
-/// What `args.format` names.
-const FORMATS: &[(&str, Variant)] = &[
-    ("glm45", Variant::of(Format::Glm45, false)),
-    ("glm47", Variant::of(Format::Glm47, false)),
-    ("glm51", Variant::of(Format::Glm51, false)),
-    ("glm53", Variant::of(Format::Glm53, false)),
-    ("glm53_flash", Variant::of(Format::Glm53, true)),
+/// What `args.format` names: the release's template, and whether it takes
+/// pictures.
+const FORMATS: &[(&str, (Format, bool))] = &[
+    ("glm45", (Format::Glm45, false)),
+    ("glm47", (Format::Glm47, false)),
+    ("glm51", (Format::Glm51, false)),
+    ("glm53", (Format::Glm53, false)),
+    ("glm53_flash", (Format::Glm53, true)),
 ];
 
 impl Variant {
-    const fn of(format: Format, vision: bool) -> Self {
-        Self { format, vision }
-    }
-
     /// The variant `args` states; what this driver does not read is
     /// refused by name.
     pub fn of_args(args: &Value) -> Result<Self, String> {
         let mut args = Args::of("GLM", args)?;
-        let mut variant = args.format(FORMATS)?;
-        args.flag("vision", &mut variant.vision)?;
+        let (format, mut vision) = args.format(FORMATS)?;
+        args.flag("vision", &mut vision)?;
         args.finish()?;
-        Ok(variant)
+        Ok(Self {
+            format,
+            vision: vision.then(Vision::glm53_flash),
+        })
     }
 
     /// Whether the cue leaves the generation inside a thinking block.
@@ -98,7 +99,7 @@ impl Variant {
     /// asks.
     pub fn write(&self, req: &ChatRequest, see: &mut See<'_>) -> Result<Pieces, String> {
         let pictured = req.messages.iter().any(|m| !m.images.is_empty());
-        if pictured && !self.vision && !self.reminds() {
+        if pictured && self.vision.is_none() && !self.reminds() {
             return Err("this model takes no pictures".into());
         }
         if (req.messages.iter()).any(|m| m.role == Role::Assistant && !m.images.is_empty()) {
@@ -193,7 +194,7 @@ impl Variant {
                 // The switch is documented for a user's message alone.
                 Part::Text(text) if m.role == Role::User => p.user(text, &[NO_THINK]),
                 Part::Text(text) => p.data(text),
-                Part::Image(i) if self.vision => p.span(see(&m.images[*i])?),
+                Part::Image(i) if self.vision.is_some() => p.span(see(&m.images[*i])?),
                 // `write` refuses one where the release writes no words for it.
                 Part::Image(_) => p.control(NO_PICTURES),
             };
@@ -203,7 +204,7 @@ impl Variant {
 
     /// Whether a picture is written as the words for a model that sees none.
     fn reminds(&self) -> bool {
-        self.format == Format::Glm53 && !self.vision
+        self.format == Format::Glm53 && self.vision.is_none()
     }
 
     /// A tool's line: as it was given, or from 5.1 its function alone, less
@@ -477,6 +478,51 @@ fn tojson(value: &Value) -> String {
     }
 }
 
+impl crate::tagged::Family for Variant {
+    const DRIVER: &'static str = "GLM";
+    const STOPS: &'static [&'static str] = &STOPS;
+    const PICTURED: bool = true;
+
+    fn of_args(args: &Value) -> Result<Self, String> {
+        Variant::of_args(args)
+    }
+
+    fn think(&self) -> Option<(&'static str, &'static str)> {
+        Some((THINK_OPEN, THINK_CLOSE))
+    }
+
+    fn cue_opens(&self, req: &ChatRequest) -> bool {
+        Variant::cue_opens(self, req)
+    }
+
+    fn write(
+        &self,
+        req: &ChatRequest,
+        images: &mut Vec<inferlet::media::Image>,
+    ) -> Result<Pieces, String> {
+        let vision = self.vision.as_ref();
+        Variant::write(self, req, &mut |bytes| {
+            crate::prompt::picture(vision, bytes, images)
+        })
+    }
+
+    fn tool_call_grammar(&self, tools: &[String], one: bool) -> Option<String> {
+        Variant::tool_call_grammar(self, tools, one)
+    }
+
+    fn calls(&self) -> crate::tagged::CallSyntax {
+        crate::tagged::CallSyntax::Tagged {
+            open: TOOL_CALL_OPEN,
+            close: TOOL_CALL_CLOSE,
+            parse: parse_call,
+        }
+    }
+
+    fn held(&self, name: String, arguments: String, tools: &[String]) -> Vec<(String, String)> {
+        crate::tagged::one(typed, name, &arguments, tools)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,7 +543,7 @@ mod tests {
     #[test]
     fn a_variant_is_read_from_args_and_refused_by_name() {
         let flash = variant("glm53_flash");
-        assert!(flash.vision && !flash.reminds());
+        assert!(flash.vision.is_some() && !flash.reminds());
         assert!(variant("glm53").reminds());
         let refused = |args: Value| Variant::of_args(&args).unwrap_err();
         for none in [json!({}), Value::Null, json!({"vision": true})] {
@@ -563,7 +609,7 @@ mod tests {
         assert!(text.contains("<|user|>what?<reminder>You are unable to process this image"));
         assert!(text.contains("</reminder> and this?"));
         let sees = Variant {
-            vision: true,
+            vision: Some(Vision::glm53_flash()),
             ..variant("glm53")
         };
         let seen = sees.write(&req, &mut { see }).unwrap();
@@ -588,7 +634,7 @@ mod tests {
     #[test]
     fn the_text_around_a_picture_is_marked_as_its_role_s() {
         let sees = Variant {
-            vision: true,
+            vision: Some(Vision::glm53_flash()),
             ..variant("glm53")
         };
         for (role, switch) in [(Role::User, 1), (Role::System, 0), (Role::Tool, 0)] {
@@ -636,7 +682,7 @@ mod tests {
         req.messages[2].push_image(vec![2]);
         req.messages[3].push_image(vec![1]);
         let sees = Variant {
-            vision: true,
+            vision: Some(Vision::glm53_flash()),
             ..variant("glm53")
         };
         let mut asked = Vec::new();

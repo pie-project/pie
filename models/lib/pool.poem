@@ -6,7 +6,7 @@
 # before the normalization, as sentence-transformers' `Normalize` follows its
 # `Pooling`).
 
-load("./norm.poem", "l2_normalize")
+load("//lib/norm.poem", "l2_normalize")
 
 POOLINGS = {"cls": "first", "last": "last", "mean": "mean"}
 

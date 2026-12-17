@@ -47,7 +47,7 @@ pub enum Format {
     V3,
     /// `"v3_tight"`, Ministral's: v3 without the space after a marker.
     V3Tight,
-    /// `"v7"`, Mistral Small 3.1's and Devstral's: a system turn between
+    /// V7, Mistral Small 3.1's and Devstral's: a system turn between
     /// `[SYSTEM_PROMPT]` marks; results marked by their call's id.
     V7,
 }
@@ -93,7 +93,6 @@ const FORMATS: &[Named] = &[
     ("v1", || Variant::of(Format::V1)),
     ("v3", || Variant::of(Format::V3)),
     ("v3_tight", || Variant::of(Format::V3Tight)),
-    ("v7", || Variant::of(Format::V7)),
     ("devstral", || Variant {
         default_system: system::DEVSTRAL.into(),
         tools: false,
@@ -590,14 +589,17 @@ mod tests {
         assert!(refused(Value::Null).contains("args.format"));
         assert!(refused(json!({"format": "v2"})).contains("args.format"));
         assert!(refused(json!({"format": "v1", "tools": true})).contains("args.tools"));
-        assert!(refused(json!({"format": "v7", "tools": 1})).contains("args.tools"));
-        assert!(refused(json!({"format": "v7", "default_system": 1})).contains("default_system"));
-        assert!(refused(json!({"format": "v7", "bos": "x"})).contains("`bos`"));
+        assert!(refused(json!({"format": "mistral_small_3p1", "tools": 1})).contains("args.tools"));
+        assert!(
+            refused(json!({"format": "mistral_small_3p1", "default_system": 1}))
+                .contains("default_system")
+        );
+        assert!(refused(json!({"format": "mistral_small_3p1", "bos": "x"})).contains("`bos`"));
     }
 
     #[test]
     fn a_default_system_message_is_dated_and_an_empty_one_is_none() {
-        let args = |text: &str| json!({"format": "v7", "default_system": text});
+        let args = |text: &str| json!({"format": "mistral_small_3p1", "default_system": text});
         let v = |text| Variant::of_args(&args(text)).unwrap();
         let user = request(&[(Role::User, "hi")]);
         assert_eq!(
@@ -617,7 +619,10 @@ mod tests {
     fn what_a_template_cannot_hold_is_refused_by_name() {
         let mut req = request(&[(Role::User, "hi")]);
         req.tools = vec![r#"{"type":"function","function":{"name":"f"}}"#.into()];
-        let devstral = Variant::of_args(&json!({"format": "v7", "tools": false})).unwrap();
+        let devstral = Variant::of_args(
+            &json!({"format": "mistral_small_3p1", "tools": false, "default_system": ""}),
+        )
+        .unwrap();
         for v in [&variant("sys"), &variant("v1"), &devstral] {
             assert!(written(v, &req).unwrap_err().contains("`tools`"));
             assert_eq!(v.tool_call_grammar(&req.tools, true), None);
@@ -627,7 +632,7 @@ mod tests {
         let result = request(&[(Role::User, "hi"), (Role::Tool, "7")]);
         assert!(written(&devstral, &result).unwrap_err().contains("results"));
         assert!(
-            written(&variant("v7"), &result)
+            written(&Variant::of(Format::V7), &result)
                 .unwrap_err()
                 .contains("answers no call")
         );
@@ -646,18 +651,21 @@ mod tests {
                 .unwrap_err()
                 .contains("pictures")
         );
-        assert!(written(&variant("v7"), &picture).is_ok());
+        assert!(written(&Variant::of(Format::V7), &picture).is_ok());
     }
 
     #[test]
     fn pictures_stand_ahead_of_their_messages_text() {
         let req = request(&[(Role::User, "a"), (Role::User, "b"), (Role::User, "c")]);
         let spans = [vec![], vec![Span::from(vec![901, 902])], vec![]];
-        let encoded = variant("v7").write(&req, 0, &spans).unwrap().encode(|run| {
-            run.iter()
-                .flat_map(|(_, text)| text.bytes().map(u32::from))
-                .collect()
-        });
+        let encoded = Variant::of(Format::V7)
+            .write(&req, 0, &spans)
+            .unwrap()
+            .encode(|run| {
+                run.iter()
+                    .flat_map(|(_, text)| text.bytes().map(u32::from))
+                    .collect()
+            });
         let mut want: Vec<u32> = "<s>[INST]a".bytes().map(u32::from).collect();
         want.extend([901, 902]);
         want.extend("b\n\nc[/INST]".bytes().map(u32::from));
@@ -703,8 +711,11 @@ mod tests {
     fn a_forced_call_is_one_the_driver_reads() {
         let tools = ["f", "g"]
             .map(|name| json!({"type": "function", "function": {"name": name}}).to_string());
-        for (v, gap) in [("v3", " "), ("v3_tight", ""), ("v7", "")] {
-            let v = variant(v);
+        for (v, gap) in [
+            (variant("v3"), " "),
+            (variant("v3_tight"), ""),
+            (Variant::of(Format::V7), ""),
+        ] {
             let one = r#"{"name": "f", "arguments": {"a": [1, "]"]}}"#;
             let two = format!(r#"{one}, {{"name": "g", "arguments": {{}}}}"#);
             let grammar = |one| v.tool_call_grammar(&tools, one).unwrap();

@@ -30,9 +30,8 @@ bash scripts/build-drivers.sh   # the route below serves chatml from drivers/tar
 (cd examples && cargo build -q --release -p text-completion -p naive-baseline)
 
 # Download local checkpoint snapshot into the runner cache if needed, then pack `.zt`.
-# The artifact is named by the architecture and arguments it is imported for,
-# and `ztensor import` rebuilds a cached one whose records (pie.source/2,
-# its layout) are not this import's.
+# The artifact holds the weights alone: the worker names the architecture
+# and arguments that read it, in `[model]`.
 snap="$cache_root/sources/Qwen--Qwen3.5-0.8B"
 artifact="$cache_root/Qwen--Qwen3.5-0.8B.qwen35-size=d0p8b.cuda.zt"
 if [ ! -f "$snap/config.json" ]; then

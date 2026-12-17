@@ -77,6 +77,11 @@ impl fmt::Display for Arg {
     }
 }
 
+/// The argument a family keeping its kv at a dtype it is given takes: the
+/// dtype's word (`"e4m3"`), which a deployment's kv knob states where its
+/// arguments do not.
+pub const KV_DTYPE: &str = "kv_dtype";
+
 /// The arguments of one program, by name.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Args(BTreeMap<String, Arg>);
@@ -126,6 +131,32 @@ impl Args {
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Arg> {
         self.0.get(key)
+    }
+
+    /// The kv dtype the arguments state ([`KV_DTYPE`]), if any.
+    ///
+    /// # Errors
+    ///
+    /// A value that is no dtype's word.
+    pub fn kv(&self) -> anyhow::Result<Option<crate::Dtype>> {
+        let Some(value) = self.get(KV_DTYPE) else {
+            return Ok(None);
+        };
+        let spelled = match value {
+            Arg::Str(word) => crate::Dtype::ALL
+                .into_iter()
+                .find(|d| crate::star::word(*d) == *word),
+            _ => None,
+        };
+        spelled
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("-a {KV_DTYPE}={value}: no dtype is so spelled"))
+    }
+
+    /// These arguments stating the kv dtype `kv` ([`KV_DTYPE`]).
+    #[must_use]
+    pub fn with_kv(self, kv: crate::Dtype) -> Args {
+        self.with(KV_DTYPE, Arg::Str(crate::star::word(kv)))
     }
 
     #[must_use]

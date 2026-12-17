@@ -141,8 +141,7 @@ fn on_device(shell: &mut Shell, item: &Item, refs: &[u32]) -> Vec<u8> {
 /// the other's.
 #[test]
 fn a_guest_slot_parks_on_the_host_and_comes_back() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("guest-tier-micro", &Micro, Platform::Cuda);
@@ -327,8 +326,7 @@ fn a_guest_slot_parks_on_the_host_and_comes_back() {
 /// and the host tier still holds what they held.
 #[test]
 fn a_park_is_told_landed_once_it_has_read_its_slots() {
-    if !backend_cuda::device::present() {
-        eprintln!("no CUDA device: skipping");
+    if !crate::common::require_device() {
         return;
     }
     let trace = poem::trace_hybrid("guest-tier-landing", &Micro, Platform::Cuda);

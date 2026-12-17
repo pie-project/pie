@@ -132,21 +132,21 @@ fn an_embedding_pools_each_lane_as_its_spec_says() {
 /// Each shipped embedding model (and sequence-scoring reranker), as its release's
 /// sentence-transformers pooling (or its scoring head) reads it.
 const SHIPPED: &[(&str, &str, Pooling)] = &[
-    ("bert(size=mini)", "embeddings", Pooling::First),
-    ("qwen3_embed(size=mini)", "embeddings", Pooling::Last),
-    ("nomic_embed(size=mini)", "embeddings", Pooling::Mean),
-    ("xlm_roberta(size=mini)", "embeddings", Pooling::First),
-    ("modernbert(size=mini)", "embeddings", Pooling::Mean),
+    ("bert(size=bge_small_en_v1p5)", "embeddings", Pooling::First),
+    (
+        "qwen3_embed(size=embedding_0p6b)",
+        "embeddings",
+        Pooling::Last,
+    ),
+    ("nomic_embed(size=text_v1p5)", "embeddings", Pooling::Mean),
+    ("xlm_roberta(size=bge_m3)", "embeddings", Pooling::First),
+    ("modernbert(size=base)", "embeddings", Pooling::Mean),
     (
         "xlm_roberta(size=bge_reranker_v2_m3)",
         "logits",
         Pooling::First,
     ),
-    (
-        "qwen3_embed(size=qwen3_reranker_0p6b)",
-        "logits",
-        Pooling::Last,
-    ),
+    ("qwen3_embed(size=reranker_0p6b)", "logits", Pooling::Last),
 ];
 
 #[test]

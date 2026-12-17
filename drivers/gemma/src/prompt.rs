@@ -2,7 +2,6 @@
 //! bos, or a chat by the template, each picture the span its handle spells.
 
 use compat::ChatRequest;
-use compat::vision::Vision;
 use inferlet::media;
 
 use crate::template::Variant;
@@ -17,18 +16,18 @@ pub struct Prompt {
     pub ends: Vec<u32>,
     /// The cue left a thought open: the answer starts inside it.
     pub thinking: bool,
+    /// How many tokens stand ahead of a completion's text.
+    pub prefix: usize,
 }
 
-pub fn build(
-    req: &ChatRequest,
-    v: &Variant,
-    vision: Option<&Vision>,
-    bos: u32,
-) -> Result<Prompt, String> {
+pub fn build(req: &ChatRequest, v: &Variant, bos: u32) -> Result<Prompt, String> {
     let mut thinking = false;
     let text = |raw: &str| compat::prompt::after_bos(raw, Some(bos), inferlet::model::encode);
     let prompt = compat::prompt::build(req, text, |images| {
-        let (pieces, opens) = v.write(req, &compat::prompt::pictures(vision, req, images)?)?;
+        let (pieces, opens) = v.write(
+            req,
+            &compat::prompt::pictures(v.vision.as_ref(), req, images)?,
+        )?;
         thinking = opens;
         Ok(pieces)
     })?;
@@ -38,5 +37,6 @@ pub fn build(
         at: prompt.at,
         ends: prompt.ends,
         thinking,
+        prefix: prompt.prefix,
     })
 }
