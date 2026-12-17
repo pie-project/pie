@@ -422,6 +422,8 @@ pub struct LaunchStagePlan {
     pub value_map: Vec<u32>,
     pub channel_bindings: Vec<u32>,
     pub names: Vec<String>,
+    /// One region per op. Their `spent`, `order`, `splits_rows` and `phases`
+    /// are left unset; only `fused` regions carry them.
     pub singleton: Vec<LaunchRegion>,
     pub fused: Vec<LaunchRegion>,
     pub used_extents: Vec<SymbolicExtent>,
