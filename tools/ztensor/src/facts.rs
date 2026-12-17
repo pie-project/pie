@@ -104,6 +104,7 @@ mod tests {
     use super::*;
 
     const FLUX2_KLEIN: &str = "flux2(size=klein_4b)-bf16-kv-bf16";
+    const QWEN3: &str = "qwen3(size=0p6b)-bf16-kv-bf16";
 
     #[test]
     fn facts_every_case() {
@@ -140,11 +141,10 @@ mod tests {
     }
 
     fn a_text_row_reports_nothing_here() {
-        let text = runtime::catalog::deployments()
-            .into_iter()
-            .find(|deployment| deployment.meta() == "{}")
-            .expect("the catalog ships rows publishing nothing");
-        assert!(of(Some(&text.name)).is_none());
+        // A text program with no drafter publishes nothing to its guests.
+        let text = poem_compiler::catalog::parse(QWEN3).expect("qwen3(size=0p6b) is a text row");
+        assert_eq!(text.meta(), "{}");
+        assert!(of(Some(QWEN3)).is_none());
         assert!(of(None).is_none());
         assert!(of(Some("a row this build does not ship")).is_none());
     }
