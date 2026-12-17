@@ -826,7 +826,7 @@ pub fn flux_spelled(params: &Params) -> Tensors {
     let stems = borrowed(&stems);
     let plain = by_names(&[], &stems);
     release(
-        &params,
+        params,
         kernels(
             |p, path, at| {
                 single_proj_out(p, path, at, "dit.single", "dit.single_transformer_blocks")
@@ -1000,7 +1000,7 @@ pub fn krea2_spelled(params: &Params) -> Tensors {
         .take_while(|i| params.contains_key(&format!("dit.txtfusion.proj_w.{i}")))
         .count() as u64;
     release(
-        &params,
+        params,
         kernels(
             |p, path, shape_| {
                 if path.starts_with("dit.txtfusion.proj_w.") {
@@ -1151,7 +1151,7 @@ pub fn flux3_spelled(params: &Params) -> Tensors {
     let stems_b = borrowed(&stems);
     let plain = by_names(&exact_b, &stems_b);
     release(
-        &params,
+        params,
         kernels(
             |p, path, at| match path {
                 "vae.quant_conv.w" => vec![(
@@ -1234,9 +1234,9 @@ pub fn sd35_spelled(params: &Params) -> Tensors {
     stems.extend(t5_stems("te3", "text_encoder_3."));
     let stems = borrowed(&stems);
     let plain = kernels(by_names(exact, &stems), 2);
-    let patch = (shape(&params, "dit.x_embed.w")[1] / 16) as f64;
+    let patch = (shape(params, "dit.x_embed.w")[1] / 16) as f64;
     let patch = patch.sqrt() as u64;
-    release(&params, |p, path, at| match path {
+    release(params, |p, path, at| match path {
         // The patch embedding a 16-channel latent's `patch`² convolution,
         // the position table one `[1, positions, dim]` batch.
         "dit.x_embed.w" => vec![(
@@ -1538,11 +1538,11 @@ pub fn hunyuan_video_spelled(params: &Params) -> Tensors {
     let exact_b = borrowed(&exact);
     let stems_b = borrowed(&stems);
     let plain = by_names(&exact_b, &stems_b);
-    let patch = shape(&params, "dit.x_embed.w")[1] / 16;
+    let patch = shape(params, "dit.x_embed.w")[1] / 16;
     let patch = (patch as f64).sqrt() as u64;
-    let quant_rows = 2 * shape(&params, "vae.quant_conv.w")[0];
+    let quant_rows = 2 * shape(params, "vae.quant_conv.w")[0];
     release(
-        &params,
+        params,
         kernels(
             |p, path, at| {
                 if let Some(out) =
@@ -1686,9 +1686,9 @@ pub fn p_image_spelled(params: &Params) -> Tensors {
     let exact_b = borrowed(&exact);
     let stems_b = borrowed(&stems);
     let plain = by_names(&exact_b, &stems_b);
-    let quant_rows = 2 * shape(&params, "vae.quant_conv.w")[0];
+    let quant_rows = 2 * shape(params, "vae.quant_conv.w")[0];
     release(
-        &params,
+        params,
         kernels(
             |p, path, at| {
                 let adaln = path
@@ -1831,7 +1831,7 @@ pub fn z_image_spelled(params: &Params) -> Tensors {
     let stems_b = borrowed(&stems);
     let plain = by_names(&exact_b, &stems_b);
     release(
-        &params,
+        params,
         kernels(
             |p, path, at| match path {
                 "dit.cap_pad_mod" => vec![("dit.cap_pad_token".to_string(), vec![1, at[0] / 2])],
@@ -1967,8 +1967,8 @@ pub fn unet_spelled(params: &Params, xl: bool) -> Tensors {
     let exact_b = borrowed(&exact);
     let stems_b = borrowed(&stems);
     let plain = kernels(by_names(&exact_b, &stems_b), 2);
-    let quant_rows = 2 * shape(&params, "vae.quant_conv.w")[0];
-    release(&params, |p, path, at| {
+    let quant_rows = 2 * shape(params, "vae.quant_conv.w")[0];
+    release(params, |p, path, at| {
         let named = match path {
             "vae.quant_conv.w" => vec![(
                 "vae.quant_conv.weight".to_string(),
@@ -1988,7 +1988,7 @@ pub fn unet_spelled(params: &Params, xl: bool) -> Tensors {
 }
 
 pub fn wan_spelled(params: &Params) -> Tensors {
-    let dim = shape(&params, "dit.patch_embed.w")[0];
+    let dim = shape(params, "dit.patch_embed.w")[0];
     let mut exact: Vec<(String, String)> = [
         ("te.embed", "te.shared.weight"),
         ("te.final_norm.w", "te.encoder.final_layer_norm.weight"),
@@ -2218,7 +2218,7 @@ pub fn wan_spelled(params: &Params) -> Tensors {
         },
         3,
     );
-    release(&params, |p, path, at| match path.strip_prefix("dit2.") {
+    release(params, |p, path, at| match path.strip_prefix("dit2.") {
         // The low-noise expert (`transformer_2`): the high-noise one's
         // names, under `dit2.`.
         Some(rest) => names(p, &format!("dit.{rest}"), at)
@@ -2408,10 +2408,10 @@ pub fn ltx2_spelled(params: &Params) -> Tensors {
     let exact_b = borrowed(&exact);
     let stems_b = borrowed(&stems);
     let plain = by_names(&exact_b, &stems_b);
-    let width = |stream: &str| shape(&params, &format!("dit.{stream}.proj_out.w"))[1];
+    let width = |stream: &str| shape(params, &format!("dit.{stream}.proj_out.w"))[1];
     let tables = |stream: &str, n: u64| vec![n, width(stream)];
     release(
-        &params,
+        params,
         kernels(
             |p, path, at| {
                 let segs: Vec<&str> = path.split('.').collect();
@@ -2536,7 +2536,7 @@ pub fn hunyuan3_image_spelled(params: &Params) -> Tensors {
     let exact_b = borrowed(&exact);
     let stems_b = borrowed(&stems);
     let plain = by_names(&exact_b, &stems_b);
-    release(&params, |p, path, at| {
+    release(params, |p, path, at| {
         let segs: Vec<&str> = path.split('.').collect();
         if segs.len() >= 4 && segs[..2] == ["trunk", "layers"] {
             let l = segs[2];
