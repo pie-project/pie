@@ -165,6 +165,8 @@ pub struct Layout {
     /// the registered adapter banks, the weight caches' atom tables and use
     /// counters and the state maps. The seat runs lie past them.
     pub tables: u32,
+    /// The fitted sequence's chunks, including the null chunk, for ref-addressed state.
+    pub(crate) state_floor: u32,
 }
 
 impl Layout {
@@ -202,6 +204,7 @@ impl Layout {
             act: [(0, 0); MAX_RUNGS],
             act_rungs: 0,
             tables: 0,
+            state_floor: 0,
         };
         if let Some(shape) = layout.shapes().find(|s| s.per_chunk == 0) {
             return Err(Fault::Ceiling {
@@ -331,6 +334,12 @@ impl Layout {
     #[must_use]
     pub fn bottom_chunks(&self) -> u32 {
         super::pool::top_first(self.total_chunks, self.segment_chunks, self.act_span())
+    }
+
+    pub(crate) fn fits_held_weights(&self, first: u32, end: u32) -> bool {
+        let bottom = self.bottom_chunks();
+        end <= bottom
+            && self.state_floor.saturating_add(end - first) <= bottom.saturating_sub(self.tables)
     }
 
     /// This layout with `Adapter` slots of `bytes`, the widest plane of a

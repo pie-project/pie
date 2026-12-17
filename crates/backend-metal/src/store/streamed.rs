@@ -1415,17 +1415,18 @@ impl Cache {
         crate::arena::room((u64::from(Cache::ring_slots(shape)) + 1) * shape.slot_bytes)
     }
 
+    pub(crate) fn fileless(&self) -> Option<usize> {
+        self.hosts
+            .iter()
+            .position(|host| host.as_ref().is_none_or(|host| host.file.is_none()))
+    }
+
     /// Makes this a ring-filled cache over the run `region` (from pool range
     /// byte `from`, `ring_bytes_for` its floor): every atom reads the zero
     /// slot until [`Cache::ring_seat`] seats it. Refused for a weight with no
     /// serving file to fill a slot from.
     pub fn ring_lay(&mut self, region: &crate::inputs::Region, from: u64) -> Result<()> {
-        if let Some((k, _)) = self
-            .hosts
-            .iter()
-            .enumerate()
-            .find(|(_, host)| host.as_ref().is_none_or(|host| host.file.is_none()))
-        {
+        if let Some(k) = self.fileless() {
             return Err(Fault::Residency(format!(
                 "{}: the pool cannot seat every atom beside the seats, so the engine fills a \
                  ring of its slots from the serving file, and param {} is read from no serving \
