@@ -616,12 +616,21 @@ impl Weights {
         let mut store = Buffer::zeroed(usize::try_from(total).unwrap_or(usize::MAX))?;
         let serving = crate::checkpoint_serving::Serving::open(path, trace, contract);
         // A serving artifact lays out every expert: a rank holding some
-        // of a bank's slots reads its own from the checkpoint.
+        // of a bank's slots reads its own from the checkpoint. It restores
+        // the device store only where it holds each param placed there as
+        // served; a canonical artifact's joined or re-encoded weights land.
+        let placed: Vec<usize> = places
+            .iter()
+            .enumerate()
+            .filter(|(param, place)| place.reserved > 0 && trace.params.get(*param).is_some())
+            .map(|(param, _)| param)
+            .collect();
+        let bytes: Vec<u64> = places.iter().map(|place| place.bytes).collect();
         let restorable = target.tp_size == 1
             && trace.params.iter().all(|param| param.experts.is_none())
-            && serving
-                .as_ref()
-                .is_some_and(|serving| serving.covers(&plan.host_layout()).is_ok());
+            && serving.as_ref().is_some_and(|serving| {
+                serving.covers(&plan.host_layout()).is_ok() && serving.holds(&placed, &bytes)
+            });
         let source = match plan.spill_demand() > 0 {
             true => serving.clone().map(crate::experts::Spill),
             false => None,
