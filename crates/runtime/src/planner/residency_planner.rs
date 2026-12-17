@@ -2166,17 +2166,18 @@ impl ResidencyPlanner {
     /// shard reports active-pin debt (`pinned_pages > target_capacity_pages`,
     /// Rev 7 §2.4 / Phase 2 Track D).
     ///
-    /// Selects the lowest-priority victims via [`Self::quote_and_pick`],
-    /// suspends them in the scheduler, and issues
-    /// `UnpinPages { mode: UnpinMode::Preserve }` through the engine's
-    /// [`crate::store::vm::VmTracker`] so the shard autonomously swaps their
-    /// pages to host/disk without losing computed state.
-    pub fn preempt_for_pin_debt(self: &Arc<Self>, debt_pages: u32) -> Vec<(ProcessId, Vec<u32>)> {
-        if debt_pages == 0 {
-            return Vec::new();
-        }
-        let candidates: Vec<(ProcessId, Rank)> = self.with_inner(|inner| {
-            inner
+    /// Selects the lowest-priority victims via [`Self::quote_and_pick`] for
+    /// the debt that evictions already under way do not cover, and evicts
+    /// them as every eviction goes (`exec::evict`): fenced, its fires
+    /// waited for, then `UnpinPages { mode: UnpinMode::Preserve }` through
+    /// the engine's [`crate::store::vm::VmTracker`], so the shard swaps
+    /// their pages to host/disk without losing computed state. A victim's
+    /// fire on its way (sealed into a frame beside other lanes') reads its
+    /// pages and records: unpinned under it, the shard refuses the whole
+    /// launch, and every lane of the frame fails.
+    pub fn preempt_for_pin_debt(self: &Arc<Self>, debt_pages: u32) -> Vec<ProcessId> {
+        let (candidates, covered): (Vec<(ProcessId, Rank)>, u32) = self.with_inner(|inner| {
+            let candidates = inner
                 .procs
                 .iter()
                 .filter(|&(&pid, proc)| {
@@ -2184,11 +2185,22 @@ impl ResidencyPlanner {
                         && proc.state == Residency::Resident
                         && !inner.killing.contains(&pid)
                         && !inner.evicting.contains_key(&pid)
+                        // An eviction of its found nothing to move, or no
+                        // room below for it: no victim again until the
+                        // room changes, as for a pause.
+                        && !inner.host_swap_blocked.contains(&pid)
+                        && !inner.prepare_blocked.contains(&pid)
                 })
                 .map(|(&pid, proc)| (pid, proc.rank()))
-                .collect()
+                .collect();
+            let covered = inner
+                .evicting
+                .values()
+                .fold(0u32, |sum, reclaim| sum.saturating_add(reclaim.pages));
+            (candidates, covered)
         });
-        if candidates.is_empty() {
+        let debt_pages = debt_pages.saturating_sub(covered);
+        if debt_pages == 0 || candidates.is_empty() {
             return Vec::new();
         }
         let (model, engine) = self.port.locus();
@@ -2205,76 +2217,44 @@ impl ResidencyPlanner {
             },
         };
         let (picks, _) = self.quote_and_pick(candidates, deficit, room, 0, model, engine);
-        if picks.is_empty() {
-            return Vec::new();
-        }
-
-        let stores = crate::store::registry::try_get(model, engine);
-        let tracker = crate::store::vm::tracker(engine);
-        let mut preempted = Vec::with_capacity(picks.len());
-
-        for (pid, _expected) in picks {
-            let ws_ids =
-                crate::inferlet::process::residency::kv_working_set_ids(pid, model, engine);
-            let rs_ws_ids =
-                crate::inferlet::process::residency::rs_working_set_ids(pid, model, engine);
-            let pages: Vec<u32> = if let Some(stores) = &stores
-                && !ws_ids.is_empty()
-            {
-                crate::store::registry::with_kv_lock(&stores.kv, "vm-debt-pages", |kv| {
-                    let movable: Vec<u32> = kv
-                        .movable_resident_pages_each(std::slice::from_ref(&ws_ids))
-                        .into_iter()
-                        .flatten()
-                        .map(|p| p.0)
-                        .collect();
-                    let _ = kv.vm_suspend(&ws_ids);
-                    movable
-                })
-            } else {
-                Vec::new()
-            };
-            if let Some(stores) = &stores
-                && !rs_ws_ids.is_empty()
-            {
-                let _ = stores.rs.lock().unwrap().vm_suspend(&rs_ws_ids);
-            }
-
-            self.with_inner(|inner| {
-                if let Some(proc) = inner.procs.get_mut(&pid)
-                    && proc.state == Residency::Resident
-                {
-                    proc.state = Residency::Evicted;
+        let (wake, preempted) = self.with_inner(|inner| {
+            let (mut wake, mut preempted) = (Vec::new(), Vec::new());
+            for (pid, expected) in picks {
+                if !inner.procs.get(&pid).is_some_and(|proc| {
+                    proc.state == Residency::Resident && !inner.killing.contains(&pid)
+                }) {
+                    continue;
                 }
-            });
-            crate::scheduler::worker::notify_process_suspend(pid);
-            if let Some(tracker) = &tracker
-                && !pages.is_empty()
-                && stores
-                    .as_ref()
-                    .is_none_or(|s| s.kv.lock().vm_suspended_total() == 0)
-            {
-                // Fallback for mock unit tests whose KvStore has no VmTracker attached.
-                tracker.note_unpin(
-                    ::engine::wire::PageKind::Kv,
-                    &pages,
-                    ::engine::wire::UnpinMode::Preserve,
-                );
+                wake.extend(inner.begin_eviction(pid, expected));
+                preempted.push(pid);
             }
+            (wake, preempted)
+        });
+        for &pid in &preempted {
             tracing::info!(
                 %pid,
                 engine,
                 debt_pages,
-                unpinned_pages = pages.len(),
-                "planner: Worker PLEX preempted victim for active-pin debt (UnpinPages Preserve)"
+                "planner: Worker PLEX evicts a victim for active-pin debt (UnpinPages Preserve once its fires land)"
             );
-            preempted.push((pid, pages));
         }
-        if !preempted.is_empty() {
-            crate::scheduler::flush_vm_nonblocking(engine);
-            crate::scheduler::nudge(engine);
-        }
+        self.start_evictions(wake, preempted.clone());
         preempted
+    }
+
+    /// The handler a shard's active-pin debt is told to
+    /// ([`crate::store::vm::VmTracker::set_debt_handler`]). The shard tells
+    /// it from its own thread; the evictions it starts are this runtime's
+    /// tasks, so it enters the runtime it was made on. Outside it, none
+    /// would start: each victim's eviction failed as it began, the victim
+    /// stood resident again, and the next tick picked it again.
+    pub fn pin_debt_handler(self: &Arc<Self>) -> crate::store::vm::VmDebtHandler {
+        let planner = Arc::clone(self);
+        let runtime = crate::rt::Context::current();
+        Arc::new(move |debt, _update| {
+            let _entered = runtime.enter();
+            let _ = planner.preempt_for_pin_debt(debt);
+        })
     }
 
     pub fn can_pause(&self) -> bool {

@@ -46,7 +46,10 @@ pub(crate) fn load_model_engines(
     #[cfg(feature = "net")] mesh: Option<crate::rendezvous::RendezvousMesh>,
 ) -> Result<LoadedModelEngines> {
     #[cfg(feature = "net")]
-    engine::memory::on_return_freed_heap(crate::return_freed_heap);
+    {
+        crate::hold_no_freed_heap();
+        engine::memory::on_return_freed_heap(crate::return_freed_heap);
+    }
 
     let m = &user_cfg.model;
     let e = &user_cfg.engine;

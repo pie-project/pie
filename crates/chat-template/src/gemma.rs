@@ -559,14 +559,14 @@ impl Reader<'_> {
 fn parse_call(span: &str) -> Option<(String, String)> {
     let span = span.trim();
     let span = span.strip_prefix("call:").unwrap_or(span);
-    let brace = span.find('{')?;
-    let name = span[..brace].trim().to_string();
-    let mut reader = Reader {
-        text: span,
-        at: brace + 1,
+    let (name, body) = match span.find(['{', ':']) {
+        Some(at) if span[at..].starts_with('{') => (&span[..at], span[at + 1..].to_string()),
+        Some(at) => (&span[..at], format!("{}}}", &span[at + 1..])),
+        None => (span, "}".to_string()),
     };
+    let mut reader = Reader { text: &body, at: 0 };
     let args = reader.object()?;
-    Some((name, Value::Object(args).to_string()))
+    Some((name.trim().to_string(), Value::Object(args).to_string()))
 }
 
 struct GemmaToolDecoder {

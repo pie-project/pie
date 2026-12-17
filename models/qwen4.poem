@@ -29,6 +29,9 @@ TEMPLATE = template(
     generation_suffix = "<think>\n",
     stop = ["<|im_end|>", "<|endoftext|>"],
 )
+# Qwen4 ships its own: the effort always stated in a system turn of its own,
+# tool results in `tool` turns, tight thinking blocks.
+TEMPLATE_QWEN4 = template("qwen4")
 TOKENIZER = tokenizer(
     markers = [["<|im_end|>", "<|endoftext|>"]],
     pinned = {
@@ -172,7 +175,7 @@ SPECS = [
     ),
     spec(
         "qwen4-35b-a3b",
-        template = TEMPLATE,
+        template = TEMPLATE_QWEN4,
         tokenizer = TOKENIZER,
         parts = ["vision"],
         drafters = ["mtp"],
@@ -249,7 +252,7 @@ SPECS = [
     spec(
         "qwen4-35b-a3b-mini",
         mini = True,
-        template = TEMPLATE,
+        template = TEMPLATE_QWEN4,
         tokenizer = TOKENIZER,
         parts = ["vision"],
         drafters = ["mtp"],
