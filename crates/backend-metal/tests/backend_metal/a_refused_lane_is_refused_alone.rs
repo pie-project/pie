@@ -73,7 +73,7 @@ pub(super) fn write(path: &Path, table: &[f32]) {
     )];
     emit::write(
         path,
-        &Records::of(Platform::Metal.backend()),
+        &Records::canonical(),
         &BTreeMap::new(),
         4096,
         &objects,

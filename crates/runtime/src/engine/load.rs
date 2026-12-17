@@ -187,10 +187,15 @@ pub fn open_source(checkpoint: &Path) -> Result<ztensor::Source> {
 /// one serves by the architecture and arguments it was imported for, which
 /// the boot states.
 fn refuse_an_artifact_no_program_serves(checkpoint: &Path) -> Result<()> {
-    if checkpoint::file::serve::layout_of(checkpoint)?.is_none() {
-        return Ok(());
-    }
+    let artifact = || {
+        checkpoint::file::snapshot::open(checkpoint)
+            .ok()
+            .and_then(|src| checkpoint::file::formats::artifact_formats(&src).ok())
+            .flatten()
+            .is_some()
+    };
     Err(match checkpoint::file::serve::source_of(checkpoint)? {
+        None if !artifact() => return Ok(()),
         Some(source) => {
             let args: String = source
                 .args

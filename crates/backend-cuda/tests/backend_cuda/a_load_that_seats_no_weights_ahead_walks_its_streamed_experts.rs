@@ -212,8 +212,7 @@ fn a_load_that_seats_no_weights_ahead_walks_its_streamed_experts() {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract_of(&floats, &trace),
-        &checkpoint::layout::Records::of("cuda"),
-        &[],
+        &checkpoint::layout::Records::canonical(),
         &artifact,
     )
     .unwrap_or_else(|why| panic!("{ROW} imports: {why}"));
@@ -245,8 +244,7 @@ fn a_load_whose_pool_cannot_hold_its_experts_walks_them_streamed() {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract_of(&floats, &trace),
-        &checkpoint::layout::Records::of("cuda"),
-        &[],
+        &checkpoint::layout::Records::canonical(),
         &artifact,
     )
     .unwrap_or_else(|why| panic!("{ROW} imports: {why}"));
@@ -273,8 +271,7 @@ fn a_load_whose_banks_leave_no_rung_room_streams_them() {
     checkpoint::testkit::artifact::import(
         &floats,
         &contract_of(&floats, &trace),
-        &checkpoint::layout::Records::of("cuda"),
-        &[],
+        &checkpoint::layout::Records::canonical(),
         &artifact,
     )
     .unwrap_or_else(|why| panic!("{ROW} imports: {why}"));

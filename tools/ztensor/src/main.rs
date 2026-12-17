@@ -231,7 +231,6 @@ struct ArtifactInfo {
     shards: usize,
     bytes: u64,
     tensors: usize,
-    backend: Option<String>,
     entry: Option<String>,
     written_by: Option<String>,
     source: Option<String>,
@@ -245,9 +244,6 @@ impl ui::Report for ArtifactInfo {
         let mut row = |k: &str, v: String| table.push(Row::new(Mark::Plain, [k.to_string(), v]));
         if let Some(entry) = &self.entry {
             row("entry", entry.clone());
-        }
-        if let Some(backend) = &self.backend {
-            row("backend", backend.clone());
         }
         row("size", ui::bytes(self.bytes));
         row("tensors", self.tensors.to_string());
@@ -333,16 +329,13 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
         .sum();
     let tensors = metadata.weights().count();
-    let backend = checkpoint::file::serve::layout_of(&root)?.map(|layout| layout.backend);
+    checkpoint::file::serve::refuse_a_layout(&root)?;
     let arch = checkpoint::file::serve::source_of(&root)?
         .map(|source| runtime::arch::Arch::recorded(&source));
     let attributes = checkpoint::file::zt::read_attributes(&root)?;
     let written_by = attributes.get(VERSION_KEY).cloned();
     let source = attributes.get(SOURCE_KEY).cloned();
-    let trace_platform = backend
-        .as_deref()
-        .and_then(|b| import::parse_platform(b).ok())
-        .unwrap_or_else(import::default_host_platform);
+    let trace_platform = import::default_host_platform();
     let served = facts::of_artifact(&root, arch.as_ref(), trace_platform);
     let entry = arch.map(|arch| format!("{}{}", arch.file, arch.flags()));
 
@@ -352,7 +345,6 @@ fn inspect_artifact(path: &Path) -> Result<ArtifactInfo> {
         files,
         bytes,
         tensors,
-        backend,
         entry,
         written_by,
         source,

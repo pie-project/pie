@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use checkpoint::file::serve::Artifact;
-use checkpoint::serving::{DigestAlgorithm, Digesting};
+use checkpoint::stream::Digesting;
 use poem_ir::Trace;
+use ztensor::DigestAlgorithm;
 
 #[derive(Clone)]
 pub struct Serving {
@@ -438,7 +439,7 @@ mod tests {
         ];
         emit::write(
             &path,
-            &Records::of("cuda"),
+            &Records::canonical(),
             &BTreeMap::new(),
             4096,
             &leaves(&planes),
@@ -463,7 +464,7 @@ mod tests {
         let biases = vec![2u8; 8];
         emit::write(
             &path,
-            &Records::of("cuda"),
+            &Records::canonical(),
             &BTreeMap::new(),
             4096,
             &[Object {

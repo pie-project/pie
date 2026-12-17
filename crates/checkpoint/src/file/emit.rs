@@ -7,7 +7,6 @@ use ztensor::format::cbor::Value;
 
 use crate::error::Error;
 use crate::layout::Records;
-use crate::serving;
 use crate::term::blob_planes;
 
 pub const SERVING_ALIGN: u64 = 2 << 20;
@@ -116,8 +115,8 @@ fn emit(
     let mut writer = ztensor::Writer::options()
         .canonical(false)
         .align(align)
-        .blocks(serving::BLOCK_BYTES)
-        .vocabulary(&serving::vocabulary())
+        .blocks(crate::stream::BLOCK_BYTES)
+        .vocabulary(&ztensor::Vocabulary::standard())
         .create(target)
         .map_err(Error::from)?;
 
@@ -393,8 +392,8 @@ fn check_tiling(temp: &Path, path: &Path) -> Result<(), Error> {
         .ok_or_else(|| {
             Error::Internal(format!("{} was written without a manifest", path.display()))
         })?;
-    let spans = serving::spans(&manifest);
-    if let Some(fault) = serving::tiling_fault(&spans, serving::alignment(&spans)) {
+    let spans = super::serve::spans(&manifest);
+    if let Some(fault) = super::serve::tiling_fault(&spans, super::serve::alignment(&spans)) {
         return Err(Error::Checkpoint(format!(
             "the serving artifact {} {fault}",
             path.display(),

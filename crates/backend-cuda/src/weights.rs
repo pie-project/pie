@@ -659,7 +659,7 @@ impl Weights {
                             let why = match rotten {
                                 Rotten::Bytes(why) => format!(
                                     "the checkpoint's own images do not read back ({why}). {}",
-                                    checkpoint::serving::rebuild(None),
+                                    checkpoint::file::serve::rebuild(None),
                                 ),
                                 Rotten::Machine(why) => format!(
                                     "this machine could not read the checkpoint's images ({why})"

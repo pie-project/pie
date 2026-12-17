@@ -19,7 +19,7 @@ fn an_artifact_serves_by_its_entry_and_a_raw_checkpoint_by_its_import() {
     let objects = [Object::leaf("norm", vec![64], ztensor::Leaf::U8, &norm)];
     emit::write(
         &artifact,
-        &Records::of("cerebras"),
+        &Records::canonical().with_source("tiny.poem", &Default::default(), "digest"),
         &BTreeMap::new(),
         4096,
         &objects,

@@ -1188,7 +1188,7 @@ pub fn pack_snapshot_to_zt(snap_dir: &Path, entry: &str, out_zt: &Path) {
         if let Some(zero) = attachment.zero_point_tensor {
             planes.push(name_of(zero));
         }
-        writer.group(object, planes, false).expect("group planes");
+        writer.group(object, planes).expect("group planes");
     }
     for w in &declared {
         let format = w.dtype.spelling().to_string();

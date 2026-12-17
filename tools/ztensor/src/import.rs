@@ -566,11 +566,7 @@ pub fn run(mut args: ImportOptions, observer: &mut dyn Observer) -> Result<Outco
         .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
     for group in &groups {
         writer
-            .group(
-                group.object.clone(),
-                group.planes.iter().cloned(),
-                group.tiled,
-            )
+            .group(group.object.clone(), group.planes.iter().cloned())
             .map_err(|err| anyhow!("cannot write the artifact: {err}"))?;
     }
     for (name, plane_of) in planes_of(&declared) {
@@ -676,7 +672,7 @@ fn stage_overlay(head: &Source, out_file: &Path) -> Result<Overlay> {
     for (object, planes) in groups {
         let planes = planes.into_iter().map(|name| format!("{AUX_PREFIX}{name}"));
         writer
-            .group(format!("{AUX_PREFIX}{object}"), planes, false)
+            .group(format!("{AUX_PREFIX}{object}"), planes)
             .map_err(|err| anyhow!("cannot stage '{object}': {err}"))?;
     }
     let mut tensors: Vec<&RawTensor> = metadata.weights().collect();
@@ -1717,7 +1713,6 @@ enum From<'a> {
 struct Group {
     object: String,
     planes: Vec<String>,
-    tiled: bool,
 }
 
 /// What each plane a canonical artifact stores stands for in its weight:
@@ -1770,11 +1765,7 @@ fn groups_of(plan: &LoadPlan) -> Result<Vec<Group>> {
         if let Some(zero) = attachment.zero_point_tensor {
             planes.push(name_of(zero)?);
         }
-        groups.push(Group {
-            object,
-            planes,
-            tiled: false,
-        });
+        groups.push(Group { object, planes });
     }
     Ok(groups)
 }
@@ -2735,13 +2726,9 @@ MODEL = model(
             )
             .unwrap_or_else(|why| panic!("{why:#}"));
 
-            // Its records: the layout, and the entry it was imported for
-            // with the program's digest then.
-            assert_eq!(
-                checkpoint::file::serve::layout_of(&artifact).expect("layout"),
-                None,
-                "a canonical artifact is laid out for no backend"
-            );
+            // Its records: the entry it was imported for with the
+            // program's digest then, and no backend layout.
+            checkpoint::file::serve::refuse_a_layout(&artifact).expect("no backend layout");
             // Its configuration is the object the config profile names.
             let written = checkpoint::file::read::parse_metadata(&artifact).expect("metadata");
             let config = written

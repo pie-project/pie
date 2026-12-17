@@ -165,11 +165,10 @@ fn platform_of(backend: &str) -> Result<runtime::engine::load::Platform, String>
     .ok_or_else(|| format!("no platform is the backend `{backend}`"))
 }
 
-/// Whether `artifact` is laid out for `backend`.
-fn laid_out_for(artifact: &Path, backend: &str) -> Result<bool, String> {
-    let layout = checkpoint::file::serve::layout_of(artifact).map_err(|why| why.to_string())?;
-    // A canonical artifact is laid out for no backend: each serves it.
-    Ok(layout.is_none_or(|layout| layout.backend == backend))
+/// Refuses `artifact` where an older import laid it out for one backend: an
+/// artifact is laid out for no backend, and each serves it.
+fn imported_now(artifact: &Path) -> Result<(), String> {
+    checkpoint::file::serve::refuse_a_layout(artifact).map_err(|why| why.to_string())
 }
 
 /// The check models laid out for `backend`, each with the deployment it
@@ -197,12 +196,7 @@ fn pick_models(
     for name in req.check {
         let candidate = Path::new(name);
         if candidate.is_file() {
-            if !laid_out_for(candidate, backend)? {
-                return Err(format!(
-                    "`{name}` is no `.zt` artifact laid out for `{backend}`; import it with \
-                     `ztensor import --arch <family>.poem -a size=... <source> -o <out.zt>`"
-                ));
-            }
+            imported_now(candidate)?;
             picked.push((
                 candidate.to_path_buf(),
                 served_as(candidate, None, backend)?,
@@ -245,9 +239,7 @@ fn artifacts(store: &Path, backend: &str) -> Vec<(std::path::PathBuf, String)> {
         return Vec::new();
     };
     let mut push_file = |path: std::path::PathBuf| {
-        if path.extension().is_none_or(|e| e != "zt")
-            || !laid_out_for(&path, backend).unwrap_or(false)
-        {
+        if path.extension().is_none_or(|e| e != "zt") || imported_now(&path).is_err() {
             return;
         }
         let Ok(deployment) = served_as(&path, None, backend) else {
@@ -1010,7 +1002,7 @@ mod canonical_tests {
     /// A canonical artifact, laid out for no backend, is one each backend
     /// tunes on, each serving it by its own platform.
     #[test]
-    fn a_canonical_artifact_is_laid_out_for_each_backend() {
+    fn a_canonical_artifact_serves_each_backend() {
         let dir = std::env::temp_dir().join(format!("tune-canonical-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tiny.zt");
@@ -1027,8 +1019,8 @@ mod canonical_tests {
         .unwrap()
         .finish()
         .unwrap();
+        imported_now(&path).unwrap();
         for backend in ["cuda", "metal", "vulkan"] {
-            assert!(laid_out_for(&path, backend).unwrap(), "{backend}");
             assert_eq!(platform_of(backend).unwrap().backend(), backend);
         }
         std::fs::remove_dir_all(&dir).unwrap();

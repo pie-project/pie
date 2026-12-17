@@ -12,7 +12,6 @@ use checkpoint::file::serve::Artifact;
 use checkpoint::file::zt;
 use checkpoint::overwrite::{Held, Overwrite};
 use checkpoint::plan::{LoadPlan, StorageTarget, compile_streaming};
-use checkpoint::serving;
 use checkpoint::types::{BackendKind, ScaleForm, TensorId};
 use poem_ir::{Dtype, Trace};
 
@@ -140,7 +139,7 @@ impl Weights {
     ) -> Result<Weights> {
         readable_plane_orders(trace)?;
 
-        serves_this_deployment(path, trace.platform.backend())?;
+        refuse_an_older_layout(path)?;
 
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
@@ -483,7 +482,7 @@ impl Weights {
         if let Some(why) = self.unreloadable() {
             return Err(Fault::Load(LoadError::Unsupported(why.to_string())));
         }
-        serves_this_deployment(path, trace.platform.backend())?;
+        refuse_an_older_layout(path)?;
         let held: Vec<Option<Held<'_>>> = trace
             .params
             .iter()
@@ -1181,18 +1180,13 @@ pub(crate) fn readable_plane_orders(trace: &Trace) -> Result<()> {
     }
 }
 
-pub(crate) fn serves_this_deployment(path: &Path, backend: &str) -> Result<()> {
+/// Refuses an artifact an older import laid out for one backend: a load
+/// lays each plane out itself.
+pub(crate) fn refuse_an_older_layout(path: &Path) -> Result<()> {
     if path.is_dir() {
         return Ok(());
     }
-    let layout = match serve::layout_of(path) {
-        Ok(None) => return Ok(()),
-        Ok(Some(layout)) => layout,
-        Err(why) => return Err(Fault::Recipe(format!("checkpoint: {why}"))),
-    };
-    layout
-        .check(backend)
-        .map_err(|mismatch| Fault::Recipe(mismatch.refuse(&path.display().to_string())))
+    serve::refuse_a_layout(path).map_err(|why| Fault::Recipe(format!("checkpoint: {why}")))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1482,7 +1476,7 @@ fn warm(
     let partition = (target.tp_rank, target.tp_size);
     let artifact = Artifact::open(path).map_err(|_| None)?;
     let spans = artifact.spans();
-    let align = serving::alignment(&spans);
+    let align = serve::alignment(&spans);
     if align == 0 || !align.is_multiple_of(ALIGN) {
         return Err(Some(format!(
             "its serving offsets are aligned to {align} and a matrix operand on this \

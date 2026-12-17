@@ -5,9 +5,7 @@ use ztensor::{Plane, Source, Tensor, Term};
 
 use crate::error::Error;
 use crate::file::{Attribute, Attributes, File, Metadata, RawTensor, TokenizerTables};
-use crate::term::{
-    MMA_TILED, dtype_of_leaf, gguf_scheme, gguf_type_of, plane_name, spec_of_canonical,
-};
+use crate::term::{dtype_of_leaf, gguf_scheme, gguf_type_of, plane_name, spec_of_canonical};
 use crate::types::{Axis, CheckpointFormat, DType, Encoding, FileId, QuantSpec, TensorId};
 
 fn index(path: &Path) -> Result<Source, Error> {
@@ -267,7 +265,7 @@ fn planes_of(tensor: &Tensor<'_>) -> Result<Vec<PlaneRead>, Error> {
             .collect()
     };
     match (tensor.layout(), tensor.term()) {
-        (None | Some(MMA_TILED), Some(term)) => {
+        (None, Some(term)) => {
             let planes = term.planes(tensor.shape()).map_err(Error::from)?;
             canonical(name, term, &planes, signed)
         }

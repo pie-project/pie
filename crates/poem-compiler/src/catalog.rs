@@ -1249,7 +1249,7 @@ impl Catalog {
         let said = |error: &dyn std::fmt::Display| format!("{error:#}");
         let source = checkpoint::file::snapshot::open(checkpoint)
             .map_err(|e| format!("open the checkpoint {checkpoint:?}: {e}"))?;
-        if checkpoint::file::serve::layout_of(checkpoint)
+        if checkpoint::file::serve::source_of(checkpoint)
             .map_err(|e| said(&e))?
             .is_some()
         {

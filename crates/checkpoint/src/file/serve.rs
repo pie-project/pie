@@ -1,12 +1,14 @@
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use ztensor::{DigestAlgorithm, Manifest, Plane};
+use ztensor::{DigestAlgorithm, Manifest, Object, Plane};
 
 use crate::error::Error;
-use crate::layout::{LAYOUT, Layout, Mismatch};
-use crate::serving::{self, Blocks, Span};
+use crate::layout::Records;
+pub use crate::term::plane_name;
 use crate::term::{blob_planes, plane_of};
 
 pub const READERS: usize = 8;
@@ -26,7 +28,6 @@ pub const CONFIG_OBJECT: &str = "model/config";
 
 pub struct Artifact {
     path: PathBuf,
-    layout: Layout,
     source: ztensor::Source,
 }
 
@@ -34,7 +35,6 @@ impl std::fmt::Debug for Artifact {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Artifact")
             .field("path", &self.path)
-            .field("layout", &self.layout)
             .finish_non_exhaustive()
     }
 }
@@ -49,19 +49,12 @@ pub struct Located {
 impl Artifact {
     pub fn open(path: &Path) -> Result<Artifact, Error> {
         let source = ztensor::Source::options()
-            .vocabulary(&serving::vocabulary())
+            .vocabulary(&ztensor::Vocabulary::standard())
             .open(path)
             .map_err(Error::from)?;
-        let attributes = source.attributes().ok_or_else(|| {
-            Error::Checkpoint(format!(
-                "{} states no file attributes, so it carries no {LAYOUT:?} record \
-                 and is not a serving artifact",
-                path.display(),
-            ))
-        })?;
-        let layout = Layout::decode(attributes)
-            .map_err(|why| refuse(path, why))?
-            .ok_or_else(|| refuse(path, ordinary(path)))?;
+        if let Some(attributes) = source.attributes() {
+            Records::refuse_a_layout(attributes).map_err(|why| refuse(path, why))?;
+        }
         if source.provenance().as_root().is_none() {
             return Err(Error::Checkpoint(format!(
                 "{} carries no manifest of its own, so nothing in it says where a \
@@ -71,7 +64,6 @@ impl Artifact {
         }
         Ok(Artifact {
             path: path.to_path_buf(),
-            layout,
             source,
         })
     }
@@ -79,11 +71,6 @@ impl Artifact {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    #[must_use]
-    pub fn layout(&self) -> &Layout {
-        &self.layout
     }
 
     #[must_use]
@@ -104,24 +91,19 @@ impl Artifact {
         self.source.store(ztensor::StoreId(0)).len()
     }
 
-    /// Whether a load on `backend` reads the planes as they are laid out.
-    pub fn check(&self, backend: &str) -> Result<(), Mismatch> {
-        self.layout.check(backend)
-    }
-
     #[must_use]
     pub fn sequence(&self) -> Vec<&str> {
-        serving::sequence(self.manifest())
+        sequence(self.manifest())
     }
 
     #[must_use]
     pub fn spans(&self) -> Vec<Span<'_>> {
-        serving::spans(self.manifest())
+        spans(self.manifest())
     }
 
     #[must_use]
     pub fn alignment(&self) -> u64 {
-        serving::alignment(&self.spans())
+        alignment(&self.spans())
     }
 
     pub fn object(&self, name: &str) -> Result<&[u8], Error> {
@@ -200,7 +182,7 @@ impl Artifact {
         let mut blobs = Vec::with_capacity(objects.len());
         for object in objects {
             let entry = self.manifest().object(object).map_err(Error::from)?;
-            if !serving::is_serving(entry) {
+            if !is_serving(entry) {
                 return Err(Error::Checkpoint(format!(
                     "{object:?} is an object a profile names, which is not served"
                 )));
@@ -338,20 +320,21 @@ impl Work<'_> {
     }
 }
 
-/// The layout the file at `path` states: `None` for a file that is no
-/// serving artifact (no manifest, or attributes stating no record), a
-/// refusal naming the path for a record this build does not read.
-pub fn layout_of(path: &Path) -> Result<Option<crate::layout::Layout>, Error> {
+/// Refuses the file at `path` where an older import laid its planes out for
+/// one backend: a load lays each plane out itself, and such a file is
+/// imported again. A file that is no artifact passes.
+pub fn refuse_a_layout(path: &Path) -> Result<(), Error> {
     let Ok(Some(manifest)) = ztensor::read::manifest_of(path) else {
-        return Ok(None);
+        return Ok(());
     };
-    let Some(attributes) = manifest.attributes.as_ref() else {
-        return Ok(None);
-    };
-    crate::layout::Layout::decode(attributes).map_err(|why| refuse(path, why))
+    match manifest.attributes.as_ref() {
+        Some(attributes) => Records::refuse_a_layout(attributes).map_err(|why| refuse(path, why)),
+        None => Ok(()),
+    }
 }
 
-/// The provenance the file at `path` states, if any.
+/// The provenance the file at `path` states, if any; a file an older import
+/// laid out for one backend is refused.
 pub fn source_of(path: &Path) -> Result<Option<crate::layout::Source>, Error> {
     let Ok(Some(manifest)) = ztensor::read::manifest_of(path) else {
         return Ok(None);
@@ -359,12 +342,13 @@ pub fn source_of(path: &Path) -> Result<Option<crate::layout::Source>, Error> {
     let Some(attributes) = manifest.attributes.as_ref() else {
         return Ok(None);
     };
+    Records::refuse_a_layout(attributes).map_err(|why| refuse(path, why))?;
     crate::layout::Source::decode(attributes).map_err(|why| refuse(path, why))
 }
 
-/// The layout an artifact at `path` states, and its manifest, read
-/// without opening its planes.
-pub fn read_head(path: &Path) -> Result<(Layout, Manifest), Error> {
+/// The manifest of the artifact at `path`, read without opening its
+/// planes; an artifact an older import laid out for one backend is refused.
+pub fn read_head(path: &Path) -> Result<Manifest, Error> {
     let manifest = ztensor::read::manifest_of(path)
         .map_err(Error::from)?
         .ok_or_else(|| {
@@ -373,26 +357,19 @@ pub fn read_head(path: &Path) -> Result<(Layout, Manifest), Error> {
                 path.display(),
             ))
         })?;
-    let attributes = manifest.attributes.as_ref().ok_or_else(|| {
-        Error::Checkpoint(format!(
-            "{} states no file attributes, so it carries no {LAYOUT:?} record and is \
-             not a serving artifact",
-            path.display(),
-        ))
-    })?;
-    let layout = Layout::decode(attributes)
-        .map_err(|why| refuse(path, why))?
-        .ok_or_else(|| refuse(path, ordinary(path)))?;
-    Ok((layout, manifest))
+    if let Some(attributes) = manifest.attributes.as_ref() {
+        Records::refuse_a_layout(attributes).map_err(|why| refuse(path, why))?;
+    }
+    Ok(manifest)
 }
 
-/// A file that states no layout record: an ordinary checkpoint.
-fn ordinary(path: &Path) -> Error {
-    Error::Checkpoint(format!(
-        "{} states no {LAYOUT:?} record: it is an ordinary checkpoint, not a serving \
-         artifact.",
-        path.display(),
-    ))
+/// The command that writes the artifact at `source` again.
+#[must_use]
+pub fn rebuild(source: Option<&str>) -> String {
+    match source {
+        Some(source) => format!("ztensor import --force {source}"),
+        None => "ztensor import --force <this deployment's checkpoint>".to_string(),
+    }
 }
 
 fn refuse(path: &Path, why: Error) -> Error {
@@ -401,7 +378,7 @@ fn refuse(path: &Path, why: Error) -> Error {
             "{what} This file is how this machine holds the model, not a cache of a \
              boot, so nothing here rewrites it and nothing here deletes it — run `{}` \
              to write it again.",
-            serving::rebuild(Some(&path.to_string_lossy())),
+            rebuild(Some(&path.to_string_lossy())),
         )
     };
     match why {
@@ -413,4 +390,227 @@ fn refuse(path: &Path, why: Error) -> Error {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Blocks<'a> {
+    algorithm: DigestAlgorithm,
+    blocks: &'a ztensor::Blocks,
+    size: u64,
+}
+
+impl<'a> Blocks<'a> {
+    pub fn of(name: &str, object: &'a Object) -> Result<Blocks<'a>, Error> {
+        let Some(digest) = &object.blob.digest else {
+            return Err(Error::Checkpoint(format!(
+                "{name:?} carries no digest, so its blocks cannot be checked"
+            )));
+        };
+        let algorithm = digest.algorithm().map_err(Error::from)?;
+        let Some(blocks) = &object.blob.blocks else {
+            return Err(Error::Checkpoint(format!(
+                "{name:?} states no block digests, so no prefix of it can be verified \
+                 without hashing the rest"
+            )));
+        };
+        Ok(Blocks {
+            algorithm,
+            blocks,
+            size: object.blob.decoded_size(),
+        })
+    }
+
+    #[must_use]
+    pub fn algorithm(&self) -> DigestAlgorithm {
+        self.algorithm
+    }
+
+    #[must_use]
+    pub fn block_bytes(&self) -> u64 {
+        self.blocks.size
+    }
+
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    #[must_use]
+    pub fn count(&self) -> u64 {
+        self.blocks.digests.len() as u64
+    }
+
+    #[must_use]
+    pub fn digest(&self, which: u64) -> Option<&'a [u8]> {
+        self.blocks
+            .digests
+            .get(usize::try_from(which).ok()?)
+            .map(Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn span(&self, which: u64) -> Option<Range<u64>> {
+        self.blocks.span(which, self.size)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (Range<u64>, &'a [u8])> + '_ {
+        (0..self.count()).filter_map(|which| Some((self.span(which)?, self.digest(which)?)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span<'a> {
+    pub object: &'a str,
+    pub shard: Option<&'a str>,
+    pub offset: u64,
+    pub length: u64,
+}
+
+impl Span<'_> {
+    #[must_use]
+    pub fn end(&self) -> u64 {
+        self.offset.saturating_add(self.length)
+    }
+}
+
+#[must_use]
+fn is_serving(object: &Object) -> bool {
+    ztensor::vocab::profile_of(object).is_none()
+}
+
+#[must_use]
+pub fn sequence(manifest: &Manifest) -> Vec<&str> {
+    spans(manifest)
+        .into_iter()
+        .map(|span| span.object)
+        .collect()
+}
+
+#[must_use]
+pub fn spans(manifest: &Manifest) -> Vec<Span<'_>> {
+    let shards: BTreeMap<&str, usize> = manifest
+        .shards
+        .keys()
+        .enumerate()
+        .map(|(at, name)| (name.as_str(), at + 1))
+        .collect();
+    let mut out: Vec<(usize, u64, Span<'_>)> = manifest
+        .objects
+        .iter()
+        .filter(|(_, object)| is_serving(object))
+        .map(|(name, object)| {
+            let shard = object.blob.shard.as_deref();
+            let index = shard.map_or(0, |it| shards.get(it).copied().unwrap_or(usize::MAX));
+            (
+                index,
+                object.blob.offset,
+                Span {
+                    object: name.as_str(),
+                    shard,
+                    offset: object.blob.offset,
+                    length: object.blob.length,
+                },
+            )
+        })
+        .collect();
+    out.sort_unstable_by_key(|(index, offset, span)| (*index, *offset, span.object));
+    out.into_iter().map(|(_, _, span)| span).collect()
+}
+
+#[must_use]
+pub fn alignment(spans: &[Span<'_>]) -> u64 {
+    let mut gcd = 0u64;
+    for span in spans {
+        gcd = gcd_of(gcd, span.offset);
+    }
+    if gcd == 0 {
+        return 0;
+    }
+    1u64 << gcd.trailing_zeros()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fault {
+    Gap {
+        after: String,
+        at: u64,
+        before: String,
+        starts: u64,
+    },
+    Overlap {
+        held: String,
+        upto: u64,
+        by: String,
+        starts: u64,
+    },
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Fault::Gap {
+                after,
+                at,
+                before,
+                starts,
+            } => write!(
+                f,
+                "leaves a gap in its payload run: {after} ends at byte {at} and {before} \
+                 starts at {starts}, and the bytes between belong to no serving object, so \
+                 the run is not one read"
+            ),
+            Fault::Overlap {
+                held,
+                upto,
+                by,
+                starts,
+            } => write!(
+                f,
+                "overlaps in its payload run: {held} runs to byte {upto} and {by} starts \
+                 at {starts}, which is inside it without being the same span, so two \
+                 objects claim one stretch of bytes"
+            ),
+        }
+    }
+}
+
+#[must_use]
+pub fn tiling_fault(spans: &[Span<'_>], align: u64) -> Option<Fault> {
+    let step = align.max(1);
+    let mut seen: BTreeSet<(Option<&str>, u64, u64)> = BTreeSet::new();
+    let mut reached: Option<(&Span<'_>, u64)> = None;
+    for span in spans {
+        let key = (span.shard, span.offset, span.length);
+        if seen.contains(&key) {
+            continue;
+        }
+        if let Some((previous, at)) = reached
+            && previous.shard == span.shard
+        {
+            if span.offset < at {
+                return Some(Fault::Overlap {
+                    held: previous.object.to_string(),
+                    upto: at,
+                    by: span.object.to_string(),
+                    starts: span.offset,
+                });
+            }
+            let padded = at.div_ceil(step).saturating_mul(step);
+            if span.offset > padded {
+                return Some(Fault::Gap {
+                    after: previous.object.to_string(),
+                    at: padded,
+                    before: span.object.to_string(),
+                    starts: span.offset,
+                });
+            }
+        }
+        seen.insert(key);
+        reached = Some((span, span.end()));
+    }
+    None
+}
+
+fn gcd_of(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd_of(b, a % b) }
 }

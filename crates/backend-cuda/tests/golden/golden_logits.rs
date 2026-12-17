@@ -293,7 +293,7 @@ fn write_serving(path: &Path, trace: &Trace, _model: &str) {
         .collect();
     emit::write(
         path,
-        &checkpoint::layout::Records::of("cuda"),
+        &checkpoint::layout::Records::canonical(),
         &std::collections::BTreeMap::new(),
         4096,
         &objects,
@@ -520,17 +520,10 @@ fn fixture_as(model: &str, cache: &Path, serving: bool) -> Fixture {
             let contract = poem::import::own_contract(&source, &trace.params, 1, Platform::Cuda)
                 .expect("the seeded floats are read by the plan's own names");
             drop(source);
-            let tiled: Vec<&str> = trace
-                .params
-                .iter()
-                .filter(|param| param.dtype == Dtype::U4g64tiled)
-                .map(|param| param.name.as_str())
-                .collect();
             checkpoint::testkit::artifact::import(
                 &floats,
                 &contract,
-                &checkpoint::layout::Records::of("cuda"),
-                &tiled,
+                &checkpoint::layout::Records::canonical(),
                 &partial,
             )
             .unwrap_or_else(|why| panic!("{model} imports: {why}"));
