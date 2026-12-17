@@ -74,7 +74,7 @@ def vision_block(th, ti, heads, eps):
         mlp = swiglu(th, ti, bias = True, group = "tower"),
     )
 
-    def forward(s, y, grid, segments):
+    def forward(s, y, grid, segments, windows):
         q, k, v = ops.gather.split_qkv(s.qkv(s.norm1(y)), th, th)
         q, k = ops.elemwise.rope(
             q,
@@ -84,11 +84,59 @@ def vision_block(th, ti, heads, eps):
             rotary.mrope([0, head_dim // 4, head_dim // 4], "blocked", head_dim),
             k = k,
         )
-        o = ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
+        if windows == None:
+            o = ops.attn.dense(q, k, v, segments, head_dim, sm_scale)
+        else:
+            w = windows
+            qx = ops.gather.concat_cols([ops.elemwise.scale(sm_scale, q), w.q_extra]).gather_cols(w.q_at)
+            kx = ops.gather.concat_cols([k, w.k_extra]).gather_cols(w.q_at)
+            vx = ops.gather.concat_cols([v, w.v_extra]).gather_cols(w.v_at)
+            o = ops.attn.dense(qx, kx, vx, segments, w.width, 1.0).gather_cols(w.o_at)
         y = residual_add(s.proj(o), y)
         return residual_add(s.mlp(s.norm2(y)), y)
 
     return module(s, forward)
+
+# A windowed block's window: 112 pixels, 8 x 8 patches, laid from the
+# still's top left.
+WINDOW = 112 // PATCH
+
+def window_geometry(grid, th, heads):
+    """How a windowed block's heads read only their window's rows: each head
+    of `hd` widens by six columns, the query's `[2 L wh, -L, -L, 2 L ww, -L,
+    -L]` and the key's `[wh, hi(wh^2), lo(wh^2), ww, hi(ww^2), lo(ww^2)]`
+    (`wh`, `ww` its window's row and column, a square split so each part is
+    exact in bf16), so the product adds `-L ((wh - wh')^2 + (ww - ww')^2)`
+    up to the query's constant and a key of another window weighs nothing.
+    The query is scaled ahead of the widening, the attention at 1."""
+    hd = th // heads
+    width = hd + 6
+    big = 32.0
+    _, ph, pw = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+    wh, ww = (ph / float(WINDOW)).floor(), (pw / float(WINDOW)).floor()
+
+    def square(x):
+        sq = x * x
+        hi = (sq / 16.0).floor() * 16.0
+        return [hi, sq - hi]
+
+    neg = fill_like(ph, -big)
+    q_extra = ops.gather.concat_cols([wh * (2.0 * big), neg, neg, ww * (2.0 * big), neg, neg])
+    k_extra = ops.gather.concat_cols([wh] + square(wh) + [ww] + square(ww))
+    c = iota_like(ph, heads * width)
+    h = (c / float(width)).floor()
+    d = c - h * float(width)
+    oc = iota_like(ph, th)
+    oh = (oc / float(hd)).floor()
+    return struct(
+        width = width,
+        q_extra = q_extra.cast(dtype.bf16),
+        k_extra = k_extra.cast(dtype.bf16),
+        v_extra = fill_like(ph, 0.0).cast(dtype.bf16),
+        q_at = d.lt(float(hd)).select(h * float(hd) + d, d + float(th - hd)),
+        v_at = d.lt(float(hd)).select(h * float(hd) + d, fill_like(ph, float(th))),
+        o_at = oh * float(width) + (oc - oh * float(hd)),
+    )
 
 def vision_merger(th, out, eps):
     merged = MERGE * MERGE * th
@@ -118,8 +166,9 @@ def vision_tower(v, out):
         segments = inputs.patch_segments()
         grid = inputs.patch_positions()
         y = s.patch_embed(x)
-        for b in s.blocks:
-            y = b(y, grid, segments)
+        windows = window_geometry(grid, th, v.heads)
+        for i, b in enumerate(s.blocks):
+            y = b(y, grid, segments, None if i in v.full else windows)
         return s.merger(y)
 
     return module(s, forward)
@@ -220,7 +269,7 @@ SIZES = {
         theta = 1000000.0,
         eps = 1e-6,
         mrope_sections = [16, 24, 24],
-        vision = struct(depth = 32, hidden = 1280, heads = 16, inter = 3420, eps = 1e-6),
+        vision = struct(depth = 32, hidden = 1280, heads = 16, inter = 3420, eps = 1e-6, full = [7, 15, 23, 31]),
     ),
     # Qwen2.5-VL 7B (`Qwen/Qwen2.5-VL-7B-Instruct`), its vision tower a part a deployment may serve without.
     "7b": struct(
@@ -235,7 +284,7 @@ SIZES = {
         theta = 1000000.0,
         eps = 1e-6,
         mrope_sections = [16, 24, 24],
-        vision = struct(depth = 32, hidden = 1280, heads = 16, inter = 3420, eps = 1e-6),
+        vision = struct(depth = 32, hidden = 1280, heads = 16, inter = 3420, eps = 1e-6, full = [7, 15, 23, 31]),
     ),
     # Qwen2.5-VL 32B (`Qwen/Qwen2.5-VL-32B-Instruct`), its vision tower a part a deployment may serve without.
     "32b": struct(
@@ -250,7 +299,7 @@ SIZES = {
         theta = 1000000.0,
         eps = 1e-6,
         mrope_sections = [16, 24, 24],
-        vision = struct(depth = 32, hidden = 1280, heads = 16, inter = 3456, eps = 1e-6),
+        vision = struct(depth = 32, hidden = 1280, heads = 16, inter = 3456, eps = 1e-6, full = [7, 15, 23, 31]),
     ),
     # Qwen2.5-VL 72B (`Qwen/Qwen2.5-VL-72B-Instruct`), its vision tower a part a deployment may serve without.
     "72b": struct(
@@ -265,7 +314,7 @@ SIZES = {
         theta = 1000000.0,
         eps = 1e-6,
         mrope_sections = [16, 24, 24],
-        vision = struct(depth = 32, hidden = 1280, heads = 16, inter = 3456, eps = 1e-6),
+        vision = struct(depth = 32, hidden = 1280, heads = 16, inter = 3456, eps = 1e-6, full = [7, 15, 23, 31]),
     ),
     # Qwen2.5-VL's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
     "mini": struct(
@@ -280,7 +329,7 @@ SIZES = {
         theta = 1000000.0,
         eps = 1e-6,
         mrope_sections = [16, 24, 24],
-        vision = struct(depth = 4, hidden = 512, heads = 8, inter = 1024, eps = 1e-6),
+        vision = struct(depth = 4, hidden = 512, heads = 8, inter = 1024, eps = 1e-6, full = [1, 3]),
     ),
 }
 
