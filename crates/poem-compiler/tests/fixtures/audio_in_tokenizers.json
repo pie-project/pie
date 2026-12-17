@@ -204,8 +204,8 @@
  {
   "source": "Qwen/Qwen3-ASR-0.6B and Qwen/Qwen3-ASR-1.7B vocab.json, merges.txt, tokenizer_config.json (Transformers' Qwen2Tokenizer: NFC, no wrap)",
   "entries": [
-   "qwen3_asr_0p6b.poem",
-   "qwen3_asr_1p7b.poem"
+   "qwen3_asr(size=0p6b).poem",
+   "qwen3_asr(size=1p7b).poem"
   ],
   "vocab": 151705,
   "kind": "byte_bpe",

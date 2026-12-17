@@ -5,4 +5,5 @@
 
 mod common;
 
+mod audio_in;
 mod audio_out;
