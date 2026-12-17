@@ -209,7 +209,7 @@ fn hunyuan4_s_fp8_release_at_bf16_widens_each_block_by_its_exponent() {
         seed_e4m3(&file, name);
         seed_exponents(&file, &format!("{name}_scale"));
     }
-    let sink = imported("hy4_mini.poem", poem::Dtype::Bf16, 2, &dir.0);
+    let sink = imported("hunyuan4(size=mini).poem", poem::Dtype::Bf16, 2, &dir.0);
     for (name, rows, weight) in seeded {
         let layer = &name["model.layers.".len()..][..1];
         let at = format!("layers.{layer}.{weight}");

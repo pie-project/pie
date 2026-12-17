@@ -3,7 +3,7 @@
   "file": "tokenizer.json",
   "sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
   "sizes": {
-   "deepseek_v41_flash.poem": "deepseek-ai/DeepSeek-V4.1-Flash"
+   "deepseek4(size=v41_flash).poem": "deepseek-ai/DeepSeek-V4.1-Flash"
   },
   "vocab": 129280,
   "split": [
@@ -30,8 +30,8 @@
   "file": "tokenizer.json",
   "sha256": "8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf",
   "sizes": {
-   "deepseek_v4_flash.poem": "deepseek-ai/DeepSeek-V4-Flash",
-   "deepseek_v4_pro.poem": "deepseek-ai/DeepSeek-V4-Pro"
+   "deepseek4(size=v4_flash).poem": "deepseek-ai/DeepSeek-V4-Flash",
+   "deepseek4(size=v4_pro).poem": "deepseek-ai/DeepSeek-V4-Pro"
   },
   "vocab": 129280,
   "split": [

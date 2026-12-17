@@ -1,7 +1,7 @@
-# TRANSITION ONLY: the Cohere Transcribe family sits under `lib/` (the shared helpers' place) while `../cohere_transcribe.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/cohere_transcribe.poem`.
-#
-# Cohere Transcribe (`CohereLabs/cohere-transcribe-03-2026`) as a program:
-# `cohere_transcribe(c)` is the model a size's entry binds. A FastConformer
+# The Cohere Transcribe family (`CohereLabs/cohere-transcribe-03-2026`):
+# `def model(size, ...)` is the program its arguments name
+# (`-a size=03_2026`), `cohere_transcribe(c)` the model of dimensions `c`,
+# read onto by `importers/cohere_transcribe.star`. A FastConformer
 # audio encoder (8x depthwise-separable 2D subsampling, Macaron FFN,
 # relative-position self-attention, a GLU depthwise k=9 convolution with
 # BatchNorm, every projection biased) and a pre-LN Transformer seq2seq
@@ -17,11 +17,7 @@
 load("./lib/attn.poem", "attend")
 load(
     "./lib/conformer.poem",
-    "ATTN_NEMO",
     "conformer_encoder",
-    "read_biased",
-    "read_conformer_layer",
-    "read_subsampler",
     "subsampler",
 )
 load("./lib/elemwise.poem", "add_bias", "residual_add")
@@ -61,7 +57,7 @@ def decoder_layer(c):
         self_k = linear(dim, dim, bias = True, group = "proj"),
         self_v = linear(dim, dim, bias = True, group = "proj"),
         self_o = linear(dim, dim, bias = True, group = "proj"),
-        kv = state([tokens, 2, c.dec_heads, hd]),
+        kv = state([tokens, 2, c.dec_heads, hd], getattr(c, "kv", None)),
         ln2 = layernorm(dim, eps = c.eps),
         cross_q = linear(dim, dim, bias = True, group = "proj"),
         cross_k = linear(dim, dim, bias = True, group = "proj"),
@@ -128,50 +124,6 @@ def decoder(c):
 
     return module(s, forward)
 
-def read_hf(b, s):
-    """NeMo's names, as the release stores them."""
-    read_subsampler(b, s.conv, ["encoder.pre_encode.conv.{}".format(i) for i in [0, 2, 3, 5, 6]], names = NAMES)
-    read_biased(b, s.conv.out, "encoder.pre_encode.out")
-    for l, layer in enumerate(s.encoder.layers):
-        p = lambda leaf: "encoder.layers.{}.{}".format(l, leaf)
-        read_conformer_layer(b, layer, p, ATTN_NEMO, "conv.batch_norm", biased = True)
-    read_biased(b, s.encoder.proj, "encoder_decoder_proj")
-    d = s.decoder
-    b.read(d.tok_embed, "transf_decoder._embedding.token_embedding.weight")
-    b.read(d.pos_embed, "transf_decoder._embedding.position_embedding.pos_enc")
-    read_biased(b, d.emb_norm, "transf_decoder._embedding.layer_norm")
-    for l, layer in enumerate(d.layers):
-        p = lambda leaf: "transf_decoder._decoder.layers.{}.{}".format(l, leaf)
-        for w, stem in [
-            (layer.ln1, "layer_norm_1"),
-            (layer.self_q, "first_sub_layer.query_net"),
-            (layer.self_k, "first_sub_layer.key_net"),
-            (layer.self_v, "first_sub_layer.value_net"),
-            (layer.self_o, "first_sub_layer.out_projection"),
-            (layer.ln2, "layer_norm_2"),
-            (layer.cross_q, "second_sub_layer.query_net"),
-            (layer.cross_k, "second_sub_layer.key_net"),
-            (layer.cross_v, "second_sub_layer.value_net"),
-            (layer.cross_o, "second_sub_layer.out_projection"),
-            (layer.ln3, "layer_norm_3"),
-            (layer.ff1, "third_sub_layer.dense_in"),
-            (layer.ff2, "third_sub_layer.dense_out"),
-        ]:
-            read_biased(b, w, p(stem))
-    read_biased(b, d.final_norm, "transf_decoder._decoder.final_layer_norm")
-    read_biased(b, d.head, "log_softmax.mlp.layer0")
-
-def checkpoints(b, s):
-    if s.tokenizer != None:
-        b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("encoder_decoder_proj.weight") and has("transf_decoder._embedding.token_embedding.weight"),
-            extra = read_hf,
-        ),
-    ]
-
 def cohere_transcribe(c):
     """The Cohere Transcribe model of dimensions `c`; its tokenizer where
     `c.tokenizer_vocab` states the release's id count."""
@@ -194,4 +146,59 @@ def cohere_transcribe(c):
     def precisions(target):
         return {"dense": compute(target)}
 
-    return model(s, forward, checkpoints = checkpoints, precisions = precisions)
+    return program(s, forward, precisions = precisions, dims = c)
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Cohere Transcribe (`CohereLabs/cohere-transcribe-03-2026`).
+    "03_2026": struct(
+        vocab = 16384,
+        enc_dim = 1280,
+        enc_heads = 8,
+        enc_ffn = 5120,
+        enc_layers = 48,
+        conv_kernel = 9,
+        conv_ch = 256,
+        sub_bands = 16,
+        dec_dim = 1024,
+        dec_heads = 8,
+        dec_ffn = 4096,
+        dec_layers = 8,
+        max_pos = 1024,
+        eps = 1e-5,
+        tokenizer_vocab = 16384,
+    ),
+    # A miniature: no release, narrow and two layers each side.
+    "mini": struct(
+        vocab = 4096,
+        enc_dim = 256,
+        enc_heads = 4,
+        enc_ffn = 512,
+        enc_layers = 2,
+        conv_kernel = 9,
+        conv_ch = 64,
+        sub_bands = 16,
+        dec_dim = 256,
+        dec_heads = 4,
+        dec_ffn = 512,
+        dec_layers = 2,
+        max_pos = 1024,
+        eps = 1e-5,
+    ),
+}
+
+def model(size = "03_2026", kv_dtype = None):
+    """Cohere Transcribe of the size `size` names (`SIZES`); its kv rows at
+    the dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("Cohere Transcribe is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return cohere_transcribe(c)

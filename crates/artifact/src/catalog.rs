@@ -414,7 +414,6 @@ pub fn identify_entry(
     checkpoint: &Path,
     source: &ztensor::Source,
     metadata: &checkpoint::file::Metadata,
-    platform: poem::Platform,
 ) -> Result<Deployment, Unidentified> {
     let mut shelf = Shelf::over(held_source());
     let mut stems = entries();
@@ -440,13 +439,9 @@ pub fn identify_entry(
             }
         }
     });
-    let found = poem_compiler::identify::identify_entry(
-        programs,
-        source,
-        metadata,
-        |program| crate::tokenizers::refuses(program, checkpoint),
-        platform,
-    )
+    let found = poem_compiler::identify::identify_entry(programs, source, metadata, |program| {
+        crate::tokenizers::refuses(program, checkpoint)
+    })
     .map_err(|why| unread(why, &shut))?;
     for (part, whole) in &found.within {
         tracing::debug!(
@@ -535,8 +530,7 @@ fn held_entry(stem: &str, args: &poem::Args) -> Option<Result<poem::star::Progra
 /// checkpoint at `checkpoint` (an artifact `ztensor import` wrote), as the
 /// checkpoint stores it, its kv at `args.kv_dtype`, else the model's own:
 /// the deployment every lookup by its name finds from now on. An artifact
-/// is lowered for `platform`, else the backend its layout states; one
-/// imported for another architecture or other arguments is refused by
+/// is laid out for `platform` at load; one imported for another architecture or other arguments is refused by
 /// name, and one imported from an edited program serves with a warning.
 pub fn serve_program(
     arch: &crate::arch::Arch,
@@ -544,16 +538,8 @@ pub fn serve_program(
     platform: Option<poem::Platform>,
 ) -> Result<Deployment, Refused> {
     let said = &arch.file;
-    let layout = checkpoint::file::serve::layout_of(checkpoint)
-        .map_err(|e| Refused(format!("`{said}`: {e}")))?;
     let source = checkpoint::file::serve::source_of(checkpoint)
         .map_err(|e| Refused(format!("`{said}`: {e}")))?;
-    if layout.is_some() && source.is_none() {
-        return Err(Refused(format!(
-            "{checkpoint:?} states no architecture it was imported for; import it again \
-             with `ztensor import --arch {said}`"
-        )));
-    }
     let kv = arch.kv()?;
     let program = arch.open()?;
     // Named by its entry and its arguments, as an import spells it.
@@ -575,36 +561,14 @@ pub fn serve_program(
     let deployment = match formats {
         // A canonical artifact states no layout: each platform lays its
         // weights out, and each rank cuts its share, at load.
-        Some(formats) if layout.is_none() => {
+        Some(formats) => {
             let platform = platform.ok_or_else(|| {
                 Refused(format!(
-                    "{checkpoint:?} is a canonical artifact, laid out for the platform it is                      served on, and the boot names none"
+                    "{checkpoint:?} is an artifact, laid out for the platform it is served \
+                     on, and the boot names none"
                 ))
             })?;
             Deployment::of_canonical(program, &name, &src, &formats, None, kv, 1, 1, platform)?
-        }
-        Some(formats) => {
-            let platform = platform
-                .or_else(|| {
-                    let backend = layout.as_ref()?.backend.as_str();
-                    [
-                        poem::Platform::Cuda,
-                        poem::Platform::Metal,
-                        poem::Platform::Wgpu,
-                        poem::Platform::Vulkan,
-                        poem::Platform::Xla,
-                        poem::Platform::Cerebras,
-                    ]
-                    .into_iter()
-                    .find(|p| p.backend() == backend)
-                })
-                .ok_or_else(|| {
-                    Refused(format!(
-                        "{checkpoint:?} is an artifact, its planes lowered for one platform, \
-                         and neither the boot nor its layout names which"
-                    ))
-                })?;
-            Deployment::of_artifact(program, &name, &src, &formats, None, kv, 1, 1, platform)?
         }
         None => Deployment::of_program(program, &name, &src, None, kv, 1, 1)?,
     };

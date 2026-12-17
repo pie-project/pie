@@ -798,7 +798,7 @@ impl Engine for Cuda {
                     .into(),
             ));
         };
-        refuse_an_artifact_for_another_backend(&path, trace.platform.backend())?;
+        refuse_an_older_layout(&path)?;
         let (contract, plan) = self.settle_plan(&trace, &path)?;
         let kv_budget = match (residency.device_kv_budget, residency.device_kv_tokens) {
             (Some(_), Some(_)) => {
@@ -1849,7 +1849,7 @@ impl Cuda {
             .shell
             .as_mut()
             .ok_or_else(|| Error::Load("the cuda engine has no model loaded".into()))?;
-        refuse_an_artifact_for_another_backend(path, shell.trace().platform.backend())?;
+        refuse_an_older_layout(path)?;
         let contract = (self.contract_for)(shell.trace(), path).map_err(Error::Load)?;
         let (planes, bytes) = shell
             .reload_weights(&contract, path, target, &mut self.torn)
@@ -2619,72 +2619,11 @@ mod tests {
     }
 }
 
-/// Refuses an artifact laid out for another backend or layout revision
-/// before anything of it is opened: whether it serves the trace is its
-/// planes' to say, each checked by name, shape and dtype as it lands.
-fn refuse_an_artifact_for_another_backend(
-    path: &std::path::Path,
-    backend: &str,
-) -> EngineResult<()> {
-    let layout = match checkpoint::file::serve::layout_of(path) {
-        Ok(None) => return Ok(()),
-        Ok(Some(layout)) => layout,
-        Err(why) => return Err(Error::Load(why.to_string())),
-    };
-    layout
-        .check(backend)
-        .map_err(|mismatch| Error::Load(mismatch.refuse(&path.display().to_string())))
-}
-
-#[cfg(test)]
-mod serving_layout_tests {
-    use super::refuse_an_artifact_for_another_backend as refuse;
-    use checkpoint::file::emit::{self, Object};
-    use checkpoint::layout::Records;
-    use std::collections::BTreeMap;
-
-    fn artifact(dir: &std::path::Path, backend: &str, deployment: &str) -> std::path::PathBuf {
-        let path = dir.join(format!("{backend}-{deployment}.zt"));
-        let bytes = vec![7u8; 8192];
-        emit::write(
-            &path,
-            &Records::of(backend),
-            &BTreeMap::new(),
-            4096,
-            &[Object::leaf("embed", vec![8192], ztensor::Leaf::U8, &bytes)],
-            |o, p, _| panic!("{o}/{p} is not streamed here"),
-        )
-        .expect("the fixture artifact writes");
-        path
-    }
-
-    fn tmp(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("cuda_layout_{tag}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn an_artifact_for_another_shell_is_refused_before_anything_is_opened() {
-        let dir = tmp("cross");
-        let foreign = artifact(&dir, "metal", "qwen_3");
-        let why = refuse(&foreign, "cuda").expect_err("a metal artifact is not servable here");
-        let said = format!("{why}");
-        for wanted in [
-            "backend",
-            "\"metal\"",
-            "\"cuda\"",
-            "import the checkpoint again",
-        ] {
-            assert!(
-                said.contains(wanted),
-                "the refusal does not say {wanted:?}: {said}"
-            );
-        }
-        refuse(&artifact(&dir, "cuda", "qwen_3"), "cuda").expect("a cuda artifact serves on cuda");
-        std::fs::remove_dir_all(&dir).ok();
-    }
+/// Refuses an artifact an older import laid out for one backend before
+/// anything of it is opened: whether it serves the trace is its planes' to
+/// say, each laid out and checked by name, shape and dtype as it lands.
+fn refuse_an_older_layout(path: &std::path::Path) -> EngineResult<()> {
+    checkpoint::file::serve::refuse_a_layout(path).map_err(|why| Error::Load(why.to_string()))
 }
 
 /// CUDA's readouts ([`engine::Engine::readout_facts`]): the rows a fire

@@ -136,7 +136,7 @@
  {
   "source": "microsoft/phi-2 tokenizer.json",
   "entries": [
-   "phi2_2p7b.poem"
+   "phi2(size=2p7b).poem"
   ],
   "vocab": 50295,
   "split": null,

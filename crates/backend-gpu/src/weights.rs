@@ -205,7 +205,7 @@ impl<B: GpuApi> Weights<B> {
     ) -> Result<Weights<B>> {
         readable_plane_orders(trace)?;
 
-        serves_this_deployment(path, trace.platform.backend())?;
+        refuse_an_older_layout(path)?;
 
         let (metadata, snapshot) = if path.is_dir() {
             (parse_metadata(path)?, path)
@@ -879,18 +879,13 @@ pub fn readable_plane_orders(trace: &Trace) -> Result<()> {
     }
 }
 
-pub fn serves_this_deployment(path: &Path, backend: &str) -> Result<()> {
+/// Refuses an artifact an older import laid out for one backend: a load
+/// lays each plane out itself.
+pub fn refuse_an_older_layout(path: &Path) -> Result<()> {
     if path.is_dir() {
         return Ok(());
     }
-    let layout = match serve::layout_of(path) {
-        Ok(None) => return Ok(()),
-        Ok(Some(layout)) => layout,
-        Err(why) => return Err(Fault::Recipe(format!("checkpoint: {why}"))),
-    };
-    layout
-        .check(backend)
-        .map_err(|mismatch| Fault::Recipe(mismatch.refuse(&path.display().to_string())))
+    serve::refuse_a_layout(path).map_err(|why| Fault::Recipe(format!("checkpoint: {why}")))
 }
 
 #[derive(Debug, Clone, Copy)]

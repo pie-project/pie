@@ -491,9 +491,9 @@ fn remote_shard_exits_within_abort_grace_when_coordinator_killed() {
     );
 }
 
-/// `qwen3_sim` at the gate's own 512-token tokenizer
+/// `qwen3(size=sim)` at the gate's own 512-token tokenizer
 /// ([`write_qwen3_sim_snapshot`]'s), where the shipped entry states Qwen 3's
-/// release one: an entry of its own beside a copy of the shipped library,
+/// release one: an entry of its own beside a copy of the shipped families,
 /// served by its path.
 const GATE_ENTRY: &str = r#"
 load("./qwen3.poem", "qwen3")
@@ -532,7 +532,7 @@ MODEL = qwen3(GATE)
 "#;
 
 /// The gate's entry, written under `tmp` beside a copy of the shipped
-/// `models/lib`: its path.
+/// `models` and `importers`, read as Qwen 3's importer reads: its path.
 fn gate_entry(tmp: &Path) -> std::path::PathBuf {
     fn copy(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
@@ -548,9 +548,20 @@ fn gate_entry(tmp: &Path) -> std::path::PathBuf {
     }
     let models = tmp.join("models");
     copy(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/lib"),
-        &models.join("lib"),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models"),
+        &models,
     );
+    let importers = tmp.join("importers");
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../importers"),
+        &importers,
+    );
+    std::fs::write(
+        importers.join("qwen3_gate.star"),
+        "load(\"./qwen3.star\", qwen3 = \"checkpoints\")\n\n\
+         def checkpoints(b, s, m):\n    return qwen3(b, s, m)\n",
+    )
+    .unwrap();
     let entry = models.join("qwen3_gate.poem");
     std::fs::write(&entry, GATE_ENTRY).unwrap();
     entry
