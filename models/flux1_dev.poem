@@ -1,7 +1,7 @@
 # FLUX.1 [dev]: a 12B rectified-flow MMDiT, 19 double- and 38 single-stream
 # blocks, guidance-distilled, over CLIP-L and T5-XXL.
 
-load("./lib/flux.poem", "flux")
+load("./flux.poem", "flux")
 
 FLUX1_DEV = struct(
     layers = 24,

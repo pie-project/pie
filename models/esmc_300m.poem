@@ -1,6 +1,6 @@
 # ESM-C 300M (`Synthyra/ESMplusplus_small`): 30 layers at 960 wide.
 
-load("./lib/esm_c.poem", "esm_c")
+load("./esm_c.poem", "esm_c")
 
 ESMC_300M = struct(
     layers = 30,

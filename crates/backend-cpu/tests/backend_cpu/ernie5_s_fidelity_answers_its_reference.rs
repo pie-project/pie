@@ -1,5 +1,5 @@
 //! What ERNIE 5.5 reads that the older package dropped, run on the host
-//! from `models/lib/ernie5.poem` and set against its reference's formula
+//! from `models/ernie5.poem` and set against its reference's formula
 //! (baidu/vLLM-ERNIE, `models/ernie5_5/nvidia`), computed here in the
 //! reference's order. Where a piece reads a layer's weights, the same check
 //! runs over the release's own (ignored in the suite; each tensor of one
@@ -108,7 +108,7 @@ fn multimax(x: f32, r: [f32; 4], t: [f32; 4]) -> f32 {
 fn the_multimax_over_the_logits_is_the_reference_s() {
     const WIDTH: usize = 96;
     let entry = r#"
-load("./lib/ernie5.poem", "multimax")
+load("./ernie5.poem", "multimax")
 
 def forward(s, inputs):
     x = inputs.input("x", dtype.f32, "row", 96)
@@ -162,7 +162,7 @@ fn routes_as_the_reference(hidden: usize, top_k: usize, planes: &BTreeMap<&str, 
     let experts = planes["bias"].len();
     let entry = format!(
         r#"
-load("./lib/ernie5.poem", "split_route")
+load("./ernie5.poem", "split_route")
 
 def forward(s, inputs):
     x = inputs.input("x", dtype.bf16, "row", {hidden})
@@ -256,7 +256,7 @@ fn mixes_heads_as_the_reference(heads: usize, dim: usize, planes: &BTreeMap<&str
     let width = heads * dim;
     let entry = format!(
         r#"
-load("./lib/ernie5.poem", "vha_mix")
+load("./ernie5.poem", "vha_mix")
 
 def forward(s, inputs):
     x = inputs.input("x", dtype.bf16, "row", {width})

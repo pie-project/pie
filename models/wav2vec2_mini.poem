@@ -1,6 +1,6 @@
 # A Wav2Vec2 miniature: no release, three convolutions, two layers.
 
-load("./lib/wav2vec2.poem", "wav2vec2")
+load("./wav2vec2.poem", "wav2vec2")
 
 SIZE = struct(
     layers = 2,

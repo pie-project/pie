@@ -1,6 +1,6 @@
 # vjepa2-mini: a miniature of the family at test widths.
 
-load("./lib/vjepa2.poem", "vjepa2")
+load("./vjepa2.poem", "vjepa2")
 
 SIZE = struct(
     layers = 2,

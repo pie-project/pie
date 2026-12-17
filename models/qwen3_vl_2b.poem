@@ -1,6 +1,6 @@
 # Qwen3-VL 2B (`Qwen/Qwen3-VL-2B-Instruct`), its vision tower a part a deployment may serve without.
 
-load("./lib/qwen3_vl.poem", "qwen3_vl")
+load("./qwen3_vl.poem", "qwen3_vl")
 
 SIZE = struct(
     vocab = 151936,

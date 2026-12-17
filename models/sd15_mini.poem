@@ -1,6 +1,6 @@
 # Stable Diffusion 1.5's miniature: a narrow UNet, text encoder and VAE.
 
-load("./lib/sd15.poem", "sd15")
+load("./sd15.poem", "sd15")
 
 SD15_MINI = struct(
     layers = 2,

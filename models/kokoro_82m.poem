@@ -1,6 +1,6 @@
 # Kokoro-82M (`hexgrad/Kokoro-82M`): 24kHz StyleTTS2-based TTS over 178 phonemes.
 
-load("./lib/kokoro.poem", "kokoro")
+load("./kokoro.poem", "kokoro")
 
 KOKORO_82M = struct(
     layers = 12,

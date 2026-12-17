@@ -1,7 +1,7 @@
 # HunyuanVideo: a 13B 3D video MMDiT, 20 double- and 40 single-stream blocks,
 # over Llama-3 8B and CLIP-L, with its causal 3D VAE.
 
-load("./lib/hunyuan_video.poem", "hunyuan_video")
+load("./hunyuan_video.poem", "hunyuan_video")
 
 HUNYUAN_VIDEO_13B = struct(
     layers = 32,

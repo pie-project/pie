@@ -1,6 +1,6 @@
 # Fish Drama-3 as a miniature: few layers and experts at narrow widths, for tests.
 
-load("./lib/fish_drama3.poem", "fish_drama3")
+load("./fish_drama3.poem", "fish_drama3")
 
 FISH_DRAMA3_MINI = struct(
     layers = 4,

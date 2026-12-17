@@ -1,6 +1,6 @@
 # A Mixtral miniature: two layers of four experts at a test fixture's widths.
 
-load("./lib/llama.poem", "llama")
+load("./llama.poem", "llama")
 
 MIXTRAL_MINI = struct(
     layers = 2,

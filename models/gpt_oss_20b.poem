@@ -1,7 +1,7 @@
 # gpt-oss 20B (openai/gpt-oss-20b), and z-lab's DFlash block drafter for it
 # (z-lab/gpt-oss-20b-DFlash, merged in under `aux.`): the part `dflash`.
 
-load("./lib/gpt_oss.poem", "gpt_oss")
+load("./gpt_oss.poem", "gpt_oss")
 
 SIZE = struct(
     layers = 24,

@@ -1,7 +1,7 @@
 # Z-Image Turbo: the single-stream Z-Image DiT, distilled to eight steps, with
 # its Qwen3 4B text encoder and FLUX VAE.
 
-load("./lib/z_image.poem", "z_image")
+load("./z_image.poem", "z_image")
 
 Z_IMAGE_TURBO = struct(
     layers = 35,

@@ -30,7 +30,7 @@ fn tokenizer() -> &'static Arc<Tokenizer> {
     T.get_or_init(|| {
         let path = std::env::var("QWEN4_TOKENIZER")
             .expect("QWEN4_TOKENIZER names Qwen4-35B-A3B's tiktoken.model");
-        // As `models/lib/qwen4.poem` states it.
+        // As `models/qwen4.poem` states it.
         let spec: TokenizerSpec = serde_json::from_value(json!({
             "kind": {
                 "type": "byte_bpe",

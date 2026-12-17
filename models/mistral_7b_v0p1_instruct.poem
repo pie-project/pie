@@ -2,6 +2,6 @@
 # release's dimensions and tokenizer, and a chat template.
 
 load("./mistral_7b_v0p1.poem", "V0P1")
-load("./lib/llama.poem", "llama")
+load("./llama.poem", "llama")
 
 MODEL = llama(V0P1)

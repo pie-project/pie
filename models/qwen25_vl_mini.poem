@@ -1,6 +1,6 @@
 # Qwen2.5-VL's miniature: its shape at small widths, for tests and smoke runs, its vision tower a part a deployment may serve without.
 
-load("./lib/qwen25_vl.poem", "qwen25_vl")
+load("./qwen25_vl.poem", "qwen25_vl")
 
 SIZE = struct(
     vocab = 32768,

@@ -3,7 +3,7 @@
 # present once, with 16 of the 384 experts and an Engram table hashed at base
 # 20 000 instead of 16 000 000.
 
-load("./lib/deepseek4.poem", "deepseek4")
+load("./deepseek4.poem", "deepseek4")
 
 SIZE = struct(
     drafters = ["dspark"],

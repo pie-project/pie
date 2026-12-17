@@ -1,6 +1,6 @@
 # FLUX.3 [klein]'s miniature: narrow, two blocks of each kind, one tap.
 
-load("./lib/flux3.poem", "flux3")
+load("./flux3.poem", "flux3")
 
 FLUX3_KLEIN_MINI = struct(
     layers = 4,

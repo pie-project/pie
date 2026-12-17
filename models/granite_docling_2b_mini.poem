@@ -1,6 +1,6 @@
 # Granite-Docling-v2 2B's miniature: its shape at a few layers, for tests and smoke runs, its vision tower and its MTP draft head parts a deployment may serve without.
 
-load("./lib/granite_docling.poem", "granite_docling")
+load("./granite_docling.poem", "granite_docling")
 
 SIZE = struct(
     vocab = 32768,

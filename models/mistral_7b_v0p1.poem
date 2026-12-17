@@ -1,7 +1,7 @@
 # Mistral 7B v0.1 (`mistralai/Mistral-7B-v0.1`): attention over a 4096-row
 # sliding window.
 
-load("./lib/llama.poem", "MISTRAL_V1_TOKENIZER", "llama")
+load("./llama.poem", "MISTRAL_V1_TOKENIZER", "llama")
 
 V0P1 = struct(
     layers = 32,

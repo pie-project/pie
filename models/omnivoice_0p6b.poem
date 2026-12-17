@@ -1,6 +1,6 @@
 # OmniVoice (`k2-fsa/OmniVoice`): masked discrete diffusion TTS on a 28-layer bidirectional Qwen3 backbone, and its audio tokenizer, the part `audio`.
 
-load("./lib/omnivoice.poem", "omnivoice")
+load("./omnivoice.poem", "omnivoice")
 
 OMNIVOICE_0P6B = struct(
     layers = 28,

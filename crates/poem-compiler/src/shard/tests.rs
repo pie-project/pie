@@ -165,10 +165,10 @@ const GLM_TOWER_BLOCKS: usize = 24;
 #[test]
 fn a_padded_qkv_split_takes_apart_each_ranks_heads() {
     const WORLD: u64 = 8;
-    let split = crate::catalog::deployment("mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16-tp8")
+    let split = crate::catalog::deployment("mimo2_flash_mini-e4m3g128a8-mxfp4a8-kv-bf16-tp8")
         .expect("the catalog ships the row")
         .trace(Platform::Cuda);
-    let whole = crate::catalog::deployment("mimo26-flash-mini-e4m3g128a8-mxfp4a8-kv-bf16")
+    let whole = crate::catalog::deployment("mimo2_flash_mini-e4m3g128a8-mxfp4a8-kv-bf16")
         .expect("the one-rank row")
         .trace(Platform::Cuda);
     let ops = |trace: &poem_ir::Trace| {
@@ -266,7 +266,7 @@ fn a_packed_split_names_the_kv_head_a_group_of_ranks_holds() {
 /// head, 200058 rows, is cut two ways and held whole four.
 #[test]
 fn inkling_splits_through_its_convolutions_and_biased_attention() {
-    const ROW: &str = "inkling-mini-l7-e8-bf16-kv-bf16";
+    const ROW: &str = "inkling_mini_l7_e8-bf16-kv-bf16";
     const LAYERS: usize = 7;
     let whole = crate::catalog::deployment(ROW)
         .expect("the one-rank row")
@@ -386,7 +386,7 @@ fn a_diffusion_transformers_q_and_k_norm_their_shares() {
 /// on every rank: split two ways it runs every op one rank does.
 #[test]
 fn a_host_table_is_cut_by_its_rows_and_the_indexer_runs_whole() {
-    const ROW: &str = "qwen38-flash-next-mini-bf16-kv-bf16";
+    const ROW: &str = "qwen38_flash_next_mini-bf16-kv-bf16";
     let whole = crate::catalog::deployment(ROW)
         .expect("the one-rank row")
         .trace(Platform::Cuda);

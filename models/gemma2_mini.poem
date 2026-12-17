@@ -1,6 +1,6 @@
 # Gemma 2 as a miniature: four layers at small widths, a 4096-row table.
 
-load("./lib/gemma2.poem", "gemma2")
+load("./gemma2.poem", "gemma2")
 
 MINI = struct(
     vocab = 4096,

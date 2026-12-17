@@ -1,7 +1,7 @@
 # OWLv2 large (google/owlv2-large-patch14-ensemble): a 12-layer CLIP text
 # encoder and a 24-layer ViT-L/14 detection backbone over 1008-pixel stills.
 
-load("./lib/owl2.poem", "owl2")
+load("./owl2.poem", "owl2")
 
 OWLV2_LARGE_PATCH14_ENSEMBLE = struct(
     vocab = 49408,

@@ -156,15 +156,8 @@ fn resumed_walks_infer_as_fresh_ones(
     let mut wrong = Vec::new();
     for row in rows {
         let trace = row
-            .package()
-            .unwrap()
-            .trace(
-                &row.model.id,
-                &row.deploy,
-                &row.name,
-                poem_ir::Platform::Cuda,
-            )
-            .unwrap_or_else(|why| panic!("{}: {why:#}", row.name));
+            .recorded(poem_ir::Platform::Cuda)
+            .unwrap_or_else(|why| panic!("{}: {}", row.name, why.0));
         let mut worlds = vec![1, row.deploy.tp];
         worlds.dedup();
         for world in worlds {
@@ -183,8 +176,8 @@ fn resumed_walks_infer_as_fresh_ones(
 #[test]
 fn a_resumed_walk_infers_as_a_fresh_one() {
     let rows = [
-        "kimik31-pro-bf16-mxfp4-kv-bf16",
-        "kimik31-pro-bf16-mxfp4-kv-bf16-tp8",
+        "kimi_k31_pro-bf16-mxfp4-kv-bf16",
+        "kimi_k31_pro-bf16-mxfp4-kv-bf16-tp8",
     ];
     // Each looked up by name: walking `splits()` to filter it builds all of them.
     resumed_walks_infer_as_fresh_ones(

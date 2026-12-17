@@ -1,6 +1,6 @@
 # Nemotron-3 Nano 4B: Mamba-2 mixers, NoPE attention and dense relu2 MLPs.
 
-load("./lib/nemotron_h.poem", "nemotron_h")
+load("./nemotron_h.poem", "nemotron_h")
 
 SIZE = struct(
     layers = 42,

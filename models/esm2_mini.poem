@@ -1,6 +1,6 @@
 # ESM-2 at a test fixture's miniature width: two layers at 256 wide.
 
-load("./lib/esm2.poem", "esm2")
+load("./esm2.poem", "esm2")
 
 MINI = struct(
     layers = 2,

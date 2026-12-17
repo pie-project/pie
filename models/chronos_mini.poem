@@ -1,6 +1,6 @@
 # chronos-mini: a miniature of the family at test widths.
 
-load("./lib/chronos.poem", "chronos")
+load("./chronos.poem", "chronos")
 
 SIZE = struct(
     layers = 2,

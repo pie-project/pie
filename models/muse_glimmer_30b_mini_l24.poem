@@ -1,7 +1,7 @@
 # Muse Glimmer 30B as a miniature: its widths at 24 layers, reading the
 # release's first.
 
-load("./lib/muse_glimmer.poem", "muse_glimmer")
+load("./muse_glimmer.poem", "muse_glimmer")
 
 GLIMMER_30B_MINI = struct(
     vocab = 202048,

@@ -1,6 +1,6 @@
 # Florence-2 base (`microsoft/Florence-2-base`), its vision tower a part a deployment may serve without.
 
-load("./lib/florence2.poem", "florence2")
+load("./florence2.poem", "florence2")
 
 SIZE = struct(
     vocab = 51289,

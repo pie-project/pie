@@ -34,7 +34,7 @@ This document is meant to be handed to one agent per family. The agent needs thi
 
 | What | Where | Binds |
 |---|---|---|
-| Family (transition) | `models/lib/<family>.poem` | `def <family>(c, layers = None)` returning `model(...)`, plus readers |
+| Family (transition) | `models/<family>.poem` | `def <family>(c, layers = None)` returning `model(...)`, plus readers |
 | Entry, one per released size | `models/<family>_<size>.poem` | `SIZE = struct(...)`, `MODEL = <family>(SIZE)` |
 | Miniature entry | `models/<family>_<size>_mini.poem` | `MODEL = <family>(SIZE, layers = n)` (experts likewise) |
 | Old package (until deleted) | `models/<family>.poem` | `SPECS`, unchanged |

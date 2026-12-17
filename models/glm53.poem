@@ -1,7 +1,7 @@
 # GLM-5.3 (zai-org/GLM-5.3): 78 MLA layers, three dense, then 256 routed
 # experts beside a shared one; its MTP draft head the layer after the last.
 
-load("./lib/glm5.poem", "glm5")
+load("./glm5.poem", "glm5")
 
 SIZE = struct(
     layers = 78,

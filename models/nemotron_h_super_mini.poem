@@ -1,7 +1,7 @@
 # Nemotron-3 Super as a miniature: its first nine layers (four of each
 # mixer kind but one attention).
 
-load("./lib/nemotron_h.poem", "nemotron_h")
+load("./nemotron_h.poem", "nemotron_h")
 
 SIZE = struct(
     layers = 9,

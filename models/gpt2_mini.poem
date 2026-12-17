@@ -1,6 +1,6 @@
 # A GPT-2 miniature: two layers at its own small widths, for tests.
 
-load("./lib/gpt2.poem", "gpt2")
+load("./gpt2.poem", "gpt2")
 
 SIZE = struct(
     layers = 2,

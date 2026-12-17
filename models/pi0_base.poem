@@ -1,6 +1,6 @@
 # Pi0 (`lerobot/pi0_base`), its vision tower a part a deployment may serve without.
 
-load("./lib/pi0.poem", "pi0")
+load("./pi0.poem", "pi0")
 
 SIZE = struct(
     vocab = 257152,

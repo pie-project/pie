@@ -2,7 +2,7 @@
 # the loop's first six layers, with sixteen experts, reading a prefix of the
 # whole model's checkpoint (its first layers, its first experts).
 
-load("./lib/inkling2.poem", "inkling2")
+load("./inkling2.poem", "inkling2")
 
 INKLING2_MINI_L12_E16 = struct(
     layers = 12,

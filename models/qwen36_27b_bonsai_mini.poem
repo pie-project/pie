@@ -1,7 +1,7 @@
 # Ternary-Bonsai 27B's miniature: the release's first four layers, the last
 # an attention, read from the whole model's checkpoint.
 
-load("./lib/qwen36_bonsai.poem", "qwen36_bonsai")
+load("./qwen36_bonsai.poem", "qwen36_bonsai")
 
 BONSAI_27B_MINI = struct(
     layers = 4,

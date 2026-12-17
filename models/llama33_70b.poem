@@ -1,6 +1,6 @@
 # Llama 3.3 70B (`meta-llama/Llama-3.3-70B-Instruct`).
 
-load("./lib/llama3.poem", "llama3")
+load("./llama3.poem", "llama3")
 
 D70B = struct(
     layers = 80,

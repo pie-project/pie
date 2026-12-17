@@ -1,6 +1,6 @@
 # Stable Audio as a miniature: few layers and narrow widths, for tests.
 
-load("./lib/stable_audio.poem", "stable_audio")
+load("./stable_audio.poem", "stable_audio")
 
 STABLE_AUDIO_MINI = struct(
     layers = 2,

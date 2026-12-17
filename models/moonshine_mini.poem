@@ -1,6 +1,6 @@
 # A Moonshine miniature: no release, narrow and two layers each side, no tokenizer.
 
-load("./lib/moonshine.poem", "moonshine")
+load("./moonshine.poem", "moonshine")
 
 SIZE = struct(
     vocab = 4096,

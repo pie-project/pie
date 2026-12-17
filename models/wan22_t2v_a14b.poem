@@ -3,7 +3,7 @@
 # whose timestep is at or past `boundary · 1000`, the low-noise one
 # (`transformer_2`) the rest.
 
-load("./lib/wan2.poem", "wan2")
+load("./wan2.poem", "wan2")
 
 WAN22_T2V_A14B = struct(
     layers = 24,

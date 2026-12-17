@@ -1,6 +1,6 @@
 # Krea-2's miniature: narrow, its DiT, TextFusion and text encoder shallow.
 
-load("./lib/krea2.poem", "krea2")
+load("./krea2.poem", "krea2")
 
 KREA2_MINI = struct(
     layers = 4,

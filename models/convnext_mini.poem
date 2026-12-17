@@ -1,6 +1,6 @@
 # convnext-mini: a miniature of the family at test widths.
 
-load("./lib/convnext.poem", "convnext")
+load("./convnext.poem", "convnext")
 
 SIZE = struct(
     layers = 5,

@@ -3,7 +3,7 @@
 # token, the last clamped. Its checkpoint is synthetic: it ships no
 # tokenizer of its own vocabulary.
 
-load("./lib/infix.poem", "infix")
+load("./infix.poem", "infix")
 
 INFIX_V1_MINI = struct(
     vocab = 32768,

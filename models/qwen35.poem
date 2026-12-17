@@ -20,7 +20,7 @@
 load("./lib/attn.poem", "attend")
 load("./lib/checkpoints.poem", "read_bank", "read_expr", "read_fused", "read_tensor", "read_weight")
 load("./lib/codec.poem", "kept")
-load("./lib/drafters.poem", "dflash", "mtp")
+load("./drafters.poem", "dflash", "mtp")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")

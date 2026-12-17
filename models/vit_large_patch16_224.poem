@@ -1,6 +1,6 @@
 # vit-large-patch16-224: the release's dimensions.
 
-load("./lib/vit.poem", "vit")
+load("./vit.poem", "vit")
 
 SIZE = struct(
     layers = 24,

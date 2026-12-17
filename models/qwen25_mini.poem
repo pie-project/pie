@@ -1,6 +1,6 @@
 # Qwen 2.5 at a miniature's widths: four layers over a 32768-row table.
 
-load("./lib/qwen25.poem", "qwen25")
+load("./qwen25.poem", "qwen25")
 
 QWEN25_MINI = struct(
     layers = 4,

@@ -1,7 +1,7 @@
 # GLM-4.7 as a miniature: its first five layers (three dense, two routed)
 # and sixteen of its routed experts, at the release's widths.
 
-load("./lib/glm4.poem", "glm4")
+load("./glm4.poem", "glm4")
 
 SIZE = struct(
     layers = 92,

@@ -1,6 +1,6 @@
 # Gemma 4 31B as a miniature: its first 30 layers.
 
-load("./lib/gemma4.poem", "gemma4")
+load("./gemma4.poem", "gemma4")
 
 D31B_MINI = struct(
     layers = 30,

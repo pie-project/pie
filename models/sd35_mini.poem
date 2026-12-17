@@ -1,6 +1,6 @@
 # Stable Diffusion 3.5's miniature: narrow and shallow, every encoder too.
 
-load("./lib/sd35.poem", "sd35")
+load("./sd35.poem", "sd35")
 
 SD35_MINI = struct(
     layers = 2,

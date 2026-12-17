@@ -1,6 +1,6 @@
 # Qwen3-Reranker-4B (`Qwen/Qwen3-Reranker-4B`): its last token's logits.
 
-load("./lib/qwen3_embed.poem", "qwen3_embed")
+load("./qwen3_embed.poem", "qwen3_embed")
 
 QWEN3_RERANKER_4B = struct(
     layers = 36,

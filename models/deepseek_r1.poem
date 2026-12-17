@@ -2,7 +2,7 @@
 # tokenizer. Not DeepSeek-R1-0528, which keeps both but ends its generation
 # prompt otherwise.
 
-load("./lib/deepseek3.poem", "deepseek3", "R1_TOKENIZER")
+load("./deepseek3.poem", "deepseek3", "R1_TOKENIZER")
 
 SIZE = struct(
     layers = 61,

@@ -1,7 +1,7 @@
 # BGE reranker v2 M3 (`BAAI/bge-reranker-v2-m3`): BGE-M3's encoder under a
 # one-label sequence-classification head reading the `<s>` row.
 
-load("./lib/xlm_roberta.poem", "xlm_roberta")
+load("./xlm_roberta.poem", "xlm_roberta")
 
 RERANKER = struct(
     layers = 24,

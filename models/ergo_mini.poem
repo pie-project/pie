@@ -2,7 +2,7 @@
 # dense layer, then sixteen routed experts, eight a token. Its checkpoint is
 # synthetic: it ships no tokenizer of its own vocabulary.
 
-load("./lib/ergo.poem", "ergo")
+load("./ergo.poem", "ergo")
 
 ERGO_MINI = struct(
     vocab = 32768,

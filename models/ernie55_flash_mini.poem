@@ -2,7 +2,7 @@
 # experts, at narrow widths. Its checkpoint is synthetic (vocab 32768): it
 # ships no tokenizer of its own.
 
-load("./lib/ernie5.poem", "ernie5")
+load("./ernie5.poem", "ernie5")
 
 ERNIE55_FLASH_MINI = struct(
     layers = 4,

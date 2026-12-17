@@ -1,6 +1,6 @@
 # VoxCPM2 as a miniature: few layers and narrow widths, for tests.
 
-load("./lib/voxcpm2.poem", "voxcpm2")
+load("./voxcpm2.poem", "voxcpm2")
 
 VOXCPM2_MINI = struct(
     layers = 2,

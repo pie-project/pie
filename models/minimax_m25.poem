@@ -1,6 +1,6 @@
 # MiniMax-M2.5 (MiniMaxAI/MiniMax-M2.5): 62 layers of 256 routed experts.
 
-load("./lib/minimax_m2.poem", "minimax_m2")
+load("./minimax_m2.poem", "minimax_m2")
 
 SIZE = struct(
     layers = 62,

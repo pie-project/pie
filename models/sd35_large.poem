@@ -1,7 +1,7 @@
 # Stable Diffusion 3.5 Large: a 38-block MMDiT over CLIP-L, OpenCLIP bigG and
 # T5-XXL.
 
-load("./lib/sd35.poem", "sd35")
+load("./sd35.poem", "sd35")
 
 SD35_LARGE = struct(
     layers = 38,

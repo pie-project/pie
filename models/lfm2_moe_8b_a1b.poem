@@ -1,6 +1,6 @@
 # LiquidAI LFM2 8B-A1B (LiquidAI/LFM2-8B-A1B).
 
-load("./lib/lfm2_moe.poem", "LFM2_TOKENIZER", "lfm2_moe")
+load("./lfm2_moe.poem", "LFM2_TOKENIZER", "lfm2_moe")
 
 SIZE = struct(
     layers = 24,

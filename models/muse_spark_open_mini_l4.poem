@@ -1,7 +1,7 @@
 # Muse Spark Open as a miniature: its widths at 4 layers and 16 experts,
 # reading the release's first.
 
-load("./lib/muse_spark.poem", "muse_spark")
+load("./muse_spark.poem", "muse_spark")
 
 SPARK_OPEN_MINI = struct(
     vocab = 202048,

@@ -1,6 +1,6 @@
 # Qwen3-TTS 0.6B (12 Hz): the talker, its code predictor and the codec decoder.
 
-load("./lib/qwen3_tts.poem", "qwen3_tts")
+load("./qwen3_tts.poem", "qwen3_tts")
 
 QWEN3_TTS_0P6B = struct(
     layers = 28,

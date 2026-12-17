@@ -496,7 +496,7 @@ fn remote_shard_exits_within_abort_grace_when_coordinator_killed() {
 /// release one: an entry of its own beside a copy of the shipped library,
 /// served by its path.
 const GATE_ENTRY: &str = r#"
-load("./lib/qwen3.poem", "qwen3")
+load("./qwen3.poem", "qwen3")
 load("./lib/tokenizers.poem", "QWEN2_SPLIT_REGEX")
 
 GATE = struct(

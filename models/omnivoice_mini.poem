@@ -1,6 +1,6 @@
 # OmniVoice as a miniature: few layers at narrow widths, for tests.
 
-load("./lib/omnivoice.poem", "omnivoice")
+load("./omnivoice.poem", "omnivoice")
 
 OMNIVOICE_MINI = struct(
     layers = 2,

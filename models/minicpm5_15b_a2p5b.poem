@@ -1,7 +1,7 @@
 # MiniCPM-5 15B-A2.5B (openbmb/MiniCPM5-15B-A2.5B): one dense layer, then
 # 160 routed experts, sixteen a token, beside a shared one.
 
-load("./lib/minicpm5.poem", "minicpm5")
+load("./minicpm5.poem", "minicpm5")
 
 MINICPM5_15B_A2P5B = struct(
     vocab = 130560,

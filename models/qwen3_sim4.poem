@@ -1,7 +1,7 @@
 # Qwen 3 at the simulator's widths, four q heads a k / v head: the
 # simulator's gate of a k / v head replicated over columns.
 
-load("./lib/qwen3.poem", "qwen3")
+load("./qwen3.poem", "qwen3")
 
 QWEN3_SIM4 = struct(
     layers = 2,

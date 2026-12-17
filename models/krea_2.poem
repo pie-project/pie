@@ -1,7 +1,7 @@
 # Krea-2: a 12B single-stream gated-attention DiT with TextFusion over a
 # Qwen3-VL 4B text encoder read at twelve taps.
 
-load("./lib/krea2.poem", "krea2")
+load("./krea2.poem", "krea2")
 
 KREA_2 = struct(
     layers = 36,

@@ -2,7 +2,7 @@
 # layers that rank, three that share, one that ranks) and its first eight
 # routed experts; its MTP draft head beside them, as the release's.
 
-load("./lib/glm5.poem", "glm5")
+load("./glm5.poem", "glm5")
 
 SIZE = struct(
     layers = 7,

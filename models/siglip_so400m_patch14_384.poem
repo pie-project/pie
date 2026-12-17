@@ -1,6 +1,6 @@
 # siglip-so400m-patch14-384: the release's dimensions.
 
-load("./lib/siglip2.poem", "SIGLIP_TOKENIZER", "siglip2")
+load("./siglip2.poem", "SIGLIP_TOKENIZER", "siglip2")
 
 SIZE = struct(
     layers = 27,

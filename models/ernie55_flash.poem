@@ -2,7 +2,7 @@
 # layers 7, 14, 21, 28, 35 and 42, compressed-pool VHA elsewhere; one dense
 # layer, then 512 latent routed experts, ten a token, beside a shared one.
 
-load("./lib/ernie5.poem", "ernie5")
+load("./ernie5.poem", "ernie5")
 
 ERNIE55_FLASH = struct(
     layers = 43,

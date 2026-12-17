@@ -1,7 +1,7 @@
 # LFM2.5 24B-A2B as a miniature: its first five layers (conv, conv,
 # attention, conv, conv; two dense, three routed), every expert at full width.
 
-load("./lib/lfm2_moe.poem", "lfm2_moe")
+load("./lfm2_moe.poem", "lfm2_moe")
 
 SIZE = struct(
     layers = 40,

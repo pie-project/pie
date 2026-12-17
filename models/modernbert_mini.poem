@@ -1,7 +1,7 @@
 # ModernBERT at a test fixture's miniature width: four layers, a 4096-id
 # table.
 
-load("./lib/modernbert.poem", "modernbert")
+load("./modernbert.poem", "modernbert")
 
 MINI = struct(
     layers = 4,

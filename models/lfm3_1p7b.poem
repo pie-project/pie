@@ -1,6 +1,6 @@
 # LiquidAI LFM3 1.7B (LiquidAI/LFM3-1.7B).
 
-load("./lib/lfm3.poem", "lfm3")
+load("./lfm3.poem", "lfm3")
 
 SIZE = struct(
     layers = 24,

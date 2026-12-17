@@ -1,6 +1,6 @@
 # Qwen 3 14B (`Qwen/Qwen3-14B`): its head its own.
 
-load("./lib/qwen3.poem", "qwen3")
+load("./qwen3.poem", "qwen3")
 
 QWEN3_14B = struct(
     layers = 40,

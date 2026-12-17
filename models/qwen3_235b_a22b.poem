@@ -1,6 +1,6 @@
 # Qwen 3 235B-A22B (`Qwen/Qwen3-235B-A22B`).
 
-load("./lib/qwen3_moe.poem", "qwen3_moe")
+load("./qwen3_moe.poem", "qwen3_moe")
 
 QWEN3_235B_A22B = struct(
     layers = 94,

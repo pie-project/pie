@@ -2,7 +2,7 @@
 # gated delta-net layers, routed experts, an n-gram embedding, its MTP head
 # and vision tower.
 
-load("./lib/qwen4.poem", "qwen4")
+load("./qwen4.poem", "qwen4")
 
 QWEN38_FLASH_NEXT = struct(
     layers = 48,

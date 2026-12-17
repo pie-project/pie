@@ -1,7 +1,7 @@
 # Stable Diffusion 3.5 Medium: a 24-block MMDiT-X, dual image attention on its
 # first 13, over CLIP-L, OpenCLIP bigG and T5-XXL.
 
-load("./lib/sd35.poem", "sd35")
+load("./sd35.poem", "sd35")
 
 SD35_MEDIUM = struct(
     layers = 24,

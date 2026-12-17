@@ -1,7 +1,7 @@
 # Muse Glimmer 30B: a dense decoder, sliding-window layers with a full one
 # every fourth.
 
-load("./lib/muse_glimmer.poem", "muse_glimmer")
+load("./muse_glimmer.poem", "muse_glimmer")
 
 GLIMMER_30B = struct(
     vocab = 202048,

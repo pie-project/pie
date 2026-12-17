@@ -1,6 +1,6 @@
 # ZONOS3-Mini (`Zyphra/ZONOS3-Mini`): a hybrid GDN / gated GQA trunk with attention residuals and latent MoE, and its audio front end, the part `audio`.
 
-load("./lib/zonos3.poem", "zonos3")
+load("./zonos3.poem", "zonos3")
 
 ZONOS3_MINI = struct(
     layers = 11,

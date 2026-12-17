@@ -2,7 +2,7 @@
 # experts of the last ones) with sixteen experts, reading the whole model's
 # checkpoint (its first experts).
 
-load("./lib/inkling2.poem", "inkling2")
+load("./inkling2.poem", "inkling2")
 
 INKLING2_MINI_L24_E16 = struct(
     layers = 24,

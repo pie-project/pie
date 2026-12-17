@@ -1,6 +1,6 @@
 # GPT-NeoX-20B (EleutherAI/gpt-neox-20b).
 
-load("./lib/gpt_neox.poem", "gpt_neox")
+load("./gpt_neox.poem", "gpt_neox")
 
 SIZE = struct(
     layers = 44,

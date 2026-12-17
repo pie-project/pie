@@ -1,7 +1,7 @@
 # Gemma 3 27B (`google/gemma-3-27b-it`),
 # its SigLIP tower a part a deployment may serve without.
 
-load("./lib/gemma3.poem", "gemma3")
+load("./gemma3.poem", "gemma3")
 
 D27B = struct(
     vocab = 262208,

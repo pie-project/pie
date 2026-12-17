@@ -2,7 +2,7 @@
 # experts in every layer, one a row; its RoPE layers' queries and keys
 # L2-normed, its rotation llama3-scaled; and its ViT, the part `vision`.
 
-load("./lib/llama4.poem", "llama4")
+load("./llama4.poem", "llama4")
 
 SCOUT = struct(
     layers = 48,

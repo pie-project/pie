@@ -1,7 +1,7 @@
 # Devstral Small 24B (`mistralai/Devstral-Small-2505`): Mistral Small 3.1's
 # trunk, text only.
 
-load("./lib/mistral3.poem", "mistral3")
+load("./mistral3.poem", "mistral3")
 
 DEVSTRAL = struct(
     layers = 40,

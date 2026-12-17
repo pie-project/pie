@@ -1,6 +1,6 @@
 # F5-TTS as a miniature: two DiT layers and narrow widths, for tests.
 
-load("./lib/f5_tts.poem", "f5_tts")
+load("./f5_tts.poem", "f5_tts")
 
 MINI = struct(
     layers = 2,

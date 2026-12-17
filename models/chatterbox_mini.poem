@@ -1,6 +1,6 @@
 # Chatterbox as a miniature: few layers and narrow widths, for tests.
 
-load("./lib/chatterbox.poem", "chatterbox")
+load("./chatterbox.poem", "chatterbox")
 
 CHATTERBOX_MINI = struct(
     layers = 2,

@@ -1,6 +1,6 @@
 # A GPT-NeoX miniature: two layers at its own small widths, for tests.
 
-load("./lib/gpt_neox.poem", "gpt_neox")
+load("./gpt_neox.poem", "gpt_neox")
 
 SIZE = struct(
     layers = 2,

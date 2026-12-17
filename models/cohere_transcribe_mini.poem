@@ -1,6 +1,6 @@
 # A Cohere Transcribe miniature: no release, narrow and two layers each side.
 
-load("./lib/cohere_transcribe.poem", "cohere_transcribe")
+load("./cohere_transcribe.poem", "cohere_transcribe")
 
 SIZE = struct(
     vocab = 4096,

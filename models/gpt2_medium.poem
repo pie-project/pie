@@ -1,6 +1,6 @@
 # GPT-2 Medium (openai-community/gpt2-medium), 355M.
 
-load("./lib/gpt2.poem", "gpt2")
+load("./gpt2.poem", "gpt2")
 
 SIZE = struct(
     layers = 24,

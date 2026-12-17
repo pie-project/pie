@@ -1,6 +1,6 @@
 # dinov2-with-registers-small: the release's dimensions.
 
-load("./lib/dino2.poem", "dino2")
+load("./dino2.poem", "dino2")
 
 SIZE = struct(
     layers = 12,

@@ -1,7 +1,7 @@
 # Kandinsky ImageSR 2.0: a 50-layer baked-modulation one-step super-resolution
 # DiT over FLUX.1's 16-channel VAE.
 
-load("./lib/kandinsky_sr.poem", "kandinsky_sr")
+load("./kandinsky_sr.poem", "kandinsky_sr")
 
 IMAGESR_2P0 = struct(
     layers = 50,

@@ -1,6 +1,6 @@
 # Unlimited-SVG (`baidu/Unlimited-SVG`): Unlimited-OCR's architecture, DeepEncoder and all, its own weights and tokens, its DeepEncoder a part a deployment may serve without.
 
-load("./lib/unlimited_ocr.poem", "unlimited_ocr")
+load("./unlimited_ocr.poem", "unlimited_ocr")
 
 SIZE = struct(
     vocab = 129280,
