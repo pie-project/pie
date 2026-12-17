@@ -2709,7 +2709,7 @@ mod tests {
     #[cfg(feature = "cuda")]
     fn banked() -> Trace {
         let trace = poem_compiler::catalog::trace_of(
-            "qwen3-micro-text",
+            "qwen35(size=micro)",
             Dtype::Bf16,
             Dtype::Bf16,
             Platform::Cuda,

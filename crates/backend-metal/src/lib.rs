@@ -142,7 +142,7 @@ mod tests {
     /// Regression checks for the Metal regressions:
     /// 1. `deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16` must compile cleanly without
     ///    `HeterogeneousCover` across multi-output covers.
-    /// 2. `qwen3-0.6b-bf16-kv-bf16` residual stream (`fused.residual_add_rmsnorm`)
+    /// 2. `qwen3(size=0p6b)-bf16-kv-bf16` residual stream (`fused.residual_add_rmsnorm`)
     ///    must alias `y_out` in-place onto `y` (0 copies per layer).
     #[test]
     fn metal_mxfp4_compiles_and_qwen3_residual_stream_is_in_place() {
@@ -209,7 +209,7 @@ mod tests {
             &std::collections::BTreeMap::new(),
         );
         let qcompiled = poem_compiler::compile(&qcovered, &budget, &profile)
-            .expect("qwen3-0.6b-bf16-kv-bf16 compiles on Metal");
+            .expect("qwen3(size=0p6b)-bf16-kv-bf16 compiles on Metal");
         let aliases = poem_ir::cover::effective_aliases(&qcovered, &qcompiled.classes);
         let res_covers: Vec<_> = qcovered
             .covers
@@ -224,7 +224,7 @@ mod tests {
             .collect();
         assert!(
             !res_covers.is_empty(),
-            "expected fused.residual_add_rmsnorm covers on qwen3-0.6b"
+            "expected fused.residual_add_rmsnorm covers on qwen3(size=0p6b)"
         );
         let aliased_res = res_covers
             .iter()

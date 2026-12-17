@@ -207,5 +207,10 @@ fn a_streamed_row_table_answers_the_base_build_whatever_lies_resident() {
 
 #[test]
 fn streamed_experts_answer_the_base_build_whatever_lies_resident() {
-    every_residency("qwen3-30b-a3b-mini", 256, None, WeightKind::Expert);
+    every_residency(
+        "qwen3_moe(experts=16,layers=4,size=30b_a3b)",
+        256,
+        None,
+        WeightKind::Expert,
+    );
 }

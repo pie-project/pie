@@ -20,7 +20,7 @@
 
 load("./lib/attn.poem", "attend")
 load("./lib/drafters.poem", "dflash", "mtp")
-load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
+load("./lib/elemwise.poem", "gate_sigmoid_mul", "hadamard_plain", "residual_add")
 load("./lib/mlp.poem", "gelu_tanh")
 load("./lib/nn.poem", "causal_conv", "layernorm", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated")
@@ -238,11 +238,18 @@ def gated_attn(c, kv):
         # A deployment may stretch it by YaRN over the native 262144 tokens
         # (the cards: factor 4 toward a million).
         q, k = ops.elemwise.rope(q, pos, hd, c.theta, mode, k = k, scaling = stretched(262144))
+        # Rotated, K and V are cached turned by a Hadamard, Q turned to keep
+        # the scores, and the output turned back.
+        rotate = getattr(c, "rotate_kv", False)
+        if rotate:
+            q, k, v = hadamard_plain(q, hd), hadamard_plain(k, hd), hadamard_plain(v, hd)
         ops.attn.kv_append(k, v, pages, write_page, write_offset)
         if plan != None:
             o = ops.attn.paged(q, plan, pages, None, hd, c.kv_heads, sm_scale)
         else:
             o = attend(q, lanes, s.kv, c.q_heads, c.kv_heads, hd, sm_scale, mask = True, scores = True)
+        if rotate:
+            o = hadamard_plain(o, hd)
         return s.o_proj(gate_sigmoid_mul(o, gate))
 
     return module(s, forward)
@@ -778,9 +785,82 @@ SIZES = {
         tied = True,
         inter = 512,
     ),
+    # Synthetic miniatures of no release, every layer a gated attention, for
+    # the engines' tests: `micro` dense, `a3b_micro` routed (an inferlet
+    # reads its depth and vocabulary), `a3b_uncached_bank` one layer whose
+    # expert banks outgrow a cache.
+    "micro": struct(
+        vocab = 256,
+        hidden = 128,
+        layers = 2,
+        attn_every = 1,
+        q_heads = 4,
+        kv_heads = 2,
+        head_dim = 64,
+        rotary_dim = 16,
+        theta = 10000000.0,
+        k_heads = 4,
+        v_heads = 4,
+        k_dim = 64,
+        v_dim = 64,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = True,
+        inter = 256,
+    ),
+    "a3b_micro": struct(
+        vocab = 2048,
+        hidden = 512,
+        layers = 4,
+        attn_every = 1,
+        q_heads = 8,
+        kv_heads = 2,
+        head_dim = 64,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 8,
+        v_heads = 8,
+        k_dim = 64,
+        v_dim = 64,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = True,
+        routed = True,
+        experts = 32,
+        top_k = 4,
+        inter = 128,
+        shared_inter = 128,
+    ),
+    "a3b_uncached_bank": struct(
+        vocab = 2048,
+        hidden = 2048,
+        layers = 1,
+        attn_every = 1,
+        q_heads = 8,
+        kv_heads = 2,
+        head_dim = 64,
+        rotary_dim = 64,
+        theta = 10000000.0,
+        k_heads = 8,
+        v_heads = 8,
+        k_dim = 64,
+        v_dim = 64,
+        conv_kernel = 4,
+        norm_eps = 1e-6,
+        tied = True,
+        routed = True,
+        experts = 32,
+        top_k = 4,
+        inter = 512,
+        shared_inter = 512,
+    ),
 }
 
-def sized_model(family, sizes, size, drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, dtype = None):
+# `micro` at the head widths the rotated-KV kernels key on.
+SIZES["micro_hd128"] = amended(SIZES["micro"], head_dim = 128, k_dim = 128, v_dim = 128)
+SIZES["micro_hd256"] = amended(SIZES["micro"], head_dim = 256, k_dim = 256, v_dim = 256)
+
+def sized_model(family, sizes, size, drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, dtype = None, rotate_kv = False):
     """`family`'s model of the size `size` names (a key of `sizes`), with the
     one drafter `drafter` names of those it may serve (`drafters_of`), or
     none; `layers` deep and `experts` routed experts wide where they are
@@ -788,7 +868,8 @@ def sized_model(family, sizes, size, drafter = None, layers = None, experts = No
     its vision tower unless `vision` is false; its kv rows at the dtype
     `kv_dtype` names (`"e4m3"`), the deployment's where none; its trunk's
     projections declared at the dtype `dtype` names (`"u4g64"`), and so
-    imported to it, as released where none."""
+    imported to it, as released where none; its attentions' K and V cached
+    turned by a Hadamard where `rotate_kv`."""
     # `dtype` here is the word `-a dtype=` spells, and shadows the `dtype`
     # module: name a dtype through `dtype_named`, never `dtype.<name>`.
     if size not in sizes:
@@ -806,9 +887,11 @@ def sized_model(family, sizes, size, drafter = None, layers = None, experts = No
         c = amended(c, kv = dtype_named(kv_dtype))
     if dtype != None:
         c = amended(c, trunk_dtype = dtype_named(dtype))
+    if rotate_kv:
+        c = amended(c, rotate_kv = True)
     return qwen35(c, drafters = [drafter] if drafter != None else [])
 
-def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, dtype = None):
+def model(size = "d0p8b", drafter = None, layers = None, experts = None, vision = True, kv_dtype = None, dtype = None, rotate_kv = False):
     """Qwen 3.5 of the size `size` names (`SIZES`); the rest as
     `sized_model` takes them."""
-    return sized_model("Qwen 3.5", SIZES, size, drafter, layers, experts, vision, kv_dtype, dtype)
+    return sized_model("Qwen 3.5", SIZES, size, drafter, layers, experts, vision, kv_dtype, dtype, rotate_kv)

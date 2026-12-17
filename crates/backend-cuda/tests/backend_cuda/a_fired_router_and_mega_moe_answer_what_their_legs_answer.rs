@@ -41,10 +41,13 @@ const CEILING: u32 = 256;
 /// GLU tiles need, and the Qwen3.5 micro's 512-wide rows are under the
 /// kernel's 1024-column chunk, so each of their fires is declined.
 const ROWS: [(&str, bool); 4] = [
-    ("qwen3-30b-a3b-mini-bf16-kv-bf16", true),
+    (
+        "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
+        true,
+    ),
     ("glm4(experts=16,layers=4,size=v45_air)-bf16-kv-bf16", false),
     ("deepseek4(size=v4_flash_mini)-bf16-kv-bf16", true),
-    ("qwen3-a3b-micro-bf16-kv-bf16", false),
+    ("qwen35(size=a3b_micro)-bf16-kv-bf16", false),
 ];
 
 /// The row whose fused router is its pair's to the bit, and whose mega-MoE

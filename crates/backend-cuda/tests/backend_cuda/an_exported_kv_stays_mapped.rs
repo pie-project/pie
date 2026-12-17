@@ -35,7 +35,7 @@ fn an_exported_kv_stays_mapped() {
         return;
     }
     let trace = poem_compiler::catalog::trace_of(
-        "qwen3-a3b-micro",
+        "qwen35(size=a3b_micro)",
         Dtype::Bf16,
         Dtype::Bf16,
         Platform::Cuda,

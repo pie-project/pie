@@ -303,7 +303,7 @@ fn a_kv_only_device_fold_reports_its_count() {
     if crate::common_dit::device().is_none() {
         return;
     }
-    let mut model = Model::load_with("qwen3-micro-text", None, 256, 7, None);
+    let mut model = Model::load_with("qwen35(size=micro)", None, 256, 7, None);
     let mut refs = Refs::of(&model);
     let instance = bind_fold(&mut model);
     let heard: std::sync::Arc<std::sync::Mutex<Vec<engine::KvWrites>>> = Default::default();

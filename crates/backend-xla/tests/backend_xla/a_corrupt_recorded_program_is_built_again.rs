@@ -42,7 +42,7 @@ fn a_recorded_file(dir: &std::path::Path) -> (std::path::PathBuf, std::path::Pat
 /// A load that fires nothing, its programs loaded behind serving: the
 /// records it mended.
 fn loaded_only() -> u64 {
-    let mut model = Model::load_with("qwen3-micro-text", None, CONTEXT, 7, None);
+    let mut model = Model::load_with("qwen35(size=micro)", None, CONTEXT, 7, None);
     let shell = model
         .engine
         .shell_mut()

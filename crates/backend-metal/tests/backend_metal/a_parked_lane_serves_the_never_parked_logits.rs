@@ -365,7 +365,7 @@ fn a_lane_parked_to_disk_serves_the_never_parked_logits() {
         return;
     }
     let parked: Vec<Kind> = [
-        "qwen3-micro-text",
+        "qwen35(size=micro)",
         "gemma4(layers=1,size=e4b,vision=false)",
         "qwen35(size=tiny)",
     ]

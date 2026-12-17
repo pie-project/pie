@@ -4047,7 +4047,7 @@ fn bf16_apart(a: &[u8], b: &[u8]) -> f64 {
 /// (Qwen4, Qwen3.8-Flash-Next) commits as it runs, the partial state holds
 /// that conv's row as the whole window left it, and so stands nearer the
 /// whole fold than the kept one. `PIE_GOLDEN_PARTIAL` names the model
-/// (`qwen38-flash-next-micro` by default; `qwen35(size=tiny)` for GDN alone).
+/// (`qwen38_flash_next(size=micro)` by default; `qwen35(size=tiny)` for GDN alone).
 #[test]
 #[ignore = "a probe run by hand: see the module's doc"]
 fn golden_partial_fold_keeps_its_rows() {
@@ -4057,7 +4057,7 @@ fn golden_partial_fold_keeps_its_rows() {
     }
     let cache = cache_dir();
     let model = std::env::var("PIE_GOLDEN_PARTIAL")
-        .unwrap_or_else(|_| "qwen38-flash-next-micro".to_string());
+        .unwrap_or_else(|_| "qwen38_flash_next(size=micro)".to_string());
     let fixture = fixture(&model, &cache);
     let tokens: Vec<u32> = (0..6).map(|t| (t * 7 + 11) % 1000).collect();
     let next: Vec<u32> = (6..9).map(|t| (t * 7 + 11) % 1000).collect();
@@ -4390,7 +4390,7 @@ fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
     assert_eq!(dir, tmp.join("fixtures-poem"));
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Create two older fixtures for other models and one stale key for `qwen3-micro-text`.
+    // Create two older fixtures for other models and one stale key for `qwen35(size=micro)`.
     let old_other = dir.join("llama-0000000000000001.zt");
     let newer_other = dir.join("gemma-0000000000000002.zt");
     let stale_qwen = dir.join("qwen3-micro-text-00000000000000aa.zt");
@@ -4405,7 +4405,7 @@ fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
     // so `fresh_qwen` + `newer_other` fit within 8192 bytes.
     prune_fixtures_dir(
         &dir,
-        "qwen3-micro-text",
+        "qwen35(size=micro)",
         "qwen3-micro-text-00000000000000bb.zt",
         0,
         8192,
@@ -4426,7 +4426,7 @@ fn golden_fixture_cache_isolates_prunes_stale_keys_and_enforces_size_cap() {
     std::fs::write(&serving_qwen, vec![5u8; 4096]).unwrap();
     prune_fixtures_dir(
         &dir,
-        "qwen3-micro-text",
+        "qwen35(size=micro)",
         "qwen3-micro-text-00000000000000cc.serving.zt",
         0,
         16384,

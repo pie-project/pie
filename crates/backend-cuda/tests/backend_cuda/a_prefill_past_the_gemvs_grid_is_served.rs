@@ -32,12 +32,12 @@ fn traced(id: &str) -> Trace {
 }
 
 const MICRO: Text = Text {
-    name: "qwen3-a3b-micro",
+    name: "qwen35(size=a3b_micro)",
     ceiling: WIDE,
 };
 
 const UNCACHED: Text = Text {
-    name: "qwen3-a3b-uncached-bank",
+    name: "qwen35(size=a3b_uncached_bank)",
     ceiling: BOTH,
 };
 

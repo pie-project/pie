@@ -475,7 +475,10 @@ mod tests {
                 "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
                 (1, 1, 0, 1, 1, 1, 0),
             ),
-            ("qwen3-30b-a3b-mini-bf16-kv-bf16", (0, 0, 1, 0, 0, 0, 1)),
+            (
+                "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
+                (0, 0, 1, 0, 0, 0, 1),
+            ),
         ] {
             let sc = schedule(name);
             assert_eq!(
@@ -522,7 +525,10 @@ mod tests {
     /// The EtaVm's sockets compose east of the head and emit (`ETA=1`).
     #[test]
     fn the_eta_sockets_compose() {
-        for name in ["llama3(size=8b)-bf16-kv-bf16", "qwen3-8b-bf16-kv-bf16"] {
+        for name in [
+            "llama3(size=8b)-bf16-kv-bf16",
+            "qwen3(size=8b)-bf16-kv-bf16",
+        ] {
             let p = searched(name);
             let preset = p.preset.set("ETA=1").unwrap();
             let prog = crate::kernels_cerebras::compile::floorplan::plan(&p.plan.shape, &preset)

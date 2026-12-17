@@ -752,7 +752,7 @@ impl Lower<'_> {
     /// rounds a normal or zero f32 to bf16 nearest-even as `bf16_bits` does
     /// (it flushes a denormal, which such a value never is), a NaN made
     /// quiet as `bf16_bits` makes it. One op where the bit form takes ten
-    /// (v6e qwen3-0.6b sampled c64: the bit form's rounding ~1.5%).
+    /// (v6e qwen3(size=0p6b) sampled c64: the bit form's rounding ~1.5%).
     fn round_bf16_normal(&mut self, v: Val) -> Lowering<Val> {
         let ty = self.f.ty(v).clone();
         let rounded = self.f.op_named(

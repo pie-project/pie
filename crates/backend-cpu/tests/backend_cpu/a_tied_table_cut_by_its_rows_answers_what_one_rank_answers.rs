@@ -14,7 +14,7 @@ use backend_cpu::{Exchange, Forward, Group};
 use poem::star::{Deploy, Knobs, Program, Source};
 use poem_ir::{Dtype, Platform, Request, Trace};
 
-const MODEL: &str = "qwen3-0.6b";
+const MODEL: &str = "qwen3(size=0p6b)";
 const ENTRY: &str = "qwen3.poem";
 
 /// Qwen3's program at a micro's widths: the 0.6B's tied table and forward,

@@ -62,7 +62,7 @@ pub struct CheckArgs {
 
 #[derive(Args, Debug)]
 pub struct ExportArgs {
-    /// Catalog model name (e.g. `qwen3-micro-text`).
+    /// Catalog model name (e.g. `qwen35(size=micro)`).
     #[arg(long)]
     pub model: String,
     /// Target backend (`cuda`, `rocm`, `metal`, `gpu`, `xla`).
@@ -618,10 +618,10 @@ optim(
     #[test]
     fn kernel_export_writes_cover_task_json_files() {
         let tmp = tempfile::tempdir().unwrap();
-        let tasks = export_cover_tasks("qwen3-micro-text", "cuda", tmp.path(), 1).unwrap();
+        let tasks = export_cover_tasks("qwen35(size=micro)", "cuda", tmp.path(), 1).unwrap();
         assert!(
             !tasks.is_empty(),
-            "expected uncovered CoverTasks on qwen3-micro-text"
+            "expected uncovered CoverTasks on qwen35(size=micro)"
         );
         assert!(tmp.path().join("task_000.json").is_file());
     }

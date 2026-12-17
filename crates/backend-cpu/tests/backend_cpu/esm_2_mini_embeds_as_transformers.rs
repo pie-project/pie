@@ -56,7 +56,7 @@ fn trace() -> Trace {
         ..Default::default()
     };
     program
-        .trace("esm2-mini", Platform::Cuda, &knobs)
+        .trace("esm2_mini", Platform::Cuda, &knobs)
         .expect("the ESM-2 miniature traces")
 }
 
@@ -88,7 +88,7 @@ fn setup(trace: &Trace) -> (Forward, StreamStep<'static>) {
         inputs: Vec::new(),
         tokens: LANES.concat(),
     };
-    let forward = Forward::new(trace.clone(), None, &plane).expect("esm2-mini loads");
+    let forward = Forward::new(trace.clone(), None, &plane).expect("esm2_mini loads");
     (forward, step)
 }
 
@@ -121,7 +121,7 @@ fn against_transformers(trace: &Trace) -> (f64, f64) {
 fn esm_2_mini_embeds_as_transformers() {
     let mut trace = trace();
     let (rel, cos) = against_transformers(&trace);
-    eprintln!("esm2-mini embeddings vs transformers: rel L2 {rel:.3e}, cosine {cos:.6}");
+    eprintln!("esm2_mini embeddings vs transformers: rel L2 {rel:.3e}, cosine {cos:.6}");
     assert!(rel <= 1e-2, "relative L2 {rel}");
     assert!(cos >= 0.999, "cosine {cos}");
     for decl in &mut trace.values {

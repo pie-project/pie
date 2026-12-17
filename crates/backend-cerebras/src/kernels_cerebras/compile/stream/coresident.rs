@@ -399,7 +399,7 @@ mod tests {
         let (w0, _) =
             crate::kernels_cerebras::compile::stream::compile_reading(&mini, &o, &dir.join("text"))
                 .unwrap();
-        let q = poem_compiler::catalog::parse("qwen3-0.6b-bf16-kv-bf16-l1")
+        let q = poem_compiler::catalog::parse("qwen3(size=0p6b)-bf16-kv-bf16-l1")
             .expect("qwen3 parses")
             .trace(poem_ir::Platform::Cerebras);
         crate::kernels_cerebras::compile::stream::compile_decode(

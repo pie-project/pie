@@ -349,7 +349,7 @@ const DECODES: usize = 4;
 
 /// The models served: Qwen3's residual norms, Gemma 4's sandwich norms.
 const MODELS: [&str; 5] = [
-    "qwen3-micro-text",
+    "qwen35(size=micro)",
     "gemma4(layers=1,size=e4b,vision=false)",
     "dots3_note(experts=16,layers=6)",
     "gemma4(layers=30,size=e4b,vision=false)",
@@ -503,7 +503,7 @@ fn a_paged_epilogue_serves_the_logits_of_its_kv_append() {
             true,
             &[Dtype::Bf16, Dtype::E4m3],
         ),
-        ("qwen3-micro-text", false, &[Dtype::Bf16]),
+        ("qwen35(size=micro)", false, &[Dtype::Bf16]),
     ] {
         for &kv in kvs {
             let fixture = packed_fixture_kv(model, kv);
@@ -610,7 +610,7 @@ const ANCHORED: [(&str, &[u32], bool); 4] = [
     ("glm4(experts=16,layers=4,size=v45_air)", &[37, 100], true),
     ("glm4(experts=16,layers=5,size=v47)", &[37, 100], true),
     ("gemma4(layers=1,size=e4b,vision=false)", &[37, 100], false),
-    ("qwen3-micro-text", &[37, 100], false),
+    ("qwen35(size=micro)", &[37, 100], false),
 ];
 
 /// Two models loaded and served at once in one process, a thread each, as a

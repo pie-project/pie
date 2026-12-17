@@ -457,7 +457,7 @@ fn a_mixtures_dense_experts_serve_the_dense_logits_nemotron() {
 #[test]
 fn a_mixtures_dense_experts_serve_the_dense_logits_qwen38_flash_next() {
     let _device = crate::device_alone();
-    experts("qwen38-flash-next-mini");
+    experts("qwen38_flash_next(size=mini)");
 }
 
 #[test]
@@ -469,7 +469,7 @@ fn a_mixtures_dense_experts_serve_the_dense_logits_minimax() {
 #[test]
 fn a_mixtures_dense_experts_serve_the_dense_logits_qwen3() {
     let _device = crate::device_alone();
-    experts("qwen3-30b-a3b-mini");
+    experts("qwen3_moe(experts=16,layers=4,size=30b_a3b)");
 }
 
 /// Experts the recipe cuts into 27 pieces on their output axis.
@@ -507,7 +507,10 @@ fn quantized(name: &str, kind: WeightKind) {
 #[test]
 fn a_mixtures_quantized_experts_serve_the_whole_logits_affine() {
     let _device = crate::device_alone();
-    quantized("qwen3-30b-a3b-mini-u4g64-kv-bf16", WeightKind::Expert);
+    quantized(
+        "qwen3_moe(experts=16,layers=4,size=30b_a3b)-u4g64-kv-bf16",
+        WeightKind::Expert,
+    );
 }
 
 /// MXFP4 experts (bf16 dense planes).
@@ -578,7 +581,7 @@ fn quantized_per_layer_tables_serve_the_whole_logits() {
 fn a_mixtures_quantized_experts_serve_the_whole_logits_affine_u2() {
     let _device = crate::device_alone();
     quantized(
-        "qwen38-flash-next-mini-u4g64-u2g128-kv-bf16",
+        "qwen38_flash_next(size=mini)-u4g64-u2g128-kv-bf16",
         WeightKind::Expert,
     );
 }
@@ -632,7 +635,10 @@ fn an_unclaimed_quantized_weight_is_read_whole_in_place() {
         return;
     }
     for (name, kind) in [
-        ("qwen3-30b-a3b-mini-u4g64-kv-bf16", WeightKind::Expert),
+        (
+            "qwen3_moe(experts=16,layers=4,size=30b_a3b)-u4g64-kv-bf16",
+            WeightKind::Expert,
+        ),
         (
             "deepseek4(size=v41_flash_mini)-bf16-mxfp4-kv-bf16@experts=mxfp4",
             WeightKind::Expert,
@@ -693,7 +699,7 @@ fn a_weight_read_in_place_through_several_windows_serves_the_same_logits() {
         return;
     }
     for name in [
-        "qwen3-30b-a3b-mini-u4g64-kv-bf16",
+        "qwen3_moe(experts=16,layers=4,size=30b_a3b)-u4g64-kv-bf16",
         "deepseek4(size=v41_flash_mini)-u4g64-mxfp4-kv-bf16@proj=u4g64,dense=u4g64,experts=mxfp4,table=mxfp8",
     ] {
         let fixture = super::a_scattered_pool_serves_the_same_logits::deployed_fixture(name);

@@ -928,7 +928,7 @@ fn a_refused_evacuation_moves_nothing() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    for model in ["qwen3-micro-text", "qwen35(size=tiny)"] {
+    for model in ["qwen35(size=micro)", "qwen35(size=tiny)"] {
         let fixture = fixture(model);
         const STEPS: usize = 8;
         let profiles = Profiles::new(&format!("refused-evacuation-{model}"));
@@ -995,7 +995,7 @@ fn a_refused_evacuation_moves_nothing() {
 #[test]
 fn a_scattered_dense_pool_serves_the_same_logits() {
     let _device = crate::device_alone();
-    check("qwen3-micro-text", false);
+    check("qwen35(size=micro)", false);
 }
 
 #[test]
@@ -1043,7 +1043,7 @@ fn a_pool_over_buffers_serves_the_same_logits() {
         return;
     }
     let _over = OverBuffers::cap();
-    check("qwen3-micro-text", false);
+    check("qwen35(size=micro)", false);
     check("qwen35(size=tiny)", true);
 }
 
@@ -1060,8 +1060,8 @@ fn a_pool_over_a_few_buffers_serves_the_same_logits() {
         return;
     }
     for (model, hybrid) in [
-        ("qwen3-micro-text", false),
-        ("qwen35-tiny", true),
+        ("qwen35(size=micro)", false),
+        ("qwen35(size=tiny)", true),
         ("lfm2_moe(layers=5,size=24b_a2b)", true),
         ("nemotron_h(experts=16,layers=6,size=nano)", true),
     ] {
@@ -1125,7 +1125,7 @@ fn a_reserved_hybrid_pool_states_shared_chunks() {
         eprintln!("skipping: no Metal device");
         return;
     }
-    let name = "qwen38-flash-next-mini-bf16-kv-bf16";
+    let name = "qwen38_flash_next(size=mini)-bf16-kv-bf16";
     let trace = poem_compiler::catalog::deployment(name)
         .expect("the deployment is listed")
         .trace(Platform::Metal);
