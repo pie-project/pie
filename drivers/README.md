@@ -110,11 +110,7 @@ template of its own.
 | `dots3_note(size=prev)` | `driver = "invoke"` | `driver_args = { format = "dots" }` |
 | `ergo_1p1t` | `driver = "ergo"` | |
 | `ernie55_flash` | `driver = "invoke"` | `driver_args = { format = "ernie" }` |
-| `falcon1_mini` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `falcon_11b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `falcon_40b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `falcon_7b` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
-| `falcon_7b_instruct` | `driver = "turns"` | `driver_args = { format = "falcon" }` |
+| `falcon` | `driver = "turns"` | `driver_args = { stop = "<\|endoftext\|>" }` |
 | `flux1_dev` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `flux1_schnell` | `driver = "latent"` | `driver_args = { format = "plain" }` |
 | `flux2(size=dev)` | `driver = "latent"` | `driver_args = { format = "flux2" }` |
