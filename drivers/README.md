@@ -185,11 +185,11 @@ template of its own.
 | `inkling_mini_l7_e8` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
 | `inkling_small` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
 | `inkling_small_mini_l7_e8` | `driver = "inkling"` | `driver_args = { format = "inkling" }` |
-| `kimi_k31_pro` | `driver = "kimi"` | |
-| `kimi_k31_pro_mini` | `driver = "kimi"` | |
-| `kimi_k3_2p8t` | `driver = "kimi"` | |
-| `kimi_k3_l4` | `driver = "kimi"` | |
-| `kimi_k3_mini` | `driver = "kimi"` | |
+| `kimi_k3(size=k31_pro)` | `driver = "kimi"` | |
+| `kimi_k3(size=k31_pro_mini)` | `driver = "kimi"` | |
+| `kimi_k3(size=k3_2p8t)` | `driver = "kimi"` | |
+| `kimi_k3(size=k3_l4)` | `driver = "kimi"` | |
+| `kimi_k3(size=k3_mini)` | `driver = "kimi"` | |
 | `krea2_mini` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
 | `krea_2` | `driver = "latent"` | `driver_args = { format = "krea2" }` |
 | `lfm2_moe_24b_a2b` | `driver = "lfm"` | `driver_args = { format = "lfm25" }` |

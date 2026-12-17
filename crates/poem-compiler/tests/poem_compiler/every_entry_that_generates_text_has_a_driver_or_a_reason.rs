@@ -184,8 +184,8 @@ const NO_TEMPLATE: &[&str] = &[
     "gigachat4_mini",
     "glm5_a12b",
     "infix_v1_mini",
-    "kimi_k3_fixture",
-    "kimi_k3_tiny",
+    "kimi_k3(size=k3_fixture)",
+    "kimi_k3(size=k3_tiny)",
 ];
 
 /// Speech models whose release has no text chat. An operator can still state
