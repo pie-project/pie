@@ -95,6 +95,12 @@ wasmtime-wasi-http = { version = "49.0.2", default-features = false, features = 
     "default-send-request",
 ] }
 http-body-util = "0.1"
+# An outbound request's connection, held to the addresses its check let.
+http-body = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
