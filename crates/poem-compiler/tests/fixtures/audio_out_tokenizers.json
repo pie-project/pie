@@ -2,7 +2,7 @@
  {
   "source": "k2-fsa/OmniVoice tokenizer.json",
   "entries": [
-   "omnivoice_0p6b.poem"
+   "omnivoice(size=0p6b)"
   ],
   "vocab": 151676,
   "kind": {
@@ -28,7 +28,7 @@
  {
   "source": "unsloth/csm-1b tokenizer.json",
   "entries": [
-   "csm_1b.poem"
+   "csm(size=1b)"
   ],
   "vocab": 128256,
   "kind": {
@@ -54,7 +54,7 @@
  {
   "source": "fishaudio/drama-3 tokenizer.json",
   "entries": [
-   "fish_drama3_35b_a3b.poem"
+   "fish_drama3(size=35b_a3b)"
   ],
   "vocab": 252216,
   "kind": {
@@ -79,7 +79,7 @@
  {
   "source": "Zyphra/ZONOS3-Mini-hf tokenizer.json, whose ids are 4 above those of Zyphra/ZONOS3-Mini's gguf/backbone-ptq.gguf",
   "entries": [
-   "zonos3_mini.poem"
+   "zonos3(size=mini)"
   ],
   "vocab": 8196,
   "kind": {
@@ -105,7 +105,7 @@
  {
   "source": "openbmb/VoxCPM2 tokenizer.json and tokenization_voxcpm2.py",
   "entries": [
-   "voxcpm2_2b.poem"
+   "voxcpm2(size=2b)"
   ],
   "vocab": 73448,
   "kind": {
@@ -131,7 +131,7 @@
  {
   "source": "ResembleAI/chatterbox tokenizer.json, and its EnTokenizer's `[SPACE]` for each space",
   "entries": [
-   "chatterbox_0p5b.poem"
+   "chatterbox(size=0p5b)"
   ],
   "vocab": 704,
   "kind": {
@@ -178,7 +178,7 @@
  {
   "source": "hexgrad/Kokoro-82M config.json's `vocab` and `n_token`",
   "entries": [
-   "kokoro_82m.poem"
+   "kokoro(size=82m)"
   ],
   "vocab": 178,
   "kind": {
@@ -192,7 +192,7 @@
  {
   "source": "SWivid/F5-TTS F5TTS_v1_Base/vocab.txt, each id one higher in the DiT, whose filler is 0",
   "entries": [
-   "f5_tts_base.poem"
+   "f5_tts(size=base)"
   ],
   "vocab": 2546,
   "offset": 1,

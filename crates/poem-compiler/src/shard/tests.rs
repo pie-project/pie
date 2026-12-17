@@ -83,7 +83,7 @@ fn a_split_row_reduces_each_projection_once() {
 /// (`score_reductions`), never a layer.
 #[test]
 fn an_inferred_package_reduces_each_projection_once() {
-    let deployment = crate::catalog::deployment("llama31_8b-bf16-kv-bf16-tp2")
+    let deployment = crate::catalog::deployment("llama3(size=8b)-bf16-kv-bf16-tp2")
         .expect("the catalog ships the row");
     let trace = deployment.trace(Platform::Cuda);
     let count = |op: &str| {
@@ -93,7 +93,7 @@ fn an_inferred_package_reduces_each_projection_once() {
             .filter(|node| poem_ir::Operands::name(&node.op) == op)
             .count()
     };
-    let whole = crate::catalog::deployment("llama31_8b-bf16-kv-bf16")
+    let whole = crate::catalog::deployment("llama3(size=8b)-bf16-kv-bf16")
         .expect("the one-rank row")
         .trace(Platform::Cuda);
     assert_eq!(score_reductions(&trace), 1, "the score row, once");
@@ -342,7 +342,10 @@ fn inkling_splits_through_its_convolutions_and_biased_attention() {
 /// are cut with its heads.
 #[test]
 fn a_diffusion_transformers_q_and_k_norm_their_shares() {
-    for row in ["wan22_mini_d128-bf16-kv-bf16", "ltx25_mini-bf16-kv-bf16"] {
+    for row in [
+        "wan2(size=mini_d128)-bf16-kv-bf16",
+        "ltx2(size=2p5_mini)-bf16-kv-bf16",
+    ] {
         let whole = crate::testing::deployment(row).trace(Platform::Cuda);
         let split =
             crate::testing::deployment(&crate::testing::with(row, "-tp2")).trace(Platform::Cuda);

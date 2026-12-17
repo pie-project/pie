@@ -1,11 +1,12 @@
-# ERNIE-5.5 Flash as a program: `ernie5(c)` is the model a size's entry
-# binds (`MODEL = ernie5(SIZE)`), `c` its dimensions. Four-stream Sinkhorn
+# ERNIE-5.5 Flash as a program: `model(size)` is ERNIE-5.5 Flash of a size
+# (`SIZES`), `ernie5(c)` the model of dimensions `c`. Four-stream Sinkhorn
 # hyper-connections around hybrid compressed-pool sliding-128 attention
 # (VHA) and gated MLA with a DSA lightning indexer (the layers
 # `c.mla_layers`), a leading dense SiTU layer, then latent SiTU MoE beside a
-# shared SiTU expert. Its weights state no dtype: the deployment's
+# shared SiTU expert, read from Hugging Face safetensors by
+# `importers/ernie5.star`. Its weights state no dtype: the deployment's
 # precisions hold them; its kv rows, pooled entries and index keys are kept
-# at the deployment's kv dtype. Groups: the projections (`proj`, the
+# at the `kv_dtype` it is given, else at the deployment's kv dtype. Groups: the projections (`proj`, the
 # dense and shared SiTU MLPs among them), the routed experts (`experts`),
 # and the rest (`dense`: tables, router, the compressor's and the indexer's
 # keys). The latent up-projection and the grouped output state bf16: no
@@ -19,8 +20,6 @@
 #   MXFP4, both quantizing their activations.
 
 load("./lib/attn.poem", "attend_mla", "index_rope", "merge_lse", "sink")
-load("./lib/checkpoints.poem", "read_expr", "read_tensor", "read_weight")
-load("./lib/codec.poem", "land")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
 load(
     "./lib/hyper.poem",
@@ -35,6 +34,7 @@ load("./lib/peft.poem", "residual_lora")
 load("./lib/mlp.poem", "gating", "glu")
 load("./lib/nn.poem", "layernorm", "rmsnorm")
 load("./lib/norm.poem", "rmsnorm_no_scale")
+load("./lib/sizes.poem", "sized")
 
 # ERNIE 5.5's tokenizer: byte-level BPE, its 201216 ids the first 1216 of
 # them added tokens, each pinned where the release spells it: 21 named,
@@ -147,8 +147,8 @@ def vha_attention(c):
         sink = weight([c.heads], dtype.f32),
         vha_u = weight([c.heads, c.vha_rank]) if c.vha_rank else None,
         vha_v = weight([c.heads, c.vha_rank]) if c.vha_rank else None,
-        kv = state([tokens, c.kv_latent]),
-        pool_entries = state([tokens // ratio, c.kv_latent]),
+        kv = state([tokens, c.kv_latent], getattr(c, "kv", None)),
+        pool_entries = state([tokens // ratio, c.kv_latent], getattr(c, "kv", None)),
         compressor = pool_compressor(c),
     )
 
@@ -230,8 +230,8 @@ def mla_attention(c):
         sink = weight([c.mla_heads]),
         vha_u = weight([c.mla_heads, c.vha_rank]) if c.vha_rank else None,
         vha_v = weight([c.mla_heads, c.vha_rank]) if c.vha_rank else None,
-        kv = state([tokens, [c.mla_kv_lora, c.mla_qk_rope]]),
-        indexer = dsa_indexer(c, state([tokens, c.index_head_dim])),
+        kv = state([tokens, [c.mla_kv_lora, c.mla_qk_rope]], getattr(c, "kv", None)),
+        indexer = dsa_indexer(c, state([tokens, c.index_head_dim], getattr(c, "kv", None))),
     )
 
     def forward(s, x, inputs, positions, _plan = None):
@@ -352,139 +352,6 @@ def decoder_layer(l, c, top_k):
 
     return module(s, forward)
 
-# How an ERNIE-5.5 Flash checkpoint is laid out
-# (`baidu/ERNIE-5.5-Flash-Preview`): bf16, or as released, block FP8 beside
-# routed experts MXFP4 a leg at a time (e2m1 pairs beside e8m0
-# `weight_scale_inv`), widened where the deployment does not keep them.
-
-def read_hc(b, hc, prefix):
-    read_tensor(b, hc.base, prefix + ".bias")
-    mp = prefix + ".mapping_proj.weight"
-    alphas = [prefix + ".alpha_pre", prefix + ".alpha_post", prefix + ".alpha_res"]
-    if not b.reads_weights:
-        b.reads_leaf(hc.dynamic, mp)
-        b.reads_leaf(hc.scale, alphas)
-        return
-    b.read_expr(hc.dynamic, src(mp).permute([hc.dynamic.shape[1], hc.dynamic.shape[0]], [1, 0], stored(mp)))
-    b.read_expr(hc.scale, concat(0, [src(a) for a in alphas]))
-
-def read_mla(b, a, n):
-    read_weight(b, a.q_a_proj, n("self_attn.q_a_proj.weight"), quantized = "widen")
-    read_tensor(b, a.q_a_norm.w, n("self_attn.q_a_layernorm.weight"))
-    read_weight(b, a.q_b_proj, n("self_attn.q_b_proj.weight"), quantized = "widen")
-    read_weight(b, a.kv_a_proj, n("self_attn.kv_a_proj_with_mqa.weight"), quantized = "widen")
-    read_tensor(b, a.kv_a_norm.w, n("self_attn.kv_a_layernorm.weight"))
-    read_weight(b, a.kv_b_proj, n("self_attn.kv_b_proj.weight"), quantized = "widen")
-    read_weight(b, a.gate, n("self_attn.gate_proj.weight"), quantized = "widen")
-    read_weight(b, a.o_proj, n("self_attn.o_proj.weight"), quantized = "widen")
-    read_tensor(b, a.sink, n("self_attn.core_attention.softmax_offset"))
-    ix = a.indexer
-    read_weight(b, ix.q_proj, n("self_attn.core_attention.indexer.wq_b.weight"), quantized = "widen")
-    read_weight(b, ix.k_proj, n("self_attn.core_attention.indexer.wk.weight"), quantized = "widen")
-    read_weight(b, ix.weights_proj, n("self_attn.core_attention.indexer.weights_proj.weight"), quantized = "widen")
-    read_tensor(b, ix.k_norm.w, n("self_attn.core_attention.indexer.k_norm.weight"))
-    read_tensor(b, ix.k_norm.bias, n("self_attn.core_attention.indexer.k_norm.bias"))
-
-def read_vha(b, a, n):
-    read_weight(b, a.q_down, n("self_attn.linear_q_down_proj.weight"), quantized = "widen")
-    read_tensor(b, a.q_norm.w, n("self_attn.q_layernorm.weight"))
-    read_weight(b, a.q_up, n("self_attn.linear_q_up_proj.weight"), quantized = "widen")
-    read_weight(b, a.kv_down, n("self_attn.linear_kv_proj.weight"), quantized = "widen")
-    read_tensor(b, a.kv_norm.w, n("self_attn.kv_layernorm.weight"))
-    read_weight(b, a.gate, n("self_attn.gate_proj.weight"), quantized = "widen")
-    read_tensor(b, a.o_down, n("self_attn.linear_o_group_proj"))
-    read_weight(b, a.o_up, n("self_attn.o_proj.weight"), quantized = "widen")
-    read_tensor(b, a.sink, n("self_attn.core_attention.attn_sink"))
-    cp = lambda leaf: n("self_attn.core_attention.compressor." + leaf)
-    read_tensor(b, a.compressor.wkv, cp("linear_wkv.weight"))
-    read_tensor(b, a.compressor.wgate, cp("linear_wgate.weight"))
-    read_tensor(b, a.compressor.ape, cp("ape"))
-    read_tensor(b, a.compressor.norm.w, cp("norm.weight"))
-
-def mxfp4_widened(b, name, scale):
-    """The MXFP4 codes `name` (e2m1 pairs, a byte each) as bf16: each code
-    times two to its block's e8m0 exponent (`scale`, one a 32 of each row)."""
-    rows, cols = shape(name)[0], 2 * shape(name)[1]
-    e = src(scale)
-    if stored(scale) != raw(dtype.e8m0):
-        e = e.transmute([rows, cols // 32], raw(dtype.e8m0))
-    b.extend([
-        tensor(name + ".e8m0", e, raw(dtype.e8m0), internal = True),
-        tensor(name + ".exps", out(name + ".e8m0").cast(raw(dtype.f32)), raw(dtype.f32), internal = True),
-        tensor(name + ".bf16", src(name).transmute([rows, cols], encoding(dtype.mxfp4)).scale_by(out(name + ".exps")), raw(dtype.bf16), internal = True),
-    ])
-    return out(name + ".bf16")
-
-def read_experts(b, bank, n, leaf, count):
-    """A routed bank from each expert's leg `leaf`: MXFP4 codes and
-    exponents as released where the deployment keeps them, widened by their
-    exponents where it does not, else the legs stacked as stored."""
-    names = [n("block_sparse_moe.experts.{}.{}.weight".format(e, leaf)) for e in range(count)]
-    sc_names = [k + "_scale_inv" for k in names]
-    if not b.reads_weights:
-        b.reads_leaf(bank, names)
-    elif bank.dtype in [dtype.mxfp4, dtype.mxfp4a8] and has(sc_names[0]):
-        b.extend([
-            tensor(bank.name, concat(0, [src(k).transmute([1] + bank.shape[1:], encoding(dtype.mxfp4)) for k in names]), encoding(dtype.mxfp4), shape = bank.shape),
-            tensor(scales_name(bank.name), concat(0, [src(k).transmute([1] + scales_shape(bank)[1:], encoding(dtype.e8m0)) for k in sc_names]), encoding(dtype.e8m0), shape = scales_shape(bank), scaling = bank),
-        ])
-    elif has(sc_names[0]):
-        land(b, bank, concat(0, [mxfp4_widened(b, k, sc).transmute([1] + bank.shape[1:], raw(dtype.bf16)) for k, sc in zip(names, sc_names)]))
-    else:
-        dims = list(bank.shape)
-        if bank.cut_axis != None:
-            dims[bank.cut_axis] = -1
-        b.read_expr(bank, concat(0, [src(k) for k in names]).transmute(dims, stored(names[0])))
-
-def read_hf(b, s, c):
-    read_tensor(b, s.embed, "model.embed_tokens.weight")
-    read_tensor(b, s.final_norm.w, "model.norm.weight")
-    read_tensor(b, s.head, "lm_head.weight")
-    if c.multimax:
-        read_tensor(b, s.multimax_ranges, "model.lm_head.multimax_ranges")
-        read_tensor(b, s.multimax_ts, "model.lm_head.multimax_ts")
-    # The streams' collapse before the final norm.
-    hc = s.hc_out
-    read_tensor(b, hc.base, "model.mhc_contract.hc_head_base")
-    hf = "model.mhc_contract.hc_head_fn"
-    read_expr(b, hc.dynamic, hf, lambda: src(hf).permute([hc.dynamic.shape[1], hc.dynamic.shape[0]], [1, 0], stored(hf)))
-    read_tensor(b, hc.scale, "model.mhc_contract.hc_head_scale")
-    for l, w in enumerate(s.layers):
-        n = lambda leaf: "model.layers.{}.{}".format(l, leaf)
-        read_hc(b, w.attn_hc, n("self_attention_hyper_connection"))
-        read_hc(b, w.mlp_hc, n("mlp_hyper_connection"))
-        read_tensor(b, w.attn_norm.w, n("input_layernorm.weight"))
-        read_tensor(b, w.mlp_norm.w, n("post_attention_layernorm.weight"))
-        if hasattr(w.attn, "q_a_proj"):
-            read_mla(b, w.attn, n)
-        else:
-            read_vha(b, w.attn, n)
-        if c.vha_rank:
-            read_tensor(b, w.attn.vha_u, n("self_attn.vha_postmix_U"))
-            read_tensor(b, w.attn.vha_v, n("self_attn.vha_postmix_V"))
-        f = w.mlp
-        if not hasattr(f, "router"):
-            read_weight(b, f.gate, n("mlp.gate_proj.weight"), quantized = "widen")
-            read_weight(b, f.up, n("mlp.up_proj.weight"), quantized = "widen")
-            read_weight(b, f.down, n("mlp.down_proj.weight"), quantized = "widen")
-            continue
-        read_tensor(b, f.router, n("block_sparse_moe.gate.weight"))
-        if c.split_routing:
-            read_tensor(b, f.router_1, n("block_sparse_moe.gate.weight_1"))
-        if c.learned_scaling:
-            read_tensor(b, f.gain, n("block_sparse_moe.gate.routed_scaling_factor_param"))
-        read_tensor(b, f.bias, n("block_sparse_moe.e_score_correction_bias"))
-        read_weight(b, f.fc1_latent, n("block_sparse_moe.fc1_latent_proj.weight"), quantized = "widen")
-        read_tensor(b, f.latent_norm.w, n("block_sparse_moe.latent_norm.weight"))
-        read_weight(b, f.fc2_latent, n("block_sparse_moe.fc2_latent_proj.weight"), quantized = "widen")
-        read_experts(b, f.gate, n, "w1", c.experts)
-        read_experts(b, f.up, n, "w3", c.experts)
-        read_experts(b, f.down, n, "w2", c.experts)
-        sh = lambda leaf: n("block_sparse_moe.shared_experts.{}.weight".format(leaf))
-        read_weight(b, f.shared.gate, sh("w1"), quantized = "widen")
-        read_weight(b, f.shared.up, sh("w3"), quantized = "widen")
-        read_weight(b, f.shared.down, sh("w2"), quantized = "widen")
-
 # The weights and forward of ERNIE-5.5 Flash.
 
 def multimax(x, ranges, ts):
@@ -534,17 +401,6 @@ def ernie5(c):
             logits = multimax(logits, s.multimax_ranges, s.multimax_ts)
         output("logits", logits)
 
-    def checkpoints(b, s):
-        if s.tokenizer != None:
-            b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-        return [
-            checkpoint(
-                "hf",
-                recognizes = lambda ckpt: has("model.embed_tokens.weight") and has("model.layers.0.self_attn.vha_postmix_U"),
-                extra = lambda b, s: read_hf(b, s, c),
-            ),
-        ]
-
     # Imported to `target`, each the older package's recipe of it (above):
     # what is not `dense` (and, under MXFP4, the projections too) at the
     # compute dtype, the experts MXFP4 under an FP8 target (what quantizes
@@ -557,12 +413,119 @@ def ernie5(c):
             return {"dense": held, "experts": dtype.mxfp4}
         return {"dense": held}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = checkpoints,
+        dims = c,
         precisions = precisions,
         # Over the release's FP8 and its MXFP4 experts, e4m3 activations in 1x128
         # blocks, as its config states.
         acts = [dtype.fp8b128a8, dtype.e4m3tile128a8, dtype.mxfp4a8],
     )
+
+# The sizes: ERNIE-5.5 Flash (`baidu/ERNIE-5.5-Flash-Preview`), 43 layers,
+# gated MLA at layers 7, 14, 21, 28, 35 and 42, compressed-pool VHA
+# elsewhere, one dense layer, then 512 latent routed experts, ten a token,
+# beside a shared one; and its miniature, four layers (the last gated MLA),
+# 16 routed experts, at narrow widths, of a synthetic checkpoint (vocab
+# 32768) that ships no tokenizer of its own.
+SIZES = {
+    "flash": struct(
+        layers = 43,
+        vocab = 201216,
+        hidden = 4096,
+        mla_layers = [7, 14, 21, 28, 35, 42],
+        heads = 64,
+        head_dim = 512,
+        q_lora = 1024,
+        kv_latent = 512,
+        o_groups = 8,
+        o_lora = 1024,
+        rope_dim = 64,
+        theta = 8000000.0,
+        compress_theta = 160000.0,
+        window = 128,
+        pool_ratio = 128,
+        vha_rank = 16,
+        mla_heads = 64,
+        mla_q_lora = 1024,
+        mla_kv_lora = 512,
+        mla_qk_nope = 192,
+        mla_qk_rope = 64,
+        mla_v_dim = 256,
+        index_heads = 64,
+        index_head_dim = 128,
+        index_top_k = 2048,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        sinkhorn = 20,
+        dense_layers = 1,
+        dense_inter = 14336,
+        experts = 512,
+        top_k = 10,
+        moe_latent = 2048,
+        moe_inter = 2048,
+        shared_inter = 2048,
+        scaling = 3.0,
+        split_routing = True,
+        learned_scaling = True,
+        situ_beta = 4.0,
+        situ_cap = 25.0,
+        norm_eps = 1e-6,
+        multimax = True,
+    ),
+    "mini": struct(
+        layers = 4,
+        vocab = 32768,
+        hidden = 2048,
+        mla_layers = [3],
+        heads = 16,
+        head_dim = 256,
+        q_lora = 512,
+        kv_latent = 256,
+        o_groups = 4,
+        o_lora = 256,
+        rope_dim = 64,
+        theta = 8000000.0,
+        compress_theta = 160000.0,
+        window = 128,
+        pool_ratio = 128,
+        vha_rank = 16,
+        mla_heads = 16,
+        mla_q_lora = 512,
+        mla_kv_lora = 512,
+        mla_qk_nope = 128,
+        mla_qk_rope = 64,
+        mla_v_dim = 128,
+        index_heads = 16,
+        index_head_dim = 128,
+        index_top_k = 512,
+        streams = 4,
+        gate_eps = 1e-6,
+        alpha = 2.0,
+        sinkhorn = 20,
+        dense_layers = 1,
+        dense_inter = 4096,
+        experts = 16,
+        top_k = 6,
+        moe_latent = 1024,
+        moe_inter = 512,
+        shared_inter = 512,
+        scaling = 3.0,
+        split_routing = True,
+        learned_scaling = True,
+        situ_beta = 4.0,
+        situ_cap = 25.0,
+        norm_eps = 1e-6,
+        multimax = True,
+        tokenizer = None,
+    ),
+}
+
+def model(size = "flash", layers = None, kv_dtype = None):
+    """ERNIE-5.5 Flash of the size `size` names (`SIZES`), `layers` deep
+    where given (a miniature reading its checkpoint's first layers), its kv
+    rows, pooled entries and index keys at the dtype `kv_dtype` names
+    (`"e4m3"`), the deployment's where none."""
+    return ernie5(sized("ERNIE-5.5 Flash", SIZES, size, layers = layers, kv_dtype = kv_dtype))

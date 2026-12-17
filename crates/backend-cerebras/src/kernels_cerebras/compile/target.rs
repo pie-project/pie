@@ -703,10 +703,10 @@ pub(crate) const SHIPPING: [&str; 9] = [
     "qwen35(size=d4b)-bf16-kv-bf16",
     "qwen35(size=d9b)-bf16-kv-bf16",
     "qwen3(size=8b)-bf16-kv-bf16",
-    "llama31_8b-bf16-kv-bf16",
-    "gemma4_e2b-bf16-kv-bf16",
-    "gemma4_e4b-bf16-kv-bf16",
-    "gemma4-12b-bf16-kv-bf16",
+    "llama3(size=8b)-bf16-kv-bf16",
+    "gemma4(size=e2b)-bf16-kv-bf16",
+    "gemma4(size=e4b)-bf16-kv-bf16",
+    "gemma4(size=12b)-bf16-kv-bf16",
     "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
 ];
 
@@ -745,8 +745,8 @@ mod tests {
     /// model's.
     #[test]
     fn a_vision_deployment_plans_its_language_model() {
-        let want = searched("gemma4_e4b-bf16-kv-bf16").plan;
-        let got = searched("gemma4_e4b-bf16-kv-bf16").plan;
+        let want = searched("gemma4(size=e4b)-bf16-kv-bf16").plan;
+        let got = searched("gemma4(size=e4b)-vision-bf16-kv-bf16").plan;
         assert_eq!(
             serde_json::to_value(&got).unwrap(),
             serde_json::to_value(&want).unwrap()
@@ -762,14 +762,14 @@ mod tests {
             ("qwen35(size=d4b)-bf16-kv-bf16", KernelSet::Own),
             ("qwen35(size=d0p8b)-bf16-kv-bf16", KernelSet::Own),
             ("qwen3(size=8b)-bf16-kv-bf16", KernelSet::Own),
-            ("gemma4_e2b-bf16-kv-bf16", KernelSet::Shared),
-            ("gemma4_e4b-bf16-kv-bf16", KernelSet::Shared),
-            ("gemma4-12b-bf16-kv-bf16", KernelSet::Windows),
+            ("gemma4(size=e2b)-bf16-kv-bf16", KernelSet::Shared),
+            ("gemma4(size=e4b)-bf16-kv-bf16", KernelSet::Shared),
+            ("gemma4(size=12b)-bf16-kv-bf16", KernelSet::Windows),
             (
                 "gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4",
                 KernelSet::Experts,
             ),
-            ("llama31_8b-bf16-kv-bf16", KernelSet::Own),
+            ("llama3(size=8b)-bf16-kv-bf16", KernelSet::Own),
         ] {
             let p = searched(name).plan;
             assert_eq!(KernelSet::of_shape(&p.shape), set, "{name}");
@@ -779,7 +779,7 @@ mod tests {
                 "{name}"
             );
             // (E4B's KV of a unit count its layer kinds divide holds 3584)
-            let positions = if name.starts_with("gemma4_e4b") {
+            let positions = if name.starts_with("gemma4(size=e4b)") {
                 3584
             } else {
                 4096
@@ -817,7 +817,7 @@ mod tests {
     /// stretched: frequencies of their own), eps 1e-5.
     #[test]
     fn llama_plans_from_its_trace() {
-        let p = searched("llama31_8b-bf16-kv-bf16").plan;
+        let p = searched("llama3(size=8b)-bf16-kv-bf16").plan;
         let s = &p.shape;
         assert_eq!(KernelSet::of_shape(&p.shape), KernelSet::Own);
         assert!(!s.attn.qk_norm && !s.attn.output_gate && s.gdn.is_none());
@@ -865,7 +865,7 @@ mod tests {
     /// tiles alone, 128 B as linked) find no partition, and its search keeps 128 rows.
     #[test]
     fn a_shared_weight_image_counts_its_code_paths() {
-        let p = searched("gemma4_e2b-bf16-kv-bf16").plan;
+        let p = searched("gemma4(size=e2b)-bf16-kv-bf16").plan;
         assert!(
             p.partition.kv_rows.is_power_of_two(),
             "{}",
@@ -875,7 +875,7 @@ mod tests {
             set: "PY=96,NEG=43".into(),
             ..Ask::default()
         };
-        let e = plan(&trace("gemma4_e2b-bf16-kv-bf16"), &ask).unwrap_err();
+        let e = plan(&trace("gemma4(size=e2b)-bf16-kv-bf16"), &ask).unwrap_err();
         assert!(e.contains("the search found no partition"), "{e}");
     }
 
@@ -894,9 +894,9 @@ mod tests {
     /// count of the snake divides.
     #[test]
     fn fit_refuses_what_cannot_serve() {
-        let t = trace("llama31_8b-bf16-kv-bf16");
+        let t = trace("llama3(size=8b)-bf16-kv-bf16");
         let s = shape(&t).unwrap();
-        let at = searched("llama31_8b-bf16-kv-bf16").preset;
+        let at = searched("llama3(size=8b)-bf16-kv-bf16").preset;
         let refused = |set: &str| {
             crate::kernels_cerebras::compile::floorplan::plan(&s, &at.clone().set(set).unwrap())
                 .and_then(|p| Program::build(p).map(|_| ()))

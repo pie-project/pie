@@ -153,9 +153,9 @@ load("./qwen4.poem", "qwen4")
 MODEL = qwen4(layers = 36, hidden = 4096, q_heads = 32, kv_heads = 8, head_dim = 128, inter = 12288)
 ```
 
-#### B. Multi-Tokenizer Model (`flux1_dev.poem`) & Zero-Tokenizer Model (`dino3_vitl.poem`)
+#### B. Multi-Tokenizer Model (`flux.poem`, `-a size=dev`) & Zero-Tokenizer Model (`dino3_vitl.poem`)
 ```python
-# models/flux1_dev.poem (excerpt: multiple named tokenizers bound cleanly)
+# models/flux.poem (excerpt: multiple named tokenizers bound cleanly)
 s = struct(
     clip_tok = tokenizer.char_bpe(
         vocab = 49408,

@@ -1,12 +1,10 @@
-# TRANSITION ONLY: the Fish Drama-3 family sits under `lib/` (the shared helpers' place) while `../fish_drama3.poem` still serves the specs not yet moved; once the last moves, that file goes and this one becomes `models/fish_drama3.poem`.
-#
-# Fish Drama-3 as a program: `fish_drama3(c)` is the model a size's entry
-# binds (`MODEL = fish_drama3(SIZE)`), `c` its dimensions. A Qwen3.5-style
-# MoE trunk (3:1 GDN and gated GQA, routed experts beside a sigmoid-gated
-# shared one) and the 10-codebook MTP audio decoder, the part `audio`, which
-# a deployment may serve without. The attentions' and recurrences' projections
-# are the group `proj`, the routed banks `experts`, the rest `dense`: under
-# 4-bit or FP8 targets the dense group stays at the compute dtype.
+# Fish Drama-3 as a program: `model(size)` is the model of the size `size`
+# names (`SIZES`). A Qwen3.5-style MoE trunk (3:1 GDN and gated GQA, routed
+# experts beside a sigmoid-gated shared one) and the 10-codebook MTP audio
+# decoder, the part `audio`, which a deployment may serve without. The
+# attentions' and recurrences' projections are the group `proj`, the routed
+# banks `experts`, the rest `dense`: under 4-bit or FP8 targets the dense
+# group stays at the compute dtype.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "gate_sigmoid_mul", "residual_add")
@@ -14,8 +12,6 @@ load("./lib/peft.poem", "residual_lora")
 load("./lib/nn.poem", "causal_conv", "moe", "rmsnorm", "rmsnorm_head", "swiglu")
 load("./lib/norm.poem", "rmsnorm_gated")
 load("./lib/ssm.poem", "gdn_gates")
-load("./lib/checkpoints.poem", "read_bank", "read_expr", "read_tensor")
-load("./lib/codec.poem", "dequantized", "kept", "land")
 load("./lib/tokenizers.poem", "QWEN4_SPLIT_REGEX")
 
 # Fish Drama-3's tokenizer, Qwen 3.5's and its audio and speaker tokens
@@ -51,7 +47,7 @@ def gated_attn(c):
         o_proj = linear(c.q_heads * hd, c.hidden, group = "proj"),
         q_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
         k_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
-        kv = state([tokens, 2, c.kv_heads, hd]),
+        kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
     )
 
     def forward(s, x, inputs, positions):
@@ -139,7 +135,7 @@ def audio_mtp_layer(c):
         q_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
         k_norm = rmsnorm_head(hd, eps = c.eps, plus_one = True),
         wo = linear(c.q_heads * hd, c.hidden, dtype.bf16),
-        kv = state([tokens, 2, c.kv_heads, hd]),
+        kv = state([tokens, 2, c.kv_heads, hd], getattr(c, "kv", None)),
         ffn_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
         ffn = swiglu(c.hidden, a.inter, dtype.bf16),
         final_norm = rmsnorm(c.hidden, eps = c.eps, plus_one = True),
@@ -182,87 +178,6 @@ def audio_decoder(c):
 
     return module(s, forward)
 
-# How a Fish Drama-3 checkpoint is laid out: Hugging Face's
-# `model.language_model.` trunk, its experts expert by expert, and the audio
-# decoder under `audio_decoder*`.
-
-def read_mtp(b, ml, pfx, emb_leaf):
-    t = lambda w, leaf: read_tensor(b, w, pfx + "." + leaf, part = "audio")
-    t(ml.cb_embed, emb_leaf)
-    t(ml.enorm.w, "enorm.weight")
-    t(ml.hnorm.w, "hnorm.weight")
-    t(ml.eh_proj, "eh_proj.weight")
-    t(ml.attn_norm.w, "transformer_layer.attention_norm.weight")
-    t(ml.wqkv, "transformer_layer.attention.wqkv.weight")
-    t(ml.q_norm.w, "transformer_layer.attention.q_norm.weight")
-    t(ml.k_norm.w, "transformer_layer.attention.k_norm.weight")
-    t(ml.wo, "transformer_layer.attention.wo.weight")
-    t(ml.ffn_norm.w, "transformer_layer.ffn_norm.weight")
-    t(ml.ffn.gate, "transformer_layer.feed_forward.w1.weight")
-    t(ml.ffn.down, "transformer_layer.feed_forward.w2.weight")
-    t(ml.ffn.up, "transformer_layer.feed_forward.w3.weight")
-    t(ml.final_norm.w, "final_layernorm.weight")
-
-def read_release(b, s):
-    read_tensor(b, s.embed, "model.language_model.embed_tokens.weight")
-    read_tensor(b, s.final_norm.w, "model.language_model.norm.weight")
-    read_tensor(b, s.head, "lm_head.weight")
-    for l, w in enumerate(s.layers):
-        n = lambda leaf: "model.language_model.layers.{}.{}".format(l, leaf)
-        read_tensor(b, w.attn_norm.w, n("input_layernorm.weight"))
-        read_tensor(b, w.mlp_norm.w, n("post_attention_layernorm.weight"))
-        mx = w.mixer
-        if hasattr(mx, "qg_proj"):
-            read_tensor(b, mx.qg_proj, n("self_attn.q_proj.weight"))
-            read_tensor(b, mx.k_proj, n("self_attn.k_proj.weight"))
-            read_tensor(b, mx.v_proj, n("self_attn.v_proj.weight"))
-            read_tensor(b, mx.o_proj, n("self_attn.o_proj.weight"))
-            read_tensor(b, mx.q_norm.w, n("self_attn.q_norm.weight"))
-            read_tensor(b, mx.k_norm.w, n("self_attn.k_norm.weight"))
-        else:
-            read_tensor(b, mx.in_qkv, n("linear_attn.in_proj_qkv.weight"))
-            read_tensor(b, mx.in_z, n("linear_attn.in_proj_z.weight"))
-            read_tensor(b, mx.in_b, n("linear_attn.in_proj_b.weight"))
-            read_tensor(b, mx.in_a, n("linear_attn.in_proj_a.weight"))
-            conv = n("linear_attn.conv1d.weight")
-            read_expr(b, mx.conv.w, conv, lambda: src(conv).transmute(mx.conv.w.shape, stored(conv)))
-            read_tensor(b, mx.dt_bias, n("linear_attn.dt_bias"))
-            read_tensor(b, mx.a_log, n("linear_attn.A_log"))
-            read_tensor(b, mx.norm, n("linear_attn.norm.weight"))
-            read_tensor(b, mx.out_proj, n("linear_attn.out_proj.weight"))
-        f = w.mlp
-        read_tensor(b, f.router, n("mlp.gate.weight"))
-        count = f.gate.shape[0]
-        for bk, leaf in [(f.gate, "gate_proj"), (f.up, "up_proj"), (f.down, "down_proj")]:
-            names = [n("mlp.experts.{}.{}.weight".format(e, leaf)) for e in range(count)]
-            # While probed, the bank's legs as stored; read, a bank kept at
-            # its codes, or one landed from each expert's dequantized legs.
-            if not b.reads_weights or kept(bk):
-                read_bank(b, bk, [[k] for k in names])
-            else:
-                land(b, bk, concat(0, [dequantized(b, k).transmute([1] + bk.shape[1:], raw(dtype.bf16)) for k in names]))
-        read_tensor(b, f.shared.gate, n("mlp.shared_expert.gate_proj.weight"))
-        read_tensor(b, f.shared.up, n("mlp.shared_expert.up_proj.weight"))
-        read_tensor(b, f.shared.down, n("mlp.shared_expert.down_proj.weight"))
-        read_tensor(b, f.shared_gate, n("mlp.shared_expert_gate.weight"))
-    ad = s.audio_dec
-    if ad != None:
-        read_tensor(b, ad.codebook_embeddings, "audio_decoder.codebook_embeddings.weight", part = "audio")
-        for i, ml in enumerate(ad.shared):
-            read_mtp(b, ml, "audio_decoder_mtp_shared.layers.{}".format(i), "semantic_embedding.weight")
-        for i, ml in enumerate(ad.mtp):
-            read_mtp(b, ml, "audio_decoder_mtp.layers.{}".format(i), "codebook_embedding.weight")
-
-def checkpoints(b, s):
-    b.read_tokenizer(s.tokenizer, ["tokenizer.json"])
-    return [
-        checkpoint(
-            "hf",
-            recognizes = lambda ckpt: has("model.language_model.embed_tokens.weight") and has("audio_decoder_mtp_shared.layers.0.enorm.weight"),
-            extra = read_release,
-        ),
-    ]
-
 def fish_drama3(c):
     """The Fish Drama-3 model of dimensions `c`."""
     s = struct(
@@ -295,13 +210,92 @@ def fish_drama3(c):
         quantized = target in [dtype.u4g64, dtype.e4m3tile128a8, dtype.e4m3tile128]
         return {"dense": compute(target) if quantized else target}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = checkpoints,
+        dims = c,
         parts = {"audio": "audio_dec"},
         precisions = precisions,
         # Over the release's block FP8, e4m3 activations in 1x128 blocks, as its
         # config states (`activation_scheme: dynamic`).
         acts = [dtype.e4m3tile128a8],
     )
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # Fish Drama-3 (`fishaudio/drama-3`): a 40-layer Qwen3.5-35B-A3B-style MoE
+    # trunk and a 10-codebook MTP audio decoder, the part `audio`.
+    "35b_a3b": struct(
+        layers = 40,
+        vocab = 252288,
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        experts = 256,
+        top_k = 8,
+        moe_inter = 512,
+        shared_inter = 512,
+        theta = 10000000.0,
+        eps = 1e-6,
+        audio = struct(
+            codebooks = 10,
+            cb_vocab = 4096,
+            shared_layers = 4,
+            mtp_layers = 9,
+            inter = 6144,
+        ),
+    ),
+    # A miniature: few layers and experts at narrow widths, for tests.
+    "mini": struct(
+        layers = 4,
+        vocab = 32768,
+        hidden = 2048,
+        attn_every = 4,
+        q_heads = 16,
+        kv_heads = 2,
+        head_dim = 256,
+        rotary_dim = 64,
+        k_heads = 16,
+        v_heads = 32,
+        k_dim = 128,
+        v_dim = 128,
+        conv_kernel = 4,
+        experts = 16,
+        top_k = 8,
+        moe_inter = 512,
+        shared_inter = 512,
+        theta = 10000000.0,
+        eps = 1e-6,
+        audio = struct(
+            codebooks = 10,
+            cb_vocab = 4096,
+            shared_layers = 1,
+            mtp_layers = 2,
+            inter = 2048,
+        ),
+    ),
+}
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+def model(size = "35b_a3b", kv_dtype = None):
+    """Fish Drama-3 of the size `size` names (`SIZES`), its kv rows at the
+    dtype `kv_dtype` names (`"e4m3"`), the deployment's where none."""
+    if size not in SIZES:
+        fail("Fish Drama-3 is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if kv_dtype != None:
+        c = amended(c, kv = getattr(dtype, kv_dtype))
+    return fish_drama3(c)

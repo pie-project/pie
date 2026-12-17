@@ -113,9 +113,9 @@
    "qwen3_4b.poem": "Qwen/Qwen3-4B",
    "qwen3_4b_2507.poem": "Qwen/Qwen3-4B-Instruct-2507",
    "qwen3_8b.poem": "Qwen/Qwen3-8B",
-   "qwen3_reranker_0p6b.poem": "Qwen/Qwen3-Reranker-0.6B",
-   "qwen3_reranker_4b.poem": "Qwen/Qwen3-Reranker-4B",
-   "qwen3_reranker_8b.poem": "Qwen/Qwen3-Reranker-8B"
+   "qwen3_embed(size=qwen3_reranker_0p6b).poem": "Qwen/Qwen3-Reranker-0.6B",
+   "qwen3_embed(size=qwen3_reranker_4b).poem": "Qwen/Qwen3-Reranker-4B",
+   "qwen3_embed(size=qwen3_reranker_8b).poem": "Qwen/Qwen3-Reranker-8B"
   },
   "vocab": 151669,
   "split": [
@@ -200,7 +200,7 @@
   "file": "tokenizer.json",
   "sha256": "def76fb086971c7867b829c23a26261e38d9d74e02139253b38aeb9df8b4b50a",
   "sizes": {
-   "qwen3_embedding_0p6b.poem": "Qwen/Qwen3-Embedding-0.6B"
+   "qwen3_embed(size=qwen3_embedding_0p6b).poem": "Qwen/Qwen3-Embedding-0.6B"
   },
   "vocab": 151669,
   "split": [
@@ -244,8 +244,8 @@
   "file": "tokenizer.json",
   "sha256": "83cdf8c3a34f68862319cb1810ee7b1e2c0a44e0864ae930194ddb76bb7feb8d",
   "sizes": {
-   "qwen3_embedding_4b.poem": "Qwen/Qwen3-Embedding-4B",
-   "qwen3_embedding_8b.poem": "Qwen/Qwen3-Embedding-8B"
+   "qwen3_embed(size=qwen3_embedding_4b).poem": "Qwen/Qwen3-Embedding-4B",
+   "qwen3_embed(size=qwen3_embedding_8b).poem": "Qwen/Qwen3-Embedding-8B"
   },
   "vocab": 151665,
   "split": [
@@ -285,7 +285,7 @@
   "file": "tokenizer.json",
   "sha256": "88145e3c3249adc2546ede277e9819d6e405e19072456e4b521cbc724bd60773",
   "sizes": {
-   "r1_distill_qwen_1p5b.poem": "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
+   "qwen25(size=r1_distill_1p5b).poem": "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
   },
   "vocab": 151665,
   "split": [

@@ -219,7 +219,7 @@ mod qwen {
 mod gemma {
     use super::*;
 
-    const DEPLOYMENT: &str = "gemma4_e4b-bf16-kv-bf16";
+    const DEPLOYMENT: &str = "gemma4(size=e4b)-vision-bf16-kv-bf16";
 
     #[test]
     fn media_pipe_is_the_pinned_preprocessing_1_every_case() {

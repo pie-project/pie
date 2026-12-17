@@ -12,7 +12,7 @@ use super::outputs::contract_for;
 use crate::backend;
 use crate::model_logits::fixture;
 
-const MODEL: &str = "qwen35(size=micro)";
+const MODEL: &str = "qwen3(size=sim)";
 const TOKENS: u32 = 256;
 
 #[test]

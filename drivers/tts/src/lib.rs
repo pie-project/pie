@@ -15,7 +15,10 @@
 //! - `default_voice`: the speaker an OpenAI voice the map does not name
 //!   speaks in (by default `ryan`);
 //! - `max_frames`: the most frames (12.5 a second) a request speaks (by
-//!   default 100, and 4 a character).
+//!   default 100, and 4 a character);
+//! - `temperature`, `top_k`, `repetition_penalty`: how each code is drawn
+//!   (by default Qwen3-TTS's 0.9, 50 and 1.05; temperature 0 takes the
+//!   argmax).
 
 pub mod encode;
 pub mod qwen3;
@@ -35,6 +38,9 @@ pub struct Args {
     pub voices: BTreeMap<String, String>,
     pub default_voice: Option<String>,
     pub max_frames: Option<usize>,
+    pub temperature: Option<f32>,
+    pub top_k: Option<u32>,
+    pub repetition_penalty: Option<f32>,
 }
 
 /// OpenAI's own voices, which a client names without knowing the model.
@@ -84,9 +90,65 @@ pub fn language(ask: &SpeechRequest) -> Result<(Option<u32>, bool), OpenAiError>
     Ok((token, chinese))
 }
 
+/// How the route draws each code: its args over the model's own sampling.
+pub fn sampling(args: &Args) -> Result<qwen3::Sampling, OpenAiError> {
+    let own = qwen3::Sampling::default();
+    let by = qwen3::Sampling {
+        temperature: args.temperature.unwrap_or(own.temperature),
+        top_k: args.top_k.unwrap_or(own.top_k),
+        repetition_penalty: args.repetition_penalty.unwrap_or(own.repetition_penalty),
+    };
+    let wrong = |what: String| OpenAiError::server(format!("the route's args: {what}"));
+    if by.temperature.is_nan() || by.temperature < 0.0 || by.temperature.is_infinite() {
+        return Err(wrong(format!(
+            "temperature {} is not 0 or more",
+            by.temperature
+        )));
+    }
+    if by.top_k == 0 {
+        return Err(wrong(
+            "top_k is 0: a draw is among one code at least".into(),
+        ));
+    }
+    let penalty = by.repetition_penalty;
+    if penalty.is_nan() || penalty <= 0.0 || penalty.is_infinite() {
+        return Err(wrong(format!(
+            "repetition_penalty {} is not above 0",
+            by.repetition_penalty
+        )));
+    }
+    Ok(by)
+}
+
 /// The most frames a request of `input` speaks.
 pub fn max_frames(args: &Args, input: &str) -> usize {
     args.max_frames.unwrap_or(100 + 4 * input.chars().count())
+}
+
+/// The frames a request prefilling `rows` speaks, at most `frames`, where
+/// one pass carries `pass` rows and a sequence `most` (each 0: unbounded):
+/// a text the pass cannot hold, or the sequence leaves no frame after, is
+/// refused as too long.
+pub fn fits(rows: usize, frames: usize, pass: usize, most: usize) -> Result<usize, OpenAiError> {
+    let too_long = |room: usize| {
+        OpenAiError::invalid(
+            format!(
+                "`input` is too long for this model: it reads as {rows} rows, and the model \
+                 holds {room}"
+            ),
+            Some("input"),
+        )
+    };
+    if pass > 0 && rows > pass {
+        return Err(too_long(pass));
+    }
+    if most == 0 {
+        return Ok(frames);
+    }
+    match most.saturating_sub(rows).min(frames) {
+        0 => Err(too_long(most)),
+        frames => Ok(frames),
+    }
 }
 
 #[inferlet::driver]
@@ -111,18 +173,27 @@ async fn serve(req: Request, args: Args) -> Result<Response, OpenAiError> {
     let ask = request::parse(&req.bytes())?;
     let speaker = voice(&ask.voice, &args)?;
     let (language, chinese) = language(&ask)?;
+    let by = sampling(&args)?;
     let program = qwen3::Qwen3Tts::bind().map_err(|why| {
         OpenAiError::server(format!(
             "this model has no speech program the tts driver reads (Qwen3-TTS's): {why}"
         ))
     })?;
+    let turn = qwen3::turn(&ask.input);
+    let max_frames = fits(
+        qwen3::rows(turn.len()),
+        max_frames(&args, &ask.input),
+        inferlet::model::max_pass_rows() as usize,
+        inferlet::model::max_sequence_tokens() as usize,
+    )?;
     let speech = qwen3::Speech {
-        text: &ask.input,
+        turn: &turn,
         speaker,
         language,
         chinese,
-        max_frames: max_frames(&args, &ask.input),
+        max_frames,
         seed: seed(),
+        sampling: by,
     };
     let headers = [(
         "content-type".to_string(),
@@ -211,6 +282,41 @@ mod tests {
             language(&ask(Some("xx"))).unwrap_err().param,
             Some("language")
         );
+    }
+
+    #[test]
+    fn a_text_the_model_cannot_hold_is_refused_and_its_frames_bounded() {
+        assert_eq!(fits(50, 300, 0, 0).unwrap(), 300);
+        assert_eq!(fits(50, 300, 64, 200).unwrap(), 150);
+        assert_eq!(fits(65, 300, 64, 0).unwrap_err().param, Some("input"));
+        assert_eq!(fits(200, 300, 0, 200).unwrap_err().param, Some("input"));
+    }
+
+    #[test]
+    fn a_code_is_drawn_as_the_model_does_unless_the_route_says() {
+        assert_eq!(
+            sampling(&Args::default()).unwrap(),
+            qwen3::Sampling::default()
+        );
+        let args: Args =
+            serde_json::from_str(r#"{"temperature": 0, "top_k": 10, "repetition_penalty": 1}"#)
+                .unwrap();
+        assert_eq!(
+            sampling(&args).unwrap(),
+            qwen3::Sampling {
+                temperature: 0.0,
+                top_k: 10,
+                repetition_penalty: 1.0
+            }
+        );
+        for bad in [
+            r#"{"temperature": -1}"#,
+            r#"{"top_k": 0}"#,
+            r#"{"repetition_penalty": 0}"#,
+        ] {
+            let args: Args = serde_json::from_str(bad).unwrap();
+            assert_eq!(sampling(&args).unwrap_err().status, 500, "{bad}");
+        }
     }
 
     #[test]

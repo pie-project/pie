@@ -6,12 +6,7 @@
 //!   (`conformer_encoders.f32`, written by `conformer_encoders.py`), each
 //!   family's attention reading relative positions as its release states
 //!   them: the whole clip, or Nemotron's chunks of 4 rows and the 14 chunks
-//!   before, which the longer clip outruns;
-//! - with the relative positions' weights zero, they are the values of the
-//!   older deployment, whose attention reads no positions: all that the two
-//!   encoders differ by is what those weights add. Nemotron's older one is
-//!   given its release's causal padding first, without which its
-//!   convolution does not answer a row a row, and refuses a short clip.
+//!   before, which the longer clip outruns.
 
 use std::collections::BTreeMap;
 
@@ -19,8 +14,7 @@ use backend_cpu::Forward;
 use backend_cpu::forward::{StreamLane, StreamStep, Values};
 use poem::star::{Knobs, Program, Source};
 use poem::{Dtype, Platform};
-use poem_ir::ops::conv::{Conv, GridRule};
-use poem_ir::{Operation, Request, Trace};
+use poem_ir::{Request, Trace};
 
 const GOLDEN: &[u8] = include_bytes!("conformer_encoders.f32");
 const ENC: usize = 256;
@@ -38,7 +32,6 @@ const FRAMES: [usize; 2] = [40, 24];
 struct Family {
     /// The family's program, spelled with its size: `parakeet(size=mini)`.
     entry: &'static str,
-    deployment: &'static str,
     /// The rows its subsampler makes of `FRAMES`.
     features: usize,
 }
@@ -46,17 +39,14 @@ struct Family {
 const FAMILIES: [Family; 3] = [
     Family {
         entry: "parakeet(size=mini)",
-        deployment: "parakeet(size=mini)-bf16-kv-bf16",
         features: 5 + 3,
     },
     Family {
         entry: "nemotron_asr(size=mini)",
-        deployment: "nemotron_asr(size=mini)-bf16-kv-bf16",
         features: 6 + 4,
     },
     Family {
         entry: "cohere_transcribe(size=mini)",
-        deployment: "cohere_transcribe(size=mini)-bf16-kv-bf16",
         features: 5 + 3,
     },
 ];
@@ -137,7 +127,7 @@ fn traced(source: &Source, f: &Family) -> Trace {
         ..Default::default()
     };
     open_spelled(source, f.entry)
-        .trace(f.deployment, Platform::Cuda, &knobs)
+        .trace(f.entry, Platform::Cuda, &knobs)
         .unwrap_or_else(|e| panic!("{}: {e:#}", f.entry))
 }
 
@@ -297,101 +287,19 @@ fn conformer_encoders_answer_transformers() {
     assert!(golden.is_empty());
 }
 
-/// The older Nemotron trace, its depthwise convolution over 9 rows padded 8
-/// before as its release pads it: the package pads time, the one axis a
-/// clip's rows are not on.
-fn padded_over_rows(mut trace: Trace) -> Trace {
-    let mut padded = 0;
-    for node in &mut trace.nodes {
-        match &mut node.op {
-            Operation::Conv(
-                Conv::Grid {
-                    rule: GridRule::Conv { k, pad, .. },
-                    ..
-                }
-                | Conv::Conv3d { k, pad, .. },
-            ) if *k == [1, 1, 9] => {
-                assert_eq!(pad[2], 0);
-                *pad = [0, 0, 8];
-                padded += 1;
-            }
-            _ => {}
-        }
-    }
-    assert!(padded > 0);
-    trace
-}
-
-/// The entry `f` in memory, `from` in it written `to`.
+/// The family file `f` spells, in memory, `from` in it written `to`: opened
+/// with its arguments by [`traced`].
 fn source(f: &Family, from: &str, to: &str) -> Source {
     let root = models();
     let read = |p: &std::path::Path| std::fs::read_to_string(p).expect("a model file is read");
-    let entry = read(&root.join(f.entry)).replace(from, to);
-    let mut files = vec![(f.entry.to_string(), entry)];
-    files.extend(poem::star::shared_files(&root).expect("the shared files are read"));
+    // `parakeet(size=mini)` is the file `parakeet.poem` called with its size.
+    let file = format!(
+        "{}.poem",
+        f.entry.split_once('(').map_or(f.entry, |(stem, _)| stem)
+    );
+    let entry = read(&root.join(&file)).replace(from, to);
+    let mut files = poem::star::shared_files(&root).expect("the shared files are read");
+    files.retain(|(name, _)| *name != file);
+    files.push((file, entry));
     Source::files(files).expect("the files are held")
-}
-
-#[test]
-fn conformer_encoders_answer_their_older_deployments_where_positions_weigh_nothing() {
-    for f in &FAMILIES {
-        // Older Nemotron rows read the whole clip: one chunk is all it is.
-        let nemotron = f.entry.starts_with("nemotron");
-        let clips: [usize; 2] = if nemotron { [4, 3] } else { CLIPS };
-        let d = poem_compiler::catalog::deployment(f.deployment).expect("the catalog serves it");
-        let old = (d.package().expect("an older package serves it"))
-            .trace(&d.model.id, &d.deploy, &d.name, Platform::Cuda)
-            .unwrap_or_else(|e| panic!("{}: {e:#}", f.deployment));
-        // Nemotron's prompt projector twice its rows wide, to be the identity.
-        let old = if nemotron {
-            let why = read(
-                &old,
-                "audio.encode",
-                ("rows", ENC),
-                &[[1, 1, 8]],
-                "hidden",
-                &drawn,
-            )
-            .unwrap_err();
-            assert!(why.contains("a grid its rule does not map"), "{why}");
-            padded_over_rows(old)
-        } else {
-            old
-        };
-        let new = traced(&source(f, "prompt_ffn = 128", "prompt_ffn = 512"), f);
-        let held = shapes(&old);
-        for (name, shape) in held.iter().filter(|(n, _)| n.starts_with("encoder.")) {
-            assert_eq!(shapes(&new).get(name), Some(shape), "{}: `{name}`", f.entry);
-        }
-        // What the older deployment holds is drawn alike for both; what it
-        // lacks is zero, the prompt projector `relu(h) - relu(-h)`.
-        let weight = |name: &str, shape: &[u64], count: usize| -> Vec<f32> {
-            if held.contains_key(name) {
-                return drawn(name, shape, count);
-            }
-            let mut w = vec![0.0; count];
-            if name.contains("rel_k") || name.contains("bias_u") || name.contains("bias_v") {
-                return w;
-            }
-            assert!(nemotron && name.contains("prompt"), "{}: `{name}`", f.entry);
-            if shape.len() == 2 {
-                let (rows, cols) = (shape[0] as usize, shape[1] as usize);
-                for at in 0..rows.max(cols) {
-                    w[at % rows * cols + at % cols] = if at < ENC { 1.0 } else { -1.0 };
-                }
-            }
-            w
-        };
-        let apart = |old: &Trace, new: &Trace| {
-            distance(&hidden(new, &clips, &weight), &hidden(old, &clips, &weight))
-        };
-        let bf16 = apart(&old, &new);
-        let f32s = apart(&in_f32(old), &in_f32(new));
-        eprintln!(
-            "{} vs {}: rel L2 {bf16:.3e}, {f32s:.3e} with f32 activations",
-            f.entry, f.deployment
-        );
-        assert!(f32s <= ALIKE, "{}: relative L2 {f32s} in f32", f.entry);
-        assert!(bf16 <= 2e-2, "{}: relative L2 {bf16} in bf16", f.entry);
-    }
 }

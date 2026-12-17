@@ -2,12 +2,15 @@
 # `def model(size, ...)` is the program its arguments name (`-a size=2b`),
 # `granite_docling(c)` the model of dimensions `c`. IBM's scaled GQA
 # document VLM (embedding, residual, attention and logit multipliers), a
-# SigLIP vision tower with DeepStack mergers (the part `vision`), and an MTP
-# draft head of `c.mtp_layers` layers (the part `mtp`). Its weights state no
-# dtype: the deployment's precisions hold them; imported to a target, the
-# table, the tower and the draft head stay at the compute dtype. Its kv rows
-# are kept at the `kv_dtype` it is given, else at the deployment's kv dtype.
-# A release is read onto it by `importers/granite_docling.star`.
+# SigLIP vision tower (the part `vision`), and an MTP draft head of
+# `c.mtp_layers` layers (the part `mtp`). A still is one 512-pixel tile: its
+# blocks land with a fixed sine-cosine table of their places in it, and the
+# tower's DeepStack taps are added to the still's rows after the first
+# decoder layers, one each. Its weights state no dtype: the deployment's
+# precisions hold them; imported to a target, the table, the tower and the
+# draft head stay at the compute dtype. Its kv rows are kept at the
+# `kv_dtype` it is given, else at the deployment's kv dtype. A release is
+# read onto it by `importers/granite_docling.star`.
 
 load("./lib/attn.poem", "attend")
 load("./lib/elemwise.poem", "residual_add")
@@ -33,10 +36,11 @@ TOKENIZER = tokenizer.byte_bpe(
 
 PATCH = 16
 MERGE = 2
-MEAN = [0.5, 0.5, 0.5]
-STD = [0.5, 0.5, 0.5]
+MEAN = [0.48145466, 0.4578275, 0.40821073]
+STD = [0.26862954, 0.26130258, 0.27577711]
 
-# How a still is cut: into 16x16 patches in 2x2 merge blocks.
+# How a still is cut: into 16x16 patches in 2x2 merge blocks, normalized
+# by CLIP's mean and deviation.
 IMAGE = media.image(
     patch = PATCH,
     block = MERGE,
@@ -67,17 +71,33 @@ def vision_block(th, ti, heads, eps):
 
     return module(s, forward)
 
-def deepstack_merger(merged, out, eps):
+def deepstack_merger(merged, out):
     s = struct(
-        norm = layernorm(merged, eps = eps),
+        norm = layernorm(merged, eps = 1e-5),
         linear_1 = linear(merged, out, bias = True, group = "tower"),
         linear_2 = linear(out, out, bias = True, group = "tower"),
     )
 
     def forward(s, folded):
-        return s.linear_2(ops.elemwise.gelu(s.linear_1(s.norm(folded)), True))
+        return s.linear_2(ops.elemwise.gelu(s.linear_1(s.norm(folded)), False))
 
     return module(s, forward)
+
+def tile_positions(grid, dim):
+    """The fixed sine-cosine embedding of each block's place in its tile,
+    `[blocks, dim]` f32: the sine and cosine of its column, then of its row,
+    a quarter of `dim` each, at the frequencies `10000^(-k / (dim / 4))`."""
+    # Each block at its first patch's place: merged in bf16, which holds a
+    # tile's places exactly (no f32 row merge is bound).
+    _, ph, pw = ops.gather.split_cols(grid.cast(dtype.f32), [1, 1, 1])
+    places = ops.gather.merge_rows(ops.gather.concat_cols([ph, pw]).cast(dtype.bf16), MERGE)
+    row, col, _ = ops.gather.split_cols(places.cast(dtype.f32), [1, 1, 2 * MERGE * MERGE - 2])
+    quarter = dim // 4
+    cols = iota_like(row, dim)
+    # ln(10000) over a quarter's width.
+    freq = ((cols % quarter) * (-9.210340371976184 / quarter)).exp()
+    angle = cols.ge(2 * quarter).select(freq * (row * (1.0 / MERGE)), freq * (col * (1.0 / MERGE)))
+    return (cols % (2 * quarter)).ge(quarter).select(angle.cos(), angle.sin())
 
 def vision_tower(v, out):
     th = v.hidden
@@ -88,13 +108,13 @@ def vision_tower(v, out):
         patch_embed = linear(patch_width, th, bias = True, group = "tower"),
         pos_embed = weight([positions, th]),
         blocks = [vision_block(th, v.inter, v.heads, v.eps) for _ in range(v.depth)],
-        deepstack = [deepstack_merger(merged, out, v.eps) for _ in range(len(v.deepstack))],
+        deepstack = [deepstack_merger(merged, out) for _ in range(len(v.deepstack))],
         post_norm = layernorm(th, eps = v.eps),
-        ln_in = layernorm(th, eps = v.eps),
+        ln_in = layernorm(th, eps = 1e-5),
         coarse_proj = linear(merged, out, group = "tower"),
-        ln_mid = layernorm(out, eps = v.eps),
+        ln_mid = layernorm(out, eps = 1e-5),
         mlp_fc2 = linear(out, out, group = "tower"),
-        ln_out = layernorm(out, eps = v.eps),
+        ln_out = layernorm(out, eps = 1e-5),
     )
 
     def forward(s, inputs):
@@ -104,18 +124,14 @@ def vision_tower(v, out):
         y = s.patch_embed(x)
         ids, weights = ops.gather.grid_taps(grid, inputs.image_grids(), segments, "bilinear", v.grid_side)
         y = residual_add(ops.gather.embed_weighted(ids, weights, s.pos_embed, positions), y)
-        ds_sum = None
+        stacked = []
         for idx, b in enumerate(s.blocks):
             y = b(y, segments)
-            if idx + 1 in v.deepstack:
-                mi = v.deepstack.index(idx + 1)
-                feat = s.deepstack[mi](ops.gather.merge_rows(y, MERGE))
-                ds_sum = feat if ds_sum == None else residual_add(feat, ds_sum)
-        y = s.ln_in(s.post_norm(y))
-        folded = ops.gather.merge_rows(y, MERGE)
-        h = s.ln_mid(s.coarse_proj(folded))
-        out_v = s.ln_out(s.mlp_fc2(ops.elemwise.gelu(h, True)))
-        return residual_add(out_v, ds_sum) if ds_sum != None else out_v
+            if idx in v.deepstack:
+                stacked.append(s.deepstack[v.deepstack.index(idx)](ops.gather.merge_rows(y, MERGE)))
+        h = s.coarse_proj(ops.gather.merge_rows(s.ln_in(s.post_norm(y)), MERGE))
+        h = residual_add(tile_positions(grid, out).cast(h.dtype), h)
+        return (s.ln_out(s.mlp_fc2(ops.elemwise.gelu(s.ln_mid(h), False))), stacked)
 
     return module(s, forward)
 
@@ -197,15 +213,20 @@ def granite_docling(c, layers = None, drafter = None):
     )
 
     def forward(s, inputs):
-        towered = s.tower(inputs) if s.tower != None else None
-        emb = ops.elemwise.scale(c.embed_scale, s.embed(inputs.tokens()))
-        y = emb
+        towered, stacked = s.tower(inputs) if s.tower != None else (None, [])
+        # The multiplier scales the stills' rows too: they land first.
+        y = s.embed(inputs.tokens())
         if towered != None:
             imaged = y.on(fact.media)
             y = ops.gather.scatter_live_rows(towered, inputs.patch_routes(), imaged).everywhere()
+        emb = ops.elemwise.scale(c.embed_scale, y)
+        y = emb
         positions = inputs.positions()
-        for layer in s.layers:
+        for l, layer in enumerate(s.layers):
             y = layer(y, inputs, positions)
+            if l < len(stacked):
+                zero = ops.elemwise.scale(0.0, y).on(fact.media)
+                y = residual_add(ops.gather.scatter_live_rows(stacked[l], inputs.patch_routes(), zero).everywhere(), y)
         normed = s.final_norm(y)
         x = ops.gather.rows(normed, inputs.readout_rows())
         logits = ops.linear.lm_head(x, s.embed)

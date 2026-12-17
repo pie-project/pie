@@ -7,9 +7,13 @@ mod common;
 
 mod audio_in;
 mod audio_out;
+mod diffusion;
+mod gemma;
 mod gpt;
 mod llama;
 mod misc;
 mod moe;
 mod qwen;
+mod textenc;
+mod vision_encoders;
 mod vlm;

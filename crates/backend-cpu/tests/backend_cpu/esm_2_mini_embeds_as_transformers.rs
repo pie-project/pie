@@ -47,7 +47,8 @@ fn units(name: &str, count: usize) -> Vec<f32> {
 /// esm2-mini's trace, its weights and activations the deployments' bf16.
 fn trace() -> Trace {
     let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
-    let program = Program::open(&Source::dir(&models), "esm2_mini.poem")
+    let size = poem::Args::parse(["size=mini"]).expect("the arguments parse");
+    let program = Program::open_with_args(&Source::dir(&models), "esm2.poem", &size)
         .expect("the ESM-2 miniature's entry opens");
     let knobs = Knobs {
         kv: Some(Dtype::Bf16),

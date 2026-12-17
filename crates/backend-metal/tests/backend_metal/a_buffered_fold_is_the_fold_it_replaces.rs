@@ -20,26 +20,23 @@ fn fixture() -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-/// Qwen 4's graph at toy widths: its layers the real model's kinds.
+/// The micro the fixture was generated for: Qwen 4's graph, its widths
+/// toys, its layers the real model's kinds.
 const MICRO: &str = "qwen38_flash_next(size=micro)";
 
-/// The micro program, read by its family's importer.
 fn program() -> poem::star::Program {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    poem_compiler::catalog::open_spelled_with(
-        &poem::star::Source::dir(root.join("models")),
-        MICRO,
-        &root.join("importers"),
-    )
-    .unwrap_or_else(|why| panic!("the micro model opens: {}", why.0))
+    let models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    poem_compiler::catalog::open_spelled(&poem::star::Source::dir(models), MICRO)
+        .unwrap_or_else(|why| panic!("the micro model opens: {}", why.0))
 }
 
+/// The micro served as its bf16 fixture stores it, text alone.
 fn knobs() -> poem::star::Knobs {
     poem::star::Knobs {
-        kv: Some(Dtype::Bf16),
-        compute: Some(Dtype::Bf16),
         weights: Some(Dtype::Bf16),
-        ..Default::default()
+        kv: Some(Dtype::Bf16),
+        parts: Some(Default::default()),
+        ..poem::star::Knobs::default()
     }
 }
 

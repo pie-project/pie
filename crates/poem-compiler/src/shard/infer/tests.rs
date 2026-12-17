@@ -185,10 +185,3 @@ fn a_resumed_walk_infers_as_a_fresh_one() {
             .map(|name| &*Box::leak(Box::new(crate::testing::deployment(name)))),
     );
 }
-
-/// [`a_resumed_walk_infers_as_a_fresh_one`] over every row and split.
-#[test]
-#[ignore = "every row: the nightly sweep"]
-fn a_resumed_walk_infers_as_a_fresh_one_every_row() {
-    resumed_walks_infer_as_fresh_ones(crate::catalog::every());
-}

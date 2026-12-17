@@ -367,6 +367,45 @@ pub struct Trace {
 }
 
 impl Trace {
+    /// How many patch rows fold into one row a tower hands the trunk: the
+    /// product of the merges (`gather.merge_rows`, `gather.pool_rows`) one
+    /// after another on a path, each `side * side`. Merges side by side
+    /// (DeepStack's mergers beside the last) fold the rows once, not again.
+    #[must_use]
+    pub fn patch_fold(&self) -> u32 {
+        use crate::operands::Operands;
+        use crate::ops::Gather;
+        let mut folded: std::collections::HashMap<ValueId, u32> = std::collections::HashMap::new();
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        let mut most = 1u32;
+        for node in &self.nodes {
+            reads.clear();
+            writes.clear();
+            node.op.inputs(&mut reads);
+            let read = reads
+                .iter()
+                .filter_map(|v| folded.get(v))
+                .copied()
+                .max()
+                .unwrap_or(1);
+            let own = match &node.op {
+                Operation::Gather(
+                    Gather::MergeRows { side, .. } | Gather::PoolRows { side, .. },
+                ) => side.saturating_mul(*side).max(1),
+                _ => 1,
+            };
+            let fold = read.saturating_mul(own);
+            if fold > 1 {
+                node.op.outputs(&mut writes);
+                for value in &writes {
+                    folded.insert(*value, fold);
+                }
+                most = most.max(fold);
+            }
+        }
+        most
+    }
+
     /// Approximate decoder depth: the number of distinct sequence-mixer
     /// blocks (attention / SSM recurrences, deduplicating mutually-exclusive
     /// regime arms that read the same primary input) in `self`.

@@ -9,15 +9,14 @@ use engine::load::{Budgets, Checkpoint, LoadRequest, Residency};
 
 pub use poem_ir::{Platform, Trace};
 
-use crate::catalog::{Deployment, catalog};
+use crate::catalog::Deployment;
 
+/// The deployment `name` names: the program served, which is the one
+/// deployment a process serves.
 pub fn deployment(name: &str) -> Result<Deployment> {
-    if let Some(served) = crate::catalog::served_program().filter(|d| d.name == name) {
-        return Ok(served);
-    }
-    catalog()
-        .parse(name)
-        .ok_or_else(|| anyhow!("{}", no_such_deployment(name)))
+    crate::catalog::served_program()
+        .filter(|d| d.name == name)
+        .ok_or_else(|| anyhow!("{name:?} names no deployment: no program serves it"))
 }
 
 /// The trace each rank of the deployment `name` runs.
@@ -25,17 +24,6 @@ pub fn trace(name: &str, platform: Platform) -> Result<Trace> {
     deployment(name)?
         .try_trace(platform)
         .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why}"))
-}
-
-fn no_such_deployment(name: &str) -> String {
-    format!(
-        "{name:?} names no deployment of a model this build ships; it lists:\n  {}",
-        catalog()
-            .deployments()
-            .map(|deployment| deployment.name.as_str())
-            .collect::<Vec<_>>()
-            .join("\n  ")
-    )
 }
 
 /// What a deployment config changes about the deployment its checkpoint
@@ -183,20 +171,28 @@ pub fn open_source(checkpoint: &Path) -> Result<ztensor::Source> {
         .with_context(|| format!("open the checkpoint {checkpoint:?}"))
 }
 
-/// Refuses an artifact `ztensor import` wrote where no program is served:
-/// one serves by the architecture and arguments it was imported for, which
-/// the boot states.
-fn refuse_an_artifact_no_program_serves(checkpoint: &Path) -> Result<()> {
-    let artifact = || {
-        checkpoint::file::snapshot::open(checkpoint)
+/// Whether `checkpoint` is a `.zt` artifact `ztensor import` wrote: a file
+/// whose objects state each plane's format.
+pub(crate) fn is_artifact(checkpoint: &Path) -> bool {
+    checkpoint.is_file()
+        && checkpoint::file::snapshot::open(checkpoint)
             .ok()
             .and_then(|src| checkpoint::file::formats::artifact_formats(&src).ok())
             .flatten()
             .is_some()
-    };
-    Err(match checkpoint::file::serve::source_of(checkpoint)? {
-        None if !artifact() => return Ok(()),
-        Some(source) => {
+}
+
+/// Why `checkpoint` is not served where no program serves it: it is no
+/// `.zt` artifact (pie serves artifacts alone), or one whose architecture
+/// the boot does not state (one serves by the architecture and arguments it
+/// was imported for).
+fn refuse_an_artifact_no_program_serves(checkpoint: &Path) -> anyhow::Error {
+    if !is_artifact(checkpoint) {
+        return not_an_artifact(checkpoint);
+    }
+    match checkpoint::file::serve::source_of(checkpoint) {
+        Err(why) => why.into(),
+        Ok(Some(source)) => {
             let args: String = source
                 .args
                 .iter()
@@ -208,252 +204,20 @@ fn refuse_an_artifact_no_program_serves(checkpoint: &Path) -> Result<()> {
                 source.arch
             )
         }
-        None => anyhow!(
+        Ok(None) => anyhow!(
             "{checkpoint:?} states no architecture it was imported for; import it again \
              with `ztensor import --arch <file.poem>`"
         ),
-    })
-}
-
-pub fn identify(checkpoint: &Path, platform: Platform) -> Result<String> {
-    refuse_an_artifact_no_program_serves(checkpoint)?;
-    let source = open_source(checkpoint)?;
-    let metadata = checkpoint_metadata(checkpoint)?;
-    let cat = catalog();
-    first_fit(&metadata, platform, cat.fits(&source, platform)).map_err(|misses| {
-        anyhow!(
-            "{checkpoint:?} matches no deployment this build ships:\n  {}",
-            misses.join("\n  ")
-        )
-    })
-}
-
-/// The first of `fits` (each deployment, in catalog order, and how it reads
-/// the checkpoint `metadata` describes) that lands on this platform and
-/// leaves the fewest of its tensors unread; else why each does not.
-fn first_fit(
-    metadata: &Metadata,
-    platform: Platform,
-    fits: impl Iterator<
-        Item = (
-            Deployment,
-            std::result::Result<ModelContract, poem::import::Error>,
-        ),
-    >,
-) -> std::result::Result<String, Vec<String>> {
-    let target = checkpoint::plan::StorageTarget::for_backend(backend_of(platform), 0, 1);
-    let mut misses: Vec<String> = Vec::new();
-    let mut best: Option<(usize, String)> = None;
-    for (deployment, read) in fits {
-        // Metal multiplies activations as they are: a deployment that quantizes them is CUDA's.
-        if platform == Platform::Metal && deployment.deploy.weights.iter().any(|w| w.act.is_some())
-        {
-            misses.push(format!(
-                "{}: quantizes its activations, which Metal does not",
-                deployment.name
-            ));
-            continue;
-        }
-        let contract = match read {
-            Ok(contract) => contract,
-            Err(why) => {
-                misses.push(format!("{}: {why}", deployment.name));
-                continue;
-            }
-        };
-        match checkpoint::plan::compile(metadata, &contract, target.clone()) {
-            Ok(_) => {
-                let left = unread(metadata, &contract);
-                if left == 0 {
-                    return Ok(deployment.name.clone());
-                }
-                if best.as_ref().is_none_or(|(fewest, _)| left < *fewest) {
-                    best = Some((left, deployment.name.clone()));
-                }
-            }
-            Err(why) => misses.push(format!("{}: {why}", deployment.name)),
-        }
-    }
-    best.map(|(_, name)| name).ok_or(misses)
-}
-
-/// How many of the tensors `metadata` lists no plane of `contract` reads.
-///
-/// A deployment that fits a checkpoint while leaving some of its tensors
-/// unread is a weaker reading of it than one that reads them: a 12-layer
-/// encoder fits a 6-layer deployment of the same width (it reads layers
-/// 0..6 and drops the rest), and nothing but the count of what is left over
-/// tells the two apart when no configuration states the depth. Leftovers are
-/// not refused outright: releases carry tensors no deployment reads (a BERT
-/// pooler, a `position_ids` buffer, a vision tower a text deployment skips).
-fn unread(metadata: &Metadata, contract: &ModelContract) -> usize {
-    let read: std::collections::HashSet<&str> = contract
-        .tensors
-        .iter()
-        .flat_map(|tensor| tensor.expr.sources())
-        .collect();
-    metadata
-        .weights()
-        .filter(|tensor| !read.contains(tensor.name.as_str()))
-        .count()
-}
-
-fn backend_of(platform: Platform) -> checkpoint::types::BackendKind {
-    match platform {
-        Platform::Metal => checkpoint::types::BackendKind::Metal,
-        Platform::Vulkan => checkpoint::types::BackendKind::Vulkan,
-        Platform::Wgpu => checkpoint::types::BackendKind::Wgpu,
-        Platform::Xla => checkpoint::types::BackendKind::Xla,
-        Platform::Cerebras => checkpoint::types::BackendKind::Cerebras,
-        Platform::Cuda => checkpoint::types::BackendKind::Cuda,
     }
 }
 
-#[must_use]
-pub fn conversion_contract(
-    source: &ztensor::Source,
-    metadata: &Metadata,
-    platform: Platform,
-) -> Option<(String, ModelContract)> {
-    let target = convert_target();
-    let cat = catalog();
-    // A deployment that lands the checkpoint's own codes is preferred; one
-    // that re-quantizes some plane of it, or widens its codes to a float
-    // plane, is taken only when none does (a quantized release at a grouping
-    // no deployment ships as stored), the one re-coding the fewest first.
-    // Among those alike, the one leaving the fewest of the checkpoint's
-    // tensors unread (`unread`) wins, the catalog's order breaking ties: a
-    // deployment that reads a prefix of the layers is not taken over one
-    // that reads them all.
-    let mut best: Option<((usize, usize), String, ModelContract)> = None;
-    for deployment in cat.candidates_of(source, platform) {
-        let contract = match deployment.contract(source, platform) {
-            Ok(contract) => contract,
-            Err(why) => {
-                tracing::debug!(
-                    deployment = %deployment.name,
-                    "identify: does not read this source: {why}"
-                );
-                continue;
-            }
-        };
-        let requantized = requantized_planes(&contract) + widened_planes(source, &contract);
-        if best
-            .as_ref()
-            .is_some_and(|((fewest, _), _, _)| *fewest < requantized)
-        {
-            continue;
-        }
-        if requantized > 0 {
-            tracing::debug!(
-                deployment = %deployment.name,
-                "identify: reads it only by re-coding {requantized} quantized plane(s); kept as a fallback"
-            );
-        }
-        match checkpoint::plan::compile(metadata, &contract, target.clone()) {
-            Ok(_) => {
-                let key = (requantized, unread(metadata, &contract));
-                if key == (0, 0) {
-                    return Some((deployment.name, contract));
-                }
-                if best.as_ref().is_none_or(|(fewest, _, _)| key < *fewest) {
-                    if key.1 > 0 {
-                        tracing::debug!(
-                            deployment = %deployment.name,
-                            "identify: leaves {} of the checkpoint's tensors unread; kept \
-                             unless another reads more of them",
-                            key.1
-                        );
-                    }
-                    best = Some((key, deployment.name, contract));
-                }
-            }
-            Err(why) => {
-                tracing::debug!(
-                    deployment = %deployment.name,
-                    "identify: reads it but does not compile: {why}"
-                );
-            }
-        }
-    }
-    best.map(|(_, name, contract)| (name, contract))
-}
-
-/// How many of `contract`'s float planes decode MLX affine codes the
-/// checkpoint stores: a bf16 deployment reads a 4-bit release only by
-/// widening it, where a 4-bit one lands its codes.
-fn widened_planes(source: &ztensor::Source, contract: &ModelContract) -> usize {
-    use checkpoint::types::Encoding;
-    use std::collections::{HashMap, HashSet};
-    let by_name: HashMap<&str, &checkpoint::contract::TensorContract> = contract
-        .tensors
-        .iter()
-        .map(|t| (t.name.as_str(), t))
-        .collect();
-    let codes = |name: &str| {
-        name.strip_suffix(".weight").is_some_and(|stem| {
-            source.get(&format!("{stem}.scales")).is_some()
-                && source.get(&format!("{stem}.biases")).is_some()
-        })
-    };
-    // Whether `t` reads MLX codes, directly or through the planes it reads.
-    let reads_codes = |t: &checkpoint::contract::TensorContract| {
-        let mut seen = HashSet::new();
-        let mut stack = vec![t];
-        while let Some(t) = stack.pop() {
-            if !seen.insert(t.name.as_str()) {
-                continue;
-            }
-            if t.expr.sources().iter().any(|name| codes(name)) {
-                return true;
-            }
-            stack.extend(
-                t.expr
-                    .outputs()
-                    .iter()
-                    .filter_map(|name| by_name.get(name).copied()),
-            );
-        }
-        false
-    };
-    contract
-        .tensors
-        .iter()
-        .filter(|t| matches!(t.visibility, checkpoint::contract::Visibility::Public))
-        .filter(|t| matches!(t.encoding, Encoding::Raw(_)))
-        .filter(|t| reads_codes(t))
-        .count()
-}
-
-/// How many of `contract`'s published planes are quantized from codes the
-/// checkpoint stores quantized otherwise: the fallback re-quantizing the
-/// fewest stays closest to the release.
-fn requantized_planes(contract: &ModelContract) -> usize {
-    use checkpoint::types::Encoding;
-    contract
-        .tensors
-        .iter()
-        .filter(|stored| {
-            stored.name.strip_suffix(".stored").is_some_and(|name| {
-                matches!(stored.encoding, Encoding::Quant(_))
-                    && contract
-                        .tensors
-                        .iter()
-                        .any(|t| t.name == name && matches!(t.encoding, Encoding::Quant(_)))
-            })
-        })
-        .count()
-        + usize::from(
-            poem_compiler::catalog::requantizes(contract).is_some()
-                && !contract.tensors.iter().any(|t| t.name.ends_with(".stored")),
-        )
-}
-
-fn convert_target() -> checkpoint::plan::StorageTarget {
-    checkpoint::plan::StorageTarget {
-        tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,
-        ..checkpoint::plan::StorageTarget::default()
-    }
+/// Why `checkpoint`, no `.zt` artifact, is not served.
+pub(crate) fn not_an_artifact(checkpoint: &Path) -> anyhow::Error {
+    anyhow!(
+        "{checkpoint:?} is no `.zt` artifact, and pie serves artifacts alone: import it with \
+         `ztensor import --arch <file.poem> {} -o <out.zt>`",
+        checkpoint.display()
+    )
 }
 
 pub fn checkpoint_metadata(checkpoint: &Path) -> Result<Metadata> {
@@ -464,13 +228,16 @@ pub fn checkpoint_metadata(checkpoint: &Path) -> Result<Metadata> {
     }
 }
 
-/// The contract `trace`'s params land from `checkpoint` by, as this build's
-/// catalog reads it (`Catalog::contract_for`).
+/// The contract `trace`'s params land from `checkpoint` by: the served
+/// program's, over the artifact it was made over.
 pub fn contract_for(
     trace: &Trace,
     checkpoint: &Path,
 ) -> std::result::Result<ModelContract, String> {
-    // The program served reads the checkpoint it was made over, each
+    if !is_artifact(checkpoint) {
+        return Err(format!("{:#}", not_an_artifact(checkpoint)));
+    }
+    // The program served reads the artifact it was made over, each
     // pipeline stage of it too.
     let (base, _) = crate::catalog::strip_pp_suffix(&trace.name);
     if let Some(served) = crate::catalog::served_program().filter(|d| d.name == base) {
@@ -483,8 +250,10 @@ pub fn contract_for(
             )
         });
     }
-    refuse_an_artifact_no_program_serves(checkpoint).map_err(|why| format!("{why:#}"))?;
-    catalog().contract_for(trace, checkpoint)
+    Err(format!(
+        "{:#}",
+        refuse_an_artifact_no_program_serves(checkpoint)
+    ))
 }
 
 /// The load of the deployment `checkpoint` states, under the config's
@@ -550,18 +319,11 @@ fn request_inner(
         // A program serves its checkpoint as stored, on one rank but for a
         // canonical artifact's: of a config, its kv and ranks alone.
         let deploy = composed(&served.name, served.deploy.clone(), overrides)?;
-        // A canonical artifact's ranks each cut their share of it at load.
-        let canonical = served
-            .program()
-            .is_some_and(|s| s.stored() == crate::catalog::Stored::Canonical);
-        if !canonical && (deploy.tp != 1 || deploy.ep != 1) {
-            return Err(anyhow!(
-                "`{}` serves a checkpoint on one rank; {} tensor and {} expert ranks band \
-                 their shares out of an artifact",
-                served.name,
-                deploy.tp,
-                deploy.ep
-            ));
+        // A program serves a canonical artifact alone, whose ranks each cut
+        // their share of it at load.
+        let canonical = served.program().stored() == crate::catalog::Stored::Canonical;
+        if !canonical || !is_artifact(checkpoint) {
+            return Err(not_an_artifact(checkpoint));
         }
         let served = served.with(deploy);
         crate::catalog::serve(served.clone());
@@ -579,17 +341,7 @@ fn request_inner(
         .map_err(|why| anyhow!("`{}` does not serve on {platform:?}: {why}", served.name))?;
         (trace, served.meta())
     } else {
-        let base = identify(checkpoint, platform)?;
-        let name = compose(&base, overrides, platform)?;
-        tracing::info!(deployment = name, identified = base, ?checkpoint, "serving");
-        let dep = deployment(&name)?;
-        let trace = if lower {
-            self::trace(&name, platform)?
-        } else {
-            dep.recorded(platform)
-                .map_err(|why| anyhow!("`{name}` does not serve on {platform:?}: {why}"))?
-        };
-        (trace, dep.meta())
+        return Err(refuse_an_artifact_no_program_serves(checkpoint));
     };
     Ok(LoadRequest {
         trace,
@@ -628,19 +380,6 @@ mod tests {
         assert_eq!(draft_depth_of(r#"{"draft": {"block": {"rows": 16}}}"#), 0);
         assert_eq!(draft_depth_of("{}"), 0);
         assert_eq!(draft_depth_of("not json"), 0);
-    }
-
-    fn a_checkpoint_no_row_reads(path: &Path) {
-        let mut writer = ztensor::Writer::create(path).expect("create the checkpoint");
-        writer
-            .add(
-                "a.tensor.no.model.in.this.catalog.reads",
-                vec![1u64],
-                ztensor::Leaf::U8,
-                &[0u8],
-            )
-            .expect("write the stranger");
-        writer.finish().expect("finish the checkpoint");
     }
 
     /// A sparse safetensors snapshot of a Hugging Face BertModel 384 wide
@@ -717,9 +456,33 @@ mod tests {
             .expect("leave the data a hole");
     }
 
+    /// How many of the tensors `metadata` lists no plane of `contract` reads.
+    ///
+    /// A deployment that fits a checkpoint while leaving some of its tensors
+    /// unread is a weaker reading of it than one that reads them: a 12-layer
+    /// encoder fits a 6-layer deployment of the same width (it reads layers
+    /// 0..6 and drops the rest), and nothing but the count of what is left over
+    /// tells the two apart when no configuration states the depth. Leftovers are
+    /// not refused outright: releases carry tensors no deployment reads (a BERT
+    /// pooler, a `position_ids` buffer, a vision tower a text deployment skips).
+    fn unread(metadata: &Metadata, contract: &ModelContract) -> usize {
+        let read: std::collections::HashSet<&str> = contract
+            .tensors
+            .iter()
+            .flat_map(|tensor| tensor.expr.sources())
+            .collect();
+        metadata
+            .weights()
+            .filter(|tensor| !read.contains(tensor.name.as_str()))
+            .count()
+    }
+
     #[test]
     fn a_deeper_checkpoint_is_not_read_as_a_shallower_entry_of_its_width() {
-        for (layers, expected) in [(12, "bge_small_en_v1p5"), (6, "all_minilm_l6_v2")] {
+        for (layers, expected) in [
+            (12, "bert(size=bge_small_en_v1p5)"),
+            (6, "bert(size=all_minilm_l6_v2)"),
+        ] {
             let dir = tempfile::tempdir().expect("a scratch directory");
             a_bert_snapshot(dir.path(), layers);
             let source = open_source(dir.path()).expect("open the snapshot");
@@ -737,30 +500,5 @@ mod tests {
                 "`{expected}` leaves only the pooler unread"
             );
         }
-    }
-
-    #[test]
-    fn load_every_case() {
-        the_unnamed_door_still_answers_nothing_for_a_checkpoint_no_row_reads();
-        the_rows_first_fits_wins_hides_are_reachable_by_name();
-    }
-
-    fn the_unnamed_door_still_answers_nothing_for_a_checkpoint_no_row_reads() {
-        let dir = tempfile::tempdir().expect("a scratch directory");
-        let path = dir.path().join("stranger.zt");
-        a_checkpoint_no_row_reads(&path);
-        let source = ztensor::Source::open(&path).expect("open the checkpoint");
-        let metadata = checkpoint_metadata(&path).expect("read the checkpoint");
-
-        assert!(conversion_contract(&source, &metadata, Platform::Cuda).is_none());
-    }
-
-    fn the_rows_first_fits_wins_hides_are_reachable_by_name() {
-        let name = "gemma4_e4b-bf16-kv-bf16";
-        assert!(
-            catalog().deployment(name).is_some(),
-            "`{name}` is the row this override exists to reach, and the \
-             catalog no longer ships it under that name"
-        );
     }
 }

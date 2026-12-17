@@ -30,15 +30,25 @@ impl std::fmt::Debug for Serving {
 
 impl Serving {
     #[must_use]
+    /// The artifact at `path` served as stored, where every plane the trace
+    /// reads lies in an object whose blocks state their digests: a restore
+    /// verifies what it lands block by block. A file without them is no
+    /// serving artifact, and its load goes through the contract.
     pub fn open(path: &Path, trace: &Trace, contract: &ModelContract) -> Option<Serving> {
         let artifact = Artifact::open(path).ok()?;
-        Some(Serving {
+        let names: Vec<Option<String>> = trace
+            .params
+            .iter()
+            .map(|param| contract.stored_plane(&param.name).map(str::to_string))
+            .collect();
+        let digested = names.iter().flatten().all(|name| {
+            artifact
+                .locate(name)
+                .is_ok_and(|located| artifact.blocks(&located.object).is_ok())
+        });
+        digested.then(|| Serving {
             artifact: Arc::new(artifact),
-            names: trace
-                .params
-                .iter()
-                .map(|param| contract.stored_plane(&param.name).map(str::to_string))
-                .collect(),
+            names: names.into(),
             path: path.to_path_buf(),
         })
     }

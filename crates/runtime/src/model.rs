@@ -18,18 +18,13 @@ pub struct ModelMetadata {
     pub config: Vec<u8>,
 }
 
-/// The deployment `model_id` names: the program served, where it is that;
-/// else of this build's catalog, for a raw checkpoint.
+/// The deployment `model_id` names: the program served.
 pub fn deployment_of(model_id: &str, artifact: &Path) -> Result<crate::catalog::Deployment> {
-    if let Some(served) = crate::catalog::served_program().filter(|d| d.name == model_id) {
-        return Ok(served);
-    }
-    crate::catalog::catalog().parse(model_id).ok_or_else(|| {
-        anyhow!(
-            "the engine loaded {model_id:?} from {artifact:?}, which names no deployment this \
-             build serves"
-        )
-    })
+    crate::catalog::served_program()
+        .filter(|d| d.name == model_id)
+        .ok_or_else(|| {
+            anyhow!("the engine loaded {model_id:?} from {artifact:?}, which no program serves")
+        })
 }
 
 fn compiled_tokenizer(metadata: &ModelMetadata) -> Option<Result<Tokenizer>> {
@@ -45,49 +40,18 @@ fn compiled_tokenizer(metadata: &ModelMetadata) -> Option<Result<Tokenizer>> {
     })())
 }
 
-/// Whether a model may boot without a tokenizer file: a program, which
-/// starts with the tokenizers it states and without one it states none of;
-/// an older package by [`package_allows_absent_tokenizer`]; or a `.zt`
-/// serving artifact whose source checkpoint carried no tokenizer.
-pub(crate) fn allows_absent_tokenizer(
-    deployment: &crate::catalog::Deployment,
-    tokenizer_path: &Path,
-) -> bool {
-    deployment.program().is_some()
-        || package_allows_absent_tokenizer(deployment)
-        || checkpoint::file::snapshot::open(tokenizer_path)
-            .ok()
-            .and_then(|src| checkpoint::file::formats::artifact_formats(&src).ok())
-            .flatten()
-            .is_some()
-}
-
-/// Whether an older package may boot without a tokenizer file: its
-/// vocabulary is non-LLM (vision, ConvNet, audio codec/CTC, protein,
-/// time-series, diffusion: `vocab <= 2048`), or it declares no tokenizer
-/// contract. Goes with the packages: a program states its tokenizers.
-fn package_allows_absent_tokenizer(deployment: &crate::catalog::Deployment) -> bool {
-    deployment.model.vocab <= 2048
-        || (deployment.markers().is_empty()
-            && deployment.model.tokenizer.pinned.is_empty()
-            && deployment
-                .model
-                .template
-                .as_ref()
-                .is_none_or(|t| t.format == "raw" && t.stop.is_empty()))
-}
-
+/// Whether `model_id` may boot without a tokenizer file: a program serves
+/// it, which starts with the tokenizers it states and without one it states
+/// none of.
 pub(crate) fn deployment_allows_absent_tokenizer(model_id: &str, tokenizer_path: &Path) -> bool {
-    deployment_of(model_id, tokenizer_path)
-        .is_ok_and(|d| allows_absent_tokenizer(&d, tokenizer_path))
+    deployment_of(model_id, tokenizer_path).is_ok()
 }
 
 /// Whether a program serves `model_id` and states its tokenizers: it starts
 /// without one that is missing, and says so.
 pub(crate) fn states_tokenizers(model_id: &str, weights: &Path) -> bool {
-    deployment_of(model_id, weights).is_ok_and(|deployment| {
-        (deployment.program()).is_some_and(|served| !served.program.tokenizers().is_empty())
-    })
+    deployment_of(model_id, weights)
+        .is_ok_and(|deployment| !deployment.program().program.tokenizers().is_empty())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -104,9 +68,10 @@ pub fn register(
     metadata: &ModelMetadata,
 ) -> Result<()> {
     let deployment = deployment_of(model_id, &tokenizer_path)?;
-    // A program states how each of its tokenizers is read; an older package
+    // A program states how each of its tokenizers is read; one stating none
     // reads the one file it is handed.
-    let program = (deployment.program()).filter(|served| !served.program.tokenizers().is_empty());
+    let program =
+        Some(deployment.program()).filter(|served| !served.program.tokenizers().is_empty());
     let read = match program {
         Some(served) => {
             let read = tokenizers::stated(
@@ -214,13 +179,7 @@ fn packaged(
     let placeholder = tokenizer.is_none();
     let tokenizer = match tokenizer {
         Some(tokenizer) => tokenizer,
-        None if allows_absent_tokenizer(deployment, tokenizer_path) => {
-            Tokenizer::from_vocab(&["</s>".into()])
-        }
-        None => anyhow::bail!(
-            "`{model_id}` has no tokenizer: {}",
-            tokenizers::wanted(tokenizer_path)
-        ),
+        None => Tokenizer::from_vocab(&["</s>".into()]),
     };
     let tokenizer = Arc::new(tokenizer);
     let named = if placeholder {
@@ -641,8 +600,6 @@ impl Model {
 
 #[cfg(test)]
 mod absent_tokenizer_tests {
-    use super::*;
-
     fn program(entry: &str) -> crate::catalog::Deployment {
         let program = crate::catalog::open_spec(entry).unwrap_or_else(|e| panic!("{entry}: {e:?}"));
         crate::catalog::Deployment::of_target(
@@ -657,21 +614,18 @@ mod absent_tokenizer_tests {
     /// vision tower's 1000 classes and a protein model's 33 tokens alike.
     #[test]
     fn a_program_stating_no_tokenizer_starts_without_one_whatever_its_vocabulary() {
-        let nowhere = Path::new("/nonexistent/weights");
         for entry in [
-            "vit_mini",
-            "convnext_mini",
-            "dino2_mini",
-            "sam2_mini",
-            "chronos_mini",
+            "vit(size=mini)",
+            "convnext(size=mini)",
+            "dino2(size=mini)",
+            "sam2(size=mini)",
+            "chronos(size=mini)",
         ] {
             let served = program(entry);
-            let program = served.program().expect("a program");
             assert!(
-                program.program.tokenizers().is_empty(),
+                served.program().program.tokenizers().is_empty(),
                 "{entry} states none"
             );
-            assert!(allows_absent_tokenizer(&served, nowhere), "{entry}");
         }
     }
 }

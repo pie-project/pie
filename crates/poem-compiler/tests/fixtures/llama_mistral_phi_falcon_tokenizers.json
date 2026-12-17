@@ -2,7 +2,7 @@
  {
   "source": "huggyllama/llama-7b tokenizer.json",
   "entries": [
-   "llama1_7b.poem"
+   "llama(size=1_7b).poem"
   ],
   "vocab": 32000,
   "prepend": "always",
@@ -16,7 +16,7 @@
  {
   "source": "unsloth/llama-2-7b tokenizer.json",
   "entries": [
-   "llama2_7b.poem"
+   "llama(size=2_7b).poem"
   ],
   "vocab": 32000,
   "prepend": "always",
@@ -30,7 +30,7 @@
  {
   "source": "mistralai/Mistral-7B-v0.1 tokenizer.json",
   "entries": [
-   "mistral_7b_v0p1.poem"
+   "llama(size=mistral_7b_v0p1).poem"
   ],
   "vocab": 32000,
   "prepend": "first",
@@ -44,7 +44,7 @@
  {
   "source": "mistralai/Mistral-7B-v0.3 tokenizer.json",
   "entries": [
-   "mistral_7b_v0p3.poem"
+   "llama(size=mistral_7b_v0p3).poem"
   ],
   "vocab": 32768,
   "prepend": "first",
@@ -60,7 +60,7 @@
  {
   "source": "mistralai/Mixtral-8x7B-v0.1 tokenizer.json",
   "entries": [
-   "mixtral_8x7b.poem"
+   "llama(size=mixtral_8x7b).poem"
   ],
   "vocab": 32000,
   "prepend": "always",
@@ -74,7 +74,7 @@
  {
   "source": "mistralai/Mixtral-8x22B-Instruct-v0.1 tokenizer.json",
   "entries": [
-   "mixtral_8x22b.poem"
+   "llama(size=mixtral_8x22b).poem"
   ],
   "vocab": 32768,
   "prepend": "first",
@@ -90,10 +90,10 @@
  {
   "source": "unsloth/Meta-Llama-3.1-8B-Instruct tokenizer.json",
   "entries": [
-   "llama31_8b.poem",
-   "llama32_1b.poem",
-   "llama32_3b.poem",
-   "llama33_70b.poem"
+   "llama3(size=8b).poem",
+   "llama3(size=1b).poem",
+   "llama3(size=3b).poem",
+   "llama3(size=70b).poem"
   ],
   "vocab": 128256,
   "split": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
@@ -113,8 +113,8 @@
  {
   "source": "unsloth/Llama-4-Scout-17B-16E-Instruct tokenizer.json",
   "entries": [
-   "llama4_scout_17b_16e.poem",
-   "llama4_maverick_17b_128e.poem"
+   "llama4(size=scout).poem",
+   "llama4(size=maverick).poem"
   ],
   "vocab": 201135,
   "split": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
@@ -149,7 +149,7 @@
  {
   "source": "microsoft/phi-4 tokenizer.json",
   "entries": [
-   "phi4_14b.poem"
+   "phi4(size=14b).poem"
   ],
   "vocab": 100352,
   "split": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
@@ -165,7 +165,7 @@
  {
   "source": "microsoft/Phi-4-mini-instruct tokenizer.json",
   "entries": [
-   "phi4_mini_3p8b.poem"
+   "phi4(size=mini_3p8b).poem"
   ],
   "vocab": 200029,
   "split": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
@@ -182,8 +182,8 @@
  {
   "source": "tiiuae/falcon-7b tokenizer.json",
   "entries": [
-   "falcon_7b.poem",
-   "falcon_40b.poem"
+   "falcon(size=7b).poem",
+   "falcon(size=40b).poem"
   ],
   "vocab": 65024,
   "split": null,
@@ -196,7 +196,7 @@
  {
   "source": "tiiuae/falcon-11B tokenizer.json",
   "entries": [
-   "falcon_11b.poem"
+   "falcon(size=11b).poem"
   ],
   "vocab": 65024,
   "split": null,
@@ -209,7 +209,7 @@
  {
   "source": "mistralai/Mistral-Small-3.1-24B-Instruct-2503 tokenizer.json",
   "entries": [
-   "mistral_small_3p1_24b.poem"
+   "mistral3(size=small_3p1_24b).poem"
   ],
   "vocab": 131072,
   "split": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
@@ -229,7 +229,7 @@
  {
   "source": "unsloth/Devstral-Small-2505 tokenizer.json",
   "entries": [
-   "devstral_small_24b.poem"
+   "mistral3(size=devstral_small_24b).poem"
   ],
   "vocab": 131072,
   "split": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
@@ -249,7 +249,7 @@
  {
   "source": "mistralai/Ministral-8B-Instruct-2410 tokenizer.json",
   "entries": [
-   "ministral_8b.poem"
+   "mistral3(size=ministral_8b).poem"
   ],
   "vocab": 131072,
   "split": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
@@ -269,9 +269,9 @@
  {
   "source": "RedHatAI/Llama-2-7b-chat-hf-FP8 tokenizer.json",
   "entries": [
-   "llama2_7b_instruct.poem",
-   "llama2_13b_instruct.poem",
-   "llama2_70b_instruct.poem"
+   "llama(size=2_7b_instruct).poem",
+   "llama(size=2_13b_instruct).poem",
+   "llama(size=2_70b_instruct).poem"
   ],
   "vocab": 32000,
   "prepend": "always",
@@ -285,7 +285,7 @@
  {
   "source": "mistralai/Mistral-7B-Instruct-v0.1 tokenizer.json",
   "entries": [
-   "mistral_7b_v0p1_instruct.poem"
+   "llama(size=mistral_7b_v0p1_instruct).poem"
   ],
   "vocab": 32000,
   "prepend": "first",
@@ -299,7 +299,7 @@
  {
   "source": "mistralai/Mistral-7B-Instruct-v0.3 tokenizer.json",
   "entries": [
-   "mistral_7b_v0p3_instruct.poem"
+   "llama(size=mistral_7b_v0p3_instruct).poem"
   ],
   "vocab": 32768,
   "prepend": "first",
@@ -315,7 +315,7 @@
  {
   "source": "mistralai/Mixtral-8x7B-Instruct-v0.1 tokenizer.json",
   "entries": [
-   "mixtral_8x7b_instruct.poem"
+   "llama(size=mixtral_8x7b_instruct).poem"
   ],
   "vocab": 32000,
   "prepend": "first",
@@ -329,7 +329,7 @@
  {
   "source": "tiiuae/falcon-7b-instruct tokenizer.json",
   "entries": [
-   "falcon_7b_instruct.poem"
+   "falcon(size=7b_instruct).poem"
   ],
   "vocab": 65024,
   "split": null,

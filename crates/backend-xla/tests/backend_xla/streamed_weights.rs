@@ -197,7 +197,12 @@ fn every_residency(name: &str, context: u32, long: Option<u32>, kind: WeightKind
 
 #[test]
 fn a_streamed_row_table_answers_the_base_build_whatever_lies_resident() {
-    every_residency("gemma4_e4b_mini_l1", 1024, Some(700), WeightKind::Rows);
+    every_residency(
+        "gemma4(layers=1,size=e4b,vision=false)",
+        1024,
+        Some(700),
+        WeightKind::Rows,
+    );
 }
 
 #[test]

@@ -38,7 +38,7 @@ fn steps(vocab: u32) -> Vec<(Vec<u32>, u32)> {
 }
 
 fn served(lagged: bool) -> Vec<Vec<u32>> {
-    let mut model = Model::load("gemma4_e4b_mini_l1", None, 1024, 7);
+    let mut model = Model::load("gemma4(layers=1,size=e4b,vision=false)", None, 1024, 7);
     let mut refs = Refs::of(&model);
     let mut seq = Seq::new(0);
     let mut out = Vec::new();

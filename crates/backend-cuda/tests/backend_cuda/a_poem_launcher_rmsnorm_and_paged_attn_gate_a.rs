@@ -1469,9 +1469,8 @@ fn a_real_qwen3_serving_dispatches_attn_paged_with_greedy_and_throughput() {
     let row = poem_compiler::catalog::deployment("qwen3(size=0p6b)-bf16-kv-bf16")
         .expect("qwen3(size=0p6b)-bf16-kv-bf16 deployment");
     let trace = row.trace(Platform::Cuda);
-    let contract = poem_compiler::catalog::repository()
-        .contract_for(&trace, hf_dir)
-        .expect("contract_for Qwen3-0.6B");
+    let contract =
+        poem_compiler::catalog::contract_for(&trace, hf_dir).expect("contract_for Qwen3-0.6B");
     let target =
         checkpoint::plan::StorageTarget::for_backend(checkpoint::types::BackendKind::Cuda, 0, 1);
     let prospect =

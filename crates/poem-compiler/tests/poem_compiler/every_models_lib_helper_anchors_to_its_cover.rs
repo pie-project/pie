@@ -235,7 +235,7 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
             550,
         ),
         ("qwen35(size=d9b)-bf16-kv-bf16", 400),
-        ("gemma4_e2b-bf16-kv-bf16", 500),
+        ("gemma4(size=e2b)-bf16-kv-bf16", 500),
         (
             "gpt_oss(drafter=dflash,size=20b)-u4g64-mxfp4-kv-bf16@table=u4g64,head=u4g64,proj=u4g64,router=u8g64,experts=mxfp4,drafter=u4g64",
             450,
@@ -316,7 +316,7 @@ fn catalog_deployments_have_zero_uncovered_composite_subgraphs() {
         "dots3_note(experts=16,layers=6)-bf16-kv-bf16",
         "qwen3-asr-0.6b-bf16-kv-bf16",
         "qwen3-tts-0.6b-bf16-kv-bf16",
-        "wan22_mini_nano-bf16-kv-bf16",
+        "wan2(size=mini_nano)-bf16-kv-bf16",
         "kimik3-tiny-bf16-mxfp4-kv-bf16",
     ];
     let mut catalog_failures = Vec::new();

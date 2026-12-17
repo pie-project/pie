@@ -131,9 +131,7 @@ fn plan(args: &[String]) -> Result<(), String> {
     let out = PathBuf::from(get(&f, "--out").ok_or(USAGE)?);
     let planned = match (get(&f, "--model"), get(&f, "--shape"), get(&f, "--plan")) {
         (Some(name), None, None) => {
-            let catalog = poem_compiler::catalog::repository();
-            let d = catalog
-                .parse(name)
+            let d = poem_compiler::catalog::parse(name)
                 .ok_or_else(|| format!("--model {name}: no such deployment"))?;
             let trace = d
                 .try_trace(poem_ir::Platform::Cerebras)
@@ -326,8 +324,7 @@ fn stream(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("--anneal-seed: {e}"))?,
         units: get("--anneal-units").is_some_and(|v| v == "1"),
     };
-    let trace = poem_compiler::catalog::repository()
-        .parse(&model)
+    let trace = poem_compiler::catalog::parse(&model)
         .ok_or_else(|| format!("no catalog model {model}"))?
         .trace(poem_ir::Platform::Cerebras);
     let declared = trace

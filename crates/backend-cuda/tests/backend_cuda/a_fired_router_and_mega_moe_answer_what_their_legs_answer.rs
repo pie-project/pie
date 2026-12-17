@@ -297,8 +297,7 @@ fn check(name: &str, mega_takes: bool, device: &str) {
     let row = match poem_compiler::catalog::deployment(name) {
         Some(row) => row,
         None => {
-            spelled = poem_compiler::catalog::repository()
-                .parse(name)
+            spelled = poem_compiler::catalog::parse(name)
                 .unwrap_or_else(|| panic!("`{name}` spells a deployment"));
             &spelled
         }

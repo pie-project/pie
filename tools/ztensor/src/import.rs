@@ -1144,9 +1144,6 @@ const PROVEN_ON: [Platform; 3] = [Platform::Cuda, Platform::Metal, Platform::Vul
 /// reads.
 fn round_trips(deployment: &str, arch: &runtime::arch::Arch, artifact: &Path) -> Result<()> {
     let target = runtime::engine::load::deployment(deployment)?;
-    if target.program().is_none() {
-        bail!("`{deployment}` is no program's target");
-    }
     let src = checkpoint::file::snapshot::open(artifact)
         .map_err(|e| anyhow!("open {artifact:?}: {e}"))?;
     let metadata = runtime::engine::load::checkpoint_metadata(artifact)?;
@@ -1204,9 +1201,7 @@ fn no_tokenizer(source: &Source) -> String {
 /// stem, as `--arch` names its file.
 fn entry_of(deployment: &str) -> Result<String> {
     let row = runtime::engine::load::deployment(deployment)?;
-    let served = row
-        .program()
-        .ok_or_else(|| anyhow!("`{deployment}` is no program's target"))?;
+    let served = row.program();
     let entry = served.program.entry();
     let stem = Path::new(entry)
         .file_stem()
@@ -1568,16 +1563,15 @@ fn bundles_beside(path: &Path) -> Vec<String> {
 }
 
 /// The tokenizers an artifact of `deployment` carries, each with the name
-/// its objects go under: those its program states, all of them, or the one
-/// an older package finds beside the weights.
+/// its objects go under: those its program states, all of them, or, where
+/// it states none, the one beside the weights.
 fn compile_tokenizers(
     source: &Source,
     deployment: &str,
 ) -> Result<Vec<(String, tokenizer::canonical::CanonicalTokenizer)>> {
     let target = runtime::engine::load::deployment(deployment)?;
-    if let Some(served) = target.program()
-        && !served.program.tokenizers().is_empty()
-    {
+    let served = target.program();
+    if !served.program.tokenizers().is_empty() {
         return runtime::model::tokenizers::compiled(&served.program, &source.path).with_context(
             || {
                 format!(

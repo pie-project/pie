@@ -1,10 +1,10 @@
-# Chronos-Bolt as a program: `chronos(c)` is the model a size's entry binds
-# (`MODEL = chronos(SIZE)`), `c` its dimensions. A T5 encoder-decoder
-# time-series forecaster: a ReLU residual patch input projection, a
-# pre-RMSNorm encoder with a bidirectional relative bucket bias, a
-# pre-RMSNorm decoder with a unidirectional one and cross-attention to the
-# encoder's memory, and a ReLU residual multi-quantile head, read from
-# Amazon's `ChronosBoltModelForForecasting` safetensors.
+# Chronos-Bolt as a program: `def model(size, ...)` is the program its
+# arguments name (`-a size=chronos_bolt_tiny`), `chronos(c)` the model of
+# dimensions `c`. A T5 encoder-decoder time-series forecaster: a ReLU residual
+# patch input projection, a pre-RMSNorm encoder with a bidirectional relative
+# bucket bias, a pre-RMSNorm decoder with a unidirectional one and
+# cross-attention to the encoder's memory, and a ReLU residual multi-quantile
+# head, read from Amazon's `ChronosBoltModelForForecasting` safetensors.
 #
 # Its weights state no dtype: the deployment's precisions hold them. The
 # layers' projections are the group `proj`; the residual blocks (`dense`)
@@ -153,52 +153,6 @@ def chronos_decoder(c, n_layers):
 
     return module(s, forward)
 
-def read_b(b, proj, stem):
-    b.read(proj.w, stem + ".weight")
-    b.read(proj.bias, stem + ".bias")
-
-def read_res_b(b, blk, stem):
-    read_b(b, blk.hidden_layer, stem + ".hidden_layer")
-    read_b(b, blk.output_layer, stem + ".output_layer")
-    read_b(b, blk.residual_layer, stem + ".residual_layer")
-
-def read_hf(b, s):
-    """Amazon's `ChronosBoltModelForForecasting`: `shared`,
-    `input_patch_embedding`, `encoder.block.{l}`, `decoder.block.{l}`,
-    `output_patch_embedding`."""
-    b.read(s.shared, "shared.weight")
-    read_res_b(b, s.encoder.input_patch, "input_patch_embedding")
-    b.read(s.encoder.rel_bias, "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight")
-    for l, w in enumerate(s.encoder.layers):
-        p = lambda leaf: "encoder.block.{}.{}".format(l, leaf)
-        b.read(w.attn_norm.w, p("layer.0.layer_norm.weight"))
-        b.read(w.q, p("layer.0.SelfAttention.q.weight"))
-        b.read(w.k, p("layer.0.SelfAttention.k.weight"))
-        b.read(w.v, p("layer.0.SelfAttention.v.weight"))
-        b.read(w.o, p("layer.0.SelfAttention.o.weight"))
-        b.read(w.ffn_norm.w, p("layer.1.layer_norm.weight"))
-        b.read(w.wi, p("layer.1.DenseReluDense.wi.weight"))
-        b.read(w.wo, p("layer.1.DenseReluDense.wo.weight"))
-    b.read(s.encoder.final_norm.w, "encoder.final_layer_norm.weight")
-    b.read(s.decoder.rel_bias, "decoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight")
-    for l, w in enumerate(s.decoder.layers):
-        p = lambda leaf: "decoder.block.{}.{}".format(l, leaf)
-        b.read(w.self_norm.w, p("layer.0.layer_norm.weight"))
-        b.read(w.self_q, p("layer.0.SelfAttention.q.weight"))
-        b.read(w.self_k, p("layer.0.SelfAttention.k.weight"))
-        b.read(w.self_v, p("layer.0.SelfAttention.v.weight"))
-        b.read(w.self_o, p("layer.0.SelfAttention.o.weight"))
-        b.read(w.cross_norm.w, p("layer.1.layer_norm.weight"))
-        b.read(w.cross_q, p("layer.1.EncDecAttention.q.weight"))
-        b.read(w.cross_k, p("layer.1.EncDecAttention.k.weight"))
-        b.read(w.cross_v, p("layer.1.EncDecAttention.v.weight"))
-        b.read(w.cross_o, p("layer.1.EncDecAttention.o.weight"))
-        b.read(w.ffn_norm.w, p("layer.2.layer_norm.weight"))
-        b.read(w.wi, p("layer.2.DenseReluDense.wi.weight"))
-        b.read(w.wo, p("layer.2.DenseReluDense.wo.weight"))
-    b.read(s.decoder.final_norm.w, "decoder.final_layer_norm.weight")
-    read_res_b(b, s.decoder.output_patch, "output_patch_embedding")
-
 def chronos(c, layers = None):
     """The Chronos-Bolt of dimensions `c`, its encoder and decoder each
     `layers` deep (their own depths if none)."""
@@ -217,20 +171,124 @@ def chronos(c, layers = None):
     def precisions(target):
         return {"table": compute(target), "dense": compute(target)}
 
-    return model(
+    return program(
         s,
         forward,
-        checkpoints = lambda b, s: [
-            checkpoint(
-                "hf",
-                recognizes = lambda ckpt: (
-                    has("input_patch_embedding.hidden_layer.weight")
-                    and has("output_patch_embedding.output_layer.weight")
-                    and has("encoder.block.0.layer.0.SelfAttention.q.weight")
-                    and has("decoder.block.0.layer.1.EncDecAttention.q.weight")
-                ),
-                extra = read_hf,
-            ),
-        ],
+        dims = c,
         precisions = precisions,
     )
+
+def amended(c, **fields):
+    """`c`, `fields` stated over what it states."""
+    stated = {k: getattr(c, k) for k in dir(c)}
+    stated.update(fields)
+    return struct(**stated)
+
+# Each size by the name `-a size=...` gives it, of its dimensions.
+SIZES = {
+    # chronos-bolt-tiny: the release's dimensions.
+    "chronos_bolt_tiny": struct(
+        layers = 4,
+        enc_layers = 4,
+        dec_layers = 4,
+        vocab = 2,
+        d_model = 256,
+        d_ff = 1024,
+        heads = 4,
+        head_dim = 64,
+        patch_size = 16,
+        pred_len = 64,
+        num_quantiles = 9,
+        rel_buckets = 32,
+        rel_max_dist = 128.0,
+        max_enc = 512,
+        max_dec = 64,
+        eps = 1e-6,
+    ),
+    # chronos-bolt-mini: the release's dimensions.
+    "chronos_bolt_mini": struct(
+        layers = 4,
+        enc_layers = 4,
+        dec_layers = 4,
+        vocab = 2,
+        d_model = 384,
+        d_ff = 1536,
+        heads = 6,
+        head_dim = 64,
+        patch_size = 16,
+        pred_len = 64,
+        num_quantiles = 9,
+        rel_buckets = 32,
+        rel_max_dist = 128.0,
+        max_enc = 512,
+        max_dec = 64,
+        eps = 1e-6,
+    ),
+    # chronos-bolt-small: the release's dimensions.
+    "chronos_bolt_small": struct(
+        layers = 6,
+        enc_layers = 6,
+        dec_layers = 6,
+        vocab = 2,
+        d_model = 512,
+        d_ff = 2048,
+        heads = 8,
+        head_dim = 64,
+        patch_size = 16,
+        pred_len = 64,
+        num_quantiles = 9,
+        rel_buckets = 32,
+        rel_max_dist = 128.0,
+        max_enc = 512,
+        max_dec = 64,
+        eps = 1e-6,
+    ),
+    # chronos-bolt-base: the release's dimensions.
+    "chronos_bolt_base": struct(
+        layers = 12,
+        enc_layers = 12,
+        dec_layers = 12,
+        vocab = 2,
+        d_model = 768,
+        d_ff = 3072,
+        heads = 12,
+        head_dim = 64,
+        patch_size = 16,
+        pred_len = 64,
+        num_quantiles = 9,
+        rel_buckets = 32,
+        rel_max_dist = 128.0,
+        max_enc = 512,
+        max_dec = 64,
+        eps = 1e-6,
+    ),
+    # chronos-mini: a miniature of the family at test widths.
+    "mini": struct(
+        layers = 2,
+        enc_layers = 2,
+        dec_layers = 2,
+        vocab = 2,
+        d_model = 256,
+        d_ff = 512,
+        heads = 4,
+        head_dim = 64,
+        patch_size = 16,
+        pred_len = 64,
+        num_quantiles = 9,
+        rel_buckets = 32,
+        rel_max_dist = 128.0,
+        max_enc = 256,
+        max_dec = 64,
+        eps = 1e-6,
+    ),
+}
+
+def model(size = "chronos_bolt_tiny", layers = None):
+    """Chronos-Bolt of the size `size` names (`SIZES`), `layers` deep where it
+    is given (a miniature reading its checkpoint's first layers)."""
+    if size not in SIZES:
+        fail("Chronos-Bolt is of the sizes {}, not `{}`".format(sorted(SIZES.keys()), size))
+    c = SIZES[size]
+    if layers != None:
+        c = amended(c, layers = layers)
+    return chronos(c, layers = layers)

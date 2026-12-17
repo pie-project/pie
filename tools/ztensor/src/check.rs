@@ -96,54 +96,42 @@ where
     });
 }
 
-/// Every architecture this build's packages hold models of.
+/// Every family this build ships an entry for.
 #[derive(Serialize)]
 pub struct Families {
-    /// One entry per architecture and package.
+    /// One entry per family.
     pub families: Vec<Family>,
 }
 
-/// The models of one architecture in one package.
+/// One family's entry.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Family {
-    /// The architecture, as a checkpoint's `model_type` states it.
+    /// The family: its entry's stem, as `--arch` names its file.
     pub model_type: String,
-    /// The package that holds them.
+    /// The entry's file.
     pub package: String,
-    /// The package's models of it, miniatures left out.
+    /// The sizes its `def model(size = ...)` takes, none for an entry of one.
     pub models: Vec<String>,
     /// Its models make images rather than text.
     pub generative: bool,
 }
 
 pub fn families() -> Families {
-    let catalog = runtime::catalog::catalog();
-    let mut families: Vec<Family> = Vec::new();
-    for (package, model) in catalog.models() {
-        if model.mini || model.arch.is_empty() {
-            continue;
-        }
-        let generative = catalog
-            .deployments()
-            .filter(|deployment| deployment.model.id == model.id)
-            .any(|deployment| {
-                serde_json::from_str::<serde_json::Value>(&deployment.meta())
-                    .is_ok_and(|meta| meta.get("latent").is_some())
-            });
-        match families
-            .iter_mut()
-            .find(|f| f.model_type == model.arch && f.package == package.name())
-        {
-            Some(family) => family.models.push(model.id.clone()),
-            None => families.push(Family {
-                model_type: model.arch.clone(),
-                package: package.name().to_string(),
-                models: vec![model.id.clone()],
+    let families = runtime::catalog::entries()
+        .into_iter()
+        .filter_map(|stem| {
+            let program = runtime::catalog::open_entry(&stem, &poem::Args::new()).ok()?;
+            let generative = serde_json::from_str::<serde_json::Value>(&program.meta())
+                .is_ok_and(|meta| meta.get("latent").is_some());
+            Some(Family {
+                package: format!("{stem}.poem"),
+                models: program.sizes(),
+                model_type: stem,
                 generative,
-            }),
-        }
-    }
+            })
+        })
+        .collect();
     Families { families }
 }
 
@@ -339,75 +327,10 @@ fn model(source_name: &str, dir: &Path, platform: Platform) -> Checked {
             Err(Unidentified::None { .. }) => {}
         }
     }
-    let matched = opened.map(|(source, metadata)| matched(&source, &metadata, platform));
-    let (deployment, verdict) = match matched {
-        Ok(Ok(matched)) => matched,
-        Ok(Err(Some(deployment))) => {
-            return unsupported(
-                checked,
-                &format!(
-                    "only `{deployment}` reads it, and that deployment quantizes activations, \
-                     which the {platform:?} engine does not"
-                ),
-            );
-        }
-        Ok(Err(None)) => return unsupported(checked, &no_deployment(&config)),
-        Err(why) => return unsupported(checked, &format!("{why:#}")),
-    };
-    let catalog = runtime::catalog::catalog();
-    let package = catalog
-        .parse(&deployment)
-        .map(|d| d.origin_name().to_string());
-    let quant = deployment
-        .split("-kv-")
-        .next()
-        .and_then(|weights| weights.rsplit('-').next())
-        .map(str::to_string);
-    Checked {
-        verdict,
-        package,
-        deployment: Some(deployment),
-        backend: Some(format!("{platform:?}").to_lowercase()),
-        quant,
-        ..checked
+    if let Err(why) = opened {
+        return unsupported(checked, &format!("{why:#}"));
     }
-}
-
-fn matched(
-    source: &ztensor::Source,
-    metadata: &checkpoint::file::Metadata,
-    platform: runtime::engine::load::Platform,
-) -> Result<(String, Verdict), Option<String>> {
-    let mut convert = None;
-    let mut activations = None;
-    for deployment in runtime::catalog::catalog().candidates_of(source, platform) {
-        // The deployment reads the checkpoint, and lands on it as an
-        // import tiles it.
-        let Ok(contract) = deployment.contract(source, platform) else {
-            continue;
-        };
-        let target = checkpoint::plan::StorageTarget {
-            tile_map_mask: checkpoint::plan::CONVERT_TILE_MAP_MASK,
-            ..checkpoint::plan::StorageTarget::default()
-        };
-        if checkpoint::plan::compile(metadata, &contract, target).is_err() {
-            continue;
-        }
-        let name = deployment.name.clone();
-        if platform == runtime::engine::load::Platform::Metal
-            && deployment.deploy.weights.iter().any(|w| w.act.is_some())
-        {
-            activations.get_or_insert(name);
-            continue;
-        }
-        if runtime::catalog::requantizes(&contract).is_none() {
-            return Ok((name, Verdict::Ready));
-        }
-        convert.get_or_insert(name);
-    }
-    convert
-        .map(|name| (name, Verdict::Convert))
-        .ok_or(activations)
+    unsupported(checked, &no_deployment(&config))
 }
 
 fn no_deployment(config: &serde_json::Value) -> String {
@@ -415,15 +338,6 @@ fn no_deployment(config: &serde_json::Value) -> String {
         .get("model_type")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    let plain = |word: &str| word.replace('_', "");
-    let known = runtime::catalog::catalog().models().any(|(_, model)| {
-        !model.arch.is_empty()
-            && (plain(&model.arch) == plain(model_type)
-                || model_type.starts_with(&format!("{}_", model.arch)))
-    });
-    if !known {
-        return format!("no package in this build holds a `{model_type}` architecture");
-    }
     let quantized = config
         .get("quantization_config")
         .or_else(|| config.get("quantization"));
@@ -506,19 +420,15 @@ fn stanza(source: &str, dir: &Path, platform: Platform) -> Checked {
         }),
         ..checked
     };
-    let catalog = runtime::catalog::catalog();
-    let Some(base) = catalog
-        .deployments()
-        .find(|deployment| deployment.model.id == stated.model)
-    else {
+    let Ok(base) = runtime::catalog::open_spec(&stated.model) else {
         return unsupported(
             checked,
             &format!("this build ships no `{}` for it to ride on", stated.model),
         );
     };
-    let trace = match base.try_trace(platform) {
+    let trace = match base.trace(&stated.model, platform, &poem::star::Knobs::default()) {
         Ok(trace) => trace,
-        Err(why) => return unsupported(checked, &why.to_string()),
+        Err(why) => return unsupported(checked, &format!("{why:#}")),
     };
     let registered: Vec<&str> = trace
         .banks

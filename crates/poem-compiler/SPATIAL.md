@@ -9,7 +9,7 @@ trace ─ analyze ─┤                                     lowerings, streams,
                                                        blocks, flows, a partition)
 ```
 
-- **`analysis::analyze`**: the target-neutral facts both plans start from. These are the request classes cut by the guards, the values an expert region holds, the trace's collectives, the row axes it states, and each node's layer. `compile` / `compile_axes` run it and then `temporal::plan`. Their behaviour is unchanged; `examples/plan_snapshot.rs` fingerprints every catalog row's plans so a refactor can show that.
+- **`analysis::analyze`**: the target-neutral facts both plans start from. These are the request classes cut by the guards, the values an expert region holds, the trace's collectives, the row axes it states, and each node's layer. `compile` / `compile_axes` run it and then `temporal::plan`. Their behaviour is unchanged; `examples/plan_snapshot.rs` fingerprints every entry's targets' plans so a refactor can show that.
 - **`shard::distribution`**: the tensor-parallel pass's inference without its rewrite. For each value, it records how the ranks hold it (whole, split in blocks, partial sum), and it lists the collectives that a split or partial value needs, after the node that makes the value. `shard::shard` is that inference followed by the rewrite into one trace per rank. A spatial target that places split values itself reads the distribution instead.
 - **`spatial`**: the spatial side.
   - `SpatialGraph::of` groups consecutive nodes of one layer and one target-named kind into blocks, and records the values that flow between blocks.

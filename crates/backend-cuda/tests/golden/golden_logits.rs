@@ -69,7 +69,7 @@ const MODELS: &[&str] = &[
     // some 10 GB of planes: too heavy for a probe run on a shared device).
     "qwen35(size=micro)",
     // Sliding windows beside global layers, a shared kv tail.
-    "gemma4_e4b_mini_l6",
+    "gemma4(layers=6,size=e4b,vision=false)",
     // Gated delta net state beside full attention.
     "qwen35(size=tiny)",
     // Mamba state beside attention, routed experts.
@@ -1816,7 +1816,10 @@ fn a_tier_round_trip_is_bit_exact_for_every_parked_shape() {
     let cache = cache_dir();
     let mut roles = std::collections::BTreeSet::new();
     let mut unaligned = false;
-    for model in ["qwen35(size=tiny)", "gemma4_e4b_mini_l6"] {
+    for model in [
+        "qwen35(size=tiny)",
+        "gemma4(layers=6,size=e4b,vision=false)",
+    ] {
         for (held, bytes) in tier_round_trip(model, &cache) {
             roles.insert(held);
             unaligned |= bytes % 4096 != 0;
@@ -4298,7 +4301,7 @@ fn golden_windowed_arms() {
     let models = std::env::var("PIE_GOLDEN_MODELS").map_or_else(
         |_| {
             vec![
-                "gemma4_e4b_mini_l6".to_string(),
+                "gemma4(layers=6,size=e4b,vision=false)".to_string(),
                 "mimo26-flash-mini".to_string(),
             ]
         },

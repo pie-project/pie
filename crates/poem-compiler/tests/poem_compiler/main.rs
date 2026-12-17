@@ -1,5 +1,6 @@
 //! poem-compiler's integration tests, one binary: each module was a test file.
 
+mod a_declared_dtype_refuses_a_target_quantizing_it_otherwise;
 mod a_family_held_in_memory_is_read_by_its_importer;
 mod a_fold_and_the_next_pre_mix_land_as_one_op;
 mod a_fused_kernel_replaces_what_its_pattern_matches;
@@ -9,10 +10,10 @@ mod a_kv_head_is_held_by_a_group_of_ranks;
 mod a_matmul_and_its_epilogue_fold_into_one_anchored_region;
 mod a_miniature_cut_short_of_its_shared_tail_traces;
 mod a_named_run_lowers_to_its_region;
-mod a_package_s_digest_follows_the_library_files_it_loads;
 mod a_release_stored_at_mixed_code_widths_keeps_each;
 mod a_routed_mlp_lands_as_one_mega_moe;
 mod a_score_output_states_its_heads_and_keys;
+mod a_tower_s_side_by_side_merges_fold_each_patch_once;
 mod a_u4_trunk_projection_decodes_on_the_tiled_arm;
 mod a_width_the_ranks_cannot_split_lands_padded_with_zeros;
 mod an_artifact_is_refused_by_the_catalog;

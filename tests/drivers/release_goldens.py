@@ -15,7 +15,10 @@ releases.json itself:
                          ({"file": "encoding_x.py", "function": "encode"}). A
                          release whose template reads a switch of its own
                          beside the usual names states it in `efforts`
-                         ({"low": {"low_effort": true}})
+                         ({"low": {"low_effort": true}}). A release whose
+                         driver writes the request's date where its template
+                         writes a fixed one given none states `dated`, and is
+                         handed the scenario's (`date_string`, "15 Dec 2026")
   render.scenario.json   [{name, time?, body}], each an OpenAI chat request,
                          and, with `releases`, the only releases it is for
 
@@ -142,6 +145,15 @@ def messages(body):
     return out
 
 
+def dated(release, time):
+    """The date a `dated` release's template is handed: the scenario's, as
+    its driver writes it."""
+    if not release.get("dated"):
+        return {}
+    now = datetime.datetime.fromtimestamp(time, datetime.timezone.utc)
+    return {"date_string": now.strftime("%d %b %Y")}
+
+
 def options(body, asks=None, efforts=None):
     """What the body says of thinking, under the names the releases' templates
     read, as the drivers read it: an effort asks for thinking, `none` for none.
@@ -197,6 +209,7 @@ def main():
                     tools=body.get("tools"),
                     add_generation_prompt=True,
                     **options(body, release.get("asks"), release.get("efforts")),
+                    **dated(release, scenario.get("time", 0)),
                 )
                 row["tokens"] = tokenizer.encode(row["text"], add_special_tokens=False).ids
             except jinja2.TemplateError as e:

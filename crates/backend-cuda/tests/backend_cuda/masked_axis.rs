@@ -19,12 +19,6 @@ const ROWS: &[&str] = &[
     "qwen38(drafter=dspark,size=27b)-dspark-u4g64-kv-bf16",
 ];
 
-fn carries_a_head(deployment: &str) -> bool {
-    poem_compiler::catalog::repository()
-        .published()
-        .any(|p| p.deployment == deployment)
-}
-
 fn masked_arms(trace: &Trace) -> usize {
     trace
         .nodes
@@ -74,23 +68,10 @@ fn the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot() {
     let rig = poem_compiler::catalog::deployment(MASKLESS_RIG);
     let mut names = std::collections::BTreeSet::new();
     the_masked_axis_over(
-        poem_compiler::catalog::sample()
-            .chain(poem_compiler::catalog::targets(TARGETS))
+        poem_compiler::catalog::targets(TARGETS)
             .chain(poem_compiler::catalog::rows(ROWS))
             .chain(rig)
             .filter(|row| names.insert(row.name.clone())),
-    );
-}
-
-/// [`the_masked_axis_is_declared_where_cuda_masks_and_not_where_it_cannot`]
-/// over every row and split the catalog builds, not a sample of them.
-#[test]
-#[ignore = "every row: the nightly sweep"]
-fn the_masked_axis_every_row() {
-    the_masked_axis_over(
-        poem_compiler::catalog::every()
-            .chain(poem_compiler::catalog::targets(TARGETS))
-            .chain(poem_compiler::catalog::rows(ROWS)),
     );
 }
 
@@ -98,27 +79,28 @@ const MASKLESS_RIG: &str = "glm5(size=a12b)-bf16-kv-bf16";
 
 fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catalog::Deployment>) {
     const DECLARE: &[&str] = &[
-        "gemma4_",
-        "gemma4_diffusion",
+        "gemma4(",
+        "gemma4_diffusion(",
         "gpt_oss(",
-        "hunyuanimage3_",
+        "hunyuan3_image(",
         "mimo2(",
         "muse_glimmer(",
         "muse_spark(",
         "nemotron_h(",
         "qwen3(",
-        "qwen36",
         // The programs, by their entries.
         "glm4(",
-        "llama31_",
-        "llama33_",
+        "llama3(layers=4,size=70b)-",
+        "llama3(size=70b)-",
+        "llama3(size=8b)-",
         "minimax_m2(size=m25)",
         "minimax_m2(size=m27)-",
         "minimax_m3(",
         "ornith15(",
         "qwen3_next(",
         "qwen35(",
-        "qwen38",
+        "qwen36(",
+        "qwen38(",
     ];
     const GAPPED: [&str; 3] = ["deepseek4(", "glm5(size=a12b)", "kimi_k3("];
 
@@ -176,7 +158,7 @@ fn the_masked_axis_over(rows: impl Iterator<Item = &'static poem_compiler::catal
     for family in GAPPED {
         let grew: Vec<&(String, usize)> = declaring
             .iter()
-            .filter(|(deployment, _)| deployment.starts_with(family) && !carries_a_head(deployment))
+            .filter(|(deployment, _)| deployment.starts_with(family))
             .collect();
         assert!(
             grew.is_empty(),

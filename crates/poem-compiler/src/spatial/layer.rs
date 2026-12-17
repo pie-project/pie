@@ -925,7 +925,7 @@ mod tests {
     /// Llama: one body, attention and MLP each crossing rows -> columns -> rows.
     #[test]
     fn a_dense_layer_is_the_unit_snake() {
-        let p = program("llama31_8b-bf16-kv-bf16").unwrap();
+        let p = program("llama3(size=8b)-bf16-kv-bf16").unwrap();
         assert_eq!(p.bodies.len(), 1);
         assert_eq!(p.layers.len(), 32);
         assert_eq!(
@@ -968,10 +968,10 @@ mod tests {
             ("qwen35(size=d4b)-bf16-kv-bf16", 2),
             ("qwen35(size=d0p8b)-bf16-kv-bf16", 2),
             ("qwen3(size=8b)-bf16-kv-bf16", 1),
-            ("llama31_8b-bf16-kv-bf16", 1),
-            ("gemma4_e2b-bf16-kv-bf16", 4),
-            ("gemma4_e4b-bf16-kv-bf16", 4),
-            ("gemma4_12b-bf16-kv-bf16", 2),
+            ("llama3(size=8b)-bf16-kv-bf16", 1),
+            ("gemma4(size=e2b)-bf16-kv-bf16", 4),
+            ("gemma4(size=e4b)-bf16-kv-bf16", 4),
+            ("gemma4(size=12b)-bf16-kv-bf16", 2),
             ("gpt_oss(size=20b)-bf16-mxfp4-kv-bf16@experts=mxfp4", 2),
             (
                 "qwen3_moe(experts=16,layers=4,size=30b_a3b)-bf16-kv-bf16",
@@ -987,7 +987,7 @@ mod tests {
     /// Gemma 4's later layers read an earlier layer's cache; per-layer inputs are side inputs.
     #[test]
     fn shared_caches_and_side_inputs() {
-        let p = program("gemma4_e2b-bf16-kv-bf16").unwrap();
+        let p = program("gemma4(size=e2b)-bf16-kv-bf16").unwrap();
         let last = p.body(p.layers.len() - 1);
         assert!(matches!(
             last.mixers().next(),

@@ -102,7 +102,7 @@ SIZES = {
         eos = 3,
         norm_eps = 1e-6,
         # Its parts, which its tests do not serve, at toy widths.
-        mrope_sections = [3, 3, 2],
+        mrope_sections = [4, 2, 2],
         draft_depth = 2,
         vision_depth = 1,
         vision_hidden = 64,

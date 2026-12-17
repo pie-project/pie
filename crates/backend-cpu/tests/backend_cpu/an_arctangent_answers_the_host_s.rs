@@ -4,29 +4,25 @@
 
 use backend_cpu::Forward;
 use backend_cpu::forward::{StreamLane, StreamStep, Values};
-use poem::star::Package;
-use poem_ir::{Dtype, Platform};
+use poem::star::{Knobs, Program, Source};
+use poem_ir::Platform;
 
 const WIDTH: usize = 8;
 
 const PROGRAM: &str = r#"
-SPECS = [spec("atan", template = template("raw"), tokenizer = tokenizer())]
+def forward(s, inputs):
+    x = inputs.input("x", dtype.f32, "row", 8)
+    output("y", x.atan())
 
-def model(c, deploy):
-    def forward(s, inputs):
-        x = inputs.input("x", dtype.f32, "row", 8)
-        output("y", x.atan())
-
-    return module(struct(), forward)
+MODEL = model(struct(), forward)
 "#;
 
 #[test]
 fn an_arctangent_answers_the_host_s() {
-    let pkg = Package::new("atan", &[("atan.poem", PROGRAM)]).expect("the package loads");
-    let deploy = poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16);
-    let trace = pkg
-        .trace("atan", &deploy, "atan", Platform::Cuda)
-        .expect("the program traces");
+    let source = Source::files([("atan.poem", PROGRAM)]).unwrap();
+    let trace = Program::open(&source, "atan.poem")
+        .and_then(|p| p.trace("atan", Platform::Cuda, &Knobs::default()))
+        .unwrap_or_else(|e| panic!("{e:#}"));
     let rows = 3usize;
     let x: Vec<f32> = (0..rows * WIDTH)
         .map(|i| (i as f32 - 12.0) * 0.75 * if i % 5 == 0 { 400.0 } else { 1.0 })

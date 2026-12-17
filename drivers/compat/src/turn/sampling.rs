@@ -1,5 +1,5 @@
 //! What [`inferlet::step`] answers in the wire formats' terms
-//! ([`inferlet_wire`]), and what a request asks in the step's.
+//! ([`crate::formats`]), and what a request asks in the step's.
 
 use crate::{Logprob, LogprobsMode, Sampling, Token};
 

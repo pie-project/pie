@@ -160,11 +160,11 @@ pub fn fixture(model: &str, layers: Option<u32>) -> Fixture {
     fixture_in(None, model, layers, "")
 }
 
-/// [`fixture`] traced out of `package` (else the model as the catalog
-/// holds it: a package's, or a program's by its entry stem), its checkpoint
-/// file named apart by `variant`.
+/// [`fixture`] traced out of `program` (else the model as the catalog
+/// holds it: a program's by its entry stem), its checkpoint file named
+/// apart by `variant`.
 pub fn fixture_in(
-    package: Option<&poem::star::Package>,
+    program: Option<&poem::star::Program>,
     model: &str,
     layers: Option<u32>,
     variant: &str,
@@ -173,7 +173,7 @@ pub fn fixture_in(
         layers,
         ..poem_compiler::catalog::one_rank(Dtype::Bf16, Dtype::Bf16)
     };
-    fixture_deployed(package, model, &deploy, variant)
+    fixture_deployed(program, model, &deploy, variant)
 }
 
 /// [`fixture_in`] under `deploy`. A deployment serving a plane in another
@@ -182,15 +182,23 @@ pub fn fixture_in(
 /// imported into one (`checkpoint::testkit::artifact::import`) for this
 /// platform.
 pub fn fixture_deployed(
-    package: Option<&poem::star::Package>,
+    program: Option<&poem::star::Program>,
     model: &str,
     deploy: &poem::star::Deploy,
     variant: &str,
 ) -> Fixture {
-    let trace = match package {
-        Some(package) => package
-            .trace(model, deploy, model, backend::PLATFORM)
-            .map_err(|why| format!("{why:#}")),
+    let trace = match program {
+        Some(program) => {
+            let knobs = poem::star::Knobs {
+                weights: Some(Dtype::Bf16),
+                kv: Some(deploy.kv),
+                layers: deploy.layers,
+                ..poem::star::Knobs::default()
+            };
+            program
+                .trace(model, backend::PLATFORM, &knobs)
+                .map_err(|why| format!("{why:#}"))
+        }
         None => poem_compiler::catalog::traced(model, deploy, model, backend::PLATFORM)
             .map_err(|why| why.0),
     }
@@ -564,7 +572,7 @@ fn seats(model: &str, layers: Option<u32>) {
 
 #[test]
 fn a_dense_miniature_serves_two_lanes() {
-    seats("qwen35(size=micro)", None);
+    seats("qwen3(size=sim)", None);
 }
 
 #[test]
@@ -574,7 +582,7 @@ fn a_hybrid_miniature_serves_two_lanes() {
 
 #[test]
 fn a_windowed_miniature_serves_two_lanes() {
-    seats("gemma4_e4b_mini_l1", None);
+    seats("gemma4(layers=1,size=e4b,vision=false)", None);
 }
 
 /// Every fire is served from what the load built: on each family, at every
@@ -587,9 +595,9 @@ fn every_fire_is_served_from_what_the_load_built() {
     use engine::fire::{FoldLen, Lineage, RsVerb};
     let tokens: Vec<u32> = (0..CONTEXT).map(|at| (at * 37 + 11) % 256).collect();
     for model in [
-        "qwen35(size=micro)",
+        "qwen3(size=sim)",
         "qwen35(size=tiny)",
-        "gemma4_e4b_mini_l1",
+        "gemma4(layers=1,size=e4b,vision=false)",
     ] {
         let fixture = fixture(model, None);
         let Some(mut shell) = load(&fixture, CONTEXT) else {
@@ -688,7 +696,7 @@ fn every_fire_is_served_from_what_the_load_built() {
 /// block holds its image already reads that image).
 #[test]
 fn a_decodes_bodies_replay_their_logits_across_buckets_and_a_yield() {
-    let fixture = fixture("qwen35(size=micro)", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let Some(mut shell) = load(&fixture, CONTEXT) else {
         return;
     };
@@ -732,7 +740,7 @@ fn a_served_miniature_is_in_the_ledger_whole() {
     // The driver reports what it holds the process, every device summed:
     // no other test holds one while this one reads it.
     crate::gpu::sole();
-    let fixture = fixture("qwen35(size=micro)", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let _alone = loading();
     let Some(mut shell) = load_alone(
         &fixture,
@@ -771,7 +779,7 @@ fn a_park_is_told_landed_once_it_has_read_its_slots() {
     use backend_gpu::backend::Buffer as _;
     use engine::chunk::{SlotCopy, SlotKind};
     use engine::transfer::MemoryDomain;
-    let fixture = fixture("qwen35(size=micro)", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let Some(mut shell) = load_with(
         &fixture,
         PAGE,
@@ -867,7 +875,7 @@ fn a_masked_beam_beside_plain_decodes_answers_as_each_alone() {
     const LANES: u32 = PLAIN + 1;
     const PROMPT: u32 = 40;
     const STEPS: u32 = 6;
-    let fixture = fixture("qwen35(size=micro)", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     // Each lane's slot pair: batched in slot `l`, alone in slot `LANES + l`.
     let Some(mut shell) = load_lanes(&fixture, PAGE, CONTEXT, 2 * LANES, 256) else {
         return;
@@ -1186,7 +1194,7 @@ fn scattered_at(model: &str, chunk: Option<u64>) -> Vec<Vec<f32>> {
 
 #[test]
 fn a_scattered_dense_pool_serves_the_same_logits() {
-    scattered("qwen35(size=micro)");
+    scattered("qwen3(size=sim)");
 }
 
 #[test]
@@ -1196,7 +1204,7 @@ fn a_scattered_hybrid_pool_serves_the_same_logits() {
 
 #[test]
 fn a_scattered_windowed_pool_serves_the_same_logits() {
-    scattered("gemma4_e4b_mini_l1");
+    scattered("gemma4(layers=1,size=e4b,vision=false)");
 }
 
 /// A record cut over several slots (a chunk smaller than it, as
@@ -1347,7 +1355,7 @@ fn dense_rows(fixture: &Fixture, page: u32, prompt: &[u32], tokens: &[u32]) -> V
 /// into fires (bf16 rounding through its random weights, F77).
 #[test]
 fn a_windowed_layer_answers_what_one_dense_fire_does() {
-    const MODEL: &str = "gemma4_e4b_mini_l1";
+    const MODEL: &str = "gemma4(layers=1,size=e4b,vision=false)";
     let fixture = narrowed(MODEL, None, "64 if win != None else win", "-w64");
     let prompt = windowed_prompt();
     let Some((rows, tokens)) = windowed_rows(&fixture, PAGE, None, &prompt, 16, None) else {
@@ -1365,7 +1373,7 @@ fn a_windowed_layer_answers_what_one_dense_fire_does() {
 /// its windows taken out, fed the same rows in the same fires (all inside
 /// its window).
 fn same_cut_check(model: &str, layers: Option<u32>, page: u32, budget: Option<u64>, steps: usize) {
-    let windowed = fixture_in(None, model, layers, "");
+    let windowed = fixture_in(Some(&entry(model, None)), model, layers, "");
     let window = poem_exec::store::kv::declared_window(&windowed.trace).unwrap_or(0);
     let prompt = windowed_prompt();
     assert!(
@@ -1393,43 +1401,52 @@ fn same_cut_check(model: &str, layers: Option<u32>, page: u32, budget: Option<u6
 /// Windowed layers beside full ones, the buffer's slot the kv page.
 #[test]
 fn windowed_layers_beside_full_ones_answer_what_plain_attention_does() {
-    same_cut_check("gemma4_e4b_mini_l6", None, 32, None, 16);
+    same_cut_check("gemma4(layers=6,size=e4b,vision=false)", None, 32, None, 16);
 }
 
 /// Gemma's shared tail: its layers write no kv and read their owner
 /// layers' rings (the 30-layer miniature: six tail layers over 24 owners).
 #[test]
 fn a_shared_tail_answers_what_plain_attention_does() {
-    same_cut_check("gemma4_e4b_mini_l30", None, PAGE, Some(20 << 30), 2);
+    same_cut_check(
+        "gemma4(layers=30,size=e4b,vision=false)",
+        None,
+        PAGE,
+        Some(20 << 30),
+        2,
+    );
 }
 
 /// `model` (cut to `layers`) with its sliding layers' windows as `rule`
 /// states them (a Starlark expression of `win` and the layer `l`), in its
 /// attention and its readout tail's alike, or none (`"None"`).
 fn narrowed(model: &str, layers: Option<u32>, rule: &str, variant: &str) -> Fixture {
-    let package = poem_compiler::catalog::package_of(model).expect("the model is listed");
-    let target = "    win = None if is_global else c.window\n";
-    let mut matched = false;
-    let files: Vec<(String, String)> = package
-        .files()
-        .map(|(name, text)| {
-            let patched = if text.contains(target) {
+    fixture_in(Some(&entry(model, Some(rule))), model, layers, variant)
+}
+
+/// The program of the entry `models/{model}.poem`, its sliding layers'
+/// windows as `rule` states them where one is given ([`narrowed`]).
+fn entry(model: &str, rule: Option<&str>) -> poem::star::Program {
+    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models");
+    let file = format!("{model}.poem");
+    let text = std::fs::read_to_string(models.join(&file)).expect("the entry is read");
+    let mut files = poem::star::shared_files(&models).expect("the shared files are read");
+    files.retain(|(name, _)| *name != file);
+    files.push((file.clone(), text));
+    if let Some(rule) = rule {
+        let target = "    win = None if is_global else c.window\n";
+        let mut matched = false;
+        for (_, text) in &mut files {
+            if text.contains(target) {
                 matched = true;
-                text.replace(target, &format!("{target}    win = {rule}\n"))
-            } else {
-                text.to_string()
-            };
-            (name.to_string(), patched)
-        })
-        .collect();
-    assert!(matched, "{model}'s package states `{target:?}`");
-    let refs: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(n, s)| (n.as_str(), s.as_str()))
-        .collect();
-    let narrowed = poem::star::Package::new(package.name(), &refs)
-        .unwrap_or_else(|why| panic!("the narrowed package loads: {why:#}"));
-    fixture_in(Some(&narrowed), model, layers, variant)
+                *text = text.replace(target, &format!("{target}    win = {rule}\n"));
+            }
+        }
+        assert!(matched, "{model}'s family states `{target:?}`");
+    }
+    let source = poem::star::Source::files(files).expect("the files are held");
+    poem::star::Program::open(&source, &file)
+        .unwrap_or_else(|why| panic!("the entry `{file}` opens: {why:#}"))
 }
 
 /// Slot refs of one shape `id` the runtime would hand out: slot `k` of
@@ -1592,7 +1609,7 @@ fn ring_prefill(shell: &mut Shell, trace: &Trace, record: &[u32], prompt: &[u32]
 /// rows reached no ring place (ring places of rows its window still reads).
 #[test]
 fn a_stop_truncate_leaves_the_ring_untouched() {
-    const MODEL: &str = "gemma4_e4b_mini_l1";
+    const MODEL: &str = "gemma4(layers=1,size=e4b,vision=false)";
     let fixture = fixture(MODEL, None);
     let Some(mut shell) = load_paged(&fixture, PAGE, 1024, None) else {
         return;
@@ -1926,7 +1943,7 @@ fn poisoned_case(
 /// fed its rows alone.
 #[test]
 fn a_device_counted_fold_folds_what_its_count_says() {
-    const MODEL: &str = "gemma4_e4b_mini_l1";
+    const MODEL: &str = "gemma4(layers=1,size=e4b,vision=false)";
     let fixture = fixture(MODEL, None);
     let Some(mut shell) = load_paged(&fixture, PAGE, 1024, None) else {
         return;
@@ -2009,7 +2026,7 @@ pub fn load_capped_with(
 fn state_lent_in_the_span_outlives_a_narrow_rungs_fires() {
     use engine::chunk::{SlotCopy, SlotKind};
     use engine::transfer::MemoryDomain;
-    let fixture = fixture("qwen35(size=micro)", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let Some(mut shell) = load_with(
         &fixture,
         PAGE,
@@ -2137,7 +2154,7 @@ fn state_lent_in_the_span_outlives_a_narrow_rungs_fires() {
 /// is refused for that extent.
 #[test]
 fn a_masked_fire_after_a_partial_fold_admits_the_committed_keys() {
-    let fixture = fixture("qwen35(size=micro)", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let Some(mut shell) = load(&fixture, CONTEXT) else {
         return;
     };
@@ -2224,7 +2241,7 @@ fn a_masked_fire_after_a_partial_fold_admits_the_committed_keys() {
 /// slots answers the same, bit for bit.
 #[test]
 fn a_stated_position_rotates_and_bounds_no_key() {
-    let fixture = fixture("qwen35(size=micro)", None);
+    let fixture = fixture("qwen3(size=sim)", None);
     let Some(mut shell) = load(&fixture, CONTEXT) else {
         return;
     };

@@ -97,7 +97,12 @@ fn a_routed_model_answers_bit_for_bit() {
 
 #[test]
 fn a_windowed_model_answers_bit_for_bit_past_its_window() {
-    run("gemma4_e4b_mini_l1", None, 1024, Some(700));
+    run(
+        "gemma4(layers=1,size=e4b,vision=false)",
+        None,
+        1024,
+        Some(700),
+    );
 }
 
 #[test]
