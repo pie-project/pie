@@ -1,4 +1,6 @@
-use crate::msl_corpus::{GOLDEN_NAMES, golden_container, golden_served, synthetic_traces};
+use crate::msl_corpus::{
+    GOLDEN_NAMES, extended_traces, golden_container, golden_served, synthetic_traces,
+};
 use eta_compiler::codegen::launch::LaunchStagePlan;
 use eta_compiler::plan::compile_bound;
 
@@ -83,6 +85,13 @@ fn every_plan_the_engine_receives_is_well_formed() {
                     );
                 }
             }
+            assert!(
+                plan.singleton.iter().all(|region| region.order.is_empty()
+                    && region.spent.is_empty()
+                    && !region.splits_rows
+                    && region.phases == 1),
+                "{id}: a singleton region carries answers no backend reads"
+            );
             for binding in &plan.channel_bindings {
                 assert!(
                     *binding != u32::MAX,
@@ -95,4 +104,24 @@ fn every_plan_the_engine_receives_is_well_formed() {
         plans >= 15,
         "only {plans} stage plans; the sweep is too thin to mean anything"
     );
+}
+
+#[test]
+fn the_corpus_launches_with_the_pinned_bytes() {
+    let mut text = String::new();
+    let golden = GOLDEN_NAMES
+        .iter()
+        .map(|&name| (name, golden_container(name), golden_served(name)));
+    for (_, container, served) in golden.chain(synthetic_traces()).chain(extended_traces()) {
+        let Ok(bound) = served.bind(container) else {
+            continue;
+        };
+        let stages = compile_bound(&bound);
+        let mut launch = eta_compiler::codegen::launch::build(&bound, &stages);
+        for plan in &mut launch.plans {
+            text += &format!("{} singletons ", std::mem::take(&mut plan.singleton).len());
+        }
+        text += &format!("{launch:?}");
+    }
+    assert_eq!(eta_ir::fnv1a64(text.as_bytes()), 0x2f68792c9d76854b);
 }
